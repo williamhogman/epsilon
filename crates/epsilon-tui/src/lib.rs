@@ -1,28 +1,24 @@
-//! Thin `ratatui` RPC client for solo transcript, `/tree`, and Swarm view (ADR 0010).
+//! Thin `ratatui` RPC client for solo transcript, `/tree`, Swarm view, and `/sessions`
+//! (ADR 0005, ADR 0010, PR-05, PR-10).
+//!
+//! This crate holds zero authoritative session state: every view is derived deterministically
+//! from daemon RPC snapshots and sequenced [`epsilon_proto::EventEnvelope`] streams.
 
-use epsilon_proto::SessionState;
+pub mod render;
+pub mod runner;
+pub mod state;
+pub mod transport;
 
-/// Connection target displayed in the TUI status bar.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ConnectionTarget {
-    Local,
-    Ssh(String),
-}
-
-/// Minimal TUI view-model stub holding zero authoritative session state (ADR 0010).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TuiApp {
-    pub target: ConnectionTarget,
-    pub session_state: SessionState,
-    pub reconnecting: bool,
-}
-
-impl TuiApp {
-    pub fn new(target: ConnectionTarget) -> Self {
-        Self {
-            target,
-            session_state: SessionState::Idle,
-            reconnecting: false,
-        }
-    }
-}
+pub use render::render;
+pub use runner::{RunnerError, TerminalGuard, dispatch_action, run_tui, run_tui_loop};
+pub use state::{
+    ActiveView, AppState, AssistantTurnItem, BashBlockItem, ComposerState, ImageMarkerItem,
+    PromptTemplate, SessionSnapshot, SessionSummary, SessionsOverlayState, SwarmOverlayState,
+    SwarmSnapshot, ThoughtBlock, TranscriptItem, TreeOverlayState, TreeRow, TuiAction, TuiSnapshot,
+    parse_thinking_level,
+};
+pub use transport::{
+    BoxFuture, ChannelTransport, ChannelTransportHandle, ConnectionStatus, ConnectionTarget,
+    PendingRpcCall, RpcCallRx, RpcCallTx, TransportError, TransportEvent, TransportEventRx,
+    TransportEventTx, TuiTransport,
+};
