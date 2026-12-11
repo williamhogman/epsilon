@@ -307,19 +307,23 @@ impl GeminiAuth {
         let normalized_model = normalize_model_id(model)?;
         match self {
             Self::ApiKey { api_key, base_url } => {
-                if api_key.trim().is_empty() {
+                let trimmed_key = api_key.trim();
+                if trimmed_key.is_empty() {
                     return Err(CoreError::Model(
                         "configuration error: Gemini API key must not be empty".to_owned(),
                     ));
                 }
                 let raw_base = base_url_override.unwrap_or(base_url.as_str());
-                validate_base_url(raw_base, Some(api_key))?;
+                validate_base_url(raw_base, Some(trimmed_key))?;
                 let trimmed_base = raw_base.trim().trim_end_matches('/');
                 let url_str = format!(
                     "{trimmed_base}/v1beta/models/{normalized_model}:streamGenerateContent?alt=sse"
                 );
                 let parsed = Url::parse(&url_str).map_err(|err| {
-                    CoreError::Model(format!("invalid Gemini AI Studio endpoint URL: {err}"))
+                    CoreError::Model(redact_secret(
+                        &format!("invalid Gemini AI Studio endpoint URL: {err}"),
+                        trimmed_key,
+                    ))
                 })?;
                 Ok(parsed)
             }
@@ -428,18 +432,23 @@ fn validate_path_segment(label: &str, value: &str) -> CoreResult<()> {
 
 fn validate_base_url(base_url: &str, secret_to_redact: Option<&str>) -> CoreResult<()> {
     let trimmed = base_url.trim();
+    let trimmed_secret = secret_to_redact.map(str::trim).filter(|s| !s.is_empty());
     let parsed = Url::parse(trimmed).map_err(|err| {
         let msg = format!("configuration error: invalid Gemini base_url: {err}");
-        CoreError::Model(match secret_to_redact {
+        CoreError::Model(match trimmed_secret {
             Some(secret) => redact_secret(&msg, secret),
             None => msg,
         })
     })?;
     if parsed.scheme() != "http" && parsed.scheme() != "https" {
-        return Err(CoreError::Model(format!(
+        let msg = format!(
             "configuration error: Gemini base_url scheme '{}' must be http or https",
             parsed.scheme()
-        )));
+        );
+        return Err(CoreError::Model(match trimmed_secret {
+            Some(secret) => redact_secret(&msg, secret),
+            None => msg,
+        }));
     }
     if parsed.query().is_some() || parsed.fragment().is_some() {
         return Err(CoreError::Model(

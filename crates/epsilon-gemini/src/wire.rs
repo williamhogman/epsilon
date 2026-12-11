@@ -12,6 +12,13 @@ use serde_json::{Map, Value, json};
 
 use crate::auth::redact_secret;
 
+/// Recognizable prefix for internally synthesized tool call IDs when Gemini omits
+/// `functionCall.id` on the wire (`PR-07`).
+///
+/// IDs carrying this prefix remain unique across turns internally and are omitted (`id: None`)
+/// when serializing `functionCall` / `functionResponse` parts back to Gemini.
+pub const SYNTHETIC_CALL_ID_PREFIX: &str = "__epsilon_synth_call_";
+
 /// Empty JSON object `{}` used for toggleable Gemini server-side tools (`googleSearch`, `urlContext`, `codeExecution`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EmptyObject {}
@@ -91,14 +98,13 @@ impl WirePart {
     }
 
     /// Construct a `functionCall` part preserving the verbatim `thoughtSignature`.
+    ///
+    /// Omits the wire `id` field when `call.id` is empty or carries [`SYNTHETIC_CALL_ID_PREFIX`]
+    /// so Gemini never receives a fabricated ID it did not emit (`PR-07`).
     pub fn function_call(call: &ToolCall) -> Self {
         Self {
             function_call: Some(WireFunctionCall {
-                id: if call.id.trim().is_empty() {
-                    None
-                } else {
-                    Some(call.id.clone())
-                },
+                id: wire_call_id(&call.id),
                 name: call.tool.as_str().to_owned(),
                 args: if call.arguments.is_null() {
                     json!({})
@@ -112,6 +118,9 @@ impl WirePart {
     }
 
     /// Construct a `functionResponse` part from an internal `ToolResult`.
+    ///
+    /// Omits the wire `id` field when `result.call_id` is empty or carries
+    /// [`SYNTHETIC_CALL_ID_PREFIX`] so Gemini never receives a fabricated ID (`PR-07`).
     pub fn function_response(result: &ToolResult) -> Self {
         let mut response = Map::new();
         response.insert("output".to_owned(), Value::String(result.output.clone()));
@@ -138,11 +147,7 @@ impl WirePart {
         }
         Self {
             function_response: Some(WireFunctionResponse {
-                id: if result.call_id.trim().is_empty() {
-                    None
-                } else {
-                    Some(result.call_id.clone())
-                },
+                id: wire_call_id(&result.call_id),
                 name: result.tool.as_str().to_owned(),
                 response: Value::Object(response),
             }),
@@ -622,9 +627,37 @@ pub fn parse_sse_json_chunk(
     })
 }
 
+/// Collect all non-empty `functionCall` and `functionResponse` IDs already present in
+/// `req.contents` so [`StreamChunkConverter::with_used_call_ids`] never collides with prior
+/// turns when synthesizing missing `functionCall.id` values (`PR-07`).
+pub fn collect_request_call_ids(req: &ModelRequest) -> BTreeSet<String> {
+    let mut ids = BTreeSet::new();
+    for message in &req.contents {
+        for part in &message.parts {
+            match part {
+                ModelPart::FunctionCall(call) => {
+                    let trimmed = call.id.trim();
+                    if !trimmed.is_empty() {
+                        ids.insert(trimmed.to_owned());
+                    }
+                }
+                ModelPart::FunctionResponse(result) => {
+                    let trimmed = result.call_id.trim();
+                    if !trimmed.is_empty() {
+                        ids.insert(trimmed.to_owned());
+                    }
+                }
+                ModelPart::Text { .. } | ModelPart::Thought { .. } | ModelPart::InlineImage(_) => {}
+            }
+        }
+    }
+    ids
+}
+
 /// Stateful converter mapping ordered `GenerateContentResponse` SSE chunks to `ModelStreamEvent`s (`PR-07`).
 #[derive(Debug, Default)]
 pub struct StreamChunkConverter {
+    used_call_ids: BTreeSet<String>,
     next_call_index: u64,
     latest_usage: Option<TokenUsage>,
     latest_finish_reason: Option<String>,
@@ -632,9 +665,28 @@ pub struct StreamChunkConverter {
 }
 
 impl StreamChunkConverter {
-    /// Create a fresh chunk converter for a single streaming turn.
+    /// Create a fresh chunk converter for a single streaming turn with no prior call IDs.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Create a chunk converter seeded with all `functionCall` / `functionResponse` IDs
+    /// already present in prior turns so newly synthesized IDs never collide (`PR-07`).
+    pub fn with_used_call_ids(used_call_ids: BTreeSet<String>) -> Self {
+        Self {
+            used_call_ids,
+            ..Self::default()
+        }
+    }
+
+    fn next_synthetic_call_id(&mut self) -> String {
+        loop {
+            let candidate = format!("{SYNTHETIC_CALL_ID_PREFIX}{}", self.next_call_index);
+            self.next_call_index += 1;
+            if self.used_call_ids.insert(candidate.clone()) {
+                return candidate;
+            }
+        }
     }
 
     /// Convert one `GenerateContentResponse` chunk into zero or more `ModelStreamEvent`s.
@@ -660,16 +712,27 @@ impl StreamChunkConverter {
 
         if let Some(candidate) = chunk.candidates.first() {
             if let Some(ref content) = candidate.content {
+                // Pre-register explicit IDs in this chunk so an omitted ID appearing earlier
+                // in the same chunk never collides with a later explicit ID.
+                for part in &content.parts {
+                    if let Some(ref fc) = part.function_call
+                        && let Some(existing) = fc.id.as_deref().map(str::trim)
+                        && !existing.is_empty()
+                    {
+                        self.used_call_ids.insert(existing.to_owned());
+                    }
+                }
+
                 for part in &content.parts {
                     if let Some(ref fc) = part.function_call {
                         let tool = ToolRegistry::validate_tool_name(&fc.name)?;
                         let id = match fc.id.as_deref().map(str::trim) {
-                            Some(existing) if !existing.is_empty() => existing.to_owned(),
-                            _ => {
-                                let generated = format!("call-{}", self.next_call_index);
-                                self.next_call_index += 1;
-                                generated
+                            Some(existing) if !existing.is_empty() => {
+                                let owned = existing.to_owned();
+                                self.used_call_ids.insert(owned.clone());
+                                owned
                             }
+                            _ => self.next_synthetic_call_id(),
                         };
                         let arguments = if fc.args.is_null() {
                             json!({})
@@ -729,6 +792,15 @@ impl StreamChunkConverter {
             usage: self.latest_usage,
             finish_reason: self.latest_finish_reason.clone(),
         })
+    }
+}
+
+fn wire_call_id(id: &str) -> Option<String> {
+    let trimmed = id.trim();
+    if trimmed.is_empty() || trimmed.starts_with(SYNTHETIC_CALL_ID_PREFIX) {
+        None
+    } else {
+        Some(id.to_owned())
     }
 }
 

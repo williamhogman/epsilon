@@ -1,6 +1,6 @@
 //! Streaming Gemini `ModelClient` implementation with retry/backoff and error classification (ADR 0009, PR-07, PR-08).
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::pin::Pin;
 use std::time::Duration;
 
@@ -17,7 +17,8 @@ use tracing::{debug, warn};
 use crate::auth::{GeminiAuth, redact_secret};
 use crate::sse::{SseFrame, SseParser};
 use crate::wire::{
-    GenerateContentRequest, StreamChunkConverter, WireApiErrorEnvelope, parse_sse_json_chunk,
+    GenerateContentRequest, StreamChunkConverter, WireApiErrorEnvelope, collect_request_call_ids,
+    parse_sse_json_chunk,
 };
 
 /// Maximum number of bytes read from an HTTP error body for diagnostic reporting.
@@ -109,10 +110,11 @@ pub struct GeminiClient {
 }
 
 impl GeminiClient {
-    /// Construct a new `GeminiClient` using `reqwest` with `rustls` TLS.
+    /// Construct a new `GeminiClient` using `reqwest` with `rustls` TLS and redirects disabled.
     pub fn new(auth: GeminiAuth) -> CoreResult<Self> {
         let http = reqwest::Client::builder()
             .use_rustls_tls()
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|err| CoreError::Model(format!("failed to initialize HTTP client: {err}")))?;
         Ok(Self {
@@ -165,6 +167,7 @@ impl GeminiClient {
 impl ModelClient for GeminiClient {
     async fn stream_turn(&self, req: ModelRequest) -> CoreResult<ModelEventStream> {
         let wire_request = GenerateContentRequest::from_model_request(&req)?;
+        let used_call_ids = collect_request_call_ids(&req);
         let endpoint = self
             .auth
             .stream_endpoint_url(&req.model.model, self.base_url_override.as_deref())?;
@@ -216,7 +219,11 @@ impl ModelClient for GeminiClient {
 
             let status = response.status();
             if status.is_success() {
-                return Ok(build_event_stream(response, auth_header.secret_to_redact));
+                return Ok(build_event_stream(
+                    response,
+                    auth_header.secret_to_redact,
+                    used_call_ids,
+                ));
             }
 
             let retry_after = response
@@ -335,11 +342,15 @@ impl SseStreamState {
     }
 }
 
-fn build_event_stream(response: reqwest::Response, secret_to_redact: String) -> ModelEventStream {
+fn build_event_stream(
+    response: reqwest::Response,
+    secret_to_redact: String,
+    used_call_ids: BTreeSet<String>,
+) -> ModelEventStream {
     let state = SseStreamState {
         bytes_stream: Box::pin(response.bytes_stream()),
         parser: SseParser::new(),
-        converter: StreamChunkConverter::new(),
+        converter: StreamChunkConverter::with_used_call_ids(used_call_ids),
         pending: VecDeque::new(),
         finished: false,
         secret_to_redact,

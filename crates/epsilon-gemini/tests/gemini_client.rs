@@ -11,8 +11,9 @@ use epsilon_gemini::{
     DEFAULT_AI_STUDIO_BASE_URL, ENV_GEMINI_API_BASE_URL, ENV_GEMINI_API_KEY,
     ENV_GOOGLE_CLOUD_LOCATION, ENV_GOOGLE_CLOUD_PROJECT, ENV_GOOGLE_OAUTH_ACCESS_TOKEN,
     GcloudAdcTokenProvider, GeminiAuth, GeminiClient, GenerateContentRequest, RetryPolicy,
-    SseFrame, SseParser, StaticTokenProvider, StreamChunkConverter, ThinkingConfig, TokenProvider,
-    WirePart, WireThinkingLevel, is_retryable_status, parse_retry_after, parse_sse_json_chunk,
+    SYNTHETIC_CALL_ID_PREFIX, SseFrame, SseParser, StaticTokenProvider, StreamChunkConverter,
+    ThinkingConfig, TokenProvider, WirePart, WireThinkingLevel, collect_request_call_ids,
+    is_retryable_status, parse_retry_after, parse_sse_json_chunk,
 };
 use epsilon_proto::{
     CoreTool, ImageAttachment, ModelConfig, TaskId, ThinkingLevel, TokenUsage, ToolCall,
@@ -586,7 +587,7 @@ fn golden_sse_stream_is_identical_across_1byte_7byte_and_random_splits() {
             thought_signature: Some("sig-parallel-first==".to_owned()),
         }),
         ModelStreamEvent::ToolCall(ToolCall {
-            id: "call-0".to_owned(),
+            id: format!("{SYNTHETIC_CALL_ID_PREFIX}0"),
             tool: CoreTool::ViewImage,
             arguments: json!({ "path": "screen.png" }),
             thought_signature: None,
@@ -1231,4 +1232,393 @@ async fn loopback_corrupt_midstream_sse_fails_closed() {
     ));
 
     let _ = server_task.await;
+}
+
+// ---------------------------------------------------------------------------
+// 5. FunctionCall ID Uniqueness, Wire Omission, and Security Hardening Tests
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn loopback_multi_turn_omitted_function_call_ids_are_distinct_and_omitted_on_wire_pr07() {
+    let turn1_sse = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"bash\",\"args\":{\"command\":\"echo one\"}},\"thoughtSignature\":\"sig-turn-1==\"}]},\"finishReason\":\"STOP\"}]}\r\n\r\n".to_owned();
+    let turn2_sse = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"view_image\",\"args\":{\"path\":\"out.png\"}},\"thoughtSignature\":\"sig-turn-2==\"}]},\"finishReason\":\"STOP\"}]}\r\n\r\n".to_owned();
+    let turn3_sse = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"All done.\"}]},\"finishReason\":\"STOP\"}]}\r\n\r\n".to_owned();
+
+    let (base_url, hits, server_task) = spawn_mock_server(vec![
+        MockHttpResponse {
+            status_line: "200 OK",
+            headers: vec![("Content-Type", "text/event-stream")],
+            body: turn1_sse,
+        },
+        MockHttpResponse {
+            status_line: "200 OK",
+            headers: vec![("Content-Type", "text/event-stream")],
+            body: turn2_sse,
+        },
+        MockHttpResponse {
+            status_line: "200 OK",
+            headers: vec![("Content-Type", "text/event-stream")],
+            body: turn3_sse,
+        },
+    ])
+    .await;
+
+    let client = GeminiClient::new(GeminiAuth::api_key_with_base_url("test-key", base_url))
+        .expect("build client")
+        .with_retry_policy(RetryPolicy::no_retries());
+
+    // Turn 1: initial user prompt, Gemini omits functionCall.id.
+    let mut contents = vec![ModelMessage {
+        role: ModelMessageRole::User,
+        parts: vec![ModelPart::Text {
+            text: "Run step 1 and step 2.".to_owned(),
+            thought_signature: None,
+        }],
+    }];
+    let turn1_events: Vec<ModelStreamEvent> = client
+        .stream_turn(ModelRequest {
+            model: ModelConfig::new("gemini-2.5-pro"),
+            system_instruction: None,
+            contents: contents.clone(),
+            tools: ToolRegistry::tool_definitions(),
+        })
+        .await
+        .expect("turn 1 stream")
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .map(|res| res.expect("turn 1 event"))
+        .collect();
+
+    let turn1_call = match &turn1_events[0] {
+        ModelStreamEvent::ToolCall(call) => call.clone(),
+        other => panic!("expected ToolCall in turn 1, got {other:?}"),
+    };
+    assert_eq!(turn1_call.id, format!("{SYNTHETIC_CALL_ID_PREFIX}0"));
+    assert_eq!(turn1_call.tool, CoreTool::Bash);
+
+    // Append Turn 1 functionCall + functionResponse and execute Turn 2.
+    contents.push(ModelMessage {
+        role: ModelMessageRole::Model,
+        parts: vec![ModelPart::FunctionCall(turn1_call.clone())],
+    });
+    contents.push(ModelMessage {
+        role: ModelMessageRole::Tool,
+        parts: vec![ModelPart::FunctionResponse(ToolResult {
+            call_id: turn1_call.id.clone(),
+            tool: CoreTool::Bash,
+            output: "one\n".to_owned(),
+            is_error: false,
+            skipped: false,
+            exit_code: Some(0),
+            spilled_log_path: None,
+            task_id: None,
+            image: None,
+        })],
+    });
+
+    let turn2_events: Vec<ModelStreamEvent> = client
+        .stream_turn(ModelRequest {
+            model: ModelConfig::new("gemini-2.5-pro"),
+            system_instruction: None,
+            contents: contents.clone(),
+            tools: ToolRegistry::tool_definitions(),
+        })
+        .await
+        .expect("turn 2 stream")
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .map(|res| res.expect("turn 2 event"))
+        .collect();
+
+    let turn2_call = match &turn2_events[0] {
+        ModelStreamEvent::ToolCall(call) => call.clone(),
+        other => panic!("expected ToolCall in turn 2, got {other:?}"),
+    };
+    assert_eq!(turn2_call.id, format!("{SYNTHETIC_CALL_ID_PREFIX}1"));
+    assert_ne!(
+        turn1_call.id, turn2_call.id,
+        "multi-turn synthetic functionCall IDs must never collide"
+    );
+
+    // Append Turn 2 functionCall + functionResponse and execute Turn 3.
+    contents.push(ModelMessage {
+        role: ModelMessageRole::Model,
+        parts: vec![ModelPart::FunctionCall(turn2_call.clone())],
+    });
+    contents.push(ModelMessage {
+        role: ModelMessageRole::Tool,
+        parts: vec![ModelPart::FunctionResponse(ToolResult {
+            call_id: turn2_call.id.clone(),
+            tool: CoreTool::ViewImage,
+            output: "loaded".to_owned(),
+            is_error: false,
+            skipped: false,
+            exit_code: None,
+            spilled_log_path: None,
+            task_id: None,
+            image: None,
+        })],
+    });
+
+    let turn3_events: Vec<ModelStreamEvent> = client
+        .stream_turn(ModelRequest {
+            model: ModelConfig::new("gemini-2.5-pro"),
+            system_instruction: None,
+            contents,
+            tools: ToolRegistry::tool_definitions(),
+        })
+        .await
+        .expect("turn 3 stream")
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .map(|res| res.expect("turn 3 event"))
+        .collect();
+    assert_eq!(
+        turn3_events[0],
+        ModelStreamEvent::TextDelta {
+            text: "All done.".to_owned(),
+            thought_signature: None,
+        }
+    );
+
+    assert_eq!(hits.load(Ordering::SeqCst), 3);
+    let captured = server_task.await.expect("join mock server");
+    assert_eq!(captured.len(), 3);
+
+    // Verify Turn 2 and Turn 3 wire JSON NEVER emit a fabricated "id" field.
+    let turn2_wire: Value = serde_json::from_str(&captured[1].body).expect("turn 2 wire json");
+    assert!(
+        turn2_wire["contents"][1]["parts"][0]["functionCall"]
+            .get("id")
+            .is_none(),
+        "Turn 2 must omit synthetic functionCall.id on wire: {turn2_wire}"
+    );
+    assert!(
+        turn2_wire["contents"][2]["parts"][0]["functionResponse"]
+            .get("id")
+            .is_none(),
+        "Turn 2 must omit synthetic functionResponse.id on wire: {turn2_wire}"
+    );
+    assert_eq!(
+        turn2_wire["contents"][1]["parts"][0]["thoughtSignature"],
+        json!("sig-turn-1==")
+    );
+
+    let turn3_wire: Value = serde_json::from_str(&captured[2].body).expect("turn 3 wire json");
+    for idx in [1usize, 3usize] {
+        assert!(
+            turn3_wire["contents"][idx]["parts"][0]["functionCall"]
+                .get("id")
+                .is_none(),
+            "Turn 3 must omit synthetic functionCall.id at contents[{idx}]: {turn3_wire}"
+        );
+    }
+    for idx in [2usize, 4usize] {
+        assert!(
+            turn3_wire["contents"][idx]["parts"][0]["functionResponse"]
+                .get("id")
+                .is_none(),
+            "Turn 3 must omit synthetic functionResponse.id at contents[{idx}]: {turn3_wire}"
+        );
+    }
+}
+
+#[test]
+fn same_turn_mixed_explicit_and_omitted_function_call_ids_never_collide_and_roundtrip_pr07() {
+    // Case A: explicit "__epsilon_synth_call_0" followed by omitted ID in same turn.
+    let chunk_a = parse_sse_json_chunk(
+        r#"{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"id":"__epsilon_synth_call_0","name":"bash","args":{"command":"a"}}},{"functionCall":{"name":"view_image","args":{"path":"b.png"}}}]}}]}"#,
+        "",
+    )
+    .expect("parse chunk_a");
+    let mut converter_a = StreamChunkConverter::new();
+    let events_a = converter_a.push_chunk(chunk_a).expect("convert chunk_a");
+    let ids_a: Vec<&str> = events_a
+        .iter()
+        .map(|ev| match ev {
+            ModelStreamEvent::ToolCall(call) => call.id.as_str(),
+            other => panic!("expected ToolCall, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        ids_a,
+        vec![
+            format!("{SYNTHETIC_CALL_ID_PREFIX}0"),
+            format!("{SYNTHETIC_CALL_ID_PREFIX}1"),
+        ]
+    );
+
+    // Case B: omitted ID followed by explicit "__epsilon_synth_call_0" in the same chunk.
+    let chunk_b = parse_sse_json_chunk(
+        r#"{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"bash","args":{"command":"a"}}},{"functionCall":{"id":"__epsilon_synth_call_0","name":"view_image","args":{"path":"b.png"}}}]}}]}"#,
+        "",
+    )
+    .expect("parse chunk_b");
+    let mut converter_b = StreamChunkConverter::new();
+    let events_b = converter_b.push_chunk(chunk_b).expect("convert chunk_b");
+    let ids_b: Vec<&str> = events_b
+        .iter()
+        .map(|ev| match ev {
+            ModelStreamEvent::ToolCall(call) => call.id.as_str(),
+            other => panic!("expected ToolCall, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        ids_b,
+        vec![
+            format!("{SYNTHETIC_CALL_ID_PREFIX}1"),
+            format!("{SYNTHETIC_CALL_ID_PREFIX}0"),
+        ]
+    );
+
+    // Case C: mixed explicit Gemini ID + omitted ID round-trip on the wire.
+    let chunk_c = parse_sse_json_chunk(
+        r#"{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"id":"fc-gemini-42","name":"bash","args":{"command":"ls"}},"thoughtSignature":"sig-explicit=="},{"functionCall":{"name":"view_image","args":{"path":"ui.png"}}}]}}]}"#,
+        "",
+    )
+    .expect("parse chunk_c");
+    let mut converter_c = StreamChunkConverter::new();
+    let events_c = converter_c.push_chunk(chunk_c).expect("convert chunk_c");
+    let calls_c: Vec<ToolCall> = events_c
+        .into_iter()
+        .map(|ev| match ev {
+            ModelStreamEvent::ToolCall(call) => call,
+            other => panic!("expected ToolCall, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(calls_c[0].id, "fc-gemini-42");
+    assert_eq!(calls_c[1].id, format!("{SYNTHETIC_CALL_ID_PREFIX}0"));
+
+    // Serialize back into a follow-up request: explicit ID round-trips verbatim; synthetic is omitted.
+    let followup_req = ModelRequest {
+        model: ModelConfig::new("gemini-2.5-pro"),
+        system_instruction: None,
+        contents: vec![
+            ModelMessage {
+                role: ModelMessageRole::Model,
+                parts: calls_c
+                    .iter()
+                    .cloned()
+                    .map(ModelPart::FunctionCall)
+                    .collect(),
+            },
+            ModelMessage {
+                role: ModelMessageRole::Tool,
+                parts: vec![
+                    ModelPart::FunctionResponse(ToolResult {
+                        call_id: calls_c[0].id.clone(),
+                        tool: CoreTool::Bash,
+                        output: "ok".to_owned(),
+                        is_error: false,
+                        skipped: false,
+                        exit_code: Some(0),
+                        spilled_log_path: None,
+                        task_id: None,
+                        image: None,
+                    }),
+                    ModelPart::FunctionResponse(ToolResult {
+                        call_id: calls_c[1].id.clone(),
+                        tool: CoreTool::ViewImage,
+                        output: "ok".to_owned(),
+                        is_error: false,
+                        skipped: false,
+                        exit_code: None,
+                        spilled_log_path: None,
+                        task_id: None,
+                        image: None,
+                    }),
+                ],
+            },
+        ],
+        tools: ToolRegistry::tool_definitions(),
+    };
+
+    let wire = GenerateContentRequest::from_model_request(&followup_req).expect("serialize wire");
+    let wire_json: Value = serde_json::to_value(&wire).expect("to_value");
+    assert_eq!(
+        wire_json["contents"][0]["parts"][0]["functionCall"]["id"],
+        json!("fc-gemini-42")
+    );
+    assert!(
+        wire_json["contents"][0]["parts"][1]["functionCall"]
+            .get("id")
+            .is_none(),
+        "synthetic functionCall.id must be omitted on wire"
+    );
+    assert_eq!(
+        wire_json["contents"][1]["parts"][0]["functionResponse"]["id"],
+        json!("fc-gemini-42")
+    );
+    assert!(
+        wire_json["contents"][1]["parts"][1]["functionResponse"]
+            .get("id")
+            .is_none(),
+        "synthetic functionResponse.id must be omitted on wire"
+    );
+
+    // Seeding a subsequent converter with collect_request_call_ids skips already-used synthetic IDs.
+    let used = collect_request_call_ids(&followup_req);
+    assert!(used.contains("fc-gemini-42"));
+    assert!(used.contains(&format!("{SYNTHETIC_CALL_ID_PREFIX}0")));
+    let mut next_converter = StreamChunkConverter::with_used_call_ids(used);
+    let next_chunk = parse_sse_json_chunk(
+        r#"{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"bash","args":{"command":"pwd"}}}]}}]}"#,
+        "",
+    )
+    .expect("parse next_chunk");
+    let next_events = next_converter
+        .push_chunk(next_chunk)
+        .expect("convert next_chunk");
+    assert_eq!(
+        next_events,
+        vec![ModelStreamEvent::ToolCall(ToolCall {
+            id: format!("{SYNTHETIC_CALL_ID_PREFIX}1"),
+            tool: CoreTool::Bash,
+            arguments: json!({ "command": "pwd" }),
+            thought_signature: None,
+        })]
+    );
+}
+
+#[tokio::test]
+async fn loopback_3xx_redirect_is_not_followed_and_fails_closed() {
+    let (base_url, hits, server_task) = spawn_mock_server(vec![MockHttpResponse {
+        status_line: "302 Found",
+        headers: vec![("Location", "http://127.0.0.1:1/steal-headers")],
+        body: "redirecting".to_owned(),
+    }])
+    .await;
+
+    let client = GeminiClient::new(GeminiAuth::api_key_with_base_url("secret-key", base_url))
+        .expect("build client")
+        .with_retry_policy(RetryPolicy::no_retries());
+
+    let err = match client.stream_turn(sample_model_request()).await {
+        Ok(_) => panic!("302 redirect must fail closed without following"),
+        Err(err) => err,
+    };
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert!(matches!(err, CoreError::Model(ref msg) if msg.contains("302")));
+    let _ = server_task.await;
+}
+
+#[test]
+fn validate_base_url_redacts_trimmed_api_key() {
+    let auth = GeminiAuth::api_key_with_base_url("  secret-key-trim  ", "secret-key-trim://bad");
+    let err = auth
+        .stream_endpoint_url("gemini-2.5-pro", None)
+        .unwrap_err();
+    match err {
+        CoreError::Model(msg) => {
+            assert!(
+                !msg.contains("secret-key-trim"),
+                "trimmed API key must be redacted from base_url errors: {msg}"
+            );
+            assert!(msg.contains("[REDACTED]"));
+        }
+        other => panic!("expected CoreError::Model, got {other:?}"),
+    }
 }

@@ -14,8 +14,8 @@ pub use client::{GeminiClient, RetryPolicy, is_retryable_status, parse_retry_aft
 pub use sse::{SseFrame, SseParser};
 pub use wire::{
     EmptyObject, GenerateContentRequest, GenerateContentResponse, GenerationConfig,
-    StreamChunkConverter, ThinkingConfig, WireApiError, WireApiErrorEnvelope, WireBlob,
-    WireCandidate, WireContent, WireFileData, WireFunctionCall, WireFunctionDeclaration,
-    WireFunctionResponse, WirePart, WirePromptFeedback, WireThinkingLevel, WireTool,
-    WireUsageMetadata, parse_sse_json_chunk,
+    SYNTHETIC_CALL_ID_PREFIX, StreamChunkConverter, ThinkingConfig, WireApiError,
+    WireApiErrorEnvelope, WireBlob, WireCandidate, WireContent, WireFileData, WireFunctionCall,
+    WireFunctionDeclaration, WireFunctionResponse, WirePart, WirePromptFeedback, WireThinkingLevel,
+    WireTool, WireUsageMetadata, collect_request_call_ids, parse_sse_json_chunk,
 };
