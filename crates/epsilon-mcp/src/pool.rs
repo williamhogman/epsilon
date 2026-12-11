@@ -1,0 +1,370 @@
+//! Fault-isolated persistent MCP connection pool implementing `epsilon_core::McpClient` (`PR-04`, ADR 0006).
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::Path;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use epsilon_core::{CoreError, CoreResult, McpClient};
+use epsilon_proto::{McpCallResult, McpServerHealth, McpServerInfo, McpToolInfo};
+use serde_json::{Value, json};
+use tokio::sync::Mutex;
+
+use crate::config::{McpConfig, McpServerSpec, McpTransportSpec};
+use crate::http::HttpTransport;
+use crate::protocol::{
+    MAX_TOOLS_LIST_PAGES, TransportError, normalize_call_arguments, parse_tools_call_result,
+    parse_tools_list_page,
+};
+use crate::stdio::StdioTransport;
+use crate::transport::{McpTransport, perform_handshake};
+
+struct ServerState {
+    health: McpServerHealth,
+    transport: Option<Arc<dyn McpTransport>>,
+}
+
+struct ServerEntry {
+    spec: McpServerSpec,
+    connect_gate: Mutex<()>,
+    state: Mutex<ServerState>,
+}
+
+impl ServerEntry {
+    fn new(spec: McpServerSpec) -> Self {
+        Self {
+            spec,
+            connect_gate: Mutex::new(()),
+            state: Mutex::new(ServerState {
+                health: McpServerHealth::Stopped,
+                transport: None,
+            }),
+        }
+    }
+
+    async fn info(&self) -> McpServerInfo {
+        let health = self.state.lock().await.health.clone();
+        McpServerInfo {
+            name: self.spec.name.clone(),
+            description: self.spec.description.clone(),
+            transport: self.spec.transport_kind(),
+            health,
+        }
+    }
+}
+
+/// Filter discovered MCP tools for `epsilon mcp tools <server> [filter]`.
+///
+/// Matches case-insensitively against tool `name` or `description`.
+pub fn filter_tools(tools: Vec<McpToolInfo>, filter: Option<&str>) -> Vec<McpToolInfo> {
+    let Some(raw) = filter else {
+        return tools;
+    };
+    let needle = raw.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return tools;
+    }
+    tools
+        .into_iter()
+        .filter(|tool| {
+            tool.name.to_ascii_lowercase().contains(&needle)
+                || tool.description.to_ascii_lowercase().contains(&needle)
+        })
+        .collect()
+}
+
+/// Daemon-managed persistent MCP server connection pool (ADR 0006, `PR-04`).
+pub struct McpPool {
+    config: McpConfig,
+    entries: BTreeMap<String, Arc<ServerEntry>>,
+}
+
+impl fmt::Debug for McpPool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("McpPool")
+            .field("servers", &self.entries.keys().collect::<Vec<_>>())
+            .finish()
+    }
+}
+
+impl Default for McpPool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl McpPool {
+    /// Create an empty MCP pool with no configured servers.
+    pub fn new() -> Self {
+        Self::from_config(McpConfig::new())
+    }
+
+    /// Create a persistent MCP pool from a validated `McpConfig`.
+    pub fn from_config(config: McpConfig) -> Self {
+        let entries = config
+            .servers
+            .iter()
+            .map(|(name, spec)| (name.clone(), Arc::new(ServerEntry::new(spec.clone()))))
+            .collect();
+        Self { config, entries }
+    }
+
+    /// Load merged global + project MCP configuration for `workspace_root` and build a pool.
+    pub fn load_for_workspace(workspace_root: impl AsRef<Path>) -> CoreResult<Self> {
+        let config = McpConfig::load_for_workspace(workspace_root)?;
+        Ok(Self::from_config(config))
+    }
+
+    /// Inspect the underlying validated MCP configuration.
+    pub fn config(&self) -> &McpConfig {
+        &self.config
+    }
+
+    /// Eagerly connect a single configured server if not already connected.
+    pub async fn connect_server(&self, server: &str) -> CoreResult<McpServerInfo> {
+        let entry = self.get_entry(server)?;
+        let _ = self.ensure_connected(&entry).await?;
+        Ok(entry.info().await)
+    }
+
+    /// Eagerly connect all configured servers with per-server fault isolation.
+    ///
+    /// A failing server is marked `McpServerHealth::Unhealthy` without blocking other servers.
+    pub async fn connect_all(&self) -> Vec<McpServerInfo> {
+        let mut infos = Vec::with_capacity(self.entries.len());
+        for entry in self.entries.values() {
+            let _ = self.ensure_connected(entry).await;
+            infos.push(entry.info().await);
+        }
+        infos
+    }
+
+    /// Cleanly shut down all active MCP transports and mark servers `Stopped`.
+    pub async fn shutdown(&self) {
+        for entry in self.entries.values() {
+            let _gate = entry.connect_gate.lock().await;
+            let old = {
+                let mut state = entry.state.lock().await;
+                state.health = McpServerHealth::Stopped;
+                state.transport.take()
+            };
+            if let Some(transport) = old {
+                transport.close().await;
+            }
+        }
+    }
+
+    fn get_entry(&self, server: &str) -> CoreResult<Arc<ServerEntry>> {
+        self.entries
+            .get(server)
+            .cloned()
+            .ok_or_else(|| CoreError::Mcp(format!("MCP server '{server}' is not configured")))
+    }
+
+    async fn ensure_connected(&self, entry: &ServerEntry) -> CoreResult<Arc<dyn McpTransport>> {
+        if let Some(existing) = entry.state.lock().await.transport.clone() {
+            return Ok(existing);
+        }
+
+        let _gate = entry.connect_gate.lock().await;
+        if let Some(existing) = entry.state.lock().await.transport.clone() {
+            return Ok(existing);
+        }
+
+        self.spawn_and_handshake(entry).await
+    }
+
+    async fn spawn_and_handshake(&self, entry: &ServerEntry) -> CoreResult<Arc<dyn McpTransport>> {
+        let transport: Arc<dyn McpTransport> = match &entry.spec.transport {
+            McpTransportSpec::Stdio { command, args, env } => {
+                match StdioTransport::spawn(command, args, env) {
+                    Ok(t) => Arc::new(t),
+                    Err(err) => {
+                        let reason = format_transport_error(&err);
+                        let mut state = entry.state.lock().await;
+                        state.transport = None;
+                        state.health = McpServerHealth::Unhealthy {
+                            reason: reason.clone(),
+                        };
+                        return Err(err.into_core_error(&entry.spec.name));
+                    }
+                }
+            }
+            McpTransportSpec::StreamableHttp { url, headers } => {
+                match HttpTransport::new(url.clone(), headers) {
+                    Ok(t) => Arc::new(t),
+                    Err(err) => {
+                        let reason = format_transport_error(&err);
+                        let mut state = entry.state.lock().await;
+                        state.transport = None;
+                        state.health = McpServerHealth::Unhealthy {
+                            reason: reason.clone(),
+                        };
+                        return Err(err.into_core_error(&entry.spec.name));
+                    }
+                }
+            }
+        };
+
+        match perform_handshake(transport.as_ref(), entry.spec.timeout()).await {
+            Ok(_init) => {
+                let mut state = entry.state.lock().await;
+                state.transport = Some(Arc::clone(&transport));
+                state.health = McpServerHealth::Healthy;
+                Ok(transport)
+            }
+            Err(err) => {
+                transport.close().await;
+                let reason = format_transport_error(&err);
+                let mut state = entry.state.lock().await;
+                state.transport = None;
+                state.health = McpServerHealth::Unhealthy {
+                    reason: reason.clone(),
+                };
+                Err(err.into_core_error(&entry.spec.name))
+            }
+        }
+    }
+
+    async fn handle_call_error(
+        &self,
+        entry: &ServerEntry,
+        failed_transport: &Arc<dyn McpTransport>,
+        err: TransportError,
+    ) -> CoreError {
+        if let TransportError::Fault(ref reason) = err {
+            let should_close = {
+                let mut state = entry.state.lock().await;
+                let is_current = state
+                    .transport
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, failed_transport));
+                if is_current {
+                    state.transport = None;
+                    state.health = McpServerHealth::Unhealthy {
+                        reason: reason.clone(),
+                    };
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_close {
+                failed_transport.close().await;
+            }
+        }
+        err.into_core_error(&entry.spec.name)
+    }
+}
+
+fn format_transport_error(err: &TransportError) -> String {
+    match err {
+        TransportError::Fault(reason) => reason.clone(),
+        TransportError::Rpc { code, message } => format!("RPC error {code}: {message}"),
+    }
+}
+
+#[async_trait]
+impl McpClient for McpPool {
+    async fn list_servers(&self) -> CoreResult<Vec<McpServerInfo>> {
+        let mut servers = Vec::with_capacity(self.entries.len());
+        for entry in self.entries.values() {
+            servers.push(entry.info().await);
+        }
+        Ok(servers)
+    }
+
+    async fn list_tools(&self, server: &str, filter: Option<&str>) -> CoreResult<Vec<McpToolInfo>> {
+        let entry = self.get_entry(server)?;
+        let transport = self.ensure_connected(&entry).await?;
+        let timeout = entry.spec.timeout();
+
+        let mut all_tools = Vec::new();
+        let mut cursor: Option<String> = None;
+
+        for _page in 0..MAX_TOOLS_LIST_PAGES {
+            let params = match &cursor {
+                Some(c) => Some(json!({ "cursor": c })),
+                None => Some(json!({})),
+            };
+            let raw = match transport.request("tools/list", params, timeout).await {
+                Ok(val) => val,
+                Err(err) => {
+                    return Err(self.handle_call_error(&entry, &transport, err).await);
+                }
+            };
+            let (mut page_tools, next_cursor) = match parse_tools_list_page(server, raw) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    return Err(self.handle_call_error(&entry, &transport, err).await);
+                }
+            };
+            all_tools.append(&mut page_tools);
+            match next_cursor {
+                Some(next) => cursor = Some(next),
+                None => {
+                    all_tools.sort_by(|a, b| a.name.cmp(&b.name));
+                    return Ok(filter_tools(all_tools, filter));
+                }
+            }
+        }
+
+        let err = TransportError::Fault(format!(
+            "MCP tools/list pagination exceeded {MAX_TOOLS_LIST_PAGES} pages"
+        ));
+        Err(self.handle_call_error(&entry, &transport, err).await)
+    }
+
+    async fn call_tool(
+        &self,
+        server: &str,
+        tool: &str,
+        arguments: Value,
+    ) -> CoreResult<McpCallResult> {
+        if tool.trim().is_empty() {
+            return Err(CoreError::Mcp(format!(
+                "MCP tool name for server '{server}' must not be empty"
+            )));
+        }
+        let normalized_args = normalize_call_arguments(arguments)?;
+        let entry = self.get_entry(server)?;
+        let transport = self.ensure_connected(&entry).await?;
+
+        let params = json!({
+            "name": tool,
+            "arguments": normalized_args,
+        });
+        let raw = match transport
+            .request("tools/call", Some(params), entry.spec.timeout())
+            .await
+        {
+            Ok(val) => val,
+            Err(err) => {
+                return Err(self.handle_call_error(&entry, &transport, err).await);
+            }
+        };
+
+        match parse_tools_call_result(server, tool, raw) {
+            Ok(result) => Ok(result),
+            Err(err) => Err(self.handle_call_error(&entry, &transport, err).await),
+        }
+    }
+
+    async fn restart_server(&self, server: &str) -> CoreResult<McpServerInfo> {
+        let entry = self.get_entry(server)?;
+        let _gate = entry.connect_gate.lock().await;
+
+        let previous = {
+            let mut state = entry.state.lock().await;
+            state.health = McpServerHealth::Stopped;
+            state.transport.take()
+        };
+        if let Some(old) = previous {
+            old.close().await;
+        }
+
+        let _ = self.spawn_and_handshake(&entry).await?;
+        Ok(entry.info().await)
+    }
+}
