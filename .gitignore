@@ -1,0 +1,9 @@
+/target
+.notes/
+.DS_Store
+result
+result-*
+*.swp
+*.swo
+.env
+.env.*

@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Run a command inside the pinned development shell (flake.nix) when present.
+# Usage: tools/dev <command> [args...]
+set -euo pipefail
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+if [ -f "$root/flake.nix" ]; then
+  exec nix develop "$root" --command "$@"
+fi
+exec "$@"

@@ -1,0 +1,125 @@
+#!/usr/bin/env bash
+# Fail-closed verification runner. Prints one line per gate:
+#
+#   gate <name>: PASS|FAIL|SKIP [<mode>] <detail>
+#
+# then a final verdict line and commit-message stamp trailers.
+# Exit status: 0 on pass, 1 if any enforced gate fails or gates.conf is invalid,
+# 2 on invalid arguments.
+#
+# Usage: tools/verify [fast|full]     (default: full)
+#   fast  docs, fmt, clippy, test
+#   full  fast + lean
+set -uo pipefail
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$root"
+
+if [ "$#" -eq 0 ]; then
+  tier="full"
+elif [ "$#" -eq 1 ]; then
+  tier="$1"
+else
+  echo "ERROR: expected at most one argument ([fast|full]), got $#" >&2
+  echo "Usage: tools/verify [fast|full]" >&2
+  exit 2
+fi
+case "$tier" in
+  fast|full) ;;
+  *)
+    echo "ERROR: unknown tier '$tier' (expected 'fast' or 'full')" >&2
+    echo "Usage: tools/verify [fast|full]" >&2
+    exit 2
+    ;;
+esac
+
+# Re-run inside the pinned dev shell when flake.nix is present.
+if [ -f "$root/flake.nix" ] && [ -z "${EPSILON_IN_DEV_SHELL:-}" ]; then
+  export EPSILON_IN_DEV_SHELL=1
+  exec nix develop "$root" --command "$0" "$@"
+fi
+
+logdir="$(mktemp -d "${TMPDIR:-/tmp}/verify.XXXXXX")"
+enforced_failures=0
+summary=""
+
+mode_of() {
+  local name="$1"
+  if [ ! -f tools/gates.conf ] || [ ! -r tools/gates.conf ]; then
+    echo "ERROR: tools/gates.conf is missing or unreadable"
+    return 1
+  fi
+  local matches count m
+  matches="$(grep -E "^${name}=" tools/gates.conf || true)"
+  if [ -z "$matches" ]; then
+    echo "ERROR: gate '$name' is missing from tools/gates.conf"
+    return 1
+  fi
+  count="$(printf '%s\n' "$matches" | wc -l | tr -d ' ')"
+  if [ "$count" -ne 1 ]; then
+    echo "ERROR: gate '$name' appears $count times in tools/gates.conf"
+    return 1
+  fi
+  m="${matches#*=}"
+  case "$m" in
+    off|observe|enforce) printf '%s\n' "$m" ;;
+    *)
+      echo "ERROR: gate '$name' has invalid mode '$m' (expected off|observe|enforce)"
+      return 1
+      ;;
+  esac
+}
+
+run_gate() {
+  local name="$1"; shift
+  local mode
+  if ! mode="$(mode_of "$name")"; then
+    echo "gate $name: FAIL [invalid] $mode"
+    summary="$summary $name=FAIL"
+    enforced_failures=$((enforced_failures + 1))
+    return
+  fi
+  if [ "$mode" = "off" ]; then
+    echo "gate $name: SKIP [off]"
+    summary="$summary $name=off"
+    return
+  fi
+  local log="$logdir/$name.log"
+  if "$@" >"$log" 2>&1; then
+    echo "gate $name: PASS [$mode] $(tail -1 "$log" | cut -c1-120)"
+    summary="$summary $name=pass"
+  else
+    echo "gate $name: FAIL [$mode] $(grep -E 'ERROR|error|FAIL|failed|panicked' "$log" | head -1 | cut -c1-160) (log: $log)"
+    summary="$summary $name=FAIL"
+    if [ "$mode" = "enforce" ]; then
+      enforced_failures=$((enforced_failures + 1))
+    fi
+  fi
+}
+
+lean_gate() {
+  if [ ! -f lean/check.sh ] || [ ! -x lean/check.sh ]; then
+    echo "ERROR: lean/check.sh is missing or not executable"
+    return 1
+  fi
+  lean/check.sh
+}
+
+run_gate docs python3 tools/check_docs.py .
+run_gate fmt cargo fmt --manifest-path Cargo.toml --all --check
+run_gate clippy cargo clippy --manifest-path Cargo.toml --workspace --all-targets --quiet -- -D warnings
+run_gate test cargo nextest run --manifest-path Cargo.toml --workspace --no-fail-fast --hide-progress-bar
+if [ "$tier" = "full" ]; then
+  run_gate lean lean_gate
+fi
+
+tree="$(git write-tree 2>/dev/null || echo none)"
+if [ "$enforced_failures" -gt 0 ]; then
+  echo "verify: FAIL ($enforced_failures enforced gate(s) failed)"
+else
+  echo "verify: PASS (tier $tier)"
+fi
+# Stage everything you will commit before running this so Tree matches HEAD^{tree}.
+echo "Verified: $tier"
+echo "Evidence: tools/verify $tier:$summary"
+echo "Tree: $tree"
+[ "$enforced_failures" -eq 0 ]
