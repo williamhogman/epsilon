@@ -197,6 +197,15 @@ for raw_line in sys.stdin:
                     "isError": True,
                 },
             })
+        elif name == "wrong_id":
+            send({
+                "jsonrpc": "2.0",
+                "id": 999999,
+                "result": {
+                    "content": [{"type": "text", "text": "mismatched response id"}],
+                    "isError": False,
+                },
+            })
         else:
             send({
                 "jsonrpc": "2.0",
@@ -735,6 +744,155 @@ async fn stdio_corrupt_json_fails_closed_and_isolates_healthy_peers() {
         .await
         .expect("healthy peer unaffected");
     assert_eq!(parse_counter_payload(&ok.content).0, 1);
+
+    pool.shutdown().await;
+}
+
+async fn pid_is_present_or_zombie(pid: u32) -> bool {
+    let status = tokio::process::Command::new("python3")
+        .args([
+            "-c",
+            "import os, sys\ntry:\n os.kill(int(sys.argv[1]), 0)\n sys.exit(0)\nexcept ProcessLookupError:\n sys.exit(1)\n",
+            &pid.to_string(),
+        ])
+        .status()
+        .await
+        .expect("run pid liveness/zombie check");
+    status.success()
+}
+
+#[tokio::test]
+async fn stdio_idle_crash_reaps_zombie_reports_unhealthy_and_recovers_on_restart() {
+    let dir = TestTempDir::new("stdio-idle-crash");
+    let script = write_mock_stdio_script(&dir);
+    let pool = stdio_pool_for_script(&script, 5_000);
+
+    // Connect and verify Healthy persistent child process.
+    let r1 = pool
+        .call_tool("mock", "counter_inc", json!({}))
+        .await
+        .expect("initial call");
+    let (c1, pid1, _, _) = parse_counter_payload(&r1.content);
+    assert_eq!(c1, 1);
+    assert_eq!(
+        pool.list_servers().await.expect("list_servers")[0].health,
+        McpServerHealth::Healthy
+    );
+
+    // Kill the stdio child process externally while idle (no in-flight request).
+    let kill_status = tokio::process::Command::new("python3")
+        .args([
+            "-c",
+            "import os, signal, sys; os.kill(int(sys.argv[1]), signal.SIGKILL)",
+            &pid1.to_string(),
+        ])
+        .status()
+        .await
+        .expect("send SIGKILL to idle stdio server");
+    assert!(kill_status.success(), "SIGKILL to pid={pid1} failed");
+
+    // Wait bounded time for EOF handling in read_stdout_loop to reap the child and record fault.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let unhealthy_reason = loop {
+        let servers = pool.list_servers().await.expect("list_servers");
+        if let McpServerHealth::Unhealthy { reason } = &servers[0].health {
+            break reason.clone();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "idle stdio crash never transitioned server to Unhealthy; still {:?}",
+            servers[0].health
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert!(
+        unhealthy_reason.contains("EOF") || unhealthy_reason.contains("exited"),
+        "unexpected unhealthy reason: {unhealthy_reason}"
+    );
+
+    // Child must already be reaped (os.kill(pid, 0) fails with ProcessLookupError; zero <defunct> zombies).
+    assert!(
+        !pid_is_present_or_zombie(pid1).await,
+        "idle-crashed stdio child pid={pid1} remained unreaped (zombie)"
+    );
+
+    // restart_server recovers cleanly with a brand-new process.
+    let restarted = pool
+        .restart_server("mock")
+        .await
+        .expect("restart_server recovers after idle crash");
+    assert_eq!(restarted.health, McpServerHealth::Healthy);
+
+    let r2 = pool
+        .call_tool("mock", "counter_inc", json!({}))
+        .await
+        .expect("call after restart");
+    let (c2, pid2, _, _) = parse_counter_payload(&r2.content);
+    assert_eq!(c2, 1);
+    assert_ne!(pid2, pid1);
+
+    pool.shutdown().await;
+}
+
+#[tokio::test]
+async fn stdio_unknown_response_id_fails_closed_immediately_and_marks_unhealthy() {
+    let dir = TestTempDir::new("stdio-unknown-id");
+    let script = write_mock_stdio_script(&dir);
+    // Use a long 10s timeout so we prove immediate fail-closed well before timeout.
+    let pool = stdio_pool_for_script(&script, 10_000);
+
+    let r1 = pool
+        .call_tool("mock", "counter_inc", json!({}))
+        .await
+        .expect("initial call");
+    let (_, pid1, _, _) = parse_counter_payload(&r1.content);
+    assert_eq!(
+        pool.list_servers().await.expect("list_servers")[0].health,
+        McpServerHealth::Healthy
+    );
+
+    let started = Instant::now();
+    let err = pool
+        .call_tool("mock", "wrong_id", json!({}))
+        .await
+        .expect_err("unknown response id must fail closed immediately");
+    let elapsed = started.elapsed();
+
+    assert!(matches!(err, CoreError::Mcp(_)));
+    let msg = err.to_string();
+    assert!(
+        msg.contains("unknown id 999999"),
+        "expected unknown id diagnostic, got: {msg}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "unknown response id waited too long ({elapsed:?}) instead of failing closed immediately"
+    );
+
+    // Server must immediately transition to Unhealthy and kill/reap the misbehaving child.
+    let servers = pool.list_servers().await.expect("list_servers");
+    assert!(matches!(
+        &servers[0].health,
+        McpServerHealth::Unhealthy { reason } if reason.contains("unknown id 999999")
+    ));
+    assert!(
+        !pid_is_present_or_zombie(pid1).await,
+        "misbehaving stdio child pid={pid1} should have been killed and reaped"
+    );
+
+    // Explicit restart_server recovers cleanly with a fresh process.
+    let restarted = pool
+        .restart_server("mock")
+        .await
+        .expect("restart_server recovers after unknown id fault");
+    assert_eq!(restarted.health, McpServerHealth::Healthy);
+    let r2 = pool
+        .call_tool("mock", "counter_inc", json!({}))
+        .await
+        .expect("call after restart");
+    let (c2, pid2, _, _) = parse_counter_payload(&r2.content);
+    assert_eq!(c2, 1);
+    assert_ne!(pid2, pid1);
 
     pool.shutdown().await;
 }

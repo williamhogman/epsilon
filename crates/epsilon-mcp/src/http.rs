@@ -200,6 +200,10 @@ impl McpTransport for HttpTransport {
         Ok(())
     }
 
+    fn fault(&self) -> Option<String> {
+        None
+    }
+
     async fn close(&self) {
         *self.session_id.lock().await = None;
     }

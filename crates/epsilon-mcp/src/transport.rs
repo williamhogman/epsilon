@@ -25,6 +25,9 @@ pub(crate) trait McpTransport: Send + Sync {
         timeout: Duration,
     ) -> Result<(), TransportError>;
 
+    /// Return the fatal transport fault reason if the underlying connection has already failed.
+    fn fault(&self) -> Option<String>;
+
     async fn close(&self);
 }
 

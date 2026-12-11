@@ -44,7 +44,20 @@ impl ServerEntry {
     }
 
     async fn info(&self) -> McpServerInfo {
-        let health = self.state.lock().await.health.clone();
+        let (health, dead_transport) = {
+            let mut state = self.state.lock().await;
+            let fault_reason = state.transport.as_ref().and_then(|t| t.fault());
+            if let Some(reason) = fault_reason {
+                let dead = state.transport.take();
+                state.health = McpServerHealth::Unhealthy { reason };
+                (state.health.clone(), dead)
+            } else {
+                (state.health.clone(), None)
+            }
+        };
+        if let Some(dead) = dead_transport {
+            dead.close().await;
+        }
         McpServerInfo {
             name: self.spec.name.clone(),
             description: self.spec.description.clone(),
@@ -163,13 +176,29 @@ impl McpPool {
     }
 
     async fn ensure_connected(&self, entry: &ServerEntry) -> CoreResult<Arc<dyn McpTransport>> {
-        if let Some(existing) = entry.state.lock().await.transport.clone() {
+        if let Some(existing) = entry.state.lock().await.transport.clone()
+            && existing.fault().is_none()
+        {
             return Ok(existing);
         }
 
         let _gate = entry.connect_gate.lock().await;
-        if let Some(existing) = entry.state.lock().await.transport.clone() {
-            return Ok(existing);
+        let dead = {
+            let mut state = entry.state.lock().await;
+            if let Some(existing) = state.transport.as_ref() {
+                if let Some(reason) = existing.fault() {
+                    let dead = state.transport.take();
+                    state.health = McpServerHealth::Unhealthy { reason };
+                    dead
+                } else {
+                    return Ok(Arc::clone(existing));
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(dead) = dead {
+            dead.close().await;
         }
 
         self.spawn_and_handshake(entry).await

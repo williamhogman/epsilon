@@ -2,8 +2,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::process::Stdio;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -20,6 +20,7 @@ use crate::protocol::{
 use crate::transport::McpTransport;
 
 const MAX_STDERR_BYTES: usize = 4096;
+const EOF_REAP_GRACE: Duration = Duration::from_millis(50);
 
 type WaiterTx = oneshot::Sender<Result<Value, TransportError>>;
 
@@ -29,13 +30,19 @@ struct PendingState {
     closed_reason: Option<String>,
 }
 
+fn lock_pending(pending: &Arc<StdMutex<PendingState>>) -> StdMutexGuard<'_, PendingState> {
+    pending
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// Persistent child-process MCP transport over newline-delimited JSON-RPC 2.0 stdio.
 pub(crate) struct StdioTransport {
     next_id: AtomicU64,
     stdin: Mutex<ChildStdin>,
-    pending: Arc<Mutex<PendingState>>,
+    pending: Arc<StdMutex<PendingState>>,
     stderr_buf: Arc<Mutex<String>>,
-    child: Mutex<Option<Child>>,
+    child: Arc<Mutex<Option<Child>>>,
     reader_task: JoinHandle<()>,
     stderr_task: JoinHandle<()>,
 }
@@ -71,14 +78,16 @@ impl StdioTransport {
             TransportError::Fault(format!("stdio command '{command}' missing stderr pipe"))
         })?;
 
-        let pending = Arc::new(Mutex::new(PendingState::default()));
+        let pending = Arc::new(StdMutex::new(PendingState::default()));
         let stderr_buf = Arc::new(Mutex::new(String::new()));
+        let child = Arc::new(Mutex::new(Some(child)));
 
         let stderr_task = tokio::spawn(drain_stderr(stderr, Arc::clone(&stderr_buf)));
         let reader_task = tokio::spawn(read_stdout_loop(
             stdout,
             Arc::clone(&pending),
             Arc::clone(&stderr_buf),
+            Arc::clone(&child),
         ));
 
         Ok(Self {
@@ -86,7 +95,7 @@ impl StdioTransport {
             stdin: Mutex::new(stdin),
             pending,
             stderr_buf,
-            child: Mutex::new(Some(child)),
+            child,
             reader_task,
             stderr_task,
         })
@@ -118,12 +127,12 @@ impl StdioTransport {
                 let reason = self
                     .format_fault(format!("failed writing to MCP stdio stdin: {err}"))
                     .await;
-                fail_all_pending(&self.pending, &reason).await;
+                fail_all_pending(&self.pending, &reason);
                 Err(TransportError::Fault(reason))
             }
             Err(_) => {
                 let reason = "timed out writing to MCP stdio stdin".to_string();
-                fail_all_pending(&self.pending, &reason).await;
+                fail_all_pending(&self.pending, &reason);
                 Err(TransportError::Fault(reason))
             }
         }
@@ -163,7 +172,7 @@ impl McpTransport for StdioTransport {
 
         let (tx, rx) = oneshot::channel();
         {
-            let mut pending = self.pending.lock().await;
+            let mut pending = lock_pending(&self.pending);
             if let Some(reason) = &pending.closed_reason {
                 return Err(TransportError::Fault(reason.clone()));
             }
@@ -172,8 +181,7 @@ impl McpTransport for StdioTransport {
 
         let deadline = Instant::now() + timeout;
         if let Err(err) = self.write_frame(&payload, deadline).await {
-            let mut pending = self.pending.lock().await;
-            pending.waiters.remove(&id);
+            lock_pending(&self.pending).waiters.remove(&id);
             return Err(err);
         }
 
@@ -184,13 +192,10 @@ impl McpTransport for StdioTransport {
         match tokio::time::timeout(remaining, rx).await {
             Ok(Ok(outcome)) => outcome,
             Ok(Err(_)) => {
-                let reason = {
-                    let pending = self.pending.lock().await;
-                    pending
-                        .closed_reason
-                        .clone()
-                        .unwrap_or_else(|| "MCP stdio reader terminated unexpectedly".to_string())
-                };
+                let reason = lock_pending(&self.pending)
+                    .closed_reason
+                    .clone()
+                    .unwrap_or_else(|| "MCP stdio reader terminated unexpectedly".to_string());
                 Err(TransportError::Fault(reason))
             }
             Err(_) => {
@@ -198,11 +203,8 @@ impl McpTransport for StdioTransport {
                     "MCP stdio request '{method}' timed out after {}ms",
                     timeout.as_millis()
                 );
-                {
-                    let mut pending = self.pending.lock().await;
-                    pending.waiters.remove(&id);
-                }
-                fail_all_pending(&self.pending, &reason).await;
+                lock_pending(&self.pending).waiters.remove(&id);
+                fail_all_pending(&self.pending, &reason);
                 Err(TransportError::Fault(reason))
             }
         }
@@ -215,7 +217,7 @@ impl McpTransport for StdioTransport {
         timeout: Duration,
     ) -> Result<(), TransportError> {
         {
-            let pending = self.pending.lock().await;
+            let pending = lock_pending(&self.pending);
             if let Some(reason) = &pending.closed_reason {
                 return Err(TransportError::Fault(reason.clone()));
             }
@@ -228,22 +230,21 @@ impl McpTransport for StdioTransport {
         self.write_frame(&payload, Instant::now() + timeout).await
     }
 
+    fn fault(&self) -> Option<String> {
+        lock_pending(&self.pending).closed_reason.clone()
+    }
+
     async fn close(&self) {
-        fail_all_pending(&self.pending, "MCP stdio transport closed").await;
+        fail_all_pending(&self.pending, "MCP stdio transport closed");
         self.reader_task.abort();
         self.stderr_task.abort();
-
-        let child = { self.child.lock().await.take() };
-        if let Some(mut child) = child {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-        }
+        reap_child(&self.child, true).await;
     }
 }
 
-async fn fail_all_pending(pending: &Arc<Mutex<PendingState>>, reason: &str) {
-    let waiters = {
-        let mut guard = pending.lock().await;
+fn fail_all_pending(pending: &Arc<StdMutex<PendingState>>, reason: &str) {
+    let (waiters, reason_for_waiters) = {
+        let mut guard = lock_pending(pending);
         if guard.closed_reason.is_none() {
             guard.closed_reason = Some(reason.to_string());
         }
@@ -254,8 +255,29 @@ async fn fail_all_pending(pending: &Arc<Mutex<PendingState>>, reason: &str) {
         let drained: Vec<WaiterTx> = guard.waiters.drain().map(|(_, tx)| tx).collect();
         (drained, reason_for_waiters)
     };
-    for tx in waiters.0 {
-        let _ = tx.send(Err(TransportError::Fault(waiters.1.clone())));
+    for tx in waiters {
+        let _ = tx.send(Err(TransportError::Fault(reason_for_waiters.clone())));
+    }
+}
+
+async fn reap_child(child: &Arc<Mutex<Option<Child>>>, kill: bool) {
+    let mut guard = child.lock().await;
+    if let Some(child_proc) = guard.as_mut() {
+        if kill {
+            let _ = child_proc.kill().await;
+            let _ = child_proc.wait().await;
+        } else {
+            // On stdout EOF the process has normally already exited; wait briefly to reap cleanly
+            // before forcing kill if a misbehaving child closed stdout without exiting.
+            if tokio::time::timeout(EOF_REAP_GRACE, child_proc.wait())
+                .await
+                .is_err()
+            {
+                let _ = child_proc.kill().await;
+                let _ = child_proc.wait().await;
+            }
+        }
+        *guard = None;
     }
 }
 
@@ -283,8 +305,9 @@ async fn drain_stderr(mut stderr: ChildStderr, stderr_buf: Arc<Mutex<String>>) {
 
 async fn read_stdout_loop(
     stdout: ChildStdout,
-    pending: Arc<Mutex<PendingState>>,
+    pending: Arc<StdMutex<PendingState>>,
     stderr_buf: Arc<Mutex<String>>,
+    child: Arc<Mutex<Option<Child>>>,
 ) {
     let mut reader = BufReader::new(stdout);
     let mut line = String::new();
@@ -293,6 +316,7 @@ async fn read_stdout_loop(
         line.clear();
         match reader.read_line(&mut line).await {
             Ok(0) => {
+                reap_child(&child, false).await;
                 let stderr_snippet = stderr_buf.lock().await.trim().to_string();
                 let reason = if stderr_snippet.is_empty() {
                     "MCP stdio process exited unexpectedly (EOF on stdout)".to_string()
@@ -301,7 +325,7 @@ async fn read_stdout_loop(
                         "MCP stdio process exited unexpectedly (EOF on stdout; stderr: {stderr_snippet})"
                     )
                 };
-                fail_all_pending(&pending, &reason).await;
+                fail_all_pending(&pending, &reason);
                 break;
             }
             Ok(_) => {
@@ -311,11 +335,14 @@ async fn read_stdout_loop(
                 }
                 match parse_incoming_frame(trimmed) {
                     Ok(IncomingFrame::Response { id, outcome }) => {
-                        let tx = { pending.lock().await.waiters.remove(&id) };
+                        let tx = lock_pending(&pending).waiters.remove(&id);
                         if let Some(tx) = tx {
                             let _ = tx.send(outcome);
                         } else {
-                            tracing::debug!(id, "ignoring MCP stdio response for unknown id");
+                            let reason = format!("MCP stdio JSON-RPC response for unknown id {id}");
+                            reap_child(&child, true).await;
+                            fail_all_pending(&pending, &reason);
+                            break;
                         }
                     }
                     Ok(IncomingFrame::Notification { method }) => {
@@ -332,18 +359,21 @@ async fn read_stdout_loop(
                         let reason = format!(
                             "MCP stdio server returned null-id JSON-RPC error {code}: {message}"
                         );
-                        fail_all_pending(&pending, &reason).await;
+                        reap_child(&child, true).await;
+                        fail_all_pending(&pending, &reason);
                         break;
                     }
                     Err(err) => {
-                        fail_all_pending(&pending, &err).await;
+                        reap_child(&child, true).await;
+                        fail_all_pending(&pending, &err);
                         break;
                     }
                 }
             }
             Err(err) => {
                 let reason = format!("error reading MCP stdio stdout: {err}");
-                fail_all_pending(&pending, &reason).await;
+                reap_child(&child, true).await;
+                fail_all_pending(&pending, &reason);
                 break;
             }
         }
