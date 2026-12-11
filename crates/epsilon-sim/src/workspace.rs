@@ -152,7 +152,7 @@ impl WorkspaceBackend for FakeWorkspaceBackend {
             .workspaces
             .get(&handle.name)
             .ok_or_else(|| CoreError::NotFound(format!("workspace '{}'", handle.name)))?;
-        if record.dirty.is_dirty && !force {
+        if record.dirty.has_uncommitted_work() && !force {
             return Err(CoreError::DirtyWorkspace {
                 path: handle.path.clone(),
                 reason: format!(

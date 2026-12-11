@@ -119,6 +119,23 @@ pub enum SystemNoticeKind {
     Info,
 }
 
+/// One ordered content part produced by the model inside an `AssistantTurn` (ADR 0009, PR-07).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AssistantPart {
+    Text {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thought_signature: Option<String>,
+    },
+    Thought {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thought_signature: Option<String>,
+    },
+    ToolCall(ToolCall),
+}
+
 /// Payload variants of an append-only JSONL session entry (ADR 0004, ADR 0009).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -130,15 +147,12 @@ pub enum EntryKind {
         mode: PromptMode,
     },
     AssistantTurn {
-        text: String,
         #[serde(default)]
-        thoughts: Vec<String>,
-        #[serde(default)]
-        thought_signatures: Vec<String>,
-        #[serde(default)]
-        tool_calls: Vec<ToolCall>,
+        parts: Vec<AssistantPart>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         usage: Option<TokenUsage>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        finish_reason: Option<String>,
     },
     ToolCall(ToolCall),
     ToolResult(ToolResult),

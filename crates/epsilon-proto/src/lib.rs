@@ -15,9 +15,12 @@ pub mod tool;
 pub use event::{DaemonEvent, StreamChannel};
 pub use mcp::{McpCallResult, McpServerHealth, McpServerInfo, McpToolInfo, McpTransportKind};
 pub use model::{ModelConfig, PromptMode, ThinkingLevel, TokenUsage};
-pub use rpc::{EventEnvelope, EventScope, RpcError, RpcId, RpcRequest, RpcResponse};
+pub use rpc::{
+    EventEnvelope, EventScope, RpcError, RpcId, RpcOutcome, RpcRequest, RpcResponse, ServerFrame,
+};
 pub use session::{
-    EntryId, EntryKind, SessionEntry, SessionId, SessionMeta, SessionState, SystemNoticeKind,
+    AssistantPart, EntryId, EntryKind, SessionEntry, SessionId, SessionMeta, SessionState,
+    SystemNoticeKind,
 };
 pub use swarm::{BoardMessage, MemberState, SwarmId, SwarmMember, SwarmRoster, WorkspaceMode};
 pub use task::{ScheduleId, ScheduleInfo, ScheduleKind, TaskId, TaskInfo, TaskState};

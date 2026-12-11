@@ -20,13 +20,13 @@ mod tests {
 
     use epsilon_core::{
         BashOutputEvent, BashRunRequest, BashRunResult, Clock, CoreError, DirtyStatus, McpClient,
-        ModelClient, ModelRequest, ModelStreamEvent, ProcessRunner, RngSource, SessionTree,
-        ToolRegistry, WorkspaceBackend, WorkspaceFs,
+        ModelClient, ModelPart, ModelRequest, ModelStreamEvent, ProcessRunner, RngSource,
+        SessionTree, ToolRegistry, WorkspaceBackend, WorkspaceFs,
     };
     use epsilon_proto::{
-        CoreTool, EntryId, EntryKind, McpCallResult, McpServerHealth, McpServerInfo, McpToolInfo,
-        McpTransportKind, ModelConfig, PromptMode, SessionEntry, SessionId, SessionMeta,
-        StreamChannel, TokenUsage, ToolCall, ToolResult, WorkspaceMode,
+        AssistantPart, CoreTool, EntryId, EntryKind, McpCallResult, McpServerHealth, McpServerInfo,
+        McpToolInfo, McpTransportKind, ModelConfig, PromptMode, SessionEntry, SessionId,
+        SessionMeta, StreamChannel, TokenUsage, ToolCall, ToolResult, WorkspaceMode,
     };
     use futures::StreamExt;
     use serde_json::json;
@@ -77,6 +77,7 @@ mod tests {
             id: call_id.clone(),
             tool: CoreTool::Bash,
             arguments: json!({ "command": "cargo test" }),
+            thought_signature: Some("sig_opaque_call_001".to_owned()),
         };
         let turn_id = EntryId::from(rng.next_id("ent"));
         tree.append(SessionEntry {
@@ -84,10 +85,17 @@ mod tests {
             parent_id: Some(user_id),
             ts_ms: clock.now_ms(),
             kind: EntryKind::AssistantTurn {
-                text: "Running tests now.".to_owned(),
-                thoughts: vec!["Check test suite first.".to_owned()],
-                thought_signatures: vec!["sig_opaque_001".to_owned()],
-                tool_calls: vec![call],
+                parts: vec![
+                    AssistantPart::Thought {
+                        text: "Check test suite first.".to_owned(),
+                        thought_signature: Some("sig_opaque_001".to_owned()),
+                    },
+                    AssistantPart::Text {
+                        text: "Running tests now.".to_owned(),
+                        thought_signature: None,
+                    },
+                    AssistantPart::ToolCall(call),
+                ],
                 usage: Some(TokenUsage {
                     prompt_tokens: 120,
                     cached_tokens: 40,
@@ -95,6 +103,7 @@ mod tests {
                     output_tokens: 15,
                     total_tokens: 205,
                 }),
+                finish_reason: Some("STOP".to_owned()),
             },
         })
         .expect("append assistant turn");
@@ -231,7 +240,7 @@ mod tests {
             CoreTool::ViewImage
         );
 
-        // Missing or empty arguments fail closed.
+        // Missing, empty, or unknown arguments fail closed.
         assert!(matches!(
             ToolRegistry::validate_tool_call("bash", &json!({ "command": "   " })),
             Err(CoreError::InvalidToolArguments {
@@ -240,7 +249,27 @@ mod tests {
             })
         ));
         assert!(matches!(
+            ToolRegistry::validate_tool_call(
+                "bash",
+                &json!({ "command": "ls", "unexpected": true })
+            ),
+            Err(CoreError::InvalidToolArguments {
+                tool: CoreTool::Bash,
+                ..
+            })
+        ));
+        assert!(matches!(
             ToolRegistry::validate_tool_call("view_image", &json!({})),
+            Err(CoreError::InvalidToolArguments {
+                tool: CoreTool::ViewImage,
+                ..
+            })
+        ));
+        assert!(matches!(
+            ToolRegistry::validate_tool_call(
+                "view_image",
+                &json!({ "path": "shot.png", "extra": 1 })
+            ),
             Err(CoreError::InvalidToolArguments {
                 tool: CoreTool::ViewImage,
                 ..
@@ -342,10 +371,30 @@ mod tests {
         // FakeModelClient
         let model = FakeModelClient::new();
         model.push_turn(vec![
-            Ok(ModelStreamEvent::ThoughtDelta("thinking".to_owned())),
-            Ok(ModelStreamEvent::ThoughtSignature("sig-1".to_owned())),
-            Ok(ModelStreamEvent::TextDelta("done".to_owned())),
-            Ok(ModelStreamEvent::Done),
+            Ok(ModelStreamEvent::ThoughtDelta {
+                text: "thinking".to_owned(),
+                thought_signature: Some("sig-1".to_owned()),
+            }),
+            Ok(ModelStreamEvent::TextDelta {
+                text: "done".to_owned(),
+                thought_signature: Some("sig-2".to_owned()),
+            }),
+            Ok(ModelStreamEvent::ToolCall(ToolCall {
+                id: "call-1".to_owned(),
+                tool: CoreTool::Bash,
+                arguments: json!({ "command": "echo hi" }),
+                thought_signature: Some("sig-call-1".to_owned()),
+            })),
+            Ok(ModelStreamEvent::Done {
+                usage: Some(TokenUsage {
+                    prompt_tokens: 10,
+                    cached_tokens: 0,
+                    thought_tokens: 5,
+                    output_tokens: 4,
+                    total_tokens: 19,
+                }),
+                finish_reason: Some("STOP".to_owned()),
+            }),
         ]);
         let stream = model
             .stream_turn(ModelRequest {
@@ -359,7 +408,7 @@ mod tests {
         let events: Vec<_> = stream.collect::<Vec<_>>().await;
         assert_eq!(events.len(), 4);
 
-        // FakeWorkspaceBackend + PR-09 dirty guard
+        // FakeWorkspaceBackend + PR-09 dirty guard (including unmerged commits)
         let ws = FakeWorkspaceBackend::new();
         let handle = ws
             .create("/repo", "worker-1", WorkspaceMode::Worktree)
@@ -368,12 +417,13 @@ mod tests {
         ws.set_dirty(
             "worker-1",
             DirtyStatus {
-                is_dirty: true,
-                uncommitted_files: vec!["src/main.rs".to_owned()],
-                unmerged_commits: 0,
+                is_dirty: false,
+                uncommitted_files: Vec::new(),
+                unmerged_commits: 2,
             },
         )
         .unwrap();
+        assert!(ws.is_dirty(&handle).await.unwrap().has_uncommitted_work());
         assert!(matches!(
             ws.remove(&handle, false).await,
             Err(CoreError::DirtyWorkspace { .. })
@@ -409,5 +459,267 @@ mod tests {
         assert_eq!(mcp.list_servers().await.unwrap().len(), 1);
         let call_res = mcp.call_tool("docs", "search", json!({})).await.unwrap();
         assert!(!call_res.is_error);
+    }
+
+    #[test]
+    fn pr07_interleaved_assistant_parts_and_per_part_thought_signatures_round_trip() {
+        let mut tree = SessionTree::new();
+        let root_id = EntryId::from("e0");
+        tree.append(SessionEntry {
+            id: root_id.clone(),
+            parent_id: None,
+            ts_ms: 1_000,
+            kind: EntryKind::SessionMeta(SessionMeta {
+                session_id: SessionId::from("sess-pr07"),
+                project_key: "epsilon".to_owned(),
+                workspace_path: "/work/epsilon".to_owned(),
+                title: None,
+                model: ModelConfig::new("gemini-2.5-pro"),
+                created_at_ms: 1_000,
+                head_id: Some(root_id.clone()),
+                swarm_id: None,
+                agent_name: None,
+            }),
+        })
+        .expect("append root");
+
+        let call_1 = ToolCall {
+            id: "call-1".to_owned(),
+            tool: CoreTool::Bash,
+            arguments: json!({ "command": "git status" }),
+            thought_signature: Some("sig-call-1-opaque==".to_owned()),
+        };
+        let call_2 = ToolCall {
+            id: "call-2".to_owned(),
+            tool: CoreTool::ViewImage,
+            arguments: json!({ "path": "ui.png" }),
+            thought_signature: Some("sig-call-2-opaque==".to_owned()),
+        };
+        let expected_parts = vec![
+            AssistantPart::Thought {
+                text: "Inspect workspace and UI screenshot in parallel.".to_owned(),
+                thought_signature: Some("sig-thought-1==".to_owned()),
+            },
+            AssistantPart::Text {
+                text: "Checking status and screenshot now.".to_owned(),
+                thought_signature: Some("sig-text-1==".to_owned()),
+            },
+            AssistantPart::ToolCall(call_1.clone()),
+            AssistantPart::ToolCall(call_2.clone()),
+            AssistantPart::Thought {
+                text: "Ready to wait for tool responses.".to_owned(),
+                thought_signature: None,
+            },
+            AssistantPart::Text {
+                text: "Invoked both tools.".to_owned(),
+                thought_signature: Some("sig-text-final==".to_owned()),
+            },
+        ];
+
+        let turn_id = EntryId::from("e1");
+        tree.append(SessionEntry {
+            id: turn_id.clone(),
+            parent_id: Some(root_id),
+            ts_ms: 2_000,
+            kind: EntryKind::AssistantTurn {
+                parts: expected_parts.clone(),
+                usage: Some(TokenUsage {
+                    prompt_tokens: 50,
+                    cached_tokens: 10,
+                    thought_tokens: 25,
+                    output_tokens: 18,
+                    total_tokens: 103,
+                }),
+                finish_reason: Some("STOP".to_owned()),
+            },
+        })
+        .expect("append assistant turn");
+
+        let jsonl = tree.to_jsonl().expect("serialize");
+        let reloaded = SessionTree::from_jsonl(&jsonl).expect("reload");
+        assert_eq!(reloaded, tree);
+        assert_eq!(reloaded.to_jsonl().expect("re-serialize"), jsonl);
+
+        let entry = reloaded.get(&turn_id).expect("assistant turn exists");
+        let EntryKind::AssistantTurn {
+            parts,
+            usage,
+            finish_reason,
+        } = &entry.kind
+        else {
+            panic!("expected AssistantTurn");
+        };
+        assert_eq!(parts, &expected_parts);
+        assert_eq!(finish_reason.as_deref(), Some("STOP"));
+        assert_eq!(usage.as_ref().unwrap().total_tokens, 103);
+
+        // Verify exact ordered ModelPart projection preserves every part and thought_signature verbatim.
+        let projected: Vec<ModelPart> = parts.iter().map(ModelPart::from).collect();
+        assert_eq!(
+            projected,
+            vec![
+                ModelPart::Thought {
+                    text: "Inspect workspace and UI screenshot in parallel.".to_owned(),
+                    thought_signature: Some("sig-thought-1==".to_owned()),
+                },
+                ModelPart::Text {
+                    text: "Checking status and screenshot now.".to_owned(),
+                    thought_signature: Some("sig-text-1==".to_owned()),
+                },
+                ModelPart::FunctionCall(call_1),
+                ModelPart::FunctionCall(call_2),
+                ModelPart::Thought {
+                    text: "Ready to wait for tool responses.".to_owned(),
+                    thought_signature: None,
+                },
+                ModelPart::Text {
+                    text: "Invoked both tools.".to_owned(),
+                    thought_signature: Some("sig-text-final==".to_owned()),
+                },
+            ]
+        );
+    }
+
+    fn make_user_entry(id: &str, parent_id: &str, ts_ms: u64, text: &str) -> SessionEntry {
+        SessionEntry {
+            id: EntryId::from(id),
+            parent_id: Some(EntryId::from(parent_id)),
+            ts_ms,
+            kind: EntryKind::UserMessage {
+                text: text.to_owned(),
+                mode: PromptMode::Normal,
+            },
+        }
+    }
+
+    fn make_root_entry(id: &str) -> SessionEntry {
+        SessionEntry {
+            id: EntryId::from(id),
+            parent_id: None,
+            ts_ms: 100,
+            kind: EntryKind::SessionMeta(SessionMeta {
+                session_id: SessionId::from("sess-tree-test"),
+                project_key: "epsilon".to_owned(),
+                workspace_path: "/work/epsilon".to_owned(),
+                title: None,
+                model: ModelConfig::new("gemini-2.5-pro"),
+                created_at_ms: 100,
+                head_id: Some(EntryId::from(id)),
+                swarm_id: None,
+                agent_name: None,
+            }),
+        }
+    }
+
+    #[test]
+    fn pr02_compaction_projection_retains_unreplaced_entries_strictly_after_boundary() {
+        let mut tree = SessionTree::new();
+        tree.append(make_root_entry("e0")).unwrap();
+        tree.append(make_user_entry("e1", "e0", 200, "turn 1"))
+            .unwrap();
+        tree.append(make_user_entry("e2", "e1", 300, "turn 2"))
+            .unwrap();
+        tree.append(make_user_entry("e3", "e2", 400, "turn 3 (kept)"))
+            .unwrap();
+        tree.append(make_user_entry("e4", "e3", 500, "turn 4 (kept)"))
+            .unwrap();
+        // Compaction e5 hangs off e4, but only replaces through e2.
+        tree.append(SessionEntry {
+            id: EntryId::from("e5"),
+            parent_id: Some(EntryId::from("e4")),
+            ts_ms: 600,
+            kind: EntryKind::Compaction {
+                summary: "Summary of e0..=e2".to_owned(),
+                replaces_through_id: EntryId::from("e2"),
+            },
+        })
+        .unwrap();
+        tree.append(make_user_entry("e6", "e5", 700, "turn 6 (after)"))
+            .unwrap();
+
+        let projected_ids: Vec<&str> = tree
+            .project_context()
+            .expect("project context")
+            .into_iter()
+            .map(|entry| entry.id.as_str())
+            .collect();
+        assert_eq!(projected_ids, vec!["e5", "e3", "e4", "e6"]);
+
+        // Survives JSONL round-trip identically.
+        let reloaded = SessionTree::from_jsonl(&tree.to_jsonl().unwrap()).unwrap();
+        let reloaded_ids: Vec<&str> = reloaded
+            .project_context()
+            .expect("reloaded project context")
+            .into_iter()
+            .map(|entry| entry.id.as_str())
+            .collect();
+        assert_eq!(reloaded_ids, vec!["e5", "e3", "e4", "e6"]);
+    }
+
+    #[test]
+    fn pr08_invalid_entry_id_compaction_and_branch_summary_fail_closed_in_from_jsonl() {
+        // 1. Empty entry ID fails closed.
+        let empty_id_line = serde_json::to_string(&make_root_entry("   ")).unwrap();
+        let err = SessionTree::from_jsonl(&format!("{empty_id_line}\n")).unwrap_err();
+        assert!(matches!(err, CoreError::CorruptSessionLog { line: 1, .. }));
+
+        // Build valid base tree with two sibling branches:
+        // e0 -> e1 -> e2 (branch A)
+        //          -> s1 (branch B)
+        let mut base = SessionTree::new();
+        base.append(make_root_entry("e0")).unwrap();
+        base.append(make_user_entry("e1", "e0", 200, "shared"))
+            .unwrap();
+        base.append(make_user_entry("e2", "e1", 300, "branch A"))
+            .unwrap();
+        base.switch_branch(&EntryId::from("e1")).unwrap();
+        base.append(make_user_entry("s1", "e1", 350, "branch B"))
+            .unwrap();
+        let base_jsonl = base.to_jsonl().unwrap();
+
+        // 2. Nonexistent replaces_through_id fails closed at line 5.
+        let bad_missing_compaction = serde_json::to_string(&SessionEntry {
+            id: EntryId::from("c-missing"),
+            parent_id: Some(EntryId::from("e2")),
+            ts_ms: 400,
+            kind: EntryKind::Compaction {
+                summary: "bad".to_owned(),
+                replaces_through_id: EntryId::from("does-not-exist"),
+            },
+        })
+        .unwrap();
+        let err = SessionTree::from_jsonl(&format!("{base_jsonl}{bad_missing_compaction}\n"))
+            .unwrap_err();
+        assert!(matches!(err, CoreError::CorruptSessionLog { line: 5, .. }));
+
+        // 3. Sibling-branch replaces_through_id (s1 is NOT an ancestor of e2!) fails closed at line 5.
+        let bad_sibling_compaction = serde_json::to_string(&SessionEntry {
+            id: EntryId::from("c-sibling"),
+            parent_id: Some(EntryId::from("e2")),
+            ts_ms: 400,
+            kind: EntryKind::Compaction {
+                summary: "bad sibling pointer".to_owned(),
+                replaces_through_id: EntryId::from("s1"),
+            },
+        })
+        .unwrap();
+        let err = SessionTree::from_jsonl(&format!("{base_jsonl}{bad_sibling_compaction}\n"))
+            .unwrap_err();
+        assert!(matches!(err, CoreError::CorruptSessionLog { line: 5, .. }));
+
+        // 4. Nonexistent BranchSummary::abandoned_head_id fails closed at line 5.
+        let bad_branch_summary = serde_json::to_string(&SessionEntry {
+            id: EntryId::from("bs-missing"),
+            parent_id: Some(EntryId::from("e1")),
+            ts_ms: 400,
+            kind: EntryKind::BranchSummary {
+                summary: "bad abandoned head".to_owned(),
+                abandoned_head_id: EntryId::from("ghost-head"),
+            },
+        })
+        .unwrap();
+        let err =
+            SessionTree::from_jsonl(&format!("{base_jsonl}{bad_branch_summary}\n")).unwrap_err();
+        assert!(matches!(err, CoreError::CorruptSessionLog { line: 5, .. }));
     }
 }

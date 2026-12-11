@@ -52,6 +52,7 @@ pub struct ToolDefinition {
 
 /// Structured arguments for the `bash` core tool.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BashArgs {
     pub command: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -64,6 +65,7 @@ pub struct BashArgs {
 
 /// Structured arguments for the `view_image` core tool.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ViewImageArgs {
     pub path: String,
 }
@@ -83,6 +85,8 @@ pub struct ToolCall {
     pub id: String,
     pub tool: CoreTool,
     pub arguments: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thought_signature: Option<String>,
 }
 
 /// Structured result of executing (or skipping under steering) a core tool call.

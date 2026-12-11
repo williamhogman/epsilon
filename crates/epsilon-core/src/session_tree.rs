@@ -35,7 +35,11 @@ impl SessionTree {
                     line: line_no,
                     message: err.to_string(),
                 })?;
-            tree.append(entry)?;
+            tree.append(entry)
+                .map_err(|err| CoreError::CorruptSessionLog {
+                    line: line_no,
+                    message: err.to_string(),
+                })?;
         }
         Ok(tree)
     }
@@ -83,8 +87,15 @@ impl SessionTree {
 
     /// Append a new entry to the tree and advance `head_id` to it.
     ///
-    /// Fails closed on duplicate IDs, missing parents, or non-root entries missing a `parent_id`.
+    /// Fails closed on empty or duplicate IDs, missing parents, non-root entries missing
+    /// a `parent_id`, invalid `Compaction::replaces_through_id` pointers (missing or off
+    /// the entry's ancestor chain), and missing `BranchSummary::abandoned_head_id` pointers.
     pub fn append(&mut self, entry: SessionEntry) -> CoreResult<&SessionEntry> {
+        if entry.id.as_str().trim().is_empty() {
+            return Err(CoreError::InvalidEntry(
+                "session entry id must not be empty".to_owned(),
+            ));
+        }
         if self.entries.contains_key(&entry.id) {
             return Err(CoreError::DuplicateEntry(entry.id));
         }
@@ -102,11 +113,54 @@ impl SessionTree {
                 }
             }
         }
+        match &entry.kind {
+            EntryKind::Compaction {
+                replaces_through_id,
+                ..
+            } => {
+                if !self.entries.contains_key(replaces_through_id) {
+                    return Err(CoreError::EntryNotFound(replaces_through_id.clone()));
+                }
+                if !self.is_on_ancestor_chain(entry.parent_id.as_ref(), replaces_through_id)? {
+                    return Err(CoreError::InvalidEntry(format!(
+                        "compaction replaces_through_id '{replaces_through_id}' is not on the ancestor chain of '{}'",
+                        entry.id
+                    )));
+                }
+            }
+            EntryKind::BranchSummary {
+                abandoned_head_id, ..
+            } if !self.entries.contains_key(abandoned_head_id) => {
+                return Err(CoreError::EntryNotFound(abandoned_head_id.clone()));
+            }
+            _ => {}
+        }
         let id = entry.id.clone();
         self.entries.insert(id.clone(), entry);
         self.order.push(id.clone());
         self.head_id = Some(id.clone());
         self.entries.get(&id).ok_or(CoreError::EntryNotFound(id))
+    }
+
+    fn is_on_ancestor_chain(&self, start: Option<&EntryId>, target: &EntryId) -> CoreResult<bool> {
+        let mut cursor = start;
+        let mut visited = BTreeSet::new();
+        while let Some(id) = cursor {
+            if !visited.insert(id) {
+                return Err(CoreError::InvalidState(format!(
+                    "cycle detected in session tree at entry '{id}'"
+                )));
+            }
+            if id == target {
+                return Ok(true);
+            }
+            let entry = self
+                .entries
+                .get(id)
+                .ok_or_else(|| CoreError::EntryNotFound(id.clone()))?;
+            cursor = entry.parent_id.as_ref();
+        }
+        Ok(false)
     }
 
     /// Switch the active branch pointer to an existing historical entry without mutating history.
@@ -145,19 +199,50 @@ impl SessionTree {
         Ok(branch)
     }
 
-    /// Project the active context window for model execution (ADR 0004).
+    /// Project the active context window for model execution (ADR 0004, PR-02).
     ///
-    /// Reads along the active branch from the latest `Compaction` node (inclusive)
-    /// to `head_id`, or from root to `head_id` when no compaction node exists on
-    /// the active branch.
+    /// When the active branch contains a `Compaction` node, returns the latest
+    /// `Compaction` node followed by all entries on the active branch strictly
+    /// after `replaces_through_id` (excluding the compaction node itself from
+    /// duplication), so any unreplaced entries between `replaces_through_id` and
+    /// the compaction node are never silently dropped. When no compaction node
+    /// exists on the active branch, returns the full active branch from root to
+    /// `head_id`.
     pub fn project_context(&self) -> CoreResult<Vec<&SessionEntry>> {
         let branch = self.active_branch()?;
         let last_compaction_idx = branch
             .iter()
             .rposition(|entry| matches!(entry.kind, EntryKind::Compaction { .. }));
-        match last_compaction_idx {
-            Some(idx) => Ok(branch[idx..].to_vec()),
-            None => Ok(branch),
+        let Some(compaction_idx) = last_compaction_idx else {
+            return Ok(branch);
+        };
+        let compaction_entry = branch[compaction_idx];
+        let EntryKind::Compaction {
+            replaces_through_id,
+            ..
+        } = &compaction_entry.kind
+        else {
+            return Err(CoreError::InvalidState(
+                "expected Compaction entry at compaction index".to_owned(),
+            ));
+        };
+        let replaces_idx = branch[..compaction_idx]
+            .iter()
+            .position(|entry| &entry.id == replaces_through_id)
+            .ok_or_else(|| {
+                CoreError::InvalidState(format!(
+                    "compaction '{}' references replaces_through_id '{}' not found before it on active branch",
+                    compaction_entry.id, replaces_through_id
+                ))
+            })?;
+
+        let mut projected = Vec::with_capacity(branch.len() - replaces_idx - 1);
+        projected.push(compaction_entry);
+        for (idx, entry) in branch.iter().enumerate().skip(replaces_idx + 1) {
+            if idx != compaction_idx {
+                projected.push(entry);
+            }
         }
+        Ok(projected)
     }
 }

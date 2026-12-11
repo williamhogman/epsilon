@@ -3,8 +3,8 @@ use std::pin::Pin;
 
 use async_trait::async_trait;
 use epsilon_proto::{
-    ImageAttachment, McpCallResult, McpServerInfo, McpToolInfo, ModelConfig, SessionId,
-    StreamChannel, TaskId, TaskInfo, TokenUsage, ToolCall, ToolDefinition, ToolResult,
+    AssistantPart, ImageAttachment, McpCallResult, McpServerInfo, McpToolInfo, ModelConfig,
+    SessionId, StreamChannel, TaskId, TaskInfo, TokenUsage, ToolCall, ToolDefinition, ToolResult,
     WorkspaceMode,
 };
 use futures::Stream;
@@ -108,19 +108,51 @@ pub enum ModelMessageRole {
     Tool,
 }
 
-/// Structured content part inside a projected Gemini turn message (ADR 0009).
+/// Structured content part inside a projected Gemini turn message (ADR 0009, PR-07).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ModelPart {
-    Text(String),
+    Text {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thought_signature: Option<String>,
+    },
     Thought {
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        signature: Option<String>,
+        thought_signature: Option<String>,
     },
     FunctionCall(ToolCall),
     FunctionResponse(ToolResult),
     InlineImage(ImageAttachment),
+}
+
+impl From<AssistantPart> for ModelPart {
+    fn from(part: AssistantPart) -> Self {
+        match part {
+            AssistantPart::Text {
+                text,
+                thought_signature,
+            } => Self::Text {
+                text,
+                thought_signature,
+            },
+            AssistantPart::Thought {
+                text,
+                thought_signature,
+            } => Self::Thought {
+                text,
+                thought_signature,
+            },
+            AssistantPart::ToolCall(call) => Self::FunctionCall(call),
+        }
+    }
+}
+
+impl From<&AssistantPart> for ModelPart {
+    fn from(part: &AssistantPart) -> Self {
+        part.clone().into()
+    }
 }
 
 /// One projected conversation turn sent to `ModelClient::stream_turn`.
@@ -144,12 +176,24 @@ pub struct ModelRequest {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ModelStreamEvent {
-    TextDelta(String),
-    ThoughtDelta(String),
-    ThoughtSignature(String),
+    TextDelta {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thought_signature: Option<String>,
+    },
+    ThoughtDelta {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thought_signature: Option<String>,
+    },
     ToolCall(ToolCall),
     Usage(TokenUsage),
-    Done,
+    Done {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<TokenUsage>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        finish_reason: Option<String>,
+    },
 }
 
 /// Boxed async stream of native model events.
@@ -180,6 +224,13 @@ pub struct DirtyStatus {
     pub uncommitted_files: Vec<String>,
     #[serde(default)]
     pub unmerged_commits: usize,
+}
+
+impl DirtyStatus {
+    /// Returns true if any dirty indicator, uncommitted file, or unmerged commit is present (`PR-09`).
+    pub fn has_uncommitted_work(&self) -> bool {
+        self.is_dirty || !self.uncommitted_files.is_empty() || self.unmerged_commits > 0
+    }
 }
 
 /// Salvage summary produced when preserving uncommitted worker state.
