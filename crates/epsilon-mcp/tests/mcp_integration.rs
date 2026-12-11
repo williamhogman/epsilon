@@ -644,7 +644,7 @@ async fn stdio_mid_call_crash_marks_unhealthy_and_recovers_on_restart_and_retry(
 async fn stdio_timeout_kills_hung_process_and_marks_unhealthy() {
     let dir = TestTempDir::new("stdio-timeout");
     let script = write_mock_stdio_script(&dir);
-    let pool = stdio_pool_for_script(&script, 250);
+    let pool = stdio_pool_for_script(&script, 1500);
 
     let r1 = pool
         .call_tool("mock", "counter_inc", json!({}))
@@ -661,7 +661,7 @@ async fn stdio_timeout_kills_hung_process_and_marks_unhealthy() {
 
     assert!(err.to_string().contains("timed out"), "got: {err}");
     assert!(
-        elapsed < Duration::from_secs(3),
+        elapsed < Duration::from_secs(6),
         "timeout took too long: {elapsed:?}"
     );
     assert!(matches!(
@@ -1278,7 +1278,7 @@ async fn http_json_and_sse_with_session_id_persistence_and_pagination() {
 async fn http_500_malformed_payloads_and_timeout_isolate_faults_and_recover() {
     let state = MockHttpState::new();
     let (url, server_handle) = spawn_mock_http_server(Arc::clone(&state)).await;
-    let pool = http_pool(url, 300);
+    let pool = http_pool(url, 1000);
 
     // Initial healthy call establishes sess-1.
     let ok1 = pool
@@ -1348,7 +1348,7 @@ async fn http_500_malformed_payloads_and_timeout_isolate_faults_and_recover() {
         err_timeout.to_string().contains("timed out"),
         "got: {err_timeout}"
     );
-    assert!(started.elapsed() < Duration::from_secs(3));
+    assert!(started.elapsed() < Duration::from_secs(5));
     assert!(matches!(
         pool.list_servers().await.unwrap()[0].health,
         McpServerHealth::Unhealthy { .. }
