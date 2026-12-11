@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Mutex;
 
 use async_trait::async_trait;
@@ -8,12 +8,19 @@ use epsilon_core::{CoreError, CoreResult, WorkspaceFs};
 struct FakeFsState {
     files: BTreeMap<String, Vec<u8>>,
     dirs: BTreeSet<String>,
+    append_failures: VecDeque<String>,
 }
 
 /// Deterministic in-memory filesystem implementing `WorkspaceFs` (`PR-01`).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct FakeFs {
     state: Mutex<FakeFsState>,
+}
+
+impl Default for FakeFs {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl FakeFs {
@@ -23,6 +30,11 @@ impl FakeFs {
         Self {
             state: Mutex::new(state),
         }
+    }
+
+    /// Inject a transient I/O error on the next `append_line` call (for durability/rollback tests).
+    pub fn fail_next_append(&self, message: impl Into<String>) {
+        self.lock().append_failures.push_back(message.into());
     }
 
     fn normalize(path: &str) -> String {
@@ -93,6 +105,9 @@ impl WorkspaceFs for FakeFs {
     async fn append_line(&self, path: &str, line: &str) -> CoreResult<()> {
         let norm = Self::normalize(path);
         let mut guard = self.lock();
+        if let Some(msg) = guard.append_failures.pop_front() {
+            return Err(CoreError::Io(msg));
+        }
         Self::ensure_parents(&mut guard.dirs, &norm);
         let entry = guard.files.entry(norm).or_default();
         entry.extend_from_slice(line.as_bytes());

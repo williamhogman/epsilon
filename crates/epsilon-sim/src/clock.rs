@@ -18,10 +18,16 @@ impl VirtualClock {
         }
     }
 
-    /// Advance the virtual clock by `delta_ms` and return the new timestamp.
+    /// Advance the virtual clock by `delta_ms` saturating at `u64::MAX`, returning the new timestamp.
     pub fn advance(&self, delta_ms: u64) -> u64 {
-        let prev = self.now_ms.fetch_add(delta_ms, Ordering::SeqCst);
-        prev.saturating_add(delta_ms)
+        let mut next = 0;
+        let _ = self
+            .now_ms
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |curr| {
+                next = curr.saturating_add(delta_ms);
+                Some(next)
+            });
+        next
     }
 
     /// Set the virtual clock to an exact timestamp.

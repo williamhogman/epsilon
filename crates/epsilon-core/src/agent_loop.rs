@@ -1,0 +1,1447 @@
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, Mutex};
+
+use epsilon_proto::{
+    AssistantPart, BashArgs, CoreTool, DaemonEvent, EntryId, EntryKind, ImageAttachment,
+    ModelConfig, PromptMode, SessionEntry, SessionId, SessionMeta, SessionState, SwarmId,
+    SystemNoticeKind, TaskInfo, TokenUsage, ToolCall, ToolResult, ViewImageArgs,
+};
+use futures::StreamExt;
+use futures::channel::mpsc::UnboundedSender;
+use serde::{Deserialize, Serialize};
+
+use crate::discovery::{join_posix_path, normalize_posix_path};
+use crate::error::{CoreError, CoreResult};
+use crate::seams::{
+    BashOutputEvent, BashRunRequest, Clock, ModelClient, ModelMessage, ModelMessageRole, ModelPart,
+    ModelRequest, ModelStreamEvent, ProcessRunner, RngSource, WorkspaceFs,
+};
+use crate::session_tree::SessionTree;
+use crate::tools::ToolRegistry;
+
+/// Proposed default bounded tail size returned to the model from `bash` (16 KiB; north-star TBD).
+pub const DEFAULT_BASH_TAIL_MAX_BYTES: usize = 16 * 1024;
+
+/// Proposed default maximum image byte size accepted by `view_image` (10 MiB; north-star TBD).
+pub const DEFAULT_VIEW_IMAGE_MAX_BYTES: usize = 10 * 1024 * 1024;
+
+/// Proposed default upper bound on consecutive model+tool turn iterations per invocation.
+pub const DEFAULT_MAX_TURN_ITERATIONS: usize = 64;
+
+/// Shared deterministic seam dependencies injected into `AgentLoop`.
+#[derive(Clone)]
+pub struct AgentRuntimeDeps {
+    pub clock: Arc<dyn Clock>,
+    pub rng: Arc<dyn RngSource>,
+    pub fs: Arc<dyn WorkspaceFs>,
+    pub process: Arc<dyn ProcessRunner>,
+    pub model: Arc<dyn ModelClient>,
+}
+
+/// Configuration for a single `AgentLoop` session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentLoopConfig {
+    /// Path in `WorkspaceFs` where this session's append-only JSONL log is stored.
+    pub session_path: String,
+    /// Root working directory of this session.
+    pub workspace_path: String,
+    /// Directory in `WorkspaceFs` used for spilled full `bash` logs when truncated.
+    pub spilled_log_dir: String,
+    /// Daemon Unix socket path injected into `bash` as `$EPSILON_SOCK`.
+    pub socket_path: String,
+    /// Agent identity injected into `bash` as `$EPSILON_AGENT`.
+    pub agent_name: String,
+    /// Optional swarm ID injected into `bash` as `$EPSILON_SWARM`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swarm_id: Option<SwarmId>,
+    /// Optional system instruction sent with every `ModelRequest`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_instruction: Option<String>,
+    /// Maximum tail bytes returned inline for `bash` tool output before spilling (proposed default).
+    pub bash_tail_max_bytes: usize,
+    /// Maximum image payload size accepted by `view_image` (proposed default).
+    pub view_image_max_bytes: usize,
+    /// Safety cap on turn iterations in a single run loop (proposed default).
+    pub max_turn_iterations: usize,
+}
+
+impl AgentLoopConfig {
+    pub fn new(
+        session_path: impl Into<String>,
+        workspace_path: impl Into<String>,
+        spilled_log_dir: impl Into<String>,
+        socket_path: impl Into<String>,
+    ) -> Self {
+        Self {
+            session_path: session_path.into(),
+            workspace_path: workspace_path.into(),
+            spilled_log_dir: spilled_log_dir.into(),
+            socket_path: socket_path.into(),
+            agent_name: "solo".to_owned(),
+            swarm_id: None,
+            system_instruction: None,
+            bash_tail_max_bytes: DEFAULT_BASH_TAIL_MAX_BYTES,
+            view_image_max_bytes: DEFAULT_VIEW_IMAGE_MAX_BYTES,
+            max_turn_iterations: DEFAULT_MAX_TURN_ITERATIONS,
+        }
+    }
+}
+
+/// Queued system notice waiting to be injected into an agent loop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueuedSystemNotice {
+    pub kind: SystemNoticeKind,
+    pub source: String,
+    pub body: String,
+    pub metadata: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum QueuedInput {
+    User { text: String, mode: PromptMode },
+    Notice(QueuedSystemNotice),
+}
+
+#[derive(Debug, Default)]
+struct ControlState {
+    steer_queue: VecDeque<QueuedInput>,
+    follow_up_queue: VecDeque<QueuedInput>,
+    cancel_requested: bool,
+    cancel_reason: Option<String>,
+}
+
+/// Thread-safe control handle allowing concurrent callers (RPC handlers, swarm coordinator, or
+/// deterministic sim hooks) to enqueue `steer` / `follow_up` messages or request cancellation
+/// while a turn is actively running (`PR-10`, ADR 0004).
+#[derive(Debug, Clone, Default)]
+pub struct AgentControlHandle {
+    inner: Arc<Mutex<ControlState>>,
+}
+
+impl AgentControlHandle {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Enqueue an urgent `steer` message (`PR-10`).
+    pub fn enqueue_steer(&self, text: impl Into<String>) {
+        self.lock().steer_queue.push_back(QueuedInput::User {
+            text: text.into(),
+            mode: PromptMode::Steer,
+        });
+    }
+
+    /// Enqueue a `follow_up` message that waits for `SessionState::Idle` (`PR-10`).
+    pub fn enqueue_follow_up(&self, text: impl Into<String>) {
+        self.lock().follow_up_queue.push_back(QueuedInput::User {
+            text: text.into(),
+            mode: PromptMode::FollowUp,
+        });
+    }
+
+    /// Enqueue a reactive `SystemNotice` either urgently (steer queue) or normally (follow-up queue).
+    pub fn enqueue_system_notice(&self, notice: QueuedSystemNotice, urgent: bool) {
+        let mut guard = self.lock();
+        if urgent {
+            guard.steer_queue.push_back(QueuedInput::Notice(notice));
+        } else {
+            guard.follow_up_queue.push_back(QueuedInput::Notice(notice));
+        }
+    }
+
+    /// Request explicit cancellation of the active turn / foreground tool.
+    pub fn request_cancel(&self, reason: Option<String>) {
+        let mut guard = self.lock();
+        guard.cancel_requested = true;
+        guard.cancel_reason = reason;
+    }
+
+    /// Returns true if at least one urgent `steer` item is queued.
+    pub fn has_pending_steer(&self) -> bool {
+        !self.lock().steer_queue.is_empty()
+    }
+
+    /// Returns true if at least one `follow_up` item is queued.
+    pub fn has_pending_follow_up(&self) -> bool {
+        !self.lock().follow_up_queue.is_empty()
+    }
+
+    /// Returns true if explicit cancellation has been requested.
+    pub fn is_cancel_requested(&self) -> bool {
+        self.lock().cancel_requested
+    }
+
+    fn drain_steer(&self) -> Vec<QueuedInput> {
+        let mut guard = self.lock();
+        guard.steer_queue.drain(..).collect()
+    }
+
+    fn pop_follow_up(&self) -> Option<QueuedInput> {
+        self.lock().follow_up_queue.pop_front()
+    }
+
+    fn take_cancel(&self) -> Option<Option<String>> {
+        let mut guard = self.lock();
+        if guard.cancel_requested {
+            guard.cancel_requested = false;
+            Some(guard.cancel_reason.take())
+        } else {
+            None
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ControlState> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// Summary returned after an `AgentLoop` run cycle settles.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TurnRunSummary {
+    pub model_turns: usize,
+    pub tool_calls_executed: usize,
+    pub tool_calls_skipped: usize,
+    pub cancelled: bool,
+    pub total_usage: TokenUsage,
+    pub final_state: SessionState,
+}
+
+/// Pure deterministic agent loop state machine over `Clock`, `RngSource`, `WorkspaceFs`,
+/// `ProcessRunner`, and `ModelClient` (ADR 0003, ADR 0004, PR-01, PR-02, PR-03, PR-10).
+pub struct AgentLoop {
+    deps: AgentRuntimeDeps,
+    config: AgentLoopConfig,
+    session_id: SessionId,
+    model_config: ModelConfig,
+    state: SessionState,
+    tree: SessionTree,
+    control: AgentControlHandle,
+    event_tx: Option<UnboundedSender<DaemonEvent>>,
+}
+
+impl AgentLoop {
+    /// Create a brand-new session, persist its root `SessionMeta` entry to `WorkspaceFs`,
+    /// and initialize the deterministic `AgentLoop` in `SessionState::Idle`.
+    pub async fn create(
+        deps: AgentRuntimeDeps,
+        config: AgentLoopConfig,
+        session_id: Option<SessionId>,
+        project_key: impl Into<String>,
+        model: ModelConfig,
+        title: Option<String>,
+    ) -> CoreResult<Self> {
+        let session_id = session_id.unwrap_or_else(|| SessionId::from(deps.rng.next_id("sess")));
+        let root_id = EntryId::from(deps.rng.next_id("ent"));
+        let now_ms = deps.clock.now_ms();
+        let meta = SessionMeta {
+            session_id: session_id.clone(),
+            project_key: project_key.into(),
+            workspace_path: normalize_posix_path(&config.workspace_path),
+            title,
+            model: model.clone(),
+            created_at_ms: now_ms,
+            head_id: Some(root_id.clone()),
+            swarm_id: config.swarm_id.clone(),
+            agent_name: Some(config.agent_name.clone()),
+        };
+
+        let mut agent = Self {
+            deps,
+            config,
+            session_id,
+            model_config: model,
+            state: SessionState::Idle,
+            tree: SessionTree::new(),
+            control: AgentControlHandle::new(),
+            event_tx: None,
+        };
+
+        agent
+            .append_entry_with_id(root_id, None, now_ms, EntryKind::SessionMeta(meta))
+            .await?;
+        Ok(agent)
+    }
+
+    /// Reload an existing durable session JSONL tree from `WorkspaceFs` (PR-02, PR-08).
+    ///
+    /// Fails closed on corrupt JSONL lines or missing `SessionMeta` root.
+    pub async fn load(deps: AgentRuntimeDeps, config: AgentLoopConfig) -> CoreResult<Self> {
+        let raw = deps.fs.read_to_string(&config.session_path).await?;
+        let tree = SessionTree::from_jsonl(&raw)?;
+        let branch = tree.active_branch()?;
+        let root = branch.first().ok_or_else(|| {
+            CoreError::InvalidState(format!(
+                "session '{}' is empty and has no SessionMeta root",
+                config.session_path
+            ))
+        })?;
+        let EntryKind::SessionMeta(meta) = &root.kind else {
+            return Err(CoreError::InvalidState(
+                "session root entry must be SessionMeta".to_owned(),
+            ));
+        };
+
+        // Respect the most recent ModelChange along the active branch.
+        let mut active_model = meta.model.clone();
+        for entry in &branch {
+            if let EntryKind::ModelChange { model } = &entry.kind {
+                active_model = model.clone();
+            }
+        }
+
+        Ok(Self {
+            deps,
+            config,
+            session_id: meta.session_id.clone(),
+            model_config: active_model,
+            state: SessionState::Idle,
+            tree,
+            control: AgentControlHandle::new(),
+            event_tx: None,
+        })
+    }
+
+    /// Attach an event sink to observe all `DaemonEvent` emissions in exact deterministic order.
+    pub fn set_event_sink(&mut self, tx: Option<UnboundedSender<DaemonEvent>>) {
+        self.event_tx = tx;
+    }
+
+    /// Obtain a clone of the shared control handle for mid-turn steering, follow-ups, and cancel.
+    pub fn control_handle(&self) -> AgentControlHandle {
+        self.control.clone()
+    }
+
+    pub fn session_id(&self) -> &SessionId {
+        &self.session_id
+    }
+
+    pub fn state(&self) -> SessionState {
+        self.state
+    }
+
+    pub fn model_config(&self) -> &ModelConfig {
+        &self.model_config
+    }
+
+    pub fn config(&self) -> &AgentLoopConfig {
+        &self.config
+    }
+
+    pub fn tree(&self) -> &SessionTree {
+        &self.tree
+    }
+
+    pub fn set_system_instruction(&mut self, instruction: Option<String>) {
+        self.config.system_instruction = instruction;
+    }
+
+    /// Enqueue a `steer` message directly on this session's control handle (`PR-10`).
+    pub fn enqueue_steer(&self, text: impl Into<String>) {
+        self.control.enqueue_steer(text);
+    }
+
+    /// Enqueue a `follow_up` message directly on this session's control handle (`PR-10`).
+    pub fn enqueue_follow_up(&self, text: impl Into<String>) {
+        self.control.enqueue_follow_up(text);
+    }
+
+    /// Request cancellation on this session's control handle.
+    pub fn request_cancel(&self, reason: Option<String>) {
+        self.control.request_cancel(reason);
+    }
+
+    /// Transition the session to `SessionState::Waiting` (for example sleeping on a swarm board).
+    pub fn set_waiting(&mut self) {
+        self.transition_state(SessionState::Waiting);
+    }
+
+    /// Transition the session to `SessionState::Idle`.
+    pub fn set_idle(&mut self) {
+        self.transition_state(SessionState::Idle);
+    }
+
+    /// Record a `ModelChange` entry durably and switch the active `ModelConfig`.
+    pub async fn set_model(&mut self, model: ModelConfig) -> CoreResult<SessionEntry> {
+        let entry = self
+            .append_entry(EntryKind::ModelChange {
+                model: model.clone(),
+            })
+            .await?;
+        self.model_config = model;
+        Ok(entry)
+    }
+
+    /// Switch the active branch pointer (`/tree`) without mutating prior history (`PR-02`).
+    ///
+    /// Optionally appends a `BranchSummary` entry documenting the abandoned head.
+    pub async fn switch_branch(
+        &mut self,
+        target_id: &EntryId,
+        summary: Option<String>,
+    ) -> CoreResult<Option<EntryId>> {
+        let previous = self.tree.switch_branch(target_id)?;
+        self.emit(DaemonEvent::BranchSwitched {
+            session_id: self.session_id.clone(),
+            previous_head_id: previous.clone(),
+            new_head_id: target_id.clone(),
+        });
+
+        // Recompute active model along the new branch.
+        let branch = self.tree.active_branch()?;
+        if let Some(EntryKind::SessionMeta(meta)) = branch.first().map(|e| &e.kind) {
+            let mut active = meta.model.clone();
+            for entry in &branch {
+                if let EntryKind::ModelChange { model } = &entry.kind {
+                    active = model.clone();
+                }
+            }
+            self.model_config = active;
+        }
+
+        if let (Some(summary_text), Some(abandoned_head_id)) = (summary, previous.clone()) {
+            self.append_entry(EntryKind::BranchSummary {
+                summary: summary_text,
+                abandoned_head_id,
+            })
+            .await?;
+        }
+        Ok(previous)
+    }
+
+    /// Append a `SystemNotice` entry durably (used for background task completions, schedule
+    /// triggers, swarm `@mentions`, and stall checks).
+    pub async fn deliver_system_notice(
+        &mut self,
+        kind: SystemNoticeKind,
+        source: impl Into<String>,
+        body: impl Into<String>,
+        metadata: BTreeMap<String, String>,
+    ) -> CoreResult<SessionEntry> {
+        self.append_entry(EntryKind::SystemNotice {
+            kind,
+            source: source.into(),
+            body: body.into(),
+            metadata,
+        })
+        .await
+    }
+
+    /// Append a structured `SystemNoticeKind::TaskCompleted` entry when a background `bash` task
+    /// finishes so the agent wakes reactively without polling (`PR-03`, ADR 0003, ADR 0007).
+    pub async fn deliver_task_completed(&mut self, task: &TaskInfo) -> CoreResult<SessionEntry> {
+        let mut metadata = BTreeMap::new();
+        metadata.insert("task_id".to_owned(), task.id.as_str().to_owned());
+        metadata.insert("command".to_owned(), task.command.clone());
+        if let Some(log_path) = &task.log_path {
+            metadata.insert("log_path".to_owned(), log_path.clone());
+        }
+        let body = format!(
+            "Background task {} (`{}`) finished with state {:?}. Log: {}",
+            task.id,
+            task.command,
+            task.state,
+            task.log_path.as_deref().unwrap_or("none")
+        );
+        self.emit(DaemonEvent::TaskExited { task: task.clone() });
+        self.deliver_system_notice(
+            SystemNoticeKind::TaskCompleted,
+            format!("task:{}", task.id),
+            body,
+            metadata,
+        )
+        .await
+    }
+
+    /// Explicitly cancel any active foreground process and append a durable `Cancelled` entry.
+    pub async fn cancel(&mut self, reason: Option<String>) -> CoreResult<SessionEntry> {
+        let _ = self.deps.process.cancel_foreground(&self.session_id).await;
+        let _ = self.control.take_cancel();
+        let entry = self.append_entry(EntryKind::Cancelled { reason }).await?;
+        self.transition_state(SessionState::Idle);
+        Ok(entry)
+    }
+
+    /// Run lossless compaction (`PR-02`, ADR 0004): invoke `ModelClient` with an optional focus
+    /// prompt to summarize active context and append a `Compaction` node without mutating history.
+    pub async fn compact(&mut self, focus: Option<&str>) -> CoreResult<SessionEntry> {
+        let replaces_through_id = self.tree.head_id().cloned().ok_or_else(|| {
+            CoreError::InvalidState("cannot compact an empty session tree".to_owned())
+        })?;
+
+        self.transition_state(SessionState::Compacting);
+
+        let result = async {
+            let mut req = self.project_model_request()?;
+            req.tools = Vec::new();
+            let focus_clause = match focus.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(f) => format!(" Pay special attention to: {f}"),
+                None => String::new(),
+            };
+            req.system_instruction = Some(format!(
+                "Produce a concise, structured compaction summary covering goals, key decisions, touched files, open work, and verification state.{focus_clause}"
+            ));
+            req.contents.push(ModelMessage {
+                role: ModelMessageRole::User,
+                parts: vec![ModelPart::Text {
+                    text: format!(
+                        "Summarize the conversation so far for lossless compaction.{focus_clause}"
+                    ),
+                    thought_signature: None,
+                }],
+            });
+
+            let mut stream = self.deps.model.stream_turn(req).await?;
+            let mut summary = String::new();
+            while let Some(item) = stream.next().await {
+                match item? {
+                    ModelStreamEvent::TextDelta { text, .. } => summary.push_str(&text),
+                    ModelStreamEvent::Done { .. } => break,
+                    ModelStreamEvent::ThoughtDelta { .. }
+                    | ModelStreamEvent::ToolCall(_)
+                    | ModelStreamEvent::Usage(_) => {}
+                }
+            }
+
+            if summary.trim().is_empty() {
+                return Err(CoreError::Model(
+                    "compaction model returned an empty summary".to_owned(),
+                ));
+            }
+
+            self.append_entry(EntryKind::Compaction {
+                summary: summary.trim().to_owned(),
+                replaces_through_id,
+            })
+            .await
+        }
+        .await;
+
+        self.transition_state(SessionState::Idle);
+        result
+    }
+
+    /// Submit a user prompt and run the deterministic agent loop until it settles (`Idle`) or is
+    /// cancelled, honoring both `steer` and `follow_up` queues (`PR-10`).
+    pub async fn submit_prompt(
+        &mut self,
+        text: impl Into<String>,
+        mode: PromptMode,
+    ) -> CoreResult<TurnRunSummary> {
+        self.append_entry(EntryKind::UserMessage {
+            text: text.into(),
+            mode,
+        })
+        .await?;
+        self.run_pending().await
+    }
+
+    /// Execute model/tool turns from the current `head_id` until no further tool calls, `steer`
+    /// items, or `follow_up` items remain (or until explicitly cancelled).
+    ///
+    /// Always restores `SessionState::Idle` on error paths so the session never stays stuck in
+    /// `Streaming` or `RunningTool`.
+    pub async fn run_pending(&mut self) -> CoreResult<TurnRunSummary> {
+        let result = self.run_pending_inner().await;
+        if result.is_err() {
+            self.transition_state(SessionState::Idle);
+        }
+        result
+    }
+
+    async fn run_pending_inner(&mut self) -> CoreResult<TurnRunSummary> {
+        let mut summary = TurnRunSummary::default();
+
+        loop {
+            if let Some(reason) = self.control.take_cancel() {
+                let _ = self.cancel(reason).await?;
+                summary.cancelled = true;
+                summary.final_state = self.state;
+                return Ok(summary);
+            }
+
+            if summary.model_turns >= self.config.max_turn_iterations {
+                self.transition_state(SessionState::Idle);
+                return Err(CoreError::InvalidState(format!(
+                    "exceeded max_turn_iterations ({})",
+                    self.config.max_turn_iterations
+                )));
+            }
+
+            // 1. Streaming phase.
+            self.transition_state(SessionState::Streaming);
+            self.emit(DaemonEvent::TurnStarted {
+                session_id: self.session_id.clone(),
+                turn_entry_id: self.tree.head_id().cloned(),
+            });
+
+            let request = self.project_model_request()?;
+            let mut stream = self.deps.model.stream_turn(request).await?;
+            let mut parts: Vec<AssistantPart> = Vec::new();
+            let mut usage: Option<TokenUsage> = None;
+            let mut finish_reason: Option<String> = None;
+            let mut steered_mid_stream = false;
+
+            while let Some(item) = stream.next().await {
+                if let Some(reason) = self.control.take_cancel() {
+                    let _ = self.cancel(reason).await?;
+                    summary.cancelled = true;
+                    summary.final_state = self.state;
+                    return Ok(summary);
+                }
+
+                if self.control.has_pending_steer() {
+                    steered_mid_stream = true;
+                    break;
+                }
+
+                match item? {
+                    ModelStreamEvent::ThoughtDelta {
+                        text,
+                        thought_signature,
+                    } => {
+                        self.emit(DaemonEvent::ThoughtDelta {
+                            session_id: self.session_id.clone(),
+                            delta: text.clone(),
+                        });
+                        push_thought_delta(&mut parts, text, thought_signature);
+                    }
+                    ModelStreamEvent::TextDelta {
+                        text,
+                        thought_signature,
+                    } => {
+                        self.emit(DaemonEvent::TurnTextDelta {
+                            session_id: self.session_id.clone(),
+                            delta: text.clone(),
+                        });
+                        push_text_delta(&mut parts, text, thought_signature);
+                    }
+                    ModelStreamEvent::ToolCall(call) => {
+                        parts.push(AssistantPart::ToolCall(call));
+                    }
+                    ModelStreamEvent::Usage(u) => {
+                        usage = Some(u);
+                    }
+                    ModelStreamEvent::Done {
+                        usage: done_usage,
+                        finish_reason: done_reason,
+                    } => {
+                        if done_usage.is_some() {
+                            usage = done_usage;
+                        }
+                        finish_reason = done_reason;
+                        break;
+                    }
+                }
+            }
+
+            summary.model_turns += 1;
+            if let Some(u) = usage {
+                summary.total_usage = summary.total_usage.saturating_add(u);
+            }
+
+            let tool_calls: Vec<ToolCall> = parts
+                .iter()
+                .filter_map(|part| match part {
+                    AssistantPart::ToolCall(call) => Some(call.clone()),
+                    AssistantPart::Text { .. } | AssistantPart::Thought { .. } => None,
+                })
+                .collect();
+
+            // Persist canonical AssistantTurn if non-empty or not aborted mid-stream with 0 parts.
+            if !parts.is_empty() || !steered_mid_stream {
+                let turn_entry = self
+                    .append_entry(EntryKind::AssistantTurn {
+                        parts,
+                        usage,
+                        finish_reason,
+                    })
+                    .await?;
+                self.emit(DaemonEvent::TurnCompleted {
+                    session_id: self.session_id.clone(),
+                    entry_id: turn_entry.id,
+                    usage,
+                });
+            }
+
+            // 2. Tool execution phase (if any tool calls were emitted).
+            if !tool_calls.is_empty() {
+                self.transition_state(SessionState::RunningTool);
+                let mut steered = steered_mid_stream || self.control.has_pending_steer();
+
+                for (idx, call) in tool_calls.iter().enumerate() {
+                    if let Some(reason) = self.control.take_cancel() {
+                        self.append_cancelled_skipped_results(&tool_calls[idx..], &mut summary)
+                            .await?;
+                        let _ = self.cancel(reason).await?;
+                        summary.cancelled = true;
+                        summary.final_state = self.state;
+                        return Ok(summary);
+                    }
+
+                    if steered {
+                        let skipped_result = ToolResult {
+                            call_id: call.id.clone(),
+                            tool: call.tool,
+                            output: "Skipped due to mid-turn steering message.".to_owned(),
+                            is_error: false,
+                            skipped: true,
+                            exit_code: None,
+                            spilled_log_path: None,
+                            task_id: None,
+                            image: None,
+                        };
+                        self.append_entry(EntryKind::ToolResult(skipped_result.clone()))
+                            .await?;
+                        self.emit(DaemonEvent::ToolCompleted {
+                            session_id: self.session_id.clone(),
+                            result: skipped_result,
+                        });
+                        summary.tool_calls_skipped += 1;
+                        continue;
+                    }
+
+                    self.emit(DaemonEvent::ToolStarted {
+                        session_id: self.session_id.clone(),
+                        call: call.clone(),
+                    });
+
+                    let (tool_result, bash_cancelled) = self.execute_tool_call(call).await?;
+                    summary.tool_calls_executed += 1;
+
+                    self.append_entry(EntryKind::ToolResult(tool_result.clone()))
+                        .await?;
+                    self.emit(DaemonEvent::ToolCompleted {
+                        session_id: self.session_id.clone(),
+                        result: tool_result,
+                    });
+
+                    if bash_cancelled || self.control.is_cancel_requested() {
+                        let reason = self.control.take_cancel().flatten();
+                        self.append_cancelled_skipped_results(&tool_calls[idx + 1..], &mut summary)
+                            .await?;
+                        let _ = self.cancel(reason).await?;
+                        summary.cancelled = true;
+                        summary.final_state = self.state;
+                        return Ok(summary);
+                    }
+
+                    // If a steer arrived while this tool call ran, skip all remaining unstarted
+                    // tool calls in this batch (PR-10).
+                    if self.control.has_pending_steer() {
+                        steered = true;
+                    }
+                }
+
+                // Inject any pending steering messages immediately before the next model turn.
+                let steers = self.control.drain_steer();
+                for item in steers {
+                    self.append_queued_input(item).await?;
+                }
+                continue;
+            }
+
+            // 3. No tool calls in this turn. Check steer queue first (urgent), else settle to Idle
+            // and drain follow-up queue in FIFO order (PR-10).
+            let steers = self.control.drain_steer();
+            if !steers.is_empty() {
+                for item in steers {
+                    self.append_queued_input(item).await?;
+                }
+                continue;
+            }
+
+            self.transition_state(SessionState::Idle);
+
+            if let Some(follow_up) = self.control.pop_follow_up() {
+                self.append_queued_input(follow_up).await?;
+                continue;
+            }
+
+            summary.final_state = self.state;
+            return Ok(summary);
+        }
+    }
+
+    /// Project the active session context into a canonical Gemini `ModelRequest` (`PR-02`, `PR-07`).
+    ///
+    /// Preserves verbatim per-part `thought_signature` and part ordering from `AssistantTurn`,
+    /// exposes strictly the two core tools from `ToolRegistry`, and attaches `ModelPart::InlineImage`
+    /// for `view_image` results.
+    pub fn project_model_request(&self) -> CoreResult<ModelRequest> {
+        let projected = self.tree.project_context()?;
+        let mut contents: Vec<ModelMessage> = Vec::new();
+        let mut pending_tool_parts: Vec<ModelPart> = Vec::new();
+
+        let flush_tool_parts = |pending: &mut Vec<ModelPart>, contents: &mut Vec<ModelMessage>| {
+            if !pending.is_empty() {
+                contents.push(ModelMessage {
+                    role: ModelMessageRole::Tool,
+                    parts: std::mem::take(pending),
+                });
+            }
+        };
+
+        for entry in projected {
+            match &entry.kind {
+                EntryKind::SessionMeta(_) | EntryKind::ModelChange { .. } => {}
+                EntryKind::ToolResult(result) => {
+                    pending_tool_parts.push(ModelPart::FunctionResponse(result.clone()));
+                    if let Some(image) = &result.image {
+                        pending_tool_parts.push(ModelPart::InlineImage(image.clone()));
+                    }
+                }
+                EntryKind::Compaction { summary, .. } => {
+                    flush_tool_parts(&mut pending_tool_parts, &mut contents);
+                    contents.push(ModelMessage {
+                        role: ModelMessageRole::User,
+                        parts: vec![ModelPart::Text {
+                            text: format!("[Compaction Summary]\n{summary}"),
+                            thought_signature: None,
+                        }],
+                    });
+                }
+                EntryKind::BranchSummary { summary, .. } => {
+                    flush_tool_parts(&mut pending_tool_parts, &mut contents);
+                    contents.push(ModelMessage {
+                        role: ModelMessageRole::User,
+                        parts: vec![ModelPart::Text {
+                            text: format!("[Branch Summary]\n{summary}"),
+                            thought_signature: None,
+                        }],
+                    });
+                }
+                EntryKind::UserMessage { text, .. } => {
+                    flush_tool_parts(&mut pending_tool_parts, &mut contents);
+                    contents.push(ModelMessage {
+                        role: ModelMessageRole::User,
+                        parts: vec![ModelPart::Text {
+                            text: text.clone(),
+                            thought_signature: None,
+                        }],
+                    });
+                }
+                EntryKind::SystemNotice {
+                    kind, source, body, ..
+                } => {
+                    flush_tool_parts(&mut pending_tool_parts, &mut contents);
+                    contents.push(ModelMessage {
+                        role: ModelMessageRole::User,
+                        parts: vec![ModelPart::Text {
+                            text: format!("[System Notice ({kind:?}) from {source}]\n{body}"),
+                            thought_signature: None,
+                        }],
+                    });
+                }
+                EntryKind::AssistantTurn { parts, .. } => {
+                    flush_tool_parts(&mut pending_tool_parts, &mut contents);
+                    contents.push(ModelMessage {
+                        role: ModelMessageRole::Model,
+                        parts: parts.iter().map(ModelPart::from).collect(),
+                    });
+                }
+                EntryKind::ToolCall(call) => {
+                    flush_tool_parts(&mut pending_tool_parts, &mut contents);
+                    contents.push(ModelMessage {
+                        role: ModelMessageRole::Model,
+                        parts: vec![ModelPart::FunctionCall(call.clone())],
+                    });
+                }
+                EntryKind::Cancelled { reason } => {
+                    flush_tool_parts(&mut pending_tool_parts, &mut contents);
+                    let detail = reason.as_deref().unwrap_or("cancelled by user");
+                    contents.push(ModelMessage {
+                        role: ModelMessageRole::User,
+                        parts: vec![ModelPart::Text {
+                            text: format!("[Cancelled: {detail}]"),
+                            thought_signature: None,
+                        }],
+                    });
+                }
+            }
+        }
+        flush_tool_parts(&mut pending_tool_parts, &mut contents);
+
+        Ok(ModelRequest {
+            model: self.model_config.clone(),
+            system_instruction: self.config.system_instruction.clone(),
+            contents,
+            tools: ToolRegistry::tool_definitions(),
+        })
+    }
+
+    async fn execute_tool_call(&self, call: &ToolCall) -> CoreResult<(ToolResult, bool)> {
+        let validated = match ToolRegistry::validate_tool_call(call.tool.as_str(), &call.arguments)
+        {
+            Ok(tool) => tool,
+            Err(err) => {
+                return Ok((
+                    ToolResult {
+                        call_id: call.id.clone(),
+                        tool: call.tool,
+                        output: err.to_string(),
+                        is_error: true,
+                        skipped: false,
+                        exit_code: None,
+                        spilled_log_path: None,
+                        task_id: None,
+                        image: None,
+                    },
+                    false,
+                ));
+            }
+        };
+
+        match validated {
+            CoreTool::Bash => self.execute_bash(call).await,
+            CoreTool::ViewImage => Ok((self.execute_view_image(call).await, false)),
+        }
+    }
+
+    async fn execute_bash(&self, call: &ToolCall) -> CoreResult<(ToolResult, bool)> {
+        let args: BashArgs = match serde_json::from_value(call.arguments.clone()) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                return Ok((
+                    ToolResult {
+                        call_id: call.id.clone(),
+                        tool: CoreTool::Bash,
+                        output: format!("invalid bash arguments: {err}"),
+                        is_error: true,
+                        skipped: false,
+                        exit_code: None,
+                        spilled_log_path: None,
+                        task_id: None,
+                        image: None,
+                    },
+                    false,
+                ));
+            }
+        };
+
+        let cwd = match args.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(rel) => join_posix_path(&self.config.workspace_path, rel),
+            None => normalize_posix_path(&self.config.workspace_path),
+        };
+
+        let mut env = BTreeMap::new();
+        env.insert("EPSILON_SOCK".to_owned(), self.config.socket_path.clone());
+        env.insert("EPSILON_AGENT".to_owned(), self.config.agent_name.clone());
+        env.insert(
+            "EPSILON_SESSION".to_owned(),
+            self.session_id.as_str().to_owned(),
+        );
+        if let Some(swarm_id) = &self.config.swarm_id {
+            env.insert("EPSILON_SWARM".to_owned(), swarm_id.as_str().to_owned());
+        }
+
+        let is_background = args.background.unwrap_or(false);
+        let req = BashRunRequest {
+            session_id: self.session_id.clone(),
+            call_id: call.id.clone(),
+            command: args.command,
+            cwd,
+            env,
+            wait_ms: args.wait_ms,
+            background: is_background,
+        };
+
+        if is_background {
+            return match self.deps.process.spawn_background(req).await {
+                Ok(task) => {
+                    let log_desc = task.log_path.as_deref().unwrap_or("none");
+                    let output = format!(
+                        "Started background task {} (log: {}). Completion notification will be delivered automatically.",
+                        task.id, log_desc
+                    );
+                    Ok((
+                        ToolResult {
+                            call_id: call.id.clone(),
+                            tool: CoreTool::Bash,
+                            output,
+                            is_error: false,
+                            skipped: false,
+                            exit_code: None,
+                            spilled_log_path: task.log_path,
+                            task_id: Some(task.id),
+                            image: None,
+                        },
+                        false,
+                    ))
+                }
+                Err(err) => Ok((
+                    ToolResult {
+                        call_id: call.id.clone(),
+                        tool: CoreTool::Bash,
+                        output: err.to_string(),
+                        is_error: true,
+                        skipped: false,
+                        exit_code: None,
+                        spilled_log_path: None,
+                        task_id: None,
+                        image: None,
+                    },
+                    false,
+                )),
+            };
+        }
+
+        let (out_tx, mut out_rx) = futures::channel::mpsc::unbounded::<BashOutputEvent>();
+        let run_fut = async {
+            let tx = out_tx;
+            self.deps.process.run_bash(req, Some(tx)).await
+        };
+        let drain_fut = async {
+            let mut streamed = String::new();
+            while let Some(ev) = out_rx.next().await {
+                streamed.push_str(&ev.chunk);
+                self.emit(DaemonEvent::BashOutputChunk {
+                    session_id: self.session_id.clone(),
+                    call_id: call.id.clone(),
+                    task_id: None,
+                    channel: ev.channel,
+                    chunk: ev.chunk,
+                });
+            }
+            streamed
+        };
+        let (run_res, streamed_full) = futures::future::join(run_fut, drain_fut).await;
+
+        let res = match run_res {
+            Ok(res) => res,
+            Err(err) => {
+                return Ok((
+                    ToolResult {
+                        call_id: call.id.clone(),
+                        tool: CoreTool::Bash,
+                        output: err.to_string(),
+                        is_error: true,
+                        skipped: false,
+                        exit_code: None,
+                        spilled_log_path: None,
+                        task_id: None,
+                        image: None,
+                    },
+                    false,
+                ));
+            }
+        };
+
+        if let Some(task) = res.backgrounded_task {
+            let log_path = res.spilled_log_path.or(task.log_path.clone());
+            let (bounded_tail, _) =
+                truncate_tail_utf8(&res.tail_output, self.config.bash_tail_max_bytes);
+            let mut output = format!(
+                "Command exceeded wait threshold and was backgrounded as task {} (log: {}). Completion notification will be delivered automatically.",
+                task.id,
+                log_path.as_deref().unwrap_or("none")
+            );
+            if !bounded_tail.is_empty() {
+                output.push_str("\n--- tail ---\n");
+                output.push_str(bounded_tail);
+            }
+            return Ok((
+                ToolResult {
+                    call_id: call.id.clone(),
+                    tool: CoreTool::Bash,
+                    output,
+                    is_error: false,
+                    skipped: false,
+                    exit_code: None,
+                    spilled_log_path: log_path,
+                    task_id: Some(task.id),
+                    image: None,
+                },
+                res.cancelled,
+            ));
+        }
+
+        let full_output = if streamed_full.len() > res.tail_output.len() {
+            streamed_full
+        } else {
+            res.tail_output.clone()
+        };
+
+        let (bounded_tail, exceeded_cap) =
+            truncate_tail_utf8(&full_output, self.config.bash_tail_max_bytes);
+        let was_truncated = res.truncated || exceeded_cap;
+
+        let spilled_log_path = if was_truncated {
+            match res.spilled_log_path {
+                Some(existing) => Some(existing),
+                None => {
+                    let safe_session = sanitize_filename_component(self.session_id.as_str());
+                    let safe_call = sanitize_filename_component(&call.id);
+                    let path = join_posix_path(
+                        &self.config.spilled_log_dir,
+                        &format!("{safe_session}-{safe_call}.log"),
+                    );
+                    self.deps
+                        .fs
+                        .write_bytes(&path, full_output.as_bytes())
+                        .await?;
+                    Some(path)
+                }
+            }
+        } else {
+            res.spilled_log_path
+        };
+
+        let output = if let Some(ref spill) = spilled_log_path {
+            format!(
+                "[output truncated to last {} bytes; full log: {spill}]\n{bounded_tail}",
+                bounded_tail.len()
+            )
+        } else {
+            bounded_tail.to_owned()
+        };
+
+        let is_error = res.cancelled || res.exit_code.is_some_and(|code| code != 0);
+
+        Ok((
+            ToolResult {
+                call_id: call.id.clone(),
+                tool: CoreTool::Bash,
+                output,
+                is_error,
+                skipped: false,
+                exit_code: res.exit_code,
+                spilled_log_path,
+                task_id: None,
+                image: None,
+            },
+            res.cancelled,
+        ))
+    }
+
+    async fn execute_view_image(&self, call: &ToolCall) -> ToolResult {
+        let args: ViewImageArgs = match serde_json::from_value(call.arguments.clone()) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                return ToolResult {
+                    call_id: call.id.clone(),
+                    tool: CoreTool::ViewImage,
+                    output: format!("invalid view_image arguments: {err}"),
+                    is_error: true,
+                    skipped: false,
+                    exit_code: None,
+                    spilled_log_path: None,
+                    task_id: None,
+                    image: None,
+                };
+            }
+        };
+
+        let resolved_path = join_posix_path(&self.config.workspace_path, &args.path);
+        let bytes = match self.deps.fs.read_bytes(&resolved_path).await {
+            Ok(b) => b,
+            Err(err) => {
+                return ToolResult {
+                    call_id: call.id.clone(),
+                    tool: CoreTool::ViewImage,
+                    output: format!("failed to read image '{resolved_path}': {err}"),
+                    is_error: true,
+                    skipped: false,
+                    exit_code: None,
+                    spilled_log_path: None,
+                    task_id: None,
+                    image: None,
+                };
+            }
+        };
+
+        if bytes.is_empty() {
+            return ToolResult {
+                call_id: call.id.clone(),
+                tool: CoreTool::ViewImage,
+                output: format!("image '{resolved_path}' is empty"),
+                is_error: true,
+                skipped: false,
+                exit_code: None,
+                spilled_log_path: None,
+                task_id: None,
+                image: None,
+            };
+        }
+
+        if bytes.len() > self.config.view_image_max_bytes {
+            return ToolResult {
+                call_id: call.id.clone(),
+                tool: CoreTool::ViewImage,
+                output: format!(
+                    "image '{resolved_path}' size ({} bytes) exceeds maximum allowed ({} bytes)",
+                    bytes.len(),
+                    self.config.view_image_max_bytes
+                ),
+                is_error: true,
+                skipped: false,
+                exit_code: None,
+                spilled_log_path: None,
+                task_id: None,
+                image: None,
+            };
+        }
+
+        let Some(mime_type) = detect_image_mime(&bytes) else {
+            return ToolResult {
+                call_id: call.id.clone(),
+                tool: CoreTool::ViewImage,
+                output: format!(
+                    "unsupported or invalid image format for '{resolved_path}' (expected PNG, JPEG, WebP, or GIF magic bytes)"
+                ),
+                is_error: true,
+                skipped: false,
+                exit_code: None,
+                spilled_log_path: None,
+                task_id: None,
+                image: None,
+            };
+        };
+
+        let base64_data = encode_base64(&bytes);
+        let attachment = ImageAttachment {
+            mime_type: mime_type.to_owned(),
+            base64_data,
+            path: Some(resolved_path.clone()),
+        };
+
+        ToolResult {
+            call_id: call.id.clone(),
+            tool: CoreTool::ViewImage,
+            output: format!(
+                "Loaded image '{resolved_path}' ({mime_type}, {} bytes).",
+                bytes.len()
+            ),
+            is_error: false,
+            skipped: false,
+            exit_code: None,
+            spilled_log_path: None,
+            task_id: None,
+            image: Some(attachment),
+        }
+    }
+
+    async fn append_queued_input(&mut self, item: QueuedInput) -> CoreResult<SessionEntry> {
+        match item {
+            QueuedInput::User { text, mode } => {
+                self.append_entry(EntryKind::UserMessage { text, mode })
+                    .await
+            }
+            QueuedInput::Notice(notice) => {
+                self.append_entry(EntryKind::SystemNotice {
+                    kind: notice.kind,
+                    source: notice.source,
+                    body: notice.body,
+                    metadata: notice.metadata,
+                })
+                .await
+            }
+        }
+    }
+
+    async fn append_cancelled_skipped_results(
+        &mut self,
+        unstarted: &[ToolCall],
+        summary: &mut TurnRunSummary,
+    ) -> CoreResult<()> {
+        for call in unstarted {
+            let skipped_result = ToolResult {
+                call_id: call.id.clone(),
+                tool: call.tool,
+                output: "Skipped due to cancellation".to_owned(),
+                is_error: false,
+                skipped: true,
+                exit_code: None,
+                spilled_log_path: None,
+                task_id: None,
+                image: None,
+            };
+            self.append_entry(EntryKind::ToolResult(skipped_result.clone()))
+                .await?;
+            self.emit(DaemonEvent::ToolCompleted {
+                session_id: self.session_id.clone(),
+                result: skipped_result,
+            });
+            summary.tool_calls_skipped += 1;
+        }
+        Ok(())
+    }
+
+    async fn append_entry(&mut self, kind: EntryKind) -> CoreResult<SessionEntry> {
+        let id = EntryId::from(self.deps.rng.next_id("ent"));
+        let parent_id = self.tree.head_id().cloned();
+        let ts_ms = self.deps.clock.now_ms();
+        self.append_entry_with_id(id, parent_id, ts_ms, kind).await
+    }
+
+    async fn append_entry_with_id(
+        &mut self,
+        id: EntryId,
+        parent_id: Option<EntryId>,
+        ts_ms: u64,
+        kind: EntryKind,
+    ) -> CoreResult<SessionEntry> {
+        let entry = SessionEntry {
+            id,
+            parent_id,
+            ts_ms,
+            kind,
+        };
+        // Validate against the tree before writing, then persist to disk, and only commit
+        // in-memory state after persistence succeeds so head_id never desyncs from disk.
+        self.tree.validate_append(&entry)?;
+        let line = serde_json::to_string(&entry)
+            .map_err(|err| CoreError::InvalidEntry(err.to_string()))?;
+        self.deps
+            .fs
+            .append_line(&self.config.session_path, &line)
+            .await?;
+        self.tree.append(entry.clone())?;
+        self.emit(DaemonEvent::SessionEntryAppended {
+            session_id: self.session_id.clone(),
+            entry: entry.clone(),
+        });
+        Ok(entry)
+    }
+
+    fn transition_state(&mut self, next: SessionState) {
+        if self.state != next {
+            self.state = next;
+            self.emit(DaemonEvent::SessionStateChanged {
+                session_id: self.session_id.clone(),
+                state: next,
+            });
+        }
+    }
+
+    fn emit(&self, event: DaemonEvent) {
+        if let Some(tx) = &self.event_tx {
+            let _ = tx.unbounded_send(event);
+        }
+    }
+}
+
+/// Coalesce streaming `ThoughtDelta` while preserving exact `thought_signature` boundaries (`PR-07`).
+fn push_thought_delta(
+    parts: &mut Vec<AssistantPart>,
+    text: String,
+    thought_signature: Option<String>,
+) {
+    if let Some(AssistantPart::Thought {
+        text: prev_text,
+        thought_signature: prev_sig,
+    }) = parts.last_mut()
+        && prev_sig.is_none()
+    {
+        prev_text.push_str(&text);
+        *prev_sig = thought_signature;
+        return;
+    }
+    parts.push(AssistantPart::Thought {
+        text,
+        thought_signature,
+    });
+}
+
+/// Coalesce streaming `TextDelta` while preserving exact `thought_signature` boundaries (`PR-07`).
+fn push_text_delta(
+    parts: &mut Vec<AssistantPart>,
+    text: String,
+    thought_signature: Option<String>,
+) {
+    if let Some(AssistantPart::Text {
+        text: prev_text,
+        thought_signature: prev_sig,
+    }) = parts.last_mut()
+        && prev_sig.is_none()
+    {
+        prev_text.push_str(&text);
+        *prev_sig = thought_signature;
+        return;
+    }
+    parts.push(AssistantPart::Text {
+        text,
+        thought_signature,
+    });
+}
+
+/// Restrict filename components (e.g. model-supplied `call.id`) to `[A-Za-z0-9_-]`.
+fn sanitize_filename_component(raw: &str) -> String {
+    let sanitized: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if sanitized.is_empty() {
+        "unknown".to_owned()
+    } else {
+        sanitized
+    }
+}
+
+/// Detect supported multimodal image MIME types strictly from magic bytes (`PR-03`).
+pub fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 8 && bytes[0..8] == [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A] {
+        return Some("image/png");
+    }
+    if bytes.len() >= 3 && bytes[0..3] == [0xFF, 0xD8, 0xFF] {
+        return Some("image/jpeg");
+    }
+    if bytes.len() >= 6 && (&bytes[0..6] == b"GIF87a" || &bytes[0..6] == b"GIF89a") {
+        return Some("image/gif");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    None
+}
+
+/// Return a UTF-8-safe suffix of `text` of at most `max_bytes`, plus a flag indicating truncation.
+pub fn truncate_tail_utf8(text: &str, max_bytes: usize) -> (&str, bool) {
+    if text.len() <= max_bytes {
+        return (text, false);
+    }
+    let mut start = text.len() - max_bytes;
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    (&text[start..], true)
+}
+
+/// Pure-Rust standard RFC 4648 base64 encoder (zero extra dependencies).
+pub fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let (chunks, rem) = input.as_chunks::<3>();
+    for chunk in chunks {
+        let n = ((chunk[0] as u32) << 16) | ((chunk[1] as u32) << 8) | (chunk[2] as u32);
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
+        out.push(TABLE[(n & 0x3F) as usize] as char);
+    }
+    match rem.len() {
+        1 => {
+            let n = (rem[0] as u32) << 16;
+            out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+            out.push('=');
+            out.push('=');
+        }
+        2 => {
+            let n = ((rem[0] as u32) << 16) | ((rem[1] as u32) << 8);
+            out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+            out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
+            out.push('=');
+        }
+        _ => {}
+    }
+    out
+}
