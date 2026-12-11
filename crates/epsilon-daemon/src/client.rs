@@ -12,10 +12,12 @@ use epsilon_proto::{
 };
 use serde_json::{Value, json};
 use thiserror::Error;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
+
+use crate::server::{MAX_FRAME_BYTES, read_bounded_line};
 
 /// Errors returned by [`RpcClient`].
 #[derive(Debug, Error)]
@@ -50,19 +52,25 @@ impl From<RpcError> for RpcClientError {
 /// Convenience result alias for [`RpcClient`] operations.
 pub type RpcClientResult<T> = Result<T, RpcClientError>;
 
-type PendingMap = BTreeMap<RpcId, oneshot::Sender<RpcClientResult<RpcResponse>>>;
+#[derive(Default)]
+struct PendingState {
+    waiters: BTreeMap<RpcId, oneshot::Sender<RpcClientResult<RpcResponse>>>,
+    closed_reason: Option<String>,
+}
 
 struct RpcClientInner {
     next_id: AtomicU64,
     outbound_tx: mpsc::UnboundedSender<String>,
-    pending: Arc<Mutex<PendingMap>>,
+    pending: Arc<Mutex<PendingState>>,
     event_senders: Arc<Mutex<Vec<mpsc::UnboundedSender<EventEnvelope>>>>,
+    close_tx: watch::Sender<bool>,
     reader_task: JoinHandle<()>,
     writer_task: JoinHandle<()>,
 }
 
 impl Drop for RpcClientInner {
     fn drop(&mut self) {
+        let _ = self.close_tx.send(true);
         self.reader_task.abort();
         self.writer_task.abort();
     }
@@ -92,52 +100,121 @@ impl RpcClient {
         W: AsyncWrite + Unpin + Send + 'static,
     {
         let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<String>();
-        let pending: Arc<Mutex<PendingMap>> = Arc::new(Mutex::new(BTreeMap::new()));
+        let pending: Arc<Mutex<PendingState>> = Arc::new(Mutex::new(PendingState::default()));
         let event_senders: Arc<Mutex<Vec<mpsc::UnboundedSender<EventEnvelope>>>> =
             Arc::new(Mutex::new(Vec::new()));
+        let (close_tx, close_rx) = watch::channel(false);
 
         let pending_writer = Arc::clone(&pending);
+        let events_writer = Arc::clone(&event_senders);
+        let close_tx_writer = close_tx.clone();
+        let mut close_rx_writer = close_rx.clone();
         let writer_task = tokio::spawn(async move {
-            while let Some(mut line) = outbound_rx.recv().await {
-                if !line.ends_with('\n') {
-                    line.push('\n');
-                }
-                if let Err(err) = writer.write_all(line.as_bytes()).await {
-                    fail_all_pending(&pending_writer, format!("write failed: {err}"));
-                    break;
-                }
-                if let Err(err) = writer.flush().await {
-                    fail_all_pending(&pending_writer, format!("flush failed: {err}"));
-                    break;
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = close_rx_writer.changed() => {
+                        if changed.is_err() || *close_rx_writer.borrow() {
+                            break;
+                        }
+                    }
+                    maybe_line = outbound_rx.recv() => {
+                        let Some(mut line) = maybe_line else {
+                            close_connection(
+                                &pending_writer,
+                                &events_writer,
+                                &close_tx_writer,
+                                "client outbound channel closed".to_owned(),
+                            );
+                            break;
+                        };
+                        if !line.ends_with('\n') {
+                            line.push('\n');
+                        }
+                        if let Err(err) = writer.write_all(line.as_bytes()).await {
+                            close_connection(
+                                &pending_writer,
+                                &events_writer,
+                                &close_tx_writer,
+                                format!("write failed: {err}"),
+                            );
+                            break;
+                        }
+                        if let Err(err) = writer.flush().await {
+                            close_connection(
+                                &pending_writer,
+                                &events_writer,
+                                &close_tx_writer,
+                                format!("flush failed: {err}"),
+                            );
+                            break;
+                        }
+                    }
                 }
             }
         });
 
         let pending_reader = Arc::clone(&pending);
         let events_reader = Arc::clone(&event_senders);
+        let close_tx_reader = close_tx.clone();
+        let mut close_rx_reader = close_rx;
         let reader_task = tokio::spawn(async move {
             let mut buf_reader = BufReader::new(reader);
-            let mut line = String::new();
+            let mut line_buf = Vec::new();
             loop {
-                line.clear();
-                match buf_reader.read_line(&mut line).await {
+                line_buf.clear();
+                let read_outcome = tokio::select! {
+                    biased;
+                    changed = close_rx_reader.changed() => {
+                        if changed.is_err() || *close_rx_reader.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                    res = read_bounded_line(&mut buf_reader, &mut line_buf, MAX_FRAME_BYTES) => res,
+                };
+                match read_outcome {
                     Ok(0) => {
-                        fail_all_pending(&pending_reader, "server closed connection".to_owned());
-                        clear_event_senders(&events_reader);
+                        close_connection(
+                            &pending_reader,
+                            &events_reader,
+                            &close_tx_reader,
+                            "server closed connection".to_owned(),
+                        );
+                        break;
+                    }
+                    Ok(n) if n > MAX_FRAME_BYTES => {
+                        close_connection(
+                            &pending_reader,
+                            &events_reader,
+                            &close_tx_reader,
+                            format!("server frame exceeded maximum size ({MAX_FRAME_BYTES} bytes)"),
+                        );
                         break;
                     }
                     Ok(_) => {
-                        let trimmed = line.trim();
+                        let trimmed = match std::str::from_utf8(&line_buf) {
+                            Ok(s) => s.trim(),
+                            Err(err) => {
+                                close_connection(
+                                    &pending_reader,
+                                    &events_reader,
+                                    &close_tx_reader,
+                                    format!("invalid UTF-8 server frame: {err}"),
+                                );
+                                break;
+                            }
+                        };
                         if trimmed.is_empty() {
                             continue;
                         }
                         match serde_json::from_str::<ServerFrame>(trimmed) {
                             Ok(ServerFrame::Response(resp)) => {
                                 let waiter = {
-                                    let mut map = pending_reader
+                                    let mut state = pending_reader
                                         .lock()
                                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                                    map.remove(&resp.id)
+                                    state.waiters.remove(&resp.id)
                                 };
                                 if let Some(tx) = waiter {
                                     let _ = tx.send(Ok(resp));
@@ -151,18 +228,23 @@ impl RpcClient {
                                 senders.retain(|tx| tx.send(env.clone()).is_ok());
                             }
                             Err(err) => {
-                                fail_all_pending(
+                                close_connection(
                                     &pending_reader,
+                                    &events_reader,
+                                    &close_tx_reader,
                                     format!("malformed server frame: {err}"),
                                 );
-                                clear_event_senders(&events_reader);
                                 break;
                             }
                         }
                     }
                     Err(err) => {
-                        fail_all_pending(&pending_reader, format!("read failed: {err}"));
-                        clear_event_senders(&events_reader);
+                        close_connection(
+                            &pending_reader,
+                            &events_reader,
+                            &close_tx_reader,
+                            format!("read failed: {err}"),
+                        );
                         break;
                     }
                 }
@@ -175,6 +257,7 @@ impl RpcClient {
                 outbound_tx,
                 pending,
                 event_senders,
+                close_tx,
                 reader_task,
                 writer_task,
             }),
@@ -203,28 +286,43 @@ impl RpcClient {
 
         let (tx, rx) = oneshot::channel();
         {
-            let mut map = self
+            let mut state = self
                 .inner
                 .pending
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            map.insert(id.clone(), tx);
+            if let Some(reason) = &state.closed_reason {
+                return Err(RpcClientError::Disconnected(reason.clone()));
+            }
+            state.waiters.insert(id.clone(), tx);
         }
 
         if self.inner.outbound_tx.send(serialized).is_err() {
-            let mut map = self
-                .inner
-                .pending
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            map.remove(&id);
-            return Err(RpcClientError::Disconnected(
-                "client outbound writer channel closed".to_owned(),
-            ));
+            let reason = {
+                let mut state = self
+                    .inner
+                    .pending
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                state.waiters.remove(&id);
+                state
+                    .closed_reason
+                    .clone()
+                    .unwrap_or_else(|| "client outbound writer channel closed".to_owned())
+            };
+            return Err(RpcClientError::Disconnected(reason));
         }
 
         rx.await.map_err(|_| {
-            RpcClientError::Disconnected("response channel dropped before reply".to_owned())
+            let reason = self
+                .inner
+                .pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .closed_reason
+                .clone()
+                .unwrap_or_else(|| "response channel dropped before reply".to_owned());
+            RpcClientError::Disconnected(reason)
         })?
     }
 
@@ -232,12 +330,21 @@ impl RpcClient {
     /// connection.
     pub fn subscribe_events(&self) -> mpsc::UnboundedReceiver<EventEnvelope> {
         let (tx, rx) = mpsc::unbounded_channel();
-        let mut senders = self
+        let is_closed = self
             .inner
-            .event_senders
+            .pending
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        senders.push(tx);
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .closed_reason
+            .is_some();
+        if !is_closed {
+            let mut senders = self
+                .inner
+                .event_senders
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            senders.push(tx);
+        }
         rx
     }
 
@@ -258,21 +365,29 @@ impl RpcClient {
     }
 }
 
-fn fail_all_pending(pending: &Arc<Mutex<PendingMap>>, reason: String) {
-    let waiters: Vec<_> = {
-        let mut map = pending
+fn close_connection(
+    pending: &Arc<Mutex<PendingState>>,
+    senders: &Arc<Mutex<Vec<mpsc::UnboundedSender<EventEnvelope>>>>,
+    close_tx: &watch::Sender<bool>,
+    reason: String,
+) {
+    let (final_reason, waiters): (String, Vec<_>) = {
+        let mut state = pending
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        std::mem::take(&mut *map).into_values().collect()
+        if state.closed_reason.is_none() {
+            state.closed_reason = Some(reason.clone());
+        }
+        let final_reason = state.closed_reason.clone().unwrap_or(reason);
+        let waiters = std::mem::take(&mut state.waiters).into_values().collect();
+        (final_reason, waiters)
     };
     for tx in waiters {
-        let _ = tx.send(Err(RpcClientError::Disconnected(reason.clone())));
+        let _ = tx.send(Err(RpcClientError::Disconnected(final_reason.clone())));
     }
-}
-
-fn clear_event_senders(senders: &Arc<Mutex<Vec<mpsc::UnboundedSender<EventEnvelope>>>>) {
     let mut guard = senders
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     guard.clear();
+    let _ = close_tx.send(true);
 }

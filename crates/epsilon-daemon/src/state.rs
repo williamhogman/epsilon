@@ -1,7 +1,7 @@
 //! Multi-workspace daemon state, injectable seams, reactive supervisors, and fail-closed
 //! JSON-RPC method dispatch (ADR 0005, ADR 0006, ADR 0007, PR-03..PR-09).
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -13,21 +13,22 @@ use epsilon_core::{
     CoreError, CoreResult, CreateSwarmConfig, DiscoveryConfig, McpClient, ModelClient,
     ModelEventStream, ModelRequest, ProcessRunner, QueuedSystemNotice, RngSource, Scheduler,
     SchedulerTrigger, SessionTree, SwarmDeps, SwarmManager, SwarmPromptContext, SystemPromptInput,
-    TurnRunSummary, WakeUpMode, WorkspaceBackend, WorkspaceFs, build_system_prompt,
-    discover_context, join_posix_path, normalize_posix_path,
+    TurnRunSummary, WakeUpMode, WorkspaceBackend, WorkspaceFs, WorkspaceHandle,
+    build_system_prompt, discover_context, join_posix_path, normalize_posix_path,
 };
 use epsilon_gemini::{GeminiAuth, GeminiClient};
 use epsilon_mcp::{McpConfig, McpPool};
 use epsilon_proto::{
-    DaemonEvent, EntryId, EntryKind, EventScope, McpServerInfo, MemberState, ModelConfig,
-    PromptMode, RpcError, RpcRequest, RpcResponse, ScheduleId, SessionEntry, SessionId,
-    SessionState, SwarmId, SwarmRoster, SystemNoticeKind, TaskId, TaskInfo, WorkspaceMode,
+    DaemonEvent, EntryId, EntryKind, EventEnvelope, EventScope, McpServerInfo, MemberState,
+    ModelConfig, PromptMode, RpcError, RpcRequest, RpcResponse, ScheduleId, SessionEntry,
+    SessionId, SessionState, SwarmId, SwarmRoster, SystemNoticeKind, TaskId, TaskInfo, TaskState,
+    WorkspaceMode,
 };
 use epsilon_workspace::CompositeWorkspaceBackend;
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot, watch};
+use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tracing::warn;
 
@@ -278,6 +279,45 @@ pub struct SessionSummary {
     pub entries_count: usize,
 }
 
+/// Deduplication filter for events already reflected in a `SnapshotCatchUp` payload.
+#[derive(Debug, Default)]
+pub(crate) struct SnapshotDedupFilter {
+    pub(crate) entry_ids: HashSet<EntryId>,
+    pub(crate) swarm_board_seqs: BTreeMap<SwarmId, u64>,
+}
+
+impl SnapshotDedupFilter {
+    pub(crate) fn is_duplicate(&self, event: &DaemonEvent) -> bool {
+        match event {
+            DaemonEvent::SessionEntryAppended { entry, .. } => self.entry_ids.contains(&entry.id),
+            DaemonEvent::TurnCompleted { entry_id, .. } => self.entry_ids.contains(entry_id),
+            DaemonEvent::BoardPosted { message } => self
+                .swarm_board_seqs
+                .get(&message.swarm_id)
+                .is_some_and(|&max_seq| message.seq <= max_seq),
+            _ => false,
+        }
+    }
+}
+
+/// Prepared subscription bundle returned to `serve_stream` with consistent `latest_seq`.
+pub(crate) struct PreparedSubscription {
+    pub(crate) scope: EventScope,
+    pub(crate) latest_seq: u64,
+    pub(crate) replay_events: Vec<EventEnvelope>,
+    pub(crate) snapshot: Option<Value>,
+    pub(crate) dedup: SnapshotDedupFilter,
+    pub(crate) rx: broadcast::Receiver<EventEnvelope>,
+}
+
+/// Prepared catch-up bundle returned to `serve_stream` after a lagged broadcast receive.
+pub(crate) struct PreparedCatchUp {
+    pub(crate) latest_seq: u64,
+    pub(crate) snapshot: Value,
+    pub(crate) dedup: SnapshotDedupFilter,
+    pub(crate) rx: broadcast::Receiver<EventEnvelope>,
+}
+
 #[derive(Debug, Clone)]
 struct SessionSnapshot {
     summary: SessionSummary,
@@ -295,31 +335,66 @@ enum PendingSessionWork {
     },
     TaskCompleted(TaskInfo),
     RunExistingHead,
+    ConsumeCancel,
 }
 
 #[derive(Default)]
 struct DispatchState {
     running: bool,
+    in_turn: bool,
+    terminating: bool,
+    killed: bool,
+    pending_cancel_reason: Option<String>,
     inbox: VecDeque<PendingSessionWork>,
+    control_waiters: Vec<oneshot::Sender<CoreResult<TurnRunSummary>>>,
 }
 
 struct SessionRecord {
     session_id: SessionId,
     swarm_id: Option<SwarmId>,
     agent_name: Option<String>,
-    control: AgentControlHandle,
+    control: StdMutex<AgentControlHandle>,
+    event_tx: futures::channel::mpsc::UnboundedSender<DaemonEvent>,
+    flush_events_tx: mpsc::UnboundedSender<oneshot::Sender<()>>,
     dispatch: StdMutex<DispatchState>,
     snapshot: StdMutex<SessionSnapshot>,
     agent: AsyncMutex<AgentLoop>,
 }
 
 impl SessionRecord {
+    fn control(&self) -> AgentControlHandle {
+        self.control
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn set_control(&self, handle: AgentControlHandle) {
+        *self
+            .control
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = handle;
+    }
+
     fn summary(&self) -> SessionSummary {
         self.snapshot
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .summary
             .clone()
+    }
+}
+
+/// RAII guard tracking an in-flight swarm member wake-up between `SwarmManager` transition and
+/// `enqueue_session_work` so a draining driver cannot clobber `Working` back to `Waiting`.
+struct WakeupGuard {
+    state: Arc<DaemonState>,
+    session_id: SessionId,
+}
+
+impl Drop for WakeupGuard {
+    fn drop(&mut self) {
+        self.state.end_session_wakeup(&self.session_id);
     }
 }
 
@@ -338,7 +413,11 @@ pub struct DaemonState {
     workspace_mcp_pools: AsyncMutex<BTreeMap<String, Arc<McpPool>>>,
     events: Arc<EventHub>,
     sessions: AsyncMutex<BTreeMap<SessionId, Arc<SessionRecord>>>,
+    session_load_lock: AsyncMutex<()>,
     swarms: AsyncMutex<BTreeMap<SwarmId, Arc<AsyncMutex<SwarmManager>>>>,
+    swarm_event_flushers: StdMutex<BTreeMap<SwarmId, mpsc::UnboundedSender<oneshot::Sender<()>>>>,
+    killed_sessions: StdMutex<BTreeSet<SessionId>>,
+    waking_sessions: StdMutex<BTreeMap<SessionId, usize>>,
     scheduler: AsyncMutex<Scheduler>,
     tasks: StdMutex<BTreeMap<TaskId, TaskInfo>>,
 }
@@ -433,7 +512,11 @@ impl DaemonState {
             workspace_mcp_pools: AsyncMutex::new(BTreeMap::new()),
             events,
             sessions: AsyncMutex::new(BTreeMap::new()),
+            session_load_lock: AsyncMutex::new(()),
             swarms: AsyncMutex::new(BTreeMap::new()),
+            swarm_event_flushers: StdMutex::new(BTreeMap::new()),
+            killed_sessions: StdMutex::new(BTreeSet::new()),
+            waking_sessions: StdMutex::new(BTreeMap::new()),
             scheduler: AsyncMutex::new(scheduler),
             tasks: StdMutex::new(BTreeMap::new()),
         });
@@ -459,6 +542,14 @@ impl DaemonState {
                 continue;
             }
             let mut manager = SwarmManager::load(self.swarm_deps(), &swarm_dir).await?;
+            // Crash/restart recovery (ADR 0007): mark all previously-running non-killed members
+            // `Stopped` so dead workers never falsely report `MemberState::Working`.
+            manager.mark_all_stopped().await?;
+            for member in manager.roster().members.values() {
+                if member.state == MemberState::Killed {
+                    self.mark_session_killed(&member.session_id);
+                }
+            }
             let swarm_id = manager.swarm_id().clone();
             self.wire_swarm_events(&mut manager, swarm_id.clone());
             self.swarms
@@ -569,6 +660,9 @@ impl DaemonState {
                             prompt: prompt.clone(),
                         },
                     );
+                    if self.is_session_killed(session_id) {
+                        continue;
+                    }
                     if let Ok(record) = self.ensure_session_loaded(session_id).await {
                         let mut metadata = BTreeMap::new();
                         metadata.insert("schedule_id".to_owned(), schedule_id.as_str().to_owned());
@@ -595,6 +689,10 @@ impl DaemonState {
                     stalled_for_ms,
                     fired_at_ms,
                 } => {
+                    if self.is_session_killed(coordinator_session_id) {
+                        continue;
+                    }
+                    let _wakeup = self.begin_session_wakeup(coordinator_session_id);
                     // Transition coordinator back to Working if swarm is loaded.
                     let swarm_opt = self.swarms.lock().await.get(swarm_id).cloned();
                     if let Some(swarm_arc) = swarm_opt {
@@ -635,6 +733,13 @@ impl DaemonState {
     /// Route a completed background `bash` task to its owning session reactively (`PR-03`).
     pub async fn handle_task_exited(self: &Arc<Self>, task: TaskInfo) {
         self.record_task(task.clone());
+        if self.is_session_killed(&task.session_id) {
+            self.events.publish(
+                EventScope::Session(task.session_id.clone()),
+                DaemonEvent::TaskExited { task },
+            );
+            return;
+        }
         match self.ensure_session_loaded(&task.session_id).await {
             Ok(record) => {
                 self.enqueue_session_work(record, PendingSessionWork::TaskCompleted(task), false);
@@ -648,28 +753,98 @@ impl DaemonState {
         }
     }
 
+    /// Subscribe to `scope` and build a consistent catch-up snapshot if required (`PR-05`).
+    pub(crate) async fn subscribe_with_snapshot(
+        self: &Arc<Self>,
+        scope: EventScope,
+        after_seq: Option<u64>,
+    ) -> PreparedSubscription {
+        self.flush_scope_events(&scope).await;
+        let sub = self.events.subscribe(scope.clone(), after_seq);
+        if !sub.snapshot_required {
+            return PreparedSubscription {
+                scope: sub.scope,
+                latest_seq: sub.latest_seq,
+                replay_events: sub.replay_events,
+                snapshot: None,
+                dedup: SnapshotDedupFilter::default(),
+                rx: sub.rx,
+            };
+        }
+
+        let (snapshot, latest_seq, dedup) = self
+            .build_snapshot_consistent(&sub.scope, sub.latest_seq)
+            .await;
+        PreparedSubscription {
+            scope: sub.scope,
+            latest_seq,
+            replay_events: Vec::new(),
+            snapshot: Some(snapshot),
+            dedup,
+            rx: sub.rx,
+        }
+    }
+
+    /// Build a fresh consistent snapshot + live receiver after a broadcast lag (`PR-05`).
+    pub(crate) async fn catch_up_snapshot(self: &Arc<Self>, scope: &EventScope) -> PreparedCatchUp {
+        self.flush_scope_events(scope).await;
+        let sub = self.events.subscribe(scope.clone(), None);
+        let (snapshot, latest_seq, dedup) =
+            self.build_snapshot_consistent(scope, sub.latest_seq).await;
+        PreparedCatchUp {
+            latest_seq,
+            snapshot,
+            dedup,
+            rx: sub.rx,
+        }
+    }
+
     /// Build a full catch-up state snapshot for `scope` when a reconnecting subscriber falls
     /// behind the replay ring (`PR-05`).
     pub async fn build_snapshot(self: &Arc<Self>, scope: &EventScope) -> Value {
+        let sub_seq = self.events.latest_seq();
+        self.build_snapshot_consistent(scope, sub_seq).await.0
+    }
+
+    async fn build_snapshot_consistent(
+        self: &Arc<Self>,
+        scope: &EventScope,
+        sub_seq: u64,
+    ) -> (Value, u64, SnapshotDedupFilter) {
         match scope {
             EventScope::Session(session_id) => match self.ensure_session_loaded(session_id).await {
                 Ok(record) => {
-                    let summary = record.summary();
-                    let (entries, active_branch_ids) = if let Ok(agent) = record.agent.try_lock() {
-                        let all = collect_tree_entries(agent.tree());
-                        let branch = agent
+                    if let Ok(agent) = record.agent.try_lock() {
+                        // Holding `agent` lock guarantees no concurrent turn commits while we flush
+                        // its event forwarder and read the exact post-snapshot `latest_seq`.
+                        self.flush_session_events(&record).await;
+                        let summary = build_summary_from_agent(&agent);
+                        let entries = collect_tree_entries(agent.tree());
+                        let active_branch_ids = agent
                             .tree()
                             .active_branch()
                             .map(|b| b.into_iter().map(|e| e.id.clone()).collect::<Vec<_>>())
                             .unwrap_or_default();
-                        (all, branch)
+                        let exact_seq = self.events.latest_seq();
+                        drop(agent);
+                        (
+                            json!({
+                                "found": true,
+                                "session": summary,
+                                "entries": entries,
+                                "active_branch_ids": active_branch_ids,
+                            }),
+                            exact_seq,
+                            SnapshotDedupFilter::default(),
+                        )
                     } else {
+                        let summary = record.summary();
                         let raw = self
                             .fs
                             .read_to_string(&summary.session_path)
                             .await
                             .unwrap_or_default();
-                        match SessionTree::from_jsonl(&raw) {
+                        let (entries, active_branch_ids) = match SessionTree::from_jsonl(&raw) {
                             Ok(tree) => {
                                 let all = collect_tree_entries(&tree);
                                 let branch = tree
@@ -681,60 +856,93 @@ impl DaemonState {
                                 (all, branch)
                             }
                             Err(_) => (Vec::new(), Vec::new()),
-                        }
-                    };
-                    json!({
-                        "found": true,
-                        "session": summary,
-                        "entries": entries,
-                        "active_branch_ids": active_branch_ids,
-                    })
+                        };
+                        let entry_ids: HashSet<EntryId> =
+                            entries.iter().map(|e| e.id.clone()).collect();
+                        (
+                            json!({
+                                "found": true,
+                                "session": summary,
+                                "entries": entries,
+                                "active_branch_ids": active_branch_ids,
+                            }),
+                            sub_seq,
+                            SnapshotDedupFilter {
+                                entry_ids,
+                                swarm_board_seqs: BTreeMap::new(),
+                            },
+                        )
+                    }
                 }
-                Err(_) => json!({
-                    "found": false,
-                    "session_id": session_id,
-                }),
+                Err(_) => (
+                    json!({
+                        "found": false,
+                        "session_id": session_id,
+                    }),
+                    self.events.latest_seq(),
+                    SnapshotDedupFilter::default(),
+                ),
             },
             EventScope::Swarm(swarm_id) => {
                 let swarm_opt = self.swarms.lock().await.get(swarm_id).cloned();
                 match swarm_opt {
                     Some(swarm_arc) => {
                         let swarm = swarm_arc.lock().await;
-                        json!({
+                        self.flush_swarm_events(swarm_id).await;
+                        let payload = json!({
                             "found": true,
                             "roster": swarm.roster(),
                             "last_board_seq": swarm.last_board_seq(),
                             "board": swarm.board_tail(0),
-                        })
+                        });
+                        let exact_seq = self.events.latest_seq();
+                        drop(swarm);
+                        (payload, exact_seq, SnapshotDedupFilter::default())
                     }
-                    None => json!({
-                        "found": false,
-                        "swarm_id": swarm_id,
-                    }),
+                    None => (
+                        json!({
+                            "found": false,
+                            "swarm_id": swarm_id,
+                        }),
+                        self.events.latest_seq(),
+                        SnapshotDedupFilter::default(),
+                    ),
                 }
             }
             EventScope::Global => {
+                self.flush_scope_events(&EventScope::Global).await;
                 let sessions = self
                     .collect_session_summaries(None)
                     .await
                     .unwrap_or_default();
+                let mut swarm_board_seqs = BTreeMap::new();
                 let swarms: Vec<SwarmRoster> = {
                     let arcs: Vec<Arc<AsyncMutex<SwarmManager>>> =
                         self.swarms.lock().await.values().cloned().collect();
                     let mut out = Vec::with_capacity(arcs.len());
                     for swarm_arc in arcs {
-                        out.push(swarm_arc.lock().await.roster().clone());
+                        let swarm = swarm_arc.lock().await;
+                        swarm_board_seqs.insert(swarm.swarm_id().clone(), swarm.last_board_seq());
+                        out.push(swarm.roster().clone());
                     }
                     out
                 };
                 let tasks = self.list_all_tasks(None).await;
                 let schedules = self.scheduler.lock().await.list(None);
-                json!({
-                    "sessions": sessions,
-                    "swarms": swarms,
-                    "tasks": tasks,
-                    "schedules": schedules,
-                })
+                self.flush_scope_events(&EventScope::Global).await;
+                (
+                    json!({
+                        "sessions": sessions,
+                        "swarms": swarms,
+                        "tasks": tasks,
+                        "schedules": schedules,
+                    }),
+                    sub_seq,
+                    SnapshotDedupFilter {
+                        entry_ids: HashSet::new(),
+                        swarm_board_seqs,
+                    },
+                )
             }
         }
     }
@@ -843,6 +1051,12 @@ impl DaemonState {
                 "workspace_path must not be empty",
             ));
         }
+        if let Some(ref sid) = params.session_id {
+            validate_id_slug("session_id", sid.as_str())?;
+        }
+        if let Some(ref swid) = params.swarm_id {
+            validate_id_slug("swarm_id", swid.as_str())?;
+        }
 
         let norm_ws = normalize_posix_path(&params.workspace_path);
         let project_key = project_key_for_workspace(&norm_ws);
@@ -850,6 +1064,7 @@ impl DaemonState {
             .session_id
             .unwrap_or_else(|| SessionId::from(self.rng.next_id("sess")));
 
+        let _load_guard = self.session_load_lock.lock().await;
         if self.sessions.lock().await.contains_key(&session_id) {
             return Err(RpcError::new(
                 error_codes::INVALID_STATE,
@@ -918,6 +1133,7 @@ impl DaemonState {
 
     async fn rpc_session_open(self: &Arc<Self>, params: Value) -> Result<Value, RpcError> {
         let params: SessionIdParams = parse_params(params)?;
+        validate_id_slug("session_id", params.session_id.as_str())?;
         let record = self
             .ensure_session_loaded(&params.session_id)
             .await
@@ -950,10 +1166,20 @@ impl DaemonState {
 
     async fn rpc_session_prompt(self: &Arc<Self>, params: Value) -> Result<Value, RpcError> {
         let params: SessionPromptParams = parse_params(params)?;
+        validate_id_slug("session_id", params.session_id.as_str())?;
         if params.text.trim().is_empty() {
             return Err(RpcError::new(
                 RpcError::INVALID_PARAMS,
                 "prompt text must not be empty",
+            ));
+        }
+        if self.is_session_killed(&params.session_id) {
+            return Err(RpcError::new(
+                error_codes::INVALID_STATE,
+                format!(
+                    "session '{}' belongs to a killed worker and cannot accept prompts",
+                    params.session_id
+                ),
             ));
         }
         let record = self
@@ -1027,27 +1253,38 @@ impl DaemonState {
 
     async fn rpc_session_cancel(self: &Arc<Self>, params: Value) -> Result<Value, RpcError> {
         let params: SessionCancelParams = parse_params(params)?;
+        validate_id_slug("session_id", params.session_id.as_str())?;
         let record = self
             .ensure_session_loaded(&params.session_id)
             .await
             .map_err(map_core_err)?;
 
-        let is_running = record
-            .dispatch
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .running;
+        // Arm `control.request_cancel` ONLY while a turn is genuinely executing (`in_turn == true`)
+        // under the dispatch lock so an unconsumed cancel can never poison a future prompt.
+        let armed_in_turn = {
+            let mut dispatch = record
+                .dispatch
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if dispatch.in_turn {
+                record.control().request_cancel(params.reason.clone());
+                dispatch.pending_cancel_reason = params.reason.clone();
+                true
+            } else {
+                false
+            }
+        };
 
-        record.control.request_cancel(params.reason.clone());
         let killed_fg = self
             .process
             .cancel_foreground(&params.session_id)
             .await
             .map_err(map_core_err)?;
 
-        if !is_running {
+        if !armed_in_turn {
             let mut agent = record.agent.lock().await;
             agent.cancel(params.reason).await.map_err(map_core_err)?;
+            self.flush_session_events(&record).await;
         }
 
         Ok(json!({
@@ -1059,6 +1296,7 @@ impl DaemonState {
 
     async fn rpc_session_tree(self: &Arc<Self>, params: Value) -> Result<Value, RpcError> {
         let params: SessionIdParams = parse_params(params)?;
+        validate_id_slug("session_id", params.session_id.as_str())?;
         let record = self
             .ensure_session_loaded(&params.session_id)
             .await
@@ -1104,6 +1342,7 @@ impl DaemonState {
 
     async fn rpc_session_switch_branch(self: &Arc<Self>, params: Value) -> Result<Value, RpcError> {
         let params: SessionSwitchBranchParams = parse_params(params)?;
+        validate_id_slug("session_id", params.session_id.as_str())?;
         let record = self
             .ensure_session_loaded(&params.session_id)
             .await
@@ -1116,6 +1355,7 @@ impl DaemonState {
             .map_err(map_core_err)?;
         let new_head = agent.tree().head_id().cloned();
         let active_model = agent.model_config().clone();
+        self.flush_session_events(&record).await;
         drop(agent);
 
         {
@@ -1136,6 +1376,7 @@ impl DaemonState {
 
     async fn rpc_session_compact(self: &Arc<Self>, params: Value) -> Result<Value, RpcError> {
         let params: SessionCompactParams = parse_params(params)?;
+        validate_id_slug("session_id", params.session_id.as_str())?;
         let record = self
             .ensure_session_loaded(&params.session_id)
             .await
@@ -1146,6 +1387,7 @@ impl DaemonState {
             .compact(params.focus.as_deref())
             .await
             .map_err(map_core_err)?;
+        self.flush_session_events(&record).await;
         Ok(json!({
             "session_id": params.session_id,
             "entry": entry,
@@ -1154,6 +1396,7 @@ impl DaemonState {
 
     async fn rpc_session_set_model(self: &Arc<Self>, params: Value) -> Result<Value, RpcError> {
         let params: SessionSetModelParams = parse_params(params)?;
+        validate_id_slug("session_id", params.session_id.as_str())?;
         let model = params.model.into_config();
         if model.model.trim().is_empty() {
             return Err(RpcError::new(
@@ -1169,6 +1412,7 @@ impl DaemonState {
 
         let mut agent = record.agent.lock().await;
         let entry = agent.set_model(model.clone()).await.map_err(map_core_err)?;
+        self.flush_session_events(&record).await;
         drop(agent);
 
         {
@@ -1232,6 +1476,7 @@ impl DaemonState {
 
     async fn rpc_schedule_create(&self, params: Value) -> Result<Value, RpcError> {
         let params: ScheduleCreateParams = parse_params(params)?;
+        validate_id_slug("session_id", params.session_id.as_str())?;
         let info = {
             let mut sched = self.scheduler.lock().await;
             let info = match params.kind.as_str() {
@@ -1332,6 +1577,9 @@ impl DaemonState {
                 "swarm base_repo_path must not be empty",
             ));
         }
+        if let Some(ref swid) = params.swarm_id {
+            validate_id_slug("swarm_id", swid.as_str())?;
+        }
 
         let swarm_id = params
             .swarm_id
@@ -1402,6 +1650,7 @@ impl DaemonState {
                 .map_err(map_core_err)?;
         }
 
+        self.flush_swarm_events(&swarm_id).await;
         Ok(json!({ "roster": roster }))
     }
 
@@ -1418,6 +1667,7 @@ impl DaemonState {
 
     async fn rpc_swarm_status(&self, params: Value) -> Result<Value, RpcError> {
         let params: SwarmIdParams = parse_params(params)?;
+        validate_id_slug("swarm_id", params.swarm_id.as_str())?;
         let swarm_arc = self.get_swarm(&params.swarm_id).await?;
         let swarm = swarm_arc.lock().await;
         Ok(json!({
@@ -1428,6 +1678,7 @@ impl DaemonState {
 
     async fn rpc_swarm_add(self: &Arc<Self>, params: Value) -> Result<Value, RpcError> {
         let params: SwarmAddParams = parse_params(params)?;
+        validate_id_slug("swarm_id", params.swarm_id.as_str())?;
         let swarm_arc = self.get_swarm(&params.swarm_id).await?;
 
         let requester = params
@@ -1436,7 +1687,7 @@ impl DaemonState {
         let brief = params.brief.unwrap_or_default();
         let start = params.start.unwrap_or(true);
 
-        let (spawned, session_paths) = {
+        let (spawned, session_paths, wakeup_guards) = {
             let mut swarm = swarm_arc.lock().await;
             let members = swarm
                 .add_worker(AddWorkerRequest {
@@ -1450,9 +1701,13 @@ impl DaemonState {
                 })
                 .await
                 .map_err(map_core_err)?;
+            let mut guards = Vec::new();
             let paths: Vec<(String, String, String)> = members
                 .iter()
                 .map(|m| {
+                    if start && !brief.trim().is_empty() {
+                        guards.push(self.begin_session_wakeup(&m.session_id));
+                    }
                     (
                         m.name.clone(),
                         m.workspace_path.clone(),
@@ -1460,7 +1715,7 @@ impl DaemonState {
                     )
                 })
                 .collect();
-            (members, paths)
+            (members, paths, guards)
         };
 
         for (name, workspace_path, session_path) in session_paths {
@@ -1472,13 +1727,16 @@ impl DaemonState {
                 self.enqueue_session_work(record, PendingSessionWork::RunExistingHead, false);
             }
         }
+        drop(wakeup_guards);
 
+        self.flush_swarm_events(&params.swarm_id).await;
         self.sync_swarm_stall_status(&params.swarm_id).await;
         Ok(json!({ "members": spawned }))
     }
 
     async fn rpc_swarm_model(self: &Arc<Self>, params: Value) -> Result<Value, RpcError> {
         let params: SwarmModelParams = parse_params(params)?;
+        validate_id_slug("swarm_id", params.swarm_id.as_str())?;
         let model = params.model.into_config();
         if model.model.trim().is_empty() {
             return Err(RpcError::new(
@@ -1492,61 +1750,317 @@ impl DaemonState {
             .requester
             .unwrap_or_else(|| epsilon_core::COORDINATOR_NAME.to_owned());
 
+        // Resolve target member's session_id so we can serialize cleanly with any loaded AgentLoop
+        // and write exactly ONE canonical `ModelChange` entry to JSONL without sibling forks.
+        let target_session_id = {
+            let swarm = swarm_arc.lock().await;
+            swarm.member(&params.member).map(|m| m.session_id.clone())
+        };
+
+        let existing_record = match target_session_id {
+            Some(ref sid) => {
+                if let Some(rec) = self.sessions.lock().await.get(sid).cloned() {
+                    Some(rec)
+                } else {
+                    // Hold `session_load_lock` so no concurrent RPC can load this session while
+                    // `SwarmManager::set_member_model` updates its JSONL on disk.
+                    let _load_guard = self.session_load_lock.lock().await;
+                    if let Some(rec) = self.sessions.lock().await.get(sid).cloned() {
+                        Some(rec)
+                    } else {
+                        let updated = {
+                            let mut swarm = swarm_arc.lock().await;
+                            swarm
+                                .set_member_model(&requester, &params.member, model.clone())
+                                .await
+                                .map_err(map_core_err)?
+                        };
+                        drop(_load_guard);
+                        self.flush_swarm_events(&params.swarm_id).await;
+                        return Ok(json!({ "member": updated }));
+                    }
+                }
+            }
+            None => {
+                // Unknown member: let `set_member_model` fail closed with canonical NotFound error.
+                let updated = {
+                    let mut swarm = swarm_arc.lock().await;
+                    swarm
+                        .set_member_model(&requester, &params.member, model.clone())
+                        .await
+                        .map_err(map_core_err)?
+                };
+                self.flush_swarm_events(&params.swarm_id).await;
+                return Ok(json!({ "member": updated }));
+            }
+        };
+
+        let record = existing_record.expect("resolved existing session record");
+        // Acquire `record.agent` BEFORE `swarm_arc` (consistent lock hierarchy) to guarantee no
+        // active turn or concurrent JSONL write can race with `SwarmManager::set_member_model`.
+        let mut agent = record.agent.lock().await;
         let updated = {
             let mut swarm = swarm_arc.lock().await;
             swarm
-                .set_member_model(&requester, &params.member, model.clone())
+                .set_member_model(&requester, &params.member, model)
                 .await
                 .map_err(map_core_err)?
         };
 
-        // Sync in-memory session snapshot/agent if currently loaded.
-        let existing_record = self.sessions.lock().await.get(&updated.session_id).cloned();
-        if let Some(record) = existing_record {
-            if let Ok(mut agent) = record.agent.try_lock() {
-                let _ = agent.set_model(model.clone()).await;
-            }
+        // Reload the `AgentLoop` cleanly from disk so in-memory `tree` and `model_config` match
+        // `roster.json` and the single `ModelChange` written by `SwarmManager::set_member_model`.
+        let mut reloaded = AgentLoop::load(self.agent_deps(), agent.config().clone())
+            .await
+            .map_err(map_core_err)?;
+        reloaded.set_event_sink(Some(record.event_tx.clone()));
+        let new_summary = build_summary_from_agent(&reloaded);
+        let new_head_entry = reloaded
+            .tree()
+            .head_id()
+            .and_then(|id| reloaded.tree().get(id))
+            .cloned();
+        {
+            let _dispatch = record
+                .dispatch
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            record.set_control(reloaded.control_handle());
+        }
+        *agent = reloaded;
+        self.flush_session_events(&record).await;
+        {
             let mut snap = record
                 .snapshot
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            snap.summary.model = model;
+            snap.summary = new_summary;
         }
+        if let Some(entry) = new_head_entry {
+            self.events.publish(
+                EventScope::Session(updated.session_id.clone()),
+                DaemonEvent::SessionEntryAppended {
+                    session_id: updated.session_id.clone(),
+                    entry,
+                },
+            );
+        }
+        drop(agent);
 
+        self.flush_swarm_events(&params.swarm_id).await;
         Ok(json!({ "member": updated }))
     }
 
     async fn rpc_swarm_kill(self: &Arc<Self>, params: Value) -> Result<Value, RpcError> {
         let params: SwarmKillParams = parse_params(params)?;
+        validate_id_slug("swarm_id", params.swarm_id.as_str())?;
         let swarm_arc = self.get_swarm(&params.swarm_id).await?;
         let requester = params
             .requester
             .unwrap_or_else(|| epsilon_core::COORDINATOR_NAME.to_owned());
         let force = params.force.unwrap_or(false);
 
-        // Enforce PR-09 dirty worktree guard and helper ownership BEFORE killing session.
-        let killed = {
-            let mut swarm = swarm_arc.lock().await;
-            swarm
-                .kill_worker(&requester, &params.member, force)
-                .await
-                .map_err(map_core_err)?
+        // 1. Validate member existence, non-coordinator, non-killed, and helper ownership BEFORE
+        //    disturbing any running turn or workspace.
+        let (target_session_id, isolated_handle) = {
+            let swarm = swarm_arc.lock().await;
+            if params.member == epsilon_core::COORDINATOR_NAME {
+                return Err(map_core_err(CoreError::InvalidState(
+                    "cannot kill the swarm coordinator".to_owned(),
+                )));
+            }
+            let req_member = swarm.member(&requester).ok_or_else(|| {
+                map_core_err(CoreError::NotFound(format!("swarm member '{requester}'")))
+            })?;
+            if req_member.state == MemberState::Killed {
+                return Err(map_core_err(CoreError::InvalidState(format!(
+                    "killed member '{requester}' cannot kill other workers"
+                ))));
+            }
+            let target_member = swarm.member(&params.member).ok_or_else(|| {
+                map_core_err(CoreError::NotFound(format!(
+                    "swarm member '{}'",
+                    params.member
+                )))
+            })?;
+            if target_member.state == MemberState::Killed {
+                return Err(map_core_err(CoreError::InvalidState(format!(
+                    "swarm member '{}' is already killed",
+                    params.member
+                ))));
+            }
+            if requester != epsilon_core::COORDINATOR_NAME
+                && target_member.spawned_by.as_deref() != Some(requester.as_str())
+            {
+                return Err(map_core_err(CoreError::InvalidState(format!(
+                    "worker '{requester}' may only kill helpers it added (not '{}')",
+                    params.member
+                ))));
+            }
+            let handle = if target_member.workspace_mode != WorkspaceMode::Inherit {
+                Some(
+                    swarm
+                        .workspace_handle(&params.member)
+                        .cloned()
+                        .unwrap_or_else(|| WorkspaceHandle {
+                            name: params.member.clone(),
+                            path: target_member.workspace_path.clone(),
+                            branch: target_member.branch.clone(),
+                            mode: target_member.workspace_mode,
+                            backend: self.workspace.name().to_owned(),
+                        }),
+                )
+            } else {
+                None
+            };
+            (target_member.session_id.clone(), handle)
         };
 
-        let killed_record = self.sessions.lock().await.get(&killed.session_id).cloned();
-        if let Some(record) = killed_record {
-            record
-                .control
-                .request_cancel(Some(format!("worker '{}' killed", params.member)));
-            let _ = self.process.cancel_foreground(&killed.session_id).await;
+        // 2. Fast-fail on an already-dirty worktree when `!force` so uncommitted changes and any
+        //    live worker session remain completely untouched.
+        if !force && let Some(ref handle) = isolated_handle {
+            let dirty = self
+                .workspace
+                .is_dirty(handle)
+                .await
+                .map_err(map_core_err)?;
+            if dirty.has_uncommitted_work() {
+                return Err(map_core_err(CoreError::DirtyWorkspace {
+                    path: handle.path.clone(),
+                    reason: format!(
+                        "{} uncommitted file(s), {} unmerged commit(s)",
+                        dirty.uncommitted_files.len(),
+                        dirty.unmerged_commits
+                    ),
+                }));
+            }
         }
 
+        // 3. Stop the worker cleanly BEFORE removing its worktree: pause new dispatch, cancel any
+        //    running foreground turn/bash, wait for `record.agent` lock to prove the turn stopped,
+        //    and kill all running background bash tasks owned by this session.
+        let existing_record = self.sessions.lock().await.get(&target_session_id).cloned();
+        let cancel_reason = format!("worker '{}' killed", params.member);
+        if let Some(ref record) = existing_record {
+            let mut dispatch = record
+                .dispatch
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            dispatch.terminating = true;
+            if dispatch.in_turn {
+                record.control().request_cancel(Some(cancel_reason.clone()));
+                dispatch.pending_cancel_reason = Some(cancel_reason.clone());
+            }
+        }
+        let _ = self.process.cancel_foreground(&target_session_id).await;
+
+        let agent_guard = if let Some(ref record) = existing_record {
+            Some(record.agent.lock().await)
+        } else {
+            None
+        };
+
+        let member_tasks = self.list_all_tasks(Some(&target_session_id)).await;
+        for task in member_tasks {
+            if task.state == TaskState::Running {
+                let _ = self.process.kill_task(&task.id).await;
+                if let Ok(updated) = self.process.task_status(&task.id).await {
+                    self.record_task(updated);
+                }
+            }
+        }
+
+        // 4. Execute `SwarmManager::kill_worker` (re-checking `is_dirty` unless `force` and
+        //    removing the worktree safely now that no process in this worker is running).
+        let kill_result = {
+            let mut swarm = swarm_arc.lock().await;
+            swarm.kill_worker(&requester, &params.member, force).await
+        };
+
+        let killed = match kill_result {
+            Ok(killed) => killed,
+            Err(err) => {
+                // Kill was refused (e.g. worker dirtied the worktree right before stopping):
+                // restore session dispatch cleanly so the worker is NOT marked permanently dead.
+                if let Some(ref record) = existing_record {
+                    let should_resume = {
+                        let mut dispatch = record
+                            .dispatch
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        dispatch.terminating = false;
+                        if !dispatch.running && !dispatch.inbox.is_empty() && !dispatch.killed {
+                            dispatch.running = true;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    drop(agent_guard);
+                    if should_resume {
+                        let state = Arc::clone(self);
+                        let rec = Arc::clone(record);
+                        tokio::spawn(async move {
+                            state.run_session_driver(rec).await;
+                        });
+                    }
+                } else {
+                    drop(agent_guard);
+                }
+                return Err(map_core_err(err));
+            }
+        };
+
+        // 5. Permanently mark this session killed so no late task-exit, scheduler trigger, or
+        //    prompt can ever revive the dead worker.
+        self.mark_session_killed(&killed.session_id);
+        if let Some(ref record) = existing_record {
+            let (drained_inbox, drained_waiters) = {
+                let mut dispatch = record
+                    .dispatch
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                dispatch.killed = true;
+                dispatch.terminating = false;
+                (
+                    std::mem::take(&mut dispatch.inbox),
+                    std::mem::take(&mut dispatch.control_waiters),
+                )
+            };
+            for item in drained_inbox {
+                fail_pending_work(item, CoreError::InvalidState(cancel_reason.clone()));
+            }
+            for tx in drained_waiters {
+                let _ = tx.send(Err(CoreError::InvalidState(cancel_reason.clone())));
+            }
+        }
+        drop(agent_guard);
+
+        // Cancel any pre-existing active schedules owned by the killed member.
+        {
+            let mut sched = self.scheduler.lock().await;
+            let active_ids: Vec<ScheduleId> = sched
+                .list(Some(&killed.session_id))
+                .into_iter()
+                .filter(|s| s.active)
+                .map(|s| s.id)
+                .collect();
+            if !active_ids.is_empty() {
+                for id in active_ids {
+                    let _ = sched.cancel(&id);
+                }
+                let path = self.config.scheduler_path.to_string_lossy().into_owned();
+                let _ = sched.save(self.fs.as_ref(), &path).await;
+            }
+        }
+
+        self.flush_swarm_events(&params.swarm_id).await;
         self.sync_swarm_stall_status(&params.swarm_id).await;
         Ok(json!({ "member": killed }))
     }
 
     async fn rpc_board_post(self: &Arc<Self>, params: Value) -> Result<Value, RpcError> {
         let params: BoardPostParams = parse_params(params)?;
+        validate_id_slug("swarm_id", params.swarm_id.as_str())?;
         if params.from.trim().is_empty() {
             return Err(RpcError::new(
                 RpcError::INVALID_PARAMS,
@@ -1557,14 +2071,16 @@ impl DaemonState {
         let explicit_to = params.to.unwrap_or_default();
         let urgent = params.urgent.unwrap_or(false);
 
-        let (message, wake_ups, member_meta) = {
+        let (message, wake_ups, member_meta, wakeup_guards) = {
             let mut swarm = swarm_arc.lock().await;
             let (msg, wakes) = swarm
                 .post_board(&params.from, params.body, &explicit_to, urgent)
                 .await
                 .map_err(map_core_err)?;
             let mut meta = BTreeMap::new();
+            let mut guards = Vec::with_capacity(wakes.len());
             for w in &wakes {
+                guards.push(self.begin_session_wakeup(&w.session_id));
                 if let Some(m) = swarm.member(&w.member) {
                     meta.insert(
                         w.member.clone(),
@@ -1575,11 +2091,14 @@ impl DaemonState {
                     );
                 }
             }
-            (msg, wakes, meta)
+            (msg, wakes, meta, guards)
         };
 
         // Deliver reactive wake-ups to every addressed member.
         for delivery in &wake_ups {
+            if self.is_session_killed(&delivery.session_id) {
+                continue;
+            }
             {
                 let mut sched = self.scheduler.lock().await;
                 let cancelled = sched.notify_message(&delivery.session_id, &params.from);
@@ -1641,7 +2160,9 @@ impl DaemonState {
                 delivery.delivery_mode == WakeUpMode::QueueSteer,
             );
         }
+        drop(wakeup_guards);
 
+        self.flush_swarm_events(&params.swarm_id).await;
         self.sync_swarm_stall_status(&params.swarm_id).await;
         Ok(json!({
             "message": message,
@@ -1651,6 +2172,7 @@ impl DaemonState {
 
     async fn rpc_board_tail(&self, params: Value) -> Result<Value, RpcError> {
         let params: BoardTailParams = parse_params(params)?;
+        validate_id_slug("swarm_id", params.swarm_id.as_str())?;
         let swarm_arc = self.get_swarm(&params.swarm_id).await?;
         let swarm = swarm_arc.lock().await;
         let since_seq = params.since_seq.unwrap_or(0);
@@ -1813,30 +2335,45 @@ impl DaemonState {
 
     async fn register_agent_loop(self: &Arc<Self>, mut agent: AgentLoop) -> Arc<SessionRecord> {
         let session_id = agent.session_id().clone();
+        // Fast check + atomic `entry()` insertion so two concurrent callers can NEVER overwrite
+        // an existing live `AgentLoop` or spawn duplicate event forwarders.
+        let mut sessions = self.sessions.lock().await;
+        if let Some(existing) = sessions.get(&session_id) {
+            return Arc::clone(existing);
+        }
+
         let control = agent.control_handle();
         let summary = build_summary_from_agent(&agent);
         let swarm_id = summary.swarm_id.clone();
         let agent_name = summary.agent_name.clone();
 
         let (ev_tx, mut ev_rx) = futures::channel::mpsc::unbounded::<DaemonEvent>();
-        agent.set_event_sink(Some(ev_tx));
+        let (flush_tx, mut flush_rx) = mpsc::unbounded_channel::<oneshot::Sender<()>>();
+        agent.set_event_sink(Some(ev_tx.clone()));
+
+        let mut dispatch_state = DispatchState::default();
+        if self.is_session_killed(&session_id) {
+            dispatch_state.killed = true;
+        }
 
         let record = Arc::new(SessionRecord {
             session_id: session_id.clone(),
             swarm_id,
             agent_name,
-            control,
-            dispatch: StdMutex::new(DispatchState::default()),
+            control: StdMutex::new(control),
+            event_tx: ev_tx,
+            flush_events_tx: flush_tx,
+            dispatch: StdMutex::new(dispatch_state),
             snapshot: StdMutex::new(SessionSnapshot { summary }),
             agent: AsyncMutex::new(agent),
         });
 
-        // Spawn event forwarder updating snapshot/tasks and publishing to EventHub.
+        // Spawn flushable event forwarder updating snapshot/tasks and publishing to EventHub.
         let state = Arc::clone(self);
         let rec_weak = Arc::downgrade(&record);
         let sid_clone = session_id.clone();
         tokio::spawn(async move {
-            while let Some(event) = ev_rx.next().await {
+            let apply_event = |event: DaemonEvent| {
                 if let Some(rec) = rec_weak.upgrade() {
                     let mut snap = rec
                         .snapshot
@@ -1879,28 +2416,178 @@ impl DaemonState {
                 state
                     .events
                     .publish(EventScope::Session(sid_clone.clone()), event);
+            };
+
+            loop {
+                tokio::select! {
+                    biased;
+                    maybe_event = ev_rx.next() => {
+                        match maybe_event {
+                            Some(event) => apply_event(event),
+                            None => break,
+                        }
+                    }
+                    maybe_ack = flush_rx.recv() => {
+                        while let Ok(event) = ev_rx.try_recv() {
+                            apply_event(event);
+                        }
+                        if let Some(ack) = maybe_ack {
+                            let _ = ack.send(());
+                        }
+                    }
+                }
             }
         });
 
-        self.sessions
-            .lock()
-            .await
-            .insert(session_id, Arc::clone(&record));
+        sessions.insert(session_id, Arc::clone(&record));
         record
     }
 
     fn wire_swarm_events(self: &Arc<Self>, manager: &mut SwarmManager, swarm_id: SwarmId) {
         let (ev_tx, mut ev_rx) = futures::channel::mpsc::unbounded::<DaemonEvent>();
+        let (flush_tx, mut flush_rx) = mpsc::unbounded_channel::<oneshot::Sender<()>>();
         manager.set_event_sink(Some(ev_tx));
+        {
+            let mut flushers = self
+                .swarm_event_flushers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            flushers.insert(swarm_id.clone(), flush_tx);
+        }
         let events = Arc::clone(&self.events);
         tokio::spawn(async move {
-            while let Some(event) = ev_rx.next().await {
-                events.publish(EventScope::Swarm(swarm_id.clone()), event);
+            loop {
+                tokio::select! {
+                    biased;
+                    maybe_event = ev_rx.next() => {
+                        match maybe_event {
+                            Some(event) => {
+                                events.publish(EventScope::Swarm(swarm_id.clone()), event);
+                            }
+                            None => break,
+                        }
+                    }
+                    maybe_ack = flush_rx.recv() => {
+                        while let Ok(event) = ev_rx.try_recv() {
+                            events.publish(EventScope::Swarm(swarm_id.clone()), event);
+                        }
+                        if let Some(ack) = maybe_ack {
+                            let _ = ack.send(());
+                        }
+                    }
+                }
             }
         });
     }
 
+    async fn flush_session_events(&self, record: &SessionRecord) {
+        let (tx, rx) = oneshot::channel();
+        if record.flush_events_tx.send(tx).is_ok() {
+            let _ = rx.await;
+        }
+    }
+
+    async fn flush_swarm_events(&self, swarm_id: &SwarmId) {
+        let flusher = {
+            let guard = self
+                .swarm_event_flushers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.get(swarm_id).cloned()
+        };
+        if let Some(tx_chan) = flusher {
+            let (tx, rx) = oneshot::channel();
+            if tx_chan.send(tx).is_ok() {
+                let _ = rx.await;
+            }
+        }
+    }
+
+    async fn flush_scope_events(&self, scope: &EventScope) {
+        match scope {
+            EventScope::Session(sid) => {
+                let rec = self.sessions.lock().await.get(sid).cloned();
+                if let Some(record) = rec {
+                    self.flush_session_events(&record).await;
+                }
+            }
+            EventScope::Swarm(swid) => {
+                self.flush_swarm_events(swid).await;
+            }
+            EventScope::Global => {
+                let recs: Vec<Arc<SessionRecord>> =
+                    self.sessions.lock().await.values().cloned().collect();
+                for rec in recs {
+                    self.flush_session_events(&rec).await;
+                }
+                let swarm_ids: Vec<SwarmId> = self.swarms.lock().await.keys().cloned().collect();
+                for swid in swarm_ids {
+                    self.flush_swarm_events(&swid).await;
+                }
+            }
+        }
+    }
+
+    fn mark_session_killed(&self, session_id: &SessionId) {
+        self.killed_sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(session_id.clone());
+    }
+
+    fn is_session_killed(&self, session_id: &SessionId) -> bool {
+        self.killed_sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(session_id)
+    }
+
+    fn begin_session_wakeup(self: &Arc<Self>, session_id: &SessionId) -> WakeupGuard {
+        let mut map = self
+            .waking_sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *map.entry(session_id.clone()).or_insert(0) += 1;
+        WakeupGuard {
+            state: Arc::clone(self),
+            session_id: session_id.clone(),
+        }
+    }
+
+    fn end_session_wakeup(&self, session_id: &SessionId) {
+        let mut map = self
+            .waking_sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(count) = map.get_mut(session_id) {
+            if *count <= 1 {
+                map.remove(session_id);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+
+    fn is_session_waking(&self, session_id: &SessionId) -> bool {
+        self.waking_sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains_key(session_id)
+    }
+
     async fn load_swarm_member_session(
+        self: &Arc<Self>,
+        swarm_id: &SwarmId,
+        member_name: &str,
+        workspace_path: &str,
+        session_path: &str,
+    ) -> CoreResult<Arc<SessionRecord>> {
+        let _load_guard = self.session_load_lock.lock().await;
+        self.load_swarm_member_session_unlocked(swarm_id, member_name, workspace_path, session_path)
+            .await
+    }
+
+    async fn load_swarm_member_session_unlocked(
         self: &Arc<Self>,
         swarm_id: &SwarmId,
         member_name: &str,
@@ -1937,6 +2624,13 @@ impl DaemonState {
             return Ok(record);
         }
 
+        // Serialize loading of unloaded sessions so concurrent RPCs never create split-brain
+        // `AgentLoop` instances over the same JSONL file.
+        let _load_guard = self.session_load_lock.lock().await;
+        if let Some(record) = self.sessions.lock().await.get(session_id).cloned() {
+            return Ok(record);
+        }
+
         // Check persisted solo sessions under `sessions_dir/<project_key>/<session_id>.jsonl`.
         let sessions_root = self.config.sessions_dir.to_string_lossy().into_owned();
         if self.fs.exists(&sessions_root).await? {
@@ -1947,7 +2641,7 @@ impl DaemonState {
                     &format!("{}.jsonl", sanitize_id_component(session_id.as_str())),
                 );
                 if self.fs.exists(&candidate).await? {
-                    return self.load_solo_session_from_disk(&candidate).await;
+                    return self.load_solo_session_from_disk_unlocked(&candidate).await;
                 }
             }
         }
@@ -1973,7 +2667,7 @@ impl DaemonState {
             };
             if let Some((swid, name, ws_path, sess_path)) = found {
                 return self
-                    .load_swarm_member_session(&swid, &name, &ws_path, &sess_path)
+                    .load_swarm_member_session_unlocked(&swid, &name, &ws_path, &sess_path)
                     .await;
             }
         }
@@ -1981,7 +2675,7 @@ impl DaemonState {
         Err(CoreError::NotFound(format!("session '{session_id}'")))
     }
 
-    async fn load_solo_session_from_disk(
+    async fn load_solo_session_from_disk_unlocked(
         self: &Arc<Self>,
         session_path: &str,
     ) -> CoreResult<Arc<SessionRecord>> {
@@ -2098,7 +2792,8 @@ impl DaemonState {
     }
 
     /// Enqueue work onto a session's deterministic runner. Returns `true` if a turn was already
-    /// actively running (so urgent steer / follow-up was injected directly into `AgentControlHandle`).
+    /// actively running (urgent steers interrupt mid-turn via `AgentControlHandle`; follow-ups
+    /// and non-urgent work queue in `dispatch.inbox` with honest `done_tx` completion semantics).
     fn enqueue_session_work(
         self: &Arc<Self>,
         record: Arc<SessionRecord>,
@@ -2110,43 +2805,81 @@ impl DaemonState {
                 .dispatch
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if dispatch.killed || self.is_session_killed(&record.session_id) {
+                dispatch.killed = true;
+                fail_pending_work(
+                    work,
+                    CoreError::InvalidState(format!(
+                        "session '{}' is killed and cannot run new turns",
+                        record.session_id
+                    )),
+                );
+                return false;
+            }
             if dispatch.running {
                 match work {
+                    PendingSessionWork::Prompt {
+                        text,
+                        mode: PromptMode::Steer,
+                        done_tx,
+                    } => {
+                        if dispatch.in_turn {
+                            record.control().enqueue_steer(text);
+                            if let Some(tx) = done_tx {
+                                dispatch.control_waiters.push(tx);
+                            }
+                        } else {
+                            dispatch.inbox.push_front(PendingSessionWork::Prompt {
+                                text,
+                                mode: PromptMode::Steer,
+                                done_tx,
+                            });
+                        }
+                    }
                     PendingSessionWork::Prompt {
                         text,
                         mode,
                         done_tx,
                     } => {
-                        if mode == PromptMode::Steer {
-                            record.control.enqueue_steer(text);
-                        } else {
-                            record.control.enqueue_follow_up(text);
-                        }
-                        if let Some(tx) = done_tx {
-                            // Caller asked to wait while a turn was already running; notify with
-                            // an immediate accepted/queued summary once active turn settles via inbox?
-                            // Put a lightweight waiter or resolve cleanly: for `wait: true` on an
-                            // active turn, enqueue a waiter only if idle; here let's resolve with
-                            // InvalidState if wait+concurrent, or better: queue work if wait=true.
-                            let _ = tx.send(Ok(TurnRunSummary::default()));
-                        }
+                        // Queue non-urgent prompts (`Normal` / `FollowUp`) onto `dispatch.inbox` so
+                        // they execute right after the active turn settles to `Idle` AND `done_tx`
+                        // receives the real `TurnRunSummary`!
+                        dispatch.inbox.push_back(PendingSessionWork::Prompt {
+                            text,
+                            mode,
+                            done_tx,
+                        });
                     }
                     PendingSessionWork::Notice { notice, done_tx } => {
-                        record.control.enqueue_system_notice(notice, urgent);
-                        if let Some(tx) = done_tx {
-                            let _ = tx.send(Ok(TurnRunSummary::default()));
+                        if urgent && dispatch.in_turn {
+                            record.control().enqueue_system_notice(notice, true);
+                            if let Some(tx) = done_tx {
+                                dispatch.control_waiters.push(tx);
+                            }
+                        } else if urgent {
+                            dispatch
+                                .inbox
+                                .push_front(PendingSessionWork::Notice { notice, done_tx });
+                        } else {
+                            dispatch
+                                .inbox
+                                .push_back(PendingSessionWork::Notice { notice, done_tx });
                         }
                     }
                     PendingSessionWork::TaskCompleted(task) => {
-                        // Queue into inbox so `deliver_task_completed` runs cleanly right after
-                        // the current turn finishes (or immediately if idle).
                         dispatch
                             .inbox
                             .push_back(PendingSessionWork::TaskCompleted(task));
                     }
-                    PendingSessionWork::RunExistingHead => {}
+                    PendingSessionWork::RunExistingHead | PendingSessionWork::ConsumeCancel => {}
                 }
                 return true;
+            } else if dispatch.terminating {
+                // Hold work in inbox while `rpc_swarm_kill` is stopping the worker: if kill is
+                // refused on `DirtyWorkspace`, `rpc_swarm_kill` resumes the driver; if kill
+                // succeeds, `rpc_swarm_kill` drains and fails pending items cleanly.
+                dispatch.inbox.push_back(work);
+                return false;
             } else {
                 dispatch.running = true;
                 dispatch.inbox.push_back(work);
@@ -2170,79 +2903,211 @@ impl DaemonState {
                     .dispatch
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if dispatch.terminating || dispatch.killed {
+                    dispatch.running = false;
+                    break;
+                }
                 match dispatch.inbox.pop_front() {
                     Some(item) => item,
                     None => {
-                        dispatch.running = false;
-                        break;
+                        let ctrl = record.control();
+                        if ctrl.has_pending_steer() || ctrl.has_pending_follow_up() {
+                            PendingSessionWork::RunExistingHead
+                        } else if ctrl.is_cancel_requested() {
+                            PendingSessionWork::ConsumeCancel
+                        } else {
+                            dispatch.running = false;
+                            break;
+                        }
                     }
                 }
             };
 
-            let (result, done_tx) = {
-                let mut agent = record.agent.lock().await;
-                match next_work {
-                    PendingSessionWork::Prompt {
-                        text,
-                        mode,
-                        done_tx,
-                    } => (agent.submit_prompt(text, mode).await, done_tx),
-                    PendingSessionWork::Notice { notice, done_tx } => {
-                        let res = match agent
-                            .deliver_system_notice(
-                                notice.kind,
-                                notice.source,
-                                notice.body,
-                                notice.metadata,
-                            )
-                            .await
-                        {
-                            Ok(_) => agent.run_pending().await,
-                            Err(err) => Err(err),
-                        };
-                        (res, done_tx)
-                    }
-                    PendingSessionWork::TaskCompleted(task) => {
-                        let res = match agent.deliver_task_completed(&task).await {
-                            Ok(_) => agent.run_pending().await,
-                            Err(err) => Err(err),
-                        };
-                        (res, None)
-                    }
-                    PendingSessionWork::RunExistingHead => (agent.run_pending().await, None),
+            let mut agent = record.agent.lock().await;
+
+            {
+                let mut dispatch = record
+                    .dispatch
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if dispatch.killed {
+                    dispatch.running = false;
+                    fail_pending_work(
+                        next_work,
+                        CoreError::InvalidState(format!(
+                            "session '{}' was killed",
+                            record.session_id
+                        )),
+                    );
+                    break;
                 }
+                dispatch.in_turn = true;
+            }
+
+            let (mut result, done_tx) = match next_work {
+                PendingSessionWork::Prompt {
+                    text,
+                    mode,
+                    done_tx,
+                } => (agent.submit_prompt(text, mode).await, done_tx),
+                PendingSessionWork::Notice { notice, done_tx } => {
+                    let res = match agent
+                        .deliver_system_notice(
+                            notice.kind,
+                            notice.source,
+                            notice.body,
+                            notice.metadata,
+                        )
+                        .await
+                    {
+                        Ok(_) => agent.run_pending().await,
+                        Err(err) => Err(err),
+                    };
+                    (res, done_tx)
+                }
+                PendingSessionWork::TaskCompleted(task) => {
+                    let res = match agent.deliver_task_completed(&task).await {
+                        Ok(_) => agent.run_pending().await,
+                        Err(err) => Err(err),
+                    };
+                    (res, None)
+                }
+                PendingSessionWork::RunExistingHead => (agent.run_pending().await, None),
+                PendingSessionWork::ConsumeCancel => {
+                    let reason = record
+                        .dispatch
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .pending_cancel_reason
+                        .take();
+                    let _ = agent.cancel(reason).await;
+                    (
+                        Ok(TurnRunSummary {
+                            cancelled: true,
+                            final_state: agent.state(),
+                            ..TurnRunSummary::default()
+                        }),
+                        None,
+                    )
+                }
+            };
+
+            // Before setting `in_turn = false` and releasing `agent`, drain any steer/follow-up
+            // or unconsumed cancel that arrived right as `agent` finished its turn!
+            loop {
+                let ctrl = record.control();
+                if ctrl.is_cancel_requested() {
+                    let reason = record
+                        .dispatch
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .pending_cancel_reason
+                        .take();
+                    let _ = agent.cancel(reason).await;
+                    if let Ok(ref mut summary) = result {
+                        summary.cancelled = true;
+                        summary.final_state = agent.state();
+                    }
+                    continue;
+                }
+                if ctrl.has_pending_steer() || ctrl.has_pending_follow_up() {
+                    match agent.run_pending().await {
+                        Ok(extra) => {
+                            if let Ok(ref mut summary) = result {
+                                merge_turn_summaries(summary, extra);
+                            } else {
+                                result = Ok(extra);
+                            }
+                        }
+                        Err(err) => {
+                            result = Err(err);
+                            break;
+                        }
+                    }
+                    continue;
+                }
+
+                // Atomically verify under `dispatch` lock before clearing `in_turn` so no
+                // concurrent steer or cancel can slip into `control` unnoticed.
+                let mut dispatch = record
+                    .dispatch
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let ctrl_again = record.control();
+                if ctrl_again.is_cancel_requested()
+                    || ctrl_again.has_pending_steer()
+                    || ctrl_again.has_pending_follow_up()
+                {
+                    continue;
+                }
+                dispatch.in_turn = false;
+                dispatch.pending_cancel_reason = None;
+                break;
+            }
+
+            // Flush session event forwarder BEFORE resolving waiters so `EventHub` and
+            // `record.snapshot` reflect the finished turn immediately when `wait: true` returns.
+            self.flush_session_events(&record).await;
+            drop(agent);
+
+            let control_waiters = {
+                let mut dispatch = record
+                    .dispatch
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                std::mem::take(&mut dispatch.control_waiters)
             };
 
             if let Err(ref err) = result {
                 warn!("session '{}' turn error: {err}", record.session_id);
             }
+            for waiter in control_waiters {
+                let cloned = match &result {
+                    Ok(summary) => Ok(summary.clone()),
+                    Err(err) => Err(clone_core_error(err)),
+                };
+                let _ = waiter.send(cloned);
+            }
             if let Some(tx) = done_tx {
                 let _ = tx.send(result);
             }
+        }
 
-            // If this session belongs to a swarm member, transition non-killed member to Waiting
-            // once its inbox drains.
-            let inbox_empty = record
-                .dispatch
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .inbox
-                .is_empty();
-            if inbox_empty
-                && let (Some(swarm_id), Some(member_name)) = (&record.swarm_id, &record.agent_name)
-            {
-                let swarm_opt = self.swarms.lock().await.get(swarm_id).cloned();
-                if let Some(swarm_arc) = swarm_opt {
+        // Driver exited (`dispatch.running == false`). Transition non-killed swarm member from
+        // `Working` -> `Waiting` ONLY if no new work or concurrent board/stall wake-up arrived.
+        if let (Some(swarm_id), Some(member_name)) = (&record.swarm_id, &record.agent_name) {
+            let swarm_opt = self.swarms.lock().await.get(swarm_id).cloned();
+            if let Some(swarm_arc) = swarm_opt {
+                let transitioned = {
+                    let mut swarm = swarm_arc.lock().await;
+                    let still_idle = {
+                        let dispatch = record
+                            .dispatch
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        let ctrl = record.control();
+                        !dispatch.running
+                            && !dispatch.killed
+                            && !dispatch.terminating
+                            && dispatch.inbox.is_empty()
+                            && !ctrl.has_pending_steer()
+                            && !ctrl.has_pending_follow_up()
+                            && !self.is_session_waking(&record.session_id)
+                    };
+                    if still_idle
+                        && let Some(m) = swarm.member(member_name)
+                        && m.state == MemberState::Working
                     {
-                        let mut swarm = swarm_arc.lock().await;
-                        if let Some(m) = swarm.member(member_name)
-                            && m.state == MemberState::Working
-                        {
-                            let _ = swarm
-                                .set_member_state(member_name, MemberState::Waiting)
-                                .await;
-                        }
+                        let _ = swarm
+                            .set_member_state(member_name, MemberState::Waiting)
+                            .await;
+                        true
+                    } else {
+                        false
                     }
+                };
+                if transitioned {
+                    self.flush_swarm_events(swarm_id).await;
                     self.sync_swarm_stall_status(swarm_id).await;
                 }
             }
@@ -2374,6 +3239,87 @@ pub fn project_key_for_workspace(workspace_path: &str) -> String {
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
     format!("{hash:016x}")
+}
+
+fn validate_id_slug(kind: &str, raw: &str) -> Result<(), RpcError> {
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return Err(RpcError::new(
+            RpcError::INVALID_PARAMS,
+            format!(
+                "{kind} must be 1..=64 ASCII characters matching ^[a-zA-Z0-9][a-zA-Z0-9_-]{{0,63}}$"
+            ),
+        ));
+    }
+    if !bytes[0].is_ascii_alphanumeric()
+        || !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+    {
+        return Err(RpcError::new(
+            RpcError::INVALID_PARAMS,
+            format!(
+                "{kind} '{raw}' contains invalid characters (expected ^[a-zA-Z0-9][a-zA-Z0-9_-]{{0,63}}$)"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn merge_turn_summaries(base: &mut TurnRunSummary, extra: TurnRunSummary) {
+    base.model_turns = base.model_turns.saturating_add(extra.model_turns);
+    base.tool_calls_executed = base
+        .tool_calls_executed
+        .saturating_add(extra.tool_calls_executed);
+    base.tool_calls_skipped = base
+        .tool_calls_skipped
+        .saturating_add(extra.tool_calls_skipped);
+    base.cancelled |= extra.cancelled;
+    base.total_usage = base.total_usage.saturating_add(extra.total_usage);
+    base.final_state = extra.final_state;
+}
+
+fn fail_pending_work(work: PendingSessionWork, err: CoreError) {
+    match work {
+        PendingSessionWork::Prompt {
+            done_tx: Some(tx), ..
+        }
+        | PendingSessionWork::Notice {
+            done_tx: Some(tx), ..
+        } => {
+            let _ = tx.send(Err(err));
+        }
+        _ => {}
+    }
+}
+
+fn clone_core_error(err: &CoreError) -> CoreError {
+    match err {
+        CoreError::UnknownTool(s) => CoreError::UnknownTool(s.clone()),
+        CoreError::InvalidToolArguments { tool, message } => CoreError::InvalidToolArguments {
+            tool: *tool,
+            message: message.clone(),
+        },
+        CoreError::InvalidEntry(s) => CoreError::InvalidEntry(s.clone()),
+        CoreError::EntryNotFound(id) => CoreError::EntryNotFound(id.clone()),
+        CoreError::DuplicateEntry(id) => CoreError::DuplicateEntry(id.clone()),
+        CoreError::CorruptSessionLog { line, message } => CoreError::CorruptSessionLog {
+            line: *line,
+            message: message.clone(),
+        },
+        CoreError::NotFound(s) => CoreError::NotFound(s.clone()),
+        CoreError::Io(s) => CoreError::Io(s.clone()),
+        CoreError::Process(s) => CoreError::Process(s.clone()),
+        CoreError::Model(s) => CoreError::Model(s.clone()),
+        CoreError::Workspace(s) => CoreError::Workspace(s.clone()),
+        CoreError::DirtyWorkspace { path, reason } => CoreError::DirtyWorkspace {
+            path: path.clone(),
+            reason: reason.clone(),
+        },
+        CoreError::Mcp(s) => CoreError::Mcp(s.clone()),
+        CoreError::InvalidState(s) => CoreError::InvalidState(s.clone()),
+        CoreError::Cancelled => CoreError::Cancelled,
+    }
 }
 
 fn sanitize_id_component(raw: &str) -> String {

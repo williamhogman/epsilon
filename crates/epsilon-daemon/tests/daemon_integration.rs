@@ -1,30 +1,33 @@
 //! End-to-end integration tests for `epsilon-daemon` covering `PR-03`, `PR-05`, `PR-06`,
 //! `PR-08`, `PR-09`, and `PR-10` across real OS seams and deterministic fake seams.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use epsilon_core::{
-    CoreError, CoreResult, DirtyStatus, McpClient, ModelClient, ModelEventStream, ModelRequest,
-    ModelStreamEvent, SalvageReport, SessionTree, WorkspaceBackend, WorkspaceHandle,
+    BashRunRequest, CoreError, CoreResult, DirtyStatus, McpClient, ModelClient, ModelEventStream,
+    ModelRequest, ModelStreamEvent, ProcessRunner, SalvageReport, SessionTree, WorkspaceBackend,
+    WorkspaceHandle,
 };
 use epsilon_daemon::{
     DaemonConfig, DaemonError, DaemonServer, OsProcessRunner, RpcClient, RpcClientError,
     SystemClock, SystemRng, error_codes, serve_stream,
 };
 use epsilon_proto::{
-    CoreTool, DaemonEvent, EntryKind, EventEnvelope, EventScope, McpCallResult, McpServerHealth,
-    McpServerInfo, McpToolInfo, McpTransportKind, MemberState, ModelConfig, PromptMode, RpcError,
-    ServerFrame, SessionId, SessionState, SwarmId, TaskState, TokenUsage, ToolCall, WorkspaceMode,
+    CoreTool, DaemonEvent, EntryId, EntryKind, EventEnvelope, EventScope, McpCallResult,
+    McpServerHealth, McpServerInfo, McpToolInfo, McpTransportKind, MemberState, ModelConfig,
+    PromptMode, RpcError, ServerFrame, SessionId, SessionState, SwarmId, TaskState, TokenUsage,
+    ToolCall, WorkspaceMode,
 };
 use futures::stream;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
 // -----------------------------------------------------------------------------
 // Scripted Fake Seams for Integration Tests
@@ -1617,4 +1620,1158 @@ async fn multi_workspace_sessions_persist_and_reload_across_daemon_restart() {
     assert_eq!(opened_b["entries"].as_array().unwrap().len(), 1);
 
     daemon2.shutdown().await.expect("shutdown 2");
+}
+
+// -----------------------------------------------------------------------------
+// 9. Regression Tests for Correctness Reviewer Must #1..#10
+// -----------------------------------------------------------------------------
+
+type GatedTurn = (Arc<Notify>, Arc<Notify>, ScriptedTurn);
+
+struct GatedModelClient {
+    gates: Mutex<VecDeque<GatedTurn>>,
+    recorded: Mutex<Vec<ModelRequest>>,
+}
+
+impl GatedModelClient {
+    fn new(steps: Vec<GatedTurn>) -> Self {
+        Self {
+            gates: Mutex::new(steps.into()),
+            recorded: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+#[async_trait]
+impl ModelClient for GatedModelClient {
+    async fn stream_turn(&self, req: ModelRequest) -> CoreResult<ModelEventStream> {
+        self.recorded
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(req);
+        let next = self
+            .gates
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pop_front();
+        let events = match next {
+            Some((entered, release, turn)) => {
+                entered.notify_one();
+                release.notified().await;
+                turn
+            }
+            None => text_turn("fallback-ok"),
+        };
+        Ok(Box::pin(stream::iter(events)))
+    }
+}
+
+/// Must #1: `session.prompt(..., wait: true)` while a turn is already running MUST wait for the
+/// queued prompt to actually execute (never returning a fake empty `TurnRunSummary::default()`),
+/// and an unconsumed/prior `session.cancel` MUST NOT poison the next prompt.
+#[tokio::test]
+async fn regression_must1_wait_true_honesty_and_no_stale_cancel_poisoning() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home_dir = tmp.path().join("home");
+    let workspace_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&workspace_dir).expect("repo");
+
+    let entered1 = Arc::new(Notify::new());
+    let release1 = Arc::new(Notify::new());
+    let entered2 = Arc::new(Notify::new());
+    let release2 = Arc::new(Notify::new());
+    let entered3 = Arc::new(Notify::new());
+    let release3 = Arc::new(Notify::new());
+
+    let model = Arc::new(GatedModelClient::new(vec![
+        (entered1.clone(), release1.clone(), text_turn("first-reply")),
+        (
+            entered2.clone(),
+            release2.clone(),
+            text_turn("second-reply"),
+        ),
+        (
+            entered3.clone(),
+            release3.clone(),
+            text_turn("post-cancel-reply"),
+        ),
+    ]));
+
+    let cfg = DaemonConfig::for_home_dir(&home_dir).with_model(model);
+    let daemon = DaemonServer::bind(cfg).await.expect("bind").spawn();
+    let client = RpcClient::connect_unix(daemon.socket_path())
+        .await
+        .expect("connect");
+
+    let created = client
+        .call(
+            "session.create",
+            json!({ "workspace_path": workspace_dir.to_string_lossy() }),
+        )
+        .await
+        .expect("create");
+    let session_id = SessionId::from(created["session_id"].as_str().unwrap());
+
+    // Start prompt 1 (`wait: true`) and wait until model turn 1 is actively blocked at gate 1.
+    let c1 = client.clone();
+    let sid1 = session_id.clone();
+    let p1_handle = tokio::spawn(async move {
+        c1.call(
+            "session.prompt",
+            json!({ "session_id": sid1, "text": "prompt one", "wait": true }),
+        )
+        .await
+    });
+    entered1.notified().await;
+
+    // Issue prompt 2 (`mode: follow_up`, `wait: true`) while turn 1 is still active!
+    let c2 = client.clone();
+    let sid2 = session_id.clone();
+    let mut p2_handle = tokio::spawn(async move {
+        c2.call(
+            "session.prompt",
+            json!({
+                "session_id": sid2,
+                "text": "prompt two",
+                "mode": "follow_up",
+                "wait": true
+            }),
+        )
+        .await
+    });
+
+    // Prompt 2 MUST NOT return prematurely while prompt 1 is still executing!
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), &mut p2_handle)
+            .await
+            .is_err(),
+        "wait: true prompt returned prematurely before turn 1 finished!"
+    );
+
+    // Release turn 1 -> turn 1 finishes and turn 2 begins.
+    release1.notify_one();
+    let r1 = p1_handle.await.expect("p1 join").expect("p1 rpc");
+    assert_eq!(r1["summary"]["model_turns"], json!(1));
+    assert_eq!(r1["summary"]["final_state"], json!("idle"));
+
+    entered2.notified().await;
+    // Prompt 2 MUST still wait until turn 2 completes!
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut p2_handle)
+            .await
+            .is_err(),
+        "wait: true prompt returned before turn 2 completed!"
+    );
+
+    release2.notify_one();
+    let r2 = p2_handle.await.expect("p2 join").expect("p2 rpc");
+    assert_eq!(r2["was_running"], json!(true));
+    assert_eq!(r2["summary"]["model_turns"], json!(1));
+    assert_eq!(r2["summary"]["final_state"], json!("idle"));
+
+    // Now cancel while idle and verify a subsequent prompt is NOT poisoned by stale cancel_requested!
+    client
+        .call(
+            "session.cancel",
+            json!({ "session_id": session_id, "reason": "idle cancel check" }),
+        )
+        .await
+        .expect("idle cancel");
+
+    release3.notify_one();
+    let r3 = client
+        .call(
+            "session.prompt",
+            json!({ "session_id": session_id, "text": "after cancel", "wait": true }),
+        )
+        .await
+        .expect("post-cancel prompt");
+    assert_eq!(r3["summary"]["cancelled"], json!(false));
+    assert_eq!(r3["summary"]["model_turns"], json!(1));
+    assert_eq!(r3["summary"]["final_state"], json!("idle"));
+
+    daemon.shutdown().await.expect("shutdown");
+}
+
+/// Must #2: Exclusive `flock` held across daemon lifetime prevents stale-socket clobbering,
+/// non-`ConnectionRefused` errors fail closed without unlinking, and custom `with_socket_path`
+/// enforces `0700` parent directory and `0600` socket permissions.
+#[cfg(unix)]
+#[tokio::test]
+async fn regression_must2_flock_custom_socket_perms_and_fail_closed_probe() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::io::AsRawFd;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home_dir = tmp.path().join("home");
+    let custom_sock_dir = tmp.path().join("custom-sock-dir");
+    std::fs::create_dir_all(&custom_sock_dir).expect("mkdir custom");
+    std::fs::set_permissions(&custom_sock_dir, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod 755");
+    let custom_sock = custom_sock_dir.join("daemon.sock");
+
+    let cfg = DaemonConfig::for_home_dir(&home_dir)
+        .with_socket_path(&custom_sock)
+        .with_model(Arc::new(ScriptedModelClient::new(vec![])));
+    let daemon = DaemonServer::bind(cfg).await.expect("bind custom").spawn();
+
+    // Custom socket parent directory MUST be tightened to 0700 and socket to 0600.
+    let dir_mode = std::fs::metadata(&custom_sock_dir)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(dir_mode, 0o700, "custom socket parent dir must be 0700");
+    let sock_mode = std::fs::metadata(&custom_sock)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(sock_mode, 0o600, "custom socket must be 0600");
+
+    // Duplicate bind while first daemon holds flock MUST fail with AlreadyRunning and leave socket intact.
+    let dup_cfg = DaemonConfig::for_home_dir(&home_dir)
+        .with_socket_path(&custom_sock)
+        .with_model(Arc::new(ScriptedModelClient::new(vec![])));
+    let dup_err = DaemonServer::bind(dup_cfg)
+        .await
+        .err()
+        .expect("dup bind must fail");
+    assert!(matches!(dup_err, DaemonError::AlreadyRunning { .. }));
+    assert!(custom_sock.exists(), "live socket must remain intact");
+
+    daemon.shutdown().await.expect("shutdown");
+    assert!(
+        !custom_sock.exists(),
+        "socket must be cleaned up on graceful shutdown"
+    );
+
+    // Hold an external flock on lock_path with a stale socket present -> bind MUST fail with
+    // AlreadyRunning WITHOUT deleting the socket!
+    let home2 = tmp.path().join("home2");
+    std::fs::create_dir_all(&home2).expect("home2");
+    let sock2 = home2.join("daemon.sock");
+    let lock2 = home2.join("daemon.pid");
+    {
+        let _stale = std::os::unix::net::UnixListener::bind(&sock2).expect("stale listener");
+    }
+    let lock_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock2)
+        .expect("open lock2");
+    let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    assert_eq!(rc, 0, "external flock must succeed");
+
+    let blocked_cfg =
+        DaemonConfig::for_home_dir(&home2).with_model(Arc::new(ScriptedModelClient::new(vec![])));
+    let blocked_err = DaemonServer::bind(blocked_cfg)
+        .await
+        .err()
+        .expect("bind under external flock must fail");
+    assert!(matches!(blocked_err, DaemonError::AlreadyRunning { .. }));
+    assert!(
+        sock2.exists(),
+        "stale socket must NOT be unlinked when flock is held by another owner"
+    );
+    drop(lock_file);
+
+    // Once flock is released, bind cleans the confirmed ConnectionRefused stale socket and succeeds!
+    let ok_cfg =
+        DaemonConfig::for_home_dir(&home2).with_model(Arc::new(ScriptedModelClient::new(vec![])));
+    let d2 = DaemonServer::bind(ok_cfg)
+        .await
+        .expect("bind after flock release")
+        .spawn();
+    d2.shutdown().await.expect("shutdown d2");
+}
+
+/// Must #3: Auto-backgrounded `bash` that already spilled in foreground reuses its real existing
+/// log file path, and spill-file creation failure never reports `truncated: false` after trimming.
+#[tokio::test]
+async fn regression_must3_autobg_reuses_foreground_spill_log_and_honest_spill_failure() {
+    let tmp = TempDir::new().expect("tempdir");
+    let workspace_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&workspace_dir).expect("repo");
+
+    // Part A: Foreground spills > 64 bytes BEFORE wait_ms expires, then auto-backgrounds and
+    // writes additional output. Both halves MUST land in the exact reported log file on disk!
+    let logs_dir = tmp.path().join("logs");
+    let runner = OsProcessRunner::new(&logs_dir, Arc::new(SystemClock), Arc::new(SystemRng))
+        .with_tail_max_bytes(64);
+    let mut exit_rx = runner.on_task_exit();
+
+    let res = runner
+        .run_bash(
+            BashRunRequest {
+                session_id: SessionId::from("sess-spill-bg"),
+                call_id: "call-1".to_owned(),
+                command: "printf 'FG_MARKER_%0120d\\n' 1; sleep 0.25; echo BG_MARKER_DONE"
+                    .to_owned(),
+                cwd: workspace_dir.to_string_lossy().into_owned(),
+                env: BTreeMap::new(),
+                wait_ms: Some(120),
+                background: false,
+            },
+            None,
+        )
+        .await
+        .expect("run_bash");
+
+    let bg_task = res
+        .backgrounded_task
+        .expect("expected command to auto-background");
+    let reported_log = res
+        .spilled_log_path
+        .as_deref()
+        .expect("expected spilled_log_path");
+    assert_eq!(bg_task.log_path.as_deref(), Some(reported_log));
+    assert!(
+        Path::new(reported_log).exists(),
+        "reported log path '{reported_log}' must exist on disk"
+    );
+
+    // Wait for background task exit and verify BOTH foreground and background output are in the file.
+    let exited = tokio::time::timeout(Duration::from_secs(5), exit_rx.recv())
+        .await
+        .expect("exit timeout")
+        .expect("exit info");
+    assert_eq!(exited.id, bg_task.id);
+    let content = std::fs::read_to_string(reported_log).expect("read spill log");
+    assert!(
+        content.contains("FG_MARKER_") && content.contains("BG_MARKER_DONE"),
+        "spill log must contain both foreground and background output; got: {content:?}"
+    );
+
+    // Part B: Unwritable spill log directory (parent is a regular file!) -> MUST report
+    // `truncated == true` and `spilled_log_path == None` when output exceeds tail_max_bytes.
+    let blocking_file = tmp.path().join("not-a-directory");
+    std::fs::write(&blocking_file, b"file").expect("write blocking file");
+    let bad_runner = OsProcessRunner::new(
+        blocking_file.join("nested-logs"),
+        Arc::new(SystemClock),
+        Arc::new(SystemRng),
+    )
+    .with_tail_max_bytes(64);
+
+    let fail_res = bad_runner
+        .run_bash(
+            BashRunRequest {
+                session_id: SessionId::from("sess-spill-fail"),
+                call_id: "call-2".to_owned(),
+                command: "yes 0123456789abcdef | head -n 512".to_owned(),
+                cwd: workspace_dir.to_string_lossy().into_owned(),
+                env: BTreeMap::new(),
+                wait_ms: Some(5_000),
+                background: false,
+            },
+            None,
+        )
+        .await
+        .expect("run_bash with unwritable spill dir");
+
+    assert!(
+        fail_res.truncated,
+        "output trimmed after spill failure MUST honestly report truncated: true"
+    );
+    assert!(
+        fail_res.spilled_log_path.is_none(),
+        "failed spill must NOT report a nonexistent spilled_log_path"
+    );
+}
+
+/// Must #4: `swarm.model` writes EXACTLY ONE `ModelChange` entry to the member's JSONL (zero
+/// sibling branches) and updates the live loaded `AgentLoop`'s `tree` and `model_config`.
+#[tokio::test]
+async fn regression_must4_swarm_model_writes_single_canonical_model_change_and_syncs_live_agent() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home_dir = tmp.path().join("home");
+    let workspace_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&workspace_dir).expect("repo");
+
+    let model = Arc::new(ScriptedModelClient::new(vec![
+        text_turn("worker-brief-done"),
+        text_turn("worker-post-model-change-done"),
+    ]));
+    let fake_ws = Arc::new(FakeWorkspaceBackend::new());
+
+    let cfg = DaemonConfig::for_home_dir(&home_dir)
+        .with_model(model.clone())
+        .with_workspace(fake_ws);
+    let daemon = DaemonServer::bind(cfg).await.expect("bind").spawn();
+    let client = RpcClient::connect_unix(daemon.socket_path())
+        .await
+        .expect("connect");
+
+    let sw = client
+        .call(
+            "swarm.create",
+            json!({
+                "title": "Model Sync Swarm",
+                "base_repo_path": workspace_dir.to_string_lossy(),
+            }),
+        )
+        .await
+        .expect("swarm.create");
+    let swarm_id = SwarmId::from(sw["roster"]["swarm_id"].as_str().unwrap());
+
+    let (_ack, mut swarm_events) = client
+        .subscribe(EventScope::Swarm(swarm_id.clone()), Some(0))
+        .await
+        .expect("sub swarm");
+
+    let added = client
+        .call(
+            "swarm.add",
+            json!({
+                "swarm_id": swarm_id,
+                "name": "worker-m",
+                "brief": "initial task",
+            }),
+        )
+        .await
+        .expect("swarm.add");
+    let worker_sid = SessionId::from(added["members"][0]["session_id"].as_str().unwrap());
+
+    // Wait for worker-m to settle to Waiting (so its AgentLoop is loaded in memory!).
+    let _ = recv_until(&mut swarm_events, Duration::from_secs(5), |env| {
+        matches!(
+            &env.event,
+            DaemonEvent::MemberStateChanged { member, state: MemberState::Waiting, .. }
+            if member == "worker-m"
+        )
+    })
+    .await;
+
+    // Switch worker-m's model via `swarm.model`.
+    let updated = client
+        .call(
+            "swarm.model",
+            json!({
+                "swarm_id": swarm_id,
+                "member": "worker-m",
+                "model": ModelConfig::new("gemini-2.5-flash"),
+            }),
+        )
+        .await
+        .expect("swarm.model");
+    assert_eq!(
+        updated["member"]["model"]["model"],
+        json!("gemini-2.5-flash")
+    );
+
+    // Inspect worker-m's persisted JSONL: MUST have EXACTLY ONE ModelChange and ZERO forks!
+    let worker_jsonl_path = home_dir
+        .join("swarms")
+        .join(swarm_id.as_str())
+        .join("sessions")
+        .join("worker-m.jsonl");
+    let raw1 = std::fs::read_to_string(&worker_jsonl_path).expect("read worker jsonl");
+    let tree1 = SessionTree::from_jsonl(&raw1).expect("parse tree1");
+    let model_changes: Vec<_> = tree1
+        .entry_ids()
+        .iter()
+        .filter_map(|id| tree1.get(id))
+        .filter(|e| matches!(e.kind, EntryKind::ModelChange { .. }))
+        .collect();
+    assert_eq!(
+        model_changes.len(),
+        1,
+        "expected exactly 1 ModelChange entry, found {}",
+        model_changes.len()
+    );
+    assert_eq!(
+        tree1.active_branch().unwrap().len(),
+        tree1.len(),
+        "session tree must have zero sibling branches after swarm.model"
+    );
+
+    // Trigger a live turn via board @mention and verify the in-memory AgentLoop uses the new model
+    // AND appends linearly onto the single ModelChange head!
+    let (_sack, mut sess_events) = client
+        .subscribe(EventScope::Session(worker_sid.clone()), Some(0))
+        .await
+        .expect("sub worker session");
+    client
+        .call(
+            "board.post",
+            json!({
+                "swarm_id": swarm_id,
+                "from": "coordinator",
+                "body": "Hey @worker-m run with new model",
+            }),
+        )
+        .await
+        .expect("board.post");
+
+    let _ = recv_until(&mut sess_events, Duration::from_secs(5), |env| {
+        matches!(
+            &env.event,
+            DaemonEvent::TurnTextDelta { delta, .. } if delta.contains("worker-post-model-change-done")
+        )
+    })
+    .await;
+    let _ = recv_until(&mut sess_events, Duration::from_secs(5), |env| {
+        matches!(
+            &env.event,
+            DaemonEvent::SessionStateChanged {
+                state: SessionState::Idle,
+                ..
+            }
+        )
+    })
+    .await;
+
+    let reqs = model.requests();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(
+        reqs[1].model.model, "gemini-2.5-flash",
+        "live AgentLoop must use updated model immediately"
+    );
+
+    let raw2 = std::fs::read_to_string(&worker_jsonl_path).expect("read worker jsonl 2");
+    let tree2 = SessionTree::from_jsonl(&raw2).expect("parse tree2");
+    assert_eq!(
+        tree2.active_branch().unwrap().len(),
+        tree2.len(),
+        "live turn after swarm.model must extend linearly without forking"
+    );
+
+    daemon.shutdown().await.expect("shutdown");
+}
+
+/// Must #5 + Should #2: `RpcClient::call_raw` MUST fail immediately with `Disconnected` (never
+/// hang) after `reader_task` exits due to malformed frame, EOF, or oversized frame (> 16 MiB).
+#[tokio::test]
+async fn regression_must5_rpc_client_fails_fast_after_malformed_or_oversized_server_frame() {
+    // Part A: Malformed server frame.
+    let (client_io, mut server_io) = tokio::io::duplex(4096);
+    let (cr, cw) = tokio::io::split(client_io);
+    let client = RpcClient::connect_io(cr, cw);
+
+    server_io
+        .write_all(b"{not-valid-server-frame\n")
+        .await
+        .expect("write malformed");
+    server_io.flush().await.expect("flush");
+    // Give reader_task a moment to process the malformed frame and close.
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    // Subsequent call MUST fail fast with Disconnected instead of hanging forever!
+    let err = tokio::time::timeout(
+        Duration::from_secs(2),
+        client.call("daemon.ping", json!({})),
+    )
+    .await
+    .expect("call_raw MUST NOT hang after reader_task exit")
+    .expect_err("expected Disconnected");
+    assert!(
+        matches!(err, RpcClientError::Disconnected(ref msg) if msg.contains("malformed")),
+        "expected Disconnected(malformed), got {err:?}"
+    );
+
+    // Part B: Oversized server frame (> 16 MiB) -> fails closed without OOM or hang!
+    let (client_io2, mut server_io2) = tokio::io::duplex(64 * 1024);
+    let (cr2, cw2) = tokio::io::split(client_io2);
+    let client2 = RpcClient::connect_io(cr2, cw2);
+
+    let writer_handle = tokio::spawn(async move {
+        let chunk = vec![b'a'; 64 * 1024];
+        // Write > 16 MiB without a newline.
+        for _ in 0..260 {
+            if server_io2.write_all(&chunk).await.is_err() {
+                break;
+            }
+        }
+        let _ = server_io2.write_all(b"\n").await;
+    });
+
+    let err2 = tokio::time::timeout(
+        Duration::from_secs(5),
+        client2.call("daemon.ping", json!({})),
+    )
+    .await
+    .expect("call_raw MUST NOT hang on oversized server frame")
+    .expect_err("expected Disconnected on oversized frame");
+    assert!(
+        matches!(err2, RpcClientError::Disconnected(_)),
+        "expected Disconnected on oversized frame, got {err2:?}"
+    );
+    let _ = writer_handle.await;
+}
+
+/// Must #6: `swarm.kill` stops the worker's foreground & background `bash` processes BEFORE
+/// calling `WorkspaceBackend::remove` and prevents any late task-exit, scheduler tick, or prompt
+/// from reviving the killed worker.
+#[cfg(unix)]
+#[tokio::test]
+async fn regression_must6_swarm_kill_stops_processes_before_remove_and_blocks_revival() {
+    struct PidCheckingWorkspaceBackend {
+        pid_file: std::path::PathBuf,
+        alive_at_remove: Mutex<Option<bool>>,
+    }
+
+    #[async_trait]
+    impl WorkspaceBackend for PidCheckingWorkspaceBackend {
+        fn name(&self) -> &'static str {
+            "pid-check"
+        }
+
+        async fn detect(&self, _repo_path: &str) -> CoreResult<bool> {
+            Ok(true)
+        }
+
+        async fn create(
+            &self,
+            repo_path: &str,
+            name: &str,
+            mode: WorkspaceMode,
+        ) -> CoreResult<WorkspaceHandle> {
+            Ok(WorkspaceHandle {
+                name: name.to_owned(),
+                path: repo_path.to_owned(),
+                branch: Some(format!("swarm/{name}")),
+                mode,
+                backend: "pid-check".to_owned(),
+            })
+        }
+
+        async fn fork(
+            &self,
+            source: &WorkspaceHandle,
+            new_name: &str,
+        ) -> CoreResult<WorkspaceHandle> {
+            Ok(WorkspaceHandle {
+                name: new_name.to_owned(),
+                path: source.path.clone(),
+                branch: Some(format!("swarm/{new_name}")),
+                mode: WorkspaceMode::Fork,
+                backend: "pid-check".to_owned(),
+            })
+        }
+
+        async fn is_dirty(&self, _handle: &WorkspaceHandle) -> CoreResult<DirtyStatus> {
+            Ok(DirtyStatus::default())
+        }
+
+        async fn remove(&self, _handle: &WorkspaceHandle, _force: bool) -> CoreResult<()> {
+            let alive = std::fs::read_to_string(&self.pid_file)
+                .ok()
+                .and_then(|s| s.trim().parse::<i32>().ok())
+                .map(|pid| unsafe { libc::kill(pid, 0) } == 0);
+            *self.alive_at_remove.lock().unwrap() = alive;
+            Ok(())
+        }
+
+        async fn salvage(&self, _handle: &WorkspaceHandle) -> CoreResult<SalvageReport> {
+            Ok(SalvageReport::default())
+        }
+    }
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home_dir = tmp.path().join("home");
+    let workspace_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&workspace_dir).expect("repo");
+    let pid_file = workspace_dir.join("worker_fg.pid");
+
+    let cmd = format!(
+        "sleep 60 & echo $! > '{}' ; wait",
+        pid_file.to_string_lossy()
+    );
+    let model = Arc::new(ScriptedModelClient::new(vec![
+        bash_tool_turn("call-worker-fg", json!({ "command": cmd })),
+        text_turn("should-never-run"),
+    ]));
+    let ws = Arc::new(PidCheckingWorkspaceBackend {
+        pid_file: pid_file.clone(),
+        alive_at_remove: Mutex::new(None),
+    });
+    let os_runner = Arc::new(
+        OsProcessRunner::new(
+            home_dir.join("logs"),
+            Arc::new(SystemClock),
+            Arc::new(SystemRng),
+        )
+        .with_kill_grace_ms(120),
+    );
+
+    let cfg = DaemonConfig::for_home_dir(&home_dir)
+        .with_model(model.clone())
+        .with_workspace(ws.clone())
+        .with_os_process(os_runner)
+        .with_scheduler_tick_ms(20);
+    let daemon = DaemonServer::bind(cfg).await.expect("bind").spawn();
+    let client = RpcClient::connect_unix(daemon.socket_path())
+        .await
+        .expect("connect");
+
+    let sw = client
+        .call(
+            "swarm.create",
+            json!({
+                "title": "Kill Order Swarm",
+                "base_repo_path": workspace_dir.to_string_lossy(),
+            }),
+        )
+        .await
+        .expect("swarm.create");
+    let swarm_id = SwarmId::from(sw["roster"]["swarm_id"].as_str().unwrap());
+
+    let added = client
+        .call(
+            "swarm.add",
+            json!({
+                "swarm_id": swarm_id,
+                "name": "worker-live",
+                "workspace_mode": "worktree",
+                "brief": "run long command",
+            }),
+        )
+        .await
+        .expect("swarm.add");
+    let worker_sid = SessionId::from(added["members"][0]["session_id"].as_str().unwrap());
+
+    // Wait until the worker's bash grandchild PID file exists (proving process is live).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let pid: i32 = loop {
+        if let Ok(raw) = std::fs::read_to_string(&pid_file)
+            && let Ok(parsed) = raw.trim().parse::<i32>()
+        {
+            break parsed;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for worker_fg.pid"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(
+        unsafe { libc::kill(pid, 0) },
+        0,
+        "worker process must be alive before swarm.kill"
+    );
+
+    // Kill the worker -> process MUST be stopped BEFORE `workspace.remove()` executes!
+    let kill_resp = client
+        .call(
+            "swarm.kill",
+            json!({ "swarm_id": swarm_id, "member": "worker-live", "force": true }),
+        )
+        .await
+        .expect("swarm.kill");
+    assert_eq!(kill_resp["member"]["state"], json!("killed"));
+    assert_eq!(
+        *ws.alive_at_remove.lock().unwrap(),
+        Some(false),
+        "worker process MUST be dead before WorkspaceBackend::remove runs!"
+    );
+
+    let reqs_after_kill = model.requests().len();
+
+    // Prompting the killed worker's session MUST fail closed with INVALID_STATE.
+    let prompt_err = client
+        .call(
+            "session.prompt",
+            json!({ "session_id": worker_sid, "text": "revive?" }),
+        )
+        .await
+        .expect_err("prompting killed worker must fail");
+    assert!(matches!(
+        prompt_err,
+        RpcClientError::Rpc { code, .. } if code == error_codes::INVALID_STATE
+    ));
+
+    // A late schedule trigger targeting the killed worker MUST NOT revive its AgentLoop.
+    client
+        .call(
+            "schedule.create",
+            json!({
+                "session_id": worker_sid,
+                "kind": "once",
+                "duration_ms": 20,
+                "prompt": "late timer",
+            }),
+        )
+        .await
+        .expect("schedule.create");
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        model.requests().len(),
+        reqs_after_kill,
+        "killed worker MUST NOT be revived by late scheduler ticks"
+    );
+
+    daemon.shutdown().await.expect("shutdown");
+}
+
+/// Must #7: Concurrent RPCs loading the same unloaded session from disk MUST NOT create
+/// split-brain `AgentLoop` instances or sibling forks in the JSONL file.
+#[tokio::test]
+async fn regression_must7_concurrent_ensure_session_loaded_prevents_split_brain() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home_dir = tmp.path().join("home");
+    let workspace_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&workspace_dir).expect("repo");
+
+    // Daemon 1 creates a solo session on disk and shuts down.
+    let cfg1 = DaemonConfig::for_home_dir(&home_dir)
+        .with_model(Arc::new(ScriptedModelClient::new(vec![])));
+    let d1 = DaemonServer::bind(cfg1).await.expect("bind1").spawn();
+    let c1 = RpcClient::connect_unix(d1.socket_path())
+        .await
+        .expect("connect1");
+    let created = c1
+        .call(
+            "session.create",
+            json!({ "workspace_path": workspace_dir.to_string_lossy() }),
+        )
+        .await
+        .expect("create");
+    let sid = SessionId::from(created["session_id"].as_str().unwrap());
+    let session_path = created["session_path"].as_str().unwrap().to_owned();
+    drop(c1);
+    d1.shutdown().await.expect("shutdown 1");
+
+    // Daemon 2 starts fresh (session is on disk, NOT loaded in memory).
+    let cfg2 =
+        DaemonConfig::for_home_dir(&home_dir).with_model(Arc::new(ScriptedModelClient::new(vec![
+            text_turn("reply-1"),
+            text_turn("reply-2"),
+            text_turn("reply-3"),
+            text_turn("reply-4"),
+        ])));
+    let d2 = DaemonServer::bind(cfg2).await.expect("bind2").spawn();
+    let c2 = RpcClient::connect_unix(d2.socket_path())
+        .await
+        .expect("connect2");
+
+    // Fire 4 concurrent `session.prompt(..., wait: true)` calls simultaneously against the
+    // unloaded session!
+    let mut futs = Vec::new();
+    for i in 1..=4 {
+        let cli = c2.clone();
+        let s = sid.clone();
+        futs.push(tokio::spawn(async move {
+            cli.call(
+                "session.prompt",
+                json!({
+                    "session_id": s,
+                    "text": format!("concurrent prompt {i}"),
+                    "wait": true,
+                }),
+            )
+            .await
+        }));
+    }
+    for handle in futs {
+        let resp = handle.await.expect("join").expect("concurrent prompt");
+        assert_eq!(resp["summary"]["model_turns"], json!(1));
+    }
+
+    // Verify JSONL tree is a single linear chain with ZERO sibling forks (no split-brain!).
+    let raw = std::fs::read_to_string(&session_path).expect("read jsonl");
+    let tree = SessionTree::from_jsonl(&raw).expect("parse tree");
+    // 1 SessionMeta + 4 * (UserMessage + AssistantTurn) = 9 entries on one linear branch.
+    assert_eq!(tree.len(), 9, "expected 9 total entries");
+    assert_eq!(
+        tree.active_branch().unwrap().len(),
+        9,
+        "all 9 entries must form a single linear branch without split-brain forks"
+    );
+
+    d2.shutdown().await.expect("shutdown 2");
+}
+
+/// Must #8: Caller-supplied `swarm_id` and `session_id` reject path traversal and invalid slugs
+/// fail-closed with `RpcError::INVALID_PARAMS`.
+#[tokio::test]
+async fn regression_must8_rejects_path_traversal_swarm_id_and_session_id() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home_dir = tmp.path().join("home");
+    let workspace_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&workspace_dir).expect("repo");
+
+    let cfg = DaemonConfig::for_home_dir(&home_dir)
+        .with_model(Arc::new(ScriptedModelClient::new(vec![])))
+        .with_workspace(Arc::new(FakeWorkspaceBackend::new()));
+    let daemon = DaemonServer::bind(cfg).await.expect("bind").spawn();
+    let client = RpcClient::connect_unix(daemon.socket_path())
+        .await
+        .expect("connect");
+
+    let bad_ids = [
+        "",
+        "../escape",
+        "../../etc/passwd",
+        "a/b",
+        "a\\b",
+        "bad\0id",
+        "-leading-dash",
+        "_leading_underscore",
+        "has space",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", // 65 chars
+    ];
+
+    for bad in bad_ids {
+        let sw_err = client
+            .call(
+                "swarm.create",
+                json!({
+                    "swarm_id": bad,
+                    "title": "Bad Swarm",
+                    "base_repo_path": workspace_dir.to_string_lossy(),
+                }),
+            )
+            .await
+            .expect_err("invalid swarm_id must fail");
+        assert!(
+            matches!(sw_err, RpcClientError::Rpc { code, .. } if code == RpcError::INVALID_PARAMS),
+            "swarm_id={bad:?} expected INVALID_PARAMS, got {sw_err:?}"
+        );
+
+        let sess_err = client
+            .call(
+                "session.create",
+                json!({
+                    "session_id": bad,
+                    "workspace_path": workspace_dir.to_string_lossy(),
+                }),
+            )
+            .await
+            .expect_err("invalid session_id must fail");
+        assert!(
+            matches!(sess_err, RpcClientError::Rpc { code, .. } if code == RpcError::INVALID_PARAMS),
+            "session_id={bad:?} expected INVALID_PARAMS, got {sess_err:?}"
+        );
+    }
+
+    assert!(
+        !tmp.path().join("escape").exists(),
+        "path traversal must never create directories outside swarms_dir"
+    );
+
+    daemon.shutdown().await.expect("shutdown");
+}
+
+/// Must #9: `reload_persisted_swarms` marks all non-killed members `Stopped` across daemon
+/// restart so dead workers never falsely report `MemberState::Working`.
+#[tokio::test]
+async fn regression_must9_reload_persisted_swarms_marks_non_killed_members_stopped() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home_dir = tmp.path().join("home");
+    let workspace_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&workspace_dir).expect("repo");
+
+    let cfg1 = DaemonConfig::for_home_dir(&home_dir)
+        .with_model(Arc::new(ScriptedModelClient::new(vec![])))
+        .with_workspace(Arc::new(FakeWorkspaceBackend::new()));
+    let d1 = DaemonServer::bind(cfg1).await.expect("bind1").spawn();
+    let c1 = RpcClient::connect_unix(d1.socket_path())
+        .await
+        .expect("connect1");
+
+    let sw = c1
+        .call(
+            "swarm.create",
+            json!({
+                "title": "Restart Swarm",
+                "base_repo_path": workspace_dir.to_string_lossy(),
+            }),
+        )
+        .await
+        .expect("swarm.create");
+    let swarm_id = SwarmId::from(sw["roster"]["swarm_id"].as_str().unwrap());
+    // Coordinator starts as `Working`. Add `worker-alive` (start: false so it stays `Working` in
+    // roster.json!) and `worker-dead` (killed).
+    c1.call(
+        "swarm.add",
+        json!({
+            "swarm_id": swarm_id,
+            "name": "worker-alive",
+            "brief": "stay working on disk",
+            "start": false,
+        }),
+    )
+    .await
+    .expect("add worker-alive");
+    c1.call(
+        "swarm.add",
+        json!({
+            "swarm_id": swarm_id,
+            "name": "worker-dead",
+            "start": false,
+        }),
+    )
+    .await
+    .expect("add worker-dead");
+    c1.call(
+        "swarm.kill",
+        json!({ "swarm_id": swarm_id, "member": "worker-dead", "force": true }),
+    )
+    .await
+    .expect("kill worker-dead");
+
+    drop(c1);
+    d1.shutdown().await.expect("shutdown1");
+
+    // Daemon 2 restarts against the same home_dir -> coordinator & worker-alive MUST be `stopped`,
+    // and worker-dead MUST remain `killed`!
+    let cfg2 = DaemonConfig::for_home_dir(&home_dir)
+        .with_model(Arc::new(ScriptedModelClient::new(vec![])))
+        .with_workspace(Arc::new(FakeWorkspaceBackend::new()));
+    let d2 = DaemonServer::bind(cfg2).await.expect("bind2").spawn();
+    let c2 = RpcClient::connect_unix(d2.socket_path())
+        .await
+        .expect("connect2");
+
+    let status = c2
+        .call("swarm.status", json!({ "swarm_id": swarm_id }))
+        .await
+        .expect("swarm.status");
+    assert_eq!(
+        status["roster"]["members"]["coordinator"]["state"],
+        json!("stopped")
+    );
+    assert_eq!(
+        status["roster"]["members"]["worker-alive"]["state"],
+        json!("stopped")
+    );
+    assert_eq!(
+        status["roster"]["members"]["worker-dead"]["state"],
+        json!("killed")
+    );
+
+    d2.shutdown().await.expect("shutdown2");
+}
+
+/// Must #10: `SnapshotCatchUp` seq boundary matches the snapshot state and subsequent live events
+/// NEVER duplicate committed entries already present in `snapshot["entries"]` while still
+/// delivering every subsequent turn with strictly ascending `seq`.
+#[tokio::test]
+async fn regression_must10_snapshot_catch_up_no_duplicate_committed_entries() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home_dir = tmp.path().join("home");
+    let workspace_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&workspace_dir).expect("repo");
+
+    let model = Arc::new(ScriptedModelClient::new(vec![
+        text_turn("turn-one-committed"),
+        text_turn("turn-two-live"),
+    ]));
+    let cfg = DaemonConfig::for_home_dir(&home_dir)
+        .with_model(model)
+        .with_event_ring_capacity(2);
+    let daemon = DaemonServer::bind(cfg).await.expect("bind").spawn();
+    let client = RpcClient::connect_unix(daemon.socket_path())
+        .await
+        .expect("connect");
+
+    let created = client
+        .call(
+            "session.create",
+            json!({ "workspace_path": workspace_dir.to_string_lossy() }),
+        )
+        .await
+        .expect("create");
+    let sid = SessionId::from(created["session_id"].as_str().unwrap());
+
+    // Complete turn 1 (overflows ring capacity 2).
+    client
+        .call(
+            "session.prompt",
+            json!({ "session_id": sid, "text": "turn 1", "wait": true }),
+        )
+        .await
+        .expect("turn 1");
+
+    // Subscribe from seq 0 -> forces SnapshotCatchUp!
+    let (ack, mut rx) = client
+        .subscribe(EventScope::Session(sid.clone()), Some(0))
+        .await
+        .expect("subscribe");
+    assert_eq!(ack["snapshot_required"], json!(true));
+    let ack_latest_seq = ack["latest_seq"].as_u64().unwrap();
+
+    let catch_up = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("catchup timeout")
+        .expect("catchup env");
+    assert_eq!(catch_up.seq, ack_latest_seq);
+
+    let (snap_seq, snap_entry_ids) = match catch_up.event {
+        DaemonEvent::SnapshotCatchUp {
+            latest_seq,
+            snapshot,
+            ..
+        } => {
+            let ids: HashSet<EntryId> = snapshot["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| EntryId::from(e["id"].as_str().unwrap()))
+                .collect();
+            (latest_seq, ids)
+        }
+        other => panic!("expected SnapshotCatchUp, got {other:?}"),
+    };
+    assert_eq!(snap_seq, ack_latest_seq);
+    assert!(
+        snap_entry_ids.len() >= 3,
+        "snapshot must already contain turn 1 entries"
+    );
+
+    // Run turn 2 live on the same session.
+    client
+        .call(
+            "session.prompt",
+            json!({ "session_id": sid, "text": "turn 2", "wait": true }),
+        )
+        .await
+        .expect("turn 2");
+
+    let live_events = recv_until(&mut rx, Duration::from_secs(5), |env| {
+        matches!(
+            &env.event,
+            DaemonEvent::SessionStateChanged {
+                state: SessionState::Idle,
+                ..
+            }
+        )
+    })
+    .await;
+
+    let mut prev_seq = snap_seq;
+    let mut saw_turn_two_delta = false;
+    for env in &live_events {
+        assert!(
+            env.seq > prev_seq,
+            "live event seq {} must be strictly > {prev_seq}",
+            env.seq
+        );
+        prev_seq = env.seq;
+        match &env.event {
+            DaemonEvent::SessionEntryAppended { entry, .. } => {
+                assert!(
+                    !snap_entry_ids.contains(&entry.id),
+                    "duplicate SessionEntryAppended for already-snapshotted entry {}",
+                    entry.id
+                );
+            }
+            DaemonEvent::TurnCompleted { entry_id, .. } => {
+                assert!(
+                    !snap_entry_ids.contains(entry_id),
+                    "duplicate TurnCompleted for already-snapshotted entry {entry_id}"
+                );
+            }
+            DaemonEvent::TurnTextDelta { delta, .. } if delta.contains("turn-two-live") => {
+                saw_turn_two_delta = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_turn_two_delta, "must observe turn 2 live delta");
+
+    daemon.shutdown().await.expect("shutdown");
 }

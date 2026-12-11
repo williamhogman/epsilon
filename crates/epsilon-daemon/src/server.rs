@@ -1,7 +1,7 @@
 //! Per-user Unix domain socket server (`0600`) and generic async stream RPC server
 //! (`serve_stream` for Unix sockets, `epsilon attach --stdio`, and tests; ADR 0005, PR-05, PR-08).
 
-use std::io;
+use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -22,7 +22,7 @@ use crate::events::scope_matches;
 use crate::state::{DaemonConfig, DaemonState};
 
 /// Proposed maximum single JSON-RPC frame size (16 MiB) to fail closed against unbounded lines.
-const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 /// Errors returned while binding, validating, or running the daemon server.
 #[derive(Debug, Error)]
@@ -89,10 +89,48 @@ impl RunningDaemon {
     }
 }
 
+/// Exclusive advisory lockfile guard held for the entire lifetime of a [`DaemonServer`].
+struct DaemonLockGuard {
+    socket_path: PathBuf,
+    lock_path: PathBuf,
+    owner_pid: u32,
+    socket_bound: bool,
+    cleaned: bool,
+    #[cfg(unix)]
+    _lock_file: std::fs::File,
+}
+
+impl DaemonLockGuard {
+    fn mark_socket_bound(&mut self) {
+        self.socket_bound = true;
+    }
+
+    fn cleanup(&mut self) {
+        if self.cleaned {
+            return;
+        }
+        self.cleaned = true;
+        let pid_matches = read_pid_lockfile(&self.lock_path) == Some(self.owner_pid);
+        if self.socket_bound && pid_matches {
+            let _ = std::fs::remove_file(&self.socket_path);
+        }
+        if pid_matches {
+            let _ = std::fs::remove_file(&self.lock_path);
+        }
+    }
+}
+
+impl Drop for DaemonLockGuard {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
 /// Per-user persistent Unix-socket RPC daemon (`~/.epsilon/daemon.sock`, ADR 0005).
 pub struct DaemonServer {
     config: DaemonConfig,
     listener: UnixListener,
+    lock_guard: DaemonLockGuard,
     state: Arc<DaemonState>,
     shutdown_tx: watch::Sender<bool>,
     shutdown_rx: watch::Receiver<bool>,
@@ -100,23 +138,23 @@ pub struct DaemonServer {
 }
 
 impl DaemonServer {
-    /// Prepare `~/.epsilon` (`0700`), verify/clean stale socket and PID lockfile, bind the Unix
-    /// domain socket (`0600`), initialize [`DaemonState`], and start reactive supervisors.
+    /// Prepare `~/.epsilon` (`0700`), acquire the exclusive lockfile (`flock`), verify/clean any
+    /// stale socket, bind the Unix domain socket (`0600`), initialize [`DaemonState`], and start
+    /// reactive supervisors.
     pub async fn bind(config: DaemonConfig) -> DaemonResult<Self> {
         config.validate()?;
 
         prepare_daemon_dirs(&config)?;
-        check_and_clean_stale_socket(&config)?;
+        let mut lock_guard = acquire_lock_and_clean_stale_socket(&config)?;
 
         let listener = UnixListener::bind(&config.socket_path)?;
+        lock_guard.mark_socket_bound();
         set_owner_only_file_mode(&config.socket_path)?;
-        write_pid_lockfile(&config.lock_path)?;
 
         let (state, task_exit_rx) = match DaemonState::initialize(config.clone()).await {
             Ok(pair) => pair,
             Err(err) => {
-                let _ = std::fs::remove_file(&config.socket_path);
-                let _ = std::fs::remove_file(&config.lock_path);
+                lock_guard.cleanup();
                 return Err(DaemonError::Core(err));
             }
         };
@@ -127,6 +165,7 @@ impl DaemonServer {
         Ok(Self {
             config,
             listener,
+            lock_guard,
             state,
             shutdown_tx,
             shutdown_rx,
@@ -204,7 +243,7 @@ impl DaemonServer {
         }
 
         self.state.shutdown().await;
-        cleanup_socket_and_lock(&self.config);
+        self.lock_guard.cleanup();
         Ok(())
     }
 }
@@ -221,59 +260,104 @@ fn prepare_daemon_dirs(config: &DaemonConfig) -> io::Result<()> {
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent)?;
+        set_owner_only_dir_mode(parent)?;
     }
     if let Some(parent) = config.lock_path.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent)?;
+        set_owner_only_dir_mode(parent)?;
     }
     Ok(())
 }
 
-fn check_and_clean_stale_socket(config: &DaemonConfig) -> DaemonResult<()> {
-    let lock_pid = read_pid_lockfile(&config.lock_path);
+#[cfg(unix)]
+fn acquire_lock_and_clean_stale_socket(config: &DaemonConfig) -> DaemonResult<DaemonLockGuard> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
 
-    if config.socket_path.exists() {
-        #[cfg(unix)]
+    let mut lock_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&config.lock_path)?;
+    set_owner_only_file_mode(&config.lock_path)?;
+
+    // SAFETY: `lock_file.as_raw_fd()` is a valid open file descriptor owned by `lock_file`.
+    let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc != 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::WouldBlock
+            || err.raw_os_error() == Some(libc::EWOULDBLOCK)
+            || err.raw_os_error() == Some(libc::EAGAIN)
         {
-            match std::os::unix::net::UnixStream::connect(&config.socket_path) {
-                Ok(_stream) => {
-                    return Err(DaemonError::AlreadyRunning {
-                        socket_path: config.socket_path.clone(),
-                        pid: lock_pid,
-                    });
-                }
-                Err(_) => {
-                    // Socket exists on disk but refuses connection -> stale from prior crash.
-                    let _ = std::fs::remove_file(&config.socket_path);
-                }
+            return Err(DaemonError::AlreadyRunning {
+                socket_path: config.socket_path.clone(),
+                pid: read_pid_lockfile(&config.lock_path),
+            });
+        }
+        return Err(DaemonError::Io(err));
+    }
+
+    // Only probe/remove stale socket AFTER holding the exclusive flock!
+    if std::fs::symlink_metadata(&config.socket_path).is_ok() {
+        match std::os::unix::net::UnixStream::connect(&config.socket_path) {
+            Ok(_stream) => {
+                return Err(DaemonError::AlreadyRunning {
+                    socket_path: config.socket_path.clone(),
+                    pid: read_pid_lockfile(&config.lock_path),
+                });
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) if err.kind() == io::ErrorKind::ConnectionRefused => {
+                // Confirmed stale socket from a prior crash -> safe to unlink under flock.
+                std::fs::remove_file(&config.socket_path)?;
+            }
+            Err(err) => {
+                // Fail closed on unexpected errors (for example PermissionDenied).
+                return Err(DaemonError::Io(err));
             }
         }
-        #[cfg(not(unix))]
-        {
-            let _ = std::fs::remove_file(&config.socket_path);
-        }
     }
-    Ok(())
+
+    let owner_pid = std::process::id();
+    lock_file.set_len(0)?;
+    lock_file.seek(SeekFrom::Start(0))?;
+    writeln!(lock_file, "{owner_pid}")?;
+    lock_file.flush()?;
+
+    Ok(DaemonLockGuard {
+        socket_path: config.socket_path.clone(),
+        lock_path: config.lock_path.clone(),
+        owner_pid,
+        socket_bound: false,
+        cleaned: false,
+        _lock_file: lock_file,
+    })
+}
+
+#[cfg(not(unix))]
+fn acquire_lock_and_clean_stale_socket(config: &DaemonConfig) -> DaemonResult<DaemonLockGuard> {
+    let owner_pid = std::process::id();
+    std::fs::write(&config.lock_path, format!("{owner_pid}\n"))?;
+    if config.socket_path.exists() {
+        let _ = std::fs::remove_file(&config.socket_path);
+    }
+    Ok(DaemonLockGuard {
+        socket_path: config.socket_path.clone(),
+        lock_path: config.lock_path.clone(),
+        owner_pid,
+        socket_bound: false,
+        cleaned: false,
+    })
 }
 
 fn read_pid_lockfile(path: &Path) -> Option<u32> {
     std::fs::read_to_string(path)
         .ok()
         .and_then(|s| s.trim().parse::<u32>().ok())
-}
-
-fn write_pid_lockfile(path: &Path) -> io::Result<()> {
-    std::fs::write(path, format!("{}\n", std::process::id()))?;
-    set_owner_only_file_mode(path)?;
-    Ok(())
-}
-
-fn cleanup_socket_and_lock(config: &DaemonConfig) {
-    let _ = std::fs::remove_file(&config.socket_path);
-    if read_pid_lockfile(&config.lock_path) == Some(std::process::id()) {
-        let _ = std::fs::remove_file(&config.lock_path);
-    }
 }
 
 #[cfg(unix)]
@@ -397,20 +481,16 @@ where
             let parsed: Result<SubscribeParams, _> = serde_json::from_value(params_val);
             match parsed {
                 Ok(sub_params) => {
-                    let sub = state.subscribe_events(sub_params.scope, sub_params.after_seq);
+                    let prepared = state
+                        .subscribe_with_snapshot(sub_params.scope, sub_params.after_seq)
+                        .await;
                     let ack = json!({
                         "subscribed": true,
-                        "scope": sub.scope,
-                        "latest_seq": sub.latest_seq,
-                        "replayed": sub.replay_events.len(),
-                        "snapshot_required": sub.snapshot_required,
+                        "scope": prepared.scope,
+                        "latest_seq": prepared.latest_seq,
+                        "replayed": prepared.replay_events.len(),
+                        "snapshot_required": prepared.snapshot.is_some(),
                     });
-
-                    let snapshot_payload = if sub.snapshot_required {
-                        Some(state.build_snapshot(&sub.scope).await)
-                    } else {
-                        None
-                    };
 
                     // 1. Send subscribe acknowledgement response first.
                     if frame_tx
@@ -422,13 +502,13 @@ where
 
                     // 2. Synchronously enqueue either SnapshotCatchUp or every replayed event
                     //    onto the single FIFO writer channel BEFORE spawning the live forwarder.
-                    if let Some(snapshot) = snapshot_payload {
+                    if let Some(snapshot) = prepared.snapshot {
                         let catch_up = EventEnvelope {
-                            seq: sub.latest_seq,
-                            scope: sub.scope.clone(),
+                            seq: prepared.latest_seq,
+                            scope: prepared.scope.clone(),
                             event: DaemonEvent::SnapshotCatchUp {
-                                scope: sub.scope.clone(),
-                                latest_seq: sub.latest_seq,
+                                scope: prepared.scope.clone(),
+                                latest_seq: prepared.latest_seq,
                                 snapshot,
                             },
                         };
@@ -437,7 +517,7 @@ where
                         }
                     } else {
                         let mut failed = false;
-                        for env in sub.replay_events {
+                        for env in prepared.replay_events {
                             if frame_tx.send(ServerFrame::event(env)).is_err() {
                                 failed = true;
                                 break;
@@ -448,12 +528,14 @@ where
                         }
                     }
 
-                    // 3. Stream live events with `seq > last_sent_seq` concurrently.
+                    // 3. Stream live events with `seq > last_sent_seq` concurrently, deduplicating
+                    //    any entries already reflected in the catch-up snapshot.
                     let tx_live = frame_tx.clone();
                     let state_live = Arc::clone(&state);
-                    let scope = sub.scope;
-                    let mut rx = sub.rx;
-                    let mut last_sent_seq = sub.latest_seq;
+                    let scope = prepared.scope;
+                    let mut rx = prepared.rx;
+                    let mut last_sent_seq = prepared.latest_seq;
+                    let mut dedup = prepared.dedup;
                     let handle = tokio::spawn(async move {
                         loop {
                             match rx.recv().await {
@@ -464,21 +546,25 @@ where
                                         continue;
                                     }
                                     last_sent_seq = env.seq;
+                                    if dedup.is_duplicate(&env.event) {
+                                        continue;
+                                    }
                                     if tx_live.send(ServerFrame::event(env)).is_err() {
                                         break;
                                     }
                                 }
                                 Err(broadcast::error::RecvError::Lagged(_)) => {
-                                    let latest_seq = state_live.events().latest_seq();
-                                    let snapshot = state_live.build_snapshot(&scope).await;
-                                    last_sent_seq = latest_seq;
+                                    let catch_up_state = state_live.catch_up_snapshot(&scope).await;
+                                    rx = catch_up_state.rx;
+                                    last_sent_seq = catch_up_state.latest_seq;
+                                    dedup = catch_up_state.dedup;
                                     let catch_up = EventEnvelope {
-                                        seq: latest_seq,
+                                        seq: catch_up_state.latest_seq,
                                         scope: scope.clone(),
                                         event: DaemonEvent::SnapshotCatchUp {
                                             scope: scope.clone(),
-                                            latest_seq,
-                                            snapshot,
+                                            latest_seq: catch_up_state.latest_seq,
+                                            snapshot: catch_up_state.snapshot,
                                         },
                                     };
                                     if tx_live.send(ServerFrame::event(catch_up)).is_err() {
@@ -567,7 +653,7 @@ fn parse_rpc_request_frame(raw: &str) -> Result<RpcRequest, RpcResponse> {
 
 /// Read one `\n`-terminated line up to `max_bytes`; if a single line exceeds `max_bytes`, drain
 /// through the next `\n` (or EOF) and return `max_bytes + 1` so the caller fails closed cleanly.
-async fn read_bounded_line<R: AsyncRead + Unpin>(
+pub(crate) async fn read_bounded_line<R: AsyncRead + Unpin>(
     reader: &mut BufReader<R>,
     out: &mut Vec<u8>,
     max_bytes: usize,

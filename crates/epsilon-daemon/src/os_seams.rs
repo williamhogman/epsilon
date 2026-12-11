@@ -229,6 +229,8 @@ struct OutputCapture {
     log_path: Option<String>,
     log_file: Option<File>,
     spilled: bool,
+    spill_failed: bool,
+    truncated: bool,
     tail_max_bytes: usize,
 }
 
@@ -240,6 +242,8 @@ impl OutputCapture {
             log_path,
             log_file,
             spilled,
+            spill_failed: false,
+            truncated: false,
             tail_max_bytes,
         }
     }
@@ -248,41 +252,55 @@ impl OutputCapture {
         self.combined.push_str(chunk);
 
         if let Some(file) = self.log_file.as_mut() {
-            let _ = file.write_all(chunk.as_bytes()).await;
-            let _ = file.flush().await;
+            let write_ok =
+                file.write_all(chunk.as_bytes()).await.is_ok() && file.flush().await.is_ok();
+            if !write_ok {
+                self.log_file = None;
+                self.spilled = false;
+                self.spill_failed = true;
+                self.truncated = true;
+            }
             self.keep_bounded_tail();
             return;
         }
 
-        if self.combined.len() > self.tail_max_bytes
-            && let Some(path) = self.log_path.clone()
-        {
-            self.activate_log_file(&path).await;
+        if self.combined.len() > self.tail_max_bytes {
+            if !self.spill_failed
+                && let Some(path) = self.log_path.clone()
+                && !self.activate_log_file(&path).await
+            {
+                self.spill_failed = true;
+                self.truncated = true;
+            }
             self.keep_bounded_tail();
         }
     }
 
-    async fn activate_log_file(&mut self, path: &str) {
+    async fn activate_log_file(&mut self, path: &str) -> bool {
         if self.log_file.is_some() {
-            return;
+            return true;
         }
         if ensure_parent_dir(Path::new(path)).await.is_err() {
-            return;
+            return false;
         }
-        if let Ok(mut file) = OpenOptions::new()
+        let Ok(mut file) = OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(true)
             .open(path)
             .await
+        else {
+            return false;
+        };
+        if !self.combined.is_empty()
+            && (file.write_all(self.combined.as_bytes()).await.is_err()
+                || file.flush().await.is_err())
         {
-            if !self.combined.is_empty() {
-                let _ = file.write_all(self.combined.as_bytes()).await;
-                let _ = file.flush().await;
-            }
-            self.log_file = Some(file);
-            self.spilled = true;
+            return false;
         }
+        self.log_file = Some(file);
+        self.spilled = true;
+        true
     }
 
     fn keep_bounded_tail(&mut self) {
@@ -290,12 +308,13 @@ impl OutputCapture {
         if self.combined.len() > retain {
             let (tail, _) = truncate_tail_utf8(&self.combined, self.tail_max_bytes);
             self.combined = tail.to_owned();
+            self.truncated = true;
         }
     }
 
     fn tail_and_spill(&self) -> (String, bool, Option<String>) {
         let (tail, exceeded) = truncate_tail_utf8(&self.combined, self.tail_max_bytes);
-        let truncated = self.spilled || exceeded;
+        let truncated = self.truncated || self.spilled || exceeded;
         let log_path = if self.spilled {
             self.log_path.clone()
         } else {
@@ -445,7 +464,7 @@ impl OsProcessRunner {
         task_id: TaskId,
         req: &BashRunRequest,
         started_at_ms: u64,
-        log_path: String,
+        log_path: Option<String>,
         pgid: i32,
         mut child: Child,
         stdin: Option<ChildStdin>,
@@ -462,7 +481,7 @@ impl OsProcessRunner {
             state: TaskState::Running,
             started_at_ms,
             finished_at_ms: None,
-            log_path: Some(log_path),
+            log_path,
         };
 
         let shared_info = Arc::new(StdMutex::new(info.clone()));
@@ -805,19 +824,32 @@ impl ProcessRunner for OsProcessRunner {
 
                 let task_id = TaskId::from(self.rng.next_id("task"));
                 let bg_log_path = self.log_path_for(task_id.as_str());
-                let (tail_output, truncated) = {
+                let (active_log_path, tail_output, truncated) = {
                     let mut cap = capture.lock().await;
-                    cap.log_path = Some(bg_log_path.clone());
-                    cap.activate_log_file(&bg_log_path).await;
+                    let active_path = if cap.log_file.is_some() {
+                        // Reuse the existing foreground spill file on disk rather than
+                        // overwriting `cap.log_path` with an uncreated file path.
+                        cap.log_path.clone()
+                    } else {
+                        cap.log_path = Some(bg_log_path.clone());
+                        cap.spill_failed = false;
+                        if cap.activate_log_file(&bg_log_path).await {
+                            Some(bg_log_path.clone())
+                        } else {
+                            cap.spill_failed = true;
+                            cap.truncated = true;
+                            None
+                        }
+                    };
                     let (tail, trunc, _) = cap.tail_and_spill();
-                    (tail, trunc)
+                    (active_path, tail, trunc)
                 };
 
                 let task_info = self.promote_to_background(
                     task_id,
                     &req,
                     started_at_ms,
-                    bg_log_path.clone(),
+                    active_log_path.clone(),
                     pgid,
                     child,
                     stdin,
@@ -831,7 +863,7 @@ impl ProcessRunner for OsProcessRunner {
                     exit_code: None,
                     tail_output,
                     truncated,
-                    spilled_log_path: Some(bg_log_path),
+                    spilled_log_path: active_log_path,
                     backgrounded_task: Some(task_info),
                     cancelled: false,
                 })
@@ -889,7 +921,7 @@ impl ProcessRunner for OsProcessRunner {
             task_id,
             &req,
             started_at_ms,
-            log_path,
+            Some(log_path),
             pgid,
             child,
             stdin,
