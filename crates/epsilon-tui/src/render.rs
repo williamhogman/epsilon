@@ -1,0 +1,1128 @@
+//! Pi-inspired minimalist `ratatui` renderer for solo transcript, `/tree`,
+//! Swarm view, and `/sessions` overlays (ADR 0005, ADR 0010).
+//!
+//! Guaranteed panic-free at every terminal dimension, including `0x0` and `20x6`.
+
+use epsilon_proto::{MemberState, PromptMode, SessionState, SystemNoticeKind, WorkspaceMode};
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span, Text};
+use ratatui::widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, Wrap};
+
+use crate::state::{
+    ActiveView, AppState, AssistantTurnItem, BashBlockItem, ImageMarkerItem, TranscriptItem,
+    member_state_label, session_state_label, thinking_level_label,
+};
+use crate::transport::ConnectionStatus;
+
+/// Render the full TUI frame from immutable [`AppState`].
+pub fn render(frame: &mut Frame<'_>, state: &AppState) {
+    let area = frame.area();
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+
+    let banner_height = connection_banner_height(state, area.height);
+    let status_bar_height = u16::from(area.height >= 1);
+    let notice_height = u16::from(state.status_message.is_some() && area.height >= 5);
+
+    let remaining_for_body = area
+        .height
+        .saturating_sub(banner_height)
+        .saturating_sub(status_bar_height)
+        .saturating_sub(notice_height);
+
+    let composer_height = compute_composer_height(state, remaining_for_body);
+
+    let mut constraints: Vec<Constraint> = Vec::with_capacity(5);
+    if banner_height > 0 {
+        constraints.push(Constraint::Length(banner_height));
+    }
+    constraints.push(Constraint::Min(0));
+    if notice_height > 0 {
+        constraints.push(Constraint::Length(notice_height));
+    }
+    if composer_height > 0 {
+        constraints.push(Constraint::Length(composer_height));
+    }
+    if status_bar_height > 0 {
+        constraints.push(Constraint::Length(status_bar_height));
+    }
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints(constraints)
+        .split(area);
+
+    let mut idx = 0usize;
+    if banner_height > 0 {
+        render_connection_banner(frame, chunks[idx], state);
+        idx += 1;
+    }
+
+    let transcript_area = chunks[idx];
+    idx += 1;
+    if transcript_area.width > 0 && transcript_area.height > 0 {
+        render_transcript(frame, transcript_area, state);
+    }
+
+    if notice_height > 0 {
+        render_status_notice(frame, chunks[idx], state);
+        idx += 1;
+    }
+
+    if composer_height > 0 {
+        let composer_area = chunks[idx];
+        idx += 1;
+        render_composer(frame, composer_area, state);
+    }
+
+    if status_bar_height > 0 && idx < chunks.len() {
+        render_status_bar(frame, chunks[idx], state);
+    }
+
+    match state.active_view {
+        ActiveView::Transcript => {}
+        ActiveView::TreeOverlay => render_tree_overlay(frame, area, state),
+        ActiveView::SwarmOverlay => render_swarm_overlay(frame, area, state),
+        ActiveView::SessionsOverlay => render_sessions_overlay(frame, area, state),
+    }
+}
+
+fn connection_banner_height(state: &AppState, total_height: u16) -> u16 {
+    if total_height < 2 {
+        return 0;
+    }
+    match state.connection_status {
+        ConnectionStatus::Connected { .. } => 0,
+        ConnectionStatus::Reconnecting { .. } | ConnectionStatus::Disconnected { .. } => 1,
+    }
+}
+
+fn compute_composer_height(state: &AppState, available: u16) -> u16 {
+    if available <= 1 {
+        return 0;
+    }
+    let desired_lines = state.composer.line_count().clamp(1, 6) as u16;
+    if available <= 4 {
+        // On very tiny terminals (e.g. 20x6), drop the separator line to preserve transcript space.
+        return 1;
+    }
+    // 1 line hairline separator + desired composer lines, leaving at least 2 lines for transcript.
+    let max_composer = available.saturating_sub(2).max(1);
+    (desired_lines + 1).min(max_composer)
+}
+
+fn render_connection_banner(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let (text, style) = match &state.connection_status {
+        ConnectionStatus::Connected { .. } => return,
+        ConnectionStatus::Reconnecting {
+            target,
+            attempt,
+            last_error,
+        } => {
+            let err_suffix = last_error
+                .as_deref()
+                .map(|e| format!(" ({e})"))
+                .unwrap_or_default();
+            (
+                format!(
+                    " Reconnecting to {} (attempt {}){} — remote turns keep running ",
+                    target.label(),
+                    attempt,
+                    err_suffix
+                ),
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            )
+        }
+        ConnectionStatus::Disconnected { target, reason } => {
+            let suffix = reason
+                .as_deref()
+                .map(|r| format!(": {r}"))
+                .unwrap_or_default();
+            (
+                format!(" Disconnected from {}{} ", target.label(), suffix),
+                Style::default()
+                    .fg(Color::White)
+                    .bg(Color::Red)
+                    .add_modifier(Modifier::BOLD),
+            )
+        }
+    };
+
+    let para = Paragraph::new(Line::from(Span::styled(text, style))).style(style);
+    frame.render_widget(para, area);
+}
+
+fn render_transcript(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+    let mut lines: Vec<Line<'static>> = Vec::new();
+
+    if state.transcript.is_empty() {
+        let project = state
+            .session_meta
+            .as_ref()
+            .map(|m| m.workspace_path.as_str())
+            .unwrap_or("no session attached");
+        lines.push(Line::from(Span::styled(
+            format!("epsilon — {project}"),
+            Style::default().fg(Color::DarkGray),
+        )));
+        lines.push(Line::from(Span::styled(
+            "Type a prompt, /tree, /swarm, /sessions, or /compact.",
+            Style::default().fg(Color::DarkGray),
+        )));
+    } else {
+        for (idx, item) in state.transcript.iter().enumerate() {
+            if idx > 0 {
+                lines.push(Line::default());
+            }
+            push_transcript_item_lines(&mut lines, item);
+        }
+    }
+
+    let total_visual_lines = count_wrapped_lines(&lines, area.width);
+    let viewport = area.height as usize;
+    let max_scroll = total_visual_lines.saturating_sub(viewport);
+    let clamped_from_bottom = state.transcript_scroll_from_bottom.min(max_scroll);
+    let scroll_y = max_scroll
+        .saturating_sub(clamped_from_bottom)
+        .min(u16::MAX as usize) as u16;
+
+    let paragraph = Paragraph::new(Text::from(lines))
+        .wrap(Wrap { trim: false })
+        .scroll((scroll_y, 0));
+    frame.render_widget(paragraph, area);
+}
+
+fn push_transcript_item_lines(lines: &mut Vec<Line<'static>>, item: &TranscriptItem) {
+    match item {
+        TranscriptItem::UserMessage { text, mode, .. } => {
+            let mode_tag = match mode {
+                PromptMode::Normal => None,
+                PromptMode::Steer => Some("[steer] "),
+                PromptMode::FollowUp => Some("[follow-up] "),
+            };
+            for (line_idx, raw_line) in text.split('\n').enumerate() {
+                let mut spans = Vec::new();
+                if line_idx == 0 {
+                    spans.push(Span::styled(
+                        "> ",
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                    if let Some(tag) = mode_tag {
+                        let tag_color = if *mode == PromptMode::Steer {
+                            Color::Yellow
+                        } else {
+                            Color::Blue
+                        };
+                        spans.push(Span::styled(
+                            tag.to_owned(),
+                            Style::default().fg(tag_color).add_modifier(Modifier::BOLD),
+                        ));
+                    }
+                } else {
+                    spans.push(Span::raw("  "));
+                }
+                spans.push(Span::styled(
+                    raw_line.to_owned(),
+                    Style::default().add_modifier(Modifier::BOLD),
+                ));
+                lines.push(Line::from(spans));
+            }
+        }
+        TranscriptItem::AssistantTurn(turn) => push_assistant_turn_lines(lines, turn),
+        TranscriptItem::BashBlock(block) => push_bash_block_lines(lines, block),
+        TranscriptItem::ImageAttachment(img) => push_image_marker_lines(lines, img),
+        TranscriptItem::SystemNotice {
+            kind, source, body, ..
+        } => {
+            let kind_label = match kind {
+                SystemNoticeKind::TaskCompleted => "task",
+                SystemNoticeKind::ScheduleTriggered => "schedule",
+                SystemNoticeKind::SwarmMention => "mention",
+                SystemNoticeKind::StallCheck => "stall",
+                SystemNoticeKind::Info => "info",
+            };
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("  [{kind_label}:{source}] "),
+                    Style::default().fg(Color::Magenta),
+                ),
+                Span::styled(body.clone(), Style::default().fg(Color::Gray)),
+            ]));
+        }
+        TranscriptItem::Compaction {
+            summary,
+            replaces_through_id,
+            ..
+        } => {
+            lines.push(Line::from(Span::styled(
+                format!("── compaction (through {replaces_through_id}) ──"),
+                Style::default()
+                    .fg(Color::DarkGray)
+                    .add_modifier(Modifier::DIM),
+            )));
+            if !summary.is_empty() {
+                for s_line in summary.lines() {
+                    lines.push(Line::from(Span::styled(
+                        format!("  {s_line}"),
+                        Style::default()
+                            .fg(Color::DarkGray)
+                            .add_modifier(Modifier::ITALIC),
+                    )));
+                }
+            }
+        }
+        TranscriptItem::BranchSummary {
+            summary,
+            abandoned_head_id,
+            ..
+        } => {
+            lines.push(Line::from(Span::styled(
+                format!("── branch summary (from {abandoned_head_id}) ──"),
+                Style::default().fg(Color::DarkGray),
+            )));
+            for s_line in summary.lines() {
+                lines.push(Line::from(Span::styled(
+                    format!("  {s_line}"),
+                    Style::default().fg(Color::DarkGray),
+                )));
+            }
+        }
+        TranscriptItem::ModelChange { model, .. } => {
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "── model: {} ({}) ──",
+                    model.model,
+                    thinking_level_label(model.thinking_level)
+                ),
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+        TranscriptItem::Cancelled { reason, .. } => {
+            let suffix = reason
+                .as_deref()
+                .map(|r| format!(": {r}"))
+                .unwrap_or_default();
+            lines.push(Line::from(Span::styled(
+                format!("── cancelled{suffix} ──"),
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        }
+    }
+}
+
+fn push_assistant_turn_lines(lines: &mut Vec<Line<'static>>, turn: &AssistantTurnItem) {
+    if let Some(thought) = &turn.thought {
+        let count = thought.text.lines().count().max(1);
+        let thought_style = Style::default()
+            .fg(Color::DarkGray)
+            .add_modifier(Modifier::ITALIC);
+        if thought.collapsed {
+            lines.push(Line::from(Span::styled(
+                format!("  ▸ thought ({count} lines) [Ctrl+T]"),
+                thought_style,
+            )));
+        } else {
+            lines.push(Line::from(Span::styled(
+                format!("  ▾ thought ({count} lines) [Ctrl+T]"),
+                thought_style,
+            )));
+            for t_line in thought.text.lines() {
+                lines.push(Line::from(Span::styled(
+                    format!("    {t_line}"),
+                    thought_style,
+                )));
+            }
+        }
+    }
+
+    let mut in_code_fence = false;
+    if !turn.text.is_empty() {
+        let raw_lines: Vec<&str> = turn.text.split('\n').collect();
+        let last_idx = raw_lines.len().saturating_sub(1);
+        for (idx, raw) in raw_lines.into_iter().enumerate() {
+            let mut spans = Vec::new();
+            if raw.trim_start().starts_with("```") {
+                in_code_fence = !in_code_fence;
+                spans.push(Span::styled(
+                    raw.to_owned(),
+                    Style::default().fg(Color::DarkGray),
+                ));
+            } else if in_code_fence {
+                spans.push(Span::styled(
+                    raw.to_owned(),
+                    Style::default().fg(Color::Green),
+                ));
+            } else if raw.starts_with('#') {
+                spans.push(Span::styled(
+                    raw.to_owned(),
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            } else {
+                spans.extend(render_inline_code_spans(raw));
+            }
+
+            if turn.streaming && idx == last_idx {
+                spans.push(Span::styled("▍", Style::default().fg(Color::Cyan)));
+            }
+            lines.push(Line::from(spans));
+        }
+    } else if turn.streaming {
+        lines.push(Line::from(Span::styled(
+            "▍",
+            Style::default().fg(Color::Cyan),
+        )));
+    }
+}
+
+fn push_bash_block_lines(lines: &mut Vec<Line<'static>>, block: &BashBlockItem) {
+    let glyph = if block.collapsed { "▸" } else { "▾" };
+    let (badge_text, badge_style) = if block.skipped {
+        ("[skipped]".to_owned(), Style::default().fg(Color::Yellow))
+    } else if block.running {
+        (
+            "[running]".to_owned(),
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else if let Some(code) = block.exit_code {
+        let color = if code == 0 && !block.is_error {
+            Color::Green
+        } else {
+            Color::Red
+        };
+        (format!("[exit {code}]"), Style::default().fg(color))
+    } else if block.is_error {
+        ("[error]".to_owned(), Style::default().fg(Color::Red))
+    } else {
+        ("[done]".to_owned(), Style::default().fg(Color::Green))
+    };
+
+    let mut header_spans = vec![
+        Span::styled(
+            format!("  {glyph} $ "),
+            Style::default().fg(Color::DarkGray),
+        ),
+        Span::styled(
+            block.command.clone(),
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" "),
+        Span::styled(badge_text, badge_style),
+    ];
+
+    if let Some(path) = &block.spilled_log_path {
+        header_spans.push(Span::styled(
+            format!(" (log: {path})"),
+            Style::default().fg(Color::DarkGray),
+        ));
+    }
+
+    let line_count = block.output_line_count();
+    if block.collapsed && line_count > 0 {
+        header_spans.push(Span::styled(
+            format!(" ({line_count} lines, Ctrl+O)"),
+            Style::default().fg(Color::DarkGray),
+        ));
+    }
+    lines.push(Line::from(header_spans));
+
+    if !block.collapsed {
+        if !block.stdout.is_empty() {
+            for out_line in block.stdout.lines() {
+                lines.push(Line::from(Span::styled(
+                    format!("    {out_line}"),
+                    Style::default().fg(Color::Gray),
+                )));
+            }
+        }
+        if !block.stderr.is_empty() {
+            for err_line in block.stderr.lines() {
+                lines.push(Line::from(Span::styled(
+                    format!("    {err_line}"),
+                    Style::default().fg(Color::LightRed),
+                )));
+            }
+        }
+        if block.stdout.is_empty()
+            && block.stderr.is_empty()
+            && let Some(summary) = &block.output_summary
+        {
+            for out_line in summary.lines() {
+                lines.push(Line::from(Span::styled(
+                    format!("    {out_line}"),
+                    Style::default().fg(Color::Gray),
+                )));
+            }
+        }
+        if let Some(path) = &block.spilled_log_path {
+            lines.push(Line::from(Span::styled(
+                format!("    spilled log: {path}"),
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+    }
+}
+
+fn push_image_marker_lines(lines: &mut Vec<Line<'static>>, img: &ImageMarkerItem) {
+    let target = img.path.as_deref().unwrap_or("inline");
+    let status = if img.skipped {
+        " [skipped]".to_owned()
+    } else if img.is_error {
+        let detail = img
+            .error_message
+            .as_deref()
+            .map(|e| format!(": {e}"))
+            .unwrap_or_default();
+        format!(" [error{detail}]")
+    } else {
+        String::new()
+    };
+    let color = if img.is_error {
+        Color::Red
+    } else if img.skipped {
+        Color::Yellow
+    } else {
+        Color::Magenta
+    };
+    lines.push(Line::from(Span::styled(
+        format!("  [image] {target} ({}){status}", img.mime_type),
+        Style::default().fg(color),
+    )));
+}
+
+fn render_status_notice(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    if let Some(msg) = &state.status_message {
+        let para = Paragraph::new(Line::from(Span::styled(
+            format!(" {msg}"),
+            Style::default().fg(Color::Yellow),
+        )));
+        frame.render_widget(para, area);
+    }
+}
+
+fn render_composer(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+
+    let (input_area, has_hairline) = if area.height >= 2 {
+        let sep_area = Rect {
+            x: area.x,
+            y: area.y,
+            width: area.width,
+            height: 1,
+        };
+        let hint = if state.is_busy() {
+            " Enter: follow-up | Alt+Enter/Ctrl+S: steer | Esc: cancel "
+        } else {
+            ""
+        };
+        let sep_line = build_hairline(area.width as usize, hint);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                sep_line,
+                Style::default().fg(Color::DarkGray),
+            ))),
+            sep_area,
+        );
+        (
+            Rect {
+                x: area.x,
+                y: area.y.saturating_add(1),
+                width: area.width,
+                height: area.height.saturating_sub(1),
+            },
+            true,
+        )
+    } else {
+        (area, false)
+    };
+    let _ = has_hairline;
+
+    if input_area.width == 0 || input_area.height == 0 {
+        return;
+    }
+
+    let prompt_glyph = if state.is_busy() { "» " } else { "› " };
+    let prompt_color = if state.is_busy() {
+        Color::Yellow
+    } else {
+        Color::Cyan
+    };
+
+    let (cursor_row, cursor_col) = state.composer.cursor_row_col();
+    let visible_rows = input_area.height as usize;
+    let scroll_row = cursor_row.saturating_sub(visible_rows.saturating_sub(1));
+
+    let raw_lines: Vec<&str> = state.composer.text().split('\n').collect();
+    let mut rendered_lines: Vec<Line<'static>> = Vec::with_capacity(raw_lines.len());
+    for (idx, line) in raw_lines.into_iter().enumerate() {
+        if idx == 0 {
+            rendered_lines.push(Line::from(vec![
+                Span::styled(
+                    prompt_glyph,
+                    Style::default()
+                        .fg(prompt_color)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(line.to_owned()),
+            ]));
+        } else {
+            rendered_lines.push(Line::from(vec![
+                Span::styled("  ", Style::default().fg(Color::DarkGray)),
+                Span::raw(line.to_owned()),
+            ]));
+        }
+    }
+
+    let para = Paragraph::new(Text::from(rendered_lines)).scroll((scroll_row as u16, 0));
+    frame.render_widget(para, input_area);
+
+    if state.active_view == ActiveView::Transcript {
+        let rel_row = cursor_row.saturating_sub(scroll_row) as u16;
+        let cursor_y = input_area.y.saturating_add(rel_row);
+        let cursor_x = input_area
+            .x
+            .saturating_add(2)
+            .saturating_add(cursor_col as u16);
+        let max_x = input_area.right().saturating_sub(1);
+        let max_y = input_area.bottom().saturating_sub(1);
+        if input_area.width > 0 && input_area.height > 0 {
+            frame.set_cursor_position((cursor_x.min(max_x), cursor_y.min(max_y)));
+        }
+    }
+}
+
+fn render_status_bar(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+
+    let mut segments: Vec<String> = Vec::with_capacity(7);
+    segments.push(state.model_config.model.clone());
+    segments.push(format!(
+        "think:{}",
+        thinking_level_label(state.model_config.thinking_level)
+    ));
+    segments.push(format_token_usage(state));
+    segments.push(state.target().label());
+    segments.push(format!("bg:{}", state.running_task_count()));
+
+    if let Some(swarm_id) = state.active_swarm_id() {
+        let total = state.swarm_overlay.total_member_count();
+        if total > 0 {
+            let active = state.swarm_overlay.active_worker_count();
+            segments.push(format!("swarm:{swarm_id}({active}/{total})"));
+        } else {
+            segments.push(format!("swarm:{swarm_id}"));
+        }
+    } else {
+        segments.push("solo".to_owned());
+    }
+
+    if state.session_state != SessionState::Idle {
+        segments.push(format!("[{}]", session_state_label(state.session_state)));
+    }
+
+    let bar_text = format!(" {} ", segments.join(" | "));
+    let bar_style = Style::default().fg(Color::White).bg(Color::DarkGray);
+    let para = Paragraph::new(Line::from(Span::styled(bar_text, bar_style))).style(bar_style);
+    frame.render_widget(para, area);
+}
+
+fn render_tree_overlay(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+    let modal = centered_rect(86, 80, area);
+    if modal.width < 4 || modal.height < 3 {
+        return;
+    }
+    frame.render_widget(Clear, modal);
+
+    let block = Block::default()
+        .title(" Session Tree (/tree) — Enter: switch | Esc: close ")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan));
+    let inner = block.inner(modal);
+    frame.render_widget(block, modal);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    if state.tree_overlay.rows.is_empty() {
+        frame.render_widget(
+            Paragraph::new("No session entries yet.").style(Style::default().fg(Color::DarkGray)),
+            inner,
+        );
+        return;
+    }
+
+    let viewport = inner.height as usize;
+    let selected = state
+        .tree_overlay
+        .selected
+        .min(state.tree_overlay.rows.len().saturating_sub(1));
+    let scroll = selected.saturating_sub(viewport.saturating_sub(1));
+
+    let lines: Vec<Line<'static>> = state
+        .tree_overlay
+        .rows
+        .iter()
+        .enumerate()
+        .map(|(idx, row)| {
+            let is_selected = idx == selected;
+            let marker = if row.is_active_head {
+                "*"
+            } else if row.is_on_active_branch {
+                "·"
+            } else {
+                " "
+            };
+            let branch_tag = if row.is_branch_point { " [fork]" } else { "" };
+            let text = format!("{marker} {}{}{}", row.prefix, row.label, branch_tag);
+            let style = if is_selected {
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
+            } else if row.is_active_head {
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD)
+            } else if row.is_on_active_branch {
+                Style::default().fg(Color::White)
+            } else {
+                Style::default().fg(Color::DarkGray)
+            };
+            Line::from(Span::styled(text, style))
+        })
+        .collect();
+
+    let para = Paragraph::new(Text::from(lines)).scroll((scroll as u16, 0));
+    frame.render_widget(para, inner);
+}
+
+fn render_swarm_overlay(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+    let modal = centered_rect(92, 86, area);
+    if modal.width < 4 || modal.height < 3 {
+        return;
+    }
+    frame.render_widget(Clear, modal);
+
+    let title = match &state.swarm_overlay.roster {
+        Some(roster) => format!(
+            " Swarm: {} ({}) — Enter: inspect | m: post | Tab/Esc: close ",
+            roster.title, roster.swarm_id
+        ),
+        None => " Swarm View — No active swarm | Tab/Esc: close ".to_owned(),
+    };
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan));
+    let inner = block.inner(modal);
+    frame.render_widget(block, modal);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let compose_height = u16::from(state.swarm_overlay.composing_board && inner.height >= 4);
+    let body_height = inner.height.saturating_sub(compose_height);
+
+    let (roster_area, board_area, compose_area) = if body_height <= 3 {
+        (inner, Rect::default(), Rect::default())
+    } else {
+        let mut constraints = vec![Constraint::Percentage(45), Constraint::Percentage(55)];
+        if compose_height > 0 {
+            constraints.push(Constraint::Length(1));
+        }
+        let parts = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints(constraints)
+            .split(inner);
+        let c_area = if compose_height > 0 && parts.len() > 2 {
+            parts[2]
+        } else {
+            Rect::default()
+        };
+        (parts[0], parts[1], c_area)
+    };
+
+    render_swarm_roster(frame, roster_area, state);
+    if board_area.width > 0 && board_area.height > 0 {
+        render_swarm_board(frame, board_area, state);
+    }
+    if compose_area.width > 0 && compose_area.height > 0 {
+        let line = Line::from(vec![
+            Span::styled(
+                "board> ",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(state.swarm_overlay.board_composer.text().to_owned()),
+        ]);
+        frame.render_widget(Paragraph::new(line), compose_area);
+        let (_, col) = state.swarm_overlay.board_composer.cursor_row_col();
+        let cx = compose_area
+            .x
+            .saturating_add(7)
+            .saturating_add(col as u16)
+            .min(compose_area.right().saturating_sub(1));
+        frame.set_cursor_position((cx, compose_area.y));
+    }
+}
+
+fn render_swarm_roster(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let members = state.swarm_overlay.ordered_members();
+    if members.is_empty() {
+        frame.render_widget(
+            Paragraph::new("No swarm members loaded.").style(Style::default().fg(Color::DarkGray)),
+            area,
+        );
+        return;
+    }
+
+    let header = Row::new(["Agent", "State", "Model", "Workspace"]).style(
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    );
+
+    let rows: Vec<Row<'static>> = members
+        .iter()
+        .enumerate()
+        .map(|(idx, member)| {
+            let is_selected = idx == state.swarm_overlay.selected_member;
+            let state_color = match member.state {
+                MemberState::Working => Color::Green,
+                MemberState::Waiting => Color::Yellow,
+                MemberState::Stopped => Color::DarkGray,
+                MemberState::Killed => Color::Red,
+            };
+            let ws_mode = match member.workspace_mode {
+                WorkspaceMode::Inherit => "inherit",
+                WorkspaceMode::Worktree => "worktree",
+                WorkspaceMode::Fork => "fork",
+            };
+            let ws_label = match &member.branch {
+                Some(branch) => format!("{ws_mode}:{branch}"),
+                None => ws_mode.to_owned(),
+            };
+            let active_marker = if state.active_session_id.as_ref() == Some(&member.session_id) {
+                "*"
+            } else {
+                " "
+            };
+            let row_style = if is_selected {
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+            };
+            let state_cell = if is_selected {
+                Cell::from(member_state_label(member.state))
+            } else {
+                Cell::from(Span::styled(
+                    member_state_label(member.state),
+                    Style::default().fg(state_color),
+                ))
+            };
+            Row::new(vec![
+                Cell::from(format!("{active_marker}{}", member.name)),
+                state_cell,
+                Cell::from(member.model.model.clone()),
+                Cell::from(ws_label),
+            ])
+            .style(row_style)
+        })
+        .collect();
+
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Percentage(24),
+            Constraint::Percentage(16),
+            Constraint::Percentage(30),
+            Constraint::Percentage(30),
+        ],
+    )
+    .header(header);
+    frame.render_widget(table, area);
+}
+
+fn render_swarm_board(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let block = Block::default()
+        .title(" Durable Board ")
+        .borders(Borders::TOP)
+        .border_style(Style::default().fg(Color::DarkGray));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    if state.swarm_overlay.board.is_empty() {
+        frame.render_widget(
+            Paragraph::new("No board messages yet.").style(Style::default().fg(Color::DarkGray)),
+            inner,
+        );
+        return;
+    }
+
+    let lines: Vec<Line<'static>> = state
+        .swarm_overlay
+        .board
+        .iter()
+        .map(|msg| {
+            let mut spans = vec![
+                Span::styled(
+                    format!("#{} ", msg.seq),
+                    Style::default().fg(Color::DarkGray),
+                ),
+                Span::styled(
+                    format!("{}: ", msg.from),
+                    Style::default()
+                        .fg(Color::Green)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ];
+            spans.extend(render_mention_spans(&msg.body));
+            Line::from(spans)
+        })
+        .collect();
+
+    let total_visual = count_wrapped_lines(&lines, inner.width);
+    let viewport = inner.height as usize;
+    let max_scroll = total_visual.saturating_sub(viewport);
+    let clamped = state.swarm_overlay.board_scroll_from_bottom.min(max_scroll);
+    let scroll_y = max_scroll.saturating_sub(clamped).min(u16::MAX as usize) as u16;
+
+    let para = Paragraph::new(Text::from(lines))
+        .wrap(Wrap { trim: false })
+        .scroll((scroll_y, 0));
+    frame.render_widget(para, inner);
+}
+
+fn render_sessions_overlay(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+    let modal = centered_rect(88, 80, area);
+    if modal.width < 4 || modal.height < 3 {
+        return;
+    }
+    frame.render_widget(Clear, modal);
+
+    let block = Block::default()
+        .title(" Sessions (/sessions) — Enter: switch | Esc: close ")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan));
+    let inner = block.inner(modal);
+    frame.render_widget(block, modal);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    if state.sessions_overlay.sessions.is_empty() {
+        frame.render_widget(
+            Paragraph::new("No sessions reported by daemon.")
+                .style(Style::default().fg(Color::DarkGray)),
+            inner,
+        );
+        return;
+    }
+
+    let viewport = inner.height as usize;
+    let selected = state
+        .sessions_overlay
+        .selected
+        .min(state.sessions_overlay.sessions.len().saturating_sub(1));
+    let scroll = selected.saturating_sub(viewport.saturating_sub(1));
+
+    let lines: Vec<Line<'static>> = state
+        .sessions_overlay
+        .sessions
+        .iter()
+        .enumerate()
+        .map(|(idx, summary)| {
+            let is_selected = idx == selected;
+            let is_active = state.active_session_id.as_ref() == Some(&summary.meta.session_id);
+            let marker = if is_active { "*" } else { " " };
+            let title = summary
+                .meta
+                .title
+                .as_deref()
+                .or(summary.meta.agent_name.as_deref())
+                .unwrap_or(summary.meta.project_key.as_str());
+            let swarm_badge = summary
+                .meta
+                .swarm_id
+                .as_ref()
+                .map(|id| format!(" [swarm:{id}]"))
+                .unwrap_or_default();
+            let line_text = format!(
+                "{marker} {} | {} | {} | [{}]{swarm_badge}",
+                summary.meta.session_id,
+                title,
+                summary.meta.model.model,
+                session_state_label(summary.state),
+            );
+            let style = if is_selected {
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
+            } else if is_active {
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::White)
+            };
+            Line::from(Span::styled(line_text, style))
+        })
+        .collect();
+
+    let para = Paragraph::new(Text::from(lines)).scroll((scroll as u16, 0));
+    frame.render_widget(para, inner);
+}
+
+fn format_token_usage(state: &AppState) -> String {
+    let usage = state.token_usage;
+    let total = if usage.total_tokens > 0 {
+        usage.total_tokens
+    } else {
+        usage
+            .prompt_tokens
+            .saturating_add(usage.output_tokens)
+            .saturating_add(usage.thought_tokens)
+    };
+    if usage.cached_tokens > 0 {
+        format!("tok:{total} (cache:{})", usage.cached_tokens)
+    } else {
+        format!("tok:{total}")
+    }
+}
+
+fn render_inline_code_spans(line: &str) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    let mut in_code = false;
+    for segment in line.split('`') {
+        if !segment.is_empty() {
+            if in_code {
+                spans.push(Span::styled(
+                    format!("`{segment}`"),
+                    Style::default().fg(Color::Yellow),
+                ));
+            } else {
+                spans.push(Span::raw(segment.to_owned()));
+            }
+        }
+        in_code = !in_code;
+    }
+    if spans.is_empty() {
+        spans.push(Span::raw(String::new()));
+    }
+    spans
+}
+
+fn render_mention_spans(body: &str) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    let mut first = true;
+    for token in body.split(' ') {
+        if !first {
+            spans.push(Span::raw(" "));
+        }
+        first = false;
+        if token.starts_with('@') && token.len() > 1 {
+            spans.push(Span::styled(
+                token.to_owned(),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        } else {
+            spans.push(Span::raw(token.to_owned()));
+        }
+    }
+    spans
+}
+
+fn build_hairline(width: usize, hint: &str) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let hint_chars = hint.chars().count();
+    if hint_chars == 0 || hint_chars + 4 >= width {
+        return "─".repeat(width);
+    }
+    let left = 2usize;
+    let right = width.saturating_sub(left + hint_chars);
+    format!("{}{}{}", "─".repeat(left), hint, "─".repeat(right))
+}
+
+fn count_wrapped_lines(lines: &[Line<'_>], width: u16) -> usize {
+    let w = (width as usize).max(1);
+    lines
+        .iter()
+        .map(|line| {
+            let char_len: usize = line
+                .spans
+                .iter()
+                .map(|span| span.content.chars().count())
+                .sum();
+            if char_len == 0 {
+                1
+            } else {
+                char_len.div_ceil(w)
+            }
+        })
+        .sum()
+}
+
+fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
+    if area.width == 0 || area.height == 0 {
+        return Rect::default();
+    }
+    let width = ((u32::from(area.width) * u32::from(percent_x.min(100))) / 100)
+        .max(1)
+        .min(u32::from(area.width)) as u16;
+    let height = ((u32::from(area.height) * u32::from(percent_y.min(100))) / 100)
+        .max(1)
+        .min(u32::from(area.height)) as u16;
+    let x = area.x.saturating_add(area.width.saturating_sub(width) / 2);
+    let y = area
+        .y
+        .saturating_add(area.height.saturating_sub(height) / 2);
+    Rect {
+        x,
+        y,
+        width,
+        height,
+    }
+}

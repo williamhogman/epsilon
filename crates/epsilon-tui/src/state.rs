@@ -1,0 +1,2426 @@
+//! Pure, deterministic TUI view model driven strictly by RPC snapshots and
+//! sequenced [`EventEnvelope`] streams (ADR 0004, ADR 0005, ADR 0010, PR-05, PR-10).
+//!
+//! Zero authoritative session state lives here: detaching, crashing, or
+//! reconnecting the TUI never interrupts work running on the daemon.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use epsilon_proto::{
+    AssistantPart, BashArgs, BoardMessage, CoreTool, DaemonEvent, EntryId, EntryKind,
+    EventEnvelope, EventScope, MemberState, ModelConfig, PromptMode, SessionEntry, SessionId,
+    SessionMeta, SessionState, StreamChannel, SwarmId, SwarmMember, SwarmRoster, SystemNoticeKind,
+    TaskId, TaskInfo, TaskState, ThinkingLevel, TokenUsage, ToolCall, ToolResult, ViewImageArgs,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::transport::{ConnectionStatus, ConnectionTarget};
+
+/// Default placeholder Gemini model identifier shown before a session snapshot arrives.
+pub const DEFAULT_MODEL_LABEL: &str = "gemini-2.5-pro";
+
+/// Active top-level view or modal overlay displayed by the renderer (ADR 0010).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ActiveView {
+    #[default]
+    Transcript,
+    TreeOverlay,
+    SwarmOverlay,
+    SessionsOverlay,
+}
+
+/// Discovered `.epsilon/prompts/*.md` template invoked via `/<name>` (ADR 0010).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptTemplate {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub body: String,
+}
+
+/// Summary row shown in the `/sessions` picker overlay (ADR 0005, ADR 0010).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionSummary {
+    pub meta: SessionMeta,
+    #[serde(default)]
+    pub state: SessionState,
+}
+
+/// Session snapshot returned by `session.open` or `SnapshotCatchUp` (PR-05).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionSnapshot {
+    pub meta: SessionMeta,
+    #[serde(default)]
+    pub state: SessionState,
+    /// Ordered entries on the active branch, or a full session tree (projected via `meta.head_id`).
+    #[serde(default)]
+    pub entries: Vec<SessionEntry>,
+    /// Optional full session tree entries for `/tree`; falls back to `entries` if empty.
+    #[serde(default)]
+    pub tree_entries: Vec<SessionEntry>,
+    #[serde(default)]
+    pub running_tasks: Vec<TaskInfo>,
+    #[serde(default)]
+    pub last_seq: u64,
+    #[serde(default)]
+    pub prompt_templates: Vec<PromptTemplate>,
+}
+
+/// Swarm roster + board snapshot returned by `swarm.status` / `board.tail` or `SnapshotCatchUp`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SwarmSnapshot {
+    pub roster: SwarmRoster,
+    #[serde(default)]
+    pub board: Vec<BoardMessage>,
+    #[serde(default)]
+    pub last_seq: u64,
+}
+
+/// Combined initial or catch-up snapshot that can hydrate any subset of TUI views.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TuiSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<SessionSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swarm: Option<SwarmSnapshot>,
+    #[serde(default)]
+    pub sessions: Vec<SessionSummary>,
+    #[serde(default)]
+    pub prompt_templates: Vec<PromptTemplate>,
+}
+
+/// Collapsible Gemini thought block nested inside an assistant turn (ADR 0009, ADR 0010).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThoughtBlock {
+    pub text: String,
+    pub collapsed: bool,
+}
+
+/// Rendered assistant turn with optional collapsible thought summary and streamed text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssistantTurnItem {
+    pub id: Option<EntryId>,
+    pub thought: Option<ThoughtBlock>,
+    pub text: String,
+    pub streaming: bool,
+    pub usage: Option<TokenUsage>,
+    pub finish_reason: Option<String>,
+}
+
+/// Collapsible live `bash` execution block with stdout/stderr preview, exit badge, and spill path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BashBlockItem {
+    pub call_id: String,
+    pub task_id: Option<TaskId>,
+    pub command: String,
+    pub cwd: Option<String>,
+    pub stdout: String,
+    pub stderr: String,
+    pub output_summary: Option<String>,
+    pub collapsed: bool,
+    pub running: bool,
+    pub exit_code: Option<i32>,
+    pub is_error: bool,
+    pub skipped: bool,
+    pub spilled_log_path: Option<String>,
+}
+
+impl BashBlockItem {
+    /// Combined preview text for rendering when expanded or computing line counts.
+    pub fn display_output(&self) -> String {
+        let mut combined = String::new();
+        if !self.stdout.is_empty() {
+            combined.push_str(&self.stdout);
+        }
+        if !self.stderr.is_empty() {
+            if !combined.is_empty() && !combined.ends_with('\n') {
+                combined.push('\n');
+            }
+            combined.push_str(&self.stderr);
+        }
+        if combined.is_empty()
+            && let Some(summary) = &self.output_summary
+        {
+            combined.push_str(summary);
+        }
+        combined
+    }
+
+    /// Count of non-empty output lines available in this block.
+    pub fn output_line_count(&self) -> usize {
+        let output = self.display_output();
+        if output.is_empty() {
+            0
+        } else {
+            output.lines().count()
+        }
+    }
+}
+
+/// Lightweight view marker for a `view_image` attachment (omitting raw base64 payload).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageMarkerItem {
+    pub call_id: String,
+    pub path: Option<String>,
+    pub mime_type: String,
+    pub byte_len: usize,
+    pub is_error: bool,
+    pub skipped: bool,
+    pub error_message: Option<String>,
+}
+
+/// One item in the single-column streaming transcript (ADR 0010).
+#[derive(Debug, Clone, PartialEq)]
+pub enum TranscriptItem {
+    UserMessage {
+        id: Option<EntryId>,
+        text: String,
+        mode: PromptMode,
+    },
+    AssistantTurn(AssistantTurnItem),
+    BashBlock(BashBlockItem),
+    ImageAttachment(ImageMarkerItem),
+    SystemNotice {
+        id: Option<EntryId>,
+        kind: SystemNoticeKind,
+        source: String,
+        body: String,
+    },
+    Compaction {
+        id: Option<EntryId>,
+        summary: String,
+        replaces_through_id: EntryId,
+    },
+    BranchSummary {
+        id: Option<EntryId>,
+        summary: String,
+        abandoned_head_id: EntryId,
+    },
+    ModelChange {
+        id: Option<EntryId>,
+        model: ModelConfig,
+    },
+    Cancelled {
+        id: Option<EntryId>,
+        reason: Option<String>,
+    },
+}
+
+/// Typed user-intent actions returned by [`AppState::handle_key`] for deterministic testing.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TuiAction {
+    SendPrompt {
+        session_id: Option<SessionId>,
+        mode: PromptMode,
+        text: String,
+    },
+    Cancel {
+        session_id: Option<SessionId>,
+    },
+    SwitchBranch {
+        session_id: Option<SessionId>,
+        target_entry_id: EntryId,
+    },
+    Compact {
+        session_id: Option<SessionId>,
+        focus: Option<String>,
+    },
+    SetModel {
+        session_id: Option<SessionId>,
+        model: ModelConfig,
+    },
+    SwitchSession {
+        session_id: SessionId,
+    },
+    OpenTree {
+        session_id: Option<SessionId>,
+    },
+    OpenSwarm {
+        swarm_id: Option<SwarmId>,
+    },
+    OpenSessions,
+    PostBoard {
+        swarm_id: SwarmId,
+        body: String,
+    },
+    Quit,
+}
+
+/// UTF-8-safe multi-line composer buffer with cursor navigation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ComposerState {
+    text: String,
+    cursor: usize,
+}
+
+impl ComposerState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn cursor_byte(&self) -> usize {
+        self.cursor
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+
+    pub fn line_count(&self) -> usize {
+        self.text.bytes().filter(|&b| b == b'\n').count() + 1
+    }
+
+    pub fn set_text(&mut self, text: impl Into<String>) {
+        self.text = text.into();
+        self.cursor = self.text.len();
+    }
+
+    pub fn clear(&mut self) {
+        self.text.clear();
+        self.cursor = 0;
+    }
+
+    pub fn take(&mut self) -> String {
+        self.cursor = 0;
+        std::mem::take(&mut self.text)
+    }
+
+    pub fn insert_char(&mut self, c: char) {
+        self.text.insert(self.cursor, c);
+        self.cursor += c.len_utf8();
+    }
+
+    pub fn insert_newline(&mut self) {
+        self.insert_char('\n');
+    }
+
+    pub fn insert_str(&mut self, s: &str) {
+        self.text.insert_str(self.cursor, s);
+        self.cursor += s.len();
+    }
+
+    pub fn backspace(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let prev = self.prev_char_boundary(self.cursor);
+        self.text.drain(prev..self.cursor);
+        self.cursor = prev;
+    }
+
+    pub fn delete(&mut self) {
+        if self.cursor >= self.text.len() {
+            return;
+        }
+        let next = self.next_char_boundary(self.cursor);
+        self.text.drain(self.cursor..next);
+    }
+
+    pub fn move_left(&mut self) {
+        if self.cursor > 0 {
+            self.cursor = self.prev_char_boundary(self.cursor);
+        }
+    }
+
+    pub fn move_right(&mut self) {
+        if self.cursor < self.text.len() {
+            self.cursor = self.next_char_boundary(self.cursor);
+        }
+    }
+
+    pub fn move_home(&mut self) {
+        let line_start = self.text[..self.cursor]
+            .rfind('\n')
+            .map_or(0, |idx| idx + 1);
+        self.cursor = line_start;
+    }
+
+    pub fn move_end(&mut self) {
+        let line_end = self.text[self.cursor..]
+            .find('\n')
+            .map_or(self.text.len(), |rel| self.cursor + rel);
+        self.cursor = line_end;
+    }
+
+    pub fn move_up(&mut self) {
+        let (row, col) = self.cursor_row_col();
+        if row == 0 {
+            self.cursor = 0;
+            return;
+        }
+        self.cursor = self.byte_index_for_row_col(row - 1, col);
+    }
+
+    pub fn move_down(&mut self) {
+        let (row, col) = self.cursor_row_col();
+        let total = self.line_count();
+        if row + 1 >= total {
+            self.cursor = self.text.len();
+            return;
+        }
+        self.cursor = self.byte_index_for_row_col(row + 1, col);
+    }
+
+    /// 0-based `(row, char_col)` of the cursor for terminal cursor placement.
+    pub fn cursor_row_col(&self) -> (usize, usize) {
+        let prefix = &self.text[..self.cursor];
+        let row = prefix.bytes().filter(|&b| b == b'\n').count();
+        let line_start = prefix.rfind('\n').map_or(0, |idx| idx + 1);
+        let col = prefix[line_start..].chars().count();
+        (row, col)
+    }
+
+    fn prev_char_boundary(&self, idx: usize) -> usize {
+        self.text[..idx]
+            .char_indices()
+            .next_back()
+            .map_or(0, |(pos, _)| pos)
+    }
+
+    fn next_char_boundary(&self, idx: usize) -> usize {
+        self.text[idx..]
+            .chars()
+            .next()
+            .map_or(self.text.len(), |c| idx + c.len_utf8())
+    }
+
+    fn byte_index_for_row_col(&self, target_row: usize, target_col: usize) -> usize {
+        let mut current_row = 0usize;
+        let mut line_start = 0usize;
+        for (idx, ch) in self.text.char_indices() {
+            if current_row == target_row {
+                line_start = idx;
+                break;
+            }
+            if ch == '\n' {
+                current_row += 1;
+                line_start = idx + 1;
+            }
+        }
+        let line_end = self.text[line_start..]
+            .find('\n')
+            .map_or(self.text.len(), |rel| line_start + rel);
+        let line = &self.text[line_start..line_end];
+        let mut offset = 0usize;
+        for (col, (byte_pos, ch)) in line.char_indices().enumerate() {
+            if col == target_col {
+                return line_start + byte_pos;
+            }
+            offset = byte_pos + ch.len_utf8();
+        }
+        line_start + offset
+    }
+}
+
+/// One flattened visual row in the `/tree` branch navigator (ADR 0004, ADR 0010).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeRow {
+    pub entry_id: EntryId,
+    pub depth: usize,
+    pub prefix: String,
+    pub is_active_head: bool,
+    pub is_on_active_branch: bool,
+    pub is_branch_point: bool,
+    pub label: String,
+}
+
+/// Interactive `/tree` overlay view state.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TreeOverlayState {
+    pub rows: Vec<TreeRow>,
+    pub selected: usize,
+}
+
+impl TreeOverlayState {
+    /// Rebuild flattened tree rows deterministically from `SessionEntry` nodes.
+    pub fn rebuild(&mut self, entries: &[SessionEntry], active_head_id: Option<&EntryId>) {
+        self.rows.clear();
+        if entries.is_empty() {
+            self.selected = 0;
+            return;
+        }
+
+        let by_id: BTreeMap<&EntryId, &SessionEntry> =
+            entries.iter().map(|entry| (&entry.id, entry)).collect();
+
+        let mut children: BTreeMap<&EntryId, Vec<&SessionEntry>> = BTreeMap::new();
+        let mut roots: Vec<&SessionEntry> = Vec::new();
+        for entry in entries {
+            match &entry.parent_id {
+                Some(parent_id) if by_id.contains_key(parent_id) => {
+                    children.entry(parent_id).or_default().push(entry);
+                }
+                _ => roots.push(entry),
+            }
+        }
+
+        let active_branch = collect_active_branch_ids(&by_id, active_head_id);
+        let mut visited: BTreeSet<EntryId> = BTreeSet::new();
+
+        for (idx, root) in roots.iter().enumerate() {
+            let is_last = idx + 1 == roots.len();
+            let mut ancestor_has_more: Vec<bool> = Vec::new();
+            push_tree_rows(
+                root,
+                0,
+                is_last,
+                &mut ancestor_has_more,
+                &children,
+                active_head_id,
+                &active_branch,
+                &mut visited,
+                &mut self.rows,
+            );
+        }
+
+        if let Some(head_idx) = self.rows.iter().position(|row| row.is_active_head) {
+            self.selected = head_idx;
+        } else {
+            self.selected = self.rows.len().saturating_sub(1);
+        }
+    }
+
+    pub fn select_prev(&mut self) {
+        self.selected = self.selected.saturating_sub(1);
+    }
+
+    pub fn select_next(&mut self) {
+        if !self.rows.is_empty() {
+            self.selected = (self.selected + 1).min(self.rows.len() - 1);
+        }
+    }
+
+    pub fn select_first(&mut self) {
+        self.selected = 0;
+    }
+
+    pub fn select_last(&mut self) {
+        self.selected = self.rows.len().saturating_sub(1);
+    }
+
+    pub fn selected_entry_id(&self) -> Option<&EntryId> {
+        self.rows.get(self.selected).map(|row| &row.entry_id)
+    }
+}
+
+/// Interactive Swarm overlay view state: worker roster + live durable board tail (ADR 0010).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SwarmOverlayState {
+    pub roster: Option<SwarmRoster>,
+    pub board: Vec<BoardMessage>,
+    pub selected_member: usize,
+    pub board_scroll_from_bottom: usize,
+    pub composing_board: bool,
+    pub board_composer: ComposerState,
+}
+
+impl SwarmOverlayState {
+    /// Deterministic member ordering: `coordinator` first, then alphabetical by name.
+    pub fn ordered_members(&self) -> Vec<&SwarmMember> {
+        let Some(roster) = &self.roster else {
+            return Vec::new();
+        };
+        let mut out: Vec<&SwarmMember> = Vec::with_capacity(roster.members.len());
+        if let Some(coord) = roster.members.get("coordinator") {
+            out.push(coord);
+        }
+        for (name, member) in &roster.members {
+            if name != "coordinator" {
+                out.push(member);
+            }
+        }
+        out
+    }
+
+    pub fn selected_member(&self) -> Option<&SwarmMember> {
+        let members = self.ordered_members();
+        members.get(self.selected_member).copied()
+    }
+
+    pub fn select_prev(&mut self) {
+        self.selected_member = self.selected_member.saturating_sub(1);
+    }
+
+    pub fn select_next(&mut self) {
+        let count = self.ordered_members().len();
+        if count > 0 {
+            self.selected_member = (self.selected_member + 1).min(count - 1);
+        }
+    }
+
+    pub fn clamp_selection(&mut self) {
+        let count = self.ordered_members().len();
+        if count == 0 {
+            self.selected_member = 0;
+        } else if self.selected_member >= count {
+            self.selected_member = count - 1;
+        }
+    }
+
+    /// Append or deduplicate a board message while maintaining total `seq` order (`PR-06`).
+    pub fn push_board_message(&mut self, msg: BoardMessage) {
+        if self.board.iter().any(|existing| existing.seq == msg.seq) {
+            return;
+        }
+        self.board.push(msg);
+        self.board.sort_by_key(|m| m.seq);
+    }
+
+    pub fn update_member_state(&mut self, swarm_id: &SwarmId, member: &str, state: MemberState) {
+        if let Some(roster) = &mut self.roster
+            && &roster.swarm_id == swarm_id
+            && let Some(record) = roster.members.get_mut(member)
+        {
+            record.state = state;
+        }
+    }
+
+    pub fn active_worker_count(&self) -> usize {
+        self.roster.as_ref().map_or(0, |roster| {
+            roster
+                .members
+                .values()
+                .filter(|m| matches!(m.state, MemberState::Working | MemberState::Waiting))
+                .count()
+        })
+    }
+
+    pub fn total_member_count(&self) -> usize {
+        self.roster.as_ref().map_or(0, |r| r.members.len())
+    }
+}
+
+/// Interactive `/sessions` picker overlay state across daemon workspaces and swarms.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SessionsOverlayState {
+    pub sessions: Vec<SessionSummary>,
+    pub selected: usize,
+}
+
+impl SessionsOverlayState {
+    pub fn set_sessions(
+        &mut self,
+        sessions: Vec<SessionSummary>,
+        active_session_id: Option<&SessionId>,
+    ) {
+        self.sessions = sessions;
+        if let Some(active) = active_session_id
+            && let Some(idx) = self
+                .sessions
+                .iter()
+                .position(|s| &s.meta.session_id == active)
+        {
+            self.selected = idx;
+            return;
+        }
+        if self.sessions.is_empty() {
+            self.selected = 0;
+        } else {
+            self.selected = self.selected.min(self.sessions.len() - 1);
+        }
+    }
+
+    pub fn select_prev(&mut self) {
+        self.selected = self.selected.saturating_sub(1);
+    }
+
+    pub fn select_next(&mut self) {
+        if !self.sessions.is_empty() {
+            self.selected = (self.selected + 1).min(self.sessions.len() - 1);
+        }
+    }
+
+    pub fn selected_session(&self) -> Option<&SessionSummary> {
+        self.sessions.get(self.selected)
+    }
+}
+
+/// Thin client view model holding zero authoritative session state (ADR 0010).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AppState {
+    pub connection_status: ConnectionStatus,
+    pub active_view: ActiveView,
+    pub active_session_id: Option<SessionId>,
+    pub session_meta: Option<SessionMeta>,
+    pub model_config: ModelConfig,
+    pub token_usage: TokenUsage,
+    pub session_state: SessionState,
+    pub running_tasks: BTreeMap<TaskId, TaskInfo>,
+    pub transcript: Vec<TranscriptItem>,
+    pub tree_entries: Vec<SessionEntry>,
+    pub composer: ComposerState,
+    pub tree_overlay: TreeOverlayState,
+    pub swarm_overlay: SwarmOverlayState,
+    pub sessions_overlay: SessionsOverlayState,
+    pub prompt_templates: Vec<PromptTemplate>,
+    pub transcript_scroll_from_bottom: usize,
+    pub default_thoughts_collapsed: bool,
+    pub default_bash_collapsed: bool,
+    pub status_message: Option<String>,
+    pub jumped_from_swarm: bool,
+    last_seq_by_scope: BTreeMap<EventScope, u64>,
+    counted_usage_entries: BTreeSet<EntryId>,
+    seen_entry_ids: BTreeSet<EntryId>,
+    active_streaming_turn_index: Option<usize>,
+    pending_unreconciled_turn_index: Option<usize>,
+}
+
+impl AppState {
+    /// Construct a fresh view model for a connected target.
+    pub fn new(target: ConnectionTarget) -> Self {
+        Self::with_connection_status(ConnectionStatus::connected(target))
+    }
+
+    /// Construct a fresh view model with an explicit initial [`ConnectionStatus`].
+    pub fn with_connection_status(connection_status: ConnectionStatus) -> Self {
+        Self {
+            connection_status,
+            active_view: ActiveView::Transcript,
+            active_session_id: None,
+            session_meta: None,
+            model_config: ModelConfig::new(DEFAULT_MODEL_LABEL),
+            token_usage: TokenUsage::default(),
+            session_state: SessionState::Idle,
+            running_tasks: BTreeMap::new(),
+            transcript: Vec::new(),
+            tree_entries: Vec::new(),
+            composer: ComposerState::new(),
+            tree_overlay: TreeOverlayState::default(),
+            swarm_overlay: SwarmOverlayState::default(),
+            sessions_overlay: SessionsOverlayState::default(),
+            prompt_templates: Vec::new(),
+            transcript_scroll_from_bottom: 0,
+            default_thoughts_collapsed: true,
+            default_bash_collapsed: true,
+            status_message: None,
+            jumped_from_swarm: false,
+            last_seq_by_scope: BTreeMap::new(),
+            counted_usage_entries: BTreeSet::new(),
+            seen_entry_ids: BTreeSet::new(),
+            active_streaming_turn_index: None,
+            pending_unreconciled_turn_index: None,
+        }
+    }
+
+    /// Connection target (`Local` or `Ssh(host)`).
+    pub fn target(&self) -> &ConnectionTarget {
+        self.connection_status.target()
+    }
+
+    /// Whether the active session is currently running a turn, tool, or compaction.
+    pub fn is_busy(&self) -> bool {
+        matches!(
+            self.session_state,
+            SessionState::Streaming | SessionState::RunningTool | SessionState::Compacting
+        )
+    }
+
+    /// Number of currently running daemon-supervised background `bash` tasks.
+    pub fn running_task_count(&self) -> usize {
+        self.running_tasks
+            .values()
+            .filter(|task| matches!(task.state, TaskState::Running))
+            .count()
+    }
+
+    /// Last applied sequence number for a given [`EventScope`], for `events.subscribe(after_seq)`.
+    pub fn last_seq(&self, scope: &EventScope) -> u64 {
+        self.last_seq_by_scope.get(scope).copied().unwrap_or(0)
+    }
+
+    /// Last applied sequence number for the currently active session scope.
+    pub fn active_session_last_seq(&self) -> u64 {
+        self.active_session_id
+            .as_ref()
+            .map_or(0, |id| self.last_seq(&EventScope::Session(id.clone())))
+    }
+
+    /// Last applied sequence number for the currently loaded swarm scope, if any.
+    pub fn active_swarm_last_seq(&self) -> u64 {
+        self.active_swarm_id()
+            .map_or(0, |id| self.last_seq(&EventScope::Swarm(id)))
+    }
+
+    /// Active swarm identifier, derived from either the loaded swarm roster or active session meta.
+    pub fn active_swarm_id(&self) -> Option<SwarmId> {
+        self.swarm_overlay
+            .roster
+            .as_ref()
+            .map(|r| r.swarm_id.clone())
+            .or_else(|| self.session_meta.as_ref().and_then(|m| m.swarm_id.clone()))
+    }
+
+    pub fn set_connection_status(&mut self, status: ConnectionStatus) {
+        self.connection_status = status;
+    }
+
+    pub fn set_status_message(&mut self, msg: impl Into<String>) {
+        self.status_message = Some(msg.into());
+    }
+
+    pub fn clear_status_message(&mut self) {
+        self.status_message = None;
+    }
+
+    pub fn set_prompt_templates(&mut self, templates: Vec<PromptTemplate>) {
+        self.prompt_templates = templates;
+    }
+
+    /// Toggle collapse state across all thought blocks and update the default for new thoughts.
+    pub fn toggle_thoughts(&mut self) {
+        self.default_thoughts_collapsed = !self.default_thoughts_collapsed;
+        for item in &mut self.transcript {
+            if let TranscriptItem::AssistantTurn(turn) = item
+                && let Some(thought) = &mut turn.thought
+            {
+                thought.collapsed = self.default_thoughts_collapsed;
+            }
+        }
+    }
+
+    /// Toggle collapse state across all `bash` blocks and update the default for new blocks.
+    pub fn toggle_bash_blocks(&mut self) {
+        self.default_bash_collapsed = !self.default_bash_collapsed;
+        for item in &mut self.transcript {
+            if let TranscriptItem::BashBlock(block) = item {
+                block.collapsed = self.default_bash_collapsed;
+            }
+        }
+    }
+
+    /// Apply a combined [`TuiSnapshot`] cleanly.
+    pub fn apply_snapshot(&mut self, snapshot: TuiSnapshot) {
+        if !snapshot.prompt_templates.is_empty() {
+            self.prompt_templates = snapshot.prompt_templates;
+        }
+        if let Some(session) = snapshot.session {
+            self.apply_session_snapshot(session);
+        }
+        if let Some(swarm) = snapshot.swarm {
+            self.apply_swarm_snapshot(swarm);
+        }
+        if !snapshot.sessions.is_empty() {
+            self.apply_sessions_list(snapshot.sessions);
+        }
+    }
+
+    /// Hydrate active session transcript, model, tasks, and `/tree` state from a [`SessionSnapshot`].
+    pub fn apply_session_snapshot(&mut self, snapshot: SessionSnapshot) {
+        let session_id = snapshot.meta.session_id.clone();
+        self.active_session_id = Some(session_id.clone());
+        self.model_config = snapshot.meta.model.clone();
+        self.session_state = snapshot.state;
+
+        let tree_source = if snapshot.tree_entries.is_empty() {
+            snapshot.entries.clone()
+        } else {
+            snapshot.tree_entries.clone()
+        };
+        self.tree_entries = tree_source;
+
+        let active_head = snapshot.meta.head_id.clone();
+        self.session_meta = Some(snapshot.meta);
+
+        let active_entries = project_active_branch(&snapshot.entries, active_head.as_ref())
+            .or_else(|| project_active_branch(&self.tree_entries, active_head.as_ref()))
+            .unwrap_or_else(|| snapshot.entries.clone());
+        self.rebuild_transcript_from_entries(&active_entries);
+        self.tree_overlay
+            .rebuild(&self.tree_entries, active_head.as_ref());
+
+        self.running_tasks.clear();
+        for task in snapshot.running_tasks {
+            if matches!(task.state, TaskState::Running) {
+                self.running_tasks.insert(task.id.clone(), task);
+            }
+        }
+
+        if !snapshot.prompt_templates.is_empty() {
+            self.prompt_templates = snapshot.prompt_templates;
+        }
+
+        let scope = EventScope::Session(session_id);
+        self.last_seq_by_scope.insert(scope, snapshot.last_seq);
+        self.transcript_scroll_from_bottom = 0;
+    }
+
+    /// Hydrate Swarm view roster and durable message board from a [`SwarmSnapshot`].
+    pub fn apply_swarm_snapshot(&mut self, snapshot: SwarmSnapshot) {
+        let swarm_id = snapshot.roster.swarm_id.clone();
+        self.swarm_overlay.roster = Some(snapshot.roster);
+        self.swarm_overlay.board.clear();
+        for msg in snapshot.board {
+            self.swarm_overlay.push_board_message(msg);
+        }
+        self.swarm_overlay.clamp_selection();
+
+        let scope = EventScope::Swarm(swarm_id);
+        self.last_seq_by_scope.insert(scope, snapshot.last_seq);
+    }
+
+    /// Update the `/sessions` picker list.
+    pub fn apply_sessions_list(&mut self, sessions: Vec<SessionSummary>) {
+        self.sessions_overlay
+            .set_sessions(sessions, self.active_session_id.as_ref());
+    }
+
+    /// Pure event reducer with per-scope `seq <= last_seq` deduplication for reconnect replay (`PR-05`).
+    ///
+    /// Returns `true` if the event was applied, or `false` if it was deduplicated, ignored for an
+    /// inactive session/swarm, or failed closed on a malformed catch-up snapshot.
+    pub fn apply_event(&mut self, env: EventEnvelope) -> bool {
+        if let DaemonEvent::SnapshotCatchUp {
+            scope,
+            latest_seq,
+            snapshot,
+        } = env.event
+        {
+            if !self.apply_snapshot_catch_up(&scope, snapshot) {
+                return false;
+            }
+            if env.scope != scope && env.seq > 0 {
+                self.last_seq_by_scope.insert(env.scope, env.seq);
+            }
+            self.last_seq_by_scope.insert(scope, latest_seq);
+            return true;
+        }
+
+        if !self.event_targets_active_context(&env.scope, &env.event) {
+            return false;
+        }
+
+        let last = self.last_seq(&env.scope);
+        if env.seq > 0 && env.seq <= last {
+            return false;
+        }
+        if env.seq > 0 {
+            self.last_seq_by_scope.insert(env.scope.clone(), env.seq);
+        }
+
+        match env.event {
+            DaemonEvent::TurnStarted {
+                session_id,
+                turn_entry_id,
+            } => {
+                if !self.matches_or_adopts_session(&session_id) {
+                    return false;
+                }
+                self.session_state = SessionState::Streaming;
+                self.start_or_update_streaming_turn(turn_entry_id);
+            }
+            DaemonEvent::ThoughtDelta { session_id, delta } => {
+                if !self.matches_or_adopts_session(&session_id) {
+                    return false;
+                }
+                self.session_state = SessionState::Streaming;
+                let idx = self.ensure_active_streaming_turn();
+                let default_collapsed = self.default_thoughts_collapsed;
+                if let Some(TranscriptItem::AssistantTurn(turn)) = self.transcript.get_mut(idx) {
+                    match &mut turn.thought {
+                        Some(block) => block.text.push_str(&delta),
+                        None => {
+                            turn.thought = Some(ThoughtBlock {
+                                text: delta,
+                                collapsed: default_collapsed,
+                            });
+                        }
+                    }
+                }
+            }
+            DaemonEvent::TurnTextDelta { session_id, delta } => {
+                if !self.matches_or_adopts_session(&session_id) {
+                    return false;
+                }
+                self.session_state = SessionState::Streaming;
+                let idx = self.ensure_active_streaming_turn();
+                if let Some(TranscriptItem::AssistantTurn(turn)) = self.transcript.get_mut(idx) {
+                    turn.text.push_str(&delta);
+                }
+            }
+            DaemonEvent::TurnCompleted {
+                session_id,
+                entry_id,
+                usage,
+            } => {
+                if !self.matches_or_adopts_session(&session_id) {
+                    return false;
+                }
+                let target_idx = self
+                    .transcript
+                    .iter()
+                    .rposition(|item| match item {
+                        TranscriptItem::AssistantTurn(turn) => turn.id.as_ref() == Some(&entry_id),
+                        _ => false,
+                    })
+                    .or_else(|| {
+                        self.active_streaming_turn_index
+                            .or(self.pending_unreconciled_turn_index)
+                            .filter(|&idx| {
+                                matches!(
+                                    self.transcript.get(idx),
+                                    Some(TranscriptItem::AssistantTurn(turn))
+                                        if turn.id.is_none() || turn.id.as_ref() == Some(&entry_id)
+                                )
+                            })
+                    });
+                if let Some(idx) = target_idx {
+                    if self.active_streaming_turn_index == Some(idx) {
+                        self.active_streaming_turn_index = None;
+                    }
+                    if self.pending_unreconciled_turn_index == Some(idx) {
+                        self.pending_unreconciled_turn_index = None;
+                    }
+                    if let Some(TranscriptItem::AssistantTurn(turn)) = self.transcript.get_mut(idx)
+                    {
+                        turn.streaming = false;
+                        turn.id = Some(entry_id.clone());
+                        if usage.is_some() {
+                            turn.usage = usage;
+                        }
+                    }
+                }
+                if let Some(turn_usage) = usage {
+                    self.record_usage_once(&entry_id, turn_usage);
+                }
+                self.seen_entry_ids.insert(entry_id);
+            }
+            DaemonEvent::ToolStarted { session_id, call } => {
+                if !self.matches_or_adopts_session(&session_id) {
+                    return false;
+                }
+                self.session_state = SessionState::RunningTool;
+                self.finish_active_streaming_turn_if_open();
+                self.upsert_tool_call(&call, true);
+            }
+            DaemonEvent::BashOutputChunk {
+                session_id,
+                call_id,
+                task_id,
+                channel,
+                chunk,
+            } => {
+                if !self.matches_or_adopts_session(&session_id) {
+                    return false;
+                }
+                let default_collapsed = self.default_bash_collapsed;
+                if let Some(block) = self.find_bash_block_mut(&call_id) {
+                    if task_id.is_some() {
+                        block.task_id = task_id;
+                    }
+                    match channel {
+                        StreamChannel::Stdout => block.stdout.push_str(&chunk),
+                        StreamChannel::Stderr => block.stderr.push_str(&chunk),
+                    }
+                } else {
+                    let mut block = BashBlockItem {
+                        call_id,
+                        task_id,
+                        command: "(bash)".to_owned(),
+                        cwd: None,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        output_summary: None,
+                        collapsed: default_collapsed,
+                        running: true,
+                        exit_code: None,
+                        is_error: false,
+                        skipped: false,
+                        spilled_log_path: None,
+                    };
+                    match channel {
+                        StreamChannel::Stdout => block.stdout.push_str(&chunk),
+                        StreamChannel::Stderr => block.stderr.push_str(&chunk),
+                    }
+                    self.transcript.push(TranscriptItem::BashBlock(block));
+                }
+            }
+            DaemonEvent::ToolCompleted { session_id, result } => {
+                if !self.matches_or_adopts_session(&session_id) {
+                    return false;
+                }
+                self.apply_tool_result(&result);
+            }
+            DaemonEvent::TaskExited { task } => {
+                if matches!(task.state, TaskState::Running) {
+                    self.running_tasks.insert(task.id.clone(), task);
+                } else {
+                    self.running_tasks.remove(&task.id);
+                }
+            }
+            DaemonEvent::ScheduleFired {
+                schedule_id,
+                session_id,
+                prompt,
+            } => {
+                if self.matches_or_adopts_session(&session_id) {
+                    self.transcript.push(TranscriptItem::SystemNotice {
+                        id: None,
+                        kind: SystemNoticeKind::ScheduleTriggered,
+                        source: format!("schedule:{schedule_id}"),
+                        body: prompt,
+                    });
+                }
+            }
+            DaemonEvent::BoardPosted { message } => {
+                let matches_swarm = self
+                    .swarm_overlay
+                    .roster
+                    .as_ref()
+                    .is_none_or(|r| r.swarm_id == message.swarm_id);
+                if matches_swarm {
+                    self.swarm_overlay.push_board_message(message);
+                }
+            }
+            DaemonEvent::MemberStateChanged {
+                swarm_id,
+                member,
+                state,
+            } => {
+                self.swarm_overlay
+                    .update_member_state(&swarm_id, &member, state);
+            }
+            DaemonEvent::BranchSwitched {
+                session_id,
+                new_head_id,
+                ..
+            } => {
+                if self.matches_or_adopts_session(&session_id) {
+                    if let Some(meta) = &mut self.session_meta {
+                        meta.head_id = Some(new_head_id.clone());
+                    }
+                    if let Some(projected) =
+                        project_active_branch(&self.tree_entries, Some(&new_head_id))
+                    {
+                        self.rebuild_transcript_from_entries(&projected);
+                    }
+                    self.tree_overlay
+                        .rebuild(&self.tree_entries, Some(&new_head_id));
+                }
+            }
+            DaemonEvent::SessionStateChanged { session_id, state } => {
+                for summary in &mut self.sessions_overlay.sessions {
+                    if summary.meta.session_id == session_id {
+                        summary.state = state;
+                    }
+                }
+                if self.matches_or_adopts_session(&session_id) {
+                    self.session_state = state;
+                    if matches!(state, SessionState::Idle | SessionState::Waiting) {
+                        self.finish_active_streaming_turn_if_open();
+                    }
+                }
+            }
+            DaemonEvent::SessionEntryAppended { session_id, entry } => {
+                if !self.matches_or_adopts_session(&session_id) {
+                    return false;
+                }
+                if !self.tree_entries.iter().any(|e| e.id == entry.id) {
+                    self.tree_entries.push(entry.clone());
+                }
+                if let Some(meta) = &mut self.session_meta {
+                    meta.head_id = Some(entry.id.clone());
+                }
+                self.apply_session_entry(&entry);
+                let head = self
+                    .session_meta
+                    .as_ref()
+                    .and_then(|m| m.head_id.as_ref())
+                    .or(Some(&entry.id));
+                self.tree_overlay.rebuild(&self.tree_entries, head);
+            }
+            DaemonEvent::SnapshotCatchUp { .. } => unreachable!("handled above"),
+        }
+
+        true
+    }
+
+    /// Pure key-event reducer returning typed [`TuiAction`] commands for the runner/tests.
+    pub fn handle_key(&mut self, key: KeyEvent) -> Vec<TuiAction> {
+        if key.kind == KeyEventKind::Release {
+            return Vec::new();
+        }
+
+        // Global quit shortcut.
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('q') | KeyCode::Char('Q'))
+        {
+            return vec![TuiAction::Quit];
+        }
+
+        match self.active_view {
+            ActiveView::Transcript => self.handle_transcript_key(key),
+            ActiveView::TreeOverlay => self.handle_tree_key(key),
+            ActiveView::SwarmOverlay => self.handle_swarm_key(key),
+            ActiveView::SessionsOverlay => self.handle_sessions_key(key),
+        }
+    }
+
+    fn handle_transcript_key(&mut self, key: KeyEvent) -> Vec<TuiAction> {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+
+        match key.code {
+            KeyCode::Char('c') if ctrl => {
+                if self.is_busy() {
+                    vec![TuiAction::Cancel {
+                        session_id: self.active_session_id.clone(),
+                    }]
+                } else {
+                    vec![TuiAction::Quit]
+                }
+            }
+            KeyCode::Char('t') if ctrl => {
+                self.toggle_thoughts();
+                Vec::new()
+            }
+            KeyCode::Char('o') if ctrl => {
+                self.toggle_bash_blocks();
+                Vec::new()
+            }
+            KeyCode::Char('s') if ctrl => self.submit_composer(true),
+            KeyCode::Char('j') if ctrl => {
+                self.composer.insert_newline();
+                Vec::new()
+            }
+            KeyCode::Tab => {
+                self.active_view = ActiveView::SwarmOverlay;
+                vec![TuiAction::OpenSwarm {
+                    swarm_id: self.active_swarm_id(),
+                }]
+            }
+            KeyCode::Esc => {
+                if self.is_busy() {
+                    vec![TuiAction::Cancel {
+                        session_id: self.active_session_id.clone(),
+                    }]
+                } else if self.jumped_from_swarm {
+                    self.active_view = ActiveView::SwarmOverlay;
+                    vec![TuiAction::OpenSwarm {
+                        swarm_id: self.active_swarm_id(),
+                    }]
+                } else {
+                    self.clear_status_message();
+                    Vec::new()
+                }
+            }
+            KeyCode::Enter if shift => {
+                self.composer.insert_newline();
+                Vec::new()
+            }
+            KeyCode::Enter if alt => self.submit_composer(true),
+            KeyCode::Enter => self.submit_composer(false),
+            KeyCode::PageUp => {
+                self.transcript_scroll_from_bottom =
+                    self.transcript_scroll_from_bottom.saturating_add(10);
+                Vec::new()
+            }
+            KeyCode::PageDown => {
+                self.transcript_scroll_from_bottom =
+                    self.transcript_scroll_from_bottom.saturating_sub(10);
+                Vec::new()
+            }
+            KeyCode::Up if ctrl => {
+                self.transcript_scroll_from_bottom =
+                    self.transcript_scroll_from_bottom.saturating_add(1);
+                Vec::new()
+            }
+            KeyCode::Down if ctrl => {
+                self.transcript_scroll_from_bottom =
+                    self.transcript_scroll_from_bottom.saturating_sub(1);
+                Vec::new()
+            }
+            KeyCode::Backspace => {
+                self.composer.backspace();
+                Vec::new()
+            }
+            KeyCode::Delete => {
+                self.composer.delete();
+                Vec::new()
+            }
+            KeyCode::Left => {
+                self.composer.move_left();
+                Vec::new()
+            }
+            KeyCode::Right => {
+                self.composer.move_right();
+                Vec::new()
+            }
+            KeyCode::Home => {
+                self.composer.move_home();
+                Vec::new()
+            }
+            KeyCode::End => {
+                self.composer.move_end();
+                Vec::new()
+            }
+            KeyCode::Up => {
+                self.composer.move_up();
+                Vec::new()
+            }
+            KeyCode::Down => {
+                self.composer.move_down();
+                Vec::new()
+            }
+            KeyCode::Char(c) if !ctrl && !alt => {
+                self.composer.insert_char(c);
+                Vec::new()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn handle_tree_key(&mut self, key: KeyEvent) -> Vec<TuiAction> {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.active_view = ActiveView::Transcript;
+                Vec::new()
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.tree_overlay.select_prev();
+                Vec::new()
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.tree_overlay.select_next();
+                Vec::new()
+            }
+            KeyCode::Home | KeyCode::Char('g') => {
+                self.tree_overlay.select_first();
+                Vec::new()
+            }
+            KeyCode::End | KeyCode::Char('G') => {
+                self.tree_overlay.select_last();
+                Vec::new()
+            }
+            KeyCode::Enter => {
+                if let Some(target_entry_id) = self.tree_overlay.selected_entry_id().cloned() {
+                    self.active_view = ActiveView::Transcript;
+                    vec![TuiAction::SwitchBranch {
+                        session_id: self.active_session_id.clone(),
+                        target_entry_id,
+                    }]
+                } else {
+                    self.active_view = ActiveView::Transcript;
+                    Vec::new()
+                }
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn handle_swarm_key(&mut self, key: KeyEvent) -> Vec<TuiAction> {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+
+        if self.swarm_overlay.composing_board {
+            return match key.code {
+                KeyCode::Esc => {
+                    self.swarm_overlay.composing_board = false;
+                    Vec::new()
+                }
+                KeyCode::Enter => {
+                    let body = self.swarm_overlay.board_composer.take();
+                    let trimmed = body.trim();
+                    self.swarm_overlay.composing_board = false;
+                    if trimmed.is_empty() {
+                        Vec::new()
+                    } else if let Some(swarm_id) = self.active_swarm_id() {
+                        vec![TuiAction::PostBoard {
+                            swarm_id,
+                            body: trimmed.to_owned(),
+                        }]
+                    } else {
+                        self.set_status_message("No active swarm for board post");
+                        Vec::new()
+                    }
+                }
+                KeyCode::Backspace => {
+                    self.swarm_overlay.board_composer.backspace();
+                    Vec::new()
+                }
+                KeyCode::Left => {
+                    self.swarm_overlay.board_composer.move_left();
+                    Vec::new()
+                }
+                KeyCode::Right => {
+                    self.swarm_overlay.board_composer.move_right();
+                    Vec::new()
+                }
+                KeyCode::Char(c) if !ctrl && !alt => {
+                    self.swarm_overlay.board_composer.insert_char(c);
+                    Vec::new()
+                }
+                _ => Vec::new(),
+            };
+        }
+
+        match key.code {
+            KeyCode::Esc | KeyCode::Tab | KeyCode::Char('q') => {
+                self.active_view = ActiveView::Transcript;
+                Vec::new()
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.swarm_overlay.select_prev();
+                Vec::new()
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.swarm_overlay.select_next();
+                Vec::new()
+            }
+            KeyCode::PageUp | KeyCode::Char('K') => {
+                self.swarm_overlay.board_scroll_from_bottom = self
+                    .swarm_overlay
+                    .board_scroll_from_bottom
+                    .saturating_add(5);
+                Vec::new()
+            }
+            KeyCode::PageDown | KeyCode::Char('J') => {
+                self.swarm_overlay.board_scroll_from_bottom = self
+                    .swarm_overlay
+                    .board_scroll_from_bottom
+                    .saturating_sub(5);
+                Vec::new()
+            }
+            KeyCode::Char('m') | KeyCode::Char('i') => {
+                self.swarm_overlay.composing_board = true;
+                Vec::new()
+            }
+            KeyCode::Char('c') => {
+                if let Some(coord) = self
+                    .swarm_overlay
+                    .roster
+                    .as_ref()
+                    .and_then(|r| r.members.get("coordinator"))
+                    .cloned()
+                {
+                    self.active_view = ActiveView::Transcript;
+                    self.jumped_from_swarm = false;
+                    vec![TuiAction::SwitchSession {
+                        session_id: coord.session_id,
+                    }]
+                } else {
+                    Vec::new()
+                }
+            }
+            KeyCode::Enter => {
+                if let Some(member) = self.swarm_overlay.selected_member().cloned() {
+                    self.active_view = ActiveView::Transcript;
+                    self.jumped_from_swarm = member.name != "coordinator";
+                    vec![TuiAction::SwitchSession {
+                        session_id: member.session_id,
+                    }]
+                } else {
+                    Vec::new()
+                }
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn handle_sessions_key(&mut self, key: KeyEvent) -> Vec<TuiAction> {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.active_view = ActiveView::Transcript;
+                Vec::new()
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.sessions_overlay.select_prev();
+                Vec::new()
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.sessions_overlay.select_next();
+                Vec::new()
+            }
+            KeyCode::Enter => {
+                if let Some(summary) = self.sessions_overlay.selected_session().cloned() {
+                    self.active_view = ActiveView::Transcript;
+                    self.jumped_from_swarm = false;
+                    vec![TuiAction::SwitchSession {
+                        session_id: summary.meta.session_id,
+                    }]
+                } else {
+                    self.active_view = ActiveView::Transcript;
+                    Vec::new()
+                }
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn submit_composer(&mut self, force_steer: bool) -> Vec<TuiAction> {
+        let raw = self.composer.take();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Vec::new();
+        }
+        self.clear_status_message();
+
+        if let Some(rest) = trimmed.strip_prefix('/') {
+            return self.dispatch_slash_command(rest, force_steer);
+        }
+
+        let mode = if force_steer {
+            PromptMode::Steer
+        } else if self.is_busy() {
+            PromptMode::FollowUp
+        } else {
+            PromptMode::Normal
+        };
+
+        vec![TuiAction::SendPrompt {
+            session_id: self.active_session_id.clone(),
+            mode,
+            text: raw,
+        }]
+    }
+
+    fn dispatch_slash_command(&mut self, rest: &str, force_steer: bool) -> Vec<TuiAction> {
+        let mut parts = rest.splitn(2, char::is_whitespace);
+        let cmd = parts.next().unwrap_or("").trim();
+        let arg = parts.next().map(str::trim).unwrap_or("");
+
+        match cmd {
+            "tree" => {
+                let head = self.session_meta.as_ref().and_then(|m| m.head_id.as_ref());
+                self.tree_overlay.rebuild(&self.tree_entries, head);
+                self.active_view = ActiveView::TreeOverlay;
+                vec![TuiAction::OpenTree {
+                    session_id: self.active_session_id.clone(),
+                }]
+            }
+            "compact" => {
+                let focus = if arg.is_empty() {
+                    None
+                } else {
+                    Some(arg.to_owned())
+                };
+                vec![TuiAction::Compact {
+                    session_id: self.active_session_id.clone(),
+                    focus,
+                }]
+            }
+            "model" => {
+                if arg.is_empty() {
+                    self.set_status_message("Usage: /model <model-id>");
+                    Vec::new()
+                } else {
+                    let mut next = self.model_config.clone();
+                    next.model = arg.to_owned();
+                    vec![TuiAction::SetModel {
+                        session_id: self.active_session_id.clone(),
+                        model: next,
+                    }]
+                }
+            }
+            "thinking" => match parse_thinking_level(arg) {
+                Some(level) => {
+                    let mut next = self.model_config.clone();
+                    next.thinking_level = level;
+                    vec![TuiAction::SetModel {
+                        session_id: self.active_session_id.clone(),
+                        model: next,
+                    }]
+                }
+                None => {
+                    self.set_status_message("Usage: /thinking <off|minimal|low|medium|high>");
+                    Vec::new()
+                }
+            },
+            "swarm" => {
+                if self.active_view == ActiveView::SwarmOverlay {
+                    self.active_view = ActiveView::Transcript;
+                    Vec::new()
+                } else {
+                    self.active_view = ActiveView::SwarmOverlay;
+                    vec![TuiAction::OpenSwarm {
+                        swarm_id: self.active_swarm_id(),
+                    }]
+                }
+            }
+            "sessions" => {
+                self.active_view = ActiveView::SessionsOverlay;
+                vec![TuiAction::OpenSessions]
+            }
+            "board" => {
+                if arg.is_empty() {
+                    self.set_status_message("Usage: /board <message>");
+                    Vec::new()
+                } else if let Some(swarm_id) = self.active_swarm_id() {
+                    vec![TuiAction::PostBoard {
+                        swarm_id,
+                        body: arg.to_owned(),
+                    }]
+                } else {
+                    self.set_status_message("No active swarm for /board");
+                    Vec::new()
+                }
+            }
+            "quit" | "exit" => vec![TuiAction::Quit],
+            other => {
+                if let Some(template) = self
+                    .prompt_templates
+                    .iter()
+                    .find(|tpl| tpl.name == other)
+                    .cloned()
+                {
+                    let expanded = expand_prompt_template(&template.body, arg);
+                    let mode = if force_steer {
+                        PromptMode::Steer
+                    } else if self.is_busy() {
+                        PromptMode::FollowUp
+                    } else {
+                        PromptMode::Normal
+                    };
+                    vec![TuiAction::SendPrompt {
+                        session_id: self.active_session_id.clone(),
+                        mode,
+                        text: expanded,
+                    }]
+                } else {
+                    self.set_status_message(format!("Unknown slash command: /{other}"));
+                    Vec::new()
+                }
+            }
+        }
+    }
+
+    fn session_matches_or_unassigned(&self, session_id: &SessionId) -> bool {
+        self.active_session_id
+            .as_ref()
+            .is_none_or(|active| active == session_id)
+    }
+
+    fn swarm_matches_or_unassigned(&self, swarm_id: &SwarmId) -> bool {
+        self.active_swarm_id()
+            .as_ref()
+            .is_none_or(|active| active == swarm_id)
+    }
+
+    fn event_targets_active_context(&self, env_scope: &EventScope, event: &DaemonEvent) -> bool {
+        match env_scope {
+            EventScope::Session(sid) if !self.session_matches_or_unassigned(sid) => {
+                return false;
+            }
+            EventScope::Swarm(swid) if !self.swarm_matches_or_unassigned(swid) => {
+                return false;
+            }
+            _ => {}
+        }
+
+        match event {
+            DaemonEvent::TurnStarted { session_id, .. }
+            | DaemonEvent::ThoughtDelta { session_id, .. }
+            | DaemonEvent::TurnTextDelta { session_id, .. }
+            | DaemonEvent::TurnCompleted { session_id, .. }
+            | DaemonEvent::ToolStarted { session_id, .. }
+            | DaemonEvent::BashOutputChunk { session_id, .. }
+            | DaemonEvent::ToolCompleted { session_id, .. }
+            | DaemonEvent::ScheduleFired { session_id, .. }
+            | DaemonEvent::BranchSwitched { session_id, .. }
+            | DaemonEvent::SessionEntryAppended { session_id, .. } => {
+                self.session_matches_or_unassigned(session_id)
+            }
+            DaemonEvent::TaskExited { task } => {
+                self.session_matches_or_unassigned(&task.session_id)
+            }
+            DaemonEvent::SessionStateChanged { session_id, .. } => {
+                self.session_matches_or_unassigned(session_id)
+                    || matches!(env_scope, EventScope::Global)
+            }
+            DaemonEvent::BoardPosted { message } => {
+                self.swarm_matches_or_unassigned(&message.swarm_id)
+            }
+            DaemonEvent::MemberStateChanged { swarm_id, .. } => self
+                .swarm_overlay
+                .roster
+                .as_ref()
+                .is_some_and(|r| &r.swarm_id == swarm_id),
+            DaemonEvent::SnapshotCatchUp { .. } => true,
+        }
+    }
+
+    fn matches_or_adopts_session(&mut self, session_id: &SessionId) -> bool {
+        match &self.active_session_id {
+            Some(active) => active == session_id,
+            None => {
+                self.active_session_id = Some(session_id.clone());
+                true
+            }
+        }
+    }
+
+    fn start_or_update_streaming_turn(&mut self, turn_entry_id: Option<EntryId>) {
+        if let Some(idx) = self.active_streaming_turn_index
+            && let Some(TranscriptItem::AssistantTurn(turn)) = self.transcript.get_mut(idx)
+        {
+            turn.streaming = true;
+            if turn_entry_id.is_some() {
+                turn.id = turn_entry_id;
+                if self.pending_unreconciled_turn_index == Some(idx) {
+                    self.pending_unreconciled_turn_index = None;
+                }
+            }
+            return;
+        }
+        let is_unreconciled = turn_entry_id.is_none();
+        let idx = self.transcript.len();
+        self.transcript
+            .push(TranscriptItem::AssistantTurn(AssistantTurnItem {
+                id: turn_entry_id,
+                thought: None,
+                text: String::new(),
+                streaming: true,
+                usage: None,
+                finish_reason: None,
+            }));
+        self.active_streaming_turn_index = Some(idx);
+        self.pending_unreconciled_turn_index = is_unreconciled.then_some(idx);
+    }
+
+    fn ensure_active_streaming_turn(&mut self) -> usize {
+        if let Some(idx) = self.active_streaming_turn_index
+            && matches!(
+                self.transcript.get(idx),
+                Some(TranscriptItem::AssistantTurn(_))
+            )
+        {
+            return idx;
+        }
+        self.start_or_update_streaming_turn(None);
+        self.active_streaming_turn_index
+            .expect("streaming turn just inserted")
+    }
+
+    fn finish_active_streaming_turn_if_open(&mut self) {
+        if let Some(idx) = self.active_streaming_turn_index.take()
+            && let Some(TranscriptItem::AssistantTurn(turn)) = self.transcript.get_mut(idx)
+        {
+            turn.streaming = false;
+            if turn.id.is_none() {
+                self.pending_unreconciled_turn_index = Some(idx);
+            }
+        }
+    }
+
+    fn record_usage_once(&mut self, entry_id: &EntryId, usage: TokenUsage) {
+        if self.counted_usage_entries.insert(entry_id.clone()) {
+            self.token_usage = self.token_usage.saturating_add(usage);
+        }
+    }
+
+    fn find_bash_block_mut(&mut self, call_id: &str) -> Option<&mut BashBlockItem> {
+        self.transcript
+            .iter_mut()
+            .rev()
+            .find_map(|item| match item {
+                TranscriptItem::BashBlock(block) if block.call_id == call_id => Some(block),
+                _ => None,
+            })
+    }
+
+    fn find_image_marker_mut(&mut self, call_id: &str) -> Option<&mut ImageMarkerItem> {
+        self.transcript
+            .iter_mut()
+            .rev()
+            .find_map(|item| match item {
+                TranscriptItem::ImageAttachment(marker) if marker.call_id == call_id => {
+                    Some(marker)
+                }
+                _ => None,
+            })
+    }
+
+    fn upsert_tool_call(&mut self, call: &ToolCall, running: bool) {
+        match call.tool {
+            CoreTool::Bash => {
+                let (command, cwd) = parse_bash_args(&call.arguments);
+                if let Some(existing) = self.find_bash_block_mut(&call.id) {
+                    if !command.is_empty() {
+                        existing.command = command;
+                    }
+                    if cwd.is_some() {
+                        existing.cwd = cwd;
+                    }
+                    if running {
+                        existing.running = true;
+                    }
+                    return;
+                }
+                self.transcript
+                    .push(TranscriptItem::BashBlock(BashBlockItem {
+                        call_id: call.id.clone(),
+                        task_id: None,
+                        command,
+                        cwd,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        output_summary: None,
+                        collapsed: self.default_bash_collapsed,
+                        running,
+                        exit_code: None,
+                        is_error: false,
+                        skipped: false,
+                        spilled_log_path: None,
+                    }));
+            }
+            CoreTool::ViewImage => {
+                let path = parse_view_image_path(&call.arguments);
+                if let Some(existing) = self.find_image_marker_mut(&call.id) {
+                    if path.is_some() {
+                        existing.path = path;
+                    }
+                    return;
+                }
+                self.transcript
+                    .push(TranscriptItem::ImageAttachment(ImageMarkerItem {
+                        call_id: call.id.clone(),
+                        path,
+                        mime_type: "image/*".to_owned(),
+                        byte_len: 0,
+                        is_error: false,
+                        skipped: false,
+                        error_message: None,
+                    }));
+            }
+        }
+    }
+
+    fn apply_tool_result(&mut self, result: &ToolResult) {
+        match result.tool {
+            CoreTool::Bash => {
+                let default_collapsed = self.default_bash_collapsed;
+                if let Some(block) = self.find_bash_block_mut(&result.call_id) {
+                    block.running = false;
+                    block.exit_code = result.exit_code;
+                    block.is_error = result.is_error;
+                    block.skipped = result.skipped;
+                    if result.spilled_log_path.is_some() {
+                        block.spilled_log_path = result.spilled_log_path.clone();
+                    }
+                    if result.task_id.is_some() {
+                        block.task_id = result.task_id.clone();
+                    }
+                    if block.stdout.is_empty()
+                        && block.stderr.is_empty()
+                        && !result.output.is_empty()
+                    {
+                        block.output_summary = Some(result.output.clone());
+                    }
+                } else {
+                    self.transcript
+                        .push(TranscriptItem::BashBlock(BashBlockItem {
+                            call_id: result.call_id.clone(),
+                            task_id: result.task_id.clone(),
+                            command: "(bash)".to_owned(),
+                            cwd: None,
+                            stdout: String::new(),
+                            stderr: String::new(),
+                            output_summary: if result.output.is_empty() {
+                                None
+                            } else {
+                                Some(result.output.clone())
+                            },
+                            collapsed: default_collapsed,
+                            running: false,
+                            exit_code: result.exit_code,
+                            is_error: result.is_error,
+                            skipped: result.skipped,
+                            spilled_log_path: result.spilled_log_path.clone(),
+                        }));
+                }
+            }
+            CoreTool::ViewImage => {
+                let (path, mime_type, byte_len) = match &result.image {
+                    Some(img) => (
+                        img.path.clone(),
+                        img.mime_type.clone(),
+                        img.base64_data.len(),
+                    ),
+                    None => (None, "image/*".to_owned(), 0),
+                };
+                let err_msg = if result.is_error && !result.output.is_empty() {
+                    Some(result.output.clone())
+                } else {
+                    None
+                };
+                if let Some(marker) = self.find_image_marker_mut(&result.call_id) {
+                    if path.is_some() {
+                        marker.path = path;
+                    }
+                    if result.image.is_some() {
+                        marker.mime_type = mime_type;
+                        marker.byte_len = byte_len;
+                    }
+                    marker.is_error = result.is_error;
+                    marker.skipped = result.skipped;
+                    marker.error_message = err_msg;
+                } else {
+                    self.transcript
+                        .push(TranscriptItem::ImageAttachment(ImageMarkerItem {
+                            call_id: result.call_id.clone(),
+                            path,
+                            mime_type,
+                            byte_len,
+                            is_error: result.is_error,
+                            skipped: result.skipped,
+                            error_message: err_msg,
+                        }));
+                }
+            }
+        }
+    }
+
+    fn rebuild_transcript_from_entries(&mut self, entries: &[SessionEntry]) {
+        self.transcript.clear();
+        self.token_usage = TokenUsage::default();
+        self.counted_usage_entries.clear();
+        self.seen_entry_ids.clear();
+        self.active_streaming_turn_index = None;
+        self.pending_unreconciled_turn_index = None;
+
+        for entry in entries {
+            self.apply_session_entry(entry);
+        }
+    }
+
+    fn apply_session_entry(&mut self, entry: &SessionEntry) {
+        match &entry.kind {
+            EntryKind::SessionMeta(meta) => {
+                self.active_session_id = Some(meta.session_id.clone());
+                self.model_config = meta.model.clone();
+                self.session_meta = Some(meta.clone());
+                self.seen_entry_ids.insert(entry.id.clone());
+            }
+            EntryKind::UserMessage { text, mode } => {
+                if self.seen_entry_ids.insert(entry.id.clone()) {
+                    self.transcript.push(TranscriptItem::UserMessage {
+                        id: Some(entry.id.clone()),
+                        text: text.clone(),
+                        mode: *mode,
+                    });
+                }
+            }
+            EntryKind::AssistantTurn {
+                parts,
+                usage,
+                finish_reason,
+            } => {
+                let mut thought_buf = String::new();
+                let mut text_buf = String::new();
+                let mut calls: Vec<&ToolCall> = Vec::new();
+                for part in parts {
+                    match part {
+                        AssistantPart::Thought { text, .. } => {
+                            if !thought_buf.is_empty() {
+                                thought_buf.push('\n');
+                            }
+                            thought_buf.push_str(text);
+                        }
+                        AssistantPart::Text { text, .. } => {
+                            text_buf.push_str(text);
+                        }
+                        AssistantPart::ToolCall(call) => calls.push(call),
+                    }
+                }
+
+                // Reconcile against an existing turn with the same entry_id or an unreconciled streaming turn.
+                let unreconciled_idx = self
+                    .active_streaming_turn_index
+                    .or(self.pending_unreconciled_turn_index)
+                    .filter(|&idx| {
+                        matches!(
+                            self.transcript.get(idx),
+                            Some(TranscriptItem::AssistantTurn(turn))
+                                if turn.id.is_none() || turn.id.as_ref() == Some(&entry.id)
+                        )
+                    });
+                let existing_idx = self
+                    .transcript
+                    .iter()
+                    .rposition(|item| match item {
+                        TranscriptItem::AssistantTurn(turn) => turn.id.as_ref() == Some(&entry.id),
+                        _ => false,
+                    })
+                    .or(unreconciled_idx);
+
+                let default_thoughts_collapsed = self.default_thoughts_collapsed;
+                if let Some(idx) = existing_idx
+                    && let Some(TranscriptItem::AssistantTurn(turn)) = self.transcript.get_mut(idx)
+                {
+                    turn.id = Some(entry.id.clone());
+                    turn.streaming = false;
+                    if !thought_buf.is_empty() {
+                        match &mut turn.thought {
+                            Some(block) if block.text.is_empty() => block.text = thought_buf,
+                            None => {
+                                turn.thought = Some(ThoughtBlock {
+                                    text: thought_buf,
+                                    collapsed: default_thoughts_collapsed,
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                    if turn.text.is_empty() && !text_buf.is_empty() {
+                        turn.text = text_buf;
+                    }
+                    if usage.is_some() {
+                        turn.usage = *usage;
+                    }
+                    if finish_reason.is_some() {
+                        turn.finish_reason = finish_reason.clone();
+                    }
+                    if self.active_streaming_turn_index == Some(idx) {
+                        self.active_streaming_turn_index = None;
+                    }
+                    if self.pending_unreconciled_turn_index == Some(idx) {
+                        self.pending_unreconciled_turn_index = None;
+                    }
+                } else if self.seen_entry_ids.insert(entry.id.clone()) {
+                    let thought = if thought_buf.is_empty() {
+                        None
+                    } else {
+                        Some(ThoughtBlock {
+                            text: thought_buf,
+                            collapsed: default_thoughts_collapsed,
+                        })
+                    };
+                    if thought.is_some() || !text_buf.is_empty() || calls.is_empty() {
+                        self.transcript
+                            .push(TranscriptItem::AssistantTurn(AssistantTurnItem {
+                                id: Some(entry.id.clone()),
+                                thought,
+                                text: text_buf,
+                                streaming: false,
+                                usage: *usage,
+                                finish_reason: finish_reason.clone(),
+                            }));
+                    }
+                }
+
+                if let Some(turn_usage) = *usage {
+                    self.record_usage_once(&entry.id, turn_usage);
+                }
+                self.seen_entry_ids.insert(entry.id.clone());
+                for call in calls {
+                    self.upsert_tool_call(call, false);
+                }
+            }
+            EntryKind::ToolCall(call) => {
+                self.seen_entry_ids.insert(entry.id.clone());
+                self.upsert_tool_call(call, false);
+            }
+            EntryKind::ToolResult(result) => {
+                self.seen_entry_ids.insert(entry.id.clone());
+                self.apply_tool_result(result);
+            }
+            EntryKind::SystemNotice {
+                kind, source, body, ..
+            } => {
+                if self.seen_entry_ids.insert(entry.id.clone()) {
+                    self.transcript.push(TranscriptItem::SystemNotice {
+                        id: Some(entry.id.clone()),
+                        kind: *kind,
+                        source: source.clone(),
+                        body: body.clone(),
+                    });
+                }
+            }
+            EntryKind::Compaction {
+                summary,
+                replaces_through_id,
+            } => {
+                if self.seen_entry_ids.insert(entry.id.clone()) {
+                    self.transcript.push(TranscriptItem::Compaction {
+                        id: Some(entry.id.clone()),
+                        summary: summary.clone(),
+                        replaces_through_id: replaces_through_id.clone(),
+                    });
+                }
+            }
+            EntryKind::BranchSummary {
+                summary,
+                abandoned_head_id,
+            } => {
+                if self.seen_entry_ids.insert(entry.id.clone()) {
+                    self.transcript.push(TranscriptItem::BranchSummary {
+                        id: Some(entry.id.clone()),
+                        summary: summary.clone(),
+                        abandoned_head_id: abandoned_head_id.clone(),
+                    });
+                }
+            }
+            EntryKind::ModelChange { model } => {
+                self.model_config = model.clone();
+                if self.seen_entry_ids.insert(entry.id.clone()) {
+                    self.transcript.push(TranscriptItem::ModelChange {
+                        id: Some(entry.id.clone()),
+                        model: model.clone(),
+                    });
+                }
+            }
+            EntryKind::Cancelled { reason } => {
+                self.finish_active_streaming_turn_if_open();
+                self.pending_unreconciled_turn_index = None;
+                if self.seen_entry_ids.insert(entry.id.clone()) {
+                    self.transcript.push(TranscriptItem::Cancelled {
+                        id: Some(entry.id.clone()),
+                        reason: reason.clone(),
+                    });
+                }
+            }
+        }
+    }
+
+    fn apply_snapshot_catch_up(&mut self, scope: &EventScope, snapshot: Value) -> bool {
+        match scope {
+            EventScope::Session(sid) => {
+                if !self.session_matches_or_unassigned(sid) {
+                    return false;
+                }
+                match serde_json::from_value::<SessionSnapshot>(snapshot) {
+                    Ok(session_snap) if &session_snap.meta.session_id == sid => {
+                        self.apply_session_snapshot(session_snap);
+                        true
+                    }
+                    Ok(session_snap) => {
+                        self.set_status_message(format!(
+                            "Ignored mismatched session catch-up snapshot ({} != {sid})",
+                            session_snap.meta.session_id
+                        ));
+                        false
+                    }
+                    Err(err) => {
+                        self.set_status_message(format!(
+                            "Malformed session catch-up snapshot: {err}"
+                        ));
+                        false
+                    }
+                }
+            }
+            EventScope::Swarm(swid) => {
+                if !self.swarm_matches_or_unassigned(swid) {
+                    return false;
+                }
+                match serde_json::from_value::<SwarmSnapshot>(snapshot) {
+                    Ok(swarm_snap) if &swarm_snap.roster.swarm_id == swid => {
+                        self.apply_swarm_snapshot(swarm_snap);
+                        true
+                    }
+                    Ok(swarm_snap) => {
+                        self.set_status_message(format!(
+                            "Ignored mismatched swarm catch-up snapshot ({} != {swid})",
+                            swarm_snap.roster.swarm_id
+                        ));
+                        false
+                    }
+                    Err(err) => {
+                        self.set_status_message(format!(
+                            "Malformed swarm catch-up snapshot: {err}"
+                        ));
+                        false
+                    }
+                }
+            }
+            EventScope::Global => match serde_json::from_value::<TuiSnapshot>(snapshot) {
+                Ok(mut tui_snap) => {
+                    if let Some(ref session) = tui_snap.session
+                        && !self.session_matches_or_unassigned(&session.meta.session_id)
+                    {
+                        tui_snap.session = None;
+                    }
+                    if let Some(ref swarm) = tui_snap.swarm
+                        && !self.swarm_matches_or_unassigned(&swarm.roster.swarm_id)
+                    {
+                        tui_snap.swarm = None;
+                    }
+                    self.apply_snapshot(tui_snap);
+                    true
+                }
+                Err(err) => {
+                    self.set_status_message(format!("Malformed global catch-up snapshot: {err}"));
+                    false
+                }
+            },
+        }
+    }
+}
+
+/// Parse a user-supplied thinking level string strictly (fail-closed on unknown levels).
+pub fn parse_thinking_level(raw: &str) -> Option<ThinkingLevel> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" | "none" => Some(ThinkingLevel::Off),
+        "minimal" | "min" => Some(ThinkingLevel::Minimal),
+        "low" => Some(ThinkingLevel::Low),
+        "medium" | "med" => Some(ThinkingLevel::Medium),
+        "high" => Some(ThinkingLevel::High),
+        _ => None,
+    }
+}
+
+/// Canonical display label for a [`ThinkingLevel`].
+pub const fn thinking_level_label(level: ThinkingLevel) -> &'static str {
+    match level {
+        ThinkingLevel::Off => "off",
+        ThinkingLevel::Minimal => "minimal",
+        ThinkingLevel::Low => "low",
+        ThinkingLevel::Medium => "medium",
+        ThinkingLevel::High => "high",
+    }
+}
+
+/// Canonical display label for a [`MemberState`].
+pub const fn member_state_label(state: MemberState) -> &'static str {
+    match state {
+        MemberState::Working => "working",
+        MemberState::Waiting => "waiting",
+        MemberState::Stopped => "stopped",
+        MemberState::Killed => "killed",
+    }
+}
+
+/// Canonical display label for a [`SessionState`].
+pub const fn session_state_label(state: SessionState) -> &'static str {
+    match state {
+        SessionState::Idle => "idle",
+        SessionState::Streaming => "streaming",
+        SessionState::RunningTool => "tool",
+        SessionState::Compacting => "compacting",
+        SessionState::Waiting => "waiting",
+    }
+}
+
+fn expand_prompt_template(body: &str, args: &str) -> String {
+    if body.contains("$ARGUMENTS") {
+        body.replace("$ARGUMENTS", args)
+    } else if args.is_empty() {
+        body.to_owned()
+    } else {
+        format!("{body}\n\n{args}")
+    }
+}
+
+fn parse_bash_args(arguments: &Value) -> (String, Option<String>) {
+    if let Ok(parsed) = serde_json::from_value::<BashArgs>(arguments.clone()) {
+        return (parsed.command, parsed.cwd);
+    }
+    let cmd = arguments
+        .get("command")
+        .and_then(Value::as_str)
+        .unwrap_or("(bash)")
+        .to_owned();
+    let cwd = arguments
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    (cmd, cwd)
+}
+
+fn parse_view_image_path(arguments: &Value) -> Option<String> {
+    if let Ok(parsed) = serde_json::from_value::<ViewImageArgs>(arguments.clone()) {
+        return Some(parsed.path);
+    }
+    arguments
+        .get("path")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+}
+
+fn project_active_branch(
+    entries: &[SessionEntry],
+    head_id: Option<&EntryId>,
+) -> Option<Vec<SessionEntry>> {
+    let Some(head) = head_id else {
+        return Some(entries.to_vec());
+    };
+    let by_id: BTreeMap<&EntryId, &SessionEntry> =
+        entries.iter().map(|entry| (&entry.id, entry)).collect();
+    if !by_id.contains_key(head) {
+        return None;
+    }
+
+    let mut chain: Vec<SessionEntry> = Vec::new();
+    let mut visited: BTreeSet<&EntryId> = BTreeSet::new();
+    let mut cursor = Some(head);
+    while let Some(id) = cursor {
+        if !visited.insert(id) {
+            break;
+        }
+        if let Some(entry) = by_id.get(id) {
+            chain.push((*entry).clone());
+            cursor = entry.parent_id.as_ref();
+        } else {
+            break;
+        }
+    }
+    chain.reverse();
+    Some(chain)
+}
+
+fn collect_active_branch_ids<'a>(
+    by_id: &BTreeMap<&'a EntryId, &'a SessionEntry>,
+    head_id: Option<&'a EntryId>,
+) -> BTreeSet<EntryId> {
+    let mut ids = BTreeSet::new();
+    let mut cursor = head_id;
+    while let Some(id) = cursor {
+        if !ids.insert(id.clone()) {
+            break;
+        }
+        cursor = by_id.get(id).and_then(|entry| entry.parent_id.as_ref());
+    }
+    ids
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_tree_rows(
+    entry: &SessionEntry,
+    depth: usize,
+    is_last: bool,
+    ancestor_has_more: &mut Vec<bool>,
+    children_map: &BTreeMap<&EntryId, Vec<&SessionEntry>>,
+    active_head_id: Option<&EntryId>,
+    active_branch: &BTreeSet<EntryId>,
+    visited: &mut BTreeSet<EntryId>,
+    out: &mut Vec<TreeRow>,
+) {
+    if !visited.insert(entry.id.clone()) {
+        return;
+    }
+
+    let mut prefix = String::new();
+    if depth > 0 {
+        for &has_more in ancestor_has_more.iter().take(depth.saturating_sub(1)) {
+            if has_more {
+                prefix.push_str("│  ");
+            } else {
+                prefix.push_str("   ");
+            }
+        }
+        prefix.push_str(if is_last { "└─ " } else { "├─ " });
+    }
+
+    let kids = children_map
+        .get(&entry.id)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    out.push(TreeRow {
+        entry_id: entry.id.clone(),
+        depth,
+        prefix,
+        is_active_head: active_head_id == Some(&entry.id),
+        is_on_active_branch: active_branch.contains(&entry.id),
+        is_branch_point: kids.len() > 1,
+        label: summarize_entry_label(entry),
+    });
+
+    if depth > 0 {
+        ancestor_has_more.push(!is_last);
+    }
+    for (idx, child) in kids.iter().enumerate() {
+        let child_is_last = idx + 1 == kids.len();
+        push_tree_rows(
+            child,
+            depth + 1,
+            child_is_last,
+            ancestor_has_more,
+            children_map,
+            active_head_id,
+            active_branch,
+            visited,
+            out,
+        );
+    }
+    if depth > 0 {
+        ancestor_has_more.pop();
+    }
+}
+
+fn summarize_entry_label(entry: &SessionEntry) -> String {
+    match &entry.kind {
+        EntryKind::SessionMeta(meta) => {
+            let title = meta.title.as_deref().unwrap_or(meta.project_key.as_str());
+            format!("[meta] {title}")
+        }
+        EntryKind::UserMessage { text, mode } => {
+            let tag = match mode {
+                PromptMode::Normal => "user",
+                PromptMode::Steer => "steer",
+                PromptMode::FollowUp => "follow-up",
+            };
+            format!("[{tag}] {}", single_line_excerpt(text, 60))
+        }
+        EntryKind::AssistantTurn { parts, .. } => {
+            let text = parts
+                .iter()
+                .find_map(|p| match p {
+                    AssistantPart::Text { text, .. } if !text.trim().is_empty() => {
+                        Some(text.as_str())
+                    }
+                    _ => None,
+                })
+                .unwrap_or("(tool call / thought)");
+            format!("[assistant] {}", single_line_excerpt(text, 60))
+        }
+        EntryKind::ToolCall(call) => match call.tool {
+            CoreTool::Bash => {
+                let (cmd, _) = parse_bash_args(&call.arguments);
+                format!("[bash] {}", single_line_excerpt(&cmd, 56))
+            }
+            CoreTool::ViewImage => {
+                let path =
+                    parse_view_image_path(&call.arguments).unwrap_or_else(|| "image".to_owned());
+                format!("[image] {}", single_line_excerpt(&path, 56))
+            }
+        },
+        EntryKind::ToolResult(res) => {
+            if res.skipped {
+                format!("[{} skipped]", res.tool)
+            } else if let Some(code) = res.exit_code {
+                format!("[{} exit {code}]", res.tool)
+            } else {
+                format!("[{} result]", res.tool)
+            }
+        }
+        EntryKind::SystemNotice { source, body, .. } => {
+            format!("[notice:{source}] {}", single_line_excerpt(body, 50))
+        }
+        EntryKind::Compaction { summary, .. } => {
+            format!("[compaction] {}", single_line_excerpt(summary, 52))
+        }
+        EntryKind::BranchSummary { summary, .. } => {
+            format!("[branch] {}", single_line_excerpt(summary, 54))
+        }
+        EntryKind::ModelChange { model } => {
+            format!(
+                "[model] {} ({})",
+                model.model,
+                thinking_level_label(model.thinking_level)
+            )
+        }
+        EntryKind::Cancelled { reason } => {
+            let suffix = reason.as_deref().unwrap_or("user");
+            format!("[cancelled] {suffix}")
+        }
+    }
+}
+
+fn single_line_excerpt(text: &str, max_chars: usize) -> String {
+    let first_line = text.lines().next().unwrap_or("").trim();
+    let mut out = String::new();
+    for (idx, ch) in first_line.chars().enumerate() {
+        if idx >= max_chars {
+            out.push_str("...");
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
