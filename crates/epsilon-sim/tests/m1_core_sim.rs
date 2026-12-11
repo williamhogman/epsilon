@@ -1,13 +1,16 @@
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
+use async_trait::async_trait;
 use epsilon_core::{
-    AddWorkerRequest, AgentLoop, AgentLoopConfig, AgentRuntimeDeps, BashOutputEvent, BashRunResult,
-    COORDINATOR_NAME, Clock, CoreError, CreateSwarmConfig, CronExpr, DirtyStatus, DiscoveryConfig,
-    ModelMessageRole, ModelPart, ModelStreamEvent, ProcessRunner, Scheduler, SchedulerTrigger,
-    SessionTree, SwarmDeps, SwarmManager, SwarmPromptContext, SystemPromptInput, ToolRegistry,
-    WakeUpMode, WorkspaceFs, build_system_prompt, detect_image_mime, discover_context,
-    encode_base64, parse_mentions,
+    AddWorkerRequest, AgentLoop, AgentLoopConfig, AgentRuntimeDeps, BashOutputEvent,
+    BashRunRequest, BashRunResult, COORDINATOR_NAME, Clock, CoreError, CoreResult,
+    CreateSwarmConfig, CronExpr, DirtyStatus, DiscoveryConfig, ModelMessageRole, ModelPart,
+    ModelStreamEvent, ProcessRunner, SalvageReport, Scheduler, SchedulerTrigger, SessionTree,
+    SwarmDeps, SwarmManager, SwarmPromptContext, SystemPromptInput, ToolRegistry, WakeUpMode,
+    WorkspaceBackend, WorkspaceFs, WorkspaceHandle, build_system_prompt, detect_image_mime,
+    discover_context, encode_base64, parse_mentions,
 };
 use epsilon_proto::{
     CoreTool, DaemonEvent, EntryKind, McpServerHealth, McpServerInfo, McpTransportKind,
@@ -18,6 +21,9 @@ use epsilon_sim::{
     FakeFs, FakeModelClient, FakeProcessRunner, FakeWorkspaceBackend, ScriptedBashOutcome,
     SeededRng, VirtualClock,
 };
+use futures::StreamExt;
+use futures::channel::mpsc::UnboundedSender;
+use futures::channel::oneshot;
 use serde_json::json;
 
 struct SimHarness {
@@ -1772,4 +1778,911 @@ async fn explicit_cancel_records_cancelled_entry_and_stops_loop() {
 
     // Sanity check ToolRegistry contract remains strictly 2 tools.
     assert_eq!(ToolRegistry::core_tools().len(), 2);
+}
+
+#[tokio::test]
+async fn must1_inherit_workspace_uses_spawning_parent_workspace_path() {
+    let seed = 0x5EED_0101u64;
+    let clock = Arc::new(VirtualClock::new(1_700_000_100_000));
+    let rng = Arc::new(SeededRng::new(seed));
+    let fs = Arc::new(FakeFs::new());
+    let ws = Arc::new(FakeWorkspaceBackend::new());
+    let deps = SwarmDeps {
+        clock,
+        rng,
+        fs,
+        workspace: ws,
+    };
+
+    let mut swarm = SwarmManager::create(
+        deps,
+        CreateSwarmConfig {
+            swarm_id: Some(SwarmId::from("swarm-must1")),
+            title: "must1".to_owned(),
+            base_repo_path: "/work/base-repo".to_owned(),
+            swarm_dir: "/state/swarms/must1".to_owned(),
+            coordinator_model: ModelConfig::new("gemini-2.5-pro"),
+            stall_timeout_ms: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Coordinator spawns maker-1 with isolated Worktree.
+    let makers = swarm
+        .add_worker(AddWorkerRequest {
+            requester: COORDINATOR_NAME.to_owned(),
+            name: "maker".to_owned(),
+            workspace_mode: WorkspaceMode::Worktree,
+            fork_from_member: None,
+            model: None,
+            shards: Some(1),
+            brief: "Implement feature".to_owned(),
+        })
+        .await
+        .unwrap();
+    let maker_1 = &makers[0];
+    assert_eq!(maker_1.name, "maker-1");
+    assert_ne!(
+        maker_1.workspace_path, "/work/base-repo",
+        "replay seed={seed}: worktree must isolate from base_repo_path"
+    );
+
+    // maker-1 spawns helper checker with WorkspaceMode::Inherit -> must inherit maker-1's worktree!
+    let checkers = swarm
+        .add_worker(AddWorkerRequest {
+            requester: "maker-1".to_owned(),
+            name: "checker".to_owned(),
+            workspace_mode: WorkspaceMode::Inherit,
+            fork_from_member: None,
+            model: None,
+            shards: None,
+            brief: "Verify maker-1 worktree".to_owned(),
+        })
+        .await
+        .unwrap();
+    let checker = &checkers[0];
+    assert_eq!(
+        checker.workspace_path, maker_1.workspace_path,
+        "MUST-1 replay seed={seed}: Inherit worker must inherit spawning parent's workspace_path"
+    );
+}
+
+struct LiveStreamBarrierProcessRunner {
+    release_rx: Mutex<Option<oneshot::Receiver<()>>>,
+    finished: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl ProcessRunner for LiveStreamBarrierProcessRunner {
+    async fn run_bash(
+        &self,
+        _req: BashRunRequest,
+        output_tx: Option<UnboundedSender<BashOutputEvent>>,
+    ) -> CoreResult<BashRunResult> {
+        if let Some(ref tx) = output_tx {
+            let _ = tx.unbounded_send(BashOutputEvent {
+                channel: StreamChannel::Stdout,
+                chunk: "live-chunk-1\n".to_owned(),
+            });
+        }
+        let rx = self
+            .release_rx
+            .lock()
+            .unwrap()
+            .take()
+            .expect("release receiver present");
+        let _ = rx.await;
+        if let Some(ref tx) = output_tx {
+            let _ = tx.unbounded_send(BashOutputEvent {
+                channel: StreamChannel::Stdout,
+                chunk: "live-chunk-2\n".to_owned(),
+            });
+        }
+        self.finished.store(true, Ordering::SeqCst);
+        Ok(BashRunResult {
+            exit_code: Some(0),
+            tail_output: "live-chunk-1\nlive-chunk-2\n".to_owned(),
+            truncated: false,
+            spilled_log_path: None,
+            backgrounded_task: None,
+            cancelled: false,
+        })
+    }
+
+    async fn spawn_background(&self, _req: BashRunRequest) -> CoreResult<TaskInfo> {
+        Err(CoreError::Process("unused".to_owned()))
+    }
+
+    async fn task_status(&self, _task_id: &TaskId) -> CoreResult<TaskInfo> {
+        Err(CoreError::Process("unused".to_owned()))
+    }
+
+    async fn send_input(&self, _task_id: &TaskId, _input: &str) -> CoreResult<()> {
+        Err(CoreError::Process("unused".to_owned()))
+    }
+
+    async fn kill_task(&self, _task_id: &TaskId) -> CoreResult<()> {
+        Err(CoreError::Process("unused".to_owned()))
+    }
+
+    async fn cancel_foreground(&self, _session_id: &SessionId) -> CoreResult<bool> {
+        Ok(false)
+    }
+}
+
+#[tokio::test]
+async fn must2_bash_output_chunks_stream_live_before_run_bash_resolves() {
+    let seed = 0x5EED_0102u64;
+    let clock = Arc::new(VirtualClock::new(1_700_000_110_000));
+    let rng = Arc::new(SeededRng::new(seed));
+    let fs = Arc::new(FakeFs::new());
+    let model = Arc::new(FakeModelClient::new());
+    let (release_tx, release_rx) = oneshot::channel::<()>();
+    let finished = Arc::new(AtomicBool::new(false));
+    let process = Arc::new(LiveStreamBarrierProcessRunner {
+        release_rx: Mutex::new(Some(release_rx)),
+        finished: finished.clone(),
+    });
+    let deps = AgentRuntimeDeps {
+        clock,
+        rng,
+        fs,
+        process,
+        model: model.clone(),
+    };
+
+    let cfg = AgentLoopConfig::new(
+        "/state/sessions/must2.jsonl",
+        "/work/repo",
+        "/state/logs",
+        "/run/epsilon.sock",
+    );
+    let mut agent = AgentLoop::create(
+        deps,
+        cfg,
+        Some(SessionId::from("sess-must2")),
+        "epsilon",
+        ModelConfig::new("gemini-2.5-pro"),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let (ev_tx, mut ev_rx) = futures::channel::mpsc::unbounded();
+    agent.set_event_sink(Some(ev_tx));
+
+    model.push_turn(vec![
+        Ok(ModelStreamEvent::ToolCall(ToolCall {
+            id: "live-1".to_owned(),
+            tool: CoreTool::Bash,
+            arguments: json!({ "command": "echo streaming" }),
+            thought_signature: None,
+        })),
+        Ok(ModelStreamEvent::Done {
+            usage: None,
+            finish_reason: Some("STOP".to_owned()),
+        }),
+    ]);
+    model.push_turn(vec![
+        Ok(ModelStreamEvent::TextDelta {
+            text: "All streamed.".to_owned(),
+            thought_signature: None,
+        }),
+        Ok(ModelStreamEvent::Done {
+            usage: None,
+            finish_reason: Some("STOP".to_owned()),
+        }),
+    ]);
+
+    let run_agent = async {
+        let res = agent
+            .submit_prompt("Stream bash output live", PromptMode::Normal)
+            .await
+            .unwrap();
+        // Drop the event sink so ev_rx closes cleanly once the turn settles.
+        agent.set_event_sink(None);
+        res
+    };
+
+    let observe = async {
+        let mut release_tx = Some(release_tx);
+        let mut observed_chunks = Vec::new();
+        let mut chunk1_was_live = false;
+        while let Some(ev) = ev_rx.next().await {
+            if let DaemonEvent::BashOutputChunk { chunk, .. } = ev {
+                if chunk == "live-chunk-1\n" {
+                    chunk1_was_live = !finished.load(Ordering::SeqCst);
+                    if let Some(tx) = release_tx.take() {
+                        let _ = tx.send(());
+                    }
+                }
+                observed_chunks.push(chunk);
+            }
+        }
+        (observed_chunks, chunk1_was_live)
+    };
+
+    let (summary, (observed_chunks, chunk1_was_live)) =
+        futures::future::join(run_agent, observe).await;
+    assert_eq!(summary.tool_calls_executed, 1, "MUST-2 replay seed={seed}");
+    assert!(
+        chunk1_was_live,
+        "MUST-2 replay seed={seed}: first BashOutputChunk must be emitted live before run_bash resolves"
+    );
+    assert_eq!(
+        observed_chunks,
+        vec!["live-chunk-1\n", "live-chunk-2\n"],
+        "MUST-2 replay seed={seed}"
+    );
+}
+
+#[tokio::test]
+async fn must3_failed_fs_append_does_not_desync_head_id_from_disk() {
+    let seed = 0x5EED_0103u64;
+    let SimHarness {
+        fs, model, deps, ..
+    } = make_deps(seed, 1_700_000_120_000);
+    let cfg = AgentLoopConfig::new(
+        "/state/sessions/must3.jsonl",
+        "/work/repo",
+        "/state/logs",
+        "/run/epsilon.sock",
+    );
+
+    let mut agent = AgentLoop::create(
+        deps.clone(),
+        cfg.clone(),
+        Some(SessionId::from("sess-must3")),
+        "epsilon",
+        ModelConfig::new("gemini-2.5-pro"),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let head_before = agent.tree().head_id().cloned().unwrap();
+    let len_before = agent.tree().len();
+
+    // Inject transient disk write failure on the next append_line call.
+    fs.fail_next_append("injected transient disk full");
+    let err = agent
+        .submit_prompt("This write fails transiently", PromptMode::Normal)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, CoreError::Io(_)),
+        "MUST-3 replay seed={seed}: expected Io error, got {err:?}"
+    );
+
+    // In-memory tree and head_id MUST remain unchanged and consistent with disk!
+    assert_eq!(
+        agent.tree().head_id(),
+        Some(&head_before),
+        "MUST-3 replay seed={seed}: head_id must not advance when append_line fails"
+    );
+    assert_eq!(agent.tree().len(), len_before, "MUST-3 replay seed={seed}");
+    assert_eq!(agent.state(), SessionState::Idle);
+
+    // Subsequent prompt succeeds and remains cleanly reloadable via SessionTree::from_jsonl!
+    model.push_turn(vec![
+        Ok(ModelStreamEvent::TextDelta {
+            text: "Recovered cleanly.".to_owned(),
+            thought_signature: None,
+        }),
+        Ok(ModelStreamEvent::Done {
+            usage: None,
+            finish_reason: Some("STOP".to_owned()),
+        }),
+    ]);
+    let summary = agent
+        .submit_prompt("Retry after transient error", PromptMode::Normal)
+        .await
+        .unwrap();
+    assert_eq!(summary.model_turns, 1);
+
+    let raw = fs.read_to_string(&cfg.session_path).await.unwrap();
+    let reloaded_tree = SessionTree::from_jsonl(&raw).unwrap();
+    assert_eq!(
+        reloaded_tree,
+        *agent.tree(),
+        "MUST-3 replay seed={seed}: JSONL on disk must reload cleanly without orphan parent_id"
+    );
+    let reloaded_agent = AgentLoop::load(deps, cfg).await.unwrap();
+    assert_eq!(reloaded_agent.tree().len(), len_before + 2);
+}
+
+#[tokio::test]
+async fn must4a_run_pending_always_restores_idle_state_on_error() {
+    let seed = 0x5EED_0104u64;
+    let SimHarness { model, deps, .. } = make_deps(seed, 1_700_000_130_000);
+    let cfg = AgentLoopConfig::new(
+        "/state/sessions/must4a.jsonl",
+        "/work/repo",
+        "/state/logs",
+        "/run/epsilon.sock",
+    );
+
+    let mut agent = AgentLoop::create(
+        deps,
+        cfg,
+        Some(SessionId::from("sess-must4a")),
+        "epsilon",
+        ModelConfig::new("gemini-2.5-pro"),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let (ev_tx, mut ev_rx) = futures::channel::mpsc::unbounded();
+    agent.set_event_sink(Some(ev_tx));
+
+    // Case 1: stream_turn fails immediately (no scripted turn queued).
+    let err1 = agent
+        .submit_prompt("Trigger stream_turn error", PromptMode::Normal)
+        .await
+        .unwrap_err();
+    assert!(matches!(err1, CoreError::Model(_)));
+    assert_eq!(
+        agent.state(),
+        SessionState::Idle,
+        "MUST-4a replay seed={seed}: state must reset to Idle on stream_turn error"
+    );
+
+    // Case 2: mid-stream error after partial delta.
+    model.push_turn(vec![
+        Ok(ModelStreamEvent::TextDelta {
+            text: "partial...".to_owned(),
+            thought_signature: None,
+        }),
+        Err(CoreError::Model("connection reset mid-stream".to_owned())),
+    ]);
+    let err2 = agent
+        .submit_prompt("Trigger mid-stream error", PromptMode::Normal)
+        .await
+        .unwrap_err();
+    assert!(matches!(err2, CoreError::Model(_)));
+    assert_eq!(
+        agent.state(),
+        SessionState::Idle,
+        "MUST-4a replay seed={seed}: state must reset to Idle on mid-stream error"
+    );
+
+    let mut states = Vec::new();
+    while let Ok(ev) = ev_rx.try_recv() {
+        if let DaemonEvent::SessionStateChanged { state, .. } = ev {
+            states.push(state);
+        }
+    }
+    assert_eq!(
+        states,
+        vec![
+            SessionState::Streaming,
+            SessionState::Idle,
+            SessionState::Streaming,
+            SessionState::Idle,
+        ],
+        "MUST-4a replay seed={seed}"
+    );
+}
+
+#[tokio::test]
+async fn must4b_mid_batch_cancel_records_skipped_tool_results_before_cancelled_and_allows_followup()
+{
+    let seed = 0x5EED_0105u64;
+    let SimHarness {
+        process,
+        model,
+        deps,
+        ..
+    } = make_deps(seed, 1_700_000_140_000);
+    let cfg = AgentLoopConfig::new(
+        "/state/sessions/must4b.jsonl",
+        "/work/repo",
+        "/state/logs",
+        "/run/epsilon.sock",
+    );
+
+    let mut agent = AgentLoop::create(
+        deps,
+        cfg,
+        Some(SessionId::from("sess-must4b")),
+        "epsilon",
+        ModelConfig::new("gemini-2.5-pro"),
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Turn 1: model emits a batch of 3 tool calls.
+    model.push_turn(vec![
+        Ok(ModelStreamEvent::ToolCall(ToolCall {
+            id: "c-batch-1".to_owned(),
+            tool: CoreTool::Bash,
+            arguments: json!({ "command": "sleep 99" }),
+            thought_signature: None,
+        })),
+        Ok(ModelStreamEvent::ToolCall(ToolCall {
+            id: "c-batch-2".to_owned(),
+            tool: CoreTool::Bash,
+            arguments: json!({ "command": "echo never-run-2" }),
+            thought_signature: None,
+        })),
+        Ok(ModelStreamEvent::ToolCall(ToolCall {
+            id: "c-batch-3".to_owned(),
+            tool: CoreTool::Bash,
+            arguments: json!({ "command": "echo never-run-3" }),
+            thought_signature: None,
+        })),
+        Ok(ModelStreamEvent::Done {
+            usage: None,
+            finish_reason: Some("STOP".to_owned()),
+        }),
+    ]);
+
+    let ctrl = agent.control_handle();
+    process.push_outcome_with_hook(
+        ScriptedBashOutcome {
+            chunks: Vec::new(),
+            result: BashRunResult {
+                exit_code: None,
+                tail_output: String::new(),
+                truncated: false,
+                spilled_log_path: None,
+                backgrounded_task: None,
+                cancelled: true,
+            },
+        },
+        move |_| {
+            ctrl.request_cancel(Some("user cancelled mid-batch".to_owned()));
+        },
+    );
+
+    let summary = agent
+        .submit_prompt("Run 3-tool batch", PromptMode::Normal)
+        .await
+        .unwrap();
+    assert!(summary.cancelled, "MUST-4b replay seed={seed}");
+    assert_eq!(summary.tool_calls_executed, 1, "MUST-4b replay seed={seed}");
+    assert_eq!(summary.tool_calls_skipped, 2, "MUST-4b replay seed={seed}");
+    assert_eq!(summary.final_state, SessionState::Idle);
+    assert_eq!(process.invocations().len(), 1);
+
+    // Branch ordering:
+    // [SessionMeta, User, AssistantTurn(3 calls), ToolResult(c-batch-1),
+    //  ToolResult(c-batch-2, skipped=true), ToolResult(c-batch-3, skipped=true), Cancelled]
+    let branch = agent.tree().active_branch().unwrap();
+    assert_eq!(branch.len(), 7, "MUST-4b replay seed={seed}");
+    match &branch[3].kind {
+        EntryKind::ToolResult(r) => {
+            assert_eq!(r.call_id, "c-batch-1");
+            assert!(!r.skipped);
+        }
+        other => panic!("expected c-batch-1 ToolResult, got {other:?}"),
+    }
+    for (idx, expected_id) in [(4, "c-batch-2"), (5, "c-batch-3")] {
+        match &branch[idx].kind {
+            EntryKind::ToolResult(r) => {
+                assert_eq!(r.call_id, expected_id);
+                assert!(r.skipped, "MUST-4b replay seed={seed}");
+                assert!(!r.is_error, "MUST-4b replay seed={seed}");
+                assert_eq!(r.output, "Skipped due to cancellation");
+            }
+            other => panic!("expected skipped ToolResult for {expected_id}, got {other:?}"),
+        }
+    }
+    assert!(matches!(
+        &branch[6].kind,
+        EntryKind::Cancelled { reason: Some(r) } if r == "user cancelled mid-batch"
+    ));
+
+    // Follow-up turn must project ALL 3 FunctionResponses right after the 3 FunctionCalls!
+    model.push_turn(vec![
+        Ok(ModelStreamEvent::TextDelta {
+            text: "Acknowledged cancellation and ready for next task.".to_owned(),
+            thought_signature: None,
+        }),
+        Ok(ModelStreamEvent::Done {
+            usage: None,
+            finish_reason: Some("STOP".to_owned()),
+        }),
+    ]);
+    let followup = agent
+        .submit_prompt("Do something else instead", PromptMode::Normal)
+        .await
+        .unwrap();
+    assert_eq!(followup.model_turns, 1);
+    assert_eq!(followup.final_state, SessionState::Idle);
+
+    let reqs = model.requests();
+    assert_eq!(reqs.len(), 2);
+    let model_idx = reqs[1]
+        .contents
+        .iter()
+        .position(|m| m.role == ModelMessageRole::Model)
+        .expect("model message present");
+    let tool_msg = &reqs[1].contents[model_idx + 1];
+    assert_eq!(tool_msg.role, ModelMessageRole::Tool);
+    let resp_ids: Vec<&str> = tool_msg
+        .parts
+        .iter()
+        .filter_map(|p| match p {
+            ModelPart::FunctionResponse(r) => Some(r.call_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        resp_ids,
+        vec!["c-batch-1", "c-batch-2", "c-batch-3"],
+        "MUST-4b replay seed={seed}: zero dangling FunctionCalls on follow-up turn"
+    );
+}
+
+#[test]
+fn must5_cron_sunday_7_step_matches_sunday_0_step() {
+    // 2024-03-02T23:59:00Z (Saturday 23:59 UTC; next midnight is Sunday 2024-03-03T00:00:00Z).
+    let start_ms: u64 = 1_709_423_940_000;
+    let day_ms: u64 = 86_400_000;
+
+    let collect_fires = |expr: &str, count: usize| -> Vec<u64> {
+        let cron = CronExpr::parse(expr).unwrap();
+        let mut cursor = start_ms;
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            let next = cron.next_fire_after(cursor).expect("upcoming fire");
+            out.push(next);
+            cursor = next;
+        }
+        out
+    };
+
+    // 7/2 must match Sun, Tue, Thu, Sat — identical to 0/2!
+    let fires_7_2 = collect_fires("0 0 * * 7/2", 8);
+    let fires_0_2 = collect_fires("0 0 * * 0/2", 8);
+    assert_eq!(fires_7_2, fires_0_2, "MUST-5: 7/2 must equal 0/2");
+    // Sun (day 0), Tue (day 2), Thu (day 4), Sat (day 6), Sun (day 7)
+    let sun_midnight = start_ms + 60_000;
+    assert_eq!(
+        &fires_7_2[..5],
+        &[
+            sun_midnight,
+            sun_midnight + 2 * day_ms,
+            sun_midnight + 4 * day_ms,
+            sun_midnight + 6 * day_ms,
+            sun_midnight + 7 * day_ms,
+        ]
+    );
+
+    // 7/1 must match all 7 days of the week — identical to 0/1 and *!
+    let fires_7_1 = collect_fires("0 0 * * 7/1", 7);
+    let fires_0_1 = collect_fires("0 0 * * 0/1", 7);
+    let fires_star = collect_fires("0 0 * * *", 7);
+    assert_eq!(fires_7_1, fires_0_1, "MUST-5: 7/1 must equal 0/1");
+    assert_eq!(fires_7_1, fires_star, "MUST-5: 7/1 must match all 7 days");
+}
+
+#[tokio::test]
+async fn must6_model_change_persists_across_set_member_model_and_fork_override() {
+    let seed = 0x5EED_0106u64;
+    let clock = Arc::new(VirtualClock::new(1_700_000_150_000));
+    let rng = Arc::new(SeededRng::new(seed));
+    let fs = Arc::new(FakeFs::new());
+    let ws = Arc::new(FakeWorkspaceBackend::new());
+    let swarm_deps = SwarmDeps {
+        clock: clock.clone(),
+        rng: rng.clone(),
+        fs: fs.clone(),
+        workspace: ws.clone(),
+    };
+
+    let mut swarm = SwarmManager::create(
+        swarm_deps.clone(),
+        CreateSwarmConfig {
+            swarm_id: Some(SwarmId::from("swarm-must6")),
+            title: "must6".to_owned(),
+            base_repo_path: "/work/repo".to_owned(),
+            swarm_dir: "/state/swarms/must6".to_owned(),
+            coordinator_model: ModelConfig::new("gemini-2.5-pro"),
+            stall_timeout_ms: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    swarm
+        .add_worker(AddWorkerRequest {
+            requester: COORDINATOR_NAME.to_owned(),
+            name: "maker".to_owned(),
+            workspace_mode: WorkspaceMode::Worktree,
+            fork_from_member: None,
+            model: None,
+            shards: None,
+            brief: "Start work".to_owned(),
+        })
+        .await
+        .unwrap();
+
+    // Update maker's model via set_member_model, stop swarm, reload both SwarmManager and AgentLoop.
+    let flash_model = ModelConfig::new("gemini-2.5-flash");
+    swarm
+        .set_member_model(COORDINATOR_NAME, "maker", flash_model.clone())
+        .await
+        .unwrap();
+    swarm.mark_all_stopped().await.unwrap();
+
+    let mut reloaded_swarm = SwarmManager::load(swarm_deps, "/state/swarms/must6")
+        .await
+        .unwrap();
+    assert_eq!(
+        reloaded_swarm.member("maker").unwrap().model,
+        flash_model,
+        "MUST-6 replay seed={seed}: roster must preserve updated model"
+    );
+
+    let agent_deps = AgentRuntimeDeps {
+        clock: clock.clone(),
+        rng: rng.clone(),
+        fs: fs.clone(),
+        process: Arc::new(FakeProcessRunner::new()),
+        model: Arc::new(FakeModelClient::new()),
+    };
+    let maker_cfg = AgentLoopConfig::new(
+        reloaded_swarm.member_session_path("maker"),
+        reloaded_swarm
+            .member("maker")
+            .unwrap()
+            .workspace_path
+            .clone(),
+        "/state/logs",
+        "/run/epsilon.sock",
+    );
+    let revived_maker = AgentLoop::load(agent_deps.clone(), maker_cfg)
+        .await
+        .unwrap();
+    assert_eq!(
+        revived_maker.model_config(),
+        &flash_model,
+        "MUST-6 replay seed={seed}: reviving Stopped member must reload ModelChange from JSONL"
+    );
+
+    // Fork from maker (which now has SessionMeta(pro) -> ModelChange(flash)) with --model pro-exp!
+    let exp_model = ModelConfig::new("gemini-2.5-pro-exp");
+    reloaded_swarm
+        .add_worker(AddWorkerRequest {
+            requester: COORDINATOR_NAME.to_owned(),
+            name: "forked-exp".to_owned(),
+            workspace_mode: WorkspaceMode::Fork,
+            fork_from_member: Some("maker".to_owned()),
+            model: Some(exp_model.clone()),
+            shards: None,
+            brief: "Audit with exp model".to_owned(),
+        })
+        .await
+        .unwrap();
+
+    let forked_cfg = AgentLoopConfig::new(
+        reloaded_swarm.member_session_path("forked-exp"),
+        reloaded_swarm
+            .member("forked-exp")
+            .unwrap()
+            .workspace_path
+            .clone(),
+        "/state/logs",
+        "/run/epsilon.sock",
+    );
+    let loaded_fork = AgentLoop::load(agent_deps.clone(), forked_cfg)
+        .await
+        .unwrap();
+    assert_eq!(
+        loaded_fork.model_config(),
+        &exp_model,
+        "MUST-6 replay seed={seed}: forked worker must load overridden model even after parent ModelChange"
+    );
+    assert!(
+        loaded_fork
+            .tree()
+            .active_branch()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(&e.kind, EntryKind::ModelChange { model } if model == &exp_model)),
+        "MUST-6 replay seed={seed}: forked JSONL must persist ModelChange entry"
+    );
+
+    // Also verify forking back to the original root model (gemini-2.5-pro) overrides parent's flash!
+    let orig_pro = ModelConfig::new("gemini-2.5-pro");
+    reloaded_swarm
+        .add_worker(AddWorkerRequest {
+            requester: COORDINATOR_NAME.to_owned(),
+            name: "forked-pro".to_owned(),
+            workspace_mode: WorkspaceMode::Inherit,
+            fork_from_member: Some("maker".to_owned()),
+            model: Some(orig_pro.clone()),
+            shards: None,
+            brief: "Audit with pro".to_owned(),
+        })
+        .await
+        .unwrap();
+    let forked_pro_cfg = AgentLoopConfig::new(
+        reloaded_swarm.member_session_path("forked-pro"),
+        reloaded_swarm
+            .member("forked-pro")
+            .unwrap()
+            .workspace_path
+            .clone(),
+        "/state/logs",
+        "/run/epsilon.sock",
+    );
+    let loaded_fork_pro = AgentLoop::load(agent_deps, forked_pro_cfg).await.unwrap();
+    assert_eq!(
+        loaded_fork_pro.model_config(),
+        &orig_pro,
+        "MUST-6 replay seed={seed}: forked worker overriding back to root model must still persist ModelChange"
+    );
+}
+
+struct FailOnIsDirtyWorkspaceBackend {
+    inner: FakeWorkspaceBackend,
+    is_dirty_called: AtomicBool,
+}
+
+#[async_trait]
+impl WorkspaceBackend for FailOnIsDirtyWorkspaceBackend {
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+
+    async fn detect(&self, repo_path: &str) -> CoreResult<bool> {
+        self.inner.detect(repo_path).await
+    }
+
+    async fn create(
+        &self,
+        repo_path: &str,
+        name: &str,
+        mode: WorkspaceMode,
+    ) -> CoreResult<WorkspaceHandle> {
+        self.inner.create(repo_path, name, mode).await
+    }
+
+    async fn fork(&self, source: &WorkspaceHandle, new_name: &str) -> CoreResult<WorkspaceHandle> {
+        self.inner.fork(source, new_name).await
+    }
+
+    async fn is_dirty(&self, _handle: &WorkspaceHandle) -> CoreResult<DirtyStatus> {
+        self.is_dirty_called.store(true, Ordering::SeqCst);
+        Err(CoreError::Workspace(
+            "corrupt worktree git index".to_owned(),
+        ))
+    }
+
+    async fn remove(&self, handle: &WorkspaceHandle, force: bool) -> CoreResult<()> {
+        self.inner.remove(handle, force).await
+    }
+
+    async fn salvage(&self, handle: &WorkspaceHandle) -> CoreResult<SalvageReport> {
+        self.inner.salvage(handle).await
+    }
+}
+
+#[tokio::test]
+async fn should2_and_should4_sanitized_spilled_log_and_force_kill_skips_is_dirty() {
+    let seed = 0x5EED_0107u64;
+
+    // SHOULD-2: call.id with path traversal chars is sanitized to [A-Za-z0-9_-].
+    let SimHarness {
+        fs,
+        process,
+        model,
+        deps,
+        ..
+    } = make_deps(seed, 1_700_000_160_000);
+    let mut cfg = AgentLoopConfig::new(
+        "/state/sessions/should2.jsonl",
+        "/work/repo",
+        "/state/spilled",
+        "/run/epsilon.sock",
+    );
+    cfg.bash_tail_max_bytes = 16;
+
+    let mut agent = AgentLoop::create(
+        deps,
+        cfg,
+        Some(SessionId::from("sess-san")),
+        "epsilon",
+        ModelConfig::new("gemini-2.5-pro"),
+        None,
+    )
+    .await
+    .unwrap();
+
+    model.push_turn(vec![
+        Ok(ModelStreamEvent::ToolCall(ToolCall {
+            id: "../../evil/call?1".to_owned(),
+            tool: CoreTool::Bash,
+            arguments: json!({ "command": "echo big" }),
+            thought_signature: None,
+        })),
+        Ok(ModelStreamEvent::Done {
+            usage: None,
+            finish_reason: Some("STOP".to_owned()),
+        }),
+    ]);
+    process.push_outcome(ScriptedBashOutcome {
+        chunks: Vec::new(),
+        result: BashRunResult {
+            exit_code: Some(0),
+            tail_output: "0123456789abcdefghijklmnopqrstuvwxyz".to_owned(),
+            truncated: false,
+            spilled_log_path: None,
+            backgrounded_task: None,
+            cancelled: false,
+        },
+    });
+    model.push_turn(vec![
+        Ok(ModelStreamEvent::TextDelta {
+            text: "Done.".to_owned(),
+            thought_signature: None,
+        }),
+        Ok(ModelStreamEvent::Done {
+            usage: None,
+            finish_reason: Some("STOP".to_owned()),
+        }),
+    ]);
+
+    agent
+        .submit_prompt("Trigger spill", PromptMode::Normal)
+        .await
+        .unwrap();
+    let expected_spill = "/state/spilled/sess-san-______evil_call_1.log";
+    assert!(
+        fs.exists(expected_spill).await.unwrap(),
+        "SHOULD-2 replay seed={seed}: spilled log must be sanitized inside spilled_log_dir"
+    );
+
+    // SHOULD-4: force kill skips is_dirty even when is_dirty would error.
+    let ws = Arc::new(FailOnIsDirtyWorkspaceBackend {
+        inner: FakeWorkspaceBackend::new(),
+        is_dirty_called: AtomicBool::new(false),
+    });
+    let swarm_deps = SwarmDeps {
+        clock: Arc::new(VirtualClock::new(1_700_000_160_000)),
+        rng: Arc::new(SeededRng::new(seed)),
+        fs: Arc::new(FakeFs::new()),
+        workspace: ws.clone(),
+    };
+    let mut swarm = SwarmManager::create(
+        swarm_deps,
+        CreateSwarmConfig {
+            swarm_id: Some(SwarmId::from("swarm-should4")),
+            title: "should4".to_owned(),
+            base_repo_path: "/work/repo".to_owned(),
+            swarm_dir: "/state/swarms/should4".to_owned(),
+            coordinator_model: ModelConfig::new("gemini-2.5-pro"),
+            stall_timeout_ms: None,
+        },
+    )
+    .await
+    .unwrap();
+    swarm
+        .add_worker(AddWorkerRequest {
+            requester: COORDINATOR_NAME.to_owned(),
+            name: "broken-wt".to_owned(),
+            workspace_mode: WorkspaceMode::Worktree,
+            fork_from_member: None,
+            model: None,
+            shards: None,
+            brief: "Work".to_owned(),
+        })
+        .await
+        .unwrap();
+
+    let killed = swarm
+        .kill_worker(COORDINATOR_NAME, "broken-wt", true)
+        .await
+        .unwrap();
+    assert_eq!(killed.state, MemberState::Killed);
+    assert!(
+        !ws.is_dirty_called.load(Ordering::SeqCst),
+        "SHOULD-4 replay seed={seed}: force kill must skip is_dirty"
+    );
 }

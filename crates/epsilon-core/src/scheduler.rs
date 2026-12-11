@@ -202,7 +202,8 @@ fn parse_cron_field(
         } else {
             let a = parse_bound_u8(range_part, min, max, label, token)?;
             if part.contains('/') {
-                (a, if wrap_sunday { 6 } else { max })
+                let start = if wrap_sunday && a == 7 { 0 } else { a };
+                (start, if wrap_sunday { 6 } else { max })
             } else {
                 (a, a)
             }

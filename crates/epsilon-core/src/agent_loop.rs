@@ -539,7 +539,18 @@ impl AgentLoop {
 
     /// Execute model/tool turns from the current `head_id` until no further tool calls, `steer`
     /// items, or `follow_up` items remain (or until explicitly cancelled).
+    ///
+    /// Always restores `SessionState::Idle` on error paths so the session never stays stuck in
+    /// `Streaming` or `RunningTool`.
     pub async fn run_pending(&mut self) -> CoreResult<TurnRunSummary> {
+        let result = self.run_pending_inner().await;
+        if result.is_err() {
+            self.transition_state(SessionState::Idle);
+        }
+        result
+    }
+
+    async fn run_pending_inner(&mut self) -> CoreResult<TurnRunSummary> {
         let mut summary = TurnRunSummary::default();
 
         loop {
@@ -659,8 +670,10 @@ impl AgentLoop {
                 self.transition_state(SessionState::RunningTool);
                 let mut steered = steered_mid_stream || self.control.has_pending_steer();
 
-                for call in tool_calls {
+                for (idx, call) in tool_calls.iter().enumerate() {
                     if let Some(reason) = self.control.take_cancel() {
+                        self.append_cancelled_skipped_results(&tool_calls[idx..], &mut summary)
+                            .await?;
                         let _ = self.cancel(reason).await?;
                         summary.cancelled = true;
                         summary.final_state = self.state;
@@ -694,7 +707,7 @@ impl AgentLoop {
                         call: call.clone(),
                     });
 
-                    let (tool_result, bash_cancelled) = self.execute_tool_call(&call).await?;
+                    let (tool_result, bash_cancelled) = self.execute_tool_call(call).await?;
                     summary.tool_calls_executed += 1;
 
                     self.append_entry(EntryKind::ToolResult(tool_result.clone()))
@@ -706,6 +719,8 @@ impl AgentLoop {
 
                     if bash_cancelled || self.control.is_cancel_requested() {
                         let reason = self.control.take_cancel().flatten();
+                        self.append_cancelled_skipped_results(&tool_calls[idx + 1..], &mut summary)
+                            .await?;
                         let _ = self.cancel(reason).await?;
                         summary.cancelled = true;
                         summary.final_state = self.state;
@@ -973,19 +988,25 @@ impl AgentLoop {
         }
 
         let (out_tx, mut out_rx) = futures::channel::mpsc::unbounded::<BashOutputEvent>();
-        let run_res = self.deps.process.run_bash(req, Some(out_tx)).await;
-
-        let mut streamed_full = String::new();
-        while let Ok(ev) = out_rx.try_recv() {
-            streamed_full.push_str(&ev.chunk);
-            self.emit(DaemonEvent::BashOutputChunk {
-                session_id: self.session_id.clone(),
-                call_id: call.id.clone(),
-                task_id: None,
-                channel: ev.channel,
-                chunk: ev.chunk,
-            });
-        }
+        let run_fut = async {
+            let tx = out_tx;
+            self.deps.process.run_bash(req, Some(tx)).await
+        };
+        let drain_fut = async {
+            let mut streamed = String::new();
+            while let Some(ev) = out_rx.next().await {
+                streamed.push_str(&ev.chunk);
+                self.emit(DaemonEvent::BashOutputChunk {
+                    session_id: self.session_id.clone(),
+                    call_id: call.id.clone(),
+                    task_id: None,
+                    channel: ev.channel,
+                    chunk: ev.chunk,
+                });
+            }
+            streamed
+        };
+        let (run_res, streamed_full) = futures::future::join(run_fut, drain_fut).await;
 
         let res = match run_res {
             Ok(res) => res,
@@ -1050,9 +1071,11 @@ impl AgentLoop {
             match res.spilled_log_path {
                 Some(existing) => Some(existing),
                 None => {
+                    let safe_session = sanitize_filename_component(self.session_id.as_str());
+                    let safe_call = sanitize_filename_component(&call.id);
                     let path = join_posix_path(
                         &self.config.spilled_log_dir,
-                        &format!("{}-{}.log", self.session_id.as_str(), call.id),
+                        &format!("{safe_session}-{safe_call}.log"),
                     );
                     self.deps
                         .fs
@@ -1217,6 +1240,34 @@ impl AgentLoop {
         }
     }
 
+    async fn append_cancelled_skipped_results(
+        &mut self,
+        unstarted: &[ToolCall],
+        summary: &mut TurnRunSummary,
+    ) -> CoreResult<()> {
+        for call in unstarted {
+            let skipped_result = ToolResult {
+                call_id: call.id.clone(),
+                tool: call.tool,
+                output: "Skipped due to cancellation".to_owned(),
+                is_error: false,
+                skipped: true,
+                exit_code: None,
+                spilled_log_path: None,
+                task_id: None,
+                image: None,
+            };
+            self.append_entry(EntryKind::ToolResult(skipped_result.clone()))
+                .await?;
+            self.emit(DaemonEvent::ToolCompleted {
+                session_id: self.session_id.clone(),
+                result: skipped_result,
+            });
+            summary.tool_calls_skipped += 1;
+        }
+        Ok(())
+    }
+
     async fn append_entry(&mut self, kind: EntryKind) -> CoreResult<SessionEntry> {
         let id = EntryId::from(self.deps.rng.next_id("ent"));
         let parent_id = self.tree.head_id().cloned();
@@ -1237,13 +1288,16 @@ impl AgentLoop {
             ts_ms,
             kind,
         };
+        // Validate against the tree before writing, then persist to disk, and only commit
+        // in-memory state after persistence succeeds so head_id never desyncs from disk.
+        self.tree.validate_append(&entry)?;
         let line = serde_json::to_string(&entry)
             .map_err(|err| CoreError::InvalidEntry(err.to_string()))?;
-        self.tree.append(entry.clone())?;
         self.deps
             .fs
             .append_line(&self.config.session_path, &line)
             .await?;
+        self.tree.append(entry.clone())?;
         self.emit(DaemonEvent::SessionEntryAppended {
             session_id: self.session_id.clone(),
             entry: entry.clone(),
@@ -1310,6 +1364,25 @@ fn push_text_delta(
         text,
         thought_signature,
     });
+}
+
+/// Restrict filename components (e.g. model-supplied `call.id`) to `[A-Za-z0-9_-]`.
+fn sanitize_filename_component(raw: &str) -> String {
+    let sanitized: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if sanitized.is_empty() {
+        "unknown".to_owned()
+    } else {
+        sanitized
+    }
 }
 
 /// Detect supported multimodal image MIME types strictly from magic bytes (`PR-03`).

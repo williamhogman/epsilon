@@ -85,19 +85,19 @@ impl SessionTree {
         self.order.is_empty()
     }
 
-    /// Append a new entry to the tree and advance `head_id` to it.
+    /// Validate that `entry` can be appended to this tree without mutating state.
     ///
     /// Fails closed on empty or duplicate IDs, missing parents, non-root entries missing
     /// a `parent_id`, invalid `Compaction::replaces_through_id` pointers (missing or off
     /// the entry's ancestor chain), and missing `BranchSummary::abandoned_head_id` pointers.
-    pub fn append(&mut self, entry: SessionEntry) -> CoreResult<&SessionEntry> {
+    pub fn validate_append(&self, entry: &SessionEntry) -> CoreResult<()> {
         if entry.id.as_str().trim().is_empty() {
             return Err(CoreError::InvalidEntry(
                 "session entry id must not be empty".to_owned(),
             ));
         }
         if self.entries.contains_key(&entry.id) {
-            return Err(CoreError::DuplicateEntry(entry.id));
+            return Err(CoreError::DuplicateEntry(entry.id.clone()));
         }
         match &entry.parent_id {
             Some(parent_id) => {
@@ -135,6 +135,16 @@ impl SessionTree {
             }
             _ => {}
         }
+        Ok(())
+    }
+
+    /// Append a new entry to the tree and advance `head_id` to it.
+    ///
+    /// Fails closed on empty or duplicate IDs, missing parents, non-root entries missing
+    /// a `parent_id`, invalid `Compaction::replaces_through_id` pointers (missing or off
+    /// the entry's ancestor chain), and missing `BranchSummary::abandoned_head_id` pointers.
+    pub fn append(&mut self, entry: SessionEntry) -> CoreResult<&SessionEntry> {
+        self.validate_append(&entry)?;
         let id = entry.id.clone();
         self.entries.insert(id.clone(), entry);
         self.order.push(id.clone());

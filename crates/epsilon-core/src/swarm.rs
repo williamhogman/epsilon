@@ -364,13 +364,23 @@ impl SwarmManager {
                             .await?
                     }
                 }
-                WorkspaceMode::Inherit | WorkspaceMode::Worktree => {
+                WorkspaceMode::Inherit => {
+                    self.deps
+                        .workspace
+                        .create(
+                            &requester_member.workspace_path,
+                            &worker_name,
+                            WorkspaceMode::Inherit,
+                        )
+                        .await?
+                }
+                WorkspaceMode::Worktree => {
                     self.deps
                         .workspace
                         .create(
                             &self.roster.base_repo_path,
                             &worker_name,
-                            req.workspace_mode,
+                            WorkspaceMode::Worktree,
                         )
                         .await?
                 }
@@ -482,6 +492,24 @@ impl SwarmManager {
             )));
         }
 
+        // Persist ModelChange durably in the member's session log before mutating roster so
+        // reviving a Stopped member reloads the updated model.
+        let session_path = self.member_session_path(target);
+        let raw = self.deps.fs.read_to_string(&session_path).await?;
+        let tree = SessionTree::from_jsonl(&raw)?;
+        let entry = SessionEntry {
+            id: EntryId::from(self.deps.rng.next_id("ent")),
+            parent_id: tree.head_id().cloned(),
+            ts_ms: self.deps.clock.now_ms(),
+            kind: EntryKind::ModelChange {
+                model: model.clone(),
+            },
+        };
+        tree.validate_append(&entry)?;
+        let line = serde_json::to_string(&entry)
+            .map_err(|err| CoreError::InvalidEntry(err.to_string()))?;
+        self.deps.fs.append_line(&session_path, &line).await?;
+
         let updated = {
             let member = self
                 .roster
@@ -552,16 +580,18 @@ impl SwarmManager {
                     backend: self.deps.workspace.name().to_owned(),
                 });
 
-            let dirty = self.deps.workspace.is_dirty(&handle).await?;
-            if dirty.has_uncommitted_work() && !force {
-                return Err(CoreError::DirtyWorkspace {
-                    path: handle.path,
-                    reason: format!(
-                        "{} uncommitted file(s), {} unmerged commit(s)",
-                        dirty.uncommitted_files.len(),
-                        dirty.unmerged_commits
-                    ),
-                });
+            if !force {
+                let dirty = self.deps.workspace.is_dirty(&handle).await?;
+                if dirty.has_uncommitted_work() {
+                    return Err(CoreError::DirtyWorkspace {
+                        path: handle.path,
+                        reason: format!(
+                            "{} uncommitted file(s), {} unmerged commit(s)",
+                            dirty.uncommitted_files.len(),
+                            dirty.unmerged_commits
+                        ),
+                    });
+                }
             }
 
             self.deps.workspace.remove(&handle, force).await?;
@@ -928,7 +958,6 @@ impl SwarmManager {
             {
                 meta.session_id = session_id.clone();
                 meta.workspace_path = normalize_posix_path(workspace_path);
-                meta.model = model.clone();
                 meta.swarm_id = Some(self.roster.swarm_id.clone());
                 meta.agent_name = Some(worker_name.to_owned());
                 meta.title = Some(format!("swarm:{} ({worker_name})", self.roster.title));
@@ -940,6 +969,28 @@ impl SwarmManager {
         // Preserve exact active branch head from the forked parent session.
         if let Some(ref head_id) = source_head {
             cloned.switch_branch(head_id)?;
+        }
+
+        // If the forked worker's requested model differs from the copied branch's effective model
+        // (including after any parent ModelChange entries), append a durable ModelChange entry.
+        let mut effective_model: Option<ModelConfig> = None;
+        for entry in cloned.active_branch()? {
+            match &entry.kind {
+                EntryKind::SessionMeta(meta) => effective_model = Some(meta.model.clone()),
+                EntryKind::ModelChange { model: m } => effective_model = Some(m.clone()),
+                _ => {}
+            }
+        }
+        if effective_model.as_ref() != Some(model) {
+            let model_change_id = EntryId::from(self.deps.rng.next_id("ent"));
+            cloned.append(SessionEntry {
+                id: model_change_id,
+                parent_id: cloned.head_id().cloned(),
+                ts_ms: now_ms,
+                kind: EntryKind::ModelChange {
+                    model: model.clone(),
+                },
+            })?;
         }
 
         if !brief.trim().is_empty() {
