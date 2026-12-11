@@ -1,0 +1,26 @@
+//! Pure wire and domain protocol types for `epsilon`.
+//!
+//! This crate performs zero OS or network I/O and uses `BTreeMap` rather than
+//! `HashMap` to guarantee deterministic serialization (`PR-01`).
+
+pub mod event;
+pub mod mcp;
+pub mod model;
+pub mod rpc;
+pub mod session;
+pub mod swarm;
+pub mod task;
+pub mod tool;
+
+pub use event::{DaemonEvent, StreamChannel};
+pub use mcp::{McpCallResult, McpServerHealth, McpServerInfo, McpToolInfo, McpTransportKind};
+pub use model::{ModelConfig, PromptMode, ThinkingLevel, TokenUsage};
+pub use rpc::{EventEnvelope, EventScope, RpcError, RpcId, RpcRequest, RpcResponse};
+pub use session::{
+    EntryId, EntryKind, SessionEntry, SessionId, SessionMeta, SessionState, SystemNoticeKind,
+};
+pub use swarm::{BoardMessage, MemberState, SwarmId, SwarmMember, SwarmRoster, WorkspaceMode};
+pub use task::{ScheduleId, ScheduleInfo, ScheduleKind, TaskId, TaskInfo, TaskState};
+pub use tool::{
+    BashArgs, CoreTool, ImageAttachment, ToolCall, ToolDefinition, ToolResult, ViewImageArgs,
+};

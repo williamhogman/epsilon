@@ -1,0 +1,19 @@
+[package]
+name = "epsilon-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+base64 = { workspace = true }
+dirs = { workspace = true }
+epsilon-core = { workspace = true }
+epsilon-gemini = { workspace = true }
+epsilon-mcp = { workspace = true }
+epsilon-proto = { workspace = true }
+epsilon-workspace = { workspace = true }
+libc = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }

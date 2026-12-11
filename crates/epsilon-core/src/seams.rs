@@ -1,0 +1,224 @@
+use std::collections::BTreeMap;
+use std::pin::Pin;
+
+use async_trait::async_trait;
+use epsilon_proto::{
+    ImageAttachment, McpCallResult, McpServerInfo, McpToolInfo, ModelConfig, SessionId,
+    StreamChannel, TaskId, TaskInfo, TokenUsage, ToolCall, ToolDefinition, ToolResult,
+    WorkspaceMode,
+};
+use futures::Stream;
+use futures::channel::mpsc::UnboundedSender;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::error::CoreResult;
+
+/// Deterministic or wall-clock time source (`PR-01`).
+pub trait Clock: Send + Sync {
+    /// Current timestamp in milliseconds since Unix epoch (or virtual epoch in simulation).
+    fn now_ms(&self) -> u64;
+}
+
+/// Deterministic or OS-backed randomness source for IDs and backoff jitter (`PR-01`).
+pub trait RngSource: Send + Sync {
+    /// Next 64-bit random integer.
+    fn next_u64(&self) -> u64;
+
+    /// Generate a prefixed identifier using `next_u64`.
+    fn next_id(&self, prefix: &str) -> String {
+        format!("{prefix}-{:016x}", self.next_u64())
+    }
+}
+
+/// Filesystem seam for JSONL session logs, skills/AGENTS discovery, images, and spilled logs.
+#[async_trait]
+pub trait WorkspaceFs: Send + Sync {
+    async fn read_bytes(&self, path: &str) -> CoreResult<Vec<u8>>;
+    async fn read_to_string(&self, path: &str) -> CoreResult<String>;
+    async fn write_bytes(&self, path: &str, data: &[u8]) -> CoreResult<()>;
+    async fn append_line(&self, path: &str, line: &str) -> CoreResult<()>;
+    async fn exists(&self, path: &str) -> CoreResult<bool>;
+    /// List directory entry names in deterministic sorted order.
+    async fn list_dir(&self, path: &str) -> CoreResult<Vec<String>>;
+    async fn create_dir_all(&self, path: &str) -> CoreResult<()>;
+    async fn remove_file(&self, path: &str) -> CoreResult<()>;
+}
+
+/// Request payload passed to `ProcessRunner::run_bash` and `spawn_background`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BashRunRequest {
+    pub session_id: SessionId,
+    pub call_id: String,
+    pub command: String,
+    pub cwd: String,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_ms: Option<u64>,
+    #[serde(default)]
+    pub background: bool,
+}
+
+/// One live output chunk emitted while a `bash` invocation is running.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BashOutputEvent {
+    pub channel: StreamChannel,
+    pub chunk: String,
+}
+
+/// Completion or background-handoff summary returned by `ProcessRunner::run_bash`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BashRunResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    pub tail_output: String,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spilled_log_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backgrounded_task: Option<TaskInfo>,
+    #[serde(default)]
+    pub cancelled: bool,
+}
+
+/// Process execution seam for fresh `bash` commands and daemon-supervised background tasks (ADR 0003).
+#[async_trait]
+pub trait ProcessRunner: Send + Sync {
+    async fn run_bash(
+        &self,
+        req: BashRunRequest,
+        output_tx: Option<UnboundedSender<BashOutputEvent>>,
+    ) -> CoreResult<BashRunResult>;
+
+    async fn spawn_background(&self, req: BashRunRequest) -> CoreResult<TaskInfo>;
+    async fn task_status(&self, task_id: &TaskId) -> CoreResult<TaskInfo>;
+    async fn send_input(&self, task_id: &TaskId, input: &str) -> CoreResult<()>;
+    async fn kill_task(&self, task_id: &TaskId) -> CoreResult<()>;
+    async fn cancel_foreground(&self, session_id: &SessionId) -> CoreResult<bool>;
+}
+
+/// Message role in a projected Gemini conversation request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelMessageRole {
+    User,
+    Model,
+    Tool,
+}
+
+/// Structured content part inside a projected Gemini turn message (ADR 0009).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ModelPart {
+    Text(String),
+    Thought {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signature: Option<String>,
+    },
+    FunctionCall(ToolCall),
+    FunctionResponse(ToolResult),
+    InlineImage(ImageAttachment),
+}
+
+/// One projected conversation turn sent to `ModelClient::stream_turn`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelMessage {
+    pub role: ModelMessageRole,
+    pub parts: Vec<ModelPart>,
+}
+
+/// Full native Gemini turn request passed across the `ModelClient` seam (ADR 0009).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelRequest {
+    pub model: ModelConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_instruction: Option<String>,
+    pub contents: Vec<ModelMessage>,
+    pub tools: Vec<ToolDefinition>,
+}
+
+/// Native streaming events emitted by `ModelClient::stream_turn` (ADR 0009, PR-07).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ModelStreamEvent {
+    TextDelta(String),
+    ThoughtDelta(String),
+    ThoughtSignature(String),
+    ToolCall(ToolCall),
+    Usage(TokenUsage),
+    Done,
+}
+
+/// Boxed async stream of native model events.
+pub type ModelEventStream = Pin<Box<dyn Stream<Item = CoreResult<ModelStreamEvent>> + Send>>;
+
+/// Provider seam implemented by `epsilon-gemini` (REST/SSE) and `epsilon-sim` (scripted replay).
+#[async_trait]
+pub trait ModelClient: Send + Sync {
+    async fn stream_turn(&self, req: ModelRequest) -> CoreResult<ModelEventStream>;
+}
+
+/// Handle representing a provisioned swarm worker workspace (ADR 0008).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceHandle {
+    pub name: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    pub mode: WorkspaceMode,
+    pub backend: String,
+}
+
+/// Dirty-state report returned by `WorkspaceBackend::is_dirty` (`PR-09`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirtyStatus {
+    pub is_dirty: bool,
+    #[serde(default)]
+    pub uncommitted_files: Vec<String>,
+    #[serde(default)]
+    pub unmerged_commits: usize,
+}
+
+/// Salvage summary produced when preserving uncommitted worker state.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SalvageReport {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patch_path: Option<String>,
+    #[serde(default)]
+    pub preserved_files: Vec<String>,
+    pub notes: String,
+}
+
+/// Workspace isolation seam implemented by `HyperrepoBackend`, `GitWorktreeBackend`, and `FakeWorkspaceBackend` (ADR 0008).
+#[async_trait]
+pub trait WorkspaceBackend: Send + Sync {
+    fn name(&self) -> &'static str;
+    async fn detect(&self, repo_path: &str) -> CoreResult<bool>;
+    async fn create(
+        &self,
+        repo_path: &str,
+        name: &str,
+        mode: WorkspaceMode,
+    ) -> CoreResult<WorkspaceHandle>;
+    async fn fork(&self, source: &WorkspaceHandle, new_name: &str) -> CoreResult<WorkspaceHandle>;
+    async fn is_dirty(&self, handle: &WorkspaceHandle) -> CoreResult<DirtyStatus>;
+    async fn remove(&self, handle: &WorkspaceHandle, force: bool) -> CoreResult<()>;
+    async fn salvage(&self, handle: &WorkspaceHandle) -> CoreResult<SalvageReport>;
+}
+
+/// Fault-isolated MCP bridge seam implemented by `epsilon-mcp` and `FakeMcpClient` (ADR 0006, PR-04).
+#[async_trait]
+pub trait McpClient: Send + Sync {
+    async fn list_servers(&self) -> CoreResult<Vec<McpServerInfo>>;
+    async fn list_tools(&self, server: &str, filter: Option<&str>) -> CoreResult<Vec<McpToolInfo>>;
+    async fn call_tool(
+        &self,
+        server: &str,
+        tool: &str,
+        arguments: Value,
+    ) -> CoreResult<McpCallResult>;
+    async fn restart_server(&self, server: &str) -> CoreResult<McpServerInfo>;
+}

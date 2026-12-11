@@ -1,0 +1,48 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/epsilon-proto",
+    "crates/epsilon-core",
+    "crates/epsilon-gemini",
+    "crates/epsilon-mcp",
+    "crates/epsilon-workspace",
+    "crates/epsilon-daemon",
+    "crates/epsilon-tui",
+    "crates/epsilon-cli",
+    "crates/epsilon-sim",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+epsilon-proto = { path = "crates/epsilon-proto" }
+epsilon-core = { path = "crates/epsilon-core" }
+epsilon-gemini = { path = "crates/epsilon-gemini" }
+epsilon-mcp = { path = "crates/epsilon-mcp" }
+epsilon-workspace = { path = "crates/epsilon-workspace" }
+epsilon-daemon = { path = "crates/epsilon-daemon" }
+epsilon-tui = { path = "crates/epsilon-tui" }
+
+async-trait = "0.1"
+base64 = "0.22"
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+crossterm = "0.28"
+dirs = "6"
+futures = "0.3"
+libc = "0.2"
+rand = "0.9"
+rand_chacha = "0.9"
+ratatui = "0.29"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+url = "2"
