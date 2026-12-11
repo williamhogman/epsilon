@@ -1,0 +1,1421 @@
+//! Portable stock `git worktree` backend implementation (ADR 0008).
+
+use std::collections::BTreeSet;
+use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use async_trait::async_trait;
+use epsilon_core::{
+    CoreError, CoreResult, DirtyStatus, SalvageReport, WorkspaceBackend, WorkspaceHandle,
+};
+use epsilon_proto::WorkspaceMode;
+use tokio::io::AsyncWriteExt;
+use tokio::process::Command;
+use tracing::{debug, warn};
+
+use crate::{validate_relative_path, validate_worker_name};
+
+const BASE_REF_FILENAME: &str = "epsilon-base-ref";
+const BRANCH_PREFIX: &str = "epsilon/";
+
+static SALVAGE_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Controls where `GitWorktreeBackend` places linked worktrees.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum WorktreeRoot {
+    /// Sibling directory `<repo_parent>/.epsilon-worktrees/<repo_name>/<worker_name>`.
+    #[default]
+    Sibling,
+    /// Explicit root directory `<dir>/<worker_name>`.
+    Directory(PathBuf),
+}
+
+/// Portable workspace backend using stock `git worktree` (ADR 0008).
+#[derive(Debug, Clone)]
+pub struct GitWorktreeBackend {
+    git_bin: PathBuf,
+    worktree_root: WorktreeRoot,
+    base_ref: Option<String>,
+    salvage_root: Option<PathBuf>,
+}
+
+impl Default for GitWorktreeBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GitWorktreeBackend {
+    /// Create a `GitWorktreeBackend` using `git` from `PATH` and sibling worktree directories.
+    pub fn new() -> Self {
+        Self {
+            git_bin: PathBuf::from("git"),
+            worktree_root: WorktreeRoot::Sibling,
+            base_ref: None,
+            salvage_root: None,
+        }
+    }
+
+    /// Override the `git` executable path.
+    pub fn with_git_bin(mut self, path: impl Into<PathBuf>) -> Self {
+        self.git_bin = path.into();
+        self
+    }
+
+    /// Configure where linked worktrees are created.
+    pub fn with_worktree_root(mut self, root: WorktreeRoot) -> Self {
+        self.worktree_root = root;
+        self
+    }
+
+    /// Configure an explicit default base ref (e.g. `"main"` or commit SHA) for new worktrees.
+    pub fn with_base_ref(mut self, base_ref: impl Into<String>) -> Self {
+        self.base_ref = Some(base_ref.into());
+        self
+    }
+
+    /// Configure an explicit root directory where `salvage` writes rescued patches and files.
+    pub fn with_salvage_root(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.salvage_root = Some(dir.into());
+        self
+    }
+
+    /// Create an isolated linked worktree at an optional explicit `base_ref` and `WorktreeRoot`.
+    pub async fn create_worktree(
+        &self,
+        repo_path: &str,
+        worker_name: &str,
+        base_ref: Option<&str>,
+        worktree_root: Option<&WorktreeRoot>,
+    ) -> CoreResult<WorkspaceHandle> {
+        self.create_worktree_with_mode(
+            repo_path,
+            worker_name,
+            WorkspaceMode::Worktree,
+            base_ref,
+            worktree_root,
+        )
+        .await
+    }
+
+    /// Salvage uncommitted tracked diffs and dirty/untracked files from `handle` into `dest`.
+    pub async fn salvage_to(
+        &self,
+        handle: &WorkspaceHandle,
+        dest: &Path,
+    ) -> CoreResult<SalvageReport> {
+        salvage_worktree_to(&self.git_bin, handle, dest).await
+    }
+
+    async fn create_worktree_with_mode(
+        &self,
+        repo_path: &str,
+        worker_name: &str,
+        mode: WorkspaceMode,
+        base_ref: Option<&str>,
+        worktree_root: Option<&WorktreeRoot>,
+    ) -> CoreResult<WorkspaceHandle> {
+        validate_worker_name(worker_name)?;
+
+        let repo_root = resolve_repo_toplevel(&self.git_bin, Path::new(repo_path)).await?;
+
+        if mode == WorkspaceMode::Inherit {
+            return Ok(WorkspaceHandle {
+                name: worker_name.to_owned(),
+                path: path_to_string(&repo_root)?,
+                branch: None,
+                mode: WorkspaceMode::Inherit,
+                backend: self.name().to_owned(),
+            });
+        }
+
+        let effective_base = base_ref.or(self.base_ref.as_deref()).unwrap_or("HEAD");
+        validate_git_ref(effective_base)?;
+
+        let base_sha = resolve_commit_sha(&self.git_bin, &repo_root, effective_base).await?;
+        let branch = format!("{BRANCH_PREFIX}{worker_name}");
+
+        if branch_exists(&self.git_bin, &repo_root, &branch).await? {
+            return Err(CoreError::Workspace(format!(
+                "branch '{branch}' already exists in repository '{}'",
+                repo_root.display()
+            )));
+        }
+
+        let root_cfg = worktree_root.unwrap_or(&self.worktree_root);
+        let target_path = resolve_worktree_path(&repo_root, worker_name, root_cfg)?;
+        ensure_target_path_available(&target_path).await?;
+
+        debug!(
+            worker = worker_name,
+            branch = %branch,
+            path = %target_path.display(),
+            base = %base_sha,
+            "creating git worktree"
+        );
+
+        let target_str = path_to_string(&target_path)?;
+        run_git_write(
+            &self.git_bin,
+            &repo_root,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                &branch,
+                "--",
+                &target_str,
+                &base_sha,
+            ],
+        )
+        .await?;
+
+        if let Err(err) = record_base_ref(&self.git_bin, &target_path, &base_sha).await {
+            let _ = cleanup_failed_worktree(&self.git_bin, &repo_root, &target_path, &branch).await;
+            return Err(err);
+        }
+
+        let canonical_target = tokio::fs::canonicalize(&target_path)
+            .await
+            .unwrap_or(target_path);
+
+        Ok(WorkspaceHandle {
+            name: worker_name.to_owned(),
+            path: path_to_string(&canonical_target)?,
+            branch: Some(branch),
+            mode,
+            backend: self.name().to_owned(),
+        })
+    }
+}
+
+#[async_trait]
+impl WorkspaceBackend for GitWorktreeBackend {
+    fn name(&self) -> &'static str {
+        "git-worktree"
+    }
+
+    async fn detect(&self, repo_path: &str) -> CoreResult<bool> {
+        let path = Path::new(repo_path);
+        if !path.is_dir() {
+            return Ok(false);
+        }
+        is_inside_work_tree(&self.git_bin, path).await
+    }
+
+    async fn create(
+        &self,
+        repo_path: &str,
+        name: &str,
+        mode: WorkspaceMode,
+    ) -> CoreResult<WorkspaceHandle> {
+        self.create_worktree_with_mode(repo_path, name, mode, None, None)
+            .await
+    }
+
+    async fn fork(&self, source: &WorkspaceHandle, new_name: &str) -> CoreResult<WorkspaceHandle> {
+        validate_worker_name(new_name)?;
+
+        let source_path = Path::new(&source.path);
+        if !source_path.is_dir() {
+            return Err(CoreError::NotFound(format!(
+                "source workspace path '{}' does not exist",
+                source.path
+            )));
+        }
+
+        let source_root = resolve_repo_toplevel(&self.git_bin, source_path).await?;
+        let main_repo_root = resolve_main_repo_root(&self.git_bin, &source_root).await?;
+        let source_head = resolve_commit_sha(&self.git_bin, &source_root, "HEAD").await?;
+
+        // Inherit source's base ref when tracked so unmerged commits stay protected under PR-09.
+        let inherited_base = read_base_ref(&self.git_bin, &source_root)
+            .await?
+            .unwrap_or_else(|| source_head.clone());
+
+        let branch = format!("{BRANCH_PREFIX}{new_name}");
+        if branch_exists(&self.git_bin, &main_repo_root, &branch).await? {
+            return Err(CoreError::Workspace(format!(
+                "branch '{branch}' already exists in repository '{}'",
+                main_repo_root.display()
+            )));
+        }
+
+        let target_path = resolve_worktree_path(&main_repo_root, new_name, &self.worktree_root)?;
+        ensure_target_path_available(&target_path).await?;
+
+        let target_str = path_to_string(&target_path)?;
+        run_git_write(
+            &self.git_bin,
+            &main_repo_root,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                &branch,
+                "--",
+                &target_str,
+                &source_head,
+            ],
+        )
+        .await?;
+
+        // Copy tracked diffs and untracked non-ignored files without mutating the source worktree.
+        let fork_result: CoreResult<()> = async {
+            record_base_ref(&self.git_bin, &target_path, &inherited_base).await?;
+            copy_uncommitted_state(&self.git_bin, &source_root, &target_path).await?;
+            Ok(())
+        }
+        .await;
+
+        if let Err(err) = fork_result {
+            let _ = cleanup_failed_worktree(&self.git_bin, &main_repo_root, &target_path, &branch)
+                .await;
+            return Err(err);
+        }
+
+        let canonical_target = tokio::fs::canonicalize(&target_path)
+            .await
+            .unwrap_or(target_path);
+
+        Ok(WorkspaceHandle {
+            name: new_name.to_owned(),
+            path: path_to_string(&canonical_target)?,
+            branch: Some(branch),
+            mode: WorkspaceMode::Fork,
+            backend: self.name().to_owned(),
+        })
+    }
+
+    async fn is_dirty(&self, handle: &WorkspaceHandle) -> CoreResult<DirtyStatus> {
+        git_dirty_status(
+            &self.git_bin,
+            Path::new(&handle.path),
+            self.base_ref.as_deref(),
+        )
+        .await
+    }
+
+    async fn remove(&self, handle: &WorkspaceHandle, force: bool) -> CoreResult<()> {
+        if handle.mode == WorkspaceMode::Inherit {
+            return Ok(());
+        }
+
+        // PR-09: ALWAYS inspect dirty status before removing anything.
+        let status = self.is_dirty(handle).await?;
+        if status.has_uncommitted_work() && !force {
+            return Err(CoreError::DirtyWorkspace {
+                path: handle.path.clone(),
+                reason: format_dirty_reason(&status),
+            });
+        }
+
+        let wt_path = Path::new(&handle.path);
+        if !is_linked_worktree(&self.git_bin, wt_path).await? {
+            return Err(CoreError::Workspace(format!(
+                "refusing to remove '{}': path is not a linked git worktree",
+                handle.path
+            )));
+        }
+
+        let main_repo_root = resolve_main_repo_root(&self.git_bin, wt_path).await?;
+        let abs_wt_path = tokio::fs::canonicalize(wt_path)
+            .await
+            .unwrap_or_else(|_| wt_path.to_path_buf());
+        let wt_str = path_to_string(&abs_wt_path)?;
+
+        let mut args = vec!["worktree", "remove"];
+        if force {
+            args.push("--force");
+        }
+        args.push("--");
+        args.push(&wt_str);
+
+        run_git_write(&self.git_bin, &main_repo_root, &args).await?;
+
+        // Clean up the dedicated epsilon/<worker> branch if present.
+        if let Some(branch) = handle.branch.as_deref()
+            && branch.starts_with(BRANCH_PREFIX)
+            && branch_exists(&self.git_bin, &main_repo_root, branch).await?
+        {
+            let flag = if force { "-D" } else { "-d" };
+            if let Err(err) = run_git_write(
+                &self.git_bin,
+                &main_repo_root,
+                &["branch", flag, "--", branch],
+            )
+            .await
+            {
+                warn!(
+                    branch = branch,
+                    error = %err,
+                    "failed to delete worker branch after worktree removal"
+                );
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn salvage(&self, handle: &WorkspaceHandle) -> CoreResult<SalvageReport> {
+        let wt_path = Path::new(&handle.path);
+        let dest = default_salvage_dir(
+            &self.git_bin,
+            wt_path,
+            &handle.name,
+            self.salvage_root.as_deref(),
+        )
+        .await?;
+        self.salvage_to(handle, &dest).await
+    }
+}
+
+/// Format a human-readable reason string for `CoreError::DirtyWorkspace` (`PR-09`).
+pub(crate) fn format_dirty_reason(status: &DirtyStatus) -> String {
+    format!(
+        "{} uncommitted file(s), {} unmerged commit(s)",
+        status.uncommitted_files.len(),
+        status.unmerged_commits
+    )
+}
+
+/// Execute a read-only `git` probe with `GIT_OPTIONAL_LOCKS=0`.
+pub(crate) async fn run_git_readonly(
+    git_bin: &Path,
+    cwd: &Path,
+    args: &[&str],
+) -> CoreResult<Vec<u8>> {
+    let output = Command::new(git_bin)
+        .arg("-C")
+        .arg(cwd)
+        .args(args)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .map_err(|err| {
+            CoreError::Workspace(format!(
+                "failed to spawn '{}' in '{}': {err}",
+                git_bin.display(),
+                cwd.display()
+            ))
+        })?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(CoreError::Workspace(format!(
+            "git {} failed in '{}' (status {}): {}",
+            args.join(" "),
+            cwd.display(),
+            output.status,
+            stderr
+        )));
+    }
+    Ok(output.stdout)
+}
+
+/// Execute a mutating `git` command with standard locking.
+pub(crate) async fn run_git_write(
+    git_bin: &Path,
+    cwd: &Path,
+    args: &[&str],
+) -> CoreResult<Vec<u8>> {
+    let output = Command::new(git_bin)
+        .arg("-C")
+        .arg(cwd)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .map_err(|err| {
+            CoreError::Workspace(format!(
+                "failed to spawn '{}' in '{}': {err}",
+                git_bin.display(),
+                cwd.display()
+            ))
+        })?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(CoreError::Workspace(format!(
+            "git {} failed in '{}' (status {}): {}",
+            args.join(" "),
+            cwd.display(),
+            output.status,
+            stderr
+        )));
+    }
+    Ok(output.stdout)
+}
+
+/// Check if `path` is inside a git working tree using `GIT_OPTIONAL_LOCKS=0`.
+pub(crate) async fn is_inside_work_tree(git_bin: &Path, path: &Path) -> CoreResult<bool> {
+    let output = Command::new(git_bin)
+        .arg("-C")
+        .arg(path)
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await;
+
+    match output {
+        Ok(out) if out.status.success() => {
+            Ok(String::from_utf8_lossy(&out.stdout).trim() == "true")
+        }
+        Ok(_) => Ok(false),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(CoreError::Workspace(format!(
+            "failed to probe git repository '{}': {err}",
+            path.display()
+        ))),
+    }
+}
+
+/// Resolve the top-level working tree directory for `path`.
+pub(crate) async fn resolve_repo_toplevel(git_bin: &Path, path: &Path) -> CoreResult<PathBuf> {
+    if !path.is_dir() {
+        return Err(CoreError::NotFound(format!(
+            "repository path '{}' does not exist or is not a directory",
+            path.display()
+        )));
+    }
+    let out = run_git_readonly(git_bin, path, &["rev-parse", "--show-toplevel"]).await?;
+    let trimmed = String::from_utf8_lossy(&out).trim().to_owned();
+    if trimmed.is_empty() {
+        return Err(CoreError::Workspace(format!(
+            "git rev-parse --show-toplevel returned empty output for '{}'",
+            path.display()
+        )));
+    }
+    Ok(PathBuf::from(trimmed))
+}
+
+/// Resolve the worktree's own gitdir (`--git-dir`) as an absolute path.
+pub(crate) async fn resolve_git_dir(git_bin: &Path, wt_path: &Path) -> CoreResult<PathBuf> {
+    let out = run_git_readonly(git_bin, wt_path, &["rev-parse", "--absolute-git-dir"]).await?;
+    let trimmed = String::from_utf8_lossy(&out).trim().to_owned();
+    if trimmed.is_empty() {
+        return Err(CoreError::Workspace(format!(
+            "git rev-parse --absolute-git-dir returned empty output for '{}'",
+            wt_path.display()
+        )));
+    }
+    Ok(PathBuf::from(trimmed))
+}
+
+/// Resolve the shared common gitdir (`--git-common-dir`) as an absolute path.
+pub(crate) async fn resolve_git_common_dir(git_bin: &Path, wt_path: &Path) -> CoreResult<PathBuf> {
+    let out = run_git_readonly(git_bin, wt_path, &["rev-parse", "--git-common-dir"]).await?;
+    let trimmed = String::from_utf8_lossy(&out).trim().to_owned();
+    if trimmed.is_empty() {
+        return Err(CoreError::Workspace(format!(
+            "git rev-parse --git-common-dir returned empty output for '{}'",
+            wt_path.display()
+        )));
+    }
+    let candidate = PathBuf::from(trimmed);
+    let abs = if candidate.is_absolute() {
+        candidate
+    } else {
+        wt_path.join(candidate)
+    };
+    Ok(tokio::fs::canonicalize(&abs).await.unwrap_or(abs))
+}
+
+/// Resolve the main repository working tree root for either the main repo or a linked worktree.
+pub(crate) async fn resolve_main_repo_root(git_bin: &Path, wt_path: &Path) -> CoreResult<PathBuf> {
+    let common_dir = resolve_git_common_dir(git_bin, wt_path).await?;
+    if common_dir.file_name().and_then(|n| n.to_str()) == Some(".git")
+        && let Some(parent) = common_dir.parent()
+    {
+        return Ok(parent.to_path_buf());
+    }
+    resolve_repo_toplevel(git_bin, wt_path).await
+}
+
+/// Return true if `wt_path` is a linked worktree rather than the primary repository checkout.
+pub(crate) async fn is_linked_worktree(git_bin: &Path, wt_path: &Path) -> CoreResult<bool> {
+    let git_dir = resolve_git_dir(git_bin, wt_path).await?;
+    let common_dir = resolve_git_common_dir(git_bin, wt_path).await?;
+    let canon_git_dir = tokio::fs::canonicalize(&git_dir).await.unwrap_or(git_dir);
+    let canon_common_dir = tokio::fs::canonicalize(&common_dir)
+        .await
+        .unwrap_or(common_dir);
+    Ok(canon_git_dir != canon_common_dir)
+}
+
+/// Resolve a git ref to its full commit SHA.
+pub(crate) async fn resolve_commit_sha(
+    git_bin: &Path,
+    repo_root: &Path,
+    rev: &str,
+) -> CoreResult<String> {
+    let spec = format!("{rev}^{{commit}}");
+    let out = run_git_readonly(git_bin, repo_root, &["rev-parse", "--verify", &spec]).await?;
+    let sha = String::from_utf8_lossy(&out).trim().to_owned();
+    if sha.is_empty() {
+        return Err(CoreError::Workspace(format!(
+            "failed to resolve commit SHA for ref '{rev}'"
+        )));
+    }
+    Ok(sha)
+}
+
+/// Record the worktree's base commit SHA inside its private gitdir for `PR-09` unmerged checks.
+pub(crate) async fn record_base_ref(
+    git_bin: &Path,
+    wt_path: &Path,
+    base_sha: &str,
+) -> CoreResult<()> {
+    let git_dir = resolve_git_dir(git_bin, wt_path).await?;
+    let marker = git_dir.join(BASE_REF_FILENAME);
+    tokio::fs::write(&marker, format!("{base_sha}\n"))
+        .await
+        .map_err(|err| {
+            CoreError::Io(format!(
+                "failed to record base ref at '{}': {err}",
+                marker.display()
+            ))
+        })
+}
+
+/// Read the recorded base commit SHA for a worktree, if one was written.
+pub(crate) async fn read_base_ref(git_bin: &Path, wt_path: &Path) -> CoreResult<Option<String>> {
+    let git_dir = resolve_git_dir(git_bin, wt_path).await?;
+    let marker = git_dir.join(BASE_REF_FILENAME);
+    match tokio::fs::read_to_string(&marker).await {
+        Ok(content) => {
+            let trimmed = content.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(trimmed.to_owned()))
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(CoreError::Io(format!(
+            "failed to read base ref marker '{}': {err}",
+            marker.display()
+        ))),
+    }
+}
+
+/// Inspect a git worktree for uncommitted files and unmerged commits (`PR-09`).
+pub(crate) async fn git_dirty_status(
+    git_bin: &Path,
+    wt_path: &Path,
+    fallback_base_ref: Option<&str>,
+) -> CoreResult<DirtyStatus> {
+    if !wt_path.is_dir() {
+        return Err(CoreError::NotFound(format!(
+            "workspace path '{}' does not exist",
+            wt_path.display()
+        )));
+    }
+
+    let status_bytes = run_git_readonly(
+        git_bin,
+        wt_path,
+        &["status", "--porcelain=v1", "-uall", "-z"],
+    )
+    .await?;
+    let uncommitted_files = parse_porcelain_v1_z(&status_bytes)?;
+
+    let recorded_base = read_base_ref(git_bin, wt_path).await?;
+    let effective_base: Option<String> = match recorded_base {
+        Some(base) => Some(base),
+        None => match fallback_base_ref {
+            Some(fallback) => Some(fallback.to_owned()),
+            None => {
+                // Fail closed on linked worktrees without an epsilon-base-ref marker by
+                // resolving the main repository's HEAD as the comparison base so unmerged
+                // commits can never silently evaluate to 0 (PR-09).
+                if is_linked_worktree(git_bin, wt_path).await? {
+                    let main_root = resolve_main_repo_root(git_bin, wt_path).await?;
+                    let wt_toplevel = resolve_repo_toplevel(git_bin, wt_path).await?;
+                    let canon_main = tokio::fs::canonicalize(&main_root)
+                        .await
+                        .unwrap_or(main_root);
+                    let canon_wt = tokio::fs::canonicalize(&wt_toplevel)
+                        .await
+                        .unwrap_or(wt_toplevel);
+                    let head_probe_dir = if canon_main == canon_wt {
+                        // Bare repo or separate gitdir: probe the shared common gitdir directly
+                        // rather than comparing the linked worktree's HEAD against itself.
+                        resolve_git_common_dir(git_bin, wt_path).await?
+                    } else {
+                        canon_main
+                    };
+                    Some(resolve_commit_sha(git_bin, &head_probe_dir, "HEAD").await?)
+                } else {
+                    None
+                }
+            }
+        },
+    };
+
+    let unmerged_commits = if let Some(base) = effective_base.as_deref() {
+        validate_git_ref(base)?;
+        let range = format!("{base}..HEAD");
+        let out =
+            run_git_readonly(git_bin, wt_path, &["rev-list", "--count", &range, "--"]).await?;
+        let text = String::from_utf8_lossy(&out).trim().to_owned();
+        text.parse::<usize>().map_err(|err| {
+            CoreError::Workspace(format!(
+                "invalid commit count '{text}' from git rev-list --count {range}: {err}"
+            ))
+        })?
+    } else {
+        0
+    };
+
+    let mut status = DirtyStatus {
+        is_dirty: false,
+        uncommitted_files,
+        unmerged_commits,
+    };
+    status.is_dirty = status.has_uncommitted_work();
+    Ok(status)
+}
+
+/// Compute the default salvage directory under `salvage_root` or `<git-common-dir>/epsilon-salvage`.
+pub(crate) async fn default_salvage_dir(
+    git_bin: &Path,
+    wt_path: &Path,
+    worker_name: &str,
+    salvage_root: Option<&Path>,
+) -> CoreResult<PathBuf> {
+    validate_worker_name(worker_name)?;
+    let seq = SALVAGE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let leaf = format!("{worker_name}-{pid}-{seq}");
+
+    let root = match salvage_root {
+        Some(dir) => dir.to_path_buf(),
+        None => {
+            let common = resolve_git_common_dir(git_bin, wt_path).await?;
+            common.join("epsilon-salvage")
+        }
+    };
+    Ok(root.join(leaf))
+}
+
+/// Salvage tracked diffs (`changes.patch`) and dirty/untracked files from `handle` into `dest`.
+pub(crate) async fn salvage_worktree_to(
+    git_bin: &Path,
+    handle: &WorkspaceHandle,
+    dest: &Path,
+) -> CoreResult<SalvageReport> {
+    let wt_path = Path::new(&handle.path);
+    let status = git_dirty_status(git_bin, wt_path, None).await?;
+
+    tokio::fs::create_dir_all(dest).await.map_err(|err| {
+        CoreError::Io(format!(
+            "failed to create salvage directory '{}': {err}",
+            dest.display()
+        ))
+    })?;
+
+    // Capture full tracked diff (staged + unstaged + binary + deletions) against HEAD,
+    // isolated from user git diff config overrides.
+    let diff_bytes = git_tracked_diff_head(git_bin, wt_path).await?;
+    let patch_path = if !diff_bytes.is_empty() {
+        let patch_file = dest.join("changes.patch");
+        tokio::fs::write(&patch_file, &diff_bytes)
+            .await
+            .map_err(|err| {
+                CoreError::Io(format!(
+                    "failed to write salvage patch '{}': {err}",
+                    patch_file.display()
+                ))
+            })?;
+        Some(path_to_string(&patch_file)?)
+    } else {
+        None
+    };
+
+    let files_dir = dest.join("files");
+    let mut preserved_files = Vec::new();
+    for rel in &status.uncommitted_files {
+        validate_relative_path(rel)?;
+        let trimmed_rel = rel.trim_end_matches('/');
+        let src = wt_path.join(trimmed_rel);
+        // Deleted tracked files no longer exist on disk; their deletion is captured in changes.patch.
+        if tokio::fs::symlink_metadata(&src).await.is_ok() {
+            let dst = files_dir.join(trimmed_rel);
+            copy_entry_safely(&src, &dst).await?;
+            preserved_files.push(rel.clone());
+        }
+    }
+    preserved_files.sort();
+
+    let notes = format!(
+        "salvaged {} file(s) and {} patch from '{}' into '{}'",
+        preserved_files.len(),
+        if patch_path.is_some() { "1" } else { "no" },
+        handle.path,
+        dest.display()
+    );
+
+    Ok(SalvageReport {
+        patch_path,
+        preserved_files,
+        notes,
+    })
+}
+
+/// Parse `git status --porcelain=v1 -uall -z` output into sorted, unique relative paths.
+pub(crate) fn parse_porcelain_v1_z(bytes: &[u8]) -> CoreResult<Vec<String>> {
+    let mut paths = BTreeSet::new();
+    let records: Vec<&[u8]> = bytes.split(|&b| b == 0).collect();
+    let mut idx = 0;
+
+    while idx < records.len() {
+        let rec = records[idx];
+        idx += 1;
+        if rec.is_empty() {
+            continue;
+        }
+        if rec.len() < 4 || rec[2] != b' ' {
+            return Err(CoreError::Workspace(format!(
+                "malformed git status porcelain record: '{}'",
+                String::from_utf8_lossy(rec)
+            )));
+        }
+
+        let x = rec[0];
+        let y = rec[1];
+        let path_str = std::str::from_utf8(&rec[3..]).map_err(|err| {
+            CoreError::Workspace(format!("non-UTF-8 path in git status output: {err}"))
+        })?;
+        paths.insert(path_str.to_owned());
+
+        // In porcelain v1 -z, renames ('R') and copies ('C') are followed by an extra NUL-terminated orig path.
+        if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
+            if idx >= records.len() || records[idx].is_empty() {
+                return Err(CoreError::Workspace(
+                    "truncated rename/copy record in git status output".to_owned(),
+                ));
+            }
+            std::str::from_utf8(records[idx]).map_err(|err| {
+                CoreError::Workspace(format!("non-UTF-8 orig path in git status output: {err}"))
+            })?;
+            idx += 1;
+        }
+    }
+
+    Ok(paths.into_iter().collect())
+}
+
+/// Capture a canonical binary tracked diff against `HEAD`, isolated from user git diff config.
+async fn git_tracked_diff_head(git_bin: &Path, wt_path: &Path) -> CoreResult<Vec<u8>> {
+    run_git_readonly(
+        git_bin,
+        wt_path,
+        &[
+            "-c",
+            "diff.noprefix=false",
+            "-c",
+            "diff.mnemonicPrefix=false",
+            "-c",
+            "diff.relative=false",
+            "diff",
+            "--binary",
+            "--no-ext-diff",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "--no-relative",
+            "--no-color",
+            "HEAD",
+            "--",
+        ],
+    )
+    .await
+}
+
+/// Copy tracked diffs (staged + unstaged) and untracked non-ignored files from `source` to `dest`
+/// without mutating `source`.
+async fn copy_uncommitted_state(git_bin: &Path, source: &Path, dest: &Path) -> CoreResult<()> {
+    // 1. Apply tracked diff from HEAD -> working tree (includes staged, unstaged, deletions, binary).
+    let diff_bytes = git_tracked_diff_head(git_bin, source).await?;
+    if !diff_bytes.is_empty() {
+        apply_patch(git_bin, dest, &diff_bytes).await?;
+    }
+
+    // 2. Copy untracked, non-ignored files and directories (e.g. nested repos) verbatim.
+    let untracked_bytes = run_git_readonly(
+        git_bin,
+        source,
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+    )
+    .await?;
+
+    for raw in untracked_bytes.split(|&b| b == 0) {
+        if raw.is_empty() {
+            continue;
+        }
+        let rel = std::str::from_utf8(raw).map_err(|err| {
+            CoreError::Workspace(format!("non-UTF-8 untracked path in git output: {err}"))
+        })?;
+        validate_relative_path(rel)?;
+        let trimmed_rel = rel.trim_end_matches('/');
+        let src = source.join(trimmed_rel);
+        let dst = dest.join(trimmed_rel);
+        copy_entry_safely(&src, &dst).await?;
+    }
+
+    Ok(())
+}
+
+async fn apply_patch(git_bin: &Path, dest: &Path, patch: &[u8]) -> CoreResult<()> {
+    let mut child = Command::new(git_bin)
+        .arg("-C")
+        .arg(dest)
+        .args(["apply", "--allow-empty", "--whitespace=nowarn"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| {
+            CoreError::Workspace(format!(
+                "failed to spawn '{}' apply in '{}': {err}",
+                git_bin.display(),
+                dest.display()
+            ))
+        })?;
+
+    let Some(mut stdin) = child.stdin.take() else {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        return Err(CoreError::Workspace(
+            "failed to open stdin pipe for git apply".to_owned(),
+        ));
+    };
+
+    // Drive stdin writes concurrently with stdout/stderr draining and child reaping so large
+    // patches or verbose stderr can never deadlock, and BrokenPipe still reaps child + stderr.
+    let write_fut = async move {
+        let write_res = stdin.write_all(patch).await;
+        let _ = stdin.shutdown().await;
+        drop(stdin);
+        write_res
+    };
+
+    let (write_res, output_res) = tokio::join!(write_fut, child.wait_with_output());
+
+    let output = output_res.map_err(|err| {
+        CoreError::Workspace(format!("failed waiting for git apply process: {err}"))
+    })?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        let detail = if !stderr.is_empty() {
+            stderr
+        } else if let Err(err) = write_res {
+            format!("stdin write error: {err}")
+        } else {
+            "no stderr output".to_owned()
+        };
+        return Err(CoreError::Workspace(format!(
+            "git apply failed in '{}' (status {}): {}",
+            dest.display(),
+            output.status,
+            detail
+        )));
+    }
+
+    if let Err(err) = write_res {
+        return Err(CoreError::Io(format!(
+            "failed to write diff patch to git apply: {err}"
+        )));
+    }
+
+    Ok(())
+}
+
+async fn copy_entry_safely(src: &Path, dst: &Path) -> CoreResult<()> {
+    // Normalize any trailing slash (e.g. `subrepo/` from git status/ls-files) so symlink_metadata
+    // inspects the entry itself rather than dereferencing a symlink.
+    let normalized_src: PathBuf = src.components().collect();
+    let normalized_dst: PathBuf = dst.components().collect();
+    let mut stack = vec![(normalized_src, normalized_dst)];
+
+    while let Some((cur_src, cur_dst)) = stack.pop() {
+        let meta = tokio::fs::symlink_metadata(&cur_src).await.map_err(|err| {
+            CoreError::Io(format!(
+                "failed to stat source entry '{}': {err}",
+                cur_src.display()
+            ))
+        })?;
+
+        if meta.file_type().is_symlink() {
+            if let Some(parent) = cur_dst.parent() {
+                tokio::fs::create_dir_all(parent).await.map_err(|err| {
+                    CoreError::Io(format!(
+                        "failed to create parent directory '{}': {err}",
+                        parent.display()
+                    ))
+                })?;
+            }
+            let target = tokio::fs::read_link(&cur_src).await.map_err(|err| {
+                CoreError::Io(format!(
+                    "failed to read symlink '{}': {err}",
+                    cur_src.display()
+                ))
+            })?;
+            // Remove existing destination entry if present before recreating symlink.
+            if let Ok(existing) = tokio::fs::symlink_metadata(&cur_dst).await {
+                if existing.is_dir() && !existing.file_type().is_symlink() {
+                    tokio::fs::remove_dir_all(&cur_dst).await.map_err(|err| {
+                        CoreError::Io(format!(
+                            "failed to replace existing directory '{}' with symlink: {err}",
+                            cur_dst.display()
+                        ))
+                    })?;
+                } else {
+                    tokio::fs::remove_file(&cur_dst).await.map_err(|err| {
+                        CoreError::Io(format!(
+                            "failed to replace existing entry '{}' with symlink: {err}",
+                            cur_dst.display()
+                        ))
+                    })?;
+                }
+            }
+            #[cfg(unix)]
+            {
+                tokio::fs::symlink(&target, &cur_dst).await.map_err(|err| {
+                    CoreError::Io(format!(
+                        "failed to create symlink '{}' -> '{}': {err}",
+                        cur_dst.display(),
+                        target.display()
+                    ))
+                })?;
+            }
+            #[cfg(not(unix))]
+            {
+                tokio::fs::copy(&cur_src, &cur_dst).await.map_err(|err| {
+                    CoreError::Io(format!(
+                        "failed to copy '{}' to '{}': {err}",
+                        cur_src.display(),
+                        cur_dst.display()
+                    ))
+                })?;
+            }
+            continue;
+        }
+
+        if meta.is_dir() {
+            tokio::fs::create_dir_all(&cur_dst).await.map_err(|err| {
+                CoreError::Io(format!(
+                    "failed to create directory '{}': {err}",
+                    cur_dst.display()
+                ))
+            })?;
+
+            let mut dir_entries = tokio::fs::read_dir(&cur_src).await.map_err(|err| {
+                CoreError::Io(format!(
+                    "failed to read directory '{}': {err}",
+                    cur_src.display()
+                ))
+            })?;
+
+            let mut children = Vec::new();
+            while let Some(entry) = dir_entries.next_entry().await.map_err(|err| {
+                CoreError::Io(format!(
+                    "failed to iterate directory '{}': {err}",
+                    cur_src.display()
+                ))
+            })? {
+                let child_src = entry.path();
+                let child_dst = cur_dst.join(entry.file_name());
+                children.push((child_src, child_dst));
+            }
+            children.sort_by(|a, b| a.0.cmp(&b.0));
+            for pair in children.into_iter().rev() {
+                stack.push(pair);
+            }
+            continue;
+        }
+
+        if !meta.is_file() {
+            return Err(CoreError::Io(format!(
+                "refusing to copy non-regular filesystem entry '{}'",
+                cur_src.display()
+            )));
+        }
+
+        if let Some(parent) = cur_dst.parent() {
+            tokio::fs::create_dir_all(parent).await.map_err(|err| {
+                CoreError::Io(format!(
+                    "failed to create parent directory '{}': {err}",
+                    parent.display()
+                ))
+            })?;
+        }
+
+        tokio::fs::copy(&cur_src, &cur_dst).await.map_err(|err| {
+            CoreError::Io(format!(
+                "failed to copy '{}' to '{}': {err}",
+                cur_src.display(),
+                cur_dst.display()
+            ))
+        })?;
+    }
+
+    Ok(())
+}
+
+async fn branch_exists(git_bin: &Path, repo_root: &Path, branch: &str) -> CoreResult<bool> {
+    let ref_name = format!("refs/heads/{branch}");
+    let output = Command::new(git_bin)
+        .arg("-C")
+        .arg(repo_root)
+        .args(["show-ref", "--verify", "--quiet", "--", &ref_name])
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await
+        .map_err(|err| {
+            CoreError::Workspace(format!(
+                "failed to probe branch '{branch}' in '{}': {err}",
+                repo_root.display()
+            ))
+        })?;
+    Ok(output.success())
+}
+
+async fn cleanup_failed_worktree(
+    git_bin: &Path,
+    repo_root: &Path,
+    wt_path: &Path,
+    branch: &str,
+) -> CoreResult<()> {
+    if let Ok(wt_str) = path_to_string(wt_path) {
+        let _ = run_git_write(
+            git_bin,
+            repo_root,
+            &["worktree", "remove", "--force", "--", &wt_str],
+        )
+        .await;
+    }
+    if branch.starts_with(BRANCH_PREFIX) {
+        let _ = run_git_write(git_bin, repo_root, &["branch", "-D", "--", branch]).await;
+    }
+    Ok(())
+}
+
+/// Validate and absolutize a configured directory path (`PR-08`).
+///
+/// Rejects empty paths, NUL bytes, and parent-directory traversal (`..`), absolutizes relative
+/// paths against the current working directory, and strips redundant `.` segments.
+pub(crate) fn validate_and_absolutize_dir(dir: &Path, label: &str) -> CoreResult<PathBuf> {
+    if dir.as_os_str().is_empty() {
+        return Err(CoreError::Workspace(format!(
+            "configured {label} must not be empty"
+        )));
+    }
+
+    let raw = path_to_string(dir)?;
+    if raw.contains('\0') {
+        return Err(CoreError::Workspace(format!(
+            "configured {label} must not contain NUL bytes"
+        )));
+    }
+
+    for comp in dir.components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err(CoreError::Workspace(format!(
+                "configured {label} '{}' must not contain parent traversal ('..')",
+                dir.display()
+            )));
+        }
+    }
+
+    let abs = if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        let cwd = std::env::current_dir().map_err(|err| {
+            CoreError::Io(format!(
+                "failed to resolve current working directory for {label} '{}': {err}",
+                dir.display()
+            ))
+        })?;
+        cwd.join(dir)
+    };
+
+    let mut clean = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(CoreError::Workspace(format!(
+                    "configured {label} '{}' resolved with parent traversal ('..')",
+                    dir.display()
+                )));
+            }
+            other => clean.push(other.as_os_str()),
+        }
+    }
+
+    if !clean.is_absolute() {
+        return Err(CoreError::Workspace(format!(
+            "configured {label} '{}' could not be resolved to an absolute path",
+            dir.display()
+        )));
+    }
+
+    Ok(clean)
+}
+
+fn resolve_worktree_path(
+    repo_root: &Path,
+    worker_name: &str,
+    root_cfg: &WorktreeRoot,
+) -> CoreResult<PathBuf> {
+    let base_dir = match root_cfg {
+        WorktreeRoot::Sibling => {
+            let parent = repo_root.parent().ok_or_else(|| {
+                CoreError::Workspace(format!(
+                    "repository root '{}' has no parent directory for sibling worktrees",
+                    repo_root.display()
+                ))
+            })?;
+            let repo_name = repo_root
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|n| !n.is_empty())
+                .ok_or_else(|| {
+                    CoreError::Workspace(format!(
+                        "repository root '{}' has invalid directory name",
+                        repo_root.display()
+                    ))
+                })?;
+            parent.join(".epsilon-worktrees").join(repo_name)
+        }
+        WorktreeRoot::Directory(dir) => {
+            validate_and_absolutize_dir(dir, "WorktreeRoot::Directory")?
+        }
+    };
+
+    let target = base_dir.join(worker_name);
+    // Defense-in-depth: confirm target is a strict child of base_dir.
+    if target.parent() != Some(base_dir.as_path())
+        || target.file_name().and_then(|n| n.to_str()) != Some(worker_name)
+    {
+        return Err(CoreError::Workspace(format!(
+            "worktree path '{}' escaped base directory '{}'",
+            target.display(),
+            base_dir.display()
+        )));
+    }
+    Ok(target)
+}
+
+async fn ensure_target_path_available(target: &Path) -> CoreResult<()> {
+    if tokio::fs::symlink_metadata(target).await.is_ok() {
+        return Err(CoreError::Workspace(format!(
+            "target worktree path '{}' already exists",
+            target.display()
+        )));
+    }
+    if let Some(parent) = target.parent() {
+        tokio::fs::create_dir_all(parent).await.map_err(|err| {
+            CoreError::Io(format!(
+                "failed to create worktree parent directory '{}': {err}",
+                parent.display()
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+fn validate_git_ref(git_ref: &str) -> CoreResult<()> {
+    if git_ref.is_empty()
+        || git_ref.starts_with('-')
+        || git_ref.contains('\0')
+        || git_ref.contains("..")
+        || git_ref.contains("@{")
+        || git_ref.chars().any(char::is_whitespace)
+    {
+        return Err(CoreError::Workspace(format!("invalid git ref '{git_ref}'")));
+    }
+    Ok(())
+}
+
+pub(crate) fn path_to_string(path: &Path) -> CoreResult<String> {
+    path.to_str()
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| CoreError::Workspace(format!("non-UTF-8 path '{}'", path.display())))
+}
+
+/// Ensure a relative path contains strictly normal path components (no traversal, `PR-08`).
+pub(crate) fn is_safe_relative_path(path: &Path) -> bool {
+    let mut has_component = false;
+    for comp in path.components() {
+        match comp {
+            Component::Normal(_) => has_component = true,
+            _ => return false,
+        }
+    }
+    has_component
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn porcelain_v1_z_parses_modified_untracked_and_renamed_entries() {
+        let raw =
+            b" M src/lib.rs\0?? untracked file.txt\0R  new name.rs\0old name.rs\0D  removed.rs\0";
+        let files = parse_porcelain_v1_z(raw).expect("parse porcelain");
+        assert_eq!(
+            files,
+            vec![
+                "new name.rs",
+                "removed.rs",
+                "src/lib.rs",
+                "untracked file.txt",
+            ]
+        );
+    }
+
+    #[test]
+    fn porcelain_v1_z_fails_closed_on_malformed_record() {
+        assert!(parse_porcelain_v1_z(b"bad\0").is_err());
+        assert!(parse_porcelain_v1_z(b"R  only_one.rs").is_err());
+        assert!(parse_porcelain_v1_z(b"R  only_one.rs\0").is_err());
+        assert!(parse_porcelain_v1_z(b"C  only_one.rs\0").is_err());
+        assert!(parse_porcelain_v1_z(b" R only_one.rs\0").is_err());
+        assert!(parse_porcelain_v1_z(b"R  only_one.rs\0\0 M other.rs\0").is_err());
+    }
+
+    #[test]
+    fn worktree_root_directory_is_validated_and_absolutized() {
+        let repo = Path::new("/tmp/sample-repo");
+        assert!(
+            resolve_worktree_path(
+                repo,
+                "worker-1",
+                &WorktreeRoot::Directory(PathBuf::from(""))
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_worktree_path(
+                repo,
+                "worker-1",
+                &WorktreeRoot::Directory(PathBuf::from("../escape"))
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_worktree_path(
+                repo,
+                "worker-1",
+                &WorktreeRoot::Directory(PathBuf::from("/tmp/a/../b"))
+            )
+            .is_err()
+        );
+
+        let rel_resolved = resolve_worktree_path(
+            repo,
+            "worker-1",
+            &WorktreeRoot::Directory(PathBuf::from("./relative-wt")),
+        )
+        .expect("relative WorktreeRoot::Directory should absolutize cleanly");
+        assert!(rel_resolved.is_absolute());
+        assert!(rel_resolved.ends_with(Path::new("relative-wt/worker-1")));
+
+        let dash_resolved = resolve_worktree_path(
+            repo,
+            "worker-1",
+            &WorktreeRoot::Directory(PathBuf::from("-dash-wt")),
+        )
+        .expect("dash-prefixed WorktreeRoot::Directory should absolutize cleanly");
+        assert!(dash_resolved.is_absolute());
+        assert!(dash_resolved.ends_with(Path::new("-dash-wt/worker-1")));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn apply_patch_preserves_stderr_on_broken_pipe_and_avoids_pipe_deadlock() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let seq = SALVAGE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "epsilon-apply-patch-test-{}-{seq}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+
+        // Case 1: Fake git exits immediately with stderr diagnostic without reading stdin
+        // while apply_patch feeds a large (>512 KiB) patch, triggering BrokenPipe.
+        let fail_script = dir.join("fake-git-fail");
+        std::fs::write(
+            &fail_script,
+            "#!/usr/bin/env bash\necho 'FATAL_APPLY_DIAGNOSTIC: corrupt patch' >&2\nexit 1\n",
+        )
+        .expect("write fail script");
+        let mut perms = std::fs::metadata(&fail_script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fail_script, perms).unwrap();
+
+        let big_patch = vec![b'x'; 512 * 1024];
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            apply_patch(&fail_script, &dir, &big_patch),
+        )
+        .await
+        .expect("apply_patch should not deadlock on early exit")
+        .expect_err("apply_patch should fail closed on non-zero exit");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("FATAL_APPLY_DIAGNOSTIC: corrupt patch"),
+            "expected stderr diagnostic to be preserved on BrokenPipe, got: {msg}"
+        );
+
+        // Case 2: Fake git writes 256 KiB to stderr BEFORE draining stdin (512 KiB),
+        // which would deadlock if stdin and stderr were not driven concurrently.
+        let noisy_script = dir.join("fake-git-noisy");
+        std::fs::write(
+            &noisy_script,
+            "#!/usr/bin/env bash\nset -euo pipefail\nprintf '%262144s' '' >&2\ncat >/dev/null\n",
+        )
+        .expect("write noisy script");
+        let mut perms = std::fs::metadata(&noisy_script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&noisy_script, perms).unwrap();
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            apply_patch(&noisy_script, &dir, &big_patch),
+        )
+        .await
+        .expect("apply_patch should not deadlock with large stderr + large stdin")
+        .expect("apply_patch should succeed when noisy child exits 0");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_git_ref_rejects_flag_injection_and_ranges() {
+        assert!(validate_git_ref("HEAD").is_ok());
+        assert!(validate_git_ref("main").is_ok());
+        assert!(validate_git_ref("refs/heads/epsilon/worker-1").is_ok());
+        assert!(validate_git_ref("--force").is_err());
+        assert!(validate_git_ref("").is_err());
+        assert!(validate_git_ref("a..b").is_err());
+        assert!(validate_git_ref("HEAD@{0}").is_err());
+    }
+}
