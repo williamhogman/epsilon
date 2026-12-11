@@ -13,8 +13,8 @@ use tracing::{debug, warn};
 
 use crate::git::{
     default_salvage_dir, format_dirty_reason, git_dirty_status, is_inside_work_tree,
-    path_to_string, record_base_ref, resolve_commit_sha, resolve_main_repo_root, run_git_readonly,
-    salvage_worktree_to,
+    path_to_string, read_base_ref, record_base_ref, resolve_commit_sha, resolve_main_repo_root,
+    run_git_readonly, salvage_worktree_to, validate_and_absolutize_dir,
 };
 use crate::validate_worker_name;
 
@@ -81,17 +81,25 @@ impl HyperrepoBackend {
             )));
         }
 
-        tokio::fs::create_dir_all(dest).await.map_err(|err| {
+        let abs_dest = validate_and_absolutize_dir(dest, "salvage destination")?;
+
+        tokio::fs::create_dir_all(&abs_dest).await.map_err(|err| {
             CoreError::Io(format!(
                 "failed to create salvage directory '{}': {err}",
-                dest.display()
+                abs_dest.display()
             ))
         })?;
 
-        let dest_str = path_to_string(dest)?;
+        let dest_str = path_to_string(&abs_dest)?;
         let hr_cwd = resolve_hr_command_cwd(&self.git_bin, wt_path).await;
 
-        match run_hr(&self.hr_bin, &hr_cwd, &["salvage", &handle.name, &dest_str]).await {
+        match run_hr(
+            &self.hr_bin,
+            &hr_cwd,
+            &["salvage", "--", &handle.name, &dest_str],
+        )
+        .await
+        {
             Ok(stdout) => {
                 let parsed = parse_hr_salvage_output(&stdout);
                 let has_artifacts =
@@ -105,7 +113,7 @@ impl HyperrepoBackend {
                 if is_inside_work_tree(&self.git_bin, wt_path).await? {
                     let dirty = git_dirty_status(&self.git_bin, wt_path, None).await?;
                     if !dirty.uncommitted_files.is_empty() {
-                        return salvage_worktree_to(&self.git_bin, handle, dest).await;
+                        return salvage_worktree_to(&self.git_bin, handle, &abs_dest).await;
                     }
                 }
                 Ok(parsed)
@@ -116,7 +124,7 @@ impl HyperrepoBackend {
                     error = %err,
                     "hr salvage unavailable or failed; falling back to git/file salvage"
                 );
-                salvage_worktree_to(&self.git_bin, handle, dest).await
+                salvage_worktree_to(&self.git_bin, handle, &abs_dest).await
             }
         }
     }
@@ -192,7 +200,7 @@ impl WorkspaceBackend for HyperrepoBackend {
         }
 
         let base_sha = if is_inside_work_tree(&self.git_bin, root).await? {
-            resolve_commit_sha(&self.git_bin, root, "HEAD").await.ok()
+            Some(resolve_commit_sha(&self.git_bin, root, "HEAD").await?)
         } else {
             None
         };
@@ -205,7 +213,7 @@ impl WorkspaceBackend for HyperrepoBackend {
         if let Some(sha) = base_sha.as_deref()
             && is_inside_work_tree(&self.git_bin, &wt_path).await?
         {
-            let _ = record_base_ref(&self.git_bin, &wt_path, sha).await;
+            record_base_ref(&self.git_bin, &wt_path, sha).await?;
         }
 
         let branch = match parsed.branch {
@@ -235,10 +243,13 @@ impl WorkspaceBackend for HyperrepoBackend {
         }
 
         let hr_cwd = resolve_hr_command_cwd(&self.git_bin, source_path).await;
+        // Inherit source's recorded base ref when present so unmerged commits stay protected
+        // under PR-09; fall back to source's HEAD only if no base ref marker exists.
         let base_sha = if is_inside_work_tree(&self.git_bin, source_path).await? {
-            resolve_commit_sha(&self.git_bin, source_path, "HEAD")
-                .await
-                .ok()
+            match read_base_ref(&self.git_bin, source_path).await? {
+                Some(recorded) => Some(recorded),
+                None => Some(resolve_commit_sha(&self.git_bin, source_path, "HEAD").await?),
+            }
         } else {
             None
         };
@@ -256,7 +267,7 @@ impl WorkspaceBackend for HyperrepoBackend {
         if let Some(sha) = base_sha.as_deref()
             && is_inside_work_tree(&self.git_bin, &wt_path).await?
         {
-            let _ = record_base_ref(&self.git_bin, &wt_path, sha).await;
+            record_base_ref(&self.git_bin, &wt_path, sha).await?;
         }
 
         let branch = match parsed.branch {
