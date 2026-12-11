@@ -1,0 +1,1624 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use epsilon_core::{
+    CoreError, ModelClient, ModelMessage, ModelMessageRole, ModelPart, ModelRequest,
+    ModelStreamEvent, ToolRegistry,
+};
+use epsilon_gemini::{
+    DEFAULT_AI_STUDIO_BASE_URL, ENV_GEMINI_API_BASE_URL, ENV_GEMINI_API_KEY,
+    ENV_GOOGLE_CLOUD_LOCATION, ENV_GOOGLE_CLOUD_PROJECT, ENV_GOOGLE_OAUTH_ACCESS_TOKEN,
+    GcloudAdcTokenProvider, GeminiAuth, GeminiClient, GenerateContentRequest, RetryPolicy,
+    SYNTHETIC_CALL_ID_PREFIX, SseFrame, SseParser, StaticTokenProvider, StreamChunkConverter,
+    ThinkingConfig, TokenProvider, WirePart, WireThinkingLevel, collect_request_call_ids,
+    is_retryable_status, parse_retry_after, parse_sse_json_chunk,
+};
+use epsilon_proto::{
+    CoreTool, ImageAttachment, ModelConfig, TaskId, ThinkingLevel, TokenUsage, ToolCall,
+    ToolDefinition, ToolResult,
+};
+use futures::StreamExt;
+use reqwest::StatusCode;
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+// ---------------------------------------------------------------------------
+// 1. Auth & Endpoint Resolution Tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn auth_ai_studio_url_and_redacted_debug() {
+    let secret = "AIzaSySecretKeyDoNotLeak12345";
+    let auth = GeminiAuth::api_key(secret);
+    let url = auth
+        .stream_endpoint_url("gemini-2.5-pro", None)
+        .expect("build AI Studio endpoint");
+    assert_eq!(
+        url.as_str(),
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
+    );
+    assert!(
+        !url.as_str().contains(secret),
+        "API key must never appear in endpoint URL"
+    );
+
+    // Optional `models/` prefix is normalized cleanly.
+    let prefixed = auth
+        .stream_endpoint_url("models/gemini-3.1-pro-preview", None)
+        .expect("normalize models/ prefix");
+    assert_eq!(
+        prefixed.as_str(),
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-pro-preview:streamGenerateContent?alt=sse"
+    );
+
+    // Debug output must never leak the API key.
+    let debug = format!("{auth:?}");
+    assert!(!debug.contains(secret));
+    assert!(debug.contains("[REDACTED]"));
+}
+
+#[test]
+fn auth_vertex_ai_urls_and_redacted_token_provider_debug() {
+    let secret = "ya29.super-secret-oauth-token";
+    let provider = Arc::new(StaticTokenProvider::new(secret));
+    let auth = GeminiAuth::vertex_ai("proj-epsilon", "us-central1", provider);
+
+    let url = auth
+        .stream_endpoint_url("gemini-2.5-pro", None)
+        .expect("build regional Vertex AI endpoint");
+    assert_eq!(
+        url.as_str(),
+        "https://us-central1-aiplatform.googleapis.com/v1/projects/proj-epsilon/locations/us-central1/publishers/google/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
+    );
+
+    let global_auth = GeminiAuth::vertex_adc("proj-epsilon", "global");
+    let global_url = global_auth
+        .stream_endpoint_url("gemini-2.5-pro", None)
+        .expect("build global Vertex AI endpoint");
+    assert_eq!(
+        global_url.as_str(),
+        "https://aiplatform.googleapis.com/v1/projects/proj-epsilon/locations/global/publishers/google/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
+    );
+
+    let debug = format!("{auth:?}");
+    assert!(!debug.contains(secret));
+    assert!(debug.contains("[REDACTED]"));
+}
+
+#[test]
+fn auth_from_env_lookup_modes_and_fail_closed_pr08() {
+    // 1. Neither configured -> fail closed.
+    let empty: BTreeMap<&str, &str> = BTreeMap::new();
+    let err = GeminiAuth::from_env_lookup(|k| empty.get(k).map(|v| (*v).to_owned())).unwrap_err();
+    assert!(matches!(err, CoreError::Model(ref msg) if msg.contains("configuration error")));
+
+    // 2. API key with default base URL.
+    let mut api_env = BTreeMap::new();
+    api_env.insert(ENV_GEMINI_API_KEY, "test-api-key");
+    let auth =
+        GeminiAuth::from_env_lookup(|k| api_env.get(k).map(|v| (*v).to_owned())).expect("api key");
+    match auth {
+        GeminiAuth::ApiKey { api_key, base_url } => {
+            assert_eq!(api_key, "test-api-key");
+            assert_eq!(base_url, DEFAULT_AI_STUDIO_BASE_URL);
+        }
+        other => panic!("expected ApiKey, got {other:?}"),
+    }
+
+    // 3. API key with custom base URL override.
+    api_env.insert(ENV_GEMINI_API_BASE_URL, "http://127.0.0.1:9999");
+    let auth = GeminiAuth::from_env_lookup(|k| api_env.get(k).map(|v| (*v).to_owned()))
+        .expect("api key custom base");
+    match auth {
+        GeminiAuth::ApiKey { base_url, .. } => assert_eq!(base_url, "http://127.0.0.1:9999"),
+        other => panic!("expected ApiKey, got {other:?}"),
+    }
+
+    // 4. Partial Vertex config (missing location) -> fail closed.
+    let mut partial_vertex = BTreeMap::new();
+    partial_vertex.insert(ENV_GOOGLE_CLOUD_PROJECT, "my-proj");
+    let err = GeminiAuth::from_env_lookup(|k| partial_vertex.get(k).map(|v| (*v).to_owned()))
+        .unwrap_err();
+    assert!(matches!(err, CoreError::Model(ref msg) if msg.contains(ENV_GOOGLE_CLOUD_LOCATION)));
+
+    // 5. Partial Vertex config (missing project) -> fail closed.
+    let mut partial_vertex_loc = BTreeMap::new();
+    partial_vertex_loc.insert(ENV_GOOGLE_CLOUD_LOCATION, "europe-west4");
+    let err = GeminiAuth::from_env_lookup(|k| partial_vertex_loc.get(k).map(|v| (*v).to_owned()))
+        .unwrap_err();
+    assert!(matches!(err, CoreError::Model(ref msg) if msg.contains(ENV_GOOGLE_CLOUD_PROJECT)));
+
+    // 6. Complete Vertex config with explicit OAuth token.
+    let mut full_vertex = BTreeMap::new();
+    full_vertex.insert(ENV_GOOGLE_CLOUD_PROJECT, "my-proj");
+    full_vertex.insert(ENV_GOOGLE_CLOUD_LOCATION, "us-central1");
+    full_vertex.insert(ENV_GOOGLE_OAUTH_ACCESS_TOKEN, "tok-from-env");
+    let auth = GeminiAuth::from_env_lookup(|k| full_vertex.get(k).map(|v| (*v).to_owned()))
+        .expect("vertex env");
+    assert!(matches!(
+        auth,
+        GeminiAuth::VertexAi {
+            ref project,
+            ref location,
+            ..
+        } if project == "my-proj" && location == "us-central1"
+    ));
+
+    // 7. Reject path traversal or empty model IDs fail closed.
+    let bad = auth.stream_endpoint_url("../evil/model", None);
+    assert!(bad.is_err());
+    let empty_model = auth.stream_endpoint_url("   ", None);
+    assert!(empty_model.is_err());
+}
+
+#[tokio::test]
+async fn gcloud_adc_token_provider_executes_command_and_fails_closed() {
+    let ok_provider =
+        GcloudAdcTokenProvider::with_command("/bin/sh", ["-c", "printf '  ya29.adc-token  \\n'"]);
+    let tok = ok_provider.access_token().await.expect("adc token");
+    assert_eq!(tok, "ya29.adc-token");
+
+    let fail_provider =
+        GcloudAdcTokenProvider::with_command("/bin/sh", ["-c", "echo 'not logged in' >&2; exit 1"]);
+    let err = fail_provider.access_token().await.unwrap_err();
+    assert!(matches!(err, CoreError::Model(ref msg) if msg.contains("not logged in")));
+
+    let empty_provider = GcloudAdcTokenProvider::with_command("/bin/sh", ["-c", "printf '   \\n'"]);
+    let err = empty_provider.access_token().await.unwrap_err();
+    assert!(matches!(err, CoreError::Model(ref msg) if msg.contains("empty access token")));
+}
+
+// ---------------------------------------------------------------------------
+// 2. Request Serialization Golden Tests (PR-03, PR-07, PR-08)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn golden_request_preserves_thought_signatures_multimodal_caching_and_native_tools() {
+    let mut model = ModelConfig::new("gemini-3.1-pro-preview");
+    model.thinking_level = ThinkingLevel::High;
+    model.temperature = Some(0.25);
+    model.max_output_tokens = Some(8192);
+    model.cached_content = Some("cachedContents/epsilon-prefix-001".to_owned());
+    model.google_search = true;
+    model.url_context = true;
+    model.code_execution = true;
+
+    let req = ModelRequest {
+        model,
+        system_instruction: Some("You are epsilon.".to_owned()),
+        contents: vec![
+            ModelMessage {
+                role: ModelMessageRole::User,
+                parts: vec![
+                    ModelPart::Text {
+                        text: "Inspect repo and screenshot.".to_owned(),
+                        thought_signature: None,
+                    },
+                    ModelPart::InlineImage(ImageAttachment {
+                        mime_type: "image/png".to_owned(),
+                        base64_data: "iVBORw0KGgo=".to_owned(),
+                        path: Some("initial.png".to_owned()),
+                    }),
+                ],
+            },
+            ModelMessage {
+                role: ModelMessageRole::Model,
+                parts: vec![
+                    ModelPart::Thought {
+                        text: "Need git status and screenshot.".to_owned(),
+                        thought_signature: Some("sig-thought-abc==".to_owned()),
+                    },
+                    ModelPart::Text {
+                        text: "Checking both now.".to_owned(),
+                        thought_signature: Some("sig-text-def==".to_owned()),
+                    },
+                    ModelPart::FunctionCall(ToolCall {
+                        id: "fc-1".to_owned(),
+                        tool: CoreTool::Bash,
+                        arguments: json!({ "command": "git status -sb" }),
+                        thought_signature: Some("sig-call-primary==".to_owned()),
+                    }),
+                    ModelPart::FunctionCall(ToolCall {
+                        id: "fc-2".to_owned(),
+                        tool: CoreTool::ViewImage,
+                        arguments: json!({ "path": "ui.png" }),
+                        thought_signature: None,
+                    }),
+                ],
+            },
+            ModelMessage {
+                role: ModelMessageRole::Tool,
+                parts: vec![
+                    ModelPart::FunctionResponse(ToolResult {
+                        call_id: "fc-1".to_owned(),
+                        tool: CoreTool::Bash,
+                        output: "## main\n".to_owned(),
+                        is_error: false,
+                        skipped: false,
+                        exit_code: Some(0),
+                        spilled_log_path: Some("/tmp/bash-1.log".to_owned()),
+                        task_id: Some(TaskId::from("task-1")),
+                        image: None,
+                    }),
+                    ModelPart::FunctionResponse(ToolResult {
+                        call_id: "fc-2".to_owned(),
+                        tool: CoreTool::ViewImage,
+                        output: "Loaded ui.png".to_owned(),
+                        is_error: false,
+                        skipped: false,
+                        exit_code: None,
+                        spilled_log_path: None,
+                        task_id: None,
+                        image: Some(ImageAttachment {
+                            mime_type: "image/webp".to_owned(),
+                            base64_data: "UklGRg==".to_owned(),
+                            path: Some("ui.png".to_owned()),
+                        }),
+                    }),
+                ],
+            },
+        ],
+        tools: ToolRegistry::tool_definitions(),
+    };
+
+    let wire = GenerateContentRequest::from_model_request(&req).expect("serialize wire request");
+    let json_val: Value = serde_json::to_value(&wire).expect("to_value");
+
+    // System instruction
+    assert_eq!(
+        json_val["systemInstruction"],
+        json!({ "parts": [{ "text": "You are epsilon." }] })
+    );
+
+    // Cached content resource name
+    assert_eq!(
+        json_val["cachedContent"],
+        json!("cachedContents/epsilon-prefix-001")
+    );
+
+    // Generation config & thinkingConfig
+    assert_eq!(
+        json_val["generationConfig"],
+        json!({
+            "temperature": 0.25,
+            "maxOutputTokens": 8192,
+            "thinkingConfig": {
+                "includeThoughts": true,
+                "thinkingLevel": "HIGH"
+            }
+        })
+    );
+
+    // Tools: strictly bash + view_image declarations plus toggled native server tools.
+    let tools = json_val["tools"].as_array().expect("tools array");
+    assert_eq!(tools.len(), 4);
+    let fn_decls = tools[0]["functionDeclarations"]
+        .as_array()
+        .expect("functionDeclarations");
+    assert_eq!(fn_decls.len(), 2);
+    assert_eq!(fn_decls[0]["name"], "bash");
+    assert_eq!(fn_decls[1]["name"], "view_image");
+    assert_eq!(tools[1], json!({ "googleSearch": {} }));
+    assert_eq!(tools[2], json!({ "urlContext": {} }));
+    assert_eq!(tools[3], json!({ "codeExecution": {} }));
+
+    // Contents: exact ordered parts and verbatim thoughtSignature placement.
+    let contents = json_val["contents"].as_array().expect("contents");
+    assert_eq!(contents.len(), 3);
+
+    // User turn with inlineData
+    assert_eq!(contents[0]["role"], "user");
+    assert_eq!(
+        contents[0]["parts"],
+        json!([
+            { "text": "Inspect repo and screenshot." },
+            { "inlineData": { "mimeType": "image/png", "data": "iVBORw0KGgo=" } }
+        ])
+    );
+
+    // Model turn with thought, text, and parallel functionCalls
+    assert_eq!(contents[1]["role"], "model");
+    assert_eq!(
+        contents[1]["parts"],
+        json!([
+            {
+                "text": "Need git status and screenshot.",
+                "thought": true,
+                "thoughtSignature": "sig-thought-abc=="
+            },
+            {
+                "text": "Checking both now.",
+                "thoughtSignature": "sig-text-def=="
+            },
+            {
+                "functionCall": {
+                    "id": "fc-1",
+                    "name": "bash",
+                    "args": { "command": "git status -sb" }
+                },
+                "thoughtSignature": "sig-call-primary=="
+            },
+            {
+                "functionCall": {
+                    "id": "fc-2",
+                    "name": "view_image",
+                    "args": { "path": "ui.png" }
+                }
+            }
+        ])
+    );
+    // Verify second parallel call explicitly omits thoughtSignature.
+    assert!(
+        contents[1]["parts"][3].get("thoughtSignature").is_none(),
+        "second parallel functionCall must not fabricate thoughtSignature"
+    );
+
+    // Tool turn mapped to role "user", with functionResponse + trailing inlineData for view_image.
+    assert_eq!(contents[2]["role"], "user");
+    assert_eq!(
+        contents[2]["parts"],
+        json!([
+            {
+                "functionResponse": {
+                    "id": "fc-1",
+                    "name": "bash",
+                    "response": {
+                        "exit_code": 0,
+                        "output": "## main\n",
+                        "spilled_log_path": "/tmp/bash-1.log",
+                        "task_id": "task-1"
+                    }
+                }
+            },
+            {
+                "functionResponse": {
+                    "id": "fc-2",
+                    "name": "view_image",
+                    "response": {
+                        "output": "Loaded ui.png"
+                    }
+                }
+            },
+            {
+                "inlineData": {
+                    "mimeType": "image/webp",
+                    "data": "UklGRg=="
+                }
+            }
+        ])
+    );
+
+    // File API headroom wire part serialization (`[D29]`).
+    let file_part = WirePart::file_data(
+        Some("application/pdf".to_owned()),
+        "https://generativelanguage.googleapis.com/v1beta/files/abc123",
+    );
+    assert_eq!(
+        serde_json::to_value(&file_part).expect("serialize fileData"),
+        json!({
+            "fileData": {
+                "mimeType": "application/pdf",
+                "fileUri": "https://generativelanguage.googleapis.com/v1beta/files/abc123"
+            }
+        })
+    );
+}
+
+#[test]
+fn thinking_config_mapping_covers_all_levels_and_budgets_exclusively() {
+    assert_eq!(
+        ThinkingConfig::from_level_and_budget(ThinkingLevel::Off, None),
+        ThinkingConfig {
+            include_thoughts: Some(false),
+            thinking_budget: Some(0),
+            thinking_level: None,
+        }
+    );
+    for (level, expected_wire) in [
+        (ThinkingLevel::Minimal, WireThinkingLevel::Minimal),
+        (ThinkingLevel::Low, WireThinkingLevel::Low),
+        (ThinkingLevel::Medium, WireThinkingLevel::Medium),
+        (ThinkingLevel::High, WireThinkingLevel::High),
+    ] {
+        let cfg = ThinkingConfig::from_level_and_budget(level, None);
+        assert_eq!(cfg.include_thoughts, Some(true));
+        assert_eq!(cfg.thinking_level, Some(expected_wire));
+        assert_eq!(cfg.thinking_budget, None);
+    }
+
+    // Explicit thinking_budget overrides thinking_level cleanly without setting both.
+    let budgeted = ThinkingConfig::from_level_and_budget(ThinkingLevel::High, Some(4096));
+    assert_eq!(budgeted.include_thoughts, Some(true));
+    assert_eq!(budgeted.thinking_budget, Some(4096));
+    assert_eq!(budgeted.thinking_level, None);
+
+    let zero_budget = ThinkingConfig::from_level_and_budget(ThinkingLevel::High, Some(0));
+    assert_eq!(zero_budget.include_thoughts, Some(false));
+    assert_eq!(zero_budget.thinking_budget, Some(0));
+    assert_eq!(zero_budget.thinking_level, None);
+}
+
+#[test]
+fn request_builder_rejects_unknown_or_duplicate_tools_fail_closed_pr03() {
+    let bad_tool_req = ModelRequest {
+        model: ModelConfig::new("gemini-2.5-pro"),
+        system_instruction: None,
+        contents: Vec::new(),
+        tools: vec![ToolDefinition {
+            tool: CoreTool::Bash,
+            name: "read_file".to_owned(),
+            description: "forbidden".to_owned(),
+            parameters_schema: json!({ "type": "object" }),
+        }],
+    };
+    assert!(matches!(
+        GenerateContentRequest::from_model_request(&bad_tool_req),
+        Err(CoreError::UnknownTool(ref name)) if name == "read_file"
+    ));
+
+    let mut dup_tools = ToolRegistry::tool_definitions();
+    dup_tools.push(dup_tools[0].clone());
+    let dup_req = ModelRequest {
+        model: ModelConfig::new("gemini-2.5-pro"),
+        system_instruction: None,
+        contents: Vec::new(),
+        tools: dup_tools,
+    };
+    assert!(matches!(
+        GenerateContentRequest::from_model_request(&dup_req),
+        Err(CoreError::Model(ref msg)) if msg.contains("duplicate tool")
+    ));
+}
+
+// ---------------------------------------------------------------------------
+// 3. Recorded SSE Stream Golden & Arbitrary Chunk Split Tests (PR-07, PR-08)
+// ---------------------------------------------------------------------------
+
+const RECORDED_SSE_GOLDEN: &str = concat!(
+    "\u{FEFF}",
+    ": keep-alive comment\r\n",
+    "\r\n",
+    "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"thought\":true,\"text\":\"Plan: check repo 🦀\",\"thoughtSignature\":\"sig-thought-1==\"}]}}]}\r\n",
+    "\r\n",
+    "data: {\n",
+    "data:   \"candidates\": [\n",
+    "data:     {\n",
+    "data:       \"content\": {\n",
+    "data:         \"role\": \"model\",\n",
+    "data:         \"parts\": [\n",
+    "data:           {\"text\": \"Running tools 日本語\", \"thoughtSignature\": \"sig-text-1==\"}\n",
+    "data:         ]\n",
+    "data:       }\n",
+    "data:     }\n",
+    "data:   ]\n",
+    "data: }\n",
+    "\n",
+    "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"id\":\"fc-1\",\"name\":\"bash\",\"args\":{\"command\":\"cargo test\"}},\"thoughtSignature\":\"sig-parallel-first==\"},{\"functionCall\":{\"name\":\"view_image\",\"args\":{\"path\":\"screen.png\"}}}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":1200,\"cachedContentTokenCount\":800,\"thoughtsTokenCount\":95,\"candidatesTokenCount\":42,\"totalTokenCount\":1337}}\r\n",
+    "\r\n",
+    "data: [DONE]\r\n",
+    "\r\n"
+);
+
+fn run_sse_fixture_with_splits(raw: &[u8], chunk_sizes: &[usize]) -> Vec<ModelStreamEvent> {
+    let mut parser = SseParser::new();
+    let mut converter = StreamChunkConverter::new();
+    let mut out = Vec::new();
+    let mut offset = 0usize;
+    let mut size_idx = 0usize;
+    let mut done_seen = false;
+
+    while offset < raw.len() {
+        let len = chunk_sizes[size_idx % chunk_sizes.len()].max(1);
+        size_idx += 1;
+        let end = (offset + len).min(raw.len());
+        let frames = parser.push_bytes(&raw[offset..end]).expect("push bytes");
+        for frame in frames {
+            match frame {
+                SseFrame::Event { data, .. } => {
+                    let chunk = parse_sse_json_chunk(&data, "").expect("parse chunk");
+                    out.extend(converter.push_chunk(chunk).expect("convert chunk"));
+                }
+                SseFrame::Done => {
+                    out.push(converter.finish().expect("finish converter"));
+                    done_seen = true;
+                }
+            }
+        }
+        offset = end;
+    }
+
+    for frame in parser.finish().expect("finish parser") {
+        match frame {
+            SseFrame::Event { data, .. } => {
+                let chunk = parse_sse_json_chunk(&data, "").expect("parse tail chunk");
+                out.extend(converter.push_chunk(chunk).expect("convert tail chunk"));
+            }
+            SseFrame::Done => {
+                out.push(converter.finish().expect("finish converter tail"));
+                done_seen = true;
+            }
+        }
+    }
+    if !done_seen {
+        out.push(converter.finish().expect("finish converter eof"));
+    }
+    out
+}
+
+fn deterministic_split_sizes(seed: u64, count: usize) -> Vec<usize> {
+    let mut state = seed;
+    let mut sizes = Vec::with_capacity(count);
+    for _ in 0..count {
+        // Deterministic xorshift64*
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        let val = state.wrapping_mul(0x2545_F491_4F6C_DD1D);
+        sizes.push(((val % 19) + 1) as usize);
+    }
+    sizes
+}
+
+#[test]
+fn golden_sse_stream_is_identical_across_1byte_7byte_and_random_splits() {
+    let expected_usage = TokenUsage {
+        prompt_tokens: 1200,
+        cached_tokens: 800,
+        thought_tokens: 95,
+        output_tokens: 42,
+        total_tokens: 1337,
+    };
+    let expected = vec![
+        ModelStreamEvent::ThoughtDelta {
+            text: "Plan: check repo 🦀".to_owned(),
+            thought_signature: Some("sig-thought-1==".to_owned()),
+        },
+        ModelStreamEvent::TextDelta {
+            text: "Running tools 日本語".to_owned(),
+            thought_signature: Some("sig-text-1==".to_owned()),
+        },
+        ModelStreamEvent::ToolCall(ToolCall {
+            id: "fc-1".to_owned(),
+            tool: CoreTool::Bash,
+            arguments: json!({ "command": "cargo test" }),
+            thought_signature: Some("sig-parallel-first==".to_owned()),
+        }),
+        ModelStreamEvent::ToolCall(ToolCall {
+            id: format!("{SYNTHETIC_CALL_ID_PREFIX}0"),
+            tool: CoreTool::ViewImage,
+            arguments: json!({ "path": "screen.png" }),
+            thought_signature: None,
+        }),
+        ModelStreamEvent::Usage(expected_usage),
+        ModelStreamEvent::Done {
+            usage: Some(expected_usage),
+            finish_reason: Some("STOP".to_owned()),
+        },
+    ];
+
+    let bytes = RECORDED_SSE_GOLDEN.as_bytes();
+    assert_eq!(run_sse_fixture_with_splits(bytes, &[bytes.len()]), expected);
+    assert_eq!(run_sse_fixture_with_splits(bytes, &[1]), expected);
+    assert_eq!(run_sse_fixture_with_splits(bytes, &[7]), expected);
+    for seed in [42u64, 1337, 9999] {
+        let splits = deterministic_split_sizes(seed, 64);
+        assert_eq!(
+            run_sse_fixture_with_splits(bytes, &splits),
+            expected,
+            "mismatch for deterministic split seed {seed}"
+        );
+    }
+}
+
+#[test]
+fn sse_and_chunk_parser_fail_closed_on_corrupt_payloads_pr08() {
+    // 1. Corrupt JSON fails closed.
+    let err = parse_sse_json_chunk("{not valid json", "secret-key").unwrap_err();
+    assert!(matches!(err, CoreError::Model(ref msg) if msg.contains("corrupt JSON")));
+
+    // 2. Unrecognized JSON object fails closed instead of silently decoding empty response.
+    let err = parse_sse_json_chunk("{\"unrelated\": 123}", "").unwrap_err();
+    assert!(
+        matches!(err, CoreError::Model(ref msg) if msg.contains("missing recognized response fields"))
+    );
+
+    // 3. Inline Gemini error envelope inside SSE fails closed with redacted message.
+    let err = parse_sse_json_chunk(
+        "{\"error\":{\"code\":503,\"status\":\"UNAVAILABLE\",\"message\":\"backend failed for secret-key\"}}",
+        "secret-key",
+    )
+    .unwrap_err();
+    match err {
+        CoreError::Model(msg) => {
+            assert!(msg.contains("503"));
+            assert!(msg.contains("UNAVAILABLE"));
+            assert!(!msg.contains("secret-key"));
+            assert!(msg.contains("[REDACTED]"));
+        }
+        other => panic!("expected CoreError::Model, got {other:?}"),
+    }
+
+    // 4. Unknown functionCall tool fails closed with UnknownTool (PR-03).
+    let chunk = parse_sse_json_chunk(
+        "{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"write_file\",\"args\":{}}}]}}]}",
+        "",
+    )
+    .expect("valid JSON envelope");
+    let mut converter = StreamChunkConverter::new();
+    let err = converter.push_chunk(chunk).unwrap_err();
+    assert!(matches!(err, CoreError::UnknownTool(ref name) if name == "write_file"));
+
+    // 5. Prompt blocked by safety filter fails closed.
+    let blocked = parse_sse_json_chunk(
+        "{\"candidates\":[],\"promptFeedback\":{\"blockReason\":\"SAFETY\"}}",
+        "",
+    )
+    .expect("valid blocked chunk");
+    let mut converter = StreamChunkConverter::new();
+    let err = converter.push_chunk(blocked).unwrap_err();
+    assert!(matches!(err, CoreError::Model(ref msg) if msg.contains("SAFETY")));
+
+    // 6. Invalid UTF-8 bytes in SSE fail closed.
+    let mut parser = SseParser::new();
+    let err = parser.push_bytes(b"data: \xFF\xFE\n\n").unwrap_err();
+    assert!(matches!(err, CoreError::Model(ref msg) if msg.contains("invalid UTF-8")));
+
+    // 7. Truncated multi-byte UTF-8 at EOF fails closed on finish().
+    let mut parser = SseParser::new();
+    assert!(parser.push_bytes(b"data: \xF0\x9F").unwrap().is_empty());
+    let err = parser.finish().unwrap_err();
+    assert!(matches!(err, CoreError::Model(ref msg) if msg.contains("invalid UTF-8")));
+
+    // 8. Empty stream with zero chunks fails closed.
+    let converter = StreamChunkConverter::new();
+    assert!(converter.finish().is_err());
+}
+
+#[test]
+fn retry_policy_backoff_and_retry_after_classification() {
+    assert!(is_retryable_status(StatusCode::TOO_MANY_REQUESTS));
+    assert!(is_retryable_status(StatusCode::INTERNAL_SERVER_ERROR));
+    assert!(is_retryable_status(StatusCode::BAD_GATEWAY));
+    assert!(is_retryable_status(StatusCode::SERVICE_UNAVAILABLE));
+    assert!(is_retryable_status(StatusCode::GATEWAY_TIMEOUT));
+
+    assert!(!is_retryable_status(StatusCode::BAD_REQUEST));
+    assert!(!is_retryable_status(StatusCode::UNAUTHORIZED));
+    assert!(!is_retryable_status(StatusCode::FORBIDDEN));
+    assert!(!is_retryable_status(StatusCode::NOT_FOUND));
+
+    assert_eq!(parse_retry_after("5"), Some(Duration::from_secs(5)));
+    assert_eq!(parse_retry_after(" 0 "), Some(Duration::from_secs(0)));
+    assert_eq!(parse_retry_after("not-a-number"), None);
+
+    let policy = RetryPolicy {
+        max_retries: 4,
+        initial_backoff: Duration::from_millis(200),
+        max_backoff: Duration::from_secs(1),
+        respect_retry_after: true,
+    };
+    assert_eq!(
+        policy.delay_for_attempt(0, None),
+        Duration::from_millis(200)
+    );
+    assert_eq!(
+        policy.delay_for_attempt(1, None),
+        Duration::from_millis(400)
+    );
+    assert_eq!(
+        policy.delay_for_attempt(2, None),
+        Duration::from_millis(800)
+    );
+    assert_eq!(policy.delay_for_attempt(3, None), Duration::from_secs(1));
+    // Retry-After honored and capped at max_backoff.
+    assert_eq!(
+        policy.delay_for_attempt(0, Some(Duration::from_millis(750))),
+        Duration::from_millis(750)
+    );
+    assert_eq!(
+        policy.delay_for_attempt(0, Some(Duration::from_secs(30))),
+        Duration::from_secs(1)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 4. Local Loopback Mock HTTP Server Tests (`tokio::net::TcpListener`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct CapturedHttpRequest {
+    request_line: String,
+    headers: BTreeMap<String, String>,
+    body: String,
+}
+
+#[derive(Debug, Clone)]
+struct MockHttpResponse {
+    status_line: &'static str,
+    headers: Vec<(&'static str, &'static str)>,
+    body: String,
+}
+
+async fn read_http_request(stream: &mut tokio::net::TcpStream) -> CapturedHttpRequest {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let header_end = loop {
+        let n = stream.read(&mut tmp).await.expect("read request bytes");
+        assert!(n > 0, "unexpected EOF while reading mock HTTP request");
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+    };
+
+    let header_text = std::str::from_utf8(&buf[..header_end]).expect("utf8 headers");
+    let mut lines = header_text.split("\r\n");
+    let request_line = lines.next().unwrap_or_default().to_owned();
+    let mut headers = BTreeMap::new();
+    let mut content_length = 0usize;
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_owned();
+            if key == "content-length" {
+                content_length = val.parse().unwrap_or(0);
+            }
+            headers.insert(key, val);
+        }
+    }
+
+    while buf.len() < header_end + content_length {
+        let n = stream.read(&mut tmp).await.expect("read request body");
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+    let body = String::from_utf8_lossy(&buf[header_end..header_end + content_length]).into_owned();
+
+    CapturedHttpRequest {
+        request_line,
+        headers,
+        body,
+    }
+}
+
+async fn spawn_mock_server(
+    responses: Vec<MockHttpResponse>,
+) -> (
+    String,
+    Arc<AtomicUsize>,
+    tokio::task::JoinHandle<Vec<CapturedHttpRequest>>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback listener");
+    let addr = listener.local_addr().expect("local addr");
+    let count = Arc::new(AtomicUsize::new(0));
+    let count_clone = Arc::clone(&count);
+
+    let handle = tokio::spawn(async move {
+        let mut captured = Vec::new();
+        for resp in responses {
+            let (mut socket, _) = listener.accept().await.expect("accept connection");
+            let req = read_http_request(&mut socket).await;
+            count_clone.fetch_add(1, Ordering::SeqCst);
+            captured.push(req);
+
+            let mut raw_resp = format!("HTTP/1.1 {}\r\n", resp.status_line);
+            for (k, v) in &resp.headers {
+                raw_resp.push_str(&format!("{k}: {v}\r\n"));
+            }
+            raw_resp.push_str(&format!(
+                "Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp.body.len(),
+                resp.body
+            ));
+            socket
+                .write_all(raw_resp.as_bytes())
+                .await
+                .expect("write mock response");
+            let _ = socket.shutdown().await;
+        }
+        captured
+    });
+
+    (format!("http://{addr}"), count, handle)
+}
+
+fn sample_model_request() -> ModelRequest {
+    ModelRequest {
+        model: ModelConfig::new("gemini-2.5-pro"),
+        system_instruction: Some("Stay concise.".to_owned()),
+        contents: vec![ModelMessage {
+            role: ModelMessageRole::User,
+            parts: vec![ModelPart::Text {
+                text: "Say hello.".to_owned(),
+                thought_signature: None,
+            }],
+        }],
+        tools: ToolRegistry::tool_definitions(),
+    }
+}
+
+#[tokio::test]
+async fn loopback_429_and_503_retry_recovery_and_api_key_header() {
+    let api_key = "AIzaTestLoopbackKey987654";
+    let sse_body = concat!(
+        "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"thought\":true,\"text\":\"brief thought\",\"thoughtSignature\":\"sig-t1\"}]}}]}\r\n\r\n",
+        "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Hello!\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":12,\"cachedContentTokenCount\":0,\"thoughtsTokenCount\":4,\"candidatesTokenCount\":2,\"totalTokenCount\":18}}\r\n\r\n"
+    )
+    .to_owned();
+
+    let (base_url, hits, server_task) = spawn_mock_server(vec![
+        MockHttpResponse {
+            status_line: "429 Too Many Requests",
+            headers: vec![("Content-Type", "application/json"), ("Retry-After", "0")],
+            body:
+                "{\"error\":{\"code\":429,\"status\":\"RESOURCE_EXHAUSTED\",\"message\":\"quota\"}}"
+                    .to_owned(),
+        },
+        MockHttpResponse {
+            status_line: "503 Service Unavailable",
+            headers: vec![("Content-Type", "application/json")],
+            body:
+                "{\"error\":{\"code\":503,\"status\":\"UNAVAILABLE\",\"message\":\"overloaded\"}}"
+                    .to_owned(),
+        },
+        MockHttpResponse {
+            status_line: "200 OK",
+            headers: vec![("Content-Type", "text/event-stream")],
+            body: sse_body,
+        },
+    ])
+    .await;
+
+    let client = GeminiClient::new(GeminiAuth::api_key_with_base_url(api_key, base_url))
+        .expect("build client")
+        .with_retry_policy(RetryPolicy {
+            max_retries: 3,
+            initial_backoff: Duration::ZERO,
+            max_backoff: Duration::from_secs(1),
+            respect_retry_after: true,
+        });
+
+    let stream = client
+        .stream_turn(sample_model_request())
+        .await
+        .expect("stream_turn should recover after 429 + 503");
+    let events: Vec<ModelStreamEvent> = stream
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .map(|res| res.expect("ok event"))
+        .collect();
+
+    assert_eq!(hits.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        events,
+        vec![
+            ModelStreamEvent::ThoughtDelta {
+                text: "brief thought".to_owned(),
+                thought_signature: Some("sig-t1".to_owned()),
+            },
+            ModelStreamEvent::TextDelta {
+                text: "Hello!".to_owned(),
+                thought_signature: None,
+            },
+            ModelStreamEvent::Usage(TokenUsage {
+                prompt_tokens: 12,
+                cached_tokens: 0,
+                thought_tokens: 4,
+                output_tokens: 2,
+                total_tokens: 18,
+            }),
+            ModelStreamEvent::Done {
+                usage: Some(TokenUsage {
+                    prompt_tokens: 12,
+                    cached_tokens: 0,
+                    thought_tokens: 4,
+                    output_tokens: 2,
+                    total_tokens: 18,
+                }),
+                finish_reason: Some("STOP".to_owned()),
+            },
+        ]
+    );
+
+    let captured = server_task.await.expect("join mock server");
+    assert_eq!(captured.len(), 3);
+    for req in &captured {
+        assert_eq!(
+            req.request_line,
+            "POST /v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse HTTP/1.1"
+        );
+        assert!(!req.request_line.contains(api_key));
+        assert_eq!(
+            req.headers.get("x-goog-api-key").map(String::as_str),
+            Some(api_key)
+        );
+        assert!(!req.headers.contains_key("authorization"));
+        let parsed_body: Value = serde_json::from_str(&req.body).expect("valid JSON request body");
+        assert_eq!(
+            parsed_body["systemInstruction"]["parts"][0]["text"],
+            "Stay concise."
+        );
+    }
+}
+
+#[tokio::test]
+async fn loopback_400_fails_fast_without_retry_and_never_leaks_api_key() {
+    let api_key = "AIzaSuperSecretNeverLeak999";
+    let (base_url, hits, server_task) = spawn_mock_server(vec![MockHttpResponse {
+        status_line: "400 Bad Request",
+        headers: vec![("Content-Type", "application/json")],
+        body: format!(
+            "{{\"error\":{{\"code\":400,\"status\":\"INVALID_ARGUMENT\",\"message\":\"bad request echoed {api_key}\"}}}}"
+        ),
+    }])
+    .await;
+
+    let client = GeminiClient::new(GeminiAuth::api_key_with_base_url(api_key, base_url))
+        .expect("build client")
+        .with_retry_policy(RetryPolicy::no_delay(3));
+
+    let err = match client.stream_turn(sample_model_request()).await {
+        Ok(_) => panic!("400 Bad Request must fail immediately"),
+        Err(err) => err,
+    };
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "400 must fail fast on the first attempt without retrying"
+    );
+
+    match err {
+        CoreError::Model(msg) => {
+            assert!(msg.contains("400"));
+            assert!(msg.contains("INVALID_ARGUMENT"));
+            assert!(
+                !msg.contains(api_key),
+                "API key must be redacted from error message: {msg}"
+            );
+            assert!(msg.contains("[REDACTED]"));
+        }
+        other => panic!("expected CoreError::Model, got {other:?}"),
+    }
+
+    let captured = server_task.await.expect("join server");
+    assert_eq!(captured.len(), 1);
+}
+
+#[tokio::test]
+async fn loopback_vertex_ai_sends_bearer_header_and_vertex_endpoint_path() {
+    let bearer_token = "ya29.vertex-secret-bearer-token";
+    let sse_body = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"id\":\"v-call-1\",\"name\":\"bash\",\"args\":{\"command\":\"pwd\"}},\"thoughtSignature\":\"sig-vertex-1==\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":20,\"cachedContentTokenCount\":5,\"thoughtsTokenCount\":7,\"candidatesTokenCount\":3,\"totalTokenCount\":30}}\r\n\r\n".to_owned();
+
+    let (base_url, hits, server_task) = spawn_mock_server(vec![MockHttpResponse {
+        status_line: "200 OK",
+        headers: vec![("Content-Type", "text/event-stream")],
+        body: sse_body,
+    }])
+    .await;
+
+    let auth = GeminiAuth::vertex_ai(
+        "proj-epsilon",
+        "us-central1",
+        Arc::new(StaticTokenProvider::new(bearer_token)),
+    );
+    let client = GeminiClient::new(auth)
+        .expect("build vertex client")
+        .with_base_url_override(base_url)
+        .with_retry_policy(RetryPolicy::no_retries());
+
+    let stream = client
+        .stream_turn(sample_model_request())
+        .await
+        .expect("vertex stream_turn");
+    let events: Vec<ModelStreamEvent> = stream
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .map(|r| r.expect("ok event"))
+        .collect();
+
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert_eq!(events.len(), 3);
+    assert_eq!(
+        events[0],
+        ModelStreamEvent::ToolCall(ToolCall {
+            id: "v-call-1".to_owned(),
+            tool: CoreTool::Bash,
+            arguments: json!({ "command": "pwd" }),
+            thought_signature: Some("sig-vertex-1==".to_owned()),
+        })
+    );
+
+    let captured = server_task.await.expect("join server");
+    assert_eq!(captured.len(), 1);
+    assert_eq!(
+        captured[0].request_line,
+        "POST /v1/projects/proj-epsilon/locations/us-central1/publishers/google/models/gemini-2.5-pro:streamGenerateContent?alt=sse HTTP/1.1"
+    );
+    assert_eq!(
+        captured[0].headers.get("authorization").map(String::as_str),
+        Some("Bearer ya29.vertex-secret-bearer-token")
+    );
+    assert!(!captured[0].headers.contains_key("x-goog-api-key"));
+}
+
+#[tokio::test]
+async fn loopback_401_vertex_fails_fast_and_redacts_bearer_token() {
+    let bearer_token = "ya29.secret-bearer-never-leak";
+    let (base_url, hits, server_task) = spawn_mock_server(vec![MockHttpResponse {
+        status_line: "401 Unauthorized",
+        headers: vec![("Content-Type", "application/json")],
+        body: format!(
+            "{{\"error\":{{\"code\":401,\"status\":\"UNAUTHENTICATED\",\"message\":\"invalid token {bearer_token}\"}}}}"
+        ),
+    }])
+    .await;
+
+    let auth = GeminiAuth::vertex_ai(
+        "proj-epsilon",
+        "us-central1",
+        Arc::new(StaticTokenProvider::new(bearer_token)),
+    );
+    let client = GeminiClient::new(auth)
+        .expect("build vertex client")
+        .with_base_url_override(base_url)
+        .with_retry_policy(RetryPolicy::no_delay(3));
+
+    let err = match client.stream_turn(sample_model_request()).await {
+        Ok(_) => panic!("401 Unauthorized must fail immediately"),
+        Err(err) => err,
+    };
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    match err {
+        CoreError::Model(msg) => {
+            assert!(msg.contains("401"));
+            assert!(msg.contains("UNAUTHENTICATED"));
+            assert!(!msg.contains(bearer_token));
+            assert!(msg.contains("[REDACTED]"));
+        }
+        other => panic!("expected CoreError::Model, got {other:?}"),
+    }
+    let _ = server_task.await;
+}
+
+#[tokio::test]
+async fn loopback_429_exhausts_retries_and_returns_rate_limit_error() {
+    let (base_url, hits, server_task) = spawn_mock_server(vec![
+        MockHttpResponse {
+            status_line: "429 Too Many Requests",
+            headers: vec![("Content-Type", "application/json"), ("Retry-After", "0")],
+            body: "{\"error\":{\"code\":429,\"status\":\"RESOURCE_EXHAUSTED\",\"message\":\"limit 1\"}}".to_owned(),
+        },
+        MockHttpResponse {
+            status_line: "429 Too Many Requests",
+            headers: vec![("Content-Type", "application/json"), ("Retry-After", "0")],
+            body: "{\"error\":{\"code\":429,\"status\":\"RESOURCE_EXHAUSTED\",\"message\":\"limit 2\"}}".to_owned(),
+        },
+        MockHttpResponse {
+            status_line: "429 Too Many Requests",
+            headers: vec![("Content-Type", "application/json"), ("Retry-After", "0")],
+            body: "{\"error\":{\"code\":429,\"status\":\"RESOURCE_EXHAUSTED\",\"message\":\"limit 3\"}}".to_owned(),
+        },
+    ])
+    .await;
+
+    let client = GeminiClient::new(GeminiAuth::api_key_with_base_url("test-key", base_url))
+        .expect("build client")
+        .with_retry_policy(RetryPolicy::no_delay(2));
+
+    let err = match client.stream_turn(sample_model_request()).await {
+        Ok(_) => panic!("exhausted 429 retries must fail"),
+        Err(err) => err,
+    };
+    assert_eq!(hits.load(Ordering::SeqCst), 3);
+    assert!(matches!(
+        err,
+        CoreError::Model(ref msg) if msg.contains("429") && msg.contains("limit 3")
+    ));
+    let _ = server_task.await;
+}
+
+#[test]
+fn golden_trailing_signature_only_part_and_multi_turn_roundtrip() {
+    let raw = concat!(
+        "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Answer.\"}]}}]}\n\n",
+        "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"\",\"thoughtSignature\":\"sig-trailing-only==\"}]},\"finishReason\":\"STOP\"}]}\n\n"
+    );
+    let events = run_sse_fixture_with_splits(raw.as_bytes(), &[3]);
+    assert_eq!(
+        events,
+        vec![
+            ModelStreamEvent::TextDelta {
+                text: "Answer.".to_owned(),
+                thought_signature: None,
+            },
+            ModelStreamEvent::TextDelta {
+                text: String::new(),
+                thought_signature: Some("sig-trailing-only==".to_owned()),
+            },
+            ModelStreamEvent::Done {
+                usage: None,
+                finish_reason: Some("STOP".to_owned()),
+            },
+        ]
+    );
+
+    // Round-trip those events back into a subsequent ModelRequest and verify verbatim preservation.
+    let model_parts: Vec<ModelPart> = events
+        .into_iter()
+        .filter_map(|ev| match ev {
+            ModelStreamEvent::TextDelta {
+                text,
+                thought_signature,
+            } => Some(ModelPart::Text {
+                text,
+                thought_signature,
+            }),
+            ModelStreamEvent::ThoughtDelta {
+                text,
+                thought_signature,
+            } => Some(ModelPart::Thought {
+                text,
+                thought_signature,
+            }),
+            ModelStreamEvent::ToolCall(call) => Some(ModelPart::FunctionCall(call)),
+            _ => None,
+        })
+        .collect();
+
+    let next_req = ModelRequest {
+        model: ModelConfig::new("gemini-2.5-pro"),
+        system_instruction: None,
+        contents: vec![ModelMessage {
+            role: ModelMessageRole::Model,
+            parts: model_parts,
+        }],
+        tools: ToolRegistry::tool_definitions(),
+    };
+    let wire = GenerateContentRequest::from_model_request(&next_req).expect("build next request");
+    let json_val: Value = serde_json::to_value(&wire).expect("to_value");
+    assert_eq!(
+        json_val["contents"][0]["parts"][1],
+        json!({ "text": "", "thoughtSignature": "sig-trailing-only==" })
+    );
+}
+
+#[tokio::test]
+async fn loopback_corrupt_midstream_sse_fails_closed() {
+    let sse_body = concat!(
+        "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"partial\"}]}}]}\r\n\r\n",
+        "data: {broken-json\r\n\r\n"
+    )
+    .to_owned();
+
+    let (base_url, _hits, server_task) = spawn_mock_server(vec![MockHttpResponse {
+        status_line: "200 OK",
+        headers: vec![("Content-Type", "text/event-stream")],
+        body: sse_body,
+    }])
+    .await;
+
+    let client = GeminiClient::new(GeminiAuth::api_key_with_base_url("test-key", base_url))
+        .expect("build client")
+        .with_retry_policy(RetryPolicy::no_retries());
+
+    let stream = client
+        .stream_turn(sample_model_request())
+        .await
+        .expect("stream starts");
+    let results: Vec<_> = stream.collect().await;
+    assert_eq!(results.len(), 2);
+    assert_eq!(
+        results[0].as_ref().expect("first delta"),
+        &ModelStreamEvent::TextDelta {
+            text: "partial".to_owned(),
+            thought_signature: None,
+        }
+    );
+    assert!(matches!(
+        results[1],
+        Err(CoreError::Model(ref msg)) if msg.contains("corrupt JSON")
+    ));
+
+    let _ = server_task.await;
+}
+
+// ---------------------------------------------------------------------------
+// 5. FunctionCall ID Uniqueness, Wire Omission, and Security Hardening Tests
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn loopback_multi_turn_omitted_function_call_ids_are_distinct_and_omitted_on_wire_pr07() {
+    let turn1_sse = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"bash\",\"args\":{\"command\":\"echo one\"}},\"thoughtSignature\":\"sig-turn-1==\"}]},\"finishReason\":\"STOP\"}]}\r\n\r\n".to_owned();
+    let turn2_sse = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"view_image\",\"args\":{\"path\":\"out.png\"}},\"thoughtSignature\":\"sig-turn-2==\"}]},\"finishReason\":\"STOP\"}]}\r\n\r\n".to_owned();
+    let turn3_sse = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"All done.\"}]},\"finishReason\":\"STOP\"}]}\r\n\r\n".to_owned();
+
+    let (base_url, hits, server_task) = spawn_mock_server(vec![
+        MockHttpResponse {
+            status_line: "200 OK",
+            headers: vec![("Content-Type", "text/event-stream")],
+            body: turn1_sse,
+        },
+        MockHttpResponse {
+            status_line: "200 OK",
+            headers: vec![("Content-Type", "text/event-stream")],
+            body: turn2_sse,
+        },
+        MockHttpResponse {
+            status_line: "200 OK",
+            headers: vec![("Content-Type", "text/event-stream")],
+            body: turn3_sse,
+        },
+    ])
+    .await;
+
+    let client = GeminiClient::new(GeminiAuth::api_key_with_base_url("test-key", base_url))
+        .expect("build client")
+        .with_retry_policy(RetryPolicy::no_retries());
+
+    // Turn 1: initial user prompt, Gemini omits functionCall.id.
+    let mut contents = vec![ModelMessage {
+        role: ModelMessageRole::User,
+        parts: vec![ModelPart::Text {
+            text: "Run step 1 and step 2.".to_owned(),
+            thought_signature: None,
+        }],
+    }];
+    let turn1_events: Vec<ModelStreamEvent> = client
+        .stream_turn(ModelRequest {
+            model: ModelConfig::new("gemini-2.5-pro"),
+            system_instruction: None,
+            contents: contents.clone(),
+            tools: ToolRegistry::tool_definitions(),
+        })
+        .await
+        .expect("turn 1 stream")
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .map(|res| res.expect("turn 1 event"))
+        .collect();
+
+    let turn1_call = match &turn1_events[0] {
+        ModelStreamEvent::ToolCall(call) => call.clone(),
+        other => panic!("expected ToolCall in turn 1, got {other:?}"),
+    };
+    assert_eq!(turn1_call.id, format!("{SYNTHETIC_CALL_ID_PREFIX}0"));
+    assert_eq!(turn1_call.tool, CoreTool::Bash);
+
+    // Append Turn 1 functionCall + functionResponse and execute Turn 2.
+    contents.push(ModelMessage {
+        role: ModelMessageRole::Model,
+        parts: vec![ModelPart::FunctionCall(turn1_call.clone())],
+    });
+    contents.push(ModelMessage {
+        role: ModelMessageRole::Tool,
+        parts: vec![ModelPart::FunctionResponse(ToolResult {
+            call_id: turn1_call.id.clone(),
+            tool: CoreTool::Bash,
+            output: "one\n".to_owned(),
+            is_error: false,
+            skipped: false,
+            exit_code: Some(0),
+            spilled_log_path: None,
+            task_id: None,
+            image: None,
+        })],
+    });
+
+    let turn2_events: Vec<ModelStreamEvent> = client
+        .stream_turn(ModelRequest {
+            model: ModelConfig::new("gemini-2.5-pro"),
+            system_instruction: None,
+            contents: contents.clone(),
+            tools: ToolRegistry::tool_definitions(),
+        })
+        .await
+        .expect("turn 2 stream")
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .map(|res| res.expect("turn 2 event"))
+        .collect();
+
+    let turn2_call = match &turn2_events[0] {
+        ModelStreamEvent::ToolCall(call) => call.clone(),
+        other => panic!("expected ToolCall in turn 2, got {other:?}"),
+    };
+    assert_eq!(turn2_call.id, format!("{SYNTHETIC_CALL_ID_PREFIX}1"));
+    assert_ne!(
+        turn1_call.id, turn2_call.id,
+        "multi-turn synthetic functionCall IDs must never collide"
+    );
+
+    // Append Turn 2 functionCall + functionResponse and execute Turn 3.
+    contents.push(ModelMessage {
+        role: ModelMessageRole::Model,
+        parts: vec![ModelPart::FunctionCall(turn2_call.clone())],
+    });
+    contents.push(ModelMessage {
+        role: ModelMessageRole::Tool,
+        parts: vec![ModelPart::FunctionResponse(ToolResult {
+            call_id: turn2_call.id.clone(),
+            tool: CoreTool::ViewImage,
+            output: "loaded".to_owned(),
+            is_error: false,
+            skipped: false,
+            exit_code: None,
+            spilled_log_path: None,
+            task_id: None,
+            image: None,
+        })],
+    });
+
+    let turn3_events: Vec<ModelStreamEvent> = client
+        .stream_turn(ModelRequest {
+            model: ModelConfig::new("gemini-2.5-pro"),
+            system_instruction: None,
+            contents,
+            tools: ToolRegistry::tool_definitions(),
+        })
+        .await
+        .expect("turn 3 stream")
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .map(|res| res.expect("turn 3 event"))
+        .collect();
+    assert_eq!(
+        turn3_events[0],
+        ModelStreamEvent::TextDelta {
+            text: "All done.".to_owned(),
+            thought_signature: None,
+        }
+    );
+
+    assert_eq!(hits.load(Ordering::SeqCst), 3);
+    let captured = server_task.await.expect("join mock server");
+    assert_eq!(captured.len(), 3);
+
+    // Verify Turn 2 and Turn 3 wire JSON NEVER emit a fabricated "id" field.
+    let turn2_wire: Value = serde_json::from_str(&captured[1].body).expect("turn 2 wire json");
+    assert!(
+        turn2_wire["contents"][1]["parts"][0]["functionCall"]
+            .get("id")
+            .is_none(),
+        "Turn 2 must omit synthetic functionCall.id on wire: {turn2_wire}"
+    );
+    assert!(
+        turn2_wire["contents"][2]["parts"][0]["functionResponse"]
+            .get("id")
+            .is_none(),
+        "Turn 2 must omit synthetic functionResponse.id on wire: {turn2_wire}"
+    );
+    assert_eq!(
+        turn2_wire["contents"][1]["parts"][0]["thoughtSignature"],
+        json!("sig-turn-1==")
+    );
+
+    let turn3_wire: Value = serde_json::from_str(&captured[2].body).expect("turn 3 wire json");
+    for idx in [1usize, 3usize] {
+        assert!(
+            turn3_wire["contents"][idx]["parts"][0]["functionCall"]
+                .get("id")
+                .is_none(),
+            "Turn 3 must omit synthetic functionCall.id at contents[{idx}]: {turn3_wire}"
+        );
+    }
+    for idx in [2usize, 4usize] {
+        assert!(
+            turn3_wire["contents"][idx]["parts"][0]["functionResponse"]
+                .get("id")
+                .is_none(),
+            "Turn 3 must omit synthetic functionResponse.id at contents[{idx}]: {turn3_wire}"
+        );
+    }
+}
+
+#[test]
+fn same_turn_mixed_explicit_and_omitted_function_call_ids_never_collide_and_roundtrip_pr07() {
+    // Case A: explicit "__epsilon_synth_call_0" followed by omitted ID in same turn.
+    let chunk_a = parse_sse_json_chunk(
+        r#"{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"id":"__epsilon_synth_call_0","name":"bash","args":{"command":"a"}}},{"functionCall":{"name":"view_image","args":{"path":"b.png"}}}]}}]}"#,
+        "",
+    )
+    .expect("parse chunk_a");
+    let mut converter_a = StreamChunkConverter::new();
+    let events_a = converter_a.push_chunk(chunk_a).expect("convert chunk_a");
+    let ids_a: Vec<&str> = events_a
+        .iter()
+        .map(|ev| match ev {
+            ModelStreamEvent::ToolCall(call) => call.id.as_str(),
+            other => panic!("expected ToolCall, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        ids_a,
+        vec![
+            format!("{SYNTHETIC_CALL_ID_PREFIX}0"),
+            format!("{SYNTHETIC_CALL_ID_PREFIX}1"),
+        ]
+    );
+
+    // Case B: omitted ID followed by explicit "__epsilon_synth_call_0" in the same chunk.
+    let chunk_b = parse_sse_json_chunk(
+        r#"{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"bash","args":{"command":"a"}}},{"functionCall":{"id":"__epsilon_synth_call_0","name":"view_image","args":{"path":"b.png"}}}]}}]}"#,
+        "",
+    )
+    .expect("parse chunk_b");
+    let mut converter_b = StreamChunkConverter::new();
+    let events_b = converter_b.push_chunk(chunk_b).expect("convert chunk_b");
+    let ids_b: Vec<&str> = events_b
+        .iter()
+        .map(|ev| match ev {
+            ModelStreamEvent::ToolCall(call) => call.id.as_str(),
+            other => panic!("expected ToolCall, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        ids_b,
+        vec![
+            format!("{SYNTHETIC_CALL_ID_PREFIX}1"),
+            format!("{SYNTHETIC_CALL_ID_PREFIX}0"),
+        ]
+    );
+
+    // Case C: mixed explicit Gemini ID + omitted ID round-trip on the wire.
+    let chunk_c = parse_sse_json_chunk(
+        r#"{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"id":"fc-gemini-42","name":"bash","args":{"command":"ls"}},"thoughtSignature":"sig-explicit=="},{"functionCall":{"name":"view_image","args":{"path":"ui.png"}}}]}}]}"#,
+        "",
+    )
+    .expect("parse chunk_c");
+    let mut converter_c = StreamChunkConverter::new();
+    let events_c = converter_c.push_chunk(chunk_c).expect("convert chunk_c");
+    let calls_c: Vec<ToolCall> = events_c
+        .into_iter()
+        .map(|ev| match ev {
+            ModelStreamEvent::ToolCall(call) => call,
+            other => panic!("expected ToolCall, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(calls_c[0].id, "fc-gemini-42");
+    assert_eq!(calls_c[1].id, format!("{SYNTHETIC_CALL_ID_PREFIX}0"));
+
+    // Serialize back into a follow-up request: explicit ID round-trips verbatim; synthetic is omitted.
+    let followup_req = ModelRequest {
+        model: ModelConfig::new("gemini-2.5-pro"),
+        system_instruction: None,
+        contents: vec![
+            ModelMessage {
+                role: ModelMessageRole::Model,
+                parts: calls_c
+                    .iter()
+                    .cloned()
+                    .map(ModelPart::FunctionCall)
+                    .collect(),
+            },
+            ModelMessage {
+                role: ModelMessageRole::Tool,
+                parts: vec![
+                    ModelPart::FunctionResponse(ToolResult {
+                        call_id: calls_c[0].id.clone(),
+                        tool: CoreTool::Bash,
+                        output: "ok".to_owned(),
+                        is_error: false,
+                        skipped: false,
+                        exit_code: Some(0),
+                        spilled_log_path: None,
+                        task_id: None,
+                        image: None,
+                    }),
+                    ModelPart::FunctionResponse(ToolResult {
+                        call_id: calls_c[1].id.clone(),
+                        tool: CoreTool::ViewImage,
+                        output: "ok".to_owned(),
+                        is_error: false,
+                        skipped: false,
+                        exit_code: None,
+                        spilled_log_path: None,
+                        task_id: None,
+                        image: None,
+                    }),
+                ],
+            },
+        ],
+        tools: ToolRegistry::tool_definitions(),
+    };
+
+    let wire = GenerateContentRequest::from_model_request(&followup_req).expect("serialize wire");
+    let wire_json: Value = serde_json::to_value(&wire).expect("to_value");
+    assert_eq!(
+        wire_json["contents"][0]["parts"][0]["functionCall"]["id"],
+        json!("fc-gemini-42")
+    );
+    assert!(
+        wire_json["contents"][0]["parts"][1]["functionCall"]
+            .get("id")
+            .is_none(),
+        "synthetic functionCall.id must be omitted on wire"
+    );
+    assert_eq!(
+        wire_json["contents"][1]["parts"][0]["functionResponse"]["id"],
+        json!("fc-gemini-42")
+    );
+    assert!(
+        wire_json["contents"][1]["parts"][1]["functionResponse"]
+            .get("id")
+            .is_none(),
+        "synthetic functionResponse.id must be omitted on wire"
+    );
+
+    // Seeding a subsequent converter with collect_request_call_ids skips already-used synthetic IDs.
+    let used = collect_request_call_ids(&followup_req);
+    assert!(used.contains("fc-gemini-42"));
+    assert!(used.contains(&format!("{SYNTHETIC_CALL_ID_PREFIX}0")));
+    let mut next_converter = StreamChunkConverter::with_used_call_ids(used);
+    let next_chunk = parse_sse_json_chunk(
+        r#"{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"bash","args":{"command":"pwd"}}}]}}]}"#,
+        "",
+    )
+    .expect("parse next_chunk");
+    let next_events = next_converter
+        .push_chunk(next_chunk)
+        .expect("convert next_chunk");
+    assert_eq!(
+        next_events,
+        vec![ModelStreamEvent::ToolCall(ToolCall {
+            id: format!("{SYNTHETIC_CALL_ID_PREFIX}1"),
+            tool: CoreTool::Bash,
+            arguments: json!({ "command": "pwd" }),
+            thought_signature: None,
+        })]
+    );
+}
+
+#[tokio::test]
+async fn loopback_3xx_redirect_is_not_followed_and_fails_closed() {
+    let (base_url, hits, server_task) = spawn_mock_server(vec![MockHttpResponse {
+        status_line: "302 Found",
+        headers: vec![("Location", "http://127.0.0.1:1/steal-headers")],
+        body: "redirecting".to_owned(),
+    }])
+    .await;
+
+    let client = GeminiClient::new(GeminiAuth::api_key_with_base_url("secret-key", base_url))
+        .expect("build client")
+        .with_retry_policy(RetryPolicy::no_retries());
+
+    let err = match client.stream_turn(sample_model_request()).await {
+        Ok(_) => panic!("302 redirect must fail closed without following"),
+        Err(err) => err,
+    };
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert!(matches!(err, CoreError::Model(ref msg) if msg.contains("302")));
+    let _ = server_task.await;
+}
+
+#[test]
+fn validate_base_url_redacts_trimmed_api_key() {
+    let auth = GeminiAuth::api_key_with_base_url("  secret-key-trim  ", "secret-key-trim://bad");
+    let err = auth
+        .stream_endpoint_url("gemini-2.5-pro", None)
+        .unwrap_err();
+    match err {
+        CoreError::Model(msg) => {
+            assert!(
+                !msg.contains("secret-key-trim"),
+                "trimmed API key must be redacted from base_url errors: {msg}"
+            );
+            assert!(msg.contains("[REDACTED]"));
+        }
+        other => panic!("expected CoreError::Model, got {other:?}"),
+    }
+}
