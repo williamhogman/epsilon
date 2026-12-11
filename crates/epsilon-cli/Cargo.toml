@@ -1,0 +1,19 @@
+[package]
+name = "epsilon-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "epsilon"
+path = "src/main.rs"
+
+[dependencies]
+clap = { workspace = true }
+epsilon-core = { workspace = true }
+epsilon-daemon = { workspace = true }
+epsilon-proto = { workspace = true }
+epsilon-tui = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
