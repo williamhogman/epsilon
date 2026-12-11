@@ -1,0 +1,392 @@
+//! Streaming Gemini `ModelClient` implementation with retry/backoff and error classification (ADR 0009, PR-07, PR-08).
+
+use std::collections::VecDeque;
+use std::pin::Pin;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use epsilon_core::{
+    CoreError, CoreResult, ModelClient, ModelEventStream, ModelRequest, ModelStreamEvent,
+};
+use futures::{Stream, StreamExt, stream};
+use reqwest::StatusCode;
+use reqwest::header::{ACCEPT, CONTENT_TYPE, RETRY_AFTER};
+use tracing::{debug, warn};
+
+use crate::auth::{GeminiAuth, redact_secret};
+use crate::sse::{SseFrame, SseParser};
+use crate::wire::{
+    GenerateContentRequest, StreamChunkConverter, WireApiErrorEnvelope, parse_sse_json_chunk,
+};
+
+/// Maximum number of bytes read from an HTTP error body for diagnostic reporting.
+const MAX_ERROR_BODY_BYTES: usize = 4096;
+
+/// Configurable retry policy for transient Gemini HTTP and transport errors (proposed operational defaults).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetryPolicy {
+    /// Maximum number of retry attempts after the initial attempt (0 disables retries).
+    pub max_retries: usize,
+    /// Delay before the first retry attempt (doubled on each subsequent attempt).
+    pub initial_backoff: Duration,
+    /// Upper bound on computed backoff (and `Retry-After` sleep duration).
+    pub max_backoff: Duration,
+    /// Whether to honor numeric `Retry-After` response headers when present.
+    pub respect_retry_after: bool,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_retries: 3,
+            initial_backoff: Duration::from_millis(500),
+            max_backoff: Duration::from_secs(16),
+            respect_retry_after: true,
+        }
+    }
+}
+
+impl RetryPolicy {
+    /// Zero-delay retry policy for fast deterministic unit tests.
+    pub fn no_delay(max_retries: usize) -> Self {
+        Self {
+            max_retries,
+            initial_backoff: Duration::ZERO,
+            max_backoff: Duration::ZERO,
+            respect_retry_after: false,
+        }
+    }
+
+    /// Disable all retries (fail immediately on the first error).
+    pub fn no_retries() -> Self {
+        Self::no_delay(0)
+    }
+
+    /// Compute the sleep duration before retry `attempt` (0-indexed: 0 = first retry).
+    pub fn delay_for_attempt(&self, attempt: usize, retry_after: Option<Duration>) -> Duration {
+        if self.respect_retry_after
+            && let Some(server_delay) = retry_after
+        {
+            return if self.max_backoff.is_zero() {
+                Duration::ZERO
+            } else {
+                server_delay.min(self.max_backoff)
+            };
+        }
+        let shift = u32::try_from(attempt).unwrap_or(31).min(31);
+        let multiplier = 1u32.checked_shl(shift).unwrap_or(u32::MAX);
+        let exponential = self.initial_backoff.saturating_mul(multiplier);
+        if self.max_backoff.is_zero() {
+            Duration::ZERO
+        } else {
+            exponential.min(self.max_backoff)
+        }
+    }
+}
+
+/// Returns `true` for retryable HTTP status codes (`429`, `500`, `502`, `503`, `504`).
+pub fn is_retryable_status(status: StatusCode) -> bool {
+    matches!(status.as_u16(), 429 | 500 | 502 | 503 | 504)
+}
+
+/// Parse an integer-seconds `Retry-After` header value cleanly.
+pub fn parse_retry_after(header_value: &str) -> Option<Duration> {
+    header_value
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .map(Duration::from_secs)
+}
+
+/// Native direct Gemini REST/SSE client implementing `epsilon_core::ModelClient` (ADR 0009).
+#[derive(Debug, Clone)]
+pub struct GeminiClient {
+    auth: GeminiAuth,
+    http: reqwest::Client,
+    retry_policy: RetryPolicy,
+    base_url_override: Option<String>,
+}
+
+impl GeminiClient {
+    /// Construct a new `GeminiClient` using `reqwest` with `rustls` TLS.
+    pub fn new(auth: GeminiAuth) -> CoreResult<Self> {
+        let http = reqwest::Client::builder()
+            .use_rustls_tls()
+            .build()
+            .map_err(|err| CoreError::Model(format!("failed to initialize HTTP client: {err}")))?;
+        Ok(Self {
+            auth,
+            http,
+            retry_policy: RetryPolicy::default(),
+            base_url_override: None,
+        })
+    }
+
+    /// Construct a `GeminiClient` from environment variables (`GEMINI_API_KEY` or Vertex AI env vars).
+    pub fn from_env() -> CoreResult<Self> {
+        Self::new(GeminiAuth::from_env()?)
+    }
+
+    /// Construct a `GeminiClient` with an explicit preconfigured `reqwest::Client`.
+    pub fn with_http_client(auth: GeminiAuth, http: reqwest::Client) -> Self {
+        Self {
+            auth,
+            http,
+            retry_policy: RetryPolicy::default(),
+            base_url_override: None,
+        }
+    }
+
+    /// Override the retry/backoff policy.
+    pub fn with_retry_policy(mut self, retry_policy: RetryPolicy) -> Self {
+        self.retry_policy = retry_policy;
+        self
+    }
+
+    /// Override the base URL for all requests (including Vertex AI against local mock servers).
+    pub fn with_base_url_override(mut self, base_url: impl Into<String>) -> Self {
+        self.base_url_override = Some(base_url.into());
+        self
+    }
+
+    /// Access the configured authentication mode (secrets redacted in `Debug`).
+    pub fn auth(&self) -> &GeminiAuth {
+        &self.auth
+    }
+
+    /// Access the configured retry policy.
+    pub fn retry_policy(&self) -> &RetryPolicy {
+        &self.retry_policy
+    }
+}
+
+#[async_trait]
+impl ModelClient for GeminiClient {
+    async fn stream_turn(&self, req: ModelRequest) -> CoreResult<ModelEventStream> {
+        let wire_request = GenerateContentRequest::from_model_request(&req)?;
+        let endpoint = self
+            .auth
+            .stream_endpoint_url(&req.model.model, self.base_url_override.as_deref())?;
+        let payload = serde_json::to_vec(&wire_request).map_err(|err| {
+            CoreError::Model(format!("failed to serialize Gemini request body: {err}"))
+        })?;
+
+        for attempt in 0..=self.retry_policy.max_retries {
+            let auth_header = self.auth.resolve_header().await?;
+            debug!(
+                attempt,
+                model = %req.model.model,
+                endpoint = %endpoint,
+                "sending Gemini streamGenerateContent request"
+            );
+
+            let response = match self
+                .http
+                .post(endpoint.clone())
+                .header(ACCEPT, "text/event-stream")
+                .header(CONTENT_TYPE, "application/json")
+                .header(auth_header.header_name, &auth_header.header_value)
+                .body(payload.clone())
+                .send()
+                .await
+            {
+                Ok(resp) => resp,
+                Err(err) => {
+                    let retryable = err.is_connect() || err.is_timeout();
+                    let safe_err = redact_secret(&err.to_string(), &auth_header.secret_to_redact);
+                    if retryable && attempt < self.retry_policy.max_retries {
+                        let delay = self.retry_policy.delay_for_attempt(attempt, None);
+                        warn!(
+                            attempt,
+                            delay_ms = delay.as_millis() as u64,
+                            error = %safe_err,
+                            "retryable Gemini transport error"
+                        );
+                        if !delay.is_zero() {
+                            tokio::time::sleep(delay).await;
+                        }
+                        continue;
+                    }
+                    return Err(CoreError::Model(format!(
+                        "Gemini transport error: {safe_err}"
+                    )));
+                }
+            };
+
+            let status = response.status();
+            if status.is_success() {
+                return Ok(build_event_stream(response, auth_header.secret_to_redact));
+            }
+
+            let retry_after = response
+                .headers()
+                .get(RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_retry_after);
+            let error_summary =
+                read_sanitized_error_body(response, &auth_header.secret_to_redact).await;
+
+            let retryable = is_retryable_status(status);
+            if retryable && attempt < self.retry_policy.max_retries {
+                let delay = self.retry_policy.delay_for_attempt(attempt, retry_after);
+                warn!(
+                    attempt,
+                    status = status.as_u16(),
+                    delay_ms = delay.as_millis() as u64,
+                    "retryable Gemini HTTP error"
+                );
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                continue;
+            }
+
+            return Err(CoreError::Model(classify_http_error(
+                status,
+                &error_summary,
+            )));
+        }
+
+        Err(CoreError::Model(
+            "Gemini request exhausted retry attempts".to_owned(),
+        ))
+    }
+}
+
+async fn read_sanitized_error_body(response: reqwest::Response, secret: &str) -> String {
+    let mut collected = Vec::new();
+    let mut body = response.bytes_stream();
+    while let Some(chunk_res) = body.next().await {
+        match chunk_res {
+            Ok(chunk) => {
+                let remaining = MAX_ERROR_BODY_BYTES.saturating_sub(collected.len());
+                if remaining == 0 {
+                    break;
+                }
+                let take = chunk.len().min(remaining);
+                collected.extend_from_slice(&chunk[..take]);
+            }
+            Err(_) => break,
+        }
+    }
+
+    let raw = String::from_utf8_lossy(&collected);
+    let summary = serde_json::from_str::<WireApiErrorEnvelope>(&raw)
+        .map(|env| env.error.format_summary())
+        .unwrap_or_else(|_| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                "empty response body".to_owned()
+            } else {
+                trimmed.to_owned()
+            }
+        });
+    redact_secret(&summary, secret)
+}
+
+fn classify_http_error(status: StatusCode, summary: &str) -> String {
+    let kind = match status.as_u16() {
+        400 => "bad request",
+        401 => "unauthorized",
+        403 => "forbidden",
+        404 => "not found",
+        429 => "rate limited",
+        500..=599 => "server error",
+        _ => "HTTP error",
+    };
+    format!("Gemini API {kind} (HTTP {}): {summary}", status.as_u16())
+}
+
+struct SseStreamState {
+    bytes_stream: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
+    parser: SseParser,
+    converter: StreamChunkConverter,
+    pending: VecDeque<CoreResult<ModelStreamEvent>>,
+    finished: bool,
+    secret_to_redact: String,
+}
+
+impl SseStreamState {
+    fn ingest_frames(&mut self, frames: Vec<SseFrame>) {
+        for frame in frames {
+            match frame {
+                SseFrame::Done => {
+                    self.pending.push_back(self.converter.finish());
+                    self.finished = true;
+                    break;
+                }
+                SseFrame::Event { data, .. } => {
+                    match parse_sse_json_chunk(&data, &self.secret_to_redact)
+                        .and_then(|chunk| self.converter.push_chunk(chunk))
+                    {
+                        Ok(events) => {
+                            self.pending.extend(events.into_iter().map(Ok));
+                        }
+                        Err(err) => {
+                            self.pending.push_back(Err(err));
+                            self.finished = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn build_event_stream(response: reqwest::Response, secret_to_redact: String) -> ModelEventStream {
+    let state = SseStreamState {
+        bytes_stream: Box::pin(response.bytes_stream()),
+        parser: SseParser::new(),
+        converter: StreamChunkConverter::new(),
+        pending: VecDeque::new(),
+        finished: false,
+        secret_to_redact,
+    };
+
+    Box::pin(stream::unfold(state, |mut state| async move {
+        loop {
+            if let Some(item) = state.pending.pop_front() {
+                if item.is_err() {
+                    state.finished = true;
+                }
+                return Some((item, state));
+            }
+            if state.finished {
+                return None;
+            }
+
+            match state.bytes_stream.next().await {
+                Some(Ok(chunk)) => match state.parser.push_bytes(&chunk) {
+                    Ok(frames) => state.ingest_frames(frames),
+                    Err(err) => {
+                        state.finished = true;
+                        return Some((Err(err), state));
+                    }
+                },
+                Some(Err(err)) => {
+                    state.finished = true;
+                    let safe = redact_secret(&err.to_string(), &state.secret_to_redact);
+                    return Some((
+                        Err(CoreError::Model(format!("Gemini SSE stream error: {safe}"))),
+                        state,
+                    ));
+                }
+                None => {
+                    match state.parser.finish() {
+                        Ok(frames) => state.ingest_frames(frames),
+                        Err(err) => {
+                            state.finished = true;
+                            return Some((Err(err), state));
+                        }
+                    }
+                    if !state.finished {
+                        state.pending.push_back(state.converter.finish());
+                        state.finished = true;
+                    }
+                }
+            }
+        }
+    }))
+}

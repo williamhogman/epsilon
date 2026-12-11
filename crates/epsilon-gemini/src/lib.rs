@@ -1,36 +1,21 @@
-//! Native Gemini REST/SSE client implementing `epsilon_core::ModelClient` (ADR 0009).
+//! Native direct Gemini REST/SSE client implementing `epsilon_core::ModelClient` (ADR 0009, PR-07).
 
-use async_trait::async_trait;
-use epsilon_core::{CoreError, CoreResult, ModelClient, ModelEventStream, ModelRequest};
+pub mod auth;
+pub mod client;
+pub mod sse;
+pub mod wire;
 
-/// Authentication mode for the native Gemini client (ADR 0009).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum GeminiAuth {
-    ApiKey(String),
-    VertexAdc { project: String, location: String },
-}
-
-/// Native Gemini REST/SSE client stub (full implementation lands in Phase C).
-#[derive(Debug, Clone)]
-pub struct GeminiClient {
-    pub auth: GeminiAuth,
-    pub base_url: String,
-}
-
-impl GeminiClient {
-    pub fn new(auth: GeminiAuth, base_url: impl Into<String>) -> Self {
-        Self {
-            auth,
-            base_url: base_url.into(),
-        }
-    }
-}
-
-#[async_trait]
-impl ModelClient for GeminiClient {
-    async fn stream_turn(&self, _req: ModelRequest) -> CoreResult<ModelEventStream> {
-        Err(CoreError::Model(
-            "epsilon-gemini client streaming is not yet implemented".to_owned(),
-        ))
-    }
-}
+pub use auth::{
+    API_KEY_HEADER, DEFAULT_AI_STUDIO_BASE_URL, ENV_GEMINI_API_BASE_URL, ENV_GEMINI_API_KEY,
+    ENV_GOOGLE_CLOUD_LOCATION, ENV_GOOGLE_CLOUD_PROJECT, ENV_GOOGLE_OAUTH_ACCESS_TOKEN,
+    GcloudAdcTokenProvider, GeminiAuth, StaticTokenProvider, TokenProvider,
+};
+pub use client::{GeminiClient, RetryPolicy, is_retryable_status, parse_retry_after};
+pub use sse::{SseFrame, SseParser};
+pub use wire::{
+    EmptyObject, GenerateContentRequest, GenerateContentResponse, GenerationConfig,
+    StreamChunkConverter, ThinkingConfig, WireApiError, WireApiErrorEnvelope, WireBlob,
+    WireCandidate, WireContent, WireFileData, WireFunctionCall, WireFunctionDeclaration,
+    WireFunctionResponse, WirePart, WirePromptFeedback, WireThinkingLevel, WireTool,
+    WireUsageMetadata, parse_sse_json_chunk,
+};
