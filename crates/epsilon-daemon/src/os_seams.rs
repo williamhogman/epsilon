@@ -1,0 +1,1029 @@
+//! Real OS implementations of `epsilon_core` I/O seams (`Clock`, `RngSource`, `WorkspaceFs`,
+//! `ProcessRunner`, ADR 0003, PR-03).
+
+use std::collections::BTreeMap;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use epsilon_core::{
+    BashOutputEvent, BashRunRequest, BashRunResult, Clock, CoreError, CoreResult,
+    DEFAULT_BASH_TAIL_MAX_BYTES, ProcessRunner, RngSource, WorkspaceFs, truncate_tail_utf8,
+};
+use epsilon_proto::{SessionId, StreamChannel, TaskId, TaskInfo, TaskState};
+use futures::channel::mpsc::UnboundedSender;
+use tokio::fs::{self, File, OpenOptions};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::process::{Child, ChildStdin, Command};
+use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, watch};
+
+/// Proposed default foreground wait threshold before auto-backgrounding a `bash` command
+/// (north-star default is `"TBD, measure first"`).
+pub const DEFAULT_BASH_WAIT_MS: u64 = 30_000;
+
+/// Proposed default grace window between `SIGTERM` and `SIGKILL` when cancelling a process group
+/// (north-star default is `"TBD, measure first"`).
+pub const DEFAULT_KILL_GRACE_MS: u64 = 500;
+
+/// Wall-clock `Clock` implementation backed by `SystemTime::now()`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now_ms(&self) -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64
+    }
+}
+
+/// OS entropy `RngSource` implementation backed by `rand::random`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemRng;
+
+impl RngSource for SystemRng {
+    fn next_u64(&self) -> u64 {
+        rand::random::<u64>()
+    }
+}
+
+/// Real filesystem `WorkspaceFs` implementation using `tokio::fs`.
+///
+/// Ensures parent directories exist before writes, writes whole files atomically via
+/// temp-file + rename, and strictly flushes every `append_line` call.
+#[derive(Debug, Default)]
+pub struct OsWorkspaceFs {
+    tmp_counter: AtomicU64,
+    append_locks: StdMutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
+}
+
+impl OsWorkspaceFs {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn lock_for_path(&self, path: &str) -> Arc<AsyncMutex<()>> {
+        let mut map = self
+            .append_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Arc::clone(
+            map.entry(path.to_owned())
+                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+        )
+    }
+}
+
+fn map_fs_err(path: &str, err: std::io::Error) -> CoreError {
+    if err.kind() == ErrorKind::NotFound {
+        CoreError::NotFound(path.to_owned())
+    } else {
+        CoreError::Io(format!("{path}: {err}"))
+    }
+}
+
+async fn ensure_parent_dir(path: &Path) -> CoreResult<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).await.map_err(|err| {
+            CoreError::Io(format!("create_dir_all '{}': {err}", parent.display()))
+        })?;
+    }
+    Ok(())
+}
+
+#[async_trait]
+impl WorkspaceFs for OsWorkspaceFs {
+    async fn read_bytes(&self, path: &str) -> CoreResult<Vec<u8>> {
+        fs::read(path).await.map_err(|err| map_fs_err(path, err))
+    }
+
+    async fn read_to_string(&self, path: &str) -> CoreResult<String> {
+        fs::read_to_string(path)
+            .await
+            .map_err(|err| map_fs_err(path, err))
+    }
+
+    async fn write_bytes(&self, path: &str, data: &[u8]) -> CoreResult<()> {
+        let target = Path::new(path);
+        ensure_parent_dir(target).await?;
+
+        let parent = target.parent().unwrap_or_else(|| Path::new("."));
+        let file_name = target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file");
+        let seq = self.tmp_counter.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(".{file_name}.tmp-{}-{seq}", std::process::id()));
+
+        let write_result = async {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)
+                .await
+                .map_err(|err| {
+                    CoreError::Io(format!("open temp file '{}': {err}", tmp_path.display()))
+                })?;
+            file.write_all(data).await.map_err(|err| {
+                CoreError::Io(format!("write temp file '{}': {err}", tmp_path.display()))
+            })?;
+            file.flush().await.map_err(|err| {
+                CoreError::Io(format!("flush temp file '{}': {err}", tmp_path.display()))
+            })?;
+            drop(file);
+            fs::rename(&tmp_path, target).await.map_err(|err| {
+                CoreError::Io(format!(
+                    "rename '{}' -> '{}': {err}",
+                    tmp_path.display(),
+                    target.display()
+                ))
+            })?;
+            Ok(())
+        }
+        .await;
+
+        if write_result.is_err() {
+            let _ = fs::remove_file(&tmp_path).await;
+        }
+        write_result
+    }
+
+    async fn append_line(&self, path: &str, line: &str) -> CoreResult<()> {
+        if line.contains('\n') || line.contains('\r') {
+            return Err(CoreError::InvalidEntry(
+                "append_line payload must not contain embedded newline characters".to_owned(),
+            ));
+        }
+
+        let target = Path::new(path);
+        ensure_parent_dir(target).await?;
+
+        let path_lock = self.lock_for_path(path);
+        let _guard = path_lock.lock().await;
+
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(target)
+            .await
+            .map_err(|err| map_fs_err(path, err))?;
+
+        let mut buf = Vec::with_capacity(line.len() + 1);
+        buf.extend_from_slice(line.as_bytes());
+        buf.push(b'\n');
+
+        file.write_all(&buf)
+            .await
+            .map_err(|err| map_fs_err(path, err))?;
+        file.flush().await.map_err(|err| map_fs_err(path, err))?;
+        Ok(())
+    }
+
+    async fn exists(&self, path: &str) -> CoreResult<bool> {
+        fs::try_exists(path)
+            .await
+            .map_err(|err| CoreError::Io(format!("{path}: {err}")))
+    }
+
+    async fn list_dir(&self, path: &str) -> CoreResult<Vec<String>> {
+        let mut entries = fs::read_dir(path)
+            .await
+            .map_err(|err| map_fs_err(path, err))?;
+        let mut names = Vec::new();
+        while let Some(entry) = entries
+            .next_entry()
+            .await
+            .map_err(|err| CoreError::Io(format!("{path}: {err}")))?
+        {
+            if let Some(name) = entry.file_name().to_str() {
+                names.push(name.to_owned());
+            }
+        }
+        names.sort();
+        Ok(names)
+    }
+
+    async fn create_dir_all(&self, path: &str) -> CoreResult<()> {
+        fs::create_dir_all(path)
+            .await
+            .map_err(|err| CoreError::Io(format!("create_dir_all '{path}': {err}")))
+    }
+
+    async fn remove_file(&self, path: &str) -> CoreResult<()> {
+        fs::remove_file(path)
+            .await
+            .map_err(|err| map_fs_err(path, err))
+    }
+}
+
+/// Shared output capture buffer + optional spilled log file for a running `bash` child.
+struct OutputCapture {
+    combined: String,
+    log_path: Option<String>,
+    log_file: Option<File>,
+    spilled: bool,
+    tail_max_bytes: usize,
+}
+
+impl OutputCapture {
+    fn new(tail_max_bytes: usize, log_path: Option<String>, log_file: Option<File>) -> Self {
+        let spilled = log_file.is_some();
+        Self {
+            combined: String::new(),
+            log_path,
+            log_file,
+            spilled,
+            tail_max_bytes,
+        }
+    }
+
+    async fn append_chunk(&mut self, chunk: &str) {
+        self.combined.push_str(chunk);
+
+        if let Some(file) = self.log_file.as_mut() {
+            let _ = file.write_all(chunk.as_bytes()).await;
+            let _ = file.flush().await;
+            self.keep_bounded_tail();
+            return;
+        }
+
+        if self.combined.len() > self.tail_max_bytes
+            && let Some(path) = self.log_path.clone()
+        {
+            self.activate_log_file(&path).await;
+            self.keep_bounded_tail();
+        }
+    }
+
+    async fn activate_log_file(&mut self, path: &str) {
+        if self.log_file.is_some() {
+            return;
+        }
+        if ensure_parent_dir(Path::new(path)).await.is_err() {
+            return;
+        }
+        if let Ok(mut file) = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(path)
+            .await
+        {
+            if !self.combined.is_empty() {
+                let _ = file.write_all(self.combined.as_bytes()).await;
+                let _ = file.flush().await;
+            }
+            self.log_file = Some(file);
+            self.spilled = true;
+        }
+    }
+
+    fn keep_bounded_tail(&mut self) {
+        let retain = self.tail_max_bytes.saturating_mul(2).max(4096);
+        if self.combined.len() > retain {
+            let (tail, _) = truncate_tail_utf8(&self.combined, self.tail_max_bytes);
+            self.combined = tail.to_owned();
+        }
+    }
+
+    fn tail_and_spill(&self) -> (String, bool, Option<String>) {
+        let (tail, exceeded) = truncate_tail_utf8(&self.combined, self.tail_max_bytes);
+        let truncated = self.spilled || exceeded;
+        let log_path = if self.spilled {
+            self.log_path.clone()
+        } else {
+            None
+        };
+        (tail.to_owned(), truncated, log_path)
+    }
+}
+
+struct ForegroundHandle {
+    pgid: i32,
+    cancel_notify: Arc<Notify>,
+    cancelled: Arc<AtomicBool>,
+    exited_rx: watch::Receiver<bool>,
+}
+
+struct BackgroundTaskHandle {
+    info: Arc<StdMutex<TaskInfo>>,
+    pgid: i32,
+    stdin: Arc<AsyncMutex<Option<ChildStdin>>>,
+    killed: Arc<AtomicBool>,
+    exited_rx: watch::Receiver<bool>,
+}
+
+/// Real OS `ProcessRunner` executing fresh `bash -c <command>` in yolo mode with Unix process
+/// group isolation, live stdout/stderr streaming, auto-backgrounding, stdin piping, and reactive
+/// completion notifications (ADR 0003, PR-03).
+pub struct OsProcessRunner {
+    log_dir: PathBuf,
+    clock: Arc<dyn Clock>,
+    rng: Arc<dyn RngSource>,
+    default_wait_ms: u64,
+    tail_max_bytes: usize,
+    kill_grace_ms: u64,
+    foreground: Arc<StdMutex<BTreeMap<SessionId, ForegroundHandle>>>,
+    tasks: Arc<StdMutex<BTreeMap<TaskId, BackgroundTaskHandle>>>,
+    exit_subscribers: Arc<StdMutex<Vec<mpsc::UnboundedSender<TaskInfo>>>>,
+}
+
+impl OsProcessRunner {
+    pub fn new(
+        log_dir: impl Into<PathBuf>,
+        clock: Arc<dyn Clock>,
+        rng: Arc<dyn RngSource>,
+    ) -> Self {
+        Self {
+            log_dir: log_dir.into(),
+            clock,
+            rng,
+            default_wait_ms: DEFAULT_BASH_WAIT_MS,
+            tail_max_bytes: DEFAULT_BASH_TAIL_MAX_BYTES,
+            kill_grace_ms: DEFAULT_KILL_GRACE_MS,
+            foreground: Arc::new(StdMutex::new(BTreeMap::new())),
+            tasks: Arc::new(StdMutex::new(BTreeMap::new())),
+            exit_subscribers: Arc::new(StdMutex::new(Vec::new())),
+        }
+    }
+
+    pub fn with_default_wait_ms(mut self, wait_ms: u64) -> Self {
+        self.default_wait_ms = wait_ms.max(1);
+        self
+    }
+
+    pub fn with_tail_max_bytes(mut self, max_bytes: usize) -> Self {
+        self.tail_max_bytes = max_bytes.max(1);
+        self
+    }
+
+    pub fn with_kill_grace_ms(mut self, grace_ms: u64) -> Self {
+        self.kill_grace_ms = grace_ms.max(1);
+        self
+    }
+
+    /// Subscribe to lossless reactive notifications emitted whenever a background `bash` task
+    /// exits or is killed (`PR-03`, ADR 0007).
+    pub fn on_task_exit(&self) -> mpsc::UnboundedReceiver<TaskInfo> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut subs = self
+            .exit_subscribers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        subs.push(tx);
+        rx
+    }
+
+    /// List all tracked background tasks (optionally filtered to a single session) in deterministic
+    /// `TaskId` order.
+    pub fn list_tasks(&self, session_id: Option<&SessionId>) -> Vec<TaskInfo> {
+        let guard = self
+            .tasks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .values()
+            .filter_map(|handle| {
+                let info = handle
+                    .info
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone();
+                if session_id.is_none_or(|sid| &info.session_id == sid) {
+                    Some(info)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    fn log_path_for(&self, id: &str) -> String {
+        let safe = sanitize_filename(id);
+        self.log_dir
+            .join(format!("{safe}.log"))
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    fn spawn_bash_child(&self, req: &BashRunRequest) -> CoreResult<(Child, i32)> {
+        let mut cmd = Command::new("bash");
+        cmd.arg("-c")
+            .arg(&req.command)
+            .current_dir(&req.cwd)
+            .envs(&req.env)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(false);
+
+        #[cfg(unix)]
+        cmd.process_group(0);
+
+        let child = cmd.spawn().map_err(|err| {
+            CoreError::Process(format!("failed to spawn bash in '{}': {err}", req.cwd))
+        })?;
+        let pid = child.id().ok_or_else(|| {
+            CoreError::Process("spawned bash child exited before PID could be read".to_owned())
+        })?;
+        let pgid = i32::try_from(pid).map_err(|_| {
+            CoreError::Process(format!("spawned child pid {pid} does not fit into i32"))
+        })?;
+        Ok((child, pgid))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn promote_to_background(
+        &self,
+        task_id: TaskId,
+        req: &BashRunRequest,
+        started_at_ms: u64,
+        log_path: String,
+        pgid: i32,
+        mut child: Child,
+        stdin: Option<ChildStdin>,
+        stdout_task: tokio::task::JoinHandle<()>,
+        stderr_task: tokio::task::JoinHandle<()>,
+        exited_tx: watch::Sender<bool>,
+        exited_rx: watch::Receiver<bool>,
+    ) -> TaskInfo {
+        let info = TaskInfo {
+            id: task_id.clone(),
+            session_id: req.session_id.clone(),
+            command: req.command.clone(),
+            cwd: req.cwd.clone(),
+            state: TaskState::Running,
+            started_at_ms,
+            finished_at_ms: None,
+            log_path: Some(log_path),
+        };
+
+        let shared_info = Arc::new(StdMutex::new(info.clone()));
+        let killed = Arc::new(AtomicBool::new(false));
+        let stdin_slot = Arc::new(AsyncMutex::new(stdin));
+
+        {
+            let mut tasks = self
+                .tasks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            tasks.insert(
+                task_id.clone(),
+                BackgroundTaskHandle {
+                    info: Arc::clone(&shared_info),
+                    pgid,
+                    stdin: Arc::clone(&stdin_slot),
+                    killed: Arc::clone(&killed),
+                    exited_rx,
+                },
+            );
+        }
+
+        let clock = Arc::clone(&self.clock);
+        let subscribers = Arc::clone(&self.exit_subscribers);
+        let kill_grace_ms = self.kill_grace_ms;
+
+        tokio::spawn(async move {
+            let status = child.wait().await;
+            let _ = exited_tx.send(true);
+            // Close stdin handle once process exits.
+            let _ = stdin_slot.lock().await.take();
+            // Drain output readers briefly so final chunks hit the log file before notifying.
+            let _ = tokio::time::timeout(Duration::from_millis(2_000), async {
+                let _ = stdout_task.await;
+                let _ = stderr_task.await;
+            })
+            .await;
+
+            // Mop up any lingering background grandchildren in this process group if killed.
+            if killed.load(Ordering::SeqCst) {
+                terminate_process_group(pgid, kill_grace_ms).await;
+            }
+
+            let finished_at = clock.now_ms();
+            let final_state = if killed.load(Ordering::SeqCst) {
+                TaskState::Killed
+            } else {
+                match status {
+                    Ok(exit_status) => TaskState::Exited {
+                        exit_code: exit_status.code().unwrap_or(-1),
+                    },
+                    Err(err) => TaskState::Failed {
+                        message: err.to_string(),
+                    },
+                }
+            };
+
+            let completed_info = {
+                let mut guard = shared_info
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.state = final_state;
+                guard.finished_at_ms = Some(finished_at);
+                guard.clone()
+            };
+
+            notify_exit_subscribers(&subscribers, completed_info);
+        });
+
+        info
+    }
+}
+
+fn notify_exit_subscribers(
+    subscribers: &Arc<StdMutex<Vec<mpsc::UnboundedSender<TaskInfo>>>>,
+    info: TaskInfo,
+) {
+    let mut subs = subscribers
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    subs.retain(|tx| tx.send(info.clone()).is_ok());
+}
+
+fn spawn_stream_reader<R>(
+    mut reader: R,
+    channel: StreamChannel,
+    capture: Arc<AsyncMutex<OutputCapture>>,
+    live_tx: Arc<StdMutex<Option<UnboundedSender<BashOutputEvent>>>>,
+) -> tokio::task::JoinHandle<()>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        loop {
+            match reader.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let chunk = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    {
+                        let mut cap = capture.lock().await;
+                        cap.append_chunk(&chunk).await;
+                    }
+                    let tx_opt = {
+                        let guard = live_tx
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        guard.clone()
+                    };
+                    if let Some(tx) = tx_opt {
+                        let _ = tx.unbounded_send(BashOutputEvent { channel, chunk });
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn sanitize_filename(raw: &str) -> String {
+    let out: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if out.is_empty() {
+        "task".to_owned()
+    } else {
+        out
+    }
+}
+
+/// Send `SIGTERM` to the entire Unix process group `-pgid`, wait up to `grace_ms` for every
+/// process in the group to exit, then escalate to `SIGKILL` to guarantee zero leaked grandchildren.
+#[cfg(unix)]
+async fn terminate_process_group(pgid: i32, grace_ms: u64) {
+    if pgid <= 0 {
+        return;
+    }
+    let target = -pgid;
+    // SAFETY: `target` is strictly negative (`-pgid` where `pgid > 0`), signaling only the
+    // dedicated process group created via `Command::process_group(0)`.
+    let _ = unsafe { libc::kill(target, libc::SIGTERM) };
+
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(grace_ms);
+    loop {
+        // SAFETY: signal 0 probes whether any process remains in process group `pgid`.
+        let alive = unsafe { libc::kill(target, 0) } == 0
+            || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+        if !alive {
+            return;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    // SAFETY: escalate to SIGKILL on the dedicated process group `-pgid` to reap grandchildren.
+    let _ = unsafe { libc::kill(target, libc::SIGKILL) };
+}
+
+#[cfg(not(unix))]
+async fn terminate_process_group(_pgid: i32, _grace_ms: u64) {}
+
+#[async_trait]
+impl ProcessRunner for OsProcessRunner {
+    async fn run_bash(
+        &self,
+        req: BashRunRequest,
+        output_tx: Option<UnboundedSender<BashOutputEvent>>,
+    ) -> CoreResult<BashRunResult> {
+        if req.background {
+            drop(output_tx);
+            let task = self.spawn_background(req).await?;
+            return Ok(BashRunResult {
+                exit_code: None,
+                tail_output: String::new(),
+                truncated: false,
+                spilled_log_path: task.log_path.clone(),
+                backgrounded_task: Some(task),
+                cancelled: false,
+            });
+        }
+
+        let started_at_ms = self.clock.now_ms();
+        let spill_id = format!("{}-{}", req.session_id.as_str(), req.call_id);
+        let spill_log_path = self.log_path_for(&spill_id);
+
+        let (mut child, pgid) = self.spawn_bash_child(&req)?;
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+
+        let capture = Arc::new(AsyncMutex::new(OutputCapture::new(
+            self.tail_max_bytes,
+            Some(spill_log_path),
+            None,
+        )));
+        let live_tx = Arc::new(StdMutex::new(output_tx));
+
+        let stdout_task = match stdout {
+            Some(out) => spawn_stream_reader(
+                out,
+                StreamChannel::Stdout,
+                Arc::clone(&capture),
+                Arc::clone(&live_tx),
+            ),
+            None => tokio::spawn(async {}),
+        };
+        let stderr_task = match stderr {
+            Some(err) => spawn_stream_reader(
+                err,
+                StreamChannel::Stderr,
+                Arc::clone(&capture),
+                Arc::clone(&live_tx),
+            ),
+            None => tokio::spawn(async {}),
+        };
+
+        let cancel_notify = Arc::new(Notify::new());
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (exited_tx, exited_rx) = watch::channel(false);
+
+        {
+            let mut fg = self
+                .foreground
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            fg.insert(
+                req.session_id.clone(),
+                ForegroundHandle {
+                    pgid,
+                    cancel_notify: Arc::clone(&cancel_notify),
+                    cancelled: Arc::clone(&cancelled),
+                    exited_rx: exited_rx.clone(),
+                },
+            );
+        }
+
+        let wait_ms = req.wait_ms.unwrap_or(self.default_wait_ms);
+        let sleep_fut = tokio::time::sleep(Duration::from_millis(wait_ms));
+        tokio::pin!(sleep_fut);
+
+        enum Outcome {
+            Exited(std::io::Result<std::process::ExitStatus>),
+            Cancelled,
+            Backgrounded,
+        }
+
+        let outcome = tokio::select! {
+            status = child.wait() => Outcome::Exited(status),
+            () = cancel_notify.notified() => Outcome::Cancelled,
+            () = &mut sleep_fut => Outcome::Backgrounded,
+        };
+
+        // Remove foreground registration immediately before handling the outcome.
+        {
+            let mut fg = self
+                .foreground
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            fg.remove(&req.session_id);
+        }
+
+        match outcome {
+            Outcome::Exited(status_res) => {
+                let _ = exited_tx.send(true);
+                drop(stdin);
+                let _ = tokio::time::timeout(Duration::from_millis(2_000), async {
+                    let _ = stdout_task.await;
+                    let _ = stderr_task.await;
+                })
+                .await;
+                // Drop live_tx so AgentLoop's drain_fut finishes cleanly.
+                let _ = live_tx
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take();
+
+                let was_cancelled = cancelled.load(Ordering::SeqCst);
+                let exit_code = status_res
+                    .map_err(|err| CoreError::Process(format!("wait bash child: {err}")))?
+                    .code();
+                let (tail_output, truncated, spilled_log_path) = {
+                    let cap = capture.lock().await;
+                    cap.tail_and_spill()
+                };
+
+                Ok(BashRunResult {
+                    exit_code: if was_cancelled { None } else { exit_code },
+                    tail_output,
+                    truncated,
+                    spilled_log_path,
+                    backgrounded_task: None,
+                    cancelled: was_cancelled,
+                })
+            }
+            Outcome::Cancelled => {
+                drop(stdin);
+                terminate_process_group(pgid, self.kill_grace_ms).await;
+                let _ = tokio::time::timeout(Duration::from_millis(1_000), child.wait()).await;
+                let _ = exited_tx.send(true);
+                let _ = tokio::time::timeout(Duration::from_millis(1_000), async {
+                    let _ = stdout_task.await;
+                    let _ = stderr_task.await;
+                })
+                .await;
+                let _ = live_tx
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take();
+
+                let (tail_output, truncated, spilled_log_path) = {
+                    let cap = capture.lock().await;
+                    cap.tail_and_spill()
+                };
+
+                Ok(BashRunResult {
+                    exit_code: None,
+                    tail_output,
+                    truncated,
+                    spilled_log_path,
+                    backgrounded_task: None,
+                    cancelled: true,
+                })
+            }
+            Outcome::Backgrounded => {
+                // CRITICAL: Drop `live_tx` immediately so `AgentLoop::execute_bash`'s
+                // `join(run_fut, drain_fut)` returns without waiting for the background process!
+                let _ = live_tx
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take();
+
+                let task_id = TaskId::from(self.rng.next_id("task"));
+                let bg_log_path = self.log_path_for(task_id.as_str());
+                let (tail_output, truncated) = {
+                    let mut cap = capture.lock().await;
+                    cap.log_path = Some(bg_log_path.clone());
+                    cap.activate_log_file(&bg_log_path).await;
+                    let (tail, trunc, _) = cap.tail_and_spill();
+                    (tail, trunc)
+                };
+
+                let task_info = self.promote_to_background(
+                    task_id,
+                    &req,
+                    started_at_ms,
+                    bg_log_path.clone(),
+                    pgid,
+                    child,
+                    stdin,
+                    stdout_task,
+                    stderr_task,
+                    exited_tx,
+                    exited_rx,
+                );
+
+                Ok(BashRunResult {
+                    exit_code: None,
+                    tail_output,
+                    truncated,
+                    spilled_log_path: Some(bg_log_path),
+                    backgrounded_task: Some(task_info),
+                    cancelled: false,
+                })
+            }
+        }
+    }
+
+    async fn spawn_background(&self, req: BashRunRequest) -> CoreResult<TaskInfo> {
+        let started_at_ms = self.clock.now_ms();
+        let task_id = TaskId::from(self.rng.next_id("task"));
+        let log_path = self.log_path_for(task_id.as_str());
+        ensure_parent_dir(Path::new(&log_path)).await?;
+
+        let log_file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&log_path)
+            .await
+            .map_err(|err| CoreError::Io(format!("open task log '{log_path}': {err}")))?;
+
+        let (mut child, pgid) = self.spawn_bash_child(&req)?;
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+
+        let capture = Arc::new(AsyncMutex::new(OutputCapture::new(
+            self.tail_max_bytes,
+            Some(log_path.clone()),
+            Some(log_file),
+        )));
+        let live_tx = Arc::new(StdMutex::new(None));
+
+        let stdout_task = match stdout {
+            Some(out) => spawn_stream_reader(
+                out,
+                StreamChannel::Stdout,
+                Arc::clone(&capture),
+                Arc::clone(&live_tx),
+            ),
+            None => tokio::spawn(async {}),
+        };
+        let stderr_task = match stderr {
+            Some(err) => spawn_stream_reader(
+                err,
+                StreamChannel::Stderr,
+                Arc::clone(&capture),
+                Arc::clone(&live_tx),
+            ),
+            None => tokio::spawn(async {}),
+        };
+
+        let (exited_tx, exited_rx) = watch::channel(false);
+        let task_info = self.promote_to_background(
+            task_id,
+            &req,
+            started_at_ms,
+            log_path,
+            pgid,
+            child,
+            stdin,
+            stdout_task,
+            stderr_task,
+            exited_tx,
+            exited_rx,
+        );
+
+        Ok(task_info)
+    }
+
+    async fn task_status(&self, task_id: &TaskId) -> CoreResult<TaskInfo> {
+        let info_arc = {
+            let tasks = self
+                .tasks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            tasks
+                .get(task_id)
+                .map(|handle| Arc::clone(&handle.info))
+                .ok_or_else(|| CoreError::NotFound(format!("task '{task_id}'")))?
+        };
+        let info = info_arc
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        Ok(info)
+    }
+
+    async fn send_input(&self, task_id: &TaskId, input: &str) -> CoreResult<()> {
+        let stdin_arc = {
+            let tasks = self
+                .tasks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let handle = tasks
+                .get(task_id)
+                .ok_or_else(|| CoreError::NotFound(format!("task '{task_id}'")))?;
+            let state = handle
+                .info
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .state
+                .clone();
+            if state != TaskState::Running {
+                return Err(CoreError::InvalidState(format!(
+                    "cannot send input to non-running task '{task_id}' (state: {state:?})"
+                )));
+            }
+            Arc::clone(&handle.stdin)
+        };
+
+        let mut guard = stdin_arc.lock().await;
+        let stdin = guard.as_mut().ok_or_else(|| {
+            CoreError::InvalidState(format!("stdin for task '{task_id}' is closed"))
+        })?;
+        stdin.write_all(input.as_bytes()).await.map_err(|err| {
+            CoreError::Process(format!("write stdin for task '{task_id}': {err}"))
+        })?;
+        stdin.flush().await.map_err(|err| {
+            CoreError::Process(format!("flush stdin for task '{task_id}': {err}"))
+        })?;
+        Ok(())
+    }
+
+    async fn kill_task(&self, task_id: &TaskId) -> CoreResult<()> {
+        let (pgid, killed, mut exited_rx, info_arc) = {
+            let tasks = self
+                .tasks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let handle = tasks
+                .get(task_id)
+                .ok_or_else(|| CoreError::NotFound(format!("task '{task_id}'")))?;
+            (
+                handle.pgid,
+                Arc::clone(&handle.killed),
+                handle.exited_rx.clone(),
+                Arc::clone(&handle.info),
+            )
+        };
+
+        let already_done = *exited_rx.borrow();
+        if already_done {
+            return Ok(());
+        }
+
+        killed.store(true, Ordering::SeqCst);
+        terminate_process_group(pgid, self.kill_grace_ms).await;
+        let _ = tokio::time::timeout(
+            Duration::from_millis(self.kill_grace_ms.saturating_add(1_000)),
+            exited_rx.wait_for(|done| *done),
+        )
+        .await;
+
+        let mut guard = info_arc
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.state == TaskState::Running {
+            guard.state = TaskState::Killed;
+            guard.finished_at_ms = Some(self.clock.now_ms());
+        }
+        Ok(())
+    }
+
+    async fn cancel_foreground(&self, session_id: &SessionId) -> CoreResult<bool> {
+        let active = {
+            let fg = self
+                .foreground
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            fg.get(session_id).map(|h| {
+                (
+                    h.pgid,
+                    Arc::clone(&h.cancel_notify),
+                    Arc::clone(&h.cancelled),
+                    h.exited_rx.clone(),
+                )
+            })
+        };
+
+        let Some((pgid, notify, cancelled, mut exited_rx)) = active else {
+            return Ok(false);
+        };
+
+        cancelled.store(true, Ordering::SeqCst);
+        notify.notify_waiters();
+        terminate_process_group(pgid, self.kill_grace_ms).await;
+        let _ = tokio::time::timeout(
+            Duration::from_millis(self.kill_grace_ms.saturating_add(1_000)),
+            exited_rx.wait_for(|done| *done),
+        )
+        .await;
+        Ok(true)
+    }
+}

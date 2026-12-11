@@ -1,36 +1,23 @@
-//! Per-user `epsilon` daemon hosting sessions, tasks, schedules, swarms, and MCP pools (ADR 0005).
+//! Per-user persistent `epsilon` daemon hosting multi-workspace sessions, real OS process/FS
+//! seams, sequenced event replay, reactive timers, multi-agent swarms, and persistent MCP pools
+//! (ADR 0003..0009, PR-03..PR-09).
 
-use std::path::PathBuf;
+pub mod client;
+pub mod events;
+pub mod os_seams;
+pub mod server;
+pub mod state;
 
-/// Configuration for the per-user Unix-socket daemon (`~/.epsilon/daemon.sock`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DaemonConfig {
-    pub state_dir: PathBuf,
-    pub socket_path: PathBuf,
-}
-
-impl DaemonConfig {
-    /// Resolve default per-user paths under `~/.epsilon`.
-    pub fn default_paths() -> Self {
-        let base = dirs::home_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join(".epsilon");
-        let socket_path = base.join("daemon.sock");
-        Self {
-            state_dir: base,
-            socket_path,
-        }
-    }
-}
-
-/// Daemon server stub (full Unix-socket RPC and supervisor runtime lands in Phase C).
-#[derive(Debug, Clone)]
-pub struct Daemon {
-    pub config: DaemonConfig,
-}
-
-impl Daemon {
-    pub fn new(config: DaemonConfig) -> Self {
-        Self { config }
-    }
-}
+pub use client::{RpcClient, RpcClientError, RpcClientResult};
+pub use events::{DEFAULT_EVENT_RING_CAPACITY, EventHub, EventSubscription, scope_matches};
+pub use os_seams::{
+    DEFAULT_BASH_WAIT_MS, DEFAULT_KILL_GRACE_MS, OsProcessRunner, OsWorkspaceFs, SystemClock,
+    SystemRng,
+};
+pub use server::{
+    DaemonError, DaemonResult, DaemonServer, RunningDaemon, ShutdownHandle, serve_stream,
+};
+pub use state::{
+    DEFAULT_MODEL_NAME, DEFAULT_SCHEDULER_TICK_MS, DaemonConfig, DaemonState, SessionSummary,
+    error_codes, map_core_err, project_key_for_workspace,
+};
