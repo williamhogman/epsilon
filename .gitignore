@@ -1,5 +1,6 @@
 /target
 .notes/
+.worktrees/
 .DS_Store
 result
 result-*
