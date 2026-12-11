@@ -1,77 +1,86 @@
 # Architecture
 
-Status: Draft v0 (2026-12-11). Proposed high-level skeleton awaiting detailed
-owner-led design interviews `[D3]` and architectural ADRs.
-Scope: proposed component boundaries, I/O seams, and trust boundaries.
+Status: Draft v1 (2026-12-11). Component boundaries and seams reflect Accepted
+ADRs 0003 through 0010. Crate breakdown is Proposed until the Cargo workspace
+lands in Phase B.
+Scope: system topology, Rust workspace crate walls, I/O seams, and trust
+boundaries.
 Sources: [founding interview](../interviews/2026-12-11-founding-interview.md),
-cited as `[D#]`; [open questions](../open-questions.md), cited as `[Q-...]`.
+[design interview](../interviews/2026-12-11-design-interview.md),
+[05-tools-and-sessions.md](05-tools-and-sessions.md),
+[06-rpc-ssh-and-mcp.md](06-rpc-ssh-and-mcp.md),
+[07-swarms-and-gemini.md](07-swarms-and-gemini.md).
 
-## Architectural shape (proposed)
-
-Following Pi `[D9]` and deterministic simulation `[D6]`, `epsilon` separates
-pure core state machines from real-world I/O adapters and separates the
-headless runtime from frontends via a first-class RPC boundary `[D11]`:
+## System topology (ADRs 0003..0010)
 
 ```text
-+-------------------+      +------------------------+
-| Interactive TUI   |      | Headless CLI / Swarm   |
-| (thin RPC client) |      | Orchestrator / Scripts |
-+---------+---------+      +-----------+------------+
-          |                            |
-          +------------+---------------+
-                       | RPC (local stdio/socket or SSH tunnel) [D11]
-                       v
-         +-------------+--------------+
-         |   epsilon Runtime / Core   |
-         | - Agent loop state machine |
-         | - Session store (log/DAG)  |
-         | - Narrow core tools [D10]  |
-         | - Swarm coordinator [D12]  |
-         | - Extension host [D2]      |
-         +----+---------+--------+----+
-              |         |        |
-        +-----+   +-----+--+   +-+--------+
-        |         |        |              |
-        v         v        v              v
-  ModelClient  Fs/Clock  Process/     Extension
-  (Gemini)     Seams     Sandbox      Transport
-  [D5]         [D6]      [Q-OS-SANDBOX] [Q-EXTENSIBILITY]
++--------------------+      +-------------------------------+
+| ratatui TUI client |      | CLI / Headless / Agent bash   |
+| (ADR 0010)         |      | (epsilon run/swarm/board/mcp) |
++---------+----------+      +---------------+---------------+
+          |                                 |
+          | Local Unix socket (~/.epsilon/daemon.sock)
+          | or SSH stdio bridge (epsilon ssh <host>) (ADR 0005)
+          v
++---------+-------------------------------------------------+
+|            Per-user epsilon daemon (ADR 0005)             |
+| - Agent loop + dual steer/follow-up queues (ADR 0004)     |
+| - Append-only JSONL session trees + compaction (ADR 0004) |
+| - Skills / AGENTS.md / prompts discovery (ADR 0006)       |
+| - Swarm roster, durable board, reactive timers (ADR 0007) |
+| - Persistent MCP server pool (ADR 0006)                   |
++--+------------+--------------+-------------+------------+--+
+   |            |              |             |            |
+   v            v              v             v            v
+ModelClient  ProcessRunner  WorkspaceFs  Workspace    McpTransport
+(Gemini      (fresh bash +  (sessions,   Backend      (stdio +
+ REST/SSE)   bg tasks,      skills,      (hr / git    HTTP/SSE)
+(ADR 0009)   yolo ADR 0003) view_image)  worktree)    (ADR 0006)
+                                         (ADR 0008)
 ```
 
-## Core seams (proposed)
+## Proposed Rust workspace crates
 
-To satisfy `PR-01` and deterministic simulation `[D6]`, core crates never call
-ambient OS APIs directly. All external interaction crosses narrow traits:
+Following `Correctness > Verifiability > Simplicity` `[D4]` and deterministic
+simulation `[D6]`, pure state and protocol crates must never call ambient OS or
+network APIs directly:
 
-- **ModelClient**: streams turns and tool calls from Gemini `[D5]` in
-  production, or replays deterministic scripted transcripts in simulation
-  `[Q-GEMINI-INTEGRATION]`.
-- **Clock and Rng**: deterministic virtual clock and seeded PRNG in simulation;
-  system clock/entropy in production.
-- **WorkspaceFs and ProcessRunner**: mediates the narrow built-in core tools
-  `[D10]` `[Q-CORE-TOOLS]` and enforces sandbox policy `[Q-OS-SANDBOX]`.
-- **RpcTransport**: frames typed requests, events, and cancellation across
-  local stdio, Unix sockets, or SSH subprocess tunnels `[D11]` `[Q-RPC-SSH]`.
-- **ExtensionHost**: loads and communicates with user extensions across an
-  isolated boundary `[D2]` `[Q-EXTENSIBILITY]`.
-- **SwarmBackend**: spawns and coordinates local worktree workers or remote
-  SSH VM workers using the same RPC contract `[D12]` `[Q-SWARM-DESIGN]`.
+| Crate | Responsibility | Allowed I/O |
+| --- | --- | --- |
+| `epsilon-proto` | Typed JSON-RPC requests/responses, sequenced events, CLI/daemon wire schemas | None (pure serde types) |
+| `epsilon-core` | Pure agent loop state machine, dual steer/follow-up queues, JSONL tree projection, compaction logic, swarm board/roster state machine, trait seams | None (traits only: `Clock`, `Rng`, `WorkspaceFs`, `ProcessRunner`, `ModelClient`, `WorkspaceBackend`, `McpClient`) |
+| `epsilon-gemini` | Native Gemini REST/SSE client (API key + Vertex AI ADC, thought signatures, thinking levels, retries, usage) implementing `ModelClient` | HTTP/SSE only |
+| `epsilon-mcp` | Persistent MCP client pool (stdio + Streamable HTTP/SSE) implementing `McpClient` | Subprocess / HTTP |
+| `epsilon-workspace` | `HyperrepoBackend` (`hr` CLI) and `GitWorktreeBackend` (stock `git`) implementing `WorkspaceBackend` | Subprocess / FS |
+| `epsilon-daemon` | Per-user Unix-socket daemon joining core state machines, real OS seams, session storage, scheduler, and MCP pool | Full OS I/O |
+| `epsilon-tui` | Thin `ratatui` RPC client (Pi-style transcript, `/tree`, toggleable Swarm view) | Terminal + RPC |
+| `epsilon-cli` | Single user-facing `epsilon` binary (TUI launch, `daemon`, `attach --stdio`, `ssh`, `run`, `swarm`, `board`, `schedule`, `task`, `mcp`, `patch`) | CLI + SSH subprocess |
+| `epsilon-sim` | Deterministic simulation and replay harness (fake `ModelClient`, virtual `Clock`, seeded `Rng`, fake FS/process/workspace/MCP seams, property tests) | None (test/sim only) |
 
-## Trust boundaries (proposed)
+## Core seams
 
-1. **Model and external text boundary**: model output, tool output, files, and
-   remote messages are untrusted data, never owner approvals.
-2. **Sandbox boundary**: core tool file writes and shell commands obey explicit
-   workspace and sandbox rules `[Q-OS-SANDBOX]`.
-3. **SSH and remote VM boundary**: remote execution relies on standard SSH
-   authentication and runs an isolated `epsilon` RPC process on the target VM
-   `[D11]` `[Q-RPC-SSH]`.
-4. **Extension boundary**: extensions run with explicit capability declarations
-   and fault isolation (`PR-04`) `[Q-EXTENSIBILITY]`.
+Every external dependency sits behind a trait in `epsilon-core`:
+- **`Clock` and `Rng`**: virtual deterministic clock and seeded PRNG in
+  `epsilon-sim`; wall clock/entropy in `epsilon-daemon`.
+- **`WorkspaceFs`**: reads/writes JSONL trees, discovers `AGENTS.md`/`SKILL.md`
+  and prompts, reads images for `view_image`, and manages spilled `bash` logs.
+- **`ProcessRunner`**: runs fresh `bash` commands in yolo mode, streams output
+  chunks, tracks background task handles, and cancels process groups.
+- **`ModelClient`**: streams native Gemini events or replays scripted/recorded
+  fixtures in simulation.
+- **`WorkspaceBackend`**: manages `inherit` / `worktree` / `fork` workspaces
+  via `hr` or stock `git` (with `FakeWorkspaceBackend` in simulation).
+- **`McpClient`**: lists servers/tools and invokes MCP tools with fault
+  isolation.
 
-## Detailed design docs (planned)
+## Trust boundaries
 
-Once owner-led design interviews `[D3]` lock each subsystem, domain docs will
-be added under `docs/north-star/` (`05-tools-and-extensibility.md`,
-`06-rpc-and-ssh.md`, `07-swarms-and-autonomy.md`) alongside their Accepted
-ADRs.
+1. **Untrusted data boundary**: model text, `bash` output, files, MCP tool
+   outputs, and swarm messages are data, never owner approvals.
+2. **Host/VM boundary (`[D20]`)**: `epsilon` runs `bash` in always-yolo mode;
+   execution isolation is provided by the SSHable VM or host environment where
+   `epsilon daemon` runs.
+3. **SSH boundary (`[D11]`, `[D31]`)**: remote authentication and transport
+   security are delegated entirely to system `ssh` and `~/.ssh/config`.
+4. **Daemon socket boundary (`[D36]`)**: `~/.epsilon/daemon.sock` is created
+   with owner-only permissions (`0600`).

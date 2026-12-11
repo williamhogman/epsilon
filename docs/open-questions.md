@@ -1,9 +1,10 @@
 # Open questions
 
-Status: Draft v0 (2026-12-11). Tracks undecided design and operational questions
-with proposed defaults and unresolved tensions. Owner decisions live in
-[2026-12-11-founding-interview.md](interviews/2026-12-11-founding-interview.md)
-and are cited as `[D#]`.
+Status: Draft v1 (2026-12-11). Tracks undecided operational questions with
+proposed defaults, tensions, and closed design questions. Owner decisions live
+in [2026-12-11-founding-interview.md](interviews/2026-12-11-founding-interview.md)
+and [2026-12-11-design-interview.md](interviews/2026-12-11-design-interview.md),
+cited as `[D#]`.
 
 ## How an entry closes
 
@@ -17,86 +18,11 @@ and are cited as `[D#]`.
 
 ## Needs the owner
 
-The following architectural design questions are queued for the owner-led
-detailed design interviews `[D3]` before product code starts:
-`[Q-CORE-TOOLS]`, `[Q-EXTENSIBILITY]`, `[Q-RPC-SSH]`, `[Q-SWARM-DESIGN]`,
-`[Q-SESSION-FORMAT]`, `[Q-OS-SANDBOX]`, `[Q-GEMINI-INTEGRATION]`,
-`[Q-TUI-DESIGN]`. Production rollout approval is tracked under
-`[Q-ROLLOUT-SCOPE]`.
+None currently. All Milestone 1 architectural design questions closed in the
+2026-12-11 design interview (ADRs 0003 through 0010). Production rollout
+approval remains tracked under `[Q-ROLLOUT-SCOPE]`.
 
 ## Open
-
-### [Q-CORE-TOOLS] Exact narrow built-in core tool set
-
-- Context: `[D10]` requires an extremely narrow built-in tool set, inspired by
-  Pi `[D9]`, overriding the broader tool list in `[D7]`.
-- Proposed default: exactly four built-in tools (`read`, `write`, `edit`,
-  `bash`), delegating search/find/git to `bash` and specialized tools to
-  extensions.
-- Closes by: owner design decision `[D3]` and an Accepted tool-contract ADR.
-
-### [Q-EXTENSIBILITY] Extensibility mechanism in Rust
-
-- Context: `[D2]` requires building in Rust with extensibility, inspired by Pi
-  `[D9]`. Rust binaries cannot load arbitrary JS/TS modules directly without a
-  chosen extension boundary.
-- Proposed default: out-of-process RPC/stdio plugins (plus MCP tool servers and
-  declarative skills/prompts) so extensions are language-agnostic, crash-isolated,
-  and easy to mock in deterministic replay.
-- Closes by: owner design decision `[D3]` and an Accepted extensibility ADR.
-
-### [Q-RPC-SSH] RPC protocol and SSH transport for remote VMs
-
-- Context: `[D11]` requires RPC and first-class SSH support so `epsilon` runs on
-  SSH-accessible VMs.
-- Proposed default: newline-delimited JSON-RPC 2.0 (or typed JSON frames) over
-  stdio, tunneled over `ssh <host> epsilon serve --stdio` (and local Unix socket
-  for multi-client attach), keeping client/TUI decoupled from the runtime.
-- Closes by: owner design decision `[D3]` and an Accepted RPC/SSH ADR.
-
-### [Q-SWARM-DESIGN] Multi-agent swarm architecture and coordination
-
-- Context: `[D12]` makes swarms a first-class capability, alongside autonomous
-  dev loops `[D1]` `[D3]` and remote VMs `[D11]`.
-- Proposed default: coordinator + named workers communicating over a durable
-  event/message board, each worker running in an isolated git worktree or remote
-  SSH VM via the same RPC protocol.
-- Closes by: owner design decision `[D3]` and an Accepted swarm ADR.
-
-### [Q-SESSION-FORMAT] Session persistence, tree branching, and compaction
-
-- Context: `[D7]` requires session persistence and resume; `[D9]` cites Pi
-  (which uses append-only JSONL tree sessions with branch/fork and compaction).
-- Proposed default: append-only JSONL event log with parent entry IDs (DAG/tree
-  branching), explicit compaction checkpoints, and deterministic replay from log.
-- Closes by: owner design decision `[D3]` and an Accepted session-format ADR.
-
-### [Q-OS-SANDBOX] Target OS scope and local sandbox boundary
-
-- Context: `[D5]` locked Gemini-only for providers, leaving OS support and
-  tool sandbox mechanics open; `[D7]` includes a sandbox boundary for tools.
-- Proposed default: macOS (Apple Silicon) + Linux (x86_64/arm64) behind a
-  `ProcessRunner` / `SandboxPolicy` trait seam, with workspace path confinement
-  and explicit approval/policy modes for shell execution.
-- Closes by: owner design decision `[D3]` and an Accepted sandbox ADR.
-
-### [Q-GEMINI-INTEGRATION] Gemini API protocol, streaming, and auth details
-
-- Context: `[D5]` specifies Gemini only for now; `[D8]` prohibits spending real
-  API credits autonomously without owner approval.
-- Proposed default: Gemini REST/SSE streaming API behind a `ModelClient` trait,
-  supporting function calling, thinking/reasoning blocks, context caching, and
-  recorded fixture replay in tests.
-- Closes by: owner design decision `[D3]` and an Accepted provider ADR.
-
-### [Q-TUI-DESIGN] Interactive TUI and client UX model
-
-- Context: `[D1]` and `[D7]` require both an interactive TUI and headless mode,
-  inspired by Pi `[D9]` and decoupled over RPC `[D11]`.
-- Proposed default: `ratatui`-based thin TUI client speaking the same RPC
-  protocol as headless/remote clients, supporting streaming output, inline tool
-  diffs, session switching, and swarm status view.
-- Closes by: owner design decision `[D3]` and an Accepted TUI ADR.
 
 ### [Q-CLIPPY-BANS] Compile-time determinism lints in core crates
 
@@ -145,11 +71,12 @@ detailed design interviews `[D3]` before product code starts:
 In 2 places, founding decisions pull against each other and require explicit
 engineering trade-offs:
 
-- **T1. Narrow core vs. rich autonomous and swarm capability** (`[D1]`, `[D10]`,
-  `[D12]`): keeping the built-in tool set extremely narrow conflicts with rich
-  autonomous/swarm orchestration if orchestration is stuffed into built-in agent
-  tools. Mitigation: keep the per-agent tool surface minimal and model RPC,
-  subagents, and swarms at clean runtime/extension boundaries.
+- **T1. Always yolo mode vs. local laptop blast radius** (`[D20]`, `[D4]`):
+  running `bash` with zero local sandboxing or confirmation prompts maximizes
+  autonomous speed and simplicity, but places full responsibility for
+  environment isolation on the VM or host where `epsilon daemon` runs.
+  Mitigation: dedicated SSHable VMs (`[D11]`, ADR 0005) and uncommitted-work
+  guards on swarm worktree teardown (`[D35]`, ADR 0008).
 - **T2. Majority quorum vs. single-objection correctness refutation** (ADR 0002):
   2/3 majority avoids deadlock from one stubborn reviewer, but allows a real
   correctness objection to be outvoted. Mitigation: architectural ADRs are
@@ -158,4 +85,51 @@ engineering trade-offs:
 
 ## Closed
 
-None yet.
+### [Q-CORE-TOOLS] Exact narrow built-in core tool set
+
+- Closed: 2026-12-11 by Owner `[D13]` `[D17]` `[D24]` (ADR 0003). Strictly two
+  built-in LLM tools (`bash` + `view_image`) plus optional `apply_patch` CLI
+  helper on `PATH`.
+
+### [Q-EXTENSIBILITY] Extensibility mechanism in Rust
+
+- Closed: 2026-12-11 by Owner `[D25]` `[D26]` `[D28]` `[D32]` (ADR 0006).
+  Declarative `SKILL.md`, `AGENTS.md`, and `.epsilon/prompts/*.md` plus
+  daemon-managed persistent MCP CLI bridge (`epsilon mcp ...`); no plugin ABI.
+
+### [Q-RPC-SSH] RPC protocol and SSH transport for remote VMs
+
+- Closed: 2026-12-11 by Owner `[D18]` `[D31]` `[D36]` (ADR 0005). Single
+  per-user persistent daemon (`~/.epsilon/daemon.sock`) with sequenced JSON-RPC
+  and `epsilon ssh <host> [path]` auto-start and reconnect event replay.
+
+### [Q-SWARM-DESIGN] Multi-agent swarm architecture and coordination
+
+- Closed: 2026-12-11 by Owner `[D21]` `[D22]` `[D23]` `[D27]` `[D33]` `[D35]`
+  (ADR 0007, ADR 0008). Shared durable board with `@mentions`, CLI-over-socket
+  via `$EPSILON_SOCK`/`$EPSILON_AGENT`, reactive timers/stall monitor, and
+  `WorkspaceBackend` using `hyperrepo` directly with plain git fallback.
+
+### [Q-SESSION-FORMAT] Session persistence, tree branching, and compaction
+
+- Closed: 2026-12-11 by Owner `[D14]` `[D15]` `[D16]` (ADR 0004). Pi-style
+  append-only JSONL tree (`id` + `parent_id`), lossless compaction nodes, and
+  dual `steer` / `follow-up` queues.
+
+### [Q-OS-SANDBOX] Target OS scope and local sandbox boundary
+
+- Closed: 2026-12-11 by Owner `[D20]` (ADR 0003). Always yolo mode; no local OS
+  sandbox or interactive confirmation prompts (supersedes sandbox clause of
+  `[D7]`).
+
+### [Q-GEMINI-INTEGRATION] Gemini API protocol, streaming, and auth details
+
+- Closed: 2026-12-11 by Owner `[D19]` `[D29]` `[D34]` (ADR 0009). Direct VM
+  Gemini calls via native REST/SSE client (API key + Vertex AI ADC/OAuth),
+  preserving thought signatures and targeting maximum Gemini API utilization.
+
+### [Q-TUI-DESIGN] Interactive TUI and client UX model
+
+- Closed: 2026-12-11 by Owner `[D30]` `[D36]` (ADR 0010). Thin `ratatui` RPC
+  client with Pi-style single-column streaming transcript, `/tree` navigator,
+  and toggleable Swarm roster/board/worker view.

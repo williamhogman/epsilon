@@ -1,14 +1,14 @@
 # epsilon documentation
 
-Status: Draft v0 (2026-12-11). Decided items are owner decisions. Accepted items
-are recorded in ADRs (ADR 0001, ADR 0002). Proposed items await detailed design
-or quorum.
+Status: Draft v1 (2026-12-11). Founding and detailed architectural design
+decisions are Decided `[D1]` through `[D36]` and Accepted (ADRs 0001 through
+0010). Remaining operational items are Proposed.
 
 ## Reading order
 
 1. `docs/interviews/` (owner decisions, primary source).
 2. `01-vision.md`, `02-values.md`, `03-semantics.md`.
-3. The remaining north-star docs, in order.
+3. `04-architecture.md` through `10-roadmap.md`, in order.
 4. The ADRs your task's docs cite.
 
 ## Document map
@@ -20,21 +20,24 @@ or quorum.
 | [CLAUDE.md](../CLAUDE.md) | Imports AGENTS.md |
 | [tools/check_docs.py](../tools/check_docs.py) | Docs gate |
 | [docs/glossary.md](glossary.md) | Canonical vocabulary |
-| [docs/open-questions.md](open-questions.md) | Undecided questions with proposed defaults, tensions, closed list |
-| [docs/interviews/2026-12-11-founding-interview.md](interviews/2026-12-11-founding-interview.md) | Owner decisions `[D#]`, verbatim, append-only |
+| [docs/open-questions.md](open-questions.md) | Open operational questions, tensions, closed design list |
+| [docs/interviews/2026-12-11-founding-interview.md](interviews/2026-12-11-founding-interview.md) | Founding owner decisions `[D1]`..`[D12]`, verbatim |
+| [docs/interviews/2026-12-11-design-interview.md](interviews/2026-12-11-design-interview.md) | Detailed design decisions `[D13]`..`[D36]`, verbatim |
 | [docs/north-star/01-vision.md](north-star/01-vision.md) | Problem, audience, goals, non-goals, Milestone 1 Done |
 | [docs/north-star/02-values.md](north-star/02-values.md) | Ranked values and tie-breaks |
-| [docs/north-star/03-semantics.md](north-star/03-semantics.md) | System contract; defines properties `PR-01` .. `PR-08` |
-| [docs/north-star/04-architecture.md](north-star/04-architecture.md) | Components, seams, trust boundaries |
+| [docs/north-star/03-semantics.md](north-star/03-semantics.md) | System contract; defines properties `PR-01` .. `PR-10` |
+| [docs/north-star/04-architecture.md](north-star/04-architecture.md) | Crate boundaries, I/O seams, trust boundaries |
+| [docs/north-star/05-tools-and-sessions.md](north-star/05-tools-and-sessions.md) | Two-tool core, bash tasks, dual steering, JSONL tree, compaction |
+| [docs/north-star/06-rpc-ssh-and-mcp.md](north-star/06-rpc-ssh-and-mcp.md) | Per-user daemon, RPC replay, `epsilon ssh`, MCP CLI pool, TUI |
+| [docs/north-star/07-swarms-and-gemini.md](north-star/07-swarms-and-gemini.md) | Swarm board, reactive schedules, `hyperrepo` worktrees, Gemini client |
 | [docs/north-star/08-verification.md](north-star/08-verification.md) | Verification pillars, `PR-*` matrix, protected set |
 | [docs/north-star/09-agent-workflow.md](north-star/09-agent-workflow.md) | Roles, owner-led design, quorum, code review, gates, escalation |
 | [docs/north-star/10-roadmap.md](north-star/10-roadmap.md) | Milestones and checkable exit criteria (no dates) |
-| [docs/adr/README.md](adr/README.md) | ADR rules, statuses, index |
+| [docs/adr/README.md](adr/README.md) | ADR rules, statuses, index (ADRs 0001..0010) |
 | [docs/adr/template.md](adr/template.md) | ADR template |
-| `docs/adr/NNNN-title.md` | One decision per file |
+| [docs/research/2026-12-11-hyperrepo-worktrees.md](research/2026-12-11-hyperrepo-worktrees.md) | Read-only digest of `hyperrepo` mounted worktrees |
 | `docs/adr/verdicts/` | One verdict per reviewer and round (ADR 0002) |
 | `docs/merges/` | Long merge evidence records linked from merge commits |
-| `docs/research/` | Dated prior-art and measurement digests |
 
 ## Status labels
 

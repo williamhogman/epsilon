@@ -1,48 +1,52 @@
 # Verification
 
-Status: Draft v0 (2026-12-11). Deterministic simulation pillar is Decided
-`[D6]`; gate mappings and protected set details are Proposed awaiting M1 seam
-stabilization.
+Status: Draft v1 (2026-12-11). Deterministic simulation pillar is Decided
+`[D6]`; property matrix covers `PR-01` .. `PR-10` across Accepted ADRs 0003
+through 0010.
 Scope: verification pillars, `PR-*` verification matrix, protected verification
 set, and gate rollout rules.
 Sources: [founding interview](../interviews/2026-12-11-founding-interview.md),
-cited as `[D#]`; [03-semantics.md](03-semantics.md); [open questions](../open-questions.md).
+[design interview](../interviews/2026-12-11-design-interview.md),
+[03-semantics.md](03-semantics.md), [open questions](../open-questions.md).
 
 ## Verification pillars
 
-Decided `[D6]`: `epsilon`'s primary day-one verification pillar is a
-**deterministic simulation and replay harness**:
-- Scripted and recorded LLM provider responses behind `ModelClient`.
-- Virtual clock, seeded PRNG, fake/virtual filesystem, and fake process/SSH
-  runners behind trait seams.
-- Seeded property and state-machine tests exercising the agent loop, narrow
-  core tool dispatch, session persistence/compaction, RPC/SSH framing,
-  extension fault handling, and swarm coordination. Every failure prints a
-  replay seed.
+Decided `[D6]`: `epsilon`'s primary day-one verification pillar is the
+**deterministic simulation and replay harness (`epsilon-sim`)**:
+- Scripted and recorded Gemini SSE/JSON provider responses behind `ModelClient`.
+- Virtual `Clock`, seeded `Rng`, fake `WorkspaceFs`, fake `ProcessRunner`,
+  `FakeWorkspaceBackend`, and fake `McpClient` behind `epsilon-core` traits.
+- Seeded property and state-machine tests exercising the agent loop, dual
+  steering, JSONL tree branching and compaction, `bash` log spilling and
+  background wake-ups, RPC reconnect replay, MCP fault isolation, and multi-worker
+  swarm coordination. Every failing property or simulation test prints a
+  deterministic replay seed.
 
-Supporting mechanical gates (Proposed):
+Supporting mechanical gates:
 - **Docs gate**: `python3 tools/check_docs.py .` (with built-in `--selftest`
-  planted failures), already in `enforce` mode.
+  planted failures), in `enforce` mode.
 - **Rust hygiene**: `cargo fmt --all --check`, `cargo clippy --workspace
   --all-targets -- -D warnings`, and `cargo nextest run` inside `tools/verify`,
-  starting in `observe` and flipping to `enforce` once the Rust workspace
-  lands.
+  starting in `observe` and flipping to `enforce` once the Cargo workspace
+  lands in Phase B.
 - **Optional compile-time determinism bans**: tracked in `[Q-CLIPPY-BANS]`
-  once core trait seams stabilize.
+  once Milestone 1 seams stabilize.
 - **Lean 4 proofs**: disabled (`lean=off` in `tools/gates.conf`) per `[D6]`.
 
 ## Property verification matrix
 
 | Property | Mechanical check (planned for M1) | Current status |
 | --- | --- | --- |
-| PR-01 | Deterministic replay suite: run seeded scenarios twice and assert byte-identical logs and state | Planned (no crates yet) |
-| PR-02 | Crash/disconnect fault-injection tests reloading JSONL session store and comparing state | Planned (no crates yet) |
-| PR-03 | Core tool unit + policy boundary tests asserting narrow tool registry and denied out-of-bounds ops | Planned (no crates yet) |
-| PR-04 | Extension fault-injection tests (crash, hang, malformed frame) asserting core session survival | Planned (no crates yet) |
-| PR-05 | In-memory and loopback/mock-SSH RPC transport equivalence and cancellation tests | Planned (no crates yet) |
-| PR-06 | Seeded multi-worker swarm simulation verifying workspace isolation and durable message ordering | Planned (no crates yet) |
-| PR-07 | Recorded Gemini SSE/JSON fixture golden tests (streaming, tool calls, errors, partial chunks) | Planned (no crates yet) |
-| PR-08 | Negative config/frame tests + `tools/check_docs.py --selftest` + invalid `gates.conf` fail-closed tests | Partial (`docs` active) |
+| PR-01 | `epsilon-sim` double-run test: execute seeded solo and swarm scenarios twice and assert byte-identical JSONL trees, board logs, and final states | Planned (Phase B) |
+| PR-02 | Crash/restart fault-injection tests reloading JSONL trees and compaction nodes and verifying exact branch head and projected context | Planned (M1) |
+| PR-03 | Tool registry test asserting strictly `bash` + `view_image` in solo/swarm modes, tail truncation + spill log path, and background exit wake-ups | Planned (M1) |
+| PR-04 | Fake MCP fault-injection tests (process crash, hang timeout, corrupt JSON) asserting non-zero CLI error and intact session/daemon state | Planned (M1) |
+| PR-05 | Loopback socket and mock-SSH stdio RPC tests verifying event ordering, cancellation, and `after_seq` disconnect/reconnect replay without duplicates | Planned (M1) |
+| PR-06 | Seeded multi-worker swarm simulation verifying `WorkspaceBackend` isolation, ordered board sequences, `@mention` wake-ups, and timer triggers | Planned (M1) |
+| PR-07 | Recorded Gemini SSE/JSON fixture golden tests covering thought summaries, verbatim `thoughtSignature` round-trips, function calls, 429/5xx retries, and usage accounting | Planned (M1) |
+| PR-08 | Negative config/frame/JSONL tests + `tools/check_docs.py --selftest` + invalid `gates.conf` fail-closed tests | Partial (`docs` active) |
+| PR-09 | `FakeWorkspaceBackend` teardown tests verifying `epsilon swarm kill` refuses dirty worktrees without `--force` and cleans up with `--force` | Planned (M1) |
+| PR-10 | Dual-queue state-machine tests asserting `steer` finishes active tool, skips remaining queued calls with explicit log entries, and `follow-up` waits for `Idle` | Planned (M1) |
 
 ## Protected verification set
 
@@ -52,8 +56,8 @@ changes land alone with a stated reason and pass 3-lens quorum:
 - `AGENTS.md`, `docs/north-star/02-values.md`, `docs/north-star/03-semantics.md`
 - Accepted ADRs, `docs/adr/README.md`, existing text in `docs/interviews/`
 - `tools/verify`, `tools/gates.conf`, `tools/check_docs.py`, `flake.nix`, `flake.lock`
-- Core seam traits and simulation harness crates join once Milestone 1 seams
-  stabilize (avoiding premature freeze during early buildout).
+- `epsilon-proto`, `epsilon-core` seam traits, and `epsilon-sim` join once
+  Milestone 1 seams stabilize.
 
 ## Gate rollout
 

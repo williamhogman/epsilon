@@ -1,11 +1,12 @@
 # Architecture decision records
 
 Status: Draft v0 (2026-12-11). Keeping ADRs and owner-led design plus agent
-quorum rules are Decided `[D3]` (ADR 0001, ADR 0002). Other conventions are
-Proposed until accepted.
+quorum rules are Decided `[D3]` (ADR 0001, ADR 0002). Architectural ADRs
+0003 through 0010 are Accepted by owner design decisions `[D13]` through `[D36]`.
 Scope: what an ADR is, when one is required, lifecycle rules, verdicts, and the
 index of all ADRs.
 Sources: [founding interview](../interviews/2026-12-11-founding-interview.md),
+[design interview](../interviews/2026-12-11-design-interview.md),
 cited as `[D#]`; [open questions](../open-questions.md), cited as `[Q-...]`.
 
 ## What an ADR is
@@ -18,8 +19,8 @@ Design lives in `docs/north-star/`. Delivery status never lives in an ADR.
 
 Write an ADR before acting on:
 - a change to `03-semantics.md` or any named property `PR-*`;
-- a change to core tool contract, extensibility boundary, RPC/SSH protocol,
-  swarm model, session format, or sandbox boundary;
+- a change to core tool contract, skills/MCP bridge, RPC/SSH protocol,
+  swarm model, session format, workspace backend, or Gemini client contract;
 - a change to verification strategy, gates, or the protected verification set;
 - any change to a Decided or Accepted position.
 
@@ -60,3 +61,11 @@ tried, and result (`REFUTED` or `NO REFUTATION`). The accepting ADR's
 | --- | --- | --- | --- |
 | [0001](0001-record-architecture-decisions.md) | Record architecture decisions | Accepted | Owner [D3] |
 | [0002](0002-agent-quorum-acceptance.md) | Owner-led design and agent quorum acceptance | Accepted | Owner [D3] |
+| [0003](0003-narrow-core-tools-and-yolo-execution.md) | Two-tool bash-first core and yolo execution | Accepted | Owner [D10], [D13], [D17], [D20], [D24] |
+| [0004](0004-tree-jsonl-sessions-compaction-and-steering.md) | Append-only JSONL tree sessions, compaction, and dual steering | Accepted | Owner [D9], [D14], [D15], [D16] |
+| [0005](0005-per-user-daemon-rpc-and-ssh-transport.md) | Per-user persistent daemon, RPC protocol, and SSH bridge | Accepted | Owner [D11], [D18], [D31], [D36] |
+| [0006](0006-skills-and-cli-bridged-mcp-extensibility.md) | Declarative skills and CLI-bridged MCP extensibility | Accepted | Owner [D2], [D25], [D26], [D28], [D32] |
+| [0007](0007-swarm-board-cli-and-reactive-wakeups.md) | Shared swarm board, CLI orchestration, and reactive wake-ups | Accepted | Owner [D1], [D12], [D21], [D22], [D27], [D35] |
+| [0008](0008-hyperrepo-worktree-backend.md) | Workspace backend seam using hyperrepo directly with git fallback | Accepted | Owner [D23], [D33], [D35] |
+| [0009](0009-native-gemini-full-api-client.md) | Native direct Gemini REST and SSE client | Accepted | Owner [D5], [D19], [D29], [D34] |
+| [0010](0010-thin-ratatui-client-and-swarm-view.md) | Thin ratatui TUI client with Pi minimalism and Swarm view | Accepted | Owner [D1], [D9], [D30], [D36] |

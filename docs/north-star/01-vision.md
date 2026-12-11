@@ -1,69 +1,87 @@
 # Vision
 
-Status: Draft v0 (2026-12-11). Decided items cite `[D#]`; remaining items are
-Proposed awaiting owner-led detailed design `[D3]`.
-Scope: what `epsilon` is, who uses it, design principles, non-goals, and
-Milestone 1 Done.
+Status: Draft v1 (2026-12-11). Founding goals and architectural shape are
+Decided `[D1]` through `[D36]` (ADRs 0003 through 0010).
+Scope: what `epsilon` is, who uses it, core goals, non-goals, and Milestone 1
+Done.
 Sources: [founding interview](../interviews/2026-12-11-founding-interview.md),
-cited as `[D#]`; [open questions](../open-questions.md), cited as `[Q-...]`.
+[design interview](../interviews/2026-12-11-design-interview.md),
+cited as `[D#]`; [ADR index](../adr/README.md).
 
 ## Problem and purpose
 
 `epsilon` is a personal coding harness built from scratch in Rust `[D2]` for
-both interactive CLI/TUI coding and heavy autonomous agent execution `[D1]`.
-Existing agent CLIs often bundle bloated built-in tool sets, couple their TUI
-tightly to local execution, or treat multi-agent swarms and remote VM execution
-as afterthoughts.
+both interactive CLI/TUI coding and heavy autonomous multi-agent execution
+`[D1]`. Existing agent CLIs often bundle bloated built-in tool sets, couple
+their TUI tightly to local execution, dump raw MCP schemas into context, or
+treat multi-agent swarms and remote SSH VMs as afterthoughts.
 
-`epsilon` aims to combine:
-- Pi's minimal, extensible core philosophy `[D9]` `[D10]`,
-- a clean RPC and SSH transport so harnesses run natively on remote SSHable VMs
-  `[D11]`,
-- first-class multi-agent swarms and autonomous loops `[D1]` `[D12]`,
-- deterministic simulation and replay so agents can implement and verify the
-  harness autonomously `[D3]` `[D6]`.
+`epsilon` combines:
+- Pi's minimal, high-craft session and steering ergonomics `[D9]` (ADR 0004),
+- strictly two built-in LLM tools (`bash` + `view_image`) in always-yolo mode
+  `[D10]` `[D17]` `[D20]` (ADR 0003),
+- a single per-user persistent daemon bridged cleanly over `epsilon ssh <host>`
+  `[D11]` `[D18]` `[D31]` `[D36]` (ADR 0005),
+- first-class multi-agent swarms with a durable board, reactive wake-ups, and
+  `hyperrepo` mounted worktrees `[D12]` `[D21]` `[D33]` (ADR 0007, ADR 0008),
+- declarative skills and a daemon-managed persistent MCP CLI bridge `[D25]`
+  `[D26]` `[D32]` (ADR 0006),
+- maximum utilization of Gemini's native REST/SSE APIs directly from the host
+  VM `[D5]` `[D19]` `[D29]` `[D34]` (ADR 0009),
+- deterministic simulation and replay so agents can implement and verify code
+  slices autonomously `[D3]` `[D6]`.
 
 ## Core goals
 
-- **Interactive and autonomous (`[D1]`)**: support both interactive TUI
-  sessions and headless scripted/autonomous runs over the same core runtime.
-- **Rust from scratch using good libraries (`[D2]`)**: build cleanly in Rust,
-  reusing mature crates where appropriate rather than reinventing primitives.
-- **Pi-inspired narrow core with extensibility (`[D2]`, `[D9]`, `[D10]`)**:
-  keep the built-in tool set extremely narrow `[Q-CORE-TOOLS]` and push
-  domain-specific capabilities into a well-defined extension boundary
-  `[Q-EXTENSIBILITY]`.
-- **RPC and SSH for remote VMs (`[D11]`)**: decouple the runtime from the
-  frontend via RPC so `epsilon` runs on SSH-accessible VMs `[Q-RPC-SSH]`.
-- **First-class swarms (`[D12]`)**: coordinate multiple isolated worker agents
-  (local or remote) with durable state and clear ownership `[Q-SWARM-DESIGN]`.
-- **Gemini first (`[D5]`)**: target the Gemini API cleanly before adding other
-  LLM providers `[Q-GEMINI-INTEGRATION]`.
+- **Interactive and autonomous (`[D1]`)**: thin `ratatui` TUI and headless CLI
+  drive the exact same per-user daemon over sequenced JSON-RPC (ADR 0005,
+  ADR 0010).
+- **Two-tool Unix core (`[D10]`, `[D17]`, `[D20]`)**: strictly `bash` +
+  `view_image` in all modes (plus optional `apply_patch` CLI helper), running
+  in always-yolo mode (ADR 0003).
+- **Zero-bloat extensibility (`[D25]`, `[D26]`, `[D32]`)**: declarative
+  `AGENTS.md` / `SKILL.md` / prompt templates plus `epsilon mcp` CLI bridge
+  backed by persistent daemon connections (ADR 0006).
+- **Remote SSH VMs (`[D11]`, `[D18]`, `[D31]`)**: autonomous runs and swarms
+  survive laptop sleep and Wi-Fi drops, with auto-reconnect event replay
+  (ADR 0005).
+- **First-class swarms (`[D12]`, `[D21]`, `[D33]`)**: shared durable board,
+  `@mention` wake-ups, reactive timers, and `hyperrepo` worktrees with stock
+  git fallback (ADR 0007, ADR 0008).
+- **Native Gemini first (`[D5]`, `[D29]`, `[D34]`)**: direct VM calls using
+  Gemini's full native API surface without lowest-common-denominator shims
+  (ADR 0009).
 
 ## Non-goals (Milestone 1)
 
-- Multi-provider adapters beyond Gemini `[D5]`.
-- A sprawling catalog of built-in tools (search, git, task trackers, browser
-  automation belong outside the narrow core `[D10]`).
-- Cloud-hosted multi-tenant SaaS control planes; remote execution runs over
-  owner-controlled SSHable VMs `[D11]`.
-- Formal Lean 4 proof infrastructure in Milestone 1 (`[D6]`, `lean=off`).
+- Multi-provider LLM adapters beyond Gemini `[D5]`.
+- Local OS sandboxing or interactive confirmation prompts (`[D20]`, always yolo
+  mode; isolation comes from VMs or owner-chosen environments).
+- General plugin/hook runtime or embedded JS/Lua/Wasm VM (`[D25]` `[D26]`).
+- Built-in sprawling tool catalog (search, git, read/write/edit tools live in
+  `bash` and CLI helpers `[D13]` `[D17]`).
+- Formal Lean 4 proof infrastructure (`[D6]`, `lean=off`).
 
 ## Milestone 1 (local Done)
 
-Decided `[D7]`, refined by `[D5]` `[D9]` `[D10]` `[D11]` `[D12]`: Milestone 1
-is done when `epsilon` passes all enforced fast verification gates and delivers
+Decided `[D7]`, refined by `[D5]` and `[D9]` through `[D36]`: Milestone 1 is
+done when `epsilon` passes all enforced fast verification gates and delivers
 end-to-end:
 
-1. Interactive TUI and headless/RPC execution modes over a shared core runtime
-   `[D1]` `[D11]`.
-2. Persistent, resumable sessions `[D7]` `[Q-SESSION-FORMAT]`.
-3. The extremely narrow built-in core tool set behind a sandbox boundary
-   `[D7]` `[D10]` `[Q-CORE-TOOLS]` `[Q-OS-SANDBOX]`.
-4. Gemini API integration behind a mockable provider seam `[D5]`
-   `[Q-GEMINI-INTEGRATION]`.
-5. Subagent and swarm orchestration primitives `[D7]` `[D12]`
-   `[Q-SWARM-DESIGN]`.
-6. The extensibility hook/plugin seam `[D2]` `[D7]` `[Q-EXTENSIBILITY]`.
-7. Deterministic simulation and replay tests covering the agent loop, tool
-   dispatch, compaction, RPC/SSH protocol, and swarm state `[D6]`.
+1. Per-user `epsilon daemon` (`~/.epsilon/daemon.sock`) with sequenced JSON-RPC
+   and `epsilon ssh <host> [path]` auto-start and reconnect replay (ADR 0005).
+2. Pi-style append-only JSONL tree sessions with `/tree`, lossless compaction
+   nodes, and dual `steer` / `follow-up` queues (ADR 0004).
+3. Strictly two built-in LLM tools (`bash` with live streaming, spilled logs,
+   and async background wake-ups + `view_image`) plus `apply_patch` CLI helper
+   in always-yolo mode (ADR 0003).
+4. Declarative `AGENTS.md`, `SKILL.md`, and `.epsilon/prompts/*.md` discovery
+   plus daemon-managed persistent `epsilon mcp` CLI pool (ADR 0006).
+5. Native direct Gemini REST/SSE client (API key + Vertex AI ADC, thought
+   signatures, thinking levels, retries, usage) behind `ModelClient` (ADR 0009).
+6. Shared swarm board, `@mention` wake-ups, `epsilon schedule` timers, stall
+   monitor, and `WorkspaceBackend` (`hyperrepo` + git fallback) (ADR 0007,
+   ADR 0008).
+7. Thin `ratatui` TUI client with Pi minimalism and toggleable Swarm view
+   (ADR 0010), verified end-to-end by deterministic simulation and replay tests
+   `[D6]`.

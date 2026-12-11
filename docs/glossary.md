@@ -1,42 +1,54 @@
 # Glossary
 
-Status: Draft v0 (2026-12-11). Canonical vocabulary for `epsilon`. Use these
+Status: Draft v1 (2026-12-11). Canonical vocabulary for `epsilon`. Use these
 terms with their exact meanings; do not coin synonyms.
 
-- **Agent loop**: One turn cycle of sending session state to the LLM provider,
-  receiving text and tool calls, executing tools through seams, and appending
-  results to the session.
-- **Core tool**: One of the minimal built-in tools shipped by `epsilon` itself
-  `[D10]`, distinct from extension-supplied tools `[Q-CORE-TOOLS]`.
+- **Agent loop**: One turn cycle of projecting the active session branch to
+  Gemini, streaming text/thoughts/tool calls, executing `bash` or `view_image`,
+  and appending entries to the JSONL tree (ADR 0004).
+- **Compaction node**: An append-only JSONL entry storing a summary checkpoint
+  and boundary pointer so raw history stays lossless on disk `[D16]` (ADR 0004).
+- **Core tool**: One of the two built-in LLM tools shipped by `epsilon`
+  (`bash` and `view_image`) `[D17]` (ADR 0003).
+- **Daemon**: The single per-user persistent `epsilon daemon` process listening
+  on `~/.epsilon/daemon.sock` that owns sessions, tasks, schedules, swarms, and
+  MCP connections `[D18]` `[D36]` (ADR 0005).
 - **Deterministic replay**: Re-running a recorded or seeded session through fake
-  LLM, clock, filesystem, and process seams to obtain identical events and final
-  state `[D6]`.
-- **Extension**: User- or workspace-supplied plugin or hook that adds tools,
-  commands, event handlers, or workflow behaviors without bloating the core
-  harness `[D2]` `[Q-EXTENSIBILITY]`.
+  LLM, clock, filesystem, process, and workspace seams to obtain identical logs
+  and final state `[D6]`.
+- **Follow-up queue**: Messages submitted while an agent turn is active that
+  wait until the current turn finishes cleanly before starting `[D14]` (ADR 0004).
 - **Gate**: An executable check registered in `tools/gates.conf` with mode
   `off`, `observe`, or `enforce`.
-- **Harness**: The `epsilon` runtime, protocol, tool executor, session store,
-  and UI/headless frontends that drive coding agents `[D1]`.
+- **Harness**: The `epsilon` daemon, CLI, `ratatui` TUI, session store, swarm
+  coordinator, and Gemini client `[D1]`.
 - **Headless mode**: Non-interactive execution of `epsilon` for scripted runs,
-  RPC serving, or autonomous worker loops `[D1]` `[D11]`.
+  SSH stdio bridging, or autonomous worker loops `[D1]` `[D11]`.
+- **MCP CLI bridge**: Daemon-managed persistent MCP server connections exposed
+  to agents on demand via `epsilon mcp` subcommands inside `bash` `[D26]`
+  `[D32]` (ADR 0006).
 - **Protected verification set**: Files that define or enforce correctness;
   never modified in the same commit as a change they judge.
 - **Quorum**: Three independent fresh-context reviewers (`correctness`,
   `verifiability`, `simplicity`) trying to refute a proposal; accepts when at
   least 2 of 3 fail to refute (ADR 0002).
-- **Remote VM**: An SSH-accessible machine hosting an `epsilon` RPC server or
-  worker process `[D11]`.
-- **RPC transport**: Structured message protocol connecting a local client, TUI,
-  or orchestrator to a local or SSH-hosted `epsilon` runtime `[D11]`
-  `[Q-RPC-SSH]`.
-- **Sandbox boundary**: OS or process confinement rules limiting what filesystem
-  paths, processes, and network endpoints a tool call may access `[Q-OS-SANDBOX]`.
-- **Seam**: A Rust trait boundary separating deterministic core logic from real
-  OS, filesystem, clock, network, or provider I/O `[D6]`.
-- **Session**: Persistent, resumable record of an agent conversation, tool calls,
-  branches or compactions, and metadata `[Q-SESSION-FORMAT]`.
+- **Remote VM**: An SSH-accessible machine hosting an `epsilon daemon` reached
+  via `epsilon ssh <host>` `[D11]` `[D31]` (ADR 0005).
+- **RPC transport**: Sequenced newline-delimited JSON-RPC protocol over local
+  Unix socket or SSH stdio bridge supporting reconnect replay `[D18]` (ADR 0005).
+- **Seam**: A Rust trait boundary separating pure core logic from real OS,
+  clock, filesystem, process, workspace, or Gemini network I/O `[D6]`.
+- **Session tree**: Append-only JSONL file where every entry carries `id` and
+  `parent_id`, supporting `/tree` branching and lossless history `[D15]` (ADR 0004).
+- **Skill**: A declarative `SKILL.md` directory whose metadata is injected into
+  the system prompt and whose body is read on demand `[D25]` `[D28]` (ADR 0006).
 - **Slice**: A narrowly scoped implementation change assigned to one Maker in an
   isolated git worktree `[D3]`.
-- **Swarm**: A coordinated group of `epsilon` agents (local or over SSH/RPC)
-  sharing tasks, messages, or isolated workspaces `[D12]` `[Q-SWARM-DESIGN]`.
+- **Steer queue**: Urgent messages injected immediately after the currently
+  running tool finishes, skipping remaining unstarted tool calls in that batch
+  `[D14]` (ADR 0004).
+- **Swarm**: A coordinated roster (`coordinator` plus named workers) sharing a
+  durable JSONL message board, `@mention` wake-ups, and isolated worktrees
+  `[D12]` `[D21]` (ADR 0007).
+- **Yolo mode**: Unsandboxed, non-interactive `bash` execution relying on the
+  host or VM boundary for isolation `[D20]` (ADR 0003).

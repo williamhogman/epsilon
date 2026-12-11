@@ -14,7 +14,7 @@ Proposed: follow it as written until an accepted ADR changes it.
 
 ## Values, in this order
 
-1. Correctness: never corrupt workspaces or session state, never violate sandbox or approval boundaries, fail closed on errors, and never lie about results `[D4]`.
+1. Correctness: never corrupt workspaces or session state, protect uncommitted worker changes on teardown, fail closed on invalid state or protocol errors, and never lie about results `[D4]` `[D35]`.
 2. Verifiability: nothing ships that agents cannot check mechanically `[D4]`.
 3. Simplicity: fewest moving parts and states; keep the core tool set extremely narrow `[D4]` `[D10]`.
 
