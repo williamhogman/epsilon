@@ -4,6 +4,7 @@
 use std::io::{self, Stdout};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use crossterm::event::{self, Event};
@@ -84,51 +85,93 @@ impl Drop for TerminalGuard {
     }
 }
 
+/// RAII guard that signals the blocking `crossterm` stdin reader thread to exit and joins it
+/// unconditionally on normal exit, error return, future cancellation, or stack unwind.
+///
+/// Declare after [`TerminalGuard`] so reverse-declaration drop order terminates the reader thread
+/// before raw mode and the alternate screen are restored.
+pub struct InputThreadGuard {
+    shutdown: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl InputThreadGuard {
+    /// Wrap an already-spawned input thread and its shared shutdown flag.
+    pub fn new(shutdown: Arc<AtomicBool>, handle: JoinHandle<()>) -> Self {
+        Self {
+            shutdown,
+            handle: Some(handle),
+        }
+    }
+
+    /// Spawn the blocking `crossterm` stdin reader thread, propagating spawn failures via [`RunnerError::Io`].
+    pub fn spawn(input_tx: mpsc::UnboundedSender<Event>) -> Result<Self, RunnerError> {
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let reader_shutdown = Arc::clone(&shutdown);
+        let handle = std::thread::Builder::new()
+            .name("epsilon-tui-input".to_owned())
+            .spawn(move || {
+                while !reader_shutdown.load(Ordering::Acquire) {
+                    match event::poll(Duration::from_millis(25)) {
+                        Ok(true) => match event::read() {
+                            Ok(ev) => {
+                                if input_tx.send(ev).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(err) => {
+                                warn!(error = %err, "crossterm read error");
+                                break;
+                            }
+                        },
+                        Ok(false) => {}
+                        Err(err) => {
+                            warn!(error = %err, "crossterm poll error");
+                            break;
+                        }
+                    }
+                }
+            })?;
+        Ok(Self::new(shutdown, handle))
+    }
+
+    /// Explicitly signal shutdown and join the input thread. Safe to call multiple times.
+    pub fn stop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for InputThreadGuard {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 /// Launch the interactive TUI on the real terminal, driving `initial_state` over `transport`.
 ///
-/// Restores raw mode and leaves the alternate screen cleanly on normal exit, error, or panic.
+/// Restores raw mode and leaves the alternate screen cleanly on normal exit, error, cancellation,
+/// or panic, always joining the stdin reader thread before restoring terminal state.
 pub async fn run_tui<T: TuiTransport>(
     transport: T,
     initial_state: AppState,
 ) -> Result<AppState, RunnerError> {
-    let mut guard = TerminalGuard::enter()?;
-
-    let shutdown = Arc::new(AtomicBool::new(false));
-    let reader_shutdown = Arc::clone(&shutdown);
+    let mut terminal_guard = TerminalGuard::enter()?;
     let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let mut input_guard = InputThreadGuard::spawn(input_tx)?;
 
-    let reader_handle = std::thread::Builder::new()
-        .name("epsilon-tui-input".to_owned())
-        .spawn(move || {
-            while !reader_shutdown.load(Ordering::Relaxed) {
-                match event::poll(Duration::from_millis(25)) {
-                    Ok(true) => match event::read() {
-                        Ok(ev) => {
-                            if input_tx.send(ev).is_err() {
-                                break;
-                            }
-                        }
-                        Err(err) => {
-                            warn!(error = %err, "crossterm read error");
-                            break;
-                        }
-                    },
-                    Ok(false) => {}
-                    Err(err) => {
-                        warn!(error = %err, "crossterm poll error");
-                        break;
-                    }
-                }
-            }
-        });
+    let result = run_tui_loop(
+        terminal_guard.terminal_mut(),
+        transport,
+        initial_state,
+        input_rx,
+    )
+    .await;
 
-    let result = run_tui_loop(guard.terminal_mut(), transport, initial_state, input_rx).await;
-
-    shutdown.store(true, Ordering::Relaxed);
-    if let Ok(handle) = reader_handle {
-        let _ = handle.join();
-    }
-    guard.restore();
+    input_guard.stop();
+    terminal_guard.restore();
 
     result
 }
@@ -303,13 +346,24 @@ pub async fn dispatch_action<T: TuiTransport>(
         TuiAction::SwitchSession { session_id } => {
             let open_params = json!({ "session_id": session_id });
             match transport.call("session.open", open_params).await {
-                Ok(val) => {
-                    if let Ok(snap) = serde_json::from_value::<SessionSnapshot>(val) {
+                Ok(val) => match serde_json::from_value::<SessionSnapshot>(val) {
+                    Ok(snap) if snap.meta.session_id == session_id => {
                         state.apply_session_snapshot(snap);
-                    } else {
-                        state.active_session_id = Some(session_id.clone());
                     }
-                }
+                    Ok(snap) => {
+                        state.set_status_message(format!(
+                            "session.open returned mismatched session {} (expected {session_id})",
+                            snap.meta.session_id
+                        ));
+                        return false;
+                    }
+                    Err(err) => {
+                        state.set_status_message(format!(
+                            "session.open returned malformed snapshot: {err}"
+                        ));
+                        return false;
+                    }
+                },
                 Err(err) => {
                     state.set_status_message(format!("session.open failed: {err}"));
                     return false;

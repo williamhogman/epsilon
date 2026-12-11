@@ -668,6 +668,7 @@ pub struct AppState {
     counted_usage_entries: BTreeSet<EntryId>,
     seen_entry_ids: BTreeSet<EntryId>,
     active_streaming_turn_index: Option<usize>,
+    pending_unreconciled_turn_index: Option<usize>,
 }
 
 impl AppState {
@@ -703,6 +704,7 @@ impl AppState {
             counted_usage_entries: BTreeSet::new(),
             seen_entry_ids: BTreeSet::new(),
             active_streaming_turn_index: None,
+            pending_unreconciled_turn_index: None,
         }
     }
 
@@ -825,7 +827,9 @@ impl AppState {
         let active_head = snapshot.meta.head_id.clone();
         self.session_meta = Some(snapshot.meta);
 
-        let active_entries = project_active_branch(&snapshot.entries, active_head.as_ref());
+        let active_entries = project_active_branch(&snapshot.entries, active_head.as_ref())
+            .or_else(|| project_active_branch(&self.tree_entries, active_head.as_ref()))
+            .unwrap_or_else(|| snapshot.entries.clone());
         self.rebuild_transcript_from_entries(&active_entries);
         self.tree_overlay
             .rebuild(&self.tree_entries, active_head.as_ref());
@@ -842,9 +846,7 @@ impl AppState {
         }
 
         let scope = EventScope::Session(session_id);
-        let prev = self.last_seq(&scope);
-        self.last_seq_by_scope
-            .insert(scope, prev.max(snapshot.last_seq));
+        self.last_seq_by_scope.insert(scope, snapshot.last_seq);
         self.transcript_scroll_from_bottom = 0;
     }
 
@@ -859,9 +861,7 @@ impl AppState {
         self.swarm_overlay.clamp_selection();
 
         let scope = EventScope::Swarm(swarm_id);
-        let prev = self.last_seq(&scope);
-        self.last_seq_by_scope
-            .insert(scope, prev.max(snapshot.last_seq));
+        self.last_seq_by_scope.insert(scope, snapshot.last_seq);
     }
 
     /// Update the `/sessions` picker list.
@@ -872,28 +872,30 @@ impl AppState {
 
     /// Pure event reducer with per-scope `seq <= last_seq` deduplication for reconnect replay (`PR-05`).
     ///
-    /// Returns `true` if the event was applied, or `false` if it was deduplicated as an already-seen
-    /// sequence number.
+    /// Returns `true` if the event was applied, or `false` if it was deduplicated, ignored for an
+    /// inactive session/swarm, or failed closed on a malformed catch-up snapshot.
     pub fn apply_event(&mut self, env: EventEnvelope) -> bool {
-        let last = self.last_seq(&env.scope);
-
         if let DaemonEvent::SnapshotCatchUp {
             scope,
             latest_seq,
             snapshot,
         } = env.event
         {
-            let target_last = self.last_seq(&scope);
-            if latest_seq > 0 && latest_seq <= target_last && env.seq <= last {
+            if !self.apply_snapshot_catch_up(&scope, snapshot) {
                 return false;
             }
-            self.last_seq_by_scope.insert(env.scope, last.max(env.seq));
-            self.last_seq_by_scope
-                .insert(scope.clone(), target_last.max(latest_seq));
-            self.apply_snapshot_catch_up(&scope, snapshot);
+            if env.scope != scope && env.seq > 0 {
+                self.last_seq_by_scope.insert(env.scope, env.seq);
+            }
+            self.last_seq_by_scope.insert(scope, latest_seq);
             return true;
         }
 
+        if !self.event_targets_active_context(&env.scope, &env.event) {
+            return false;
+        }
+
+        let last = self.last_seq(&env.scope);
         if env.seq > 0 && env.seq <= last {
             return false;
         }
@@ -907,14 +909,14 @@ impl AppState {
                 turn_entry_id,
             } => {
                 if !self.matches_or_adopts_session(&session_id) {
-                    return true;
+                    return false;
                 }
                 self.session_state = SessionState::Streaming;
                 self.start_or_update_streaming_turn(turn_entry_id);
             }
             DaemonEvent::ThoughtDelta { session_id, delta } => {
                 if !self.matches_or_adopts_session(&session_id) {
-                    return true;
+                    return false;
                 }
                 self.session_state = SessionState::Streaming;
                 let idx = self.ensure_active_streaming_turn();
@@ -933,7 +935,7 @@ impl AppState {
             }
             DaemonEvent::TurnTextDelta { session_id, delta } => {
                 if !self.matches_or_adopts_session(&session_id) {
-                    return true;
+                    return false;
                 }
                 self.session_state = SessionState::Streaming;
                 let idx = self.ensure_active_streaming_turn();
@@ -947,15 +949,40 @@ impl AppState {
                 usage,
             } => {
                 if !self.matches_or_adopts_session(&session_id) {
-                    return true;
+                    return false;
                 }
-                if let Some(idx) = self.active_streaming_turn_index.take()
-                    && let Some(TranscriptItem::AssistantTurn(turn)) = self.transcript.get_mut(idx)
-                {
-                    turn.streaming = false;
-                    turn.id = Some(entry_id.clone());
-                    if usage.is_some() {
-                        turn.usage = usage;
+                let target_idx = self
+                    .transcript
+                    .iter()
+                    .rposition(|item| match item {
+                        TranscriptItem::AssistantTurn(turn) => turn.id.as_ref() == Some(&entry_id),
+                        _ => false,
+                    })
+                    .or_else(|| {
+                        self.active_streaming_turn_index
+                            .or(self.pending_unreconciled_turn_index)
+                            .filter(|&idx| {
+                                matches!(
+                                    self.transcript.get(idx),
+                                    Some(TranscriptItem::AssistantTurn(turn))
+                                        if turn.id.is_none() || turn.id.as_ref() == Some(&entry_id)
+                                )
+                            })
+                    });
+                if let Some(idx) = target_idx {
+                    if self.active_streaming_turn_index == Some(idx) {
+                        self.active_streaming_turn_index = None;
+                    }
+                    if self.pending_unreconciled_turn_index == Some(idx) {
+                        self.pending_unreconciled_turn_index = None;
+                    }
+                    if let Some(TranscriptItem::AssistantTurn(turn)) = self.transcript.get_mut(idx)
+                    {
+                        turn.streaming = false;
+                        turn.id = Some(entry_id.clone());
+                        if usage.is_some() {
+                            turn.usage = usage;
+                        }
                     }
                 }
                 if let Some(turn_usage) = usage {
@@ -965,7 +992,7 @@ impl AppState {
             }
             DaemonEvent::ToolStarted { session_id, call } => {
                 if !self.matches_or_adopts_session(&session_id) {
-                    return true;
+                    return false;
                 }
                 self.session_state = SessionState::RunningTool;
                 self.finish_active_streaming_turn_if_open();
@@ -979,7 +1006,7 @@ impl AppState {
                 chunk,
             } => {
                 if !self.matches_or_adopts_session(&session_id) {
-                    return true;
+                    return false;
                 }
                 let default_collapsed = self.default_bash_collapsed;
                 if let Some(block) = self.find_bash_block_mut(&call_id) {
@@ -1015,7 +1042,7 @@ impl AppState {
             }
             DaemonEvent::ToolCompleted { session_id, result } => {
                 if !self.matches_or_adopts_session(&session_id) {
-                    return true;
+                    return false;
                 }
                 self.apply_tool_result(&result);
             }
@@ -1067,8 +1094,9 @@ impl AppState {
                     if let Some(meta) = &mut self.session_meta {
                         meta.head_id = Some(new_head_id.clone());
                     }
-                    let projected = project_active_branch(&self.tree_entries, Some(&new_head_id));
-                    if !projected.is_empty() {
+                    if let Some(projected) =
+                        project_active_branch(&self.tree_entries, Some(&new_head_id))
+                    {
                         self.rebuild_transcript_from_entries(&projected);
                     }
                     self.tree_overlay
@@ -1090,7 +1118,7 @@ impl AppState {
             }
             DaemonEvent::SessionEntryAppended { session_id, entry } => {
                 if !self.matches_or_adopts_session(&session_id) {
-                    return true;
+                    return false;
                 }
                 if !self.tree_entries.iter().any(|e| e.id == entry.id) {
                     self.tree_entries.push(entry.clone());
@@ -1562,6 +1590,61 @@ impl AppState {
         }
     }
 
+    fn session_matches_or_unassigned(&self, session_id: &SessionId) -> bool {
+        self.active_session_id
+            .as_ref()
+            .is_none_or(|active| active == session_id)
+    }
+
+    fn swarm_matches_or_unassigned(&self, swarm_id: &SwarmId) -> bool {
+        self.active_swarm_id()
+            .as_ref()
+            .is_none_or(|active| active == swarm_id)
+    }
+
+    fn event_targets_active_context(&self, env_scope: &EventScope, event: &DaemonEvent) -> bool {
+        match env_scope {
+            EventScope::Session(sid) if !self.session_matches_or_unassigned(sid) => {
+                return false;
+            }
+            EventScope::Swarm(swid) if !self.swarm_matches_or_unassigned(swid) => {
+                return false;
+            }
+            _ => {}
+        }
+
+        match event {
+            DaemonEvent::TurnStarted { session_id, .. }
+            | DaemonEvent::ThoughtDelta { session_id, .. }
+            | DaemonEvent::TurnTextDelta { session_id, .. }
+            | DaemonEvent::TurnCompleted { session_id, .. }
+            | DaemonEvent::ToolStarted { session_id, .. }
+            | DaemonEvent::BashOutputChunk { session_id, .. }
+            | DaemonEvent::ToolCompleted { session_id, .. }
+            | DaemonEvent::ScheduleFired { session_id, .. }
+            | DaemonEvent::BranchSwitched { session_id, .. }
+            | DaemonEvent::SessionEntryAppended { session_id, .. } => {
+                self.session_matches_or_unassigned(session_id)
+            }
+            DaemonEvent::TaskExited { task } => {
+                self.session_matches_or_unassigned(&task.session_id)
+            }
+            DaemonEvent::SessionStateChanged { session_id, .. } => {
+                self.session_matches_or_unassigned(session_id)
+                    || matches!(env_scope, EventScope::Global)
+            }
+            DaemonEvent::BoardPosted { message } => {
+                self.swarm_matches_or_unassigned(&message.swarm_id)
+            }
+            DaemonEvent::MemberStateChanged { swarm_id, .. } => self
+                .swarm_overlay
+                .roster
+                .as_ref()
+                .is_some_and(|r| &r.swarm_id == swarm_id),
+            DaemonEvent::SnapshotCatchUp { .. } => true,
+        }
+    }
+
     fn matches_or_adopts_session(&mut self, session_id: &SessionId) -> bool {
         match &self.active_session_id {
             Some(active) => active == session_id,
@@ -1579,9 +1662,13 @@ impl AppState {
             turn.streaming = true;
             if turn_entry_id.is_some() {
                 turn.id = turn_entry_id;
+                if self.pending_unreconciled_turn_index == Some(idx) {
+                    self.pending_unreconciled_turn_index = None;
+                }
             }
             return;
         }
+        let is_unreconciled = turn_entry_id.is_none();
         let idx = self.transcript.len();
         self.transcript
             .push(TranscriptItem::AssistantTurn(AssistantTurnItem {
@@ -1593,6 +1680,7 @@ impl AppState {
                 finish_reason: None,
             }));
         self.active_streaming_turn_index = Some(idx);
+        self.pending_unreconciled_turn_index = is_unreconciled.then_some(idx);
     }
 
     fn ensure_active_streaming_turn(&mut self) -> usize {
@@ -1614,6 +1702,9 @@ impl AppState {
             && let Some(TranscriptItem::AssistantTurn(turn)) = self.transcript.get_mut(idx)
         {
             turn.streaming = false;
+            if turn.id.is_none() {
+                self.pending_unreconciled_turn_index = Some(idx);
+            }
         }
     }
 
@@ -1791,6 +1882,7 @@ impl AppState {
         self.counted_usage_entries.clear();
         self.seen_entry_ids.clear();
         self.active_streaming_turn_index = None;
+        self.pending_unreconciled_turn_index = None;
 
         for entry in entries {
             self.apply_session_entry(entry);
@@ -1837,7 +1929,17 @@ impl AppState {
                     }
                 }
 
-                // Reconcile against an existing turn with the same entry_id or the active streaming turn.
+                // Reconcile against an existing turn with the same entry_id or an unreconciled streaming turn.
+                let unreconciled_idx = self
+                    .active_streaming_turn_index
+                    .or(self.pending_unreconciled_turn_index)
+                    .filter(|&idx| {
+                        matches!(
+                            self.transcript.get(idx),
+                            Some(TranscriptItem::AssistantTurn(turn))
+                                if turn.id.is_none() || turn.id.as_ref() == Some(&entry.id)
+                        )
+                    });
                 let existing_idx = self
                     .transcript
                     .iter()
@@ -1845,7 +1947,7 @@ impl AppState {
                         TranscriptItem::AssistantTurn(turn) => turn.id.as_ref() == Some(&entry.id),
                         _ => false,
                     })
-                    .or(self.active_streaming_turn_index);
+                    .or(unreconciled_idx);
 
                 let default_thoughts_collapsed = self.default_thoughts_collapsed;
                 if let Some(idx) = existing_idx
@@ -1876,6 +1978,9 @@ impl AppState {
                     }
                     if self.active_streaming_turn_index == Some(idx) {
                         self.active_streaming_turn_index = None;
+                    }
+                    if self.pending_unreconciled_turn_index == Some(idx) {
+                        self.pending_unreconciled_turn_index = None;
                     }
                 } else if self.seen_entry_ids.insert(entry.id.clone()) {
                     let thought = if thought_buf.is_empty() {
@@ -1962,6 +2067,7 @@ impl AppState {
             }
             EntryKind::Cancelled { reason } => {
                 self.finish_active_streaming_turn_if_open();
+                self.pending_unreconciled_turn_index = None;
                 if self.seen_entry_ids.insert(entry.id.clone()) {
                     self.transcript.push(TranscriptItem::Cancelled {
                         id: Some(entry.id.clone()),
@@ -1972,23 +2078,76 @@ impl AppState {
         }
     }
 
-    fn apply_snapshot_catch_up(&mut self, scope: &EventScope, snapshot: Value) {
+    fn apply_snapshot_catch_up(&mut self, scope: &EventScope, snapshot: Value) -> bool {
         match scope {
-            EventScope::Session(_) => {
-                if let Ok(session_snap) = serde_json::from_value::<SessionSnapshot>(snapshot) {
-                    self.apply_session_snapshot(session_snap);
+            EventScope::Session(sid) => {
+                if !self.session_matches_or_unassigned(sid) {
+                    return false;
+                }
+                match serde_json::from_value::<SessionSnapshot>(snapshot) {
+                    Ok(session_snap) if &session_snap.meta.session_id == sid => {
+                        self.apply_session_snapshot(session_snap);
+                        true
+                    }
+                    Ok(session_snap) => {
+                        self.set_status_message(format!(
+                            "Ignored mismatched session catch-up snapshot ({} != {sid})",
+                            session_snap.meta.session_id
+                        ));
+                        false
+                    }
+                    Err(err) => {
+                        self.set_status_message(format!(
+                            "Malformed session catch-up snapshot: {err}"
+                        ));
+                        false
+                    }
                 }
             }
-            EventScope::Swarm(_) => {
-                if let Ok(swarm_snap) = serde_json::from_value::<SwarmSnapshot>(snapshot) {
-                    self.apply_swarm_snapshot(swarm_snap);
+            EventScope::Swarm(swid) => {
+                if !self.swarm_matches_or_unassigned(swid) {
+                    return false;
+                }
+                match serde_json::from_value::<SwarmSnapshot>(snapshot) {
+                    Ok(swarm_snap) if &swarm_snap.roster.swarm_id == swid => {
+                        self.apply_swarm_snapshot(swarm_snap);
+                        true
+                    }
+                    Ok(swarm_snap) => {
+                        self.set_status_message(format!(
+                            "Ignored mismatched swarm catch-up snapshot ({} != {swid})",
+                            swarm_snap.roster.swarm_id
+                        ));
+                        false
+                    }
+                    Err(err) => {
+                        self.set_status_message(format!(
+                            "Malformed swarm catch-up snapshot: {err}"
+                        ));
+                        false
+                    }
                 }
             }
-            EventScope::Global => {
-                if let Ok(tui_snap) = serde_json::from_value::<TuiSnapshot>(snapshot) {
+            EventScope::Global => match serde_json::from_value::<TuiSnapshot>(snapshot) {
+                Ok(mut tui_snap) => {
+                    if let Some(ref session) = tui_snap.session
+                        && !self.session_matches_or_unassigned(&session.meta.session_id)
+                    {
+                        tui_snap.session = None;
+                    }
+                    if let Some(ref swarm) = tui_snap.swarm
+                        && !self.swarm_matches_or_unassigned(&swarm.roster.swarm_id)
+                    {
+                        tui_snap.swarm = None;
+                    }
                     self.apply_snapshot(tui_snap);
+                    true
                 }
-            }
+                Err(err) => {
+                    self.set_status_message(format!("Malformed global catch-up snapshot: {err}"));
+                    false
+                }
+            },
         }
     }
 }
@@ -2073,14 +2232,17 @@ fn parse_view_image_path(arguments: &Value) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-fn project_active_branch(entries: &[SessionEntry], head_id: Option<&EntryId>) -> Vec<SessionEntry> {
+fn project_active_branch(
+    entries: &[SessionEntry],
+    head_id: Option<&EntryId>,
+) -> Option<Vec<SessionEntry>> {
     let Some(head) = head_id else {
-        return entries.to_vec();
+        return Some(entries.to_vec());
     };
     let by_id: BTreeMap<&EntryId, &SessionEntry> =
         entries.iter().map(|entry| (&entry.id, entry)).collect();
     if !by_id.contains_key(head) {
-        return entries.to_vec();
+        return None;
     }
 
     let mut chain: Vec<SessionEntry> = Vec::new();
@@ -2098,7 +2260,7 @@ fn project_active_branch(entries: &[SessionEntry], head_id: Option<&EntryId>) ->
         }
     }
     chain.reverse();
-    chain
+    Some(chain)
 }
 
 fn collect_active_branch_ids<'a>(

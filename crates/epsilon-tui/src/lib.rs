@@ -10,7 +10,9 @@ pub mod state;
 pub mod transport;
 
 pub use render::render;
-pub use runner::{RunnerError, TerminalGuard, dispatch_action, run_tui, run_tui_loop};
+pub use runner::{
+    InputThreadGuard, RunnerError, TerminalGuard, dispatch_action, run_tui, run_tui_loop,
+};
 pub use state::{
     ActiveView, AppState, AssistantTurnItem, BashBlockItem, ComposerState, ImageMarkerItem,
     PromptTemplate, SessionSnapshot, SessionSummary, SessionsOverlayState, SwarmOverlayState,

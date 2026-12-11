@@ -1,4 +1,7 @@
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use epsilon_proto::{
@@ -8,9 +11,9 @@ use epsilon_proto::{
     TaskId, TaskInfo, TaskState, ThinkingLevel, TokenUsage, ToolCall, ToolResult, WorkspaceMode,
 };
 use epsilon_tui::{
-    ActiveView, AppState, ChannelTransport, ConnectionStatus, ConnectionTarget, PromptTemplate,
-    SessionSnapshot, SessionSummary, SwarmSnapshot, TranscriptItem, TuiAction, render,
-    run_tui_loop,
+    ActiveView, AppState, ChannelTransport, ConnectionStatus, ConnectionTarget, InputThreadGuard,
+    PromptTemplate, SessionSnapshot, SessionSummary, SwarmSnapshot, TranscriptItem, TuiAction,
+    dispatch_action, render, run_tui_loop,
 };
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -1068,5 +1071,689 @@ async fn runner_loop_dispatches_rpc_streams_events_and_resubscribes_on_reconnect
     assert!(matches!(
         final_state.transcript.first(),
         Some(TranscriptItem::AssistantTurn(turn)) if turn.text == "pong from daemon"
+    ));
+}
+
+#[test]
+fn authoritative_snapshots_and_catchup_reset_seq_after_daemon_restart() {
+    let mut state = AppState::new(ConnectionTarget::Ssh("dev-vm".to_owned()));
+    let sid = SessionId::from("sess-restart");
+    let scope = EventScope::Session(sid.clone());
+
+    // Simulate pre-restart session reaching seq 100.
+    state.apply_session_snapshot(SessionSnapshot {
+        meta: sample_meta("sess-restart", None, Some("sw-42")),
+        state: SessionState::Idle,
+        entries: vec![],
+        tree_entries: vec![],
+        running_tasks: vec![],
+        last_seq: 100,
+        prompt_templates: vec![],
+    });
+    assert_eq!(state.last_seq(&scope), 100);
+
+    // Daemon restarts and resets its in-memory event ring seq to 0, sending SnapshotCatchUp.
+    let restart_snap = SessionSnapshot {
+        meta: sample_meta("sess-restart", Some("e-reloaded"), Some("sw-42")),
+        state: SessionState::Idle,
+        entries: vec![SessionEntry {
+            id: EntryId::from("e-reloaded"),
+            parent_id: None,
+            ts_ms: 2_000,
+            kind: EntryKind::UserMessage {
+                text: "persisted before restart".to_owned(),
+                mode: PromptMode::Normal,
+            },
+        }],
+        tree_entries: vec![],
+        running_tasks: vec![],
+        last_seq: 0,
+        prompt_templates: vec![],
+    };
+    assert!(state.apply_event(EventEnvelope {
+        seq: 0,
+        scope: scope.clone(),
+        event: DaemonEvent::SnapshotCatchUp {
+            scope: scope.clone(),
+            latest_seq: 0,
+            snapshot: serde_json::to_value(&restart_snap).expect("serialize restart snapshot"),
+        },
+    }));
+    assert_eq!(state.last_seq(&scope), 0);
+
+    // Subsequent live events 1..=20 after restart must all apply cleanly without being dropped.
+    for seq in 1..=20u64 {
+        assert!(
+            state.apply_event(EventEnvelope {
+                seq,
+                scope: scope.clone(),
+                event: DaemonEvent::TurnTextDelta {
+                    session_id: sid.clone(),
+                    delta: format!("{seq},"),
+                },
+            }),
+            "live event seq={seq} must apply after daemon restart catch-up"
+        );
+    }
+    assert_eq!(state.last_seq(&scope), 20);
+
+    // Direct authoritative apply_session_snapshot with a lower last_seq also resets cursor.
+    let mut lower_snap = restart_snap;
+    lower_snap.last_seq = 2;
+    state.apply_session_snapshot(lower_snap);
+    assert_eq!(state.last_seq(&scope), 2);
+    assert!(state.apply_event(EventEnvelope {
+        seq: 3,
+        scope: scope.clone(),
+        event: DaemonEvent::TurnTextDelta {
+            session_id: sid,
+            delta: "post-snapshot".to_owned(),
+        },
+    }));
+    assert_eq!(state.last_seq(&scope), 3);
+
+    // Swarm snapshot also resets seq directly after daemon restart.
+    let swarm_scope = EventScope::Swarm(SwarmId::from("sw-42"));
+    let mut swarm_high = sample_swarm_snapshot();
+    swarm_high.last_seq = 50;
+    state.apply_swarm_snapshot(swarm_high);
+    assert_eq!(state.last_seq(&swarm_scope), 50);
+
+    let mut swarm_restarted = sample_swarm_snapshot();
+    swarm_restarted.last_seq = 0;
+    state.apply_swarm_snapshot(swarm_restarted);
+    assert_eq!(state.last_seq(&swarm_scope), 0);
+    assert!(state.apply_event(EventEnvelope {
+        seq: 1,
+        scope: swarm_scope.clone(),
+        event: DaemonEvent::MemberStateChanged {
+            swarm_id: SwarmId::from("sw-42"),
+            member: "worker-b".to_owned(),
+            state: MemberState::Working,
+        },
+    }));
+    assert_eq!(state.last_seq(&swarm_scope), 1);
+}
+
+#[test]
+fn cross_session_and_swarm_cursor_isolation_and_fail_closed_catchup() {
+    let mut state = AppState::new(ConnectionTarget::Local);
+    let sid_a = SessionId::from("sess-a");
+    let sid_b = SessionId::from("sess-b");
+    let scope_a = EventScope::Session(sid_a.clone());
+    let scope_b = EventScope::Session(sid_b.clone());
+
+    state.apply_session_snapshot(SessionSnapshot {
+        meta: sample_meta("sess-a", Some("ea1"), Some("sw-42")),
+        state: SessionState::Idle,
+        entries: vec![SessionEntry {
+            id: EntryId::from("ea1"),
+            parent_id: None,
+            ts_ms: 10,
+            kind: EntryKind::UserMessage {
+                text: "session A prompt".to_owned(),
+                mode: PromptMode::Normal,
+            },
+        }],
+        tree_entries: vec![],
+        running_tasks: vec![],
+        last_seq: 5,
+        prompt_templates: vec![],
+    });
+    state.apply_swarm_snapshot(sample_swarm_snapshot());
+    let sw_active = EventScope::Swarm(SwarmId::from("sw-42"));
+    let sw_other = EventScope::Swarm(SwarmId::from("sw-99"));
+
+    // Background events for inactive session B must NOT advance session B's cursor or mutate A.
+    assert!(!state.apply_event(EventEnvelope {
+        seq: 1,
+        scope: scope_b.clone(),
+        event: DaemonEvent::TurnTextDelta {
+            session_id: sid_b.clone(),
+            delta: "background B delta".to_owned(),
+        },
+    }));
+    assert!(!state.apply_event(EventEnvelope {
+        seq: 2,
+        scope: scope_b.clone(),
+        event: DaemonEvent::SessionStateChanged {
+            session_id: sid_b.clone(),
+            state: SessionState::Streaming,
+        },
+    }));
+    assert!(!state.apply_event(EventEnvelope {
+        seq: 3,
+        scope: scope_b.clone(),
+        event: DaemonEvent::TaskExited {
+            task: TaskInfo {
+                id: TaskId::from("task-b"),
+                session_id: sid_b.clone(),
+                command: "sleep 10".to_owned(),
+                cwd: "/tmp".to_owned(),
+                state: TaskState::Running,
+                started_at_ms: 1,
+                finished_at_ms: None,
+                log_path: None,
+            },
+        },
+    }));
+    assert_eq!(state.last_seq(&scope_b), 0);
+    assert_eq!(state.active_session_id.as_ref(), Some(&sid_a));
+    assert_eq!(state.transcript.len(), 1);
+    assert_eq!(state.running_task_count(), 0);
+
+    // Background events for an inactive swarm must NOT advance that swarm's cursor.
+    assert!(!state.apply_event(EventEnvelope {
+        seq: 20,
+        scope: sw_other.clone(),
+        event: DaemonEvent::BoardPosted {
+            message: BoardMessage {
+                seq: 1,
+                swarm_id: SwarmId::from("sw-99"),
+                from: "worker-x".to_owned(),
+                mentions: vec![],
+                body: "other swarm post".to_owned(),
+                ts_ms: 100,
+            },
+        },
+    }));
+    assert_eq!(state.last_seq(&sw_other), 0);
+    assert_eq!(state.last_seq(&sw_active), 10);
+
+    // Background SnapshotCatchUp for inactive session B must NOT hijack active session A or advance B's seq.
+    let snap_b = SessionSnapshot {
+        meta: sample_meta("sess-b", None, None),
+        state: SessionState::Streaming,
+        entries: vec![],
+        tree_entries: vec![],
+        running_tasks: vec![],
+        last_seq: 99,
+        prompt_templates: vec![],
+    };
+    assert!(!state.apply_event(EventEnvelope {
+        seq: 99,
+        scope: scope_b.clone(),
+        event: DaemonEvent::SnapshotCatchUp {
+            scope: scope_b.clone(),
+            latest_seq: 99,
+            snapshot: serde_json::to_value(&snap_b).expect("serialize snap_b"),
+        },
+    }));
+    assert_eq!(state.active_session_id.as_ref(), Some(&sid_a));
+    assert_eq!(state.last_seq(&scope_b), 0);
+    assert_eq!(state.transcript.len(), 1);
+
+    // Malformed SnapshotCatchUp for active session A must fail closed: surface status notice and NOT advance seq.
+    assert!(!state.apply_event(EventEnvelope {
+        seq: 88,
+        scope: scope_a.clone(),
+        event: DaemonEvent::SnapshotCatchUp {
+            scope: scope_a.clone(),
+            latest_seq: 88,
+            snapshot: json!({ "corrupt": true }),
+        },
+    }));
+    assert_eq!(state.last_seq(&scope_a), 5);
+    assert!(
+        state
+            .status_message
+            .as_deref()
+            .is_some_and(|msg| msg.contains("Malformed session catch-up snapshot"))
+    );
+
+    // Mismatched session ID inside SnapshotCatchUp must also fail closed without hijacking or advancing seq.
+    state.clear_status_message();
+    assert!(!state.apply_event(EventEnvelope {
+        seq: 89,
+        scope: scope_a.clone(),
+        event: DaemonEvent::SnapshotCatchUp {
+            scope: scope_a.clone(),
+            latest_seq: 89,
+            snapshot: serde_json::to_value(&snap_b).expect("serialize mismatched snap"),
+        },
+    }));
+    assert_eq!(state.active_session_id.as_ref(), Some(&sid_a));
+    assert_eq!(state.last_seq(&scope_a), 5);
+    assert!(state.status_message.is_some());
+
+    // After switching to session B, its events 1..=2 replay cleanly because cursor stayed at 0.
+    state.apply_session_snapshot(SessionSnapshot {
+        meta: sample_meta("sess-b", None, None),
+        state: SessionState::Idle,
+        entries: vec![],
+        tree_entries: vec![],
+        running_tasks: vec![],
+        last_seq: 0,
+        prompt_templates: vec![],
+    });
+    assert!(state.apply_event(EventEnvelope {
+        seq: 1,
+        scope: scope_b.clone(),
+        event: DaemonEvent::TurnTextDelta {
+            session_id: sid_b,
+            delta: "now active B".to_owned(),
+        },
+    }));
+    assert_eq!(state.last_seq(&scope_b), 1);
+    assert!(matches!(
+        state.transcript.first(),
+        Some(TranscriptItem::AssistantTurn(turn)) if turn.text == "now active B"
+    ));
+}
+
+#[tokio::test]
+async fn switch_session_fails_closed_on_malformed_session_open_payload() {
+    let target = ConnectionTarget::Local;
+    let (transport, mut handle) =
+        ChannelTransport::pair(ConnectionStatus::connected(target.clone()));
+
+    let mut state = AppState::new(target);
+    state.apply_session_snapshot(SessionSnapshot {
+        meta: sample_meta("sess-a", Some("ea1"), None),
+        state: SessionState::Idle,
+        entries: vec![SessionEntry {
+            id: EntryId::from("ea1"),
+            parent_id: None,
+            ts_ms: 10,
+            kind: EntryKind::UserMessage {
+                text: "keep session A intact".to_owned(),
+                mode: PromptMode::Normal,
+            },
+        }],
+        tree_entries: vec![],
+        running_tasks: vec![],
+        last_seq: 4,
+        prompt_templates: vec![],
+    });
+
+    let server = tokio::spawn(async move {
+        let call = handle.rpc_rx.recv().await.expect("receive session.open");
+        assert_eq!(call.method, "session.open");
+        assert_eq!(call.params["session_id"], "sess-b");
+        let _ = call.reply.send(Ok(json!({ "unexpected": "payload" })));
+        handle
+    });
+
+    let should_quit = dispatch_action(
+        &transport,
+        &mut state,
+        TuiAction::SwitchSession {
+            session_id: SessionId::from("sess-b"),
+        },
+    )
+    .await;
+    let mut handle = server.await.expect("join server task");
+
+    assert!(!should_quit);
+    // Must stay on sess-a with transcript intact and visible error notice.
+    assert_eq!(state.active_session_id, Some(SessionId::from("sess-a")));
+    assert_eq!(state.transcript.len(), 1);
+    assert!(matches!(
+        &state.transcript[0],
+        TranscriptItem::UserMessage { text, .. } if text == "keep session A intact"
+    ));
+    assert!(
+        state
+            .status_message
+            .as_deref()
+            .is_some_and(|msg| msg.contains("malformed snapshot"))
+    );
+    // Must NOT have subscribed to sess-b after failing closed.
+    assert!(handle.rpc_rx.try_recv().is_err());
+}
+
+#[test]
+fn input_thread_guard_stops_and_joins_before_terminal_restore_on_panic_unwind() {
+    struct MockTerminalGuard {
+        order: Arc<Mutex<Vec<&'static str>>>,
+    }
+    impl Drop for MockTerminalGuard {
+        fn drop(&mut self) {
+            self.order
+                .lock()
+                .expect("lock order")
+                .push("terminal-restored");
+        }
+    }
+
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let order_for_terminal = Arc::clone(&order);
+    let order_for_thread = Arc::clone(&order);
+
+    let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        // Declared in the exact same order as `run_tui`: terminal guard first, input guard second.
+        let _terminal_guard = MockTerminalGuard {
+            order: order_for_terminal,
+        };
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let worker_shutdown = Arc::clone(&shutdown);
+        let handle = std::thread::Builder::new()
+            .name("test-input-guard".to_owned())
+            .spawn(move || {
+                while !worker_shutdown.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                order_for_thread
+                    .lock()
+                    .expect("lock order")
+                    .push("input-thread-exited");
+            })
+            .expect("spawn test input thread");
+        let _input_guard = InputThreadGuard::new(shutdown, handle);
+
+        panic!("simulated TUI loop panic");
+    }));
+
+    assert!(unwind.is_err());
+    assert_eq!(
+        *order.lock().expect("lock order"),
+        vec!["input-thread-exited", "terminal-restored"]
+    );
+}
+
+#[test]
+fn reconcile_unidentified_streaming_turn_after_tool_calls_without_duplication() {
+    let mut state = AppState::new(ConnectionTarget::Local);
+    let sid = SessionId::from("sess-reconcile");
+    let scope = EventScope::Session(sid.clone());
+    let usage1 = TokenUsage {
+        prompt_tokens: 50,
+        cached_tokens: 10,
+        thought_tokens: 20,
+        output_tokens: 30,
+        total_tokens: 100,
+    };
+
+    // Order 1: TurnStarted(None) -> deltas -> ToolStarted -> ToolCompleted -> SessionEntryAppended -> TurnCompleted.
+    let order1_events = vec![
+        EventEnvelope {
+            seq: 1,
+            scope: scope.clone(),
+            event: DaemonEvent::TurnStarted {
+                session_id: sid.clone(),
+                turn_entry_id: None,
+            },
+        },
+        EventEnvelope {
+            seq: 2,
+            scope: scope.clone(),
+            event: DaemonEvent::ThoughtDelta {
+                session_id: sid.clone(),
+                delta: "Thinking before tool".to_owned(),
+            },
+        },
+        EventEnvelope {
+            seq: 3,
+            scope: scope.clone(),
+            event: DaemonEvent::TurnTextDelta {
+                session_id: sid.clone(),
+                delta: "Running tool one.".to_owned(),
+            },
+        },
+        EventEnvelope {
+            seq: 4,
+            scope: scope.clone(),
+            event: DaemonEvent::ToolStarted {
+                session_id: sid.clone(),
+                call: ToolCall {
+                    id: "call-r1".to_owned(),
+                    tool: CoreTool::Bash,
+                    arguments: json!({ "command": "echo one" }),
+                    thought_signature: None,
+                },
+            },
+        },
+        EventEnvelope {
+            seq: 5,
+            scope: scope.clone(),
+            event: DaemonEvent::ToolCompleted {
+                session_id: sid.clone(),
+                result: ToolResult {
+                    call_id: "call-r1".to_owned(),
+                    tool: CoreTool::Bash,
+                    output: "one\n".to_owned(),
+                    is_error: false,
+                    skipped: false,
+                    exit_code: Some(0),
+                    spilled_log_path: None,
+                    task_id: None,
+                    image: None,
+                },
+            },
+        },
+        EventEnvelope {
+            seq: 6,
+            scope: scope.clone(),
+            event: DaemonEvent::SessionEntryAppended {
+                session_id: sid.clone(),
+                entry: SessionEntry {
+                    id: EntryId::from("e-turn-1"),
+                    parent_id: None,
+                    ts_ms: 100,
+                    kind: EntryKind::AssistantTurn {
+                        parts: vec![
+                            AssistantPart::Thought {
+                                text: "Thinking before tool".to_owned(),
+                                thought_signature: None,
+                            },
+                            AssistantPart::Text {
+                                text: "Running tool one.".to_owned(),
+                                thought_signature: None,
+                            },
+                        ],
+                        usage: Some(usage1),
+                        finish_reason: Some("TOOL_CALL".to_owned()),
+                    },
+                },
+            },
+        },
+        EventEnvelope {
+            seq: 7,
+            scope: scope.clone(),
+            event: DaemonEvent::TurnCompleted {
+                session_id: sid.clone(),
+                entry_id: EntryId::from("e-turn-1"),
+                usage: Some(usage1),
+            },
+        },
+    ];
+    for ev in order1_events {
+        assert!(state.apply_event(ev));
+    }
+
+    // Must have strictly 1 AssistantTurn + 1 BashBlock (no duplicate AssistantTurn!).
+    assert_eq!(state.transcript.len(), 2);
+    match &state.transcript[0] {
+        TranscriptItem::AssistantTurn(turn) => {
+            assert_eq!(turn.id, Some(EntryId::from("e-turn-1")));
+            assert!(!turn.streaming);
+            assert_eq!(turn.text, "Running tool one.");
+            assert_eq!(turn.usage, Some(usage1));
+            assert_eq!(turn.finish_reason.as_deref(), Some("TOOL_CALL"));
+        }
+        other => panic!("expected reconciled AssistantTurn, got {other:?}"),
+    }
+    assert_eq!(state.token_usage.total_tokens, 100);
+
+    // Order 2: TurnStarted(None) -> delta -> ToolStarted -> ToolCompleted -> TurnCompleted -> SessionEntryAppended.
+    let usage2 = TokenUsage {
+        prompt_tokens: 60,
+        cached_tokens: 20,
+        thought_tokens: 0,
+        output_tokens: 40,
+        total_tokens: 100,
+    };
+    let order2_events = vec![
+        EventEnvelope {
+            seq: 8,
+            scope: scope.clone(),
+            event: DaemonEvent::TurnStarted {
+                session_id: sid.clone(),
+                turn_entry_id: None,
+            },
+        },
+        EventEnvelope {
+            seq: 9,
+            scope: scope.clone(),
+            event: DaemonEvent::TurnTextDelta {
+                session_id: sid.clone(),
+                delta: "Running tool two.".to_owned(),
+            },
+        },
+        EventEnvelope {
+            seq: 10,
+            scope: scope.clone(),
+            event: DaemonEvent::ToolStarted {
+                session_id: sid.clone(),
+                call: ToolCall {
+                    id: "call-r2".to_owned(),
+                    tool: CoreTool::Bash,
+                    arguments: json!({ "command": "echo two" }),
+                    thought_signature: None,
+                },
+            },
+        },
+        EventEnvelope {
+            seq: 11,
+            scope: scope.clone(),
+            event: DaemonEvent::ToolCompleted {
+                session_id: sid.clone(),
+                result: ToolResult {
+                    call_id: "call-r2".to_owned(),
+                    tool: CoreTool::Bash,
+                    output: "two\n".to_owned(),
+                    is_error: false,
+                    skipped: false,
+                    exit_code: Some(0),
+                    spilled_log_path: None,
+                    task_id: None,
+                    image: None,
+                },
+            },
+        },
+        EventEnvelope {
+            seq: 12,
+            scope: scope.clone(),
+            event: DaemonEvent::TurnCompleted {
+                session_id: sid.clone(),
+                entry_id: EntryId::from("e-turn-2"),
+                usage: Some(usage2),
+            },
+        },
+        EventEnvelope {
+            seq: 13,
+            scope,
+            event: DaemonEvent::SessionEntryAppended {
+                session_id: sid,
+                entry: SessionEntry {
+                    id: EntryId::from("e-turn-2"),
+                    parent_id: Some(EntryId::from("e-turn-1")),
+                    ts_ms: 200,
+                    kind: EntryKind::AssistantTurn {
+                        parts: vec![AssistantPart::Text {
+                            text: "Running tool two.".to_owned(),
+                            thought_signature: None,
+                        }],
+                        usage: Some(usage2),
+                        finish_reason: Some("STOP".to_owned()),
+                    },
+                },
+            },
+        },
+    ];
+    for ev in order2_events {
+        assert!(state.apply_event(ev));
+    }
+
+    assert_eq!(state.transcript.len(), 4);
+    match &state.transcript[2] {
+        TranscriptItem::AssistantTurn(turn) => {
+            assert_eq!(turn.id, Some(EntryId::from("e-turn-2")));
+            assert!(!turn.streaming);
+            assert_eq!(turn.text, "Running tool two.");
+            assert_eq!(turn.usage, Some(usage2));
+            assert_eq!(turn.finish_reason.as_deref(), Some("STOP"));
+        }
+        other => panic!("expected reconciled second AssistantTurn, got {other:?}"),
+    }
+    assert_eq!(state.token_usage.total_tokens, 200);
+}
+
+#[test]
+fn branch_switched_with_unknown_head_id_preserves_transcript_without_merging_branches() {
+    let mut state = AppState::new(ConnectionTarget::Local);
+    let sid = SessionId::from("sess-branch-unknown");
+    let entries = vec![
+        SessionEntry {
+            id: EntryId::from("e0"),
+            parent_id: None,
+            ts_ms: 10,
+            kind: EntryKind::UserMessage {
+                text: "Root".to_owned(),
+                mode: PromptMode::Normal,
+            },
+        },
+        SessionEntry {
+            id: EntryId::from("e1a"),
+            parent_id: Some(EntryId::from("e0")),
+            ts_ms: 20,
+            kind: EntryKind::UserMessage {
+                text: "Branch A".to_owned(),
+                mode: PromptMode::Normal,
+            },
+        },
+        SessionEntry {
+            id: EntryId::from("e1b"),
+            parent_id: Some(EntryId::from("e0")),
+            ts_ms: 30,
+            kind: EntryKind::UserMessage {
+                text: "Branch B".to_owned(),
+                mode: PromptMode::Normal,
+            },
+        },
+    ];
+
+    state.apply_session_snapshot(SessionSnapshot {
+        meta: sample_meta("sess-branch-unknown", Some("e1b"), None),
+        state: SessionState::Idle,
+        entries: entries.clone(),
+        tree_entries: entries,
+        running_tasks: vec![],
+        last_seq: 1,
+        prompt_templates: vec![],
+    });
+    assert_eq!(state.transcript.len(), 2);
+    let before = state.transcript.clone();
+
+    // BranchSwitched to an unknown head_id must record head_id without merging all branches into transcript.
+    assert!(state.apply_event(EventEnvelope {
+        seq: 2,
+        scope: EventScope::Session(sid.clone()),
+        event: DaemonEvent::BranchSwitched {
+            session_id: sid.clone(),
+            previous_head_id: Some(EntryId::from("e1b")),
+            new_head_id: EntryId::from("e-unknown-head"),
+        },
+    }));
+    assert_eq!(
+        state.session_meta.as_ref().and_then(|m| m.head_id.as_ref()),
+        Some(&EntryId::from("e-unknown-head"))
+    );
+    assert_eq!(state.transcript, before);
+
+    // Switching to a known head_id rebuilds transcript to that branch cleanly.
+    assert!(state.apply_event(EventEnvelope {
+        seq: 3,
+        scope: EventScope::Session(sid.clone()),
+        event: DaemonEvent::BranchSwitched {
+            session_id: sid,
+            previous_head_id: Some(EntryId::from("e-unknown-head")),
+            new_head_id: EntryId::from("e1a"),
+        },
+    }));
+    assert_eq!(state.transcript.len(), 2);
+    assert!(matches!(
+        &state.transcript[1],
+        TranscriptItem::UserMessage { text, .. } if text == "Branch A"
     ));
 }
