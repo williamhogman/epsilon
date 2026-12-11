@@ -3,16 +3,35 @@
 //! This crate performs zero ambient OS or network I/O and avoids `HashMap` to
 //! preserve deterministic replay (`PR-01`).
 
+pub mod agent_loop;
+pub mod discovery;
 pub mod error;
+pub mod scheduler;
 pub mod seams;
 pub mod session_tree;
+pub mod swarm;
 pub mod tools;
 
+pub use agent_loop::{
+    AgentControlHandle, AgentLoop, AgentLoopConfig, AgentRuntimeDeps, DEFAULT_BASH_TAIL_MAX_BYTES,
+    DEFAULT_MAX_TURN_ITERATIONS, DEFAULT_VIEW_IMAGE_MAX_BYTES, QueuedSystemNotice, TurnRunSummary,
+    detect_image_mime, encode_base64, truncate_tail_utf8,
+};
+pub use discovery::{
+    AgentsDoc, DiscoveryBundle, DiscoveryConfig, PromptTemplate, SkillSummary, SwarmPromptContext,
+    SystemPromptInput, build_system_prompt, discover_context, join_posix_path,
+    normalize_posix_path,
+};
 pub use error::{CoreError, CoreResult};
+pub use scheduler::{CronExpr, Scheduler, SchedulerTrigger, StallMonitorEntry};
 pub use seams::{
     BashOutputEvent, BashRunRequest, BashRunResult, Clock, DirtyStatus, McpClient, ModelClient,
     ModelEventStream, ModelMessage, ModelMessageRole, ModelPart, ModelRequest, ModelStreamEvent,
     ProcessRunner, RngSource, SalvageReport, WorkspaceBackend, WorkspaceFs, WorkspaceHandle,
 };
 pub use session_tree::SessionTree;
+pub use swarm::{
+    AddWorkerRequest, COORDINATOR_NAME, CreateSwarmConfig, SwarmDeps, SwarmManager,
+    SwarmStallAlert, WakeUpDelivery, WakeUpMode, parse_mentions, validate_member_slug,
+};
 pub use tools::ToolRegistry;

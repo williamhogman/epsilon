@@ -15,9 +15,25 @@ pub struct ScriptedBashOutcome {
     pub result: BashRunResult,
 }
 
+type BashHook = Box<dyn FnOnce(&BashRunRequest) + Send>;
+
+struct QueuedBashOutcome {
+    outcome: ScriptedBashOutcome,
+    on_run: Option<BashHook>,
+}
+
+impl std::fmt::Debug for QueuedBashOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QueuedBashOutcome")
+            .field("outcome", &self.outcome)
+            .field("has_hook", &self.on_run.is_some())
+            .finish()
+    }
+}
+
 #[derive(Debug, Default)]
 struct FakeProcessState {
-    scripted: VecDeque<ScriptedBashOutcome>,
+    scripted: VecDeque<QueuedBashOutcome>,
     invocations: Vec<BashRunRequest>,
     tasks: BTreeMap<TaskId, TaskInfo>,
     task_inputs: BTreeMap<TaskId, Vec<String>>,
@@ -38,12 +54,32 @@ impl FakeProcessRunner {
 
     /// Queue the next scripted foreground `bash` outcome.
     pub fn push_outcome(&self, outcome: ScriptedBashOutcome) {
-        self.lock().scripted.push_back(outcome);
+        self.lock().scripted.push_back(QueuedBashOutcome {
+            outcome,
+            on_run: None,
+        });
+    }
+
+    /// Queue the next scripted foreground `bash` outcome with a deterministic callback invoked
+    /// while the command is running (for example to enqueue a mid-turn `steer` in `PR-10` tests).
+    pub fn push_outcome_with_hook<F>(&self, outcome: ScriptedBashOutcome, on_run: F)
+    where
+        F: FnOnce(&BashRunRequest) + Send + 'static,
+    {
+        self.lock().scripted.push_back(QueuedBashOutcome {
+            outcome,
+            on_run: Some(Box::new(on_run)),
+        });
     }
 
     /// Inspect all recorded `BashRunRequest`s in invocation order.
     pub fn invocations(&self) -> Vec<BashRunRequest> {
         self.lock().invocations.clone()
+    }
+
+    /// Inspect all session IDs for which `cancel_foreground` was invoked.
+    pub fn cancelled_sessions(&self) -> Vec<SessionId> {
+        self.lock().cancelled_sessions.clone()
     }
 
     /// Inspect recorded stdin lines delivered to a background task.
@@ -86,21 +122,28 @@ impl ProcessRunner for FakeProcessRunner {
         req: BashRunRequest,
         output_tx: Option<UnboundedSender<BashOutputEvent>>,
     ) -> CoreResult<BashRunResult> {
-        let outcome = {
+        let queued = {
             let mut guard = self.lock();
-            guard.invocations.push(req);
-            guard.scripted.pop_front().ok_or_else(|| {
+            guard.invocations.push(req.clone());
+            let queued = guard.scripted.pop_front().ok_or_else(|| {
                 CoreError::Process(
                     "no scripted bash outcome queued in FakeProcessRunner".to_owned(),
                 )
-            })?
+            })?;
+            if let Some(ref task) = queued.outcome.result.backgrounded_task {
+                guard.tasks.insert(task.id.clone(), task.clone());
+            }
+            queued
         };
+        if let Some(hook) = queued.on_run {
+            hook(&req);
+        }
         if let Some(tx) = output_tx {
-            for chunk in outcome.chunks {
+            for chunk in queued.outcome.chunks {
                 let _ = tx.unbounded_send(chunk);
             }
         }
-        Ok(outcome.result)
+        Ok(queued.outcome.result)
     }
 
     async fn spawn_background(&self, req: BashRunRequest) -> CoreResult<TaskInfo> {

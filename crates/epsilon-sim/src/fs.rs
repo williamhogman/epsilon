@@ -11,9 +11,15 @@ struct FakeFsState {
 }
 
 /// Deterministic in-memory filesystem implementing `WorkspaceFs` (`PR-01`).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct FakeFs {
     state: Mutex<FakeFsState>,
+}
+
+impl Default for FakeFs {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl FakeFs {
