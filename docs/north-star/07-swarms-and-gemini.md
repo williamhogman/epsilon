@@ -2,10 +2,10 @@
 
 Status: Draft v1 (2026-12-12). Shared swarm board, CLI-over-socket control,
 reactive wake-ups, direct `hyperrepo` backend with git fallback, native
-direct Gemini client, and default Gemini model are Decided `[D5]`, `[D12]`,
-`[D19]`, `[D21]`, `[D22]`, `[D23]`, `[D27]`, `[D29]`, `[D33]`, `[D34]`,
-`[D35]`, `[D37]` (ADR 0007, ADR 0008, ADR 0009). Concrete CLI flags and
-request struct layouts are Proposed.
+direct Gemini client, default Gemini model, and local gcloud Vertex AI auth
+are Decided `[D5]`, `[D12]`, `[D19]`, `[D21]`, `[D22]`, `[D23]`, `[D27]`,
+`[D29]`, `[D33]`, `[D34]`, `[D35]`, `[D37]`, `[D38]` (ADR 0007, ADR 0008,
+ADR 0009). Concrete CLI flags and request struct layouts are Proposed.
 Scope: multi-agent swarm model, reactive wake-ups, `WorkspaceBackend` contract,
 and native Gemini REST/SSE provider design.
 Sources: [founding interview](../interviews/2026-12-11-founding-interview.md),
@@ -97,8 +97,12 @@ The daemon calls Gemini APIs directly from its host machine `[D19]` behind the
   default thinking level `high`. The `EPSILON_MODEL` environment variable
   (proposed) overrides the daemon default model, while explicit `--model`
   flags take highest precedence.
-- **Auth**: supports both Gemini Developer API (`GEMINI_API_KEY`) and Vertex AI
-  (OAuth / gcloud ADC token refresh) `[D34]`.
+- **Auth (`[D34]`, `[D38]`)**: supports Gemini Developer API
+  (`GEMINI_API_KEY` or `GOOGLE_API_KEY`) and Vertex AI with automatic local
+  gcloud workspace discovery (native OAuth2 token refresh from ADC
+  `authorized_user` credentials, active gcloud project or ADC
+  `quota_project_id`, `x-goog-user-project` quota header, and default
+  location `global`).
 - **Streaming `generateContent` SSE**:
   - Preserves exact Gemini thought blocks and opaque `thoughtSignature` tokens
     verbatim in `AssistantTurn` JSONL entries and re-sends them faithfully on

@@ -14,7 +14,7 @@ use reqwest::StatusCode;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, RETRY_AFTER};
 use tracing::{debug, warn};
 
-use crate::auth::{GeminiAuth, redact_secret};
+use crate::auth::{GeminiAuth, QUOTA_PROJECT_HEADER, redact_secret};
 use crate::sse::{SseFrame, SseParser};
 use crate::wire::{
     GenerateContentRequest, StreamChunkConverter, WireApiErrorEnvelope, collect_request_call_ids,
@@ -175,25 +175,29 @@ impl ModelClient for GeminiClient {
             CoreError::Model(format!("failed to serialize Gemini request body: {err}"))
         })?;
 
-        for attempt in 0..=self.retry_policy.max_retries {
+        let mut attempt = 0usize;
+        let mut auth_refreshed = false;
+        loop {
             let auth_header = self.auth.resolve_header().await?;
             debug!(
                 attempt,
+                auth_refreshed,
                 model = %req.model.model,
                 endpoint = %endpoint,
                 "sending Gemini streamGenerateContent request"
             );
 
-            let response = match self
+            let mut request_builder = self
                 .http
                 .post(endpoint.clone())
                 .header(ACCEPT, "text/event-stream")
                 .header(CONTENT_TYPE, "application/json")
-                .header(auth_header.header_name, &auth_header.header_value)
-                .body(payload.clone())
-                .send()
-                .await
-            {
+                .header(auth_header.header_name, &auth_header.header_value);
+            if let Some(ref quota_project) = auth_header.quota_project {
+                request_builder = request_builder.header(QUOTA_PROJECT_HEADER, quota_project);
+            }
+
+            let response = match request_builder.body(payload.clone()).send().await {
                 Ok(resp) => resp,
                 Err(err) => {
                     let retryable = err.is_connect() || err.is_timeout();
@@ -209,6 +213,7 @@ impl ModelClient for GeminiClient {
                         if !delay.is_zero() {
                             tokio::time::sleep(delay).await;
                         }
+                        attempt += 1;
                         continue;
                     }
                     return Err(CoreError::Model(format!(
@@ -234,6 +239,21 @@ impl ModelClient for GeminiClient {
             let error_summary =
                 read_sanitized_error_body(response, &auth_header.secret_to_redact).await;
 
+            if status == StatusCode::UNAUTHORIZED
+                && !auth_refreshed
+                && self
+                    .auth
+                    .invalidate_on_unauthorized(&auth_header.secret_to_redact)
+                    .await
+            {
+                auth_refreshed = true;
+                warn!(
+                    attempt,
+                    "Gemini API returned 401 Unauthorized; invalidated cached bearer token and retrying once"
+                );
+                continue;
+            }
+
             let retryable = is_retryable_status(status);
             if retryable && attempt < self.retry_policy.max_retries {
                 let delay = self.retry_policy.delay_for_attempt(attempt, retry_after);
@@ -246,6 +266,7 @@ impl ModelClient for GeminiClient {
                 if !delay.is_zero() {
                     tokio::time::sleep(delay).await;
                 }
+                attempt += 1;
                 continue;
             }
 
@@ -254,10 +275,6 @@ impl ModelClient for GeminiClient {
                 &error_summary,
             )));
         }
-
-        Err(CoreError::Model(
-            "Gemini request exhausted retry attempts".to_owned(),
-        ))
     }
 }
 

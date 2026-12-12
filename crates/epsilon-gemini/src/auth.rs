@@ -1,18 +1,33 @@
-//! Authentication and endpoint resolution for AI Studio and Vertex AI (ADR 0009, PR-08).
+//! Authentication and endpoint resolution for AI Studio and Vertex AI (ADR 0009, `[D38]`, PR-08).
 
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
 
 use async_trait::async_trait;
 use epsilon_core::{CoreError, CoreResult};
+use futures::StreamExt;
+use reqwest::header::{ACCEPT, CONTENT_TYPE};
+use serde::Deserialize;
 use tokio::process::Command;
+use tokio::sync::Mutex as AsyncMutex;
 use url::Url;
 
 /// Default base URL for the Gemini Developer API (AI Studio).
 pub const DEFAULT_AI_STUDIO_BASE_URL: &str = "https://generativelanguage.googleapis.com";
 
+/// Default Vertex AI location when `GOOGLE_CLOUD_LOCATION` is unset (`[D38]`).
+pub const DEFAULT_VERTEX_LOCATION: &str = "global";
+
+/// Default Google OAuth2 token exchange endpoint for ADC `authorized_user` credentials (`[D38]`).
+pub const DEFAULT_OAUTH2_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
+
 /// HTTP header carrying the AI Studio API key (never placed in URL query strings).
 pub const API_KEY_HEADER: &str = "x-goog-api-key";
+
+/// HTTP header carrying the Google Cloud quota/billing project for Vertex AI ADC requests (`[D38]`).
+pub const QUOTA_PROJECT_HEADER: &str = "x-goog-user-project";
 
 /// Environment variable for AI Studio API key authentication.
 pub const ENV_GEMINI_API_KEY: &str = "GEMINI_API_KEY";
@@ -32,11 +47,37 @@ pub const ENV_GOOGLE_CLOUD_LOCATION: &str = "GOOGLE_CLOUD_LOCATION";
 /// Optional pre-supplied OAuth bearer access token for Vertex AI.
 pub const ENV_GOOGLE_OAUTH_ACCESS_TOKEN: &str = "GOOGLE_OAUTH_ACCESS_TOKEN";
 
+/// Optional explicit path to a Google Application Default Credentials JSON file.
+pub const ENV_GOOGLE_APPLICATION_CREDENTIALS: &str = "GOOGLE_APPLICATION_CREDENTIALS";
+
+/// Optional override for the local gcloud configuration directory (defaults to `$HOME/.config/gcloud`).
+pub const ENV_CLOUDSDK_CONFIG: &str = "CLOUDSDK_CONFIG";
+
+/// Refresh cached OAuth2 access tokens when within 60 seconds of expiry.
+const DEFAULT_OAUTH2_REFRESH_SKEW: Duration = Duration::from_secs(60);
+
+/// Upper bound on bytes read from an OAuth2 token endpoint response.
+const MAX_OAUTH2_RESPONSE_BYTES: usize = 16 * 1024;
+
+/// Connect timeout for OAuth2 token exchange HTTP requests (proposed operational default).
+const OAUTH2_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Total request timeout for OAuth2 token exchange HTTP requests (proposed operational default).
+const OAUTH2_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Async provider of OAuth2 bearer access tokens for Vertex AI authentication (ADR 0009).
 #[async_trait]
 pub trait TokenProvider: Send + Sync + fmt::Debug {
     /// Return a fresh or cached OAuth2 bearer token (without the `Bearer ` prefix).
     async fn access_token(&self) -> CoreResult<String>;
+
+    /// Evict a cached bearer token that was rejected with HTTP `401 Unauthorized`.
+    ///
+    /// Returns `true` when the provider can supply a refreshed token on the next
+    /// `access_token()` call, or `false` for static/unrefreshable providers.
+    async fn invalidate_token(&self, _failed_token: &str) -> bool {
+        false
+    }
 }
 
 /// Static bearer token provider suitable for injected tokens and deterministic tests.
@@ -157,15 +198,421 @@ impl TokenProvider for GcloudAdcTokenProvider {
     }
 }
 
-/// Authentication mode for the native Gemini REST/SSE client (ADR 0009).
+/// Parsed Google Application Default Credentials (`type == "authorized_user"`, `[D38]`).
+#[derive(Clone, PartialEq, Eq)]
+pub struct AdcAuthorizedUserCredentials {
+    pub client_id: String,
+    pub client_secret: String,
+    pub refresh_token: String,
+    pub quota_project_id: Option<String>,
+    pub universe_domain: Option<String>,
+}
+
+impl fmt::Debug for AdcAuthorizedUserCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AdcAuthorizedUserCredentials")
+            .field("client_id", &self.client_id)
+            .field("client_secret", &"[REDACTED]")
+            .field("refresh_token", &"[REDACTED]")
+            .field("quota_project_id", &self.quota_project_id)
+            .field("universe_domain", &self.universe_domain)
+            .finish()
+    }
+}
+
+#[derive(Deserialize)]
+struct RawAdcFile {
+    #[serde(rename = "type")]
+    credential_type: Option<String>,
+    client_id: Option<String>,
+    client_secret: Option<String>,
+    refresh_token: Option<String>,
+    quota_project_id: Option<String>,
+    universe_domain: Option<String>,
+}
+
+enum ParsedAdcFile {
+    AuthorizedUser(AdcAuthorizedUserCredentials),
+    UnsupportedType(String),
+}
+
+fn parse_adc_json_inner(raw: &str, source_label: &str) -> CoreResult<ParsedAdcFile> {
+    let parsed: RawAdcFile = serde_json::from_str(raw).map_err(|err| {
+        CoreError::Model(format!(
+            "configuration error: malformed ADC JSON in {source_label}: {err}"
+        ))
+    })?;
+
+    let cred_type = non_empty_trimmed(parsed.credential_type).ok_or_else(|| {
+        CoreError::Model(format!(
+            "configuration error: ADC JSON in {source_label} is missing required field 'type'"
+        ))
+    })?;
+
+    if cred_type != "authorized_user" {
+        return Ok(ParsedAdcFile::UnsupportedType(cred_type));
+    }
+
+    let client_id = non_empty_trimmed(parsed.client_id).ok_or_else(|| {
+        CoreError::Model(format!(
+            "configuration error: ADC authorized_user JSON in {source_label} is missing non-empty 'client_id'"
+        ))
+    })?;
+    let client_secret = non_empty_trimmed(parsed.client_secret).ok_or_else(|| {
+        CoreError::Model(format!(
+            "configuration error: ADC authorized_user JSON in {source_label} is missing non-empty 'client_secret'"
+        ))
+    })?;
+    let refresh_token = non_empty_trimmed(parsed.refresh_token).ok_or_else(|| {
+        CoreError::Model(format!(
+            "configuration error: ADC authorized_user JSON in {source_label} is missing non-empty 'refresh_token'"
+        ))
+    })?;
+    let quota_project_id = non_empty_trimmed(parsed.quota_project_id);
+    if let Some(ref qp) = quota_project_id {
+        validate_path_segment("ADC quota_project_id", qp)?;
+    }
+    let universe_domain = non_empty_trimmed(parsed.universe_domain);
+
+    Ok(ParsedAdcFile::AuthorizedUser(
+        AdcAuthorizedUserCredentials {
+            client_id,
+            client_secret,
+            refresh_token,
+            quota_project_id,
+            universe_domain,
+        },
+    ))
+}
+
+impl AdcAuthorizedUserCredentials {
+    /// Parse standard Google ADC JSON (`type == "authorized_user"`).
+    pub fn from_json_str(raw: &str) -> CoreResult<Self> {
+        match parse_adc_json_inner(raw, "ADC credentials")? {
+            ParsedAdcFile::AuthorizedUser(creds) => Ok(creds),
+            ParsedAdcFile::UnsupportedType(other) => Err(CoreError::Model(format!(
+                "configuration error: unsupported ADC credential type '{other}' (expected 'authorized_user')"
+            ))),
+        }
+    }
+
+    /// Load and parse standard Google ADC JSON (`type == "authorized_user"`) from disk.
+    pub fn from_file(path: &Path) -> CoreResult<Self> {
+        let label = format!("'{}'", path.display());
+        let raw = std::fs::read_to_string(path).map_err(|err| {
+            CoreError::Model(format!(
+                "configuration error: failed to read ADC credentials file {label}: {err}"
+            ))
+        })?;
+        match parse_adc_json_inner(&raw, &label)? {
+            ParsedAdcFile::AuthorizedUser(creds) => Ok(creds),
+            ParsedAdcFile::UnsupportedType(other) => Err(CoreError::Model(format!(
+                "configuration error: unsupported ADC credential type '{other}' in {label} (expected 'authorized_user')"
+            ))),
+        }
+    }
+}
+
+struct CachedAccessToken {
+    access_token: String,
+    expires_at_mono: Instant,
+    expires_at_wall: SystemTime,
+}
+
+impl CachedAccessToken {
+    /// Returns `true` only if BOTH monotonic and wall-clock expiry remain beyond `refresh_skew`.
+    ///
+    /// Checking both clocks prevents serving expired tokens after OS sleep/suspend (where
+    /// monotonic clocks may pause) and after backward wall-clock jumps.
+    fn is_fresh(&self, now_mono: Instant, now_wall: SystemTime, refresh_skew: Duration) -> bool {
+        let mono_remaining = self.expires_at_mono.saturating_duration_since(now_mono);
+        let wall_remaining = self
+            .expires_at_wall
+            .duration_since(now_wall)
+            .unwrap_or(Duration::ZERO);
+        mono_remaining > refresh_skew && wall_remaining > refresh_skew
+    }
+}
+
+#[derive(Deserialize)]
+struct OAuth2TokenResponse {
+    access_token: Option<String>,
+    expires_in: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct OAuth2ErrorResponse {
+    error: Option<String>,
+    error_description: Option<String>,
+    access_token: Option<String>,
+}
+
+/// Pure-Rust OAuth2 refresh-token provider for Google ADC `authorized_user` credentials (`[D38]`).
+///
+/// Exchanges `refresh_token` directly against Google's OAuth2 token endpoint with redirects
+/// disabled, caches the resulting bearer token in memory, and refreshes automatically when within
+/// 60 seconds of expiry.
+#[derive(Clone)]
+pub struct AdcAuthorizedUserTokenProvider {
+    credentials: AdcAuthorizedUserCredentials,
+    token_url: String,
+    http: reqwest::Client,
+    cache: Arc<AsyncMutex<Option<CachedAccessToken>>>,
+    refresh_skew: Duration,
+}
+
+impl fmt::Debug for AdcAuthorizedUserTokenProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AdcAuthorizedUserTokenProvider")
+            .field("credentials", &self.credentials)
+            .field("token_url", &self.token_url)
+            .field("refresh_skew", &self.refresh_skew)
+            .finish()
+    }
+}
+
+impl AdcAuthorizedUserTokenProvider {
+    /// Construct a provider targeting the default Google OAuth2 token endpoint.
+    pub fn new(credentials: AdcAuthorizedUserCredentials) -> CoreResult<Self> {
+        Self::with_token_url(credentials, DEFAULT_OAUTH2_TOKEN_URL)
+    }
+
+    /// Construct a provider with a custom OAuth2 token endpoint URL (useful for loopback tests).
+    pub fn with_token_url(
+        credentials: AdcAuthorizedUserCredentials,
+        token_url: impl Into<String>,
+    ) -> CoreResult<Self> {
+        if credentials.client_id.trim().is_empty()
+            || credentials.client_secret.trim().is_empty()
+            || credentials.refresh_token.trim().is_empty()
+        {
+            return Err(CoreError::Model(
+                "configuration error: ADC authorized_user credentials require non-empty client_id, client_secret, and refresh_token".to_owned(),
+            ));
+        }
+
+        let token_url = token_url.into();
+        validate_base_url(&token_url, None).map_err(|err| {
+            CoreError::Model(redact_adc_secrets(
+                &err.to_string(),
+                &credentials.client_secret,
+                &credentials.refresh_token,
+                &[],
+            ))
+        })?;
+
+        let http = reqwest::Client::builder()
+            .use_rustls_tls()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(OAUTH2_CONNECT_TIMEOUT)
+            .timeout(OAUTH2_REQUEST_TIMEOUT)
+            .build()
+            .map_err(|err| {
+                CoreError::Model(format!("failed to initialize OAuth2 HTTP client: {err}"))
+            })?;
+
+        Ok(Self {
+            credentials,
+            token_url: token_url.trim().to_owned(),
+            http,
+            cache: Arc::new(AsyncMutex::new(None)),
+            refresh_skew: DEFAULT_OAUTH2_REFRESH_SKEW,
+        })
+    }
+
+    /// Override the expiry refresh margin (defaults to 60 seconds).
+    pub fn with_refresh_skew(mut self, refresh_skew: Duration) -> Self {
+        self.refresh_skew = refresh_skew;
+        self
+    }
+
+    /// Configured OAuth2 token endpoint URL.
+    pub fn token_url(&self) -> &str {
+        &self.token_url
+    }
+
+    /// Underlying ADC credentials (secrets redacted in `Debug`).
+    pub fn credentials(&self) -> &AdcAuthorizedUserCredentials {
+        &self.credentials
+    }
+
+    fn redact(&self, text: &str, extra_secrets: &[&str]) -> String {
+        redact_adc_secrets(
+            text,
+            &self.credentials.client_secret,
+            &self.credentials.refresh_token,
+            extra_secrets,
+        )
+    }
+
+    async fn exchange_refresh_token(
+        &self,
+        prev_access_token: Option<&str>,
+    ) -> CoreResult<CachedAccessToken> {
+        let fetch_started_mono = Instant::now();
+        let fetch_started_wall = SystemTime::now();
+        let form_body = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("client_id", self.credentials.client_id.trim())
+            .append_pair("client_secret", self.credentials.client_secret.trim())
+            .append_pair("refresh_token", self.credentials.refresh_token.trim())
+            .append_pair("grant_type", "refresh_token")
+            .finish();
+
+        let prev_secrets: Vec<&str> = prev_access_token.into_iter().collect();
+
+        let response = self
+            .http
+            .post(&self.token_url)
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header(ACCEPT, "application/json")
+            .body(form_body)
+            .send()
+            .await
+            .map_err(|err| {
+                CoreError::Model(self.redact(
+                    &format!("Vertex AI ADC OAuth2 token refresh transport error: {err}"),
+                    &prev_secrets,
+                ))
+            })?;
+
+        let status = response.status();
+        let mut collected = Vec::new();
+        let mut stream = response.bytes_stream();
+        while let Some(chunk_res) = stream.next().await {
+            let chunk = chunk_res.map_err(|err| {
+                CoreError::Model(self.redact(
+                    &format!("Vertex AI ADC OAuth2 token response stream error: {err}"),
+                    &prev_secrets,
+                ))
+            })?;
+            let remaining = MAX_OAUTH2_RESPONSE_BYTES.saturating_sub(collected.len());
+            if remaining == 0 {
+                break;
+            }
+            let take = chunk.len().min(remaining);
+            collected.extend_from_slice(&chunk[..take]);
+        }
+
+        if !status.is_success() {
+            let raw = String::from_utf8_lossy(&collected);
+            let parsed_err = serde_json::from_str::<OAuth2ErrorResponse>(&raw).ok();
+            let mut extra_secrets = prev_secrets;
+            if let Some(tok) = parsed_err
+                .as_ref()
+                .and_then(|e| e.access_token.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                extra_secrets.push(tok);
+            }
+            let detail = match parsed_err.as_ref() {
+                Some(e) if e.error.is_some() || e.error_description.is_some() => {
+                    match (e.error.as_deref(), e.error_description.as_deref()) {
+                        (Some(code), Some(desc)) => format!("{code}: {desc}"),
+                        (Some(code), None) => code.to_owned(),
+                        (None, Some(desc)) => desc.to_owned(),
+                        (None, None) => "unknown OAuth2 error".to_owned(),
+                    }
+                }
+                _ => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        "empty response body".to_owned()
+                    } else {
+                        trimmed.to_owned()
+                    }
+                }
+            };
+            let safe_detail = self.redact(&detail, &extra_secrets);
+            return Err(CoreError::Model(format!(
+                "Vertex AI ADC OAuth2 token refresh failed (HTTP {}): {safe_detail}",
+                status.as_u16()
+            )));
+        }
+
+        let raw = std::str::from_utf8(&collected).map_err(|err| {
+            CoreError::Model(format!(
+                "Vertex AI ADC OAuth2 token endpoint returned invalid UTF-8: {err}"
+            ))
+        })?;
+        let token_resp: OAuth2TokenResponse = serde_json::from_str(raw).map_err(|err| {
+            CoreError::Model(self.redact(
+                &format!("Vertex AI ADC OAuth2 token endpoint returned malformed JSON: {err}"),
+                &prev_secrets,
+            ))
+        })?;
+
+        let raw_token = token_resp.access_token.unwrap_or_default();
+        let trimmed_token = raw_token.trim();
+        if trimmed_token.is_empty() {
+            return Err(CoreError::Model(
+                "Vertex AI ADC OAuth2 token endpoint returned an empty access_token".to_owned(),
+            ));
+        }
+        if !trimmed_token.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(CoreError::Model(
+                "Vertex AI ADC OAuth2 token endpoint returned an access_token containing invalid characters".to_owned(),
+            ));
+        }
+
+        let expires_in = token_resp.expires_in.unwrap_or(0);
+        let ttl = Duration::from_secs(expires_in);
+        let expires_at_mono = fetch_started_mono.checked_add(ttl).ok_or_else(|| {
+            CoreError::Model("OAuth2 token response contained out-of-range expires_in".to_owned())
+        })?;
+        let expires_at_wall = fetch_started_wall.checked_add(ttl).ok_or_else(|| {
+            CoreError::Model("OAuth2 token response contained out-of-range expires_in".to_owned())
+        })?;
+        Ok(CachedAccessToken {
+            access_token: trimmed_token.to_owned(),
+            expires_at_mono,
+            expires_at_wall,
+        })
+    }
+}
+
+#[async_trait]
+impl TokenProvider for AdcAuthorizedUserTokenProvider {
+    async fn access_token(&self) -> CoreResult<String> {
+        let mut cache = self.cache.lock().await;
+        let now_mono = Instant::now();
+        let now_wall = SystemTime::now();
+        if let Some(cached) = cache.as_ref()
+            && cached.is_fresh(now_mono, now_wall, self.refresh_skew)
+        {
+            return Ok(cached.access_token.clone());
+        }
+
+        let prev_token = cache.as_ref().map(|c| c.access_token.as_str());
+        let fresh = self.exchange_refresh_token(prev_token).await?;
+        let token = fresh.access_token.clone();
+        *cache = Some(fresh);
+        Ok(token)
+    }
+
+    async fn invalidate_token(&self, failed_token: &str) -> bool {
+        let trimmed_failed = failed_token.trim();
+        let mut cache = self.cache.lock().await;
+        if let Some(cached) = cache.as_ref()
+            && cached.access_token == trimmed_failed
+        {
+            *cache = None;
+        }
+        true
+    }
+}
+
+/// Authentication mode for the native Gemini REST/SSE client (ADR 0009, `[D38]`).
 #[derive(Clone)]
 pub enum GeminiAuth {
     /// Gemini Developer API (AI Studio), passing the API key strictly in `x-goog-api-key`.
     ApiKey { api_key: String, base_url: String },
-    /// Google Cloud Vertex AI, passing an OAuth2 bearer token in `Authorization`.
+    /// Google Cloud Vertex AI, passing an OAuth2 bearer token in `Authorization` and optional
+    /// billing/quota project in `x-goog-user-project`.
     VertexAi {
         project: String,
         location: String,
+        quota_project: Option<String>,
         token_provider: Arc<dyn TokenProvider>,
     },
 }
@@ -181,21 +628,24 @@ impl fmt::Debug for GeminiAuth {
             Self::VertexAi {
                 project,
                 location,
+                quota_project,
                 token_provider,
             } => f
                 .debug_struct("GeminiAuth::VertexAi")
                 .field("project", project)
                 .field("location", location)
+                .field("quota_project", quota_project)
                 .field("token_provider", token_provider)
                 .finish(),
         }
     }
 }
 
-/// Resolved request auth header plus secret value to redact from any error messages.
+/// Resolved request auth header plus optional quota project and secret value to redact from errors.
 pub(crate) struct ResolvedAuthHeader {
     pub(crate) header_name: &'static str,
     pub(crate) header_value: String,
+    pub(crate) quota_project: Option<String>,
     pub(crate) secret_to_redact: String,
 }
 
@@ -204,6 +654,7 @@ impl fmt::Debug for ResolvedAuthHeader {
         f.debug_struct("ResolvedAuthHeader")
             .field("header_name", &self.header_name)
             .field("header_value", &"[REDACTED]")
+            .field("quota_project", &self.quota_project)
             .finish()
     }
 }
@@ -234,6 +685,7 @@ impl GeminiAuth {
         Self::VertexAi {
             project: project.into(),
             location: location.into(),
+            quota_project: None,
             token_provider,
         }
     }
@@ -243,25 +695,57 @@ impl GeminiAuth {
         Self::VertexAi {
             project: project.into(),
             location: location.into(),
+            quota_project: None,
             token_provider: Arc::new(GcloudAdcTokenProvider::new()),
         }
     }
 
-    /// Resolve authentication from process environment variables (`PR-08`).
-    ///
-    /// Checks `GEMINI_API_KEY` first, then `GOOGLE_API_KEY` (with optional `GEMINI_API_BASE_URL`),
-    /// then Vertex AI (`GOOGLE_CLOUD_PROJECT` + `GOOGLE_CLOUD_LOCATION`, using
-    /// `GOOGLE_OAUTH_ACCESS_TOKEN` when present or `gcloud auth application-default print-access-token`
-    /// otherwise). Fails closed if neither mode is completely configured.
-    pub fn from_env() -> CoreResult<Self> {
-        Self::from_env_lookup(|key| std::env::var(key).ok())
+    /// Attach an explicit `x-goog-user-project` quota project header to Vertex AI requests.
+    pub fn with_quota_project(mut self, quota_project: impl Into<String>) -> Self {
+        if let Self::VertexAi {
+            quota_project: slot,
+            ..
+        } = &mut self
+        {
+            *slot = Some(quota_project.into());
+        }
+        self
     }
 
-    /// Pure, deterministic environment lookup helper for `from_env()` testing.
+    /// Resolve authentication from process environment variables and local gcloud workspace (`[D38]`, `PR-08`).
+    ///
+    /// Precedence:
+    /// 1. `GEMINI_API_KEY`, then `GOOGLE_API_KEY` (with optional `GEMINI_API_BASE_URL`) -> AI Studio.
+    /// 2. Local ADC file (`GOOGLE_APPLICATION_CREDENTIALS` if set, else `<gcloud_config_dir>/application_default_credentials.json`,
+    ///    where `<gcloud_config_dir>` is `$CLOUDSDK_CONFIG` or `$HOME/.config/gcloud`).
+    /// 3. Vertex AI project: `GOOGLE_CLOUD_PROJECT` -> ADC `quota_project_id` -> `[core] project` in
+    ///    active gcloud configuration (`<gcloud_config_dir>/configurations/config_<active>`).
+    /// 4. Vertex AI location: `GOOGLE_CLOUD_LOCATION` -> `"global"`.
+    /// 5. Vertex AI token provider: `GOOGLE_OAUTH_ACCESS_TOKEN` -> ADC `authorized_user` native OAuth2
+    ///    refresh -> `gcloud` CLI fallback (only when `GOOGLE_CLOUD_PROJECT` was explicitly set).
+    pub fn from_env() -> CoreResult<Self> {
+        let default_gcloud_dir = non_empty_trimmed(std::env::var("HOME").ok())
+            .map(|home| PathBuf::from(home).join(".config").join("gcloud"));
+        Self::from_env_with_paths(|key| std::env::var(key).ok(), default_gcloud_dir.as_deref())
+    }
+
+    /// Pure, deterministic env-only lookup helper for `from_env()` unit tests (ignores host `$HOME/.config/gcloud`).
     pub fn from_env_lookup<F>(lookup: F) -> CoreResult<Self>
     where
         F: Fn(&str) -> Option<String>,
     {
+        Self::from_env_with_paths(lookup, None)
+    }
+
+    /// Deterministic lookup helper supporting explicit default gcloud config directory paths for ADC/gcloud tests.
+    pub fn from_env_with_paths<F>(
+        lookup: F,
+        default_gcloud_config_dir: Option<&Path>,
+    ) -> CoreResult<Self>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        // 1. AI Studio API key takes highest precedence.
         if let Some(api_key) = non_empty_trimmed(lookup(ENV_GEMINI_API_KEY))
             .or_else(|| non_empty_trimmed(lookup(ENV_GOOGLE_API_KEY)))
         {
@@ -271,34 +755,109 @@ impl GeminiAuth {
             return Ok(Self::ApiKey { api_key, base_url });
         }
 
-        let project = non_empty_trimmed(lookup(ENV_GOOGLE_CLOUD_PROJECT));
-        let location = non_empty_trimmed(lookup(ENV_GOOGLE_CLOUD_LOCATION));
-        match (project, location) {
-            (Some(project), Some(location)) => {
-                validate_path_segment("Vertex AI project", &project)?;
-                validate_path_segment("Vertex AI location", &location)?;
-                let token_provider: Arc<dyn TokenProvider> =
-                    if let Some(token) = non_empty_trimmed(lookup(ENV_GOOGLE_OAUTH_ACCESS_TOKEN)) {
-                        Arc::new(StaticTokenProvider::new(token))
-                    } else {
-                        Arc::new(GcloudAdcTokenProvider::new())
-                    };
-                Ok(Self::VertexAi {
-                    project,
-                    location,
-                    token_provider,
-                })
+        let env_project = non_empty_trimmed(lookup(ENV_GOOGLE_CLOUD_PROJECT));
+        let env_location = non_empty_trimmed(lookup(ENV_GOOGLE_CLOUD_LOCATION));
+        let env_oauth_token = non_empty_trimmed(lookup(ENV_GOOGLE_OAUTH_ACCESS_TOKEN));
+
+        let gcloud_config_dir = non_empty_trimmed(lookup(ENV_CLOUDSDK_CONFIG))
+            .map(PathBuf::from)
+            .or_else(|| default_gcloud_config_dir.map(Path::to_path_buf));
+
+        // 2. Discover local ADC file.
+        let adc_creds: Option<AdcAuthorizedUserCredentials> = if let Some(explicit_path) =
+            non_empty_trimmed(lookup(ENV_GOOGLE_APPLICATION_CREDENTIALS))
+        {
+            // Explicit GOOGLE_APPLICATION_CREDENTIALS must exist and parse cleanly (PR-08).
+            Some(AdcAuthorizedUserCredentials::from_file(Path::new(
+                &explicit_path,
+            ))?)
+        } else if let Some(ref dir) = gcloud_config_dir {
+            let default_adc_path = dir.join("application_default_credentials.json");
+            match std::fs::read_to_string(&default_adc_path) {
+                Ok(raw) => {
+                    let label = format!("'{}'", default_adc_path.display());
+                    match parse_adc_json_inner(&raw, &label)? {
+                        ParsedAdcFile::AuthorizedUser(creds) => Some(creds),
+                        ParsedAdcFile::UnsupportedType(other) => {
+                            if env_project.is_some() || env_oauth_token.is_some() {
+                                None
+                            } else {
+                                return Err(CoreError::Model(format!(
+                                    "configuration error: unsupported ADC credential type '{other}' in {label} (expected 'authorized_user')"
+                                )));
+                            }
+                        }
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                Err(err) => {
+                    return Err(CoreError::Model(format!(
+                        "configuration error: failed to read gcloud ADC file '{}': {err}",
+                        default_adc_path.display()
+                    )));
+                }
             }
-            (Some(_), None) => Err(CoreError::Model(format!(
-                "configuration error: {ENV_GOOGLE_CLOUD_PROJECT} is set, but {ENV_GOOGLE_CLOUD_LOCATION} is missing"
-            ))),
-            (None, Some(_)) => Err(CoreError::Model(format!(
-                "configuration error: {ENV_GOOGLE_CLOUD_LOCATION} is set, but {ENV_GOOGLE_CLOUD_PROJECT} is missing"
-            ))),
-            (None, None) => Err(CoreError::Model(format!(
-                "configuration error: Gemini authentication is not configured; set {ENV_GEMINI_API_KEY} (or {ENV_GOOGLE_API_KEY}) for AI Studio or both {ENV_GOOGLE_CLOUD_PROJECT} and {ENV_GOOGLE_CLOUD_LOCATION} for Vertex AI"
-            ))),
+        } else {
+            None
+        };
+
+        // 3. Select Vertex AI token provider.
+        let token_provider: Arc<dyn TokenProvider> = if let Some(token) = env_oauth_token {
+            Arc::new(StaticTokenProvider::new(token))
+        } else if let Some(ref creds) = adc_creds {
+            Arc::new(AdcAuthorizedUserTokenProvider::new(creds.clone())?)
+        } else if env_project.is_some() {
+            Arc::new(GcloudAdcTokenProvider::new())
+        } else {
+            if env_location.is_some() {
+                return Err(CoreError::Model(format!(
+                    "configuration error: {ENV_GOOGLE_CLOUD_LOCATION} is set, but {ENV_GOOGLE_CLOUD_PROJECT} is missing and no gcloud ADC credentials were found"
+                )));
+            }
+            return Err(CoreError::Model(format!(
+                "configuration error: Gemini authentication is not configured; set {ENV_GEMINI_API_KEY} (or {ENV_GOOGLE_API_KEY}) for AI Studio, configure local gcloud ADC (`gcloud auth application-default login`), or set {ENV_GOOGLE_CLOUD_PROJECT} for Vertex AI"
+            )));
+        };
+
+        // 4. Discover Vertex AI project: env -> ADC quota_project_id -> active gcloud config.
+        let adc_quota_project = adc_creds.as_ref().and_then(|c| c.quota_project_id.clone());
+        let project = match env_project.or_else(|| adc_quota_project.clone()) {
+            Some(proj) => proj,
+            None => match gcloud_config_dir.as_deref() {
+                Some(dir) => match read_gcloud_active_project(dir)? {
+                    Some(proj) => proj,
+                    None => {
+                        return Err(CoreError::Model(format!(
+                            "configuration error: Vertex AI credentials found, but no {ENV_GOOGLE_CLOUD_PROJECT}, ADC quota_project_id, or active gcloud core project is configured"
+                        )));
+                    }
+                },
+                None => {
+                    return Err(CoreError::Model(format!(
+                        "configuration error: Vertex AI credentials found, but no {ENV_GOOGLE_CLOUD_PROJECT}, ADC quota_project_id, or active gcloud core project is configured"
+                    )));
+                }
+            },
+        };
+
+        // 5. Discover Vertex AI location (defaults to "global").
+        let location = env_location.unwrap_or_else(|| DEFAULT_VERTEX_LOCATION.to_owned());
+
+        validate_path_segment("Vertex AI project", &project)?;
+        validate_path_segment("Vertex AI location", &location)?;
+
+        // 6. Populate x-goog-user-project quota header from ADC quota_project_id or resolved project.
+        let quota_project = adc_quota_project.or_else(|| Some(project.clone()));
+        if let Some(ref qp) = quota_project {
+            validate_path_segment("Vertex AI quota project", qp)?;
         }
+
+        Ok(Self::VertexAi {
+            project,
+            location,
+            quota_project,
+            token_provider,
+        })
     }
 
     /// Build the exact `streamGenerateContent?alt=sse` endpoint URL for `model`.
@@ -369,10 +928,23 @@ impl GeminiAuth {
                 Ok(ResolvedAuthHeader {
                     header_name: API_KEY_HEADER,
                     header_value: trimmed.to_owned(),
+                    quota_project: None,
                     secret_to_redact: trimmed.to_owned(),
                 })
             }
-            Self::VertexAi { token_provider, .. } => {
+            Self::VertexAi {
+                quota_project,
+                token_provider,
+                ..
+            } => {
+                let validated_quota_project = match quota_project {
+                    Some(qp) => {
+                        let trimmed_qp = qp.trim();
+                        validate_path_segment("Vertex AI quota project", trimmed_qp)?;
+                        Some(trimmed_qp.to_owned())
+                    }
+                    None => None,
+                };
                 let token = token_provider.access_token().await?;
                 let trimmed = token.trim();
                 if trimmed.is_empty() {
@@ -380,11 +952,30 @@ impl GeminiAuth {
                         "Vertex AI token provider returned an empty access token".to_owned(),
                     ));
                 }
+                if !trimmed.bytes().all(|b| b.is_ascii_graphic()) {
+                    return Err(CoreError::Model(
+                        "Vertex AI token provider returned an access token containing invalid characters".to_owned(),
+                    ));
+                }
                 Ok(ResolvedAuthHeader {
                     header_name: "authorization",
                     header_value: format!("Bearer {trimmed}"),
+                    quota_project: validated_quota_project,
                     secret_to_redact: trimmed.to_owned(),
                 })
+            }
+        }
+    }
+
+    /// Invalidate a rejected authentication credential after HTTP `401 Unauthorized`.
+    ///
+    /// Returns `true` when the underlying token provider supports refreshing a new bearer token
+    /// so the caller may retry the request once.
+    pub(crate) async fn invalidate_on_unauthorized(&self, failed_secret: &str) -> bool {
+        match self {
+            Self::ApiKey { .. } => false,
+            Self::VertexAi { token_provider, .. } => {
+                token_provider.invalidate_token(failed_secret).await
             }
         }
     }
@@ -397,6 +988,87 @@ pub(crate) fn redact_secret(text: &str, secret: &str) -> String {
     } else {
         text.replace(secret, "[REDACTED]")
     }
+}
+
+fn redact_adc_secrets(
+    text: &str,
+    client_secret: &str,
+    refresh_token: &str,
+    extra_secrets: &[&str],
+) -> String {
+    let mut out = text.to_owned();
+    for secret in [client_secret.trim(), refresh_token.trim()] {
+        if !secret.is_empty() {
+            out = redact_secret(&out, secret);
+            let encoded: String = url::form_urlencoded::byte_serialize(secret.as_bytes()).collect();
+            if encoded != secret {
+                out = redact_secret(&out, &encoded);
+            }
+        }
+    }
+    for extra in extra_secrets {
+        let trimmed = extra.trim();
+        if !trimmed.is_empty() {
+            out = redact_secret(&out, trimmed);
+        }
+    }
+    out
+}
+
+/// Read `[core] project = ...` from `<gcloud_config_dir>/configurations/config_<active>`.
+fn read_gcloud_active_project(gcloud_config_dir: &Path) -> CoreResult<Option<String>> {
+    let active_config_path = gcloud_config_dir.join("active_config");
+    let active_name = match std::fs::read_to_string(&active_config_path) {
+        Ok(raw) => non_empty_trimmed(Some(raw)).unwrap_or_else(|| "default".to_owned()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => "default".to_owned(),
+        Err(err) => {
+            return Err(CoreError::Model(format!(
+                "configuration error: failed to read gcloud active_config '{}': {err}",
+                active_config_path.display()
+            )));
+        }
+    };
+    validate_path_segment("gcloud active_config", &active_name)?;
+
+    let config_path = gcloud_config_dir
+        .join("configurations")
+        .join(format!("config_{active_name}"));
+    let raw_ini = match std::fs::read_to_string(&config_path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(CoreError::Model(format!(
+                "configuration error: failed to read gcloud configuration '{}': {err}",
+                config_path.display()
+            )));
+        }
+    };
+    Ok(parse_gcloud_core_project(&raw_ini))
+}
+
+fn parse_gcloud_core_project(contents: &str) -> Option<String> {
+    let mut in_core = false;
+    for line in contents.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            let section = trimmed[1..trimmed.len() - 1].trim();
+            in_core = section.eq_ignore_ascii_case("core");
+            continue;
+        }
+        if in_core
+            && let Some((key, val)) = trimmed.split_once('=')
+            && key.trim() == "project"
+        {
+            let proj = val.trim();
+            if !proj.is_empty() {
+                return Some(proj.to_owned());
+            }
+        }
+    }
+    None
 }
 
 fn non_empty_trimmed(val: Option<String>) -> Option<String> {
@@ -426,7 +1098,7 @@ fn validate_path_segment(label: &str, value: &str) -> CoreResult<()> {
         || value.contains('?')
         || value.contains('#')
         || value.contains('%')
-        || value.chars().any(char::is_whitespace)
+        || value.chars().any(|c| c.is_whitespace() || c.is_control())
     {
         return Err(CoreError::Model(format!(
             "configuration error: invalid {label} '{value}'"
@@ -510,5 +1182,45 @@ mod tests {
             }
             other => panic!("expected ApiKey fallback, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn cached_access_token_checks_both_monotonic_and_wall_clock_expiry() {
+        let now_mono = Instant::now();
+        let now_wall = SystemTime::now();
+        let skew = DEFAULT_OAUTH2_REFRESH_SKEW;
+
+        // Fresh on both clocks -> valid.
+        let both_fresh = CachedAccessToken {
+            access_token: "ya29.fresh".to_owned(),
+            expires_at_mono: now_mono + Duration::from_secs(3600),
+            expires_at_wall: now_wall + Duration::from_secs(3600),
+        };
+        assert!(both_fresh.is_fresh(now_mono, now_wall, skew));
+
+        // Monotonic still has 1h left (e.g., paused during OS sleep), but wall clock expired -> must refresh.
+        let wall_expired = CachedAccessToken {
+            access_token: "ya29.slept".to_owned(),
+            expires_at_mono: now_mono + Duration::from_secs(3600),
+            expires_at_wall: now_wall + Duration::from_secs(30),
+        };
+        assert!(!wall_expired.is_fresh(now_mono, now_wall, skew));
+
+        let wall_in_past = CachedAccessToken {
+            access_token: "ya29.long-sleep".to_owned(),
+            expires_at_mono: now_mono + Duration::from_secs(3600),
+            expires_at_wall: now_wall
+                .checked_sub(Duration::from_secs(120))
+                .unwrap_or(now_wall),
+        };
+        assert!(!wall_in_past.is_fresh(now_mono, now_wall, skew));
+
+        // Wall clock jumped backwards so it looks fresh, but monotonic clock is within skew -> must refresh.
+        let mono_expired = CachedAccessToken {
+            access_token: "ya29.ntp-back".to_owned(),
+            expires_at_mono: now_mono + Duration::from_secs(30),
+            expires_at_wall: now_wall + Duration::from_secs(3600),
+        };
+        assert!(!mono_expired.is_fresh(now_mono, now_wall, skew));
     }
 }
