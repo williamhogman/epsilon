@@ -333,10 +333,18 @@ name = "epsilon-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "crossterm",
+ "dirs",
  "epsilon-core",
  "epsilon-daemon",
  "epsilon-proto",
  "epsilon-tui",
+ "libc",
+ "ratatui",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
  "tokio",
  "tracing",
  "tracing-subscriber",

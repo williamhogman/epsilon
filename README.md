@@ -13,12 +13,13 @@ native REST/SSE APIs directly from the VM `[D19]` `[D29]` `[D34]`.
 
 ## Current status
 
-- **Phase**: Detailed owner-led architectural design complete (ADRs 0001
-  through 0010 Accepted); toolchain and Rust workspace scaffolding next.
-- **Implementation**: No Rust crates or product code yet.
-- **Verification**: `docs` gate is enforced via [tools/check_docs.py](tools/check_docs.py);
-  Rust `fmt`, `clippy`, and `test` gates start in `observe` in
-  [tools/gates.conf](tools/gates.conf) until the Cargo workspace lands.
+- **Phase**: Milestone 1 implemented across all 9 workspace crates (ADRs 0001
+  through 0010 Accepted).
+- **Implementation**: `epsilon-proto`, `epsilon-core`, `epsilon-gemini`,
+  `epsilon-mcp`, `epsilon-workspace`, `epsilon-daemon`, `epsilon-tui`,
+  `epsilon-cli` (binary `epsilon`), and `epsilon-sim` all build and pass tests.
+- **Verification**: `docs`, `fmt`, `clippy`, and `test` gates are all in
+  `enforce` mode in [tools/gates.conf](tools/gates.conf) (`lean=off` `[D6]`).
 
 ## Development model
 
