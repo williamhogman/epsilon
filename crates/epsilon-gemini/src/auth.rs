@@ -860,15 +860,11 @@ impl GeminiAuth {
         })
     }
 
-    /// Build the exact `streamGenerateContent?alt=sse` endpoint URL for `model`.
-    ///
-    /// Never embeds credentials in the URL.
-    pub fn stream_endpoint_url(
+    /// Resolve and validate the effective base URL (without trailing slash) for the active auth mode.
+    fn effective_base_url(
         &self,
-        model: &str,
         base_url_override: Option<&str>,
-    ) -> CoreResult<Url> {
-        let normalized_model = normalize_model_id(model)?;
+    ) -> CoreResult<(String, Option<&str>)> {
         match self {
             Self::ApiKey { api_key, base_url } => {
                 let trimmed_key = api_key.trim();
@@ -879,17 +875,10 @@ impl GeminiAuth {
                 }
                 let raw_base = base_url_override.unwrap_or(base_url.as_str());
                 validate_base_url(raw_base, Some(trimmed_key))?;
-                let trimmed_base = raw_base.trim().trim_end_matches('/');
-                let url_str = format!(
-                    "{trimmed_base}/v1beta/models/{normalized_model}:streamGenerateContent?alt=sse"
-                );
-                let parsed = Url::parse(&url_str).map_err(|err| {
-                    CoreError::Model(redact_secret(
-                        &format!("invalid Gemini AI Studio endpoint URL: {err}"),
-                        trimmed_key,
-                    ))
-                })?;
-                Ok(parsed)
+                Ok((
+                    raw_base.trim().trim_end_matches('/').to_owned(),
+                    Some(trimmed_key),
+                ))
             }
             Self::VertexAi {
                 project, location, ..
@@ -904,13 +893,164 @@ impl GeminiAuth {
                     None if location == "global" => "https://aiplatform.googleapis.com".to_owned(),
                     None => format!("https://{location}-aiplatform.googleapis.com"),
                 };
+                Ok((effective_base, None))
+            }
+        }
+    }
+
+    fn parse_endpoint_url(url_str: &str, label: &str, secret: Option<&str>) -> CoreResult<Url> {
+        Url::parse(url_str).map_err(|err| {
+            let msg = format!("invalid {label} URL: {err}");
+            CoreError::Model(match secret {
+                Some(secret) => redact_secret(&msg, secret),
+                None => msg,
+            })
+        })
+    }
+
+    /// Build the exact `streamGenerateContent?alt=sse` endpoint URL for `model`.
+    ///
+    /// Never embeds credentials in the URL.
+    pub fn stream_endpoint_url(
+        &self,
+        model: &str,
+        base_url_override: Option<&str>,
+    ) -> CoreResult<Url> {
+        let normalized_model = normalize_model_id(model)?;
+        let (base, secret) = self.effective_base_url(base_url_override)?;
+        match self {
+            Self::ApiKey { .. } => {
                 let url_str = format!(
-                    "{effective_base}/v1/projects/{project}/locations/{location}/publishers/google/models/{normalized_model}:streamGenerateContent?alt=sse"
+                    "{base}/v1beta/models/{normalized_model}:streamGenerateContent?alt=sse"
                 );
-                let parsed = Url::parse(&url_str).map_err(|err| {
-                    CoreError::Model(format!("invalid Vertex AI endpoint URL: {err}"))
-                })?;
-                Ok(parsed)
+                Self::parse_endpoint_url(&url_str, "Gemini AI Studio endpoint", secret)
+            }
+            Self::VertexAi {
+                project, location, ..
+            } => {
+                let url_str = format!(
+                    "{base}/v1/projects/{project}/locations/{location}/publishers/google/models/{normalized_model}:streamGenerateContent?alt=sse"
+                );
+                Self::parse_endpoint_url(&url_str, "Vertex AI endpoint", None)
+            }
+        }
+    }
+
+    /// Build the `CachedContent` collection URL (`POST`/`GET`) for AI Studio or Vertex AI (`[D29]`).
+    pub fn cached_contents_collection_url(
+        &self,
+        base_url_override: Option<&str>,
+    ) -> CoreResult<Url> {
+        let (base, secret) = self.effective_base_url(base_url_override)?;
+        match self {
+            Self::ApiKey { .. } => {
+                let url_str = format!("{base}/v1beta/cachedContents");
+                Self::parse_endpoint_url(&url_str, "Gemini CachedContent collection", secret)
+            }
+            Self::VertexAi {
+                project, location, ..
+            } => {
+                let url_str = format!(
+                    "{base}/v1beta1/projects/{project}/locations/{location}/cachedContents"
+                );
+                Self::parse_endpoint_url(&url_str, "Vertex AI CachedContent collection", None)
+            }
+        }
+    }
+
+    /// Build a validated `CachedContent` resource URL (`GET`/`PATCH`/`DELETE`) for AI Studio or Vertex AI (`[D29]`).
+    ///
+    /// Fails closed on empty names, path traversal, or mismatched resource-name structure.
+    pub fn cached_content_resource_url(
+        &self,
+        name: &str,
+        base_url_override: Option<&str>,
+    ) -> CoreResult<Url> {
+        let (base, secret) = self.effective_base_url(base_url_override)?;
+        match self {
+            Self::ApiKey { .. } => {
+                validate_two_segment_resource_name("cachedContents", "CachedContent name", name)?;
+                let url_str = format!("{base}/v1beta/{name}");
+                Self::parse_endpoint_url(&url_str, "Gemini CachedContent resource", secret)
+            }
+            Self::VertexAi {
+                project, location, ..
+            } => {
+                validate_vertex_cached_content_name(name, project, location)?;
+                let url_str = format!("{base}/v1beta1/{name}");
+                Self::parse_endpoint_url(&url_str, "Vertex AI CachedContent resource", None)
+            }
+        }
+    }
+
+    /// Build the AI Studio File API resumable upload URL (`POST /upload/v1beta/files`, `[D29]`).
+    ///
+    /// Fails closed when configured with Vertex AI auth.
+    pub fn files_upload_url(&self, base_url_override: Option<&str>) -> CoreResult<Url> {
+        match self {
+            Self::ApiKey { .. } => {
+                let (base, secret) = self.effective_base_url(base_url_override)?;
+                let url_str = format!("{base}/upload/v1beta/files");
+                Self::parse_endpoint_url(&url_str, "Gemini File API upload", secret)
+            }
+            Self::VertexAi { .. } => Err(CoreError::Model(
+                "Gemini File API (/upload/v1beta/files) is not supported with Vertex AI authentication; use AI Studio API key authentication or Cloud Storage URIs".to_owned(),
+            )),
+        }
+    }
+
+    /// Build the AI Studio File API collection URL (`GET /v1beta/files`, `[D29]`).
+    ///
+    /// Fails closed when configured with Vertex AI auth.
+    pub fn files_collection_url(&self, base_url_override: Option<&str>) -> CoreResult<Url> {
+        match self {
+            Self::ApiKey { .. } => {
+                let (base, secret) = self.effective_base_url(base_url_override)?;
+                let url_str = format!("{base}/v1beta/files");
+                Self::parse_endpoint_url(&url_str, "Gemini File API collection", secret)
+            }
+            Self::VertexAi { .. } => Err(CoreError::Model(
+                "Gemini File API (/v1beta/files) is not supported with Vertex AI authentication; use AI Studio API key authentication or Cloud Storage URIs".to_owned(),
+            )),
+        }
+    }
+
+    /// Build a validated AI Studio File API resource URL (`GET`/`DELETE /v1beta/files/{id}`, `[D29]`).
+    ///
+    /// Fails closed on Vertex AI auth, empty names, path traversal, or mismatched resource names.
+    pub fn file_resource_url(
+        &self,
+        name: &str,
+        base_url_override: Option<&str>,
+    ) -> CoreResult<Url> {
+        match self {
+            Self::ApiKey { .. } => {
+                let (base, secret) = self.effective_base_url(base_url_override)?;
+                validate_two_segment_resource_name("files", "File API resource name", name)?;
+                let url_str = format!("{base}/v1beta/{name}");
+                Self::parse_endpoint_url(&url_str, "Gemini File API resource", secret)
+            }
+            Self::VertexAi { .. } => Err(CoreError::Model(
+                "Gemini File API (/v1beta/files) is not supported with Vertex AI authentication; use AI Studio API key authentication or Cloud Storage URIs".to_owned(),
+            )),
+        }
+    }
+
+    /// Build the model discovery collection URL (`GET`) for AI Studio or Vertex AI (`[D29]`).
+    pub fn models_collection_url(&self, base_url_override: Option<&str>) -> CoreResult<Url> {
+        let (base, secret) = self.effective_base_url(base_url_override)?;
+        match self {
+            Self::ApiKey { .. } => {
+                let url_str = format!("{base}/v1beta/models");
+                Self::parse_endpoint_url(&url_str, "Gemini Models collection", secret)
+            }
+            Self::VertexAi {
+                project, location, ..
+            } => {
+                let url_str = format!(
+                    "{base}/v1beta1/projects/{project}/locations/{location}/publishers/google/models"
+                );
+                Self::parse_endpoint_url(&url_str, "Vertex AI Models collection", None)
             }
         }
     }
@@ -988,6 +1128,43 @@ pub(crate) fn redact_secret(text: &str, secret: &str) -> String {
     } else {
         text.replace(secret, "[REDACTED]")
     }
+}
+
+/// Redact `primary_secret` and all `extra_secrets` from `text` in a single longest-match-first pass.
+///
+/// Single-pass scanning avoids corrupting previously inserted `[REDACTED]` markers when an extra
+/// secret is a short substring of `[REDACTED]`.
+pub(crate) fn redact_secrets(text: &str, primary_secret: &str, extra_secrets: &[String]) -> String {
+    let mut secrets: Vec<&str> = Vec::with_capacity(extra_secrets.len() + 1);
+    if !primary_secret.is_empty() {
+        secrets.push(primary_secret);
+    }
+    for secret in extra_secrets {
+        if !secret.is_empty() {
+            secrets.push(secret.as_str());
+        }
+    }
+    if secrets.is_empty() {
+        return text.to_owned();
+    }
+    secrets.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    secrets.dedup();
+    if !secrets.iter().any(|s| text.contains(s)) {
+        return text.to_owned();
+    }
+
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while !rest.is_empty() {
+        if let Some(matched) = secrets.iter().find(|s| rest.starts_with(**s)) {
+            out.push_str("[REDACTED]");
+            rest = &rest[matched.len()..];
+        } else if let Some(ch) = rest.chars().next() {
+            out.push(ch);
+            rest = &rest[ch.len_utf8()..];
+        }
+    }
+    out
 }
 
 fn redact_adc_secrets(
@@ -1087,6 +1264,67 @@ fn normalize_model_id(model: &str) -> CoreResult<&str> {
     let stripped = trimmed.strip_prefix("models/").unwrap_or(trimmed);
     validate_path_segment("Gemini model identifier", stripped)?;
     Ok(stripped)
+}
+
+fn validate_two_segment_resource_name(
+    expected_collection: &str,
+    label: &str,
+    name: &str,
+) -> CoreResult<()> {
+    let segments: Vec<&str> = name.split('/').collect();
+    if segments.len() != 2 || segments[0] != expected_collection {
+        return Err(CoreError::Model(format!(
+            "invalid {label} '{name}': expected '{expected_collection}/<id>'"
+        )));
+    }
+    validate_path_segment(label, segments[1])
+}
+
+fn is_ascii_digits(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn validate_vertex_cached_content_name(
+    name: &str,
+    configured_project: &str,
+    configured_location: &str,
+) -> CoreResult<()> {
+    let segments: Vec<&str> = name.split('/').collect();
+    if segments.len() != 6
+        || segments[0] != "projects"
+        || segments[2] != "locations"
+        || segments[4] != "cachedContents"
+    {
+        return Err(CoreError::Model(format!(
+            "invalid Vertex AI CachedContent name '{name}': expected 'projects/<project>/locations/<location>/cachedContents/<id>'"
+        )));
+    }
+    validate_path_segment("Vertex AI CachedContent project", segments[1])?;
+    validate_path_segment("Vertex AI CachedContent location", segments[3])?;
+    validate_path_segment("Vertex AI CachedContent id", segments[5])?;
+
+    let resource_project = segments[1];
+    let resource_location = segments[3];
+    if resource_location != configured_location {
+        return Err(CoreError::Model(format!(
+            "invalid Vertex AI CachedContent name '{name}': location '{resource_location}' does not match configured location '{configured_location}'"
+        )));
+    }
+
+    // Real GCP Vertex AI `create_cached_content` frequently returns canonical resource names with
+    // the numeric GCP project number (e.g. `projects/123456789012/...`) even when the client was
+    // configured with a string project ID (e.g. `my-gcp-project`). Allow a strictly numeric
+    // resource project number ONLY when the configured project is a non-numeric string project ID;
+    // fail closed on mismatched string project IDs and mismatched numeric project numbers.
+    let project_matches = resource_project == configured_project
+        || (!is_ascii_digits(configured_project) && is_ascii_digits(resource_project));
+    if !project_matches {
+        return Err(CoreError::Model(format!(
+            "invalid Vertex AI CachedContent name '{name}': project '{resource_project}' does not match configured project '{configured_project}'"
+        )));
+    }
+
+    Ok(())
 }
 
 fn validate_path_segment(label: &str, value: &str) -> CoreResult<()> {
@@ -1222,5 +1460,111 @@ mod tests {
             expires_at_wall: now_wall + Duration::from_secs(3600),
         };
         assert!(!mono_expired.is_fresh(now_mono, now_wall, skew));
+    }
+
+    #[test]
+    fn vertex_cached_content_resource_url_enforces_location_and_project_scope() {
+        let string_proj_auth = GeminiAuth::vertex_ai(
+            "my-gcp-project",
+            "us-central1",
+            Arc::new(StaticTokenProvider::new("tok")),
+        );
+        // Matching string project + matching location succeeds.
+        let ok_exact = string_proj_auth
+            .cached_content_resource_url(
+                "projects/my-gcp-project/locations/us-central1/cachedContents/c1",
+                None,
+            )
+            .expect("matching project and location should succeed");
+        assert_eq!(
+            ok_exact.as_str(),
+            "https://us-central1-aiplatform.googleapis.com/v1beta1/projects/my-gcp-project/locations/us-central1/cachedContents/c1"
+        );
+
+        // Numeric GCP project number returned by Vertex AI succeeds when configured with a string project ID.
+        let ok_numeric = string_proj_auth
+            .cached_content_resource_url(
+                "projects/123456789012/locations/us-central1/cachedContents/c1",
+                None,
+            )
+            .expect("numeric GCP project number with string configured project ID should succeed");
+        assert_eq!(
+            ok_numeric.as_str(),
+            "https://us-central1-aiplatform.googleapis.com/v1beta1/projects/123456789012/locations/us-central1/cachedContents/c1"
+        );
+
+        // Cross-location fails closed even for matching project or numeric project number.
+        for bad_loc in [
+            "projects/my-gcp-project/locations/europe-west4/cachedContents/c1",
+            "projects/my-gcp-project/locations/global/cachedContents/c1",
+            "projects/123456789012/locations/europe-west4/cachedContents/c1",
+        ] {
+            let err = string_proj_auth
+                .cached_content_resource_url(bad_loc, None)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("location"),
+                "expected location mismatch error for '{bad_loc}', got: {err}"
+            );
+        }
+
+        // Mismatched string project ID fails closed.
+        for bad_proj in [
+            "projects/other-gcp-project/locations/us-central1/cachedContents/c1",
+            "projects/12345abc/locations/us-central1/cachedContents/c1",
+        ] {
+            let err = string_proj_auth
+                .cached_content_resource_url(bad_proj, None)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("project"),
+                "expected project mismatch error for '{bad_proj}', got: {err}"
+            );
+        }
+
+        // Configured numeric project requires exact numeric match (rejects other numbers and strings).
+        let numeric_proj_auth = GeminiAuth::vertex_ai(
+            "123456789012",
+            "us-central1",
+            Arc::new(StaticTokenProvider::new("tok")),
+        );
+        assert!(
+            numeric_proj_auth
+                .cached_content_resource_url(
+                    "projects/123456789012/locations/us-central1/cachedContents/c1",
+                    None,
+                )
+                .is_ok()
+        );
+        for bad_numeric in [
+            "projects/999999999999/locations/us-central1/cachedContents/c1",
+            "projects/my-gcp-project/locations/us-central1/cachedContents/c1",
+        ] {
+            let err = numeric_proj_auth
+                .cached_content_resource_url(bad_numeric, None)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("project"),
+                "expected numeric project mismatch error for '{bad_numeric}', got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn redact_secrets_single_pass_longest_first_preserves_redacted_marker() {
+        let extras = vec![
+            "upload_id=SECRET_UPLOAD_TOKEN&mode=D".to_owned(),
+            "SECRET_UPLOAD_TOKEN".to_owned(),
+            "D".to_owned(),
+        ];
+        let out = redact_secrets(
+            "failed at ?upload_id=SECRET_UPLOAD_TOKEN&mode=D with key=API_KEY",
+            "API_KEY",
+            &extras,
+        );
+        assert_eq!(out, "failed at ?[REDACTED] with key=[REDACTED]");
     }
 }
