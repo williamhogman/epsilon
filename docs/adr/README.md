@@ -69,3 +69,4 @@ tried, and result (`REFUTED` or `NO REFUTATION`). The accepting ADR's
 | [0008](0008-hyperrepo-worktree-backend.md) | Workspace backend seam using hyperrepo directly with git fallback | Accepted | Owner [D23], [D33], [D35] |
 | [0009](0009-native-gemini-full-api-client.md) | Native direct Gemini REST and SSE client | Accepted | Owner [D5], [D19], [D29], [D34] |
 | [0010](0010-thin-ratatui-client-and-swarm-view.md) | Thin ratatui TUI client with Pi minimalism and Swarm view | Accepted | Owner [D1], [D9], [D30], [D36] |
+| [0011](0011-compile-time-determinism-lints.md) | Enforce compile-time determinism Clippy bans in pure core crates | Accepted | Quorum 2/3 ([correctness](verdicts/0011-r1-correctness.md), [simplicity](verdicts/0011-r1-simplicity.md); dissent: [verifiability](verdicts/0011-r1-verifiability.md)) |
