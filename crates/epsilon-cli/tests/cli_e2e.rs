@@ -30,6 +30,14 @@ fn epsilon_bin() -> &'static str {
     env!("CARGO_BIN_EXE_epsilon")
 }
 
+/// Readiness timeout ceiling for spawning a foreground `epsilon daemon` subprocess in E2E tests.
+///
+/// Freshly linked debug Mach-O binaries on macOS undergo first-execution dyld/AMFI verification
+/// that can exceed 5 seconds under parallel `cargo nextest` spawn bursts even though warm daemon
+/// initialization itself completes in sub-second time. Because this is only a timeout ceiling on
+/// `read_line`, it adds zero delay to fast runs.
+const DAEMON_READINESS_TIMEOUT: Duration = Duration::from_secs(20);
+
 /// Inherited `EPSILON_*` environment variables stripped from every `epsilon` CLI subprocess
 /// spawned by E2E tests so running inside a live `epsilon` swarm session never talks to the
 /// host daemon or inherits host swarm/agent/session/model/ssh defaults.
@@ -1408,7 +1416,7 @@ async fn foreground_daemon_prints_readiness_honors_model_and_cleans_up_on_sigter
     let stdout = child.stdout.take().expect("daemon stdout");
     let mut reader = BufReader::new(stdout);
     let mut ready_line = String::new();
-    tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut ready_line))
+    tokio::time::timeout(DAEMON_READINESS_TIMEOUT, reader.read_line(&mut ready_line))
         .await
         .expect("daemon readiness line timeout")
         .expect("read readiness line");
@@ -1480,7 +1488,7 @@ async fn daemon_defaults_to_gemini_4_neon_and_honors_epsilon_model_precedence() 
         let stdout = child.stdout.take().expect("daemon stdout");
         let mut reader = BufReader::new(stdout);
         let mut ready_line = String::new();
-        tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut ready_line))
+        tokio::time::timeout(DAEMON_READINESS_TIMEOUT, reader.read_line(&mut ready_line))
             .await
             .expect("daemon readiness line timeout")
             .expect("read readiness line");
@@ -1563,7 +1571,7 @@ async fn daemon_stop_model_configured_turn_error_and_detached_log_file_e2e() {
         let stdout = child.stdout.take().expect("daemon stdout");
         let mut reader = BufReader::new(stdout);
         let mut ready_line = String::new();
-        tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut ready_line))
+        tokio::time::timeout(DAEMON_READINESS_TIMEOUT, reader.read_line(&mut ready_line))
             .await
             .expect("daemon readiness timeout")
             .expect("read readiness line");
@@ -1717,10 +1725,14 @@ async fn daemon_stop_model_configured_turn_error_and_detached_log_file_e2e() {
         let stdout = child.stdout.take().expect("daemon stdout");
         let mut reader = BufReader::new(stdout);
         let mut ready_line = String::new();
-        tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut ready_line))
+        tokio::time::timeout(DAEMON_READINESS_TIMEOUT, reader.read_line(&mut ready_line))
             .await
             .expect("readiness timeout")
             .expect("readiness line");
+        assert!(
+            ready_line.contains("epsilon daemon listening on"),
+            "expected readiness notice, got: {ready_line}"
+        );
 
         let client = RpcClient::connect_unix(&sock).await.expect("connect");
         let info = client
@@ -1913,7 +1925,7 @@ async fn cli_e2e_harness_strips_inherited_epsilon_env_and_preserves_explicit_ove
     let target_stdout = target_child.stdout.take().expect("target stdout");
     let mut reader = BufReader::new(target_stdout);
     let mut ready_line = String::new();
-    tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut ready_line))
+    tokio::time::timeout(DAEMON_READINESS_TIMEOUT, reader.read_line(&mut ready_line))
         .await
         .expect("target readiness timeout")
         .expect("read target readiness line");
@@ -1921,6 +1933,22 @@ async fn cli_e2e_harness_strips_inherited_epsilon_env_and_preserves_explicit_ove
         ready_line.contains("epsilon daemon listening on"),
         "unexpected target readiness line: {ready_line}"
     );
+
+    // Probe `daemon.info` on `target_sock` so `server.serve()` and the daemon's SIGTERM handler
+    // task are confirmed active before invoking `daemon stop`.
+    let target_client = RpcClient::connect_unix(&target_sock)
+        .await
+        .expect("connect to target daemon");
+    let target_info = target_client
+        .call("daemon.info", json!({}))
+        .await
+        .expect("target daemon.info");
+    assert_eq!(
+        target_info["pid"].as_u64(),
+        target_child.id().map(u64::from),
+        "target daemon.info PID should match spawned child"
+    );
+    drop(target_client);
 
     // Negative control: if `EPSILON_SOCK` points to `decoy_sock` and is NOT stripped,
     // `epsilon --home <target_home> daemon stop` connects to `decoy_sock` and fails closed on
