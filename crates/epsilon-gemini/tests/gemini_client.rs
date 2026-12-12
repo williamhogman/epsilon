@@ -8,12 +8,14 @@ use epsilon_core::{
     ModelStreamEvent, ToolRegistry,
 };
 use epsilon_gemini::{
-    DEFAULT_AI_STUDIO_BASE_URL, ENV_GEMINI_API_BASE_URL, ENV_GEMINI_API_KEY,
-    ENV_GOOGLE_CLOUD_LOCATION, ENV_GOOGLE_CLOUD_PROJECT, ENV_GOOGLE_OAUTH_ACCESS_TOKEN,
-    GcloudAdcTokenProvider, GeminiAuth, GeminiClient, GenerateContentRequest, RetryPolicy,
-    SYNTHETIC_CALL_ID_PREFIX, SseFrame, SseParser, StaticTokenProvider, StreamChunkConverter,
-    ThinkingConfig, TokenProvider, WirePart, WireThinkingLevel, collect_request_call_ids,
-    is_retryable_status, parse_retry_after, parse_sse_json_chunk,
+    AdcAuthorizedUserCredentials, AdcAuthorizedUserTokenProvider, DEFAULT_AI_STUDIO_BASE_URL,
+    DEFAULT_VERTEX_LOCATION, ENV_CLOUDSDK_CONFIG, ENV_GEMINI_API_BASE_URL, ENV_GEMINI_API_KEY,
+    ENV_GOOGLE_APPLICATION_CREDENTIALS, ENV_GOOGLE_CLOUD_LOCATION, ENV_GOOGLE_CLOUD_PROJECT,
+    ENV_GOOGLE_OAUTH_ACCESS_TOKEN, GcloudAdcTokenProvider, GeminiAuth, GeminiClient,
+    GenerateContentRequest, QUOTA_PROJECT_HEADER, RetryPolicy, SYNTHETIC_CALL_ID_PREFIX, SseFrame,
+    SseParser, StaticTokenProvider, StreamChunkConverter, ThinkingConfig, TokenProvider, WirePart,
+    WireThinkingLevel, collect_request_call_ids, is_retryable_status, parse_retry_after,
+    parse_sse_json_chunk,
 };
 use epsilon_proto::{
     CoreTool, ImageAttachment, ModelConfig, TaskId, ThinkingLevel, TokenUsage, ToolCall,
@@ -117,14 +119,24 @@ fn auth_from_env_lookup_modes_and_fail_closed_pr08() {
         other => panic!("expected ApiKey, got {other:?}"),
     }
 
-    // 4. Partial Vertex config (missing location) -> fail closed.
-    let mut partial_vertex = BTreeMap::new();
-    partial_vertex.insert(ENV_GOOGLE_CLOUD_PROJECT, "my-proj");
-    let err = GeminiAuth::from_env_lookup(|k| partial_vertex.get(k).map(|v| (*v).to_owned()))
-        .unwrap_err();
-    assert!(matches!(err, CoreError::Model(ref msg) if msg.contains(ENV_GOOGLE_CLOUD_LOCATION)));
+    // 4. Vertex project without explicit location defaults to `global` ([D38]).
+    let mut project_only_vertex = BTreeMap::new();
+    project_only_vertex.insert(ENV_GOOGLE_CLOUD_PROJECT, "my-proj");
+    let auth = GeminiAuth::from_env_lookup(|k| project_only_vertex.get(k).map(|v| (*v).to_owned()))
+        .expect("GOOGLE_CLOUD_PROJECT alone should default location to global");
+    assert!(matches!(
+        auth,
+        GeminiAuth::VertexAi {
+            ref project,
+            ref location,
+            ref quota_project,
+            ..
+        } if project == "my-proj"
+            && location == DEFAULT_VERTEX_LOCATION
+            && quota_project.as_deref() == Some("my-proj")
+    ));
 
-    // 5. Partial Vertex config (missing project) -> fail closed.
+    // 5. Partial Vertex config (location without project or ADC) -> fail closed.
     let mut partial_vertex_loc = BTreeMap::new();
     partial_vertex_loc.insert(ENV_GOOGLE_CLOUD_LOCATION, "europe-west4");
     let err = GeminiAuth::from_env_lookup(|k| partial_vertex_loc.get(k).map(|v| (*v).to_owned()))
@@ -1633,4 +1645,642 @@ fn validate_base_url_redacts_trimmed_api_key() {
         }
         other => panic!("expected CoreError::Model, got {other:?}"),
     }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Native gcloud ADC `authorized_user` OAuth2 & Workspace Discovery ([D38])
+// ---------------------------------------------------------------------------
+
+struct TempTestDir {
+    path: std::path::PathBuf,
+}
+
+impl TempTestDir {
+    fn new(label: &str) -> Self {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let seq = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let path = std::env::temp_dir().join(format!(
+            "epsilon-gemini-{label}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("create temp test dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+impl Drop for TempTestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn sample_adc_credentials(quota_project: Option<&str>) -> AdcAuthorizedUserCredentials {
+    AdcAuthorizedUserCredentials {
+        client_id: "764086051850-testclient.apps.googleusercontent.com".to_owned(),
+        client_secret: "d-SUPER_SECRET_CLIENT_SECRET_XYZ".to_owned(),
+        refresh_token: "1//0gSUPER_SECRET_REFRESH_TOKEN_ABC".to_owned(),
+        quota_project_id: quota_project.map(ToOwned::to_owned),
+        universe_domain: Some("googleapis.com".to_owned()),
+    }
+}
+
+fn sample_neon_request() -> ModelRequest {
+    ModelRequest {
+        model: ModelConfig::new("gemini-4-neon"),
+        system_instruction: Some("Stay concise.".to_owned()),
+        contents: vec![ModelMessage {
+            role: ModelMessageRole::User,
+            parts: vec![ModelPart::Text {
+                text: "Ping Vertex AI.".to_owned(),
+                thought_signature: None,
+            }],
+        }],
+        tools: ToolRegistry::tool_definitions(),
+    }
+}
+
+#[tokio::test]
+async fn loopback_adc_oauth2_exchange_caches_and_refreshes_when_expired() {
+    // Part A: Token with expires_in=3600 is cached across 2 calls (endpoint hit ONCE).
+    let (token_base, token_hits, token_server) = spawn_mock_server(vec![MockHttpResponse {
+        status_line: "200 OK",
+        headers: vec![("Content-Type", "application/json")],
+        body: r#"{"access_token":"ya29.cached-token-1","expires_in":3600,"token_type":"Bearer"}"#
+            .to_owned(),
+    }])
+    .await;
+
+    let creds = sample_adc_credentials(Some("proj-cache"));
+    let provider = AdcAuthorizedUserTokenProvider::with_token_url(
+        creds.clone(),
+        format!("{token_base}/token"),
+    )
+    .expect("build adc provider");
+
+    let tok1 = provider.access_token().await.expect("first token");
+    let tok2 = provider.access_token().await.expect("second cached token");
+    assert_eq!(tok1, "ya29.cached-token-1");
+    assert_eq!(tok2, "ya29.cached-token-1");
+    assert_eq!(
+        token_hits.load(Ordering::SeqCst),
+        1,
+        "OAuth2 token endpoint must be called once while token is cached"
+    );
+
+    let captured = token_server.await.expect("join token server");
+    assert_eq!(captured.len(), 1);
+    assert_eq!(captured[0].request_line, "POST /token HTTP/1.1");
+    assert_eq!(
+        captured[0].headers.get("content-type").map(String::as_str),
+        Some("application/x-www-form-urlencoded")
+    );
+    let form_pairs: BTreeMap<String, String> =
+        url::form_urlencoded::parse(captured[0].body.as_bytes())
+            .into_owned()
+            .collect();
+    assert_eq!(
+        form_pairs.get("client_id").map(String::as_str),
+        Some(creds.client_id.as_str())
+    );
+    assert_eq!(
+        form_pairs.get("client_secret").map(String::as_str),
+        Some(creds.client_secret.as_str())
+    );
+    assert_eq!(
+        form_pairs.get("refresh_token").map(String::as_str),
+        Some(creds.refresh_token.as_str())
+    );
+    assert_eq!(
+        form_pairs.get("grant_type").map(String::as_str),
+        Some("refresh_token")
+    );
+
+    // Part B: Token within 60-second refresh margin (expires_in=30) refreshes automatically.
+    let (refresh_base, refresh_hits, refresh_server) = spawn_mock_server(vec![
+        MockHttpResponse {
+            status_line: "200 OK",
+            headers: vec![("Content-Type", "application/json")],
+            body: r#"{"access_token":"ya29.short-lived","expires_in":30,"token_type":"Bearer"}"#
+                .to_owned(),
+        },
+        MockHttpResponse {
+            status_line: "200 OK",
+            headers: vec![("Content-Type", "application/json")],
+            body:
+                r#"{"access_token":"ya29.fresh-refreshed","expires_in":3600,"token_type":"Bearer"}"#
+                    .to_owned(),
+        },
+    ])
+    .await;
+
+    let refresh_provider =
+        AdcAuthorizedUserTokenProvider::with_token_url(creds, format!("{refresh_base}/token"))
+            .expect("build refresh provider");
+
+    let first = refresh_provider
+        .access_token()
+        .await
+        .expect("initial token");
+    let second = refresh_provider
+        .access_token()
+        .await
+        .expect("refreshed token");
+    let third = refresh_provider
+        .access_token()
+        .await
+        .expect("cached refreshed token");
+    assert_eq!(first, "ya29.short-lived");
+    assert_eq!(second, "ya29.fresh-refreshed");
+    assert_eq!(third, "ya29.fresh-refreshed");
+    assert_eq!(
+        refresh_hits.load(Ordering::SeqCst),
+        2,
+        "provider must refresh when within 60s of expiry and cache the refreshed token"
+    );
+    let _ = refresh_server.await;
+}
+
+#[tokio::test]
+async fn loopback_vertex_adc_global_neon_sends_bearer_and_quota_project_header() {
+    let bearer = "ya29.vertex-adc-neon-token";
+    let sse_body = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Vertex ADC OK\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":10,\"cachedContentTokenCount\":0,\"thoughtsTokenCount\":2,\"candidatesTokenCount\":3,\"totalTokenCount\":15}}\r\n\r\n".to_owned();
+
+    let (token_base, token_hits, token_server) = spawn_mock_server(vec![MockHttpResponse {
+        status_line: "200 OK",
+        headers: vec![("Content-Type", "application/json")],
+        body: format!(r#"{{"access_token":"{bearer}","expires_in":3600,"token_type":"Bearer"}}"#),
+    }])
+    .await;
+
+    let (vertex_base, vertex_hits, vertex_server) = spawn_mock_server(vec![
+        MockHttpResponse {
+            status_line: "200 OK",
+            headers: vec![("Content-Type", "text/event-stream")],
+            body: sse_body.clone(),
+        },
+        MockHttpResponse {
+            status_line: "200 OK",
+            headers: vec![("Content-Type", "text/event-stream")],
+            body: sse_body,
+        },
+    ])
+    .await;
+
+    let provider = Arc::new(
+        AdcAuthorizedUserTokenProvider::with_token_url(
+            sample_adc_credentials(Some("proj-epsilon-adc")),
+            format!("{token_base}/token"),
+        )
+        .expect("build adc provider"),
+    );
+    let auth = GeminiAuth::vertex_ai("proj-epsilon-adc", DEFAULT_VERTEX_LOCATION, provider)
+        .with_quota_project("proj-epsilon-adc");
+    let client = GeminiClient::new(auth)
+        .expect("build vertex adc client")
+        .with_base_url_override(vertex_base)
+        .with_retry_policy(RetryPolicy::no_retries());
+
+    for _ in 0..2 {
+        let events: Vec<ModelStreamEvent> = client
+            .stream_turn(sample_neon_request())
+            .await
+            .expect("vertex adc stream_turn")
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .map(|r| r.expect("ok event"))
+            .collect();
+        assert!(matches!(
+            &events[0],
+            ModelStreamEvent::TextDelta { text, .. } if text == "Vertex ADC OK"
+        ));
+    }
+
+    assert_eq!(
+        token_hits.load(Ordering::SeqCst),
+        1,
+        "ADC token must be exchanged once and reused across two Vertex AI requests"
+    );
+    assert_eq!(vertex_hits.load(Ordering::SeqCst), 2);
+
+    let captured_vertex = vertex_server.await.expect("join vertex server");
+    assert_eq!(captured_vertex.len(), 2);
+    for req in &captured_vertex {
+        assert_eq!(
+            req.request_line,
+            "POST /v1/projects/proj-epsilon-adc/locations/global/publishers/google/models/gemini-4-neon:streamGenerateContent?alt=sse HTTP/1.1"
+        );
+        assert_eq!(
+            req.headers.get("authorization").map(String::as_str),
+            Some("Bearer ya29.vertex-adc-neon-token")
+        );
+        assert_eq!(
+            req.headers.get(QUOTA_PROJECT_HEADER).map(String::as_str),
+            Some("proj-epsilon-adc")
+        );
+        assert!(!req.headers.contains_key("x-goog-api-key"));
+    }
+    let _ = token_server.await;
+}
+
+#[tokio::test]
+async fn adc_secrets_are_redacted_in_debug_and_error_paths() {
+    let creds = sample_adc_credentials(Some("proj-redact"));
+    let client_secret = creds.client_secret.clone();
+    let refresh_token = creds.refresh_token.clone();
+    let echoed_access = "ya29.leaked-access-secret-999";
+
+    // 1. OAuth2 HTTP error redacts client_secret, refresh_token, and access_token.
+    let (token_base, token_hits, token_server) = spawn_mock_server(vec![
+        MockHttpResponse {
+            status_line: "400 Bad Request",
+            headers: vec![("Content-Type", "application/json")],
+            body: format!(
+                r#"{{"error":"invalid_grant","error_description":"rejected secret={client_secret} refresh={refresh_token} tok={echoed_access}","access_token":"{echoed_access}"}}"#
+            ),
+        },
+        MockHttpResponse {
+            status_line: "302 Found",
+            headers: vec![("Location", "http://127.0.0.1:1/steal")],
+            body: "redirect".to_owned(),
+        },
+    ])
+    .await;
+
+    let provider = AdcAuthorizedUserTokenProvider::with_token_url(
+        creds.clone(),
+        format!("{token_base}/token"),
+    )
+    .expect("build adc provider");
+    let auth = GeminiAuth::vertex_ai(
+        "proj-redact",
+        DEFAULT_VERTEX_LOCATION,
+        Arc::new(provider.clone()),
+    )
+    .with_quota_project("proj-redact");
+
+    // Debug representations must NEVER print client_secret or refresh_token.
+    for dbg in [
+        format!("{creds:?}"),
+        format!("{provider:?}"),
+        format!("{auth:?}"),
+    ] {
+        assert!(
+            !dbg.contains(&client_secret),
+            "Debug leaked client_secret: {dbg}"
+        );
+        assert!(
+            !dbg.contains(&refresh_token),
+            "Debug leaked refresh_token: {dbg}"
+        );
+        assert!(
+            dbg.contains("[REDACTED]"),
+            "Debug should show [REDACTED]: {dbg}"
+        );
+    }
+
+    let err = provider.access_token().await.unwrap_err();
+    match err {
+        CoreError::Model(msg) => {
+            assert!(msg.contains("400"), "expected HTTP 400 in error: {msg}");
+            assert!(
+                !msg.contains(&client_secret),
+                "error leaked client_secret: {msg}"
+            );
+            assert!(
+                !msg.contains(&refresh_token),
+                "error leaked refresh_token: {msg}"
+            );
+            assert!(
+                !msg.contains(echoed_access),
+                "error leaked access_token: {msg}"
+            );
+            assert!(
+                msg.contains("[REDACTED]"),
+                "expected [REDACTED] in error: {msg}"
+            );
+        }
+        other => panic!("expected CoreError::Model, got {other:?}"),
+    }
+
+    // 2. OAuth2 3xx redirect must NOT be followed and must fail closed.
+    let redir_err = provider.access_token().await.unwrap_err();
+    assert!(matches!(redir_err, CoreError::Model(ref msg) if msg.contains("302")));
+    assert_eq!(token_hits.load(Ordering::SeqCst), 2);
+    let _ = token_server.await;
+
+    // 3. Vertex AI HTTP error redacts exchanged access_token.
+    let (ok_token_base, _ok_hits, ok_token_server) = spawn_mock_server(vec![MockHttpResponse {
+        status_line: "200 OK",
+        headers: vec![("Content-Type", "application/json")],
+        body: format!(
+            r#"{{"access_token":"{echoed_access}","expires_in":3600,"token_type":"Bearer"}}"#
+        ),
+    }])
+    .await;
+    let (err_vertex_base, _ev_hits, err_vertex_server) = spawn_mock_server(vec![MockHttpResponse {
+        status_line: "403 Forbidden",
+        headers: vec![("Content-Type", "application/json")],
+        body: format!(
+            r#"{{"error":{{"code":403,"status":"PERMISSION_DENIED","message":"denied for {echoed_access}"}}}}"#
+        ),
+    }])
+    .await;
+
+    let ok_provider = Arc::new(
+        AdcAuthorizedUserTokenProvider::with_token_url(creds, format!("{ok_token_base}/token"))
+            .expect("build ok provider"),
+    );
+    let client = GeminiClient::new(
+        GeminiAuth::vertex_ai("proj-redact", DEFAULT_VERTEX_LOCATION, ok_provider)
+            .with_quota_project("proj-redact"),
+    )
+    .expect("build client")
+    .with_base_url_override(err_vertex_base)
+    .with_retry_policy(RetryPolicy::no_retries());
+
+    let vertex_err = match client.stream_turn(sample_neon_request()).await {
+        Ok(_) => panic!("403 must fail closed"),
+        Err(err) => err,
+    };
+    match vertex_err {
+        CoreError::Model(msg) => {
+            assert!(msg.contains("403"));
+            assert!(
+                !msg.contains(echoed_access),
+                "Vertex error leaked access_token: {msg}"
+            );
+            assert!(msg.contains("[REDACTED]"));
+        }
+        other => panic!("expected CoreError::Model, got {other:?}"),
+    }
+    let _ = ok_token_server.await;
+    let _ = err_vertex_server.await;
+}
+
+#[test]
+fn gcloud_workspace_autodiscovery_zero_env_and_explicit_overrides() {
+    let gcloud_dir = TempTestDir::new("gcloud-autodiscovery");
+    let configs_dir = gcloud_dir.path().join("configurations");
+    std::fs::create_dir_all(&configs_dir).expect("mkdir configurations");
+
+    // Write config_default with `[core] project = gcloud-default-proj`.
+    std::fs::write(
+        configs_dir.join("config_default"),
+        "# gcloud default config\n[core]\naccount = dev@example.com\nproject = gcloud-default-proj\n\n[compute]\nregion = us-east1\n",
+    )
+    .expect("write config_default");
+
+    // 1. config_default WITHOUT ADC file and WITHOUT GOOGLE_CLOUD_PROJECT must fail closed.
+    let empty: BTreeMap<&str, &str> = BTreeMap::new();
+    let err = GeminiAuth::from_env_with_paths(
+        |k| empty.get(k).map(|v| (*v).to_owned()),
+        Some(gcloud_dir.path()),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, CoreError::Model(ref msg) if msg.contains("not configured")),
+        "gcloud config without ADC file must not pretend auth is configured: {err:?}"
+    );
+
+    // 2. Write ADC authorized_user WITHOUT quota_project_id -> discovers project from config_default
+    //    and defaults location to `global` with ZERO env vars set!
+    std::fs::write(
+        gcloud_dir
+            .path()
+            .join("application_default_credentials.json"),
+        r#"{
+            "type": "authorized_user",
+            "client_id": "test-client-id",
+            "client_secret": "test-client-secret",
+            "refresh_token": "1//test-refresh-token"
+        }"#,
+    )
+    .expect("write adc without quota_project");
+
+    let auth_zero_env = GeminiAuth::from_env_with_paths(
+        |k| empty.get(k).map(|v| (*v).to_owned()),
+        Some(gcloud_dir.path()),
+    )
+    .expect("zero-env gcloud workspace discovery should succeed");
+    assert!(matches!(
+        auth_zero_env,
+        GeminiAuth::VertexAi {
+            ref project,
+            ref location,
+            ref quota_project,
+            ..
+        } if project == "gcloud-default-proj"
+            && location == "global"
+            && quota_project.as_deref() == Some("gcloud-default-proj")
+    ));
+    let url = auth_zero_env
+        .stream_endpoint_url("gemini-4-neon", None)
+        .expect("build global neon URL");
+    assert_eq!(
+        url.as_str(),
+        "https://aiplatform.googleapis.com/v1/projects/gcloud-default-proj/locations/global/publishers/google/models/gemini-4-neon:streamGenerateContent?alt=sse"
+    );
+
+    // 3. active_config selects a non-default configuration profile (`config_work`).
+    std::fs::write(gcloud_dir.path().join("active_config"), "work\n").expect("write active_config");
+    std::fs::write(
+        configs_dir.join("config_work"),
+        "[core]\nproject = gcloud-work-proj\n",
+    )
+    .expect("write config_work");
+
+    let mut cloudsdk_env = BTreeMap::new();
+    cloudsdk_env.insert(
+        ENV_CLOUDSDK_CONFIG,
+        gcloud_dir.path().to_string_lossy().into_owned(),
+    );
+    let auth_work =
+        GeminiAuth::from_env_lookup(|k| cloudsdk_env.get(k).cloned()).expect("CLOUDSDK_CONFIG");
+    assert!(matches!(
+        auth_work,
+        GeminiAuth::VertexAi {
+            ref project,
+            ref location,
+            ref quota_project,
+            ..
+        } if project == "gcloud-work-proj"
+            && location == "global"
+            && quota_project.as_deref() == Some("gcloud-work-proj")
+    ));
+
+    // 4. ADC `quota_project_id` takes precedence over gcloud `[core] project`.
+    std::fs::write(
+        gcloud_dir
+            .path()
+            .join("application_default_credentials.json"),
+        r#"{
+            "type": "authorized_user",
+            "client_id": "test-client-id",
+            "client_secret": "test-client-secret",
+            "refresh_token": "1//test-refresh-token",
+            "quota_project_id": "adc-quota-proj",
+            "universe_domain": "googleapis.com"
+        }"#,
+    )
+    .expect("write adc with quota_project_id");
+
+    let auth_adc_quota =
+        GeminiAuth::from_env_lookup(|k| cloudsdk_env.get(k).cloned()).expect("adc quota_project");
+    assert!(matches!(
+        auth_adc_quota,
+        GeminiAuth::VertexAi {
+            ref project,
+            ref location,
+            ref quota_project,
+            ..
+        } if project == "adc-quota-proj"
+            && location == "global"
+            && quota_project.as_deref() == Some("adc-quota-proj")
+    ));
+
+    // 5. Explicit GOOGLE_CLOUD_PROJECT & GOOGLE_CLOUD_LOCATION override defaults while preserving
+    //    ADC quota_project_id for x-goog-user-project.
+    cloudsdk_env.insert(ENV_GOOGLE_CLOUD_PROJECT, "env-override-proj".to_owned());
+    cloudsdk_env.insert(ENV_GOOGLE_CLOUD_LOCATION, "europe-west4".to_owned());
+    let auth_override = GeminiAuth::from_env_lookup(|k| cloudsdk_env.get(k).cloned())
+        .expect("explicit env overrides");
+    assert!(matches!(
+        auth_override,
+        GeminiAuth::VertexAi {
+            ref project,
+            ref location,
+            ref quota_project,
+            ..
+        } if project == "env-override-proj"
+            && location == "europe-west4"
+            && quota_project.as_deref() == Some("adc-quota-proj")
+    ));
+    let regional_url = auth_override
+        .stream_endpoint_url("gemini-4-neon", None)
+        .expect("regional neon url");
+    assert_eq!(
+        regional_url.as_str(),
+        "https://europe-west4-aiplatform.googleapis.com/v1/projects/env-override-proj/locations/europe-west4/publishers/google/models/gemini-4-neon:streamGenerateContent?alt=sse"
+    );
+
+    // 6. GEMINI_API_KEY takes precedence over local gcloud workspace ADC.
+    cloudsdk_env.insert(ENV_GEMINI_API_KEY, "explicit-ai-studio-key".to_owned());
+    let auth_api_key = GeminiAuth::from_env_lookup(|k| cloudsdk_env.get(k).cloned())
+        .expect("GEMINI_API_KEY precedence");
+    assert!(matches!(
+        auth_api_key,
+        GeminiAuth::ApiKey { ref api_key, .. } if api_key == "explicit-ai-studio-key"
+    ));
+}
+
+#[tokio::test]
+async fn malformed_google_application_credentials_and_bad_quota_project_fail_closed_pr08() {
+    let dir = TempTestDir::new("gcloud-fail-closed");
+
+    // 1. Nonexistent GOOGLE_APPLICATION_CREDENTIALS -> fail closed.
+    let missing_path = dir.path().join("does-not-exist.json");
+    let mut env = BTreeMap::new();
+    env.insert(
+        ENV_GOOGLE_APPLICATION_CREDENTIALS,
+        missing_path.to_string_lossy().into_owned(),
+    );
+    let err = GeminiAuth::from_env_lookup(|k| env.get(k).cloned()).unwrap_err();
+    assert!(matches!(
+        err,
+        CoreError::Model(ref msg) if msg.contains("configuration error") && msg.contains("failed to read")
+    ));
+
+    // 2. Malformed JSON in GOOGLE_APPLICATION_CREDENTIALS -> fail closed.
+    let corrupt_path = dir.path().join("corrupt.json");
+    std::fs::write(&corrupt_path, "{not valid json").expect("write corrupt");
+    env.insert(
+        ENV_GOOGLE_APPLICATION_CREDENTIALS,
+        corrupt_path.to_string_lossy().into_owned(),
+    );
+    let err = GeminiAuth::from_env_lookup(|k| env.get(k).cloned()).unwrap_err();
+    assert!(matches!(
+        err,
+        CoreError::Model(ref msg) if msg.contains("malformed ADC JSON")
+    ));
+
+    // 3. Missing refresh_token -> fail closed.
+    let incomplete_path = dir.path().join("incomplete.json");
+    std::fs::write(
+        &incomplete_path,
+        r#"{"type":"authorized_user","client_id":"cid","client_secret":"sec"}"#,
+    )
+    .expect("write incomplete");
+    env.insert(
+        ENV_GOOGLE_APPLICATION_CREDENTIALS,
+        incomplete_path.to_string_lossy().into_owned(),
+    );
+    let err = GeminiAuth::from_env_lookup(|k| env.get(k).cloned()).unwrap_err();
+    assert!(matches!(
+        err,
+        CoreError::Model(ref msg) if msg.contains("refresh_token")
+    ));
+
+    // 4. Unsupported credential type -> fail closed.
+    let sa_path = dir.path().join("service_account.json");
+    std::fs::write(&sa_path, r#"{"type":"service_account","project_id":"p"}"#).expect("write sa");
+    env.insert(
+        ENV_GOOGLE_APPLICATION_CREDENTIALS,
+        sa_path.to_string_lossy().into_owned(),
+    );
+    let err = GeminiAuth::from_env_lookup(|k| env.get(k).cloned()).unwrap_err();
+    assert!(matches!(
+        err,
+        CoreError::Model(ref msg) if msg.contains("unsupported ADC credential type")
+    ));
+
+    // 5. Path traversal inside gcloud `active_config` -> fail closed.
+    let traversal_dir = TempTestDir::new("gcloud-traversal");
+    std::fs::write(
+        traversal_dir
+            .path()
+            .join("application_default_credentials.json"),
+        r#"{"type":"authorized_user","client_id":"cid","client_secret":"sec","refresh_token":"1//rt"}"#,
+    )
+    .expect("write valid adc");
+    std::fs::write(
+        traversal_dir.path().join("active_config"),
+        "../../etc/passwd\n",
+    )
+    .expect("write bad active_config");
+    let empty: BTreeMap<&str, &str> = BTreeMap::new();
+    let err = GeminiAuth::from_env_with_paths(
+        |k| empty.get(k).map(|v| (*v).to_owned()),
+        Some(traversal_dir.path()),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        CoreError::Model(ref msg) if msg.contains("invalid gcloud active_config")
+    ));
+
+    // 6. Unsafe header characters in quota_project fail closed before sending HTTP request.
+    let bad_quota_auth = GeminiAuth::vertex_ai(
+        "valid-proj",
+        DEFAULT_VERTEX_LOCATION,
+        Arc::new(StaticTokenProvider::new("ya29.tok")),
+    )
+    .with_quota_project("bad\r\nheader-inject");
+    let client = GeminiClient::new(bad_quota_auth)
+        .expect("build client")
+        .with_base_url_override("http://127.0.0.1:1")
+        .with_retry_policy(RetryPolicy::no_retries());
+    let err = match client.stream_turn(sample_neon_request()).await {
+        Ok(_) => panic!("invalid quota_project header must fail closed"),
+        Err(err) => err,
+    };
+    assert!(matches!(
+        err,
+        CoreError::Model(ref msg) if msg.contains("invalid Vertex AI quota project")
+    ));
 }

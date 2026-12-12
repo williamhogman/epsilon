@@ -52,6 +52,34 @@ fn init_git_repo(dir: &Path) {
     run(&["commit", "--allow-empty", "-q", "-m", "initial commit"]);
 }
 
+/// Deterministic failing model client so in-process tests expecting unconfigured fail-closed
+/// behavior never discover host credentials (such as `~/.config/gcloud` or `GEMINI_API_KEY`).
+struct UnconfiguredTestModel;
+
+impl epsilon_core::ModelClient for UnconfiguredTestModel {
+    fn stream_turn<'life0, 'async_trait>(
+        &'life0 self,
+        _req: epsilon_core::ModelRequest,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = epsilon_core::CoreResult<epsilon_core::ModelEventStream>,
+                > + Send
+                + 'async_trait,
+        >,
+    >
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async {
+            Err(epsilon_core::CoreError::Model(
+                "Gemini model client is not configured (isolated test)".to_owned(),
+            ))
+        })
+    }
+}
+
 /// Helper to terminate a detached daemon spawned in a tempdir during tests so no stray process
 /// survives test completion.
 fn stop_pidfile_daemon(home_dir: &Path) {
@@ -358,7 +386,8 @@ async fn mock_ssh_e2e_swarm_board_schedule_mcp_and_host_injection_rejected() {
     .expect("join preflight ssh rejections");
 
     // Start an isolated real in-process DaemonServer for live SSH RPC tests.
-    let cfg = DaemonConfig::for_home_dir(daemon_home.path());
+    let cfg =
+        DaemonConfig::for_home_dir(daemon_home.path()).with_model(Arc::new(UnconfiguredTestModel));
     let running = DaemonServer::bind(cfg).await.expect("bind daemon").spawn();
 
     // Helper to execute `epsilon --ssh mock-vm ...` in a blocking thread so the tokio runtime
@@ -1458,6 +1487,7 @@ async fn daemon_stop_model_configured_turn_error_and_detached_log_file_e2e() {
     {
         let home = tempfile::tempdir().expect("tempdir home");
         let ws = tempfile::tempdir().expect("tempdir ws");
+        let empty_gcloud = tempfile::tempdir().expect("tempdir empty gcloud");
         let sock = home.path().join("daemon.sock");
 
         let mut child = TokioCommand::new(epsilon_bin())
@@ -1470,6 +1500,9 @@ async fn daemon_stop_model_configured_turn_error_and_detached_log_file_e2e() {
             .env_remove("GOOGLE_API_KEY")
             .env_remove("GOOGLE_CLOUD_PROJECT")
             .env_remove("GOOGLE_CLOUD_LOCATION")
+            .env_remove("GOOGLE_OAUTH_ACCESS_TOKEN")
+            .env_remove("GOOGLE_APPLICATION_CREDENTIALS")
+            .env("CLOUDSDK_CONFIG", empty_gcloud.path())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
@@ -1614,6 +1647,7 @@ async fn daemon_stop_model_configured_turn_error_and_detached_log_file_e2e() {
     // 2. Daemon with GOOGLE_API_KEY reports `model_configured: true` and `model_auth_error: null`.
     {
         let home = tempfile::tempdir().expect("tempdir home google key");
+        let empty_gcloud = tempfile::tempdir().expect("tempdir empty gcloud");
         let sock = home.path().join("daemon.sock");
 
         let mut child = TokioCommand::new(epsilon_bin())
@@ -1626,6 +1660,9 @@ async fn daemon_stop_model_configured_turn_error_and_detached_log_file_e2e() {
             .env("GOOGLE_API_KEY", "test-google-key-e2e")
             .env_remove("GOOGLE_CLOUD_PROJECT")
             .env_remove("GOOGLE_CLOUD_LOCATION")
+            .env_remove("GOOGLE_OAUTH_ACCESS_TOKEN")
+            .env_remove("GOOGLE_APPLICATION_CREDENTIALS")
+            .env("CLOUDSDK_CONFIG", empty_gcloud.path())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)

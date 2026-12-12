@@ -14,7 +14,7 @@ use reqwest::StatusCode;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, RETRY_AFTER};
 use tracing::{debug, warn};
 
-use crate::auth::{GeminiAuth, redact_secret};
+use crate::auth::{GeminiAuth, QUOTA_PROJECT_HEADER, redact_secret};
 use crate::sse::{SseFrame, SseParser};
 use crate::wire::{
     GenerateContentRequest, StreamChunkConverter, WireApiErrorEnvelope, collect_request_call_ids,
@@ -184,16 +184,17 @@ impl ModelClient for GeminiClient {
                 "sending Gemini streamGenerateContent request"
             );
 
-            let response = match self
+            let mut request_builder = self
                 .http
                 .post(endpoint.clone())
                 .header(ACCEPT, "text/event-stream")
                 .header(CONTENT_TYPE, "application/json")
-                .header(auth_header.header_name, &auth_header.header_value)
-                .body(payload.clone())
-                .send()
-                .await
-            {
+                .header(auth_header.header_name, &auth_header.header_value);
+            if let Some(ref quota_project) = auth_header.quota_project {
+                request_builder = request_builder.header(QUOTA_PROJECT_HEADER, quota_project);
+            }
+
+            let response = match request_builder.body(payload.clone()).send().await {
                 Ok(resp) => resp,
                 Err(err) => {
                     let retryable = err.is_connect() || err.is_timeout();

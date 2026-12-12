@@ -6,10 +6,12 @@ pub mod sse;
 pub mod wire;
 
 pub use auth::{
-    API_KEY_HEADER, DEFAULT_AI_STUDIO_BASE_URL, ENV_GEMINI_API_BASE_URL, ENV_GEMINI_API_KEY,
-    ENV_GOOGLE_API_KEY, ENV_GOOGLE_CLOUD_LOCATION, ENV_GOOGLE_CLOUD_PROJECT,
-    ENV_GOOGLE_OAUTH_ACCESS_TOKEN, GcloudAdcTokenProvider, GeminiAuth, StaticTokenProvider,
-    TokenProvider,
+    API_KEY_HEADER, AdcAuthorizedUserCredentials, AdcAuthorizedUserTokenProvider,
+    DEFAULT_AI_STUDIO_BASE_URL, DEFAULT_OAUTH2_TOKEN_URL, DEFAULT_VERTEX_LOCATION,
+    ENV_CLOUDSDK_CONFIG, ENV_GEMINI_API_BASE_URL, ENV_GEMINI_API_KEY, ENV_GOOGLE_API_KEY,
+    ENV_GOOGLE_APPLICATION_CREDENTIALS, ENV_GOOGLE_CLOUD_LOCATION, ENV_GOOGLE_CLOUD_PROJECT,
+    ENV_GOOGLE_OAUTH_ACCESS_TOKEN, GcloudAdcTokenProvider, GeminiAuth, QUOTA_PROJECT_HEADER,
+    StaticTokenProvider, TokenProvider,
 };
 pub use client::{GeminiClient, RetryPolicy, is_retryable_status, parse_retry_after};
 pub use sse::{SseFrame, SseParser};
