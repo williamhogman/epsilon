@@ -1901,11 +1901,27 @@ fn turn_error_finishes_streaming_sets_idle_and_renders_red_bold_transcript_and_s
     // Duplicate seq must be ignored.
     assert!(!state.apply_event(EventEnvelope {
         seq: 5,
-        scope,
+        scope: scope.clone(),
         event: DaemonEvent::TurnError {
-            session_id: sid,
+            session_id: sid.clone(),
             message: err_msg.to_owned(),
         },
     }));
     assert_eq!(state.transcript.len(), 2);
+
+    // Subsequent TurnCompleted for a later turn must NOT reconcile into the failed partial turn
+    // (pending_unreconciled_turn_index was cleared by TurnError).
+    assert!(state.apply_event(EventEnvelope {
+        seq: 6,
+        scope,
+        event: DaemonEvent::TurnCompleted {
+            session_id: sid,
+            entry_id: EntryId::from("e-later"),
+            usage: None,
+        },
+    }));
+    assert!(matches!(
+        &state.transcript[0],
+        TranscriptItem::AssistantTurn(turn) if turn.id.is_none() && turn.text == "partial reply"
+    ));
 }

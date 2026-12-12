@@ -684,46 +684,83 @@ fn init_daemon_tracing() {
 }
 
 async fn run_daemon_stop(endpoints: &DaemonEndpoints) -> CliResult<()> {
-    let pid_path = endpoints.to_daemon_config().lock_path;
-    let raw = match fs::read_to_string(&pid_path) {
-        Ok(content) => content,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            println!(
-                "epsilon daemon is not running (no PID file at {})",
-                pid_path.display()
-            );
-            return Ok(());
-        }
-        Err(err) => return Err(CliError::Io(err)),
-    };
-
-    let raw_pid = raw.trim();
-    let pid: u32 = raw_pid.parse().map_err(|_| {
-        CliError::Usage(format!(
-            "invalid PID '{}' in '{}'",
-            raw_pid,
-            pid_path.display()
+    #[cfg(not(unix))]
+    {
+        let _ = endpoints;
+        Err(CliError::Usage(
+            "`epsilon daemon stop` is only supported on Unix platforms".to_owned(),
         ))
-    })?;
-    if pid <= 1 || pid > i32::MAX as u32 || pid == std::process::id() {
-        return Err(CliError::Usage(format!(
-            "refusing to signal unsafe PID {pid} from '{}'",
-            pid_path.display()
-        )));
     }
 
     #[cfg(unix)]
     {
-        if !is_daemon_lock_held(&pid_path) {
+        use std::io::Read;
+
+        let daemon_cfg = endpoints.to_daemon_config();
+        let pid_path = daemon_cfg.lock_path;
+
+        // Open `pid_path` ONCE and probe `flock` on that exact fd FIRST so we can never race
+        // between reading a stale PID and checking a recreated lockfile inode.
+        let mut lock_file = match fs::OpenOptions::new().read(true).open(&pid_path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                println!(
+                    "epsilon daemon is not running (no PID file at {})",
+                    pid_path.display()
+                );
+                return Ok(());
+            }
+            Err(err) => return Err(CliError::Io(err)),
+        };
+
+        if !probe_fd_lock_held(&lock_file)? {
+            // Exclusive lock succeeded -> no live daemon holds this inode; drop to release
+            // immediately and treat the PID file as stale without signaling any process.
+            drop(lock_file);
             println!(
-                "epsilon daemon is not running (stale PID file at {} for pid {pid})",
+                "epsilon daemon is not running (stale PID file at {})",
                 pid_path.display()
             );
             return Ok(());
         }
 
+        // Only on `EWOULDBLOCK`, read and validate the PID from that exact same open fd.
+        let mut raw = String::new();
+        lock_file.read_to_string(&mut raw)?;
+        let raw_pid = raw.trim();
+        let pid: u32 = raw_pid.parse().map_err(|_| {
+            CliError::Usage(format!(
+                "invalid PID '{}' in '{}'",
+                raw_pid,
+                pid_path.display()
+            ))
+        })?;
+        if pid <= 1 || pid > i32::MAX as u32 || pid == std::process::id() {
+            return Err(CliError::Usage(format!(
+                "refusing to signal unsafe PID {pid} from '{}'",
+                pid_path.display()
+            )));
+        }
+
+        // Best-effort cross-check against `daemon.info` over the local socket with a short
+        // timeout so a wedged daemon can still be stopped, while a PID mismatch fails closed.
+        if let Ok(Ok(info_pid)) = tokio::time::timeout(
+            std::time::Duration::from_millis(250),
+            query_daemon_info_pid(&daemon_cfg.socket_path),
+        )
+        .await
+            && let Some(info_pid) = info_pid
+            && info_pid != u64::from(pid)
+        {
+            return Err(CliError::Usage(format!(
+                "refusing to signal mismatched daemon PID (lockfile reports {pid}, daemon.info on '{}' reports {info_pid})",
+                daemon_cfg.socket_path.display()
+            )));
+        }
+
         // SAFETY: `pid` has been validated to be in `2..=i32::MAX`, distinct from our own PID,
-        // and verified to hold the exclusive daemon lockfile at `pid_path`.
+        // read from the exact `flock`-held fd, and (when reachable) cross-checked against
+        // `daemon.info`.
         let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
         if rc != 0 {
             let err = io::Error::last_os_error();
@@ -736,7 +773,7 @@ async fn run_daemon_stop(endpoints: &DaemonEndpoints) -> CliResult<()> {
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         loop {
-            if !process_is_alive(pid) || !is_daemon_lock_held(&pid_path) {
+            if !process_is_alive(pid) || !probe_fd_lock_held(&lock_file)? {
                 println!("stopped epsilon daemon (pid {pid})");
                 return Ok(());
             }
@@ -751,32 +788,35 @@ async fn run_daemon_stop(endpoints: &DaemonEndpoints) -> CliResult<()> {
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
     }
-
-    #[cfg(not(unix))]
-    {
-        let _ = (pid, &pid_path);
-        Err(CliError::Usage(
-            "`epsilon daemon stop` is only supported on Unix platforms".to_owned(),
-        ))
-    }
 }
 
 #[cfg(unix)]
-fn is_daemon_lock_held(pid_path: &Path) -> bool {
+async fn query_daemon_info_pid(
+    socket_path: &Path,
+) -> Result<Option<u64>, epsilon_daemon::RpcClientError> {
+    let client = RpcClient::connect_unix(socket_path).await?;
+    let info = client.call("daemon.info", json!({})).await?;
+    Ok(info.get("pid").and_then(Value::as_u64))
+}
+
+#[cfg(unix)]
+fn probe_fd_lock_held(file: &fs::File) -> io::Result<bool> {
     use std::os::unix::io::AsRawFd;
 
-    let Ok(file) = fs::OpenOptions::new().read(true).open(pid_path) else {
-        return false;
-    };
     // SAFETY: `file.as_raw_fd()` is a valid open file descriptor owned by `file`.
     let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     if rc == 0 {
-        false
+        Ok(false)
     } else {
         let err = io::Error::last_os_error();
-        err.kind() == io::ErrorKind::WouldBlock
+        if err.kind() == io::ErrorKind::WouldBlock
             || err.raw_os_error() == Some(libc::EWOULDBLOCK)
             || err.raw_os_error() == Some(libc::EAGAIN)
+        {
+            Ok(true)
+        } else {
+            Err(err)
+        }
     }
 }
 

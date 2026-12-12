@@ -3037,6 +3037,12 @@ impl DaemonState {
                         }
                         Err(err) => {
                             result = Err(err);
+                            let mut dispatch = record
+                                .dispatch
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            dispatch.in_turn = false;
+                            dispatch.pending_cancel_reason = None;
                             break;
                         }
                     }
@@ -3061,9 +3067,41 @@ impl DaemonState {
                 break;
             }
 
-            // Flush session event forwarder BEFORE resolving waiters so `EventHub` and
-            // `record.snapshot` reflect the finished turn immediately when `wait: true` returns.
+            // Flush session event forwarder BEFORE resolving waiters or releasing `agent` so
+            // `EventHub` and `record.snapshot` reflect the finished turn immediately and cannot
+            // race with another `record.agent` holder (such as `rpc_session_compact`).
             self.flush_session_events(&record).await;
+
+            if let Err(ref err) = result {
+                warn!("session '{}' turn error: {err}", record.session_id);
+                let was_idle = {
+                    let mut snap = record
+                        .snapshot
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let was_idle = snap.summary.state == SessionState::Idle;
+                    snap.summary.state = SessionState::Idle;
+                    was_idle
+                };
+                let scope = EventScope::Session(record.session_id.clone());
+                self.events.publish(
+                    scope.clone(),
+                    DaemonEvent::TurnError {
+                        session_id: record.session_id.clone(),
+                        message: err.to_string(),
+                    },
+                );
+                if !was_idle {
+                    self.events.publish(
+                        scope,
+                        DaemonEvent::SessionStateChanged {
+                            session_id: record.session_id.clone(),
+                            state: SessionState::Idle,
+                        },
+                    );
+                }
+            }
+
             drop(agent);
 
             let control_waiters = {
@@ -3073,32 +3111,6 @@ impl DaemonState {
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 std::mem::take(&mut dispatch.control_waiters)
             };
-
-            if let Err(ref err) = result {
-                warn!("session '{}' turn error: {err}", record.session_id);
-                {
-                    let mut snap = record
-                        .snapshot
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    snap.summary.state = SessionState::Idle;
-                }
-                let scope = EventScope::Session(record.session_id.clone());
-                self.events.publish(
-                    scope.clone(),
-                    DaemonEvent::TurnError {
-                        session_id: record.session_id.clone(),
-                        message: err.to_string(),
-                    },
-                );
-                self.events.publish(
-                    scope,
-                    DaemonEvent::SessionStateChanged {
-                        session_id: record.session_id.clone(),
-                        state: SessionState::Idle,
-                    },
-                );
-            }
             for waiter in control_waiters {
                 let cloned = match &result {
                     Ok(summary) => Ok(summary.clone()),

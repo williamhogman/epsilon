@@ -1523,9 +1523,9 @@ async fn daemon_stop_model_configured_turn_error_and_detached_log_file_e2e() {
             .expect("async prompt accepted");
 
         let mut saw_turn_error = false;
-        let mut saw_idle_after_error = false;
+        let mut saw_idle = false;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while !saw_idle_after_error {
+        while !(saw_turn_error && saw_idle) {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             let env = tokio::time::timeout(remaining, rx.recv())
                 .await
@@ -1545,13 +1545,13 @@ async fn daemon_stop_model_configured_turn_error_and_detached_log_file_e2e() {
                 DaemonEvent::SessionStateChanged {
                     session_id,
                     state: SessionState::Idle,
-                } if session_id == sid && saw_turn_error => {
-                    saw_idle_after_error = true;
+                } if session_id == sid => {
+                    saw_idle = true;
                 }
                 _ => {}
             }
         }
-        assert!(saw_turn_error && saw_idle_after_error);
+        assert!(saw_turn_error && saw_idle);
         drop(client);
 
         // Stop the daemon using `epsilon daemon stop --home <home>`.
@@ -1727,6 +1727,37 @@ async fn daemon_stop_model_configured_turn_error_and_detached_log_file_e2e() {
             stop_out.status.success(),
             "failed to stop detached daemon: {}",
             String::from_utf8_lossy(&stop_out.stderr)
+        );
+    }
+
+    // 4. Stale unlocked `daemon.pid` (even containing a live PID) MUST be treated as stale
+    //    without signaling any process!
+    {
+        let home = tempfile::tempdir().expect("tempdir stale pid");
+        let stale_pid_path = home.path().join("daemon.pid");
+        fs::write(&stale_pid_path, format!("{}\n", std::process::id()))
+            .expect("write unlocked stale daemon.pid");
+
+        let home_path = home.path().to_path_buf();
+        let stop_out = tokio::task::spawn_blocking(move || {
+            StdCommand::new(epsilon_bin())
+                .arg("--home")
+                .arg(&home_path)
+                .args(["daemon", "stop"])
+                .output()
+                .expect("run epsilon daemon stop on stale pid")
+        })
+        .await
+        .expect("join stale stop");
+        assert!(
+            stop_out.status.success(),
+            "stale daemon stop must exit 0: {}",
+            String::from_utf8_lossy(&stop_out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&stop_out.stdout);
+        assert!(
+            stdout.contains("stale PID file"),
+            "expected stale PID message, got: {stdout}"
         );
     }
 }

@@ -1001,6 +1001,7 @@ impl AppState {
                     return false;
                 }
                 self.finish_active_streaming_turn_if_open();
+                self.pending_unreconciled_turn_index = None;
                 self.session_state = SessionState::Idle;
                 for summary in &mut self.sessions_overlay.sessions {
                     if summary.meta.session_id == session_id {
