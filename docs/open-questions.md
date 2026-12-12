@@ -1,9 +1,10 @@
 # Open questions
 
-Status: Draft v1 (2026-12-11). Tracks undecided operational questions with
+Status: Draft v2 (2026-12-12). Tracks undecided operational questions with
 proposed defaults, tensions, and closed design questions. Owner decisions live
-in [2026-12-11-founding-interview.md](interviews/2026-12-11-founding-interview.md)
-and [2026-12-11-design-interview.md](interviews/2026-12-11-design-interview.md),
+in [2026-12-11-founding-interview.md](interviews/2026-12-11-founding-interview.md),
+[2026-12-11-design-interview.md](interviews/2026-12-11-design-interview.md), and
+[2026-12-12-post-m1-interview.md](interviews/2026-12-12-post-m1-interview.md),
 cited as `[D#]`.
 
 ## How an entry closes
@@ -18,9 +19,11 @@ cited as `[D#]`.
 
 ## Needs the owner
 
-None currently. All Milestone 1 architectural design questions closed in the
-2026-12-11 design interview (ADRs 0003 through 0010). Production rollout
-approval remains tracked under `[Q-ROLLOUT-SCOPE]`.
+None currently escalated from blocked work. All Milestone 1 architectural
+design questions closed in the 2026-12-11 design interview (ADRs 0003 through
+0010). First real cloud adapter selection (`[Q-COMPUTE-PROVIDER]`, `[D53]`) and
+production rollout approval (`[Q-ROLLOUT-SCOPE]`) remain tracked under
+`## Open`.
 
 ## Open
 
@@ -56,6 +59,17 @@ approval remains tracked under `[Q-ROLLOUT-SCOPE]`.
 - Proposed default: covers first real user/live-API deployment and each public
   release; each approval names an exact commit in an interview entry.
 - Closes by: owner decision before first rollout.
+
+### [Q-COMPUTE-PROVIDER] First real cloud ComputeProvider adapter and remote bootstrap
+
+- Context: automatic server acquisition sits behind a budgeted `ComputeProvider`
+  seam (`[D41]`, `[D50]`, `[D8]`), but the owner deferred choosing the first
+  concrete cloud adapter and remote self-install bootstrap flow for further
+  discussion (`[D53]`).
+- Proposed default: keep `ComputeProvider` provider-agnostic and mock-only,
+  failing closed on any unapproved spend or live provisioning (`[D8]`, `[D50]`),
+  until the owner decides on a concrete adapter and bootstrap mechanism.
+- Closes by: owner design interview (`[D3]`, `[D53]`).
 
 ## Tensions
 
@@ -130,3 +144,12 @@ engineering trade-offs:
 - Closed: 2026-12-12 by 2/3 Quorum (ADR 0011). Crate-local `clippy.toml` files
   ban `HashMap`, `HashSet`, `SystemTime::now`, `Instant::now`, `rand::thread_rng`,
   and `rand::rng` in `epsilon-proto`, `epsilon-core`, and `epsilon-sim`.
+
+### [Q-CONCIERGE-PLACEMENT] Distributed placement and role for the persistent User Agent
+
+- Closed: 2026-12-12 by Owner `[D56]` `[D57]` (superseding initial deferral of
+  a naive daemon-local `@epsilon` concierge in `[D47]`). Pinned home server
+  (`Pinned(server_id)`) with replicated JSONL session tree, monotonic `epoch`
+  fence, and 1-command migration; keeps the narrow `[D10]` 2-tool core (`bash`
+  + `view_image`) in isolated `~/.epsilon/user-agent/` prompted to use the
+  `epsilon` CLI.
