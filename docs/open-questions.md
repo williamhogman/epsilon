@@ -24,15 +24,6 @@ approval remains tracked under `[Q-ROLLOUT-SCOPE]`.
 
 ## Open
 
-### [Q-CLIPPY-BANS] Compile-time determinism lints in core crates
-
-- Context: `[D6]` selected deterministic simulation and replay as the day-one
-  verification pillar, without explicitly selecting `clippy.toml` raw-OS bans.
-- Proposed default: add minimal `clippy.toml` nondeterminism bans (`HashMap`,
-  `SystemTime::now`, `Instant::now`) in pure core crates once trait seams land,
-  following light early rules until Milestone 1 seams stabilize.
-- Closes by: quorum accepting a lint-policy ADR after M1 seams exist.
-
 ### [Q-GATE-ENFORCEMENT] External enforcement of gates, stamps, and protected set
 
 - Context: before CI and branch protection exist, `enforce` binds only agents
@@ -133,3 +124,9 @@ engineering trade-offs:
 - Closed: 2026-12-11 by Owner `[D30]` `[D36]` (ADR 0010). Thin `ratatui` RPC
   client with Pi-style single-column streaming transcript, `/tree` navigator,
   and toggleable Swarm roster/board/worker view.
+
+### [Q-CLIPPY-BANS] Compile-time determinism lints in core crates
+
+- Closed: 2026-12-12 by 2/3 Quorum (ADR 0011). Crate-local `clippy.toml` files
+  ban `HashMap`, `HashSet`, `SystemTime::now`, `Instant::now`, `rand::thread_rng`,
+  and `rand::rng` in `epsilon-proto`, `epsilon-core`, and `epsilon-sim`.
