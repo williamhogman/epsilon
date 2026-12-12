@@ -1,10 +1,11 @@
 # Swarms, worktrees, and Gemini engine
 
-Status: Draft v1 (2026-12-11). Shared swarm board, CLI-over-socket control,
-reactive wake-ups, direct `hyperrepo` backend with git fallback, and native
-direct Gemini client are Decided `[D5]`, `[D12]`, `[D19]`, `[D21]`, `[D22]`,
-`[D23]`, `[D27]`, `[D29]`, `[D33]`, `[D34]`, `[D35]` (ADR 0007, ADR 0008,
-ADR 0009). Concrete CLI flags and request struct layouts are Proposed.
+Status: Draft v1 (2026-12-12). Shared swarm board, CLI-over-socket control,
+reactive wake-ups, direct `hyperrepo` backend with git fallback, native
+direct Gemini client, and default Gemini model are Decided `[D5]`, `[D12]`,
+`[D19]`, `[D21]`, `[D22]`, `[D23]`, `[D27]`, `[D29]`, `[D33]`, `[D34]`,
+`[D35]`, `[D37]` (ADR 0007, ADR 0008, ADR 0009). Concrete CLI flags and
+request struct layouts are Proposed.
 Scope: multi-agent swarm model, reactive wake-ups, `WorkspaceBackend` contract,
 and native Gemini REST/SSE provider design.
 Sources: [founding interview](../interviews/2026-12-11-founding-interview.md),
@@ -92,14 +93,19 @@ Workers select a workspace mode:
 The daemon calls Gemini APIs directly from its host machine `[D19]` behind the
 `ModelClient` trait `[D6]`:
 
+- **Default model (`[D37]`)**: new sessions default to `gemini-4-neon` with
+  default thinking level `high`. The `EPSILON_MODEL` environment variable
+  (proposed) overrides the daemon default model, while explicit `--model`
+  flags take highest precedence.
 - **Auth**: supports both Gemini Developer API (`GEMINI_API_KEY`) and Vertex AI
   (OAuth / gcloud ADC token refresh) `[D34]`.
 - **Streaming `generateContent` SSE**:
   - Preserves exact Gemini thought blocks and opaque `thoughtSignature` tokens
     verbatim in `AssistantTurn` JSONL entries and re-sends them faithfully on
     subsequent function-call turns `[D34]`.
-  - Configurable thinking level/budget per session or swarm worker, plus
-    mid-session `/model` switching `[D29]` `[D34]`.
+  - Configurable thinking level (`off`, `minimal`, `low`, `medium`, `high`,
+    `xhigh`) or explicit thinking budget per session or swarm worker, plus
+    mid-session `/model` and `/thinking` switching `[D29]` `[D34]` `[D37]`.
   - Structured function calling strictly for `bash` and `view_image` `[D17]`.
   - Exponential backoff retries on `429` / `5xx` (parameters `"TBD, measure
     first"`) and exact per-turn usage accounting (prompt, cached, thought, and

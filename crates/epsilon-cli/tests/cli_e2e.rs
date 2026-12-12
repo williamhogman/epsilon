@@ -1360,3 +1360,87 @@ async fn foreground_daemon_prints_readiness_honors_model_and_cleans_up_on_sigter
         "daemon socket should be cleaned up on graceful SIGTERM shutdown"
     );
 }
+
+#[tokio::test]
+async fn daemon_defaults_to_gemini_4_neon_and_honors_epsilon_model_precedence() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    async fn query_daemon_default_model(
+        env_model: Option<&str>,
+        cli_model: Option<&str>,
+    ) -> serde_json::Value {
+        let home = tempfile::tempdir().expect("tempdir home");
+        let sock = home.path().join("daemon.sock");
+
+        let mut cmd = TokioCommand::new(epsilon_bin());
+        cmd.arg("daemon")
+            .arg("--home")
+            .arg(home.path())
+            .arg("--socket")
+            .arg(&sock)
+            .env_remove("EPSILON_MODEL")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        if let Some(val) = env_model {
+            cmd.env("EPSILON_MODEL", val);
+        }
+        if let Some(val) = cli_model {
+            cmd.arg("--model").arg(val);
+        }
+
+        let mut child = cmd.spawn().expect("spawn epsilon daemon");
+        let stdout = child.stdout.take().expect("daemon stdout");
+        let mut reader = BufReader::new(stdout);
+        let mut ready_line = String::new();
+        tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut ready_line))
+            .await
+            .expect("daemon readiness line timeout")
+            .expect("read readiness line");
+        assert!(
+            ready_line.contains("epsilon daemon listening on"),
+            "expected readiness notice, got: {ready_line}"
+        );
+
+        let client = RpcClient::connect_unix(&sock)
+            .await
+            .expect("connect to daemon");
+        let info = client
+            .call("daemon.info", json!({}))
+            .await
+            .expect("daemon.info");
+        drop(client);
+
+        let pid = child.id().expect("daemon pid") as i32;
+        // SAFETY: sending SIGTERM to our own isolated test child process.
+        unsafe {
+            libc::kill(pid, libc::SIGTERM);
+        }
+        let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .expect("daemon shutdown timeout")
+            .expect("wait daemon");
+        assert!(
+            status.success(),
+            "daemon should exit 0 on SIGTERM: {status}"
+        );
+
+        info["default_model"].clone()
+    }
+
+    // 1. No env var, no --model -> gemini-4-neon with high thinking ([D37]).
+    let default_model = query_daemon_default_model(None, None).await;
+    assert_eq!(default_model["model"], json!("gemini-4-neon"));
+    assert_eq!(default_model["thinking_level"], json!("high"));
+
+    // 2. EPSILON_MODEL overrides the built-in default.
+    let env_override = query_daemon_default_model(Some("gemini-4-carbon"), None).await;
+    assert_eq!(env_override["model"], json!("gemini-4-carbon"));
+    assert_eq!(env_override["thinking_level"], json!("high"));
+
+    // 3. Explicit --model overrides EPSILON_MODEL.
+    let cli_override =
+        query_daemon_default_model(Some("gemini-4-carbon"), Some("gemini-4-neon")).await;
+    assert_eq!(cli_override["model"], json!("gemini-4-neon"));
+    assert_eq!(cli_override["thinking_level"], json!("high"));
+}

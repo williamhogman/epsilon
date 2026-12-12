@@ -10,10 +10,11 @@ use epsilon_proto::{
     SessionMeta, SessionState, StreamChannel, SwarmId, SwarmMember, SwarmRoster, SystemNoticeKind,
     TaskId, TaskInfo, TaskState, ThinkingLevel, TokenUsage, ToolCall, ToolResult, WorkspaceMode,
 };
+use epsilon_tui::state::{DEFAULT_MODEL_LABEL, thinking_level_label};
 use epsilon_tui::{
     ActiveView, AppState, ChannelTransport, ConnectionStatus, ConnectionTarget, InputThreadGuard,
     PromptTemplate, SessionSnapshot, SessionSummary, SwarmSnapshot, TranscriptItem, TuiAction,
-    dispatch_action, render, run_tui_loop,
+    dispatch_action, parse_thinking_level, render, run_tui_loop,
 };
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -613,6 +614,16 @@ fn slash_commands_and_prompt_templates() {
     assert_eq!(think_actions.len(), 1);
     match &think_actions[0] {
         TuiAction::SetModel { model, .. } => assert_eq!(model.thinking_level, ThinkingLevel::High),
+        other => panic!("expected SetModel, got {other:?}"),
+    }
+
+    type_text(&mut state, "/thinking xhigh");
+    let xhigh_actions = state.handle_key(key(KeyCode::Enter));
+    assert_eq!(xhigh_actions.len(), 1);
+    match &xhigh_actions[0] {
+        TuiAction::SetModel { model, .. } => {
+            assert_eq!(model.thinking_level, ThinkingLevel::XHigh)
+        }
         other => panic!("expected SetModel, got {other:?}"),
     }
 
@@ -1756,4 +1767,23 @@ fn branch_switched_with_unknown_head_id_preserves_transcript_without_merging_bra
         &state.transcript[1],
         TranscriptItem::UserMessage { text, .. } if text == "Branch A"
     ));
+}
+
+#[test]
+fn tui_defaults_to_gemini_4_neon_high_and_renders_xhigh_thinking() {
+    assert_eq!(DEFAULT_MODEL_LABEL, "gemini-4-neon");
+    assert_eq!(parse_thinking_level("xhigh"), Some(ThinkingLevel::XHigh));
+    assert_eq!(thinking_level_label(ThinkingLevel::XHigh), "xhigh");
+
+    let mut state = AppState::new(ConnectionTarget::Local);
+    assert_eq!(state.model_config.model, "gemini-4-neon");
+    assert_eq!(state.model_config.thinking_level, ThinkingLevel::High);
+
+    let default_render = render_to_string(&state, 100, 20);
+    assert!(default_render.contains("gemini-4-neon"));
+    assert!(default_render.contains("think:high"));
+
+    state.model_config.thinking_level = ThinkingLevel::XHigh;
+    let xhigh_render = render_to_string(&state, 100, 20);
+    assert!(xhigh_render.contains("think:xhigh"));
 }

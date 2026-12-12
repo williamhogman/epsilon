@@ -13,14 +13,14 @@ use epsilon_core::{
     WorkspaceHandle,
 };
 use epsilon_daemon::{
-    DaemonConfig, DaemonError, DaemonServer, OsProcessRunner, RpcClient, RpcClientError,
-    SystemClock, SystemRng, error_codes, serve_stream,
+    DEFAULT_MODEL_NAME, DaemonConfig, DaemonError, DaemonServer, OsProcessRunner, RpcClient,
+    RpcClientError, SystemClock, SystemRng, error_codes, serve_stream,
 };
 use epsilon_proto::{
     CoreTool, DaemonEvent, EntryId, EntryKind, EventEnvelope, EventScope, McpCallResult,
     McpServerHealth, McpServerInfo, McpToolInfo, McpTransportKind, MemberState, ModelConfig,
-    PromptMode, RpcError, ServerFrame, SessionId, SessionState, SwarmId, TaskState, TokenUsage,
-    ToolCall, WorkspaceMode,
+    PromptMode, RpcError, ServerFrame, SessionId, SessionState, SwarmId, TaskState, ThinkingLevel,
+    TokenUsage, ToolCall, WorkspaceMode,
 };
 use futures::stream;
 use serde_json::{Value, json};
@@ -2774,4 +2774,12 @@ async fn regression_must10_snapshot_catch_up_no_duplicate_committed_entries() {
     assert!(saw_turn_two_delta, "must observe turn 2 live delta");
 
     daemon.shutdown().await.expect("shutdown");
+}
+
+#[test]
+fn default_daemon_config_uses_gemini_4_neon_with_high_thinking() {
+    assert_eq!(DEFAULT_MODEL_NAME, "gemini-4-neon");
+    let cfg = DaemonConfig::default_paths();
+    assert_eq!(cfg.default_model.model, "gemini-4-neon");
+    assert_eq!(cfg.default_model.thinking_level, ThinkingLevel::High);
 }

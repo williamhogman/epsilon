@@ -31,6 +31,9 @@ pub const ENV_EPSILON_AGENT: &str = "EPSILON_AGENT";
 /// Environment variable supplying the default session ID inside agent `bash` invocations.
 pub const ENV_EPSILON_SESSION: &str = "EPSILON_SESSION";
 
+/// Environment variable overriding the default Gemini model for `epsilon daemon` (`[D37]`).
+pub const ENV_EPSILON_MODEL: &str = "EPSILON_MODEL";
+
 /// Top-level CLI error surfaced with a deterministic non-zero exit code (`PR-08`).
 #[derive(Debug, Error)]
 pub enum CliError {
@@ -139,7 +142,7 @@ pub struct TuiArgs {
 
 #[derive(Debug, Args)]
 pub struct DaemonArgs {
-    /// Default Gemini model identifier for newly created sessions.
+    /// Default Gemini model identifier for newly created sessions (overrides `$EPSILON_MODEL` and `gemini-4-neon`).
     #[arg(long, value_name = "MODEL")]
     pub model: Option<String>,
 }
@@ -619,7 +622,7 @@ async fn connect_rpc(
 
 async fn run_daemon_command(endpoints: &DaemonEndpoints, args: DaemonArgs) -> CliResult<()> {
     let mut cfg = endpoints.to_daemon_config();
-    if let Some(model) = args.model {
+    if let Some(model) = resolve_daemon_model(args.model) {
         cfg = cfg.with_default_model(ModelConfig::new(model));
     }
 
@@ -1813,6 +1816,17 @@ fn resolve_requester(cli_requester: Option<String>) -> String {
         .unwrap_or_else(|| epsilon_core::COORDINATOR_NAME.to_owned())
 }
 
+fn resolve_daemon_model_from(
+    cli_model: Option<String>,
+    env_model: Option<String>,
+) -> Option<String> {
+    cli_model.or(env_model)
+}
+
+fn resolve_daemon_model(cli_model: Option<String>) -> Option<String> {
+    resolve_daemon_model_from(cli_model, non_empty_env_string(ENV_EPSILON_MODEL))
+}
+
 fn non_empty_env_string(var: &str) -> Option<String> {
     std::env::var(var)
         .ok()
@@ -1884,5 +1898,21 @@ mod tests {
             Some("rel/remote/dir".to_owned())
         );
         assert!(resolve_mcp_workspace_path(false, None).unwrap().is_some());
+    }
+
+    #[test]
+    fn resolve_daemon_model_prefers_cli_flag_over_env_over_default() {
+        assert_eq!(
+            resolve_daemon_model_from(
+                Some("gemini-4-neon".to_owned()),
+                Some("gemini-4-carbon".to_owned()),
+            ),
+            Some("gemini-4-neon".to_owned())
+        );
+        assert_eq!(
+            resolve_daemon_model_from(None, Some("gemini-4-carbon".to_owned())),
+            Some("gemini-4-carbon".to_owned())
+        );
+        assert_eq!(resolve_daemon_model_from(None, None), None);
     }
 }

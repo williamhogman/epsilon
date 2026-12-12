@@ -14,7 +14,7 @@ pub enum PromptMode {
     FollowUp,
 }
 
-/// Configurable Gemini thinking level per session or swarm worker (ADR 0009).
+/// Configurable Gemini thinking level per session or swarm worker (ADR 0009, `[D37]`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[derive(Default)]
@@ -22,9 +22,11 @@ pub enum ThinkingLevel {
     Off,
     Minimal,
     Low,
-    #[default]
     Medium,
+    #[default]
     High,
+    #[serde(rename = "xhigh")]
+    XHigh,
 }
 
 /// Native Gemini model configuration (ADR 0009).
@@ -85,6 +87,40 @@ impl TokenUsage {
             thought_tokens: self.thought_tokens.saturating_add(other.thought_tokens),
             output_tokens: self.output_tokens.saturating_add(other.output_tokens),
             total_tokens: self.total_tokens.saturating_add(other.total_tokens),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thinking_level_defaults_to_high_and_serializes_xhigh() {
+        assert_eq!(ThinkingLevel::default(), ThinkingLevel::High);
+        assert_eq!(
+            ModelConfig::new("gemini-4-neon").thinking_level,
+            ThinkingLevel::High
+        );
+
+        let serialized = serde_json::to_string(&ThinkingLevel::XHigh).expect("serialize xhigh");
+        assert_eq!(serialized, "\"xhigh\"");
+
+        let parsed: ThinkingLevel = serde_json::from_str("\"xhigh\"").expect("deserialize xhigh");
+        assert_eq!(parsed, ThinkingLevel::XHigh);
+
+        for (level, expected) in [
+            (ThinkingLevel::Off, "\"off\""),
+            (ThinkingLevel::Minimal, "\"minimal\""),
+            (ThinkingLevel::Low, "\"low\""),
+            (ThinkingLevel::Medium, "\"medium\""),
+            (ThinkingLevel::High, "\"high\""),
+            (ThinkingLevel::XHigh, "\"xhigh\""),
+        ] {
+            let json = serde_json::to_string(&level).expect("serialize level");
+            assert_eq!(json, expected);
+            let roundtrip: ThinkingLevel = serde_json::from_str(&json).expect("deserialize level");
+            assert_eq!(roundtrip, level);
         }
     }
 }

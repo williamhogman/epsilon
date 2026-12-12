@@ -264,7 +264,7 @@ pub struct ThinkingConfig {
     pub thinking_level: Option<WireThinkingLevel>,
 }
 
-/// Native Gemini thinking level enum (`MINIMAL`, `LOW`, `MEDIUM`, `HIGH`).
+/// Native Gemini thinking level enum (`MINIMAL`, `LOW`, `MEDIUM`, `HIGH`, `XHIGH`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum WireThinkingLevel {
@@ -272,6 +272,8 @@ pub enum WireThinkingLevel {
     Low,
     Medium,
     High,
+    #[serde(rename = "XHIGH")]
+    XHigh,
 }
 
 impl ThinkingConfig {
@@ -311,6 +313,11 @@ impl ThinkingConfig {
                 include_thoughts: Some(true),
                 thinking_budget: None,
                 thinking_level: Some(WireThinkingLevel::High),
+            },
+            ThinkingLevel::XHigh => Self {
+                include_thoughts: Some(true),
+                thinking_budget: None,
+                thinking_level: Some(WireThinkingLevel::XHigh),
             },
         }
     }
