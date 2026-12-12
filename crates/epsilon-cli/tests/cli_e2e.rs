@@ -30,6 +30,47 @@ fn epsilon_bin() -> &'static str {
     env!("CARGO_BIN_EXE_epsilon")
 }
 
+/// Inherited `EPSILON_*` environment variables stripped from every `epsilon` CLI subprocess
+/// spawned by E2E tests so running inside a live `epsilon` swarm session never talks to the
+/// host daemon or inherits host swarm/agent/session/model/ssh defaults.
+const HERMETIC_STRIP_ENV_VARS: &[&str] = &[
+    "EPSILON_SOCK",
+    "EPSILON_HOME",
+    "EPSILON_SWARM",
+    "EPSILON_AGENT",
+    "EPSILON_SESSION",
+    "EPSILON_MODEL",
+    "EPSILON_SSH_BIN",
+];
+
+fn strip_inherited_epsilon_std_env(cmd: &mut StdCommand) {
+    for var in HERMETIC_STRIP_ENV_VARS {
+        cmd.env_remove(var);
+    }
+}
+
+fn strip_inherited_epsilon_tokio_env(cmd: &mut TokioCommand) {
+    for var in HERMETIC_STRIP_ENV_VARS {
+        cmd.env_remove(var);
+    }
+}
+
+/// Build a hermetic `std::process::Command` for the compiled `epsilon` binary with all
+/// inherited `EPSILON_*` variables removed before any test-specific `.env(...)` overrides.
+fn epsilon_std_cmd() -> StdCommand {
+    let mut cmd = StdCommand::new(epsilon_bin());
+    strip_inherited_epsilon_std_env(&mut cmd);
+    cmd
+}
+
+/// Build a hermetic `tokio::process::Command` for the compiled `epsilon` binary with all
+/// inherited `EPSILON_*` variables removed before any test-specific `.env(...)` overrides.
+fn epsilon_tokio_cmd() -> TokioCommand {
+    let mut cmd = TokioCommand::new(epsilon_bin());
+    strip_inherited_epsilon_tokio_env(&mut cmd);
+    cmd
+}
+
 /// Initialize a real git repository inside a temporary directory so `CompositeWorkspaceBackend`
 /// works identically to production workspaces.
 fn init_git_repo(dir: &Path) {
@@ -120,7 +161,7 @@ async fn daemon_autostart_and_attach_stdio_rpc_roundtrip() {
     let sock = home.path().join("daemon.sock");
 
     // 1. Spawn `epsilon attach --stdio --autostart` with NO daemon running yet.
-    let mut attach1_cmd = TokioCommand::new(epsilon_bin());
+    let mut attach1_cmd = epsilon_tokio_cmd();
     attach1_cmd
         .arg("--home")
         .arg(home.path())
@@ -214,7 +255,7 @@ async fn daemon_autostart_and_attach_stdio_rpc_roundtrip() {
     assert!(status1.success(), "attach1 exit status: {status1}");
 
     // 2. Verify detached daemon SURVIVED first attach exiting by attaching WITHOUT --autostart!
-    let mut attach2 = TokioCommand::new(epsilon_bin())
+    let mut attach2 = epsilon_tokio_cmd()
         .arg("--home")
         .arg(home.path())
         .arg("--sock")
@@ -254,7 +295,7 @@ async fn attach_stdio_exits_cleanly_on_daemon_eof_with_open_stdin() {
     let sock = cfg.socket_path.clone();
     let running = DaemonServer::bind(cfg).await.expect("bind daemon").spawn();
 
-    let mut attach = TokioCommand::new(epsilon_bin())
+    let mut attach = epsilon_tokio_cmd()
         .arg("--home")
         .arg(home.path())
         .arg("--sock")
@@ -345,7 +386,7 @@ async fn mock_ssh_e2e_swarm_board_schedule_mcp_and_host_injection_rejected() {
     let preflight_marker = marker_file.clone();
     tokio::task::spawn_blocking(move || {
         for bad_host in ["-oProxyCommand=id", "user@-host", "@host", "user@", "a@b@c"] {
-            let injected = StdCommand::new(epsilon_bin())
+            let injected = epsilon_std_cmd()
                 .env("EPSILON_SSH_BIN", &preflight_ssh)
                 .args(["--ssh", bad_host, "swarm", "list"])
                 .output()
@@ -365,7 +406,7 @@ async fn mock_ssh_e2e_swarm_board_schedule_mcp_and_host_injection_rejected() {
             );
         }
 
-        let injected_tui = StdCommand::new(epsilon_bin())
+        let injected_tui = epsilon_std_cmd()
             .env("EPSILON_SSH_BIN", &preflight_ssh)
             .args(["ssh", "--version"])
             .output()
@@ -383,7 +424,7 @@ async fn mock_ssh_e2e_swarm_board_schedule_mcp_and_host_injection_rejected() {
             ],
             vec!["--ssh", "mock-vm", "swarm", "create", "Missing Repo"],
         ] {
-            let out = StdCommand::new(epsilon_bin())
+            let out = epsilon_std_cmd()
                 .env("EPSILON_SSH_BIN", &preflight_ssh)
                 .args(&bad_args)
                 .output()
@@ -411,7 +452,7 @@ async fn mock_ssh_e2e_swarm_board_schedule_mcp_and_host_injection_rejected() {
     let run_ssh_cli = |args: Vec<String>| {
         let ssh_bin = mock_ssh_path.clone();
         tokio::task::spawn_blocking(move || {
-            StdCommand::new(epsilon_bin())
+            epsilon_std_cmd()
                 .env("EPSILON_SSH_BIN", ssh_bin)
                 .arg("--ssh")
                 .arg("mock-vm")
@@ -581,7 +622,7 @@ async fn mock_ssh_e2e_swarm_board_schedule_mcp_and_host_injection_rejected() {
         let ssh_bin = mock_ssh_path.clone();
         let poison_dir = local_poison_cwd.path().to_path_buf();
         move || {
-            StdCommand::new(epsilon_bin())
+            epsilon_std_cmd()
                 .current_dir(&poison_dir)
                 .env("EPSILON_SSH_BIN", ssh_bin)
                 .args(["--ssh", "mock-vm", "mcp", "servers", "--json"])
@@ -606,10 +647,9 @@ async fn mock_ssh_e2e_swarm_board_schedule_mcp_and_host_injection_rejected() {
         let ssh_bin = mock_ssh_path.clone();
         let poison_dir = local_poison_cwd.path().to_path_buf();
         move || {
-            StdCommand::new(epsilon_bin())
+            epsilon_std_cmd()
                 .current_dir(&poison_dir)
                 .env("EPSILON_SSH_BIN", ssh_bin)
-                .env_remove("EPSILON_SESSION")
                 .env_remove("GEMINI_API_KEY")
                 .env_remove("GOOGLE_API_KEY")
                 .args(["--ssh", "mock-vm", "run", "hello default remote cwd"])
@@ -628,10 +668,9 @@ async fn mock_ssh_e2e_swarm_board_schedule_mcp_and_host_injection_rejected() {
         let ssh_bin = mock_ssh_path.clone();
         let poison_dir = local_poison_cwd.path().to_path_buf();
         move || {
-            StdCommand::new(epsilon_bin())
+            epsilon_std_cmd()
                 .current_dir(&poison_dir)
                 .env("EPSILON_SSH_BIN", ssh_bin)
-                .env_remove("EPSILON_SESSION")
                 .env_remove("GEMINI_API_KEY")
                 .env_remove("GOOGLE_API_KEY")
                 .args([
@@ -686,7 +725,7 @@ async fn mock_ssh_e2e_swarm_board_schedule_mcp_and_host_injection_rejected() {
         let ssh_bin = mock_ssh_path.clone();
         let sid = coord_sid.clone();
         move || {
-            StdCommand::new(epsilon_bin())
+            epsilon_std_cmd()
                 .env("EPSILON_SSH_BIN", ssh_bin)
                 .env_remove("GEMINI_API_KEY")
                 .env_remove("GOOGLE_API_KEY")
@@ -1015,7 +1054,7 @@ fn epsilon_patch_cli_exact_multiline_ambiguous_missing_and_atomic() {
     fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).expect("set mode 0640");
 
     // 1. Ambiguous match without --replace-all -> fails closed, file untouched.
-    let amb = StdCommand::new(epsilon_bin())
+    let amb = epsilon_std_cmd()
         .args([
             "patch",
             "--file",
@@ -1035,7 +1074,7 @@ fn epsilon_patch_cli_exact_multiline_ambiguous_missing_and_atomic() {
     assert_eq!(fs::read_to_string(&file).unwrap(), original);
 
     // 2. Missing target text -> fails closed, file untouched.
-    let missing = StdCommand::new(epsilon_bin())
+    let missing = epsilon_std_cmd()
         .args([
             "patch",
             "--file",
@@ -1056,7 +1095,7 @@ fn epsilon_patch_cli_exact_multiline_ambiguous_missing_and_atomic() {
         "old": "fn greet() {\n    println!(\"hello\");\n}",
         "new": "fn greet() {\n    println!(\"epsilon\");\n}"
     });
-    let mut child = StdCommand::new(epsilon_bin())
+    let mut child = epsilon_std_cmd()
         .args(["patch", "--stdin", "--json"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1089,7 +1128,7 @@ fn epsilon_patch_cli_exact_multiline_ambiguous_missing_and_atomic() {
     assert_eq!(entries, vec![file.clone()], "no stray temp files allowed");
 
     // 4. Explicit `--replace-all` succeeds on multiple matches.
-    let all = StdCommand::new(epsilon_bin())
+    let all = epsilon_std_cmd()
         .args([
             "patch",
             "--file",
@@ -1120,7 +1159,7 @@ fn epsilon_patch_cli_preserves_symlinks_and_coalesces_aliased_paths() {
     symlink(&real_file, &link_file).expect("create symlink");
 
     // 1. Editing through a symlink preserves the symlink and atomically updates the target.
-    let sym_out = StdCommand::new(epsilon_bin())
+    let sym_out = epsilon_std_cmd()
         .args([
             "patch",
             "--file",
@@ -1155,7 +1194,7 @@ fn epsilon_patch_cli_preserves_symlinks_and_coalesces_aliased_paths() {
         { "file": "a.txt", "old": "one", "new": "ONE" },
         { "file": "./a.txt", "old": "two", "new": "TWO" }
     ]);
-    let mut child = StdCommand::new(epsilon_bin())
+    let mut child = epsilon_std_cmd()
         .current_dir(alias_dir.path())
         .args(["patch", "--stdin", "--json"])
         .stdin(Stdio::piped())
@@ -1218,7 +1257,7 @@ async fn env_auto_discovery_sock_swarm_agent_session_without_flags() {
         let sock = sock_path.clone();
         let sid = coord_sid.clone();
         tokio::task::spawn_blocking(move || {
-            StdCommand::new(epsilon_bin())
+            epsilon_std_cmd()
                 .env("EPSILON_SOCK", &sock)
                 .env("EPSILON_SWARM", "sw-env")
                 .env("EPSILON_AGENT", "coordinator")
@@ -1352,7 +1391,7 @@ async fn foreground_daemon_prints_readiness_honors_model_and_cleans_up_on_sigter
     let empty_gcloud = tempfile::tempdir().expect("tempdir empty gcloud");
     let custom_sock = home.path().join("custom.sock");
 
-    let mut cmd = TokioCommand::new(epsilon_bin());
+    let mut cmd = epsilon_tokio_cmd();
     cmd.arg("daemon")
         .arg("--home")
         .arg(home.path())
@@ -1420,13 +1459,12 @@ async fn daemon_defaults_to_gemini_4_neon_and_honors_epsilon_model_precedence() 
         let empty_gcloud = tempfile::tempdir().expect("tempdir empty gcloud");
         let sock = home.path().join("daemon.sock");
 
-        let mut cmd = TokioCommand::new(epsilon_bin());
+        let mut cmd = epsilon_tokio_cmd();
         cmd.arg("daemon")
             .arg("--home")
             .arg(home.path())
             .arg("--socket")
             .arg(&sock)
-            .env_remove("EPSILON_MODEL")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
@@ -1510,7 +1548,7 @@ async fn daemon_stop_model_configured_turn_error_and_detached_log_file_e2e() {
         let empty_gcloud = tempfile::tempdir().expect("tempdir empty gcloud");
         let sock = home.path().join("daemon.sock");
 
-        let mut cmd = TokioCommand::new(epsilon_bin());
+        let mut cmd = epsilon_tokio_cmd();
         cmd.arg("daemon")
             .arg("--home")
             .arg(home.path())
@@ -1603,7 +1641,7 @@ async fn daemon_stop_model_configured_turn_error_and_detached_log_file_e2e() {
         // Stop the daemon using `epsilon daemon stop --home <home>`.
         let home_path = home.path().to_path_buf();
         let stop_out = tokio::task::spawn_blocking(move || {
-            StdCommand::new(epsilon_bin())
+            epsilon_std_cmd()
                 .arg("--home")
                 .arg(&home_path)
                 .args(["daemon", "stop"])
@@ -1640,7 +1678,7 @@ async fn daemon_stop_model_configured_turn_error_and_detached_log_file_e2e() {
         // Idempotent second stop when not running prints a clean message and exits 0.
         let home_path2 = home.path().to_path_buf();
         let stop_again = tokio::task::spawn_blocking(move || {
-            StdCommand::new(epsilon_bin())
+            epsilon_std_cmd()
                 .arg("--home")
                 .arg(&home_path2)
                 .args(["daemon", "stop"])
@@ -1663,7 +1701,7 @@ async fn daemon_stop_model_configured_turn_error_and_detached_log_file_e2e() {
         let empty_gcloud = tempfile::tempdir().expect("tempdir empty gcloud");
         let sock = home.path().join("daemon.sock");
 
-        let mut cmd = TokioCommand::new(epsilon_bin());
+        let mut cmd = epsilon_tokio_cmd();
         cmd.arg("daemon")
             .arg("--home")
             .arg(home.path())
@@ -1695,7 +1733,7 @@ async fn daemon_stop_model_configured_turn_error_and_detached_log_file_e2e() {
 
         let home_path = home.path().to_path_buf();
         let stop_out = tokio::task::spawn_blocking(move || {
-            StdCommand::new(epsilon_bin())
+            epsilon_std_cmd()
                 .arg("--home")
                 .arg(&home_path)
                 .args(["daemon", "stop"])
@@ -1758,7 +1796,7 @@ async fn daemon_stop_model_configured_turn_error_and_detached_log_file_e2e() {
         // Clean up detached daemon via `epsilon daemon stop`.
         let home_path = home.path().to_path_buf();
         let stop_out = tokio::task::spawn_blocking(move || {
-            StdCommand::new(epsilon_bin())
+            epsilon_std_cmd()
                 .arg("--home")
                 .arg(&home_path)
                 .args(["daemon", "stop"])
@@ -1784,7 +1822,7 @@ async fn daemon_stop_model_configured_turn_error_and_detached_log_file_e2e() {
 
         let home_path = home.path().to_path_buf();
         let stop_out = tokio::task::spawn_blocking(move || {
-            StdCommand::new(epsilon_bin())
+            epsilon_std_cmd()
                 .arg("--home")
                 .arg(&home_path)
                 .args(["daemon", "stop"])
@@ -1804,4 +1842,165 @@ async fn daemon_stop_model_configured_turn_error_and_detached_log_file_e2e() {
             "expected stale PID message, got: {stdout}"
         );
     }
+}
+
+#[tokio::test]
+async fn cli_e2e_harness_strips_inherited_epsilon_env_and_preserves_explicit_overrides() {
+    use std::collections::HashMap;
+    use std::ffi::OsStr;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    // 1. Both shared command builders must explicitly strip every inherited EPSILON_* var
+    //    before any test-specific overrides, while still allowing subsequent `.env(...)` overrides.
+    let std_cmd = epsilon_std_cmd();
+    let std_envs: HashMap<&OsStr, Option<&OsStr>> = std_cmd.get_envs().collect();
+    for var in HERMETIC_STRIP_ENV_VARS {
+        assert_eq!(
+            std_envs.get(OsStr::new(var)),
+            Some(&None),
+            "epsilon_std_cmd() must strip inherited {var}"
+        );
+    }
+
+    let tokio_cmd = epsilon_tokio_cmd();
+    let tokio_envs: HashMap<&OsStr, Option<&OsStr>> = tokio_cmd.as_std().get_envs().collect();
+    for var in HERMETIC_STRIP_ENV_VARS {
+        assert_eq!(
+            tokio_envs.get(OsStr::new(var)),
+            Some(&None),
+            "epsilon_tokio_cmd() must strip inherited {var}"
+        );
+    }
+
+    let mut overridden_cmd = epsilon_std_cmd();
+    overridden_cmd.env("EPSILON_SOCK", "/tmp/explicit-override.sock");
+    let overridden_envs: HashMap<&OsStr, Option<&OsStr>> = overridden_cmd.get_envs().collect();
+    assert_eq!(
+        overridden_envs.get(OsStr::new("EPSILON_SOCK")),
+        Some(&Some(OsStr::new("/tmp/explicit-override.sock"))),
+        "explicit .env(...) after epsilon_std_cmd() must override baseline stripping"
+    );
+
+    // 2. End-to-end isolation proof with two live daemons:
+    //    - `decoy` simulates a live host daemon reachable via inherited `EPSILON_SOCK`.
+    //    - `target` is an isolated test daemon started under `--home <target_home>`.
+    let decoy_home = tempfile::tempdir().expect("tempdir decoy home");
+    let decoy_cfg =
+        DaemonConfig::for_home_dir(decoy_home.path()).with_model(Arc::new(UnconfiguredTestModel));
+    let decoy_sock = decoy_cfg.socket_path.clone();
+    let decoy = DaemonServer::bind(decoy_cfg)
+        .await
+        .expect("bind decoy daemon")
+        .spawn();
+
+    let target_home = tempfile::tempdir().expect("tempdir target home");
+    let empty_gcloud = tempfile::tempdir().expect("tempdir empty gcloud");
+    let target_sock = target_home.path().join("daemon.sock");
+
+    let mut target_cmd = epsilon_tokio_cmd();
+    target_cmd
+        .arg("daemon")
+        .arg("--home")
+        .arg(target_home.path())
+        .arg("--socket")
+        .arg(&target_sock)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    isolate_daemon_auth_env(&mut target_cmd, empty_gcloud.path());
+    let mut target_child = target_cmd.spawn().expect("spawn target daemon");
+
+    let target_stdout = target_child.stdout.take().expect("target stdout");
+    let mut reader = BufReader::new(target_stdout);
+    let mut ready_line = String::new();
+    tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut ready_line))
+        .await
+        .expect("target readiness timeout")
+        .expect("read target readiness line");
+    assert!(
+        ready_line.contains("epsilon daemon listening on"),
+        "unexpected target readiness line: {ready_line}"
+    );
+
+    // Negative control: if `EPSILON_SOCK` points to `decoy_sock` and is NOT stripped,
+    // `epsilon --home <target_home> daemon stop` connects to `decoy_sock` and fails closed on
+    // PID mismatch instead of stopping `target`.
+    let target_home_for_unstripped = target_home.path().to_path_buf();
+    let decoy_sock_for_unstripped = decoy_sock.clone();
+    let unstripped_stop = tokio::task::spawn_blocking(move || {
+        let mut cmd = epsilon_std_cmd();
+        cmd.env("EPSILON_SOCK", &decoy_sock_for_unstripped)
+            .arg("--home")
+            .arg(&target_home_for_unstripped)
+            .args(["daemon", "stop"])
+            .output()
+            .expect("run unstripped daemon stop")
+    })
+    .await
+    .expect("join unstripped stop");
+    assert!(
+        !unstripped_stop.status.success(),
+        "negative control: explicit EPSILON_SOCK pointing to decoy daemon must fail PID check"
+    );
+    assert!(
+        String::from_utf8_lossy(&unstripped_stop.stderr).contains("mismatched daemon PID"),
+        "expected PID mismatch error when EPSILON_SOCK points to decoy, got: {}",
+        String::from_utf8_lossy(&unstripped_stop.stderr)
+    );
+
+    // Positive control: stripping inherited `EPSILON_*` vars (even when `EPSILON_SOCK` was set
+    // to `decoy_sock` prior to stripping, or inherited from the outer test runner process) ensures
+    // `--home <target_home> daemon stop` targets ONLY `<target_home>/daemon.sock` and leaves the
+    // decoy daemon running and reachable.
+    let target_home_for_stripped = target_home.path().to_path_buf();
+    let decoy_sock_for_stripped = decoy_sock.clone();
+    let stripped_stop = tokio::task::spawn_blocking(move || {
+        let mut cmd = StdCommand::new(epsilon_bin());
+        cmd.env("EPSILON_SOCK", &decoy_sock_for_stripped)
+            .env("EPSILON_HOME", decoy_sock_for_stripped.parent().unwrap())
+            .env("EPSILON_SWARM", "decoy-swarm")
+            .env("EPSILON_AGENT", "decoy-agent")
+            .env("EPSILON_SESSION", "decoy-session")
+            .env("EPSILON_MODEL", "decoy-model");
+        strip_inherited_epsilon_std_env(&mut cmd);
+        cmd.arg("--home")
+            .arg(&target_home_for_stripped)
+            .args(["daemon", "stop"])
+            .output()
+            .expect("run stripped daemon stop")
+    })
+    .await
+    .expect("join stripped stop");
+    assert!(
+        stripped_stop.status.success(),
+        "stripped daemon stop must succeed against target home: {}",
+        String::from_utf8_lossy(&stripped_stop.stderr)
+    );
+    let target_status = tokio::time::timeout(Duration::from_secs(5), target_child.wait())
+        .await
+        .expect("wait stopped target daemon")
+        .expect("wait target status");
+    assert!(
+        target_status.success(),
+        "target daemon should exit 0: {target_status}"
+    );
+
+    // Verify decoy daemon was NEVER touched and is still reachable via explicit `.env("EPSILON_SOCK", ...)`.
+    let decoy_sock_for_override = decoy_sock.clone();
+    let task_list = tokio::task::spawn_blocking(move || {
+        epsilon_std_cmd()
+            .env("EPSILON_SOCK", &decoy_sock_for_override)
+            .args(["task", "list", "--json"])
+            .output()
+            .expect("run task list with explicit EPSILON_SOCK override")
+    })
+    .await
+    .expect("join decoy task list");
+    assert!(
+        task_list.status.success(),
+        "explicit EPSILON_SOCK override after epsilon_std_cmd() must reach decoy daemon: {}",
+        String::from_utf8_lossy(&task_list.stderr)
+    );
+
+    decoy.shutdown().await.expect("shutdown decoy daemon");
 }
