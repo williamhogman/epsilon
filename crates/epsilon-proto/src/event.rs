@@ -39,6 +39,10 @@ pub enum DaemonEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         usage: Option<TokenUsage>,
     },
+    TurnError {
+        session_id: SessionId,
+        message: String,
+    },
     ToolStarted {
         session_id: SessionId,
         call: ToolCall,
@@ -90,4 +94,26 @@ pub enum DaemonEvent {
         latest_seq: u64,
         snapshot: Value,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn turn_error_event_round_trips_as_snake_case_tag() {
+        let ev = DaemonEvent::TurnError {
+            session_id: SessionId::from("sess-err"),
+            message: "Gemini authentication is not configured".to_owned(),
+        };
+        let encoded = serde_json::to_value(&ev).expect("serialize TurnError");
+        assert_eq!(encoded["type"], serde_json::json!("turn_error"));
+        assert_eq!(encoded["session_id"], serde_json::json!("sess-err"));
+        assert_eq!(
+            encoded["message"],
+            serde_json::json!("Gemini authentication is not configured")
+        );
+        let decoded: DaemonEvent = serde_json::from_value(encoded).expect("deserialize TurnError");
+        assert_eq!(decoded, ev);
+    }
 }

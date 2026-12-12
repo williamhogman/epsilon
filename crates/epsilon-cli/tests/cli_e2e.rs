@@ -1444,3 +1444,320 @@ async fn daemon_defaults_to_gemini_4_neon_and_honors_epsilon_model_precedence() 
     assert_eq!(cli_override["model"], json!("gemini-4-neon"));
     assert_eq!(cli_override["thinking_level"], json!("high"));
 }
+
+#[tokio::test]
+async fn daemon_stop_model_configured_turn_error_and_detached_log_file_e2e() {
+    use epsilon_cli::connect::{DaemonEndpoints, connect_local_daemon_with_exe};
+    use epsilon_proto::{EventScope, SessionId, SessionState};
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    // 1. Unconfigured daemon (no API keys or Vertex env vars):
+    //    - `daemon.info` reports `model_configured: false` and non-empty `model_auth_error`
+    //    - async `session.prompt` (`wait: false`) emits `DaemonEvent::TurnError` + `SessionState::Idle`
+    //    - `epsilon daemon stop` cleanly shuts it down via SIGTERM and cleans up socket + pid file.
+    {
+        let home = tempfile::tempdir().expect("tempdir home");
+        let ws = tempfile::tempdir().expect("tempdir ws");
+        let sock = home.path().join("daemon.sock");
+
+        let mut child = TokioCommand::new(epsilon_bin())
+            .arg("daemon")
+            .arg("--home")
+            .arg(home.path())
+            .arg("--socket")
+            .arg(&sock)
+            .env_remove("GEMINI_API_KEY")
+            .env_remove("GOOGLE_API_KEY")
+            .env_remove("GOOGLE_CLOUD_PROJECT")
+            .env_remove("GOOGLE_CLOUD_LOCATION")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn unconfigured daemon");
+
+        let stdout = child.stdout.take().expect("daemon stdout");
+        let mut reader = BufReader::new(stdout);
+        let mut ready_line = String::new();
+        tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut ready_line))
+            .await
+            .expect("daemon readiness timeout")
+            .expect("read readiness line");
+        assert!(ready_line.contains("epsilon daemon listening on"));
+
+        let client = RpcClient::connect_unix(&sock)
+            .await
+            .expect("connect unconfigured daemon");
+        let info = client
+            .call("daemon.info", json!({}))
+            .await
+            .expect("daemon.info");
+        assert_eq!(info["model_configured"], json!(false));
+        let auth_err = info["model_auth_error"]
+            .as_str()
+            .expect("model_auth_error string");
+        assert!(
+            auth_err.contains("GEMINI_API_KEY") && auth_err.contains("GOOGLE_API_KEY"),
+            "unexpected model_auth_error: {auth_err}"
+        );
+
+        let created = client
+            .call(
+                "session.create",
+                json!({ "workspace_path": ws.path().to_string_lossy() }),
+            )
+            .await
+            .expect("session.create");
+        let sid = SessionId::from(created["session_id"].as_str().unwrap());
+        let (_ack, mut rx) = client
+            .subscribe(EventScope::Session(sid.clone()), None)
+            .await
+            .expect("subscribe");
+
+        client
+            .call(
+                "session.prompt",
+                json!({ "session_id": sid, "text": "hello unconfigured", "wait": false }),
+            )
+            .await
+            .expect("async prompt accepted");
+
+        let mut saw_turn_error = false;
+        let mut saw_idle = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !(saw_turn_error && saw_idle) {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let env = tokio::time::timeout(remaining, rx.recv())
+                .await
+                .expect("timed out waiting for TurnError + Idle")
+                .expect("event stream closed unexpectedly");
+            match env.event {
+                DaemonEvent::TurnError {
+                    session_id,
+                    message,
+                } if session_id == sid => {
+                    assert!(
+                        message.contains("not configured"),
+                        "unexpected TurnError message: {message}"
+                    );
+                    saw_turn_error = true;
+                }
+                DaemonEvent::SessionStateChanged {
+                    session_id,
+                    state: SessionState::Idle,
+                } if session_id == sid => {
+                    saw_idle = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_turn_error && saw_idle);
+        drop(client);
+
+        // Stop the daemon using `epsilon daemon stop --home <home>`.
+        let home_path = home.path().to_path_buf();
+        let stop_out = tokio::task::spawn_blocking(move || {
+            StdCommand::new(epsilon_bin())
+                .arg("--home")
+                .arg(&home_path)
+                .args(["daemon", "stop"])
+                .output()
+                .expect("run epsilon daemon stop")
+        })
+        .await
+        .expect("join daemon stop");
+        assert!(
+            stop_out.status.success(),
+            "epsilon daemon stop failed: {}",
+            String::from_utf8_lossy(&stop_out.stderr)
+        );
+        let stop_stdout = String::from_utf8_lossy(&stop_out.stdout);
+        assert!(
+            stop_stdout.contains("stopped epsilon daemon"),
+            "unexpected stop output: {stop_stdout}"
+        );
+
+        let child_status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .expect("wait stopped daemon")
+            .expect("wait status");
+        assert!(
+            child_status.success(),
+            "daemon should exit 0 on stop: {child_status}"
+        );
+        assert!(!sock.exists(), "socket should be removed after stop");
+        assert!(
+            !home.path().join("daemon.pid").exists(),
+            "daemon.pid should be removed after stop"
+        );
+
+        // Idempotent second stop when not running prints a clean message and exits 0.
+        let home_path2 = home.path().to_path_buf();
+        let stop_again = tokio::task::spawn_blocking(move || {
+            StdCommand::new(epsilon_bin())
+                .arg("--home")
+                .arg(&home_path2)
+                .args(["daemon", "stop"])
+                .output()
+                .expect("run second epsilon daemon stop")
+        })
+        .await
+        .expect("join second daemon stop");
+        assert!(stop_again.status.success());
+        assert!(
+            String::from_utf8_lossy(&stop_again.stdout).contains("not running"),
+            "expected not-running message, got: {}",
+            String::from_utf8_lossy(&stop_again.stdout)
+        );
+    }
+
+    // 2. Daemon with GOOGLE_API_KEY reports `model_configured: true` and `model_auth_error: null`.
+    {
+        let home = tempfile::tempdir().expect("tempdir home google key");
+        let sock = home.path().join("daemon.sock");
+
+        let mut child = TokioCommand::new(epsilon_bin())
+            .arg("daemon")
+            .arg("--home")
+            .arg(home.path())
+            .arg("--socket")
+            .arg(&sock)
+            .env_remove("GEMINI_API_KEY")
+            .env("GOOGLE_API_KEY", "test-google-key-e2e")
+            .env_remove("GOOGLE_CLOUD_PROJECT")
+            .env_remove("GOOGLE_CLOUD_LOCATION")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn daemon with GOOGLE_API_KEY");
+
+        let stdout = child.stdout.take().expect("daemon stdout");
+        let mut reader = BufReader::new(stdout);
+        let mut ready_line = String::new();
+        tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut ready_line))
+            .await
+            .expect("readiness timeout")
+            .expect("readiness line");
+
+        let client = RpcClient::connect_unix(&sock).await.expect("connect");
+        let info = client
+            .call("daemon.info", json!({}))
+            .await
+            .expect("daemon.info");
+        assert_eq!(info["model_configured"], json!(true));
+        assert!(info["model_auth_error"].is_null());
+        drop(client);
+
+        let home_path = home.path().to_path_buf();
+        let stop_out = tokio::task::spawn_blocking(move || {
+            StdCommand::new(epsilon_bin())
+                .arg("--home")
+                .arg(&home_path)
+                .args(["daemon", "stop"])
+                .output()
+                .expect("stop google-key daemon")
+        })
+        .await
+        .expect("join stop");
+        assert!(stop_out.status.success());
+        let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+    }
+
+    // 3. Detached autostart creates `<home>/logs` (`0700`) and redirects logs to `<home>/logs/daemon.log`.
+    {
+        let home = tempfile::tempdir().expect("tempdir autostart log");
+        let endpoints = DaemonEndpoints::resolve_from(Some(home.path()), None, None, None);
+
+        let client =
+            connect_local_daemon_with_exe(&endpoints, true, Some(Path::new(epsilon_bin())))
+                .await
+                .expect("autostart detached daemon");
+        let info = client
+            .call("daemon.info", json!({}))
+            .await
+            .expect("daemon.info");
+        assert!(info["pid"].as_u64().is_some());
+        drop(client);
+
+        let logs_dir = home.path().join("logs");
+        let log_file = logs_dir.join("daemon.log");
+        assert!(log_file.exists(), "expected detached daemon.log to exist");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&logs_dir)
+                .expect("logs dir metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700, "logs dir must be 0700, got {:o}", mode);
+        }
+
+        // Wait briefly for the daemon to flush its startup output to daemon.log.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let log_contents = loop {
+            let contents = fs::read_to_string(&log_file).unwrap_or_default();
+            if contents.contains("epsilon daemon listening")
+                || tokio::time::Instant::now() >= deadline
+            {
+                break contents;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+        assert!(
+            log_contents.contains("epsilon daemon listening"),
+            "expected daemon.log to contain startup log output, got: {log_contents:?}"
+        );
+
+        // Clean up detached daemon via `epsilon daemon stop`.
+        let home_path = home.path().to_path_buf();
+        let stop_out = tokio::task::spawn_blocking(move || {
+            StdCommand::new(epsilon_bin())
+                .arg("--home")
+                .arg(&home_path)
+                .args(["daemon", "stop"])
+                .output()
+                .expect("stop detached daemon")
+        })
+        .await
+        .expect("join stop detached");
+        assert!(
+            stop_out.status.success(),
+            "failed to stop detached daemon: {}",
+            String::from_utf8_lossy(&stop_out.stderr)
+        );
+    }
+
+    // 4. Stale unlocked `daemon.pid` (even containing a live PID) MUST be treated as stale
+    //    without signaling any process!
+    {
+        let home = tempfile::tempdir().expect("tempdir stale pid");
+        let stale_pid_path = home.path().join("daemon.pid");
+        fs::write(&stale_pid_path, format!("{}\n", std::process::id()))
+            .expect("write unlocked stale daemon.pid");
+
+        let home_path = home.path().to_path_buf();
+        let stop_out = tokio::task::spawn_blocking(move || {
+            StdCommand::new(epsilon_bin())
+                .arg("--home")
+                .arg(&home_path)
+                .args(["daemon", "stop"])
+                .output()
+                .expect("run epsilon daemon stop on stale pid")
+        })
+        .await
+        .expect("join stale stop");
+        assert!(
+            stop_out.status.success(),
+            "stale daemon stop must exit 0: {}",
+            String::from_utf8_lossy(&stop_out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&stop_out.stdout);
+        assert!(
+            stdout.contains("stale PID file"),
+            "expected stale PID message, got: {stdout}"
+        );
+    }
+}

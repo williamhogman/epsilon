@@ -215,10 +215,28 @@ pub fn daemon_autostart_args(endpoints: &DaemonEndpoints) -> Vec<OsString> {
 /// Spawn `epsilon daemon` fully detached via double-fork (`setsid` + background `exec` inside a
 /// short-lived `/bin/sh` child that is immediately reaped) so the daemon survives parent exit and
 /// SSH disconnects while leaving zero `<defunct>` zombie children in long-lived callers (ADR 0005).
+///
+/// Creates `<home>/logs` (`0700` on Unix) and redirects daemon stdout/stderr to
+/// `<home>/logs/daemon.log` without shell interpolation of any paths.
 pub fn spawn_detached_daemon(exe: &Path, endpoints: &DaemonEndpoints) -> io::Result<()> {
     // Fail fast if the target executable is absent before launching the detached wrapper.
     let _ = std::fs::metadata(exe)?;
 
+    let logs_dir = endpoints.home_dir.join("logs");
+    std::fs::create_dir_all(&logs_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        std::fs::set_permissions(&logs_dir, std::fs::Permissions::from_mode(0o700))?;
+        let log_path = logs_dir.join("daemon.log");
+        let _ = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(&log_path)?;
+    }
+
+    let log_path = logs_dir.join("daemon.log");
     let daemon_args = daemon_autostart_args(endpoints);
 
     #[cfg(unix)]
@@ -226,9 +244,12 @@ pub fn spawn_detached_daemon(exe: &Path, endpoints: &DaemonEndpoints) -> io::Res
         use std::os::unix::process::CommandExt;
 
         let mut cmd = std::process::Command::new("/bin/sh");
+        // Pass `exe` as `$0`, `log_path` as `$1`, and `daemon_args` as `$2..`; `shift` pops
+        // `$1` so `"$@"` forwards only `daemon_args` with zero shell interpolation.
         cmd.arg("-c")
-            .arg("exec \"$0\" \"$@\" </dev/null >/dev/null 2>&1 &")
+            .arg("log=$1; shift; exec \"$0\" \"$@\" </dev/null >>\"$log\" 2>&1 &")
             .arg(exe)
+            .arg(&log_path)
             .args(&daemon_args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -262,11 +283,16 @@ pub fn spawn_detached_daemon(exe: &Path, endpoints: &DaemonEndpoints) -> io::Res
 
     #[cfg(not(unix))]
     {
+        let stdout_log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)?;
+        let stderr_log = stdout_log.try_clone()?;
         let mut cmd = std::process::Command::new(exe);
         cmd.args(&daemon_args)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stdout(Stdio::from(stdout_log))
+            .stderr(Stdio::from(stderr_log));
         if !endpoints.explicit_home {
             cmd.env_remove(ENV_EPSILON_HOME);
         }

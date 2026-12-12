@@ -1787,3 +1787,141 @@ fn tui_defaults_to_gemini_4_neon_high_and_renders_xhigh_thinking() {
     let xhigh_render = render_to_string(&state, 100, 20);
     assert!(xhigh_render.contains("think:xhigh"));
 }
+
+#[test]
+fn turn_error_finishes_streaming_sets_idle_and_renders_red_bold_transcript_and_status() {
+    use ratatui::style::{Color, Modifier};
+
+    let mut state = AppState::new(ConnectionTarget::Local);
+    let sid = SessionId::from("sess-turn-error");
+    let scope = EventScope::Session(sid.clone());
+
+    state.apply_session_snapshot(SessionSnapshot {
+        meta: sample_meta("sess-turn-error", None, None),
+        state: SessionState::Idle,
+        entries: vec![],
+        tree_entries: vec![],
+        running_tasks: vec![],
+        last_seq: 1,
+        prompt_templates: vec![],
+    });
+
+    // Start streaming a turn with partial text.
+    assert!(state.apply_event(EventEnvelope {
+        seq: 2,
+        scope: scope.clone(),
+        event: DaemonEvent::TurnStarted {
+            session_id: sid.clone(),
+            turn_entry_id: None,
+        },
+    }));
+    assert!(state.apply_event(EventEnvelope {
+        seq: 3,
+        scope: scope.clone(),
+        event: DaemonEvent::TurnTextDelta {
+            session_id: sid.clone(),
+            delta: "partial reply".to_owned(),
+        },
+    }));
+    assert_eq!(state.session_state, SessionState::Streaming);
+
+    // Ignore TurnError for a different session.
+    assert!(!state.apply_event(EventEnvelope {
+        seq: 4,
+        scope: EventScope::Session(SessionId::from("sess-other")),
+        event: DaemonEvent::TurnError {
+            session_id: SessionId::from("sess-other"),
+            message: "wrong session error".to_owned(),
+        },
+    }));
+    assert_eq!(state.session_state, SessionState::Streaming);
+
+    // Apply TurnError for active session.
+    let err_msg = "Gemini model client is not configured: set GEMINI_API_KEY";
+    assert!(state.apply_event(EventEnvelope {
+        seq: 5,
+        scope: scope.clone(),
+        event: DaemonEvent::TurnError {
+            session_id: sid.clone(),
+            message: err_msg.to_owned(),
+        },
+    }));
+
+    assert_eq!(state.session_state, SessionState::Idle);
+    assert!(!state.is_busy());
+    assert_eq!(
+        state.status_message.as_deref(),
+        Some("turn error: Gemini model client is not configured: set GEMINI_API_KEY")
+    );
+
+    // Active streaming turn must be finalized (`streaming: false`), followed by `TranscriptItem::Error`.
+    assert_eq!(state.transcript.len(), 2);
+    assert!(matches!(
+        &state.transcript[0],
+        TranscriptItem::AssistantTurn(turn) if !turn.streaming && turn.text == "partial reply"
+    ));
+    assert!(matches!(
+        &state.transcript[1],
+        TranscriptItem::Error { message } if message == err_msg
+    ));
+
+    // Verify rendered output contains exact error in transcript (red + bold) and status notice bar.
+    let backend = TestBackend::new(120, 20);
+    let mut terminal = Terminal::new(backend).expect("create test terminal");
+    terminal
+        .draw(|frame| render(frame, &state))
+        .expect("render frame");
+    let buf = terminal.backend().buffer();
+    let mut rendered = String::new();
+    for y in 0..20 {
+        for x in 0..120 {
+            rendered.push_str(buf[(x, y)].symbol());
+        }
+        rendered.push('\n');
+    }
+    assert!(
+        rendered.contains(&format!("error: {err_msg}")),
+        "transcript must display 'error: {err_msg}':\n{rendered}"
+    );
+    assert!(
+        rendered.contains(&format!("turn error: {err_msg}")),
+        "status notice bar must display 'turn error: {err_msg}':\n{rendered}"
+    );
+
+    // Find the transcript row containing `error: ` and verify red + bold style.
+    let err_row = (0..20)
+        .find(|&y| {
+            let line: String = (0..120).map(|x| buf[(x, y)].symbol()).collect();
+            line.starts_with("error: ")
+        })
+        .expect("expected a transcript row starting with 'error: '");
+    assert_eq!(buf[(0, err_row)].fg, Color::Red);
+    assert!(buf[(0, err_row)].modifier.contains(Modifier::BOLD));
+
+    // Duplicate seq must be ignored.
+    assert!(!state.apply_event(EventEnvelope {
+        seq: 5,
+        scope: scope.clone(),
+        event: DaemonEvent::TurnError {
+            session_id: sid.clone(),
+            message: err_msg.to_owned(),
+        },
+    }));
+    assert_eq!(state.transcript.len(), 2);
+
+    // Subsequent TurnCompleted for a later turn must NOT reconcile into the failed partial turn
+    // (pending_unreconciled_turn_index was cleared by TurnError).
+    assert!(state.apply_event(EventEnvelope {
+        seq: 6,
+        scope,
+        event: DaemonEvent::TurnCompleted {
+            session_id: sid,
+            entry_id: EntryId::from("e-later"),
+            usage: None,
+        },
+    }));
+    assert!(matches!(
+        &state.transcript[0],
+        TranscriptItem::AssistantTurn(turn) if turn.id.is_none() && turn.text == "partial reply"
+    ));
+}

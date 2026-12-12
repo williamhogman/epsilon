@@ -2783,3 +2783,260 @@ fn default_daemon_config_uses_gemini_4_neon_with_high_thinking() {
     assert_eq!(cfg.default_model.model, "gemini-4-neon");
     assert_eq!(cfg.default_model.thinking_level, ThinkingLevel::High);
 }
+
+struct FailingModelClient {
+    message: String,
+}
+
+#[async_trait]
+impl ModelClient for FailingModelClient {
+    async fn stream_turn(&self, _req: ModelRequest) -> CoreResult<ModelEventStream> {
+        Err(CoreError::Model(self.message.clone()))
+    }
+}
+
+#[tokio::test]
+async fn async_prompt_model_failure_emits_turn_error_and_idle_state() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ws = tmp.path().join("workspace");
+    std::fs::create_dir_all(&ws).expect("create ws");
+
+    let expected_err = "Gemini model client is not configured: missing GEMINI_API_KEY";
+    let model: Arc<dyn ModelClient> = Arc::new(FailingModelClient {
+        message: expected_err.to_owned(),
+    });
+    let cfg = DaemonConfig::for_home_dir(tmp.path().join("home")).with_model(model);
+    let daemon = DaemonServer::bind(cfg).await.expect("bind").spawn();
+    let client = RpcClient::connect_unix(daemon.socket_path())
+        .await
+        .expect("connect");
+
+    let info = client
+        .call("daemon.info", json!({}))
+        .await
+        .expect("daemon.info");
+    assert_eq!(info["model_configured"], json!(true));
+    assert!(info["model_auth_error"].is_null());
+
+    let created = client
+        .call(
+            "session.create",
+            json!({ "workspace_path": ws.to_string_lossy() }),
+        )
+        .await
+        .expect("session.create");
+    let sid = SessionId::from(created["session_id"].as_str().unwrap());
+
+    let (_ack, mut rx) = client
+        .subscribe(EventScope::Session(sid.clone()), None)
+        .await
+        .expect("subscribe");
+
+    let prompt_ack = client
+        .call(
+            "session.prompt",
+            json!({ "session_id": sid, "text": "hello failing model", "wait": false }),
+        )
+        .await
+        .expect("async session.prompt should accept");
+    assert_eq!(prompt_ack["accepted"], json!(true));
+
+    // Wait for TurnError and verify SessionStateChanged(Idle) was emitted exactly once (no duplicate).
+    let before_and_err = recv_until(&mut rx, Duration::from_secs(5), |env| {
+        matches!(&env.event, DaemonEvent::TurnError { .. })
+    })
+    .await;
+
+    let turn_err_msg = before_and_err
+        .iter()
+        .find_map(|env| match &env.event {
+            DaemonEvent::TurnError {
+                session_id,
+                message,
+            } if session_id == &sid => Some(message.clone()),
+            _ => None,
+        })
+        .expect("must receive DaemonEvent::TurnError for session");
+    assert!(
+        turn_err_msg.contains(expected_err),
+        "expected TurnError message to contain '{expected_err}', got '{turn_err_msg}'"
+    );
+
+    let idle_count = before_and_err
+        .iter()
+        .filter(|env| {
+            matches!(
+                &env.event,
+                DaemonEvent::SessionStateChanged {
+                    session_id,
+                    state: SessionState::Idle,
+                } if session_id == &sid
+            )
+        })
+        .count();
+    assert_eq!(
+        idle_count, 1,
+        "must emit SessionStateChanged(Idle) once without duplicates"
+    );
+
+    // No duplicate SessionStateChanged(Idle) should follow TurnError.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), rx.recv())
+            .await
+            .is_err(),
+        "unexpected trailing event after TurnError"
+    );
+
+    let opened = client
+        .call("session.open", json!({ "session_id": sid }))
+        .await
+        .expect("session.open");
+    assert_eq!(opened["session"]["state"], json!("idle"));
+
+    daemon.shutdown().await.expect("shutdown");
+}
+
+enum ScriptedOutcome {
+    GatedErr {
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+        message: String,
+    },
+    Ok(ScriptedTurn),
+    Err(String),
+}
+
+struct SequencedOutcomeModelClient {
+    steps: Mutex<VecDeque<ScriptedOutcome>>,
+}
+
+#[async_trait]
+impl ModelClient for SequencedOutcomeModelClient {
+    async fn stream_turn(&self, _req: ModelRequest) -> CoreResult<ModelEventStream> {
+        let next = self
+            .steps
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pop_front();
+        match next {
+            Some(ScriptedOutcome::GatedErr {
+                entered,
+                release,
+                message,
+            }) => {
+                entered.notify_one();
+                release.notified().await;
+                Err(CoreError::Model(message))
+            }
+            Some(ScriptedOutcome::Ok(turn)) => Ok(Box::pin(stream::iter(turn))),
+            Some(ScriptedOutcome::Err(message)) => Err(CoreError::Model(message)),
+            None => Ok(Box::pin(stream::iter(text_turn("fallback-ok")))),
+        }
+    }
+}
+
+/// Regression for Must #2: when a queued steer fails inside the inner drain loop of
+/// `run_session_driver`, `dispatch.in_turn` MUST be cleared back to `false` before breaking
+/// so a subsequent `session.cancel` on the idle session does not arm a stale cancel flag
+/// that poisons the next turn.
+#[tokio::test]
+async fn regression_failed_queued_steer_clears_in_turn_so_cancel_does_not_poison_next_turn() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ws = tmp.path().join("workspace");
+    std::fs::create_dir_all(&ws).expect("create ws");
+
+    let entered1 = Arc::new(Notify::new());
+    let release1 = Arc::new(Notify::new());
+
+    // Step 1: Turn 1 blocks at gate 1 so we can enqueue a steer while `in_turn == true`, then fails
+    //         before draining steer -> enters the inner drain loop with `has_pending_steer() == true`.
+    // Step 2: Inner drain loop calls `agent.run_pending()`, which observes `has_pending_steer()`
+    //         mid-stream, drains the steer, and loops for the steered model call.
+    // Step 3: Steered model call fails -> hits the inner drain loop `Err(err)` break path!
+    // Step 4: Subsequent prompt after an idle `session.cancel` must run normally (not cancelled).
+    let model: Arc<dyn ModelClient> = Arc::new(SequencedOutcomeModelClient {
+        steps: Mutex::new(VecDeque::from([
+            ScriptedOutcome::GatedErr {
+                entered: entered1.clone(),
+                release: release1.clone(),
+                message: "initial turn failed".to_owned(),
+            },
+            ScriptedOutcome::Ok(text_turn("mid-steer-drain")),
+            ScriptedOutcome::Err("queued steer turn failed".to_owned()),
+            ScriptedOutcome::Ok(text_turn("post-cancel-ok")),
+        ])),
+    });
+
+    let cfg = DaemonConfig::for_home_dir(tmp.path().join("home")).with_model(model);
+    let daemon = DaemonServer::bind(cfg).await.expect("bind").spawn();
+    let client = RpcClient::connect_unix(daemon.socket_path())
+        .await
+        .expect("connect");
+
+    let created = client
+        .call(
+            "session.create",
+            json!({ "workspace_path": ws.to_string_lossy() }),
+        )
+        .await
+        .expect("session.create");
+    let sid = SessionId::from(created["session_id"].as_str().unwrap());
+
+    let c1 = client.clone();
+    let sid1 = sid.clone();
+    let p1 = tokio::spawn(async move {
+        c1.call(
+            "session.prompt",
+            json!({ "session_id": sid1, "text": "first prompt", "wait": true }),
+        )
+        .await
+    });
+    entered1.notified().await;
+
+    // Queue a steer while Turn 1 is actively executing (`dispatch.in_turn == true`).
+    let steer_ack = client
+        .call(
+            "session.prompt",
+            json!({
+                "session_id": sid,
+                "text": "queued steer that will fail",
+                "mode": "steer",
+                "wait": false,
+            }),
+        )
+        .await
+        .expect("enqueue steer");
+    assert_eq!(steer_ack["accepted"], json!(true));
+    assert_eq!(steer_ack["was_running"], json!(true));
+
+    // Release Turn 1 -> fails -> inner drain loop runs queued steer -> steer fails -> driver exits.
+    release1.notify_one();
+    let p1_res = p1.await.expect("join p1");
+    assert!(
+        p1_res.is_err(),
+        "prompt 1 + failed queued steer should return an error, got: {p1_res:?}"
+    );
+
+    // Session is now idle. Calling `session.cancel` MUST NOT arm a stale cancel flag.
+    client
+        .call(
+            "session.cancel",
+            json!({ "session_id": sid, "reason": "post-error idle cancel" }),
+        )
+        .await
+        .expect("idle cancel after failed steer");
+
+    // Next prompt MUST execute normally and MUST NOT be poisoned/cancelled!
+    let next = client
+        .call(
+            "session.prompt",
+            json!({ "session_id": sid, "text": "fresh prompt after cancel", "wait": true }),
+        )
+        .await
+        .expect("fresh prompt after idle cancel");
+    assert_eq!(next["summary"]["cancelled"], json!(false));
+    assert_eq!(next["summary"]["model_turns"], json!(1));
+    assert_eq!(next["summary"]["final_state"], json!("idle"));
+
+    daemon.shutdown().await.expect("shutdown");
+}

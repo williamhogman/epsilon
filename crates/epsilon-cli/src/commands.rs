@@ -145,6 +145,15 @@ pub struct DaemonArgs {
     /// Default Gemini model identifier for newly created sessions (overrides `$EPSILON_MODEL` and `gemini-4-neon`).
     #[arg(long, value_name = "MODEL")]
     pub model: Option<String>,
+
+    #[command(subcommand)]
+    pub action: Option<DaemonAction>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DaemonAction {
+    /// Stop the running local per-user daemon gracefully via SIGTERM.
+    Stop,
 }
 
 #[derive(Debug, Args)]
@@ -621,6 +630,17 @@ async fn connect_rpc(
 // -----------------------------------------------------------------------------
 
 async fn run_daemon_command(endpoints: &DaemonEndpoints, args: DaemonArgs) -> CliResult<()> {
+    if let Some(DaemonAction::Stop) = args.action {
+        if args.model.is_some() {
+            return Err(CliError::Usage(
+                "`--model` cannot be combined with `epsilon daemon stop`".to_owned(),
+            ));
+        }
+        return run_daemon_stop(endpoints).await;
+    }
+
+    init_daemon_tracing();
+
     let mut cfg = endpoints.to_daemon_config();
     if let Some(model) = resolve_daemon_model(args.model) {
         cfg = cfg.with_default_model(ModelConfig::new(model));
@@ -628,6 +648,13 @@ async fn run_daemon_command(endpoints: &DaemonEndpoints, args: DaemonArgs) -> Cl
 
     let server = DaemonServer::bind(cfg.clone()).await?;
     let shutdown = server.shutdown_handle();
+
+    tracing::info!(
+        socket = %server.socket_path().display(),
+        home = %cfg.home_dir.display(),
+        model_configured = server.state().model_auth_error().is_none(),
+        "epsilon daemon listening"
+    );
 
     println!(
         "epsilon daemon listening on {} (home: {})",
@@ -645,6 +672,162 @@ async fn run_daemon_command(endpoints: &DaemonEndpoints, args: DaemonArgs) -> Cl
     signal_task.abort();
     result?;
     Ok(())
+}
+
+fn init_daemon_tracing() {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(io::stderr)
+        .try_init();
+}
+
+async fn run_daemon_stop(endpoints: &DaemonEndpoints) -> CliResult<()> {
+    #[cfg(not(unix))]
+    {
+        let _ = endpoints;
+        Err(CliError::Usage(
+            "`epsilon daemon stop` is only supported on Unix platforms".to_owned(),
+        ))
+    }
+
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+
+        let daemon_cfg = endpoints.to_daemon_config();
+        let pid_path = daemon_cfg.lock_path;
+
+        // Open `pid_path` ONCE and probe `flock` on that exact fd FIRST so we can never race
+        // between reading a stale PID and checking a recreated lockfile inode.
+        let mut lock_file = match fs::OpenOptions::new().read(true).open(&pid_path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                println!(
+                    "epsilon daemon is not running (no PID file at {})",
+                    pid_path.display()
+                );
+                return Ok(());
+            }
+            Err(err) => return Err(CliError::Io(err)),
+        };
+
+        if !probe_fd_lock_held(&lock_file)? {
+            // Exclusive lock succeeded -> no live daemon holds this inode; drop to release
+            // immediately and treat the PID file as stale without signaling any process.
+            drop(lock_file);
+            println!(
+                "epsilon daemon is not running (stale PID file at {})",
+                pid_path.display()
+            );
+            return Ok(());
+        }
+
+        // Only on `EWOULDBLOCK`, read and validate the PID from that exact same open fd.
+        let mut raw = String::new();
+        lock_file.read_to_string(&mut raw)?;
+        let raw_pid = raw.trim();
+        let pid: u32 = raw_pid.parse().map_err(|_| {
+            CliError::Usage(format!(
+                "invalid PID '{}' in '{}'",
+                raw_pid,
+                pid_path.display()
+            ))
+        })?;
+        if pid <= 1 || pid > i32::MAX as u32 || pid == std::process::id() {
+            return Err(CliError::Usage(format!(
+                "refusing to signal unsafe PID {pid} from '{}'",
+                pid_path.display()
+            )));
+        }
+
+        // Best-effort cross-check against `daemon.info` over the local socket with a short
+        // timeout so a wedged daemon can still be stopped, while a PID mismatch fails closed.
+        if let Ok(Ok(info_pid)) = tokio::time::timeout(
+            std::time::Duration::from_millis(250),
+            query_daemon_info_pid(&daemon_cfg.socket_path),
+        )
+        .await
+            && let Some(info_pid) = info_pid
+            && info_pid != u64::from(pid)
+        {
+            return Err(CliError::Usage(format!(
+                "refusing to signal mismatched daemon PID (lockfile reports {pid}, daemon.info on '{}' reports {info_pid})",
+                daemon_cfg.socket_path.display()
+            )));
+        }
+
+        // SAFETY: `pid` has been validated to be in `2..=i32::MAX`, distinct from our own PID,
+        // read from the exact `flock`-held fd, and (when reachable) cross-checked against
+        // `daemon.info`.
+        let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ESRCH) {
+                println!("epsilon daemon (pid {pid}) is not running");
+                return Ok(());
+            }
+            return Err(CliError::Io(err));
+        }
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if !process_is_alive(pid) || !probe_fd_lock_held(&lock_file)? {
+                println!("stopped epsilon daemon (pid {pid})");
+                return Ok(());
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(CliError::Io(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "timed out after 2s waiting for epsilon daemon (pid {pid}) to exit after SIGTERM"
+                    ),
+                )));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn query_daemon_info_pid(
+    socket_path: &Path,
+) -> Result<Option<u64>, epsilon_daemon::RpcClientError> {
+    let client = RpcClient::connect_unix(socket_path).await?;
+    let info = client.call("daemon.info", json!({})).await?;
+    Ok(info.get("pid").and_then(Value::as_u64))
+}
+
+#[cfg(unix)]
+fn probe_fd_lock_held(file: &fs::File) -> io::Result<bool> {
+    use std::os::unix::io::AsRawFd;
+
+    // SAFETY: `file.as_raw_fd()` is a valid open file descriptor owned by `file`.
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 {
+        Ok(false)
+    } else {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::WouldBlock
+            || err.raw_os_error() == Some(libc::EWOULDBLOCK)
+            || err.raw_os_error() == Some(libc::EAGAIN)
+        {
+            Ok(true)
+        } else {
+            Err(err)
+        }
+    }
+}
+
+#[cfg(unix)]
+fn process_is_alive(pid: u32) -> bool {
+    // SAFETY: `kill(pid, 0)` probes process existence without sending a signal.
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    if rc == 0 {
+        return true;
+    }
+    io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
 }
 
 async fn wait_for_shutdown_signal() {
@@ -742,6 +925,9 @@ async fn hydrate_tui_state<T: TuiTransport>(
 ) -> CliResult<AppState> {
     let mut state = AppState::new(target);
 
+    // Query daemon.info upfront to surface missing model auth clearly and provide remote home fallback.
+    let daemon_info = transport.call("daemon.info", json!({})).await.ok();
+
     // Fetch existing sessions list for `/sessions` overlay and auto-resume.
     let list_val = transport.call("session.list", json!({})).await?;
     let all_sessions: Vec<epsilon_tui::SessionSummary> = list_val
@@ -771,7 +957,10 @@ async fn hydrate_tui_state<T: TuiTransport>(
         latest.meta.session_id.clone()
     } else {
         // Remote SSH without explicit path and zero prior sessions: fall back to remote home_dir.
-        let info = transport.call("daemon.info", json!({})).await?;
+        let info = match daemon_info.as_ref() {
+            Some(info) => info.clone(),
+            None => transport.call("daemon.info", json!({})).await?,
+        };
         let remote_ws = info
             .get("home_dir")
             .and_then(Value::as_str)
@@ -811,6 +1000,18 @@ async fn hydrate_tui_state<T: TuiTransport>(
                 json!({ "scope": swarm_scope, "after_seq": 0 }),
             )
             .await;
+    }
+
+    if let Some(info) = daemon_info.as_ref()
+        && info.get("model_configured").and_then(Value::as_bool) == Some(false)
+    {
+        let reason = info
+            .get("model_auth_error")
+            .and_then(Value::as_str)
+            .unwrap_or("Gemini authentication is not configured");
+        state.set_status_message(format!(
+            "Warning: {reason} — set GEMINI_API_KEY and run `epsilon daemon stop` to restart"
+        ));
     }
 
     Ok(state)
@@ -963,6 +1164,10 @@ fn render_run_event(
                 let _ = io::stderr().flush();
             }
         },
+        DaemonEvent::TurnError { message, .. } => {
+            eprintln!("turn error: {message}");
+            let _ = io::stderr().flush();
+        }
         _ => {}
     }
 }
@@ -1914,5 +2119,106 @@ mod tests {
             Some("gemini-4-carbon".to_owned())
         );
         assert_eq!(resolve_daemon_model_from(None, None), None);
+    }
+
+    #[test]
+    fn daemon_cli_parses_foreground_and_stop_subcommand() {
+        let fg = Cli::try_parse_from(["epsilon", "daemon", "--model", "gemini-4-neon"])
+            .expect("parse bare daemon");
+        match fg.command {
+            Some(Commands::Daemon(args)) => {
+                assert_eq!(args.model.as_deref(), Some("gemini-4-neon"));
+                assert!(args.action.is_none());
+            }
+            other => panic!("expected Daemon command, got {other:?}"),
+        }
+
+        let stop = Cli::try_parse_from(["epsilon", "--home", "/tmp/eps-home", "daemon", "stop"])
+            .expect("parse daemon stop");
+        assert_eq!(stop.home.as_deref(), Some(Path::new("/tmp/eps-home")));
+        match stop.command {
+            Some(Commands::Daemon(args)) => {
+                assert!(matches!(args.action, Some(DaemonAction::Stop)));
+            }
+            other => panic!("expected Daemon Stop command, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn hydrate_tui_state_sets_warning_when_model_is_unconfigured() {
+        use epsilon_tui::{ChannelTransport, ConnectionStatus, TransportError};
+
+        async fn run_hydration(model_configured: bool, auth_err: Option<&str>) -> AppState {
+            let (transport, mut handle) =
+                ChannelTransport::pair(ConnectionStatus::connected(ConnectionTarget::Local));
+            let info_payload = json!({
+                "pid": 1234,
+                "home_dir": "/tmp/eps",
+                "socket_path": "/tmp/eps/daemon.sock",
+                "model_configured": model_configured,
+                "model_auth_error": auth_err,
+            });
+            let responder = tokio::spawn(async move {
+                while let Some(call) = handle.rpc_rx.recv().await {
+                    let resp = match call.method.as_str() {
+                        "daemon.info" => Ok(info_payload.clone()),
+                        "session.list" => Ok(json!({ "sessions": [] })),
+                        "session.create" => Ok(json!({ "session_id": "sess-hydrate" })),
+                        "session.open" => Ok(json!({
+                            "meta": {
+                                "session_id": "sess-hydrate",
+                                "project_key": "proj",
+                                "workspace_path": "/tmp/ws",
+                                "model": { "model": "gemini-4-neon", "thinking_level": "high" },
+                                "created_at_ms": 1
+                            },
+                            "state": "idle",
+                            "entries": [],
+                            "tree_entries": [],
+                            "running_tasks": [],
+                            "last_seq": 0,
+                            "prompt_templates": []
+                        })),
+                        "events.subscribe" => Ok(json!({ "subscribed": true })),
+                        other => Err(TransportError::Rpc {
+                            code: -32601,
+                            message: format!("unexpected method {other}"),
+                            data: None,
+                        }),
+                    };
+                    let _ = call.reply.send(resp);
+                }
+            });
+
+            let state = hydrate_tui_state(
+                &transport,
+                ConnectionTarget::Local,
+                Some("/tmp/ws".to_owned()),
+                None,
+                None,
+            )
+            .await
+            .expect("hydrate_tui_state");
+            drop(transport);
+            let _ = responder.await;
+            state
+        }
+
+        let unconfigured =
+            run_hydration(false, Some("configuration error: GEMINI_API_KEY missing")).await;
+        let msg = unconfigured
+            .status_message
+            .as_deref()
+            .expect("expected startup warning when model_configured is false");
+        assert!(msg.contains("Warning:"), "got: {msg}");
+        assert!(msg.contains("GEMINI_API_KEY"), "got: {msg}");
+        assert!(msg.contains("epsilon daemon stop"), "got: {msg}");
+
+        let configured = run_hydration(true, None).await;
+        assert!(
+            configured.status_message.is_none(),
+            "expected no startup warning when model_configured is true, got: {:?}",
+            configured.status_message
+        );
     }
 }
