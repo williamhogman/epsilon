@@ -3040,3 +3040,281 @@ async fn regression_failed_queued_steer_clears_in_turn_so_cancel_does_not_poison
 
     daemon.shutdown().await.expect("shutdown");
 }
+
+/// Self-hosting ergonomics: `OsProcessRunner` prepends `exe_dir` to `$PATH` for `bash` tool
+/// invocations ahead of lower-precedence directories while preserving explicit `req.env["PATH"]`
+/// entries and avoiding duplicate leading entries.
+#[cfg(unix)]
+#[tokio::test]
+async fn os_process_runner_prepends_exe_dir_to_path_and_preserves_req_env_path() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let workspace_dir = tmp.path().join("workspace");
+    let logs_dir = tmp.path().join("logs");
+    let exe_dir = tmp.path().join("exe-bin");
+    let lower_dir = tmp.path().join("lower-bin");
+    std::fs::create_dir_all(&workspace_dir).expect("create workspace");
+    std::fs::create_dir_all(&exe_dir).expect("create exe_dir");
+    std::fs::create_dir_all(&lower_dir).expect("create lower_dir");
+
+    let write_script = |path: &Path, body: &str| {
+        std::fs::write(path, body).expect("write probe script");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod probe script");
+    };
+
+    write_script(
+        &exe_dir.join("epsilon-selfhost-probe"),
+        "#!/bin/sh\necho FROM_EXE_DIR\n",
+    );
+    write_script(
+        &lower_dir.join("epsilon-selfhost-probe"),
+        "#!/bin/sh\necho FROM_LOWER_DIR\n",
+    );
+    write_script(
+        &lower_dir.join("epsilon-lower-only-probe"),
+        "#!/bin/sh\necho FROM_LOWER_ONLY\n",
+    );
+
+    let runner = OsProcessRunner::new(&logs_dir, Arc::new(SystemClock), Arc::new(SystemRng))
+        .with_exe_dir(Some(exe_dir.clone()));
+
+    // Part A: Inherited PATH (no `req.env["PATH"]`) -> `exe_dir` is prepended and resolves probe.
+    let res_inherited = runner
+        .run_bash(
+            BashRunRequest {
+                session_id: SessionId::from("sess-path-inherited"),
+                call_id: "call-1".to_owned(),
+                command: "epsilon-selfhost-probe && printf 'PATH=%s\\n' \"$PATH\"".to_owned(),
+                cwd: workspace_dir.to_string_lossy().into_owned(),
+                env: BTreeMap::new(),
+                wait_ms: Some(5_000),
+                background: false,
+            },
+            None,
+        )
+        .await
+        .expect("run_bash inherited PATH");
+    assert_eq!(res_inherited.exit_code, Some(0));
+    let mut lines = res_inherited.tail_output.lines();
+    assert_eq!(lines.next(), Some("FROM_EXE_DIR"));
+    let inherited_path_val = lines
+        .next()
+        .and_then(|l| l.strip_prefix("PATH="))
+        .expect("PATH line in inherited run");
+    let inherited_entries: Vec<_> = std::env::split_paths(inherited_path_val).collect();
+    assert_eq!(
+        inherited_entries.first().map(Path::new),
+        Some(exe_dir.as_path()),
+        "exe_dir must be first on inherited PATH; got: {inherited_entries:?}"
+    );
+
+    // Part B: Explicit `req.env["PATH"]` with `lower_dir` + parent PATH -> `exe_dir` takes
+    // precedence over `lower_dir`, AND `lower_dir` remains on `$PATH` after `exe_dir`.
+    let parent_path = std::env::var_os("PATH").unwrap_or_default();
+    let explicit_path = std::env::join_paths(
+        std::iter::once(lower_dir.clone()).chain(std::env::split_paths(&parent_path)),
+    )
+    .expect("join explicit PATH")
+    .into_string()
+    .expect("utf-8 explicit PATH");
+
+    let res_explicit = runner
+        .run_bash(
+            BashRunRequest {
+                session_id: SessionId::from("sess-path-explicit"),
+                call_id: "call-2".to_owned(),
+                command:
+                    "epsilon-selfhost-probe && epsilon-lower-only-probe && printf 'PATH=%s\\n' \"$PATH\""
+                        .to_owned(),
+                cwd: workspace_dir.to_string_lossy().into_owned(),
+                env: BTreeMap::from([("PATH".to_owned(), explicit_path.clone())]),
+                wait_ms: Some(5_000),
+                background: false,
+            },
+            None,
+        )
+        .await
+        .expect("run_bash explicit PATH");
+    assert_eq!(res_explicit.exit_code, Some(0));
+    let mut lines = res_explicit.tail_output.lines();
+    assert_eq!(lines.next(), Some("FROM_EXE_DIR"));
+    assert_eq!(lines.next(), Some("FROM_LOWER_ONLY"));
+    let explicit_path_val = lines
+        .next()
+        .and_then(|l| l.strip_prefix("PATH="))
+        .expect("PATH line in explicit run");
+    let explicit_entries: Vec<_> = std::env::split_paths(explicit_path_val).collect();
+    assert_eq!(
+        explicit_entries.first().map(Path::new),
+        Some(exe_dir.as_path()),
+        "exe_dir must precede req.env PATH entries; got: {explicit_entries:?}"
+    );
+    assert_eq!(
+        explicit_entries.get(1).map(Path::new),
+        Some(lower_dir.as_path()),
+        "req.env PATH entries must be preserved immediately after exe_dir; got: {explicit_entries:?}"
+    );
+
+    // Part C: Explicit `req.env["PATH"]` already starting with `exe_dir` is not duplicated.
+    let leading_path = std::env::join_paths(
+        [exe_dir.clone(), lower_dir.clone()]
+            .into_iter()
+            .chain(std::env::split_paths(&parent_path)),
+    )
+    .expect("join leading PATH")
+    .into_string()
+    .expect("utf-8 leading PATH");
+
+    let res_dedup = runner
+        .run_bash(
+            BashRunRequest {
+                session_id: SessionId::from("sess-path-dedup"),
+                call_id: "call-3".to_owned(),
+                command: "printf '%s' \"$PATH\"".to_owned(),
+                cwd: workspace_dir.to_string_lossy().into_owned(),
+                env: BTreeMap::from([("PATH".to_owned(), leading_path)]),
+                wait_ms: Some(5_000),
+                background: false,
+            },
+            None,
+        )
+        .await
+        .expect("run_bash dedup PATH");
+    assert_eq!(res_dedup.exit_code, Some(0));
+    let dedup_entries: Vec<_> = std::env::split_paths(&res_dedup.tail_output).collect();
+    assert_eq!(
+        dedup_entries.first().map(Path::new),
+        Some(exe_dir.as_path())
+    );
+    assert_eq!(
+        dedup_entries.get(1).map(Path::new),
+        Some(lower_dir.as_path()),
+        "leading exe_dir must not be duplicated; got: {dedup_entries:?}"
+    );
+
+    // Part D: `with_exe_dir(None)` leaves `req.env["PATH"]` untouched so `lower_dir` wins.
+    let runner_none = OsProcessRunner::new(&logs_dir, Arc::new(SystemClock), Arc::new(SystemRng))
+        .with_exe_dir(None);
+    let res_none = runner_none
+        .run_bash(
+            BashRunRequest {
+                session_id: SessionId::from("sess-path-none"),
+                call_id: "call-4".to_owned(),
+                command: "epsilon-selfhost-probe".to_owned(),
+                cwd: workspace_dir.to_string_lossy().into_owned(),
+                env: BTreeMap::from([("PATH".to_owned(), explicit_path)]),
+                wait_ms: Some(5_000),
+                background: false,
+            },
+            None,
+        )
+        .await
+        .expect("run_bash exe_dir None");
+    assert_eq!(res_none.exit_code, Some(0));
+    assert_eq!(res_none.tail_output.trim(), "FROM_LOWER_DIR");
+}
+
+/// Regression test (PR-03): when both `req.env["PATH"]` and the daemon's own `PATH` are unset
+/// (e.g., minimal `launchd`/`systemd` service or `env -i`), `OsProcessRunner` prepends `exe_dir`
+/// ahead of the POSIX default system search path so `Command::new("bash")` resolves without
+/// `ENOENT`, `exe_dir` binaries take precedence, and standard system utilities remain on `$PATH`.
+#[cfg(unix)]
+#[tokio::test]
+async fn os_process_runner_resolves_bash_and_prepends_exe_dir_when_daemon_path_is_unset() {
+    use std::os::unix::fs::PermissionsExt;
+
+    const CHILD_ENV_KEY: &str = "EPSILON_TEST_UNSET_PATH_CHILD";
+    const TEST_NAME: &str =
+        "os_process_runner_resolves_bash_and_prepends_exe_dir_when_daemon_path_is_unset";
+
+    if std::env::var_os(CHILD_ENV_KEY).is_none() {
+        let current_exe = std::env::current_exe().expect("current test binary");
+        let output = std::process::Command::new(current_exe)
+            .arg("--exact")
+            .arg(TEST_NAME)
+            .arg("--nocapture")
+            .env_remove("PATH")
+            .env(CHILD_ENV_KEY, "1")
+            .output()
+            .expect("spawn unset-PATH child test process");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "unset-PATH child test failed (status: {:?})\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            output.status,
+        );
+        assert!(
+            stdout.contains("1 passed"),
+            "expected child process to execute `{TEST_NAME}`\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        );
+        return;
+    }
+
+    assert!(
+        std::env::var_os("PATH").is_none(),
+        "child test process must start with unset PATH"
+    );
+
+    let tmp = TempDir::new().expect("tempdir");
+    let workspace_dir = tmp.path().join("workspace");
+    let logs_dir = tmp.path().join("logs");
+    let exe_dir = tmp.path().join("exe-bin");
+    std::fs::create_dir_all(&workspace_dir).expect("create workspace");
+    std::fs::create_dir_all(&exe_dir).expect("create exe_dir");
+
+    let probe = exe_dir.join("epsilon-selfhost-probe");
+    std::fs::write(&probe, "#!/bin/sh\necho FROM_EXE_DIR_UNSET_PATH\n")
+        .expect("write probe script");
+    std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod probe script");
+
+    let runner = OsProcessRunner::new(&logs_dir, Arc::new(SystemClock), Arc::new(SystemRng))
+        .with_exe_dir(Some(exe_dir.clone()));
+
+    let res = runner
+        .run_bash(
+            BashRunRequest {
+                session_id: SessionId::from("sess-path-unset"),
+                call_id: "call-unset-1".to_owned(),
+                command:
+                    "epsilon-selfhost-probe && uname >/dev/null && printf 'PATH=%s\\n' \"$PATH\""
+                        .to_owned(),
+                cwd: workspace_dir.to_string_lossy().into_owned(),
+                env: BTreeMap::new(),
+                wait_ms: Some(5_000),
+                background: false,
+            },
+            None,
+        )
+        .await
+        .expect("run_bash must resolve bash even when daemon PATH is unset");
+
+    assert_eq!(
+        res.exit_code,
+        Some(0),
+        "bash command should succeed with exe_dir + default system PATH; output: {}",
+        res.tail_output
+    );
+    let mut lines = res.tail_output.lines();
+    assert_eq!(lines.next(), Some("FROM_EXE_DIR_UNSET_PATH"));
+    let path_val = lines
+        .next()
+        .and_then(|l| l.strip_prefix("PATH="))
+        .expect("PATH line in unset-PATH run");
+    let entries: Vec<_> = std::env::split_paths(path_val).collect();
+    assert_eq!(
+        entries.first().map(Path::new),
+        Some(exe_dir.as_path()),
+        "exe_dir must be prepended first on unset PATH; got: {entries:?}"
+    );
+    assert!(
+        entries.len() > 1
+            && entries[1..]
+                .iter()
+                .any(|p| p == Path::new("/usr/bin") || p == Path::new("/bin")),
+        "default system directories must follow exe_dir when daemon PATH is unset; got: {entries:?}"
+    );
+}
