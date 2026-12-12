@@ -132,6 +132,35 @@ async fn daemon_autostart_and_attach_stdio_rpc_roundtrip() {
         "created session should appear in session.list"
     );
 
+    // Verify double-fork reparenting: the detached daemon must NOT be a direct child of `attach1`
+    // (or the test process) so zero `<defunct>` zombies accumulate in long-lived callers.
+    let attach1_pid = attach1.id().expect("attach1 pid");
+    let daemon_pid_raw =
+        fs::read_to_string(home.path().join("daemon.pid")).expect("read daemon.pid");
+    let daemon_pid: u32 = daemon_pid_raw.trim().parse().expect("parse daemon pid");
+    let ps_out = tokio::task::spawn_blocking(move || {
+        StdCommand::new("ps")
+            .args(["-o", "ppid=", "-p", &daemon_pid.to_string()])
+            .output()
+            .expect("run ps")
+    })
+    .await
+    .expect("join ps");
+    assert!(ps_out.status.success(), "ps failed");
+    let daemon_ppid: u32 = String::from_utf8_lossy(&ps_out.stdout)
+        .trim()
+        .parse()
+        .expect("parse daemon ppid");
+    assert_ne!(
+        daemon_ppid, attach1_pid,
+        "detached daemon must be double-forked away from attach1 (pid={attach1_pid}, ppid={daemon_ppid})"
+    );
+    assert_ne!(
+        daemon_ppid,
+        std::process::id(),
+        "detached daemon must not remain a child of the test process"
+    );
+
     // Close first attach client cleanly.
     drop(client1);
     let status1 = tokio::time::timeout(Duration::from_secs(5), attach1.wait())
@@ -173,6 +202,68 @@ async fn daemon_autostart_and_attach_stdio_rpc_roundtrip() {
 }
 
 #[tokio::test]
+async fn attach_stdio_exits_cleanly_on_daemon_eof_with_open_stdin() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let home = tempfile::tempdir().expect("tempdir home");
+    let cfg = DaemonConfig::for_home_dir(home.path());
+    let sock = cfg.socket_path.clone();
+    let running = DaemonServer::bind(cfg).await.expect("bind daemon").spawn();
+
+    let mut attach = TokioCommand::new(epsilon_bin())
+        .arg("--home")
+        .arg(home.path())
+        .arg("--sock")
+        .arg(&sock)
+        .arg("attach")
+        .arg("--stdio")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn attach --stdio");
+
+    let mut stdin = attach.stdin.take().expect("stdin pipe");
+    let stdout = attach.stdout.take().expect("stdout pipe");
+    let mut stdout_reader = BufReader::new(stdout);
+
+    // Confirm the stdio bridge is live by running a daemon.ping roundtrip while keeping stdin open.
+    stdin
+        .write_all(b"{\"id\":1,\"method\":\"daemon.ping\",\"params\":{}}\n")
+        .await
+        .expect("write ping");
+    stdin.flush().await.expect("flush ping");
+
+    let mut resp_line = String::new();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        stdout_reader.read_line(&mut resp_line),
+    )
+    .await
+    .expect("ping response timeout")
+    .expect("read ping response");
+    let resp_val: Value = serde_json::from_str(resp_line.trim()).expect("parse ping response");
+    assert_eq!(resp_val["result"]["ok"], json!(true));
+
+    // Shut down the daemon WITHOUT closing `stdin`: `attach --stdio` MUST cancel its non-blocking
+    // Unix AsyncFd stdin reader and exit cleanly within 2 seconds (no Tokio shutdown deadlock).
+    running.shutdown().await.expect("shutdown daemon");
+
+    let status = tokio::time::timeout(Duration::from_secs(2), attach.wait())
+        .await
+        .expect("epsilon attach --stdio hung on daemon EOF while stdin remained open")
+        .expect("wait attach");
+    assert!(
+        status.success(),
+        "attach --stdio should exit 0 on daemon EOF: {status}"
+    );
+
+    // Explicitly keep `stdin` alive until after `attach.wait()` completed.
+    drop(stdin);
+}
+
+#[tokio::test]
 async fn mock_ssh_e2e_swarm_board_schedule_mcp_and_host_injection_rejected() {
     let daemon_home = tempfile::tempdir().expect("daemon home");
     let workspace = tempfile::tempdir().expect("workspace");
@@ -180,10 +271,6 @@ async fn mock_ssh_e2e_swarm_board_schedule_mcp_and_host_injection_rejected() {
     let mock_dir = tempfile::tempdir().expect("mock ssh dir");
     let marker_file = mock_dir.path().join("ssh_invoked.marker");
     let mock_ssh_path = mock_dir.path().join("mock-ssh");
-
-    // Start an isolated real in-process DaemonServer for deterministic cleanup.
-    let cfg = DaemonConfig::for_home_dir(daemon_home.path());
-    let running = DaemonServer::bind(cfg).await.expect("bind daemon").spawn();
 
     // Write mock SSH script asserting `-T -- <host> epsilon attach --stdio --autostart`
     // and exec'ing the compiled `epsilon` binary against `daemon_home`.
@@ -208,34 +295,71 @@ async fn mock_ssh_e2e_swarm_board_schedule_mcp_and_host_injection_rejected() {
     fs::write(&mock_ssh_path, script).expect("write mock ssh");
     fs::set_permissions(&mock_ssh_path, fs::Permissions::from_mode(0o755)).expect("chmod mock ssh");
 
-    // 1. PR-08 Host-flag injection MUST fail closed BEFORE invoking ssh!
-    let injected = StdCommand::new(epsilon_bin())
-        .env("EPSILON_SSH_BIN", &mock_ssh_path)
-        .args(["--ssh", "-oProxyCommand=id", "swarm", "list"])
-        .output()
-        .expect("run injected --ssh");
-    assert!(
-        !injected.status.success(),
-        "option injection host must exit non-zero"
-    );
-    assert!(
-        !marker_file.exists(),
-        "mock ssh binary must NEVER be executed for invalid host"
-    );
-    let injected_stderr = String::from_utf8_lossy(&injected.stderr);
-    assert!(
-        injected_stderr.contains("option injection")
-            || injected_stderr.contains("invalid SSH host"),
-        "expected fail-closed host error, got: {injected_stderr}"
-    );
+    // 1. PR-08 Host-flag injection and disallowed `--ssh` combinations MUST fail closed BEFORE
+    // starting the daemon or invoking `mock-ssh` (run in `spawn_blocking` to keep Tokio clean).
+    let preflight_ssh = mock_ssh_path.clone();
+    let preflight_marker = marker_file.clone();
+    tokio::task::spawn_blocking(move || {
+        for bad_host in ["-oProxyCommand=id", "user@-host", "@host", "user@", "a@b@c"] {
+            let injected = StdCommand::new(epsilon_bin())
+                .env("EPSILON_SSH_BIN", &preflight_ssh)
+                .args(["--ssh", bad_host, "swarm", "list"])
+                .output()
+                .expect("run injected --ssh");
+            assert!(
+                !injected.status.success(),
+                "invalid host '{bad_host}' must exit non-zero"
+            );
+            assert!(
+                !preflight_marker.exists(),
+                "mock ssh binary must NEVER be executed for invalid host '{bad_host}'"
+            );
+            let stderr = String::from_utf8_lossy(&injected.stderr);
+            assert!(
+                stderr.contains("option injection") || stderr.contains("invalid SSH host"),
+                "expected fail-closed host error for '{bad_host}', got: {stderr}"
+            );
+        }
 
-    let injected_tui = StdCommand::new(epsilon_bin())
-        .env("EPSILON_SSH_BIN", &mock_ssh_path)
-        .args(["ssh", "--version"])
-        .output()
-        .expect("run injected epsilon ssh");
-    assert!(!injected_tui.status.success());
-    assert!(!marker_file.exists());
+        let injected_tui = StdCommand::new(epsilon_bin())
+            .env("EPSILON_SSH_BIN", &preflight_ssh)
+            .args(["ssh", "--version"])
+            .output()
+            .expect("run injected epsilon ssh");
+        assert!(!injected_tui.status.success());
+        assert!(!preflight_marker.exists());
+
+        // Local-only subcommands and `--ssh swarm create` without `--repo` MUST fail closed.
+        for bad_args in [
+            vec!["--ssh", "mock-vm", "daemon"],
+            vec!["--ssh", "mock-vm", "attach", "--stdio"],
+            vec!["--ssh", "mock-vm", "ssh", "other-vm"],
+            vec![
+                "--ssh", "mock-vm", "patch", "--file", "x.txt", "--old", "a", "--new", "b",
+            ],
+            vec!["--ssh", "mock-vm", "swarm", "create", "Missing Repo"],
+        ] {
+            let out = StdCommand::new(epsilon_bin())
+                .env("EPSILON_SSH_BIN", &preflight_ssh)
+                .args(&bad_args)
+                .output()
+                .expect("run disallowed --ssh command");
+            assert!(
+                !out.status.success(),
+                "expected {bad_args:?} to fail closed with non-zero exit"
+            );
+            assert!(
+                !preflight_marker.exists(),
+                "mock ssh binary must NEVER be executed for {bad_args:?}"
+            );
+        }
+    })
+    .await
+    .expect("join preflight ssh rejections");
+
+    // Start an isolated real in-process DaemonServer for live SSH RPC tests.
+    let cfg = DaemonConfig::for_home_dir(daemon_home.path());
+    let running = DaemonServer::bind(cfg).await.expect("bind daemon").spawn();
 
     // Helper to execute `epsilon --ssh mock-vm ...` in a blocking thread so the tokio runtime
     // driving `running` DaemonServer stays completely responsive.
@@ -398,19 +522,121 @@ async fn mock_ssh_e2e_swarm_board_schedule_mcp_and_host_injection_rejected() {
     .expect("join schedule cancel");
     assert!(sched_cancel.status.success());
 
-    // 6. `mcp servers` over mock SSH
-    let mcp_out = run_ssh_cli(vec!["mcp".into(), "servers".into(), "--json".into()])
-        .await
-        .expect("join mcp servers");
+    // 6. `mcp servers` over mock SSH MUST omit local cwd as `workspace_path` when `--cwd` is not
+    // provided (even if local cwd contains a malformed `.epsilon/mcp.json`).
+    let local_poison_cwd = tempfile::tempdir().expect("local poison cwd");
+    fs::create_dir_all(local_poison_cwd.path().join(".epsilon")).expect("mkdir .epsilon");
+    fs::write(
+        local_poison_cwd.path().join(".epsilon/mcp.json"),
+        "{not valid json",
+    )
+    .expect("write poisoned local mcp.json");
+
+    let mcp_out = tokio::task::spawn_blocking({
+        let ssh_bin = mock_ssh_path.clone();
+        let poison_dir = local_poison_cwd.path().to_path_buf();
+        move || {
+            StdCommand::new(epsilon_bin())
+                .current_dir(&poison_dir)
+                .env("EPSILON_SSH_BIN", ssh_bin)
+                .args(["--ssh", "mock-vm", "mcp", "servers", "--json"])
+                .output()
+                .expect("run mcp servers over ssh")
+        }
+    })
+    .await
+    .expect("join mcp servers");
     assert!(
         mcp_out.status.success(),
-        "mcp servers failed: {}",
+        "mcp servers over --ssh must ignore local cwd .epsilon/mcp.json: {}",
         String::from_utf8_lossy(&mcp_out.stderr)
     );
     let mcp_json: Value = serde_json::from_slice(&mcp_out.stdout).expect("mcp json");
     assert!(mcp_json["servers"].is_array());
 
-    // 7. `epsilon run` fails closed with non-zero exit when no Gemini credentials are configured.
+    // 7. `epsilon --ssh mock-vm run` without `--session`:
+    //    - without `--cwd`, uses remote `daemon.info.home_dir` (NEVER local cwd);
+    //    - with relative `--cwd`, forwards the relative path verbatim (NEVER joined to local cwd).
+    let run_remote_default_cwd = tokio::task::spawn_blocking({
+        let ssh_bin = mock_ssh_path.clone();
+        let poison_dir = local_poison_cwd.path().to_path_buf();
+        move || {
+            StdCommand::new(epsilon_bin())
+                .current_dir(&poison_dir)
+                .env("EPSILON_SSH_BIN", ssh_bin)
+                .env_remove("EPSILON_SESSION")
+                .env_remove("GEMINI_API_KEY")
+                .env_remove("GOOGLE_API_KEY")
+                .args(["--ssh", "mock-vm", "run", "hello default remote cwd"])
+                .output()
+                .expect("run remote default cwd")
+        }
+    })
+    .await
+    .expect("join run remote default cwd");
+    assert!(
+        !run_remote_default_cwd.status.success(),
+        "epsilon run should fail closed when model is unconfigured"
+    );
+
+    let run_remote_rel_cwd = tokio::task::spawn_blocking({
+        let ssh_bin = mock_ssh_path.clone();
+        let poison_dir = local_poison_cwd.path().to_path_buf();
+        move || {
+            StdCommand::new(epsilon_bin())
+                .current_dir(&poison_dir)
+                .env("EPSILON_SSH_BIN", ssh_bin)
+                .env_remove("EPSILON_SESSION")
+                .env_remove("GEMINI_API_KEY")
+                .env_remove("GOOGLE_API_KEY")
+                .args([
+                    "--ssh",
+                    "mock-vm",
+                    "run",
+                    "hello rel remote cwd",
+                    "--cwd",
+                    "remote/rel/workspace",
+                ])
+                .output()
+                .expect("run remote rel cwd")
+        }
+    })
+    .await
+    .expect("join run remote rel cwd");
+    assert!(!run_remote_rel_cwd.status.success());
+
+    let inspect_rpc = RpcClient::connect_unix(running.socket_path())
+        .await
+        .expect("connect inspect rpc");
+    let listed_sessions = inspect_rpc
+        .call("session.list", json!({}))
+        .await
+        .expect("session.list");
+    let session_workspaces: Vec<String> = listed_sessions["sessions"]
+        .as_array()
+        .expect("sessions array")
+        .iter()
+        .filter_map(|s| s["workspace_path"].as_str().map(ToOwned::to_owned))
+        .collect();
+    let expected_remote_home = daemon_home.path().to_string_lossy().into_owned();
+    assert!(
+        session_workspaces.contains(&expected_remote_home),
+        "remote `run` without --cwd must use remote daemon.info home_dir ({expected_remote_home}), got {session_workspaces:?}"
+    );
+    assert!(
+        session_workspaces.contains(&"/remote/rel/workspace".to_owned()),
+        "remote `run --cwd <rel>` must not join local cwd (daemon normalizes relative remote path to /remote/rel/workspace), got {session_workspaces:?}"
+    );
+    let poison_dir_str = local_poison_cwd.path().to_string_lossy().into_owned();
+    assert!(
+        !session_workspaces
+            .iter()
+            .any(|ws| ws.contains(&poison_dir_str)),
+        "remote `run` must NEVER send local cwd ({poison_dir_str}), got {session_workspaces:?}"
+    );
+    drop(inspect_rpc);
+
+    // 8. `epsilon run` targeting an existing session fails closed when model is unconfigured.
     let run_fail = tokio::task::spawn_blocking({
         let ssh_bin = mock_ssh_path.clone();
         let sid = coord_sid.clone();
@@ -834,6 +1060,81 @@ fn epsilon_patch_cli_exact_multiline_ambiguous_missing_and_atomic() {
     assert!(all.status.success());
     let updated = fs::read_to_string(&file).unwrap();
     assert_eq!(updated.matches("eprintln!").count(), 2);
+}
+
+#[test]
+fn epsilon_patch_cli_preserves_symlinks_and_coalesces_aliased_paths() {
+    use std::io::Write;
+    use std::os::unix::fs::symlink;
+
+    let target_dir = tempfile::tempdir().expect("target dir");
+    let link_dir = tempfile::tempdir().expect("link dir");
+    let real_file = target_dir.path().join("target.txt");
+    let link_file = link_dir.path().join("link.txt");
+    fs::write(&real_file, "alpha\nbeta\n").expect("write target");
+    symlink(&real_file, &link_file).expect("create symlink");
+
+    // 1. Editing through a symlink preserves the symlink and atomically updates the target.
+    let sym_out = StdCommand::new(epsilon_bin())
+        .args([
+            "patch",
+            "--file",
+            link_file.to_str().unwrap(),
+            "--old",
+            "alpha",
+            "--new",
+            "ALPHA",
+        ])
+        .output()
+        .expect("run patch on symlink");
+    assert!(
+        sym_out.status.success(),
+        "patch through symlink failed: {}",
+        String::from_utf8_lossy(&sym_out.stderr)
+    );
+    assert!(
+        fs::symlink_metadata(&link_file)
+            .expect("symlink metadata")
+            .file_type()
+            .is_symlink(),
+        "epsilon patch must preserve symlinks"
+    );
+    assert_eq!(fs::read_to_string(&real_file).unwrap(), "ALPHA\nbeta\n");
+
+    // 2. Multi-edit batch referencing `a.txt` and `./a.txt` applies BOTH edits without losing either.
+    let alias_dir = tempfile::tempdir().expect("alias dir");
+    let a_file = alias_dir.path().join("a.txt");
+    fs::write(&a_file, "one\ntwo\n").expect("write a.txt");
+
+    let spec = json!([
+        { "file": "a.txt", "old": "one", "new": "ONE" },
+        { "file": "./a.txt", "old": "two", "new": "TWO" }
+    ]);
+    let mut child = StdCommand::new(epsilon_bin())
+        .current_dir(alias_dir.path())
+        .args(["patch", "--stdin", "--json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn patch --stdin aliased");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(spec.to_string().as_bytes())
+        .expect("write aliased spec");
+    let alias_out = child.wait_with_output().expect("wait aliased patch");
+    assert!(
+        alias_out.status.success(),
+        "aliased batch patch failed: {}",
+        String::from_utf8_lossy(&alias_out.stderr)
+    );
+    assert_eq!(fs::read_to_string(&a_file).unwrap(), "ONE\nTWO\n");
+    let alias_json: Value = serde_json::from_slice(&alias_out.stdout).expect("parse alias json");
+    let patched = alias_json["patched"].as_array().expect("patched array");
+    assert_eq!(patched.len(), 1);
+    assert_eq!(patched[0]["replacements"], json!(2));
 }
 
 #[tokio::test]

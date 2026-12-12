@@ -536,49 +536,68 @@ pub struct PatchArgs {
 pub async fn run_cli(cli: Cli) -> CliResult<()> {
     let endpoints = DaemonEndpoints::resolve(cli.home.as_deref(), cli.sock.as_deref());
     let autostart = !cli.no_autostart;
+    let ssh_host = cli.ssh.as_deref();
+    let is_remote = ssh_host.is_some();
 
     match cli.command {
-        None => {
-            run_tui_command(
-                cli.ssh.as_deref(),
-                &endpoints,
-                autostart,
-                TuiArgs::default(),
-            )
-            .await
+        None => run_tui_command(ssh_host, &endpoints, autostart, TuiArgs::default()).await,
+        Some(Commands::Tui(args)) => run_tui_command(ssh_host, &endpoints, autostart, args).await,
+        Some(Commands::Daemon(args)) => {
+            reject_ssh_for_local_command(ssh_host, "daemon")?;
+            run_daemon_command(&endpoints, args).await
         }
-        Some(Commands::Tui(args)) => {
-            run_tui_command(cli.ssh.as_deref(), &endpoints, autostart, args).await
+        Some(Commands::Attach(args)) => {
+            reject_ssh_for_local_command(ssh_host, "attach")?;
+            run_attach_command(&endpoints, args).await
         }
-        Some(Commands::Daemon(args)) => run_daemon_command(&endpoints, args).await,
-        Some(Commands::Attach(args)) => run_attach_command(&endpoints, args).await,
-        Some(Commands::Ssh(args)) => run_ssh_tui_command(args).await,
+        Some(Commands::Ssh(args)) => {
+            reject_ssh_for_local_command(ssh_host, "ssh")?;
+            run_ssh_tui_command(args).await
+        }
         Some(Commands::Run(args)) => {
-            let conn = connect_rpc(cli.ssh.as_deref(), &endpoints, autostart).await?;
-            run_prompt_command(conn.client(), args).await
+            let conn = connect_rpc(ssh_host, &endpoints, autostart).await?;
+            run_prompt_command(conn.client(), is_remote, args).await
         }
         Some(Commands::Swarm(args)) => {
-            let conn = connect_rpc(cli.ssh.as_deref(), &endpoints, autostart).await?;
-            run_swarm_command(conn.client(), args).await
+            if is_remote && matches!(args.command, SwarmCommands::Create { repo: None, .. }) {
+                return Err(CliError::Usage(
+                    "`epsilon --ssh <host> swarm create` requires an explicit remote `--repo <path>`"
+                        .to_owned(),
+                ));
+            }
+            let conn = connect_rpc(ssh_host, &endpoints, autostart).await?;
+            run_swarm_command(conn.client(), is_remote, args).await
         }
         Some(Commands::Board(args)) => {
-            let conn = connect_rpc(cli.ssh.as_deref(), &endpoints, autostart).await?;
+            let conn = connect_rpc(ssh_host, &endpoints, autostart).await?;
             run_board_command(conn.client(), args).await
         }
         Some(Commands::Task(args)) => {
-            let conn = connect_rpc(cli.ssh.as_deref(), &endpoints, autostart).await?;
+            let conn = connect_rpc(ssh_host, &endpoints, autostart).await?;
             run_task_command(conn.client(), args).await
         }
         Some(Commands::Schedule(args)) => {
-            let conn = connect_rpc(cli.ssh.as_deref(), &endpoints, autostart).await?;
+            let conn = connect_rpc(ssh_host, &endpoints, autostart).await?;
             run_schedule_command(conn.client(), args).await
         }
         Some(Commands::Mcp(args)) => {
-            let conn = connect_rpc(cli.ssh.as_deref(), &endpoints, autostart).await?;
-            run_mcp_command(conn.client(), args).await
+            let conn = connect_rpc(ssh_host, &endpoints, autostart).await?;
+            run_mcp_command(conn.client(), is_remote, args).await
         }
-        Some(Commands::Patch(args)) => run_patch_command(args),
+        Some(Commands::Patch(args)) => {
+            reject_ssh_for_local_command(ssh_host, "patch")?;
+            run_patch_command(args)
+        }
     }
+}
+
+fn reject_ssh_for_local_command(ssh_host: Option<&str>, subcommand: &str) -> CliResult<()> {
+    if ssh_host.is_some() {
+        return Err(CliError::Usage(format!(
+            "`--ssh` cannot be combined with local-only subcommand `{subcommand}`"
+        )));
+    }
+    Ok(())
 }
 
 async fn connect_rpc(
@@ -819,7 +838,7 @@ async fn create_session_via_transport<T: TuiTransport>(
 // Headless `epsilon run`
 // -----------------------------------------------------------------------------
 
-async fn run_prompt_command(client: &RpcClient, args: RunArgs) -> CliResult<()> {
+async fn run_prompt_command(client: &RpcClient, is_remote: bool, args: RunArgs) -> CliResult<()> {
     if args.prompt.trim().is_empty() {
         return Err(CliError::Usage("prompt must not be empty".to_owned()));
     }
@@ -830,7 +849,25 @@ async fn run_prompt_command(client: &RpcClient, args: RunArgs) -> CliResult<()> 
     {
         Some(sid) => SessionId::from(sid),
         None => {
-            let cwd = resolve_local_workspace(args.cwd.as_deref())?;
+            let cwd = if is_remote {
+                match args.cwd.as_deref() {
+                    Some(path) => path.to_string_lossy().into_owned(),
+                    None => {
+                        let info = client.call("daemon.info", json!({})).await?;
+                        info.get("home_dir")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| {
+                                CliError::Usage(
+                                    "remote daemon.info missing 'home_dir'; pass explicit `--cwd <remote-path>`"
+                                        .to_owned(),
+                                )
+                            })?
+                            .to_owned()
+                    }
+                }
+            } else {
+                resolve_local_workspace(args.cwd.as_deref())?
+            };
             let mut create_params = json!({ "workspace_path": cwd });
             if let Some(model) = args.model.as_deref()
                 && let Some(obj) = create_params.as_object_mut()
@@ -931,7 +968,7 @@ fn render_run_event(
 // Swarm commands
 // -----------------------------------------------------------------------------
 
-async fn run_swarm_command(client: &RpcClient, args: SwarmArgs) -> CliResult<()> {
+async fn run_swarm_command(client: &RpcClient, is_remote: bool, args: SwarmArgs) -> CliResult<()> {
     let json_out = args.json;
     match args.command {
         SwarmCommands::Create {
@@ -941,7 +978,17 @@ async fn run_swarm_command(client: &RpcClient, args: SwarmArgs) -> CliResult<()>
             model,
             stall_timeout_ms,
         } => {
-            let base_repo_path = resolve_local_workspace(repo.as_deref())?;
+            let base_repo_path = if is_remote {
+                let remote_repo = repo.as_deref().ok_or_else(|| {
+                    CliError::Usage(
+                        "`epsilon --ssh <host> swarm create` requires an explicit remote `--repo <path>`"
+                            .to_owned(),
+                    )
+                })?;
+                remote_repo.to_string_lossy().into_owned()
+            } else {
+                resolve_local_workspace(repo.as_deref())?
+            };
             let mut params = json!({
                 "title": title,
                 "base_repo_path": base_repo_path,
@@ -1511,17 +1558,8 @@ pub fn parse_duration_ms(raw: &str) -> CliResult<u64> {
 // MCP commands
 // -----------------------------------------------------------------------------
 
-async fn run_mcp_command(client: &RpcClient, args: McpArgs) -> CliResult<()> {
-    let workspace_path = args
-        .cwd
-        .as_deref()
-        .map(|p| resolve_local_workspace(Some(p)))
-        .transpose()?
-        .or_else(|| {
-            std::env::current_dir()
-                .ok()
-                .map(|p| p.to_string_lossy().into_owned())
-        });
+async fn run_mcp_command(client: &RpcClient, is_remote: bool, args: McpArgs) -> CliResult<()> {
+    let workspace_path = resolve_mcp_workspace_path(is_remote, args.cwd.as_deref())?;
 
     match args.command {
         McpCommands::Servers { json: json_out } => {
@@ -1733,6 +1771,20 @@ fn resolve_local_workspace(path: Option<&Path>) -> CliResult<String> {
     Ok(resolved.to_string_lossy().into_owned())
 }
 
+fn resolve_mcp_workspace_path(is_remote: bool, cwd: Option<&Path>) -> CliResult<Option<String>> {
+    if is_remote {
+        return Ok(cwd.map(|p| p.to_string_lossy().into_owned()));
+    }
+    Ok(cwd
+        .map(|p| resolve_local_workspace(Some(p)))
+        .transpose()?
+        .or_else(|| {
+            std::env::current_dir()
+                .ok()
+                .map(|p| p.to_string_lossy().into_owned())
+        }))
+}
+
 fn resolve_swarm_id(cli_swarm: Option<String>) -> CliResult<SwarmId> {
     cli_swarm
         .or_else(|| non_empty_env_string(ENV_EPSILON_SWARM))
@@ -1822,5 +1874,15 @@ mod tests {
                 "expected duration '{bad}' to fail closed"
             );
         }
+    }
+
+    #[test]
+    fn remote_mcp_workspace_omits_local_cwd_and_preserves_explicit_remote_path() {
+        assert_eq!(resolve_mcp_workspace_path(true, None).unwrap(), None);
+        assert_eq!(
+            resolve_mcp_workspace_path(true, Some(Path::new("rel/remote/dir"))).unwrap(),
+            Some("rel/remote/dir".to_owned())
+        );
+        assert!(resolve_mcp_workspace_path(false, None).unwrap().is_some());
     }
 }

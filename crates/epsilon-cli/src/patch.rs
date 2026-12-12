@@ -135,7 +135,9 @@ pub fn apply_edits(edits: &[FileEdit]) -> PatchResult<Vec<PatchedFileReport>> {
         ));
     }
 
-    // Group edits per target file in deterministic order while preserving sequence within each file.
+    // Resolve every target path via `fs::canonicalize` fail-closed before grouping so symlinks
+    // are preserved (writes hit the canonical target in its own parent directory) and aliased
+    // paths (e.g. `a.txt` + `./a.txt` or symlink + target) coalesce sequentially onto one buffer.
     let mut per_file: BTreeMap<PathBuf, Vec<&FileEdit>> = BTreeMap::new();
     for edit in edits {
         if edit.file.as_os_str().is_empty() {
@@ -149,7 +151,11 @@ pub fn apply_edits(edits: &[FileEdit]) -> PatchResult<Vec<PatchedFileReport>> {
                 edit.file.display()
             )));
         }
-        per_file.entry(edit.file.clone()).or_default().push(edit);
+        let canonical = fs::canonicalize(&edit.file).map_err(|source| PatchError::Io {
+            path: edit.file.clone(),
+            source,
+        })?;
+        per_file.entry(canonical).or_default().push(edit);
     }
 
     // Phase 1: load and apply every edit in memory (fail closed before touching disk).
@@ -322,5 +328,79 @@ mod tests {
 
         let bad = JsonPatchSpec::parse_json(r#"{"file":"a.rs","old":"a","new":"b","extra":1}"#);
         assert!(bad.is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_edits_preserves_symlinks_and_updates_target_atomically() {
+        use std::os::unix::fs::symlink;
+
+        let target_dir = tempfile::tempdir().expect("target dir");
+        let link_dir = tempfile::tempdir().expect("link dir");
+        let real_file = target_dir.path().join("real.txt");
+        let link_file = link_dir.path().join("link.txt");
+
+        fs::write(&real_file, "hello world\n").expect("write target");
+        symlink(&real_file, &link_file).expect("create symlink");
+
+        let report = apply_single_edit(&FileEdit {
+            file: link_file.clone(),
+            old: "world".to_owned(),
+            new: "epsilon".to_owned(),
+            replace_all: false,
+        })
+        .expect("edit through symlink");
+
+        assert_eq!(report.replacements, 1);
+        assert_eq!(report.file, fs::canonicalize(&real_file).unwrap());
+        assert!(
+            fs::symlink_metadata(&link_file)
+                .expect("symlink metadata")
+                .file_type()
+                .is_symlink(),
+            "symlink must be preserved, not replaced with a regular file"
+        );
+        assert_eq!(fs::read_to_string(&real_file).unwrap(), "hello epsilon\n");
+        assert_eq!(fs::read_to_string(&link_file).unwrap(), "hello epsilon\n");
+
+        // Broken symlink must fail closed.
+        let broken_link = link_dir.path().join("broken.txt");
+        symlink(target_dir.path().join("does-not-exist.txt"), &broken_link)
+            .expect("create broken symlink");
+        let broken_res = apply_single_edit(&FileEdit {
+            file: broken_link,
+            old: "a".to_owned(),
+            new: "b".to_owned(),
+            replace_all: false,
+        });
+        assert!(matches!(broken_res, Err(PatchError::Io { .. })));
+    }
+
+    #[test]
+    fn apply_edits_coalesces_aliased_paths_sequentially() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let direct = dir.path().join("a.txt");
+        let aliased = dir.path().join(".").join("a.txt");
+        fs::write(&direct, "first\nsecond\n").expect("write a.txt");
+
+        let reports = apply_edits(&[
+            FileEdit {
+                file: direct.clone(),
+                old: "first".to_owned(),
+                new: "FIRST".to_owned(),
+                replace_all: false,
+            },
+            FileEdit {
+                file: aliased,
+                old: "second".to_owned(),
+                new: "SECOND".to_owned(),
+                replace_all: false,
+            },
+        ])
+        .expect("coalesced aliased edits");
+
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].replacements, 2);
+        assert_eq!(fs::read_to_string(&direct).unwrap(), "FIRST\nSECOND\n");
     }
 }

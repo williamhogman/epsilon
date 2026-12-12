@@ -100,6 +100,35 @@ pub fn validate_ssh_host(host: &str) -> SshResult<()> {
             });
         }
     }
+    let at_count = host.bytes().filter(|&b| b == b'@').count();
+    if at_count > 1 {
+        return Err(SshError::InvalidHost {
+            host: host.to_owned(),
+            reason: "host must contain at most one '@' separator".to_owned(),
+        });
+    }
+    if let Some((user, hostname)) = host.split_once('@') {
+        if user.is_empty() {
+            return Err(SshError::InvalidHost {
+                host: host.to_owned(),
+                reason: "SSH username before '@' must not be empty".to_owned(),
+            });
+        }
+        if hostname.is_empty() {
+            return Err(SshError::InvalidHost {
+                host: host.to_owned(),
+                reason: "SSH hostname after '@' must not be empty".to_owned(),
+            });
+        }
+        if hostname.starts_with('-') {
+            return Err(SshError::InvalidHost {
+                host: host.to_owned(),
+                reason:
+                    "SSH hostname after '@' must not start with '-' (option injection rejected)"
+                        .to_owned(),
+            });
+        }
+    }
     Ok(())
 }
 
@@ -911,6 +940,12 @@ mod tests {
             "-oProxyCommand=id",
             "--version",
             "-T",
+            "user@-host",
+            "@host",
+            "user@",
+            "a@b@c",
+            "@",
+            "-user@host",
             "host with spaces",
             "host\nid",
             "host\0null",
