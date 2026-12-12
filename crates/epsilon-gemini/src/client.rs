@@ -16,7 +16,7 @@ use serde::de::DeserializeOwned;
 use tracing::{debug, warn};
 use url::Url;
 
-use crate::auth::{GeminiAuth, QUOTA_PROJECT_HEADER, redact_secret};
+use crate::auth::{GeminiAuth, QUOTA_PROJECT_HEADER, redact_secret, redact_secrets};
 use crate::sse::{SseFrame, SseParser};
 use crate::wire::{
     GenerateContentRequest, StreamChunkConverter, WireApiErrorEnvelope, collect_request_call_ids,
@@ -182,8 +182,31 @@ impl GeminiClient {
         body: Option<Bytes>,
         allow_transient_retries: bool,
     ) -> CoreResult<(reqwest::Response, String)> {
+        self.execute_rest_request_with_redactions(
+            method,
+            url,
+            extra_headers,
+            body,
+            allow_transient_retries,
+            &[],
+        )
+        .await
+    }
+
+    /// Execute a Gemini REST HTTP request while also redacting caller-supplied `extra_secrets`
+    /// (such as query tokens carried by resumable upload URLs) from all error messages and logs.
+    pub(crate) async fn execute_rest_request_with_redactions(
+        &self,
+        method: Method,
+        url: Url,
+        extra_headers: &[(&str, String)],
+        body: Option<Bytes>,
+        allow_transient_retries: bool,
+        extra_secrets: &[String],
+    ) -> CoreResult<(reqwest::Response, String)> {
         let mut attempt = 0usize;
         let mut auth_refreshed = false;
+        let log_url = sanitize_url_for_log(&url);
 
         loop {
             let auth_header = self.auth.resolve_header().await?;
@@ -191,7 +214,7 @@ impl GeminiClient {
                 attempt,
                 auth_refreshed,
                 method = %method,
-                url = %url,
+                url = %log_url,
                 "sending Gemini REST request"
             );
 
@@ -214,7 +237,11 @@ impl GeminiClient {
                 Err(err) => {
                     let retryable =
                         allow_transient_retries && (err.is_connect() || err.is_timeout());
-                    let safe_err = redact_secret(&err.to_string(), &auth_header.secret_to_redact);
+                    let safe_err = redact_secrets(
+                        &err.without_url().to_string(),
+                        &auth_header.secret_to_redact,
+                        extra_secrets,
+                    );
                     if retryable && attempt < self.retry_policy.max_retries {
                         let delay = self.retry_policy.delay_for_attempt(attempt, None);
                         warn!(
@@ -247,7 +274,8 @@ impl GeminiClient {
                 .and_then(|v| v.to_str().ok())
                 .and_then(parse_retry_after);
             let error_summary =
-                read_sanitized_error_body(response, &auth_header.secret_to_redact).await;
+                read_sanitized_error_body(response, &auth_header.secret_to_redact, extra_secrets)
+                    .await;
 
             if status == StatusCode::UNAUTHORIZED
                 && !auth_refreshed
@@ -292,17 +320,26 @@ impl GeminiClient {
     }
 }
 
-pub(crate) async fn read_bounded_bytes(
+/// Return a URL string with query parameters and fragments stripped so query tokens never hit logs.
+fn sanitize_url_for_log(url: &Url) -> String {
+    let mut safe = url.clone();
+    safe.set_query(None);
+    safe.set_fragment(None);
+    safe.to_string()
+}
+
+pub(crate) async fn read_bounded_bytes_with_redactions(
     response: reqwest::Response,
     max_bytes: usize,
     secret: &str,
+    extra_secrets: &[String],
     context: &str,
 ) -> CoreResult<Vec<u8>> {
     let mut collected = Vec::new();
     let mut body = response.bytes_stream();
     while let Some(chunk_res) = body.next().await {
         let chunk = chunk_res.map_err(|err| {
-            let safe = redact_secret(&err.to_string(), secret);
+            let safe = redact_secrets(&err.without_url().to_string(), secret, extra_secrets);
             CoreError::Model(format!("failed reading {context} response body: {safe}"))
         })?;
         if collected.len().saturating_add(chunk.len()) > max_bytes {
@@ -320,9 +357,25 @@ pub(crate) async fn read_json_response<T: DeserializeOwned>(
     secret: &str,
     context: &str,
 ) -> CoreResult<T> {
-    let bytes = read_bounded_bytes(response, MAX_JSON_RESPONSE_BYTES, secret, context).await?;
+    read_json_response_with_redactions(response, secret, &[], context).await
+}
+
+pub(crate) async fn read_json_response_with_redactions<T: DeserializeOwned>(
+    response: reqwest::Response,
+    secret: &str,
+    extra_secrets: &[String],
+    context: &str,
+) -> CoreResult<T> {
+    let bytes = read_bounded_bytes_with_redactions(
+        response,
+        MAX_JSON_RESPONSE_BYTES,
+        secret,
+        extra_secrets,
+        context,
+    )
+    .await?;
     serde_json::from_slice(&bytes).map_err(|err| {
-        let safe = redact_secret(&err.to_string(), secret);
+        let safe = redact_secrets(&err.to_string(), secret, extra_secrets);
         CoreError::Model(format!("failed to parse {context} JSON response: {safe}"))
     })
 }
@@ -366,13 +419,14 @@ impl ModelClient for GeminiClient {
 
         let mut attempt = 0usize;
         let mut auth_refreshed = false;
+        let log_endpoint = sanitize_url_for_log(&endpoint);
         loop {
             let auth_header = self.auth.resolve_header().await?;
             debug!(
                 attempt,
                 auth_refreshed,
                 model = %req.model.model,
-                endpoint = %endpoint,
+                endpoint = %log_endpoint,
                 "sending Gemini streamGenerateContent request"
             );
 
@@ -390,7 +444,10 @@ impl ModelClient for GeminiClient {
                 Ok(resp) => resp,
                 Err(err) => {
                     let retryable = err.is_connect() || err.is_timeout();
-                    let safe_err = redact_secret(&err.to_string(), &auth_header.secret_to_redact);
+                    let safe_err = redact_secret(
+                        &err.without_url().to_string(),
+                        &auth_header.secret_to_redact,
+                    );
                     if retryable && attempt < self.retry_policy.max_retries {
                         let delay = self.retry_policy.delay_for_attempt(attempt, None);
                         warn!(
@@ -426,7 +483,7 @@ impl ModelClient for GeminiClient {
                 .and_then(|v| v.to_str().ok())
                 .and_then(parse_retry_after);
             let error_summary =
-                read_sanitized_error_body(response, &auth_header.secret_to_redact).await;
+                read_sanitized_error_body(response, &auth_header.secret_to_redact, &[]).await;
 
             if status == StatusCode::UNAUTHORIZED
                 && !auth_refreshed
@@ -467,7 +524,11 @@ impl ModelClient for GeminiClient {
     }
 }
 
-async fn read_sanitized_error_body(response: reqwest::Response, secret: &str) -> String {
+async fn read_sanitized_error_body(
+    response: reqwest::Response,
+    secret: &str,
+    extra_secrets: &[String],
+) -> String {
     let mut collected = Vec::new();
     let mut body = response.bytes_stream();
     while let Some(chunk_res) = body.next().await {
@@ -495,7 +556,7 @@ async fn read_sanitized_error_body(response: reqwest::Response, secret: &str) ->
                 trimmed.to_owned()
             }
         });
-    redact_secret(&summary, secret)
+    redact_secrets(&summary, secret, extra_secrets)
 }
 
 fn classify_http_error(status: StatusCode, summary: &str) -> String {
@@ -584,7 +645,8 @@ fn build_event_stream(
                 },
                 Some(Err(err)) => {
                     state.finished = true;
-                    let safe = redact_secret(&err.to_string(), &state.secret_to_redact);
+                    let safe =
+                        redact_secret(&err.without_url().to_string(), &state.secret_to_redact);
                     return Some((
                         Err(CoreError::Model(format!("Gemini SSE stream error: {safe}"))),
                         state,
@@ -606,4 +668,24 @@ fn build_event_stream(
             }
         }
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_url_for_log_strips_query_and_fragment() {
+        let url = Url::parse(
+            "https://generativelanguage.googleapis.com/upload/v1beta/files?upload_id=SECRET_UPLOAD_TOKEN&key=SECRET#frag",
+        )
+        .expect("parse url");
+        let safe = sanitize_url_for_log(&url);
+        assert_eq!(
+            safe,
+            "https://generativelanguage.googleapis.com/upload/v1beta/files"
+        );
+        assert!(!safe.contains("SECRET_UPLOAD_TOKEN"));
+        assert!(!safe.contains("frag"));
+    }
 }

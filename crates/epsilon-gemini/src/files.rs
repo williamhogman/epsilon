@@ -7,8 +7,10 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use url::Url;
 
-use crate::auth::redact_secret;
-use crate::client::{GeminiClient, append_pagination_query, read_json_response};
+use crate::auth::{redact_secret, redact_secrets};
+use crate::client::{
+    GeminiClient, append_pagination_query, read_json_response, read_json_response_with_redactions,
+};
 use crate::wire::WireApiError;
 
 /// Processing lifecycle state of a Gemini File API resource (`[D29]`).
@@ -153,6 +155,7 @@ impl GeminiClient {
             })?;
 
         let upload_url = validate_resumable_upload_url(raw_upload_url, &start_url, &secret)?;
+        let extra_secrets = extract_url_query_secrets(&upload_url);
 
         let finalize_headers = [
             ("content-type", trimmed_mime.to_owned()),
@@ -161,23 +164,25 @@ impl GeminiClient {
         ];
 
         let (finalize_response, finalize_secret) = self
-            .execute_rest_request(
+            .execute_rest_request_with_redactions(
                 Method::POST,
                 upload_url,
                 &finalize_headers,
                 Some(Bytes::from(bytes)),
                 false,
+                &extra_secrets,
             )
             .await?;
 
-        let raw_value: Value = read_json_response(
+        let raw_value: Value = read_json_response_with_redactions(
             finalize_response,
             &finalize_secret,
+            &extra_secrets,
             "Gemini File API upload finalize",
         )
         .await?;
 
-        parse_upload_finalize_response(raw_value, &finalize_secret)
+        parse_upload_finalize_response(raw_value, &finalize_secret, &extra_secrets)
     }
 
     /// Retrieve metadata for an uploaded Gemini File API resource (`GET /v1beta/{name}`, `[D29]`).
@@ -258,6 +263,11 @@ fn validate_resumable_upload_url(raw: &str, start_url: &Url, secret: &str) -> Co
             "Gemini File API 'x-goog-upload-url' must not contain userinfo credentials".to_owned(),
         ));
     }
+    if parsed.fragment().is_some() {
+        return Err(CoreError::Model(
+            "Gemini File API 'x-goog-upload-url' must not contain a URL fragment".to_owned(),
+        ));
+    }
     if parsed.scheme() != start_url.scheme()
         || parsed.host_str() != start_url.host_str()
         || parsed.port_or_known_default() != start_url.port_or_known_default()
@@ -267,10 +277,71 @@ fn validate_resumable_upload_url(raw: &str, start_url: &Url, secret: &str) -> Co
                 .to_owned(),
         ));
     }
+    let start_path = start_url.path().trim_end_matches('/');
+    let upload_path = parsed.path();
+    let path_allowed = if start_path.is_empty() {
+        upload_path == "/"
+    } else {
+        upload_path == start_path
+            || upload_path
+                .strip_prefix(start_path)
+                .is_some_and(|rest| rest.starts_with('/'))
+    };
+    let has_encoded_traversal = upload_path.split('/').any(|seg| {
+        let lower = seg.to_ascii_lowercase();
+        matches!(
+            lower.as_str(),
+            "." | ".." | "%2e" | "%2e%2e" | ".%2e" | "%2e."
+        ) || lower.contains("%2f")
+            || lower.contains("%5c")
+    });
+    if !path_allowed || has_encoded_traversal {
+        return Err(CoreError::Model(
+            "Gemini File API 'x-goog-upload-url' path must match or stay under the upload endpoint path"
+                .to_owned(),
+        ));
+    }
     Ok(parsed)
 }
 
-fn parse_upload_finalize_response(value: Value, secret: &str) -> CoreResult<GeminiFile> {
+/// Extract query string and query values (raw, decoded, and form-urlencoded variants) from a
+/// resumable upload URL so Step 2 error handling can never echo `upload_id` or `key` tokens.
+fn extract_url_query_secrets(url: &Url) -> Vec<String> {
+    let mut secrets = Vec::new();
+    if let Some(raw_query) = url.query() {
+        if !raw_query.is_empty() {
+            secrets.push(raw_query.to_owned());
+        }
+        for pair in raw_query.split('&') {
+            if !pair.is_empty() {
+                secrets.push(pair.to_owned());
+            }
+            if let Some((_k, raw_val)) = pair.split_once('=')
+                && !raw_val.is_empty()
+            {
+                secrets.push(raw_val.to_owned());
+            }
+        }
+    }
+    for (_key, value) in url.query_pairs() {
+        if !value.is_empty() {
+            secrets.push(value.as_ref().to_owned());
+            let encoded: String = url::form_urlencoded::byte_serialize(value.as_bytes()).collect();
+            if encoded != value.as_ref() && !encoded.is_empty() {
+                secrets.push(encoded);
+            }
+        }
+    }
+    secrets.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    secrets.dedup();
+    secrets
+}
+
+fn parse_upload_finalize_response(
+    value: Value,
+    secret: &str,
+    extra_secrets: &[String],
+) -> CoreResult<GeminiFile> {
     let Some(obj) = value.as_object() else {
         return Err(CoreError::Model(
             "Gemini File API upload finalize response must be a JSON object".to_owned(),
@@ -280,17 +351,19 @@ fn parse_upload_finalize_response(value: Value, secret: &str) -> CoreResult<Gemi
     let file = if obj.contains_key("file") {
         let envelope: UploadFileResponseEnvelope =
             serde_json::from_value(value).map_err(|err| {
-                CoreError::Model(redact_secret(
+                CoreError::Model(redact_secrets(
                     &format!("failed to parse Gemini File API upload envelope: {err}"),
                     secret,
+                    extra_secrets,
                 ))
             })?;
         envelope.file
     } else if obj.contains_key("name") {
         serde_json::from_value(value).map_err(|err| {
-            CoreError::Model(redact_secret(
+            CoreError::Model(redact_secrets(
                 &format!("failed to parse Gemini File API file object: {err}"),
                 secret,
+                extra_secrets,
             ))
         })?
     } else {
@@ -336,5 +409,68 @@ where
     match val {
         Some(n) => serializer.serialize_str(&n.to_string()),
         None => serializer.serialize_none(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_resumable_upload_url_constrains_path_and_rejects_fragments() {
+        let start = Url::parse("https://generativelanguage.googleapis.com/upload/v1beta/files")
+            .expect("start url");
+
+        // Exact upload path and '/'-delimited subpath succeed.
+        assert!(
+            validate_resumable_upload_url(
+                "https://generativelanguage.googleapis.com/upload/v1beta/files?upload_id=tok",
+                &start,
+                "secret",
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_resumable_upload_url(
+                "https://generativelanguage.googleapis.com/upload/v1beta/files/session-1?upload_id=tok",
+                &start,
+                "secret",
+            )
+            .is_ok()
+        );
+
+        // Same-origin non-upload paths, prefix confusion, traversal, and fragments fail closed.
+        for bad in [
+            "https://generativelanguage.googleapis.com/v1beta/cachedContents",
+            "https://generativelanguage.googleapis.com/upload/v1beta/files_evil?upload_id=tok",
+            "https://generativelanguage.googleapis.com/upload/v1beta/files/../../v1beta/cachedContents",
+            "https://generativelanguage.googleapis.com/upload/v1beta/files/%2e%2e/cachedContents",
+            "https://generativelanguage.googleapis.com/upload/v1beta/files?upload_id=tok#frag",
+            "https://generativelanguage.googleapis.com/upload/v1beta/files#",
+        ] {
+            assert!(
+                validate_resumable_upload_url(bad, &start, "secret").is_err(),
+                "should reject invalid upload url '{bad}'"
+            );
+        }
+    }
+
+    #[test]
+    fn extract_url_query_secrets_captures_raw_decoded_and_encoded_tokens() {
+        let url = Url::parse(
+            "http://127.0.0.1:8080/upload/v1beta/files?upload_id=SECRET_TOKEN%2F1&key=K%20VAL",
+        )
+        .expect("parse url");
+        let secrets = extract_url_query_secrets(&url);
+        assert!(
+            secrets
+                .iter()
+                .any(|s| s == "upload_id=SECRET_TOKEN%2F1&key=K%20VAL")
+        );
+        assert!(secrets.iter().any(|s| s == "SECRET_TOKEN%2F1"));
+        assert!(secrets.iter().any(|s| s == "SECRET_TOKEN/1"));
+        assert!(secrets.iter().any(|s| s == "K%20VAL"));
+        assert!(secrets.iter().any(|s| s == "K VAL"));
+        assert!(secrets.iter().any(|s| s == "K+VAL"));
     }
 }

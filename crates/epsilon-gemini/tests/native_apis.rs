@@ -494,14 +494,21 @@ async fn cached_content_validation_fails_closed() {
         );
     }
 
-    // Malformed / traversal resource names on Vertex AI.
+    // Malformed, traversal, cross-location, and cross-project resource names on Vertex AI.
     for bad in [
         "",
         "cachedContents/1",
         "projects/../locations/us-central1/cachedContents/1",
-        "projects/p/locations/l/cachedContents/..",
-        "projects/p/locations/l/cachedContents/1/extra",
-        "projects/p/locations/l/models/1",
+        "projects/proj/locations/us-central1/cachedContents/..",
+        "projects/proj/locations/us-central1/cachedContents/1/extra",
+        "projects/proj/locations/us-central1/models/1",
+        // Cross-location (same string project or numeric project number).
+        "projects/proj/locations/europe-west4/cachedContents/1",
+        "projects/proj/locations/global/cachedContents/1",
+        "projects/123456789012/locations/europe-west4/cachedContents/1",
+        // Mismatched string project ID.
+        "projects/other-proj/locations/us-central1/cachedContents/1",
+        "projects/12345abc/locations/us-central1/cachedContents/1",
     ] {
         assert!(
             vertex.get_cached_content(bad).await.is_err(),
@@ -511,7 +518,60 @@ async fn cached_content_validation_fails_closed() {
             vertex.update_cached_content_ttl(bad, "60s").await.is_err(),
             "Vertex AI patch should reject '{bad}'"
         );
+        assert!(
+            vertex.delete_cached_content(bad).await.is_err(),
+            "Vertex AI delete should reject '{bad}'"
+        );
     }
+
+    // Configured numeric project ID must reject mismatched numeric project numbers and string project IDs.
+    let vertex_numeric = GeminiClient::new(GeminiAuth::vertex_ai(
+        "123456789012",
+        "us-central1",
+        Arc::new(StaticTokenProvider::new("tok")),
+    ))
+    .expect("numeric vertex client")
+    .with_base_url_override("http://127.0.0.1:1");
+    for bad_numeric in [
+        "projects/999999999999/locations/us-central1/cachedContents/1",
+        "projects/proj/locations/us-central1/cachedContents/1",
+        "projects/123456789012/locations/global/cachedContents/1",
+    ] {
+        assert!(
+            vertex_numeric
+                .get_cached_content(bad_numeric)
+                .await
+                .is_err(),
+            "numeric Vertex AI client should reject '{bad_numeric}'"
+        );
+    }
+
+    // Real GCP Vertex AI returns a numeric project number even when configured with a string project ID.
+    let canonical_numeric_name = "projects/123456789012/locations/us-central1/cachedContents/c-num";
+    let (base_url, hits, server_task) = spawn_mock_server(vec![MockHttpResponse::json(
+        "200 OK",
+        json!({"name": canonical_numeric_name}).to_string(),
+    )])
+    .await;
+    let vertex_string_proj = GeminiClient::new(GeminiAuth::vertex_ai(
+        "proj",
+        "us-central1",
+        Arc::new(StaticTokenProvider::new("tok")),
+    ))
+    .expect("vertex string client")
+    .with_base_url_override(base_url)
+    .with_retry_policy(RetryPolicy::no_retries());
+    let fetched = vertex_string_proj
+        .get_cached_content(canonical_numeric_name)
+        .await
+        .expect("numeric GCP project number with matching location should succeed");
+    assert_eq!(fetched.name, canonical_numeric_name);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    let captured = server_task.await.expect("server join");
+    assert_eq!(
+        captured[0].request_line,
+        format!("GET /v1beta1/{canonical_numeric_name} HTTP/1.1")
+    );
 
     // Invalid CreateCachedContentRequest fields.
     assert!(
@@ -813,6 +873,38 @@ async fn file_api_upload_url_and_input_validation_fails_closed() {
     assert_eq!(hits.load(Ordering::SeqCst), 1);
     let _ = server_task.await.expect("server join");
 
+    // 3b. Same-origin non-upload paths and prefix-confusion paths fail closed without issuing Step 2.
+    for (suffix, expected_substr) in [
+        ("/v1beta/cachedContents", "path"),
+        ("/upload/v1beta/files_evil?upload_id=tok", "path"),
+        ("/upload/v1beta/files?upload_id=tok#frag", "fragment"),
+    ] {
+        let (base_url, hits, server_task) = spawn_mock_server_with_addr(|base| {
+            vec![
+                MockHttpResponse::json("200 OK", "")
+                    .with_header("x-goog-upload-url", format!("{base}{suffix}")),
+            ]
+        })
+        .await;
+        let client = GeminiClient::new(GeminiAuth::api_key_with_base_url("k", base_url))
+            .expect("client")
+            .with_retry_policy(RetryPolicy::no_retries());
+        let err = client
+            .upload_file("text/plain", None, b"abc".to_vec())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, CoreError::Model(ref msg) if msg.contains(expected_substr)),
+            "expected error containing '{expected_substr}' for suffix '{suffix}', got: {err}"
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "Step 2 must never be issued for rejected x-goog-upload-url suffix '{suffix}'"
+        );
+        let _ = server_task.await.expect("server join");
+    }
+
     // 4. Invalid file names and MIME types fail closed locally.
     let local_client =
         GeminiClient::new(GeminiAuth::api_key_with_base_url("k", "http://127.0.0.1:1"))
@@ -829,6 +921,155 @@ async fn file_api_upload_url_and_input_validation_fails_closed() {
                 .is_err()
         );
     }
+}
+
+#[tokio::test]
+async fn file_api_step2_redacts_upload_url_query_secrets() {
+    let upload_token = "SECRET_UPLOAD_TOKEN";
+    let query_key = "SECRET_QUERY_KEY";
+    let api_key = "AIzaUploadPrimaryKey";
+
+    // 1. Step 2 HTTP error body echoing x-goog-upload-url and standalone query tokens must redact them.
+    let (base_url, hits, server_task) = spawn_mock_server_with_addr(|base| {
+        let upload_url =
+            format!("{base}/upload/v1beta/files?upload_id={upload_token}&key={query_key}");
+        vec![
+            MockHttpResponse::json("200 OK", "").with_header("x-goog-upload-url", &upload_url),
+            MockHttpResponse::json(
+                "500 Internal Server Error",
+                json!({
+                    "error": {
+                        "code": 500,
+                        "status": "INTERNAL",
+                        "message": format!(
+                            "upload failed for {upload_url} (token {upload_token}, key {query_key})"
+                        )
+                    }
+                })
+                .to_string(),
+            ),
+        ]
+    })
+    .await;
+    let client = GeminiClient::new(GeminiAuth::api_key_with_base_url(api_key, base_url))
+        .expect("client")
+        .with_retry_policy(RetryPolicy::no_retries());
+    let http_err = client
+        .upload_file("text/plain", None, b"payload".to_vec())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    assert!(
+        !http_err.contains(upload_token),
+        "Step 2 HTTP error leaked upload_id token: {http_err}"
+    );
+    assert!(
+        !http_err.contains(query_key),
+        "Step 2 HTTP error leaked key query token: {http_err}"
+    );
+    assert!(
+        !http_err.contains(api_key),
+        "Step 2 HTTP error leaked API key: {http_err}"
+    );
+    assert!(
+        http_err.contains("[REDACTED]"),
+        "Step 2 HTTP error should include [REDACTED] marker: {http_err}"
+    );
+    let _ = server_task.await.expect("server join");
+
+    // 2. Step 2 transport error (premature socket close before response headers) must not leak
+    //    `?upload_id=SECRET_UPLOAD_TOKEN` from reqwest::Error.
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    let base_url = format!("http://{addr}");
+    let upload_url = format!("{base_url}/upload/v1beta/files?upload_id={upload_token}");
+    let server_task = tokio::spawn(async move {
+        // Step 1: respond with x-goog-upload-url.
+        let (mut sock1, _) = listener.accept().await.expect("accept step 1");
+        let _ = read_http_request(&mut sock1).await;
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nX-Goog-Upload-URL: {upload_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        sock1
+            .write_all(head.as_bytes())
+            .await
+            .expect("write step 1");
+        let _ = sock1.shutdown().await;
+
+        // Step 2: accept and immediately drop socket without writing HTTP headers.
+        let (mut sock2, _) = listener.accept().await.expect("accept step 2");
+        let _ = read_http_request(&mut sock2).await;
+        drop(sock2);
+    });
+
+    let client = GeminiClient::new(GeminiAuth::api_key_with_base_url(api_key, base_url))
+        .expect("client")
+        .with_retry_policy(RetryPolicy::no_retries());
+    let transport_err = client
+        .upload_file("text/plain", None, b"payload".to_vec())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        !transport_err.contains(upload_token),
+        "Step 2 transport error leaked upload_id token: {transport_err}"
+    );
+    assert!(
+        !transport_err.contains("upload_id="),
+        "Step 2 transport error leaked query string: {transport_err}"
+    );
+    server_task.await.expect("server join");
+
+    // 3. Step 2 mid-body read transport error (truncated response body in read_bounded_bytes)
+    //    must also not leak `?upload_id=SECRET_UPLOAD_TOKEN`.
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    let base_url = format!("http://{addr}");
+    let upload_url = format!("{base_url}/upload/v1beta/files?upload_id={upload_token}");
+    let server_task = tokio::spawn(async move {
+        let (mut sock1, _) = listener.accept().await.expect("accept step 1");
+        let _ = read_http_request(&mut sock1).await;
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nX-Goog-Upload-URL: {upload_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        sock1
+            .write_all(head.as_bytes())
+            .await
+            .expect("write step 1");
+        let _ = sock1.shutdown().await;
+
+        let (mut sock2, _) = listener.accept().await.expect("accept step 2");
+        let _ = read_http_request(&mut sock2).await;
+        let truncated = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n{\"file\":{";
+        sock2
+            .write_all(truncated.as_bytes())
+            .await
+            .expect("write truncated step 2");
+        drop(sock2);
+    });
+
+    let client = GeminiClient::new(GeminiAuth::api_key_with_base_url(api_key, base_url))
+        .expect("client")
+        .with_retry_policy(RetryPolicy::no_retries());
+    let body_err = client
+        .upload_file("text/plain", None, b"payload".to_vec())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        !body_err.contains(upload_token),
+        "Step 2 mid-body read error leaked upload_id token: {body_err}"
+    );
+    assert!(
+        !body_err.contains("upload_id="),
+        "Step 2 mid-body read error leaked query string: {body_err}"
+    );
+    server_task.await.expect("server join");
 }
 
 // ---------------------------------------------------------------------------
