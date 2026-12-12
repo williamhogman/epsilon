@@ -3,7 +3,7 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use async_trait::async_trait;
 use epsilon_core::{CoreError, CoreResult};
@@ -59,11 +59,25 @@ const DEFAULT_OAUTH2_REFRESH_SKEW: Duration = Duration::from_secs(60);
 /// Upper bound on bytes read from an OAuth2 token endpoint response.
 const MAX_OAUTH2_RESPONSE_BYTES: usize = 16 * 1024;
 
+/// Connect timeout for OAuth2 token exchange HTTP requests (proposed operational default).
+const OAUTH2_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Total request timeout for OAuth2 token exchange HTTP requests (proposed operational default).
+const OAUTH2_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Async provider of OAuth2 bearer access tokens for Vertex AI authentication (ADR 0009).
 #[async_trait]
 pub trait TokenProvider: Send + Sync + fmt::Debug {
     /// Return a fresh or cached OAuth2 bearer token (without the `Bearer ` prefix).
     async fn access_token(&self) -> CoreResult<String>;
+
+    /// Evict a cached bearer token that was rejected with HTTP `401 Unauthorized`.
+    ///
+    /// Returns `true` when the provider can supply a refreshed token on the next
+    /// `access_token()` call, or `false` for static/unrefreshable providers.
+    async fn invalidate_token(&self, _failed_token: &str) -> bool {
+        false
+    }
 }
 
 /// Static bearer token provider suitable for injected tokens and deterministic tests.
@@ -301,7 +315,23 @@ impl AdcAuthorizedUserCredentials {
 
 struct CachedAccessToken {
     access_token: String,
-    expires_at: Instant,
+    expires_at_mono: Instant,
+    expires_at_wall: SystemTime,
+}
+
+impl CachedAccessToken {
+    /// Returns `true` only if BOTH monotonic and wall-clock expiry remain beyond `refresh_skew`.
+    ///
+    /// Checking both clocks prevents serving expired tokens after OS sleep/suspend (where
+    /// monotonic clocks may pause) and after backward wall-clock jumps.
+    fn is_fresh(&self, now_mono: Instant, now_wall: SystemTime, refresh_skew: Duration) -> bool {
+        let mono_remaining = self.expires_at_mono.saturating_duration_since(now_mono);
+        let wall_remaining = self
+            .expires_at_wall
+            .duration_since(now_wall)
+            .unwrap_or(Duration::ZERO);
+        mono_remaining > refresh_skew && wall_remaining > refresh_skew
+    }
 }
 
 #[derive(Deserialize)]
@@ -374,6 +404,8 @@ impl AdcAuthorizedUserTokenProvider {
         let http = reqwest::Client::builder()
             .use_rustls_tls()
             .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(OAUTH2_CONNECT_TIMEOUT)
+            .timeout(OAUTH2_REQUEST_TIMEOUT)
             .build()
             .map_err(|err| {
                 CoreError::Model(format!("failed to initialize OAuth2 HTTP client: {err}"))
@@ -417,7 +449,8 @@ impl AdcAuthorizedUserTokenProvider {
         &self,
         prev_access_token: Option<&str>,
     ) -> CoreResult<CachedAccessToken> {
-        let fetch_started = Instant::now();
+        let fetch_started_mono = Instant::now();
+        let fetch_started_wall = SystemTime::now();
         let form_body = url::form_urlencoded::Serializer::new(String::new())
             .append_pair("client_id", self.credentials.client_id.trim())
             .append_pair("client_secret", self.credentials.client_secret.trim())
@@ -460,8 +493,8 @@ impl AdcAuthorizedUserTokenProvider {
             collected.extend_from_slice(&chunk[..take]);
         }
 
-        let raw = String::from_utf8_lossy(&collected);
         if !status.is_success() {
+            let raw = String::from_utf8_lossy(&collected);
             let parsed_err = serde_json::from_str::<OAuth2ErrorResponse>(&raw).ok();
             let mut extra_secrets = prev_secrets;
             if let Some(tok) = parsed_err
@@ -497,7 +530,12 @@ impl AdcAuthorizedUserTokenProvider {
             )));
         }
 
-        let token_resp: OAuth2TokenResponse = serde_json::from_str(&raw).map_err(|err| {
+        let raw = std::str::from_utf8(&collected).map_err(|err| {
+            CoreError::Model(format!(
+                "Vertex AI ADC OAuth2 token endpoint returned invalid UTF-8: {err}"
+            ))
+        })?;
+        let token_resp: OAuth2TokenResponse = serde_json::from_str(raw).map_err(|err| {
             CoreError::Model(self.redact(
                 &format!("Vertex AI ADC OAuth2 token endpoint returned malformed JSON: {err}"),
                 &prev_secrets,
@@ -511,16 +549,24 @@ impl AdcAuthorizedUserTokenProvider {
                 "Vertex AI ADC OAuth2 token endpoint returned an empty access_token".to_owned(),
             ));
         }
-        if trimmed_token.chars().any(char::is_control) {
+        if !trimmed_token.bytes().all(|b| b.is_ascii_graphic()) {
             return Err(CoreError::Model(
-                "Vertex AI ADC OAuth2 token endpoint returned an access_token containing control characters".to_owned(),
+                "Vertex AI ADC OAuth2 token endpoint returned an access_token containing invalid characters".to_owned(),
             ));
         }
 
         let expires_in = token_resp.expires_in.unwrap_or(0);
+        let ttl = Duration::from_secs(expires_in);
+        let expires_at_mono = fetch_started_mono.checked_add(ttl).ok_or_else(|| {
+            CoreError::Model("OAuth2 token response contained out-of-range expires_in".to_owned())
+        })?;
+        let expires_at_wall = fetch_started_wall.checked_add(ttl).ok_or_else(|| {
+            CoreError::Model("OAuth2 token response contained out-of-range expires_in".to_owned())
+        })?;
         Ok(CachedAccessToken {
             access_token: trimmed_token.to_owned(),
-            expires_at: fetch_started + Duration::from_secs(expires_in),
+            expires_at_mono,
+            expires_at_wall,
         })
     }
 }
@@ -529,9 +575,10 @@ impl AdcAuthorizedUserTokenProvider {
 impl TokenProvider for AdcAuthorizedUserTokenProvider {
     async fn access_token(&self) -> CoreResult<String> {
         let mut cache = self.cache.lock().await;
-        let now = Instant::now();
+        let now_mono = Instant::now();
+        let now_wall = SystemTime::now();
         if let Some(cached) = cache.as_ref()
-            && cached.expires_at.saturating_duration_since(now) > self.refresh_skew
+            && cached.is_fresh(now_mono, now_wall, self.refresh_skew)
         {
             return Ok(cached.access_token.clone());
         }
@@ -541,6 +588,17 @@ impl TokenProvider for AdcAuthorizedUserTokenProvider {
         let token = fresh.access_token.clone();
         *cache = Some(fresh);
         Ok(token)
+    }
+
+    async fn invalidate_token(&self, failed_token: &str) -> bool {
+        let trimmed_failed = failed_token.trim();
+        let mut cache = self.cache.lock().await;
+        if let Some(cached) = cache.as_ref()
+            && cached.access_token == trimmed_failed
+        {
+            *cache = None;
+        }
+        true
     }
 }
 
@@ -894,12 +952,30 @@ impl GeminiAuth {
                         "Vertex AI token provider returned an empty access token".to_owned(),
                     ));
                 }
+                if !trimmed.bytes().all(|b| b.is_ascii_graphic()) {
+                    return Err(CoreError::Model(
+                        "Vertex AI token provider returned an access token containing invalid characters".to_owned(),
+                    ));
+                }
                 Ok(ResolvedAuthHeader {
                     header_name: "authorization",
                     header_value: format!("Bearer {trimmed}"),
                     quota_project: validated_quota_project,
                     secret_to_redact: trimmed.to_owned(),
                 })
+            }
+        }
+    }
+
+    /// Invalidate a rejected authentication credential after HTTP `401 Unauthorized`.
+    ///
+    /// Returns `true` when the underlying token provider supports refreshing a new bearer token
+    /// so the caller may retry the request once.
+    pub(crate) async fn invalidate_on_unauthorized(&self, failed_secret: &str) -> bool {
+        match self {
+            Self::ApiKey { .. } => false,
+            Self::VertexAi { token_provider, .. } => {
+                token_provider.invalidate_token(failed_secret).await
             }
         }
     }
@@ -1106,5 +1182,45 @@ mod tests {
             }
             other => panic!("expected ApiKey fallback, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn cached_access_token_checks_both_monotonic_and_wall_clock_expiry() {
+        let now_mono = Instant::now();
+        let now_wall = SystemTime::now();
+        let skew = DEFAULT_OAUTH2_REFRESH_SKEW;
+
+        // Fresh on both clocks -> valid.
+        let both_fresh = CachedAccessToken {
+            access_token: "ya29.fresh".to_owned(),
+            expires_at_mono: now_mono + Duration::from_secs(3600),
+            expires_at_wall: now_wall + Duration::from_secs(3600),
+        };
+        assert!(both_fresh.is_fresh(now_mono, now_wall, skew));
+
+        // Monotonic still has 1h left (e.g., paused during OS sleep), but wall clock expired -> must refresh.
+        let wall_expired = CachedAccessToken {
+            access_token: "ya29.slept".to_owned(),
+            expires_at_mono: now_mono + Duration::from_secs(3600),
+            expires_at_wall: now_wall + Duration::from_secs(30),
+        };
+        assert!(!wall_expired.is_fresh(now_mono, now_wall, skew));
+
+        let wall_in_past = CachedAccessToken {
+            access_token: "ya29.long-sleep".to_owned(),
+            expires_at_mono: now_mono + Duration::from_secs(3600),
+            expires_at_wall: now_wall
+                .checked_sub(Duration::from_secs(120))
+                .unwrap_or(now_wall),
+        };
+        assert!(!wall_in_past.is_fresh(now_mono, now_wall, skew));
+
+        // Wall clock jumped backwards so it looks fresh, but monotonic clock is within skew -> must refresh.
+        let mono_expired = CachedAccessToken {
+            access_token: "ya29.ntp-back".to_owned(),
+            expires_at_mono: now_mono + Duration::from_secs(30),
+            expires_at_wall: now_wall + Duration::from_secs(3600),
+        };
+        assert!(!mono_expired.is_fresh(now_mono, now_wall, skew));
     }
 }

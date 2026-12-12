@@ -2284,3 +2284,260 @@ async fn malformed_google_application_credentials_and_bad_quota_project_fail_clo
         CoreError::Model(ref msg) if msg.contains("invalid Vertex AI quota project")
     ));
 }
+
+#[tokio::test]
+async fn loopback_adc_oauth2_rejects_overflowing_expires_in_and_invalid_token_chars() {
+    // 1. Untrusted u64::MAX expires_in must fail closed with CoreError::Model (never panic).
+    // 2. Tokens with whitespace or non-ASCII characters must fail closed without leaking token.
+    let (token_base, token_hits, token_server) = spawn_mock_server(vec![
+        MockHttpResponse {
+            status_line: "200 OK",
+            headers: vec![("Content-Type", "application/json")],
+            body: r#"{"access_token":"ya29.tok","expires_in":18446744073709551615}"#.to_owned(),
+        },
+        MockHttpResponse {
+            status_line: "200 OK",
+            headers: vec![("Content-Type", "application/json")],
+            body: r#"{"access_token":"ya29.bad token","expires_in":3600}"#.to_owned(),
+        },
+        MockHttpResponse {
+            status_line: "200 OK",
+            headers: vec![("Content-Type", "application/json")],
+            body: "{\"access_token\":\"ya29.nonascii-\u{00e9}\",\"expires_in\":3600}".to_owned(),
+        },
+    ])
+    .await;
+
+    let provider = AdcAuthorizedUserTokenProvider::with_token_url(
+        sample_adc_credentials(Some("proj-overflow")),
+        format!("{token_base}/token"),
+    )
+    .expect("build adc provider");
+
+    let overflow_err = provider.access_token().await.unwrap_err();
+    assert!(
+        matches!(
+            overflow_err,
+            CoreError::Model(ref msg) if msg.contains("out-of-range expires_in")
+        ),
+        "expected out-of-range expires_in error, got: {overflow_err:?}"
+    );
+
+    let ws_err = provider.access_token().await.unwrap_err();
+    match ws_err {
+        CoreError::Model(msg) => {
+            assert!(msg.contains("invalid characters"), "got: {msg}");
+            assert!(!msg.contains("ya29.bad token"), "token leaked: {msg}");
+        }
+        other => panic!("expected CoreError::Model, got {other:?}"),
+    }
+
+    let non_ascii_err = provider.access_token().await.unwrap_err();
+    match non_ascii_err {
+        CoreError::Model(msg) => {
+            assert!(msg.contains("invalid characters"), "got: {msg}");
+            assert!(!msg.contains("ya29.nonascii"), "token leaked: {msg}");
+        }
+        other => panic!("expected CoreError::Model, got {other:?}"),
+    }
+
+    assert_eq!(token_hits.load(Ordering::SeqCst), 3);
+    let _ = token_server.await;
+
+    // 3. Invalid UTF-8 response body on 200 OK fails closed cleanly.
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind raw listener");
+    let addr = listener.local_addr().expect("raw addr");
+    let raw_server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accept raw");
+        let _ = read_http_request(&mut socket).await;
+        let bad_body: &[u8] = b"{\"access_token\":\"\xff\xfe\",\"expires_in\":3600}";
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            bad_body.len()
+        );
+        socket
+            .write_all(header.as_bytes())
+            .await
+            .expect("write header");
+        socket.write_all(bad_body).await.expect("write bad utf8");
+        let _ = socket.shutdown().await;
+    });
+
+    let utf8_provider = AdcAuthorizedUserTokenProvider::with_token_url(
+        sample_adc_credentials(Some("proj-utf8")),
+        format!("http://{addr}/token"),
+    )
+    .expect("build utf8 provider");
+    let utf8_err = utf8_provider.access_token().await.unwrap_err();
+    assert!(
+        matches!(utf8_err, CoreError::Model(ref msg) if msg.contains("invalid UTF-8")),
+        "expected invalid UTF-8 error, got: {utf8_err:?}"
+    );
+    let _ = raw_server.await;
+}
+
+#[tokio::test]
+async fn loopback_vertex_adc_401_invalidates_cached_token_and_retries_once() {
+    let stale_token = "ya29.stale-cached-token-1";
+    let refreshed_token = "ya29.fresh-refreshed-token-2";
+    let sse_body = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Recovered After 401\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":8,\"cachedContentTokenCount\":0,\"thoughtsTokenCount\":1,\"candidatesTokenCount\":3,\"totalTokenCount\":12}}\r\n\r\n".to_owned();
+
+    // Part A: 401 on cached token -> invalidate -> refresh -> single retry succeeds (200 OK),
+    // even with RetryPolicy::no_retries().
+    let (token_base, token_hits, token_server) = spawn_mock_server(vec![
+        MockHttpResponse {
+            status_line: "200 OK",
+            headers: vec![("Content-Type", "application/json")],
+            body: format!(
+                r#"{{"access_token":"{stale_token}","expires_in":3600,"token_type":"Bearer"}}"#
+            ),
+        },
+        MockHttpResponse {
+            status_line: "200 OK",
+            headers: vec![("Content-Type", "application/json")],
+            body: format!(
+                r#"{{"access_token":"{refreshed_token}","expires_in":3600,"token_type":"Bearer"}}"#
+            ),
+        },
+    ])
+    .await;
+
+    let (vertex_base, vertex_hits, vertex_server) = spawn_mock_server(vec![
+        MockHttpResponse {
+            status_line: "401 Unauthorized",
+            headers: vec![("Content-Type", "application/json")],
+            body: format!(
+                r#"{{"error":{{"code":401,"status":"UNAUTHENTICATED","message":"revoked {stale_token}"}}}}"#
+            ),
+        },
+        MockHttpResponse {
+            status_line: "200 OK",
+            headers: vec![("Content-Type", "text/event-stream")],
+            body: sse_body,
+        },
+    ])
+    .await;
+
+    let provider = Arc::new(
+        AdcAuthorizedUserTokenProvider::with_token_url(
+            sample_adc_credentials(Some("proj-retry-401")),
+            format!("{token_base}/token"),
+        )
+        .expect("build adc provider"),
+    );
+
+    // Warm the cache first so the initial Vertex request uses the cached token.
+    let warmed = provider.access_token().await.expect("warm cached token");
+    assert_eq!(warmed, stale_token);
+    assert_eq!(token_hits.load(Ordering::SeqCst), 1);
+
+    let auth = GeminiAuth::vertex_ai("proj-retry-401", DEFAULT_VERTEX_LOCATION, provider)
+        .with_quota_project("proj-retry-401");
+    let client = GeminiClient::new(auth)
+        .expect("build vertex client")
+        .with_base_url_override(vertex_base)
+        .with_retry_policy(RetryPolicy::no_retries());
+
+    let events: Vec<ModelStreamEvent> = client
+        .stream_turn(sample_neon_request())
+        .await
+        .expect("stream_turn should recover after single 401 refresh retry")
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .map(|r| r.expect("ok event"))
+        .collect();
+    assert!(matches!(
+        &events[0],
+        ModelStreamEvent::TextDelta { text, .. } if text == "Recovered After 401"
+    ));
+
+    assert_eq!(token_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(vertex_hits.load(Ordering::SeqCst), 2);
+
+    let captured_vertex = vertex_server.await.expect("join vertex server");
+    assert_eq!(captured_vertex.len(), 2);
+    assert_eq!(
+        captured_vertex[0]
+            .headers
+            .get("authorization")
+            .map(String::as_str),
+        Some("Bearer ya29.stale-cached-token-1")
+    );
+    assert_eq!(
+        captured_vertex[1]
+            .headers
+            .get("authorization")
+            .map(String::as_str),
+        Some("Bearer ya29.fresh-refreshed-token-2")
+    );
+    let _ = token_server.await;
+
+    // Part B: Persistent 401 after refresh MUST stop after exactly 1 retry (no infinite loop)
+    // and redact the refreshed bearer token in the returned error.
+    let second_rejected = "ya29.still-unauthorized-2";
+    let (token_base2, token_hits2, token_server2) = spawn_mock_server(vec![
+        MockHttpResponse {
+            status_line: "200 OK",
+            headers: vec![("Content-Type", "application/json")],
+            body: r#"{"access_token":"ya29.first-401","expires_in":3600}"#.to_owned(),
+        },
+        MockHttpResponse {
+            status_line: "200 OK",
+            headers: vec![("Content-Type", "application/json")],
+            body: format!(r#"{{"access_token":"{second_rejected}","expires_in":3600}}"#),
+        },
+    ])
+    .await;
+    let (vertex_base2, vertex_hits2, vertex_server2) = spawn_mock_server(vec![
+        MockHttpResponse {
+            status_line: "401 Unauthorized",
+            headers: vec![("Content-Type", "application/json")],
+            body: r#"{"error":{"code":401,"status":"UNAUTHENTICATED","message":"first 401"}}"#
+                .to_owned(),
+        },
+        MockHttpResponse {
+            status_line: "401 Unauthorized",
+            headers: vec![("Content-Type", "application/json")],
+            body: format!(
+                r#"{{"error":{{"code":401,"status":"UNAUTHENTICATED","message":"rejected {second_rejected}"}}}}"#
+            ),
+        },
+    ])
+    .await;
+
+    let provider2 = Arc::new(
+        AdcAuthorizedUserTokenProvider::with_token_url(
+            sample_adc_credentials(Some("proj-retry-401-bound")),
+            format!("{token_base2}/token"),
+        )
+        .expect("build adc provider 2"),
+    );
+    let client2 = GeminiClient::new(GeminiAuth::vertex_ai(
+        "proj-retry-401-bound",
+        DEFAULT_VERTEX_LOCATION,
+        provider2,
+    ))
+    .expect("build vertex client 2")
+    .with_base_url_override(vertex_base2)
+    .with_retry_policy(RetryPolicy::no_delay(3));
+
+    let err = match client2.stream_turn(sample_neon_request()).await {
+        Ok(_) => panic!("persistent 401 must fail closed after single refresh retry"),
+        Err(err) => err,
+    };
+    assert_eq!(token_hits2.load(Ordering::SeqCst), 2);
+    assert_eq!(vertex_hits2.load(Ordering::SeqCst), 2);
+    match err {
+        CoreError::Model(msg) => {
+            assert!(msg.contains("401"), "expected 401 in error: {msg}");
+            assert!(!msg.contains(second_rejected), "token leaked: {msg}");
+            assert!(msg.contains("[REDACTED]"));
+        }
+        other => panic!("expected CoreError::Model, got {other:?}"),
+    }
+    let _ = token_server2.await;
+    let _ = vertex_server2.await;
+}

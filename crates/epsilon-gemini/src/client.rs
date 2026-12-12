@@ -175,10 +175,13 @@ impl ModelClient for GeminiClient {
             CoreError::Model(format!("failed to serialize Gemini request body: {err}"))
         })?;
 
-        for attempt in 0..=self.retry_policy.max_retries {
+        let mut attempt = 0usize;
+        let mut auth_refreshed = false;
+        loop {
             let auth_header = self.auth.resolve_header().await?;
             debug!(
                 attempt,
+                auth_refreshed,
                 model = %req.model.model,
                 endpoint = %endpoint,
                 "sending Gemini streamGenerateContent request"
@@ -210,6 +213,7 @@ impl ModelClient for GeminiClient {
                         if !delay.is_zero() {
                             tokio::time::sleep(delay).await;
                         }
+                        attempt += 1;
                         continue;
                     }
                     return Err(CoreError::Model(format!(
@@ -235,6 +239,21 @@ impl ModelClient for GeminiClient {
             let error_summary =
                 read_sanitized_error_body(response, &auth_header.secret_to_redact).await;
 
+            if status == StatusCode::UNAUTHORIZED
+                && !auth_refreshed
+                && self
+                    .auth
+                    .invalidate_on_unauthorized(&auth_header.secret_to_redact)
+                    .await
+            {
+                auth_refreshed = true;
+                warn!(
+                    attempt,
+                    "Gemini API returned 401 Unauthorized; invalidated cached bearer token and retrying once"
+                );
+                continue;
+            }
+
             let retryable = is_retryable_status(status);
             if retryable && attempt < self.retry_policy.max_retries {
                 let delay = self.retry_policy.delay_for_attempt(attempt, retry_after);
@@ -247,6 +266,7 @@ impl ModelClient for GeminiClient {
                 if !delay.is_zero() {
                     tokio::time::sleep(delay).await;
                 }
+                attempt += 1;
                 continue;
             }
 
@@ -255,10 +275,6 @@ impl ModelClient for GeminiClient {
                 &error_summary,
             )));
         }
-
-        Err(CoreError::Model(
-            "Gemini request exhausted retry attempts".to_owned(),
-        ))
     }
 }
 

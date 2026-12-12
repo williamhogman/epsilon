@@ -80,6 +80,18 @@ impl epsilon_core::ModelClient for UnconfiguredTestModel {
     }
 }
 
+/// Helper to isolate spawned `epsilon` daemon/autostart subprocesses from host Gemini and gcloud
+/// credentials (`~/.config/gcloud`, `GEMINI_API_KEY`, etc.) so E2E tests remain hermetic (`[D8]`).
+fn isolate_daemon_auth_env(cmd: &mut TokioCommand, empty_gcloud_dir: &Path) {
+    cmd.env_remove("GEMINI_API_KEY")
+        .env_remove("GOOGLE_API_KEY")
+        .env_remove("GOOGLE_CLOUD_PROJECT")
+        .env_remove("GOOGLE_CLOUD_LOCATION")
+        .env_remove("GOOGLE_OAUTH_ACCESS_TOKEN")
+        .env_remove("GOOGLE_APPLICATION_CREDENTIALS")
+        .env("CLOUDSDK_CONFIG", empty_gcloud_dir);
+}
+
 /// Helper to terminate a detached daemon spawned in a tempdir during tests so no stray process
 /// survives test completion.
 fn stop_pidfile_daemon(home_dir: &Path) {
@@ -104,10 +116,12 @@ fn stop_pidfile_daemon(home_dir: &Path) {
 async fn daemon_autostart_and_attach_stdio_rpc_roundtrip() {
     let home = tempfile::tempdir().expect("tempdir home");
     let workspace = tempfile::tempdir().expect("tempdir workspace");
+    let empty_gcloud = tempfile::tempdir().expect("tempdir empty gcloud");
     let sock = home.path().join("daemon.sock");
 
     // 1. Spawn `epsilon attach --stdio --autostart` with NO daemon running yet.
-    let mut attach1 = TokioCommand::new(epsilon_bin())
+    let mut attach1_cmd = TokioCommand::new(epsilon_bin());
+    attach1_cmd
         .arg("--home")
         .arg(home.path())
         .arg("--sock")
@@ -118,7 +132,9 @@ async fn daemon_autostart_and_attach_stdio_rpc_roundtrip() {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
+        .kill_on_drop(true);
+    isolate_daemon_auth_env(&mut attach1_cmd, empty_gcloud.path());
+    let mut attach1 = attach1_cmd
         .spawn()
         .expect("spawn attach --stdio --autostart");
 
@@ -234,7 +250,7 @@ async fn attach_stdio_exits_cleanly_on_daemon_eof_with_open_stdin() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     let home = tempfile::tempdir().expect("tempdir home");
-    let cfg = DaemonConfig::for_home_dir(home.path());
+    let cfg = DaemonConfig::for_home_dir(home.path()).with_model(Arc::new(UnconfiguredTestModel));
     let sock = cfg.socket_path.clone();
     let running = DaemonServer::bind(cfg).await.expect("bind daemon").spawn();
 
@@ -810,7 +826,7 @@ async fn reconnecting_transport_drop_reconnect_and_after_seq_replay_pr05() {
     let home = tempfile::tempdir().expect("tempdir home");
     let workspace = tempfile::tempdir().expect("tempdir ws");
 
-    let cfg = DaemonConfig::for_home_dir(home.path());
+    let cfg = DaemonConfig::for_home_dir(home.path()).with_model(Arc::new(UnconfiguredTestModel));
     let running = DaemonServer::bind(cfg).await.expect("bind daemon").spawn();
     let daemon_state = running.state();
 
@@ -1172,7 +1188,8 @@ async fn env_auto_discovery_sock_swarm_agent_session_without_flags() {
     let workspace = tempfile::tempdir().expect("workspace");
     init_git_repo(workspace.path());
 
-    let cfg = DaemonConfig::for_home_dir(daemon_home.path());
+    let cfg =
+        DaemonConfig::for_home_dir(daemon_home.path()).with_model(Arc::new(UnconfiguredTestModel));
     let sock_path = cfg.socket_path.clone();
     let running = DaemonServer::bind(cfg).await.expect("bind daemon").spawn();
 
@@ -1332,10 +1349,11 @@ async fn foreground_daemon_prints_readiness_honors_model_and_cleans_up_on_sigter
     use tokio::io::{AsyncBufReadExt, BufReader};
 
     let home = tempfile::tempdir().expect("tempdir home");
+    let empty_gcloud = tempfile::tempdir().expect("tempdir empty gcloud");
     let custom_sock = home.path().join("custom.sock");
 
-    let mut child = TokioCommand::new(epsilon_bin())
-        .arg("daemon")
+    let mut cmd = TokioCommand::new(epsilon_bin());
+    cmd.arg("daemon")
         .arg("--home")
         .arg(home.path())
         .arg("--socket")
@@ -1344,9 +1362,9 @@ async fn foreground_daemon_prints_readiness_honors_model_and_cleans_up_on_sigter
         .arg("gemini-2.5-flash")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .expect("spawn epsilon daemon");
+        .kill_on_drop(true);
+    isolate_daemon_auth_env(&mut cmd, empty_gcloud.path());
+    let mut child = cmd.spawn().expect("spawn epsilon daemon");
 
     let stdout = child.stdout.take().expect("daemon stdout");
     let mut reader = BufReader::new(stdout);
@@ -1399,6 +1417,7 @@ async fn daemon_defaults_to_gemini_4_neon_and_honors_epsilon_model_precedence() 
         cli_model: Option<&str>,
     ) -> serde_json::Value {
         let home = tempfile::tempdir().expect("tempdir home");
+        let empty_gcloud = tempfile::tempdir().expect("tempdir empty gcloud");
         let sock = home.path().join("daemon.sock");
 
         let mut cmd = TokioCommand::new(epsilon_bin());
@@ -1411,6 +1430,7 @@ async fn daemon_defaults_to_gemini_4_neon_and_honors_epsilon_model_precedence() 
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        isolate_daemon_auth_env(&mut cmd, empty_gcloud.path());
         if let Some(val) = env_model {
             cmd.env("EPSILON_MODEL", val);
         }
@@ -1490,24 +1510,17 @@ async fn daemon_stop_model_configured_turn_error_and_detached_log_file_e2e() {
         let empty_gcloud = tempfile::tempdir().expect("tempdir empty gcloud");
         let sock = home.path().join("daemon.sock");
 
-        let mut child = TokioCommand::new(epsilon_bin())
-            .arg("daemon")
+        let mut cmd = TokioCommand::new(epsilon_bin());
+        cmd.arg("daemon")
             .arg("--home")
             .arg(home.path())
             .arg("--socket")
             .arg(&sock)
-            .env_remove("GEMINI_API_KEY")
-            .env_remove("GOOGLE_API_KEY")
-            .env_remove("GOOGLE_CLOUD_PROJECT")
-            .env_remove("GOOGLE_CLOUD_LOCATION")
-            .env_remove("GOOGLE_OAUTH_ACCESS_TOKEN")
-            .env_remove("GOOGLE_APPLICATION_CREDENTIALS")
-            .env("CLOUDSDK_CONFIG", empty_gcloud.path())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .expect("spawn unconfigured daemon");
+            .kill_on_drop(true);
+        isolate_daemon_auth_env(&mut cmd, empty_gcloud.path());
+        let mut child = cmd.spawn().expect("spawn unconfigured daemon");
 
         let stdout = child.stdout.take().expect("daemon stdout");
         let mut reader = BufReader::new(stdout);
@@ -1650,24 +1663,18 @@ async fn daemon_stop_model_configured_turn_error_and_detached_log_file_e2e() {
         let empty_gcloud = tempfile::tempdir().expect("tempdir empty gcloud");
         let sock = home.path().join("daemon.sock");
 
-        let mut child = TokioCommand::new(epsilon_bin())
-            .arg("daemon")
+        let mut cmd = TokioCommand::new(epsilon_bin());
+        cmd.arg("daemon")
             .arg("--home")
             .arg(home.path())
             .arg("--socket")
             .arg(&sock)
-            .env_remove("GEMINI_API_KEY")
-            .env("GOOGLE_API_KEY", "test-google-key-e2e")
-            .env_remove("GOOGLE_CLOUD_PROJECT")
-            .env_remove("GOOGLE_CLOUD_LOCATION")
-            .env_remove("GOOGLE_OAUTH_ACCESS_TOKEN")
-            .env_remove("GOOGLE_APPLICATION_CREDENTIALS")
-            .env("CLOUDSDK_CONFIG", empty_gcloud.path())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .expect("spawn daemon with GOOGLE_API_KEY");
+            .kill_on_drop(true);
+        isolate_daemon_auth_env(&mut cmd, empty_gcloud.path());
+        cmd.env("GOOGLE_API_KEY", "test-google-key-e2e");
+        let mut child = cmd.spawn().expect("spawn daemon with GOOGLE_API_KEY");
 
         let stdout = child.stdout.take().expect("daemon stdout");
         let mut reader = BufReader::new(stdout);
