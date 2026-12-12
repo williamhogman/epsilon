@@ -17,6 +17,9 @@ pub const API_KEY_HEADER: &str = "x-goog-api-key";
 /// Environment variable for AI Studio API key authentication.
 pub const ENV_GEMINI_API_KEY: &str = "GEMINI_API_KEY";
 
+/// Fallback environment variable for AI Studio API key authentication when `GEMINI_API_KEY` is unset.
+pub const ENV_GOOGLE_API_KEY: &str = "GOOGLE_API_KEY";
+
 /// Optional override for AI Studio base URL.
 pub const ENV_GEMINI_API_BASE_URL: &str = "GEMINI_API_BASE_URL";
 
@@ -246,10 +249,10 @@ impl GeminiAuth {
 
     /// Resolve authentication from process environment variables (`PR-08`).
     ///
-    /// Checks `GEMINI_API_KEY` first (with optional `GEMINI_API_BASE_URL`), then Vertex AI
-    /// (`GOOGLE_CLOUD_PROJECT` + `GOOGLE_CLOUD_LOCATION`, using `GOOGLE_OAUTH_ACCESS_TOKEN`
-    /// when present or `gcloud auth application-default print-access-token` otherwise).
-    /// Fails closed if neither mode is completely configured.
+    /// Checks `GEMINI_API_KEY` first, then `GOOGLE_API_KEY` (with optional `GEMINI_API_BASE_URL`),
+    /// then Vertex AI (`GOOGLE_CLOUD_PROJECT` + `GOOGLE_CLOUD_LOCATION`, using
+    /// `GOOGLE_OAUTH_ACCESS_TOKEN` when present or `gcloud auth application-default print-access-token`
+    /// otherwise). Fails closed if neither mode is completely configured.
     pub fn from_env() -> CoreResult<Self> {
         Self::from_env_lookup(|key| std::env::var(key).ok())
     }
@@ -259,7 +262,9 @@ impl GeminiAuth {
     where
         F: Fn(&str) -> Option<String>,
     {
-        if let Some(api_key) = non_empty_trimmed(lookup(ENV_GEMINI_API_KEY)) {
+        if let Some(api_key) = non_empty_trimmed(lookup(ENV_GEMINI_API_KEY))
+            .or_else(|| non_empty_trimmed(lookup(ENV_GOOGLE_API_KEY)))
+        {
             let base_url = non_empty_trimmed(lookup(ENV_GEMINI_API_BASE_URL))
                 .unwrap_or_else(|| DEFAULT_AI_STUDIO_BASE_URL.to_owned());
             validate_base_url(&base_url, Some(&api_key))?;
@@ -291,7 +296,7 @@ impl GeminiAuth {
                 "configuration error: {ENV_GOOGLE_CLOUD_LOCATION} is set, but {ENV_GOOGLE_CLOUD_PROJECT} is missing"
             ))),
             (None, None) => Err(CoreError::Model(format!(
-                "configuration error: Gemini authentication is not configured; set {ENV_GEMINI_API_KEY} for AI Studio or both {ENV_GOOGLE_CLOUD_PROJECT} and {ENV_GOOGLE_CLOUD_LOCATION} for Vertex AI"
+                "configuration error: Gemini authentication is not configured; set {ENV_GEMINI_API_KEY} (or {ENV_GOOGLE_API_KEY}) for AI Studio or both {ENV_GOOGLE_CLOUD_PROJECT} and {ENV_GOOGLE_CLOUD_LOCATION} for Vertex AI"
             ))),
         }
     }
@@ -457,4 +462,53 @@ fn validate_base_url(base_url: &str, secret_to_redact: Option<&str>) -> CoreResu
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+
+    #[test]
+    fn google_api_key_fallback_and_gemini_api_key_precedence() {
+        // 1. GOOGLE_API_KEY works when GEMINI_API_KEY is unset.
+        let mut google_only = BTreeMap::new();
+        google_only.insert(ENV_GOOGLE_API_KEY, "google-fallback-key");
+        let auth = GeminiAuth::from_env_lookup(|k| google_only.get(k).map(|v| (*v).to_owned()))
+            .expect("GOOGLE_API_KEY should authenticate AI Studio");
+        match auth {
+            GeminiAuth::ApiKey { api_key, base_url } => {
+                assert_eq!(api_key, "google-fallback-key");
+                assert_eq!(base_url, DEFAULT_AI_STUDIO_BASE_URL);
+            }
+            other => panic!("expected ApiKey from GOOGLE_API_KEY, got {other:?}"),
+        }
+
+        // 2. GEMINI_API_KEY takes precedence over GOOGLE_API_KEY when both are set.
+        let mut both = BTreeMap::new();
+        both.insert(ENV_GEMINI_API_KEY, "primary-gemini-key");
+        both.insert(ENV_GOOGLE_API_KEY, "secondary-google-key");
+        let auth = GeminiAuth::from_env_lookup(|k| both.get(k).map(|v| (*v).to_owned()))
+            .expect("GEMINI_API_KEY should take precedence");
+        match auth {
+            GeminiAuth::ApiKey { api_key, .. } => {
+                assert_eq!(api_key, "primary-gemini-key");
+            }
+            other => panic!("expected ApiKey from GEMINI_API_KEY, got {other:?}"),
+        }
+
+        // 3. Blank/whitespace GEMINI_API_KEY falls back to GOOGLE_API_KEY.
+        let mut blank_primary = BTreeMap::new();
+        blank_primary.insert(ENV_GEMINI_API_KEY, "   ");
+        blank_primary.insert(ENV_GOOGLE_API_KEY, "  fallback-key  ");
+        let auth = GeminiAuth::from_env_lookup(|k| blank_primary.get(k).map(|v| (*v).to_owned()))
+            .expect("whitespace GEMINI_API_KEY should fall back to GOOGLE_API_KEY");
+        match auth {
+            GeminiAuth::ApiKey { api_key, .. } => {
+                assert_eq!(api_key, "fallback-key");
+            }
+            other => panic!("expected ApiKey fallback, got {other:?}"),
+        }
+    }
 }

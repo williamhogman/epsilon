@@ -1,13 +1,21 @@
 use std::process::ExitCode;
 
 use clap::Parser;
-use epsilon_cli::commands::{Cli, run_cli};
+use epsilon_cli::commands::{Cli, Commands, run_cli};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    init_tracing();
     let cli = Cli::parse();
+    // Let `run_daemon_command` initialize its own INFO-level stderr tracing subscriber for
+    // foreground/detached daemon runs, while keeping non-daemon CLI/TUI commands quiet at WARN.
+    let is_daemon_serve = matches!(
+        cli.command,
+        Some(Commands::Daemon(ref args)) if args.action.is_none()
+    );
+    if !is_daemon_serve {
+        init_tracing();
+    }
     match run_cli(cli).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {

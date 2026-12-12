@@ -2783,3 +2783,111 @@ fn default_daemon_config_uses_gemini_4_neon_with_high_thinking() {
     assert_eq!(cfg.default_model.model, "gemini-4-neon");
     assert_eq!(cfg.default_model.thinking_level, ThinkingLevel::High);
 }
+
+struct FailingModelClient {
+    message: String,
+}
+
+#[async_trait]
+impl ModelClient for FailingModelClient {
+    async fn stream_turn(&self, _req: ModelRequest) -> CoreResult<ModelEventStream> {
+        Err(CoreError::Model(self.message.clone()))
+    }
+}
+
+#[tokio::test]
+async fn async_prompt_model_failure_emits_turn_error_and_idle_state() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ws = tmp.path().join("workspace");
+    std::fs::create_dir_all(&ws).expect("create ws");
+
+    let expected_err = "Gemini model client is not configured: missing GEMINI_API_KEY";
+    let model: Arc<dyn ModelClient> = Arc::new(FailingModelClient {
+        message: expected_err.to_owned(),
+    });
+    let cfg = DaemonConfig::for_home_dir(tmp.path().join("home")).with_model(model);
+    let daemon = DaemonServer::bind(cfg).await.expect("bind").spawn();
+    let client = RpcClient::connect_unix(daemon.socket_path())
+        .await
+        .expect("connect");
+
+    let info = client
+        .call("daemon.info", json!({}))
+        .await
+        .expect("daemon.info");
+    assert_eq!(info["model_configured"], json!(true));
+    assert!(info["model_auth_error"].is_null());
+
+    let created = client
+        .call(
+            "session.create",
+            json!({ "workspace_path": ws.to_string_lossy() }),
+        )
+        .await
+        .expect("session.create");
+    let sid = SessionId::from(created["session_id"].as_str().unwrap());
+
+    let (_ack, mut rx) = client
+        .subscribe(EventScope::Session(sid.clone()), None)
+        .await
+        .expect("subscribe");
+
+    let prompt_ack = client
+        .call(
+            "session.prompt",
+            json!({ "session_id": sid, "text": "hello failing model", "wait": false }),
+        )
+        .await
+        .expect("async session.prompt should accept");
+    assert_eq!(prompt_ack["accepted"], json!(true));
+
+    // Wait for TurnError first, then verify a trailing SessionStateChanged(Idle) arrives after it.
+    let before_and_err = recv_until(&mut rx, Duration::from_secs(5), |env| {
+        matches!(&env.event, DaemonEvent::TurnError { .. })
+    })
+    .await;
+
+    let turn_err_msg = before_and_err
+        .iter()
+        .find_map(|env| match &env.event {
+            DaemonEvent::TurnError {
+                session_id,
+                message,
+            } if session_id == &sid => Some(message.clone()),
+            _ => None,
+        })
+        .expect("must receive DaemonEvent::TurnError for session");
+    assert!(
+        turn_err_msg.contains(expected_err),
+        "expected TurnError message to contain '{expected_err}', got '{turn_err_msg}'"
+    );
+
+    let after_err = recv_until(&mut rx, Duration::from_secs(5), |env| {
+        matches!(
+            &env.event,
+            DaemonEvent::SessionStateChanged {
+                session_id,
+                state: SessionState::Idle,
+            } if session_id == &sid
+        )
+    })
+    .await;
+    assert!(
+        after_err.iter().any(|env| matches!(
+            &env.event,
+            DaemonEvent::SessionStateChanged {
+                session_id,
+                state: SessionState::Idle,
+            } if session_id == &sid
+        )),
+        "must emit SessionStateChanged(Idle) after TurnError"
+    );
+
+    let opened = client
+        .call("session.open", json!({ "session_id": sid }))
+        .await
+        .expect("session.open");
+    assert_eq!(opened["session"]["state"], json!("idle"));
+
+    daemon.shutdown().await.expect("shutdown");
+}

@@ -206,6 +206,9 @@ pub enum TranscriptItem {
         id: Option<EntryId>,
         reason: Option<String>,
     },
+    Error {
+        message: String,
+    },
 }
 
 /// Typed user-intent actions returned by [`AppState::handle_key`] for deterministic testing.
@@ -990,6 +993,23 @@ impl AppState {
                 }
                 self.seen_entry_ids.insert(entry_id);
             }
+            DaemonEvent::TurnError {
+                session_id,
+                message,
+            } => {
+                if !self.matches_or_adopts_session(&session_id) {
+                    return false;
+                }
+                self.finish_active_streaming_turn_if_open();
+                self.session_state = SessionState::Idle;
+                for summary in &mut self.sessions_overlay.sessions {
+                    if summary.meta.session_id == session_id {
+                        summary.state = SessionState::Idle;
+                    }
+                }
+                self.status_message = Some(format!("turn error: {message}"));
+                self.transcript.push(TranscriptItem::Error { message });
+            }
             DaemonEvent::ToolStarted { session_id, call } => {
                 if !self.matches_or_adopts_session(&session_id) {
                     return false;
@@ -1618,6 +1638,7 @@ impl AppState {
             | DaemonEvent::ThoughtDelta { session_id, .. }
             | DaemonEvent::TurnTextDelta { session_id, .. }
             | DaemonEvent::TurnCompleted { session_id, .. }
+            | DaemonEvent::TurnError { session_id, .. }
             | DaemonEvent::ToolStarted { session_id, .. }
             | DaemonEvent::BashOutputChunk { session_id, .. }
             | DaemonEvent::ToolCompleted { session_id, .. }

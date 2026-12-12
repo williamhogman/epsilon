@@ -407,6 +407,7 @@ pub struct DaemonState {
     process: Arc<dyn ProcessRunner>,
     os_process: Option<Arc<OsProcessRunner>>,
     model: Arc<dyn ModelClient>,
+    model_auth_error: Option<String>,
     workspace: Arc<dyn WorkspaceBackend>,
     injected_mcp: Option<Arc<dyn McpClient>>,
     global_mcp_pool: Option<Arc<McpPool>>,
@@ -459,16 +460,24 @@ impl DaemonState {
             (dyn_runner, Some(runner), Some(rx))
         };
 
-        let model: Arc<dyn ModelClient> = if let Some(m) = config.model.clone() {
-            m
-        } else {
-            match GeminiAuth::from_env().and_then(GeminiClient::new) {
-                Ok(client) => Arc::new(client),
-                Err(err) => Arc::new(UnconfiguredModelClient {
-                    reason: err.to_string(),
-                }),
-            }
-        };
+        let (model, model_auth_error): (Arc<dyn ModelClient>, Option<String>) =
+            if let Some(m) = config.model.clone() {
+                (m, None)
+            } else {
+                match GeminiAuth::from_env().and_then(GeminiClient::new) {
+                    Ok(client) => (Arc::new(client), None),
+                    Err(err) => {
+                        let reason = err.to_string();
+                        warn!("Gemini model client is not configured: {reason}");
+                        (
+                            Arc::new(UnconfiguredModelClient {
+                                reason: reason.clone(),
+                            }),
+                            Some(reason),
+                        )
+                    }
+                }
+            };
 
         let workspace: Arc<dyn WorkspaceBackend> = config
             .workspace
@@ -506,6 +515,7 @@ impl DaemonState {
             process,
             os_process,
             model,
+            model_auth_error,
             workspace,
             injected_mcp,
             global_mcp_pool,
@@ -623,6 +633,10 @@ impl DaemonState {
 
     pub fn events(&self) -> &Arc<EventHub> {
         &self.events
+    }
+
+    pub fn model_auth_error(&self) -> Option<&str> {
+        self.model_auth_error.as_deref()
     }
 
     pub fn subscribe_events(&self, scope: EventScope, after_seq: Option<u64>) -> EventSubscription {
@@ -1040,6 +1054,8 @@ impl DaemonState {
             "schedules_count": schedules_count,
             "latest_seq": self.events.latest_seq(),
             "default_model": self.config.default_model,
+            "model_configured": self.model_auth_error.is_none(),
+            "model_auth_error": self.model_auth_error,
         }))
     }
 
@@ -3060,6 +3076,28 @@ impl DaemonState {
 
             if let Err(ref err) = result {
                 warn!("session '{}' turn error: {err}", record.session_id);
+                {
+                    let mut snap = record
+                        .snapshot
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    snap.summary.state = SessionState::Idle;
+                }
+                let scope = EventScope::Session(record.session_id.clone());
+                self.events.publish(
+                    scope.clone(),
+                    DaemonEvent::TurnError {
+                        session_id: record.session_id.clone(),
+                        message: err.to_string(),
+                    },
+                );
+                self.events.publish(
+                    scope,
+                    DaemonEvent::SessionStateChanged {
+                        session_id: record.session_id.clone(),
+                        state: SessionState::Idle,
+                    },
+                );
             }
             for waiter in control_waiters {
                 let cloned = match &result {

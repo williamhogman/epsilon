@@ -320,6 +320,22 @@ fn push_transcript_item_lines(lines: &mut Vec<Line<'static>>, item: &TranscriptI
                     .add_modifier(Modifier::BOLD),
             )));
         }
+        TranscriptItem::Error { message } => {
+            let style = Style::default().fg(Color::Red).add_modifier(Modifier::BOLD);
+            for (line_idx, raw_line) in message.split('\n').enumerate() {
+                if line_idx == 0 {
+                    lines.push(Line::from(Span::styled(
+                        format!("error: {raw_line}"),
+                        style,
+                    )));
+                } else {
+                    lines.push(Line::from(Span::styled(
+                        format!("       {raw_line}"),
+                        style,
+                    )));
+                }
+            }
+        }
     }
 }
 
