@@ -18,8 +18,8 @@ use serde_json::Value;
 
 use crate::transport::{ConnectionStatus, ConnectionTarget};
 
-/// Default placeholder Gemini model identifier shown before a session snapshot arrives.
-pub const DEFAULT_MODEL_LABEL: &str = "gemini-2.5-pro";
+/// Default placeholder Gemini model identifier shown before a session snapshot arrives (`[D37]`).
+pub const DEFAULT_MODEL_LABEL: &str = "gemini-4-neon";
 
 /// Active top-level view or modal overlay displayed by the renderer (ADR 0010).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1528,7 +1528,7 @@ impl AppState {
                     }]
                 }
                 None => {
-                    self.set_status_message("Usage: /thinking <off|minimal|low|medium|high>");
+                    self.set_status_message("Usage: /thinking <off|minimal|low|medium|high|xhigh>");
                     Vec::new()
                 }
             },
@@ -2160,6 +2160,7 @@ pub fn parse_thinking_level(raw: &str) -> Option<ThinkingLevel> {
         "low" => Some(ThinkingLevel::Low),
         "medium" | "med" => Some(ThinkingLevel::Medium),
         "high" => Some(ThinkingLevel::High),
+        "xhigh" => Some(ThinkingLevel::XHigh),
         _ => None,
     }
 }
@@ -2172,6 +2173,7 @@ pub const fn thinking_level_label(level: ThinkingLevel) -> &'static str {
         ThinkingLevel::Low => "low",
         ThinkingLevel::Medium => "medium",
         ThinkingLevel::High => "high",
+        ThinkingLevel::XHigh => "xhigh",
     }
 }
 

@@ -292,3 +292,13 @@ Answer: **(Recommended) One per-user daemon per machine (~/.epsilon/daemon.sock)
 
 Not chosen:
 - One daemon per repository (.epsilon/daemon.sock inside each repo): complete per-repo process isolation, but you attach separately per directory.
+
+### D37. Default Gemini model (2026-12-12)
+
+Owner directive (verbatim):
+
+> why does it default to ancient models
+> rlook at the actual ones
+> neon is good
+
+Reading (interviewer note, non-owner text): Default model is `gemini-4-neon` (Gemini 4 Neon, default thinking level `high`, supporting `low`/`medium`/`high`/`xhigh` per `ai.google.dev/gemini-api/docs/models`), overriding the prior unratified `gemini-2.5-pro` implementation placeholder.

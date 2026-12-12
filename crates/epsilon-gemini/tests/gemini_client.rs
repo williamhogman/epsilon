@@ -417,16 +417,28 @@ fn thinking_config_mapping_covers_all_levels_and_budgets_exclusively() {
             thinking_level: None,
         }
     );
-    for (level, expected_wire) in [
-        (ThinkingLevel::Minimal, WireThinkingLevel::Minimal),
-        (ThinkingLevel::Low, WireThinkingLevel::Low),
-        (ThinkingLevel::Medium, WireThinkingLevel::Medium),
-        (ThinkingLevel::High, WireThinkingLevel::High),
+    for (level, expected_wire, expected_json) in [
+        (
+            ThinkingLevel::Minimal,
+            WireThinkingLevel::Minimal,
+            "MINIMAL",
+        ),
+        (ThinkingLevel::Low, WireThinkingLevel::Low, "LOW"),
+        (ThinkingLevel::Medium, WireThinkingLevel::Medium, "MEDIUM"),
+        (ThinkingLevel::High, WireThinkingLevel::High, "HIGH"),
+        (ThinkingLevel::XHigh, WireThinkingLevel::XHigh, "XHIGH"),
     ] {
         let cfg = ThinkingConfig::from_level_and_budget(level, None);
         assert_eq!(cfg.include_thoughts, Some(true));
         assert_eq!(cfg.thinking_level, Some(expected_wire));
         assert_eq!(cfg.thinking_budget, None);
+        assert_eq!(
+            serde_json::to_value(&cfg).expect("serialize ThinkingConfig"),
+            json!({
+                "includeThoughts": true,
+                "thinkingLevel": expected_json
+            })
+        );
     }
 
     // Explicit thinking_budget overrides thinking_level cleanly without setting both.

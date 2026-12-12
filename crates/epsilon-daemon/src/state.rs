@@ -35,8 +35,8 @@ use tracing::warn;
 use crate::events::{DEFAULT_EVENT_RING_CAPACITY, EventHub, EventSubscription};
 use crate::os_seams::{OsProcessRunner, OsWorkspaceFs, SystemClock, SystemRng};
 
-/// Proposed default Gemini model for new sessions when unspecified.
-pub const DEFAULT_MODEL_NAME: &str = "gemini-2.5-pro";
+/// Default Gemini model for new sessions when unspecified (`[D37]`).
+pub const DEFAULT_MODEL_NAME: &str = "gemini-4-neon";
 
 /// Proposed default scheduler evaluation tick interval in milliseconds.
 pub const DEFAULT_SCHEDULER_TICK_MS: u64 = 250;
