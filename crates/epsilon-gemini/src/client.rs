@@ -10,9 +10,11 @@ use epsilon_core::{
     CoreError, CoreResult, ModelClient, ModelEventStream, ModelRequest, ModelStreamEvent,
 };
 use futures::{Stream, StreamExt, stream};
-use reqwest::StatusCode;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, RETRY_AFTER};
+use reqwest::{Method, StatusCode};
+use serde::de::DeserializeOwned;
 use tracing::{debug, warn};
+use url::Url;
 
 use crate::auth::{GeminiAuth, QUOTA_PROJECT_HEADER, redact_secret};
 use crate::sse::{SseFrame, SseParser};
@@ -23,6 +25,9 @@ use crate::wire::{
 
 /// Maximum number of bytes read from an HTTP error body for diagnostic reporting.
 const MAX_ERROR_BODY_BYTES: usize = 4096;
+
+/// Maximum number of bytes read from a single Gemini REST JSON response body (16 MiB).
+const MAX_JSON_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Configurable retry policy for transient Gemini HTTP and transport errors (proposed operational defaults).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -161,6 +166,190 @@ impl GeminiClient {
     pub fn retry_policy(&self) -> &RetryPolicy {
         &self.retry_policy
     }
+
+    pub(crate) fn base_url_override(&self) -> Option<&str> {
+        self.base_url_override.as_deref()
+    }
+
+    /// Execute a Gemini REST HTTP request with auth headers, optional `x-goog-user-project`,
+    /// single 401 ADC token refresh retry, optional transient retry policy (`GET` reads only),
+    /// and secret redaction on all errors.
+    pub(crate) async fn execute_rest_request(
+        &self,
+        method: Method,
+        url: Url,
+        extra_headers: &[(&str, String)],
+        body: Option<Bytes>,
+        allow_transient_retries: bool,
+    ) -> CoreResult<(reqwest::Response, String)> {
+        let mut attempt = 0usize;
+        let mut auth_refreshed = false;
+
+        loop {
+            let auth_header = self.auth.resolve_header().await?;
+            debug!(
+                attempt,
+                auth_refreshed,
+                method = %method,
+                url = %url,
+                "sending Gemini REST request"
+            );
+
+            let mut request_builder = self
+                .http
+                .request(method.clone(), url.clone())
+                .header(auth_header.header_name, &auth_header.header_value);
+            if let Some(ref quota_project) = auth_header.quota_project {
+                request_builder = request_builder.header(QUOTA_PROJECT_HEADER, quota_project);
+            }
+            for (name, value) in extra_headers {
+                request_builder = request_builder.header(*name, value);
+            }
+            if let Some(ref bytes) = body {
+                request_builder = request_builder.body(bytes.clone());
+            }
+
+            let response = match request_builder.send().await {
+                Ok(resp) => resp,
+                Err(err) => {
+                    let retryable =
+                        allow_transient_retries && (err.is_connect() || err.is_timeout());
+                    let safe_err = redact_secret(&err.to_string(), &auth_header.secret_to_redact);
+                    if retryable && attempt < self.retry_policy.max_retries {
+                        let delay = self.retry_policy.delay_for_attempt(attempt, None);
+                        warn!(
+                            attempt,
+                            method = %method,
+                            delay_ms = delay.as_millis() as u64,
+                            error = %safe_err,
+                            "retryable Gemini REST transport error"
+                        );
+                        if !delay.is_zero() {
+                            tokio::time::sleep(delay).await;
+                        }
+                        attempt += 1;
+                        continue;
+                    }
+                    return Err(CoreError::Model(format!(
+                        "Gemini transport error: {safe_err}"
+                    )));
+                }
+            };
+
+            let status = response.status();
+            if status.is_success() {
+                return Ok((response, auth_header.secret_to_redact));
+            }
+
+            let retry_after = response
+                .headers()
+                .get(RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_retry_after);
+            let error_summary =
+                read_sanitized_error_body(response, &auth_header.secret_to_redact).await;
+
+            if status == StatusCode::UNAUTHORIZED
+                && !auth_refreshed
+                && self
+                    .auth
+                    .invalidate_on_unauthorized(&auth_header.secret_to_redact)
+                    .await
+            {
+                auth_refreshed = true;
+                warn!(
+                    attempt,
+                    method = %method,
+                    "Gemini REST API returned 401 Unauthorized; invalidated cached bearer token and retrying once"
+                );
+                continue;
+            }
+
+            if allow_transient_retries
+                && is_retryable_status(status)
+                && attempt < self.retry_policy.max_retries
+            {
+                let delay = self.retry_policy.delay_for_attempt(attempt, retry_after);
+                warn!(
+                    attempt,
+                    method = %method,
+                    status = status.as_u16(),
+                    delay_ms = delay.as_millis() as u64,
+                    "retryable Gemini REST HTTP error"
+                );
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                attempt += 1;
+                continue;
+            }
+
+            return Err(CoreError::Model(classify_http_error(
+                status,
+                &error_summary,
+            )));
+        }
+    }
+}
+
+pub(crate) async fn read_bounded_bytes(
+    response: reqwest::Response,
+    max_bytes: usize,
+    secret: &str,
+    context: &str,
+) -> CoreResult<Vec<u8>> {
+    let mut collected = Vec::new();
+    let mut body = response.bytes_stream();
+    while let Some(chunk_res) = body.next().await {
+        let chunk = chunk_res.map_err(|err| {
+            let safe = redact_secret(&err.to_string(), secret);
+            CoreError::Model(format!("failed reading {context} response body: {safe}"))
+        })?;
+        if collected.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(CoreError::Model(format!(
+                "{context} response exceeded maximum allowed size ({max_bytes} bytes)"
+            )));
+        }
+        collected.extend_from_slice(&chunk);
+    }
+    Ok(collected)
+}
+
+pub(crate) async fn read_json_response<T: DeserializeOwned>(
+    response: reqwest::Response,
+    secret: &str,
+    context: &str,
+) -> CoreResult<T> {
+    let bytes = read_bounded_bytes(response, MAX_JSON_RESPONSE_BYTES, secret, context).await?;
+    serde_json::from_slice(&bytes).map_err(|err| {
+        let safe = redact_secret(&err.to_string(), secret);
+        CoreError::Model(format!("failed to parse {context} JSON response: {safe}"))
+    })
+}
+
+pub(crate) fn append_pagination_query(
+    url: &mut Url,
+    page_size: Option<u32>,
+    page_token: Option<&str>,
+) -> CoreResult<()> {
+    if let Some(size) = page_size {
+        if size == 0 {
+            return Err(CoreError::Model(
+                "invalid pagination parameter: page_size must be greater than 0".to_owned(),
+            ));
+        }
+        url.query_pairs_mut()
+            .append_pair("pageSize", &size.to_string());
+    }
+    if let Some(token) = page_token {
+        if token.trim().is_empty() {
+            return Err(CoreError::Model(
+                "invalid pagination parameter: page_token must not be empty".to_owned(),
+            ));
+        }
+        url.query_pairs_mut().append_pair("pageToken", token);
+    }
+    Ok(())
 }
 
 #[async_trait]

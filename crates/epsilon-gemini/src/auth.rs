@@ -860,15 +860,11 @@ impl GeminiAuth {
         })
     }
 
-    /// Build the exact `streamGenerateContent?alt=sse` endpoint URL for `model`.
-    ///
-    /// Never embeds credentials in the URL.
-    pub fn stream_endpoint_url(
+    /// Resolve and validate the effective base URL (without trailing slash) for the active auth mode.
+    fn effective_base_url(
         &self,
-        model: &str,
         base_url_override: Option<&str>,
-    ) -> CoreResult<Url> {
-        let normalized_model = normalize_model_id(model)?;
+    ) -> CoreResult<(String, Option<&str>)> {
         match self {
             Self::ApiKey { api_key, base_url } => {
                 let trimmed_key = api_key.trim();
@@ -879,17 +875,10 @@ impl GeminiAuth {
                 }
                 let raw_base = base_url_override.unwrap_or(base_url.as_str());
                 validate_base_url(raw_base, Some(trimmed_key))?;
-                let trimmed_base = raw_base.trim().trim_end_matches('/');
-                let url_str = format!(
-                    "{trimmed_base}/v1beta/models/{normalized_model}:streamGenerateContent?alt=sse"
-                );
-                let parsed = Url::parse(&url_str).map_err(|err| {
-                    CoreError::Model(redact_secret(
-                        &format!("invalid Gemini AI Studio endpoint URL: {err}"),
-                        trimmed_key,
-                    ))
-                })?;
-                Ok(parsed)
+                Ok((
+                    raw_base.trim().trim_end_matches('/').to_owned(),
+                    Some(trimmed_key),
+                ))
             }
             Self::VertexAi {
                 project, location, ..
@@ -904,13 +893,162 @@ impl GeminiAuth {
                     None if location == "global" => "https://aiplatform.googleapis.com".to_owned(),
                     None => format!("https://{location}-aiplatform.googleapis.com"),
                 };
+                Ok((effective_base, None))
+            }
+        }
+    }
+
+    fn parse_endpoint_url(url_str: &str, label: &str, secret: Option<&str>) -> CoreResult<Url> {
+        Url::parse(url_str).map_err(|err| {
+            let msg = format!("invalid {label} URL: {err}");
+            CoreError::Model(match secret {
+                Some(secret) => redact_secret(&msg, secret),
+                None => msg,
+            })
+        })
+    }
+
+    /// Build the exact `streamGenerateContent?alt=sse` endpoint URL for `model`.
+    ///
+    /// Never embeds credentials in the URL.
+    pub fn stream_endpoint_url(
+        &self,
+        model: &str,
+        base_url_override: Option<&str>,
+    ) -> CoreResult<Url> {
+        let normalized_model = normalize_model_id(model)?;
+        let (base, secret) = self.effective_base_url(base_url_override)?;
+        match self {
+            Self::ApiKey { .. } => {
                 let url_str = format!(
-                    "{effective_base}/v1/projects/{project}/locations/{location}/publishers/google/models/{normalized_model}:streamGenerateContent?alt=sse"
+                    "{base}/v1beta/models/{normalized_model}:streamGenerateContent?alt=sse"
                 );
-                let parsed = Url::parse(&url_str).map_err(|err| {
-                    CoreError::Model(format!("invalid Vertex AI endpoint URL: {err}"))
-                })?;
-                Ok(parsed)
+                Self::parse_endpoint_url(&url_str, "Gemini AI Studio endpoint", secret)
+            }
+            Self::VertexAi {
+                project, location, ..
+            } => {
+                let url_str = format!(
+                    "{base}/v1/projects/{project}/locations/{location}/publishers/google/models/{normalized_model}:streamGenerateContent?alt=sse"
+                );
+                Self::parse_endpoint_url(&url_str, "Vertex AI endpoint", None)
+            }
+        }
+    }
+
+    /// Build the `CachedContent` collection URL (`POST`/`GET`) for AI Studio or Vertex AI (`[D29]`).
+    pub fn cached_contents_collection_url(
+        &self,
+        base_url_override: Option<&str>,
+    ) -> CoreResult<Url> {
+        let (base, secret) = self.effective_base_url(base_url_override)?;
+        match self {
+            Self::ApiKey { .. } => {
+                let url_str = format!("{base}/v1beta/cachedContents");
+                Self::parse_endpoint_url(&url_str, "Gemini CachedContent collection", secret)
+            }
+            Self::VertexAi {
+                project, location, ..
+            } => {
+                let url_str = format!(
+                    "{base}/v1beta1/projects/{project}/locations/{location}/cachedContents"
+                );
+                Self::parse_endpoint_url(&url_str, "Vertex AI CachedContent collection", None)
+            }
+        }
+    }
+
+    /// Build a validated `CachedContent` resource URL (`GET`/`PATCH`/`DELETE`) for AI Studio or Vertex AI (`[D29]`).
+    ///
+    /// Fails closed on empty names, path traversal, or mismatched resource-name structure.
+    pub fn cached_content_resource_url(
+        &self,
+        name: &str,
+        base_url_override: Option<&str>,
+    ) -> CoreResult<Url> {
+        let (base, secret) = self.effective_base_url(base_url_override)?;
+        match self {
+            Self::ApiKey { .. } => {
+                validate_two_segment_resource_name("cachedContents", "CachedContent name", name)?;
+                let url_str = format!("{base}/v1beta/{name}");
+                Self::parse_endpoint_url(&url_str, "Gemini CachedContent resource", secret)
+            }
+            Self::VertexAi { .. } => {
+                validate_vertex_cached_content_name(name)?;
+                let url_str = format!("{base}/v1beta1/{name}");
+                Self::parse_endpoint_url(&url_str, "Vertex AI CachedContent resource", None)
+            }
+        }
+    }
+
+    /// Build the AI Studio File API resumable upload URL (`POST /upload/v1beta/files`, `[D29]`).
+    ///
+    /// Fails closed when configured with Vertex AI auth.
+    pub fn files_upload_url(&self, base_url_override: Option<&str>) -> CoreResult<Url> {
+        match self {
+            Self::ApiKey { .. } => {
+                let (base, secret) = self.effective_base_url(base_url_override)?;
+                let url_str = format!("{base}/upload/v1beta/files");
+                Self::parse_endpoint_url(&url_str, "Gemini File API upload", secret)
+            }
+            Self::VertexAi { .. } => Err(CoreError::Model(
+                "Gemini File API (/upload/v1beta/files) is not supported with Vertex AI authentication; use AI Studio API key authentication or Cloud Storage URIs".to_owned(),
+            )),
+        }
+    }
+
+    /// Build the AI Studio File API collection URL (`GET /v1beta/files`, `[D29]`).
+    ///
+    /// Fails closed when configured with Vertex AI auth.
+    pub fn files_collection_url(&self, base_url_override: Option<&str>) -> CoreResult<Url> {
+        match self {
+            Self::ApiKey { .. } => {
+                let (base, secret) = self.effective_base_url(base_url_override)?;
+                let url_str = format!("{base}/v1beta/files");
+                Self::parse_endpoint_url(&url_str, "Gemini File API collection", secret)
+            }
+            Self::VertexAi { .. } => Err(CoreError::Model(
+                "Gemini File API (/v1beta/files) is not supported with Vertex AI authentication; use AI Studio API key authentication or Cloud Storage URIs".to_owned(),
+            )),
+        }
+    }
+
+    /// Build a validated AI Studio File API resource URL (`GET`/`DELETE /v1beta/files/{id}`, `[D29]`).
+    ///
+    /// Fails closed on Vertex AI auth, empty names, path traversal, or mismatched resource names.
+    pub fn file_resource_url(
+        &self,
+        name: &str,
+        base_url_override: Option<&str>,
+    ) -> CoreResult<Url> {
+        match self {
+            Self::ApiKey { .. } => {
+                let (base, secret) = self.effective_base_url(base_url_override)?;
+                validate_two_segment_resource_name("files", "File API resource name", name)?;
+                let url_str = format!("{base}/v1beta/{name}");
+                Self::parse_endpoint_url(&url_str, "Gemini File API resource", secret)
+            }
+            Self::VertexAi { .. } => Err(CoreError::Model(
+                "Gemini File API (/v1beta/files) is not supported with Vertex AI authentication; use AI Studio API key authentication or Cloud Storage URIs".to_owned(),
+            )),
+        }
+    }
+
+    /// Build the model discovery collection URL (`GET`) for AI Studio or Vertex AI (`[D29]`).
+    pub fn models_collection_url(&self, base_url_override: Option<&str>) -> CoreResult<Url> {
+        let (base, secret) = self.effective_base_url(base_url_override)?;
+        match self {
+            Self::ApiKey { .. } => {
+                let url_str = format!("{base}/v1beta/models");
+                Self::parse_endpoint_url(&url_str, "Gemini Models collection", secret)
+            }
+            Self::VertexAi {
+                project, location, ..
+            } => {
+                let url_str = format!(
+                    "{base}/v1beta1/projects/{project}/locations/{location}/publishers/google/models"
+                );
+                Self::parse_endpoint_url(&url_str, "Vertex AI Models collection", None)
             }
         }
     }
@@ -1087,6 +1225,37 @@ fn normalize_model_id(model: &str) -> CoreResult<&str> {
     let stripped = trimmed.strip_prefix("models/").unwrap_or(trimmed);
     validate_path_segment("Gemini model identifier", stripped)?;
     Ok(stripped)
+}
+
+fn validate_two_segment_resource_name(
+    expected_collection: &str,
+    label: &str,
+    name: &str,
+) -> CoreResult<()> {
+    let segments: Vec<&str> = name.split('/').collect();
+    if segments.len() != 2 || segments[0] != expected_collection {
+        return Err(CoreError::Model(format!(
+            "invalid {label} '{name}': expected '{expected_collection}/<id>'"
+        )));
+    }
+    validate_path_segment(label, segments[1])
+}
+
+fn validate_vertex_cached_content_name(name: &str) -> CoreResult<()> {
+    let segments: Vec<&str> = name.split('/').collect();
+    if segments.len() != 6
+        || segments[0] != "projects"
+        || segments[2] != "locations"
+        || segments[4] != "cachedContents"
+    {
+        return Err(CoreError::Model(format!(
+            "invalid Vertex AI CachedContent name '{name}': expected 'projects/<project>/locations/<location>/cachedContents/<id>'"
+        )));
+    }
+    validate_path_segment("Vertex AI CachedContent project", segments[1])?;
+    validate_path_segment("Vertex AI CachedContent location", segments[3])?;
+    validate_path_segment("Vertex AI CachedContent id", segments[5])?;
+    Ok(())
 }
 
 fn validate_path_segment(label: &str, value: &str) -> CoreResult<()> {

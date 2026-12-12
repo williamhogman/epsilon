@@ -67,6 +67,10 @@ pub struct WirePart {
     pub inline_data: Option<WireBlob>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_data: Option<WireFileData>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable_code: Option<WireExecutableCode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_execution_result: Option<WireCodeExecutionResult>,
 }
 
 impl WirePart {
@@ -176,6 +180,28 @@ impl WirePart {
             ..Self::default()
         }
     }
+
+    /// Construct an `executableCode` part for server-side Code Execution (`[D29]`).
+    pub fn executable_code(language: impl Into<String>, code: impl Into<String>) -> Self {
+        Self {
+            executable_code: Some(WireExecutableCode {
+                language: language.into(),
+                code: code.into(),
+            }),
+            ..Self::default()
+        }
+    }
+
+    /// Construct a `codeExecutionResult` part for server-side Code Execution (`[D29]`).
+    pub fn code_execution_result(outcome: impl Into<String>, output: Option<String>) -> Self {
+        Self {
+            code_execution_result: Some(WireCodeExecutionResult {
+                outcome: outcome.into(),
+                output,
+            }),
+            ..Self::default()
+        }
+    }
 }
 
 /// Native Gemini `FunctionCall` payload.
@@ -214,6 +240,26 @@ pub struct WireFileData {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mime_type: Option<String>,
     pub file_uri: String,
+}
+
+/// Native Gemini `ExecutableCode` payload produced by server-side Code Execution (`[D29]`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WireExecutableCode {
+    #[serde(default)]
+    pub language: String,
+    #[serde(default)]
+    pub code: String,
+}
+
+/// Native Gemini `CodeExecutionResult` payload produced by server-side Code Execution (`[D29]`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WireCodeExecutionResult {
+    #[serde(default)]
+    pub outcome: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
 }
 
 /// Native Gemini `Tool` entry supporting core `functionDeclarations` and optional server-side tools.
@@ -510,6 +556,52 @@ pub struct WireCandidate {
     pub finish_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grounding_metadata: Option<WireGroundingMetadata>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url_context_metadata: Option<Value>,
+}
+
+/// Native Gemini `GroundingMetadata` emitted for Google Search grounding (`[D29]`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WireGroundingMetadata {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub web_search_queries: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grounding_chunks: Vec<WireGroundingChunk>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_entry_point: Option<WireSearchEntryPoint>,
+}
+
+/// One grounding source entry inside `WireGroundingMetadata`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WireGroundingChunk {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web: Option<WireGroundingWebChunk>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retrieved_context: Option<Value>,
+}
+
+/// Web source link inside `WireGroundingChunk`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WireGroundingWebChunk {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uri: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
+/// Search suggestion widget metadata inside `WireGroundingMetadata`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WireSearchEntryPoint {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rendered_content: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sdk_blob: Option<String>,
 }
 
 /// Native Gemini `UsageMetadata` mapped 1:1 to `epsilon_proto::TokenUsage`.
@@ -760,6 +852,31 @@ impl StreamChunkConverter {
                                 thought_signature: part.thought_signature.clone(),
                             });
                         }
+                    } else if let Some(ref exec) = part.executable_code {
+                        let lang = exec.language.trim().to_ascii_lowercase();
+                        let code = exec.code.trim_end_matches('\n');
+                        let text = if lang.is_empty() || lang == "language_unspecified" {
+                            format!("```\n{code}\n```\n")
+                        } else {
+                            format!("```{lang}\n{code}\n```\n")
+                        };
+                        events.push(ModelStreamEvent::TextDelta {
+                            text,
+                            thought_signature: part.thought_signature.clone(),
+                        });
+                    } else if let Some(ref result) = part.code_execution_result {
+                        let outcome = result.outcome.trim();
+                        let output = result.output.as_deref().unwrap_or("").trim_end();
+                        let text = match (outcome.is_empty(), output.is_empty()) {
+                            (false, false) => format!("[code_execution:{outcome}]\n{output}\n"),
+                            (false, true) => format!("[code_execution:{outcome}]\n"),
+                            (true, false) => format!("[code_execution]\n{output}\n"),
+                            (true, true) => "[code_execution]\n".to_owned(),
+                        };
+                        events.push(ModelStreamEvent::TextDelta {
+                            text,
+                            thought_signature: part.thought_signature.clone(),
+                        });
                     } else if part.text.is_some() || part.thought_signature.is_some() {
                         let text = part.text.clone().unwrap_or_default();
                         if !text.is_empty() || part.thought_signature.is_some() {

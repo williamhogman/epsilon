@@ -1,7 +1,10 @@
 //! Native direct Gemini REST/SSE client implementing `epsilon_core::ModelClient` (ADR 0009, PR-07).
 
 pub mod auth;
+pub mod cache;
 pub mod client;
+pub mod files;
+pub mod models;
 pub mod sse;
 pub mod wire;
 
@@ -13,12 +16,22 @@ pub use auth::{
     ENV_GOOGLE_OAUTH_ACCESS_TOKEN, GcloudAdcTokenProvider, GeminiAuth, QUOTA_PROJECT_HEADER,
     StaticTokenProvider, TokenProvider,
 };
+pub use cache::{
+    CachedContent, CachedContentUsageMetadata, CreateCachedContentRequest,
+    ListCachedContentsResponse, UpdateCachedContentRequest,
+};
 pub use client::{GeminiClient, RetryPolicy, is_retryable_status, parse_retry_after};
+pub use files::{
+    GeminiFile, GeminiFileState, ListFilesResponse, UploadFileMetadata, UploadFileRequest,
+};
+pub use models::{GeminiModelInfo, ListModelsResponse, MAX_MODEL_LIST_PAGES};
 pub use sse::{SseFrame, SseParser};
 pub use wire::{
     EmptyObject, GenerateContentRequest, GenerateContentResponse, GenerationConfig,
     SYNTHETIC_CALL_ID_PREFIX, StreamChunkConverter, ThinkingConfig, WireApiError,
-    WireApiErrorEnvelope, WireBlob, WireCandidate, WireContent, WireFileData, WireFunctionCall,
-    WireFunctionDeclaration, WireFunctionResponse, WirePart, WirePromptFeedback, WireThinkingLevel,
-    WireTool, WireUsageMetadata, collect_request_call_ids, parse_sse_json_chunk,
+    WireApiErrorEnvelope, WireBlob, WireCandidate, WireCodeExecutionResult, WireContent,
+    WireExecutableCode, WireFileData, WireFunctionCall, WireFunctionDeclaration,
+    WireFunctionResponse, WireGroundingChunk, WireGroundingMetadata, WireGroundingWebChunk,
+    WirePart, WirePromptFeedback, WireSearchEntryPoint, WireThinkingLevel, WireTool,
+    WireUsageMetadata, collect_request_call_ids, parse_sse_json_chunk,
 };
