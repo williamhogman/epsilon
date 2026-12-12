@@ -1,0 +1,964 @@
+//! SSH remote VM transport, fail-closed host validation (`PR-08`), and auto-reconnecting
+//! TUI RPC transport adapter (`PR-05`, ADR 0005, ADR 0010).
+
+use std::future::Future;
+use std::io;
+use std::pin::Pin;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use epsilon_daemon::{RpcClient, RpcClientError};
+use epsilon_proto::{
+    DaemonEvent, EventEnvelope, EventScope, SessionEntry, SessionMeta, SessionState, SwarmRoster,
+};
+use epsilon_tui::{
+    ChannelTransport, ChannelTransportHandle, ConnectionStatus, ConnectionTarget, PendingRpcCall,
+    SessionSnapshot, SessionSummary as TuiSessionSummary, SwarmSnapshot, TransportError,
+    TuiSnapshot,
+};
+use serde_json::{Value, json};
+use thiserror::Error;
+use tokio::io::AsyncReadExt;
+use tokio::process::{Child, Command};
+use tokio::task::JoinHandle;
+use tracing::{debug, warn};
+
+use crate::connect::{ConnectError, DaemonEndpoints, connect_local_daemon};
+
+/// Environment variable allowing tests or users to override the system `ssh` binary.
+pub const ENV_EPSILON_SSH_BIN: &str = "EPSILON_SSH_BIN";
+
+/// Proposed default initial SSH reconnect backoff (`"TBD, measure first"` in north-star docs).
+pub const DEFAULT_RECONNECT_INITIAL_BACKOFF: Duration = Duration::from_millis(250);
+
+/// Proposed default maximum SSH reconnect backoff.
+pub const DEFAULT_RECONNECT_MAX_BACKOFF: Duration = Duration::from_secs(5);
+
+/// Maximum captured SSH stderr bytes retained for diagnostic reconnect messages.
+const MAX_STDERR_CAPTURE_BYTES: usize = 4096;
+
+/// Boxed `Send` future returned by [`TransportConnector::connect`].
+pub type ConnectFuture<'a> = Pin<Box<dyn Future<Output = SshResult<ConnectedClient>> + Send + 'a>>;
+
+/// Errors returned by SSH host validation, subprocess spawning, or reconnecting transports.
+#[derive(Debug, Error)]
+pub enum SshError {
+    #[error("invalid SSH host '{host}': {reason}")]
+    InvalidHost { host: String, reason: String },
+
+    #[error("failed to spawn SSH binary '{binary}': {source}")]
+    Spawn {
+        binary: String,
+        #[source]
+        source: io::Error,
+    },
+
+    #[error("SSH connection to '{host}' failed: {reason}")]
+    ConnectionFailed { host: String, reason: String },
+
+    #[error("local daemon connection failed: {0}")]
+    Local(#[from] ConnectError),
+
+    #[error("RPC error: {0}")]
+    Rpc(#[from] RpcClientError),
+}
+
+/// Convenience result alias for SSH transport operations.
+pub type SshResult<T> = Result<T, SshError>;
+
+/// Strictly validate an SSH destination string fail-closed (`PR-08`).
+///
+/// Rejects empty hosts, leading `-` (preventing SSH option injection such as `-oProxyCommand=...`),
+/// whitespace, ASCII control characters, NUL bytes, and shell metacharacters.
+pub fn validate_ssh_host(host: &str) -> SshResult<()> {
+    if host.is_empty() {
+        return Err(SshError::InvalidHost {
+            host: host.to_owned(),
+            reason: "host must not be empty".to_owned(),
+        });
+    }
+    if host.starts_with('-') {
+        return Err(SshError::InvalidHost {
+            host: host.to_owned(),
+            reason: "host must not start with '-' (option injection rejected)".to_owned(),
+        });
+    }
+    for ch in host.chars() {
+        if ch == '\0' || ch.is_control() || ch.is_whitespace() {
+            return Err(SshError::InvalidHost {
+                host: host.to_owned(),
+                reason: "host must not contain whitespace or control characters".to_owned(),
+            });
+        }
+        let allowed =
+            ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_' | '@' | ':' | '[' | ']');
+        if !allowed {
+            return Err(SshError::InvalidHost {
+                host: host.to_owned(),
+                reason: format!("host contains disallowed character '{ch}'"),
+            });
+        }
+    }
+    let at_count = host.bytes().filter(|&b| b == b'@').count();
+    if at_count > 1 {
+        return Err(SshError::InvalidHost {
+            host: host.to_owned(),
+            reason: "host must contain at most one '@' separator".to_owned(),
+        });
+    }
+    if let Some((user, hostname)) = host.split_once('@') {
+        if user.is_empty() {
+            return Err(SshError::InvalidHost {
+                host: host.to_owned(),
+                reason: "SSH username before '@' must not be empty".to_owned(),
+            });
+        }
+        if hostname.is_empty() {
+            return Err(SshError::InvalidHost {
+                host: host.to_owned(),
+                reason: "SSH hostname after '@' must not be empty".to_owned(),
+            });
+        }
+        if hostname.starts_with('-') {
+            return Err(SshError::InvalidHost {
+                host: host.to_owned(),
+                reason:
+                    "SSH hostname after '@' must not start with '-' (option injection rejected)"
+                        .to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Return the configured SSH executable (`$EPSILON_SSH_BIN` if non-empty, else `"ssh"`).
+pub fn ssh_binary() -> String {
+    std::env::var(ENV_EPSILON_SSH_BIN)
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "ssh".to_owned())
+}
+
+/// Guard holding a live `ssh -T -- <host> epsilon attach --stdio --autostart` subprocess and its
+/// captured stderr buffer alongside an [`RpcClient`].
+pub struct SshProcessHandle {
+    host: String,
+    child: Child,
+    stderr_buf: Arc<Mutex<String>>,
+    stderr_task: Option<JoinHandle<()>>,
+}
+
+impl SshProcessHandle {
+    /// Return a concise diagnostic summary of the SSH subprocess state and stderr tail.
+    pub fn diagnose_disconnect(&mut self) -> String {
+        let status_note = match self.child.try_wait() {
+            Ok(Some(status)) => format!("ssh exited ({status})"),
+            Ok(None) => "ssh stream closed".to_owned(),
+            Err(err) => format!("ssh wait error: {err}"),
+        };
+        let stderr = self
+            .stderr_buf
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .trim()
+            .to_owned();
+        if stderr.is_empty() {
+            format!("{status_note} (host: {})", self.host)
+        } else {
+            format!("{status_note}: {stderr}")
+        }
+    }
+}
+
+impl Drop for SshProcessHandle {
+    fn drop(&mut self) {
+        if let Some(task) = self.stderr_task.take() {
+            task.abort();
+        }
+        let _ = self.child.start_kill();
+    }
+}
+
+/// Live RPC client paired with an optional transport handle (such as an SSH child process).
+pub struct ConnectedClient {
+    pub client: RpcClient,
+    ssh_handle: Option<SshProcessHandle>,
+    custom_guard: Option<Box<dyn Send + Sync>>,
+}
+
+impl ConnectedClient {
+    /// Wrap a plain `RpcClient` with no external child process.
+    pub fn new(client: RpcClient) -> Self {
+        Self {
+            client,
+            ssh_handle: None,
+            custom_guard: None,
+        }
+    }
+
+    /// Wrap an `RpcClient` alongside an opaque lifecycle guard (useful in tests).
+    pub fn with_guard<G: Send + Sync + 'static>(client: RpcClient, guard: G) -> Self {
+        Self {
+            client,
+            ssh_handle: None,
+            custom_guard: Some(Box::new(guard)),
+        }
+    }
+
+    /// Borrow the underlying multiplexed [`RpcClient`].
+    pub fn client(&self) -> &RpcClient {
+        &self.client
+    }
+
+    /// Describe why this connection dropped, incorporating SSH exit status/stderr when available.
+    pub fn diagnose_disconnect(&mut self) -> String {
+        if let Some(handle) = &mut self.ssh_handle {
+            handle.diagnose_disconnect()
+        } else {
+            "connection closed".to_owned()
+        }
+    }
+
+    /// Drop any attached custom lifecycle guard explicitly.
+    pub fn close(mut self) {
+        self.custom_guard.take();
+        self.ssh_handle.take();
+    }
+}
+
+/// Spawn `ssh -T -- <host> epsilon attach --stdio --autostart` and verify readiness via
+/// `daemon.ping` (ADR 0005, PR-05, PR-08).
+pub async fn connect_ssh_client(host: &str) -> SshResult<ConnectedClient> {
+    validate_ssh_host(host)?;
+    let binary = ssh_binary();
+    let mut cmd = Command::new(&binary);
+    cmd.arg("-T")
+        .arg("--")
+        .arg(host)
+        .arg("epsilon")
+        .arg("attach")
+        .arg("--stdio")
+        .arg("--autostart")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = cmd.spawn().map_err(|source| SshError::Spawn {
+        binary: binary.clone(),
+        source,
+    })?;
+
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| SshError::ConnectionFailed {
+            host: host.to_owned(),
+            reason: "failed to capture ssh stdin pipe".to_owned(),
+        })?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| SshError::ConnectionFailed {
+            host: host.to_owned(),
+            reason: "failed to capture ssh stdout pipe".to_owned(),
+        })?;
+    let stderr = child.stderr.take();
+
+    let stderr_buf = Arc::new(Mutex::new(String::new()));
+    let stderr_task = stderr.map(|mut err_pipe| {
+        let buf_ref = Arc::clone(&stderr_buf);
+        tokio::spawn(async move {
+            let mut chunk = [0u8; 1024];
+            loop {
+                match err_pipe.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let text = String::from_utf8_lossy(&chunk[..n]);
+                        let mut guard = buf_ref
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        guard.push_str(&text);
+                        if guard.len() > MAX_STDERR_CAPTURE_BYTES {
+                            let trim_at = guard.len() - MAX_STDERR_CAPTURE_BYTES;
+                            let safe_idx = guard
+                                .char_indices()
+                                .find(|(idx, _)| *idx >= trim_at)
+                                .map_or(guard.len(), |(idx, _)| idx);
+                            guard.drain(..safe_idx);
+                        }
+                    }
+                }
+            }
+        })
+    });
+
+    let client = RpcClient::connect_io(stdout, stdin);
+    let mut connected = ConnectedClient {
+        client,
+        ssh_handle: Some(SshProcessHandle {
+            host: host.to_owned(),
+            child,
+            stderr_buf,
+            stderr_task,
+        }),
+        custom_guard: None,
+    };
+
+    // Confirm remote daemon attachment is live before returning so invalid hosts or missing
+    // remote binaries fail closed immediately with captured stderr.
+    if let Err(err) = connected.client.call("daemon.ping", json!({})).await {
+        // Give the stderr reader a brief tick to capture any exit message from ssh.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let detail = connected.diagnose_disconnect();
+        return Err(SshError::ConnectionFailed {
+            host: host.to_owned(),
+            reason: format!("{err} ({detail})"),
+        });
+    }
+
+    Ok(connected)
+}
+
+/// Pluggable async connector seam used by [`ReconnectingTransport`].
+pub trait TransportConnector: Send + Sync + 'static {
+    fn target(&self) -> ConnectionTarget;
+    fn connect(&self) -> ConnectFuture<'_>;
+}
+
+/// Local Unix socket connector with optional detached daemon auto-start.
+#[derive(Debug, Clone)]
+pub struct LocalConnector {
+    pub endpoints: DaemonEndpoints,
+    pub autostart: bool,
+}
+
+impl TransportConnector for LocalConnector {
+    fn target(&self) -> ConnectionTarget {
+        ConnectionTarget::Local
+    }
+
+    fn connect(&self) -> ConnectFuture<'_> {
+        Box::pin(async move {
+            let client = connect_local_daemon(&self.endpoints, self.autostart).await?;
+            Ok(ConnectedClient::new(client))
+        })
+    }
+}
+
+/// Remote SSH connector invoking `ssh -T -- <host> epsilon attach --stdio --autostart`.
+#[derive(Debug, Clone)]
+pub struct SshConnector {
+    pub host: String,
+}
+
+impl SshConnector {
+    pub fn new(host: impl Into<String>) -> SshResult<Self> {
+        let host = host.into();
+        validate_ssh_host(&host)?;
+        Ok(Self { host })
+    }
+}
+
+impl TransportConnector for SshConnector {
+    fn target(&self) -> ConnectionTarget {
+        ConnectionTarget::Ssh(self.host.clone())
+    }
+
+    fn connect(&self) -> ConnectFuture<'_> {
+        Box::pin(async move { connect_ssh_client(&self.host).await })
+    }
+}
+
+/// Exponential backoff policy for [`ReconnectingTransport`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReconnectPolicy {
+    pub initial_backoff: Duration,
+    pub max_backoff: Duration,
+    pub max_attempts: Option<u32>,
+}
+
+impl Default for ReconnectPolicy {
+    fn default() -> Self {
+        Self {
+            initial_backoff: DEFAULT_RECONNECT_INITIAL_BACKOFF,
+            max_backoff: DEFAULT_RECONNECT_MAX_BACKOFF,
+            max_attempts: None,
+        }
+    }
+}
+
+/// Background bridge connecting a local or SSH [`TransportConnector`] to
+/// `epsilon_tui::ChannelTransport` with automatic exponential-backoff reconnection and
+/// daemon<->TUI schema normalization (`PR-05`, ADR 0005, ADR 0010).
+pub struct ReconnectingTransport {
+    bridge_task: JoinHandle<()>,
+}
+
+impl ReconnectingTransport {
+    /// Establish the initial connection and spawn the auto-reconnecting background bridge,
+    /// returning `(ChannelTransport, ReconnectingTransport)`.
+    pub async fn connect<C: TransportConnector>(
+        connector: C,
+        policy: ReconnectPolicy,
+    ) -> SshResult<(ChannelTransport, Self)> {
+        let target = connector.target();
+        let initial = connector.connect().await?;
+        let (transport, handle) =
+            ChannelTransport::pair(ConnectionStatus::connected(target.clone()));
+
+        let bridge_task = tokio::spawn(run_reconnecting_bridge(
+            Arc::new(connector),
+            target,
+            policy,
+            initial,
+            handle,
+        ));
+
+        Ok((transport, Self { bridge_task }))
+    }
+
+    /// Connect to a local daemon via Unix socket and return a TUI [`ChannelTransport`].
+    pub async fn connect_local(
+        endpoints: DaemonEndpoints,
+        autostart: bool,
+    ) -> SshResult<(ChannelTransport, Self)> {
+        Self::connect(
+            LocalConnector {
+                endpoints,
+                autostart,
+            },
+            ReconnectPolicy::default(),
+        )
+        .await
+    }
+
+    /// Connect to a remote VM over SSH and return an auto-reconnecting TUI [`ChannelTransport`].
+    pub async fn connect_ssh(host: impl Into<String>) -> SshResult<(ChannelTransport, Self)> {
+        let connector = SshConnector::new(host)?;
+        Self::connect(connector, ReconnectPolicy::default()).await
+    }
+
+    /// Abort the background bridge task cleanly.
+    pub fn shutdown(self) {
+        self.bridge_task.abort();
+    }
+}
+
+impl Drop for ReconnectingTransport {
+    fn drop(&mut self) {
+        self.bridge_task.abort();
+    }
+}
+
+async fn run_reconnecting_bridge<C: TransportConnector>(
+    connector: Arc<C>,
+    target: ConnectionTarget,
+    policy: ReconnectPolicy,
+    initial: ConnectedClient,
+    mut handle: ChannelTransportHandle,
+) {
+    let initial_event_rx = initial.client.subscribe_events();
+    let mut last_error = String::new();
+    if !run_connected_phase(initial, initial_event_rx, &mut handle, &mut last_error).await {
+        return;
+    }
+
+    warn!(target = %target, error = %last_error, "RPC transport disconnected; entering reconnect loop");
+
+    // Reconnect phase with exponential backoff while keeping `rpc_rx` responsive so
+    // the TUI never hangs if the user quits or presses keys during reconnect.
+    let mut attempt: u32 = 1;
+    let mut backoff = policy.initial_backoff.max(Duration::from_millis(1));
+    let max_backoff = policy.max_backoff.max(backoff);
+
+    loop {
+        handle.set_status(ConnectionStatus::reconnecting(
+            target.clone(),
+            attempt,
+            Some(last_error.clone()),
+        ));
+
+        let sleep = tokio::time::sleep(backoff);
+        tokio::pin!(sleep);
+        let mut tui_exited = false;
+        loop {
+            tokio::select! {
+                _ = &mut sleep => break,
+                maybe_call = handle.rpc_rx.recv() => {
+                    match maybe_call {
+                        Some(pending) => {
+                            let _ = pending.reply.send(Err(TransportError::Disconnected(
+                                format!("reconnecting to {target} (attempt {attempt})"),
+                            )));
+                        }
+                        None => {
+                            tui_exited = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if tui_exited {
+            return;
+        }
+
+        let connect_fut = connector.connect();
+        tokio::pin!(connect_fut);
+        let connect_res = loop {
+            tokio::select! {
+                res = &mut connect_fut => break Some(res),
+                maybe_call = handle.rpc_rx.recv() => {
+                    match maybe_call {
+                        Some(pending) => {
+                            let _ = pending.reply.send(Err(TransportError::Disconnected(
+                                format!("reconnecting to {target} (attempt {attempt})"),
+                            )));
+                        }
+                        None => break None,
+                    }
+                }
+            }
+        };
+
+        let Some(res) = connect_res else {
+            return;
+        };
+
+        match res {
+            Ok(new_conn) => {
+                debug!(target = %target, attempt, "RPC transport reconnected");
+                // Register event stream BEFORE signaling `Connected` so the TUI's automatic
+                // `events.subscribe(after_seq)` replay never races past `event_rx` (`PR-05`).
+                let new_event_rx = new_conn.client.subscribe_events();
+                handle.set_status(ConnectionStatus::connected(target.clone()));
+                if !run_connected_phase(new_conn, new_event_rx, &mut handle, &mut last_error).await
+                {
+                    return;
+                }
+                warn!(target = %target, error = %last_error, "RPC transport dropped again; retrying reconnect");
+                attempt = 1;
+                backoff = policy.initial_backoff.max(Duration::from_millis(1));
+            }
+            Err(err) => {
+                last_error = err.to_string();
+                if policy.max_attempts.is_some_and(|max| attempt >= max) {
+                    handle.set_status(ConnectionStatus::disconnected(
+                        target.clone(),
+                        Some(last_error),
+                    ));
+                    return;
+                }
+                attempt = attempt.saturating_add(1);
+                backoff = backoff.saturating_mul(2).min(max_backoff);
+            }
+        }
+    }
+}
+
+/// Run the connected phase on an already-subscribed `(ConnectedClient, event_rx)`.
+/// Returns `true` if the connection dropped unexpectedly (caller should reconnect), or `false` if
+/// the TUI closed cleanly.
+async fn run_connected_phase(
+    mut active: ConnectedClient,
+    mut event_rx: tokio::sync::mpsc::UnboundedReceiver<EventEnvelope>,
+    handle: &mut ChannelTransportHandle,
+    last_error_out: &mut String,
+) -> bool {
+    let mut in_flight_calls: Vec<JoinHandle<()>> = Vec::new();
+    let mut client_closed = false;
+
+    loop {
+        tokio::select! {
+            biased;
+            maybe_env = event_rx.recv() => {
+                match maybe_env {
+                    Some(env) => {
+                        let adapted = adapt_event_for_tui(env);
+                        if handle.send_event(adapted).is_err() {
+                            client_closed = true;
+                            break;
+                        }
+                    }
+                    None => break,
+                }
+            }
+            maybe_call = handle.rpc_rx.recv() => {
+                match maybe_call {
+                    Some(pending) => {
+                        let rpc = active.client.clone();
+                        let call_task = tokio::spawn(async move {
+                            let res = dispatch_tui_rpc(&rpc, pending.method, pending.params).await;
+                            let _ = pending.reply.send(res);
+                        });
+                        in_flight_calls.retain(|h| !h.is_finished());
+                        in_flight_calls.push(call_task);
+                    }
+                    None => {
+                        client_closed = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    for task in in_flight_calls {
+        task.abort();
+    }
+
+    if client_closed {
+        active.close();
+        false
+    } else {
+        *last_error_out = active.diagnose_disconnect();
+        active.close();
+        true
+    }
+}
+
+/// Dispatch one TUI JSON-RPC request against `epsilon-daemon`, adapting parameter and response
+/// shapes seamlessly between `epsilon-tui` and `epsilon-daemon`.
+async fn dispatch_tui_rpc(
+    client: &RpcClient,
+    method: String,
+    params: Value,
+) -> Result<Value, TransportError> {
+    match method.as_str() {
+        "session.open" => {
+            let raw = client
+                .call("session.open", params)
+                .await
+                .map_err(map_rpc_err)?;
+            let snap = daemon_open_to_tui_snapshot(&raw)?;
+            serde_json::to_value(snap)
+                .map_err(|err| TransportError::InvalidPayload(err.to_string()))
+        }
+        "session.list" => {
+            let raw = client
+                .call("session.list", params)
+                .await
+                .map_err(map_rpc_err)?;
+            let summaries = daemon_list_to_tui_summaries(&raw);
+            Ok(json!({ "sessions": summaries }))
+        }
+        "session.switch_branch" => {
+            let mut adapted = params.clone();
+            if let Some(obj) = adapted.as_object_mut()
+                && let Some(target) = obj.remove("target_entry_id")
+            {
+                obj.insert("target_id".to_owned(), target);
+            }
+            let raw = client
+                .call("session.switch_branch", adapted)
+                .await
+                .map_err(map_rpc_err)?;
+            // Refresh full SessionSnapshot so `epsilon-tui` rebuilds transcript + tree cleanly.
+            if let Some(session_id) = raw.get("session_id").cloned()
+                && let Ok(opened) = client
+                    .call("session.open", json!({ "session_id": session_id }))
+                    .await
+                && let Ok(snap) = daemon_open_to_tui_snapshot(&opened)
+                && let Ok(val) = serde_json::to_value(snap)
+            {
+                return Ok(val);
+            }
+            Ok(raw)
+        }
+        "session.set_model" => {
+            let raw = client
+                .call("session.set_model", params)
+                .await
+                .map_err(map_rpc_err)?;
+            if let Some(session_id) = raw.get("session_id").cloned()
+                && let Ok(opened) = client
+                    .call("session.open", json!({ "session_id": session_id }))
+                    .await
+                && let Ok(snap) = daemon_open_to_tui_snapshot(&opened)
+                && let Ok(val) = serde_json::to_value(snap)
+            {
+                return Ok(val);
+            }
+            Ok(raw)
+        }
+        "swarm.status" => {
+            let swarm_id_val = params.get("swarm_id").cloned().unwrap_or(Value::Null);
+            let effective_params = if swarm_id_val.is_null() {
+                let list_val = client
+                    .call("swarm.list", json!({}))
+                    .await
+                    .map_err(map_rpc_err)?;
+                let first_id = list_val
+                    .get("swarms")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.first())
+                    .and_then(|s| s.get("swarm_id"))
+                    .cloned();
+                match first_id {
+                    Some(id) => json!({ "swarm_id": id }),
+                    None => {
+                        return Err(TransportError::Rpc {
+                            code: epsilon_daemon::error_codes::NOT_FOUND,
+                            message: "no active swarms on daemon".to_owned(),
+                            data: None,
+                        });
+                    }
+                }
+            } else {
+                params
+            };
+            client
+                .call("swarm.status", effective_params)
+                .await
+                .map_err(map_rpc_err)
+        }
+        "board.post" => {
+            let mut adapted = params;
+            if let Some(obj) = adapted.as_object_mut()
+                && !obj.contains_key("from")
+            {
+                let sender = std::env::var("EPSILON_AGENT")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "user".to_owned());
+                obj.insert("from".to_owned(), Value::String(sender));
+            }
+            client
+                .call("board.post", adapted)
+                .await
+                .map_err(map_rpc_err)
+        }
+        _ => client.call(method, params).await.map_err(map_rpc_err),
+    }
+}
+
+/// Normalize daemon `SnapshotCatchUp` payloads into `epsilon-tui` snapshot structs so
+/// `AppState::apply_event` hydrates seamlessly across reconnects (`PR-05`).
+pub fn adapt_event_for_tui(mut env: EventEnvelope) -> EventEnvelope {
+    if let DaemonEvent::SnapshotCatchUp {
+        ref scope,
+        latest_seq,
+        ref mut snapshot,
+    } = env.event
+    {
+        match scope {
+            EventScope::Session(_) => {
+                if let Ok(snap) = daemon_catchup_to_tui_session_snapshot(snapshot, latest_seq)
+                    && let Ok(val) = serde_json::to_value(snap)
+                {
+                    *snapshot = val;
+                }
+            }
+            EventScope::Swarm(_) => {
+                if let Some(roster_val) = snapshot.get("roster").cloned()
+                    && let Ok(roster) = serde_json::from_value::<SwarmRoster>(roster_val)
+                {
+                    let board = snapshot
+                        .get("board")
+                        .cloned()
+                        .and_then(|v| serde_json::from_value(v).ok())
+                        .unwrap_or_default();
+                    let swarm_snap = SwarmSnapshot {
+                        roster,
+                        board,
+                        last_seq: latest_seq,
+                    };
+                    if let Ok(val) = serde_json::to_value(swarm_snap) {
+                        *snapshot = val;
+                    }
+                }
+            }
+            EventScope::Global => {
+                let sessions = daemon_list_to_tui_summaries(snapshot);
+                let tui_snap = TuiSnapshot {
+                    session: None,
+                    swarm: None,
+                    sessions,
+                    prompt_templates: Vec::new(),
+                };
+                if let Ok(val) = serde_json::to_value(tui_snap) {
+                    *snapshot = val;
+                }
+            }
+        }
+    }
+    env
+}
+
+/// Convert `epsilon-daemon`'s `session.open` response into `epsilon_tui::SessionSnapshot`.
+pub fn daemon_open_to_tui_snapshot(raw: &Value) -> Result<SessionSnapshot, TransportError> {
+    let summary_val = raw.get("session").ok_or_else(|| {
+        TransportError::InvalidPayload("session.open missing 'session'".to_owned())
+    })?;
+    let summary: epsilon_daemon::SessionSummary = serde_json::from_value(summary_val.clone())
+        .map_err(|err| TransportError::InvalidPayload(format!("invalid session summary: {err}")))?;
+
+    let mut meta: SessionMeta = raw
+        .get("meta")
+        .filter(|v| !v.is_null())
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_else(|| daemon_summary_to_meta(&summary));
+
+    // Keep live head_id, model, swarm_id, and agent_name authoritative from the daemon summary.
+    meta.head_id = summary.head_id.clone().or(meta.head_id);
+    meta.model = summary.model.clone();
+    if meta.swarm_id.is_none() {
+        meta.swarm_id = summary.swarm_id.clone();
+    }
+    if meta.agent_name.is_none() {
+        meta.agent_name = summary.agent_name.clone();
+    }
+
+    let tree_entries: Vec<SessionEntry> = raw
+        .get("entries")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    let active_branch: Vec<SessionEntry> = raw
+        .get("active_branch")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_else(|| tree_entries.clone());
+    let last_seq = raw.get("latest_seq").and_then(Value::as_u64).unwrap_or(0);
+
+    Ok(SessionSnapshot {
+        meta,
+        state: summary.state,
+        entries: active_branch,
+        tree_entries,
+        running_tasks: Vec::new(),
+        last_seq,
+        prompt_templates: Vec::new(),
+    })
+}
+
+fn daemon_catchup_to_tui_session_snapshot(
+    raw: &Value,
+    latest_seq: u64,
+) -> Result<SessionSnapshot, TransportError> {
+    let summary_val = raw
+        .get("session")
+        .ok_or_else(|| TransportError::InvalidPayload("catch-up missing 'session'".to_owned()))?;
+    let summary: epsilon_daemon::SessionSummary = serde_json::from_value(summary_val.clone())
+        .map_err(|err| TransportError::InvalidPayload(format!("invalid session summary: {err}")))?;
+    let meta = daemon_summary_to_meta(&summary);
+    let entries: Vec<SessionEntry> = raw
+        .get("entries")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    Ok(SessionSnapshot {
+        meta,
+        state: summary.state,
+        entries: entries.clone(),
+        tree_entries: entries,
+        running_tasks: Vec::new(),
+        last_seq: latest_seq,
+        prompt_templates: Vec::new(),
+    })
+}
+
+fn daemon_list_to_tui_summaries(raw: &Value) -> Vec<TuiSessionSummary> {
+    let Some(list) = raw.get("sessions").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    list.iter()
+        .filter_map(|item| {
+            if let Ok(tui_sum) = serde_json::from_value::<TuiSessionSummary>(item.clone()) {
+                return Some(tui_sum);
+            }
+            let daemon_sum =
+                serde_json::from_value::<epsilon_daemon::SessionSummary>(item.clone()).ok()?;
+            let state: SessionState = daemon_sum.state;
+            Some(TuiSessionSummary {
+                meta: daemon_summary_to_meta(&daemon_sum),
+                state,
+            })
+        })
+        .collect()
+}
+
+fn daemon_summary_to_meta(summary: &epsilon_daemon::SessionSummary) -> SessionMeta {
+    SessionMeta {
+        session_id: summary.session_id.clone(),
+        project_key: summary.project_key.clone(),
+        workspace_path: summary.workspace_path.clone(),
+        title: summary.title.clone(),
+        model: summary.model.clone(),
+        created_at_ms: summary.created_at_ms,
+        head_id: summary.head_id.clone(),
+        swarm_id: summary.swarm_id.clone(),
+        agent_name: summary.agent_name.clone(),
+    }
+}
+
+fn map_rpc_err(err: RpcClientError) -> TransportError {
+    match err {
+        RpcClientError::Rpc {
+            code,
+            message,
+            data,
+        } => TransportError::Rpc {
+            code,
+            message,
+            data,
+        },
+        RpcClientError::Disconnected(msg) => TransportError::Disconnected(msg),
+        RpcClientError::Protocol(msg) => TransportError::InvalidPayload(msg),
+        RpcClientError::Io(io_err) => TransportError::Io(io_err.to_string()),
+    }
+}
+
+/// Helper keeping `PendingRpcCall` import active and explicitly documenting bridge dispatch.
+#[allow(dead_code)]
+fn _assert_pending_rpc_call_type(_call: &PendingRpcCall) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_ssh_host_accepts_valid_hosts_and_rejects_injection() {
+        for valid in [
+            "mock-vm",
+            "dev.example.com",
+            "ubuntu@10.0.0.42",
+            "my_vm-01:2222",
+            "[::1]",
+            "user@[2001:db8::1]",
+        ] {
+            assert!(
+                validate_ssh_host(valid).is_ok(),
+                "expected '{valid}' to be accepted"
+            );
+        }
+
+        for invalid in [
+            "",
+            "-oProxyCommand=id",
+            "--version",
+            "-T",
+            "user@-host",
+            "@host",
+            "user@",
+            "a@b@c",
+            "@",
+            "-user@host",
+            "host with spaces",
+            "host\nid",
+            "host\0null",
+            "host;rm",
+            "host|cat",
+            "host$(id)",
+            "host`id`",
+            "host/path",
+        ] {
+            assert!(
+                validate_ssh_host(invalid).is_err(),
+                "expected '{invalid}' to be rejected fail-closed"
+            );
+        }
+    }
+}

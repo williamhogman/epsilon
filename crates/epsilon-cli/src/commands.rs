@@ -1,0 +1,1888 @@
+//! Full CLI argument parser and command dispatcher for `epsilon` (ADRs 0003..0010).
+
+use std::fs;
+use std::io::{self, IsTerminal, Read, Write};
+use std::path::{Path, PathBuf};
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use epsilon_daemon::{DaemonServer, RpcClient};
+use epsilon_proto::{
+    BoardMessage, DaemonEvent, EventScope, McpCallResult, McpServerInfo, McpToolInfo, ModelConfig,
+    PromptMode, ScheduleInfo, ScheduleKind, SessionId, StreamChannel, SwarmId, SwarmMember,
+    SwarmRoster, TaskInfo, WorkspaceMode,
+};
+use epsilon_tui::{AppState, ConnectionTarget, SessionSnapshot, TuiTransport, run_tui};
+use serde_json::{Value, json};
+use thiserror::Error;
+
+use crate::connect::{ConnectError, DaemonEndpoints, attach_stdio, connect_local_daemon};
+use crate::patch::{FileEdit, JsonPatchSpec, PatchError, apply_edits, apply_single_edit};
+use crate::ssh::{
+    ConnectedClient, ReconnectingTransport, SshError, connect_ssh_client,
+    daemon_open_to_tui_snapshot, validate_ssh_host,
+};
+
+/// Environment variable supplying the default swarm ID inside agent `bash` invocations.
+pub const ENV_EPSILON_SWARM: &str = "EPSILON_SWARM";
+
+/// Environment variable supplying the default agent name inside agent `bash` invocations.
+pub const ENV_EPSILON_AGENT: &str = "EPSILON_AGENT";
+
+/// Environment variable supplying the default session ID inside agent `bash` invocations.
+pub const ENV_EPSILON_SESSION: &str = "EPSILON_SESSION";
+
+/// Top-level CLI error surfaced with a deterministic non-zero exit code (`PR-08`).
+#[derive(Debug, Error)]
+pub enum CliError {
+    #[error("{0}")]
+    Usage(String),
+
+    #[error("I/O error: {0}")]
+    Io(#[from] io::Error),
+
+    #[error("{0}")]
+    Connect(#[from] ConnectError),
+
+    #[error("{0}")]
+    Ssh(#[from] SshError),
+
+    #[error("{0}")]
+    Daemon(#[from] epsilon_daemon::DaemonError),
+
+    #[error("{0}")]
+    Rpc(#[from] epsilon_daemon::RpcClientError),
+
+    #[error("{0}")]
+    Transport(#[from] epsilon_tui::TransportError),
+
+    #[error("{0}")]
+    Runner(#[from] epsilon_tui::RunnerError),
+
+    #[error("{0}")]
+    Patch(#[from] PatchError),
+
+    #[error("JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+
+    #[error("MCP tool '{server}/{tool}' returned an error: {message}")]
+    McpToolError {
+        server: String,
+        tool: String,
+        message: String,
+    },
+}
+
+/// Convenience result alias for CLI execution.
+pub type CliResult<T> = Result<T, CliError>;
+
+/// Native Rust coding-agent harness (`epsilon`).
+#[derive(Debug, Parser)]
+#[command(name = "epsilon", version, about = "Native Rust coding-agent harness")]
+pub struct Cli {
+    /// Target a remote daemon over SSH (`epsilon --ssh <host> <subcommand>`).
+    #[arg(long, global = true, allow_hyphen_values = true, value_name = "HOST")]
+    pub ssh: Option<String>,
+
+    /// Explicit daemon Unix socket path (overrides `$EPSILON_SOCK` and `<home>/daemon.sock`).
+    #[arg(long, alias = "socket", global = true, value_name = "PATH")]
+    pub sock: Option<PathBuf>,
+
+    /// Explicit epsilon state home directory (overrides `$EPSILON_HOME` and `~/.epsilon`).
+    #[arg(long, global = true, value_name = "DIR")]
+    pub home: Option<PathBuf>,
+
+    /// Disable automatic local daemon start when the socket is absent.
+    #[arg(long, global = true)]
+    pub no_autostart: bool,
+
+    #[command(subcommand)]
+    pub command: Option<Commands>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Commands {
+    /// Launch the interactive TUI attached to the local (or `--ssh`) daemon.
+    Tui(TuiArgs),
+    /// Run the per-user persistent `epsilon` daemon in the foreground until SIGINT/SIGTERM.
+    Daemon(DaemonArgs),
+    /// Bridge stdio JSON-RPC frames to the local per-user daemon (`epsilon attach --stdio`).
+    Attach(AttachArgs),
+    /// Attach the interactive TUI to a remote VM over SSH with auto-reconnect.
+    Ssh(SshArgs),
+    /// Run a headless prompt against a session, streaming output to stdout.
+    Run(RunArgs),
+    /// Create, inspect, and manage multi-agent swarms.
+    Swarm(SwarmArgs),
+    /// Post to or tail a swarm's durable message board.
+    Board(BoardArgs),
+    /// Inspect or control daemon-supervised background bash tasks.
+    Task(TaskArgs),
+    /// Manage reactive one-shot and cron schedules.
+    Schedule(ScheduleArgs),
+    /// Inspect or invoke daemon-managed MCP servers and tools.
+    Mcp(McpArgs),
+    /// Apply deterministic atomic search/replace edits cleanly from `bash`.
+    Patch(PatchArgs),
+}
+
+#[derive(Debug, Args, Default)]
+pub struct TuiArgs {
+    /// Optional workspace path (defaults to current working directory).
+    pub path: Option<PathBuf>,
+    /// Resume a specific session ID directly.
+    #[arg(long, value_name = "ID")]
+    pub session: Option<String>,
+    /// Model identifier used if creating a fresh session.
+    #[arg(long, value_name = "MODEL")]
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct DaemonArgs {
+    /// Default Gemini model identifier for newly created sessions.
+    #[arg(long, value_name = "MODEL")]
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct AttachArgs {
+    /// Bridge newline-delimited JSON-RPC frames over stdin/stdout (required).
+    #[arg(long)]
+    pub stdio: bool,
+    /// Auto-start a detached local daemon if the Unix socket is absent.
+    #[arg(long)]
+    pub autostart: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct SshArgs {
+    /// SSH destination host or `~/.ssh/config` alias.
+    #[arg(allow_hyphen_values = true)]
+    pub host: String,
+    /// Optional remote workspace path.
+    pub path: Option<String>,
+    /// Resume a specific remote session ID directly.
+    #[arg(long, value_name = "ID")]
+    pub session: Option<String>,
+    /// Model identifier used if creating a fresh remote session.
+    #[arg(long, value_name = "MODEL")]
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliPromptMode {
+    Normal,
+    Steer,
+    #[value(name = "follow-up", alias = "follow_up")]
+    FollowUp,
+}
+
+impl From<CliPromptMode> for PromptMode {
+    fn from(mode: CliPromptMode) -> Self {
+        match mode {
+            CliPromptMode::Normal => Self::Normal,
+            CliPromptMode::Steer => Self::Steer,
+            CliPromptMode::FollowUp => Self::FollowUp,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct RunArgs {
+    /// Prompt text to submit to the session.
+    pub prompt: String,
+    /// Target an existing session ID (defaults to `$EPSILON_SESSION` or creates a fresh session).
+    #[arg(long, value_name = "ID")]
+    pub session: Option<String>,
+    /// Workspace working directory used when creating a new session (defaults to cwd).
+    #[arg(long, value_name = "DIR")]
+    pub cwd: Option<PathBuf>,
+    /// Model identifier used when creating a new session.
+    #[arg(long, value_name = "MODEL")]
+    pub model: Option<String>,
+    /// Turn submission mode (`normal`, `steer`, or `follow-up`).
+    #[arg(long, value_enum, default_value_t = CliPromptMode::Normal)]
+    pub mode: CliPromptMode,
+    /// Emit machine-readable JSON frames and summary.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliWorkspaceMode {
+    Inherit,
+    Worktree,
+    Fork,
+}
+
+impl From<CliWorkspaceMode> for WorkspaceMode {
+    fn from(mode: CliWorkspaceMode) -> Self {
+        match mode {
+            CliWorkspaceMode::Inherit => Self::Inherit,
+            CliWorkspaceMode::Worktree => Self::Worktree,
+            CliWorkspaceMode::Fork => Self::Fork,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct SwarmArgs {
+    /// Emit machine-readable JSON output.
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    #[command(subcommand)]
+    pub command: SwarmCommands,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SwarmCommands {
+    /// Create a new multi-agent swarm.
+    Create {
+        /// Human-readable swarm title.
+        title: String,
+        /// Base repository path (defaults to current working directory).
+        #[arg(long, value_name = "PATH")]
+        repo: Option<PathBuf>,
+        /// Optional explicit swarm ID slug.
+        #[arg(long, value_name = "ID")]
+        id: Option<String>,
+        /// Optional coordinator model identifier.
+        #[arg(long, value_name = "MODEL")]
+        model: Option<String>,
+        /// Optional stall monitor timeout in milliseconds.
+        #[arg(long, value_name = "MS")]
+        stall_timeout_ms: Option<u64>,
+    },
+    /// List all swarms managed by the daemon.
+    List,
+    /// Show roster status for a swarm.
+    Status {
+        /// Target swarm ID (defaults to `$EPSILON_SWARM`).
+        #[arg(long, value_name = "ID")]
+        swarm: Option<String>,
+    },
+    /// Spawn a named worker (or sharded worker group) in a swarm.
+    Add {
+        /// Worker name slug (lowercase ASCII letters, digits, '-', '_').
+        name: String,
+        /// Target swarm ID (defaults to `$EPSILON_SWARM`).
+        #[arg(long, value_name = "ID")]
+        swarm: Option<String>,
+        /// Workspace isolation mode (`inherit`, `worktree`, or `fork`).
+        #[arg(long, value_enum, default_value_t = CliWorkspaceMode::Inherit)]
+        workspace: CliWorkspaceMode,
+        /// Fork session tree (and workspace if `--workspace fork`) from an existing member.
+        #[arg(long, value_name = "MEMBER")]
+        fork: Option<String>,
+        /// Override model identifier for the spawned worker(s).
+        #[arg(long, value_name = "MODEL")]
+        model: Option<String>,
+        /// Spawn `<name>-1` .. `<name>-<n>` sharded workers.
+        #[arg(long, value_name = "N")]
+        shard: Option<u32>,
+        /// Inline assignment brief text.
+        #[arg(long, value_name = "TEXT", conflicts_with = "brief_file")]
+        brief: Option<String>,
+        /// Read assignment brief from a file path, or `-` for stdin.
+        #[arg(long, value_name = "PATH|-")]
+        brief_file: Option<String>,
+        /// Do not immediately start the worker turn even if a brief was provided.
+        #[arg(long)]
+        no_start: bool,
+        /// Requester agent name (defaults to `$EPSILON_AGENT`, else `coordinator`).
+        #[arg(long, value_name = "NAME")]
+        requester: Option<String>,
+    },
+    /// Switch the model for a swarm member.
+    Model {
+        /// Target swarm member name.
+        name: String,
+        /// New Gemini model identifier.
+        model: String,
+        /// Target swarm ID (defaults to `$EPSILON_SWARM`).
+        #[arg(long, value_name = "ID")]
+        swarm: Option<String>,
+        /// Requester agent name (defaults to `$EPSILON_AGENT`, else `coordinator`).
+        #[arg(long, value_name = "NAME")]
+        requester: Option<String>,
+    },
+    /// Terminate a worker and clean up its worktree (refuses dirty worktrees without `--force`).
+    Kill {
+        /// Target swarm worker name.
+        name: String,
+        /// Target swarm ID (defaults to `$EPSILON_SWARM`).
+        #[arg(long, value_name = "ID")]
+        swarm: Option<String>,
+        /// Force-remove a dirty isolated worktree (`PR-09`).
+        #[arg(long)]
+        force: bool,
+        /// Requester agent name (defaults to `$EPSILON_AGENT`, else `coordinator`).
+        #[arg(long, value_name = "NAME")]
+        requester: Option<String>,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct BoardArgs {
+    /// Emit machine-readable JSON output.
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    #[command(subcommand)]
+    pub command: BoardCommands,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum BoardCommands {
+    /// Post a durable message to a swarm's shared board (waking `@mentioned` members).
+    Post {
+        /// Target swarm ID (defaults to `$EPSILON_SWARM`).
+        #[arg(long, value_name = "ID")]
+        swarm: Option<String>,
+        /// Sender name (defaults to `$EPSILON_AGENT`, else `user`).
+        #[arg(long, value_name = "NAME")]
+        from: Option<String>,
+        /// Explicit recipient(s) (e.g. `--to @worker` or `--to all`); repeatable.
+        #[arg(long, value_name = "@NAME")]
+        to: Vec<String>,
+        /// Mark wake-up as urgent (`steer` if recipient is currently working).
+        #[arg(long)]
+        urgent: bool,
+        /// Read message body from a file path, or `-` for stdin.
+        #[arg(long, value_name = "PATH|-", conflicts_with = "message")]
+        file: Option<String>,
+        /// Inline message body.
+        message: Vec<String>,
+    },
+    /// Tail messages from a swarm's durable board.
+    Tail {
+        /// Target swarm ID (defaults to `$EPSILON_SWARM`).
+        #[arg(long, value_name = "ID")]
+        swarm: Option<String>,
+        /// Only return messages with `seq > since`.
+        #[arg(long, value_name = "SEQ")]
+        since: Option<u64>,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct TaskArgs {
+    /// Emit machine-readable JSON output.
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    #[command(subcommand)]
+    pub command: TaskCommands,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TaskCommands {
+    /// List daemon-supervised background bash tasks.
+    List {
+        /// Filter tasks by session ID.
+        #[arg(long, value_name = "ID")]
+        session: Option<String>,
+    },
+    /// Show detailed status for one background bash task.
+    Status {
+        /// Task identifier.
+        id: String,
+    },
+    /// Deliver stdin text to a running background bash task.
+    Input {
+        /// Task identifier.
+        id: String,
+        /// Text to write to the task's stdin.
+        text: String,
+    },
+    /// Terminate a running background bash task.
+    Kill {
+        /// Task identifier.
+        id: String,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct ScheduleArgs {
+    /// Emit machine-readable JSON output.
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    #[command(subcommand)]
+    pub command: ScheduleCommands,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ScheduleCommands {
+    /// Create a reactive one-shot timer (e.g. `5000`, `500ms`, `30s`, `5m`, `1h30m`).
+    Once {
+        /// Duration in milliseconds or humantime (`500ms`, `10s`, `5m`, `2h`, `1d`).
+        duration: String,
+        /// Prompt delivered as a reactive wake-up when the timer fires.
+        #[arg(long, value_name = "TEXT")]
+        prompt: String,
+        /// Target session ID (defaults to `$EPSILON_SESSION`).
+        #[arg(long, value_name = "ID")]
+        session: Option<String>,
+        /// Optional cancellation condition (`any` or a sender name).
+        #[arg(long, value_name = "COND")]
+        cancel_on: Option<String>,
+    },
+    /// Create a reactive 5-field UTC cron schedule.
+    Cron {
+        /// Standard 5-field cron expression (`min hour dom month dow`).
+        expr: String,
+        /// Prompt delivered as a reactive wake-up on each trigger.
+        #[arg(long, value_name = "TEXT")]
+        prompt: String,
+        /// Target session ID (defaults to `$EPSILON_SESSION`).
+        #[arg(long, value_name = "ID")]
+        session: Option<String>,
+        /// Optional maximum number of runs before deactivating.
+        #[arg(long, value_name = "N")]
+        max_runs: Option<u64>,
+    },
+    /// List active and completed schedules.
+    List {
+        /// Optional session ID filter.
+        #[arg(long, value_name = "ID")]
+        session: Option<String>,
+    },
+    /// Cancel a schedule by ID.
+    Cancel {
+        /// Schedule identifier.
+        id: String,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct McpArgs {
+    /// Workspace directory used to resolve project-scoped `.epsilon/mcp.json` (defaults to cwd).
+    #[arg(long, global = true, value_name = "DIR")]
+    pub cwd: Option<PathBuf>,
+
+    #[command(subcommand)]
+    pub command: McpCommands,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum McpCommands {
+    /// List configured MCP servers and their health status.
+    Servers {
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List tools exposed by a configured MCP server.
+    Tools {
+        /// Configured MCP server name.
+        server: String,
+        /// Optional substring filter over tool names/descriptions.
+        filter: Option<String>,
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Invoke a tool on a persistent daemon-managed MCP server (`PR-04`).
+    Call {
+        /// Configured MCP server name.
+        server: String,
+        /// Tool name on the server.
+        tool: String,
+        /// JSON arguments string, or `-` to read JSON arguments from stdin.
+        #[arg(long, value_name = "JSON|-")]
+        json: Option<String>,
+    },
+    /// Restart an unhealthy or stopped MCP server.
+    Restart {
+        /// Configured MCP server name.
+        server: String,
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct PatchArgs {
+    /// Target file path (omit or pass `--stdin` to read a JSON patch spec from stdin).
+    #[arg(long, value_name = "PATH")]
+    pub file: Option<PathBuf>,
+    /// Exact search text to replace.
+    #[arg(long, value_name = "TEXT", conflicts_with = "old_file")]
+    pub old: Option<String>,
+    /// Read exact search text from a file path.
+    #[arg(long, value_name = "PATH")]
+    pub old_file: Option<PathBuf>,
+    /// Replacement text.
+    #[arg(long, value_name = "TEXT", conflicts_with = "new_file")]
+    pub new: Option<String>,
+    /// Read replacement text from a file path.
+    #[arg(long, value_name = "PATH")]
+    pub new_file: Option<PathBuf>,
+    /// Opt in to replacing every matching occurrence instead of failing closed on ambiguity.
+    #[arg(long)]
+    pub replace_all: bool,
+    /// Read a JSON patch specification from stdin.
+    #[arg(long)]
+    pub stdin: bool,
+    /// Emit machine-readable JSON report.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Parse arguments and execute the requested `epsilon` command.
+pub async fn run_cli(cli: Cli) -> CliResult<()> {
+    let endpoints = DaemonEndpoints::resolve(cli.home.as_deref(), cli.sock.as_deref());
+    let autostart = !cli.no_autostart;
+    let ssh_host = cli.ssh.as_deref();
+    let is_remote = ssh_host.is_some();
+
+    match cli.command {
+        None => run_tui_command(ssh_host, &endpoints, autostart, TuiArgs::default()).await,
+        Some(Commands::Tui(args)) => run_tui_command(ssh_host, &endpoints, autostart, args).await,
+        Some(Commands::Daemon(args)) => {
+            reject_ssh_for_local_command(ssh_host, "daemon")?;
+            run_daemon_command(&endpoints, args).await
+        }
+        Some(Commands::Attach(args)) => {
+            reject_ssh_for_local_command(ssh_host, "attach")?;
+            run_attach_command(&endpoints, args).await
+        }
+        Some(Commands::Ssh(args)) => {
+            reject_ssh_for_local_command(ssh_host, "ssh")?;
+            run_ssh_tui_command(args).await
+        }
+        Some(Commands::Run(args)) => {
+            let conn = connect_rpc(ssh_host, &endpoints, autostart).await?;
+            run_prompt_command(conn.client(), is_remote, args).await
+        }
+        Some(Commands::Swarm(args)) => {
+            if is_remote && matches!(args.command, SwarmCommands::Create { repo: None, .. }) {
+                return Err(CliError::Usage(
+                    "`epsilon --ssh <host> swarm create` requires an explicit remote `--repo <path>`"
+                        .to_owned(),
+                ));
+            }
+            let conn = connect_rpc(ssh_host, &endpoints, autostart).await?;
+            run_swarm_command(conn.client(), is_remote, args).await
+        }
+        Some(Commands::Board(args)) => {
+            let conn = connect_rpc(ssh_host, &endpoints, autostart).await?;
+            run_board_command(conn.client(), args).await
+        }
+        Some(Commands::Task(args)) => {
+            let conn = connect_rpc(ssh_host, &endpoints, autostart).await?;
+            run_task_command(conn.client(), args).await
+        }
+        Some(Commands::Schedule(args)) => {
+            let conn = connect_rpc(ssh_host, &endpoints, autostart).await?;
+            run_schedule_command(conn.client(), args).await
+        }
+        Some(Commands::Mcp(args)) => {
+            let conn = connect_rpc(ssh_host, &endpoints, autostart).await?;
+            run_mcp_command(conn.client(), is_remote, args).await
+        }
+        Some(Commands::Patch(args)) => {
+            reject_ssh_for_local_command(ssh_host, "patch")?;
+            run_patch_command(args)
+        }
+    }
+}
+
+fn reject_ssh_for_local_command(ssh_host: Option<&str>, subcommand: &str) -> CliResult<()> {
+    if ssh_host.is_some() {
+        return Err(CliError::Usage(format!(
+            "`--ssh` cannot be combined with local-only subcommand `{subcommand}`"
+        )));
+    }
+    Ok(())
+}
+
+async fn connect_rpc(
+    ssh_host: Option<&str>,
+    endpoints: &DaemonEndpoints,
+    autostart: bool,
+) -> CliResult<ConnectedClient> {
+    if let Some(host) = ssh_host {
+        Ok(connect_ssh_client(host).await?)
+    } else {
+        let client = connect_local_daemon(endpoints, autostart).await?;
+        Ok(ConnectedClient::new(client))
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Daemon & Attach
+// -----------------------------------------------------------------------------
+
+async fn run_daemon_command(endpoints: &DaemonEndpoints, args: DaemonArgs) -> CliResult<()> {
+    let mut cfg = endpoints.to_daemon_config();
+    if let Some(model) = args.model {
+        cfg = cfg.with_default_model(ModelConfig::new(model));
+    }
+
+    let server = DaemonServer::bind(cfg.clone()).await?;
+    let shutdown = server.shutdown_handle();
+
+    println!(
+        "epsilon daemon listening on {} (home: {})",
+        server.socket_path().display(),
+        cfg.home_dir.display()
+    );
+    let _ = io::stdout().flush();
+
+    let signal_task = tokio::spawn(async move {
+        wait_for_shutdown_signal().await;
+        shutdown.shutdown();
+    });
+
+    let result = server.serve().await;
+    signal_task.abort();
+    result?;
+    Ok(())
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        let ctrl_c = tokio::signal::ctrl_c();
+        match sigterm.as_mut() {
+            Some(term) => {
+                tokio::select! {
+                    _ = ctrl_c => {}
+                    _ = term.recv() => {}
+                }
+            }
+            None => {
+                let _ = ctrl_c.await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+async fn run_attach_command(endpoints: &DaemonEndpoints, args: AttachArgs) -> CliResult<()> {
+    if !args.stdio {
+        return Err(CliError::Usage(
+            "`epsilon attach` requires `--stdio` (stdio NDJSON bridge is the only attach mode)"
+                .to_owned(),
+        ));
+    }
+    attach_stdio(endpoints, args.autostart).await?;
+    Ok(())
+}
+
+// -----------------------------------------------------------------------------
+// Interactive TUI (local and SSH)
+// -----------------------------------------------------------------------------
+
+async fn run_tui_command(
+    ssh_host: Option<&str>,
+    endpoints: &DaemonEndpoints,
+    autostart: bool,
+    args: TuiArgs,
+) -> CliResult<()> {
+    if let Some(host) = ssh_host {
+        let ssh_args = SshArgs {
+            host: host.to_owned(),
+            path: args.path.map(|p| p.to_string_lossy().into_owned()),
+            session: args.session,
+            model: args.model,
+        };
+        return run_ssh_tui_command(ssh_args).await;
+    }
+
+    let workspace_path = resolve_local_workspace(args.path.as_deref())?;
+    let (transport, _bridge) =
+        ReconnectingTransport::connect_local(endpoints.clone(), autostart).await?;
+    let initial_state = hydrate_tui_state(
+        &transport,
+        ConnectionTarget::Local,
+        Some(workspace_path),
+        args.session.as_deref(),
+        args.model.as_deref(),
+    )
+    .await?;
+    run_tui(transport, initial_state).await?;
+    Ok(())
+}
+
+async fn run_ssh_tui_command(args: SshArgs) -> CliResult<()> {
+    validate_ssh_host(&args.host)?;
+    let target = ConnectionTarget::Ssh(args.host.clone());
+    let (transport, _bridge) = ReconnectingTransport::connect_ssh(&args.host).await?;
+    let initial_state = hydrate_tui_state(
+        &transport,
+        target,
+        args.path,
+        args.session.as_deref(),
+        args.model.as_deref(),
+    )
+    .await?;
+    run_tui(transport, initial_state).await?;
+    Ok(())
+}
+
+async fn hydrate_tui_state<T: TuiTransport>(
+    transport: &T,
+    target: ConnectionTarget,
+    workspace_path: Option<String>,
+    explicit_session: Option<&str>,
+    model: Option<&str>,
+) -> CliResult<AppState> {
+    let mut state = AppState::new(target);
+
+    // Fetch existing sessions list for `/sessions` overlay and auto-resume.
+    let list_val = transport.call("session.list", json!({})).await?;
+    let all_sessions: Vec<epsilon_tui::SessionSummary> = list_val
+        .get("sessions")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    if !all_sessions.is_empty() {
+        state.apply_sessions_list(all_sessions.clone());
+    }
+
+    // Choose target session: explicit `--session`, else latest session matching workspace, else
+    // create a new session in the resolved workspace.
+    let chosen_session_id = if let Some(sid) = explicit_session {
+        SessionId::from(sid)
+    } else if let Some(ws) = workspace_path.as_deref() {
+        let existing = all_sessions
+            .iter()
+            .filter(|s| s.meta.workspace_path == ws)
+            .max_by_key(|s| s.meta.created_at_ms)
+            .map(|s| s.meta.session_id.clone());
+        match existing {
+            Some(id) => id,
+            None => create_session_via_transport(transport, ws, model).await?,
+        }
+    } else if let Some(latest) = all_sessions.iter().max_by_key(|s| s.meta.created_at_ms) {
+        latest.meta.session_id.clone()
+    } else {
+        // Remote SSH without explicit path and zero prior sessions: fall back to remote home_dir.
+        let info = transport.call("daemon.info", json!({})).await?;
+        let remote_ws = info
+            .get("home_dir")
+            .and_then(Value::as_str)
+            .unwrap_or(".")
+            .to_owned();
+        create_session_via_transport(transport, &remote_ws, model).await?
+    };
+
+    let open_val = transport
+        .call("session.open", json!({ "session_id": chosen_session_id }))
+        .await?;
+    let snapshot: SessionSnapshot =
+        match serde_json::from_value::<SessionSnapshot>(open_val.clone()) {
+            Ok(snap) => snap,
+            Err(_) => daemon_open_to_tui_snapshot(&open_val)?,
+        };
+
+    let session_id = snapshot.meta.session_id.clone();
+    let after_seq = snapshot.last_seq;
+    let swarm_id = snapshot.meta.swarm_id.clone();
+    state.apply_session_snapshot(snapshot);
+
+    // Subscribe to live sequenced events starting right after the snapshot's `last_seq` (`PR-05`).
+    let scope = EventScope::Session(session_id);
+    transport
+        .call(
+            "events.subscribe",
+            json!({ "scope": scope, "after_seq": after_seq }),
+        )
+        .await?;
+
+    if let Some(swid) = swarm_id {
+        let swarm_scope = EventScope::Swarm(swid);
+        let _ = transport
+            .call(
+                "events.subscribe",
+                json!({ "scope": swarm_scope, "after_seq": 0 }),
+            )
+            .await;
+    }
+
+    Ok(state)
+}
+
+async fn create_session_via_transport<T: TuiTransport>(
+    transport: &T,
+    workspace_path: &str,
+    model: Option<&str>,
+) -> CliResult<SessionId> {
+    let mut params = json!({ "workspace_path": workspace_path });
+    if let Some(m) = model
+        && let Some(obj) = params.as_object_mut()
+    {
+        obj.insert("model".to_owned(), Value::String(m.to_owned()));
+    }
+    let created = transport.call("session.create", params).await?;
+    let sid_str = created
+        .get("session_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            CliError::Usage("daemon session.create response missing 'session_id'".to_owned())
+        })?;
+    Ok(SessionId::from(sid_str))
+}
+
+// -----------------------------------------------------------------------------
+// Headless `epsilon run`
+// -----------------------------------------------------------------------------
+
+async fn run_prompt_command(client: &RpcClient, is_remote: bool, args: RunArgs) -> CliResult<()> {
+    if args.prompt.trim().is_empty() {
+        return Err(CliError::Usage("prompt must not be empty".to_owned()));
+    }
+
+    let session_id = match args
+        .session
+        .or_else(|| non_empty_env_string(ENV_EPSILON_SESSION))
+    {
+        Some(sid) => SessionId::from(sid),
+        None => {
+            let cwd = if is_remote {
+                match args.cwd.as_deref() {
+                    Some(path) => path.to_string_lossy().into_owned(),
+                    None => {
+                        let info = client.call("daemon.info", json!({})).await?;
+                        info.get("home_dir")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| {
+                                CliError::Usage(
+                                    "remote daemon.info missing 'home_dir'; pass explicit `--cwd <remote-path>`"
+                                        .to_owned(),
+                                )
+                            })?
+                            .to_owned()
+                    }
+                }
+            } else {
+                resolve_local_workspace(args.cwd.as_deref())?
+            };
+            let mut create_params = json!({ "workspace_path": cwd });
+            if let Some(model) = args.model.as_deref()
+                && let Some(obj) = create_params.as_object_mut()
+            {
+                obj.insert("model".to_owned(), Value::String(model.to_owned()));
+            }
+            let created = client.call("session.create", create_params).await?;
+            let sid = created
+                .get("session_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| CliError::Usage("session.create missing session_id".to_owned()))?;
+            SessionId::from(sid)
+        }
+    };
+
+    let scope = EventScope::Session(session_id.clone());
+    let (_ack, mut event_rx) = client.subscribe(scope, None).await?;
+
+    let mode: PromptMode = args.mode.into();
+    let prompt_fut = client.call(
+        "session.prompt",
+        json!({
+            "session_id": session_id,
+            "text": args.prompt,
+            "mode": mode,
+            "wait": true,
+        }),
+    );
+    tokio::pin!(prompt_fut);
+
+    let mut printed_text = false;
+    let mut ends_with_newline = true;
+
+    let response = loop {
+        tokio::select! {
+            res = &mut prompt_fut => break res,
+            maybe_env = event_rx.recv() => {
+                if let Some(env) = maybe_env {
+                    render_run_event(&env, args.json, &mut printed_text, &mut ends_with_newline);
+                }
+            }
+        }
+    };
+
+    // Drain any buffered events already queued before the prompt response frame arrived.
+    while let Ok(env) = event_rx.try_recv() {
+        render_run_event(&env, args.json, &mut printed_text, &mut ends_with_newline);
+    }
+
+    let result = response?;
+    if args.json {
+        println!("{}", serde_json::to_string(&result)?);
+    } else if printed_text && !ends_with_newline {
+        println!();
+    }
+    let _ = io::stdout().flush();
+    Ok(())
+}
+
+fn render_run_event(
+    env: &epsilon_proto::EventEnvelope,
+    json_mode: bool,
+    printed_text: &mut bool,
+    ends_with_newline: &mut bool,
+) {
+    if json_mode {
+        if let Ok(line) = serde_json::to_string(env) {
+            println!("{line}");
+            let _ = io::stdout().flush();
+        }
+        return;
+    }
+
+    match &env.event {
+        DaemonEvent::TurnTextDelta { delta, .. } => {
+            print!("{delta}");
+            let _ = io::stdout().flush();
+            *printed_text = true;
+            *ends_with_newline = delta.ends_with('\n');
+        }
+        DaemonEvent::BashOutputChunk { channel, chunk, .. } => match channel {
+            StreamChannel::Stdout => {
+                print!("{chunk}");
+                let _ = io::stdout().flush();
+                *printed_text = true;
+                *ends_with_newline = chunk.ends_with('\n');
+            }
+            StreamChannel::Stderr => {
+                eprint!("{chunk}");
+                let _ = io::stderr().flush();
+            }
+        },
+        _ => {}
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Swarm commands
+// -----------------------------------------------------------------------------
+
+async fn run_swarm_command(client: &RpcClient, is_remote: bool, args: SwarmArgs) -> CliResult<()> {
+    let json_out = args.json;
+    match args.command {
+        SwarmCommands::Create {
+            title,
+            repo,
+            id,
+            model,
+            stall_timeout_ms,
+        } => {
+            let base_repo_path = if is_remote {
+                let remote_repo = repo.as_deref().ok_or_else(|| {
+                    CliError::Usage(
+                        "`epsilon --ssh <host> swarm create` requires an explicit remote `--repo <path>`"
+                            .to_owned(),
+                    )
+                })?;
+                remote_repo.to_string_lossy().into_owned()
+            } else {
+                resolve_local_workspace(repo.as_deref())?
+            };
+            let mut params = json!({
+                "title": title,
+                "base_repo_path": base_repo_path,
+            });
+            if let Some(obj) = params.as_object_mut() {
+                if let Some(swid) = id {
+                    obj.insert("swarm_id".to_owned(), Value::String(swid));
+                }
+                if let Some(m) = model {
+                    obj.insert("coordinator_model".to_owned(), Value::String(m));
+                }
+                if let Some(ms) = stall_timeout_ms {
+                    obj.insert("stall_timeout_ms".to_owned(), json!(ms));
+                }
+            }
+            let val = client.call("swarm.create", params).await?;
+            if json_out {
+                print_json(&val)?;
+            } else if let Some(roster) = val
+                .get("roster")
+                .and_then(|v| serde_json::from_value::<SwarmRoster>(v.clone()).ok())
+            {
+                println!(
+                    "created swarm {} ({}) repo={}",
+                    roster.swarm_id, roster.title, roster.base_repo_path
+                );
+            } else {
+                print_json(&val)?;
+            }
+        }
+        SwarmCommands::List => {
+            let val = client.call("swarm.list", json!({})).await?;
+            if json_out {
+                print_json(&val)?;
+            } else {
+                let swarms: Vec<SwarmRoster> = val
+                    .get("swarms")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or_default();
+                if swarms.is_empty() {
+                    println!("no swarms");
+                } else {
+                    for roster in swarms {
+                        println!(
+                            "{}\t{}\tmembers={}\trepo={}",
+                            roster.swarm_id,
+                            roster.title,
+                            roster.members.len(),
+                            roster.base_repo_path
+                        );
+                    }
+                }
+            }
+        }
+        SwarmCommands::Status { swarm } => {
+            let swarm_id = resolve_swarm_id(swarm)?;
+            let val = client
+                .call("swarm.status", json!({ "swarm_id": swarm_id }))
+                .await?;
+            if json_out {
+                print_json(&val)?;
+            } else if let Some(roster) = val
+                .get("roster")
+                .and_then(|v| serde_json::from_value::<SwarmRoster>(v.clone()).ok())
+            {
+                let last_seq = val
+                    .get("last_board_seq")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                println!(
+                    "swarm {} ({}) board_seq={}",
+                    roster.swarm_id, roster.title, last_seq
+                );
+                for member in roster.members.values() {
+                    let branch = member.branch.as_deref().unwrap_or("-");
+                    println!(
+                        "  {:<16} {:<8} model={} mode={:?} branch={} session={}",
+                        member.name,
+                        member_state_str(member.state),
+                        member.model.model,
+                        member.workspace_mode,
+                        branch,
+                        member.session_id
+                    );
+                }
+            } else {
+                print_json(&val)?;
+            }
+        }
+        SwarmCommands::Add {
+            name,
+            swarm,
+            workspace,
+            fork,
+            model,
+            shard,
+            brief,
+            brief_file,
+            no_start,
+            requester,
+        } => {
+            let swarm_id = resolve_swarm_id(swarm)?;
+            let requester_name = resolve_requester(requester);
+            let brief_text = read_optional_text_or_file(brief, brief_file.as_deref())?;
+            let ws_mode: WorkspaceMode = workspace.into();
+            let mut params = json!({
+                "swarm_id": swarm_id,
+                "requester": requester_name,
+                "name": name,
+                "workspace_mode": ws_mode,
+                "start": !no_start,
+            });
+            if let Some(obj) = params.as_object_mut() {
+                if let Some(src) = fork {
+                    obj.insert("fork_from_member".to_owned(), Value::String(src));
+                }
+                if let Some(m) = model {
+                    obj.insert("model".to_owned(), Value::String(m));
+                }
+                if let Some(n) = shard {
+                    obj.insert("shards".to_owned(), json!(n));
+                }
+                if let Some(b) = brief_text {
+                    obj.insert("brief".to_owned(), Value::String(b));
+                }
+            }
+            let val = client.call("swarm.add", params).await?;
+            if json_out {
+                print_json(&val)?;
+            } else {
+                let members: Vec<SwarmMember> = val
+                    .get("members")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or_default();
+                for m in members {
+                    println!(
+                        "added worker {} state={} session={} workspace={}",
+                        m.name,
+                        member_state_str(m.state),
+                        m.session_id,
+                        m.workspace_path
+                    );
+                }
+            }
+        }
+        SwarmCommands::Model {
+            name,
+            model,
+            swarm,
+            requester,
+        } => {
+            let swarm_id = resolve_swarm_id(swarm)?;
+            let requester_name = resolve_requester(requester);
+            let val = client
+                .call(
+                    "swarm.model",
+                    json!({
+                        "swarm_id": swarm_id,
+                        "requester": requester_name,
+                        "member": name,
+                        "model": model,
+                    }),
+                )
+                .await?;
+            if json_out {
+                print_json(&val)?;
+            } else if let Some(member) = val
+                .get("member")
+                .and_then(|v| serde_json::from_value::<SwarmMember>(v.clone()).ok())
+            {
+                println!("updated {} model -> {}", member.name, member.model.model);
+            } else {
+                print_json(&val)?;
+            }
+        }
+        SwarmCommands::Kill {
+            name,
+            swarm,
+            force,
+            requester,
+        } => {
+            let swarm_id = resolve_swarm_id(swarm)?;
+            let requester_name = resolve_requester(requester);
+            let val = client
+                .call(
+                    "swarm.kill",
+                    json!({
+                        "swarm_id": swarm_id,
+                        "requester": requester_name,
+                        "member": name,
+                        "force": force,
+                    }),
+                )
+                .await?;
+            if json_out {
+                print_json(&val)?;
+            } else if let Some(member) = val
+                .get("member")
+                .and_then(|v| serde_json::from_value::<SwarmMember>(v.clone()).ok())
+            {
+                println!(
+                    "killed worker {} (session {})",
+                    member.name, member.session_id
+                );
+            } else {
+                print_json(&val)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+// -----------------------------------------------------------------------------
+// Board commands
+// -----------------------------------------------------------------------------
+
+async fn run_board_command(client: &RpcClient, args: BoardArgs) -> CliResult<()> {
+    let json_out = args.json;
+    match args.command {
+        BoardCommands::Post {
+            swarm,
+            from,
+            to,
+            urgent,
+            file,
+            message,
+        } => {
+            let swarm_id = resolve_swarm_id(swarm)?;
+            let sender = from
+                .or_else(|| non_empty_env_string(ENV_EPSILON_AGENT))
+                .unwrap_or_else(|| "user".to_owned());
+
+            let inline = if message.is_empty() {
+                None
+            } else {
+                Some(message.join(" "))
+            };
+            let body = match read_optional_text_or_file(inline, file.as_deref())? {
+                Some(text) if !text.trim().is_empty() => text,
+                _ => {
+                    return Err(CliError::Usage(
+                        "`epsilon board post` requires a non-empty message or `--file <path|->`"
+                            .to_owned(),
+                    ));
+                }
+            };
+
+            let mut params = json!({
+                "swarm_id": swarm_id,
+                "from": sender,
+                "body": body,
+                "urgent": urgent,
+            });
+            if !to.is_empty()
+                && let Some(obj) = params.as_object_mut()
+            {
+                obj.insert("to".to_owned(), json!(to));
+            }
+
+            let val = client.call("board.post", params).await?;
+            if json_out {
+                print_json(&val)?;
+            } else if let Some(msg) = val
+                .get("message")
+                .and_then(|v| serde_json::from_value::<BoardMessage>(v.clone()).ok())
+            {
+                println!("#{} from @{} posted", msg.seq, msg.from);
+            } else {
+                print_json(&val)?;
+            }
+        }
+        BoardCommands::Tail { swarm, since } => {
+            let swarm_id = resolve_swarm_id(swarm)?;
+            let mut params = json!({ "swarm_id": swarm_id });
+            if let Some(seq) = since
+                && let Some(obj) = params.as_object_mut()
+            {
+                obj.insert("since_seq".to_owned(), json!(seq));
+            }
+            let val = client.call("board.tail", params).await?;
+            if json_out {
+                print_json(&val)?;
+            } else {
+                let messages: Vec<BoardMessage> = val
+                    .get("messages")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or_default();
+                for msg in messages {
+                    println!("#{} [{}] {}", msg.seq, msg.from, msg.body);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+// -----------------------------------------------------------------------------
+// Task commands
+// -----------------------------------------------------------------------------
+
+async fn run_task_command(client: &RpcClient, args: TaskArgs) -> CliResult<()> {
+    let json_out = args.json;
+    match args.command {
+        TaskCommands::List { session } => {
+            let params = match session {
+                Some(sid) => json!({ "session_id": sid }),
+                None => json!({}),
+            };
+            let val = client.call("task.list", params).await?;
+            if json_out {
+                print_json(&val)?;
+            } else {
+                let tasks: Vec<TaskInfo> = val
+                    .get("tasks")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or_default();
+                if tasks.is_empty() {
+                    println!("no tasks");
+                } else {
+                    for task in tasks {
+                        println!(
+                            "{}\t{:?}\tsession={}\t{}",
+                            task.id, task.state, task.session_id, task.command
+                        );
+                    }
+                }
+            }
+        }
+        TaskCommands::Status { id } => {
+            let val = client.call("task.status", json!({ "task_id": id })).await?;
+            if json_out {
+                print_json(&val)?;
+            } else if let Some(task) = val
+                .get("task")
+                .and_then(|v| serde_json::from_value::<TaskInfo>(v.clone()).ok())
+            {
+                println!(
+                    "{} state={:?} session={} cwd={} log={} cmd={}",
+                    task.id,
+                    task.state,
+                    task.session_id,
+                    task.cwd,
+                    task.log_path.as_deref().unwrap_or("-"),
+                    task.command
+                );
+            } else {
+                print_json(&val)?;
+            }
+        }
+        TaskCommands::Input { id, text } => {
+            let val = client
+                .call("task.input", json!({ "task_id": id, "input": text }))
+                .await?;
+            if json_out {
+                print_json(&val)?;
+            } else {
+                println!("sent input to task {id}");
+            }
+        }
+        TaskCommands::Kill { id } => {
+            let val = client.call("task.kill", json!({ "task_id": id })).await?;
+            if json_out {
+                print_json(&val)?;
+            } else {
+                println!("killed task {id}");
+            }
+        }
+    }
+    Ok(())
+}
+
+// -----------------------------------------------------------------------------
+// Schedule commands
+// -----------------------------------------------------------------------------
+
+async fn run_schedule_command(client: &RpcClient, args: ScheduleArgs) -> CliResult<()> {
+    let json_out = args.json;
+    match args.command {
+        ScheduleCommands::Once {
+            duration,
+            prompt,
+            session,
+            cancel_on,
+        } => {
+            let duration_ms = parse_duration_ms(&duration)?;
+            let session_id = resolve_session_id(session)?;
+            let mut params = json!({
+                "session_id": session_id,
+                "kind": "once",
+                "duration_ms": duration_ms,
+                "prompt": prompt,
+            });
+            if let Some(cond) = cancel_on
+                && let Some(obj) = params.as_object_mut()
+            {
+                obj.insert("cancel_on".to_owned(), Value::String(cond));
+            }
+            let val = client.call("schedule.create", params).await?;
+            if json_out {
+                print_json(&val)?;
+            } else if let Some(info) = val
+                .get("schedule")
+                .and_then(|v| serde_json::from_value::<ScheduleInfo>(v.clone()).ok())
+            {
+                println!(
+                    "scheduled once {} session={} duration_ms={}",
+                    info.id, info.session_id, duration_ms
+                );
+            } else {
+                print_json(&val)?;
+            }
+        }
+        ScheduleCommands::Cron {
+            expr,
+            prompt,
+            session,
+            max_runs,
+        } => {
+            let session_id = resolve_session_id(session)?;
+            let mut params = json!({
+                "session_id": session_id,
+                "kind": "cron",
+                "expression": expr,
+                "prompt": prompt,
+            });
+            if let Some(limit) = max_runs
+                && let Some(obj) = params.as_object_mut()
+            {
+                obj.insert("max_runs".to_owned(), json!(limit));
+            }
+            let val = client.call("schedule.create", params).await?;
+            if json_out {
+                print_json(&val)?;
+            } else if let Some(info) = val
+                .get("schedule")
+                .and_then(|v| serde_json::from_value::<ScheduleInfo>(v.clone()).ok())
+            {
+                println!("scheduled cron {} session={}", info.id, info.session_id);
+            } else {
+                print_json(&val)?;
+            }
+        }
+        ScheduleCommands::List { session } => {
+            let params = match session {
+                Some(sid) => json!({ "session_id": sid }),
+                None => json!({}),
+            };
+            let val = client.call("schedule.list", params).await?;
+            if json_out {
+                print_json(&val)?;
+            } else {
+                let schedules: Vec<ScheduleInfo> = val
+                    .get("schedules")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or_default();
+                if schedules.is_empty() {
+                    println!("no schedules");
+                } else {
+                    for s in schedules {
+                        let kind_label = match &s.kind {
+                            ScheduleKind::Once { fire_at_ms, .. } => {
+                                format!("once@{fire_at_ms}")
+                            }
+                            ScheduleKind::Cron { expression, .. } => {
+                                format!("cron({expression})")
+                            }
+                        };
+                        println!(
+                            "{}\t{}\tactive={}\truns={}\tsession={}\t{}",
+                            s.id, kind_label, s.active, s.runs, s.session_id, s.prompt
+                        );
+                    }
+                }
+            }
+        }
+        ScheduleCommands::Cancel { id } => {
+            let val = client
+                .call("schedule.cancel", json!({ "schedule_id": id }))
+                .await?;
+            if json_out {
+                print_json(&val)?;
+            } else {
+                println!("cancelled schedule {id}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Parse a positive duration in integer milliseconds (`"5000"`) or humantime (`"500ms"`, `"10s"`,
+/// `"5m"`, `"2h"`, `"1d"`, or compound `"1m30s"`), failing closed on invalid or zero input (`PR-08`).
+pub fn parse_duration_ms(raw: &str) -> CliResult<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CliError::Usage("duration must not be empty".to_owned()));
+    }
+    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        let ms: u64 = trimmed
+            .parse()
+            .map_err(|_| CliError::Usage(format!("duration '{raw}' overflows u64 milliseconds")))?;
+        if ms == 0 {
+            return Err(CliError::Usage(
+                "duration must be greater than 0ms".to_owned(),
+            ));
+        }
+        return Ok(ms);
+    }
+
+    let bytes = trimmed.as_bytes();
+    let mut i = 0usize;
+    let mut total_ms: u64 = 0;
+
+    while i < bytes.len() {
+        let num_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == num_start {
+            return Err(CliError::Usage(format!(
+                "invalid duration '{raw}' (expected integer ms or humantime such as 500ms, 10s, 5m, 1h30m)"
+            )));
+        }
+        let value: u64 = trimmed[num_start..i]
+            .parse()
+            .map_err(|_| CliError::Usage(format!("duration '{raw}' overflows u64")))?;
+
+        let unit_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        let unit = &trimmed[unit_start..i];
+        let multiplier: u64 = match unit {
+            "ms" => 1,
+            "s" | "sec" | "secs" => 1_000,
+            "m" | "min" | "mins" => 60_000,
+            "h" | "hr" | "hrs" => 3_600_000,
+            "d" | "day" | "days" => 86_400_000,
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unknown duration unit '{other}' in '{raw}' (expected ms, s, m, h, d)"
+                )));
+            }
+        };
+
+        let part = value
+            .checked_mul(multiplier)
+            .ok_or_else(|| CliError::Usage(format!("duration '{raw}' overflows u64")))?;
+        total_ms = total_ms
+            .checked_add(part)
+            .ok_or_else(|| CliError::Usage(format!("duration '{raw}' overflows u64")))?;
+    }
+
+    if total_ms == 0 {
+        return Err(CliError::Usage(
+            "duration must be greater than 0ms".to_owned(),
+        ));
+    }
+    Ok(total_ms)
+}
+
+// -----------------------------------------------------------------------------
+// MCP commands
+// -----------------------------------------------------------------------------
+
+async fn run_mcp_command(client: &RpcClient, is_remote: bool, args: McpArgs) -> CliResult<()> {
+    let workspace_path = resolve_mcp_workspace_path(is_remote, args.cwd.as_deref())?;
+
+    match args.command {
+        McpCommands::Servers { json: json_out } => {
+            let mut params = json!({});
+            if let Some(ws) = workspace_path
+                && let Some(obj) = params.as_object_mut()
+            {
+                obj.insert("workspace_path".to_owned(), Value::String(ws));
+            }
+            let val = client.call("mcp.servers", params).await?;
+            if json_out {
+                print_json(&val)?;
+            } else {
+                let servers: Vec<McpServerInfo> = val
+                    .get("servers")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or_default();
+                if servers.is_empty() {
+                    println!("no MCP servers configured");
+                } else {
+                    for s in servers {
+                        println!(
+                            "{}\t{:?}\t{:?}\t{}",
+                            s.name, s.transport, s.health, s.description
+                        );
+                    }
+                }
+            }
+        }
+        McpCommands::Tools {
+            server,
+            filter,
+            json: json_out,
+        } => {
+            let mut params = json!({ "server": server });
+            if let Some(obj) = params.as_object_mut() {
+                if let Some(f) = filter {
+                    obj.insert("filter".to_owned(), Value::String(f));
+                }
+                if let Some(ws) = workspace_path {
+                    obj.insert("workspace_path".to_owned(), Value::String(ws));
+                }
+            }
+            let val = client.call("mcp.tools", params).await?;
+            if json_out {
+                print_json(&val)?;
+            } else {
+                let tools: Vec<McpToolInfo> = val
+                    .get("tools")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or_default();
+                if tools.is_empty() {
+                    println!("no tools found");
+                } else {
+                    for tool in tools {
+                        println!("{}\t{}", tool.name, tool.description);
+                    }
+                }
+            }
+        }
+        McpCommands::Call { server, tool, json } => {
+            let arguments = parse_mcp_call_arguments(json.as_deref())?;
+            let mut params = json!({
+                "server": server,
+                "tool": tool,
+                "arguments": arguments,
+            });
+            if let Some(ws) = workspace_path
+                && let Some(obj) = params.as_object_mut()
+            {
+                obj.insert("workspace_path".to_owned(), Value::String(ws));
+            }
+            let val = client.call("mcp.call", params).await?;
+            if let Some(call_res) = val
+                .get("result")
+                .and_then(|v| serde_json::from_value::<McpCallResult>(v.clone()).ok())
+            {
+                print_json(&serde_json::to_value(&call_res)?)?;
+                if call_res.is_error {
+                    return Err(CliError::McpToolError {
+                        server: call_res.server,
+                        tool: call_res.tool,
+                        message: call_res.content.to_string(),
+                    });
+                }
+            } else {
+                print_json(&val)?;
+            }
+        }
+        McpCommands::Restart {
+            server,
+            json: json_out,
+        } => {
+            let mut params = json!({ "server": server });
+            if let Some(ws) = workspace_path
+                && let Some(obj) = params.as_object_mut()
+            {
+                obj.insert("workspace_path".to_owned(), Value::String(ws));
+            }
+            let val = client.call("mcp.restart", params).await?;
+            if json_out {
+                print_json(&val)?;
+            } else if let Some(info) = val
+                .get("server")
+                .and_then(|v| serde_json::from_value::<McpServerInfo>(v.clone()).ok())
+            {
+                println!(
+                    "restarted MCP server {} (health: {:?})",
+                    info.name, info.health
+                );
+            } else {
+                print_json(&val)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_mcp_call_arguments(raw_arg: Option<&str>) -> CliResult<Value> {
+    let json_text = match raw_arg {
+        Some("-") => read_stdin_to_string()?,
+        Some(text) => text.to_owned(),
+        None => {
+            if !io::stdin().is_terminal() {
+                let piped = read_stdin_to_string()?;
+                if piped.trim().is_empty() {
+                    return Ok(json!({}));
+                }
+                piped
+            } else {
+                return Ok(json!({}));
+            }
+        }
+    };
+    let parsed: Value = serde_json::from_str(json_text.trim())?;
+    Ok(parsed)
+}
+
+// -----------------------------------------------------------------------------
+// Deterministic atomic `epsilon patch`
+// -----------------------------------------------------------------------------
+
+fn run_patch_command(args: PatchArgs) -> CliResult<()> {
+    let reports = match (args.stdin, args.file) {
+        (true, _) | (false, None) => {
+            let raw = read_stdin_to_string()?;
+            let edits = JsonPatchSpec::parse_json(&raw)?;
+            apply_edits(&edits)?
+        }
+        (false, Some(file)) => {
+            let old = match (args.old, args.old_file) {
+                (Some(text), None) => text,
+                (None, Some(path)) => fs::read_to_string(&path)?,
+                _ => {
+                    return Err(CliError::Usage(
+                        "`epsilon patch --file <path>` requires `--old <text>` or `--old-file <path>`"
+                            .to_owned(),
+                    ));
+                }
+            };
+            let new = match (args.new, args.new_file) {
+                (Some(text), None) => text,
+                (None, Some(path)) => fs::read_to_string(&path)?,
+                _ => {
+                    return Err(CliError::Usage(
+                        "`epsilon patch --file <path>` requires `--new <text>` or `--new-file <path>`"
+                            .to_owned(),
+                    ));
+                }
+            };
+            let report = apply_single_edit(&FileEdit {
+                file,
+                old,
+                new,
+                replace_all: args.replace_all,
+            })?;
+            vec![report]
+        }
+    };
+
+    if args.json {
+        print_json(&json!({ "patched": reports }))?;
+    } else {
+        for r in reports {
+            println!(
+                "patched {} ({} replacement{})",
+                r.file.display(),
+                r.replacements,
+                if r.replacements == 1 { "" } else { "s" }
+            );
+        }
+    }
+    Ok(())
+}
+
+// -----------------------------------------------------------------------------
+// Shared CLI helpers
+// -----------------------------------------------------------------------------
+
+fn resolve_local_workspace(path: Option<&Path>) -> CliResult<String> {
+    let candidate = match path {
+        Some(p) if p.is_absolute() => p.to_path_buf(),
+        Some(p) => std::env::current_dir()?.join(p),
+        None => std::env::current_dir()?,
+    };
+    let resolved = fs::canonicalize(&candidate).unwrap_or(candidate);
+    Ok(resolved.to_string_lossy().into_owned())
+}
+
+fn resolve_mcp_workspace_path(is_remote: bool, cwd: Option<&Path>) -> CliResult<Option<String>> {
+    if is_remote {
+        return Ok(cwd.map(|p| p.to_string_lossy().into_owned()));
+    }
+    Ok(cwd
+        .map(|p| resolve_local_workspace(Some(p)))
+        .transpose()?
+        .or_else(|| {
+            std::env::current_dir()
+                .ok()
+                .map(|p| p.to_string_lossy().into_owned())
+        }))
+}
+
+fn resolve_swarm_id(cli_swarm: Option<String>) -> CliResult<SwarmId> {
+    cli_swarm
+        .or_else(|| non_empty_env_string(ENV_EPSILON_SWARM))
+        .map(SwarmId::from)
+        .ok_or_else(|| {
+            CliError::Usage(
+                "missing swarm ID: pass `--swarm <id>` or set `$EPSILON_SWARM`".to_owned(),
+            )
+        })
+}
+
+fn resolve_session_id(cli_session: Option<String>) -> CliResult<SessionId> {
+    cli_session
+        .or_else(|| non_empty_env_string(ENV_EPSILON_SESSION))
+        .map(SessionId::from)
+        .ok_or_else(|| {
+            CliError::Usage(
+                "missing session ID: pass `--session <id>` or set `$EPSILON_SESSION`".to_owned(),
+            )
+        })
+}
+
+fn resolve_requester(cli_requester: Option<String>) -> String {
+    cli_requester
+        .or_else(|| non_empty_env_string(ENV_EPSILON_AGENT))
+        .unwrap_or_else(|| epsilon_core::COORDINATOR_NAME.to_owned())
+}
+
+fn non_empty_env_string(var: &str) -> Option<String> {
+    std::env::var(var)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+fn read_optional_text_or_file(
+    inline: Option<String>,
+    file: Option<&str>,
+) -> CliResult<Option<String>> {
+    if let Some(path) = file {
+        if path == "-" {
+            return Ok(Some(read_stdin_to_string()?));
+        }
+        return Ok(Some(fs::read_to_string(path)?));
+    }
+    Ok(inline)
+}
+
+fn read_stdin_to_string() -> io::Result<String> {
+    let mut buf = String::new();
+    io::stdin().read_to_string(&mut buf)?;
+    Ok(buf)
+}
+
+fn print_json(value: &Value) -> CliResult<()> {
+    println!("{}", serde_json::to_string_pretty(value)?);
+    Ok(())
+}
+
+fn member_state_str(state: epsilon_proto::MemberState) -> &'static str {
+    match state {
+        epsilon_proto::MemberState::Working => "working",
+        epsilon_proto::MemberState::Waiting => "waiting",
+        epsilon_proto::MemberState::Stopped => "stopped",
+        epsilon_proto::MemberState::Killed => "killed",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_duration_ms_handles_ms_humantime_and_rejects_invalid() {
+        assert_eq!(parse_duration_ms("5000").unwrap(), 5_000);
+        assert_eq!(parse_duration_ms("250ms").unwrap(), 250);
+        assert_eq!(parse_duration_ms("10s").unwrap(), 10_000);
+        assert_eq!(parse_duration_ms("5m").unwrap(), 300_000);
+        assert_eq!(parse_duration_ms("2h").unwrap(), 7_200_000);
+        assert_eq!(parse_duration_ms("1d").unwrap(), 86_400_000);
+        assert_eq!(parse_duration_ms("1m30s").unwrap(), 90_000);
+        assert_eq!(parse_duration_ms("1h2m3s4ms").unwrap(), 3_723_004);
+
+        for bad in ["", "0", "0s", "-5s", "10w", "abc", "5m30", "ms"] {
+            assert!(
+                parse_duration_ms(bad).is_err(),
+                "expected duration '{bad}' to fail closed"
+            );
+        }
+    }
+
+    #[test]
+    fn remote_mcp_workspace_omits_local_cwd_and_preserves_explicit_remote_path() {
+        assert_eq!(resolve_mcp_workspace_path(true, None).unwrap(), None);
+        assert_eq!(
+            resolve_mcp_workspace_path(true, Some(Path::new("rel/remote/dir"))).unwrap(),
+            Some("rel/remote/dir".to_owned())
+        );
+        assert!(resolve_mcp_workspace_path(false, None).unwrap().is_some());
+    }
+}

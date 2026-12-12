@@ -4,16 +4,31 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[lib]
+name = "epsilon_cli"
+path = "src/lib.rs"
+
 [[bin]]
 name = "epsilon"
 path = "src/main.rs"
 
 [dependencies]
 clap = { workspace = true }
+dirs = { workspace = true }
 epsilon-core = { workspace = true }
 epsilon-daemon = { workspace = true }
 epsilon-proto = { workspace = true }
 epsilon-tui = { workspace = true }
+libc = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+crossterm = { workspace = true }
+ratatui = { workspace = true }
+tempfile = { workspace = true }
