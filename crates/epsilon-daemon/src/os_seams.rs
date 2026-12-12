@@ -2,6 +2,7 @@
 //! `ProcessRunner`, ADR 0003, PR-03).
 
 use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -349,6 +350,7 @@ pub struct OsProcessRunner {
     default_wait_ms: u64,
     tail_max_bytes: usize,
     kill_grace_ms: u64,
+    exe_dir: Option<PathBuf>,
     foreground: Arc<StdMutex<BTreeMap<SessionId, ForegroundHandle>>>,
     tasks: Arc<StdMutex<BTreeMap<TaskId, BackgroundTaskHandle>>>,
     exit_subscribers: Arc<StdMutex<Vec<mpsc::UnboundedSender<TaskInfo>>>>,
@@ -367,6 +369,7 @@ impl OsProcessRunner {
             default_wait_ms: DEFAULT_BASH_WAIT_MS,
             tail_max_bytes: DEFAULT_BASH_TAIL_MAX_BYTES,
             kill_grace_ms: DEFAULT_KILL_GRACE_MS,
+            exe_dir: default_exe_dir(),
             foreground: Arc::new(StdMutex::new(BTreeMap::new())),
             tasks: Arc::new(StdMutex::new(BTreeMap::new())),
             exit_subscribers: Arc::new(StdMutex::new(Vec::new())),
@@ -385,6 +388,15 @@ impl OsProcessRunner {
 
     pub fn with_kill_grace_ms(mut self, grace_ms: u64) -> Self {
         self.kill_grace_ms = grace_ms.max(1);
+        self
+    }
+
+    /// Override the executable directory prepended to `PATH` for spawned `bash` children.
+    ///
+    /// Defaults to `std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf))`.
+    /// Passing `None` (or an empty path) disables `PATH` prepending.
+    pub fn with_exe_dir(mut self, exe_dir: Option<PathBuf>) -> Self {
+        self.exe_dir = exe_dir.filter(|p| !p.as_os_str().is_empty());
         self
     }
 
@@ -442,6 +454,18 @@ impl OsProcessRunner {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(false);
+
+        let req_path = req.env.get("PATH").map(String::as_str);
+        let inherited_path = if req_path.is_none() {
+            std::env::var_os("PATH")
+        } else {
+            None
+        };
+        if let Some(effective_path) =
+            compute_effective_path(self.exe_dir.as_deref(), req_path, inherited_path.as_deref())
+        {
+            cmd.env("PATH", effective_path);
+        }
 
         #[cfg(unix)]
         cmd.process_group(0);
@@ -1057,5 +1081,158 @@ impl ProcessRunner for OsProcessRunner {
         )
         .await;
         Ok(true)
+    }
+}
+
+fn default_exe_dir() -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .filter(|p| !p.as_os_str().is_empty())
+}
+
+/// Compute the effective `PATH` for a spawned `bash` child so the `epsilon` binary's own directory
+/// is prepended ahead of inherited or explicit `req.env["PATH"]` entries (ADR 0003).
+///
+/// Returns `None` when `exe_dir` is absent/empty or cannot be encoded by `std::env::join_paths`,
+/// allowing the caller to fall back cleanly without panicking.
+fn compute_effective_path(
+    exe_dir: Option<&Path>,
+    req_path: Option<&str>,
+    inherited_path: Option<&OsStr>,
+) -> Option<OsString> {
+    let exe_dir = exe_dir.filter(|p| !p.as_os_str().is_empty())?;
+    let base_path = req_path.map(OsStr::new).or(inherited_path);
+
+    let Some(base) = base_path.filter(|p| !p.is_empty()) else {
+        return std::env::join_paths(std::iter::once(exe_dir)).ok();
+    };
+
+    let existing: Vec<PathBuf> = std::env::split_paths(base).collect();
+    if existing.first().is_some_and(|first| first == exe_dir) {
+        return Some(base.to_os_string());
+    }
+
+    std::env::join_paths(std::iter::once(exe_dir.to_path_buf()).chain(existing)).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn joined(paths: &[&str]) -> OsString {
+        std::env::join_paths(paths.iter().map(Path::new)).expect("join test paths")
+    }
+
+    #[test]
+    fn compute_effective_path_prepends_to_inherited_path() {
+        let exe = Path::new("/opt/epsilon/bin");
+        let inherited = joined(&["/usr/bin", "/bin"]);
+
+        let effective = compute_effective_path(Some(exe), None, Some(inherited.as_os_str()))
+            .expect("effective path");
+        assert_eq!(effective, joined(&["/opt/epsilon/bin", "/usr/bin", "/bin"]));
+    }
+
+    #[test]
+    fn compute_effective_path_prepends_to_explicit_req_path_over_inherited() {
+        let exe = Path::new("/opt/epsilon/bin");
+        let req_path = joined(&["/custom/bin", "/usr/local/bin"])
+            .into_string()
+            .expect("utf-8 req path");
+        let inherited = joined(&["/ignored/bin"]);
+
+        let effective = compute_effective_path(
+            Some(exe),
+            Some(req_path.as_str()),
+            Some(inherited.as_os_str()),
+        )
+        .expect("effective path");
+        assert_eq!(
+            effective,
+            joined(&["/opt/epsilon/bin", "/custom/bin", "/usr/local/bin"])
+        );
+    }
+
+    #[test]
+    fn compute_effective_path_deduplicates_only_when_already_first() {
+        let exe = Path::new("/opt/epsilon/bin");
+
+        let inherited_first = joined(&["/opt/epsilon/bin", "/usr/bin"]);
+        assert_eq!(
+            compute_effective_path(Some(exe), None, Some(inherited_first.as_os_str())),
+            Some(inherited_first)
+        );
+
+        let req_first = joined(&["/opt/epsilon/bin", "/custom/bin"])
+            .into_string()
+            .expect("utf-8");
+        assert_eq!(
+            compute_effective_path(Some(exe), Some(req_first.as_str()), None),
+            Some(OsString::from(&req_first))
+        );
+
+        let req_only = "/opt/epsilon/bin";
+        assert_eq!(
+            compute_effective_path(Some(exe), Some(req_only), None),
+            Some(OsString::from(req_only))
+        );
+
+        // When `exe_dir` appears later (not first), prepend it so it takes precedence.
+        let req_later = joined(&["/custom/bin", "/opt/epsilon/bin"])
+            .into_string()
+            .expect("utf-8");
+        assert_eq!(
+            compute_effective_path(Some(exe), Some(req_later.as_str()), None),
+            Some(joined(&[
+                "/opt/epsilon/bin",
+                "/custom/bin",
+                "/opt/epsilon/bin"
+            ]))
+        );
+    }
+
+    #[test]
+    fn compute_effective_path_handles_missing_and_empty_path() {
+        let exe = Path::new("/opt/epsilon/bin");
+
+        assert_eq!(
+            compute_effective_path(Some(exe), None, None),
+            Some(joined(&["/opt/epsilon/bin"]))
+        );
+        assert_eq!(
+            compute_effective_path(Some(exe), None, Some(OsStr::new(""))),
+            Some(joined(&["/opt/epsilon/bin"]))
+        );
+        // Explicit empty req PATH must not fall back to inherited PATH or append a trailing separator.
+        assert_eq!(
+            compute_effective_path(Some(exe), Some(""), Some(OsStr::new("/usr/bin"))),
+            Some(joined(&["/opt/epsilon/bin"]))
+        );
+    }
+
+    #[test]
+    fn compute_effective_path_handles_none_and_empty_exe_dir() {
+        let inherited = joined(&["/usr/bin", "/bin"]);
+
+        assert_eq!(
+            compute_effective_path(None, Some("/custom/bin"), Some(inherited.as_os_str())),
+            None
+        );
+        assert_eq!(
+            compute_effective_path(Some(Path::new("")), None, Some(inherited.as_os_str())),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compute_effective_path_falls_back_cleanly_on_unjoinable_exe_dir() {
+        let bad_exe = Path::new("/bad:path/bin");
+        assert_eq!(
+            compute_effective_path(Some(bad_exe), None, Some(OsStr::new("/usr/bin"))),
+            None
+        );
+        assert_eq!(compute_effective_path(Some(bad_exe), None, None), None);
     }
 }
