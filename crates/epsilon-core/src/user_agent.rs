@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use epsilon_proto::{
@@ -547,15 +548,32 @@ impl<F: WorkspaceFs + ?Sized> UserAgentStore<F> {
         Ok(current)
     }
 
-    /// Verify and apply a signed [`EpochFenceNotice`] (`[D56]`, `[D71]`, `PR-08`):
-    /// - Strictly enforces cryptographic signature + matching `session_id` + `new_epoch > current.epoch`.
+    /// Verify and apply a signed [`EpochFenceNotice`] (`[D56]`, `[D71]`, `PR-02`, `PR-08`):
+    /// - Strictly enforces cryptographic signature, issuer authority, matching `session_id`, and
+    ///   strictly increasing `new_epoch > current.epoch`.
     /// - Updates `placement = Pinned { server_id: notice.new_home_peer }` and `epoch = notice.new_epoch`,
     ///   fencing the previous home server against split-brain writes.
-    /// - If `backup.jsonl` exists and `session.jsonl` does not yet exist, promotes `backup.jsonl` to
-    ///   `session.jsonl` so a newly designated home server retains the full lossless `SessionTree`.
+    /// - Promotes verified `backup.jsonl` -> `session.jsonl` (atomically replacing any stale
+    ///   pre-fence `session.jsonl`) ONLY when `local_peer == Some(notice.new_home_peer)` and this
+    ///   node was not already the active home, preserving lossless history on round-trip
+    ///   (`A -> B -> A`) and multi-hop (`A -> B -> C`) migrations (`PR-02`).
     pub async fn apply_epoch_fence(
         &mut self,
         notice: &EpochFenceNotice,
+        local_peer: Option<&str>,
+        verifier: &dyn SignatureVerifier,
+    ) -> CoreResult<UserAgentRecord> {
+        self.apply_epoch_fence_with_allowlist(notice, local_peer, None, verifier)
+            .await
+    }
+
+    /// Same as [`Self::apply_epoch_fence`], enforcing an explicit fail-closed issuer public-key
+    /// allowlist when `allowed_issuers` is `Some` (`PR-08`).
+    pub async fn apply_epoch_fence_with_allowlist(
+        &mut self,
+        notice: &EpochFenceNotice,
+        local_peer: Option<&str>,
+        allowed_issuers: Option<&BTreeSet<String>>,
         verifier: &dyn SignatureVerifier,
     ) -> CoreResult<UserAgentRecord> {
         verify_epoch_fence(notice, verifier)?;
@@ -573,6 +591,63 @@ impl<F: WorkspaceFs + ?Sized> UserAgentStore<F> {
             )));
         }
 
+        let previous_home = match &current.placement {
+            UserAgentPlacement::Pinned { server_id } => server_id.clone(),
+        };
+
+        // Fail-closed issuer allowlist enforcement (`PR-08`).
+        match allowed_issuers {
+            Some(allowlist) => {
+                let permitted = allowlist.iter().any(|allowed_key| {
+                    constant_time_eq(
+                        allowed_key.as_bytes(),
+                        notice.issuer_public_key_hex.as_bytes(),
+                    )
+                });
+                if !permitted {
+                    return Err(CoreError::InvalidState(format!(
+                        "epoch fence issuer '{}' is not in the authorized issuer allowlist",
+                        notice.issuer_public_key_hex
+                    )));
+                }
+            }
+            None => {
+                if is_ed25519_peer_id_hex(&previous_home) {
+                    let is_current_home = constant_time_eq(
+                        previous_home.as_bytes(),
+                        notice.issuer_public_key_hex.as_bytes(),
+                    );
+                    let is_local = local_peer.is_some_and(|lp| {
+                        constant_time_eq(lp.as_bytes(), notice.issuer_public_key_hex.as_bytes())
+                    });
+                    if !is_current_home && !is_local {
+                        return Err(CoreError::InvalidState(format!(
+                            "epoch fence issuer '{}' is not the current pinned home '{}' or local peer",
+                            notice.issuer_public_key_hex, previous_home
+                        )));
+                    }
+                }
+            }
+        }
+
+        let is_new_home = local_peer.is_some_and(|lp| lp == notice.new_home_peer.as_str());
+        let was_already_home = local_peer.is_some_and(|lp| lp == previous_home.as_str());
+
+        // Validate backup BEFORE mutating `meta.json` if this node is becoming the new home so a
+        // corrupt backup fails closed atomically without leaving a partial transition (`PR-02`).
+        let promoted_backup_raw = if is_new_home && !was_already_home {
+            let backup_path = self.backup_session_path();
+            if self.fs.exists(&backup_path).await? {
+                let raw = self.fs.read_to_string(&backup_path).await?;
+                let _tree = SessionTree::from_jsonl(&raw)?;
+                Some(raw)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let next = UserAgentRecord {
             placement: UserAgentPlacement::Pinned {
                 server_id: notice.new_home_peer.as_str().to_owned(),
@@ -584,6 +659,11 @@ impl<F: WorkspaceFs + ?Sized> UserAgentStore<F> {
 
         let dir = self.user_agent_dir();
         self.fs.create_dir_all(&dir).await?;
+        if let Some(backup_raw) = promoted_backup_raw {
+            self.fs
+                .write_bytes(&self.session_path(), backup_raw.as_bytes())
+                .await?;
+        }
         self.write_meta(&next).await?;
 
         let fence_json = serde_json::to_string_pretty(notice)
@@ -591,17 +671,6 @@ impl<F: WorkspaceFs + ?Sized> UserAgentStore<F> {
         self.fs
             .write_bytes(&self.fence_path(), fence_json.as_bytes())
             .await?;
-
-        // If this node held a read-only backup and does not yet have a local active `session.jsonl`,
-        // materialize `session.jsonl` from `backup.jsonl` so the new home server has lossless state.
-        let session_path = self.session_path();
-        let backup_path = self.backup_session_path();
-        if !self.fs.exists(&session_path).await? && self.fs.exists(&backup_path).await? {
-            let backup_raw = self.fs.read_to_string(&backup_path).await?;
-            self.fs
-                .write_bytes(&session_path, backup_raw.as_bytes())
-                .await?;
-        }
 
         Ok(next)
     }

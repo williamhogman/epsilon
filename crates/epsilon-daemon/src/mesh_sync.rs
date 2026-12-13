@@ -2,7 +2,7 @@
 //! and Personal Mesh `ALPN_MESH_CTRL` frame helpers (`[D40]`, `[D52]`, `[D69]`, `[D71]`, `PR-06`,
 //! `PR-08`, ADR 0016, ADR 0019).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{Ordering, compiler_fence};
@@ -15,8 +15,8 @@ use epsilon_core::{
     AppliedSyncOutcome, BusTransport, CoreError, CoreResult, WakeUpDelivery, join_posix_path,
 };
 use epsilon_proto::{
-    ALPN_MESH_CTRL, ALPN_SWARM_SYNC, BoardMessage, EpochFenceNotice, PeerId, RemoteProjectSummary,
-    RpcError, StreamScope, SwarmId, SyncEnvelope,
+    ALPN_MESH_CTRL, ALPN_SWARM_SYNC, BoardMessage, EpochFenceNotice, NodeTrustTier, PeerId,
+    RemoteProjectSummary, RpcError, StreamScope, SwarmId, SyncEnvelope,
 };
 use futures::FutureExt;
 use serde::{Deserialize, Serialize};
@@ -41,6 +41,55 @@ const MAX_SYNC_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
 /// Maximum number of buffered `iroh` frames drained in one non-blocking `swarm.sync.pull` pass.
 const MAX_DIRECT_DRAIN_FRAMES: usize = 256;
+
+/// Bounded per-swarm / per-ALPN demux queue capacity (`PR-08`).
+const MAX_DEMUX_QUEUE_PER_KEY: usize = 256;
+
+/// Bounded distinct swarm / ALPN key count in [`InboundBusDemux`] (`PR-08`).
+const MAX_DEMUX_KEYS: usize = 256;
+
+/// Daemon-owned inbound `IrohBusTransport` frame demultiplexer (`[D66]`, `[D71]`, `PR-08`).
+///
+/// Ensures draining the singleton `IrohBusTransport::recv_frame` inbox for one swarm never drops
+/// frames destined for another `SwarmId`, `ALPN_MESH_CTRL` (`ProjectCatalogResponse`, `EpochFence`),
+/// `ALPN_FILE_TRANSFER`, `ALPN_DISPATCH`, or `ALPN_RPC_PROXY`.
+#[derive(Debug, Default)]
+pub(crate) struct InboundBusDemux {
+    swarm_sync: BTreeMap<SwarmId, VecDeque<(PeerId, SyncEnvelope)>>,
+    mesh_ctrl: VecDeque<(PeerId, Vec<u8>)>,
+    other_alpn: BTreeMap<String, VecDeque<(PeerId, Vec<u8>)>>,
+}
+
+impl InboundBusDemux {
+    fn push_swarm_sync(&mut self, from: PeerId, env: SyncEnvelope) {
+        if !self.swarm_sync.contains_key(&env.swarm_id) && self.swarm_sync.len() >= MAX_DEMUX_KEYS {
+            return;
+        }
+        let q = self.swarm_sync.entry(env.swarm_id.clone()).or_default();
+        if q.len() >= MAX_DEMUX_QUEUE_PER_KEY {
+            q.pop_front();
+        }
+        q.push_back((from, env));
+    }
+
+    fn push_mesh_ctrl(&mut self, from: PeerId, payload: Vec<u8>) {
+        if self.mesh_ctrl.len() >= MAX_DEMUX_QUEUE_PER_KEY {
+            self.mesh_ctrl.pop_front();
+        }
+        self.mesh_ctrl.push_back((from, payload));
+    }
+
+    fn push_other_alpn(&mut self, alpn: String, from: PeerId, payload: Vec<u8>) {
+        if !self.other_alpn.contains_key(&alpn) && self.other_alpn.len() >= MAX_DEMUX_KEYS {
+            return;
+        }
+        let q = self.other_alpn.entry(alpn).or_default();
+        if q.len() >= MAX_DEMUX_QUEUE_PER_KEY {
+            q.pop_front();
+        }
+        q.push_back((from, payload));
+    }
+}
 
 /// Wire control-plane messages exchanged over `ALPN_MESH_CTRL` (`[D66]`, `[D69]`, `[D71]`, ADR 0019).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -514,6 +563,103 @@ impl DaemonState {
         })
     }
 
+    /// Drain all currently buffered frames from the singleton `IrohBusTransport` inbox into the
+    /// daemon-owned [`InboundBusDemux`] without dropping frames belonging to other swarms or ALPNs.
+    pub async fn drain_iroh_inbox_into_demux(&self) -> CoreResult<usize> {
+        let Some(transport) = self.iroh_transport().await else {
+            return Ok(0);
+        };
+        let mut drained = 0usize;
+        for _ in 0..MAX_DIRECT_DRAIN_FRAMES {
+            let maybe_ready = transport.recv_frame().now_or_never();
+            let Some(frame_res) = maybe_ready else {
+                break;
+            };
+            let Some((from_peer, alpn, payload)) = frame_res? else {
+                break;
+            };
+            if payload.len() > MAX_SYNC_FRAME_BYTES {
+                return Err(CoreError::InvalidState(format!(
+                    "inbound frame on '{alpn}' exceeded {MAX_SYNC_FRAME_BYTES} bytes"
+                )));
+            }
+            let mut demux = self.inbound_bus_demux().lock().await;
+            if alpn == ALPN_SWARM_SYNC {
+                match serde_json::from_slice::<SyncEnvelope>(&payload) {
+                    Ok(env) => demux.push_swarm_sync(from_peer, env),
+                    Err(err) => {
+                        warn!(
+                            "discarding malformed direct ALPN_SWARM_SYNC frame from '{from_peer}': {err}"
+                        );
+                    }
+                }
+            } else if alpn == ALPN_MESH_CTRL {
+                demux.push_mesh_ctrl(from_peer, payload);
+            } else {
+                demux.push_other_alpn(alpn, from_peer, payload);
+            }
+            drained += 1;
+        }
+        Ok(drained)
+    }
+
+    /// Take all demux-buffered direct `ALPN_SWARM_SYNC` envelopes destined for `swarm_id`.
+    pub async fn take_buffered_swarm_sync_frames(
+        &self,
+        swarm_id: &SwarmId,
+    ) -> Vec<(PeerId, SyncEnvelope)> {
+        let mut demux = self.inbound_bus_demux().lock().await;
+        demux
+            .swarm_sync
+            .remove(swarm_id)
+            .map(|q| q.into_iter().collect())
+            .unwrap_or_default()
+    }
+
+    /// Take all demux-buffered `ALPN_MESH_CTRL` frames without dropping any other ALPNs or swarms.
+    pub async fn take_buffered_mesh_ctrl_frames(&self) -> Vec<(PeerId, Vec<u8>)> {
+        let mut demux = self.inbound_bus_demux().lock().await;
+        std::mem::take(&mut demux.mesh_ctrl).into_iter().collect()
+    }
+
+    /// Take all demux-buffered frames for a non-sync ALPN (e.g. `ALPN_FILE_TRANSFER`,
+    /// `ALPN_DISPATCH`, `ALPN_RPC_PROXY`).
+    pub async fn take_buffered_alpn_frames(&self, alpn: &str) -> Vec<(PeerId, Vec<u8>)> {
+        let mut demux = self.inbound_bus_demux().lock().await;
+        demux
+            .other_alpn
+            .remove(alpn)
+            .map(|q| q.into_iter().collect())
+            .unwrap_or_default()
+    }
+
+    /// Verify that `author_peer` is permitted to contribute swarm sync operations when a Personal
+    /// Mesh `PeerStore` is configured (fail-closed allowlist: local daemon key OR active
+    /// non-revoked enrolled peer, `PR-08`, `[D67]`).
+    fn check_sync_author_allowed(
+        author_peer: &PeerId,
+        local_peer: &PeerId,
+        peer_store: Option<&epsilon_core::PeerStore>,
+    ) -> CoreResult<()> {
+        let Some(ps) = peer_store else {
+            return Ok(());
+        };
+        if author_peer == local_peer {
+            return Ok(());
+        }
+        let Some(rec) = ps.peers().get(author_peer) else {
+            return Err(CoreError::InvalidState(format!(
+                "sync envelope author '{author_peer}' is not an enrolled mesh peer"
+            )));
+        };
+        if rec.revoked || ps.is_peer_revoked(author_peer) {
+            return Err(CoreError::InvalidState(format!(
+                "sync envelope author '{author_peer}' is revoked in mesh peer store"
+            )));
+        }
+        Ok(())
+    }
+
     async fn pull_swarm_sync(self: &Arc<Self>, swarm_id: &SwarmId) -> CoreResult<PullSummary> {
         let swarm_arc = self
             .get_swarm(swarm_id)
@@ -541,106 +687,127 @@ impl DaemonState {
             swarm.swarm_dir().to_owned()
         };
         let mut persisted = self.load_swarm_sync_state(&swarm_dir).await?;
+        let local_peer = self
+            .load_or_generate_bus_identity_key()
+            .await
+            .map_err(|err| CoreError::InvalidState(err.message))?
+            .peer_id();
+        let peer_store_opt = self.load_persisted_peer_store().await?;
 
         // 1. Poll & decrypt envelopes from rendezvous server (outside `swarm_arc` lock!).
         let polled = client
             .poll_decrypted(swarm_id, &swarm_key, persisted.last_poll_seq)
             .await?;
 
-        // 2. Non-blocking drain of any buffered incoming direct `ALPN_SWARM_SYNC` frames when a
-        //    live iroh transport is running (never sleeps or blocks!).
-        let mut direct_envelopes: Vec<SyncEnvelope> = Vec::new();
-        if let Some(transport) = self.iroh_transport().await {
-            for _ in 0..MAX_DIRECT_DRAIN_FRAMES {
-                let maybe_ready = transport.recv_frame().now_or_never();
-                let Some(frame_res) = maybe_ready else {
-                    break;
-                };
-                let Some((from_peer, alpn, payload)) = frame_res? else {
-                    break;
-                };
-                if payload.len() > MAX_SYNC_FRAME_BYTES {
-                    return Err(CoreError::InvalidState(format!(
-                        "inbound frame on '{alpn}' exceeded {MAX_SYNC_FRAME_BYTES} bytes"
-                    )));
-                }
-                if alpn == ALPN_SWARM_SYNC {
-                    let env: SyncEnvelope = serde_json::from_slice(&payload).map_err(|err| {
-                        CoreError::InvalidEntry(format!(
-                            "corrupt direct ALPN_SWARM_SYNC envelope from '{from_peer}': {err}"
-                        ))
-                    })?;
-                    if env.swarm_id == *swarm_id {
-                        direct_envelopes.push(env);
-                    }
-                } else if alpn == ALPN_MESH_CTRL {
-                    let _ = self.handle_mesh_control_frame(&from_peer, &payload).await;
-                }
-            }
-        }
+        // 2. Non-blocking demux drain of any buffered incoming `iroh` frames (preserving frames
+        //    for all other swarms and ALPNs in `InboundBusDemux`!).
+        let _ = self.drain_iroh_inbox_into_demux().await?;
+        let direct_envelopes = self.take_buffered_swarm_sync_frames(swarm_id).await;
 
-        // 3. Apply all polled + direct envelopes through `SwarmManager::apply_remote_sync_envelope`
-        //    (fail-closed on tampered signature, wrong swarm, forged op_id digest, or revoked cert!).
+        // 3. Apply polled + direct envelopes, collecting any per-envelope rejection WITHOUT
+        //    aborting before flushing `sync_state.json` and `deliver_board_wakeups` for all
+        //    already-committed envelopes (`PR-06`, `PR-08`).
         let mut applied_count = 0usize;
         let mut duplicate_count = 0usize;
         let mut new_messages: Vec<BoardMessage> = Vec::new();
         let mut all_wake_ups: Vec<WakeUpDelivery> = Vec::new();
         let mut pending_deliveries: Vec<PendingWakeupBatch> = Vec::new();
+        let mut first_error: Option<CoreError> = None;
 
         let now_ms = self.clock().now_ms();
         let verifier = Ed25519Verifier;
 
-        // Parse all rendezvous envelopes before mutating state so corrupt JSON fails closed cleanly.
-        let mut parsed_polled: Vec<(u64, SyncEnvelope)> = Vec::with_capacity(polled.len());
-        for (seq, _sender_peer, plaintext) in polled {
-            if plaintext.len() > MAX_SYNC_FRAME_BYTES {
-                return Err(CoreError::InvalidState(format!(
-                    "decrypted rendezvous envelope seq {seq} exceeded {MAX_SYNC_FRAME_BYTES} bytes"
-                )));
-            }
-            let env: SyncEnvelope = serde_json::from_slice(&plaintext).map_err(|err| {
-                CoreError::InvalidEntry(format!(
-                    "corrupt decrypted SyncEnvelope at rendezvous seq {seq}: {err}"
-                ))
-            })?;
-            parsed_polled.push((seq, env));
-        }
-
         {
             let mut swarm = swarm_arc.lock().await;
-            for (seq, env) in parsed_polled {
-                let outcome = swarm
+
+            for (seq, _sender_peer, plaintext) in polled {
+                if plaintext.len() > MAX_SYNC_FRAME_BYTES {
+                    first_error.get_or_insert_with(|| {
+                        CoreError::InvalidState(format!(
+                            "decrypted rendezvous envelope seq {seq} exceeded {MAX_SYNC_FRAME_BYTES} bytes"
+                        ))
+                    });
+                    break;
+                }
+                let env: SyncEnvelope = match serde_json::from_slice(&plaintext) {
+                    Ok(env) => env,
+                    Err(err) => {
+                        first_error.get_or_insert_with(|| {
+                            CoreError::InvalidEntry(format!(
+                                "corrupt decrypted SyncEnvelope at rendezvous seq {seq}: {err}"
+                            ))
+                        });
+                        break;
+                    }
+                };
+                if let Err(err) = Self::check_sync_author_allowed(
+                    &env.author_peer,
+                    &local_peer,
+                    peer_store_opt.as_ref(),
+                ) {
+                    first_error.get_or_insert(err);
+                    break;
+                }
+                match swarm
                     .apply_remote_sync_envelope(env, now_ms, None, &verifier)
-                    .await?;
-                persisted.last_poll_seq = persisted.last_poll_seq.max(seq);
-                persisted.pushed_op_ids.insert(outcome.op_id.clone());
-                self.collect_applied_outcome(
-                    &swarm,
-                    outcome,
-                    &mut applied_count,
-                    &mut duplicate_count,
-                    &mut new_messages,
-                    &mut all_wake_ups,
-                    &mut pending_deliveries,
-                );
+                    .await
+                {
+                    Ok(outcome) => {
+                        persisted.last_poll_seq = persisted.last_poll_seq.max(seq);
+                        persisted.pushed_op_ids.insert(outcome.op_id.clone());
+                        self.collect_applied_outcome(
+                            &swarm,
+                            outcome,
+                            &mut applied_count,
+                            &mut duplicate_count,
+                            &mut new_messages,
+                            &mut all_wake_ups,
+                            &mut pending_deliveries,
+                        );
+                    }
+                    Err(err) => {
+                        first_error.get_or_insert(err);
+                        break;
+                    }
+                }
             }
-            for env in direct_envelopes {
-                let outcome = swarm
+
+            for (_from_peer, env) in direct_envelopes {
+                if let Err(err) = Self::check_sync_author_allowed(
+                    &env.author_peer,
+                    &local_peer,
+                    peer_store_opt.as_ref(),
+                ) {
+                    first_error.get_or_insert(err);
+                    continue;
+                }
+                match swarm
                     .apply_remote_sync_envelope(env, now_ms, None, &verifier)
-                    .await?;
-                self.collect_applied_outcome(
-                    &swarm,
-                    outcome,
-                    &mut applied_count,
-                    &mut duplicate_count,
-                    &mut new_messages,
-                    &mut all_wake_ups,
-                    &mut pending_deliveries,
-                );
+                    .await
+                {
+                    Ok(outcome) => {
+                        self.collect_applied_outcome(
+                            &swarm,
+                            outcome,
+                            &mut applied_count,
+                            &mut duplicate_count,
+                            &mut new_messages,
+                            &mut all_wake_ups,
+                            &mut pending_deliveries,
+                        );
+                    }
+                    Err(err) => {
+                        first_error.get_or_insert(err);
+                    }
+                }
             }
         }
 
-        self.save_swarm_sync_state(&swarm_dir, &persisted).await?;
+        // Always flush committed sync state, wake-ups, and events BEFORE returning any error
+        // from a later rejected envelope so committed agents are never stranded in `Working`.
+        if applied_count > 0 || duplicate_count > 0 {
+            self.save_swarm_sync_state(&swarm_dir, &persisted).await?;
+        }
 
         for batch in pending_deliveries {
             self.deliver_board_wakeups(
@@ -658,6 +825,10 @@ impl DaemonState {
             self.flush_swarm_events(swarm_id).await;
             self.notify_swarm_activity(swarm_id).await;
             self.sync_swarm_stall_status(swarm_id).await;
+        }
+
+        if let Some(err) = first_error {
+            return Err(err);
         }
 
         Ok(PullSummary {
@@ -745,6 +916,34 @@ impl DaemonState {
                 "ALPN_MESH_CTRL frame from '{from_peer}' exceeded {MAX_SYNC_FRAME_BYTES} bytes"
             )));
         }
+
+        // Fail-closed sender allowlist check when a Personal Mesh `PeerStore` exists (`PR-08`).
+        let local_peer = self
+            .load_or_generate_bus_identity_key()
+            .await
+            .map_err(|err| CoreError::InvalidState(err.message))?
+            .peer_id();
+        let peer_store_opt = self.load_persisted_peer_store().await?;
+        let sender_trust_tier = if let Some(ref ps) = peer_store_opt {
+            if *from_peer == local_peer {
+                Some(NodeTrustTier::OwnerDevice)
+            } else {
+                let rec = ps.peers().get(from_peer).ok_or_else(|| {
+                    CoreError::InvalidState(format!(
+                        "ALPN_MESH_CTRL sender '{from_peer}' is not an enrolled mesh peer"
+                    ))
+                })?;
+                if rec.revoked || ps.is_peer_revoked(from_peer) {
+                    return Err(CoreError::InvalidState(format!(
+                        "ALPN_MESH_CTRL sender '{from_peer}' is revoked in mesh peer store"
+                    )));
+                }
+                Some(rec.trust_tier)
+            }
+        } else {
+            None
+        };
+
         let frame: MeshControlFrame = serde_json::from_slice(raw).map_err(|err| {
             CoreError::InvalidEntry(format!(
                 "corrupt ALPN_MESH_CTRL frame from '{from_peer}': {err}"
@@ -772,8 +971,23 @@ impl DaemonState {
                 }
                 Ok(Some(response))
             }
-            MeshControlFrame::ProjectCatalogResponse { .. } => Ok(Some(frame)),
+            MeshControlFrame::ProjectCatalogResponse { ref projects, .. } => {
+                for summary in projects {
+                    if summary.peer_id != *from_peer {
+                        return Err(CoreError::InvalidState(format!(
+                            "ProjectCatalogResponse from '{from_peer}' contains spoofed peer_id '{}'",
+                            summary.peer_id
+                        )));
+                    }
+                }
+                Ok(Some(frame))
+            }
             MeshControlFrame::EpochFence { notice } => {
+                if sender_trust_tier == Some(NodeTrustTier::EphemeralVm) {
+                    return Err(CoreError::InvalidState(format!(
+                        "ephemeral_vm peer '{from_peer}' is not authorized to send EpochFence frames"
+                    )));
+                }
                 self.apply_epoch_fence_notice(notice)
                     .await
                     .map_err(|err| CoreError::InvalidState(err.message))?;

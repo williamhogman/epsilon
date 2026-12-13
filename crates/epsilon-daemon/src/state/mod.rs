@@ -41,7 +41,7 @@ use tokio::task::JoinHandle;
 use tracing::warn;
 
 use crate::events::{EventHub, EventSubscription};
-use crate::mesh_sync::SwarmSyncRuntime;
+use crate::mesh_sync::{InboundBusDemux, SwarmSyncRuntime};
 use crate::os_seams::{OsProcessRunner, OsWorkspaceFs, SystemClock, SystemRng};
 use crate::provider::MultiProviderModelClient;
 use crate::transfer::ActiveTransfer;
@@ -266,6 +266,7 @@ pub struct DaemonState {
     mesh_lock: AsyncMutex<()>,
     iroh_transport: AsyncMutex<Option<Arc<IrohBusTransport>>>,
     swarm_syncs: AsyncMutex<BTreeMap<SwarmId, SwarmSyncRuntime>>,
+    inbound_bus_demux: AsyncMutex<InboundBusDemux>,
 }
 
 impl DaemonState {
@@ -402,6 +403,7 @@ impl DaemonState {
             mesh_lock: AsyncMutex::new(()),
             iroh_transport: AsyncMutex::new(None),
             swarm_syncs: AsyncMutex::new(BTreeMap::new()),
+            inbound_bus_demux: AsyncMutex::new(InboundBusDemux::default()),
         });
 
         state.reload_persisted_swarms().await?;
@@ -546,6 +548,10 @@ impl DaemonState {
 
     pub(crate) fn swarm_syncs_map(&self) -> &AsyncMutex<BTreeMap<SwarmId, SwarmSyncRuntime>> {
         &self.swarm_syncs
+    }
+
+    pub(crate) fn inbound_bus_demux(&self) -> &AsyncMutex<InboundBusDemux> {
+        &self.inbound_bus_demux
     }
 
     pub(crate) fn iroh_transport_slot(&self) -> &AsyncMutex<Option<Arc<IrohBusTransport>>> {

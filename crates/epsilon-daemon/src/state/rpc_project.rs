@@ -1,17 +1,18 @@
 //! Project registry, user-agent lifecycle JSON-RPC handlers, and per-project token budget tracking.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use epsilon_bus::Ed25519Verifier;
 use epsilon_core::{
     AgentLoop, AgentLoopConfig, CoreError, CoreResult, CreateProjectRequest, SwarmManager,
     UpdateProjectRequest, build_user_agent_system_prompt, canonicalize_or_validate_git_remote,
-    is_ed25519_peer_id_hex, resolve_cross_node_project_slug, sign_backup_snapshot,
-    sign_epoch_fence, validate_project_slug,
+    constant_time_eq, is_ed25519_peer_id_hex, resolve_cross_node_project_slug,
+    sign_backup_snapshot, sign_epoch_fence, validate_project_slug,
 };
 use epsilon_proto::{
-    EpochFenceNotice, MemberState, PeerId, ProjectSlug, PromptMode, RpcError, SwarmId, TokenBudget,
-    TokenUsage, UserAgentPlacement,
+    EpochFenceNotice, MemberState, NodeTrustTier, PeerId, ProjectSlug, PromptMode, RpcError,
+    SwarmId, TokenBudget, TokenUsage, UserAgentBackupSnapshot, UserAgentPlacement, UserAgentRecord,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
@@ -357,38 +358,174 @@ impl DaemonState {
         }))
     }
 
-    pub(crate) async fn apply_epoch_fence_notice(
-        self: &Arc<Self>,
-        notice: EpochFenceNotice,
-    ) -> Result<Value, RpcError> {
-        // If this daemon belongs to a Personal Mesh, reject fence notices signed by revoked peers.
-        if let Some(peer_store) = self
-            .load_persisted_peer_store()
+    /// Build the strict fail-closed issuer public-key allowlist for [`EpochFenceNotice`] (`PR-08`):
+    /// `{ local daemon bus PeerId, Mesh Root CA public key, active non-revoked enrolled OwnerDevice
+    /// peers, current pinned 64-hex home_peer (if active non-revoked non-EphemeralVm) }`.
+    /// Unknown/un-enrolled keys and `EphemeralVm` peers are ALWAYS excluded.
+    async fn allowed_epoch_fence_issuers(
+        &self,
+        current: &UserAgentRecord,
+        local_peer: &PeerId,
+    ) -> Result<BTreeSet<String>, RpcError> {
+        let mut allowed = BTreeSet::new();
+        allowed.insert(local_peer.as_str().to_owned());
+
+        if let Some(ca_pub) = self
+            .load_mesh_ca_public_key_hex()
             .await
             .map_err(map_core_err)?
-            && PeerId::is_valid(&notice.issuer_public_key_hex)
-            && peer_store.is_peer_revoked(&PeerId::from(notice.issuer_public_key_hex.as_str()))
         {
-            return Err(map_core_err(CoreError::InvalidState(format!(
-                "epoch fence issuer '{}' is revoked in mesh peer store",
-                notice.issuer_public_key_hex
-            ))));
+            allowed.insert(ca_pub);
         }
 
-        let _load_guard = self.session_load_lock.lock().await;
-        let current_sid = self
+        let peer_store_opt = self
+            .load_persisted_peer_store()
+            .await
+            .map_err(map_core_err)?;
+
+        let pinned_server = match &current.placement {
+            UserAgentPlacement::Pinned { server_id } => server_id.as_str(),
+        };
+
+        if let Some(ref ps) = peer_store_opt {
+            // Allow active non-revoked OwnerDevice peers.
+            for rec in ps.peers().values() {
+                if !rec.revoked
+                    && !ps.is_peer_revoked(&rec.peer_id)
+                    && rec.trust_tier == NodeTrustTier::OwnerDevice
+                {
+                    allowed.insert(rec.peer_id.as_str().to_owned());
+                }
+            }
+            // Allow current pinned 64-hex home_peer ONLY if active, non-revoked, and not EphemeralVm.
+            if is_ed25519_peer_id_hex(pinned_server) {
+                let pinned_peer = PeerId::from(pinned_server);
+                if let Some(rec) = ps.peers().get(&pinned_peer)
+                    && !rec.revoked
+                    && !ps.is_peer_revoked(&pinned_peer)
+                    && rec.trust_tier != NodeTrustTier::EphemeralVm
+                {
+                    allowed.insert(pinned_server.to_owned());
+                }
+            }
+        } else if is_ed25519_peer_id_hex(pinned_server) {
+            allowed.insert(pinned_server.to_owned());
+        }
+
+        Ok(allowed)
+    }
+
+    /// Fail-closed allowlist check for [`UserAgentBackupSnapshot`] issuers (`PR-08`).
+    ///
+    /// Rejects un-enrolled keypairs, revoked peers, and `EphemeralVm` peers — including on
+    /// uninitialized backup nodes (`status() == None`) and non-hex logical `home_peer` strings.
+    async fn authorize_backup_snapshot_issuer(
+        &self,
+        snapshot: &UserAgentBackupSnapshot,
+    ) -> Result<(), RpcError> {
+        let local_peer = self.load_or_generate_bus_identity_key().await?.peer_id();
+        let peer_store_opt = self
+            .load_persisted_peer_store()
+            .await
+            .map_err(map_core_err)?;
+        let current_opt = self
             .user_agent_store
             .lock()
             .await
             .status()
             .await
-            .map_err(map_core_err)?
-            .map(|r| r.session_id);
+            .map_err(map_core_err)?;
 
-        let existing_record = match current_sid {
-            Some(ref sid) => self.sessions.lock().await.get(sid).cloned(),
-            None => None,
-        };
+        if let Some(ref ps) = peer_store_opt {
+            if !is_ed25519_peer_id_hex(snapshot.home_peer.as_str()) {
+                return Err(map_core_err(CoreError::InvalidState(format!(
+                    "backup snapshot home_peer '{}' must be a 64-hex Ed25519 PeerId in a configured Personal Mesh",
+                    snapshot.home_peer
+                ))));
+            }
+            if !constant_time_eq(
+                snapshot.issuer_public_key_hex.as_bytes(),
+                snapshot.home_peer.as_str().as_bytes(),
+            ) {
+                return Err(map_core_err(CoreError::InvalidState(format!(
+                    "backup snapshot issuer '{}' does not match pinned home_peer '{}'",
+                    snapshot.issuer_public_key_hex, snapshot.home_peer
+                ))));
+            }
+            let is_local = constant_time_eq(
+                snapshot.issuer_public_key_hex.as_bytes(),
+                local_peer.as_str().as_bytes(),
+            );
+            if !is_local {
+                let rec = ps.peers().get(&snapshot.home_peer).ok_or_else(|| {
+                    map_core_err(CoreError::InvalidState(format!(
+                        "backup snapshot issuer '{}' is not an enrolled mesh peer",
+                        snapshot.issuer_public_key_hex
+                    )))
+                })?;
+                if rec.revoked || ps.is_peer_revoked(&rec.peer_id) {
+                    return Err(map_core_err(CoreError::InvalidState(format!(
+                        "backup snapshot issuer '{}' is revoked in mesh peer store",
+                        snapshot.issuer_public_key_hex
+                    ))));
+                }
+                if rec.trust_tier == NodeTrustTier::EphemeralVm {
+                    return Err(map_core_err(CoreError::InvalidState(format!(
+                        "ephemeral_vm peer '{}' is not authorized to replicate UserAgent backups",
+                        snapshot.issuer_public_key_hex
+                    ))));
+                }
+            }
+            return Ok(());
+        }
+
+        // Standalone (no PeerStore): only local daemon bus key OR already-pinned 64-hex home_peer
+        // may supply backups (prevents un-enrolled bootstrap or overwrite).
+        let is_local = constant_time_eq(
+            snapshot.issuer_public_key_hex.as_bytes(),
+            local_peer.as_str().as_bytes(),
+        );
+        let is_current_pinned_home = current_opt.as_ref().is_some_and(|cur| {
+            let pinned = match &cur.placement {
+                UserAgentPlacement::Pinned { server_id } => server_id.as_str(),
+            };
+            is_ed25519_peer_id_hex(pinned)
+                && constant_time_eq(snapshot.issuer_public_key_hex.as_bytes(), pinned.as_bytes())
+        });
+        if !is_local && !is_current_pinned_home {
+            return Err(map_core_err(CoreError::InvalidState(format!(
+                "backup snapshot issuer '{}' is not authorized (not local peer or pinned home)",
+                snapshot.issuer_public_key_hex
+            ))));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn apply_epoch_fence_notice(
+        self: &Arc<Self>,
+        notice: EpochFenceNotice,
+    ) -> Result<Value, RpcError> {
+        let local_peer = self.load_or_generate_bus_identity_key().await?.peer_id();
+
+        let _load_guard = self.session_load_lock.lock().await;
+        let current_record = self
+            .user_agent_store
+            .lock()
+            .await
+            .require_record()
+            .await
+            .map_err(map_core_err)?;
+
+        let allowed_issuers = self
+            .allowed_epoch_fence_issuers(&current_record, &local_peer)
+            .await?;
+
+        let existing_record = self
+            .sessions
+            .lock()
+            .await
+            .get(&current_record.session_id)
+            .cloned();
         let mut agent_guard = if let Some(ref rec) = existing_record {
             Some(rec.agent.lock().await)
         } else {
@@ -398,7 +535,12 @@ impl DaemonState {
         let (updated, session_path) = {
             let mut store = self.user_agent_store.lock().await;
             let rec = store
-                .apply_epoch_fence(&notice, &Ed25519Verifier)
+                .apply_epoch_fence_with_allowlist(
+                    &notice,
+                    Some(local_peer.as_str()),
+                    Some(&allowed_issuers),
+                    &Ed25519Verifier,
+                )
                 .await
                 .map_err(map_core_err)?;
             (rec, store.session_path())
@@ -494,20 +636,8 @@ impl DaemonState {
         params: Value,
     ) -> Result<Value, RpcError> {
         let params: UserAgentBackupApplyParams = parse_params(params)?;
-        if let Some(peer_store) = self
-            .load_persisted_peer_store()
-            .await
-            .map_err(map_core_err)?
-            && PeerId::is_valid(&params.snapshot.issuer_public_key_hex)
-            && peer_store.is_peer_revoked(&PeerId::from(
-                params.snapshot.issuer_public_key_hex.as_str(),
-            ))
-        {
-            return Err(map_core_err(CoreError::InvalidState(format!(
-                "backup snapshot issuer '{}' is revoked in mesh peer store",
-                params.snapshot.issuer_public_key_hex
-            ))));
-        }
+        self.authorize_backup_snapshot_issuer(&params.snapshot)
+            .await?;
 
         let entries_count = params.snapshot.entries.len();
         let (applied_epoch, backup_path, record) = {

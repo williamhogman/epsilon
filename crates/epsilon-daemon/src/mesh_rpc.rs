@@ -1076,6 +1076,30 @@ impl DaemonState {
         .map_err(|err| CoreError::Io(format!("mesh peer store worker panicked: {err}")))?
     }
 
+    pub(crate) async fn load_mesh_ca_public_key_hex(&self) -> CoreResult<Option<String>> {
+        let _guard = self.mesh_lock().lock().await;
+        let mesh_dir = self.mesh_dir();
+        let node_cert_path = self.mesh_node_cert_path();
+        let ca_key_path = self.mesh_ca_key_path();
+        tokio::task::spawn_blocking(move || {
+            if let Some(cert) = read_private_json::<SignedNodeCert>(
+                &mesh_dir,
+                &node_cert_path,
+                MAX_MESH_JSON_BYTES,
+            )? && let Some(root_ca) = cert.root_ca_public_key_hex()
+            {
+                return Ok(Some(root_ca.to_owned()));
+            }
+            if path_exists_no_symlink(&ca_key_path)? {
+                let ca_kp = Ed25519KeyPair::load_from_file(&ca_key_path)?;
+                return Ok(Some(ca_kp.public_key_hex()));
+            }
+            Ok(None)
+        })
+        .await
+        .map_err(|err| CoreError::Io(format!("mesh CA lookup worker panicked: {err}")))?
+    }
+
     pub(crate) async fn load_or_generate_bus_identity_key(
         &self,
     ) -> Result<Ed25519KeyPair, RpcError> {

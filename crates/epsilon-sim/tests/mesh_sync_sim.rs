@@ -796,7 +796,7 @@ async fn user_agent_epoch_fence_broadcast_and_backup_replication_fail_closed_on_
         serde_json::from_slice(&received).expect("parse fence");
 
     let rec_b2 = store_b
-        .apply_epoch_fence(&recv_notice, &verifier)
+        .apply_epoch_fence(&recv_notice, Some(home_b.peer_id().as_str()), &verifier)
         .await
         .expect("apply fence on B");
     assert_eq!(rec_b2.epoch, 2);
@@ -815,7 +815,7 @@ async fn user_agent_epoch_fence_broadcast_and_backup_replication_fail_closed_on_
     //    - Replaying equal epoch-2 fence fails closed
     assert!(
         store_b
-            .apply_epoch_fence(&recv_notice, &verifier)
+            .apply_epoch_fence(&recv_notice, Some(home_b.peer_id().as_str()), &verifier)
             .await
             .is_err()
     );
@@ -824,7 +824,7 @@ async fn user_agent_epoch_fence_broadcast_and_backup_replication_fail_closed_on_
     bad_fence.new_epoch = 3;
     assert!(
         store_b
-            .apply_epoch_fence(&bad_fence, &verifier)
+            .apply_epoch_fence(&bad_fence, Some(home_b.peer_id().as_str()), &verifier)
             .await
             .is_err()
     );
@@ -914,4 +914,287 @@ async fn user_agent_epoch_fence_broadcast_and_backup_replication_fail_closed_on_
         .await
         .expect("old home A accepts verified epoch-2 backup from new home B");
     assert_eq!(applied_ep2, 2);
+}
+
+#[tokio::test]
+async fn must3_apply_peer_signed_rejects_unprivileged_revoke_cert_fail_closed() {
+    let clock = Arc::new(VirtualClock::new(30_000));
+    let net_rng = Arc::new(SeededRng::new(303));
+    let network = FakeBusNetwork::new(Arc::clone(&clock), net_rng);
+    let verifier = FakeEd25519Verifier;
+
+    let ca = FakeEd25519Signer::from_label("ca-must3");
+    let swarm_id = SwarmId::from("sw-must3");
+    let project = ProjectSlug::from("mesh-app");
+
+    let mut worker = make_node(
+        "dev-server",
+        31,
+        &swarm_id,
+        &project,
+        &ca,
+        PeerRole::Worker,
+        &network,
+        Arc::clone(&clock),
+    )
+    .await;
+
+    // Non-admin worker crafts a validly signed `RevokeCert` envelope without JoinCertAuthorizer.
+    let forged_revoke = worker.manager.sync_state().create_signed_envelope(
+        "op-unprivileged-revoke",
+        worker.peer_id(),
+        clock.now_ms(),
+        SyncOpKind::RevokeCert {
+            cert_id: "cert-laptop".to_owned(),
+        },
+        &worker.signer,
+    );
+
+    // Must fail closed when `authz = None` (`apply_peer_signed`).
+    assert!(
+        worker
+            .manager
+            .apply_remote_sync_envelope(forged_revoke, clock.now_ms(), None, &verifier)
+            .await
+            .is_err(),
+        "apply_peer_signed must reject SyncOpKind::RevokeCert fail-closed"
+    );
+    assert!(worker.manager.sync_state().revoked_certs().is_empty());
+}
+
+#[tokio::test]
+async fn must1_and_must2_rogue_fence_rejected_and_roundtrip_plus_three_node_migrations_preserve_history()
+ {
+    let clock = Arc::new(VirtualClock::new(200_000));
+    let verifier = FakeEd25519Verifier;
+
+    let node_a = FakeEd25519Signer::from_label("ua-node-a");
+    let node_b = FakeEd25519Signer::from_label("ua-node-b");
+    let node_c = FakeEd25519Signer::from_label("ua-node-c");
+    let rogue = FakeEd25519Signer::from_label("ua-rogue");
+
+    let fs_a = Arc::new(FakeFs::new());
+    let fs_b = Arc::new(FakeFs::new());
+    let fs_c = Arc::new(FakeFs::new());
+
+    let mut store_a = UserAgentStore::new(
+        "/ua/a",
+        Arc::clone(&fs_a) as Arc<dyn WorkspaceFs>,
+        Arc::clone(&clock) as Arc<dyn Clock>,
+        Arc::new(SeededRng::new(11)) as Arc<dyn RngSource>,
+    );
+    let mut store_b = UserAgentStore::new(
+        "/ua/b",
+        Arc::clone(&fs_b) as Arc<dyn WorkspaceFs>,
+        Arc::clone(&clock) as Arc<dyn Clock>,
+        Arc::new(SeededRng::new(22)) as Arc<dyn RngSource>,
+    );
+    let mut store_c = UserAgentStore::new(
+        "/ua/c",
+        Arc::clone(&fs_c) as Arc<dyn WorkspaceFs>,
+        Arc::clone(&clock) as Arc<dyn Clock>,
+        Arc::new(SeededRng::new(33)) as Arc<dyn RngSource>,
+    );
+
+    // Epoch 1 on A: append turn 1 and replicate backup to both B and C.
+    let rec_a1 = store_a
+        .init_pinned(node_a.peer_id().as_str(), ModelConfig::new("gemini-4-neon"))
+        .await
+        .expect("init A");
+    let root_id = store_a
+        .load_session_tree()
+        .await
+        .expect("tree A")
+        .head_id()
+        .cloned()
+        .expect("root");
+    store_a
+        .append_entry_fenced(
+            1,
+            SessionEntry {
+                id: EntryId::from("ent-turn-1"),
+                parent_id: Some(root_id),
+                ts_ms: clock.now_ms() + 1,
+                kind: EntryKind::UserMessage {
+                    text: "epoch-1 turn".to_owned(),
+                    mode: PromptMode::Normal,
+                },
+            },
+        )
+        .await
+        .expect("append turn 1 on A");
+
+    let tree_a1 = store_a.load_session_tree().await.expect("tree A1");
+    let entries_a1: Vec<SessionEntry> = tree_a1
+        .entry_ids()
+        .iter()
+        .filter_map(|id| tree_a1.get(id).cloned())
+        .collect();
+    let snap1 = sign_backup_snapshot(
+        rec_a1.session_id.clone(),
+        node_a.peer_id(),
+        1,
+        entries_a1,
+        clock.now_ms() + 2,
+        &node_a,
+    )
+    .expect("sign snap1");
+    store_b
+        .apply_backup_snapshot(&snap1, &verifier)
+        .await
+        .expect("apply snap1 on B");
+    store_c
+        .apply_backup_snapshot(&snap1, &verifier)
+        .await
+        .expect("apply snap1 on C");
+
+    // MUST #1: Rogue self-signed EpochFenceNotice with u64::MAX must FAIL CLOSED!
+    let rogue_fence = sign_epoch_fence(
+        rec_a1.session_id.clone(),
+        rogue.peer_id(),
+        u64::MAX,
+        1,
+        clock.now_ms() + 5,
+        &rogue,
+    )
+    .expect("rogue self-signs fence");
+    assert!(
+        store_b
+            .apply_epoch_fence(&rogue_fence, Some(node_b.peer_id().as_str()), &verifier)
+            .await
+            .is_err(),
+        "rogue un-authorized EpochFenceNotice must fail closed"
+    );
+
+    // Migrate A -> B (epoch 2): broadcast fence to B (new home) and C (bystander backup!).
+    clock.advance(100);
+    store_a
+        .migrate_home(1, node_b.peer_id().as_str())
+        .await
+        .expect("migrate A -> B");
+    let fence_ab = sign_epoch_fence(
+        rec_a1.session_id.clone(),
+        node_b.peer_id(),
+        2,
+        1,
+        clock.now_ms(),
+        &node_a,
+    )
+    .expect("sign fence A -> B");
+    store_b
+        .apply_epoch_fence(&fence_ab, Some(node_b.peer_id().as_str()), &verifier)
+        .await
+        .expect("apply fence A -> B on B");
+    store_c
+        .apply_epoch_fence(&fence_ab, Some(node_c.peer_id().as_str()), &verifier)
+        .await
+        .expect("apply fence A -> B on bystander C");
+
+    // Bystander C MUST NOT have prematurely materialized `session.jsonl`!
+    assert!(
+        !fs_c.exists(&store_c.session_path()).await.expect("exists"),
+        "bystander C must not create session.jsonl when B becomes home"
+    );
+
+    // Epoch 2 on B: append turn 2 and replicate backup to both A (for A->B->A) and C (for A->B->C)!
+    let head_b = store_b
+        .load_session_tree()
+        .await
+        .expect("tree B")
+        .head_id()
+        .cloned()
+        .expect("head B");
+    store_b
+        .append_entry_fenced(
+            2,
+            SessionEntry {
+                id: EntryId::from("ent-turn-2"),
+                parent_id: Some(head_b),
+                ts_ms: clock.now_ms() + 10,
+                kind: EntryKind::UserMessage {
+                    text: "epoch-2 turn MUST SURVIVE".to_owned(),
+                    mode: PromptMode::Normal,
+                },
+            },
+        )
+        .await
+        .expect("append turn 2 on B");
+
+    let tree_b2 = store_b.load_session_tree().await.expect("tree B2");
+    let entries_b2: Vec<SessionEntry> = tree_b2
+        .entry_ids()
+        .iter()
+        .filter_map(|id| tree_b2.get(id).cloned())
+        .collect();
+    let snap2 = sign_backup_snapshot(
+        rec_a1.session_id.clone(),
+        node_b.peer_id(),
+        2,
+        entries_b2,
+        clock.now_ms() + 20,
+        &node_b,
+    )
+    .expect("sign snap2");
+    store_a
+        .apply_backup_snapshot(&snap2, &verifier)
+        .await
+        .expect("apply snap2 on old home A");
+    store_c
+        .apply_backup_snapshot(&snap2, &verifier)
+        .await
+        .expect("apply snap2 on bystander C");
+
+    // Scenario A: Round-trip migration B -> A (epoch 3) MUST overwrite A's stale epoch-1 session.jsonl!
+    let fence_ba = sign_epoch_fence(
+        rec_a1.session_id.clone(),
+        node_a.peer_id(),
+        3,
+        2,
+        clock.now_ms() + 30,
+        &node_b,
+    )
+    .expect("sign fence B -> A");
+    store_a
+        .apply_epoch_fence(&fence_ba, Some(node_a.peer_id().as_str()), &verifier)
+        .await
+        .expect("apply round-trip fence B -> A on A");
+    let restored_a = store_a
+        .load_session_tree()
+        .await
+        .expect("tree A after B->A");
+    assert!(
+        restored_a.get(&EntryId::from("ent-turn-1")).is_some(),
+        "A->B->A must preserve epoch-1 turn"
+    );
+    assert!(
+        restored_a.get(&EntryId::from("ent-turn-2")).is_some(),
+        "A->B->A must preserve epoch-2 turn from backup.jsonl"
+    );
+
+    // Scenario B: 3-node migration B -> C (epoch 3) MUST promote C's epoch-2 backup.jsonl!
+    let fence_bc = sign_epoch_fence(
+        rec_a1.session_id.clone(),
+        node_c.peer_id(),
+        3,
+        2,
+        clock.now_ms() + 40,
+        &node_b,
+    )
+    .expect("sign fence B -> C");
+    store_c
+        .apply_epoch_fence(&fence_bc, Some(node_c.peer_id().as_str()), &verifier)
+        .await
+        .expect("apply 3-node fence B -> C on C");
+    let restored_c = store_c
+        .load_session_tree()
+        .await
+        .expect("tree C after A->B->C");
+    assert!(
+        restored_c.get(&EntryId::from("ent-turn-1")).is_some(),
+        "A->B->C must preserve epoch-1 turn"
+    );
+    assert!(
+        restored_c.get(&EntryId::from("ent-turn-2")).is_some(),
+        "A->B->C must preserve epoch-2 turn from backup.jsonl"
+    );
 }

@@ -687,6 +687,12 @@ impl OfflineSwarmSync {
         env: SyncEnvelope,
         verifier: &dyn SignatureVerifier,
     ) -> CoreResult<bool> {
+        if matches!(env.kind, SyncOpKind::RevokeCert { .. }) {
+            return Err(CoreError::InvalidState(
+                "SyncOpKind::RevokeCert requires authorized JoinCertAuthorizer admin role via OfflineSwarmSync::apply"
+                    .to_owned(),
+            ));
+        }
         let author_seq = self.validate_envelope_structure(&env)?;
         let payload = env.canonical_bytes();
         if !verifier.verify(env.author_peer.as_str(), &payload, &env.signature_hex) {

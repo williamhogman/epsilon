@@ -14,15 +14,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use epsilon_bus::RendezvousServer;
+use epsilon_bus::{
+    ChaCha20Poly1305Cipher, Ed25519KeyPair, RendezvousClient, RendezvousServer, SwarmKey,
+};
 use epsilon_core::{
-    BusTransport, Clock, CoreResult, ModelClient, ModelEventStream, ModelRequest, ModelStreamEvent,
+    BusTransport, Clock, CoreResult, JoinCertAuthorizer, ModelClient, ModelEventStream,
+    ModelRequest, ModelStreamEvent, OfflineSwarmSync, issue_join_cert, sign_backup_snapshot,
+    sign_epoch_fence,
 };
 use epsilon_daemon::{DaemonConfig, DaemonServer, MeshControlFrame, RpcClient};
 use epsilon_proto::{
-    ALPN_MESH_CTRL, BoardMessage, DaemonEvent, EpochFenceNotice, EventScope, PeerId,
-    ProjectSlugResolution, RemoteProjectSummary, SignedNodeCert, SwarmId, TokenUsage,
-    UserAgentBackupSnapshot,
+    ALPN_DISPATCH, ALPN_MESH_CTRL, ALPN_SWARM_SYNC, BoardMessage, DaemonEvent, EpochFenceNotice,
+    EventScope, JoinCertClaims, PeerId, PeerRole, ProjectSlugResolution, RemoteProjectSummary,
+    SignedNodeCert, StreamScope, SwarmId, SyncOpKind, TokenUsage, UserAgentBackupSnapshot,
 };
 use futures::stream;
 use serde_json::{Value, json};
@@ -812,4 +816,665 @@ async fn cross_node_project_resolve_slug_and_user_agent_backup_and_epoch_fence_r
     drop(rpc_b);
     node_a.shutdown().await;
     node_b.shutdown().await;
+}
+
+#[tokio::test]
+async fn must1_unenrolled_keypair_and_ephemeral_vm_rejected_for_fence_and_backup() {
+    let clock = Arc::new(ManualClock::new(1_700_200_000_000));
+    let owner = TestNode::start(Arc::clone(&clock), "owner-reply").await;
+    let dev = TestNode::start(Arc::clone(&clock), "dev-reply").await;
+    let vm = TestNode::start(Arc::clone(&clock), "vm-reply").await;
+
+    let rpc_owner = owner.client().await;
+    let rpc_dev = dev.client().await;
+    let rpc_vm = vm.client().await;
+
+    // 1. Initialize mesh: owner (OwnerDevice) -> dev (DevServer, can_enroll_ephemeral=true) -> vm (EphemeralVm).
+    let init_owner = rpc_owner
+        .call("mesh.init", json!({ "label": "owner-box" }))
+        .await
+        .expect("mesh.init owner");
+    let peer_owner = PeerId::from(init_owner["peer_id"].as_str().unwrap());
+
+    let peer_dev = PeerId::from(
+        rpc_dev.call("bus.id", json!({})).await.expect("id dev")["peer_id"]
+            .as_str()
+            .unwrap(),
+    );
+    let peer_vm = PeerId::from(
+        rpc_vm.call("bus.id", json!({})).await.expect("id vm")["peer_id"]
+            .as_str()
+            .unwrap(),
+    );
+
+    let inv_dev = rpc_owner
+        .call(
+            "mesh.invite",
+            json!({
+                "peer_id": peer_dev,
+                "label": "dev-box",
+                "trust_tier": "dev_server",
+                "can_enroll_ephemeral": true,
+                "allowed_projects": ["mesh-app"],
+                "ttl_ms": 3_600_000,
+            }),
+        )
+        .await
+        .expect("invite dev");
+    let joined_dev = rpc_dev
+        .call("mesh.join", json!({ "token": inv_dev["token"] }))
+        .await
+        .expect("join dev");
+    let cert_dev: SignedNodeCert =
+        serde_json::from_value(inv_dev["token"]["issued_cert"].clone()).unwrap();
+    let addrs_dev: Vec<String> = serde_json::from_value(joined_dev["bound_addrs"].clone()).unwrap();
+    rpc_owner
+        .call(
+            "mesh.pair",
+            json!({ "cert": cert_dev, "direct_addrs": addrs_dev }),
+        )
+        .await
+        .expect("pair dev on owner");
+
+    let inv_vm = rpc_dev
+        .call(
+            "mesh.invite",
+            json!({
+                "peer_id": peer_vm,
+                "label": "ephemeral-worker",
+                "trust_tier": "ephemeral_vm",
+                "allowed_projects": ["mesh-app"],
+                "ttl_ms": 600_000,
+            }),
+        )
+        .await
+        .expect("dev delegates ephemeral_vm");
+    let joined_vm = rpc_vm
+        .call("mesh.join", json!({ "token": inv_vm["token"] }))
+        .await
+        .expect("join vm");
+    let cert_vm: SignedNodeCert =
+        serde_json::from_value(inv_vm["token"]["issued_cert"].clone()).unwrap();
+    let addrs_vm: Vec<String> = serde_json::from_value(joined_vm["bound_addrs"].clone()).unwrap();
+    rpc_owner
+        .call(
+            "mesh.pair",
+            json!({ "cert": cert_vm, "direct_addrs": addrs_vm }),
+        )
+        .await
+        .expect("pair vm on owner");
+    rpc_dev
+        .call(
+            "mesh.pair",
+            json!({ "cert": cert_vm, "direct_addrs": addrs_vm }),
+        )
+        .await
+        .expect("pair vm on dev");
+
+    // 2. Owner initializes UserAgent and exports a valid epoch-1 snapshot.
+    let ua_init = rpc_owner
+        .call("user_agent.init", json!({ "server_id": peer_owner }))
+        .await
+        .expect("init user agent on owner");
+    let session_id = ua_init["user_agent"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let export_owner = rpc_owner
+        .call("user_agent.backup.export", json!({}))
+        .await
+        .expect("export owner backup");
+    let valid_snap: UserAgentBackupSnapshot =
+        serde_json::from_value(export_owner["snapshot"].clone()).unwrap();
+
+    // 3. Un-enrolled rogue keypair MUST fail closed attempting to bootstrap backup on uninitialized dev!
+    let evil_kp = Ed25519KeyPair::generate();
+    let evil_snap = sign_backup_snapshot(
+        session_id.clone().into(),
+        evil_kp.peer_id(),
+        1,
+        valid_snap.entries.clone(),
+        clock.now_ms(),
+        &evil_kp,
+    )
+    .expect("evil self-signs backup");
+    assert!(
+        rpc_dev
+            .call("user_agent.backup.apply", json!({ "snapshot": evil_snap }))
+            .await
+            .is_err(),
+        "un-enrolled keypair must fail closed on uninitialized backup peer"
+    );
+
+    // 4. Enrolled EphemeralVm MUST fail closed attempting to bootstrap backup on uninitialized dev!
+    let vm_kp = Ed25519KeyPair::load_from_file(&vm.home_dir.join("bus.key")).expect("vm bus key");
+    let vm_snap = sign_backup_snapshot(
+        session_id.clone().into(),
+        vm_kp.peer_id(),
+        1,
+        valid_snap.entries.clone(),
+        clock.now_ms(),
+        &vm_kp,
+    )
+    .expect("vm self-signs backup");
+    assert!(
+        rpc_dev
+            .call("user_agent.backup.apply", json!({ "snapshot": vm_snap }))
+            .await
+            .is_err(),
+        "enrolled ephemeral_vm must fail closed on user_agent.backup.apply"
+    );
+
+    // Now apply legitimate owner backup on dev so dev has epoch 1 pinned to owner.
+    rpc_dev
+        .call("user_agent.backup.apply", json!({ "snapshot": valid_snap }))
+        .await
+        .expect("legitimate owner backup accepted on dev");
+
+    // 5. Un-enrolled rogue keypair MUST fail closed on `user_agent.fence` (u64::MAX hijack attempt)!
+    let evil_fence = sign_epoch_fence(
+        session_id.clone().into(),
+        evil_kp.peer_id(),
+        u64::MAX,
+        1,
+        clock.now_ms() + 10,
+        &evil_kp,
+    )
+    .expect("evil signs fence");
+    assert!(
+        rpc_dev
+            .call("user_agent.fence", json!({ "notice": evil_fence }))
+            .await
+            .is_err(),
+        "un-enrolled keypair must fail closed on user_agent.fence"
+    );
+    let evil_ctrl_raw = serde_json::to_vec(&MeshControlFrame::EpochFence {
+        notice: evil_fence.clone(),
+    })
+    .unwrap();
+    assert!(
+        dev.state()
+            .handle_mesh_control_frame(&evil_kp.peer_id(), &evil_ctrl_raw)
+            .await
+            .is_err(),
+        "un-enrolled sender must fail closed on ALPN_MESH_CTRL EpochFence"
+    );
+
+    // 6. Enrolled EphemeralVm MUST fail closed on `user_agent.fence` AND `ALPN_MESH_CTRL` EpochFence!
+    let vm_fence = sign_epoch_fence(
+        session_id.into(),
+        vm_kp.peer_id(),
+        2,
+        1,
+        clock.now_ms() + 20,
+        &vm_kp,
+    )
+    .expect("vm signs fence");
+    assert!(
+        rpc_dev
+            .call("user_agent.fence", json!({ "notice": vm_fence }))
+            .await
+            .is_err(),
+        "enrolled ephemeral_vm must fail closed on user_agent.fence"
+    );
+    let vm_ctrl_raw =
+        serde_json::to_vec(&MeshControlFrame::EpochFence { notice: vm_fence }).unwrap();
+    assert!(
+        dev.state()
+            .handle_mesh_control_frame(&peer_vm, &vm_ctrl_raw)
+            .await
+            .is_err(),
+        "enrolled ephemeral_vm must fail closed on ALPN_MESH_CTRL EpochFence"
+    );
+
+    // Dev's UserAgent remains safely pinned to owner at epoch 1.
+    let st_dev = rpc_dev
+        .call("user_agent.status", json!({}))
+        .await
+        .expect("status dev");
+    assert_eq!(st_dev["user_agent"]["epoch"], 1);
+    assert_eq!(
+        st_dev["user_agent"]["placement"]["server_id"],
+        peer_owner.as_str()
+    );
+
+    drop(rpc_owner);
+    drop(rpc_dev);
+    drop(rpc_vm);
+    owner.shutdown().await;
+    dev.shutdown().await;
+    vm.shutdown().await;
+}
+
+#[tokio::test]
+async fn must3_and_must4_revoked_peer_rejected_multi_swarm_demux_and_partial_batch_flushes_wakeups()
+{
+    let clock = Arc::new(ManualClock::new(1_700_300_000_000));
+    let rendezvous = RendezvousServer::bind_loopback()
+        .await
+        .expect("bind loopback rendezvous");
+    let rdv_url = rendezvous.base_url();
+
+    let node_a = TestNode::start(Arc::clone(&clock), "ack-a").await;
+    let node_b = TestNode::start(Arc::clone(&clock), "ack-b").await;
+
+    let rpc_a = node_a.client().await;
+    let rpc_b = node_b.client().await;
+
+    // 1. Pair node A (OwnerDevice) and node B (DevServer) in a Personal Mesh.
+    let init_a = rpc_a
+        .call("mesh.init", json!({ "label": "owner-a" }))
+        .await
+        .expect("mesh.init A");
+    let peer_a = PeerId::from(init_a["peer_id"].as_str().unwrap());
+    let peer_b = PeerId::from(
+        rpc_b.call("bus.id", json!({})).await.expect("bus.id B")["peer_id"]
+            .as_str()
+            .unwrap(),
+    );
+    let invite_b = rpc_a
+        .call(
+            "mesh.invite",
+            json!({
+                "peer_id": peer_b,
+                "label": "dev-b",
+                "trust_tier": "dev_server",
+                "ttl_ms": 3_600_000,
+            }),
+        )
+        .await
+        .expect("invite B");
+    let joined_b = rpc_b
+        .call("mesh.join", json!({ "token": invite_b["token"] }))
+        .await
+        .expect("join B");
+    let cert_b: SignedNodeCert =
+        serde_json::from_value(invite_b["token"]["issued_cert"].clone()).unwrap();
+    let addrs_b: Vec<String> = serde_json::from_value(joined_b["bound_addrs"].clone()).unwrap();
+    rpc_a
+        .call(
+            "mesh.pair",
+            json!({ "cert": cert_b, "direct_addrs": addrs_b }),
+        )
+        .await
+        .expect("pair B on A");
+
+    let key_hex = "77".repeat(32);
+    let swarm_a = "sw-demux-a";
+    let swarm_b = "sw-demux-b";
+    let swarm_partial = "sw-partial-batch";
+
+    // 2. MUST #4(a): Multi-swarm + multi-ALPN inbound frame demux!
+    //    Create `swarm_a` and `swarm_b` on both A & B, configure swarm certs on both transports,
+    //    and send frames for swarm_a, swarm_b, ALPN_MESH_CTRL, and ALPN_DISPATCH to B BEFORE B
+    //    calls `swarm.sync.pull(swarm_a)`.
+    for sw in [swarm_a, swarm_b, swarm_partial] {
+        rpc_a
+            .call(
+                "swarm.create",
+                json!({
+                    "title": sw,
+                    "swarm_id": sw,
+                    "base_repo_path": node_a.repo_dir.to_string_lossy(),
+                }),
+            )
+            .await
+            .expect("create swarm on A");
+        rpc_b
+            .call(
+                "swarm.create",
+                json!({
+                    "title": sw,
+                    "swarm_id": sw,
+                    "base_repo_path": node_b.repo_dir.to_string_lossy(),
+                }),
+            )
+            .await
+            .expect("create swarm on B");
+        rpc_b
+            .call(
+                "swarm.sync.configure",
+                json!({
+                    "swarm_id": sw,
+                    "rendezvous_url": rdv_url,
+                    "key_hex": key_hex,
+                    "start_supervisor": false,
+                }),
+            )
+            .await
+            .expect("configure sync on B");
+    }
+
+    // Register swarm join certs + authorizers on live iroh transports for swarm_a and swarm_b.
+    let ca_kp = Ed25519KeyPair::generate();
+    let kp_a = Ed25519KeyPair::load_from_file(&node_a.home_dir.join("bus.key")).expect("kp A");
+    let tx_a = node_a.state().iroh_transport().await.expect("tx A");
+    let tx_b = node_b.state().iroh_transport().await.expect("tx B");
+    for sw in [swarm_a, swarm_b] {
+        let sw_id = SwarmId::from(sw);
+        let cert_a_sw = issue_join_cert(
+            JoinCertClaims {
+                cert_id: format!("jc-a-{sw}"),
+                swarm_id: sw_id.clone(),
+                project: None,
+                peer_id: peer_a.clone(),
+                role: PeerRole::Owner,
+                issued_at_ms: clock.now_ms() - 1000,
+                expires_at_ms: clock.now_ms() + 3_600_000,
+            },
+            &ca_kp,
+        )
+        .expect("issue join cert");
+        let cert_b_sw = issue_join_cert(
+            JoinCertClaims {
+                cert_id: format!("jc-b-{sw}"),
+                swarm_id: sw_id.clone(),
+                project: None,
+                peer_id: peer_b.clone(),
+                role: PeerRole::Worker,
+                issued_at_ms: clock.now_ms() - 1000,
+                expires_at_ms: clock.now_ms() + 3_600_000,
+            },
+            &ca_kp,
+        )
+        .expect("issue join cert B");
+        tx_a.register_local_swarm_cert(sw_id.clone(), cert_a_sw)
+            .expect("reg local swarm cert A");
+        tx_b.register_local_swarm_cert(sw_id.clone(), cert_b_sw)
+            .expect("reg local swarm cert B");
+        tx_a.register_swarm_authorizer(JoinCertAuthorizer::new(
+            ca_kp.public_key_hex(),
+            sw_id.clone(),
+            None,
+        ))
+        .expect("reg swarm authz A");
+        tx_b.register_swarm_authorizer(JoinCertAuthorizer::new(
+            ca_kp.public_key_hex(),
+            sw_id,
+            None,
+        ))
+        .expect("reg swarm authz B");
+    }
+
+    let env_sw_a = OfflineSwarmSync::new(SwarmId::from(swarm_a)).create_signed_envelope(
+        "op-direct-a1",
+        peer_a.clone(),
+        clock.now_ms(),
+        SyncOpKind::BoardPost {
+            from: "coordinator".to_owned(),
+            mentions: vec![],
+            body: "direct-frame-for-swarm-a".to_owned(),
+        },
+        &kp_a,
+    );
+    let env_sw_b = OfflineSwarmSync::new(SwarmId::from(swarm_b)).create_signed_envelope(
+        "op-direct-b1",
+        peer_a.clone(),
+        clock.now_ms(),
+        SyncOpKind::BoardPost {
+            from: "coordinator".to_owned(),
+            mentions: vec![],
+            body: "direct-frame-for-swarm-b".to_owned(),
+        },
+        &kp_a,
+    );
+
+    tx_a.send_scoped_frame(
+        &peer_b,
+        ALPN_SWARM_SYNC,
+        StreamScope::Swarm {
+            swarm_id: SwarmId::from(swarm_a),
+            project: None,
+        },
+        &serde_json::to_vec(&env_sw_a).unwrap(),
+    )
+    .await
+    .expect("send swarm_a frame");
+    tx_a.send_scoped_frame(
+        &peer_b,
+        ALPN_SWARM_SYNC,
+        StreamScope::Swarm {
+            swarm_id: SwarmId::from(swarm_b),
+            project: None,
+        },
+        &serde_json::to_vec(&env_sw_b).unwrap(),
+    )
+    .await
+    .expect("send swarm_b frame");
+    tx_a.send_scoped_frame(
+        &peer_b,
+        ALPN_MESH_CTRL,
+        StreamScope::MeshControl,
+        &serde_json::to_vec(&MeshControlFrame::ProjectCatalogResponse {
+            request_id: "cat-99".to_owned(),
+            projects: vec![],
+        })
+        .unwrap(),
+    )
+    .await
+    .expect("send mesh_ctrl frame");
+    tx_a.send_scoped_frame(
+        &peer_b,
+        ALPN_DISPATCH,
+        StreamScope::MeshControl,
+        b"dispatch-payload-preserved",
+    )
+    .await
+    .expect("send dispatch frame");
+
+    // Pull `swarm_a` on B — MUST apply `swarm_a`'s frame WITHOUT dropping `swarm_b`, `ALPN_MESH_CTRL`,
+    // or `ALPN_DISPATCH`!
+    let pull_sw_a = rpc_b
+        .call("swarm.sync.pull", json!({ "swarm_id": swarm_a }))
+        .await
+        .expect("pull swarm_a");
+    assert_eq!(pull_sw_a["applied_count"], 1);
+    assert_eq!(
+        pull_sw_a["new_messages"][0]["body"],
+        "direct-frame-for-swarm-a"
+    );
+
+    // Subsequent pull on `swarm_b` MUST still receive `swarm_b`'s buffered frame!
+    let pull_sw_b = rpc_b
+        .call("swarm.sync.pull", json!({ "swarm_id": swarm_b }))
+        .await
+        .expect("pull swarm_b");
+    assert_eq!(pull_sw_b["applied_count"], 1);
+    assert_eq!(
+        pull_sw_b["new_messages"][0]["body"],
+        "direct-frame-for-swarm-b"
+    );
+
+    // `ALPN_MESH_CTRL` and `ALPN_DISPATCH` frames MUST also be preserved in `InboundBusDemux`!
+    let ctrl_frames = node_b.state().take_buffered_mesh_ctrl_frames().await;
+    assert_eq!(ctrl_frames.len(), 1);
+    assert_eq!(ctrl_frames[0].0, peer_a);
+    let dispatch_frames = node_b
+        .state()
+        .take_buffered_alpn_frames(ALPN_DISPATCH)
+        .await;
+    assert_eq!(dispatch_frames.len(), 1);
+    assert_eq!(dispatch_frames[0].1, b"dispatch-payload-preserved");
+
+    // 3. MUST #4(b): Partial batch failure flushes committed wake-ups & `last_poll_seq`!
+    rpc_b
+        .call(
+            "swarm.add",
+            json!({
+                "swarm_id": swarm_partial,
+                "name": "worker-b",
+                "workspace_mode": "inherit",
+                "start": false,
+            }),
+        )
+        .await
+        .expect("add worker-b on sw-partial-batch");
+
+    let rdv_client = RendezvousClient::new(&rdv_url).expect("rdv client");
+    let swarm_key = SwarmKey::from_bytes([0x77u8; 32]);
+    let partial_sw_id = SwarmId::from(swarm_partial);
+
+    // Seq 1: valid signed envelope from active enrolled peer A mentioning `@worker-b`.
+    let valid_env = OfflineSwarmSync::new(partial_sw_id.clone()).create_signed_envelope(
+        "op-valid-1",
+        peer_a.clone(),
+        clock.now_ms(),
+        SyncOpKind::BoardPost {
+            from: "coordinator".to_owned(),
+            mentions: vec!["worker-b".to_owned()],
+            body: "@worker-b valid before bad".to_owned(),
+        },
+        &kp_a,
+    );
+    let n1 = ChaCha20Poly1305Cipher::try_generate_nonce().unwrap();
+    rdv_client
+        .post_encrypted(
+            &partial_sw_id,
+            &peer_a,
+            &swarm_key,
+            &n1,
+            &serde_json::to_vec(&valid_env).unwrap(),
+            clock.now_ms(),
+        )
+        .await
+        .expect("post valid seq 1");
+
+    // Seq 2: tampered signature envelope (fails verification inside the same pull batch!).
+    let mut bad_env = OfflineSwarmSync::new(partial_sw_id.clone()).create_signed_envelope(
+        "op-bad-2",
+        peer_a.clone(),
+        clock.now_ms() + 1,
+        SyncOpKind::BoardPost {
+            from: "coordinator".to_owned(),
+            mentions: vec![],
+            body: "tampered".to_owned(),
+        },
+        &kp_a,
+    );
+    bad_env.signature_hex = "00".repeat(64);
+    let n2 = ChaCha20Poly1305Cipher::try_generate_nonce().unwrap();
+    rdv_client
+        .post_encrypted(
+            &partial_sw_id,
+            &peer_a,
+            &swarm_key,
+            &n2,
+            &serde_json::to_vec(&bad_env).unwrap(),
+            clock.now_ms() + 1,
+        )
+        .await
+        .expect("post bad seq 2");
+
+    let mut sub_partial = node_b
+        .state()
+        .subscribe_events(EventScope::Swarm(partial_sw_id.clone()), None);
+    let mut sub_global = node_b.state().subscribe_events(EventScope::Global, None);
+
+    // Pull MUST fail closed on seq 2, YET seq 1's board post, `last_poll_seq = 1`, event, AND
+    // worker-b's wake-up MUST all have been flushed & delivered!
+    assert!(
+        rpc_b
+            .call("swarm.sync.pull", json!({ "swarm_id": swarm_partial }))
+            .await
+            .is_err(),
+        "batch containing tampered seq 2 must return error fail-closed"
+    );
+
+    let status_partial = rpc_b
+        .call("swarm.sync.status", json!({ "swarm_id": swarm_partial }))
+        .await
+        .expect("status partial");
+    assert_eq!(
+        status_partial["last_poll_seq"], 1,
+        "last_poll_seq must be durably saved at 1 for committed seq 1"
+    );
+    assert_eq!(status_partial["local_board_count"], 1);
+
+    // Verify DaemonEvent::BoardPosted fired for seq 1.
+    let mut saw_seq1_board = false;
+    while let Ok(ev) = sub_partial.rx.try_recv() {
+        if let DaemonEvent::BoardPosted { message } = ev.event
+            && message.body == "@worker-b valid before bad"
+        {
+            saw_seq1_board = true;
+            break;
+        }
+    }
+    assert!(saw_seq1_board, "BoardPosted for committed seq 1 must flush");
+
+    // Verify worker-b actually ran its woken turn (TurnCompleted emitted on EventHub, NOT stranded!).
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let ev = sub_global.rx.recv().await.expect("global event");
+            if matches!(ev.event, DaemonEvent::TurnCompleted { .. }) {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("worker-b must receive and complete its flushed wake-up turn");
+
+    // 4. MUST #3: Revoke peer B via `mesh.revoke` on A -> B still holding `SwarmKey` pushes a
+    //    signed envelope via rendezvous -> A's `swarm.sync.pull` MUST reject it fail-closed!
+    rpc_a
+        .call("mesh.revoke", json!({ "peer_id": peer_b }))
+        .await
+        .expect("revoke peer B on A");
+    rpc_a
+        .call(
+            "swarm.sync.configure",
+            json!({
+                "swarm_id": swarm_a,
+                "rendezvous_url": rdv_url,
+                "key_hex": key_hex,
+                "start_supervisor": false,
+            }),
+        )
+        .await
+        .expect("configure sync A");
+
+    rpc_b
+        .call(
+            "board.post",
+            json!({
+                "swarm_id": swarm_a,
+                "from": "coordinator",
+                "body": "post from revoked mesh peer B",
+            }),
+        )
+        .await
+        .expect("revoked B posts offline");
+    rpc_b
+        .call("swarm.sync.push", json!({ "swarm_id": swarm_a }))
+        .await
+        .expect("revoked B pushes with shared SwarmKey");
+
+    assert!(
+        rpc_a
+            .call("swarm.sync.pull", json!({ "swarm_id": swarm_a }))
+            .await
+            .is_err(),
+        "Node A must reject rendezvous envelope authored by mesh.revoke'd peer B"
+    );
+    let tail_a = rpc_a
+        .call("board.tail", json!({ "swarm_id": swarm_a }))
+        .await
+        .expect("tail A");
+    let msgs_a = tail_a["messages"].as_array().unwrap();
+    assert!(
+        !msgs_a.iter().any(|m| {
+            m["body"] == "post from revoked mesh peer B" || m["origin_peer"] == peer_b.as_str()
+        }),
+        "revoked peer B's message must NOT appear on Node A's board (got {msgs_a:?})"
+    );
+
+    drop(sub_partial);
+    drop(sub_global);
+    drop(tx_a);
+    drop(tx_b);
+    drop(rpc_a);
+    drop(rpc_b);
+    node_a.shutdown().await;
+    node_b.shutdown().await;
+    rendezvous.shutdown().await;
 }
