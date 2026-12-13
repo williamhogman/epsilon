@@ -1,0 +1,404 @@
+//! Full CLI argument parser and command dispatcher for `epsilon` (ADRs 0003..0010, 0014, 0016, 0017).
+
+mod args;
+mod daemon;
+mod gemini;
+mod session;
+mod swarm;
+mod transfer;
+mod tui_web;
+
+#[cfg(test)]
+mod tests_cli;
+#[cfg(test)]
+mod tests_runtime;
+
+use std::fs;
+use std::io::{self, Read};
+use std::path::Path;
+
+use epsilon_proto::{SessionId, SwarmId};
+use epsilon_web::WebServerError;
+use serde_json::Value;
+use thiserror::Error;
+
+pub use self::args::*;
+pub use self::swarm::format_swarm_tree;
+pub use crate::connect::{ENV_EPSILON_AGENT, ENV_EPSILON_SESSION, ENV_EPSILON_SWARM};
+
+use self::daemon::run_daemon_command;
+use self::gemini::{run_cache_command, run_file_command, run_models_command, run_patch_command};
+use self::session::{run_mcp_command, run_schedule_command, run_session_command, run_task_command};
+use self::swarm::{
+    run_board_command, run_project_command, run_swarm_command, run_user_agent_command,
+};
+use self::transfer::{run_cp_command, run_git_sync_command};
+use self::tui_web::{
+    run_attach_command, run_prompt_command, run_ssh_tui_command, run_tui_command, run_web_command,
+};
+use crate::connect::{ConnectError, DaemonEndpoints, connect_local_daemon};
+use crate::patch::PatchError;
+use crate::ssh::{ConnectedClient, SshError, connect_ssh_client_with_key};
+
+/// Environment variable overriding the default Gemini model for `epsilon daemon` (`[D37]`).
+pub const ENV_EPSILON_MODEL: &str = "EPSILON_MODEL";
+
+/// Top-level CLI error surfaced with a deterministic non-zero exit code (`PR-08`).
+#[derive(Debug, Error)]
+pub enum CliError {
+    #[error("{0}")]
+    Usage(String),
+
+    #[error("I/O error: {0}")]
+    Io(#[from] io::Error),
+
+    #[error("{0}")]
+    Connect(#[from] ConnectError),
+
+    #[error("{0}")]
+    Ssh(#[from] SshError),
+
+    #[error("{0}")]
+    Daemon(#[from] epsilon_daemon::DaemonError),
+
+    #[error("{0}")]
+    Rpc(#[from] epsilon_daemon::RpcClientError),
+
+    #[error("{0}")]
+    Transport(#[from] epsilon_tui::TransportError),
+
+    #[error("{0}")]
+    Runner(#[from] epsilon_tui::RunnerError),
+
+    #[error("{0}")]
+    Web(#[from] WebServerError),
+
+    #[error("{0}")]
+    Patch(#[from] PatchError),
+
+    #[error("{0}")]
+    Core(#[from] epsilon_core::CoreError),
+
+    #[error("JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+
+    #[error("MCP tool '{server}/{tool}' returned an error: {message}")]
+    McpToolError {
+        server: String,
+        tool: String,
+        message: String,
+    },
+}
+
+/// Convenience result alias for CLI execution.
+pub type CliResult<T> = Result<T, CliError>;
+
+/// Parse arguments and execute the requested `epsilon` command.
+pub async fn run_cli(cli: Cli) -> CliResult<()> {
+    let endpoints = DaemonEndpoints::resolve(cli.home.as_deref(), cli.sock.as_deref());
+    let autostart = !cli.no_autostart;
+    let ssh_host = cli.ssh.as_deref();
+    let ssh_key = cli.ssh_key.as_deref();
+    let is_remote = ssh_host.is_some();
+
+    if ssh_key.is_some() && ssh_host.is_none() && !matches!(cli.command, Some(Commands::Ssh(_))) {
+        return Err(CliError::Usage(
+            "`--ssh-key` requires `--ssh <host>` or `epsilon ssh <host>`".to_owned(),
+        ));
+    }
+
+    match cli.command {
+        None => run_tui_command(ssh_host, ssh_key, &endpoints, autostart, TuiArgs::default()).await,
+        Some(Commands::Tui(args)) => {
+            run_tui_command(ssh_host, ssh_key, &endpoints, autostart, args).await
+        }
+        Some(Commands::Web(args)) => {
+            reject_ssh_for_local_command(ssh_host, "web")?;
+            run_web_command(&endpoints, autostart, args).await
+        }
+        Some(Commands::Daemon(args)) => {
+            reject_ssh_for_local_command(ssh_host, "daemon")?;
+            run_daemon_command(&endpoints, args).await
+        }
+        Some(Commands::Attach(args)) => {
+            reject_ssh_for_local_command(ssh_host, "attach")?;
+            run_attach_command(&endpoints, args).await
+        }
+        Some(Commands::Ssh(args)) => {
+            reject_ssh_for_local_command(ssh_host, "ssh")?;
+            run_ssh_tui_command(args, ssh_key).await
+        }
+        Some(Commands::Run(args)) => {
+            let conn = connect_rpc(ssh_host, ssh_key, &endpoints, autostart).await?;
+            run_prompt_command(conn.client(), is_remote, args).await
+        }
+        Some(Commands::Session(args)) => {
+            let conn = connect_rpc(ssh_host, ssh_key, &endpoints, autostart).await?;
+            run_session_command(conn.client(), args).await
+        }
+        Some(Commands::Project(args)) => {
+            let conn = connect_rpc(ssh_host, ssh_key, &endpoints, autostart).await?;
+            run_project_command(conn.client(), is_remote, args).await
+        }
+        Some(Commands::Swarm(args)) => {
+            if is_remote && matches!(args.command, SwarmCommands::Create { repo: None, .. }) {
+                return Err(CliError::Usage(
+                    "`epsilon --ssh <host> swarm create` requires an explicit remote `--repo <path>`"
+                        .to_owned(),
+                ));
+            }
+            let conn = connect_rpc(ssh_host, ssh_key, &endpoints, autostart).await?;
+            run_swarm_command(conn.client(), is_remote, args).await
+        }
+        Some(Commands::UserAgent(args)) => {
+            let conn = connect_rpc(ssh_host, ssh_key, &endpoints, autostart).await?;
+            run_user_agent_command(conn.client(), args).await
+        }
+        Some(Commands::Board(args)) => {
+            let conn = connect_rpc(ssh_host, ssh_key, &endpoints, autostart).await?;
+            run_board_command(conn.client(), args).await
+        }
+        Some(Commands::Task(args)) => {
+            let conn = connect_rpc(ssh_host, ssh_key, &endpoints, autostart).await?;
+            run_task_command(conn.client(), is_remote, args).await
+        }
+        Some(Commands::Schedule(args)) => {
+            let conn = connect_rpc(ssh_host, ssh_key, &endpoints, autostart).await?;
+            run_schedule_command(conn.client(), args).await
+        }
+        Some(Commands::Mcp(args)) => {
+            let conn = connect_rpc(ssh_host, ssh_key, &endpoints, autostart).await?;
+            run_mcp_command(conn.client(), is_remote, args).await
+        }
+        Some(Commands::Cache(args)) => {
+            let conn = connect_rpc(ssh_host, ssh_key, &endpoints, autostart).await?;
+            run_cache_command(conn.client(), args).await
+        }
+        Some(Commands::File(args)) => {
+            let conn = connect_rpc(ssh_host, ssh_key, &endpoints, autostart).await?;
+            run_file_command(conn.client(), is_remote, args).await
+        }
+        Some(Commands::Models(args)) => {
+            let conn = connect_rpc(ssh_host, ssh_key, &endpoints, autostart).await?;
+            run_models_command(conn.client(), args).await
+        }
+        Some(Commands::Patch(args)) => {
+            reject_ssh_for_local_command(ssh_host, "patch")?;
+            run_patch_command(args)
+        }
+        Some(Commands::Cp(args)) => {
+            run_cp_command(ssh_host, ssh_key, &endpoints, autostart, args).await
+        }
+        Some(Commands::GitSync(args)) => {
+            run_git_sync_command(ssh_host, ssh_key, &endpoints, autostart, args).await
+        }
+        Some(Commands::Bus(args)) => {
+            crate::bus::run_bus(ssh_host, ssh_key, &endpoints, autostart, args).await
+        }
+    }
+}
+
+pub(crate) fn reject_ssh_for_local_command(
+    ssh_host: Option<&str>,
+    subcommand: &str,
+) -> CliResult<()> {
+    if ssh_host.is_some() {
+        return Err(CliError::Usage(format!(
+            "`--ssh` cannot be combined with local-only subcommand `{subcommand}`"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) async fn connect_rpc(
+    ssh_host: Option<&str>,
+    ssh_key: Option<&Path>,
+    endpoints: &DaemonEndpoints,
+    autostart: bool,
+) -> CliResult<ConnectedClient> {
+    if let Some(host) = ssh_host {
+        Ok(connect_ssh_client_with_key(host, ssh_key).await?)
+    } else {
+        let client = connect_local_daemon(endpoints, autostart).await?;
+        Ok(ConnectedClient::new(client))
+    }
+}
+
+/// Parse a positive duration in integer milliseconds (`"5000"`) or humantime (`"500ms"`, `"10s"`,
+/// `"5m"`, `"2h"`, `"1d"`, or compound `"1m30s"`), failing closed on invalid or zero input (`PR-08`).
+pub fn parse_duration_ms(raw: &str) -> CliResult<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CliError::Usage("duration must not be empty".to_owned()));
+    }
+    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        let ms: u64 = trimmed
+            .parse()
+            .map_err(|_| CliError::Usage(format!("duration '{raw}' overflows u64 milliseconds")))?;
+        if ms == 0 {
+            return Err(CliError::Usage(
+                "duration must be greater than 0ms".to_owned(),
+            ));
+        }
+        return Ok(ms);
+    }
+
+    let bytes = trimmed.as_bytes();
+    let mut i = 0usize;
+    let mut total_ms: u64 = 0;
+
+    while i < bytes.len() {
+        let num_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == num_start {
+            return Err(CliError::Usage(format!(
+                "invalid duration '{raw}' (expected integer ms or humantime such as 500ms, 10s, 5m, 1h30m)"
+            )));
+        }
+        let value: u64 = trimmed[num_start..i]
+            .parse()
+            .map_err(|_| CliError::Usage(format!("duration '{raw}' overflows u64")))?;
+
+        let unit_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        let unit = &trimmed[unit_start..i];
+        let multiplier: u64 = match unit {
+            "ms" => 1,
+            "s" | "sec" | "secs" => 1_000,
+            "m" | "min" | "mins" => 60_000,
+            "h" | "hr" | "hrs" => 3_600_000,
+            "d" | "day" | "days" => 86_400_000,
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unknown duration unit '{other}' in '{raw}' (expected ms, s, m, h, d)"
+                )));
+            }
+        };
+
+        let part = value
+            .checked_mul(multiplier)
+            .ok_or_else(|| CliError::Usage(format!("duration '{raw}' overflows u64")))?;
+        total_ms = total_ms
+            .checked_add(part)
+            .ok_or_else(|| CliError::Usage(format!("duration '{raw}' overflows u64")))?;
+    }
+
+    if total_ms == 0 {
+        return Err(CliError::Usage(
+            "duration must be greater than 0ms".to_owned(),
+        ));
+    }
+    Ok(total_ms)
+}
+
+fn bool_toggle_pair(enable: bool, disable: bool) -> Option<bool> {
+    if enable {
+        Some(true)
+    } else if disable {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Shared CLI helpers
+// -----------------------------------------------------------------------------
+
+fn resolve_local_workspace(path: Option<&Path>) -> CliResult<String> {
+    let candidate = match path {
+        Some(p) if p.is_absolute() => p.to_path_buf(),
+        Some(p) => std::env::current_dir()?.join(p),
+        None => std::env::current_dir()?,
+    };
+    let resolved = fs::canonicalize(&candidate).unwrap_or(candidate);
+    Ok(resolved.to_string_lossy().into_owned())
+}
+
+fn resolve_mcp_workspace_path(is_remote: bool, cwd: Option<&Path>) -> CliResult<Option<String>> {
+    if is_remote {
+        return Ok(cwd.map(|p| p.to_string_lossy().into_owned()));
+    }
+    Ok(cwd
+        .map(|p| resolve_local_workspace(Some(p)))
+        .transpose()?
+        .or_else(|| {
+            std::env::current_dir()
+                .ok()
+                .map(|p| p.to_string_lossy().into_owned())
+        }))
+}
+
+pub(crate) fn resolve_swarm_id(cli_swarm: Option<String>) -> CliResult<SwarmId> {
+    cli_swarm
+        .or_else(|| non_empty_env_string(ENV_EPSILON_SWARM))
+        .map(SwarmId::from)
+        .ok_or_else(|| {
+            CliError::Usage(
+                "missing swarm ID: pass `--swarm <id>` or set `$EPSILON_SWARM`".to_owned(),
+            )
+        })
+}
+
+fn resolve_session_id(cli_session: Option<String>) -> CliResult<SessionId> {
+    cli_session
+        .or_else(|| non_empty_env_string(ENV_EPSILON_SESSION))
+        .map(SessionId::from)
+        .ok_or_else(|| {
+            CliError::Usage(
+                "missing session ID: pass `--session <id>` or set `$EPSILON_SESSION`".to_owned(),
+            )
+        })
+}
+
+fn resolve_requester(cli_requester: Option<String>) -> String {
+    cli_requester
+        .or_else(|| non_empty_env_string(ENV_EPSILON_AGENT))
+        .unwrap_or_else(|| epsilon_core::COORDINATOR_NAME.to_owned())
+}
+
+fn resolve_daemon_model_from(
+    cli_model: Option<String>,
+    env_model: Option<String>,
+) -> Option<String> {
+    cli_model.or(env_model)
+}
+
+fn resolve_daemon_model(cli_model: Option<String>) -> Option<String> {
+    resolve_daemon_model_from(cli_model, non_empty_env_string(ENV_EPSILON_MODEL))
+}
+
+fn non_empty_env_string(var: &str) -> Option<String> {
+    std::env::var(var)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+fn read_optional_text_or_file(
+    inline: Option<String>,
+    file: Option<&str>,
+) -> CliResult<Option<String>> {
+    if let Some(path) = file {
+        if path == "-" {
+            return Ok(Some(read_stdin_to_string()?));
+        }
+        return Ok(Some(fs::read_to_string(path)?));
+    }
+    Ok(inline)
+}
+
+fn read_stdin_to_string() -> io::Result<String> {
+    let mut buf = String::new();
+    io::stdin().read_to_string(&mut buf)?;
+    Ok(buf)
+}
+
+pub(crate) fn print_json(value: &Value) -> CliResult<()> {
+    println!("{}", serde_json::to_string_pretty(value)?);
+    Ok(())
+}
