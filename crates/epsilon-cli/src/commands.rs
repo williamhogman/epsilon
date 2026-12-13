@@ -78,6 +78,9 @@ pub enum CliError {
     #[error("{0}")]
     Patch(#[from] PatchError),
 
+    #[error("{0}")]
+    Core(#[from] epsilon_core::CoreError),
+
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
 
@@ -491,6 +494,8 @@ pub enum Commands {
     Cp(CpArgs),
     /// Sync git commits to or from a daemon workspace via verified git bundles (`[D61]`, ADR 0016).
     GitSync(GitSyncArgs),
+    /// Manage layered zero-trust `epsilon-bus` identities, swarm CA certs, and rendezvous (`[D39]` `[D50]` `[D52]`, ADR 0016).
+    Bus(crate::bus::BusArgs),
 }
 
 /// Native Gemini server-side tool and explicit prefix-cache flags (`[D29]`).
@@ -1596,10 +1601,16 @@ pub async fn run_cli(cli: Cli) -> CliResult<()> {
         Some(Commands::GitSync(args)) => {
             run_git_sync_command(ssh_host, ssh_key, &endpoints, autostart, args).await
         }
+        Some(Commands::Bus(args)) => {
+            crate::bus::run_bus(ssh_host, ssh_key, &endpoints, autostart, args).await
+        }
     }
 }
 
-fn reject_ssh_for_local_command(ssh_host: Option<&str>, subcommand: &str) -> CliResult<()> {
+pub(crate) fn reject_ssh_for_local_command(
+    ssh_host: Option<&str>,
+    subcommand: &str,
+) -> CliResult<()> {
     if ssh_host.is_some() {
         return Err(CliError::Usage(format!(
             "`--ssh` cannot be combined with local-only subcommand `{subcommand}`"
@@ -1608,7 +1619,7 @@ fn reject_ssh_for_local_command(ssh_host: Option<&str>, subcommand: &str) -> Cli
     Ok(())
 }
 
-async fn connect_rpc(
+pub(crate) async fn connect_rpc(
     ssh_host: Option<&str>,
     ssh_key: Option<&Path>,
     endpoints: &DaemonEndpoints,
@@ -5321,7 +5332,7 @@ fn resolve_mcp_workspace_path(is_remote: bool, cwd: Option<&Path>) -> CliResult<
         }))
 }
 
-fn resolve_swarm_id(cli_swarm: Option<String>) -> CliResult<SwarmId> {
+pub(crate) fn resolve_swarm_id(cli_swarm: Option<String>) -> CliResult<SwarmId> {
     cli_swarm
         .or_else(|| non_empty_env_string(ENV_EPSILON_SWARM))
         .map(SwarmId::from)
@@ -5386,7 +5397,7 @@ fn read_stdin_to_string() -> io::Result<String> {
     Ok(buf)
 }
 
-fn print_json(value: &Value) -> CliResult<()> {
+pub(crate) fn print_json(value: &Value) -> CliResult<()> {
     println!("{}", serde_json::to_string_pretty(value)?);
     Ok(())
 }
