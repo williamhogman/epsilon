@@ -1036,3 +1036,356 @@ async fn pr06_pr09_fork_and_salvage_preserve_untracked_nested_git_repo_and_symli
     backend.remove(&forked, true).await.unwrap();
     backend.remove(&source, true).await.unwrap();
 }
+
+#[tokio::test]
+async fn pr09_git_worktree_merged_branch_allows_clean_remove_without_force() {
+    let tmp = TestTempDir::new("git-merged-clean-remove");
+    let repo = init_test_repo(tmp.path());
+    let repo_str = repo.to_str().unwrap();
+
+    let backend = GitWorktreeBackend::new()
+        .with_worktree_root(WorktreeRoot::Directory(tmp.path().join("wt")));
+
+    // 1. --no-ff merge: blocked before merge, clean and removable without --force after merge.
+    let noff = backend
+        .create(repo_str, "worker-noff", WorkspaceMode::Worktree)
+        .await
+        .expect("create worker-noff worktree");
+    let noff_path = Path::new(&noff.path);
+
+    fs::write(
+        noff_path.join("noff.rs"),
+        "pub fn noff() {}
+",
+    )
+    .unwrap();
+    run_git(noff_path, &["add", "noff.rs"]);
+    run_git(noff_path, &["commit", "-m", "worker-noff commit"]);
+
+    let pre_merge = backend.is_dirty(&noff).await.unwrap();
+    assert!(pre_merge.is_dirty);
+    assert_eq!(pre_merge.unmerged_commits, 1);
+    assert!(pre_merge.uncommitted_files.is_empty());
+
+    let pre_err = backend.remove(&noff, false).await.unwrap_err();
+    assert!(
+        matches!(pre_err, CoreError::DirtyWorkspace { .. }),
+        "expected DirtyWorkspace before --no-ff merge, got {pre_err:?}"
+    );
+
+    run_git(
+        &repo,
+        &[
+            "merge",
+            "--no-ff",
+            "-m",
+            "merge worker-noff",
+            "epsilon/worker-noff",
+        ],
+    );
+
+    let post_merge = backend.is_dirty(&noff).await.unwrap();
+    assert!(!post_merge.is_dirty);
+    assert!(!post_merge.has_uncommitted_work());
+    assert!(post_merge.uncommitted_files.is_empty());
+    assert_eq!(post_merge.unmerged_commits, 0);
+
+    backend
+        .remove(&noff, false)
+        .await
+        .expect("clean remove without --force must succeed after --no-ff merge");
+    assert!(!noff_path.exists());
+    assert!(
+        run_git(&repo, &["branch", "--list", "epsilon/worker-noff"]).is_empty(),
+        "merged worker branch should be deleted via git branch -d"
+    );
+
+    // 2. Fast-forward merge: blocked before merge, clean and removable without --force after ff merge.
+    let ff = backend
+        .create(repo_str, "worker-ff", WorkspaceMode::Worktree)
+        .await
+        .expect("create worker-ff worktree");
+    let ff_path = Path::new(&ff.path);
+
+    fs::write(
+        ff_path.join("ff.rs"),
+        "pub fn ff() {}
+",
+    )
+    .unwrap();
+    run_git(ff_path, &["add", "ff.rs"]);
+    run_git(ff_path, &["commit", "-m", "worker-ff commit"]);
+
+    let pre_ff = backend.is_dirty(&ff).await.unwrap();
+    assert!(pre_ff.is_dirty);
+    assert_eq!(pre_ff.unmerged_commits, 1);
+    assert!(matches!(
+        backend.remove(&ff, false).await.unwrap_err(),
+        CoreError::DirtyWorkspace { .. }
+    ));
+
+    run_git(&repo, &["merge", "--ff-only", "epsilon/worker-ff"]);
+
+    let post_ff = backend.is_dirty(&ff).await.unwrap();
+    assert!(!post_ff.is_dirty);
+    assert!(!post_ff.has_uncommitted_work());
+    assert!(post_ff.uncommitted_files.is_empty());
+    assert_eq!(post_ff.unmerged_commits, 0);
+
+    backend
+        .remove(&ff, false)
+        .await
+        .expect("clean remove without --force must succeed after fast-forward merge");
+    assert!(!ff_path.exists());
+    assert!(
+        run_git(&repo, &["branch", "--list", "epsilon/worker-ff"]).is_empty(),
+        "fast-forward merged worker branch should be deleted via git branch -d"
+    );
+
+    // 3. Partial merge: commit C1 is merged into main, then worker commits C2 -> exact unmerged count == 1.
+    let partial = backend
+        .create(repo_str, "worker-partial", WorkspaceMode::Worktree)
+        .await
+        .expect("create worker-partial worktree");
+    let partial_path = Path::new(&partial.path);
+
+    fs::write(
+        partial_path.join("part1.rs"),
+        "pub fn part1() {}
+",
+    )
+    .unwrap();
+    run_git(partial_path, &["add", "part1.rs"]);
+    run_git(partial_path, &["commit", "-m", "partial commit 1"]);
+    run_git(
+        &repo,
+        &[
+            "merge",
+            "--no-ff",
+            "-m",
+            "merge partial 1",
+            "epsilon/worker-partial",
+        ],
+    );
+
+    fs::write(
+        partial_path.join("part2.rs"),
+        "pub fn part2() {}
+",
+    )
+    .unwrap();
+    run_git(partial_path, &["add", "part2.rs"]);
+    run_git(partial_path, &["commit", "-m", "partial commit 2"]);
+
+    let partial_status = backend.is_dirty(&partial).await.unwrap();
+    assert!(partial_status.is_dirty);
+    assert_eq!(partial_status.unmerged_commits, 1);
+    assert!(matches!(
+        backend.remove(&partial, false).await.unwrap_err(),
+        CoreError::DirtyWorkspace { .. }
+    ));
+
+    // 4. Fail closed if main repo HEAD is unborn/unresolvable when recorded_base..HEAD > 0.
+    let main_head_file = repo.join(".git/HEAD");
+    let original_head = fs::read_to_string(&main_head_file).unwrap();
+    fs::write(
+        &main_head_file,
+        "ref: refs/heads/nonexistent-unborn-branch
+",
+    )
+    .unwrap();
+    let unborn_res = backend.is_dirty(&partial).await;
+    fs::write(&main_head_file, original_head).unwrap();
+    assert!(
+        unborn_res.is_err(),
+        "expected is_dirty to fail closed when main repo HEAD is unborn, got {unborn_res:?}"
+    );
+
+    // Merging the remaining commit clears unmerged_commits and permits clean removal.
+    run_git(
+        &repo,
+        &[
+            "merge",
+            "--no-ff",
+            "-m",
+            "merge partial 2",
+            "epsilon/worker-partial",
+        ],
+    );
+    let final_status = backend.is_dirty(&partial).await.unwrap();
+    assert!(!final_status.is_dirty);
+    assert_eq!(final_status.unmerged_commits, 0);
+    backend
+        .remove(&partial, false)
+        .await
+        .expect("clean remove after merging remaining commit");
+    assert!(!partial_path.exists());
+}
+
+#[tokio::test]
+async fn pr09_git_worktree_merged_branch_with_uncommitted_file_still_blocks_remove() {
+    let tmp = TestTempDir::new("git-merged-still-dirty");
+    let repo = init_test_repo(tmp.path());
+    let repo_str = repo.to_str().unwrap();
+
+    let backend = GitWorktreeBackend::new()
+        .with_worktree_root(WorktreeRoot::Directory(tmp.path().join("wt")));
+
+    let handle = backend
+        .create(repo_str, "worker-merged-dirty", WorkspaceMode::Worktree)
+        .await
+        .expect("create worktree");
+    let wt_path = Path::new(&handle.path);
+
+    // Commit and merge the branch into main.
+    fs::write(
+        wt_path.join("merged.rs"),
+        "pub fn merged() {}
+",
+    )
+    .unwrap();
+    run_git(wt_path, &["add", "merged.rs"]);
+    run_git(wt_path, &["commit", "-m", "worker merged commit"]);
+    run_git(
+        &repo,
+        &[
+            "merge",
+            "--no-ff",
+            "-m",
+            "merge worker-merged-dirty",
+            "epsilon/worker-merged-dirty",
+        ],
+    );
+
+    // Clean immediately after merge.
+    let clean = backend.is_dirty(&handle).await.unwrap();
+    assert!(!clean.is_dirty);
+    assert_eq!(clean.unmerged_commits, 0);
+
+    // Add both an untracked file and a tracked modification after merge: PR-09 MUST still block!
+    fs::write(
+        wt_path.join("leftover.txt"),
+        "unsaved scratch work
+",
+    )
+    .unwrap();
+    fs::write(
+        wt_path.join("README.md"),
+        "# Test Repo
+late dirty edit
+",
+    )
+    .unwrap();
+
+    let dirty = backend.is_dirty(&handle).await.unwrap();
+    assert!(dirty.is_dirty);
+    assert!(dirty.has_uncommitted_work());
+    assert_eq!(dirty.unmerged_commits, 0);
+    assert_eq!(dirty.uncommitted_files, vec!["README.md", "leftover.txt"]);
+
+    let err = backend.remove(&handle, false).await.unwrap_err();
+    assert!(
+        matches!(err, CoreError::DirtyWorkspace { .. }),
+        "expected DirtyWorkspace when merged worktree has uncommitted files, got {err:?}"
+    );
+    assert!(wt_path.exists());
+    assert_eq!(
+        fs::read_to_string(wt_path.join("leftover.txt")).unwrap(),
+        "unsaved scratch work
+"
+    );
+    assert_eq!(
+        fs::read_to_string(wt_path.join("README.md")).unwrap(),
+        "# Test Repo
+late dirty edit
+"
+    );
+
+    // Once uncommitted files are removed/reverted, clean remove without --force succeeds.
+    fs::remove_file(wt_path.join("leftover.txt")).unwrap();
+    run_git(wt_path, &["checkout", "--", "README.md"]);
+    let cleaned = backend.is_dirty(&handle).await.unwrap();
+    assert!(!cleaned.is_dirty);
+    assert_eq!(cleaned.unmerged_commits, 0);
+    assert!(cleaned.uncommitted_files.is_empty());
+
+    backend
+        .remove(&handle, false)
+        .await
+        .expect("remove succeeds after cleaning uncommitted files on merged branch");
+    assert!(!wt_path.exists());
+}
+
+#[tokio::test]
+async fn pr09_git_worktree_ancestry_check_handles_detached_side_branches_and_non_linked_repo() {
+    let tmp = TestTempDir::new("git-ancestry-edges");
+    let repo = init_test_repo(tmp.path());
+    let repo_str = repo.to_str().unwrap();
+
+    let backend = GitWorktreeBackend::new()
+        .with_worktree_root(WorktreeRoot::Directory(tmp.path().join("wt")));
+
+    let handle = backend
+        .create(repo_str, "worker-edges", WorkspaceMode::Worktree)
+        .await
+        .expect("create worktree");
+    let wt_path = Path::new(&handle.path);
+
+    // Advance main with a new commit so main_head != recorded_base.
+    fs::write(
+        repo.join("main_only.txt"),
+        "main advanced
+",
+    )
+    .unwrap();
+    run_git(&repo, &["add", "main_only.txt"]);
+    run_git(&repo, &["commit", "-m", "advance main"]);
+    let main_head = run_git(&repo, &["rev-parse", "HEAD"]);
+
+    // 1. Linked worktree detached at main_head: recorded_base..HEAD == 1, but wt_head == main_head
+    //    so all commits are already in main -> unmerged_commits == 0.
+    run_git(wt_path, &["checkout", "--detach", &main_head]);
+    let at_main = backend.is_dirty(&handle).await.unwrap();
+    assert!(!at_main.is_dirty);
+    assert_eq!(at_main.unmerged_commits, 0);
+
+    // 2. Linked worktree commits on a detached HEAD or side branch not in main: MUST stay dirty!
+    fs::write(
+        wt_path.join("detached_work.txt"),
+        "unmerged detached work
+",
+    )
+    .unwrap();
+    run_git(wt_path, &["add", "detached_work.txt"]);
+    run_git(wt_path, &["commit", "-m", "detached unmerged commit"]);
+    let detached_dirty = backend.is_dirty(&handle).await.unwrap();
+    assert!(detached_dirty.is_dirty);
+    assert_eq!(detached_dirty.unmerged_commits, 1);
+    assert!(matches!(
+        backend.remove(&handle, false).await.unwrap_err(),
+        CoreError::DirtyWorkspace { .. }
+    ));
+
+    run_git(wt_path, &["checkout", "-b", "side-unmerged"]);
+    let side_dirty = backend.is_dirty(&handle).await.unwrap();
+    assert!(side_dirty.is_dirty);
+    assert_eq!(side_dirty.unmerged_commits, 1);
+    assert!(matches!(
+        backend.remove(&handle, false).await.unwrap_err(),
+        CoreError::DirtyWorkspace { .. }
+    ));
+
+    // 3. Non-linked main repository with explicit base_ref=HEAD~1 MUST NOT be fooled by
+    //    comparing its own HEAD against itself.
+    let base_backend = GitWorktreeBackend::new().with_base_ref("HEAD~1");
+    let inherit = base_backend
+        .create(repo_str, "worker-inherit-base", WorkspaceMode::Inherit)
+        .await
+        .expect("create inherit handle");
+    let inherit_status = base_backend.is_dirty(&inherit).await.unwrap();
+    assert!(inherit_status.is_dirty);
+    assert_eq!(inherit_status.unmerged_commits, 1);
+
+    backend.remove(&handle, true).await.unwrap();
+    run_git(&repo, &["branch", "-D", "side-unmerged"]);
+}

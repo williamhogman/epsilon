@@ -608,6 +608,127 @@ pub(crate) async fn read_base_ref(git_bin: &Path, wt_path: &Path) -> CoreResult<
     }
 }
 
+/// Resolve the main repository's current `HEAD` commit SHA via the shared common gitdir.
+///
+/// Uses `--git-dir <common_dir>` with `GIT_DIR`, `GIT_WORK_TREE`, and `GIT_COMMON_DIR` cleared so
+/// linked worktrees always read `<common_dir>/HEAD` (the main repository's `HEAD`) rather than the
+/// linked worktree's own `HEAD`. Fails closed if the main repository `HEAD` is unborn, missing, or
+/// invalid (`PR-09`).
+async fn resolve_main_repo_head(git_bin: &Path, wt_path: &Path) -> CoreResult<String> {
+    let common_dir = resolve_git_common_dir(git_bin, wt_path).await?;
+    let output = Command::new(git_bin)
+        .arg("--git-dir")
+        .arg(&common_dir)
+        .args(["rev-parse", "--verify", "HEAD^{commit}"])
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .map_err(|err| {
+            CoreError::Workspace(format!(
+                "failed to spawn '{}' to resolve main repository HEAD in '{}': {err}",
+                git_bin.display(),
+                common_dir.display()
+            ))
+        })?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(CoreError::Workspace(format!(
+            "failed to resolve main repository HEAD in '{}' (status {}): {}",
+            common_dir.display(),
+            output.status,
+            stderr
+        )));
+    }
+
+    let sha = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if sha.is_empty() {
+        return Err(CoreError::Workspace(format!(
+            "empty main repository HEAD commit SHA in '{}'",
+            common_dir.display()
+        )));
+    }
+    validate_git_ref(&sha)?;
+    Ok(sha)
+}
+
+/// Count commits reachable from `head` that are not reachable from `base` (`{base}..{head}`).
+async fn count_commits_in_range(
+    git_bin: &Path,
+    wt_path: &Path,
+    base: &str,
+    head: &str,
+) -> CoreResult<usize> {
+    validate_git_ref(base)?;
+    validate_git_ref(head)?;
+    let range = format!("{base}..{head}");
+    let out = run_git_readonly(git_bin, wt_path, &["rev-list", "--count", &range, "--"]).await?;
+    let text = String::from_utf8_lossy(&out).trim().to_owned();
+    text.parse::<usize>().map_err(|err| {
+        CoreError::Workspace(format!(
+            "invalid commit count '{text}' from git rev-list --count {range}: {err}"
+        ))
+    })
+}
+
+/// Return `Ok(true)` if `ancestor_sha` is an ancestor of (or equal to) `descendant_sha` (exit 0),
+/// `Ok(false)` if it is not (exit 1), and fail closed (`Err`) on any git error (exit > 1 or signal).
+async fn is_commit_ancestor(
+    git_bin: &Path,
+    wt_path: &Path,
+    ancestor_sha: &str,
+    descendant_sha: &str,
+) -> CoreResult<bool> {
+    validate_git_ref(ancestor_sha)?;
+    validate_git_ref(descendant_sha)?;
+
+    let output = Command::new(git_bin)
+        .arg("-C")
+        .arg(wt_path)
+        .args([
+            "merge-base",
+            "--is-ancestor",
+            "--",
+            ancestor_sha,
+            descendant_sha,
+        ])
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .map_err(|err| {
+            CoreError::Workspace(format!(
+                "failed to spawn '{}' merge-base --is-ancestor in '{}': {err}",
+                git_bin.display(),
+                wt_path.display()
+            ))
+        })?;
+
+    match output.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            Err(CoreError::Workspace(format!(
+                "git merge-base --is-ancestor {} {} failed in '{}' (status {}): {}",
+                ancestor_sha,
+                descendant_sha,
+                wt_path.display(),
+                output.status,
+                stderr
+            )))
+        }
+    }
+}
+
 /// Inspect a git worktree for uncommitted files and unmerged commits (`PR-09`).
 pub(crate) async fn git_dirty_status(
     git_bin: &Path,
@@ -629,7 +750,10 @@ pub(crate) async fn git_dirty_status(
     .await?;
     let uncommitted_files = parse_porcelain_v1_z(&status_bytes)?;
 
+    let linked = is_linked_worktree(git_bin, wt_path).await?;
     let recorded_base = read_base_ref(git_bin, wt_path).await?;
+    let mut base_is_main_head = false;
+
     let effective_base: Option<String> = match recorded_base {
         Some(base) => Some(base),
         None => match fallback_base_ref {
@@ -638,23 +762,9 @@ pub(crate) async fn git_dirty_status(
                 // Fail closed on linked worktrees without an epsilon-base-ref marker by
                 // resolving the main repository's HEAD as the comparison base so unmerged
                 // commits can never silently evaluate to 0 (PR-09).
-                if is_linked_worktree(git_bin, wt_path).await? {
-                    let main_root = resolve_main_repo_root(git_bin, wt_path).await?;
-                    let wt_toplevel = resolve_repo_toplevel(git_bin, wt_path).await?;
-                    let canon_main = tokio::fs::canonicalize(&main_root)
-                        .await
-                        .unwrap_or(main_root);
-                    let canon_wt = tokio::fs::canonicalize(&wt_toplevel)
-                        .await
-                        .unwrap_or(wt_toplevel);
-                    let head_probe_dir = if canon_main == canon_wt {
-                        // Bare repo or separate gitdir: probe the shared common gitdir directly
-                        // rather than comparing the linked worktree's HEAD against itself.
-                        resolve_git_common_dir(git_bin, wt_path).await?
-                    } else {
-                        canon_main
-                    };
-                    Some(resolve_commit_sha(git_bin, &head_probe_dir, "HEAD").await?)
+                if linked {
+                    base_is_main_head = true;
+                    Some(resolve_main_repo_head(git_bin, wt_path).await?)
                 } else {
                     None
                 }
@@ -663,16 +773,30 @@ pub(crate) async fn git_dirty_status(
     };
 
     let unmerged_commits = if let Some(base) = effective_base.as_deref() {
-        validate_git_ref(base)?;
-        let range = format!("{base}..HEAD");
-        let out =
-            run_git_readonly(git_bin, wt_path, &["rev-list", "--count", &range, "--"]).await?;
-        let text = String::from_utf8_lossy(&out).trim().to_owned();
-        text.parse::<usize>().map_err(|err| {
-            CoreError::Workspace(format!(
-                "invalid commit count '{text}' from git rev-list --count {range}: {err}"
-            ))
-        })?
+        let wt_head = resolve_commit_sha(git_bin, wt_path, "HEAD").await?;
+        let base_unmerged = count_commits_in_range(git_bin, wt_path, base, &wt_head).await?;
+
+        if base_unmerged > 0 && linked && !base_is_main_head {
+            // A linked worktree whose commits were subsequently merged into the main repository's
+            // HEAD still has `recorded_base..HEAD > 0`. Verify commit ancestry against the main
+            // repository's current HEAD so already-merged branches allow clean removal without
+            // `--force`, while genuinely unmerged commits remain fail-closed (PR-09).
+            let main_head = resolve_main_repo_head(git_bin, wt_path).await?;
+            if is_commit_ancestor(git_bin, wt_path, &wt_head, &main_head).await? {
+                0
+            } else {
+                let main_unmerged =
+                    count_commits_in_range(git_bin, wt_path, &main_head, &wt_head).await?;
+                if main_unmerged == 0 {
+                    return Err(CoreError::Workspace(format!(
+                        "inconsistent git ancestry state: '{wt_head}' is not an ancestor of '{main_head}' yet rev-list count was 0"
+                    )));
+                }
+                main_unmerged
+            }
+        } else {
+            base_unmerged
+        }
     } else {
         0
     };
@@ -1417,5 +1541,45 @@ mod tests {
         assert!(validate_git_ref("").is_err());
         assert!(validate_git_ref("a..b").is_err());
         assert!(validate_git_ref("HEAD@{0}").is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn is_commit_ancestor_fails_closed_on_git_error_exit_codes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let seq = SALVAGE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "epsilon-ancestor-test-{}-{seq}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+
+        let err_script = dir.join("fake-git-err");
+        std::fs::write(
+            &err_script,
+            "#!/usr/bin/env bash\necho 'fatal: bad object' >&2\nexit 128\n",
+        )
+        .expect("write err script");
+        let mut perms = std::fs::metadata(&err_script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&err_script, perms).unwrap();
+
+        let err = is_commit_ancestor(
+            &err_script,
+            &dir,
+            "1111111111111111111111111111111111111111",
+            "2222222222222222222222222222222222222222",
+        )
+        .await
+        .expect_err(
+            "exit code 128 must fail closed rather than reporting ancestor or non-ancestor",
+        );
+        assert!(
+            err.to_string().contains("fatal: bad object"),
+            "expected stderr preserved in error, got: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
