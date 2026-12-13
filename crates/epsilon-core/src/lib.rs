@@ -6,11 +6,13 @@
 pub mod agent_loop;
 pub mod discovery;
 pub mod error;
+pub mod project;
 pub mod scheduler;
 pub mod seams;
 pub mod session_tree;
 pub mod swarm;
 pub mod tools;
+pub mod user_agent;
 
 pub use agent_loop::{
     AgentControlHandle, AgentLoop, AgentLoopConfig, AgentRuntimeDeps, DEFAULT_BASH_TAIL_MAX_BYTES,
@@ -23,6 +25,9 @@ pub use discovery::{
     normalize_posix_path,
 };
 pub use error::{CoreError, CoreResult};
+pub use project::{
+    CreateProjectRequest, ProjectStore, UpdateProjectRequest, validate_project_slug,
+};
 pub use scheduler::{CronExpr, Scheduler, SchedulerTrigger, StallMonitorEntry};
 pub use seams::{
     BashOutputEvent, BashRunRequest, BashRunResult, Clock, DirtyStatus, McpClient, ModelClient,
@@ -35,3 +40,7 @@ pub use swarm::{
     SwarmStallAlert, WakeUpDelivery, WakeUpMode, parse_mentions, validate_member_slug,
 };
 pub use tools::ToolRegistry;
+pub use user_agent::{
+    MAX_SERVER_ID_LEN, UserAgentManager, UserAgentStore, build_user_agent_system_prompt,
+    validate_server_id,
+};

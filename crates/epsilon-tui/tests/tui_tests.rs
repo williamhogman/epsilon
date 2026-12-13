@@ -92,6 +92,8 @@ fn sample_swarm_snapshot() -> SwarmSnapshot {
             workspace_path: "/work/epsilon".to_owned(),
             branch: Some("main".to_owned()),
             spawned_by: None,
+            parent: None,
+            depth: 0,
             last_board_seq: 2,
         },
     );
@@ -106,6 +108,8 @@ fn sample_swarm_snapshot() -> SwarmSnapshot {
             workspace_path: "/work/.wt/a".to_owned(),
             branch: Some("feat/tui".to_owned()),
             spawned_by: Some("coordinator".to_owned()),
+            parent: Some("coordinator".to_owned()),
+            depth: 1,
             last_board_seq: 2,
         },
     );
@@ -120,6 +124,8 @@ fn sample_swarm_snapshot() -> SwarmSnapshot {
             workspace_path: "/work/.wt/b".to_owned(),
             branch: Some("feat/tests".to_owned()),
             spawned_by: Some("coordinator".to_owned()),
+            parent: Some("coordinator".to_owned()),
+            depth: 1,
             last_board_seq: 1,
         },
     );
@@ -129,6 +135,7 @@ fn sample_swarm_snapshot() -> SwarmSnapshot {
             swarm_id: swarm_id.clone(),
             title: "Milestone 1 Build".to_owned(),
             base_repo_path: "/work/epsilon".to_owned(),
+            project: None,
             members,
             stall_timeout_ms: Some(300_000),
             created_at_ms: 1_000,

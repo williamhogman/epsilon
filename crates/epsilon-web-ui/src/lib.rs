@@ -520,6 +520,8 @@ mod tests {
                 branch: Some("main".to_owned()),
                 spawned_by: None,
                 last_board_seq: 0,
+                parent: None,
+                depth: 0,
             },
         );
         members.insert(
@@ -534,6 +536,8 @@ mod tests {
                 branch: Some("epsilon/maker-a".to_owned()),
                 spawned_by: Some("coordinator".to_owned()),
                 last_board_seq: 0,
+                parent: None,
+                depth: 0,
             },
         );
         members.insert(
@@ -548,6 +552,8 @@ mod tests {
                 branch: Some("epsilon/sub".to_owned()),
                 spawned_by: Some("maker-a".to_owned()),
                 last_board_seq: 0,
+                parent: None,
+                depth: 0,
             },
         );
 
@@ -557,6 +563,7 @@ mod tests {
             base_repo_path: "/tmp/repo".to_owned(),
             members,
             stall_timeout_ms: None,
+            project: None,
             created_at_ms: 100,
         };
 
@@ -632,6 +639,8 @@ mod tests {
                     branch: None,
                     spawned_by: Some(parent.to_owned()),
                     last_board_seq: 0,
+                    parent: None,
+                    depth: 0,
                 },
             );
         }
@@ -643,6 +652,7 @@ mod tests {
                 base_repo_path: "/tmp".to_owned(),
                 members,
                 stall_timeout_ms: None,
+                project: None,
                 created_at_ms: 0,
             },
             vec![],
@@ -675,6 +685,8 @@ mod tests {
                 branch: None,
                 spawned_by: None,
                 last_board_seq: 0,
+                parent: None,
+                depth: 0,
             },
         );
         let mut state = WebUiState::new();
@@ -685,6 +697,7 @@ mod tests {
                 base_repo_path: "/tmp".to_owned(),
                 members,
                 stall_timeout_ms: None,
+                project: None,
                 created_at_ms: 0,
             },
             vec![],
@@ -1158,6 +1171,8 @@ mod tests {
                 state: MemberState::Working,
                 spawned_by: None,
                 last_board_seq: 50,
+                parent: None,
+                depth: 0,
             },
         );
         let roster_a = SwarmRoster {
@@ -1166,6 +1181,7 @@ mod tests {
             base_repo_path: "/tmp/a".to_owned(),
             members: members_a,
             stall_timeout_ms: None,
+            project: None,
             created_at_ms: 100,
         };
         let board_a: Vec<BoardMessage> = (1..=50)

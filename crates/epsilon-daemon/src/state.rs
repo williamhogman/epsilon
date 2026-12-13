@@ -11,11 +11,13 @@ use std::time::Duration;
 
 use epsilon_core::{
     AddWorkerRequest, AgentControlHandle, AgentLoop, AgentLoopConfig, AgentRuntimeDeps, Clock,
-    CoreError, CoreResult, CreateSwarmConfig, DiscoveryConfig, McpClient, ModelClient,
-    ProcessRunner, QueuedSystemNotice, RngSource, Scheduler, SchedulerTrigger, SessionTree,
-    SwarmDeps, SwarmManager, SwarmPromptContext, SystemPromptInput, TurnRunSummary, WakeUpDelivery,
-    WakeUpMode, WorkspaceBackend, WorkspaceFs, WorkspaceHandle, build_system_prompt,
-    discover_context, join_posix_path, normalize_posix_path,
+    CoreError, CoreResult, CreateProjectRequest, CreateSwarmConfig, DiscoveryConfig, McpClient,
+    ModelClient, ProcessRunner, ProjectStore, QueuedSystemNotice, RngSource, Scheduler,
+    SchedulerTrigger, SessionTree, SwarmDeps, SwarmManager, SwarmPromptContext, SystemPromptInput,
+    TurnRunSummary, UpdateProjectRequest, UserAgentStore, WakeUpDelivery, WakeUpMode,
+    WorkspaceBackend, WorkspaceFs, WorkspaceHandle, build_system_prompt,
+    build_user_agent_system_prompt, discover_context, join_posix_path, normalize_posix_path,
+    validate_project_slug,
 };
 use epsilon_gemini::{
     CreateCachedContentRequest, GeminiAuth, GeminiClient, WireContent, WirePart, WireTool,
@@ -23,10 +25,11 @@ use epsilon_gemini::{
 use epsilon_mcp::{McpConfig, McpPool};
 use epsilon_openai::OpenAiClient;
 use epsilon_proto::{
-    BoardMessage, DaemonEvent, EntryId, EntryKind, EventEnvelope, EventScope, McpServerInfo,
-    MemberState, ModelConfig, PromptMode, RpcError, RpcRequest, RpcResponse, ScheduleId,
-    SessionEntry, SessionId, SessionState, SwarmId, SwarmRoster, SystemNoticeKind, TaskId,
-    TaskInfo, TaskState, ThinkingLevel, WorkspaceMode,
+    AssistantPart, BoardMessage, DaemonEvent, EntryId, EntryKind, EventEnvelope, EventScope,
+    McpServerInfo, MemberState, ModelConfig, ProjectSlug, PromptMode, RpcError, RpcRequest,
+    RpcResponse, ScheduleId, SessionEntry, SessionId, SessionState, SwarmId, SwarmRoster,
+    SystemNoticeKind, TaskId, TaskInfo, TaskState, ThinkingLevel, TokenBudget, TokenUsage,
+    UserAgentRecord, WorkspaceMode,
 };
 use epsilon_workspace::CompositeWorkspaceBackend;
 use futures::StreamExt;
@@ -359,6 +362,8 @@ pub enum DrainReviveWork {
     Prompt {
         text: String,
         mode: PromptMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_epoch: Option<u64>,
     },
     Notice {
         notice_kind: SystemNoticeKind,
@@ -406,6 +411,7 @@ enum PendingSessionWork {
     Prompt {
         text: String,
         mode: PromptMode,
+        expected_epoch: Option<u64>,
         done_tx: Option<oneshot::Sender<CoreResult<TurnRunSummary>>>,
     },
     Notice {
@@ -559,6 +565,8 @@ pub struct DaemonState {
     events: Arc<EventHub>,
     sessions: AsyncMutex<BTreeMap<SessionId, Arc<SessionRecord>>>,
     session_load_lock: AsyncMutex<()>,
+    project_store: AsyncMutex<ProjectStore<dyn WorkspaceFs>>,
+    user_agent_store: AsyncMutex<UserAgentStore<dyn WorkspaceFs>>,
     swarms: AsyncMutex<BTreeMap<SwarmId, Arc<AsyncMutex<SwarmManager>>>>,
     swarm_event_flushers: StdMutex<BTreeMap<SwarmId, mpsc::UnboundedSender<oneshot::Sender<()>>>>,
     killed_sessions: StdMutex<BTreeSet<SessionId>>,
@@ -658,6 +666,15 @@ impl DaemonState {
         };
 
         let events = Arc::new(EventHub::new(config.event_ring_capacity));
+        let home_str = config.home_dir.to_string_lossy().into_owned();
+        let project_store =
+            ProjectStore::new(home_str.clone(), Arc::clone(&fs), Arc::clone(&clock));
+        let user_agent_store = UserAgentStore::new(
+            home_str,
+            Arc::clone(&fs),
+            Arc::clone(&clock),
+            Arc::clone(&rng),
+        );
 
         let state = Arc::new(Self {
             config,
@@ -677,6 +694,8 @@ impl DaemonState {
             events,
             sessions: AsyncMutex::new(BTreeMap::new()),
             session_load_lock: AsyncMutex::new(()),
+            project_store: AsyncMutex::new(project_store),
+            user_agent_store: AsyncMutex::new(user_agent_store),
             swarms: AsyncMutex::new(BTreeMap::new()),
             swarm_event_flushers: StdMutex::new(BTreeMap::new()),
             killed_sessions: StdMutex::new(BTreeSet::new()),
@@ -723,7 +742,8 @@ impl DaemonState {
             self.swarms
                 .lock()
                 .await
-                .insert(swarm_id, Arc::new(AsyncMutex::new(manager)));
+                .insert(swarm_id.clone(), Arc::new(AsyncMutex::new(manager)));
+            self.sync_swarm_stall_status(&swarm_id).await;
         }
         Ok(())
     }
@@ -1196,12 +1216,22 @@ impl DaemonState {
             "schedule.create" => self.rpc_schedule_create(req.params).await,
             "schedule.list" => self.rpc_schedule_list(req.params).await,
             "schedule.cancel" => self.rpc_schedule_cancel(req.params).await,
+            "project.create" => self.rpc_project_create(req.params).await,
+            "project.list" => self.rpc_project_list(req.params).await,
+            "project.get" => self.rpc_project_get(req.params).await,
+            "project.update" => self.rpc_project_update(req.params).await,
+            "project.delete" => self.rpc_project_delete(req.params).await,
             "swarm.create" => self.rpc_swarm_create(req.params).await,
             "swarm.list" => self.rpc_swarm_list(req.params).await,
             "swarm.status" => self.rpc_swarm_status(req.params).await,
+            "swarm.tree" => self.rpc_swarm_tree(req.params).await,
             "swarm.add" => self.rpc_swarm_add(req.params).await,
             "swarm.model" | "swarm.set_model" => self.rpc_swarm_model(req.params).await,
             "swarm.kill" => self.rpc_swarm_kill(req.params).await,
+            "user_agent.init" => self.rpc_user_agent_init(req.params).await,
+            "user_agent.status" => self.rpc_user_agent_status(req.params).await,
+            "user_agent.migrate" => self.rpc_user_agent_migrate(req.params).await,
+            "user_agent.prompt" => self.rpc_user_agent_prompt(req.params).await,
             "board.post" => self.rpc_board_post(req.params).await,
             "board.tail" => self.rpc_board_tail(req.params).await,
             "mcp.servers" => self.rpc_mcp_servers(req.params).await,
@@ -1534,6 +1564,15 @@ impl DaemonState {
             .await
             .map_err(map_core_err)?;
 
+        // Fail closed on exhausted project token budgets before enqueuing a turn ([D62]).
+        self.check_session_project_budget(&record)
+            .await
+            .map_err(map_core_err)?;
+
+        if let Some(ref swid) = record.swarm_id {
+            self.notify_swarm_activity(swid).await;
+        }
+
         // Cancel any matching `Once` timers with `cancel_on: "any" | "user"`.
         {
             let mut sched = self.scheduler.lock().await;
@@ -1559,6 +1598,7 @@ impl DaemonState {
             PendingSessionWork::Prompt {
                 text: params.text,
                 mode,
+                expected_epoch: None,
                 done_tx,
             },
             mode == PromptMode::Steer,
@@ -2016,10 +2056,29 @@ impl DaemonState {
             self.config.swarms_dir.to_string_lossy().as_ref(),
             swarm_id.as_str(),
         );
+        let project_record = if let Some(ref slug) = params.project {
+            validate_project_slug(slug.as_str()).map_err(map_core_err)?;
+            Some(
+                self.project_store
+                    .lock()
+                    .await
+                    .get(slug.as_str())
+                    .await
+                    .map_err(map_core_err)?,
+            )
+        } else {
+            None
+        };
+
         let shared_cached_content = normalize_rpc_cached_content(params.shared_cached_content)?;
         let mut coordinator_model = params
             .coordinator_model
             .map(ModelInput::into_config)
+            .or_else(|| {
+                project_record
+                    .as_ref()
+                    .and_then(|proj| proj.default_model.clone())
+            })
             .unwrap_or_else(|| self.config.default_model.clone());
         apply_model_tool_overrides(
             &mut coordinator_model,
@@ -2040,11 +2099,19 @@ impl DaemonState {
                 swarm_dir,
                 coordinator_model,
                 stall_timeout_ms: params.stall_timeout_ms,
+                project: params.project,
             },
             shared_cached_content.clone(),
         )
         .await
         .map_err(map_core_err)?;
+
+        // A newly created swarm coordinator has no active turn yet; start truthfully in `Waiting`
+        // until a turn actually begins (`run_session_driver` transitions it to `Working`).
+        manager
+            .set_member_state(epsilon_core::COORDINATOR_NAME, MemberState::Waiting)
+            .await
+            .map_err(map_core_err)?;
 
         self.wire_swarm_events(&mut manager, swarm_id.clone());
         let roster = manager.roster().clone();
@@ -2089,13 +2156,185 @@ impl DaemonState {
         }))
     }
 
-    async fn rpc_swarm_list(&self, params: Value) -> Result<Value, RpcError> {
+    async fn rpc_project_create(&self, params: Value) -> Result<Value, RpcError> {
+        let params: ProjectCreateParams = parse_params(params)?;
+        validate_project_slug(params.slug.as_str()).map_err(map_core_err)?;
+        let title = match params.title {
+            Some(t) => t,
+            None => params.slug.as_str().to_owned(),
+        };
+        let default_model = match params.default_model {
+            Some(m) => {
+                let cfg = m.into_config();
+                validate_model_config_rpc(&cfg)?;
+                Some(cfg)
+            }
+            None => None,
+        };
+        let token_budget = match (
+            params.token_budget,
+            params.max_total_tokens,
+            params.max_prompt_tokens,
+            params.max_output_tokens,
+        ) {
+            (Some(mut b), max_total, max_prompt, max_output) => {
+                if let Some(v) = max_total {
+                    b.max_total_tokens = Some(v);
+                }
+                if let Some(v) = max_prompt {
+                    b.max_prompt_tokens = Some(v);
+                }
+                if let Some(v) = max_output {
+                    b.max_output_tokens = Some(v);
+                }
+                Some(b)
+            }
+            (None, None, None, None) => None,
+            (None, max_total_tokens, max_prompt_tokens, max_output_tokens) => Some(TokenBudget {
+                max_total_tokens,
+                max_prompt_tokens,
+                max_output_tokens,
+                ..TokenBudget::default()
+            }),
+        };
+
+        let record = self
+            .project_store
+            .lock()
+            .await
+            .create(CreateProjectRequest {
+                slug: params.slug,
+                title,
+                repo_path: params.repo_path,
+                default_model,
+                token_budget,
+                mcp_config_path: params.mcp_config_path,
+                skills_paths: params.skills_paths.unwrap_or_default(),
+            })
+            .await
+            .map_err(map_core_err)?;
+        Ok(json!({ "project": record }))
+    }
+
+    async fn rpc_project_list(&self, params: Value) -> Result<Value, RpcError> {
         let _: EmptyParams = parse_optional_params(params)?;
+        let projects = self
+            .project_store
+            .lock()
+            .await
+            .list()
+            .await
+            .map_err(map_core_err)?;
+        Ok(json!({ "projects": projects }))
+    }
+
+    async fn rpc_project_get(&self, params: Value) -> Result<Value, RpcError> {
+        let params: ProjectSlugParams = parse_params(params)?;
+        validate_project_slug(params.slug.as_str()).map_err(map_core_err)?;
+        let project = self
+            .project_store
+            .lock()
+            .await
+            .get(params.slug.as_str())
+            .await
+            .map_err(map_core_err)?;
+        Ok(json!({ "project": project }))
+    }
+
+    async fn rpc_project_update(&self, params: Value) -> Result<Value, RpcError> {
+        let params: ProjectUpdateParams = parse_params(params)?;
+        validate_project_slug(params.slug.as_str()).map_err(map_core_err)?;
+        let default_model = match params.default_model {
+            Some(Some(m)) => {
+                let cfg = m.into_config();
+                validate_model_config_rpc(&cfg)?;
+                Some(Some(cfg))
+            }
+            Some(None) => Some(None),
+            None => None,
+        };
+        let record = self
+            .project_store
+            .lock()
+            .await
+            .update(
+                params.slug.as_str(),
+                UpdateProjectRequest {
+                    title: params.title,
+                    repo_path: params.repo_path,
+                    default_model,
+                    token_budget: params.token_budget,
+                    mcp_config_path: params.mcp_config_path,
+                    skills_paths: params.skills_paths,
+                },
+            )
+            .await
+            .map_err(map_core_err)?;
+        Ok(json!({ "project": record }))
+    }
+
+    async fn rpc_project_delete(&self, params: Value) -> Result<Value, RpcError> {
+        let params: ProjectSlugParams = parse_params(params)?;
+        validate_project_slug(params.slug.as_str()).map_err(map_core_err)?;
+
+        // Fail closed if any active swarm still references this project (`[D62]`, ADR 0014):
+        // refuse deletion when any referencing swarm has a `Working` member or any
+        // non-coordinator worker in `Working` or `Waiting`.
+        let swarm_arcs: Vec<Arc<AsyncMutex<SwarmManager>>> =
+            self.swarms.lock().await.values().cloned().collect();
+        for swarm_arc in swarm_arcs {
+            let swarm = swarm_arc.lock().await;
+            let roster = swarm.roster();
+            if roster.project.as_ref() != Some(&params.slug) {
+                continue;
+            }
+            let active_members: Vec<&str> = roster
+                .members
+                .values()
+                .filter(|m| {
+                    m.state == MemberState::Working
+                        || (m.name != epsilon_core::COORDINATOR_NAME
+                            && m.state == MemberState::Waiting)
+                })
+                .map(|m| m.name.as_str())
+                .collect();
+            if !active_members.is_empty() {
+                return Err(map_core_err(CoreError::InvalidState(format!(
+                    "cannot delete project '{}': active swarm '{}' still references it (active members: {})",
+                    params.slug,
+                    roster.swarm_id,
+                    active_members.join(", ")
+                ))));
+            }
+        }
+
+        let project = self
+            .project_store
+            .lock()
+            .await
+            .delete(params.slug.as_str())
+            .await
+            .map_err(map_core_err)?;
+        Ok(json!({ "project": project }))
+    }
+
+    async fn rpc_swarm_list(&self, params: Value) -> Result<Value, RpcError> {
+        let params: SwarmListParams = parse_optional_params(params)?;
+        if let Some(ref slug) = params.project {
+            validate_project_slug(slug.as_str()).map_err(map_core_err)?;
+        }
         let arcs: Vec<Arc<AsyncMutex<SwarmManager>>> =
             self.swarms.lock().await.values().cloned().collect();
         let mut rosters = Vec::with_capacity(arcs.len());
         for swarm_arc in arcs {
-            rosters.push(swarm_arc.lock().await.roster().clone());
+            let roster = swarm_arc.lock().await.roster().clone();
+            if params
+                .project
+                .as_ref()
+                .is_none_or(|slug| roster.project.as_ref() == Some(slug))
+            {
+                rosters.push(roster);
+            }
         }
         Ok(json!({ "swarms": rosters }))
     }
@@ -2109,6 +2348,18 @@ impl DaemonState {
             "roster": swarm.roster(),
             "last_board_seq": swarm.last_board_seq(),
             "shared_cached_content": swarm.shared_cached_content(),
+        }))
+    }
+
+    async fn rpc_swarm_tree(&self, params: Value) -> Result<Value, RpcError> {
+        let params: SwarmIdParams = parse_params(params)?;
+        validate_id_slug("swarm_id", params.swarm_id.as_str())?;
+        let swarm_arc = self.get_swarm(&params.swarm_id).await?;
+        let swarm = swarm_arc.lock().await;
+        let tree = swarm.build_tree();
+        Ok(json!({
+            "swarm_id": params.swarm_id,
+            "tree": tree,
         }))
     }
 
@@ -2212,6 +2463,7 @@ impl DaemonState {
         drop(wakeup_guards);
 
         self.flush_swarm_events(&params.swarm_id).await;
+        self.notify_swarm_activity(&params.swarm_id).await;
         self.sync_swarm_stall_status(&params.swarm_id).await;
         Ok(json!({ "members": spawned }))
     }
@@ -2385,6 +2637,17 @@ impl DaemonState {
             .requester
             .unwrap_or_else(|| epsilon_core::COORDINATOR_NAME.to_owned());
         let force = params.force.unwrap_or(false);
+        if params.recursive.unwrap_or(false) {
+            return self
+                .rpc_swarm_kill_recursive(
+                    &params.swarm_id,
+                    &swarm_arc,
+                    &requester,
+                    &params.member,
+                    force,
+                )
+                .await;
+        }
 
         // 1. Validate member existence, non-coordinator, non-killed, and helper ownership BEFORE
         //    disturbing any running turn or workspace.
@@ -2582,8 +2845,575 @@ impl DaemonState {
         }
 
         self.flush_swarm_events(&params.swarm_id).await;
+        self.notify_swarm_activity(&params.swarm_id).await;
         self.sync_swarm_stall_status(&params.swarm_id).await;
         Ok(json!({ "member": killed }))
+    }
+
+    fn collect_live_subtree_targets(
+        swarm: &SwarmManager,
+        root_member: &str,
+        backend_name: &str,
+    ) -> Result<Vec<(String, SessionId, Option<WorkspaceHandle>)>, RpcError> {
+        let postorder = swarm.subtree_postorder(root_member).map_err(map_core_err)?;
+        let mut out = Vec::with_capacity(postorder.len());
+        for name in postorder {
+            if name == epsilon_core::COORDINATOR_NAME {
+                return Err(map_core_err(CoreError::InvalidState(
+                    "cannot kill the swarm coordinator".to_owned(),
+                )));
+            }
+            if let Some(m) = swarm.member(&name)
+                && m.state != MemberState::Killed
+            {
+                let handle = if m.workspace_mode != WorkspaceMode::Inherit {
+                    Some(swarm.workspace_handle(&name).cloned().unwrap_or_else(|| {
+                        WorkspaceHandle {
+                            name: name.clone(),
+                            path: m.workspace_path.clone(),
+                            branch: m.branch.clone(),
+                            mode: m.workspace_mode,
+                            backend: backend_name.to_owned(),
+                        }
+                    }))
+                } else {
+                    None
+                };
+                out.push((name, m.session_id.clone(), handle));
+            }
+        }
+        Ok(out)
+    }
+
+    fn prepare_rollback_paused_records(
+        paused_records: &BTreeMap<SessionId, (String, Arc<SessionRecord>)>,
+        is_draining: bool,
+    ) -> Vec<Arc<SessionRecord>> {
+        let mut to_resume = Vec::new();
+        for (_name, record) in paused_records.values() {
+            let mut dispatch = record
+                .dispatch
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            dispatch.terminating = false;
+            if !dispatch.running && !dispatch.inbox.is_empty() && !dispatch.killed && !is_draining {
+                dispatch.begin_driver();
+                to_resume.push(Arc::clone(record));
+            }
+        }
+        to_resume
+    }
+
+    async fn rpc_swarm_kill_recursive(
+        self: &Arc<Self>,
+        swarm_id: &SwarmId,
+        swarm_arc: &Arc<AsyncMutex<SwarmManager>>,
+        requester: &str,
+        root_member: &str,
+        force: bool,
+    ) -> Result<Value, RpcError> {
+        const MAX_CONVERGENCE_ITERS: usize = 16;
+
+        // 1. Validate requester, root target, ownership, and resolve live post-order targets
+        //    BEFORE pausing or cancelling any running turns or touching any worktree.
+        let mut targets: Vec<(String, SessionId, Option<WorkspaceHandle>)> = {
+            let swarm = swarm_arc.lock().await;
+            if root_member == epsilon_core::COORDINATOR_NAME {
+                return Err(map_core_err(CoreError::InvalidState(
+                    "cannot kill the swarm coordinator".to_owned(),
+                )));
+            }
+            let req_member = swarm.member(requester).ok_or_else(|| {
+                map_core_err(CoreError::NotFound(format!("swarm member '{requester}'")))
+            })?;
+            if req_member.state == MemberState::Killed {
+                return Err(map_core_err(CoreError::InvalidState(format!(
+                    "killed member '{requester}' cannot kill other workers"
+                ))));
+            }
+            let target_member = swarm.member(root_member).ok_or_else(|| {
+                map_core_err(CoreError::NotFound(format!("swarm member '{root_member}'")))
+            })?;
+            if target_member.state == MemberState::Killed {
+                return Err(map_core_err(CoreError::InvalidState(format!(
+                    "swarm member '{root_member}' is already killed"
+                ))));
+            }
+            if requester != epsilon_core::COORDINATOR_NAME
+                && !swarm.is_strict_ancestor(requester, root_member)
+            {
+                return Err(map_core_err(CoreError::InvalidState(format!(
+                    "worker '{requester}' may only kill subtrees it owns (not '{root_member}')"
+                ))));
+            }
+            Self::collect_live_subtree_targets(&swarm, root_member, self.workspace.name())?
+        };
+
+        // Track every loaded session paused (`dispatch.terminating = true`) across convergence
+        // iterations so any error exit cleanly restores dispatch state and resumes drivers.
+        let mut paused_records: BTreeMap<SessionId, (String, Arc<SessionRecord>)> = BTreeMap::new();
+
+        // Bounded convergence loop over Steps 2-4: if any live descendant is spawned or any
+        // target session is loaded between Step 1 and Step 4, drop locks, adopt the updated
+        // live subtree, and re-run dirty checks, cancellation, sorted `agent` locking, and
+        // background task teardown until the entire subtree is frozen and converged.
+        let mut converged: Option<Vec<epsilon_proto::SwarmMember>> = None;
+
+        for _iter in 0..MAX_CONVERGENCE_ITERS {
+            // 2. Fast-fail atomic PR-09 dirty check across EVERY target before cancelling new turns.
+            if !force {
+                for (name, _sid, handle_opt) in &targets {
+                    if let Some(handle) = handle_opt {
+                        let dirty = match self.workspace.is_dirty(handle).await {
+                            Ok(d) => d,
+                            Err(err) => {
+                                let to_resume = Self::prepare_rollback_paused_records(
+                                    &paused_records,
+                                    self.is_draining(),
+                                );
+                                for record in to_resume {
+                                    self.spawn_session_driver(record);
+                                }
+                                return Err(map_core_err(err));
+                            }
+                        };
+                        if dirty.has_uncommitted_work() {
+                            let to_resume = Self::prepare_rollback_paused_records(
+                                &paused_records,
+                                self.is_draining(),
+                            );
+                            for record in to_resume {
+                                self.spawn_session_driver(record);
+                            }
+                            return Err(map_core_err(CoreError::DirtyWorkspace {
+                                path: handle.path.clone(),
+                                reason: format!(
+                                    "subtree member '{name}' has {} uncommitted file(s), {} unmerged commit(s)",
+                                    dirty.uncommitted_files.len(),
+                                    dirty.unmerged_commits
+                                ),
+                            }));
+                        }
+                    }
+                }
+            }
+
+            // 3. Stop ALL target sessions cleanly and kill ALL their running background tasks BEFORE
+            //    removing ANY worktree. Acquire `record.agent` locks in sorted `SessionId` order to
+            //    prevent any lock-order inversion.
+            let mut loaded_records: BTreeMap<SessionId, (String, Arc<SessionRecord>)> =
+                BTreeMap::new();
+            {
+                let sessions = self.sessions.lock().await;
+                for (name, sid, _) in &targets {
+                    if let Some(rec) = sessions.get(sid).cloned() {
+                        loaded_records.insert(sid.clone(), (name.clone(), rec));
+                    }
+                }
+            }
+
+            for (sid, (name, record)) in &loaded_records {
+                paused_records
+                    .entry(sid.clone())
+                    .or_insert_with(|| (name.clone(), Arc::clone(record)));
+                let cancel_reason =
+                    format!("worker '{name}' killed (recursive from '{root_member}')");
+                {
+                    let mut dispatch = record
+                        .dispatch
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    dispatch.terminating = true;
+                    if dispatch.in_turn {
+                        record.control().request_cancel(Some(cancel_reason.clone()));
+                        dispatch.pending_cancel_reason = Some(cancel_reason);
+                    }
+                }
+                let _ = self.process.cancel_foreground(sid).await;
+            }
+            // Cancel foreground on any target session not currently loaded in `self.sessions`.
+            for (_name, sid, _) in &targets {
+                if !loaded_records.contains_key(sid) {
+                    let _ = self.process.cancel_foreground(sid).await;
+                }
+            }
+
+            // Acquire `agent` guards in deterministic sorted `SessionId` order (`BTreeMap` order).
+            let mut agent_guards = Vec::with_capacity(loaded_records.len());
+            for (_name, record) in loaded_records.values() {
+                agent_guards.push(record.agent.lock().await);
+            }
+
+            for (_name, sid, _) in &targets {
+                let member_tasks = self.list_all_tasks(Some(sid)).await;
+                for task in member_tasks {
+                    if task.state == TaskState::Running {
+                        let _ = self.process.kill_task(&task.id).await;
+                        if let Ok(updated) = self.process.task_status(&task.id).await {
+                            self.record_task(updated);
+                        }
+                    }
+                }
+            }
+            self.drain_notify.notify_waiters();
+
+            // 4. Acquire `swarm_arc` and verify the live subtree is 100% frozen & converged before
+            //    executing atomic `SwarmManager::kill_worker_subtree`.
+            let mut swarm = swarm_arc.lock().await;
+            let fresh_targets = match Self::collect_live_subtree_targets(
+                &swarm,
+                root_member,
+                self.workspace.name(),
+            ) {
+                Ok(list) => list,
+                Err(err) => {
+                    drop(swarm);
+                    let to_resume =
+                        Self::prepare_rollback_paused_records(&paused_records, self.is_draining());
+                    drop(agent_guards);
+                    for record in to_resume {
+                        self.spawn_session_driver(record);
+                    }
+                    return Err(err);
+                }
+            };
+
+            let target_sids: BTreeSet<&SessionId> = targets.iter().map(|(_, sid, _)| sid).collect();
+            let missing_descendant = fresh_targets
+                .iter()
+                .any(|(_, sid, _)| !target_sids.contains(sid));
+            let newly_loaded_unlocked = {
+                let sessions = self.sessions.lock().await;
+                fresh_targets.iter().any(|(_, sid, _)| {
+                    sessions.contains_key(sid) && !loaded_records.contains_key(sid)
+                })
+            };
+
+            if missing_descendant || newly_loaded_unlocked {
+                drop(swarm);
+                drop(agent_guards);
+                targets = fresh_targets;
+                continue;
+            }
+
+            let kill_result = swarm
+                .kill_worker_subtree(requester, root_member, force)
+                .await;
+            drop(swarm);
+
+            match kill_result {
+                Ok(list) => {
+                    // 5. Permanently mark all killed sessions dead and drain their inboxes/waiters
+                    //    while still holding `agent_guards`.
+                    for member in &list {
+                        self.mark_session_killed(&member.session_id);
+                        let record_opt = loaded_records
+                            .get(&member.session_id)
+                            .map(|(_, rec)| Arc::clone(rec));
+                        let record_opt = match record_opt {
+                            Some(rec) => Some(rec),
+                            None => self.sessions.lock().await.get(&member.session_id).cloned(),
+                        };
+                        if let Some(record) = record_opt {
+                            let name = &member.name;
+                            let cancel_reason = format!("worker '{name}' killed");
+                            let (drained_inbox, drained_waiters) = {
+                                let mut dispatch = record
+                                    .dispatch
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                dispatch.killed = true;
+                                dispatch.terminating = false;
+                                (
+                                    std::mem::take(&mut dispatch.inbox),
+                                    std::mem::take(&mut dispatch.control_waiters),
+                                )
+                            };
+                            for item in drained_inbox {
+                                fail_pending_work(
+                                    item,
+                                    CoreError::InvalidState(cancel_reason.clone()),
+                                );
+                            }
+                            for tx in drained_waiters {
+                                let _ =
+                                    tx.send(Err(CoreError::InvalidState(cancel_reason.clone())));
+                            }
+                        }
+                    }
+
+                    // Safety net: ensure any record paused in an earlier iteration that was not
+                    // killed by `kill_worker_subtree` does not remain stuck in `terminating`.
+                    let killed_sids: BTreeSet<&SessionId> =
+                        list.iter().map(|m| &m.session_id).collect();
+                    let leftover: BTreeMap<SessionId, (String, Arc<SessionRecord>)> =
+                        paused_records
+                            .iter()
+                            .filter(|(sid, _)| !killed_sids.contains(sid))
+                            .map(|(sid, v)| (sid.clone(), v.clone()))
+                            .collect();
+                    let leftover_to_resume = if leftover.is_empty() {
+                        Vec::new()
+                    } else {
+                        Self::prepare_rollback_paused_records(&leftover, self.is_draining())
+                    };
+                    drop(agent_guards);
+                    for record in leftover_to_resume {
+                        self.spawn_session_driver(record);
+                    }
+                    converged = Some(list);
+                    break;
+                }
+                Err(err) => {
+                    let to_resume =
+                        Self::prepare_rollback_paused_records(&paused_records, self.is_draining());
+                    drop(agent_guards);
+                    for record in to_resume {
+                        self.spawn_session_driver(record);
+                    }
+                    return Err(map_core_err(err));
+                }
+            }
+        }
+
+        let Some(killed_members) = converged else {
+            let to_resume =
+                Self::prepare_rollback_paused_records(&paused_records, self.is_draining());
+            for record in to_resume {
+                self.spawn_session_driver(record);
+            }
+            return Err(map_core_err(CoreError::InvalidState(format!(
+                "recursive kill of '{root_member}' failed to converge after {MAX_CONVERGENCE_ITERS} iterations due to concurrent subtree changes"
+            ))));
+        };
+
+        // Cancel active schedules owned by any killed member.
+        {
+            let mut sched = self.scheduler.lock().await;
+            let mut changed = false;
+            for member in &killed_members {
+                let active_ids: Vec<ScheduleId> = sched
+                    .list(Some(&member.session_id))
+                    .into_iter()
+                    .filter(|s| s.active)
+                    .map(|s| s.id)
+                    .collect();
+                for id in active_ids {
+                    let _ = sched.cancel(&id);
+                    changed = true;
+                }
+            }
+            if changed {
+                let path = self.config.scheduler_path.to_string_lossy().into_owned();
+                let _ = sched.save(self.fs.as_ref(), &path).await;
+            }
+        }
+
+        self.flush_swarm_events(swarm_id).await;
+        self.notify_swarm_activity(swarm_id).await;
+        self.sync_swarm_stall_status(swarm_id).await;
+
+        let root_killed = killed_members
+            .iter()
+            .find(|m| m.name == root_member)
+            .cloned();
+        Ok(json!({
+            "member": root_killed,
+            "killed_members": killed_members,
+        }))
+    }
+
+    async fn rpc_user_agent_init(&self, params: Value) -> Result<Value, RpcError> {
+        let params: UserAgentInitParams = parse_params(params)?;
+        let model = params
+            .model
+            .map(ModelInput::into_config)
+            .unwrap_or_else(|| self.config.default_model.clone());
+        validate_model_config_rpc(&model)?;
+        let record = self
+            .user_agent_store
+            .lock()
+            .await
+            .init_pinned(params.server_id, model)
+            .await
+            .map_err(map_core_err)?;
+        Ok(json!({ "user_agent": record }))
+    }
+
+    async fn rpc_user_agent_status(&self, params: Value) -> Result<Value, RpcError> {
+        let _: EmptyParams = parse_optional_params(params)?;
+        let record = self
+            .user_agent_store
+            .lock()
+            .await
+            .status()
+            .await
+            .map_err(map_core_err)?;
+        Ok(json!({
+            "initialized": record.is_some(),
+            "user_agent": record,
+        }))
+    }
+
+    async fn rpc_user_agent_migrate(self: &Arc<Self>, params: Value) -> Result<Value, RpcError> {
+        let params: UserAgentMigrateParams = parse_params(params)?;
+
+        // Hold `session_load_lock` across checking `self.sessions` and migrating `user_agent_store`
+        // so a concurrent `ensure_user_agent_session_loaded` can never load a stale pre-migration
+        // epoch system prompt. Lock hierarchy: `session_load_lock` -> `record.agent` -> `user_agent_store`.
+        let _load_guard = self.session_load_lock.lock().await;
+
+        // Check if the User Agent session is currently loaded so we can serialize with any active
+        // turn and refresh its system instruction atomically on migration.
+        let current_sid = self
+            .user_agent_store
+            .lock()
+            .await
+            .status()
+            .await
+            .map_err(map_core_err)?
+            .map(|r| r.session_id);
+
+        let existing_record = match current_sid {
+            Some(ref sid) => self.sessions.lock().await.get(sid).cloned(),
+            None => None,
+        };
+
+        let mut agent_guard = if let Some(ref rec) = existing_record {
+            Some(rec.agent.lock().await)
+        } else {
+            None
+        };
+
+        let (updated, session_path) = {
+            let store = self.user_agent_store.lock().await;
+            let rec = store
+                .migrate_home(params.expected_epoch, params.server_id)
+                .await
+                .map_err(map_core_err)?;
+            (rec, store.session_path())
+        };
+
+        if let (Some(rec), Some(agent)) = (existing_record.as_ref(), agent_guard.as_mut()) {
+            let mut loop_cfg = AgentLoopConfig::new(
+                &session_path,
+                &updated.home_dir,
+                self.config.logs_dir.to_string_lossy().as_ref(),
+                self.config.socket_path.to_string_lossy().as_ref(),
+            );
+            loop_cfg.agent_name = "user-agent".to_owned();
+            loop_cfg.swarm_id = None;
+            loop_cfg.system_instruction = Some(build_user_agent_system_prompt(&updated));
+            let mut reloaded = AgentLoop::load(self.agent_deps(), loop_cfg)
+                .await
+                .map_err(map_core_err)?;
+            reloaded.set_event_sink(Some(rec.event_tx.clone()));
+            {
+                let _dispatch = rec
+                    .dispatch
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                rec.set_control(reloaded.control_handle());
+            }
+            **agent = reloaded;
+        }
+        drop(agent_guard);
+
+        Ok(json!({ "user_agent": updated }))
+    }
+
+    async fn rpc_user_agent_prompt(self: &Arc<Self>, params: Value) -> Result<Value, RpcError> {
+        let params: UserAgentPromptParams = parse_params(params)?;
+        if params.prompt.trim().is_empty() {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                "user_agent.prompt 'prompt' must not be empty",
+            ));
+        }
+
+        let (ua_record, session_path) = {
+            let store = self.user_agent_store.lock().await;
+            let rec = match params.expected_epoch {
+                Some(expected) => store.assert_epoch(expected).await.map_err(map_core_err)?,
+                None => store.require_record().await.map_err(map_core_err)?,
+            };
+            (rec, store.session_path())
+        };
+
+        let record = self
+            .ensure_user_agent_session_loaded(&ua_record, &session_path)
+            .await
+            .map_err(map_core_err)?;
+
+        // Re-verify epoch fence immediately before enqueuing if caller supplied one.
+        if let Some(expected) = params.expected_epoch {
+            self.user_agent_store
+                .lock()
+                .await
+                .assert_epoch(expected)
+                .await
+                .map_err(map_core_err)?;
+        }
+
+        let mode = params.mode.unwrap_or(PromptMode::Normal);
+        let wait = params.wait.unwrap_or(true);
+        let (done_tx, done_rx) = if wait {
+            let (tx, rx) = oneshot::channel();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+
+        let was_running = self.enqueue_session_work(
+            Arc::clone(&record),
+            PendingSessionWork::Prompt {
+                text: params.prompt,
+                mode,
+                expected_epoch: params.expected_epoch,
+                done_tx,
+            },
+            mode == PromptMode::Steer,
+        );
+
+        if let Some(rx) = done_rx {
+            let summary = rx
+                .await
+                .map_err(|_| {
+                    RpcError::new(
+                        RpcError::INTERNAL_ERROR,
+                        "user-agent turn runner dropped before completing",
+                    )
+                })?
+                .map_err(map_core_err)?;
+            let reply = {
+                let agent = record.agent.lock().await;
+                extract_last_assistant_text(agent.tree())
+            };
+            return Ok(json!({
+                "session_id": ua_record.session_id,
+                "epoch": ua_record.epoch,
+                "accepted": true,
+                "mode": mode,
+                "was_running": was_running,
+                "reply": reply,
+                "summary": {
+                    "model_turns": summary.model_turns,
+                    "tool_calls_executed": summary.tool_calls_executed,
+                    "tool_calls_skipped": summary.tool_calls_skipped,
+                    "cancelled": summary.cancelled,
+                    "total_usage": summary.total_usage,
+                    "final_state": summary.final_state,
+                }
+            }));
+        }
+
+        Ok(json!({
+            "session_id": ua_record.session_id,
+            "epoch": ua_record.epoch,
+            "accepted": true,
+            "mode": mode,
+            "was_running": was_running,
+        }))
     }
 
     async fn rpc_board_post(self: &Arc<Self>, params: Value) -> Result<Value, RpcError> {
@@ -2634,6 +3464,7 @@ impl DaemonState {
         drop(wakeup_guards);
 
         self.flush_swarm_events(&params.swarm_id).await;
+        self.notify_swarm_activity(&params.swarm_id).await;
         self.sync_swarm_stall_status(&params.swarm_id).await;
         Ok(json!({
             "message": message,
@@ -3321,7 +4152,78 @@ impl DaemonState {
             }
         }
 
+        // Check persisted User Agent session under `<home>/user-agent/session.jsonl`.
+        let ua_match = {
+            let store = self.user_agent_store.lock().await;
+            match store.status().await? {
+                Some(rec) if &rec.session_id == session_id => Some((rec, store.session_path())),
+                _ => None,
+            }
+        };
+        if let Some((ua_rec, sess_path)) = ua_match {
+            return self
+                .load_user_agent_session_unlocked(&ua_rec, &sess_path)
+                .await;
+        }
+
         Err(CoreError::NotFound(format!("session '{session_id}'")))
+    }
+
+    async fn ensure_user_agent_session_loaded(
+        self: &Arc<Self>,
+        ua_record: &UserAgentRecord,
+        _session_path: &str,
+    ) -> CoreResult<Arc<SessionRecord>> {
+        if let Some(record) = self
+            .sessions
+            .lock()
+            .await
+            .get(&ua_record.session_id)
+            .cloned()
+        {
+            return Ok(record);
+        }
+        let _load_guard = self.session_load_lock.lock().await;
+        if let Some(record) = self
+            .sessions
+            .lock()
+            .await
+            .get(&ua_record.session_id)
+            .cloned()
+        {
+            return Ok(record);
+        }
+        // Re-read the latest persisted `UserAgentRecord` under `session_load_lock` so a concurrent
+        // `user_agent.migrate` cannot leave us loading a stale pre-migration epoch system prompt.
+        let (fresh_ua, fresh_session_path) = {
+            let store = self.user_agent_store.lock().await;
+            let rec = store.require_record().await?;
+            (rec, store.session_path())
+        };
+        self.load_user_agent_session_unlocked(&fresh_ua, &fresh_session_path)
+            .await
+    }
+
+    async fn load_user_agent_session_unlocked(
+        self: &Arc<Self>,
+        ua_record: &UserAgentRecord,
+        session_path: &str,
+    ) -> CoreResult<Arc<SessionRecord>> {
+        let mut loop_cfg = AgentLoopConfig::new(
+            session_path,
+            &ua_record.home_dir,
+            self.config.logs_dir.to_string_lossy().as_ref(),
+            self.config.socket_path.to_string_lossy().as_ref(),
+        );
+        loop_cfg.agent_name = "user-agent".to_owned();
+        loop_cfg.swarm_id = None;
+        loop_cfg.system_instruction = Some(build_user_agent_system_prompt(ua_record));
+        let agent = AgentLoop::load(self.agent_deps(), loop_cfg).await?;
+        let sid = agent.session_id().clone();
+        if let Some(existing) = self.sessions.lock().await.get(&sid).cloned() {
+            return Ok(existing);
+        }
+        Ok(self.register_agent_loop(agent).await)
     }
 
     async fn load_solo_session_from_disk_unlocked(
@@ -3570,11 +4472,17 @@ impl DaemonState {
                 let mut work_items = Vec::new();
                 for item in &dispatch.inbox {
                     match item {
-                        PendingSessionWork::Prompt { text, mode, .. } => {
+                        PendingSessionWork::Prompt {
+                            text,
+                            mode,
+                            expected_epoch,
+                            ..
+                        } => {
                             prompts.push(text.clone());
                             work_items.push(DrainReviveWork::Prompt {
                                 text: text.clone(),
                                 mode: *mode,
+                                expected_epoch: *expected_epoch,
                             });
                         }
                         PendingSessionWork::Notice { notice, .. } => {
@@ -3814,10 +4722,15 @@ impl DaemonState {
             if !entry.pending_work.is_empty() {
                 for item in entry.pending_work {
                     let (work, urgent) = match item {
-                        DrainReviveWork::Prompt { text, mode } => (
+                        DrainReviveWork::Prompt {
+                            text,
+                            mode,
+                            expected_epoch,
+                        } => (
                             PendingSessionWork::Prompt {
                                 text,
                                 mode,
+                                expected_epoch,
                                 done_tx: None,
                             },
                             mode == PromptMode::Steer,
@@ -3869,6 +4782,7 @@ impl DaemonState {
                         PendingSessionWork::Prompt {
                             text,
                             mode: PromptMode::FollowUp,
+                            expected_epoch: None,
                             done_tx: None,
                         },
                         false,
@@ -3972,9 +4886,10 @@ impl DaemonState {
                     PendingSessionWork::Prompt {
                         text,
                         mode: PromptMode::Steer,
+                        expected_epoch,
                         done_tx,
                     } => {
-                        if !draining && dispatch.in_turn {
+                        if !draining && dispatch.in_turn && expected_epoch.is_none() {
                             record.control().enqueue_steer(text);
                             if let Some(tx) = done_tx {
                                 dispatch.control_waiters.push(tx);
@@ -3983,6 +4898,7 @@ impl DaemonState {
                             dispatch.inbox.push_front(PendingSessionWork::Prompt {
                                 text,
                                 mode: PromptMode::Steer,
+                                expected_epoch,
                                 done_tx,
                             });
                         }
@@ -3990,6 +4906,7 @@ impl DaemonState {
                     PendingSessionWork::Prompt {
                         text,
                         mode,
+                        expected_epoch,
                         done_tx,
                     } => {
                         // Queue non-urgent prompts (`Normal` / `FollowUp`) onto `dispatch.inbox` so
@@ -3998,6 +4915,7 @@ impl DaemonState {
                         dispatch.inbox.push_back(PendingSessionWork::Prompt {
                             text,
                             mode,
+                            expected_epoch,
                             done_tx,
                         });
                     }
@@ -4161,101 +5079,165 @@ impl DaemonState {
                 dispatch.in_turn = true;
             }
 
-            let (mut result, done_tx) = match next_work {
-                PendingSessionWork::Prompt {
-                    text,
-                    mode,
-                    done_tx,
-                } => (agent.submit_prompt(text, mode).await, done_tx),
-                PendingSessionWork::Notice { notice, done_tx } => {
-                    let res = match agent
-                        .deliver_system_notice(
-                            notice.kind,
-                            notice.source,
-                            notice.body,
-                            notice.metadata,
-                        )
-                        .await
-                    {
-                        Ok(_) => agent.run_pending().await,
-                        Err(err) => Err(err),
-                    };
-                    (res, done_tx)
-                }
-                PendingSessionWork::SwarmMention {
-                    swarm_id,
-                    from,
-                    board_seq,
-                    unread_messages,
-                } => {
-                    let notice = build_swarm_mention_notice(
-                        &swarm_id,
-                        &from,
-                        board_seq,
-                        &unread_messages,
-                        unread_messages.len().max(1),
-                    );
-                    let res = match agent
-                        .deliver_system_notice(
-                            notice.kind,
-                            notice.source,
-                            notice.body,
-                            notice.metadata,
-                        )
-                        .await
-                    {
-                        Ok(_) => agent.run_pending().await,
-                        Err(err) => Err(err),
-                    };
-                    (res, None)
-                }
-                PendingSessionWork::TaskCompleted(task) => {
-                    let res = match agent.deliver_task_completed(&task).await {
-                        Ok(_) => agent.run_pending().await,
-                        Err(err) => Err(err),
-                    };
-                    (res, None)
-                }
-                PendingSessionWork::TaskCompletedBatch(tasks) => {
-                    for task in &tasks {
-                        let _ = record
-                            .event_tx
-                            .unbounded_send(DaemonEvent::TaskExited { task: task.clone() });
-                    }
-                    let notice = build_task_completed_batch_notice(&tasks);
-                    let res = match agent
-                        .deliver_system_notice(
-                            notice.kind,
-                            notice.source,
-                            notice.body,
-                            notice.metadata,
-                        )
-                        .await
-                    {
-                        Ok(_) => agent.run_pending().await,
-                        Err(err) => Err(err),
-                    };
-                    (res, None)
-                }
-                PendingSessionWork::RunExistingHead => (agent.run_pending().await, None),
-                PendingSessionWork::ConsumeCancel => {
-                    let reason = record
-                        .dispatch
+            let was_run_existing_head = matches!(next_work, PendingSessionWork::RunExistingHead);
+            let preflight = if matches!(next_work, PendingSessionWork::ConsumeCancel) {
+                Ok(())
+            } else {
+                // Re-verify monotonic User Agent epoch fence AFTER acquiring `record.agent` and
+                // BEFORE executing the prompt so a concurrent `user_agent.migrate` fails closed
+                // without mutating `session.jsonl`.
+                let epoch_res = match &next_work {
+                    PendingSessionWork::Prompt {
+                        expected_epoch: Some(expected),
+                        ..
+                    } => self
+                        .user_agent_store
                         .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .pending_cancel_reason
-                        .take();
-                    let _ = agent.cancel(reason).await;
-                    (
-                        Ok(TurnRunSummary {
-                            cancelled: true,
-                            final_state: agent.state(),
-                            ..TurnRunSummary::default()
-                        }),
-                        None,
-                    )
+                        .await
+                        .assert_epoch(*expected)
+                        .await
+                        .map(|_| ()),
+                    _ => Ok(()),
+                };
+                match epoch_res {
+                    Ok(()) => self.check_session_project_budget(&record).await.map(|_| ()),
+                    Err(err) => Err(err),
                 }
             };
+
+            let mut budget_blocked_control = preflight.is_err() && was_run_existing_head;
+
+            if preflight.is_ok()
+                && !matches!(next_work, PendingSessionWork::ConsumeCancel)
+                && let (Some(swarm_id), Some(member_name)) = (&record.swarm_id, &record.agent_name)
+                && let Some(swarm_arc) = self.swarms.lock().await.get(swarm_id).cloned()
+            {
+                let mut swarm = swarm_arc.lock().await;
+                if swarm.member(member_name).is_some_and(|m| {
+                    m.state != MemberState::Working && m.state != MemberState::Killed
+                }) {
+                    let _ = swarm
+                        .set_member_state(member_name, MemberState::Working)
+                        .await;
+                }
+            }
+
+            let (mut result, done_tx) = match preflight {
+                Err(preflight_err) => {
+                    let done_tx = match next_work {
+                        PendingSessionWork::Prompt { done_tx, .. }
+                        | PendingSessionWork::Notice { done_tx, .. } => done_tx,
+                        _ => None,
+                    };
+                    (Err(preflight_err), done_tx)
+                }
+                Ok(()) => match next_work {
+                    PendingSessionWork::Prompt {
+                        text,
+                        mode,
+                        expected_epoch: _,
+                        done_tx,
+                    } => (agent.submit_prompt(text, mode).await, done_tx),
+                    PendingSessionWork::Notice { notice, done_tx } => {
+                        let res = match agent
+                            .deliver_system_notice(
+                                notice.kind,
+                                notice.source,
+                                notice.body,
+                                notice.metadata,
+                            )
+                            .await
+                        {
+                            Ok(_) => agent.run_pending().await,
+                            Err(err) => Err(err),
+                        };
+                        (res, done_tx)
+                    }
+                    PendingSessionWork::SwarmMention {
+                        swarm_id,
+                        from,
+                        board_seq,
+                        unread_messages,
+                    } => {
+                        let notice = build_swarm_mention_notice(
+                            &swarm_id,
+                            &from,
+                            board_seq,
+                            &unread_messages,
+                            unread_messages.len().max(1),
+                        );
+                        let res = match agent
+                            .deliver_system_notice(
+                                notice.kind,
+                                notice.source,
+                                notice.body,
+                                notice.metadata,
+                            )
+                            .await
+                        {
+                            Ok(_) => agent.run_pending().await,
+                            Err(err) => Err(err),
+                        };
+                        (res, None)
+                    }
+                    PendingSessionWork::TaskCompleted(task) => {
+                        let res = match agent.deliver_task_completed(&task).await {
+                            Ok(_) => agent.run_pending().await,
+                            Err(err) => Err(err),
+                        };
+                        (res, None)
+                    }
+                    PendingSessionWork::TaskCompletedBatch(tasks) => {
+                        for task in &tasks {
+                            let _ = record
+                                .event_tx
+                                .unbounded_send(DaemonEvent::TaskExited { task: task.clone() });
+                        }
+                        let notice = build_task_completed_batch_notice(&tasks);
+                        let res = match agent
+                            .deliver_system_notice(
+                                notice.kind,
+                                notice.source,
+                                notice.body,
+                                notice.metadata,
+                            )
+                            .await
+                        {
+                            Ok(_) => agent.run_pending().await,
+                            Err(err) => Err(err),
+                        };
+                        (res, None)
+                    }
+                    PendingSessionWork::RunExistingHead => (agent.run_pending().await, None),
+                    PendingSessionWork::ConsumeCancel => {
+                        let reason = record
+                            .dispatch
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .pending_cancel_reason
+                            .take();
+                        let _ = agent.cancel(reason).await;
+                        (
+                            Ok(TurnRunSummary {
+                                cancelled: true,
+                                final_state: agent.state(),
+                                ..TurnRunSummary::default()
+                            }),
+                            None,
+                        )
+                    }
+                },
+            };
+
+            // Record turn 1's token usage IMMEDIATELY before entering the steer/follow-up drain
+            // loop so subsequent `check_session_project_budget` checks observe turn 1's spend AND
+            // turn 1's usage is never lost if a follow-up hits the budget cap or errors (`[D62]`).
+            if let Ok(ref summary) = result
+                && summary.total_usage != TokenUsage::default()
+            {
+                self.record_session_project_usage(&record, summary.total_usage)
+                    .await;
+            }
 
             // Before setting `in_turn = false` and releasing `agent`, drain any steer/follow-up
             // or unconsumed cancel that arrived right as `agent` finished its turn!
@@ -4276,8 +5258,23 @@ impl DaemonState {
                     continue;
                 }
                 if ctrl.has_pending_steer() || ctrl.has_pending_follow_up() {
+                    if let Err(budget_err) = self.check_session_project_budget(&record).await {
+                        budget_blocked_control = true;
+                        result = Err(budget_err);
+                        let mut dispatch = record
+                            .dispatch
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        dispatch.in_turn = false;
+                        dispatch.pending_cancel_reason = None;
+                        break;
+                    }
                     match agent.run_pending().await {
                         Ok(extra) => {
+                            if extra.total_usage != TokenUsage::default() {
+                                self.record_session_project_usage(&record, extra.total_usage)
+                                    .await;
+                            }
                             if let Ok(ref mut summary) = result {
                                 merge_turn_summaries(summary, extra);
                             } else {
@@ -4390,8 +5387,8 @@ impl DaemonState {
                 let waiters = std::mem::take(&mut dispatch.control_waiters);
                 let ctrl = record.control();
                 let has_more_work = !dispatch.inbox.is_empty()
-                    || ctrl.has_pending_steer()
-                    || ctrl.has_pending_follow_up()
+                    || (!budget_blocked_control
+                        && (ctrl.has_pending_steer() || ctrl.has_pending_follow_up()))
                     || ctrl.is_cancel_requested();
                 let exiting =
                     dispatch.terminating || dispatch.killed || self.is_draining() || !has_more_work;
@@ -4480,6 +5477,7 @@ impl DaemonState {
                 }
                 drop(guards);
                 self.flush_swarm_events(swarm_id).await;
+                self.notify_swarm_activity(swarm_id).await;
                 self.sync_swarm_stall_status(swarm_id).await;
             }
             Err(err) => {
@@ -4525,36 +5523,91 @@ impl DaemonState {
                 };
                 if transitioned {
                     self.flush_swarm_events(swarm_id).await;
+                    if member_name != epsilon_core::COORDINATOR_NAME {
+                        self.notify_swarm_activity(swarm_id).await;
+                    }
                     self.sync_swarm_stall_status(swarm_id).await;
                 }
             }
         }
     }
 
+    async fn notify_swarm_activity(&self, swarm_id: &SwarmId) {
+        self.scheduler.lock().await.notify_swarm_activity(swarm_id);
+    }
+
     async fn sync_swarm_stall_status(&self, swarm_id: &SwarmId) {
         let Some(swarm_arc) = self.swarms.lock().await.get(swarm_id).cloned() else {
             return;
         };
-        let (all_waiting, has_open_work) = {
+        let (all_waiting, has_active_workers) = {
             let swarm = swarm_arc.lock().await;
-            let mut active = false;
+            let mut has_active_workers = false;
             let mut all_wait = true;
-            for member in swarm.roster().members.values() {
+            for (name, member) in &swarm.roster().members {
                 if member.state == MemberState::Killed {
                     continue;
                 }
-                active = true;
+                if name != epsilon_core::COORDINATOR_NAME
+                    && matches!(member.state, MemberState::Working | MemberState::Waiting)
+                {
+                    has_active_workers = true;
+                }
                 if member.state != MemberState::Waiting {
                     all_wait = false;
-                    break;
                 }
             }
-            (active && all_wait, true)
+            (has_active_workers && all_wait, has_active_workers)
         };
         self.scheduler
             .lock()
             .await
-            .report_swarm_waiting(swarm_id, all_waiting, has_open_work);
+            .report_swarm_waiting(swarm_id, all_waiting, has_active_workers);
+    }
+
+    async fn swarm_project_slug(&self, swarm_id: &SwarmId) -> Option<ProjectSlug> {
+        let swarm_arc = self.swarms.lock().await.get(swarm_id).cloned()?;
+        let swarm = swarm_arc.lock().await;
+        swarm.roster().project.clone()
+    }
+
+    async fn check_session_project_budget(
+        &self,
+        record: &SessionRecord,
+    ) -> CoreResult<Option<ProjectSlug>> {
+        let Some(ref swarm_id) = record.swarm_id else {
+            return Ok(None);
+        };
+        let Some(project_slug) = self.swarm_project_slug(swarm_id).await else {
+            return Ok(None);
+        };
+        self.project_store
+            .lock()
+            .await
+            .check_budget(project_slug.as_str())
+            .await?;
+        Ok(Some(project_slug))
+    }
+
+    async fn record_session_project_usage(&self, record: &SessionRecord, usage: TokenUsage) {
+        let Some(ref swarm_id) = record.swarm_id else {
+            return;
+        };
+        let Some(project_slug) = self.swarm_project_slug(swarm_id).await else {
+            return;
+        };
+        if let Err(err) = self
+            .project_store
+            .lock()
+            .await
+            .record_usage(project_slug.as_str(), usage)
+            .await
+        {
+            warn!(
+                "failed to record token usage for project '{}' (swarm '{}'): {err}",
+                project_slug, swarm_id
+            );
+        }
     }
 
     async fn get_swarm(
@@ -5226,11 +6279,112 @@ struct ScheduleCancelParams {
     schedule_id: ScheduleId,
 }
 
+fn extract_last_assistant_text(tree: &SessionTree) -> String {
+    let Ok(branch) = tree.active_branch() else {
+        return String::new();
+    };
+    for entry in branch.iter().rev() {
+        if let EntryKind::AssistantTurn { parts, .. } = &entry.kind {
+            let mut out = String::new();
+            for part in parts {
+                if let AssistantPart::Text { text, .. } = part {
+                    out.push_str(text);
+                }
+            }
+            return out;
+        }
+    }
+    String::new()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectCreateParams {
+    slug: ProjectSlug,
+    #[serde(default)]
+    title: Option<String>,
+    repo_path: String,
+    #[serde(default)]
+    default_model: Option<ModelInput>,
+    #[serde(default)]
+    token_budget: Option<TokenBudget>,
+    #[serde(default)]
+    max_total_tokens: Option<u64>,
+    #[serde(default)]
+    max_prompt_tokens: Option<u64>,
+    #[serde(default)]
+    max_output_tokens: Option<u64>,
+    #[serde(default)]
+    mcp_config_path: Option<String>,
+    #[serde(default)]
+    skills_paths: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectSlugParams {
+    slug: ProjectSlug,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectUpdateParams {
+    slug: ProjectSlug,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    repo_path: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    default_model: Option<Option<ModelInput>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    token_budget: Option<Option<TokenBudget>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    mcp_config_path: Option<Option<String>>,
+    #[serde(default)]
+    skills_paths: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UserAgentInitParams {
+    server_id: String,
+    #[serde(default)]
+    model: Option<ModelInput>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UserAgentMigrateParams {
+    expected_epoch: u64,
+    server_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UserAgentPromptParams {
+    prompt: String,
+    #[serde(default)]
+    expected_epoch: Option<u64>,
+    #[serde(default)]
+    mode: Option<PromptMode>,
+    #[serde(default)]
+    wait: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SwarmListParams {
+    #[serde(default)]
+    project: Option<ProjectSlug>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SwarmCreateParams {
     title: String,
     base_repo_path: String,
+    #[serde(default)]
+    project: Option<ProjectSlug>,
     #[serde(default)]
     swarm_id: Option<SwarmId>,
     #[serde(default)]
@@ -5316,6 +6470,8 @@ struct SwarmKillParams {
     member: String,
     #[serde(default)]
     force: Option<bool>,
+    #[serde(default)]
+    recursive: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -5977,5 +7133,196 @@ mod tests {
         )
         .expect_err("mismatched numeric project must fail closed");
         assert_eq!(mismatched.code, RpcError::INVALID_PARAMS);
+    }
+
+    /// `[MUST-1]` Unit regression directly exercising the inner steer/follow-up drain loop:
+    /// when turn 1 exhausts the project `TokenBudget` and a follow-up arrives on `record.control()`
+    /// right before the drain loop, the drain loop MUST observe turn 1's already-recorded spend,
+    /// reject the follow-up fail-closed (`[D62]`), preserve turn 1's tokens in `project.json`,
+    /// and exit cleanly without spinning.
+    #[tokio::test]
+    async fn drain_loop_rejects_control_followup_and_preserves_turn1_budget_spend() {
+        use async_trait::async_trait;
+        use epsilon_core::{ModelEventStream, ModelRequest, ModelStreamEvent};
+        use epsilon_proto::{ProjectRecord, RpcId, RpcOutcome};
+        use futures::stream;
+        use tempfile::TempDir;
+
+        struct OneTurnModel {
+            calls: AtomicU64,
+        }
+
+        #[async_trait]
+        impl ModelClient for OneTurnModel {
+            async fn stream_turn(&self, _req: ModelRequest) -> CoreResult<ModelEventStream> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let events = vec![
+                    Ok(ModelStreamEvent::TextDelta {
+                        text: "Turn 1 exhausted budget".to_owned(),
+                        thought_signature: None,
+                    }),
+                    Ok(ModelStreamEvent::Done {
+                        finish_reason: Some("STOP".to_owned()),
+                        usage: Some(TokenUsage {
+                            prompt_tokens: 60,
+                            cached_tokens: 0,
+                            thought_tokens: 0,
+                            output_tokens: 40,
+                            total_tokens: 100,
+                        }),
+                    }),
+                ];
+                Ok(Box::pin(stream::iter(events)))
+            }
+        }
+
+        struct InjectControlOnProjectWriteFs {
+            inner: crate::os_seams::OsWorkspaceFs,
+            armed: AtomicBool,
+            injected: AtomicBool,
+            control_slot: StdMutex<Option<AgentControlHandle>>,
+        }
+
+        #[async_trait]
+        impl WorkspaceFs for InjectControlOnProjectWriteFs {
+            async fn read_bytes(&self, path: &str) -> CoreResult<Vec<u8>> {
+                self.inner.read_bytes(path).await
+            }
+            async fn read_to_string(&self, path: &str) -> CoreResult<String> {
+                self.inner.read_to_string(path).await
+            }
+            async fn write_bytes(&self, path: &str, data: &[u8]) -> CoreResult<()> {
+                self.inner.write_bytes(path, data).await?;
+                if path.ends_with("project.json")
+                    && self.armed.load(Ordering::SeqCst)
+                    && !self.injected.swap(true, Ordering::SeqCst)
+                    && let Some(ctrl) = self
+                        .control_slot
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone()
+                {
+                    ctrl.enqueue_follow_up("late control follow-up");
+                }
+                Ok(())
+            }
+            async fn append_line(&self, path: &str, line: &str) -> CoreResult<()> {
+                self.inner.append_line(path, line).await
+            }
+            async fn exists(&self, path: &str) -> CoreResult<bool> {
+                self.inner.exists(path).await
+            }
+            async fn list_dir(&self, path: &str) -> CoreResult<Vec<String>> {
+                self.inner.list_dir(path).await
+            }
+            async fn create_dir_all(&self, path: &str) -> CoreResult<()> {
+                self.inner.create_dir_all(path).await
+            }
+            async fn remove_file(&self, path: &str) -> CoreResult<()> {
+                self.inner.remove_file(path).await
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let model = Arc::new(OneTurnModel {
+            calls: AtomicU64::new(0),
+        });
+        let fs = Arc::new(InjectControlOnProjectWriteFs {
+            inner: crate::os_seams::OsWorkspaceFs::new(),
+            armed: AtomicBool::new(false),
+            injected: AtomicBool::new(false),
+            control_slot: StdMutex::new(None),
+        });
+        let cfg = DaemonConfig::for_home_dir(tmp.path())
+            .with_model(model.clone())
+            .with_fs(fs.clone());
+        let (state, _) = DaemonState::initialize(cfg).await.unwrap();
+
+        let create_proj = state
+            .handle_request(RpcRequest::new(
+                RpcId::from(1u64),
+                "project.create",
+                json!({
+                    "slug": "drain-cap",
+                    "repo_path": tmp.path().to_string_lossy(),
+                    "max_total_tokens": 100,
+                }),
+            ))
+            .await;
+        assert!(matches!(create_proj.outcome, RpcOutcome::Ok(_)));
+
+        let create_sw = state
+            .handle_request(RpcRequest::new(
+                RpcId::from(2u64),
+                "swarm.create",
+                json!({
+                    "swarm_id": "sw-drain-cap",
+                    "title": "Drain Cap Swarm",
+                    "base_repo_path": tmp.path().to_string_lossy(),
+                    "project": "drain-cap",
+                }),
+            ))
+            .await;
+        let RpcOutcome::Ok(sw_val) = create_sw.outcome else {
+            panic!("swarm.create failed");
+        };
+        let coord_sid = SessionId::from(
+            sw_val["roster"]["members"]["coordinator"]["session_id"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        );
+
+        let record = state.ensure_session_loaded(&coord_sid).await.unwrap();
+        *fs.control_slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(record.control());
+        fs.armed.store(true, Ordering::SeqCst);
+
+        // Run turn 1: spends 100/100, writes project.json -> hook enqueues control follow-up ->
+        // inner drain loop rejects follow-up fail-closed and exits cleanly.
+        let prompt_resp = state
+            .handle_request(RpcRequest::new(
+                RpcId::from(3u64),
+                "session.prompt",
+                json!({ "session_id": coord_sid, "text": "Turn 1", "wait": true }),
+            ))
+            .await;
+        match prompt_resp.outcome {
+            RpcOutcome::Err(err) => {
+                assert_eq!(err.code, error_codes::INVALID_STATE);
+                assert!(
+                    err.message.contains("total token budget exceeded"),
+                    "unexpected err: {}",
+                    err.message
+                );
+            }
+            RpcOutcome::Ok(val) => panic!("expected drain-loop budget failure, got: {val}"),
+        }
+
+        assert!(fs.injected.load(Ordering::SeqCst));
+        assert_eq!(
+            model.calls.load(Ordering::SeqCst),
+            1,
+            "control follow-up must not invoke ModelClient after turn 1 exhausted budget"
+        );
+
+        // Driver MUST have exited cleanly (not spinning on the budget-blocked control queue).
+        let dispatch = record.dispatch.lock().unwrap_or_else(|p| p.into_inner());
+        assert!(!dispatch.running);
+        assert_eq!(dispatch.active_drivers, 0);
+        drop(dispatch);
+
+        // Turn 1's spent tokens MUST remain durably recorded in `project.json` on disk.
+        let raw = std::fs::read_to_string(
+            tmp.path()
+                .join("projects")
+                .join("drain-cap")
+                .join("project.json"),
+        )
+        .expect("project.json must exist");
+        let persisted: ProjectRecord = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            persisted.token_budget.as_ref().unwrap().spent_total_tokens,
+            100
+        );
     }
 }
