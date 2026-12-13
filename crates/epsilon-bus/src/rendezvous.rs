@@ -14,8 +14,12 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::convert::Infallible;
 use std::fmt;
+use std::future::Future;
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::pin::Pin;
 use std::sync::{Arc, RwLock as StdRwLock};
+use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -34,6 +38,7 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, watch};
 use tokio::task::{JoinHandle, JoinSet};
@@ -68,10 +73,14 @@ pub const DEFAULT_MAX_PEERS_PER_SWARM: usize = 256;
 /// Default maximum number of sequenced encrypted envelopes retained in each swarm's FIFO ring.
 pub const DEFAULT_MAX_ENVELOPES_PER_SWARM: usize = 1024;
 
+/// Default maximum JSON response byte budget for `GET /v1/envelopes/{swarm_id_hash}` on
+/// [`RendezvousServer`] (2 MiB, strictly below [`DEFAULT_CLIENT_MAX_RESPONSE_BYTES`], `PR-08`).
+pub const DEFAULT_MAX_POLL_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
 /// Default maximum concurrent TCP connections served simultaneously by [`RendezvousServer`].
 pub const DEFAULT_MAX_CONCURRENT_CONNECTIONS: usize = 256;
 
-/// Default per-request header/body read timeout on [`RendezvousServer`].
+/// Default per-request header/body read and response write-progress timeout on [`RendezvousServer`].
 pub const DEFAULT_SERVER_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Default TCP/TLS connect timeout on [`RendezvousClient`].
@@ -357,6 +366,7 @@ pub struct RendezvousServerConfig {
     pub bind_addr: SocketAddr,
     pub max_body_bytes: usize,
     pub max_envelope_ciphertext_bytes: usize,
+    pub max_poll_response_bytes: usize,
     pub max_swarms: usize,
     pub max_peers_per_swarm: usize,
     pub max_envelopes_per_swarm: usize,
@@ -374,6 +384,7 @@ impl fmt::Debug for RendezvousServerConfig {
                 "max_envelope_ciphertext_bytes",
                 &self.max_envelope_ciphertext_bytes,
             )
+            .field("max_poll_response_bytes", &self.max_poll_response_bytes)
             .field("max_swarms", &self.max_swarms)
             .field("max_peers_per_swarm", &self.max_peers_per_swarm)
             .field("max_envelopes_per_swarm", &self.max_envelopes_per_swarm)
@@ -393,6 +404,7 @@ impl Default for RendezvousServerConfig {
             bind_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
             max_body_bytes: MAX_RENDEZVOUS_BODY_BYTES,
             max_envelope_ciphertext_bytes: MAX_ENVELOPE_CIPHERTEXT_BYTES,
+            max_poll_response_bytes: DEFAULT_MAX_POLL_RESPONSE_BYTES,
             max_swarms: DEFAULT_MAX_SWARMS,
             max_peers_per_swarm: DEFAULT_MAX_PEERS_PER_SWARM,
             max_envelopes_per_swarm: DEFAULT_MAX_ENVELOPES_PER_SWARM,
@@ -419,6 +431,11 @@ impl RendezvousServerConfig {
                 "invalid max_envelope_ciphertext_bytes {}: must be 1..={MAX_ENVELOPE_CIPHERTEXT_BYTES}",
                 self.max_envelope_ciphertext_bytes
             )));
+        }
+        if self.max_poll_response_bytes == 0 {
+            return Err(CoreError::InvalidEntry(
+                "invalid max_poll_response_bytes: must be at least 1".to_owned(),
+            ));
         }
         if self.max_swarms == 0 {
             return Err(CoreError::InvalidEntry(
@@ -565,7 +582,7 @@ impl RendezvousServer {
                                 let mut conn_shutdown = conn_shutdown_tx.subscribe();
                                 connections.spawn(async move {
                                     let _permit = permit;
-                                    let io = TokioIo::new(stream);
+                                    let io = TokioIo::new(WriteTimeoutStream::new(stream, request_timeout));
                                     let service = service_fn(move |req| {
                                         let req_shared = Arc::clone(&conn_shared);
                                         async move {
@@ -689,6 +706,99 @@ impl Drop for RendezvousServer {
     }
 }
 
+/// Stream wrapper enforcing a bounded write-progress timeout on every `AsyncWrite` operation
+/// (`poll_write`, `poll_write_vectored`, `poll_flush`, `poll_shutdown`) while passing reads
+/// straight through, preventing slow-reader peers from pinning connection permits indefinitely.
+struct WriteTimeoutStream<S> {
+    inner: S,
+    timeout: Duration,
+    write_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl<S> WriteTimeoutStream<S> {
+    fn new(inner: S, timeout: Duration) -> Self {
+        Self {
+            inner,
+            timeout,
+            write_sleep: None,
+        }
+    }
+
+    fn poll_write_with_timeout<T>(
+        &mut self,
+        cx: &mut Context<'_>,
+        poll_res: Poll<io::Result<T>>,
+    ) -> Poll<io::Result<T>> {
+        match poll_res {
+            Poll::Ready(res) => {
+                self.write_sleep = None;
+                Poll::Ready(res)
+            }
+            Poll::Pending => {
+                let sleep = self
+                    .write_sleep
+                    .get_or_insert_with(|| Box::pin(tokio::time::sleep(self.timeout)));
+                if sleep.as_mut().poll(cx).is_ready() {
+                    self.write_sleep = None;
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "response write timed out",
+                    )));
+                }
+                Poll::Pending
+            }
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for WriteTimeoutStream<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for WriteTimeoutStream<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let poll_res = Pin::new(&mut this.inner).poll_write(cx, buf);
+        this.poll_write_with_timeout(cx, poll_res)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let poll_res = Pin::new(&mut this.inner).poll_write_vectored(cx, bufs);
+        this.poll_write_with_timeout(cx, poll_res)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let poll_res = Pin::new(&mut this.inner).poll_flush(cx);
+        this.poll_write_with_timeout(cx, poll_res)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let poll_res = Pin::new(&mut this.inner).poll_shutdown(cx);
+        this.poll_write_with_timeout(cx, poll_res)
+    }
+}
+
 async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
     let _ = rx.wait_for(|shutting_down| *shutting_down).await;
 }
@@ -799,7 +909,7 @@ async fn handle_http_request(
             return error_json_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
         }
         return match handle_get_envelopes(swarm_id_hash, query.as_deref(), &shared) {
-            Ok(resp) => json_response(StatusCode::OK, &resp),
+            Ok(encoded) => raw_json_response(StatusCode::OK, encoded),
             Err(err) => error_json_response(err.status, &err.message),
         };
     }
@@ -1068,32 +1178,58 @@ fn handle_get_envelopes(
     swarm_id_hash: &str,
     query: Option<&str>,
     shared: &ServerSharedState,
-) -> Result<EnvelopePollResponse, HttpApiError> {
+) -> Result<Vec<u8>, HttpApiError> {
     validate_swarm_id_hash(swarm_id_hash)
         .map_err(|err| HttpApiError::bad_request(err.to_string()))?;
     let after_seq = parse_after_seq_query(query)?;
+    let max_bytes = shared.config.max_poll_response_bytes;
+
     let store = shared
         .store
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let envelopes = store
-        .swarms
-        .get(swarm_id_hash)
-        .map(|bucket| {
-            bucket
-                .envelopes
-                .iter()
-                .filter(|item| item.seq > after_seq)
-                .cloned()
-                .collect()
-        })
-        .unwrap_or_default();
-    Ok(EnvelopePollResponse { envelopes })
+
+    const PREFIX: &[u8] = br#"{"envelopes":["#;
+    const SUFFIX: &[u8] = b"]}";
+
+    let mut out = Vec::with_capacity(PREFIX.len() + SUFFIX.len());
+    out.extend_from_slice(PREFIX);
+
+    if let Some(bucket) = store.swarms.get(swarm_id_hash) {
+        let mut scratch = Vec::new();
+        for (included, item) in bucket
+            .envelopes
+            .iter()
+            .filter(|item| item.seq > after_seq)
+            .enumerate()
+        {
+            scratch.clear();
+            serde_json::to_writer(&mut scratch, item).map_err(|err| HttpApiError {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                message: format!("failed to serialize envelope response: {err}"),
+            })?;
+            // Always include at least one matching envelope to guarantee forward progress,
+            // then stop before exceeding `max_poll_response_bytes` for subsequent envelopes.
+            if included > 0 {
+                let projected_len = out
+                    .len()
+                    .saturating_add(1)
+                    .saturating_add(scratch.len())
+                    .saturating_add(SUFFIX.len());
+                if projected_len > max_bytes {
+                    break;
+                }
+                out.push(b',');
+            }
+            out.extend_from_slice(&scratch);
+        }
+    }
+
+    out.extend_from_slice(SUFFIX);
+    Ok(out)
 }
 
-fn json_response<T: Serialize>(status: StatusCode, body: &T) -> Response<Full<Bytes>> {
-    let encoded = serde_json::to_vec(body)
-        .unwrap_or_else(|_| br#"{"error":"internal serialization error"}"#.to_vec());
+fn raw_json_response(status: StatusCode, encoded: Vec<u8>) -> Response<Full<Bytes>> {
     let mut resp = Response::new(Full::new(Bytes::from(encoded)));
     *resp.status_mut() = status;
     let headers = resp.headers_mut();
@@ -1101,6 +1237,12 @@ fn json_response<T: Serialize>(status: StatusCode, body: &T) -> Response<Full<By
     headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     resp
+}
+
+fn json_response<T: Serialize>(status: StatusCode, body: &T) -> Response<Full<Bytes>> {
+    let encoded = serde_json::to_vec(body)
+        .unwrap_or_else(|_| br#"{"error":"internal serialization error"}"#.to_vec());
+    raw_json_response(status, encoded)
 }
 
 fn error_json_response(status: StatusCode, message: &str) -> Response<Full<Bytes>> {
@@ -1698,5 +1840,136 @@ mod tests {
                 "expected query '{bad}' to fail closed"
             );
         }
+    }
+
+    #[test]
+    fn default_poll_response_budget_is_strictly_below_client_limit_and_validates_nonzero() {
+        const { assert!(DEFAULT_MAX_POLL_RESPONSE_BYTES < DEFAULT_CLIENT_MAX_RESPONSE_BYTES) };
+        let mut cfg = RendezvousServerConfig::default();
+        assert_eq!(cfg.max_poll_response_bytes, DEFAULT_MAX_POLL_RESPONSE_BYTES);
+        assert!(cfg.validate().is_ok());
+
+        cfg.max_poll_response_bytes = 0;
+        assert!(cfg.validate().is_err());
+    }
+
+    struct AlwaysPendingWriter;
+
+    impl AsyncWrite for AlwaysPendingWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Pending
+        }
+
+        fn poll_write_vectored(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _bufs: &[io::IoSlice<'_>],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Pending
+        }
+
+        fn is_write_vectored(&self) -> bool {
+            true
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    struct StepStallWriter {
+        step_delay: Duration,
+        pending_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+        written: Vec<u8>,
+    }
+
+    impl StepStallWriter {
+        fn new(step_delay: Duration) -> Self {
+            Self {
+                step_delay,
+                pending_sleep: None,
+                written: Vec::new(),
+            }
+        }
+    }
+
+    impl AsyncWrite for StepStallWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let this = self.get_mut();
+            let sleep = this
+                .pending_sleep
+                .get_or_insert_with(|| Box::pin(tokio::time::sleep(this.step_delay)));
+            if sleep.as_mut().poll(cx).is_pending() {
+                return Poll::Pending;
+            }
+            this.pending_sleep = None;
+            let n = buf.len().min(4);
+            this.written.extend_from_slice(&buf[..n]);
+            Poll::Ready(Ok(n))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn write_timeout_stream_times_out_stalled_ops_and_resets_timer_on_progress() {
+        use tokio::io::AsyncWriteExt;
+
+        let timeout = Duration::from_millis(50);
+
+        // poll_write stalls -> TimedOut
+        let mut s = WriteTimeoutStream::new(AlwaysPendingWriter, timeout);
+        let err = s.write(b"hello").await.expect_err("write must time out");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(err.to_string(), "response write timed out");
+
+        // poll_write_vectored stalls -> TimedOut
+        let mut s = WriteTimeoutStream::new(AlwaysPendingWriter, timeout);
+        let bufs = [io::IoSlice::new(b"he"), io::IoSlice::new(b"llo")];
+        let err = s
+            .write_vectored(&bufs)
+            .await
+            .expect_err("vectored write must time out");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+
+        // poll_flush stalls -> TimedOut
+        let mut s = WriteTimeoutStream::new(AlwaysPendingWriter, timeout);
+        let err = s.flush().await.expect_err("flush must time out");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+
+        // poll_shutdown stalls -> TimedOut
+        let mut s = WriteTimeoutStream::new(AlwaysPendingWriter, timeout);
+        let err = s.shutdown().await.expect_err("shutdown must time out");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+
+        // Progress resets the timer: 3 chunks x 40ms = 120ms total > 90ms per-write timeout,
+        // yet all chunks complete without timing out.
+        let mut s = WriteTimeoutStream::new(
+            StepStallWriter::new(Duration::from_millis(40)),
+            Duration::from_millis(90),
+        );
+        s.write_all(b"abcdefghijkl")
+            .await
+            .expect("progress must reset write timeout");
+        s.flush().await.expect("flush");
+        assert_eq!(s.inner.written, b"abcdefghijkl");
     }
 }

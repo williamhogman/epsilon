@@ -11,9 +11,10 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use epsilon_bus::{
-    ChaCha20Poly1305Cipher, Ed25519KeyPair, EnvelopePollResponse, MAX_RENDEZVOUS_BODY_BYTES,
-    PeerAnnouncement, PeerDirectoryResponse, RendezvousClient, RendezvousClientConfig,
-    RendezvousServer, RendezvousServerConfig, SequencedRendezvousEnvelope, SwarmKey,
+    ChaCha20Poly1305Cipher, DEFAULT_CLIENT_MAX_RESPONSE_BYTES, DEFAULT_MAX_POLL_RESPONSE_BYTES,
+    Ed25519KeyPair, EnvelopePollResponse, MAX_RENDEZVOUS_BODY_BYTES, PeerAnnouncement,
+    PeerDirectoryResponse, RendezvousClient, RendezvousClientConfig, RendezvousServer,
+    RendezvousServerConfig, SequencedRendezvousEnvelope, SwarmKey,
 };
 use epsilon_core::{Clock, decode_base64, encode_base64, hash_swarm_id, seal_rendezvous_envelope};
 use epsilon_proto::{RendezvousEnvelope, SwarmId};
@@ -23,7 +24,7 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 
 struct ManualClock(AtomicU64);
 
@@ -818,6 +819,323 @@ async fn server_enforces_body_size_hash_validation_ring_eviction_and_capacity_ca
         .await
         .expect("discover s3");
     assert_eq!(s3_peers, vec![s3_ann]);
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn poll_envelopes_paginates_within_response_byte_budget_without_client_limit_error() {
+    // Part 1: Tight custom budget (8 KiB server poll cap, 16 KiB client cap, ~42 KiB total data).
+    let server = RendezvousServer::bind(RendezvousServerConfig {
+        max_poll_response_bytes: 8 * 1024,
+        ..RendezvousServerConfig::default()
+    })
+    .await
+    .expect("bind tight-budget server");
+    let mut cfg = RendezvousClientConfig::new(server.base_url());
+    cfg.max_response_bytes = 16 * 1024;
+    let client = RendezvousClient::with_config(cfg).expect("client");
+    let raw = raw_loopback_http_client();
+
+    let swarm_id = SwarmId::from("swarm-paginated-tight");
+    let swarm_hash = hash_swarm_id(&swarm_id);
+    let key = SwarmKey::generate();
+    let sender = Ed25519KeyPair::generate().peer_id();
+
+    let mut expected: Vec<(u64, Vec<u8>)> = Vec::new();
+    for i in 1u8..=10 {
+        let mut nonce = [0u8; 12];
+        nonce[0] = i;
+        let payload = vec![i; 3 * 1024];
+        let seq = client
+            .post_encrypted(
+                &swarm_id,
+                &sender,
+                &key,
+                &nonce,
+                &payload,
+                10_000 + u64::from(i),
+            )
+            .await
+            .expect("post tight envelope");
+        assert_eq!(seq, u64::from(i));
+        expected.push((seq, payload));
+    }
+
+    // Verify raw HTTP response respects `max_poll_response_bytes` (8 KiB).
+    let first_raw = raw
+        .get(format!(
+            "{}/v1/envelopes/{swarm_hash}?after_seq=0",
+            server.base_url()
+        ))
+        .send()
+        .await
+        .expect("raw first page")
+        .bytes()
+        .await
+        .expect("read raw first page");
+    assert!(
+        first_raw.len() <= 8 * 1024,
+        "expected first page <= 8 KiB, got {} bytes",
+        first_raw.len()
+    );
+
+    // Paginate with `poll_decrypted` via `after_seq = last_seq` until drained.
+    let mut after_seq = 0u64;
+    let mut received: Vec<(u64, Vec<u8>)> = Vec::new();
+    let mut pages = 0usize;
+    loop {
+        let batch = client
+            .poll_decrypted(&swarm_id, &key, after_seq)
+            .await
+            .expect("paginated poll_decrypted must succeed");
+        if batch.is_empty() {
+            break;
+        }
+        pages += 1;
+        assert!(
+            batch.len() < expected.len(),
+            "expected paginated response, got all {} envelopes in one page",
+            batch.len()
+        );
+        after_seq = batch.last().expect("non-empty batch").0;
+        for (seq, peer, pt) in batch {
+            assert_eq!(peer, sender);
+            received.push((seq, pt));
+        }
+    }
+    assert!(pages >= 5, "expected at least 5 pages, got {pages}");
+    assert_eq!(received, expected);
+    server.shutdown().await;
+
+    // Part 2: Forward-progress guarantee when a single envelope exceeds `max_poll_response_bytes`.
+    let tiny_server = RendezvousServer::bind(RendezvousServerConfig {
+        max_poll_response_bytes: 512,
+        ..RendezvousServerConfig::default()
+    })
+    .await
+    .expect("bind tiny-budget server");
+    let tiny_client = RendezvousClient::new(&tiny_server.base_url()).expect("tiny client");
+    let tiny_swarm = SwarmId::from("swarm-forward-progress");
+    for i in 1u8..=3 {
+        let mut nonce = [0u8; 12];
+        nonce[1] = i;
+        let payload = vec![0x40 + i; 2 * 1024];
+        tiny_client
+            .post_encrypted(
+                &tiny_swarm,
+                &sender,
+                &key,
+                &nonce,
+                &payload,
+                20_000 + u64::from(i),
+            )
+            .await
+            .expect("post tiny-budget envelope");
+    }
+    let mut after_seq = 0u64;
+    let mut got_seqs = Vec::new();
+    loop {
+        let batch = tiny_client
+            .poll_decrypted(&tiny_swarm, &key, after_seq)
+            .await
+            .expect("forward-progress poll");
+        if batch.is_empty() {
+            break;
+        }
+        assert_eq!(
+            batch.len(),
+            1,
+            "oversized single envelope must still return strictly 1 item per page"
+        );
+        after_seq = batch[0].0;
+        got_seqs.push(after_seq);
+    }
+    assert_eq!(got_seqs, vec![1, 2, 3]);
+    tiny_server.shutdown().await;
+
+    // Part 3: Default limits (2 MiB server poll budget, 4 MiB client cap) with >5 MiB combined JSON.
+    let default_server = RendezvousServer::bind_loopback()
+        .await
+        .expect("bind default server");
+    let default_client = RendezvousClient::new(&default_server.base_url()).expect("default client");
+    let big_swarm = SwarmId::from("swarm-default-budget-pagination");
+    let mut big_expected: Vec<(u64, Vec<u8>)> = Vec::new();
+    let count = 22usize;
+    let payload_size: usize = 150 * 1024; // ~200 KiB base64 JSON each -> ~4.45 MiB combined (> 4 MiB client cap)
+    let estimated_combined_json = count * (payload_size.div_ceil(3) * 4);
+    assert!(estimated_combined_json > DEFAULT_CLIENT_MAX_RESPONSE_BYTES);
+    const { assert!(DEFAULT_MAX_POLL_RESPONSE_BYTES < DEFAULT_CLIENT_MAX_RESPONSE_BYTES) };
+
+    for i in 1..=count {
+        let mut nonce = [0u8; 12];
+        nonce[..8].copy_from_slice(&(i as u64).to_be_bytes());
+        let payload = vec![(i as u8).wrapping_mul(7); payload_size];
+        let seq = default_client
+            .post_encrypted(
+                &big_swarm,
+                &sender,
+                &key,
+                &nonce,
+                &payload,
+                30_000 + i as u64,
+            )
+            .await
+            .expect("post large envelope");
+        assert_eq!(seq, i as u64);
+        big_expected.push((seq, payload));
+    }
+
+    let mut after_seq = 0u64;
+    let mut big_received: Vec<(u64, Vec<u8>)> = Vec::new();
+    let mut big_pages = 0usize;
+    loop {
+        let batch = default_client
+            .poll_decrypted(&big_swarm, &key, after_seq)
+            .await
+            .expect("default-config paginated poll must never hit content-length limit");
+        if batch.is_empty() {
+            break;
+        }
+        big_pages += 1;
+        after_seq = batch.last().expect("non-empty batch").0;
+        for (seq, peer, pt) in batch {
+            assert_eq!(peer, sender);
+            big_received.push((seq, pt));
+        }
+    }
+    assert!(
+        big_pages >= 3,
+        "expected >= 3 pages for ~5.1 MiB under 2 MiB budget, got {big_pages}"
+    );
+    assert_eq!(big_received, big_expected);
+    default_server.shutdown().await;
+}
+
+#[tokio::test]
+async fn server_times_out_stalled_slow_reader_response_write_and_reclaims_connection_permit() {
+    let request_timeout = Duration::from_millis(200);
+    let server = RendezvousServer::bind(RendezvousServerConfig {
+        max_concurrent_connections: 1,
+        request_timeout,
+        // Allow a single poll response large enough (~5.8 MiB) to overflow both client
+        // SO_RCVBUF (4 KiB) and server SO_SNDBUF on macOS/Linux loopback so `poll_write` stalls.
+        max_poll_response_bytes: 8 * 1024 * 1024,
+        ..RendezvousServerConfig::default()
+    })
+    .await
+    .expect("bind single-connection server");
+
+    let swarm_id = SwarmId::from("swarm-slow-reader");
+    let swarm_hash = hash_swarm_id(&swarm_id);
+    let sender = Ed25519KeyPair::generate().peer_id();
+
+    // Use a non-pooled HTTP client for setup so zero idle keep-alive sockets hold the single permit.
+    let setup_http = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .pool_max_idle_per_host(0)
+        .timeout(Duration::from_secs(5))
+        .build()
+        .expect("build non-pooled setup client");
+
+    let envelope_count = 24usize;
+    let payload_len = 180 * 1024; // ~240 KiB JSON each -> ~5.8 MiB total GET response
+    let opaque_ct_b64 = encode_base64(&vec![0x5a; payload_len]);
+    for i in 1..=envelope_count {
+        let mut nonce = [0u8; 12];
+        nonce[..8].copy_from_slice(&(i as u64).to_be_bytes());
+        let env = RendezvousEnvelope {
+            swarm_id_hash: swarm_hash.clone(),
+            sender_peer: sender.clone(),
+            nonce_b64: encode_base64(&nonce),
+            ciphertext_b64: opaque_ct_b64.clone(),
+            created_at_ms: 40_000 + i as u64,
+        };
+        let resp = setup_http
+            .post(format!("{}/v1/envelopes", server.base_url()))
+            .header(http::header::CONNECTION, "close")
+            .json(&env)
+            .send()
+            .await
+            .expect("post slow-reader envelope");
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+    drop(setup_http);
+
+    // Open a slow-reader TCP connection with a tiny SO_RCVBUF and NEVER read while waiting.
+    let slow_socket = TcpSocket::new_v4().expect("create v4 socket");
+    slow_socket
+        .set_recv_buffer_size(4096)
+        .expect("shrink client SO_RCVBUF");
+    let mut slow_tcp = slow_socket
+        .connect(server.addr())
+        .await
+        .expect("connect slow reader");
+
+    let get_req = format!(
+        "GET /v1/envelopes/{swarm_hash}?after_seq=0 HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+        server.addr()
+    );
+    slow_tcp
+        .write_all(get_req.as_bytes())
+        .await
+        .expect("send GET request");
+    slow_tcp.flush().await.expect("flush GET request");
+
+    // Wait until the first response bytes hit slow_tcp's receive buffer (without draining a byte)
+    // so we know the server accepted slow_tcp, holds the sole permit, and started writing.
+    tokio::time::timeout(Duration::from_secs(2), slow_tcp.readable())
+        .await
+        .expect("server must begin responding within 2s")
+        .expect("slow_tcp readable");
+
+    // Poll healthy GET /v1/health with a non-pooled client: once WriteTimeoutStream times out
+    // the stalled response write (~200ms), the server reclaims the conn_semaphore permit and
+    // health succeeds.
+    let probe_http = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .pool_max_idle_per_host(0)
+        .timeout(Duration::from_secs(2))
+        .build()
+        .expect("build probe client");
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut health_ok = false;
+    while Instant::now() < deadline {
+        if let Ok(resp) = probe_http
+            .get(format!("{}/v1/health", server.base_url()))
+            .header(http::header::CONNECTION, "close")
+            .send()
+            .await
+            && resp.status() == StatusCode::OK
+        {
+            health_ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        health_ok,
+        "server failed to time out stalled slow-reader write and reclaim conn_semaphore permit"
+    );
+
+    // Drain slow_tcp after permit reclamation and prove the server aborted mid-response
+    // (strictly fewer bytes than the ~5.8 MiB full body), confirming `poll_write` truly stalled.
+    let mut received = Vec::new();
+    let drain_res =
+        tokio::time::timeout(Duration::from_secs(2), slow_tcp.read_to_end(&mut received))
+            .await
+            .expect("server must close timed-out slow-reader socket cleanly");
+    // Server may close via FIN (Ok) or RST (Err(ConnectionReset)) once write timeout drops socket.
+    let _ = drain_res;
+    let min_full_body_bytes = envelope_count * payload_len;
+    assert!(
+        received.len() < min_full_body_bytes,
+        "expected slow reader response to be truncated by write timeout (< {min_full_body_bytes} bytes), got {} bytes",
+        received.len()
+    );
 
     server.shutdown().await;
 }
