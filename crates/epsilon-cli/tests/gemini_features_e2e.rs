@@ -728,3 +728,159 @@ async fn cli_gemini_models_cache_file_tools_and_swarm_shared_prefix_e2e() {
         .expect("daemon wait");
     assert!(exit_status.success(), "daemon exited with {exit_status:?}");
 }
+
+async fn run_cli_expect_fail(home: &Path, sock: &Path, args: &[&str]) -> String {
+    let out = tokio::time::timeout(
+        Duration::from_secs(3),
+        hermetic_tokio_cmd()
+            .env("EPSILON_HOME", home)
+            .env("EPSILON_SOCK", sock)
+            .arg("--no-autostart")
+            .args(args)
+            .output(),
+    )
+    .await
+    .expect("epsilon cli command timed out (must not hang)")
+    .expect("spawn epsilon cli");
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        !out.status.success(),
+        "expected epsilon {:?} to fail closed, but it succeeded
+stdout:
+{stdout}
+stderr:
+{stderr}",
+        args
+    );
+    stderr
+}
+
+#[tokio::test]
+async fn cli_cache_create_rejects_empty_directory_fifo_and_oversized_inputs_fail_closed() {
+    let mock = LoopbackGeminiMock::start().await;
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home-cache-bounds");
+    let sock = home.join("daemon.sock");
+
+    let mut daemon_child = hermetic_tokio_cmd()
+        .env("EPSILON_HOME", &home)
+        .env("EPSILON_SOCK", &sock)
+        .env("GEMINI_API_KEY", "e2e-test-key")
+        .env("GEMINI_API_BASE_URL", &mock.base_url)
+        .env("CLOUDSDK_CONFIG", tmp.path().join("empty-gcloud"))
+        .arg("daemon")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn epsilon daemon");
+
+    let daemon_stdout = daemon_child.stdout.take().expect("daemon stdout");
+    let mut reader = BufReader::new(daemon_stdout);
+    let mut ready_line = String::new();
+    tokio::time::timeout(DAEMON_READINESS_TIMEOUT, reader.read_line(&mut ready_line))
+        .await
+        .expect("daemon readiness timeout")
+        .expect("read daemon readiness");
+    assert!(ready_line.contains("epsilon daemon listening on"));
+
+    // 1. Empty / whitespace-only --file and --system-file paths fail closed.
+    let err_empty_file =
+        run_cli_expect_fail(&home, &sock, &["cache", "create", "--file", ""]).await;
+    assert!(
+        err_empty_file.contains("value is required")
+            || err_empty_file.contains("must not be empty"),
+        "stderr={err_empty_file}"
+    );
+    let err_ws_file =
+        run_cli_expect_fail(&home, &sock, &["cache", "create", "--file", "   "]).await;
+    assert!(
+        err_ws_file.contains("must not be empty"),
+        "stderr={err_ws_file}"
+    );
+    let err_empty_sys =
+        run_cli_expect_fail(&home, &sock, &["cache", "create", "--system-file", ""]).await;
+    assert!(
+        err_empty_sys.contains("must not be empty"),
+        "stderr={err_empty_sys}"
+    );
+
+    // 2. Directory passed to --file / --system-file fails closed.
+    let dir_str = tmp.path().to_str().expect("utf-8 tmp dir");
+    let err_dir = run_cli_expect_fail(&home, &sock, &["cache", "create", "--file", dir_str]).await;
+    assert!(err_dir.contains("regular file"), "stderr={err_dir}");
+
+    // 3. Oversized sparse file (> 12 MiB) fails closed immediately on stat without reading.
+    let huge_path = tmp.path().join("huge.txt");
+    {
+        let f = fs::File::create(&huge_path).expect("create sparse file");
+        f.set_len(12 * 1024 * 1024 + 1)
+            .expect("set sparse file length");
+    }
+    let huge_str = huge_path.to_str().expect("utf-8 huge path");
+    let err_huge_file =
+        run_cli_expect_fail(&home, &sock, &["cache", "create", "--file", huge_str]).await;
+    assert!(
+        err_huge_file.contains("exceeds remaining cache create payload budget"),
+        "stderr={err_huge_file}"
+    );
+    let err_huge_sys = run_cli_expect_fail(
+        &home,
+        &sock,
+        &["cache", "create", "--system-file", huge_str],
+    )
+    .await;
+    assert!(
+        err_huge_sys.contains("exceeds remaining cache create payload budget"),
+        "stderr={err_huge_sys}"
+    );
+
+    // 4. Unix FIFO and symlink-to-FIFO fail closed promptly without hanging.
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+
+        let fifo_path = tmp.path().join("e2e.fifo");
+        let c_fifo = CString::new(fifo_path.as_os_str().as_bytes()).expect("CString");
+        // SAFETY: c_fifo is a valid NUL-terminated path pointer for mkfifo(2).
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        let fifo_link = tmp.path().join("e2e-fifo-link");
+        symlink(&fifo_path, &fifo_link).expect("symlink to fifo");
+
+        let fifo_str = fifo_path.to_str().expect("utf-8 fifo");
+        let fifo_link_str = fifo_link.to_str().expect("utf-8 fifo link");
+
+        let err_fifo =
+            run_cli_expect_fail(&home, &sock, &["cache", "create", "--file", fifo_str]).await;
+        assert!(err_fifo.contains("regular file"), "stderr={err_fifo}");
+
+        let err_fifo_link = run_cli_expect_fail(
+            &home,
+            &sock,
+            &["cache", "create", "--system-file", fifo_link_str],
+        )
+        .await;
+        assert!(
+            err_fifo_link.contains("regular file"),
+            "stderr={err_fifo_link}"
+        );
+    }
+
+    // None of the rejected invocations should have reached the mock Gemini HTTP server.
+    assert!(
+        mock.requests().is_empty(),
+        "rejected cache create commands must not call Gemini HTTP: {:?}",
+        mock.requests()
+    );
+
+    // Stop daemon cleanly.
+    let (stop_out, _) = run_cli(&home, &sock, &["daemon", "stop"]).await;
+    assert!(stop_out.contains("stopped epsilon daemon"));
+    let exit_status = tokio::time::timeout(Duration::from_secs(5), daemon_child.wait())
+        .await
+        .expect("daemon exit timeout")
+        .expect("daemon wait");
+    assert!(exit_status.success(), "daemon exited with {exit_status:?}");
+}

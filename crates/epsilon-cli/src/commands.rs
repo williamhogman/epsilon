@@ -2377,6 +2377,166 @@ async fn run_session_command(client: &RpcClient, args: SessionArgs) -> CliResult
 // Gemini CachedContent commands (`epsilon cache`)
 // -----------------------------------------------------------------------------
 
+/// Cumulative inline/file/stdin byte cap for `epsilon cache create` so JSON-escaped RPC frames
+/// remain safely below the daemon's 16 MiB `MAX_FRAME_BYTES` limit (`PR-08`).
+const MAX_CACHE_CREATE_INLINE_BYTES: usize = 12 * 1024 * 1024;
+
+fn read_bounded_utf8_reader<R: Read>(
+    reader: R,
+    remaining: usize,
+    source_label: &str,
+    max_total_bytes: usize,
+) -> CliResult<String> {
+    let limit = (remaining as u64).saturating_add(1);
+    let mut buf = Vec::new();
+    reader.take(limit).read_to_end(&mut buf)?;
+    if buf.len() > remaining {
+        return Err(CliError::Usage(format!(
+            "{source_label} exceeded remaining cache create payload budget ({remaining} of {max_total_bytes} bytes)"
+        )));
+    }
+    String::from_utf8(buf)
+        .map_err(|err| CliError::Usage(format!("{source_label} is not valid UTF-8: {err}")))
+}
+
+fn read_bounded_regular_utf8_file(
+    path: &Path,
+    remaining: usize,
+    flag_name: &str,
+    max_total_bytes: usize,
+) -> CliResult<String> {
+    if path.as_os_str().is_empty() || path.to_str().is_some_and(|s| s.trim().is_empty()) {
+        return Err(CliError::Usage(format!(
+            "{flag_name} path must not be empty"
+        )));
+    }
+
+    // 1. Stat before opening (follows symlinks cleanly) so FIFOs, sockets, devices, directories,
+    //    and oversized files fail closed without ever invoking `open(2)`.
+    let meta = fs::metadata(path)?;
+    if !meta.is_file() {
+        return Err(CliError::Usage(format!(
+            "{flag_name} '{}' must be a regular file",
+            path.display()
+        )));
+    }
+    if meta.len() > remaining as u64 {
+        return Err(CliError::Usage(format!(
+            "{flag_name} '{}' ({} bytes) exceeds remaining cache create payload budget ({remaining} of {max_total_bytes} bytes)",
+            path.display(),
+            meta.len()
+        )));
+    }
+
+    // 2. Open with O_NONBLOCK on Unix so even a TOCTOU swap to a FIFO/device never blocks `open(2)`.
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = opts.open(path)?;
+
+    // 3. Re-verify via fstat on the opened descriptor before reading.
+    let fmeta = file.metadata()?;
+    if !fmeta.is_file() {
+        return Err(CliError::Usage(format!(
+            "{flag_name} '{}' must be a regular file",
+            path.display()
+        )));
+    }
+    if fmeta.len() > remaining as u64 {
+        return Err(CliError::Usage(format!(
+            "{flag_name} '{}' ({} bytes) exceeds remaining cache create payload budget ({remaining} of {max_total_bytes} bytes)",
+            path.display(),
+            fmeta.len()
+        )));
+    }
+
+    // 4. Read strictly bounded bytes and validate UTF-8.
+    let limit = (remaining as u64).saturating_add(1);
+    let mut buf = Vec::with_capacity(
+        usize::try_from(fmeta.len())
+            .unwrap_or(remaining)
+            .min(remaining),
+    );
+    file.take(limit).read_to_end(&mut buf)?;
+    if buf.len() > remaining {
+        return Err(CliError::Usage(format!(
+            "{flag_name} '{}' exceeded remaining cache create payload budget ({remaining} of {max_total_bytes} bytes) while reading",
+            path.display()
+        )));
+    }
+    String::from_utf8(buf).map_err(|err| {
+        CliError::Usage(format!(
+            "{flag_name} '{}' is not valid UTF-8: {err}",
+            path.display()
+        ))
+    })
+}
+
+fn load_cache_create_payloads<R: Read>(
+    system: Option<String>,
+    system_file: Option<&str>,
+    files: &[PathBuf],
+    texts: &[String],
+    max_total_bytes: usize,
+    stdin_reader: R,
+) -> CliResult<(Option<String>, Vec<Value>)> {
+    let mut remaining = max_total_bytes;
+
+    let system_instruction = if let Some(path) = system_file {
+        if path.trim().is_empty() {
+            return Err(CliError::Usage(
+                "--system-file path must not be empty".to_owned(),
+            ));
+        }
+        let text = if path == "-" {
+            read_bounded_utf8_reader(stdin_reader, remaining, "--system-file -", max_total_bytes)?
+        } else {
+            read_bounded_regular_utf8_file(
+                Path::new(path),
+                remaining,
+                "--system-file",
+                max_total_bytes,
+            )?
+        };
+        remaining -= text.len();
+        Some(text)
+    } else if let Some(text) = system {
+        if text.len() > remaining {
+            return Err(CliError::Usage(format!(
+                "--system ({} bytes) exceeds remaining cache create payload budget ({remaining} of {max_total_bytes} bytes)",
+                text.len()
+            )));
+        }
+        remaining -= text.len();
+        Some(text)
+    } else {
+        None
+    };
+
+    let mut contents: Vec<Value> = Vec::with_capacity(files.len() + texts.len());
+    for path in files {
+        let text = read_bounded_regular_utf8_file(path, remaining, "--file", max_total_bytes)?;
+        remaining -= text.len();
+        contents.push(Value::String(text));
+    }
+    for text in texts {
+        if text.len() > remaining {
+            return Err(CliError::Usage(format!(
+                "--text ({} bytes) exceeds remaining cache create payload budget ({remaining} of {max_total_bytes} bytes)",
+                text.len()
+            )));
+        }
+        remaining -= text.len();
+        contents.push(Value::String(text.clone()));
+    }
+
+    Ok((system_instruction, contents))
+}
+
 async fn run_cache_command(client: &RpcClient, args: CacheArgs) -> CliResult<()> {
     let json_out = args.json;
     match args.command {
@@ -2390,15 +2550,14 @@ async fn run_cache_command(client: &RpcClient, args: CacheArgs) -> CliResult<()>
             files,
             texts,
         } => {
-            let system_instruction = read_optional_text_or_file(system, system_file.as_deref())?;
-            let mut contents: Vec<Value> = Vec::with_capacity(files.len() + texts.len());
-            for path in files {
-                let text = fs::read_to_string(&path)?;
-                contents.push(Value::String(text));
-            }
-            for text in texts {
-                contents.push(Value::String(text));
-            }
+            let (system_instruction, contents) = load_cache_create_payloads(
+                system,
+                system_file.as_deref(),
+                &files,
+                &texts,
+                MAX_CACHE_CREATE_INLINE_BYTES,
+                io::stdin(),
+            )?;
 
             let mut params = json!({});
             if let Some(obj) = params.as_object_mut() {
@@ -3122,5 +3281,187 @@ mod tests {
             ])
             .is_ok()
         );
+    }
+
+    #[test]
+    fn cache_create_payload_loader_enforces_cumulative_bounds_empty_paths_and_regular_files() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let small = tmp.path().join("small.txt");
+        fs::write(&small, "123456").expect("write small");
+        let sys_file = tmp.path().join("sys.txt");
+        fs::write(&sys_file, "abcd").expect("write sys");
+
+        // Exact boundary succeeds (4 + 6 + 6 = 16 bytes)
+        let (sys, contents) = load_cache_create_payloads(
+            None,
+            Some(sys_file.to_str().unwrap()),
+            std::slice::from_ref(&small),
+            &["uvwxyz".to_owned()],
+            16,
+            io::empty(),
+        )
+        .expect("exact budget should succeed");
+        assert_eq!(sys.as_deref(), Some("abcd"));
+        assert_eq!(contents, vec![json!("123456"), json!("uvwxyz")]);
+
+        // Cumulative over-budget across --system + --file fails closed with CliError::Usage
+        let over_err = load_cache_create_payloads(
+            Some("12345678901".to_owned()),
+            None,
+            std::slice::from_ref(&small),
+            &[],
+            16,
+            io::empty(),
+        )
+        .expect_err("cumulative --system + --file over budget must fail closed");
+        assert!(
+            matches!(over_err, CliError::Usage(ref msg) if msg.contains("exceeds remaining cache create payload budget")),
+            "unexpected err: {over_err:?}"
+        );
+
+        // Single oversized --system-file fails closed with CliError::Usage
+        let big = tmp.path().join("big.txt");
+        fs::write(&big, "0123456789abcdefX").expect("write big");
+        let sys_big_err = load_cache_create_payloads(
+            None,
+            Some(big.to_str().unwrap()),
+            &[],
+            &[],
+            16,
+            io::empty(),
+        )
+        .expect_err("oversized --system-file must fail closed");
+        assert!(
+            matches!(sys_big_err, CliError::Usage(ref msg) if msg.contains("exceeds remaining cache create payload budget")),
+            "unexpected err: {sys_big_err:?}"
+        );
+
+        // Bounded stdin (`--system-file -`): even an infinite reader fails closed promptly!
+        let stdin_over =
+            load_cache_create_payloads(None, Some("-"), &[], &[], 16, io::repeat(b'a'))
+                .expect_err("oversized stdin must fail closed without reading unboundedly");
+        assert!(
+            matches!(stdin_over, CliError::Usage(ref msg) if msg.contains("exceeded remaining cache create payload budget")),
+            "unexpected err: {stdin_over:?}"
+        );
+
+        // Valid bounded stdin succeeds
+        let (stdin_sys, _) = load_cache_create_payloads(
+            None,
+            Some("-"),
+            &[],
+            &[],
+            16,
+            io::Cursor::new(b"hello stdin"),
+        )
+        .expect("bounded stdin should succeed");
+        assert_eq!(stdin_sys.as_deref(), Some("hello stdin"));
+
+        // Empty paths fail closed with CliError::Usage
+        for empty in ["", "   "] {
+            let err_sys = load_cache_create_payloads(None, Some(empty), &[], &[], 16, io::empty())
+                .expect_err("empty --system-file must fail closed");
+            assert!(
+                matches!(err_sys, CliError::Usage(ref msg) if msg.contains("must not be empty")),
+                "unexpected err: {err_sys:?}"
+            );
+
+            let err_file = load_cache_create_payloads(
+                None,
+                None,
+                &[PathBuf::from(empty)],
+                &[],
+                16,
+                io::empty(),
+            )
+            .expect_err("empty --file must fail closed");
+            assert!(
+                matches!(err_file, CliError::Usage(ref msg) if msg.contains("must not be empty")),
+                "unexpected err: {err_file:?}"
+            );
+        }
+
+        // Directory fails closed with CliError::Usage
+        let dir_err = load_cache_create_payloads(
+            None,
+            None,
+            &[tmp.path().to_path_buf()],
+            &[],
+            16,
+            io::empty(),
+        )
+        .expect_err("directory --file must fail closed");
+        assert!(
+            matches!(dir_err, CliError::Usage(ref msg) if msg.contains("regular file")),
+            "unexpected err: {dir_err:?}"
+        );
+
+        // Invalid UTF-8 file fails closed with CliError::Usage
+        let non_utf8 = tmp.path().join("bin.dat");
+        fs::write(&non_utf8, [0xFF, 0xFE, 0x00]).expect("write non-utf8");
+        let utf8_err = load_cache_create_payloads(None, None, &[non_utf8], &[], 16, io::empty())
+            .expect_err("non-UTF-8 --file must fail closed");
+        assert!(
+            matches!(utf8_err, CliError::Usage(ref msg) if msg.contains("not valid UTF-8")),
+            "unexpected err: {utf8_err:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_create_payload_loader_rejects_fifo_and_symlink_to_fifo_and_accepts_regular_symlink() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let fifo = tmp.path().join("cache.fifo");
+        let c_fifo = CString::new(fifo.as_os_str().as_bytes()).expect("CString");
+        // SAFETY: c_fifo is a valid NUL-terminated path pointer for mkfifo(2).
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+
+        let fifo_link = tmp.path().join("cache-fifo-link");
+        symlink(&fifo, &fifo_link).expect("symlink to fifo");
+
+        for bad_path in [&fifo, &fifo_link] {
+            let err_file = load_cache_create_payloads(
+                None,
+                None,
+                std::slice::from_ref(bad_path),
+                &[],
+                1024,
+                io::empty(),
+            )
+            .expect_err("FIFO --file must fail closed without blocking");
+            assert!(
+                matches!(err_file, CliError::Usage(ref msg) if msg.contains("regular file")),
+                "unexpected err: {err_file:?}"
+            );
+
+            let err_sys = load_cache_create_payloads(
+                None,
+                Some(bad_path.to_str().unwrap()),
+                &[],
+                &[],
+                1024,
+                io::empty(),
+            )
+            .expect_err("FIFO --system-file must fail closed without blocking");
+            assert!(
+                matches!(err_sys, CliError::Usage(ref msg) if msg.contains("regular file")),
+                "unexpected err: {err_sys:?}"
+            );
+        }
+
+        // Symlink to regular file succeeds cleanly
+        let regular = tmp.path().join("regular.txt");
+        fs::write(&regular, "symlinked prefix").expect("write regular");
+        let regular_link = tmp.path().join("regular-link.txt");
+        symlink(&regular, &regular_link).expect("symlink to regular");
+
+        let (_, contents) =
+            load_cache_create_payloads(None, None, &[regular_link], &[], 1024, io::empty())
+                .expect("symlink to regular file should succeed");
+        assert_eq!(contents, vec![json!("symlinked prefix")]);
     }
 }

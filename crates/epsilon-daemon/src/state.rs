@@ -2496,25 +2496,7 @@ impl DaemonState {
         let raw_model = params
             .model
             .unwrap_or_else(|| self.config.default_model.model.clone());
-        let trimmed_model = raw_model.trim();
-        if trimmed_model.is_empty() {
-            return Err(RpcError::new(
-                RpcError::INVALID_PARAMS,
-                "model name must not be empty",
-            ));
-        }
-        let normalized_model = if trimmed_model.contains('/') {
-            trimmed_model.to_owned()
-        } else {
-            match client.auth() {
-                GeminiAuth::ApiKey { .. } => format!("models/{trimmed_model}"),
-                GeminiAuth::VertexAi {
-                    project, location, ..
-                } => format!(
-                    "projects/{project}/locations/{location}/publishers/google/models/{trimmed_model}"
-                ),
-            }
-        };
+        let normalized_model = normalize_cached_content_model(&raw_model, client.auth())?;
 
         let system_instruction = params
             .system_instruction
@@ -4316,8 +4298,152 @@ fn resolve_updated_model_config(
     Ok(next)
 }
 
+fn is_ascii_digits(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn validate_model_path_segment(label: &str, value: &str) -> Result<(), RpcError> {
+    if value.is_empty()
+        || value == "."
+        || value == ".."
+        || value.contains('/')
+        || value.contains('\\')
+        || value.contains('?')
+        || value.contains('#')
+        || value.contains('%')
+        || value.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(RpcError::new(
+            RpcError::INVALID_PARAMS,
+            format!("invalid {label} '{value}'"),
+        ));
+    }
+    Ok(())
+}
+
+fn normalize_cached_content_model(raw: &str, auth: &GeminiAuth) -> Result<String, RpcError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(RpcError::new(
+            RpcError::INVALID_PARAMS,
+            "model name must not be empty",
+        ));
+    }
+
+    let segments: Vec<&str> = trimmed.split('/').collect();
+    match auth {
+        GeminiAuth::ApiKey { .. } => match segments.as_slice() {
+            [id] | ["models", id] => {
+                validate_model_path_segment("Gemini model identifier", id)?;
+                Ok(format!("models/{id}"))
+            }
+            _ => Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                format!(
+                    "invalid AI Studio CachedContent model '{trimmed}': expected '<id>' or 'models/<id>'"
+                ),
+            )),
+        },
+        GeminiAuth::VertexAi {
+            project, location, ..
+        } => match segments.as_slice() {
+            [id] | ["models", id] | ["publishers", "google", "models", id] => {
+                validate_model_path_segment("Vertex AI model identifier", id)?;
+                Ok(format!(
+                    "projects/{project}/locations/{location}/publishers/google/models/{id}"
+                ))
+            }
+            [
+                "projects",
+                resource_project,
+                "locations",
+                resource_location,
+                "publishers",
+                "google",
+                "models",
+                id,
+            ] => {
+                validate_model_path_segment("Vertex AI project", resource_project)?;
+                validate_model_path_segment("Vertex AI location", resource_location)?;
+                validate_model_path_segment("Vertex AI model identifier", id)?;
+
+                if *resource_location != location.as_str() {
+                    return Err(RpcError::new(
+                        RpcError::INVALID_PARAMS,
+                        format!(
+                            "invalid Vertex AI CachedContent model '{trimmed}': location '{resource_location}' does not match configured location '{location}'"
+                        ),
+                    ));
+                }
+
+                // Match epsilon-gemini's real-GCP numeric project number rule: allow a strictly
+                // numeric project number ONLY when the configured project is a non-numeric string
+                // project ID; fail closed on mismatched string project IDs or mismatched numeric
+                // project numbers.
+                let project_matches = *resource_project == project.as_str()
+                    || (!is_ascii_digits(project) && is_ascii_digits(resource_project));
+                if !project_matches {
+                    return Err(RpcError::new(
+                        RpcError::INVALID_PARAMS,
+                        format!(
+                            "invalid Vertex AI CachedContent model '{trimmed}': project '{resource_project}' does not match configured project '{project}'"
+                        ),
+                    ));
+                }
+
+                Ok(format!(
+                    "projects/{resource_project}/locations/{resource_location}/publishers/google/models/{id}"
+                ))
+            }
+            _ => Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                format!(
+                    "invalid Vertex AI CachedContent model '{trimmed}': expected '<id>', 'models/<id>', 'publishers/google/models/<id>', or 'projects/{project}/locations/{location}/publishers/google/models/<id>'"
+                ),
+            )),
+        },
+    }
+}
+
 async fn read_bounded_upload_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, RpcError> {
-    let file = tokio::fs::File::open(path).await.map_err(|err| {
+    // 1. Stat before opening (follows symlinks cleanly) so FIFOs, sockets, devices, directories,
+    //    and oversized files fail closed without ever invoking `open(2)`.
+    let pre_meta = tokio::fs::metadata(path).await.map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            RpcError::new(
+                error_codes::NOT_FOUND,
+                format!("upload file '{}' not found", path.display()),
+            )
+        } else {
+            RpcError::new(
+                error_codes::IO_ERROR,
+                format!("failed to stat upload file '{}': {err}", path.display()),
+            )
+        }
+    })?;
+    if !pre_meta.is_file() {
+        return Err(RpcError::new(
+            RpcError::INVALID_PARAMS,
+            format!("upload path '{}' must be a regular file", path.display()),
+        ));
+    }
+    if pre_meta.len() > max_bytes as u64 {
+        return Err(RpcError::new(
+            RpcError::INVALID_PARAMS,
+            format!(
+                "upload file '{}' ({} bytes) exceeds maximum allowed size ({max_bytes} bytes)",
+                path.display(),
+                pre_meta.len()
+            ),
+        ));
+    }
+
+    // 2. Open with O_NONBLOCK on Unix so even a TOCTOU swap to a FIFO/device cannot block `open(2)`.
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NONBLOCK);
+    let file = opts.open(path).await.map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
             RpcError::new(
                 error_codes::NOT_FOUND,
@@ -4331,31 +4457,37 @@ async fn read_bounded_upload_file(path: &Path, max_bytes: usize) -> Result<Vec<u
         }
     })?;
 
-    let metadata = file.metadata().await.map_err(|err| {
+    // 3. Re-verify via fstat on the opened file descriptor before reading.
+    let fmeta = file.metadata().await.map_err(|err| {
         RpcError::new(
             error_codes::IO_ERROR,
             format!("failed to stat upload file '{}': {err}", path.display()),
         )
     })?;
-    if !metadata.is_file() {
+    if !fmeta.is_file() {
         return Err(RpcError::new(
             RpcError::INVALID_PARAMS,
             format!("upload path '{}' must be a regular file", path.display()),
         ));
     }
-    if metadata.len() > max_bytes as u64 {
+    if fmeta.len() > max_bytes as u64 {
         return Err(RpcError::new(
             RpcError::INVALID_PARAMS,
             format!(
                 "upload file '{}' ({} bytes) exceeds maximum allowed size ({max_bytes} bytes)",
                 path.display(),
-                metadata.len()
+                fmeta.len()
             ),
         ));
     }
 
+    // 4. Read strictly bounded bytes so a concurrently growing file cannot exceed `max_bytes`.
     let limit = (max_bytes as u64).saturating_add(1);
-    let mut buf = Vec::with_capacity((metadata.len() as usize).min(max_bytes));
+    let mut buf = Vec::with_capacity(
+        usize::try_from(fmeta.len())
+            .unwrap_or(max_bytes)
+            .min(max_bytes),
+    );
     file.take(limit)
         .read_to_end(&mut buf)
         .await
@@ -4450,4 +4582,154 @@ fn detect_upload_mime_type(path: &Path, bytes: &[u8]) -> Option<&'static str> {
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_cached_content_model_ai_studio_accepts_short_and_prefixed_and_rejects_invalid() {
+        let auth = GeminiAuth::api_key("test-key");
+
+        assert_eq!(
+            normalize_cached_content_model("gemini-2.5-pro", &auth).unwrap(),
+            "models/gemini-2.5-pro"
+        );
+        assert_eq!(
+            normalize_cached_content_model("  gemini-2.5-flash  ", &auth).unwrap(),
+            "models/gemini-2.5-flash"
+        );
+        assert_eq!(
+            normalize_cached_content_model("models/gemini-2.5-pro", &auth).unwrap(),
+            "models/gemini-2.5-pro"
+        );
+        assert_eq!(
+            normalize_cached_content_model("  models/gemini-2.5-pro  ", &auth).unwrap(),
+            "models/gemini-2.5-pro"
+        );
+
+        for bad in [
+            "",
+            "   ",
+            ".",
+            "..",
+            "models/",
+            "models/.",
+            "models/..",
+            "/gemini-2.5-pro",
+            "/models/gemini-2.5-pro",
+            "../gemini-2.5-pro",
+            "foo/bar",
+            "models/a/b",
+            "publishers/google/models/gemini-2.5-pro",
+            "projects/p/locations/us-central1/publishers/google/models/gemini-2.5-pro",
+            "gemini-2.5-pro?alt=json",
+            "gemini-2.5-pro#frag",
+            "gemini-2.5-pro%2fextra",
+            "gemini 2.5 pro",
+            r"gemini\2.5",
+            "models/gemini\tpro",
+            "models/gemini\npro",
+            "models/gemini\x00pro",
+        ] {
+            let err = normalize_cached_content_model(bad, &auth)
+                .expect_err(&format!("expected AI Studio to reject '{bad:?}'"));
+            assert_eq!(
+                err.code,
+                RpcError::INVALID_PARAMS,
+                "unexpected error code for '{bad:?}': {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_cached_content_model_vertex_ai_enforces_scope_and_numeric_project_rule() {
+        let string_proj_auth = GeminiAuth::vertex_adc("my-gcp-project", "us-central1");
+
+        // Short, models/, publishers/google/models/, exact project, and numeric project number
+        assert_eq!(
+            normalize_cached_content_model("gemini-2.5-pro", &string_proj_auth).unwrap(),
+            "projects/my-gcp-project/locations/us-central1/publishers/google/models/gemini-2.5-pro"
+        );
+        assert_eq!(
+            normalize_cached_content_model("models/gemini-2.5-pro", &string_proj_auth).unwrap(),
+            "projects/my-gcp-project/locations/us-central1/publishers/google/models/gemini-2.5-pro"
+        );
+        assert_eq!(
+            normalize_cached_content_model(
+                "publishers/google/models/gemini-2.5-pro",
+                &string_proj_auth
+            )
+            .unwrap(),
+            "projects/my-gcp-project/locations/us-central1/publishers/google/models/gemini-2.5-pro"
+        );
+        assert_eq!(
+            normalize_cached_content_model(
+                "projects/my-gcp-project/locations/us-central1/publishers/google/models/gemini-2.5-pro",
+                &string_proj_auth
+            )
+            .unwrap(),
+            "projects/my-gcp-project/locations/us-central1/publishers/google/models/gemini-2.5-pro"
+        );
+        // Real GCP numeric project number allowed when configured project is a non-numeric string ID
+        assert_eq!(
+            normalize_cached_content_model(
+                "projects/123456789012/locations/us-central1/publishers/google/models/gemini-2.5-pro",
+                &string_proj_auth
+            )
+            .unwrap(),
+            "projects/123456789012/locations/us-central1/publishers/google/models/gemini-2.5-pro"
+        );
+
+        for bad in [
+            "",
+            "   ",
+            ".",
+            "..",
+            "models/",
+            "publishers/google/models/",
+            "publishers/other/models/gemini-2.5-pro",
+            "projects/other-project/locations/us-central1/publishers/google/models/gemini-2.5-pro",
+            "projects/my-gcp-project/locations/europe-west4/publishers/google/models/gemini-2.5-pro",
+            "projects/123456789012/locations/europe-west4/publishers/google/models/gemini-2.5-pro",
+            "projects/my-gcp-project/locations/us-central1/publishers/other/models/gemini-2.5-pro",
+            "projects/my-gcp-project/locations/us-central1/publishers/google/models/",
+            "projects/my-gcp-project/locations/us-central1/publishers/google/models/..",
+            "projects/my-gcp-project/locations/us-central1/publishers/google/models/gemini-2.5-pro/extra",
+            "../gemini-2.5-pro",
+            "foo/bar",
+            "models/gemini-2.5-pro?x=1",
+            "models/gemini-2.5-pro#frag",
+            "models/gemini-2.5-pro%2f",
+            "models/gemini 2.5",
+            r"models/gemini\pro",
+            "models/gemini\x00pro",
+        ] {
+            let err = normalize_cached_content_model(bad, &string_proj_auth)
+                .expect_err(&format!("expected Vertex AI to reject '{bad:?}'"));
+            assert_eq!(
+                err.code,
+                RpcError::INVALID_PARAMS,
+                "unexpected error code for '{bad:?}': {err:?}"
+            );
+        }
+
+        // Configured numeric project number must reject any DIFFERENT numeric project number
+        let numeric_proj_auth = GeminiAuth::vertex_adc("111111111111", "us-central1");
+        assert_eq!(
+            normalize_cached_content_model(
+                "projects/111111111111/locations/us-central1/publishers/google/models/gemini-2.5-pro",
+                &numeric_proj_auth
+            )
+            .unwrap(),
+            "projects/111111111111/locations/us-central1/publishers/google/models/gemini-2.5-pro"
+        );
+        let mismatched = normalize_cached_content_model(
+            "projects/222222222222/locations/us-central1/publishers/google/models/gemini-2.5-pro",
+            &numeric_proj_auth,
+        )
+        .expect_err("mismatched numeric project must fail closed");
+        assert_eq!(mismatched.code, RpcError::INVALID_PARAMS);
+    }
 }

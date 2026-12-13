@@ -954,3 +954,153 @@ async fn swarm_shared_cached_content_inherits_across_workers_and_survives_restar
         daemon.shutdown().await.expect("shutdown 2");
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn gemini_file_upload_rejects_fifo_and_symlink_to_fifo_without_blocking_and_accepts_regular_symlink()
+ {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::symlink;
+    use std::time::Duration;
+
+    let mock = MockGeminiServer::start().await;
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home-fifo");
+    let cfg = DaemonConfig::for_home_dir(&home)
+        .with_gemini_client(loopback_gemini_client(mock.base_url()));
+    let daemon = DaemonServer::bind(cfg).await.expect("bind").spawn();
+    let client = RpcClient::connect_unix(daemon.socket_path())
+        .await
+        .expect("connect");
+
+    // 1. Create a real FIFO via mkfifo(2) with no writer (an unbounded open(O_RDONLY) would hang).
+    let fifo_path = tmp.path().join("blocked.fifo");
+    let c_fifo = CString::new(fifo_path.as_os_str().as_bytes()).expect("CString fifo");
+    // SAFETY: c_fifo is a valid NUL-terminated path pointer for mkfifo(2).
+    let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+    assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+
+    let fifo_err = tokio::time::timeout(
+        Duration::from_secs(2),
+        client.call(
+            "gemini.file.upload",
+            json!({ "path": fifo_path.to_string_lossy() }),
+        ),
+    )
+    .await
+    .expect("gemini.file.upload on FIFO must not block")
+    .expect_err("FIFO upload must fail closed");
+    match fifo_err {
+        RpcClientError::Rpc { code, message, .. } => {
+            assert_eq!(code, epsilon_proto::RpcError::INVALID_PARAMS);
+            assert!(
+                message.contains("regular file"),
+                "unexpected FIFO error message: {message}"
+            );
+        }
+        other => panic!("expected Rpc error for FIFO, got {other:?}"),
+    }
+
+    // 2. Create a symlink pointing to that FIFO; must also fail closed promptly without hanging.
+    let fifo_link = tmp.path().join("link-to-fifo");
+    symlink(&fifo_path, &fifo_link).expect("symlink to fifo");
+    let link_fifo_err = tokio::time::timeout(
+        Duration::from_secs(2),
+        client.call(
+            "gemini.file.upload",
+            json!({ "path": fifo_link.to_string_lossy() }),
+        ),
+    )
+    .await
+    .expect("gemini.file.upload on symlink-to-FIFO must not block")
+    .expect_err("symlink-to-FIFO upload must fail closed");
+    match link_fifo_err {
+        RpcClientError::Rpc { code, message, .. } => {
+            assert_eq!(code, epsilon_proto::RpcError::INVALID_PARAMS);
+            assert!(
+                message.contains("regular file"),
+                "unexpected symlink-to-FIFO error message: {message}"
+            );
+        }
+        other => panic!("expected Rpc error for symlink-to-FIFO, got {other:?}"),
+    }
+
+    // Zero HTTP calls should have reached the mock Gemini server from the rejected non-regular files.
+    assert!(
+        mock.requests().is_empty(),
+        "rejected FIFO uploads must not call Gemini HTTP: {:?}",
+        mock.requests()
+    );
+
+    // 3. A symlink pointing to a regular file must still succeed cleanly.
+    let target_file = tmp.path().join("real.txt");
+    std::fs::write(&target_file, b"hello via symlink").expect("write real file");
+    let regular_link = tmp.path().join("link-to-real.txt");
+    symlink(&target_file, &regular_link).expect("symlink to regular file");
+
+    let uploaded = tokio::time::timeout(
+        Duration::from_secs(2),
+        client.call(
+            "gemini.file.upload",
+            json!({ "path": regular_link.to_string_lossy() }),
+        ),
+    )
+    .await
+    .expect("gemini.file.upload on regular symlink timed out")
+    .expect("symlink to regular file should upload cleanly");
+    assert_eq!(uploaded["mimeType"], json!("text/plain"));
+    assert_eq!(uploaded["sizeBytes"], json!("17"));
+
+    daemon.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn gemini_cache_create_rejects_out_of_scope_and_malformed_models_before_http() {
+    let mock = MockGeminiServer::start().await;
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home-model-norm");
+    let cfg = DaemonConfig::for_home_dir(&home)
+        .with_gemini_client(loopback_gemini_client(mock.base_url()));
+    let daemon = DaemonServer::bind(cfg).await.expect("bind").spawn();
+    let client = RpcClient::connect_unix(daemon.socket_path())
+        .await
+        .expect("connect");
+
+    for bad_model in [
+        "projects/other/locations/us-central1/publishers/google/models/gemini-2.5-pro",
+        "models/",
+        "../gemini-2.5-pro",
+        "foo/bar",
+        "models/gemini-2.5-pro?x=1",
+    ] {
+        let err = client
+            .call(
+                "gemini.cache.create",
+                json!({
+                    "model": bad_model,
+                    "contents": ["hello"]
+                }),
+            )
+            .await
+            .expect_err(&format!("expected model '{bad_model}' to fail closed"));
+        match err {
+            RpcClientError::Rpc { code, .. } => {
+                assert_eq!(
+                    code,
+                    epsilon_proto::RpcError::INVALID_PARAMS,
+                    "unexpected code for '{bad_model}': {err:?}"
+                );
+            }
+            other => panic!("expected Rpc error for '{bad_model}', got {other:?}"),
+        }
+    }
+
+    assert!(
+        mock.requests().is_empty(),
+        "rejected cache.create requests must not reach Gemini HTTP: {:?}",
+        mock.requests()
+    );
+
+    daemon.shutdown().await.expect("shutdown");
+}
