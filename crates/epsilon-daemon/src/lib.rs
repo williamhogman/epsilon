@@ -30,7 +30,7 @@ pub use state::{
     project_key_for_workspace,
 };
 pub use transfer::{
-    DEFAULT_MAX_TRANSFER_BYTES, DEFAULT_TRANSFER_CHUNK_BYTES, GIT_SYNC_STAGING_DIR,
-    MAX_CONCURRENT_TRANSFERS, MAX_TRANSFER_CHUNK_BYTES, normalize_and_validate_git_branch,
-    validate_git_ref,
+    DEFAULT_MAX_TRANSFER_BYTES, DEFAULT_TRANSFER_CHUNK_BYTES, DEFAULT_TRANSFER_IDLE_TIMEOUT_MS,
+    GIT_SYNC_STAGING_DIR, MAX_CONCURRENT_TRANSFERS, MAX_TRANSFER_CHUNK_BYTES,
+    normalize_and_validate_git_branch, validate_git_ref,
 };

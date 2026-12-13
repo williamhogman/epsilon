@@ -25,6 +25,9 @@ pub const DEFAULT_TRANSFER_CHUNK_BYTES: usize = 512 * 1024;
 /// Maximum active concurrent in-flight chunked uploads per daemon (`PR-08` memory DoS bound).
 pub const MAX_CONCURRENT_TRANSFERS: usize = 32;
 
+/// Default idle timeout before an abandoned in-flight chunked upload is pruned (5 minutes, `PR-08`).
+pub const DEFAULT_TRANSFER_IDLE_TIMEOUT_MS: u64 = 300_000;
+
 /// Workspace-relative staging directory used strictly by `epsilon git-sync` bundle transfers.
 pub const GIT_SYNC_STAGING_DIR: &str = ".epsilon-git-sync";
 
@@ -35,6 +38,7 @@ const MAX_GIT_REF_LEN: usize = 256;
 pub(crate) struct ActiveTransfer {
     pub(crate) canon_workspace: PathBuf,
     pub(crate) receiver: FileTransferReceiver,
+    pub(crate) last_activity_ms: u64,
 }
 
 /// Validate an opaque transfer identifier fail-closed (`PR-08`).
@@ -545,6 +549,20 @@ pub fn validate_git_ref(raw: &str) -> Result<(), RpcError> {
             format!("invalid git ref '{raw}': must not start with '-' (option injection rejected)"),
         ));
     }
+    if raw.starts_with('+') {
+        return Err(RpcError::new(
+            RpcError::INVALID_PARAMS,
+            format!(
+                "invalid git ref '{raw}': must not start with '+' (force-refspec injection rejected)"
+            ),
+        ));
+    }
+    if raw == "@" {
+        return Err(RpcError::new(
+            RpcError::INVALID_PARAMS,
+            format!("invalid git ref '{raw}': bare '@' is disallowed"),
+        ));
+    }
     if raw
         .chars()
         .any(|c| c == '\0' || c.is_control() || c.is_whitespace())
@@ -561,6 +579,8 @@ pub fn validate_git_ref(raw: &str) -> Result<(), RpcError> {
         || raw.contains('?')
         || raw.contains('*')
         || raw.contains('[')
+        || raw.contains('^')
+        || raw.contains('~')
     {
         return Err(RpcError::new(
             RpcError::INVALID_PARAMS,
@@ -580,6 +600,7 @@ pub fn validate_git_ref(raw: &str) -> Result<(), RpcError> {
             || segment.starts_with('.')
             || segment.ends_with('.')
             || segment.starts_with('-')
+            || segment.ends_with(".lock")
         {
             return Err(RpcError::new(
                 RpcError::INVALID_PARAMS,
@@ -710,6 +731,14 @@ pub(crate) fn parse_single_bundle_head(stdout: &[u8]) -> Result<(String, String)
         ));
     }
     validate_git_ref(refname)?;
+    if refname != "HEAD" && !refname.starts_with("refs/") {
+        return Err(RpcError::new(
+            RpcError::INVALID_PARAMS,
+            format!(
+                "invalid git bundle head refname '{refname}': must be 'HEAD' or start with 'refs/'"
+            ),
+        ));
+    }
     Ok((oid.to_owned(), refname.to_owned()))
 }
 
@@ -839,6 +868,12 @@ mod tests {
             "a*b",
             "a?b",
             "a[0]",
+            "+main",
+            "+refs/heads/main",
+            "^HEAD",
+            "HEAD~1",
+            "@",
+            "foo.lock/bar",
         ] {
             assert!(
                 validate_git_ref(bad).is_err(),
@@ -871,6 +906,33 @@ mod tests {
             assert!(
                 validate_git_sync_staging_rel_path(bad).is_err(),
                 "expected '{bad}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_single_bundle_head_enforces_head_or_refs_prefix_and_rejects_crafted_plus_oid() {
+        let oid = "0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(
+            parse_single_bundle_head(format!("{oid} HEAD\n").as_bytes()).unwrap(),
+            (oid.to_owned(), "HEAD".to_owned())
+        );
+        assert_eq!(
+            parse_single_bundle_head(format!("{oid} refs/heads/main\n").as_bytes()).unwrap(),
+            (oid.to_owned(), "refs/heads/main".to_owned())
+        );
+        for crafted_ref in [
+            format!("+{oid}"),
+            "+refs/heads/main".to_owned(),
+            oid.to_owned(),
+            "main".to_owned(),
+            "HEAD~1".to_owned(),
+            "refs/heads/foo.lock/bar".to_owned(),
+        ] {
+            let line = format!("{oid} {crafted_ref}\n");
+            assert!(
+                parse_single_bundle_head(line.as_bytes()).is_err(),
+                "expected crafted bundle head '{crafted_ref}' to be rejected"
             );
         }
     }

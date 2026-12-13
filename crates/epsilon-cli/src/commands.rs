@@ -4934,7 +4934,7 @@ async fn resolve_transfer_workspace(
     explicit: Option<&str>,
 ) -> CliResult<String> {
     if let Some(ws) = explicit {
-        if ws.trim().is_empty() || ws.chars().any(|c| c == ' ' || c.is_control()) {
+        if ws.trim().is_empty() || ws.chars().any(|c| c == '\0' || c.is_control()) {
             return Err(CliError::Usage(
                 "`--workspace` must be non-empty and contain no control characters".to_owned(),
             ));
@@ -5348,6 +5348,11 @@ fn parse_single_local_bundle_head(stdout: &[u8]) -> CliResult<(String, String)> 
         )));
     }
     validate_git_ref(refname).map_err(|err| CliError::Usage(err.message))?;
+    if refname != "HEAD" && !refname.starts_with("refs/") {
+        return Err(CliError::Usage(format!(
+            "invalid git bundle head refname '{refname}': must be 'HEAD' or start with 'refs/'"
+        )));
+    }
     Ok((oid.to_owned(), refname.to_owned()))
 }
 
@@ -7219,5 +7224,34 @@ mod tests {
                 command: GitSyncCommands::Pull { .. }
             }))
         ));
+    }
+
+    #[test]
+    fn parse_single_local_bundle_head_rejects_crafted_plus_oid_and_non_refs() {
+        let oid = "0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(
+            parse_single_local_bundle_head(format!("{oid} HEAD\n").as_bytes()).unwrap(),
+            (oid.to_owned(), "HEAD".to_owned())
+        );
+        assert_eq!(
+            parse_single_local_bundle_head(format!("{oid} refs/heads/main\n").as_bytes()).unwrap(),
+            (oid.to_owned(), "refs/heads/main".to_owned())
+        );
+        for crafted_ref in [
+            format!("+{oid}"),
+            "+refs/heads/main".to_owned(),
+            oid.to_owned(),
+            "main".to_owned(),
+            "HEAD~1".to_owned(),
+            "^HEAD".to_owned(),
+            "@".to_owned(),
+            "refs/heads/foo.lock/bar".to_owned(),
+        ] {
+            let line = format!("{oid} {crafted_ref}\n");
+            assert!(
+                parse_single_local_bundle_head(line.as_bytes()).is_err(),
+                "expected crafted local bundle head '{crafted_ref}' to be rejected"
+            );
+        }
     }
 }

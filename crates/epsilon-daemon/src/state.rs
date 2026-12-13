@@ -45,9 +45,10 @@ use crate::events::{DEFAULT_EVENT_RING_CAPACITY, EventHub, EventSubscription};
 use crate::os_seams::{OsProcessRunner, OsWorkspaceFs, SystemClock, SystemRng};
 use crate::provider::MultiProviderModelClient;
 use crate::transfer::{
-    ActiveTransfer, DEFAULT_MAX_TRANSFER_BYTES, DEFAULT_TRANSFER_CHUNK_BYTES, GIT_SYNC_STAGING_DIR,
-    MAX_CONCURRENT_TRANSFERS, MAX_TRANSFER_CHUNK_BYTES, canonicalize_existing_workspace,
-    cleanup_staging_bundle, ensure_git_repo, ensure_staging_dir, normalize_and_validate_git_branch,
+    ActiveTransfer, DEFAULT_MAX_TRANSFER_BYTES, DEFAULT_TRANSFER_CHUNK_BYTES,
+    DEFAULT_TRANSFER_IDLE_TIMEOUT_MS, GIT_SYNC_STAGING_DIR, MAX_CONCURRENT_TRANSFERS,
+    MAX_TRANSFER_CHUNK_BYTES, canonicalize_existing_workspace, cleanup_staging_bundle,
+    ensure_git_repo, ensure_staging_dir, normalize_and_validate_git_branch,
     parse_single_bundle_head, precheck_transfer_upload_path, read_workspace_transfer_file, run_git,
     validate_git_ref, validate_git_sync_staging_rel_path, validate_transfer_id,
     write_transfer_file_atomic,
@@ -103,6 +104,7 @@ pub struct DaemonConfig {
     pub max_file_upload_bytes: usize,
     pub max_transfer_bytes: u64,
     pub max_concurrent_transfers: usize,
+    pub transfer_idle_timeout_ms: u64,
     pub model: Option<Arc<dyn ModelClient>>,
     pub gemini_client: Option<Arc<GeminiClient>>,
     pub openai_client: Option<Arc<OpenAiClient>>,
@@ -132,6 +134,7 @@ impl fmt::Debug for DaemonConfig {
             .field("max_file_upload_bytes", &self.max_file_upload_bytes)
             .field("max_transfer_bytes", &self.max_transfer_bytes)
             .field("max_concurrent_transfers", &self.max_concurrent_transfers)
+            .field("transfer_idle_timeout_ms", &self.transfer_idle_timeout_ms)
             .finish_non_exhaustive()
     }
 }
@@ -171,6 +174,7 @@ impl DaemonConfig {
             max_file_upload_bytes: MAX_GEMINI_FILE_UPLOAD_BYTES,
             max_transfer_bytes: DEFAULT_MAX_TRANSFER_BYTES,
             max_concurrent_transfers: MAX_CONCURRENT_TRANSFERS,
+            transfer_idle_timeout_ms: DEFAULT_TRANSFER_IDLE_TIMEOUT_MS,
             model: None,
             gemini_client: None,
             openai_client: None,
@@ -241,6 +245,11 @@ impl DaemonConfig {
 
     pub fn with_max_concurrent_transfers(mut self, max_concurrent: usize) -> Self {
         self.max_concurrent_transfers = max_concurrent;
+        self
+    }
+
+    pub fn with_transfer_idle_timeout_ms(mut self, timeout_ms: u64) -> Self {
+        self.transfer_idle_timeout_ms = timeout_ms;
         self
     }
 
@@ -319,6 +328,11 @@ impl DaemonConfig {
         if self.max_concurrent_transfers == 0 {
             return Err(CoreError::InvalidState(
                 "daemon max_concurrent_transfers must be >= 1".to_owned(),
+            ));
+        }
+        if self.transfer_idle_timeout_ms == 0 {
+            return Err(CoreError::InvalidState(
+                "daemon transfer_idle_timeout_ms must be >= 1".to_owned(),
             ));
         }
         Ok(())
@@ -3597,7 +3611,11 @@ impl DaemonState {
 
         precheck_transfer_upload_path(&canon_workspace, &rel_path).await?;
 
+        let now_ms = self.clock.now_ms();
         let mut transfers = self.active_transfers.lock().await;
+        transfers.retain(|_, entry| {
+            now_ms.saturating_sub(entry.last_activity_ms) < self.config.transfer_idle_timeout_ms
+        });
         if transfers.contains_key(&transfer_id) {
             return Err(RpcError::new(
                 error_codes::INVALID_STATE,
@@ -3618,6 +3636,7 @@ impl DaemonState {
             ActiveTransfer {
                 canon_workspace,
                 receiver,
+                last_activity_ms: now_ms,
             },
         );
         drop(transfers);
@@ -3643,6 +3662,7 @@ impl DaemonState {
             ));
         }
 
+        let now_ms = self.clock.now_ms();
         let completed_transfer = {
             let mut transfers = self.active_transfers.lock().await;
             let Some(active) = transfers.get_mut(&params.transfer_id) else {
@@ -3653,6 +3673,7 @@ impl DaemonState {
             };
             match active.receiver.push_chunk(&params.chunk) {
                 Ok(false) => {
+                    active.last_activity_ms = now_ms;
                     let received_bytes = active.receiver.received_bytes();
                     let total_bytes = active.receiver.header().total_bytes;
                     return Ok(json!({
@@ -3669,10 +3690,9 @@ impl DaemonState {
                     )
                 })?,
                 Err(err) => {
-                    if params.chunk.eof {
-                        // Drop broken transfer on failed EOF verification so slots never leak.
-                        transfers.remove(&params.transfer_id);
-                    }
+                    // Drop failed transfer immediately on any fatal push_chunk error so slots
+                    // and buffered memory never leak.
+                    transfers.remove(&params.transfer_id);
                     return Err(map_core_err(err));
                 }
             }

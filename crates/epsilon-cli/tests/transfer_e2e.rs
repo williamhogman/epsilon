@@ -8,10 +8,14 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
 use std::process::Command as StdCommand;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use epsilon_core::{chunk_file_for_transfer, sha256_hex};
+use epsilon_core::{Clock, chunk_file_for_transfer, encode_base64, sha256_hex};
 use epsilon_daemon::{DaemonConfig, DaemonServer, RpcClient};
+use epsilon_proto::{FileTransferChunk, FileTransferHeader, RpcRequest, RpcResponse, ServerFrame};
 use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixListener;
 
 fn epsilon_bin() -> &'static str {
     env!("CARGO_BIN_EXE_epsilon")
@@ -964,6 +968,437 @@ async fn git_sync_push_and_pull_between_isolated_repos_and_flag_injection_reject
         "staging bundle must be cleaned up even when git.bundle_apply fails"
     );
 
+    drop(rpc);
+    running.shutdown().await.expect("shutdown daemon");
+}
+
+struct ManualClock(AtomicU64);
+
+impl ManualClock {
+    fn new(now_ms: u64) -> Self {
+        Self(AtomicU64::new(now_ms))
+    }
+
+    fn advance(&self, delta_ms: u64) {
+        self.0.fetch_add(delta_ms, Ordering::SeqCst);
+    }
+}
+
+impl Clock for ManualClock {
+    fn now_ms(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// Rewrite a real git bundle's single ref header line (`<oid> <old_ref>`) to `<oid> <crafted_ref>`
+/// while preserving the valid `# v2 git bundle` preamble and packfile bytes intact.
+fn craft_bundle_with_head(
+    valid_bundle: &[u8],
+    oid: &str,
+    old_ref: &str,
+    crafted_ref: &str,
+) -> Vec<u8> {
+    let needle = format!("{oid} {old_ref}\n");
+    let replacement = format!("{oid} {crafted_ref}\n");
+    let pos = valid_bundle
+        .windows(needle.len())
+        .position(|w| w == needle.as_bytes())
+        .expect("bundle header line not found");
+    let mut out = Vec::with_capacity(valid_bundle.len() + replacement.len());
+    out.extend_from_slice(&valid_bundle[..pos]);
+    out.extend_from_slice(replacement.as_bytes());
+    out.extend_from_slice(&valid_bundle[pos + needle.len()..]);
+    out
+}
+
+#[tokio::test]
+async fn git_sync_crafted_plus_oid_bundle_rejected_on_daemon_apply_and_cli_pull() {
+    let daemon_home = tempfile::tempdir().expect("daemon home");
+    let repo_attack = tempfile::tempdir().expect("repo attack");
+    let repo_target = tempfile::tempdir().expect("repo target");
+    let bundle_dir = tempfile::tempdir().expect("bundle dir");
+
+    // 1. Create two repos with unrelated diverged history on `target-branch` vs `feat/attack`.
+    init_git_repo(repo_target.path(), "base.txt", "target-base\n");
+    run_git(
+        repo_target.path(),
+        &["checkout", "-q", "-b", "target-branch"],
+    );
+    fs::write(repo_target.path().join("target.txt"), "precious-diverged\n")
+        .expect("write target branch file");
+    run_git(repo_target.path(), &["add", "target.txt"]);
+    run_git(
+        repo_target.path(),
+        &["commit", "-q", "-m", "diverged target commit"],
+    );
+    let orig_target_oid = run_git(
+        repo_target.path(),
+        &["rev-parse", "refs/heads/target-branch"],
+    );
+    // Switch away from `target-branch` so a force-fetch would overwrite it if not blocked!
+    run_git(repo_target.path(), &["checkout", "-q", "main"]);
+
+    init_git_repo(repo_attack.path(), "attack.txt", "attacker-root\n");
+    run_git(repo_attack.path(), &["checkout", "-q", "-b", "feat/attack"]);
+    fs::write(
+        repo_attack.path().join("attack.txt"),
+        "attacker-overwrite\n",
+    )
+    .expect("write attack file");
+    run_git(repo_attack.path(), &["add", "attack.txt"]);
+    run_git(
+        repo_attack.path(),
+        &["commit", "-q", "-m", "attacker commit"],
+    );
+    let attack_oid = run_git(repo_attack.path(), &["rev-parse", "refs/heads/feat/attack"]);
+
+    // 2. Build a real valid bundle and craft its head line to `<oid> +<oid>`.
+    let valid_bundle_path = bundle_dir.path().join("valid.bundle");
+    run_git(
+        repo_attack.path(),
+        &[
+            "bundle",
+            "create",
+            valid_bundle_path.to_str().unwrap(),
+            "feat/attack",
+        ],
+    );
+    let valid_bundle_bytes = fs::read(&valid_bundle_path).expect("read valid bundle");
+    let crafted_bundle_bytes = craft_bundle_with_head(
+        &valid_bundle_bytes,
+        &attack_oid,
+        "refs/heads/feat/attack",
+        &format!("+{attack_oid}"),
+    );
+    let crafted_path = bundle_dir.path().join("crafted-plus.bundle");
+    fs::write(&crafted_path, &crafted_bundle_bytes).expect("write crafted bundle");
+
+    // Sanity check: `git bundle verify` accepts the crafted bundle, proving refname validation is
+    // what blocks the force-fetch bypass!
+    let verify_status = StdCommand::new("git")
+        .arg("-C")
+        .arg(repo_target.path())
+        .args(["bundle", "verify", crafted_path.to_str().unwrap()])
+        .output()
+        .expect("run git bundle verify");
+    assert!(
+        verify_status.status.success(),
+        "crafted bundle must pass git bundle verify so we test our head parser: {}",
+        String::from_utf8_lossy(&verify_status.stderr)
+    );
+
+    // 3. Part A: Daemon `git.bundle_apply` MUST reject the crafted `+<oid>` bundle fail-closed
+    //    without overwriting the diverged `target-branch`, and MUST clean up staging!
+    let cfg =
+        DaemonConfig::for_home_dir(daemon_home.path()).with_model(Arc::new(UnconfiguredTestModel));
+    let running = DaemonServer::bind(cfg).await.expect("bind daemon").spawn();
+    let rpc = RpcClient::connect_unix(running.socket_path())
+        .await
+        .expect("connect rpc");
+    let target_ws_str = repo_target.path().to_string_lossy().into_owned();
+    let staging_rel = ".epsilon-git-sync/crafted-force.bundle";
+
+    let (header, chunks) = chunk_file_for_transfer(
+        "xfer-crafted-bundle",
+        staging_rel,
+        &crafted_bundle_bytes,
+        4096,
+    )
+    .expect("chunk crafted bundle");
+    rpc.call(
+        "transfer.begin",
+        json!({ "workspace": target_ws_str, "header": header }),
+    )
+    .await
+    .expect("begin crafted bundle upload");
+    for chunk in chunks {
+        rpc.call(
+            "transfer.chunk",
+            json!({ "transfer_id": "xfer-crafted-bundle", "chunk": chunk }),
+        )
+        .await
+        .expect("upload crafted bundle chunk");
+    }
+
+    let apply_err = rpc
+        .call(
+            "git.bundle_apply",
+            json!({
+                "workspace": target_ws_str,
+                "bundle_rel_path": staging_rel,
+                "target_branch": "target-branch",
+            }),
+        )
+        .await
+        .expect_err("git.bundle_apply must reject crafted +<oid> bundle head fail-closed");
+    assert!(
+        apply_err.to_string().contains("invalid git ref")
+            || apply_err.to_string().contains("invalid git bundle head"),
+        "unexpected daemon apply error: {apply_err}"
+    );
+    assert_eq!(
+        run_git(
+            repo_target.path(),
+            &["rev-parse", "refs/heads/target-branch"]
+        ),
+        orig_target_oid,
+        "diverged target-branch must NOT be overwritten by crafted bundle"
+    );
+    assert!(
+        !repo_target.path().join(".epsilon-git-sync").exists(),
+        "staging bundle must be cleaned up after rejected apply"
+    );
+
+    drop(rpc);
+    running.shutdown().await.expect("shutdown daemon");
+
+    // 4. Part B: CLI `epsilon git-sync pull` against a malicious remote peer returning the crafted
+    //    `+<oid>` bundle MUST also fail closed without overwriting `target-branch`!
+    let mock_sock = bundle_dir.path().join("malicious-daemon.sock");
+    let listener = UnixListener::bind(&mock_sock).expect("bind mock rpc socket");
+    let crafted_for_server = crafted_bundle_bytes.clone();
+    let crafted_sha = sha256_hex(&crafted_bundle_bytes);
+    let server_task = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept mock rpc client");
+        let (reader, mut writer) = stream.into_split();
+        let mut lines = BufReader::new(reader).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let req: RpcRequest = serde_json::from_str(&line).expect("parse mock rpc req");
+            let result = match req.method.as_str() {
+                "daemon.ping" => json!({
+                    "ok": true,
+                    "ts_ms": 1,
+                    "latest_seq": 0,
+                }),
+                "git.bundle_create" => json!({
+                    "workspace": "/remote/mock",
+                    "bundle_rel_path": ".epsilon-git-sync/malicious-pull.bundle",
+                    "total_bytes": crafted_for_server.len() as u64,
+                    "sha256_hex": crafted_sha,
+                    "git_ref": "feat/attack",
+                    "bundled_ref": "refs/heads/feat/attack",
+                    "commit": "0123456789abcdef0123456789abcdef01234567",
+                }),
+                "transfer.get" => {
+                    let header = FileTransferHeader {
+                        transfer_id: "malicious-get-1".to_owned(),
+                        rel_path: ".epsilon-git-sync/malicious-pull.bundle".to_owned(),
+                        total_bytes: crafted_for_server.len() as u64,
+                        sha256_hex: crafted_sha.clone(),
+                    };
+                    let chunk = FileTransferChunk {
+                        transfer_id: "malicious-get-1".to_owned(),
+                        offset: 0,
+                        data_b64: encode_base64(&crafted_for_server),
+                        eof: true,
+                    };
+                    json!({ "header": header, "chunk": chunk })
+                }
+                "git.bundle_cleanup" => json!({
+                    "bundle_rel_path": ".epsilon-git-sync/malicious-pull.bundle",
+                    "cleaned_up": true,
+                }),
+                other => panic!("unexpected mock RPC method: {other}"),
+            };
+            let frame = ServerFrame::Response(RpcResponse::ok(req.id, result));
+            let mut encoded = serde_json::to_string(&frame).expect("encode frame");
+            encoded.push('\n');
+            writer
+                .write_all(encoded.as_bytes())
+                .await
+                .expect("write frame");
+            writer.flush().await.expect("flush frame");
+        }
+    });
+
+    let repo_target_str = repo_target.path().to_string_lossy().into_owned();
+    let mock_sock_clone = mock_sock.clone();
+    let pull_out = tokio::task::spawn_blocking(move || {
+        epsilon_std_cmd()
+            .current_dir(&repo_target_str)
+            .args([
+                "--sock",
+                mock_sock_clone.to_str().unwrap(),
+                "--no-autostart",
+                "git-sync",
+                "pull",
+                "feat/attack",
+                "--workspace",
+                "/remote/mock",
+                "--branch",
+                "target-branch",
+            ])
+            .output()
+            .expect("run git-sync pull against crafted bundle")
+    })
+    .await
+    .expect("join git-sync pull");
+    server_task.await.expect("join mock rpc server");
+
+    assert!(
+        !pull_out.status.success(),
+        "epsilon git-sync pull must fail closed on crafted +<oid> bundle"
+    );
+    let stderr = String::from_utf8_lossy(&pull_out.stderr);
+    assert!(
+        stderr.contains("invalid git ref") || stderr.contains("invalid git bundle head"),
+        "expected fail-closed ref/head error from git-sync pull, got: {stderr}"
+    );
+    assert_eq!(
+        run_git(
+            repo_target.path(),
+            &["rev-parse", "refs/heads/target-branch"]
+        ),
+        orig_target_oid,
+        "diverged target-branch must NOT be overwritten by epsilon git-sync pull"
+    );
+}
+
+#[tokio::test]
+async fn transfer_idle_ttl_prunes_abandoned_slot_and_fatal_chunk_error_frees_slot() {
+    let daemon_home = tempfile::tempdir().expect("daemon home");
+    let workspace = tempfile::tempdir().expect("workspace");
+    let clock = Arc::new(ManualClock::new(10_000));
+
+    let cfg = DaemonConfig::for_home_dir(daemon_home.path())
+        .with_model(Arc::new(UnconfiguredTestModel))
+        .with_clock(clock.clone())
+        .with_max_concurrent_transfers(2)
+        .with_transfer_idle_timeout_ms(1_000);
+    let running = DaemonServer::bind(cfg).await.expect("bind daemon").spawn();
+    let rpc = RpcClient::connect_unix(running.socket_path())
+        .await
+        .expect("connect rpc");
+    let ws_str = workspace.path().to_string_lossy().into_owned();
+
+    // 1. Occupy both slots at t = 10_000: `slot-abandoned` and `slot-active`.
+    let (h_abandoned, _) = chunk_file_for_transfer("slot-abandoned", "a.bin", b"abandoned", 16)
+        .expect("chunk abandoned");
+    let (h_active, active_chunks) =
+        chunk_file_for_transfer("slot-active", "active.txt", b"hello-active-payload", 6)
+            .expect("chunk active");
+    assert!(
+        active_chunks.len() >= 2,
+        "need multi-chunk transfer for activity refresh"
+    );
+    let (h3, _) =
+        chunk_file_for_transfer("slot-3", "s3.bin", b"third-payload", 6).expect("chunk slot-3");
+    let (h4, _) =
+        chunk_file_for_transfer("slot-4", "s4.bin", b"fourth-payload", 64).expect("chunk slot-4");
+
+    rpc.call(
+        "transfer.begin",
+        json!({ "workspace": ws_str, "header": h_abandoned }),
+    )
+    .await
+    .expect("begin slot-abandoned");
+    rpc.call(
+        "transfer.begin",
+        json!({ "workspace": ws_str, "header": h_active }),
+    )
+    .await
+    .expect("begin slot-active");
+
+    let cap_err = rpc
+        .call(
+            "transfer.begin",
+            json!({ "workspace": ws_str, "header": h3 }),
+        )
+        .await
+        .expect_err("slot-3 must fail while both slots are fresh");
+    assert!(
+        cap_err
+            .to_string()
+            .contains("concurrent file transfer limit"),
+        "unexpected cap error: {cap_err}"
+    );
+
+    // 2. Advance clock by 600ms (< 1000ms TTL) and push chunk 0 on `slot-active`, refreshing its
+    //    `last_activity_ms` to 10_600 while `slot-abandoned` remains at 10_000.
+    clock.advance(600);
+    let chunk0_res = rpc
+        .call(
+            "transfer.chunk",
+            json!({ "transfer_id": "slot-active", "chunk": active_chunks[0] }),
+        )
+        .await
+        .expect("push active chunk 0");
+    assert_eq!(chunk0_res["complete"], false);
+
+    // 3. Advance clock by 400ms to t = 11_000: `slot-abandoned` elapsed = 1000ms (>= TTL -> pruned),
+    //    `slot-active` elapsed = 400ms (< TTL -> retained). `slot-3` MUST succeed without abort!
+    clock.advance(400);
+    rpc.call(
+        "transfer.begin",
+        json!({ "workspace": ws_str, "header": h3 }),
+    )
+    .await
+    .expect("slot-3 must succeed after abandoned slot is pruned by idle TTL");
+
+    // Both slots are now occupied again (`slot-active` + `slot-3`), so `slot-4` fails closed.
+    let cap_err_2 = rpc
+        .call(
+            "transfer.begin",
+            json!({ "workspace": ws_str, "header": h4 }),
+        )
+        .await
+        .expect_err("slot-4 must fail while slot-active and slot-3 occupy both slots");
+    assert!(
+        cap_err_2
+            .to_string()
+            .contains("concurrent file transfer limit"),
+        "unexpected cap error 2: {cap_err_2}"
+    );
+
+    // 4. Send a fatal non-EOF chunk error (offset mismatch) on `slot-3`: MUST immediately remove
+    //    `slot-3` from `active_transfers`, freeing the slot for `slot-4` without advancing clock
+    //    or calling `transfer.abort`!
+    let bad_chunk = FileTransferChunk {
+        transfer_id: "slot-3".to_owned(),
+        offset: 999,
+        data_b64: encode_base64(b"bad"),
+        eof: false,
+    };
+    let chunk_err = rpc
+        .call(
+            "transfer.chunk",
+            json!({ "transfer_id": "slot-3", "chunk": bad_chunk }),
+        )
+        .await
+        .expect_err("offset mismatch chunk must fail closed");
+    assert!(
+        chunk_err.to_string().contains("offset mismatch"),
+        "expected offset mismatch error, got: {chunk_err}"
+    );
+
+    // Slot freed immediately on fatal push_chunk error -> `slot-4` succeeds right away!
+    rpc.call(
+        "transfer.begin",
+        json!({ "workspace": ws_str, "header": h4 }),
+    )
+    .await
+    .expect("slot-4 must succeed immediately after fatal chunk error freed slot-3");
+
+    // 5. Finish `slot-active` cleanly to prove it was never erroneously pruned.
+    for chunk in &active_chunks[1..] {
+        rpc.call(
+            "transfer.chunk",
+            json!({ "transfer_id": "slot-active", "chunk": chunk }),
+        )
+        .await
+        .expect("finish active transfer chunk");
+    }
+    assert_eq!(
+        fs::read(workspace.path().join("active.txt")).expect("read active.txt"),
+        b"hello-active-payload"
+    );
+
+    rpc.call("transfer.abort", json!({ "transfer_id": "slot-4" }))
+        .await
+        .expect("abort slot-4");
     drop(rpc);
     running.shutdown().await.expect("shutdown daemon");
 }
