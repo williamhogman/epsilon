@@ -1,13 +1,19 @@
 //! Hermetic end-to-end CLI tests for `epsilon daemon stop --drain` and `epsilon daemon upgrade`
 //! (`[D63]`, `[D8]`, `[D59]`).
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
+use std::sync::Arc;
 use std::time::Duration;
 
-use epsilon_daemon::RpcClient;
+use epsilon_core::{BashRunRequest, ProcessRunner};
+use epsilon_daemon::{
+    DaemonConfig, DaemonServer, OsProcessRunner, RpcClient, SystemClock, SystemRng,
+};
+use epsilon_proto::SessionId;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -316,4 +322,126 @@ async fn daemon_upgrade_and_stop_drain_e2e() {
         !lock_path.exists(),
         "lockfile must be removed after stop --drain"
     );
+}
+
+#[tokio::test]
+async fn daemon_stop_drain_fails_closed_on_concurrent_cancel_and_timeout_without_stopping_daemon() {
+    let home = TempDir::new().expect("home tempdir");
+    let ws = TempDir::new().expect("workspace tempdir");
+    let gcloud = TempDir::new().expect("empty gcloud tempdir");
+    let sock_path = home.path().join("daemon.sock");
+
+    let os_runner = Arc::new(OsProcessRunner::new(
+        home.path().join("logs"),
+        Arc::new(SystemClock),
+        Arc::new(SystemRng),
+    ));
+    let cfg = DaemonConfig::for_home_dir(home.path()).with_os_process(Arc::clone(&os_runner));
+    let running = DaemonServer::bind(cfg).await.expect("bind daemon").spawn();
+    let state = running.state();
+
+    // Keep one background task running so `daemon.drain` waits cleanly until cancelled or timed out.
+    let task = os_runner
+        .spawn_background(BashRunRequest {
+            session_id: SessionId::from("sess-drain-cancel"),
+            call_id: "call-hold-drain".to_owned(),
+            command: "sleep 30".to_owned(),
+            cwd: ws.path().to_string_lossy().into_owned(),
+            env: BTreeMap::new(),
+            wait_ms: None,
+            background: true,
+        })
+        .await
+        .expect("spawn hold task");
+
+    // 1. Run `epsilon daemon stop --drain` and cancel the drain concurrently via another client.
+    //    CLI MUST fail closed with a non-zero exit WITHOUT sending SIGTERM to the live daemon.
+    let mut stop_cancel = hermetic_cmd(gcloud.path());
+    stop_cancel.args([
+        "--home",
+        &home.path().to_string_lossy(),
+        "--sock",
+        &sock_path.to_string_lossy(),
+        "daemon",
+        "stop",
+        "--drain",
+        "--drain-timeout",
+        "5s",
+    ]);
+    let cli_task = tokio::spawn(run_cmd(stop_cancel));
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !state.is_draining() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for CLI daemon stop --drain to enter drain mode"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    let client = RpcClient::connect_unix(&sock_path)
+        .await
+        .expect("connect to live daemon");
+    let cancel_resp = client
+        .call("daemon.drain", json!({ "cancel_drain": true }))
+        .await
+        .expect("cancel_drain RPC");
+    assert_eq!(cancel_resp["cancelled"], json!(true));
+    assert_eq!(cancel_resp["draining"], json!(false));
+
+    let cancel_out = tokio::time::timeout(Duration::from_secs(5), cli_task)
+        .await
+        .expect("CLI exited after cancel")
+        .expect("join CLI");
+    assert!(
+        !cancel_out.status.success(),
+        "daemon stop --drain must fail closed on concurrent cancel: stdout={} stderr={}",
+        String::from_utf8_lossy(&cancel_out.stdout),
+        String::from_utf8_lossy(&cancel_out.stderr),
+    );
+    assert!(
+        String::from_utf8_lossy(&cancel_out.stderr).contains("cancelled"),
+        "expected cancelled error on stderr, got: {}",
+        String::from_utf8_lossy(&cancel_out.stderr)
+    );
+
+    // Live daemon must still be healthy and not draining!
+    let info_after_cancel = client
+        .call("daemon.info", json!({}))
+        .await
+        .expect("daemon still alive after cancelled drain");
+    assert_eq!(info_after_cancel["draining"], json!(false));
+    assert_eq!(info_after_cancel["running_tasks"], json!(1));
+
+    // 2. Run `epsilon daemon stop --drain --drain-timeout 60ms` without `--force`:
+    //    CLI MUST cancel drain and fail closed WITHOUT stopping the live daemon.
+    let mut stop_timeout = hermetic_cmd(gcloud.path());
+    stop_timeout.args([
+        "--home",
+        &home.path().to_string_lossy(),
+        "--sock",
+        &sock_path.to_string_lossy(),
+        "daemon",
+        "stop",
+        "--drain",
+        "--drain-timeout",
+        "60ms",
+    ]);
+    let timeout_out = run_cmd(stop_timeout).await;
+    assert!(
+        !timeout_out.status.success(),
+        "daemon stop --drain must fail closed on timeout without --force: stdout={} stderr={}",
+        String::from_utf8_lossy(&timeout_out.stdout),
+        String::from_utf8_lossy(&timeout_out.stderr),
+    );
+    let info_after_timeout = client
+        .call("daemon.info", json!({}))
+        .await
+        .expect("daemon still alive after drain timeout");
+    assert_eq!(info_after_timeout["draining"], json!(false));
+    assert_eq!(info_after_timeout["running_tasks"], json!(1));
+
+    drop(client);
+    os_runner.kill_task(&task.id).await.expect("kill hold task");
+    running.shutdown().await.expect("clean shutdown");
 }

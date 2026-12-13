@@ -1362,6 +1362,7 @@ fn init_daemon_tracing() {
         .try_init();
 }
 
+#[derive(Debug)]
 struct DrainOutcome {
     drained: bool,
     revive_count: u64,
@@ -1426,6 +1427,10 @@ async fn drain_running_daemon(
         .get("timed_out")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let cancelled = resp
+        .get("cancelled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let active_turns = resp
         .get("active_turns")
         .and_then(Value::as_u64)
@@ -1439,17 +1444,32 @@ async fn drain_running_daemon(
         .and_then(Value::as_u64)
         .unwrap_or(0);
 
-    if timed_out && !force {
+    if cancelled {
+        drop(client);
+        return Err(CliError::Io(io::Error::new(
+            io::ErrorKind::Interrupted,
+            format!(
+                "daemon drain was cancelled concurrently (active_turns={active_turns}, running_tasks={running_tasks}); refusing to stop daemon"
+            ),
+        )));
+    }
+
+    if !drained && !force {
         let _ = client
             .call("daemon.drain", json!({ "cancel_drain": true }))
             .await;
         drop(client);
-        return Err(CliError::Io(io::Error::new(
-            io::ErrorKind::TimedOut,
-            format!(
-                "daemon drain timed out after {drain_timeout_ms}ms (active_turns={active_turns}, running_tasks={running_tasks}); drain cancelled (pass --force to stop anyway)"
-            ),
-        )));
+        if timed_out {
+            return Err(CliError::Io(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "daemon drain timed out after {drain_timeout_ms}ms (active_turns={active_turns}, running_tasks={running_tasks}); drain cancelled (pass --force to stop anyway)"
+                ),
+            )));
+        }
+        return Err(CliError::Io(io::Error::other(format!(
+            "daemon did not finish draining (active_turns={active_turns}, running_tasks={running_tasks}); drain cancelled (pass --force to stop anyway)"
+        ))));
     }
     drop(client);
     Ok(DrainOutcome {
@@ -4996,5 +5016,144 @@ mod tests {
     fn daemon_tracing_disables_ansi_when_stderr_is_not_a_tty() {
         assert!(!daemon_tracing_use_ansi(false));
         assert!(daemon_tracing_use_ansi(true));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn drain_running_daemon_fails_closed_on_cancelled_and_non_drained_without_force() {
+        use epsilon_proto::{RpcRequest, RpcResponse, ServerFrame};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
+
+        async fn run_mock_drain(
+            drain_reply: Value,
+            force: bool,
+        ) -> (CliResult<DrainOutcome>, Vec<(String, Value)>) {
+            let dir = tempfile::TempDir::new().expect("tempdir");
+            let sock = dir.path().join("mock-daemon.sock");
+            let listener = UnixListener::bind(&sock).expect("bind mock unix socket");
+
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.expect("accept");
+                let (reader, mut writer) = stream.into_split();
+                let mut lines = BufReader::new(reader).lines();
+                let mut calls = Vec::new();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let req: RpcRequest = serde_json::from_str(&line).expect("parse RpcRequest");
+                    let is_cancel = req
+                        .params
+                        .get("cancel_drain")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    calls.push((req.method.clone(), req.params.clone()));
+                    let payload = if is_cancel {
+                        json!({
+                            "drained": false,
+                            "timed_out": false,
+                            "cancelled": true,
+                            "draining": false,
+                            "active_turns": 0,
+                            "running_tasks": 0,
+                            "revive_count": 0,
+                        })
+                    } else {
+                        drain_reply.clone()
+                    };
+                    let frame = ServerFrame::Response(RpcResponse::ok(req.id, payload));
+                    let mut encoded = serde_json::to_string(&frame).expect("encode frame");
+                    encoded.push('\n');
+                    writer.write_all(encoded.as_bytes()).await.expect("write");
+                    writer.flush().await.expect("flush");
+                }
+                calls
+            });
+
+            let result = drain_running_daemon(&sock, 250, force).await;
+            let calls = server.await.expect("mock server join");
+            (result, calls)
+        }
+
+        // 1. Concurrent cancel (`cancelled: true`): must fail closed IMMEDIATELY even with
+        //    `force = true`, and must NOT send a redundant `cancel_drain` RPC.
+        for force in [false, true] {
+            let (res, calls) = run_mock_drain(
+                json!({
+                    "drained": false,
+                    "timed_out": false,
+                    "cancelled": true,
+                    "draining": false,
+                    "active_turns": 1,
+                    "running_tasks": 0,
+                    "revive_count": 0,
+                }),
+                force,
+            )
+            .await;
+            let err = res.expect_err("cancelled drain must fail closed");
+            assert!(
+                err.to_string().contains("cancelled"),
+                "expected cancelled error message, got: {err}"
+            );
+            assert_eq!(
+                calls.len(),
+                1,
+                "cancelled drain must not send a second cancel_drain RPC (force={force}): {calls:?}"
+            );
+        }
+
+        // 2. Unexpected non-drained response (`drained: false, timed_out: false, cancelled: false`)
+        //    without `--force`: must send `cancel_drain: true` and fail closed.
+        let (res, calls) = run_mock_drain(
+            json!({
+                "drained": false,
+                "timed_out": false,
+                "active_turns": 1,
+                "running_tasks": 0,
+                "revive_count": 0,
+            }),
+            false,
+        )
+        .await;
+        assert!(res.is_err(), "!drained && !force must fail closed");
+        assert_eq!(
+            calls.len(),
+            2,
+            "must call cancel_drain before failing closed"
+        );
+        assert_eq!(calls[1].0, "daemon.drain");
+        assert_eq!(calls[1].1["cancel_drain"], json!(true));
+
+        // 3. Timed-out drain without `--force`: must cancel drain and fail closed.
+        let (res, calls) = run_mock_drain(
+            json!({
+                "drained": false,
+                "timed_out": true,
+                "active_turns": 0,
+                "running_tasks": 1,
+                "revive_count": 0,
+            }),
+            false,
+        )
+        .await;
+        assert!(res.is_err(), "timed_out && !force must fail closed");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1].1["cancel_drain"], json!(true));
+
+        // 4. Timed-out drain WITH `--force`: proceeds without cancelling drain.
+        let (res, calls) = run_mock_drain(
+            json!({
+                "drained": false,
+                "timed_out": true,
+                "active_turns": 0,
+                "running_tasks": 1,
+                "revive_count": 2,
+            }),
+            true,
+        )
+        .await;
+        let outcome = res.expect("timed_out with force should succeed");
+        assert!(!outcome.drained);
+        assert_eq!(outcome.revive_count, 2);
+        assert_eq!(calls.len(), 1);
     }
 }

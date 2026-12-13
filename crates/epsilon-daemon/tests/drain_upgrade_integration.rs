@@ -10,15 +10,19 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use std::collections::BTreeMap;
+
 use epsilon_core::{
-    CoreError, CoreResult, ModelClient, ModelEventStream, ModelRequest, ModelStreamEvent,
+    BashRunRequest, CoreError, CoreResult, ModelClient, ModelEventStream, ModelRequest,
+    ModelStreamEvent, ProcessRunner,
 };
 use epsilon_daemon::{
-    DRAIN_REVIVE_FILENAME, DaemonConfig, DaemonServer, DrainReviveManifest, OsProcessRunner,
-    RpcClient, SystemClock, SystemRng,
+    DRAIN_REVIVE_FILENAME, DaemonConfig, DaemonServer, DrainReviveManifest, DrainReviveWork,
+    OsProcessRunner, RpcClient, SystemClock, SystemRng,
 };
 use epsilon_proto::{
-    CoreTool, MemberState, SessionId, TaskId, TaskInfo, TaskState, TokenUsage, ToolCall,
+    CoreTool, DaemonEvent, EventScope, MemberState, SessionId, TaskId, TaskInfo, TaskState,
+    TokenUsage, ToolCall,
 };
 use futures::stream;
 use serde_json::{Value, json};
@@ -1237,6 +1241,444 @@ async fn daemon_drain_waits_for_running_background_task() {
 
     // Completion turn must NOT have started while draining (still only the 2 initial model calls).
     assert_eq!(model.requests().len(), 2);
+
+    // `drain_revive.json` MUST deterministically contain `TaskCompleted` for the background task.
+    let manifest: DrainReviveManifest = serde_json::from_str(
+        &std::fs::read_to_string(home.path().join(DRAIN_REVIVE_FILENAME))
+            .expect("read drain_revive.json"),
+    )
+    .expect("parse drain_revive.json");
+    assert_eq!(manifest.entries.len(), 1);
+    assert_eq!(manifest.entries[0].session_id.as_str(), sid);
+    assert!(
+        manifest.entries[0].pending_work.iter().any(|w| matches!(
+            w,
+            DrainReviveWork::TaskCompleted { task }
+                if task.session_id.as_str() == sid
+                    && matches!(task.state, TaskState::Exited { exit_code: 0 })
+        )),
+        "drain_revive.json must contain TaskCompleted: {:?}",
+        manifest.entries[0].pending_work
+    );
+
+    drop(client);
+    running.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn daemon_drain_and_shutdown_never_drop_fast_background_task_exits() {
+    let home = TempDir::new().expect("home tempdir");
+    let repo = TempDir::new().expect("repo tempdir");
+    init_git_repo(repo.path());
+
+    let model = Arc::new(GatedModelClient::new(None));
+    let os_runner = Arc::new(OsProcessRunner::new(
+        home.path().join("logs"),
+        Arc::new(SystemClock),
+        Arc::new(SystemRng),
+    ));
+    let cfg = DaemonConfig::for_home_dir(home.path())
+        .with_os_process(Arc::clone(&os_runner))
+        .with_model(model);
+    let running = DaemonServer::bind(cfg).await.expect("bind daemon").spawn();
+    let client = RpcClient::connect_unix(running.socket_path())
+        .await
+        .expect("connect");
+
+    let sid = client
+        .call(
+            "session.create",
+            json!({
+                "workspace_path": repo.path().to_string_lossy(),
+                "title": "fast-task-drain-session",
+            }),
+        )
+        .await
+        .expect("session.create")["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Repeatedly spawn short-lived background tasks while calling `daemon.drain` to verify the
+    // atomic `pending_exit_deliveries` handoff eliminates any false-zero gap between reaping and
+    // `enqueue_session_work`.
+    for round in 0..5usize {
+        let task = os_runner
+            .spawn_background(BashRunRequest {
+                session_id: SessionId::from(sid.as_str()),
+                call_id: format!("call-fast-drain-{round}"),
+                command: format!("sleep 0.03 && echo fast-drain-{round}"),
+                cwd: repo.path().to_string_lossy().into_owned(),
+                env: BTreeMap::new(),
+                wait_ms: None,
+                background: true,
+            })
+            .await
+            .expect("spawn background task");
+
+        let drain = client
+            .call("daemon.drain", json!({ "timeout_ms": 5000 }))
+            .await
+            .expect("daemon.drain");
+        assert_eq!(drain["drained"], json!(true), "round {round}");
+        assert_eq!(drain["running_tasks"], json!(0), "round {round}");
+        assert_eq!(drain["revive_count"], json!(1), "round {round}");
+
+        let manifest: DrainReviveManifest = serde_json::from_str(
+            &std::fs::read_to_string(home.path().join(DRAIN_REVIVE_FILENAME))
+                .expect("read drain_revive.json"),
+        )
+        .expect("parse drain_revive.json");
+        assert!(
+            manifest.entries.iter().any(|e| {
+                e.session_id.as_str() == sid
+                    && e.pending_work.iter().any(|w| {
+                        matches!(w, DrainReviveWork::TaskCompleted { task: t } if t.id == task.id)
+                    })
+            }),
+            "round {round}: drain_revive.json missing TaskCompleted for {}: {:?}",
+            task.id,
+            manifest.entries
+        );
+    }
+
+    // Also verify clean shutdown drains any buffered task exit into `drain_revive.json` rather
+    // than aborting the task-exit supervisor before `state.shutdown()` writes the final manifest.
+    let final_task = os_runner
+        .spawn_background(BashRunRequest {
+            session_id: SessionId::from(sid.as_str()),
+            call_id: "call-shutdown-buffered".to_owned(),
+            command: "echo shutdown-buffered-ok".to_owned(),
+            cwd: repo.path().to_string_lossy().into_owned(),
+            env: BTreeMap::new(),
+            wait_ms: None,
+            background: true,
+        })
+        .await
+        .expect("spawn final task");
+
+    // Wait until the OS reaper marks the task Exited (exit notification is now buffered or routed),
+    // then immediately trigger server shutdown while draining.
+    wait_for_condition(Duration::from_secs(5), || {
+        let runner = Arc::clone(&os_runner);
+        let tid = final_task.id.clone();
+        async move {
+            runner
+                .list_tasks(None)
+                .into_iter()
+                .find(|t| t.id == tid)
+                .is_some_and(|t| t.state != TaskState::Running)
+        }
+    })
+    .await;
+
+    drop(client);
+    running.shutdown().await.expect("clean shutdown");
+
+    let final_manifest: DrainReviveManifest = serde_json::from_str(
+        &std::fs::read_to_string(home.path().join(DRAIN_REVIVE_FILENAME))
+            .expect("read final drain_revive.json"),
+    )
+    .expect("parse final drain_revive.json");
+    assert!(
+        final_manifest.entries.iter().any(|e| {
+            e.session_id.as_str() == sid
+                && e.pending_work.iter().any(|w| {
+                    matches!(
+                        w,
+                        DrainReviveWork::TaskCompleted { task: t } if t.id == final_task.id
+                    )
+                })
+        }),
+        "shutdown must flush buffered TaskCompleted for {} into drain_revive.json: {:?}",
+        final_task.id,
+        final_manifest.entries
+    );
+}
+
+#[tokio::test]
+async fn daemon_drain_waits_for_post_turn_fault_alert_and_event_flush() {
+    let home = TempDir::new().expect("home tempdir");
+    let repo = TempDir::new().expect("repo tempdir");
+    init_git_repo(repo.path());
+
+    let model = Arc::new(GatedModelClient::new(Some("fault-during-drain")));
+    model.push_script(
+        "fault-during-drain",
+        Err(CoreError::Model("fatal provider crash".to_owned())),
+    );
+
+    let cfg = DaemonConfig::for_home_dir(home.path()).with_model(model.clone());
+    let running = DaemonServer::bind(cfg).await.expect("bind daemon").spawn();
+    let state = running.state();
+    let client = RpcClient::connect_unix(running.socket_path())
+        .await
+        .expect("connect");
+
+    let created = client
+        .call(
+            "swarm.create",
+            json!({
+                "title": "Drain Fault Swarm",
+                "swarm_id": "drain-fault-swarm",
+                "base_repo_path": repo.path().to_string_lossy(),
+            }),
+        )
+        .await
+        .expect("swarm.create");
+    let swarm_id = "drain-fault-swarm".to_owned();
+    let coord_sid = created["roster"]["members"]["coordinator"]["session_id"]
+        .as_str()
+        .expect("coord session_id")
+        .to_owned();
+
+    // Register notified waiter BEFORE `swarm.add` so we never miss `notify_waiters()`.
+    let entered = model.entered_notify.notified();
+    tokio::pin!(entered);
+    entered.as_mut().enable();
+
+    let added = client
+        .call(
+            "swarm.add",
+            json!({
+                "swarm_id": swarm_id,
+                "name": "worker-a",
+                "workspace_mode": "inherit",
+                "brief": "fault-during-drain",
+                "start": true,
+            }),
+        )
+        .await
+        .expect("swarm.add");
+    let worker_sid = added["members"][0]["session_id"]
+        .as_str()
+        .expect("worker session_id")
+        .to_owned();
+
+    // Wait until worker-a is deterministically inside the gated model call.
+    tokio::time::timeout(Duration::from_secs(5), entered)
+        .await
+        .expect("worker entered gated turn");
+
+    // Start `daemon.drain` concurrently while worker-a is in-flight.
+    let drain_sock = running.socket_path().to_path_buf();
+    let drain_task = tokio::spawn(async move {
+        let c = RpcClient::connect_unix(&drain_sock).await.expect("connect");
+        c.call("daemon.drain", json!({ "timeout_ms": 5000 }))
+            .await
+            .expect("daemon.drain")
+    });
+
+    wait_for_condition(Duration::from_secs(5), || {
+        let s = Arc::clone(&state);
+        async move { s.is_draining() }
+    })
+    .await;
+
+    // Release the worker turn so it fails with `CoreError::Model`, triggering flush_session_events,
+    // TurnError publication, P0.4 `post_worker_turn_error_alert`, and `Working -> Waiting`.
+    model.release_notify.notify_waiters();
+
+    let drain_resp = tokio::time::timeout(Duration::from_secs(5), drain_task)
+        .await
+        .expect("drain finished")
+        .expect("drain join");
+    assert_eq!(drain_resp["drained"], json!(true));
+    assert_eq!(drain_resp["active_turns"], json!(0));
+
+    // IMMEDIATELY upon `daemon.drain` returning (no extra wait):
+    // 1. P0.4 fault alert must ALREADY be persisted on the board.
+    let board = client
+        .call("board.tail", json!({ "swarm_id": swarm_id }))
+        .await
+        .expect("board.tail");
+    let messages = board["messages"].as_array().expect("messages array");
+    assert!(
+        messages.iter().any(|m| {
+            m["from"].as_str() == Some("worker-a")
+                && m["body"].as_str().is_some_and(|b| {
+                    b.contains("[daemon fault alert]") && b.contains("@coordinator")
+                })
+        }),
+        "P0.4 fault alert must be persisted before daemon.drain returns: {messages:?}"
+    );
+
+    // 2. Worker-a must ALREADY have transitioned to `Waiting`.
+    let status = client
+        .call("swarm.status", json!({ "swarm_id": swarm_id }))
+        .await
+        .expect("swarm.status");
+    assert_eq!(member_state(&status, "worker-a"), MemberState::Waiting);
+
+    // 3. Coordinator's SwarmMention from the P0.4 fault alert must ALREADY be in drain_revive.json.
+    let manifest: DrainReviveManifest = serde_json::from_str(
+        &std::fs::read_to_string(home.path().join(DRAIN_REVIVE_FILENAME))
+            .expect("read drain_revive.json"),
+    )
+    .expect("parse drain_revive.json");
+    assert!(
+        manifest.entries.iter().any(|e| {
+            e.session_id.as_str() == coord_sid
+                && e.pending_work
+                    .iter()
+                    .any(|w| matches!(w, DrainReviveWork::SwarmMention { .. }))
+        }),
+        "coordinator SwarmMention from P0.4 alert must be persisted in drain_revive.json: {:?}",
+        manifest.entries
+    );
+
+    // 4. Worker's TurnError event must ALREADY be published in EventHub.
+    let sub = state.subscribe_events(
+        EventScope::Session(SessionId::from(worker_sid.as_str())),
+        Some(0),
+    );
+    assert!(
+        sub.replay_events.iter().any(|env| matches!(
+            &env.event,
+            DaemonEvent::TurnError { session_id, message }
+                if session_id.as_str() == worker_sid && message.contains("fatal provider crash")
+        )),
+        "TurnError event must be flushed before daemon.drain returns: {:?}",
+        sub.replay_events
+    );
+
+    drop(client);
+    running.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn daemon_drain_preserves_popped_work_when_agent_lock_contended() {
+    let home = TempDir::new().expect("home tempdir");
+    let repo = TempDir::new().expect("repo tempdir");
+    init_git_repo(repo.path());
+
+    let model = Arc::new(GatedModelClient::new(Some("compact-lock-gate")));
+    let cfg = DaemonConfig::for_home_dir(home.path()).with_model(model.clone());
+    let running = DaemonServer::bind(cfg).await.expect("bind daemon").spawn();
+    let client = RpcClient::connect_unix(running.socket_path())
+        .await
+        .expect("connect");
+
+    let sid = client
+        .call(
+            "session.create",
+            json!({
+                "workspace_path": repo.path().to_string_lossy(),
+                "title": "contended-agent-lock",
+            }),
+        )
+        .await
+        .expect("session.create")["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Seed one turn so compaction has history to summarize.
+    client
+        .call(
+            "session.prompt",
+            json!({ "session_id": sid, "text": "seed-history", "wait": true }),
+        )
+        .await
+        .expect("seed prompt");
+
+    // Hold `record.agent.lock().await` deterministically via a gated `session.compact` call.
+    // Register the `Notify` waiter BEFORE spawning so we never miss `notify_waiters()`.
+    let entered = model.entered_notify.notified();
+    tokio::pin!(entered);
+    entered.as_mut().enable();
+
+    let compact_sock = running.socket_path().to_path_buf();
+    let compact_sid = sid.clone();
+    let compact_task = tokio::spawn(async move {
+        let c = RpcClient::connect_unix(&compact_sock)
+            .await
+            .expect("connect");
+        c.call(
+            "session.compact",
+            json!({ "session_id": compact_sid, "focus": "compact-lock-gate" }),
+        )
+        .await
+        .expect("session.compact")
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), entered)
+        .await
+        .expect("compact acquired agent lock and hit gate");
+
+    // Enqueue a prompt while `record.agent` is held by compaction. `run_session_driver` pops
+    // `next_work` from `dispatch.inbox` and blocks awaiting `record.agent.lock().await` with
+    // `dispatch.running == true` and `dispatch.in_turn == false`.
+    client
+        .call(
+            "session.prompt",
+            json!({
+                "session_id": sid,
+                "text": "prompt-under-contended-lock",
+                "wait": false,
+            }),
+        )
+        .await
+        .expect("enqueue prompt");
+
+    // Yield briefly so the spawned driver reaches `record.agent.lock().await`.
+    tokio::task::yield_now().await;
+
+    // A short `daemon.drain` MUST wait for the active driver (reporting timed_out: true,
+    // active_turns: 1) rather than returning early and dropping the popped work item!
+    let short_drain = client
+        .call("daemon.drain", json!({ "timeout_ms": 80 }))
+        .await
+        .expect("short drain");
+    assert_eq!(short_drain["drained"], json!(false));
+    assert_eq!(short_drain["timed_out"], json!(true));
+    assert_eq!(short_drain["active_turns"], json!(1));
+
+    // Now start a full drain and release compaction; the driver must acquire `record.agent`,
+    // observe `is_draining() == true`, push `"prompt-under-contended-lock"` back into
+    // `dispatch.inbox`, and exit so `daemon.drain` persists it into `drain_revive.json`.
+    let drain_sock = running.socket_path().to_path_buf();
+    let drain_task = tokio::spawn(async move {
+        let c = RpcClient::connect_unix(&drain_sock).await.expect("connect");
+        c.call("daemon.drain", json!({ "timeout_ms": 5000 }))
+            .await
+            .expect("full drain")
+    });
+
+    model.release_notify.notify_waiters();
+    compact_task.await.expect("compact join");
+
+    let full_drain = tokio::time::timeout(Duration::from_secs(5), drain_task)
+        .await
+        .expect("full drain finished")
+        .expect("full drain join");
+    assert_eq!(full_drain["drained"], json!(true));
+    assert_eq!(full_drain["timed_out"], json!(false));
+    assert_eq!(full_drain["active_turns"], json!(0));
+    assert_eq!(full_drain["revive_count"], json!(1));
+
+    // Verify the popped prompt was NOT executed while draining and IS preserved in drain_revive.json!
+    assert!(
+        !model
+            .requests()
+            .iter()
+            .any(|r| GatedModelClient::request_text(r).contains("prompt-under-contended-lock")),
+        "popped prompt must not execute after drain begins"
+    );
+    let manifest: DrainReviveManifest = serde_json::from_str(
+        &std::fs::read_to_string(home.path().join(DRAIN_REVIVE_FILENAME))
+            .expect("read drain_revive.json"),
+    )
+    .expect("parse drain_revive.json");
+    assert_eq!(manifest.entries.len(), 1);
+    assert!(
+        manifest.entries[0].pending_work.iter().any(|w| matches!(
+            w,
+            DrainReviveWork::Prompt { text, .. } if text == "prompt-under-contended-lock"
+        )),
+        "popped work item must be pushed back and persisted in drain_revive.json: {:?}",
+        manifest.entries[0].pending_work
+    );
 
     drop(client);
     running.shutdown().await.expect("shutdown");

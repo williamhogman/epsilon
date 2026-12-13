@@ -24,6 +24,10 @@ use crate::state::{DaemonConfig, DaemonState};
 /// Proposed maximum single JSON-RPC frame size (16 MiB) to fail closed against unbounded lines.
 pub(crate) const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
+/// Bounded grace window for background supervisors (including the task-exit router draining
+/// already-buffered exit notifications) to exit cleanly on shutdown before aborting.
+const SUPERVISOR_SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Errors returned while binding, validating, or running the daemon server.
 #[derive(Debug, Error)]
 pub enum DaemonError {
@@ -247,11 +251,23 @@ impl DaemonServer {
         // Strict clean shutdown ordering ([D63]):
         // 1. Close listener immediately so no new RPC connections are accepted.
         drop(listener);
-        // 2. Signal & stop supervisors and active RPC client tasks before flushing state.
+        // 2. Signal supervisors to exit cleanly (draining any already-buffered task exits)
+        //    within a bounded grace window before stopping active RPC client tasks and flushing.
         let _ = shutdown_tx.send(true);
-        for handle in supervisors {
-            handle.abort();
-            let _ = handle.await;
+        let supervisor_deadline = tokio::time::Instant::now() + SUPERVISOR_SHUTDOWN_GRACE;
+        for mut handle in supervisors {
+            let remaining =
+                supervisor_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                handle.abort();
+                let _ = handle.await;
+                continue;
+            }
+            if tokio::time::timeout(remaining, &mut handle).await.is_err() {
+                warn!("daemon supervisor did not exit within shutdown grace window; aborting");
+                handle.abort();
+                let _ = handle.await;
+            }
         }
         for handle in client_tasks {
             handle.abort();

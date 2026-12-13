@@ -428,11 +428,67 @@ enum PendingSessionWork {
 struct DispatchState {
     running: bool,
     in_turn: bool,
+    /// Count of live `run_session_driver` tasks for this session (including post-loop
+    /// swarm state teardown). Incremented alongside `running = true` in `begin_driver`
+    /// and decremented in `SessionDriverGuard::drop`.
+    active_drivers: usize,
     terminating: bool,
     killed: bool,
     pending_cancel_reason: Option<String>,
     inbox: VecDeque<PendingSessionWork>,
     control_waiters: Vec<oneshot::Sender<CoreResult<TurnRunSummary>>>,
+}
+
+impl DispatchState {
+    fn begin_driver(&mut self) {
+        self.running = true;
+        self.active_drivers = self.active_drivers.saturating_add(1);
+    }
+}
+
+/// Panic-safe RAII guard ensuring every `run_session_driver` exit path (normal return,
+/// cancellation, or panic) clears dispatch flags when needed, decrements `active_drivers`,
+/// and wakes `daemon.drain` waiters.
+struct SessionDriverGuard {
+    state: Arc<DaemonState>,
+    record: Arc<SessionRecord>,
+    loop_exited: bool,
+}
+
+impl SessionDriverGuard {
+    fn new(state: Arc<DaemonState>, record: Arc<SessionRecord>) -> Self {
+        Self {
+            state,
+            record,
+            loop_exited: false,
+        }
+    }
+
+    /// Record that the driver loop already cleared `dispatch.running = false` and
+    /// `dispatch.in_turn = false` cleanly so `Drop` only decrements `active_drivers`
+    /// without clobbering any newer driver spawned concurrently.
+    fn mark_loop_exited(&mut self) {
+        self.loop_exited = true;
+    }
+}
+
+impl Drop for SessionDriverGuard {
+    fn drop(&mut self) {
+        {
+            let mut dispatch = self
+                .record
+                .dispatch
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !self.loop_exited {
+                dispatch.in_turn = false;
+                dispatch.running = false;
+                dispatch.pending_cancel_reason = None;
+            }
+            dispatch.active_drivers = dispatch.active_drivers.saturating_sub(1);
+        }
+        self.state.drain_notify.notify_waiters();
+    }
 }
 
 struct SessionRecord {
@@ -689,6 +745,9 @@ impl DaemonState {
                 let mut ticker = tokio::time::interval(Duration::from_millis(tick_ms));
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
+                    if *stop.borrow() {
+                        break;
+                    }
                     tokio::select! {
                         _ = ticker.tick() => {
                             let _ = state.tick_scheduler().await;
@@ -709,12 +768,15 @@ impl DaemonState {
             let mut stop = shutdown_rx;
             handles.push(tokio::spawn(async move {
                 loop {
+                    if *stop.borrow() {
+                        break;
+                    }
                     tokio::select! {
                         maybe_task = rx.recv() => {
                             let Some(task) = maybe_task else {
-                                break;
+                                return;
                             };
-                            state.handle_task_exited(task).await;
+                            state.handle_os_task_exited(task).await;
                         }
                         changed = stop.changed() => {
                             if changed.is_err() || *stop.borrow() {
@@ -722,6 +784,11 @@ impl DaemonState {
                             }
                         }
                     }
+                }
+                // Drain any already-buffered background task exits cleanly before exiting so
+                // `DaemonState::shutdown` persists them into `drain_revive.json`.
+                while let Ok(task) = rx.try_recv() {
+                    state.handle_os_task_exited(task).await;
                 }
             }));
         }
@@ -853,28 +920,52 @@ impl DaemonState {
         triggers
     }
 
+    /// Route a background `bash` task exit received from `OsProcessRunner::on_task_exit` and
+    /// acknowledge its pending delivery count ONLY after `enqueue_session_work` finishes (or
+    /// on panic via a drop guard) before waking `daemon.drain` waiters.
+    async fn handle_os_task_exited(self: &Arc<Self>, task: TaskInfo) {
+        struct OsTaskExitAckGuard<'a> {
+            state: &'a DaemonState,
+        }
+        impl Drop for OsTaskExitAckGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(os_runner) = &self.state.os_process {
+                    os_runner.ack_task_exit_handled();
+                }
+                self.state.drain_notify.notify_waiters();
+            }
+        }
+        let _ack_guard = OsTaskExitAckGuard { state: self };
+        self.handle_task_exited(task).await;
+    }
+
     /// Route a completed background `bash` task to its owning session reactively (`PR-03`).
     pub async fn handle_task_exited(self: &Arc<Self>, task: TaskInfo) {
         self.record_task(task.clone());
-        self.drain_notify.notify_waiters();
         if self.is_session_killed(&task.session_id) {
             self.events.publish(
                 EventScope::Session(task.session_id.clone()),
                 DaemonEvent::TaskExited { task },
             );
-            return;
-        }
-        match self.ensure_session_loaded(&task.session_id).await {
-            Ok(record) => {
-                self.enqueue_session_work(record, PendingSessionWork::TaskCompleted(task), false);
+        } else {
+            match self.ensure_session_loaded(&task.session_id).await {
+                Ok(record) => {
+                    self.enqueue_session_work(
+                        record,
+                        PendingSessionWork::TaskCompleted(task),
+                        false,
+                    );
+                }
+                Err(_) => {
+                    self.events.publish(
+                        EventScope::Session(task.session_id.clone()),
+                        DaemonEvent::TaskExited { task },
+                    );
+                }
             }
-            Err(_) => {
-                self.events.publish(
-                    EventScope::Session(task.session_id.clone()),
-                    DaemonEvent::TaskExited { task },
-                );
-            }
         }
+        // Wake `daemon.drain` strictly AFTER `enqueue_session_work` finishes.
+        self.drain_notify.notify_waiters();
     }
 
     /// Subscribe to `scope` and build a consistent catch-up snapshot if required (`PR-05`).
@@ -1172,11 +1263,8 @@ impl DaemonState {
         let swarms_count = self.swarms.lock().await.len();
         let all_tasks = self.list_all_tasks(None).await;
         let tasks_count = all_tasks.len();
-        let running_tasks = all_tasks
-            .iter()
-            .filter(|t| t.state == TaskState::Running)
-            .count();
-        let active_turns = self.active_turns_count().await;
+        let running_tasks = self.running_tasks_count().await;
+        let active_turns = self.active_drivers_count().await;
         let schedules_count = self.scheduler.lock().await.list(None).len();
         Ok(json!({
             "pid": std::process::id(),
@@ -1211,7 +1299,7 @@ impl DaemonState {
             }
             self.resume_paused_sessions().await;
             self.drain_notify.notify_waiters();
-            let active_turns = self.active_turns_count().await;
+            let active_turns = self.active_drivers_count().await;
             let running_tasks = self.running_tasks_count().await;
             return Ok(json!({
                 "drained": false,
@@ -1240,7 +1328,7 @@ impl DaemonState {
                 break;
             }
 
-            let active_turns = self.active_turns_count().await;
+            let active_turns = self.active_drivers_count().await;
             let running_tasks = self.running_tasks_count().await;
             if active_turns == 0 && running_tasks == 0 {
                 break;
@@ -1259,7 +1347,7 @@ impl DaemonState {
             }
         }
 
-        let active_turns = self.active_turns_count().await;
+        let active_turns = self.active_drivers_count().await;
         let running_tasks = self.running_tasks_count().await;
 
         if cancelled || !self.is_draining() {
@@ -2433,7 +2521,7 @@ impl DaemonState {
                             && !dispatch.killed
                             && !self.is_draining()
                         {
-                            dispatch.running = true;
+                            dispatch.begin_driver();
                             true
                         } else {
                             false
@@ -2441,11 +2529,7 @@ impl DaemonState {
                     };
                     drop(agent_guard);
                     if should_resume {
-                        let state = Arc::clone(self);
-                        let rec = Arc::clone(record);
-                        tokio::spawn(async move {
-                            state.run_session_driver(rec).await;
-                        });
+                        self.spawn_session_driver(Arc::clone(record));
                     }
                 } else {
                     drop(agent_guard);
@@ -3414,27 +3498,30 @@ impl DaemonState {
         Ok(())
     }
 
-    async fn active_turns_count(&self) -> usize {
+    /// Count sessions with an active session driver (`dispatch.running`, `dispatch.in_turn`,
+    /// or post-loop teardown still executing).
+    ///
+    /// Reported as `active_turns` in `daemon.info` / `daemon.drain` and awaited by
+    /// `daemon.drain` so draining strictly waits until pre-turn popped work, active turns,
+    /// post-turn event flushes, P0.4 fault alerts, and `Working -> Waiting` transitions finish.
+    async fn active_drivers_count(&self) -> usize {
         let records: Vec<Arc<SessionRecord>> =
             self.sessions.lock().await.values().cloned().collect();
         records
             .iter()
             .filter(|rec| {
-                rec.dispatch
+                let dispatch = rec
+                    .dispatch
                     .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .in_turn
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                dispatch.running || dispatch.in_turn || dispatch.active_drivers > 0
             })
             .count()
     }
 
     async fn running_tasks_count(&self) -> usize {
         if let Some(os_runner) = &self.os_process {
-            return os_runner
-                .list_tasks(None)
-                .into_iter()
-                .filter(|t| t.state == TaskState::Running)
-                .count();
+            return os_runner.running_or_pending_tasks_count();
         }
         self.list_all_tasks(None)
             .await
@@ -3842,17 +3929,14 @@ impl DaemonState {
                     && has_work
                     && !self.is_draining()
                 {
-                    dispatch.running = true;
+                    dispatch.begin_driver();
                     true
                 } else {
                     false
                 }
             };
             if should_spawn {
-                let state = Arc::clone(self);
-                tokio::spawn(async move {
-                    state.run_session_driver(record).await;
-                });
+                self.spawn_session_driver(record);
             }
         }
     }
@@ -3987,7 +4071,7 @@ impl DaemonState {
                 }
                 return false;
             } else {
-                dispatch.running = true;
+                dispatch.begin_driver();
                 if urgent {
                     dispatch.inbox.push_front(work);
                 } else {
@@ -3998,15 +4082,29 @@ impl DaemonState {
         };
 
         if should_spawn {
-            let state = Arc::clone(self);
-            tokio::spawn(async move {
-                state.run_session_driver(record).await;
-            });
+            self.spawn_session_driver(record);
         }
         false
     }
 
-    async fn run_session_driver(self: &Arc<Self>, record: Arc<SessionRecord>) {
+    /// Spawn `run_session_driver` paired with a panic-safe `SessionDriverGuard`.
+    ///
+    /// Caller must have already called `dispatch.begin_driver()` under `record.dispatch` lock.
+    fn spawn_session_driver(self: &Arc<Self>, record: Arc<SessionRecord>) {
+        let state = Arc::clone(self);
+        let guard = SessionDriverGuard::new(Arc::clone(self), Arc::clone(&record));
+        tokio::spawn(async move {
+            state.run_session_driver(record, guard).await;
+        });
+    }
+
+    async fn run_session_driver(
+        self: &Arc<Self>,
+        record: Arc<SessionRecord>,
+        mut driver_guard: SessionDriverGuard,
+    ) {
+        let mut final_waiters: Option<FinalTurnWaiters> = None;
+
         loop {
             let next_work = {
                 let mut dispatch = record
@@ -4015,6 +4113,7 @@ impl DaemonState {
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 if dispatch.terminating || dispatch.killed || self.is_draining() {
                     dispatch.running = false;
+                    driver_guard.mark_loop_exited();
                     break;
                 }
                 match dispatch.inbox.pop_front() {
@@ -4027,6 +4126,7 @@ impl DaemonState {
                             PendingSessionWork::ConsumeCancel
                         } else {
                             dispatch.running = false;
+                            driver_guard.mark_loop_exited();
                             break;
                         }
                     }
@@ -4042,6 +4142,7 @@ impl DaemonState {
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 if dispatch.killed {
                     dispatch.running = false;
+                    driver_guard.mark_loop_exited();
                     fail_pending_work(
                         next_work,
                         CoreError::InvalidState(format!(
@@ -4054,6 +4155,7 @@ impl DaemonState {
                 if self.is_draining() {
                     dispatch.inbox.push_front(next_work);
                     dispatch.running = false;
+                    driver_guard.mark_loop_exited();
                     break;
                 }
                 dispatch.in_turn = true;
@@ -4213,7 +4315,6 @@ impl DaemonState {
                 dispatch.pending_cancel_reason = None;
                 break;
             }
-            self.drain_notify.notify_waiters();
 
             // Flush session event forwarder BEFORE resolving waiters or releasing `agent` so
             // `EventHub` and `record.snapshot` reflect the finished turn immediately and cannot
@@ -4281,29 +4382,46 @@ impl DaemonState {
                 }
             }
 
-            let control_waiters = {
+            let (control_waiters, exiting) = {
                 let mut dispatch = record
                     .dispatch
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                std::mem::take(&mut dispatch.control_waiters)
+                let waiters = std::mem::take(&mut dispatch.control_waiters);
+                let ctrl = record.control();
+                let has_more_work = !dispatch.inbox.is_empty()
+                    || ctrl.has_pending_steer()
+                    || ctrl.has_pending_follow_up()
+                    || ctrl.is_cancel_requested();
+                let exiting =
+                    dispatch.terminating || dispatch.killed || self.is_draining() || !has_more_work;
+                if exiting {
+                    dispatch.running = false;
+                    driver_guard.mark_loop_exited();
+                }
+                (waiters, exiting)
             };
-            for waiter in control_waiters {
-                let cloned = match &result {
-                    Ok(summary) => Ok(summary.clone()),
-                    Err(err) => Err(clone_core_error(err)),
-                };
-                let _ = waiter.send(cloned);
+            if exiting {
+                final_waiters = Some(FinalTurnWaiters {
+                    control_waiters,
+                    done_tx,
+                    result,
+                });
+                break;
             }
-            if let Some(tx) = done_tx {
-                let _ = tx.send(result);
-            }
+            resolve_turn_waiters(control_waiters, done_tx, result);
         }
 
         // Driver exited (`dispatch.running == false`). Transition non-killed swarm member from
         // `Working` -> `Waiting` ONLY if no new work, running background tasks, or concurrent
         // board/stall wake-up arrived (P0.3).
         self.maybe_transition_swarm_member_to_waiting(&record).await;
+        // Drop `driver_guard` BEFORE resolving final waiters so both `daemon.drain` waiters
+        // and `session.prompt(wait: true)` callers observe `active_drivers == 0` immediately.
+        drop(driver_guard);
+        if let Some(waiters) = final_waiters {
+            resolve_turn_waiters(waiters.control_waiters, waiters.done_tx, waiters.result);
+        }
     }
 
     async fn post_worker_turn_error_alert(
@@ -4756,6 +4874,29 @@ fn merge_turn_summaries(base: &mut TurnRunSummary, extra: TurnRunSummary) {
     base.cancelled |= extra.cancelled;
     base.total_usage = base.total_usage.saturating_add(extra.total_usage);
     base.final_state = extra.final_state;
+}
+
+struct FinalTurnWaiters {
+    control_waiters: Vec<oneshot::Sender<CoreResult<TurnRunSummary>>>,
+    done_tx: Option<oneshot::Sender<CoreResult<TurnRunSummary>>>,
+    result: CoreResult<TurnRunSummary>,
+}
+
+fn resolve_turn_waiters(
+    control_waiters: Vec<oneshot::Sender<CoreResult<TurnRunSummary>>>,
+    done_tx: Option<oneshot::Sender<CoreResult<TurnRunSummary>>>,
+    result: CoreResult<TurnRunSummary>,
+) {
+    for waiter in control_waiters {
+        let cloned = match &result {
+            Ok(summary) => Ok(summary.clone()),
+            Err(err) => Err(clone_core_error(err)),
+        };
+        let _ = waiter.send(cloned);
+    }
+    if let Some(tx) = done_tx {
+        let _ = tx.send(result);
+    }
 }
 
 fn fail_pending_work(work: PendingSessionWork, err: CoreError) {
