@@ -21,6 +21,7 @@
 
             nativeBuildInputs = [
               pkgs.pkg-config
+              pkgs.lld
             ];
 
             buildInputs = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [
@@ -28,6 +29,22 @@
             ];
 
             cargoBuildFlags = [ "-p" "epsilon-cli" "--bin" "epsilon" ];
+
+            postBuild = ''
+              cargo build \
+                -j "$NIX_BUILD_CORES" \
+                --offline \
+                --frozen \
+                -p epsilon-web-ui \
+                --target wasm32-unknown-unknown \
+                --release
+            '';
+
+            postInstall = ''
+              install -Dm0644 \
+                "''${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/release/epsilon_web_ui.wasm" \
+                "$out/share/epsilon/epsilon_web_ui.wasm"
+            '';
 
             # Full workspace verification (including Unix-socket and subprocess
             # E2E suites) runs via `tools/verify full` outside the Nix sandbox.
