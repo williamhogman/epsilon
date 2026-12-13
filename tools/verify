@@ -69,6 +69,16 @@ mode_of() {
   esac
 }
 
+first_failure_line() {
+  local log="$1"
+  local line
+  line="$(grep -a -E -m 1 '^[[:space:]]*(FAIL \[|TIMEOUT \[|LEAK-FAIL \[|ABORT \[|ERROR[: ]|error(\[E[0-9]+\])?:|thread .* panicked|test result: FAILED|failed to |Diff in )' "$log" || true)"
+  if [ -z "$line" ]; then
+    line="$(grep -a -E '[^[:space:]]' "$log" | tail -n 1 || true)"
+  fi
+  printf '%s\n' "$line" | tr -d '\r' | sed 's/^[[:space:]]*//' | cut -c1-160
+}
+
 run_gate() {
   local name="$1"; shift
   local mode
@@ -88,7 +98,7 @@ run_gate() {
     echo "gate $name: PASS [$mode] $(tail -1 "$log" | cut -c1-120)"
     summary="$summary $name=pass"
   else
-    echo "gate $name: FAIL [$mode] $(grep -E 'ERROR|error|FAIL|failed|panicked' "$log" | head -1 | cut -c1-160) (log: $log)"
+    echo "gate $name: FAIL [$mode] $(first_failure_line "$log") (log: $log)"
     summary="$summary $name=FAIL"
     if [ "$mode" = "enforce" ]; then
       enforced_failures=$((enforced_failures + 1))
@@ -106,7 +116,7 @@ lean_gate() {
 
 run_gate docs python3 tools/check_docs.py .
 run_gate fmt cargo fmt --manifest-path Cargo.toml --all --check
-run_gate clippy cargo clippy --manifest-path Cargo.toml --workspace --all-targets --quiet -- -D warnings
+run_gate clippy env -u CLIPPY_CONF_DIR cargo clippy --manifest-path Cargo.toml --workspace --all-targets --quiet -- -D warnings
 run_gate test cargo nextest run --manifest-path Cargo.toml --workspace --no-fail-fast --hide-progress-bar
 if [ "$tier" = "full" ]; then
   run_gate lean lean_gate
