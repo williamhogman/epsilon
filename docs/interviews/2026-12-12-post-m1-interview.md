@@ -174,3 +174,47 @@ Owner directive (verbatim, board #60):
 > and there should probably be a notion of project as well or like some kind of separation of agents
 
 Reading (interviewer note, non-owner text): 3-layer domain model: Personal Mesh -> User Agent + Projects (repo/workspace, MCPs/skills, model defaults, spend/compute budget cap, `project:<slug>`-scoped `iroh` join certs) -> Swarms / Hierarchical Agent Trees.
+
+### D59. Public-repo cleanliness
+
+Owner answer (verbatim, board #68):
+
+> I think I can make epsilon a public repo in williamhogman/ later
+>
+> 2. williamhogman/ but we cannot have specific stuff to lovable/me in there
+
+Reading (interviewer note, non-owner text): Keep all code, defaults, and generic docs 100% generic with zero hardcoded personal paths, personal emails, or company-specific names; hosted rendezvous service URLs, cloud projects, and user-configured Nix/GCP VM templates are configured outside the repo; maintain a pre-public-release scrub checklist before publishing.
+
+### D60. Nix flake packaging and configurable GCP plus Nix VM bootstrap
+
+Owner answer (verbatim, board #68, closes `[Q-COMPUTE-PROVIDER]`):
+
+> 2. maybe we assume nix and maybe epsilon itself can be a flake? can we bootstrap nix?
+>
+> 1. gcp with nix from my template. I guess that is configurable since I don't wanna expose my nix config
+>
+> 3. either that or we tell the LLM how to d it
+>
+> hope is to have one VM and we seldomly provision
+
+Reading (interviewer note, non-owner text): Export `epsilon` from `flake.nix` as `packages.<system>.default` plus an optional NixOS module/app; support Nix-first bootstrapping and a GCP `ComputeProvider` adapter driven by a user-configured private Nix/GCP template, paired with CLI primitives and declarative `SKILL.md` (ADR 0006) for infrequent single-VM provisioning.
+
+### D61. Transport-layered file transfer and git-sync facility
+
+Owner answer (verbatim, board #68):
+
+> 1. we need a send file mechanism that can either use SSH to send file or the normal (GPRC/proto sockets) yeah maybe I actually have one in my nixos-config repo ~/code/sobel.io/ also there is a nix angle to this.
+>
+> 3. maybe but we still need to autonomously be able to push but good idea for a file transfer / similar facility maybe a git wrapper thing for this?
+
+Reading (interviewer note, non-owner text): Add a first-class chunked/streamed file-transfer facility layered over all transports (local Unix socket, `epsilon ssh`, and `iroh` QUIC `[D43]`) plus a peer-to-peer git-sync wrapper helper while preserving normal autonomous `git push` to remotes.
+
+### D62. Token-first spend caps and deferred optional LLM gateway
+
+Owner answer (verbatim, board #68):
+
+> 4. yup but that's more important on tokens... hope is to have one VM and we seldomly provision
+>
+> optional LLM maybe later or some kind of gateway I dunno
+
+Reading (interviewer note, non-owner text): Prioritize hard, fail-closed token and API spend budgets per Project/Swarm/Session (`[D8]`, `[D58]`) ahead of VM autoscaling; treat an optional `iroh`-based LLM gateway/proxy as a future extension.
