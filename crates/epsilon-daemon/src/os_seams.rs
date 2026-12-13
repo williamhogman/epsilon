@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -560,37 +560,72 @@ impl OsProcessRunner {
             }
 
             let finished_at = clock.now_ms();
-            let was_killed = killed.load(Ordering::SeqCst);
-            let final_state = if was_killed {
-                TaskState::Killed
-            } else {
-                match status {
-                    Ok(exit_status) => TaskState::Exited {
-                        exit_code: exit_status.code().unwrap_or(-1),
-                    },
-                    Err(err) => TaskState::Failed {
-                        message: err.to_string(),
-                    },
-                }
-            };
-
-            let completed_info = {
-                let mut guard = shared_info
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                guard.state = final_state;
-                guard.finished_at_ms.get_or_insert(finished_at);
-                guard.clone()
-            };
-
-            // Explicitly killed tasks suppress reactive exit wake-up notifications so
-            // intentional `task.kill` calls do not fire zombie post-turn wake-ups.
-            if !was_killed {
+            if let Some(completed_info) =
+                finalize_reaped_task_state(&shared_info, &killed, &status, finished_at)
+            {
+                // Explicitly killed tasks suppress reactive exit wake-up notifications so
+                // intentional `task.kill` calls do not fire zombie post-turn wake-ups.
                 notify_exit_subscribers(&subscribers, completed_info);
             }
         });
 
         info
+    }
+}
+
+/// Atomically transitions a reaped background task out of `TaskState::Running`.
+///
+/// Locks `shared_info` first and checks both `guard.state == TaskState::Running` and
+/// `killed.load(Ordering::SeqCst)` inside the mutex guard so a concurrent `kill_task`
+/// cannot race to produce an overwritten terminal state or a spurious exit notification.
+///
+/// Returns `Some(TaskInfo)` only when this call transitioned `Running` to a natural
+/// terminal state (`Exited` or `Failed`) and exit subscribers should be notified.
+fn finalize_reaped_task_state(
+    shared_info: &StdMutex<TaskInfo>,
+    killed: &AtomicBool,
+    status: &std::io::Result<ExitStatus>,
+    finished_at: u64,
+) -> Option<TaskInfo> {
+    let mut guard = shared_info
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if guard.state != TaskState::Running {
+        return None;
+    }
+
+    let was_killed = killed.load(Ordering::SeqCst);
+    guard.state = if was_killed {
+        TaskState::Killed
+    } else {
+        match status {
+            Ok(exit_status) => TaskState::Exited {
+                exit_code: exit_status.code().unwrap_or(-1),
+            },
+            Err(err) => TaskState::Failed {
+                message: err.to_string(),
+            },
+        }
+    };
+    guard.finished_at_ms.get_or_insert(finished_at);
+
+    if was_killed {
+        None
+    } else {
+        Some(guard.clone())
+    }
+}
+
+/// Atomically transitions a background task from `TaskState::Running` to
+/// `TaskState::Killed`, strictly preserving any already-finalized terminal state
+/// (`Exited`, `Failed`, or `Killed`).
+fn finalize_killed_task_state(shared_info: &StdMutex<TaskInfo>, finished_at: u64) {
+    let mut guard = shared_info
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if guard.state == TaskState::Running {
+        guard.state = TaskState::Killed;
+        guard.finished_at_ms.get_or_insert(finished_at);
     }
 }
 
@@ -1056,13 +1091,7 @@ impl ProcessRunner for OsProcessRunner {
         )
         .await;
 
-        let mut guard = info_arc
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if guard.state == TaskState::Running {
-            guard.state = TaskState::Killed;
-            guard.finished_at_ms = Some(self.clock.now_ms());
-        }
+        finalize_killed_task_state(&info_arc, self.clock.now_ms());
         Ok(())
     }
 
@@ -1360,5 +1389,78 @@ mod tests {
             compute_effective_path(Some(bad_exe), None, None, Some(default.as_os_str())),
             None
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn task_finalization_transitions_are_atomic_and_strictly_monotonic() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let make_running_info = || {
+            StdMutex::new(TaskInfo {
+                id: TaskId::from("task-race"),
+                session_id: SessionId::from("sess-race"),
+                command: "sleep 1".to_string(),
+                cwd: "/tmp".to_string(),
+                state: TaskState::Running,
+                started_at_ms: 10,
+                finished_at_ms: None,
+                log_path: None,
+            })
+        };
+
+        // 1. `kill_task` transitions Running -> Killed first; reaper arrives later with Ok(0)
+        //    and must NOT overwrite Killed or emit an exit notification.
+        let info = make_running_info();
+        let killed = AtomicBool::new(false);
+        finalize_killed_task_state(&info, 100);
+        let notify = finalize_reaped_task_state(&info, &killed, &Ok(ExitStatus::from_raw(0)), 200);
+        assert!(notify.is_none(), "reaper must not notify after kill_task");
+        let guard = info.lock().unwrap();
+        assert_eq!(guard.state, TaskState::Killed);
+        assert_eq!(guard.finished_at_ms, Some(100));
+        drop(guard);
+
+        // 2. `killed` atomic flag is set before reaper acquires the lock; reaper transitions
+        //    Running -> Killed without notifying, and subsequent `kill_task` preserves it.
+        let info = make_running_info();
+        let killed = AtomicBool::new(true);
+        let notify = finalize_reaped_task_state(&info, &killed, &Ok(ExitStatus::from_raw(0)), 150);
+        assert!(
+            notify.is_none(),
+            "killed task must suppress exit notification"
+        );
+        finalize_killed_task_state(&info, 250);
+        let guard = info.lock().unwrap();
+        assert_eq!(guard.state, TaskState::Killed);
+        assert_eq!(guard.finished_at_ms, Some(150));
+        drop(guard);
+
+        // 3. Reaper finalizes natural Exited state first; subsequent `kill_task` must NOT
+        //    overwrite Exited with Killed or alter finished_at_ms.
+        let info = make_running_info();
+        let killed = AtomicBool::new(false);
+        let notify =
+            finalize_reaped_task_state(&info, &killed, &Ok(ExitStatus::from_raw(7 << 8)), 120);
+        let notified = notify.expect("natural exit must notify subscribers");
+        assert_eq!(notified.state, TaskState::Exited { exit_code: 7 });
+        assert_eq!(notified.finished_at_ms, Some(120));
+        finalize_killed_task_state(&info, 300);
+        let guard = info.lock().unwrap();
+        assert_eq!(guard.state, TaskState::Exited { exit_code: 7 });
+        assert_eq!(guard.finished_at_ms, Some(120));
+        drop(guard);
+
+        // 4. Reaper finalizes Failed state first; subsequent `kill_task` must NOT overwrite Failed.
+        let info = make_running_info();
+        let killed = AtomicBool::new(false);
+        let wait_err = Err(std::io::Error::other("wait failed"));
+        let notify = finalize_reaped_task_state(&info, &killed, &wait_err, 130);
+        let notified = notify.expect("failed wait must notify subscribers");
+        assert!(matches!(notified.state, TaskState::Failed { .. }));
+        finalize_killed_task_state(&info, 400);
+        let guard = info.lock().unwrap();
+        assert!(matches!(guard.state, TaskState::Failed { .. }));
+        assert_eq!(guard.finished_at_ms, Some(130));
     }
 }

@@ -3485,3 +3485,138 @@ async fn default_bash_wait_is_120s_and_kill_task_suppresses_exit_wakeup() {
 
     daemon.shutdown().await.expect("shutdown daemon");
 }
+
+#[tokio::test]
+async fn os_process_runner_rapid_kill_vs_exit_race_is_strictly_monotonic() {
+    use std::collections::{BTreeMap, HashMap, HashSet};
+
+    use epsilon_core::{BashRunRequest, ProcessRunner};
+    use epsilon_daemon::{OsProcessRunner, SystemClock, SystemRng};
+    use epsilon_proto::TaskState;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let logs_dir = tmp.path().join("task-logs");
+    let workspace_dir = tmp.path().join("ws");
+    std::fs::create_dir_all(&workspace_dir).expect("workspace");
+
+    let runner = OsProcessRunner::new(&logs_dir, Arc::new(SystemClock), Arc::new(SystemRng))
+        .with_kill_grace_ms(120);
+    let mut exit_rx = runner.on_task_exit();
+
+    let mut task_ids = Vec::new();
+    for i in 0..12usize {
+        let cmd = if i % 2 == 0 {
+            "printf 'fast-exit\n'"
+        } else {
+            "printf 'short-sleep\n'; sleep 0.05"
+        };
+        let spawned = runner
+            .spawn_background(BashRunRequest {
+                session_id: SessionId::from("sess-race"),
+                call_id: format!("call-race-{i}"),
+                command: cmd.to_owned(),
+                cwd: workspace_dir.to_string_lossy().into_owned(),
+                env: BTreeMap::new(),
+                wait_ms: None,
+                background: true,
+            })
+            .await
+            .expect("spawn race task");
+        // Race `kill_task` concurrently against natural exit.
+        runner
+            .kill_task(&spawned.id)
+            .await
+            .expect("kill_task during race");
+        task_ids.push(spawned.id);
+    }
+
+    // Wait (bounded) until every task has reached a terminal state.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut terminal_states: HashMap<epsilon_proto::TaskId, TaskState> = HashMap::new();
+    for task_id in &task_ids {
+        let state = loop {
+            let info = runner.task_status(task_id).await.expect("task_status");
+            if info.state != TaskState::Running {
+                assert!(
+                    info.finished_at_ms.is_some(),
+                    "terminal task {task_id} must record finished_at_ms"
+                );
+                break info.state;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for task {task_id} to reach terminal state"
+            );
+            tokio::task::yield_now().await;
+        };
+        terminal_states.insert(task_id.clone(), state);
+    }
+
+    let expected_exits: HashSet<_> = terminal_states
+        .iter()
+        .filter(|(_, st)| !matches!(st, TaskState::Killed))
+        .map(|(id, _)| id.clone())
+        .collect();
+    let killed_ids: HashSet<_> = terminal_states
+        .iter()
+        .filter(|(_, st)| matches!(st, TaskState::Killed))
+        .map(|(id, _)| id.clone())
+        .collect();
+
+    // Collect exit notifications until all naturally exited tasks have been reported.
+    let mut seen: HashMap<epsilon_proto::TaskId, Vec<TaskState>> = HashMap::new();
+    let notify_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while expected_exits.iter().any(|id| !seen.contains_key(id)) {
+        let remaining = notify_deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for natural exit notifications; expected={expected_exits:?} seen={seen:?}"
+        );
+        let info = tokio::time::timeout(remaining, exit_rx.recv())
+            .await
+            .expect("recv exit notification before deadline")
+            .expect("exit subscriber channel open");
+        assert_ne!(
+            info.state,
+            TaskState::Killed,
+            "Killed task must never emit an exit notification: {info:?}"
+        );
+        seen.entry(info.id).or_default().push(info.state);
+    }
+    // Drain any immediately queued extra notifications.
+    while let Ok(info) = exit_rx.try_recv() {
+        assert_ne!(
+            info.state,
+            TaskState::Killed,
+            "Killed task must never emit an exit notification: {info:?}"
+        );
+        seen.entry(info.id).or_default().push(info.state);
+    }
+
+    for (task_id, states) in &seen {
+        assert_eq!(
+            states.len(),
+            1,
+            "task {task_id} emitted duplicate exit notifications: {states:?}"
+        );
+        assert!(
+            !killed_ids.contains(task_id),
+            "killed task {task_id} must not emit an exit notification"
+        );
+    }
+
+    // Re-read every task's status to verify terminal states never flip monotonically.
+    for (task_id, initial_terminal) in &terminal_states {
+        let current = runner.task_status(task_id).await.expect("re-read status");
+        assert_eq!(
+            &current.state, initial_terminal,
+            "terminal state for {task_id} mutated after finalization"
+        );
+        if let Some(notified_states) = seen.get(task_id) {
+            assert_eq!(
+                &notified_states[0], &current.state,
+                "notified state and stored state diverged for {task_id}"
+            );
+        }
+    }
+}

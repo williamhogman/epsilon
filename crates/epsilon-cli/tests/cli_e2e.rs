@@ -2094,15 +2094,19 @@ async fn cli_ergonomics_board_tail_aliases_hyphen_post_task_list_and_status_tail
         String::from_utf8_lossy(&sw_out.stderr)
     );
 
-    // Post message #1 starting with `- ` (Markdown bullet list) — must succeed!
+    // Post message #1 starting with `- ` (Markdown bullet list) with flags AFTER message — must succeed!
     let post1 = run_cli_sync(vec![
         "board".into(),
         "post".into(),
+        "- bullet one\n- bullet two".into(),
         "--swarm".into(),
         "cli-erg".into(),
         "--from".into(),
         "coordinator".into(),
-        "- bullet one\n- bullet two".into(),
+        "--to".into(),
+        "@coordinator".into(),
+        "--urgent".into(),
+        "--json".into(),
     ])
     .await
     .expect("join board post 1");
@@ -2110,6 +2114,30 @@ async fn cli_ergonomics_board_tail_aliases_hyphen_post_task_list_and_status_tail
         post1.status.success(),
         "board post starting with '- ' failed: {}",
         String::from_utf8_lossy(&post1.stderr)
+    );
+    let post1_json: Value =
+        serde_json::from_slice(&post1.stdout).expect("board post --json output");
+    assert_eq!(
+        post1_json["message"]["body"],
+        json!("- bullet one\n- bullet two")
+    );
+    assert_eq!(post1_json["message"]["from"], json!("coordinator"));
+    assert_eq!(post1_json["message"]["mentions"], json!(["coordinator"]));
+
+    // Unknown flag `--urget` must fail closed without posting to the board (`PR-08`).
+    let bad_post = run_cli_sync(vec![
+        "board".into(),
+        "post".into(),
+        "--urget".into(),
+        "--swarm".into(),
+        "cli-erg".into(),
+        "should-not-post".into(),
+    ])
+    .await
+    .expect("join bad board post");
+    assert!(
+        !bad_post.status.success(),
+        "unknown flag --urget must fail closed"
     );
 
     for body in ["msg-two", "msg-three", "msg-four"] {

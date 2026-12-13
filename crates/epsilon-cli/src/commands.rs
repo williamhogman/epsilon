@@ -1,10 +1,13 @@
 //! Full CLI argument parser and command dispatcher for `epsilon` (ADRs 0003..0010).
 
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{
+    ArgMatches, Args, Command, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum,
+};
 use epsilon_daemon::{DaemonServer, RpcClient};
 use epsilon_proto::{
     BoardMessage, DaemonEvent, EventScope, McpCallResult, McpServerInfo, McpToolInfo, ModelConfig,
@@ -79,27 +82,345 @@ pub enum CliError {
 pub type CliResult<T> = Result<T, CliError>;
 
 /// Native Rust coding-agent harness (`epsilon`).
-#[derive(Debug, Parser)]
-#[command(name = "epsilon", version, about = "Native Rust coding-agent harness")]
+#[derive(Debug)]
 pub struct Cli {
     /// Target a remote daemon over SSH (`epsilon --ssh <host> <subcommand>`).
-    #[arg(long, global = true, allow_hyphen_values = true, value_name = "HOST")]
     pub ssh: Option<String>,
 
     /// Explicit daemon Unix socket path (overrides `$EPSILON_SOCK` and `<home>/daemon.sock`).
-    #[arg(long, alias = "socket", global = true, value_name = "PATH")]
     pub sock: Option<PathBuf>,
 
     /// Explicit epsilon state home directory (overrides `$EPSILON_HOME` and `~/.epsilon`).
-    #[arg(long, global = true, value_name = "DIR")]
     pub home: Option<PathBuf>,
 
     /// Disable automatic local daemon start when the socket is absent.
-    #[arg(long, global = true)]
     pub no_autostart: bool,
 
-    #[command(subcommand)]
     pub command: Option<Commands>,
+}
+
+/// Raw derived Clap parser backing [`Cli`].
+///
+/// [`Cli`] implements [`clap::Parser`] by running [`normalize_board_post_args`]
+/// before delegating to `RawCli`, so both binary execution (`Cli::parse()`) and
+/// tests (`parse_cli_from` / `Cli::try_parse_from`) share identical parsing.
+#[derive(Debug, Parser)]
+#[command(name = "epsilon", version, about = "Native Rust coding-agent harness")]
+struct RawCli {
+    /// Target a remote daemon over SSH (`epsilon --ssh <host> <subcommand>`).
+    #[arg(long, global = true, allow_hyphen_values = true, value_name = "HOST")]
+    ssh: Option<String>,
+
+    /// Explicit daemon Unix socket path (overrides `$EPSILON_SOCK` and `<home>/daemon.sock`).
+    #[arg(long, alias = "socket", global = true, value_name = "PATH")]
+    sock: Option<PathBuf>,
+
+    /// Explicit epsilon state home directory (overrides `$EPSILON_HOME` and `~/.epsilon`).
+    #[arg(long, global = true, value_name = "DIR")]
+    home: Option<PathBuf>,
+
+    /// Disable automatic local daemon start when the socket is absent.
+    #[arg(long, global = true)]
+    no_autostart: bool,
+
+    #[command(subcommand)]
+    command: Option<Commands>,
+}
+
+impl From<RawCli> for Cli {
+    fn from(raw: RawCli) -> Self {
+        Self {
+            ssh: raw.ssh,
+            sock: raw.sock,
+            home: raw.home,
+            no_autostart: raw.no_autostart,
+            command: raw.command,
+        }
+    }
+}
+
+impl Cli {
+    fn take_into_raw(&mut self) -> RawCli {
+        RawCli {
+            ssh: self.ssh.take(),
+            sock: self.sock.take(),
+            home: self.home.take(),
+            no_autostart: self.no_autostart,
+            command: self.command.take(),
+        }
+    }
+
+    fn restore_from_raw(&mut self, raw: RawCli) {
+        self.ssh = raw.ssh;
+        self.sock = raw.sock;
+        self.home = raw.home;
+        self.no_autostart = raw.no_autostart;
+        self.command = raw.command;
+    }
+}
+
+/// Parse CLI arguments with targeted normalization for `epsilon board post`
+/// Markdown/hyphen-prefixed message bodies while keeping unknown flags fail-closed (`PR-08`).
+pub fn parse_cli_from<I, T>(args: I) -> Result<Cli, clap::Error>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    let normalized = normalize_board_post_args(args);
+    RawCli::try_parse_from(normalized).map(Cli::from)
+}
+
+impl CommandFactory for Cli {
+    fn command() -> Command {
+        RawCli::command()
+    }
+
+    fn command_for_update() -> Command {
+        RawCli::command_for_update()
+    }
+}
+
+impl FromArgMatches for Cli {
+    fn from_arg_matches(matches: &ArgMatches) -> Result<Self, clap::Error> {
+        RawCli::from_arg_matches(matches).map(Self::from)
+    }
+
+    fn from_arg_matches_mut(matches: &mut ArgMatches) -> Result<Self, clap::Error> {
+        RawCli::from_arg_matches_mut(matches).map(Self::from)
+    }
+
+    fn update_from_arg_matches(&mut self, matches: &ArgMatches) -> Result<(), clap::Error> {
+        let mut raw = self.take_into_raw();
+        let res = raw.update_from_arg_matches(matches);
+        self.restore_from_raw(raw);
+        res
+    }
+
+    fn update_from_arg_matches_mut(&mut self, matches: &mut ArgMatches) -> Result<(), clap::Error> {
+        let mut raw = self.take_into_raw();
+        let res = raw.update_from_arg_matches_mut(matches);
+        self.restore_from_raw(raw);
+        res
+    }
+}
+
+impl Parser for Cli {
+    fn parse() -> Self {
+        Self::parse_from(std::env::args_os())
+    }
+
+    fn try_parse() -> Result<Self, clap::Error> {
+        Self::try_parse_from(std::env::args_os())
+    }
+
+    fn parse_from<I, T>(itr: I) -> Self
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<OsString> + Clone,
+    {
+        match Self::try_parse_from(itr) {
+            Ok(cli) => cli,
+            Err(err) => err.exit(),
+        }
+    }
+
+    fn try_parse_from<I, T>(itr: I) -> Result<Self, clap::Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<OsString> + Clone,
+    {
+        parse_cli_from(itr)
+    }
+
+    fn update_from<I, T>(&mut self, itr: I)
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<OsString> + Clone,
+    {
+        if let Err(err) = self.try_update_from(itr) {
+            err.exit();
+        }
+    }
+
+    fn try_update_from<I, T>(&mut self, itr: I) -> Result<(), clap::Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<OsString> + Clone,
+    {
+        let normalized = normalize_board_post_args(itr);
+        let mut raw = self.take_into_raw();
+        let res = raw.try_update_from(normalized);
+        self.restore_from_raw(raw);
+        res
+    }
+}
+
+fn os_str_eq_ascii(tok: &OsStr, expected: &str) -> bool {
+    tok.as_encoded_bytes() == expected.as_bytes()
+}
+
+fn os_str_starts_with_ascii(tok: &OsStr, prefix: &str) -> bool {
+    tok.as_encoded_bytes().starts_with(prefix.as_bytes())
+}
+
+fn is_cli_global_value_flag(tok: &OsStr) -> bool {
+    os_str_eq_ascii(tok, "--ssh")
+        || os_str_eq_ascii(tok, "--sock")
+        || os_str_eq_ascii(tok, "--socket")
+        || os_str_eq_ascii(tok, "--home")
+}
+
+fn is_cli_global_inline_flag(tok: &OsStr) -> bool {
+    os_str_eq_ascii(tok, "--no-autostart")
+        || os_str_starts_with_ascii(tok, "--ssh=")
+        || os_str_starts_with_ascii(tok, "--sock=")
+        || os_str_starts_with_ascii(tok, "--socket=")
+        || os_str_starts_with_ascii(tok, "--home=")
+}
+
+fn is_board_post_value_flag(tok: &OsStr) -> bool {
+    is_cli_global_value_flag(tok)
+        || os_str_eq_ascii(tok, "--to")
+        || os_str_eq_ascii(tok, "--from")
+        || os_str_eq_ascii(tok, "--swarm")
+        || os_str_eq_ascii(tok, "--file")
+}
+
+fn is_board_post_inline_value_flag(tok: &OsStr) -> bool {
+    os_str_starts_with_ascii(tok, "--ssh=")
+        || os_str_starts_with_ascii(tok, "--sock=")
+        || os_str_starts_with_ascii(tok, "--socket=")
+        || os_str_starts_with_ascii(tok, "--home=")
+        || os_str_starts_with_ascii(tok, "--to=")
+        || os_str_starts_with_ascii(tok, "--from=")
+        || os_str_starts_with_ascii(tok, "--swarm=")
+        || os_str_starts_with_ascii(tok, "--file=")
+}
+
+/// Returns `true` only for hyphen-prefixed tokens that are unambiguously Markdown/prose
+/// message bodies (bullets, horizontal rules, multi-line text, or a lone `-`), never
+/// matching short or long CLI flags like `-h`, `-z`, `--help`, or `--urget`.
+fn is_board_post_prose_hyphen_token(tok: &OsStr) -> bool {
+    let bytes = tok.as_encoded_bytes();
+    bytes == b"-"
+        || bytes.starts_with(b"- ")
+        || bytes.starts_with(b"-\n")
+        || bytes.starts_with(b"-\r")
+        || bytes.starts_with(b"---")
+        || bytes.contains(&b'\n')
+}
+
+/// Normalizes `epsilon board post` arguments by placing flags before `--` and message
+/// body tokens after `--`. Unknown flags remain before `--` so Clap rejects them
+/// fail-closed (`PR-08`). Non-`board post` invocations are returned unchanged.
+fn normalize_board_post_args<I, T>(args: I) -> Vec<OsString>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString>,
+{
+    let tokens: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    if tokens.len() < 3 {
+        return tokens;
+    }
+
+    // 1. Locate top-level `board` subcommand, skipping leading global `Cli` flags.
+    let mut i = 1;
+    let board_idx = loop {
+        let Some(tok) = tokens.get(i) else {
+            return tokens;
+        };
+        if os_str_eq_ascii(tok, "--") {
+            return tokens;
+        }
+        if is_cli_global_value_flag(tok) {
+            i = i.saturating_add(2);
+            continue;
+        }
+        if is_cli_global_inline_flag(tok) {
+            i += 1;
+            continue;
+        }
+        if os_str_starts_with_ascii(tok, "-") {
+            return tokens;
+        }
+        if os_str_eq_ascii(tok, "board") {
+            break i;
+        }
+        return tokens;
+    };
+
+    // 2. Locate `post` subcommand under `board`, skipping global `Cli`/`BoardArgs` flags.
+    i = board_idx + 1;
+    let post_idx = loop {
+        let Some(tok) = tokens.get(i) else {
+            return tokens;
+        };
+        if os_str_eq_ascii(tok, "--") {
+            return tokens;
+        }
+        if is_cli_global_value_flag(tok) {
+            i = i.saturating_add(2);
+            continue;
+        }
+        if is_cli_global_inline_flag(tok) || os_str_eq_ascii(tok, "--json") {
+            i += 1;
+            continue;
+        }
+        if os_str_starts_with_ascii(tok, "-") {
+            return tokens;
+        }
+        if os_str_eq_ascii(tok, "post") {
+            break i;
+        }
+        return tokens;
+    };
+
+    // 3. Partition `board post` arguments into flags (before `--`) and message tokens
+    //    (after `--`).
+    let post_args_start = post_idx + 1;
+    let mut flags: Vec<OsString> = Vec::new();
+    let mut messages: Vec<OsString> = Vec::new();
+    let mut saw_dashdash = false;
+
+    let mut j = post_args_start;
+    while j < tokens.len() {
+        let tok = &tokens[j];
+        if os_str_eq_ascii(tok, "--") {
+            saw_dashdash = true;
+            messages.extend(tokens[j + 1..].iter().cloned());
+            break;
+        }
+        if is_board_post_value_flag(tok) {
+            flags.push(tok.clone());
+            if let Some(val) = tokens.get(j + 1) {
+                flags.push(val.clone());
+                j += 2;
+            } else {
+                j += 1;
+            }
+            continue;
+        }
+        if is_board_post_inline_value_flag(tok) {
+            flags.push(tok.clone());
+            j += 1;
+            continue;
+        }
+        if !os_str_starts_with_ascii(tok, "-") || is_board_post_prose_hyphen_token(tok) {
+            messages.push(tok.clone());
+        } else {
+            flags.push(tok.clone());
+        }
+        j += 1;
+    }
+
+    let mut out = Vec::with_capacity(tokens.len() + 1);
+    out.extend(tokens[..post_args_start].iter().cloned());
+    out.extend(flags);
+    if saw_dashdash || !messages.is_empty() {
+        out.push(OsString::from("--"));
+        out.extend(messages);
+    }
+    out
 }
 
 #[derive(Debug, Subcommand)]
@@ -523,7 +844,6 @@ pub enum BoardCommands {
         #[arg(long, value_name = "PATH|-", conflicts_with = "message")]
         file: Option<String>,
         /// Inline message body.
-        #[arg(allow_hyphen_values = true)]
         message: Vec<String>,
     },
     /// Tail messages from a swarm's durable board.
@@ -3742,21 +4062,209 @@ mod tests {
             }
         }
 
-        // `board post` accepts bodies starting with `- ` (Markdown bullet lists)
-        let bullet_post = Cli::try_parse_from([
+        // (a) `board post --to @coordinator "- bullet 1\n- bullet 2"`
+        let bullet_post = parse_cli_from([
             "epsilon",
             "board",
             "post",
             "--to",
             "@coordinator",
-            "- item 1\n- item 2",
+            "- bullet 1\n- bullet 2",
         ])
         .expect("parse board post starting with '- '");
         match bullet_post.command {
             Some(Commands::Board(args)) => match args.command {
                 BoardCommands::Post { to, message, .. } => {
                     assert_eq!(to, vec!["@coordinator"]);
-                    assert_eq!(message, vec!["- item 1\n- item 2"]);
+                    assert_eq!(message, vec!["- bullet 1\n- bullet 2"]);
+                }
+                other => panic!("expected BoardCommands::Post, got {other:?}"),
+            },
+            other => panic!("expected Board command, got {other:?}"),
+        }
+
+        // (b) `board post "- bullet" --to @coordinator --urgent`
+        let bullet_then_flags = parse_cli_from([
+            "epsilon",
+            "board",
+            "post",
+            "- bullet",
+            "--to",
+            "@coordinator",
+            "--urgent",
+        ])
+        .expect("parse board post with bullet before flags");
+        match bullet_then_flags.command {
+            Some(Commands::Board(args)) => match args.command {
+                BoardCommands::Post {
+                    to,
+                    urgent,
+                    message,
+                    ..
+                } => {
+                    assert_eq!(to, vec!["@coordinator"]);
+                    assert!(urgent);
+                    assert_eq!(message, vec!["- bullet"]);
+                }
+                other => panic!("expected BoardCommands::Post, got {other:?}"),
+            },
+            other => panic!("expected Board command, got {other:?}"),
+        }
+
+        // (c) `board post "Done" --to @coordinator --urgent --from w1 --swarm other --json`
+        let post_message_flags = parse_cli_from([
+            "epsilon",
+            "board",
+            "post",
+            "Done",
+            "--to",
+            "@coordinator",
+            "--urgent",
+            "--from",
+            "w1",
+            "--swarm",
+            "other",
+            "--json",
+        ])
+        .expect("parse all flags placed after message");
+        match post_message_flags.command {
+            Some(Commands::Board(args)) => {
+                assert!(args.json, "--json after message must be parsed");
+                match args.command {
+                    BoardCommands::Post {
+                        swarm,
+                        from,
+                        to,
+                        urgent,
+                        file,
+                        message,
+                    } => {
+                        assert_eq!(swarm.as_deref(), Some("other"));
+                        assert_eq!(from.as_deref(), Some("w1"));
+                        assert_eq!(to, vec!["@coordinator"]);
+                        assert!(urgent);
+                        assert!(file.is_none());
+                        assert_eq!(message, vec!["Done"]);
+                    }
+                    other => panic!("expected BoardCommands::Post, got {other:?}"),
+                }
+            }
+            other => panic!("expected Board command, got {other:?}"),
+        }
+
+        // (d) `board post --urget --to @coordinator "Done"` fails closed on unknown flag
+        let unknown_before = parse_cli_from([
+            "epsilon",
+            "board",
+            "post",
+            "--urget",
+            "--to",
+            "@coordinator",
+            "Done",
+        ])
+        .expect_err("unknown flag --urget must fail closed");
+        assert_eq!(
+            unknown_before.kind(),
+            clap::error::ErrorKind::UnknownArgument
+        );
+
+        let unknown_after = parse_cli_from(["epsilon", "board", "post", "Done", "--urget"])
+            .expect_err("unknown flag after message must fail closed");
+        assert_eq!(
+            unknown_after.kind(),
+            clap::error::ErrorKind::UnknownArgument
+        );
+
+        let unknown_short = parse_cli_from(["epsilon", "board", "post", "-z", "Done"])
+            .expect_err("unknown short flag -z must fail closed");
+        assert_eq!(
+            unknown_short.kind(),
+            clap::error::ErrorKind::UnknownArgument
+        );
+
+        // (e) `board post "Done" --file body.txt` fails closed (`conflicts_with = "message"`)
+        let conflict = parse_cli_from(["epsilon", "board", "post", "Done", "--file", "body.txt"])
+            .expect_err("message + --file must trigger conflicts_with");
+        assert_eq!(conflict.kind(), clap::error::ErrorKind::ArgumentConflict);
+
+        // (f) `board post --to @coordinator -- --literal-flag` preserves literal `--literal-flag`
+        let literal_flag = parse_cli_from([
+            "epsilon",
+            "board",
+            "post",
+            "--to",
+            "@coordinator",
+            "--",
+            "--literal-flag",
+        ])
+        .expect("parse literal flag after --");
+        match literal_flag.command {
+            Some(Commands::Board(args)) => match args.command {
+                BoardCommands::Post { to, message, .. } => {
+                    assert_eq!(to, vec!["@coordinator"]);
+                    assert_eq!(message, vec!["--literal-flag"]);
+                }
+                other => panic!("expected BoardCommands::Post, got {other:?}"),
+            },
+            other => panic!("expected Board command, got {other:?}"),
+        }
+
+        // `board post "Done" -- "--foo"` preserves both message tokens verbatim
+        let mixed_dashdash = parse_cli_from(["epsilon", "board", "post", "Done", "--", "--foo"])
+            .expect("parse message before and after --");
+        match mixed_dashdash.command {
+            Some(Commands::Board(args)) => match args.command {
+                BoardCommands::Post { message, .. } => {
+                    assert_eq!(message, vec!["Done", "--foo"]);
+                }
+                other => panic!("expected BoardCommands::Post, got {other:?}"),
+            },
+            other => panic!("expected Board command, got {other:?}"),
+        }
+
+        // `board post "Done" --help` still prints help, and `---` Markdown rule parses cleanly
+        let help_err = parse_cli_from(["epsilon", "board", "post", "Done", "--help"])
+            .expect_err("board post --help must display help");
+        assert_eq!(help_err.kind(), clap::error::ErrorKind::DisplayHelp);
+
+        let hr_post = parse_cli_from([
+            "epsilon",
+            "--sock",
+            "/tmp/eps.sock",
+            "board",
+            "--json",
+            "post",
+            "---\nsection\n---",
+            "--to",
+            "@coordinator",
+        ])
+        .expect("parse board post starting with ---");
+        assert_eq!(hr_post.sock.as_deref(), Some(Path::new("/tmp/eps.sock")));
+        match hr_post.command {
+            Some(Commands::Board(args)) => {
+                assert!(args.json);
+                match args.command {
+                    BoardCommands::Post { to, message, .. } => {
+                        assert_eq!(to, vec!["@coordinator"]);
+                        assert_eq!(message, vec!["---\nsection\n---"]);
+                    }
+                    other => panic!("expected BoardCommands::Post, got {other:?}"),
+                }
+            }
+            other => panic!("expected Board command, got {other:?}"),
+        }
+
+        // `--file -` (stdin) still parses cleanly without being treated as inline message
+        let stdin_file = parse_cli_from(["epsilon", "board", "post", "--to", "@w", "--file", "-"])
+            .expect("parse --file -");
+        match stdin_file.command {
+            Some(Commands::Board(args)) => match args.command {
+                BoardCommands::Post {
+                    to, file, message, ..
+                } => {
+                    assert_eq!(to, vec!["@w"]);
+                    assert_eq!(file.as_deref(), Some("-"));
+                    assert!(message.is_empty());
                 }
                 other => panic!("expected BoardCommands::Post, got {other:?}"),
             },
