@@ -15,12 +15,14 @@ path = "src/main.rs"
 [dependencies]
 clap = { workspace = true }
 dirs = { workspace = true }
+epsilon-bus = { workspace = true }
 epsilon-core = { workspace = true }
 epsilon-daemon = { workspace = true }
 epsilon-proto = { workspace = true }
 epsilon-tui = { workspace = true }
 epsilon-web = { workspace = true }
 libc = { workspace = true }
+rand = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
