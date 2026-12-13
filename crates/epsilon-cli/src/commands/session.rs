@@ -1,0 +1,661 @@
+//! Session tools, background task, schedule, and MCP CLI subcommands
+//! (ADRs 0005, 0006, 0007, 0008).
+
+use std::fs;
+use std::io::{self, IsTerminal, Read, Seek, SeekFrom};
+use std::path::Path;
+
+use epsilon_daemon::RpcClient;
+use epsilon_proto::{
+    McpCallResult, McpServerInfo, McpToolInfo, ModelConfig, ScheduleInfo, ScheduleKind, TaskInfo,
+};
+use serde_json::{Value, json};
+
+use super::{
+    CliError, CliResult, McpArgs, McpCommands, ScheduleArgs, ScheduleCommands, SessionArgs,
+    SessionCommands, TaskArgs, TaskCommands, bool_toggle_pair, parse_duration_ms, print_json,
+    read_stdin_to_string, resolve_mcp_workspace_path, resolve_session_id,
+};
+
+/// Maximum visible character width for `task.command` in `epsilon task list`.
+const TASK_LIST_COMMAND_MAX_CHARS: usize = 80;
+
+/// Maximum byte window read from the end of a task log file for `epsilon task status --tail`.
+const TASK_STATUS_TAIL_MAX_BYTES: usize = 256 * 1024;
+
+pub(super) fn format_task_command_preview(command: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut iter = command
+        .chars()
+        .map(|c| if c == '\r' || c == '\n' { ' ' } else { c });
+    for c in iter.by_ref().take(max_chars) {
+        out.push(c);
+    }
+    if iter.next().is_some() {
+        if max_chars <= 3 {
+            return ".".repeat(max_chars);
+        }
+        let truncated: String = out.chars().take(max_chars - 3).collect();
+        format!("{truncated}...")
+    } else {
+        out
+    }
+}
+
+pub(super) fn read_bounded_tail_lines(
+    path: &Path,
+    num_lines: usize,
+    max_bytes: usize,
+) -> CliResult<Option<Vec<String>>> {
+    if num_lines == 0 || max_bytes == 0 {
+        return Ok(Some(Vec::new()));
+    }
+
+    let meta = match fs::metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(CliError::Io(err)),
+    };
+    if !meta.is_file() {
+        return Err(CliError::Usage(format!(
+            "task log '{}' must be a regular file",
+            path.display()
+        )));
+    }
+
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let mut file = match opts.open(path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(CliError::Io(err)),
+    };
+
+    let fmeta = file.metadata()?;
+    if !fmeta.is_file() {
+        return Err(CliError::Usage(format!(
+            "task log '{}' must be a regular file",
+            path.display()
+        )));
+    }
+
+    let file_len = fmeta.len();
+    let start_offset = file_len.saturating_sub(max_bytes as u64);
+    if start_offset > 0 {
+        file.seek(SeekFrom::Start(start_offset))?;
+    }
+
+    let mut buf = Vec::with_capacity(
+        usize::try_from(file_len.saturating_sub(start_offset))
+            .unwrap_or(max_bytes)
+            .min(max_bytes),
+    );
+    file.take(max_bytes as u64).read_to_end(&mut buf)?;
+
+    let text = String::from_utf8_lossy(&buf);
+    let slice = if start_offset > 0 {
+        match text.find('\n') {
+            Some(pos) => &text[pos + 1..],
+            None => text.as_ref(),
+        }
+    } else {
+        text.as_ref()
+    };
+
+    let mut lines: Vec<String> = slice.lines().map(ToOwned::to_owned).collect();
+    if lines.len() > num_lines {
+        let drop_count = lines.len() - num_lines;
+        lines.drain(..drop_count);
+    }
+    Ok(Some(lines))
+}
+
+pub(super) async fn run_task_command(
+    client: &RpcClient,
+    is_remote: bool,
+    args: TaskArgs,
+) -> CliResult<()> {
+    let json_out = args.json;
+    match args.command {
+        TaskCommands::List { session, running } => {
+            let params = match session {
+                Some(sid) => json!({ "session_id": sid }),
+                None => json!({}),
+            };
+            let mut val = client.call("task.list", params).await?;
+            if running && let Some(arr) = val.get_mut("tasks").and_then(Value::as_array_mut) {
+                arr.retain(|item| {
+                    item.get("state")
+                        .and_then(|s| s.get("state"))
+                        .and_then(Value::as_str)
+                        == Some("running")
+                });
+            }
+            if json_out {
+                print_json(&val)?;
+            } else {
+                let tasks: Vec<TaskInfo> = val
+                    .get("tasks")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or_default();
+                if tasks.is_empty() {
+                    println!("no tasks");
+                } else {
+                    for task in tasks {
+                        println!(
+                            "{}\t{:?}\tsession={}\t{}",
+                            task.id,
+                            task.state,
+                            task.session_id,
+                            format_task_command_preview(&task.command, TASK_LIST_COMMAND_MAX_CHARS)
+                        );
+                    }
+                }
+            }
+        }
+        TaskCommands::Status { id, tail } => {
+            if tail == Some(0) {
+                return Err(CliError::Usage(
+                    "`--tail` must be greater than 0".to_owned(),
+                ));
+            }
+            if is_remote && tail.is_some() {
+                return Err(CliError::Usage(
+                    "`epsilon --ssh <host> task status --tail` is not supported for remote log paths"
+                        .to_owned(),
+                ));
+            }
+            let mut val = client.call("task.status", json!({ "task_id": id })).await?;
+            let parsed_task = val
+                .get("task")
+                .and_then(|v| serde_json::from_value::<TaskInfo>(v.clone()).ok());
+            let tail_lines = match (
+                tail,
+                parsed_task.as_ref().and_then(|t| t.log_path.as_deref()),
+            ) {
+                (Some(n), Some(log_path)) => {
+                    read_bounded_tail_lines(Path::new(log_path), n, TASK_STATUS_TAIL_MAX_BYTES)?
+                }
+                _ => None,
+            };
+            if json_out {
+                if tail.is_some()
+                    && let Some(obj) = val.as_object_mut()
+                {
+                    obj.insert(
+                        "log_tail".to_owned(),
+                        match tail_lines {
+                            Some(lines) => json!(lines),
+                            None => Value::Null,
+                        },
+                    );
+                }
+                print_json(&val)?;
+            } else if let Some(task) = parsed_task {
+                println!(
+                    "{} state={:?} session={} cwd={} log={} cmd={}",
+                    task.id,
+                    task.state,
+                    task.session_id,
+                    task.cwd,
+                    task.log_path.as_deref().unwrap_or("-"),
+                    task.command
+                );
+                if let Some(lines) = tail_lines {
+                    println!("--- log tail ({} lines) ---", lines.len());
+                    for line in lines {
+                        println!("{line}");
+                    }
+                }
+            } else {
+                print_json(&val)?;
+            }
+        }
+        TaskCommands::Input { id, text } => {
+            let val = client
+                .call("task.input", json!({ "task_id": id, "input": text }))
+                .await?;
+            if json_out {
+                print_json(&val)?;
+            } else {
+                println!("sent input to task {id}");
+            }
+        }
+        TaskCommands::Kill { id } => {
+            let val = client.call("task.kill", json!({ "task_id": id })).await?;
+            if json_out {
+                print_json(&val)?;
+            } else {
+                println!("killed task {id}");
+            }
+        }
+    }
+    Ok(())
+}
+
+// -----------------------------------------------------------------------------
+// Schedule commands
+// -----------------------------------------------------------------------------
+
+pub(super) async fn run_schedule_command(client: &RpcClient, args: ScheduleArgs) -> CliResult<()> {
+    let json_out = args.json;
+    match args.command {
+        ScheduleCommands::Once {
+            duration,
+            prompt,
+            session,
+            cancel_on,
+        } => {
+            let duration_ms = parse_duration_ms(&duration)?;
+            let session_id = resolve_session_id(session)?;
+            let mut params = json!({
+                "session_id": session_id,
+                "kind": "once",
+                "duration_ms": duration_ms,
+                "prompt": prompt,
+            });
+            if let Some(cond) = cancel_on
+                && let Some(obj) = params.as_object_mut()
+            {
+                obj.insert("cancel_on".to_owned(), Value::String(cond));
+            }
+            let val = client.call("schedule.create", params).await?;
+            if json_out {
+                print_json(&val)?;
+            } else if let Some(info) = val
+                .get("schedule")
+                .and_then(|v| serde_json::from_value::<ScheduleInfo>(v.clone()).ok())
+            {
+                println!(
+                    "scheduled once {} session={} duration_ms={}",
+                    info.id, info.session_id, duration_ms
+                );
+            } else {
+                print_json(&val)?;
+            }
+        }
+        ScheduleCommands::Cron {
+            expr,
+            prompt,
+            session,
+            max_runs,
+        } => {
+            let session_id = resolve_session_id(session)?;
+            let mut params = json!({
+                "session_id": session_id,
+                "kind": "cron",
+                "expression": expr,
+                "prompt": prompt,
+            });
+            if let Some(limit) = max_runs
+                && let Some(obj) = params.as_object_mut()
+            {
+                obj.insert("max_runs".to_owned(), json!(limit));
+            }
+            let val = client.call("schedule.create", params).await?;
+            if json_out {
+                print_json(&val)?;
+            } else if let Some(info) = val
+                .get("schedule")
+                .and_then(|v| serde_json::from_value::<ScheduleInfo>(v.clone()).ok())
+            {
+                println!("scheduled cron {} session={}", info.id, info.session_id);
+            } else {
+                print_json(&val)?;
+            }
+        }
+        ScheduleCommands::List { session } => {
+            let params = match session {
+                Some(sid) => json!({ "session_id": sid }),
+                None => json!({}),
+            };
+            let val = client.call("schedule.list", params).await?;
+            if json_out {
+                print_json(&val)?;
+            } else {
+                let schedules: Vec<ScheduleInfo> = val
+                    .get("schedules")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or_default();
+                if schedules.is_empty() {
+                    println!("no schedules");
+                } else {
+                    for s in schedules {
+                        let kind_label = match &s.kind {
+                            ScheduleKind::Once { fire_at_ms, .. } => {
+                                format!("once@{fire_at_ms}")
+                            }
+                            ScheduleKind::Cron { expression, .. } => {
+                                format!("cron({expression})")
+                            }
+                        };
+                        println!(
+                            "{}\t{}\tactive={}\truns={}\tsession={}\t{}",
+                            s.id, kind_label, s.active, s.runs, s.session_id, s.prompt
+                        );
+                    }
+                }
+            }
+        }
+        ScheduleCommands::Cancel { id } => {
+            let val = client
+                .call("schedule.cancel", json!({ "schedule_id": id }))
+                .await?;
+            if json_out {
+                print_json(&val)?;
+            } else {
+                println!("cancelled schedule {id}");
+            }
+        }
+    }
+    Ok(())
+}
+
+// -----------------------------------------------------------------------------
+// MCP commands
+// -----------------------------------------------------------------------------
+
+pub(super) async fn run_mcp_command(
+    client: &RpcClient,
+    is_remote: bool,
+    args: McpArgs,
+) -> CliResult<()> {
+    let workspace_path = resolve_mcp_workspace_path(is_remote, args.cwd.as_deref())?;
+
+    match args.command {
+        McpCommands::Servers { json: json_out } => {
+            let mut params = json!({});
+            if let Some(ws) = workspace_path
+                && let Some(obj) = params.as_object_mut()
+            {
+                obj.insert("workspace_path".to_owned(), Value::String(ws));
+            }
+            let val = client.call("mcp.servers", params).await?;
+            if json_out {
+                print_json(&val)?;
+            } else {
+                let servers: Vec<McpServerInfo> = val
+                    .get("servers")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or_default();
+                if servers.is_empty() {
+                    println!("no MCP servers configured");
+                } else {
+                    for s in servers {
+                        println!(
+                            "{}\t{:?}\t{:?}\t{}",
+                            s.name, s.transport, s.health, s.description
+                        );
+                    }
+                }
+            }
+        }
+        McpCommands::Tools {
+            server,
+            filter,
+            json: json_out,
+        } => {
+            let mut params = json!({ "server": server });
+            if let Some(obj) = params.as_object_mut() {
+                if let Some(f) = filter {
+                    obj.insert("filter".to_owned(), Value::String(f));
+                }
+                if let Some(ws) = workspace_path {
+                    obj.insert("workspace_path".to_owned(), Value::String(ws));
+                }
+            }
+            let val = client.call("mcp.tools", params).await?;
+            if json_out {
+                print_json(&val)?;
+            } else {
+                let tools: Vec<McpToolInfo> = val
+                    .get("tools")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or_default();
+                if tools.is_empty() {
+                    println!("no tools found");
+                } else {
+                    for tool in tools {
+                        println!("{}\t{}", tool.name, tool.description);
+                    }
+                }
+            }
+        }
+        McpCommands::Call { server, tool, json } => {
+            let arguments = parse_mcp_call_arguments(json.as_deref())?;
+            let mut params = json!({
+                "server": server,
+                "tool": tool,
+                "arguments": arguments,
+            });
+            if let Some(ws) = workspace_path
+                && let Some(obj) = params.as_object_mut()
+            {
+                obj.insert("workspace_path".to_owned(), Value::String(ws));
+            }
+            let val = client.call("mcp.call", params).await?;
+            if let Some(call_res) = val
+                .get("result")
+                .and_then(|v| serde_json::from_value::<McpCallResult>(v.clone()).ok())
+            {
+                print_json(&serde_json::to_value(&call_res)?)?;
+                if call_res.is_error {
+                    return Err(CliError::McpToolError {
+                        server: call_res.server,
+                        tool: call_res.tool,
+                        message: call_res.content.to_string(),
+                    });
+                }
+            } else {
+                print_json(&val)?;
+            }
+        }
+        McpCommands::Restart {
+            server,
+            json: json_out,
+        } => {
+            let mut params = json!({ "server": server });
+            if let Some(ws) = workspace_path
+                && let Some(obj) = params.as_object_mut()
+            {
+                obj.insert("workspace_path".to_owned(), Value::String(ws));
+            }
+            let val = client.call("mcp.restart", params).await?;
+            if json_out {
+                print_json(&val)?;
+            } else if let Some(info) = val
+                .get("server")
+                .and_then(|v| serde_json::from_value::<McpServerInfo>(v.clone()).ok())
+            {
+                println!(
+                    "restarted MCP server {} (health: {:?})",
+                    info.name, info.health
+                );
+            } else {
+                print_json(&val)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_mcp_call_arguments(raw_arg: Option<&str>) -> CliResult<Value> {
+    let json_text = match raw_arg {
+        Some("-") => read_stdin_to_string()?,
+        Some(text) => text.to_owned(),
+        None => {
+            if !io::stdin().is_terminal() {
+                let piped = read_stdin_to_string()?;
+                if piped.trim().is_empty() {
+                    return Ok(json!({}));
+                }
+                piped
+            } else {
+                return Ok(json!({}));
+            }
+        }
+    };
+    let parsed: Value = serde_json::from_str(json_text.trim())?;
+    Ok(parsed)
+}
+
+// -----------------------------------------------------------------------------
+// Session tools command (`epsilon session tools`)
+// -----------------------------------------------------------------------------
+
+pub(super) async fn run_session_command(client: &RpcClient, args: SessionArgs) -> CliResult<()> {
+    let json_out = args.json;
+    match args.command {
+        SessionCommands::Tools {
+            session,
+            google_search,
+            no_google_search,
+            url_context,
+            no_url_context,
+            code_execution,
+            no_code_execution,
+            cached_content,
+            clear_cached_content,
+            persistent,
+            no_persistent,
+        } => {
+            let session_id = resolve_session_id(session)?;
+            let gs = bool_toggle_pair(google_search, no_google_search);
+            let uc = bool_toggle_pair(url_context, no_url_context);
+            let ce = bool_toggle_pair(code_execution, no_code_execution);
+            let pm = bool_toggle_pair(persistent, no_persistent);
+
+            let has_mutation = gs.is_some()
+                || uc.is_some()
+                || ce.is_some()
+                || pm.is_some()
+                || cached_content.is_some()
+                || clear_cached_content;
+
+            if !has_mutation {
+                let opened = client
+                    .call("session.open", json!({ "session_id": session_id }))
+                    .await?;
+                if json_out {
+                    print_json(&json!({
+                        "session_id": session_id,
+                        "model": opened.get("session").and_then(|s| s.get("model")).cloned().unwrap_or(Value::Null),
+                    }))?;
+                } else if let Some(model) = opened
+                    .get("session")
+                    .and_then(|s| s.get("model"))
+                    .cloned()
+                    .and_then(|v| serde_json::from_value::<ModelConfig>(v).ok())
+                {
+                    println!(
+                        "session {} model={} search={} url_context={} code_exec={} cache={}",
+                        session_id,
+                        model.model,
+                        model.google_search,
+                        model.url_context,
+                        model.code_execution,
+                        model.cached_content.as_deref().unwrap_or("-"),
+                    );
+                } else {
+                    print_json(&opened)?;
+                }
+                return Ok(());
+            }
+
+            let mut params = json!({ "session_id": session_id });
+            if let Some(obj) = params.as_object_mut() {
+                if let Some(v) = gs {
+                    obj.insert("google_search".to_owned(), json!(v));
+                }
+                if let Some(v) = uc {
+                    obj.insert("url_context".to_owned(), json!(v));
+                }
+                if let Some(v) = ce {
+                    obj.insert("code_execution".to_owned(), json!(v));
+                }
+                if let Some(v) = pm {
+                    obj.insert("persistent_mode".to_owned(), json!(v));
+                }
+                if clear_cached_content {
+                    obj.insert("cached_content".to_owned(), Value::Null);
+                } else if let Some(c) = cached_content {
+                    obj.insert("cached_content".to_owned(), Value::String(c));
+                }
+            }
+
+            let val = client.call("session.set_tools", params).await?;
+            if json_out {
+                print_json(&val)?;
+            } else if let Some(model) = val
+                .get("model")
+                .cloned()
+                .and_then(|v| serde_json::from_value::<ModelConfig>(v).ok())
+            {
+                println!(
+                    "updated session {} model={} search={} url_context={} code_exec={} cache={}",
+                    session_id,
+                    model.model,
+                    model.google_search,
+                    model.url_context,
+                    model.code_execution,
+                    model.cached_content.as_deref().unwrap_or("-"),
+                );
+            } else {
+                print_json(&val)?;
+            }
+        }
+        SessionCommands::Compact {
+            session,
+            keep_recent,
+            summary,
+            focus,
+        } => {
+            let session_id = resolve_session_id(session)?;
+            let mut params = json!({
+                "session_id": session_id,
+                "keep_recent": keep_recent.unwrap_or(epsilon_daemon::DEFAULT_COMPACT_KEEP_RECENT),
+            });
+            if let Some(obj) = params.as_object_mut() {
+                if let Some(text) = summary {
+                    obj.insert("summary".to_owned(), Value::String(text));
+                }
+                if let Some(focus_text) = focus {
+                    obj.insert("focus".to_owned(), Value::String(focus_text));
+                }
+            }
+            let val = client.call("session.compact", params).await?;
+            if json_out {
+                print_json(&val)?;
+            } else if val.get("deferred").and_then(Value::as_bool) == Some(true) {
+                println!(
+                    "session {} compaction deferred until current turn yields",
+                    session_id
+                );
+            } else if val.get("noop").and_then(Value::as_bool) == Some(true) {
+                println!(
+                    "session {} compaction skipped (no additional entries beyond keep-recent)",
+                    session_id
+                );
+            } else if let Some(entry_id) = val
+                .get("compaction")
+                .or_else(|| val.get("entry"))
+                .and_then(|e| e.get("id"))
+                .and_then(Value::as_str)
+            {
+                println!("compacted session {} entry={}", session_id, entry_id);
+            } else {
+                print_json(&val)?;
+            }
+        }
+    }
+    Ok(())
+}

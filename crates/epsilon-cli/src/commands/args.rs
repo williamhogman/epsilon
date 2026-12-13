@@ -1,0 +1,1422 @@
+//! Clap CLI argument structures, subcommands, and `epsilon board post` prose normalization
+//! (ADRs 0003..0010, 0014, 0016, 0017).
+
+use std::ffi::{OsStr, OsString};
+use std::path::PathBuf;
+
+use clap::{
+    ArgMatches, Args, Command, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum,
+};
+use epsilon_proto::{PromptMode, WorkspaceMode};
+use serde_json::{Value, json};
+
+/// Native Rust coding-agent harness (`epsilon`).
+#[derive(Debug)]
+pub struct Cli {
+    /// Target a remote daemon over SSH (`epsilon --ssh <host> <subcommand>`).
+    pub ssh: Option<String>,
+
+    /// Explicit SSH private identity key path (mode `0600`/`0400`, overrides `$EPSILON_SSH_KEY`).
+    pub ssh_key: Option<PathBuf>,
+
+    /// Explicit daemon Unix socket path (overrides `$EPSILON_SOCK` and `<home>/daemon.sock`).
+    pub sock: Option<PathBuf>,
+
+    /// Explicit epsilon state home directory (overrides `$EPSILON_HOME` and `~/.epsilon`).
+    pub home: Option<PathBuf>,
+
+    /// Disable automatic local daemon start when the socket is absent.
+    pub no_autostart: bool,
+
+    pub command: Option<Commands>,
+}
+
+// Internal derived Clap parser backing `Cli` (after `normalize_board_post_args`).
+/// epsilon: deterministic coding-agent harness
+#[derive(Debug, Parser)]
+#[command(
+    name = "epsilon",
+    version,
+    about = "epsilon: deterministic coding-agent harness"
+)]
+struct RawCli {
+    /// Target a remote daemon over SSH (`epsilon --ssh <host> <subcommand>`).
+    #[arg(long, global = true, allow_hyphen_values = true, value_name = "HOST")]
+    ssh: Option<String>,
+
+    /// Explicit SSH private identity key path (mode `0600`/`0400`, overrides `$EPSILON_SSH_KEY`).
+    #[arg(long, global = true, value_name = "PATH")]
+    ssh_key: Option<PathBuf>,
+
+    /// Explicit daemon Unix socket path (overrides `$EPSILON_SOCK` and `<home>/daemon.sock`).
+    #[arg(long, alias = "socket", global = true, value_name = "PATH")]
+    sock: Option<PathBuf>,
+
+    /// Explicit epsilon state home directory (overrides `$EPSILON_HOME` and `~/.epsilon`).
+    #[arg(long, global = true, value_name = "DIR")]
+    home: Option<PathBuf>,
+
+    /// Disable automatic local daemon start when the socket is absent.
+    #[arg(long, global = true)]
+    no_autostart: bool,
+
+    #[command(subcommand)]
+    command: Option<Commands>,
+}
+
+impl From<RawCli> for Cli {
+    fn from(raw: RawCli) -> Self {
+        Self {
+            ssh: raw.ssh,
+            ssh_key: raw.ssh_key,
+            sock: raw.sock,
+            home: raw.home,
+            no_autostart: raw.no_autostart,
+            command: raw.command,
+        }
+    }
+}
+
+impl Cli {
+    fn take_into_raw(&mut self) -> RawCli {
+        RawCli {
+            ssh: self.ssh.take(),
+            ssh_key: self.ssh_key.take(),
+            sock: self.sock.take(),
+            home: self.home.take(),
+            no_autostart: self.no_autostart,
+            command: self.command.take(),
+        }
+    }
+
+    fn restore_from_raw(&mut self, raw: RawCli) {
+        self.ssh = raw.ssh;
+        self.ssh_key = raw.ssh_key;
+        self.sock = raw.sock;
+        self.home = raw.home;
+        self.no_autostart = raw.no_autostart;
+        self.command = raw.command;
+    }
+}
+
+/// Parse CLI arguments with targeted normalization for `epsilon board post`
+/// Markdown/hyphen-prefixed message bodies while keeping unknown flags fail-closed (`PR-08`).
+pub fn parse_cli_from<I, T>(args: I) -> Result<Cli, clap::Error>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    let normalized = normalize_board_post_args(args);
+    RawCli::try_parse_from(normalized).map(Cli::from)
+}
+
+impl CommandFactory for Cli {
+    fn command() -> Command {
+        RawCli::command()
+    }
+
+    fn command_for_update() -> Command {
+        RawCli::command_for_update()
+    }
+}
+
+impl FromArgMatches for Cli {
+    fn from_arg_matches(matches: &ArgMatches) -> Result<Self, clap::Error> {
+        RawCli::from_arg_matches(matches).map(Self::from)
+    }
+
+    fn from_arg_matches_mut(matches: &mut ArgMatches) -> Result<Self, clap::Error> {
+        RawCli::from_arg_matches_mut(matches).map(Self::from)
+    }
+
+    fn update_from_arg_matches(&mut self, matches: &ArgMatches) -> Result<(), clap::Error> {
+        let mut raw = self.take_into_raw();
+        let res = raw.update_from_arg_matches(matches);
+        self.restore_from_raw(raw);
+        res
+    }
+
+    fn update_from_arg_matches_mut(&mut self, matches: &mut ArgMatches) -> Result<(), clap::Error> {
+        let mut raw = self.take_into_raw();
+        let res = raw.update_from_arg_matches_mut(matches);
+        self.restore_from_raw(raw);
+        res
+    }
+}
+
+impl Parser for Cli {
+    fn parse() -> Self {
+        Self::parse_from(std::env::args_os())
+    }
+
+    fn try_parse() -> Result<Self, clap::Error> {
+        Self::try_parse_from(std::env::args_os())
+    }
+
+    fn parse_from<I, T>(itr: I) -> Self
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<OsString> + Clone,
+    {
+        match Self::try_parse_from(itr) {
+            Ok(cli) => cli,
+            Err(err) => err.exit(),
+        }
+    }
+
+    fn try_parse_from<I, T>(itr: I) -> Result<Self, clap::Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<OsString> + Clone,
+    {
+        parse_cli_from(itr)
+    }
+
+    fn update_from<I, T>(&mut self, itr: I)
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<OsString> + Clone,
+    {
+        if let Err(err) = self.try_update_from(itr) {
+            err.exit();
+        }
+    }
+
+    fn try_update_from<I, T>(&mut self, itr: I) -> Result<(), clap::Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<OsString> + Clone,
+    {
+        let normalized = normalize_board_post_args(itr);
+        let mut raw = self.take_into_raw();
+        let res = raw.try_update_from(normalized);
+        self.restore_from_raw(raw);
+        res
+    }
+}
+
+fn os_str_eq_ascii(tok: &OsStr, expected: &str) -> bool {
+    tok.as_encoded_bytes() == expected.as_bytes()
+}
+
+fn os_str_starts_with_ascii(tok: &OsStr, prefix: &str) -> bool {
+    tok.as_encoded_bytes().starts_with(prefix.as_bytes())
+}
+
+fn is_cli_global_value_flag(tok: &OsStr) -> bool {
+    os_str_eq_ascii(tok, "--ssh")
+        || os_str_eq_ascii(tok, "--ssh-key")
+        || os_str_eq_ascii(tok, "--sock")
+        || os_str_eq_ascii(tok, "--socket")
+        || os_str_eq_ascii(tok, "--home")
+}
+
+fn is_cli_global_inline_flag(tok: &OsStr) -> bool {
+    os_str_eq_ascii(tok, "--no-autostart")
+        || os_str_starts_with_ascii(tok, "--ssh=")
+        || os_str_starts_with_ascii(tok, "--ssh-key=")
+        || os_str_starts_with_ascii(tok, "--sock=")
+        || os_str_starts_with_ascii(tok, "--socket=")
+        || os_str_starts_with_ascii(tok, "--home=")
+}
+
+fn is_board_post_value_flag(tok: &OsStr) -> bool {
+    is_cli_global_value_flag(tok)
+        || os_str_eq_ascii(tok, "--to")
+        || os_str_eq_ascii(tok, "--from")
+        || os_str_eq_ascii(tok, "--swarm")
+        || os_str_eq_ascii(tok, "--file")
+}
+
+fn is_board_post_inline_value_flag(tok: &OsStr) -> bool {
+    os_str_starts_with_ascii(tok, "--ssh=")
+        || os_str_starts_with_ascii(tok, "--ssh-key=")
+        || os_str_starts_with_ascii(tok, "--sock=")
+        || os_str_starts_with_ascii(tok, "--socket=")
+        || os_str_starts_with_ascii(tok, "--home=")
+        || os_str_starts_with_ascii(tok, "--to=")
+        || os_str_starts_with_ascii(tok, "--from=")
+        || os_str_starts_with_ascii(tok, "--swarm=")
+        || os_str_starts_with_ascii(tok, "--file=")
+}
+
+/// Returns `true` only for hyphen-prefixed tokens that are unambiguously Markdown/prose
+/// message bodies (bullets, horizontal rules, multi-line text, or a lone `-`), never
+/// matching short or long CLI flags like `-h`, `-z`, `--help`, or `--urget`.
+fn is_board_post_prose_hyphen_token(tok: &OsStr) -> bool {
+    let bytes = tok.as_encoded_bytes();
+    bytes == b"-"
+        || bytes.starts_with(b"- ")
+        || bytes.starts_with(b"-\n")
+        || bytes.starts_with(b"-\r")
+        || bytes.starts_with(b"---")
+        || bytes.contains(&b'\n')
+}
+
+/// Normalizes `epsilon board post` arguments by placing flags before `--` and message
+/// body tokens after `--`. Unknown flags remain before `--` so Clap rejects them
+/// fail-closed (`PR-08`). Non-`board post` invocations are returned unchanged.
+fn normalize_board_post_args<I, T>(args: I) -> Vec<OsString>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString>,
+{
+    let tokens: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    if tokens.len() < 3 {
+        return tokens;
+    }
+
+    // 1. Locate top-level `board` subcommand, skipping leading global `Cli` flags.
+    let mut i = 1;
+    let board_idx = loop {
+        let Some(tok) = tokens.get(i) else {
+            return tokens;
+        };
+        if os_str_eq_ascii(tok, "--") {
+            return tokens;
+        }
+        if is_cli_global_value_flag(tok) {
+            i = i.saturating_add(2);
+            continue;
+        }
+        if is_cli_global_inline_flag(tok) {
+            i += 1;
+            continue;
+        }
+        if os_str_starts_with_ascii(tok, "-") {
+            return tokens;
+        }
+        if os_str_eq_ascii(tok, "board") {
+            break i;
+        }
+        return tokens;
+    };
+
+    // 2. Locate `post` subcommand under `board`, skipping global `Cli`/`BoardArgs` flags.
+    i = board_idx + 1;
+    let post_idx = loop {
+        let Some(tok) = tokens.get(i) else {
+            return tokens;
+        };
+        if os_str_eq_ascii(tok, "--") {
+            return tokens;
+        }
+        if is_cli_global_value_flag(tok) {
+            i = i.saturating_add(2);
+            continue;
+        }
+        if is_cli_global_inline_flag(tok) || os_str_eq_ascii(tok, "--json") {
+            i += 1;
+            continue;
+        }
+        if os_str_starts_with_ascii(tok, "-") {
+            return tokens;
+        }
+        if os_str_eq_ascii(tok, "post") {
+            break i;
+        }
+        return tokens;
+    };
+
+    // 3. Partition `board post` arguments into flags (before `--`) and message tokens
+    //    (after `--`).
+    let post_args_start = post_idx + 1;
+    let mut flags: Vec<OsString> = Vec::new();
+    let mut messages: Vec<OsString> = Vec::new();
+    let mut saw_dashdash = false;
+
+    let mut j = post_args_start;
+    while j < tokens.len() {
+        let tok = &tokens[j];
+        if os_str_eq_ascii(tok, "--") {
+            saw_dashdash = true;
+            messages.extend(tokens[j + 1..].iter().cloned());
+            break;
+        }
+        if is_board_post_value_flag(tok) {
+            flags.push(tok.clone());
+            if let Some(val) = tokens.get(j + 1) {
+                flags.push(val.clone());
+                j += 2;
+            } else {
+                j += 1;
+            }
+            continue;
+        }
+        if is_board_post_inline_value_flag(tok) {
+            flags.push(tok.clone());
+            j += 1;
+            continue;
+        }
+        if !os_str_starts_with_ascii(tok, "-") || is_board_post_prose_hyphen_token(tok) {
+            messages.push(tok.clone());
+        } else {
+            flags.push(tok.clone());
+        }
+        j += 1;
+    }
+
+    let mut out = Vec::with_capacity(tokens.len() + 1);
+    out.extend(tokens[..post_args_start].iter().cloned());
+    out.extend(flags);
+    if saw_dashdash || !messages.is_empty() {
+        out.push(OsString::from("--"));
+        out.extend(messages);
+    }
+    out
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Commands {
+    /// Launch the interactive TUI attached to the local (or `--ssh`) daemon.
+    Tui(TuiArgs),
+    /// Serve the fail-closed Rust/WASM WebUI thin RPC client on `127.0.0.1` (`[D55]`, ADR 0017).
+    Web(WebArgs),
+    /// Run the per-user persistent `epsilon` daemon in the foreground until SIGINT/SIGTERM.
+    Daemon(DaemonArgs),
+    /// Bridge stdio JSON-RPC frames to the local per-user daemon (`epsilon attach --stdio`).
+    Attach(AttachArgs),
+    /// Attach the interactive TUI to a remote VM over SSH with auto-reconnect.
+    Ssh(SshArgs),
+    /// Run a headless prompt against a session, streaming output to stdout.
+    #[command(alias = "prompt")]
+    Run(RunArgs),
+    /// Inspect or configure session-level Gemini tools and prefix caching.
+    Session(SessionArgs),
+    /// Create, inspect, and manage first-class `Project` boundaries (ADR 0014, `[D58]`).
+    Project(ProjectArgs),
+    /// Create, inspect, and manage multi-agent swarms.
+    Swarm(SwarmArgs),
+    /// Manage and converse with the pinned persistent User Agent (ADR 0014, `[D56]`, `[D57]`).
+    UserAgent(UserAgentArgs),
+    /// Post to or tail a swarm's durable message board.
+    Board(BoardArgs),
+    /// Inspect or control daemon-supervised background bash tasks.
+    Task(TaskArgs),
+    /// Manage reactive one-shot and cron schedules.
+    Schedule(ScheduleArgs),
+    /// Inspect or invoke daemon-managed MCP servers and tools.
+    Mcp(McpArgs),
+    /// Manage explicit Gemini `CachedContent` prefix caches (`[D29]`).
+    Cache(CacheArgs),
+    /// Upload and manage multimodal files via the Gemini File API (`[D29]`).
+    File(FileArgs),
+    /// Discover available Gemini models from the configured endpoint (`[D29]`).
+    Models(ModelsArgs),
+    /// Apply deterministic atomic search/replace edits cleanly from `bash`.
+    Patch(PatchArgs),
+    /// Copy files to or from a daemon workspace via verified chunked transfer (`[D61]`, ADR 0016).
+    Cp(CpArgs),
+    /// Sync git commits to or from a daemon workspace via verified git bundles (`[D61]`, ADR 0016).
+    GitSync(GitSyncArgs),
+    /// Manage layered zero-trust `epsilon-bus` identities, swarm CA certs, and rendezvous (`[D39]` `[D50]` `[D52]`, ADR 0016).
+    Bus(crate::bus::BusArgs),
+}
+
+/// Native Gemini server-side tool and explicit prefix-cache flags (`[D29]`).
+#[derive(Debug, Args, Default, Clone)]
+pub struct GeminiToolFlags {
+    /// Enable native Gemini Google Search grounding (`[D29]`).
+    #[arg(long)]
+    pub google_search: bool,
+    /// Enable native Gemini URL Context server-side tool (`[D29]`).
+    #[arg(long)]
+    pub url_context: bool,
+    /// Enable native Gemini Code Execution server-side tool (`[D29]`).
+    #[arg(long)]
+    pub code_execution: bool,
+    /// Explicit Gemini `CachedContent` resource name (e.g. `cachedContents/...`) (`[D29]`).
+    #[arg(long, value_name = "NAME")]
+    pub cached_content: Option<String>,
+}
+
+impl GeminiToolFlags {
+    pub(super) fn any_set(&self) -> bool {
+        self.google_search
+            || self.url_context
+            || self.code_execution
+            || self.cached_content.is_some()
+    }
+
+    pub(super) fn insert_enabled_into(
+        &self,
+        obj: &mut serde_json::Map<String, Value>,
+        include_cache: bool,
+    ) {
+        if self.google_search {
+            obj.insert("google_search".to_owned(), json!(true));
+        }
+        if self.url_context {
+            obj.insert("url_context".to_owned(), json!(true));
+        }
+        if self.code_execution {
+            obj.insert("code_execution".to_owned(), json!(true));
+        }
+        if include_cache && let Some(ref name) = self.cached_content {
+            obj.insert("cached_content".to_owned(), Value::String(name.clone()));
+        }
+    }
+}
+
+/// Default loopback TCP port for `epsilon web` (proposed, ADR 0017).
+pub const DEFAULT_WEB_PORT: u16 = 8787;
+
+#[derive(Debug, Args)]
+pub struct WebArgs {
+    /// Loopback TCP port to bind on `127.0.0.1` (`0` assigns an ephemeral OS port).
+    #[arg(long, default_value_t = DEFAULT_WEB_PORT, value_name = "PORT")]
+    pub port: u16,
+    /// Explicit path to a compiled `epsilon_web_ui.wasm` asset.
+    #[arg(long, value_name = "PATH")]
+    pub wasm: Option<PathBuf>,
+    /// Open the authenticated launch URL in the default system browser.
+    #[arg(long)]
+    pub open: bool,
+    /// Emit launch metadata as a single JSON object on stdout.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args, Default)]
+pub struct TuiArgs {
+    /// Optional workspace path (defaults to current working directory).
+    pub path: Option<PathBuf>,
+    /// Resume a specific session ID directly.
+    #[arg(long, value_name = "ID")]
+    pub session: Option<String>,
+    /// Model identifier used if creating a fresh session.
+    #[arg(long, value_name = "MODEL")]
+    pub model: Option<String>,
+    #[command(flatten)]
+    pub gemini_tools: GeminiToolFlags,
+    /// Enable persistent mode on this session.
+    #[arg(long)]
+    pub persistent: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct DaemonArgs {
+    /// Default Gemini model identifier for newly created sessions (overrides `$EPSILON_MODEL` and `gemini-4-neon`).
+    #[arg(long, value_name = "MODEL")]
+    pub model: Option<String>,
+
+    #[command(subcommand)]
+    pub action: Option<DaemonAction>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DaemonAction {
+    /// Stop the running local per-user daemon gracefully via SIGTERM.
+    Stop(DaemonStopArgs),
+    /// Gracefully drain, stop, and restart the local daemon with a replacement binary (`[D63]`).
+    Upgrade(DaemonUpgradeArgs),
+    /// Internal detached worker spawned by `epsilon daemon upgrade --detached`.
+    #[command(hide = true)]
+    UpgradeWorker(DaemonUpgradeWorkerArgs),
+}
+
+#[derive(Debug, Args, Default)]
+pub struct DaemonStopArgs {
+    /// Gracefully drain in-flight turns and background tasks before stopping (`[D63]`).
+    #[arg(long)]
+    pub drain: bool,
+    /// Maximum duration to wait for graceful drain (e.g. `30s`, `2m`, `5000ms`).
+    #[arg(long, value_name = "DURATION", default_value = "30s")]
+    pub drain_timeout: String,
+    /// Proceed with stopping even if graceful drain times out.
+    #[arg(long)]
+    pub force: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct DaemonUpgradeArgs {
+    /// Path to the replacement `epsilon` executable (defaults to the current executable).
+    #[arg(long, value_name = "PATH")]
+    pub binary: Option<PathBuf>,
+    /// Maximum duration to wait for graceful drain (e.g. `30s`, `2m`, `5000ms`).
+    #[arg(long, value_name = "DURATION", default_value = "30s")]
+    pub drain_timeout: String,
+    /// Proceed with stopping the running daemon even if graceful drain times out.
+    #[arg(long)]
+    pub force: bool,
+    /// Override default model for the restarted daemon (otherwise preserves running daemon's `default_model`).
+    #[arg(long, value_name = "MODEL")]
+    pub model: Option<String>,
+    /// Spawn a detached upgrader outside the caller's process group and return immediately.
+    #[arg(long)]
+    pub detached: bool,
+    /// Session ID to wake automatically on the new daemon after readiness verification (defaults to `$EPSILON_SESSION` with `--detached`).
+    #[arg(long, value_name = "ID", conflicts_with = "no_revive")]
+    pub revive_session: Option<String>,
+    /// Opt out of automatic session wake-up after a detached upgrade.
+    #[arg(long)]
+    pub no_revive: bool,
+    /// Optional extra message appended to the post-upgrade wake-up prompt.
+    #[arg(long, value_name = "TEXT", conflicts_with = "no_revive")]
+    pub revive_message: Option<String>,
+    /// Emit machine-readable JSON upgrade summary.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct DaemonUpgradeWorkerArgs {
+    /// Canonical path to the validated replacement `epsilon` executable.
+    #[arg(long, value_name = "PATH")]
+    pub binary: PathBuf,
+    /// Maximum duration to wait for graceful drain (e.g. `30s`, `2m`, `5000ms`).
+    #[arg(long, value_name = "DURATION", default_value = "30s")]
+    pub drain_timeout: String,
+    /// Proceed with stopping the running daemon even if graceful drain times out.
+    #[arg(long)]
+    pub force: bool,
+    /// Optional default model override for the restarted daemon.
+    #[arg(long, value_name = "MODEL")]
+    pub model: Option<String>,
+    /// Optional session ID to wake after readiness verification.
+    #[arg(long, value_name = "ID")]
+    pub revive_session: Option<String>,
+    /// Optional extra message appended to the post-upgrade wake-up prompt.
+    #[arg(long, value_name = "TEXT")]
+    pub revive_message: Option<String>,
+    /// Path to the structured upgrade progress log file.
+    #[arg(long, value_name = "PATH")]
+    pub log_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct AttachArgs {
+    /// Bridge newline-delimited JSON-RPC frames over stdin/stdout (required).
+    #[arg(long)]
+    pub stdio: bool,
+    /// Auto-start a detached local daemon if the Unix socket is absent.
+    #[arg(long)]
+    pub autostart: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct SshArgs {
+    /// SSH destination host or `~/.ssh/config` alias.
+    #[arg(allow_hyphen_values = true)]
+    pub host: String,
+    /// Optional remote workspace path.
+    pub path: Option<String>,
+    /// Resume a specific remote session ID directly.
+    #[arg(long, value_name = "ID")]
+    pub session: Option<String>,
+    /// Model identifier used if creating a fresh remote session.
+    #[arg(long, value_name = "MODEL")]
+    pub model: Option<String>,
+    #[command(flatten)]
+    pub gemini_tools: GeminiToolFlags,
+    /// Enable persistent mode on this session.
+    #[arg(long)]
+    pub persistent: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliPromptMode {
+    Normal,
+    Steer,
+    #[value(name = "follow-up", alias = "follow_up")]
+    FollowUp,
+}
+
+impl From<CliPromptMode> for PromptMode {
+    fn from(mode: CliPromptMode) -> Self {
+        match mode {
+            CliPromptMode::Normal => Self::Normal,
+            CliPromptMode::Steer => Self::Steer,
+            CliPromptMode::FollowUp => Self::FollowUp,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct RunArgs {
+    /// Prompt text to submit to the session.
+    pub prompt: String,
+    /// Target an existing session ID (defaults to `$EPSILON_SESSION` or creates a fresh session).
+    #[arg(long, value_name = "ID")]
+    pub session: Option<String>,
+    /// Workspace working directory used when creating a new session (defaults to cwd).
+    #[arg(long, value_name = "DIR")]
+    pub cwd: Option<PathBuf>,
+    /// Model identifier used when creating a new session.
+    #[arg(long, value_name = "MODEL")]
+    pub model: Option<String>,
+    #[command(flatten)]
+    pub gemini_tools: GeminiToolFlags,
+    /// Enable persistent mode on this session.
+    #[arg(long)]
+    pub persistent: bool,
+    /// Turn submission mode (`normal`, `steer`, or `follow-up`).
+    #[arg(long, value_enum, default_value_t = CliPromptMode::Normal)]
+    pub mode: CliPromptMode,
+    /// Emit machine-readable JSON frames and summary.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct SessionArgs {
+    /// Emit machine-readable JSON output.
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    #[command(subcommand)]
+    pub command: SessionCommands,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SessionCommands {
+    /// Inspect or toggle Gemini server-side tools and explicit prefix caching on a session (`[D29]`).
+    Tools {
+        /// Target session ID (defaults to `$EPSILON_SESSION`).
+        #[arg(long, value_name = "ID")]
+        session: Option<String>,
+        /// Enable Google Search grounding.
+        #[arg(long, conflicts_with = "no_google_search")]
+        google_search: bool,
+        /// Disable Google Search grounding.
+        #[arg(long)]
+        no_google_search: bool,
+        /// Enable URL Context tool.
+        #[arg(long, conflicts_with = "no_url_context")]
+        url_context: bool,
+        /// Disable URL Context tool.
+        #[arg(long)]
+        no_url_context: bool,
+        /// Enable Code Execution tool.
+        #[arg(long, conflicts_with = "no_code_execution")]
+        code_execution: bool,
+        /// Disable Code Execution tool.
+        #[arg(long)]
+        no_code_execution: bool,
+        /// Set explicit `CachedContent` resource name.
+        #[arg(long, value_name = "NAME", conflicts_with = "clear_cached_content")]
+        cached_content: Option<String>,
+        /// Clear explicit `CachedContent` prefix from this session.
+        #[arg(long)]
+        clear_cached_content: bool,
+        /// Enable persistent mode on this session.
+        #[arg(long, conflicts_with = "no_persistent")]
+        persistent: bool,
+        /// Disable persistent mode on this session.
+        #[arg(long)]
+        no_persistent: bool,
+    },
+    /// Append a lossless compaction node to a session (safe to self-call during a turn).
+    Compact {
+        /// Target session ID (defaults to `$EPSILON_SESSION`).
+        #[arg(long, value_name = "ID")]
+        session: Option<String>,
+        /// Number of most recent active-branch entries to keep verbatim after compaction.
+        #[arg(long, value_name = "N")]
+        keep_recent: Option<usize>,
+        /// Explicit compaction summary text (synthesized deterministically if omitted).
+        #[arg(long, value_name = "TEXT")]
+        summary: Option<String>,
+        /// Optional focus hint to highlight in the compaction summary.
+        #[arg(long, value_name = "TEXT")]
+        focus: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliWorkspaceMode {
+    Inherit,
+    Worktree,
+    Fork,
+}
+
+impl From<CliWorkspaceMode> for WorkspaceMode {
+    fn from(mode: CliWorkspaceMode) -> Self {
+        match mode {
+            CliWorkspaceMode::Inherit => Self::Inherit,
+            CliWorkspaceMode::Worktree => Self::Worktree,
+            CliWorkspaceMode::Fork => Self::Fork,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct SwarmArgs {
+    /// Emit machine-readable JSON output.
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    #[command(subcommand)]
+    pub command: SwarmCommands,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SwarmCommands {
+    /// Create a new multi-agent swarm.
+    Create {
+        /// Human-readable swarm title.
+        title: String,
+        /// Base repository path (defaults to current working directory).
+        #[arg(long, value_name = "PATH")]
+        repo: Option<PathBuf>,
+        /// Optional owning Project slug (`[D58]`, ADR 0014).
+        #[arg(long, value_name = "SLUG")]
+        project: Option<String>,
+        /// Optional explicit swarm ID slug.
+        #[arg(long, value_name = "ID")]
+        id: Option<String>,
+        /// Optional coordinator model identifier (inherits Project default_model if omitted).
+        #[arg(long, value_name = "MODEL")]
+        model: Option<String>,
+        #[command(flatten)]
+        gemini_tools: GeminiToolFlags,
+        /// Enable persistent mode on the swarm coordinator session.
+        #[arg(long)]
+        persistent: bool,
+        /// Optional stall monitor timeout in milliseconds.
+        #[arg(long, value_name = "MS")]
+        stall_timeout_ms: Option<u64>,
+    },
+    /// List all swarms managed by the daemon (optionally filtered by `--project`).
+    List {
+        /// Filter swarms belonging to a specific Project slug.
+        #[arg(long, value_name = "SLUG")]
+        project: Option<String>,
+    },
+    /// Show roster status for a swarm.
+    Status {
+        /// Target swarm ID (defaults to `$EPSILON_SWARM`).
+        #[arg(long, value_name = "ID")]
+        swarm: Option<String>,
+    },
+    /// Render the hierarchical parent-child agent tree for a swarm (`[D45]`, ADR 0014).
+    Tree {
+        /// Target swarm ID (defaults to `$EPSILON_SWARM`).
+        #[arg(long, value_name = "ID")]
+        swarm: Option<String>,
+    },
+    /// Spawn a named worker (or sharded worker group) in a swarm.
+    Add {
+        /// Worker name slug (lowercase ASCII letters, digits, '-', '_').
+        name: String,
+        /// Target swarm ID (defaults to `$EPSILON_SWARM`).
+        #[arg(long, value_name = "ID")]
+        swarm: Option<String>,
+        /// Workspace isolation mode (`inherit`, `worktree`, or `fork`).
+        #[arg(long, value_enum, default_value_t = CliWorkspaceMode::Inherit)]
+        workspace: CliWorkspaceMode,
+        /// Explicit existing workspace directory (allowed only with `--workspace inherit`).
+        #[arg(long, value_name = "PATH")]
+        workspace_dir: Option<PathBuf>,
+        /// Fork session tree (and workspace if `--workspace fork`) from an existing member.
+        #[arg(long, value_name = "MEMBER")]
+        fork: Option<String>,
+        /// Override model identifier for the spawned worker(s).
+        #[arg(long, value_name = "MODEL")]
+        model: Option<String>,
+        #[command(flatten)]
+        gemini_tools: GeminiToolFlags,
+        /// Explicitly opt this worker out of inheriting the swarm's shared `CachedContent` prefix.
+        #[arg(long, conflicts_with = "cached_content")]
+        no_cached_content: bool,
+        /// Enable persistent mode on the spawned worker session(s).
+        #[arg(long)]
+        persistent: bool,
+        /// Spawn `<name>-1` .. `<name>-<n>` sharded workers.
+        #[arg(long, value_name = "N")]
+        shard: Option<u32>,
+        /// Inline assignment brief text.
+        #[arg(long, value_name = "TEXT", conflicts_with = "brief_file")]
+        brief: Option<String>,
+        /// Read assignment brief from a file path, or `-` for stdin.
+        #[arg(long, value_name = "PATH|-")]
+        brief_file: Option<String>,
+        /// Do not immediately start the worker turn even if a brief was provided.
+        #[arg(long)]
+        no_start: bool,
+        /// Requester agent name (defaults to `$EPSILON_AGENT`, else `coordinator`).
+        #[arg(long, value_name = "NAME")]
+        requester: Option<String>,
+    },
+    /// Switch the model, server-side tools, or `CachedContent` prefix for a swarm member.
+    Model {
+        /// Target swarm member name.
+        name: String,
+        /// Optional new Gemini model identifier (preserves current model if omitted when toggling tools/cache).
+        model: Option<String>,
+        /// Enable Google Search grounding on this member.
+        #[arg(long, conflicts_with = "no_google_search")]
+        google_search: bool,
+        /// Disable Google Search grounding on this member.
+        #[arg(long)]
+        no_google_search: bool,
+        /// Enable URL Context tool on this member.
+        #[arg(long, conflicts_with = "no_url_context")]
+        url_context: bool,
+        /// Disable URL Context tool on this member.
+        #[arg(long)]
+        no_url_context: bool,
+        /// Enable Code Execution tool on this member.
+        #[arg(long, conflicts_with = "no_code_execution")]
+        code_execution: bool,
+        /// Disable Code Execution tool on this member.
+        #[arg(long)]
+        no_code_execution: bool,
+        /// Set explicit `CachedContent` resource name on this member.
+        #[arg(long, value_name = "NAME", conflicts_with = "clear_cached_content")]
+        cached_content: Option<String>,
+        /// Clear explicit `CachedContent` prefix from this member.
+        #[arg(long)]
+        clear_cached_content: bool,
+        /// Enable persistent mode on this member.
+        #[arg(long, conflicts_with = "no_persistent")]
+        persistent: bool,
+        /// Disable persistent mode on this member.
+        #[arg(long)]
+        no_persistent: bool,
+        /// Target swarm ID (defaults to `$EPSILON_SWARM`).
+        #[arg(long, value_name = "ID")]
+        swarm: Option<String>,
+        /// Requester agent name (defaults to `$EPSILON_AGENT`, else `coordinator`).
+        #[arg(long, value_name = "NAME")]
+        requester: Option<String>,
+    },
+    /// Terminate a worker (or its full descendant subtree with `--recursive`) and clean up worktrees.
+    Kill {
+        /// Target swarm worker name.
+        name: String,
+        /// Target swarm ID (defaults to `$EPSILON_SWARM`).
+        #[arg(long, value_name = "ID")]
+        swarm: Option<String>,
+        /// Recursively kill the target worker and all its non-killed descendants atomically (`PR-09`).
+        #[arg(long, short = 'r')]
+        recursive: bool,
+        /// Force-remove dirty isolated worktrees (`PR-09`).
+        #[arg(long)]
+        force: bool,
+        /// Requester agent name (defaults to `$EPSILON_AGENT`, else `coordinator`).
+        #[arg(long, value_name = "NAME")]
+        requester: Option<String>,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct ProjectArgs {
+    /// Emit machine-readable JSON output.
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    #[command(subcommand)]
+    pub command: ProjectCommands,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ProjectCommands {
+    /// Create a new first-class Project boundary (`<home>/projects/<slug>/project.json`).
+    Create {
+        /// Lowercase ASCII project slug (`^[a-z0-9][a-z0-9_-]{0,63}$`).
+        slug: String,
+        /// Repository root path for this project.
+        #[arg(long, value_name = "PATH")]
+        repo: PathBuf,
+        /// Optional human-readable project title (defaults to `<slug>`).
+        #[arg(long, value_name = "TITLE")]
+        title: Option<String>,
+        /// Optional default model identifier inherited by swarms created in this project.
+        #[arg(long, value_name = "MODEL")]
+        model: Option<String>,
+        /// Fail-closed total token budget cap (`[D62]`).
+        #[arg(long, value_name = "N")]
+        max_tokens: Option<u64>,
+        /// Fail-closed prompt token budget cap (`[D62]`).
+        #[arg(long, value_name = "N")]
+        max_prompt_tokens: Option<u64>,
+        /// Fail-closed output token budget cap (`[D62]`).
+        #[arg(long, value_name = "N")]
+        max_output_tokens: Option<u64>,
+        /// Optional project-scoped MCP configuration path.
+        #[arg(long, value_name = "PATH")]
+        mcp_config: Option<String>,
+        /// Optional project-scoped skills search path(s).
+        #[arg(long = "skills-path", value_name = "PATH")]
+        skills_paths: Vec<String>,
+    },
+    /// List all persisted projects in deterministic slug order.
+    List,
+    /// Show full details (including token budget spend) for one project.
+    #[command(alias = "get")]
+    Show {
+        /// Project slug.
+        slug: String,
+    },
+    /// Delete a project record.
+    Delete {
+        /// Project slug.
+        slug: String,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct UserAgentArgs {
+    /// Emit machine-readable JSON output.
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    #[command(subcommand)]
+    pub command: UserAgentCommands,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum UserAgentCommands {
+    /// Initialize the persistent User Agent pinned to a chosen home server (`[D56]`).
+    Init {
+        /// Home server identifier to pin the User Agent to.
+        #[arg(long, value_name = "ID")]
+        server: String,
+        /// Optional model identifier for the User Agent.
+        #[arg(long, value_name = "MODEL")]
+        model: Option<String>,
+    },
+    /// Show the current User Agent placement, monotonic epoch, and session ID.
+    Status,
+    /// Migrate the User Agent to a new pinned home server, bumping `epoch += 1` (`[D56]`).
+    Migrate {
+        /// New home server identifier.
+        #[arg(long, value_name = "ID")]
+        server: String,
+        /// Required current epoch fence to prevent split-brain migration.
+        #[arg(long, value_name = "N")]
+        expected_epoch: u64,
+    },
+    /// Ask the persistent User Agent a question or coordinate across projects/swarms (`[D57]`).
+    Ask {
+        /// Optional expected epoch fence.
+        #[arg(long, value_name = "N")]
+        expected_epoch: Option<u64>,
+        /// Prompt words joined with spaces.
+        #[arg(required = true, num_args = 1.., value_name = "PROMPT")]
+        prompt: Vec<String>,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct BoardArgs {
+    /// Emit machine-readable JSON output.
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    #[command(subcommand)]
+    pub command: BoardCommands,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum BoardCommands {
+    /// Post a durable message to a swarm's shared board (waking `@mentioned` members).
+    Post {
+        /// Target swarm ID (defaults to `$EPSILON_SWARM`).
+        #[arg(long, value_name = "ID")]
+        swarm: Option<String>,
+        /// Sender name (defaults to `$EPSILON_AGENT`, else `user`).
+        #[arg(long, value_name = "NAME")]
+        from: Option<String>,
+        /// Explicit recipient(s) (e.g. `--to @worker` or `--to all`); repeatable.
+        #[arg(long, value_name = "@NAME")]
+        to: Vec<String>,
+        /// Mark wake-up as urgent (`steer` if recipient is currently working).
+        #[arg(long)]
+        urgent: bool,
+        /// Read message body from a file path, or `-` for stdin.
+        #[arg(long, value_name = "PATH|-", conflicts_with = "message")]
+        file: Option<String>,
+        /// Inline message body.
+        message: Vec<String>,
+    },
+    /// Tail messages from a swarm's durable board.
+    #[command(alias = "read", alias = "list")]
+    Tail {
+        /// Target swarm ID (defaults to `$EPSILON_SWARM`).
+        #[arg(long, value_name = "ID")]
+        swarm: Option<String>,
+        /// Only return messages with `seq > since`.
+        #[arg(long, value_name = "SEQ")]
+        since: Option<u64>,
+        /// Return only the last `N` matching messages (must be >= 1).
+        #[arg(short = 'n', long, value_name = "N")]
+        limit: Option<usize>,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct TaskArgs {
+    /// Emit machine-readable JSON output.
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    #[command(subcommand)]
+    pub command: TaskCommands,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TaskCommands {
+    /// List daemon-supervised background bash tasks.
+    List {
+        /// Filter tasks by session ID.
+        #[arg(long, value_name = "ID")]
+        session: Option<String>,
+        /// Only show currently running tasks.
+        #[arg(long)]
+        running: bool,
+    },
+    /// Show detailed status for one background bash task.
+    Status {
+        /// Task identifier.
+        id: String,
+        /// Print the last `N` lines of the task's log file if present (must be >= 1).
+        #[arg(long, value_name = "N")]
+        tail: Option<usize>,
+    },
+    /// Deliver stdin text to a running background bash task.
+    Input {
+        /// Task identifier.
+        id: String,
+        /// Text to write to the task's stdin.
+        text: String,
+    },
+    /// Terminate a running background bash task.
+    Kill {
+        /// Task identifier.
+        id: String,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct ScheduleArgs {
+    /// Emit machine-readable JSON output.
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    #[command(subcommand)]
+    pub command: ScheduleCommands,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ScheduleCommands {
+    /// Create a reactive one-shot timer (e.g. `5000`, `500ms`, `30s`, `5m`, `1h30m`).
+    Once {
+        /// Duration in milliseconds or humantime (`500ms`, `10s`, `5m`, `2h`, `1d`).
+        duration: String,
+        /// Prompt delivered as a reactive wake-up when the timer fires.
+        #[arg(long, value_name = "TEXT")]
+        prompt: String,
+        /// Target session ID (defaults to `$EPSILON_SESSION`).
+        #[arg(long, value_name = "ID")]
+        session: Option<String>,
+        /// Optional cancellation condition (`any` or a sender name).
+        #[arg(long, value_name = "COND")]
+        cancel_on: Option<String>,
+    },
+    /// Create a reactive 5-field UTC cron schedule.
+    Cron {
+        /// Standard 5-field cron expression (`min hour dom month dow`).
+        expr: String,
+        /// Prompt delivered as a reactive wake-up on each trigger.
+        #[arg(long, value_name = "TEXT")]
+        prompt: String,
+        /// Target session ID (defaults to `$EPSILON_SESSION`).
+        #[arg(long, value_name = "ID")]
+        session: Option<String>,
+        /// Optional maximum number of runs before deactivating.
+        #[arg(long, value_name = "N")]
+        max_runs: Option<u64>,
+    },
+    /// List active and completed schedules.
+    List {
+        /// Optional session ID filter.
+        #[arg(long, value_name = "ID")]
+        session: Option<String>,
+    },
+    /// Cancel a schedule by ID.
+    Cancel {
+        /// Schedule identifier.
+        id: String,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct McpArgs {
+    /// Workspace directory used to resolve project-scoped `.epsilon/mcp.json` (defaults to cwd).
+    #[arg(long, global = true, value_name = "DIR")]
+    pub cwd: Option<PathBuf>,
+
+    #[command(subcommand)]
+    pub command: McpCommands,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum McpCommands {
+    /// List configured MCP servers and their health status.
+    Servers {
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List tools exposed by a configured MCP server.
+    Tools {
+        /// Configured MCP server name.
+        server: String,
+        /// Optional substring filter over tool names/descriptions.
+        filter: Option<String>,
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Invoke a tool on a persistent daemon-managed MCP server (`PR-04`).
+    Call {
+        /// Configured MCP server name.
+        server: String,
+        /// Tool name on the server.
+        tool: String,
+        /// JSON arguments string, or `-` to read JSON arguments from stdin.
+        #[arg(long, value_name = "JSON|-")]
+        json: Option<String>,
+    },
+    /// Restart an unhealthy or stopped MCP server.
+    Restart {
+        /// Configured MCP server name.
+        server: String,
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct CacheArgs {
+    /// Emit machine-readable JSON output.
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    #[command(subcommand)]
+    pub command: CacheCommands,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CacheCommands {
+    /// Create a new explicit Gemini `CachedContent` prefix cache (`[D29]`).
+    Create {
+        /// Target Gemini model identifier (defaults to the daemon's default model).
+        #[arg(long, value_name = "MODEL")]
+        model: Option<String>,
+        /// Cache TTL duration in Gemini protobuf format (for example `3600s`).
+        #[arg(long, value_name = "DURATION", conflicts_with = "expire_time")]
+        ttl: Option<String>,
+        /// Explicit RFC3339 expiration timestamp (mutually exclusive with `--ttl`).
+        #[arg(long, value_name = "RFC3339")]
+        expire_time: Option<String>,
+        /// Optional human-readable cache display name.
+        #[arg(long, value_name = "NAME")]
+        display_name: Option<String>,
+        /// Read system instruction text from a file path, or `-` for stdin.
+        #[arg(long, value_name = "PATH|-", conflicts_with = "system")]
+        system_file: Option<String>,
+        /// Inline system instruction text.
+        #[arg(long, value_name = "TEXT")]
+        system: Option<String>,
+        /// Local text file(s) whose contents are added to the cached prefix (repeatable).
+        #[arg(long = "file", value_name = "PATH")]
+        files: Vec<PathBuf>,
+        /// Inline text content block(s) added to the cached prefix (repeatable).
+        #[arg(long = "text", value_name = "TEXT")]
+        texts: Vec<String>,
+    },
+    /// Retrieve metadata for an existing `CachedContent` resource.
+    Get {
+        /// Resource name (for example `cachedContents/abc123`).
+        name: String,
+    },
+    /// List `CachedContent` resources.
+    List {
+        /// Optional maximum items per page.
+        #[arg(long, value_name = "N")]
+        page_size: Option<u32>,
+        /// Optional pagination token from a previous listing.
+        #[arg(long, value_name = "TOKEN")]
+        page_token: Option<String>,
+    },
+    /// Update the TTL of an existing `CachedContent` resource.
+    Ttl {
+        /// Resource name (for example `cachedContents/abc123`).
+        name: String,
+        /// New TTL duration (for example `7200s`).
+        ttl: String,
+    },
+    /// Delete an existing `CachedContent` resource.
+    Delete {
+        /// Resource name (for example `cachedContents/abc123`).
+        name: String,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct FileArgs {
+    /// Emit machine-readable JSON output.
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    #[command(subcommand)]
+    pub command: FileCommands,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum FileCommands {
+    /// Upload a local multimodal file via Gemini's resumable File API (`[D29]`).
+    Upload {
+        /// Local path to upload (or remote path when invoked with `--ssh`).
+        path: PathBuf,
+        /// Explicit MIME type (auto-detected by magic bytes / extension if omitted).
+        #[arg(long, value_name = "MIME")]
+        mime_type: Option<String>,
+        /// Optional human-readable display name.
+        #[arg(long, value_name = "NAME")]
+        display_name: Option<String>,
+    },
+    /// Retrieve metadata for an uploaded Gemini File API resource.
+    Get {
+        /// Resource name (for example `files/abc123`).
+        name: String,
+    },
+    /// List uploaded Gemini File API resources.
+    List {
+        /// Optional maximum items per page.
+        #[arg(long, value_name = "N")]
+        page_size: Option<u32>,
+        /// Optional pagination token from a previous listing.
+        #[arg(long, value_name = "TOKEN")]
+        page_token: Option<String>,
+    },
+    /// Delete an uploaded Gemini File API resource.
+    Delete {
+        /// Resource name (for example `files/abc123`).
+        name: String,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct ModelsArgs {
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct PatchArgs {
+    /// Target file path (omit or pass `--stdin` to read a JSON patch spec from stdin).
+    #[arg(long, value_name = "PATH")]
+    pub file: Option<PathBuf>,
+    /// Exact search text to replace.
+    #[arg(long, value_name = "TEXT", conflicts_with = "old_file")]
+    pub old: Option<String>,
+    /// Read exact search text from a file path.
+    #[arg(long, value_name = "PATH")]
+    pub old_file: Option<PathBuf>,
+    /// Replacement text.
+    #[arg(long, value_name = "TEXT", conflicts_with = "new_file")]
+    pub new: Option<String>,
+    /// Read replacement text from a file path.
+    #[arg(long, value_name = "PATH")]
+    pub new_file: Option<PathBuf>,
+    /// Opt in to replacing every matching occurrence instead of failing closed on ambiguity.
+    #[arg(long)]
+    pub replace_all: bool,
+    /// Read a JSON patch specification from stdin.
+    #[arg(long)]
+    pub stdin: bool,
+    /// Emit machine-readable JSON report.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct CpArgs {
+    /// Source path (`<local_path>` for upload, or `remote:<rel_path>` for download).
+    #[arg(value_name = "SRC")]
+    pub src: String,
+
+    /// Destination path (`remote:<rel_path>` for upload, or `<local_path>` for download).
+    #[arg(value_name = "DST")]
+    pub dst: String,
+
+    /// Target daemon workspace directory (defaults to local cwd locally, or remote daemon home over `--ssh`).
+    #[arg(long, value_name = "REMOTE_WS")]
+    pub workspace: Option<String>,
+
+    /// Transfer chunk size in bytes (1..=1048576; defaults to 524288).
+    #[arg(long, value_name = "BYTES")]
+    pub chunk_size: Option<usize>,
+
+    /// Emit machine-readable JSON result.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct GitSyncArgs {
+    #[command(subcommand)]
+    pub command: GitSyncCommands,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum GitSyncCommands {
+    /// Create a git bundle locally, upload via chunked transfer, verify, and fetch into the target workspace.
+    Push {
+        /// Local git ref to bundle (e.g. `HEAD`, `main`, `feature/x`).
+        #[arg(value_name = "REF")]
+        git_ref: String,
+
+        /// Target daemon workspace git repository directory.
+        #[arg(long, value_name = "REMOTE_WS")]
+        workspace: Option<String>,
+
+        /// Target branch name in the remote workspace (defaults to the local ref's branch name).
+        #[arg(long, value_name = "TARGET_BRANCH")]
+        branch: Option<String>,
+
+        /// Local source git repository directory (defaults to current working directory).
+        #[arg(long, value_name = "DIR")]
+        repo: Option<PathBuf>,
+
+        /// Transfer chunk size in bytes (1..=1048576; defaults to 524288).
+        #[arg(long, value_name = "BYTES")]
+        chunk_size: Option<usize>,
+
+        /// Emit machine-readable JSON report.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create a git bundle on the target daemon workspace, download via chunked transfer, verify, and fetch locally.
+    Pull {
+        /// Remote git ref to bundle in the target daemon workspace (e.g. `HEAD`, `main`, `feature/x`).
+        #[arg(value_name = "REF")]
+        git_ref: String,
+
+        /// Target daemon workspace git repository directory.
+        #[arg(long, value_name = "REMOTE_WS")]
+        workspace: Option<String>,
+
+        /// Local destination branch name to fetch into (defaults to the bundled branch name when unambiguous).
+        #[arg(long, value_name = "LOCAL_BRANCH")]
+        branch: Option<String>,
+
+        /// Local destination git repository directory (defaults to current working directory).
+        #[arg(long, value_name = "DIR")]
+        repo: Option<PathBuf>,
+
+        /// Transfer chunk size in bytes (1..=1048576; defaults to 524288).
+        #[arg(long, value_name = "BYTES")]
+        chunk_size: Option<usize>,
+
+        /// Emit machine-readable JSON report.
+        #[arg(long)]
+        json: bool,
+    },
+}

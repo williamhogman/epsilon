@@ -1,0 +1,1060 @@
+//! Unit tests for `epsilon` CLI argument parsing, normalization, and subcommand ergonomics.
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+use clap::{CommandFactory, Parser};
+
+use super::daemon::{
+    build_upgrade_worker_args, format_revive_prompt, format_utc_timestamp,
+    is_synchronous_self_daemon_target_from, resolve_revive_session_from,
+};
+use super::session::format_task_command_preview;
+use super::*;
+
+#[test]
+fn daemon_cli_parses_foreground_and_stop_subcommand() {
+    let fg = Cli::try_parse_from(["epsilon", "daemon", "--model", "gemini-4-neon"])
+        .expect("parse bare daemon");
+    match fg.command {
+        Some(Commands::Daemon(args)) => {
+            assert_eq!(args.model.as_deref(), Some("gemini-4-neon"));
+            assert!(args.action.is_none());
+        }
+        other => panic!("expected Daemon command, got {other:?}"),
+    }
+
+    let stop = Cli::try_parse_from(["epsilon", "--home", "/tmp/eps-home", "daemon", "stop"])
+        .expect("parse daemon stop");
+    assert_eq!(stop.home.as_deref(), Some(Path::new("/tmp/eps-home")));
+    match stop.command {
+        Some(Commands::Daemon(args)) => match args.action {
+            Some(DaemonAction::Stop(stop_args)) => {
+                assert!(!stop_args.drain);
+                assert_eq!(stop_args.drain_timeout, "30s");
+                assert!(!stop_args.force);
+            }
+            other => panic!("expected DaemonAction::Stop, got {other:?}"),
+        },
+        other => panic!("expected Daemon Stop command, got {other:?}"),
+    }
+
+    let stop_drain = Cli::try_parse_from([
+        "epsilon",
+        "daemon",
+        "stop",
+        "--drain",
+        "--drain-timeout",
+        "15s",
+        "--force",
+    ])
+    .expect("parse daemon stop --drain");
+    match stop_drain.command {
+        Some(Commands::Daemon(args)) => match args.action {
+            Some(DaemonAction::Stop(stop_args)) => {
+                assert!(stop_args.drain);
+                assert_eq!(stop_args.drain_timeout, "15s");
+                assert!(stop_args.force);
+            }
+            other => panic!("expected DaemonAction::Stop, got {other:?}"),
+        },
+        other => panic!("expected Daemon Stop command, got {other:?}"),
+    }
+
+    let upgrade = Cli::try_parse_from([
+        "epsilon",
+        "daemon",
+        "upgrade",
+        "--binary",
+        "/tmp/new-epsilon",
+        "--drain-timeout",
+        "45s",
+        "--force",
+        "--model",
+        "gpt-5.4",
+        "--json",
+    ])
+    .expect("parse daemon upgrade");
+    match upgrade.command {
+        Some(Commands::Daemon(args)) => match args.action {
+            Some(DaemonAction::Upgrade(u)) => {
+                assert_eq!(u.binary.as_deref(), Some(Path::new("/tmp/new-epsilon")));
+                assert_eq!(u.drain_timeout, "45s");
+                assert!(u.force);
+                assert_eq!(u.model.as_deref(), Some("gpt-5.4"));
+                assert!(u.json);
+                assert!(!u.detached);
+                assert!(!u.no_revive);
+                assert!(u.revive_session.is_none());
+                assert!(u.revive_message.is_none());
+            }
+            other => panic!("expected DaemonAction::Upgrade, got {other:?}"),
+        },
+        other => panic!("expected Daemon Upgrade command, got {other:?}"),
+    }
+}
+#[test]
+fn daemon_upgrade_detached_flags_worker_roundtrip_and_self_guard() {
+    // 1. Detached flags parse cleanly and `--no-revive` conflicts fail closed.
+    let detached = Cli::try_parse_from([
+        "epsilon",
+        "daemon",
+        "upgrade",
+        "--detached",
+        "--binary",
+        "/tmp/new-epsilon",
+        "--revive-session",
+        "sess-123",
+        "--revive-message",
+        "verify-ok",
+        "--json",
+    ])
+    .expect("parse detached upgrade");
+    match detached.command {
+        Some(Commands::Daemon(args)) => match args.action {
+            Some(DaemonAction::Upgrade(u)) => {
+                assert!(u.detached);
+                assert!(!u.no_revive);
+                assert_eq!(u.revive_session.as_deref(), Some("sess-123"));
+                assert_eq!(u.revive_message.as_deref(), Some("verify-ok"));
+            }
+            other => panic!("expected DaemonAction::Upgrade, got {other:?}"),
+        },
+        other => panic!("expected Daemon command, got {other:?}"),
+    }
+
+    let no_revive =
+        Cli::try_parse_from(["epsilon", "daemon", "upgrade", "--detached", "--no-revive"])
+            .expect("parse --no-revive");
+    match no_revive.command {
+        Some(Commands::Daemon(args)) => match args.action {
+            Some(DaemonAction::Upgrade(u)) => {
+                assert!(u.detached);
+                assert!(u.no_revive);
+            }
+            other => panic!("expected DaemonAction::Upgrade, got {other:?}"),
+        },
+        other => panic!("expected Daemon command, got {other:?}"),
+    }
+
+    assert!(
+        Cli::try_parse_from([
+            "epsilon",
+            "daemon",
+            "upgrade",
+            "--detached",
+            "--no-revive",
+            "--revive-session",
+            "sess-123",
+        ])
+        .is_err(),
+        "--no-revive must conflict with --revive-session"
+    );
+    assert!(
+        Cli::try_parse_from([
+            "epsilon",
+            "daemon",
+            "upgrade",
+            "--detached",
+            "--no-revive",
+            "--revive-message",
+            "hi",
+        ])
+        .is_err(),
+        "--no-revive must conflict with --revive-message"
+    );
+
+    // Hidden `upgrade-worker` must stay omitted from `epsilon daemon --help`.
+    let mut daemon_cmd = Cli::command()
+        .find_subcommand_mut("daemon")
+        .expect("daemon subcommand")
+        .clone();
+    let help_text = daemon_cmd.render_help().to_string();
+    assert!(
+        !help_text.contains("upgrade-worker"),
+        "hidden upgrade-worker must not appear in daemon --help: {help_text}"
+    );
+
+    // 2. `build_upgrade_worker_args` preserves explicit_home=false (omits --home) AND
+    //    round-trips cleanly through `parse_cli_from` even with hyphen-prefixed revive message.
+    let default_ep = DaemonEndpoints::resolve_from(None, None, None, None);
+    assert!(!default_ep.explicit_home);
+    let worker_args_default = build_upgrade_worker_args(
+        &default_ep,
+        Path::new("/usr/local/bin/epsilon"),
+        "30s",
+        false,
+        None,
+        Some("sess-abc"),
+        Some("- check ~/.epsilon/logs/upgrade.log"),
+        Path::new("/tmp/upgrade.log"),
+    );
+    assert!(
+        !worker_args_default.contains(&OsString::from("--home")),
+        "default home worker args must omit --home to preserve ~/.config/epsilon"
+    );
+    let mut argv_default = vec![OsString::from("epsilon")];
+    argv_default.extend(worker_args_default);
+    let parsed_default = parse_cli_from(argv_default).expect("round-trip default worker args");
+    assert!(parsed_default.home.is_none());
+    assert_eq!(
+        parsed_default.sock.as_deref(),
+        Some(default_ep.socket_path.as_path())
+    );
+    match parsed_default.command {
+        Some(Commands::Daemon(args)) => match args.action {
+            Some(DaemonAction::UpgradeWorker(w)) => {
+                assert_eq!(w.binary, PathBuf::from("/usr/local/bin/epsilon"));
+                assert_eq!(w.drain_timeout, "30s");
+                assert!(!w.force);
+                assert_eq!(w.revive_session.as_deref(), Some("sess-abc"));
+                assert_eq!(
+                    w.revive_message.as_deref(),
+                    Some("- check ~/.epsilon/logs/upgrade.log")
+                );
+                assert_eq!(w.log_path.as_deref(), Some(Path::new("/tmp/upgrade.log")));
+            }
+            other => panic!("expected DaemonAction::UpgradeWorker, got {other:?}"),
+        },
+        other => panic!("expected Daemon command, got {other:?}"),
+    }
+
+    let explicit_ep = DaemonEndpoints::resolve_from(
+        Some(Path::new("/tmp/isolated-home")),
+        None,
+        Some(Path::new("/tmp/isolated-home/custom.sock")),
+        None,
+    );
+    let worker_args_explicit = build_upgrade_worker_args(
+        &explicit_ep,
+        Path::new("/tmp/new-epsilon"),
+        "15s",
+        true,
+        Some("gpt-5.4"),
+        None,
+        None,
+        Path::new("/tmp/isolated-home/logs/upgrade.log"),
+    );
+    let mut argv_explicit = vec![OsString::from("epsilon")];
+    argv_explicit.extend(worker_args_explicit);
+    let parsed_explicit = parse_cli_from(argv_explicit).expect("round-trip explicit worker args");
+    assert_eq!(
+        parsed_explicit.home.as_deref(),
+        Some(Path::new("/tmp/isolated-home"))
+    );
+    assert_eq!(
+        parsed_explicit.sock.as_deref(),
+        Some(Path::new("/tmp/isolated-home/custom.sock"))
+    );
+    match parsed_explicit.command {
+        Some(Commands::Daemon(args)) => match args.action {
+            Some(DaemonAction::UpgradeWorker(w)) => {
+                assert!(w.force);
+                assert_eq!(w.model.as_deref(), Some("gpt-5.4"));
+                assert!(w.revive_session.is_none());
+            }
+            other => panic!("expected DaemonAction::UpgradeWorker, got {other:?}"),
+        },
+        other => panic!("expected Daemon command, got {other:?}"),
+    }
+
+    // 3. Synchronous self-call guard checks across env & socket combinations.
+    let default_sock = Path::new("/home/user/.epsilon/daemon.sock");
+    // No EPSILON_SESSION -> never blocked.
+    assert!(!is_synchronous_self_daemon_target_from(
+        default_sock,
+        None,
+        Some(default_sock),
+        None,
+        default_sock,
+    ));
+    assert!(!is_synchronous_self_daemon_target_from(
+        default_sock,
+        Some("   "),
+        Some(default_sock),
+        None,
+        default_sock,
+    ));
+    // EPSILON_SESSION set + EPSILON_SOCK matches target -> blocked.
+    assert!(is_synchronous_self_daemon_target_from(
+        Path::new("/tmp/own/daemon.sock"),
+        Some("sess-self"),
+        Some(Path::new("/tmp/own/daemon.sock")),
+        None,
+        default_sock,
+    ));
+    // EPSILON_SESSION set + EPSILON_SOCK points elsewhere -> allowed!
+    assert!(!is_synchronous_self_daemon_target_from(
+        Path::new("/tmp/other/daemon.sock"),
+        Some("sess-self"),
+        Some(Path::new("/tmp/own/daemon.sock")),
+        None,
+        default_sock,
+    ));
+    // EPSILON_SESSION set + EPSILON_SOCK unset + target is default ~/.epsilon/daemon.sock -> blocked!
+    assert!(is_synchronous_self_daemon_target_from(
+        default_sock,
+        Some("sess-self"),
+        None,
+        None,
+        default_sock,
+    ));
+    // EPSILON_SESSION set + EPSILON_SOCK unset + target is a different daemon -> allowed!
+    assert!(!is_synchronous_self_daemon_target_from(
+        Path::new("/tmp/other/daemon.sock"),
+        Some("sess-self"),
+        None,
+        None,
+        default_sock,
+    ));
+    // EPSILON_SESSION set + EPSILON_SOCK unset + EPSILON_HOME set -> matches EPSILON_HOME/daemon.sock.
+    assert!(is_synchronous_self_daemon_target_from(
+        Path::new("/tmp/custom-home/daemon.sock"),
+        Some("sess-self"),
+        None,
+        Some(Path::new("/tmp/custom-home")),
+        default_sock,
+    ));
+
+    // 4. Revive session resolution (env default for --detached, --no-revive opt-out, empty reject).
+    assert_eq!(
+        resolve_revive_session_from(None, false, None, true, Some("sess-env".to_owned()))
+            .expect("default from env"),
+        Some("sess-env".to_owned())
+    );
+    assert_eq!(
+        resolve_revive_session_from(None, true, None, true, Some("sess-env".to_owned()))
+            .expect("no-revive suppresses env default"),
+        None
+    );
+    assert_eq!(
+        resolve_revive_session_from(
+            Some("sess-cli".to_owned()),
+            false,
+            None,
+            true,
+            Some("sess-env".to_owned())
+        )
+        .expect("cli overrides env"),
+        Some("sess-cli".to_owned())
+    );
+    assert!(
+        resolve_revive_session_from(Some("   ".to_owned()), false, None, true, None).is_err(),
+        "empty --revive-session must fail closed"
+    );
+    assert_eq!(
+        resolve_revive_session_from(None, false, None, false, Some("sess-env".to_owned()))
+            .expect("synchronous does not implicitly default to env"),
+        None
+    );
+
+    // 5. Timestamp and revive prompt formatting.
+    assert_eq!(format_utc_timestamp(UNIX_EPOCH), "1970-01-01T00:00:00.000Z");
+    let wake = format_revive_prompt(
+        Some(101),
+        202,
+        Path::new("/opt/epsilon"),
+        Path::new("/home/user/.epsilon/logs/upgrade.log"),
+        Some("verify-ok"),
+    );
+    assert_eq!(
+        wake,
+        "[daemon self-upgrade complete] old_pid=101 -> new_pid=202 binary=/opt/epsilon (log: /home/user/.epsilon/logs/upgrade.log)\nverify-ok"
+    );
+}
+#[test]
+fn gemini_feature_cli_flags_and_subcommands_parse_cleanly() {
+    let prompt = Cli::try_parse_from([
+        "epsilon",
+        "prompt",
+        "--google-search",
+        "--url-context",
+        "--code-execution",
+        "--cached-content",
+        "cachedContents/c1",
+        "hello",
+    ])
+    .expect("parse prompt alias with tool flags");
+    match prompt.command {
+        Some(Commands::Run(args)) => {
+            assert_eq!(args.prompt, "hello");
+            assert!(args.gemini_tools.google_search);
+            assert!(args.gemini_tools.url_context);
+            assert!(args.gemini_tools.code_execution);
+            assert_eq!(
+                args.gemini_tools.cached_content.as_deref(),
+                Some("cachedContents/c1")
+            );
+        }
+        other => panic!("expected Run command, got {other:?}"),
+    }
+
+    let tui = Cli::try_parse_from([
+        "epsilon",
+        "tui",
+        "--google-search",
+        "--cached-content",
+        "cachedContents/c2",
+    ])
+    .expect("parse tui with tool flags");
+    match tui.command {
+        Some(Commands::Tui(args)) => {
+            assert!(args.gemini_tools.google_search);
+            assert_eq!(
+                args.gemini_tools.cached_content.as_deref(),
+                Some("cachedContents/c2")
+            );
+        }
+        other => panic!("expected Tui command, got {other:?}"),
+    }
+
+    assert!(Cli::try_parse_from(["epsilon", "models", "--json"]).is_ok());
+    assert!(
+        Cli::try_parse_from([
+            "epsilon",
+            "cache",
+            "create",
+            "--model",
+            "gemini-2.5-pro",
+            "--ttl",
+            "3600s",
+            "--display-name",
+            "repo",
+            "--file",
+            "README.md",
+        ])
+        .is_ok()
+    );
+    assert!(
+        Cli::try_parse_from([
+            "epsilon",
+            "file",
+            "upload",
+            "diagram.png",
+            "--mime-type",
+            "image/png",
+            "--display-name",
+            "diag",
+        ])
+        .is_ok()
+    );
+    assert!(
+        Cli::try_parse_from([
+            "epsilon",
+            "session",
+            "tools",
+            "--session",
+            "sess-1",
+            "--google-search",
+            "--no-code-execution",
+        ])
+        .is_ok()
+    );
+}
+#[test]
+fn board_cli_ergonomics_tail_limit_aliases_and_hyphen_post() {
+    // `board tail -n 5` and `--limit 3`
+    let tail_short = Cli::try_parse_from(["epsilon", "board", "tail", "-n", "5", "--since", "2"])
+        .expect("parse board tail -n");
+    match tail_short.command {
+        Some(Commands::Board(args)) => match args.command {
+            BoardCommands::Tail { since, limit, .. } => {
+                assert_eq!(since, Some(2));
+                assert_eq!(limit, Some(5));
+            }
+            other => panic!("expected BoardCommands::Tail, got {other:?}"),
+        },
+        other => panic!("expected Board command, got {other:?}"),
+    }
+
+    // Subcommand aliases `read` and `list`
+    for alias in ["read", "list"] {
+        let parsed = Cli::try_parse_from(["epsilon", "board", alias, "--limit", "3"])
+            .unwrap_or_else(|e| panic!("parse board {alias}: {e}"));
+        match parsed.command {
+            Some(Commands::Board(args)) => match args.command {
+                BoardCommands::Tail { limit, .. } => assert_eq!(limit, Some(3)),
+                other => panic!("expected Tail for alias {alias}, got {other:?}"),
+            },
+            other => panic!("expected Board command for alias {alias}, got {other:?}"),
+        }
+    }
+
+    // (a) `board post --to @coordinator "- bullet 1\n- bullet 2"`
+    let bullet_post = parse_cli_from([
+        "epsilon",
+        "board",
+        "post",
+        "--to",
+        "@coordinator",
+        "- bullet 1\n- bullet 2",
+    ])
+    .expect("parse board post starting with '- '");
+    match bullet_post.command {
+        Some(Commands::Board(args)) => match args.command {
+            BoardCommands::Post { to, message, .. } => {
+                assert_eq!(to, vec!["@coordinator"]);
+                assert_eq!(message, vec!["- bullet 1\n- bullet 2"]);
+            }
+            other => panic!("expected BoardCommands::Post, got {other:?}"),
+        },
+        other => panic!("expected Board command, got {other:?}"),
+    }
+
+    // (b) `board post "- bullet" --to @coordinator --urgent`
+    let bullet_then_flags = parse_cli_from([
+        "epsilon",
+        "board",
+        "post",
+        "- bullet",
+        "--to",
+        "@coordinator",
+        "--urgent",
+    ])
+    .expect("parse board post with bullet before flags");
+    match bullet_then_flags.command {
+        Some(Commands::Board(args)) => match args.command {
+            BoardCommands::Post {
+                to,
+                urgent,
+                message,
+                ..
+            } => {
+                assert_eq!(to, vec!["@coordinator"]);
+                assert!(urgent);
+                assert_eq!(message, vec!["- bullet"]);
+            }
+            other => panic!("expected BoardCommands::Post, got {other:?}"),
+        },
+        other => panic!("expected Board command, got {other:?}"),
+    }
+
+    // (c) `board post "Done" --to @coordinator --urgent --from w1 --swarm other --json`
+    let post_message_flags = parse_cli_from([
+        "epsilon",
+        "board",
+        "post",
+        "Done",
+        "--to",
+        "@coordinator",
+        "--urgent",
+        "--from",
+        "w1",
+        "--swarm",
+        "other",
+        "--json",
+    ])
+    .expect("parse all flags placed after message");
+    match post_message_flags.command {
+        Some(Commands::Board(args)) => {
+            assert!(args.json, "--json after message must be parsed");
+            match args.command {
+                BoardCommands::Post {
+                    swarm,
+                    from,
+                    to,
+                    urgent,
+                    file,
+                    message,
+                } => {
+                    assert_eq!(swarm.as_deref(), Some("other"));
+                    assert_eq!(from.as_deref(), Some("w1"));
+                    assert_eq!(to, vec!["@coordinator"]);
+                    assert!(urgent);
+                    assert!(file.is_none());
+                    assert_eq!(message, vec!["Done"]);
+                }
+                other => panic!("expected BoardCommands::Post, got {other:?}"),
+            }
+        }
+        other => panic!("expected Board command, got {other:?}"),
+    }
+
+    // (d) `board post --urget --to @coordinator "Done"` fails closed on unknown flag
+    let unknown_before = parse_cli_from([
+        "epsilon",
+        "board",
+        "post",
+        "--urget",
+        "--to",
+        "@coordinator",
+        "Done",
+    ])
+    .expect_err("unknown flag --urget must fail closed");
+    assert_eq!(
+        unknown_before.kind(),
+        clap::error::ErrorKind::UnknownArgument
+    );
+
+    let unknown_after = parse_cli_from(["epsilon", "board", "post", "Done", "--urget"])
+        .expect_err("unknown flag after message must fail closed");
+    assert_eq!(
+        unknown_after.kind(),
+        clap::error::ErrorKind::UnknownArgument
+    );
+
+    let unknown_short = parse_cli_from(["epsilon", "board", "post", "-z", "Done"])
+        .expect_err("unknown short flag -z must fail closed");
+    assert_eq!(
+        unknown_short.kind(),
+        clap::error::ErrorKind::UnknownArgument
+    );
+
+    // (e) `board post "Done" --file body.txt` fails closed (`conflicts_with = "message"`)
+    let conflict = parse_cli_from(["epsilon", "board", "post", "Done", "--file", "body.txt"])
+        .expect_err("message + --file must trigger conflicts_with");
+    assert_eq!(conflict.kind(), clap::error::ErrorKind::ArgumentConflict);
+
+    // (f) `board post --to @coordinator -- --literal-flag` preserves literal `--literal-flag`
+    let literal_flag = parse_cli_from([
+        "epsilon",
+        "board",
+        "post",
+        "--to",
+        "@coordinator",
+        "--",
+        "--literal-flag",
+    ])
+    .expect("parse literal flag after --");
+    match literal_flag.command {
+        Some(Commands::Board(args)) => match args.command {
+            BoardCommands::Post { to, message, .. } => {
+                assert_eq!(to, vec!["@coordinator"]);
+                assert_eq!(message, vec!["--literal-flag"]);
+            }
+            other => panic!("expected BoardCommands::Post, got {other:?}"),
+        },
+        other => panic!("expected Board command, got {other:?}"),
+    }
+
+    // `board post "Done" -- "--foo"` preserves both message tokens verbatim
+    let mixed_dashdash = parse_cli_from(["epsilon", "board", "post", "Done", "--", "--foo"])
+        .expect("parse message before and after --");
+    match mixed_dashdash.command {
+        Some(Commands::Board(args)) => match args.command {
+            BoardCommands::Post { message, .. } => {
+                assert_eq!(message, vec!["Done", "--foo"]);
+            }
+            other => panic!("expected BoardCommands::Post, got {other:?}"),
+        },
+        other => panic!("expected Board command, got {other:?}"),
+    }
+
+    // `board post "Done" --help` still prints help, and `---` Markdown rule parses cleanly
+    let help_err = parse_cli_from(["epsilon", "board", "post", "Done", "--help"])
+        .expect_err("board post --help must display help");
+    assert_eq!(help_err.kind(), clap::error::ErrorKind::DisplayHelp);
+
+    let hr_post = parse_cli_from([
+        "epsilon",
+        "--sock",
+        "/tmp/eps.sock",
+        "board",
+        "--json",
+        "post",
+        "---\nsection\n---",
+        "--to",
+        "@coordinator",
+    ])
+    .expect("parse board post starting with ---");
+    assert_eq!(hr_post.sock.as_deref(), Some(Path::new("/tmp/eps.sock")));
+    match hr_post.command {
+        Some(Commands::Board(args)) => {
+            assert!(args.json);
+            match args.command {
+                BoardCommands::Post { to, message, .. } => {
+                    assert_eq!(to, vec!["@coordinator"]);
+                    assert_eq!(message, vec!["---\nsection\n---"]);
+                }
+                other => panic!("expected BoardCommands::Post, got {other:?}"),
+            }
+        }
+        other => panic!("expected Board command, got {other:?}"),
+    }
+
+    // `--file -` (stdin) still parses cleanly without being treated as inline message
+    let stdin_file = parse_cli_from(["epsilon", "board", "post", "--to", "@w", "--file", "-"])
+        .expect("parse --file -");
+    match stdin_file.command {
+        Some(Commands::Board(args)) => match args.command {
+            BoardCommands::Post {
+                to, file, message, ..
+            } => {
+                assert_eq!(to, vec!["@w"]);
+                assert_eq!(file.as_deref(), Some("-"));
+                assert!(message.is_empty());
+            }
+            other => panic!("expected BoardCommands::Post, got {other:?}"),
+        },
+        other => panic!("expected Board command, got {other:?}"),
+    }
+}
+#[test]
+fn task_list_preview_truncation_and_cli_flags() {
+    // Multi-line script flattens CR/LF to single line and truncates cleanly to 80 chars.
+    assert_eq!(
+        format_task_command_preview("echo a\necho b\r\necho c", 80),
+        "echo a echo b  echo c"
+    );
+    let exact_80 = "x".repeat(80);
+    assert_eq!(format_task_command_preview(&exact_80, 80), exact_80);
+
+    let over_80 = format!("line1\n{}", "y".repeat(200));
+    let preview = format_task_command_preview(&over_80, 80);
+    assert_eq!(preview.chars().count(), 80);
+    assert!(preview.ends_with("..."), "preview={preview:?}");
+    assert!(!preview.contains('\n') && !preview.contains('\r'));
+
+    // Multi-byte UTF-8 truncation is char-safe and never panics.
+    let unicode_cmd = "😀".repeat(100);
+    let unicode_preview = format_task_command_preview(&unicode_cmd, 80);
+    assert_eq!(unicode_preview.chars().count(), 80);
+    assert!(unicode_preview.ends_with("..."));
+
+    // `task list --running` and `task status <id> --tail <n>` parse cleanly.
+    let list_running = Cli::try_parse_from(["epsilon", "task", "list", "--running"])
+        .expect("parse task list --running");
+    match list_running.command {
+        Some(Commands::Task(args)) => match args.command {
+            TaskCommands::List { running, .. } => assert!(running),
+            other => panic!("expected TaskCommands::List, got {other:?}"),
+        },
+        other => panic!("expected Task command, got {other:?}"),
+    }
+
+    let status_tail = Cli::try_parse_from(["epsilon", "task", "status", "task-1", "--tail", "15"])
+        .expect("parse task status --tail");
+    match status_tail.command {
+        Some(Commands::Task(args)) => match args.command {
+            TaskCommands::Status { id, tail } => {
+                assert_eq!(id, "task-1");
+                assert_eq!(tail, Some(15));
+            }
+            other => panic!("expected TaskCommands::Status, got {other:?}"),
+        },
+        other => panic!("expected Task command, got {other:?}"),
+    }
+}
+#[test]
+fn persistent_flag_parses_across_all_session_and_swarm_commands() {
+    let run = Cli::try_parse_from(["epsilon", "run", "--persistent", "hello"])
+        .expect("parse run --persistent");
+    match run.command {
+        Some(Commands::Run(args)) => assert!(args.persistent),
+        other => panic!("expected Run, got {other:?}"),
+    }
+
+    let tui =
+        Cli::try_parse_from(["epsilon", "tui", "--persistent"]).expect("parse tui --persistent");
+    match tui.command {
+        Some(Commands::Tui(args)) => assert!(args.persistent),
+        other => panic!("expected Tui, got {other:?}"),
+    }
+
+    let ssh = Cli::try_parse_from(["epsilon", "ssh", "devbox", "--persistent"])
+        .expect("parse ssh --persistent");
+    match ssh.command {
+        Some(Commands::Ssh(args)) => assert!(args.persistent),
+        other => panic!("expected Ssh, got {other:?}"),
+    }
+
+    let sw_create = Cli::try_parse_from(["epsilon", "swarm", "create", "My Swarm", "--persistent"])
+        .expect("parse swarm create --persistent");
+    match sw_create.command {
+        Some(Commands::Swarm(args)) => match args.command {
+            SwarmCommands::Create { persistent, .. } => assert!(persistent),
+            other => panic!("expected SwarmCommands::Create, got {other:?}"),
+        },
+        other => panic!("expected Swarm, got {other:?}"),
+    }
+
+    let sw_add = Cli::try_parse_from(["epsilon", "swarm", "add", "worker-1", "--persistent"])
+        .expect("parse swarm add --persistent");
+    match sw_add.command {
+        Some(Commands::Swarm(args)) => match args.command {
+            SwarmCommands::Add { persistent, .. } => assert!(persistent),
+            other => panic!("expected SwarmCommands::Add, got {other:?}"),
+        },
+        other => panic!("expected Swarm, got {other:?}"),
+    }
+
+    let sw_model_on =
+        Cli::try_parse_from(["epsilon", "swarm", "model", "worker-1", "--persistent"])
+            .expect("parse swarm model --persistent");
+    match sw_model_on.command {
+        Some(Commands::Swarm(args)) => match args.command {
+            SwarmCommands::Model {
+                persistent,
+                no_persistent,
+                ..
+            } => {
+                assert!(persistent);
+                assert!(!no_persistent);
+            }
+            other => panic!("expected SwarmCommands::Model, got {other:?}"),
+        },
+        other => panic!("expected Swarm, got {other:?}"),
+    }
+
+    let sw_model_off =
+        Cli::try_parse_from(["epsilon", "swarm", "model", "worker-1", "--no-persistent"])
+            .expect("parse swarm model --no-persistent");
+    match sw_model_off.command {
+        Some(Commands::Swarm(args)) => match args.command {
+            SwarmCommands::Model {
+                persistent,
+                no_persistent,
+                ..
+            } => {
+                assert!(!persistent);
+                assert!(no_persistent);
+            }
+            other => panic!("expected SwarmCommands::Model, got {other:?}"),
+        },
+        other => panic!("expected Swarm, got {other:?}"),
+    }
+
+    // Conflicting `--persistent` and `--no-persistent` fail closed.
+    assert!(
+        Cli::try_parse_from([
+            "epsilon",
+            "swarm",
+            "model",
+            "worker-1",
+            "--persistent",
+            "--no-persistent",
+        ])
+        .is_err()
+    );
+    assert!(
+        Cli::try_parse_from([
+            "epsilon",
+            "session",
+            "tools",
+            "--session",
+            "sess-1",
+            "--persistent",
+            "--no-persistent",
+        ])
+        .is_err()
+    );
+
+    let sess_tools = Cli::try_parse_from([
+        "epsilon",
+        "session",
+        "tools",
+        "--session",
+        "sess-1",
+        "--no-persistent",
+    ])
+    .expect("parse session tools --no-persistent");
+    match sess_tools.command {
+        Some(Commands::Session(args)) => match args.command {
+            SessionCommands::Tools {
+                persistent,
+                no_persistent,
+                ..
+            } => {
+                assert!(!persistent);
+                assert!(no_persistent);
+            }
+            other => panic!("expected SessionCommands::Tools, got {other:?}"),
+        },
+        other => panic!("expected Session, got {other:?}"),
+    }
+}
+#[test]
+fn parse_wave2_project_swarm_and_user_agent_cli_commands() {
+    let cli = parse_cli_from([
+        "epsilon",
+        "project",
+        "create",
+        "my-proj",
+        "--repo",
+        "/tmp/repo",
+        "--title",
+        "My Project",
+        "--model",
+        "gemini-4-neon",
+        "--max-tokens",
+        "25000",
+    ])
+    .expect("project create parses");
+    assert!(matches!(
+        cli.command,
+        Some(Commands::Project(ProjectArgs {
+            command: ProjectCommands::Create {
+                slug,
+                max_tokens: Some(25000),
+                ..
+            },
+            ..
+        })) if slug == "my-proj"
+    ));
+
+    let cli_tree = parse_cli_from(["epsilon", "swarm", "tree", "--swarm", "sw-1", "--json"])
+        .expect("swarm tree parses");
+    assert!(matches!(
+        cli_tree.command,
+        Some(Commands::Swarm(SwarmArgs {
+            json: true,
+            command: SwarmCommands::Tree { swarm: Some(ref s) },
+        })) if s == "sw-1"
+    ));
+
+    let cli_kill = parse_cli_from([
+        "epsilon",
+        "swarm",
+        "kill",
+        "worker-a",
+        "--swarm",
+        "sw-1",
+        "--recursive",
+        "--force",
+    ])
+    .expect("swarm kill --recursive parses");
+    assert!(matches!(
+        cli_kill.command,
+        Some(Commands::Swarm(SwarmArgs {
+            command: SwarmCommands::Kill {
+                recursive: true,
+                force: true,
+                ..
+            },
+            ..
+        }))
+    ));
+
+    let cli_ua = parse_cli_from([
+        "epsilon",
+        "user-agent",
+        "migrate",
+        "--server",
+        "box-2",
+        "--expected-epoch",
+        "3",
+    ])
+    .expect("user-agent migrate parses");
+    assert!(matches!(
+        cli_ua.command,
+        Some(Commands::UserAgent(UserAgentArgs {
+            command: UserAgentCommands::Migrate {
+                ref server,
+                expected_epoch: 3,
+            },
+            ..
+        })) if server == "box-2"
+    ));
+
+    let cli_ask = parse_cli_from([
+        "epsilon",
+        "user-agent",
+        "ask",
+        "How",
+        "are",
+        "all",
+        "projects?",
+    ])
+    .expect("user-agent ask parses");
+    assert!(matches!(
+        cli_ask.command,
+        Some(Commands::UserAgent(UserAgentArgs {
+            command: UserAgentCommands::Ask { ref prompt, .. },
+            ..
+        })) if prompt == &["How", "are", "all", "projects?"]
+    ));
+}
+#[test]
+fn web_cli_parses_defaults_and_flags() {
+    let cli_default = parse_cli_from(["epsilon", "web"]).expect("web defaults parse");
+    assert!(matches!(
+        cli_default.command,
+        Some(Commands::Web(WebArgs {
+            port: DEFAULT_WEB_PORT,
+            wasm: None,
+            open: false,
+            json: false,
+        }))
+    ));
+
+    let cli_flags = parse_cli_from([
+        "epsilon",
+        "web",
+        "--port",
+        "0",
+        "--wasm",
+        "/tmp/custom.wasm",
+        "--open",
+        "--json",
+    ])
+    .expect("web flags parse");
+    assert!(matches!(
+        cli_flags.command,
+        Some(Commands::Web(WebArgs {
+            port: 0,
+            wasm: Some(ref p),
+            open: true,
+            json: true,
+        })) if p == Path::new("/tmp/custom.wasm")
+    ));
+}
+#[test]
+fn cli_parses_cp_and_git_sync_and_ssh_key_subcommands() {
+    let cp = parse_cli_from([
+        "epsilon",
+        "--ssh",
+        "dev.example.com",
+        "--ssh-key",
+        "/tmp/test.key",
+        "cp",
+        "local.dat",
+        "remote:sub/out.dat",
+        "--workspace",
+        "/srv/ws",
+        "--chunk-size",
+        "4096",
+        "--json",
+    ])
+    .expect("parse cp");
+    assert_eq!(cp.ssh.as_deref(), Some("dev.example.com"));
+    assert_eq!(cp.ssh_key.as_deref(), Some(Path::new("/tmp/test.key")));
+    assert!(matches!(cp.command, Some(Commands::Cp(_))));
+
+    let push = parse_cli_from([
+        "epsilon",
+        "git-sync",
+        "push",
+        "HEAD",
+        "--workspace",
+        "/tmp/remote-repo",
+        "--branch",
+        "incoming",
+        "--json",
+    ])
+    .expect("parse git-sync push");
+    assert!(matches!(
+        push.command,
+        Some(Commands::GitSync(GitSyncArgs {
+            command: GitSyncCommands::Push { .. }
+        }))
+    ));
+
+    let pull = parse_cli_from([
+        "epsilon",
+        "git-sync",
+        "pull",
+        "main",
+        "--workspace",
+        "/tmp/remote-repo",
+        "--branch",
+        "remote-main",
+    ])
+    .expect("parse git-sync pull");
+    assert!(matches!(
+        pull.command,
+        Some(Commands::GitSync(GitSyncArgs {
+            command: GitSyncCommands::Pull { .. }
+        }))
+    ));
+}
