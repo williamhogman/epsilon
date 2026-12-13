@@ -309,6 +309,17 @@ pub struct RemoteSessionContext {
     pub session_id: SessionId,
 }
 
+/// Non-secret metadata for an active zero-knowledge mobile/browser rendezvous pairing (`[D49]`, `[D52]`).
+///
+/// Strictly omits `SwarmKey` bytes so no secret material can ever leak into rendered DOM or logs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RendezvousPairingView {
+    pub rendezvous_url: String,
+    pub swarm_id: SwarmId,
+    pub target_peer_id: PeerId,
+    pub swarm_id_hash: String,
+}
+
 /// One deterministic row in the hierarchical Swarm worker tree (`[D45]`, `[D71]`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SwarmTreeRow {
@@ -420,6 +431,7 @@ pub struct WebUiState {
     pub inbox_pending_count: usize,
     pub remote_session_view: Option<RemoteSessionContext>,
     pub promote_target_session: Option<SessionId>,
+    pub rendezvous_pairing: Option<RendezvousPairingView>,
     last_seq_by_scope: BTreeMap<EventScope, u64>,
     next_rpc_id: u64,
     pending_requests: BTreeMap<RpcId, PendingRequest>,
@@ -483,6 +495,7 @@ impl WebUiState {
             inbox_pending_count: 0,
             remote_session_view: None,
             promote_target_session: None,
+            rendezvous_pairing: None,
             last_seq_by_scope: BTreeMap::new(),
             next_rpc_id: 1,
             pending_requests: BTreeMap::new(),
@@ -1328,6 +1341,11 @@ impl WebUiState {
                     },
                     transport,
                 );
+            }
+            UiEvent::DisconnectRendezvous => {
+                self.rendezvous_pairing = None;
+                self.active_modal = ActiveModal::None;
+                self.status_banner = Some("Zero-Knowledge Rendezvous pairing cleared.".to_owned());
             }
             UiEvent::ConnectionChanged { status } => {
                 let was_reconnecting = matches!(

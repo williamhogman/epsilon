@@ -5,25 +5,30 @@
 //! (`[D68]`, `[D70]`, `PR-08`, `PR-09`, ADR 0019).
 
 use std::collections::BTreeSet;
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{Ordering, compiler_fence};
 use std::time::Duration;
 
-use epsilon_bus::{Ed25519KeyPair, Ed25519Verifier};
+use epsilon_bus::{
+    CHACHA20_POLY1305_KEY_LEN, Ed25519KeyPair, Ed25519Verifier, RendezvousClient, SwarmKey,
+};
 use epsilon_core::{
     ApprovalQueueStore, BusTransport, CoreError, CoreResult, DispatchDedupLog, InboundDecision,
-    InboundEvalContext, InboundPolicyEngine, InboundRequesterInfo, MeshNodeAuthorizer,
-    decode_base64, encode_base64, sign_dispatch_ack, sign_dispatch_request, validate_policy_config,
-    verify_dispatch_ack, verify_dispatch_request,
+    InboundEvalContext, InboundPolicyEngine, InboundRequesterInfo, MeshNodeAuthorizer, PeerStore,
+    decode_base64, encode_base64, hash_swarm_id, sign_dispatch_ack, sign_dispatch_request,
+    validate_policy_config, verify_dispatch_ack, verify_dispatch_request,
+    verify_mobile_approval_decision,
 };
 use epsilon_proto::{
     ALPN_DISPATCH, ApprovalDecisionKind, ApprovalRecord, ApprovalStatus,
     DEFAULT_MAX_DISPATCH_TTL_MS, DispatchAck, DispatchAckStatus, DispatchWireFrame,
-    InboundPolicyConfig, InboundPolicyMode, MemberState, ModelConfig, NodeTrustTier, PeerId,
-    PeerRecord, ProjectInboundPolicy, ProjectSlug, RemoteDispatchOp, RemoteDispatchRequest,
-    RpcError, StreamScope, SwarmId, SwarmMember, WorkspaceMode,
+    InboundPolicyConfig, InboundPolicyMode, MOBILE_PAIRING_BUNDLE_VERSION, MemberState,
+    MobilePairingBundle, MobileRendezvousMessage, ModelConfig, NodeTrustTier, PeerId, PeerRecord,
+    ProjectInboundPolicy, ProjectSlug, RemoteDispatchOp, RemoteDispatchRequest, RpcError,
+    SignedMobileApprovalDecision, StreamScope, SwarmId, SwarmMember, WorkspaceMode,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -145,6 +150,63 @@ struct InboxDenyParams {
     approval_id: String,
     #[serde(default)]
     reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InboxApproveSignedParams {
+    decision: SignedMobileApprovalDecision,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InboxPollRemoteParams {
+    url: String,
+    swarm_id: SwarmId,
+    key_hex: String,
+    #[serde(default)]
+    after_seq: Option<u64>,
+}
+
+impl fmt::Debug for InboxPollRemoteParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InboxPollRemoteParams")
+            .field("url", &self.url)
+            .field("swarm_id", &self.swarm_id)
+            .field("key_hex", &"<redacted>")
+            .field("after_seq", &self.after_seq)
+            .finish()
+    }
+}
+
+impl Drop for InboxPollRemoteParams {
+    fn drop(&mut self) {
+        zeroize_string_in_place(&mut self.key_hex);
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InboxPairingUriParams {
+    url: String,
+    swarm_id: SwarmId,
+    key_hex: String,
+}
+
+impl fmt::Debug for InboxPairingUriParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InboxPairingUriParams")
+            .field("url", &self.url)
+            .field("swarm_id", &self.swarm_id)
+            .field("key_hex", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Drop for InboxPairingUriParams {
+    fn drop(&mut self) {
+        zeroize_string_in_place(&mut self.key_hex);
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -746,6 +808,421 @@ impl DaemonState {
             "approval": decided,
             "ack": ack,
         }))
+    }
+
+    pub(crate) async fn rpc_inbox_approve_signed(
+        self: &Arc<Self>,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        let params: InboxApproveSignedParams = parse_params(params)?;
+        let (decided, ack) = self.apply_signed_mobile_approval(&params.decision).await?;
+        Ok(json!({
+            "approval": decided,
+            "ack": ack,
+        }))
+    }
+
+    pub(crate) async fn rpc_inbox_poll_remote(
+        self: &Arc<Self>,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        let params: InboxPollRemoteParams = parse_params(params)?;
+        let swarm_key = parse_strict_swarm_key_hex(&params.key_hex)?;
+        let client = RendezvousClient::new(&params.url).map_err(map_core_err)?;
+        let start_seq = params.after_seq.unwrap_or(0);
+
+        // Drain live ALPN_DISPATCH frames first so pending approvals are current.
+        let _ = self.poll_inbound_dispatch_frames().await;
+
+        let items = client
+            .poll_decrypted(&params.swarm_id, &swarm_key, start_seq)
+            .await
+            .map_err(map_core_err)?;
+
+        let mut last_seq = start_seq;
+        let mut applied = Vec::new();
+        let mut rejected = Vec::new();
+
+        for (seq, _sender_peer, plaintext) in items {
+            last_seq = last_seq.max(seq);
+            match serde_json::from_slice::<MobileRendezvousMessage>(&plaintext) {
+                Ok(MobileRendezvousMessage::ApprovalDecision(decision)) => {
+                    match self.apply_signed_mobile_approval(&decision).await {
+                        Ok((approval, ack)) => {
+                            applied.push(json!({
+                                "seq": seq,
+                                "approval_id": approval.approval_id,
+                                "dispatch_id": approval.dispatch_id,
+                                "status": approval.status,
+                                "decided_by": approval.decided_by,
+                                "ack": ack,
+                            }));
+                        }
+                        Err(err) => {
+                            rejected.push(json!({
+                                "seq": seq,
+                                "approval_id": decision.approval_id,
+                                "error": err.message,
+                            }));
+                        }
+                    }
+                }
+                Ok(_) => {
+                    // Non-approval rendezvous messages (RPC/events/notices) are skipped cleanly.
+                }
+                Err(_) => {
+                    rejected.push(json!({
+                        "seq": seq,
+                        "error": "invalid MobileRendezvousMessage JSON payload",
+                    }));
+                }
+            }
+        }
+
+        Ok(json!({
+            "applied": applied,
+            "rejected": rejected,
+            "last_seq": last_seq,
+        }))
+    }
+
+    pub(crate) async fn rpc_inbox_pairing_uri(
+        self: &Arc<Self>,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        let params: InboxPairingUriParams = parse_params(params)?;
+        let _ = RendezvousClient::new(&params.url).map_err(map_core_err)?;
+        let _ = parse_strict_swarm_key_hex(&params.key_hex)?;
+
+        let local_key = self.load_or_generate_bus_identity_key().await?;
+        let local_peer_id = PeerId::from(local_key.public_key_hex());
+        drop(local_key);
+
+        let bundle = MobilePairingBundle {
+            version: MOBILE_PAIRING_BUNDLE_VERSION,
+            rendezvous_url: params.url.clone(),
+            swarm_id: params.swarm_id.clone(),
+            target_peer_id: local_peer_id.clone(),
+            swarm_key_hex: params.key_hex.clone(),
+        };
+        let pairing_uri = bundle
+            .to_pairing_uri()
+            .map_err(|err| RpcError::new(RpcError::INVALID_PARAMS, err))?;
+        let swarm_id_hash = hash_swarm_id(&params.swarm_id);
+
+        Ok(json!({
+            "pairing_uri": pairing_uri,
+            "rendezvous_url": params.url,
+            "swarm_id": params.swarm_id,
+            "swarm_id_hash": swarm_id_hash,
+            "target_peer_id": local_peer_id,
+        }))
+    }
+
+    /// Compute the fail-closed set of authorized owner Ed25519 public keys (`PR-08`):
+    /// `{ Mesh Root CA pubkey } ∪ { active non-revoked enrolled OwnerDevice peers }`.
+    /// Strictly excludes `DevServer` and `EphemeralVm` peers.
+    async fn compute_authorized_owner_pubkeys(
+        &self,
+        peer_store: &PeerStore,
+        ca_hex: &str,
+        local_peer_id: &PeerId,
+        now_ms: u64,
+    ) -> Result<BTreeSet<String>, RpcError> {
+        if !is_strict_64_lower_hex(ca_hex) {
+            return Err(RpcError::new(
+                error_codes::INVALID_STATE,
+                "mesh CA public key is malformed; cannot authorize mobile approvals",
+            ));
+        }
+
+        let mut authorized_pubkeys = BTreeSet::new();
+        authorized_pubkeys.insert(ca_hex.to_owned());
+
+        let mut authz = MeshNodeAuthorizer::new(ca_hex.to_owned());
+        peer_store.sync_revocations_to(&mut authz);
+
+        for rec in peer_store.peers().values() {
+            if rec.revoked || peer_store.is_peer_revoked(&rec.peer_id) {
+                continue;
+            }
+            if let Ok(authorized) =
+                authz.authorize(&rec.cert, &rec.peer_id, now_ms, &Ed25519Verifier)
+                && authorized.trust_tier == NodeTrustTier::OwnerDevice
+                && is_strict_64_lower_hex(rec.peer_id.as_str())
+            {
+                authorized_pubkeys.insert(rec.peer_id.as_str().to_owned());
+            }
+        }
+
+        if let Some(local_cert) = self.load_local_node_cert().await.map_err(map_core_err)?
+            && !peer_store.is_peer_revoked(local_peer_id)
+            && let Ok(authorized) =
+                authz.authorize(&local_cert, local_peer_id, now_ms, &Ed25519Verifier)
+            && authorized.trust_tier == NodeTrustTier::OwnerDevice
+            && is_strict_64_lower_hex(local_peer_id.as_str())
+        {
+            authorized_pubkeys.insert(local_peer_id.as_str().to_owned());
+        }
+
+        if authorized_pubkeys.is_empty() {
+            return Err(RpcError::new(
+                error_codes::INVALID_STATE,
+                "no authorized owner public keys available",
+            ));
+        }
+        Ok(authorized_pubkeys)
+    }
+
+    async fn apply_signed_mobile_approval(
+        self: &Arc<Self>,
+        decision: &SignedMobileApprovalDecision,
+    ) -> Result<(ApprovalRecord, DispatchAck), RpcError> {
+        let (decided, ack) = {
+            let _guard = self.dispatch_lock().lock().await;
+            let now_ms = self.clock().now_ms();
+            let local_tier = self.local_trust_tier().await.map_err(map_core_err)?;
+            let local_key = self.load_or_generate_bus_identity_key().await?;
+            let local_peer_id = PeerId::from(local_key.public_key_hex());
+            drop(local_key);
+
+            let peer_store = self
+                .load_persisted_peer_store()
+                .await
+                .map_err(map_core_err)?
+                .ok_or_else(|| {
+                    RpcError::new(
+                        error_codes::INVALID_STATE,
+                        "mesh PeerStore not initialized; cannot verify mobile approval",
+                    )
+                })?;
+            let ca_hex = self
+                .load_mesh_ca_public_key_hex()
+                .await
+                .map_err(map_core_err)?
+                .ok_or_else(|| {
+                    RpcError::new(
+                        error_codes::INVALID_STATE,
+                        "mesh CA public key missing; cannot verify mobile approval",
+                    )
+                })?;
+
+            let authorized_owner_pubkeys = self
+                .compute_authorized_owner_pubkeys(&peer_store, &ca_hex, &local_peer_id, now_ms)
+                .await?;
+
+            let mut approvals = self.load_approval_store().await.map_err(map_core_err)?;
+            let mut dedup = self.load_dispatch_dedup_log().await.map_err(map_core_err)?;
+
+            let existing = approvals
+                .get(&decision.approval_id)
+                .ok_or_else(|| {
+                    map_core_err(CoreError::NotFound(format!(
+                        "approval '{}'",
+                        decision.approval_id
+                    )))
+                })?
+                .clone();
+
+            verify_mobile_approval_decision(
+                decision,
+                &existing,
+                &local_peer_id,
+                &authorized_owner_pubkeys,
+                now_ms,
+                &Ed25519Verifier,
+            )
+            .map_err(map_core_err)?;
+
+            // When approving (ApproveOnce or ApproveForSwarm), enforce the EXACT same fail-closed
+            // requester authorization, TTL/clock window, EphemeralVm allowed_projects, registered
+            // local project, isolated Worktree/Fork, and max_concurrent_remote_workers guards as
+            // local `rpc_inbox_approve`!
+            if decision.decision != ApprovalDecisionKind::Deny {
+                if decision.decision == ApprovalDecisionKind::ApproveForSwarm
+                    && local_tier == NodeTrustTier::OwnerDevice
+                    && existing.requester_tier == NodeTrustTier::EphemeralVm
+                {
+                    return Err(RpcError::new(
+                        error_codes::INVALID_STATE,
+                        format!(
+                            "ephemeral_vm peer '{}' cannot be granted ApproveForSwarm on owner_device ([D68])",
+                            existing.requester_peer
+                        ),
+                    ));
+                }
+
+                let peer_rec = peer_store
+                    .peers()
+                    .get(&existing.requester_peer)
+                    .ok_or_else(|| {
+                        RpcError::new(
+                            error_codes::INVALID_STATE,
+                            format!(
+                                "requester peer '{}' is no longer enrolled in PeerStore",
+                                existing.requester_peer
+                            ),
+                        )
+                    })?;
+                if peer_rec.revoked || peer_store.is_peer_revoked(&existing.requester_peer) {
+                    return Err(RpcError::new(
+                        error_codes::INVALID_STATE,
+                        format!(
+                            "requester peer '{}' has been revoked",
+                            existing.requester_peer
+                        ),
+                    ));
+                }
+                let mut authz = MeshNodeAuthorizer::new(ca_hex);
+                peer_store.sync_revocations_to(&mut authz);
+                let authorized = authz
+                    .authorize(
+                        &peer_rec.cert,
+                        &existing.requester_peer,
+                        now_ms,
+                        &Ed25519Verifier,
+                    )
+                    .map_err(|err| {
+                        RpcError::new(
+                            error_codes::INVALID_STATE,
+                            format!(
+                                "requester peer '{}' certificate failed re-authorization at mobile approval time: {err}",
+                                existing.requester_peer
+                            ),
+                        )
+                    })?;
+
+                let policy_cfg = self
+                    .load_inbound_policy_config()
+                    .await
+                    .map_err(map_core_err)?;
+                let req = &existing.request;
+                if req.expires_at_ms <= req.issued_at_ms
+                    || now_ms < req.issued_at_ms
+                    || req.expires_at_ms.saturating_sub(req.issued_at_ms)
+                        > policy_cfg.max_dispatch_ttl_ms
+                {
+                    return Err(RpcError::new(
+                        error_codes::INVALID_STATE,
+                        format!(
+                            "approval '{}' dispatch window [{}, {}) violates local policy max_dispatch_ttl_ms={} at now_ms={now_ms}",
+                            decision.approval_id,
+                            req.issued_at_ms,
+                            req.expires_at_ms,
+                            policy_cfg.max_dispatch_ttl_ms
+                        ),
+                    ));
+                }
+                if authorized.trust_tier == NodeTrustTier::EphemeralVm
+                    && !authorized
+                        .allowed_projects
+                        .iter()
+                        .any(|p| p == &req.project)
+                {
+                    return Err(RpcError::new(
+                        error_codes::INVALID_STATE,
+                        format!(
+                            "ephemeral_vm peer '{}' is not authorized for project '{}'",
+                            existing.requester_peer, req.project
+                        ),
+                    ));
+                }
+                let registered_projects = self
+                    .registered_project_slugs()
+                    .await
+                    .map_err(map_core_err)?;
+                if !registered_projects.contains(&req.project) {
+                    return Err(RpcError::new(
+                        error_codes::INVALID_STATE,
+                        format!("project '{}' is not registered locally", req.project),
+                    ));
+                }
+                if let RemoteDispatchOp::SpawnMember { workspace_mode, .. } = &req.op {
+                    if !matches!(
+                        workspace_mode,
+                        WorkspaceMode::Worktree | WorkspaceMode::Fork
+                    ) {
+                        return Err(RpcError::new(
+                            error_codes::INVALID_STATE,
+                            "remote spawn_member forbids workspace_mode 'inherit' ([D68])",
+                        ));
+                    }
+                    let active_remote_workers = self.count_active_remote_workers().await;
+                    if active_remote_workers >= policy_cfg.max_concurrent_remote_workers {
+                        return Err(RpcError::new(
+                            error_codes::INVALID_STATE,
+                            format!(
+                                "max_concurrent_remote_workers limit reached ({active_remote_workers} >= {})",
+                                policy_cfg.max_concurrent_remote_workers
+                            ),
+                        ));
+                    }
+                }
+            }
+
+            let decided_by = format!("mobile-owner:{}", &decision.owner_public_key_hex[..12]);
+            let decided = approvals
+                .decide(
+                    self.fs().as_ref(),
+                    &decision.approval_id,
+                    decision.decision,
+                    decided_by,
+                    now_ms,
+                )
+                .await
+                .map_err(map_core_err)?;
+            self.tighten_private_jsonl_mode(&self.approvals_jsonl_path())
+                .await
+                .map_err(map_core_err)?;
+
+            let ack = if let Some(cached) = dedup
+                .lookup_verified(
+                    &decided.requester_peer,
+                    &decided.dispatch_id,
+                    &decided.payload_sha256_hex,
+                )
+                .map_err(map_core_err)?
+            {
+                cached.clone()
+            } else {
+                let status = if decision.decision == ApprovalDecisionKind::Deny {
+                    let reason = decision
+                        .reason
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("denied by mobile owner")
+                        .to_owned();
+                    DispatchAckStatus::Denied { reason }
+                } else {
+                    self.execute_admitted_dispatch(&decided.request).await
+                };
+                let signed = self
+                    .build_signed_dispatch_ack(&decided.dispatch_id, status, now_ms)
+                    .await
+                    .map_err(map_core_err)?;
+                let recorded = dedup
+                    .record(
+                        self.fs().as_ref(),
+                        decided.requester_peer.clone(),
+                        decided.payload_sha256_hex.clone(),
+                        signed,
+                    )
+                    .await
+                    .map_err(map_core_err)?;
+                self.tighten_private_jsonl_mode(&self.dispatch_dedup_jsonl_path())
+                    .await
+                    .map_err(map_core_err)?;
+                recorded
+            };
+
+            (decided, ack)
+        };
+
+        self.send_dispatch_ack_best_effort(&decided.requester_peer, &ack)
+            .await;
+
+        Ok((decided, ack))
     }
 
     // -------------------------------------------------------------------------
@@ -2262,4 +2739,63 @@ fn peer_matches_selector(rec: &PeerRecord, selector: &str) -> bool {
         || rec.cert.claims.trust_tier.as_str() == selector
         || (selector == "gpu" && rec.capabilities.has_gpu)
         || (selector == "gui" && rec.capabilities.has_gui)
+}
+
+fn is_strict_64_lower_hex(raw: &str) -> bool {
+    raw.len() == 64 && raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn zeroize_bytes_in_place(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid, aligned, writable byte inside `buf`.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
+fn zeroize_string_in_place(s: &mut String) {
+    // SAFETY: writing `0u8` to every initialized byte preserves valid UTF-8.
+    let bytes = unsafe { s.as_bytes_mut() };
+    zeroize_bytes_in_place(bytes);
+    s.clear();
+}
+
+fn decode_lower_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        _ => None,
+    }
+}
+
+fn parse_strict_swarm_key_hex(key_hex: &str) -> Result<SwarmKey, RpcError> {
+    let bytes = key_hex.as_bytes();
+    if bytes.len() != CHACHA20_POLY1305_KEY_LEN * 2 {
+        return Err(RpcError::new(
+            RpcError::INVALID_PARAMS,
+            "invalid key_hex: expected exactly 64 lowercase hexadecimal characters",
+        ));
+    }
+    let mut raw = [0u8; CHACHA20_POLY1305_KEY_LEN];
+    let (pairs, _) = bytes.as_chunks::<2>();
+    for (i, pair) in pairs.iter().enumerate() {
+        let Some(hi) = decode_lower_hex_nibble(pair[0]) else {
+            zeroize_bytes_in_place(&mut raw);
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                "invalid key_hex: expected 64 lowercase hexadecimal characters",
+            ));
+        };
+        let Some(lo) = decode_lower_hex_nibble(pair[1]) else {
+            zeroize_bytes_in_place(&mut raw);
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                "invalid key_hex: expected 64 lowercase hexadecimal characters",
+            ));
+        };
+        raw[i] = (hi << 4) | lo;
+    }
+    let key = SwarmKey::from_bytes(raw);
+    zeroize_bytes_in_place(&mut raw);
+    Ok(key)
 }

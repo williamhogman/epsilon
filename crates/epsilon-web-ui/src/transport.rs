@@ -206,6 +206,7 @@ pub enum ActiveModal {
     NewSession,
     NewSwarm,
     PromoteSession,
+    PairMobile,
     CommandPalette,
 }
 
@@ -501,6 +502,7 @@ pub enum UiEvent {
         #[serde(default)]
         project: Option<ProjectSlug>,
     },
+    DisconnectRendezvous,
     ConnectionChanged {
         status: ConnectionStatus,
     },

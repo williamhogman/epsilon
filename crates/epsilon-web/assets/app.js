@@ -50,6 +50,9 @@
     try {
       return fn(ptr, bytes.length);
     } finally {
+      if (bytes.length > 0) {
+        new Uint8Array(wasm.memory.buffer, ptr >>> 0, bytes.length >>> 0).fill(0);
+      }
       wasm.wasm_free(ptr, bytes.length);
     }
   }
@@ -57,6 +60,53 @@
   function readBuffer(ptr, len) {
     return dec.decode(new Uint8Array(wasm.memory.buffer, ptr >>> 0, len >>> 0));
   }
+
+  function callWithBytes(fn, bytes) {
+    const ptr = wasm.wasm_alloc(bytes.length) >>> 0;
+    if (bytes.length > 0 && ptr === 0) {
+      throw new Error("WASM allocation failed");
+    }
+    new Uint8Array(wasm.memory.buffer, ptr >>> 0, bytes.length >>> 0).set(bytes);
+    try {
+      return fn(ptr, bytes.length);
+    } finally {
+      new Uint8Array(wasm.memory.buffer, ptr >>> 0, bytes.length >>> 0).fill(0);
+      wasm.wasm_free(ptr, bytes.length);
+    }
+  }
+
+  function pushFreshEntropyNonce() {
+    if (!wasm || typeof wasm.push_entropy_nonce !== "function") {
+      throw new Error("WASM push_entropy_nonce export unavailable");
+    }
+    const nonce = new Uint8Array(12);
+    window.crypto.getRandomValues(nonce);
+    try {
+      const rc = callWithBytes(wasm.push_entropy_nonce, nonce);
+      if (rc !== 0) {
+        throw new Error(`push_entropy_nonce failed (rc=${rc})`);
+      }
+    } finally {
+      nonce.fill(0);
+    }
+  }
+
+  function sealMobileApprovalDecision(payloadObj) {
+    if (!wasm || typeof wasm.seal_mobile_approval_decision !== "function") {
+      throw new Error("WASM seal_mobile_approval_decision export unavailable");
+    }
+    pushFreshEntropyNonce();
+    const len = callWithString(wasm.seal_mobile_approval_decision, JSON.stringify(payloadObj)) >>> 0;
+    if (len === 0) {
+      throw new Error("WASM failed to seal mobile approval decision");
+    }
+    return readBuffer(wasm.last_sealed_ptr(), len);
+  }
+
+  window.__epsilonRendezvous = {
+    pushFreshEntropyNonce,
+    sealMobileApprovalDecision,
+  };
 
   function autoResizeTextarea(ta) {
     if (!ta) return;
@@ -96,7 +146,7 @@
     if (boardInput && boardInput.value) snap.boardDraft = boardInput.value;
 
     root.querySelectorAll(".eps-modal-form [name]").forEach((el) => {
-      if ("value" in el) snap.modalFields[el.name] = el.value;
+      if ("value" in el && el.type !== "password") snap.modalFields[el.name] = el.value;
     });
 
     const active = document.activeElement;
@@ -338,6 +388,7 @@
     else if (action === "compact-session") dispatchUiEvent({ type: "compact_session", focus: null }, true);
     else if (action === "open-modal") dispatchUiEvent({ type: "open_modal", modal: btn.dataset.modal }, true);
     else if (action === "close-modal") dispatchUiEvent({ type: "close_modal" }, true);
+    else if (action === "disconnect-rendezvous") dispatchUiEvent({ type: "disconnect_rendezvous" }, true);
     else if (action === "palette-select") dispatchUiEvent({ type: "palette_select", index: Number(btn.dataset.index) });
     else if (action === "slash-select") dispatchUiEvent({ type: "slash_select", index: Number(btn.dataset.index) });
     else if (action === "dismiss-banner") dispatchUiEvent({ type: "dismiss_banner" }, true);
@@ -464,6 +515,29 @@
           title: titleInput && titleInput.value.trim() ? titleInput.value.trim() : null,
           project: projInput && projInput.value.trim() ? projInput.value.trim() : null,
         });
+      }
+    } else if (action === "pair-rendezvous") {
+      const uriInput = form.querySelector('input[name="pairing_uri"]');
+      const urlInput = form.querySelector('input[name="rendezvous_url"]');
+      const swInput = form.querySelector('input[name="swarm_id"]');
+      const peerInput = form.querySelector('input[name="target_peer_id"]');
+      const keyInput = form.querySelector('input[name="swarm_key_hex"]');
+      if (wasm && typeof wasm.configure_rendezvous_pairing === "function") {
+        const payload = {
+          pairing_uri: uriInput && uriInput.value.trim() ? uriInput.value.trim() : null,
+          rendezvous_url: urlInput && urlInput.value.trim() ? urlInput.value.trim() : null,
+          swarm_id: swInput && swInput.value.trim() ? swInput.value.trim() : null,
+          target_peer_id: peerInput && peerInput.value.trim() ? peerInput.value.trim() : null,
+          swarm_key_hex: keyInput && keyInput.value.trim() ? keyInput.value.trim() : null,
+          now_ms: Date.now(),
+        };
+        if (uriInput) uriInput.value = "";
+        if (keyInput) keyInput.value = "";
+        const rc = callWithString(wasm.configure_rendezvous_pairing, JSON.stringify(payload));
+        if (rc === 0) {
+          pushFreshEntropyNonce();
+        }
+        render(false);
       }
     }
   });
