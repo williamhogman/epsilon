@@ -1,25 +1,42 @@
-//! Pure deterministic view model for the Rust/WASM WebUI (`[D45]`, `[D55]`, `PR-01`, `PR-05`).
+//! Pure deterministic view model for the Rust/WASM WebUI (`[D45]`, `[D55]`, `[D65]`, `PR-01`, `PR-05`).
 //!
-//! All session, tree, and swarm authority remains on `epsilon-daemon`. This state
-//! machine simply folds typed [`ServerFrame`]s and [`UiEvent`]s deterministically
+//! All session, tree, project, task, and swarm authority remains on `epsilon-daemon`.
+//! This state machine folds typed [`ServerFrame`]s and [`UiEvent`]s deterministically
 //! and emits [`RpcRequest`] frames via [`WebTransport`].
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use epsilon_proto::{
     AssistantPart, BashArgs, BoardMessage, CoreTool, DaemonEvent, EntryId, EntryKind,
-    EventEnvelope, EventScope, MemberState, ModelConfig, PromptMode, RpcId, RpcOutcome, RpcRequest,
-    RpcResponse, ServerFrame, SessionEntry, SessionId, SessionMeta, SessionState, StreamChannel,
-    SwarmId, SwarmMember, SwarmRoster, SystemNoticeKind, TaskId, ThinkingLevel, TokenUsage,
-    ToolCall, ToolResult, ViewImageArgs, WorkspaceMode,
+    EventEnvelope, EventScope, MemberState, ModelConfig, ProjectRecord, ProjectSlug, PromptMode,
+    RpcId, RpcOutcome, RpcRequest, RpcResponse, ServerFrame, SessionEntry, SessionId, SessionMeta,
+    SessionState, StreamChannel, SwarmId, SwarmMember, SwarmRoster, SystemNoticeKind, TaskId,
+    TaskInfo, TaskState, ThinkingLevel, TokenUsage, ToolCall, ToolResult, UserAgentRecord,
+    ViewImageArgs, WorkspaceMode,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::transport::{ConnectionStatus, ThemeMode, UiEvent, WebAction, WebTransport, WebView};
+use crate::commands::{
+    PaletteAction, build_palette_items, filter_slash_commands, parse_thinking_level,
+    parse_toggle_arg,
+};
+use crate::markdown::build_safe_image_data_uri;
+use crate::transport::{
+    ActiveModal, ConnectionStatus, InspectorTab, ThemeMode, UiEvent, WebAction, WebTransport,
+    WebView,
+};
 
 /// Default model identifier displayed before a session snapshot arrives (`[D37]`, `[D51]`).
 pub const DEFAULT_MODEL_NAME: &str = "gemini-4-neon";
+
+/// Sensible fallback models shown in the header dropdown when `models.list` is empty or offline.
+pub const FALLBACK_MODELS: &[&str] = &[
+    "gemini-4-neon",
+    "gemini-2.5-pro",
+    "gemini-2.5-flash",
+    "gemini-2.0-flash",
+];
 
 /// Capability badges derived from a [`ModelConfig`].
 pub fn model_badges(model: &ModelConfig) -> Vec<&'static str> {
@@ -51,6 +68,17 @@ pub const fn thinking_level_label(level: ThinkingLevel) -> &'static str {
         ThinkingLevel::Max => "max",
     }
 }
+
+/// All selectable [`ThinkingLevel`] variants in canonical order.
+pub const ALL_THINKING_LEVELS: [ThinkingLevel; 7] = [
+    ThinkingLevel::Off,
+    ThinkingLevel::Minimal,
+    ThinkingLevel::Low,
+    ThinkingLevel::Medium,
+    ThinkingLevel::High,
+    ThinkingLevel::XHigh,
+    ThinkingLevel::Max,
+];
 
 /// Extract deterministic, deduplicated `@mention` targets from a board message body.
 pub fn extract_mentions(body: &str) -> Vec<String> {
@@ -89,7 +117,7 @@ pub fn extract_mentions(body: &str) -> Vec<String> {
     out
 }
 
-/// Summary row shown in the Sessions tab.
+/// Summary row shown in the Sessions sidebar section.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WebSessionSummary {
     pub session_id: SessionId,
@@ -107,7 +135,7 @@ pub struct WebSessionSummary {
     pub agent_name: Option<String>,
 }
 
-/// Summary row shown in the Swarm selector.
+/// Summary row shown in the Swarm list / sidebar.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WebSwarmSummary {
     pub swarm_id: SwarmId,
@@ -115,6 +143,15 @@ pub struct WebSwarmSummary {
     pub title: String,
     #[serde(default)]
     pub member_count: usize,
+    #[serde(default)]
+    pub project: Option<ProjectSlug>,
+}
+
+/// Visible chip representing a Steer or Follow-up prompt queued while a turn is active.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueuedPromptChip {
+    pub text: String,
+    pub mode: PromptMode,
 }
 
 /// Collapsible thought block inside an assistant turn.
@@ -135,7 +172,7 @@ pub struct AssistantTurnView {
     pub finish_reason: Option<String>,
 }
 
-/// Collapsible `bash` execution block item.
+/// Collapsible `bash` execution block item with smart auto-collapse (`[D65]`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BashBlockView {
     pub call_id: String,
@@ -146,6 +183,7 @@ pub struct BashBlockView {
     pub stderr: String,
     pub output_summary: Option<String>,
     pub collapsed: bool,
+    pub user_toggled: bool,
     pub running: bool,
     pub exit_code: Option<i32>,
     pub is_error: bool,
@@ -183,15 +221,26 @@ impl BashBlockView {
             combined.lines().count()
         }
     }
+
+    /// True iff this bash execution finished cleanly with exit code 0 and no error.
+    pub fn is_successful_complete(&self) -> bool {
+        !self.running && !self.is_error && !self.skipped && self.exit_code == Some(0)
+    }
+
+    /// True iff this bash execution failed (`is_error` or non-zero exit code).
+    pub fn is_failed(&self) -> bool {
+        !self.running && (self.is_error || matches!(self.exit_code, Some(c) if c != 0))
+    }
 }
 
-/// Lightweight image marker for `view_image` tool calls.
+/// Image card for `view_image` tool calls with strictly validated inline raster preview.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageMarkerView {
     pub call_id: String,
     pub path: Option<String>,
     pub mime_type: String,
     pub byte_len: usize,
+    pub inline_data_uri: Option<String>,
     pub is_error: bool,
     pub skipped: bool,
     pub error_message: Option<String>,
@@ -271,6 +320,7 @@ pub struct SwarmTreeRow {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PendingRequest {
     SessionList,
+    SessionCreate,
     SessionOpen(SessionId),
     SessionTree(SessionId),
     SwitchBranch {
@@ -278,21 +328,36 @@ enum PendingRequest {
         target_id: EntryId,
     },
     SwarmList,
+    SwarmCreate,
     SwarmStatus(SwarmId),
     BoardTail(SwarmId),
+    ProjectList,
+    UserAgentStatus,
+    UserAgentInit,
+    ModelsList,
+    TaskList,
+    TaskKill(TaskId),
     Subscribe(EventScope),
     Prompt,
     Cancel,
     Compact,
     SetModel,
+    SetTools,
     BoardPost,
 }
 
-/// Pure, deterministic WebUI application state (`PR-01`, `PR-05`, `[D45]`, `[D55]`).
+/// Pure, deterministic WebUI application state (`PR-01`, `PR-05`, `[D45]`, `[D55]`, `[D65]`).
 #[derive(Debug, Clone)]
 pub struct WebUiState {
     pub active_view: WebView,
     pub theme: ThemeMode,
+    pub sidebar_open: bool,
+    pub inspector_open: bool,
+    pub inspector_tab: InspectorTab,
+    pub active_modal: ActiveModal,
+    pub palette_query: String,
+    pub palette_selected_index: usize,
+    pub slash_selected_index: usize,
     pub connection: ConnectionStatus,
     pub status_banner: Option<String>,
     pub active_session_id: Option<SessionId>,
@@ -303,18 +368,27 @@ pub struct WebUiState {
     pub transcript: Vec<WebTranscriptItem>,
     pub tree_entries: Vec<SessionEntry>,
     pub selected_tree_entry: Option<EntryId>,
+    pub user_agent: Option<UserAgentRecord>,
+    pub projects: Vec<ProjectRecord>,
+    pub available_models: Vec<String>,
     pub sessions: Vec<WebSessionSummary>,
     pub swarms: Vec<WebSwarmSummary>,
+    pub swarm_rosters: BTreeMap<SwarmId, SwarmRoster>,
+    pub collapsed_swarms: BTreeSet<SwarmId>,
     pub active_swarm_id: Option<SwarmId>,
     pub swarm_roster: Option<SwarmRoster>,
     pub selected_swarm_member: Option<String>,
     pub board_messages: Vec<BoardMessage>,
+    pub unread_mentions_by_swarm: BTreeMap<SwarmId, BTreeMap<String, usize>>,
+    pub tasks: Vec<TaskInfo>,
+    pub queued_prompts: Vec<QueuedPromptChip>,
     pub composer_text: String,
     pub composer_mode: PromptMode,
     pub board_author: String,
     last_seq_by_scope: BTreeMap<EventScope, u64>,
     next_rpc_id: u64,
     pending_requests: BTreeMap<RpcId, PendingRequest>,
+    pending_followups: Vec<WebAction>,
     rendered_entry_ids: BTreeSet<EntryId>,
 }
 
@@ -330,6 +404,13 @@ impl WebUiState {
         Self {
             active_view: WebView::Transcript,
             theme: ThemeMode::Dark,
+            sidebar_open: true,
+            inspector_open: true,
+            inspector_tab: InspectorTab::Board,
+            active_modal: ActiveModal::None,
+            palette_query: String::new(),
+            palette_selected_index: 0,
+            slash_selected_index: 0,
             connection: ConnectionStatus::Connecting,
             status_banner: None,
             active_session_id: None,
@@ -340,18 +421,27 @@ impl WebUiState {
             transcript: Vec::new(),
             tree_entries: Vec::new(),
             selected_tree_entry: None,
+            user_agent: None,
+            projects: Vec::new(),
+            available_models: FALLBACK_MODELS.iter().map(|s| (*s).to_owned()).collect(),
             sessions: Vec::new(),
             swarms: Vec::new(),
+            swarm_rosters: BTreeMap::new(),
+            collapsed_swarms: BTreeSet::new(),
             active_swarm_id: None,
             swarm_roster: None,
             selected_swarm_member: None,
             board_messages: Vec::new(),
+            unread_mentions_by_swarm: BTreeMap::new(),
+            tasks: Vec::new(),
+            queued_prompts: Vec::new(),
             composer_text: String::new(),
             composer_mode: PromptMode::Normal,
             board_author: "owner".to_owned(),
             last_seq_by_scope: BTreeMap::new(),
             next_rpc_id: 1,
             pending_requests: BTreeMap::new(),
+            pending_followups: Vec::new(),
             rendered_entry_ids: BTreeSet::new(),
         }
     }
@@ -366,15 +456,77 @@ impl WebUiState {
         self.session_meta.as_ref().and_then(|m| m.head_id.as_ref())
     }
 
+    /// True while the active session is executing a turn or running a tool.
+    pub fn is_session_busy(&self) -> bool {
+        matches!(
+            self.session_state,
+            SessionState::Streaming
+                | SessionState::RunningTool
+                | SessionState::Compacting
+                | SessionState::Waiting
+        )
+    }
+
+    /// Deterministic model selector choices: active model + fetched models + defaults.
+    pub fn model_selector_options(&self) -> Vec<String> {
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        if !self.model_config.model.is_empty() && seen.insert(self.model_config.model.clone()) {
+            out.push(self.model_config.model.clone());
+        }
+        for m in &self.available_models {
+            if !m.is_empty() && seen.insert(m.clone()) {
+                out.push(m.clone());
+            }
+        }
+        for m in FALLBACK_MODELS {
+            if seen.insert((*m).to_owned()) {
+                out.push((*m).to_owned());
+            }
+        }
+        out
+    }
+
+    /// Total unread board mentions for a swarm across all members.
+    pub fn swarm_unread_mentions(&self, swarm_id: &SwarmId) -> usize {
+        self.unread_mentions_by_swarm
+            .get(swarm_id)
+            .map(|m| m.values().sum())
+            .unwrap_or(0)
+    }
+
+    /// Unread board mentions targeting a specific worker in a swarm.
+    pub fn worker_unread_mentions(&self, swarm_id: &SwarmId, member: &str) -> usize {
+        self.unread_mentions_by_swarm
+            .get(swarm_id)
+            .and_then(|m| m.get(member))
+            .copied()
+            .unwrap_or(0)
+    }
+
     /// Render the complete, XSS-safe declarative HTML view of the current state.
     pub fn render_app_html(&self) -> String {
         crate::html::render_app_html(self)
     }
 
-    /// Enqueue initial bootstrap RPC calls (`session.list`, `swarm.list`).
+    /// Flush any follow-up actions queued while processing server responses
+    /// (such as subscribing to newly created sessions/swarms or initialized User Agent).
+    pub fn flush_followups<T: WebTransport>(&mut self, transport: &mut T) {
+        let actions = std::mem::take(&mut self.pending_followups);
+        for action in actions {
+            let _ = self.dispatch_action(action, transport);
+        }
+    }
+
+    /// Enqueue initial bootstrap RPC calls (`session.list`, `swarm.list`,
+    /// `project.list`, `user_agent.status`, `models.list`, `task.list`).
     pub fn bootstrap<T: WebTransport>(&mut self, transport: &mut T) {
         let _ = self.dispatch_action(WebAction::ListSessions, transport);
         let _ = self.dispatch_action(WebAction::ListSwarms, transport);
+        let _ = self.dispatch_action(WebAction::ListProjects, transport);
+        let _ = self.dispatch_action(WebAction::UserAgentStatus, transport);
+        let _ = self.dispatch_action(WebAction::ListModels, transport);
+        let _ = self.dispatch_action(WebAction::ListTasks { session_id: None }, transport);
     }
 
     /// Handle one UI/host event, mutating state and emitting any required RPC requests.
@@ -384,13 +536,18 @@ impl WebUiState {
                 self.active_view = view;
                 match view {
                     WebView::Tree => {
+                        self.inspector_open = true;
+                        self.inspector_tab = InspectorTab::Tree;
                         if let Some(session_id) = self.active_session_id.clone() {
                             let _ =
                                 self.dispatch_action(WebAction::OpenTree { session_id }, transport);
                         }
                     }
                     WebView::Swarm => {
+                        self.inspector_open = true;
+                        self.inspector_tab = InspectorTab::Board;
                         if let Some(swarm_id) = self.active_swarm_id.clone() {
+                            self.unread_mentions_by_swarm.remove(&swarm_id);
                             let _ =
                                 self.dispatch_action(WebAction::OpenSwarm { swarm_id }, transport);
                         } else {
@@ -398,6 +555,7 @@ impl WebUiState {
                         }
                     }
                     WebView::Sessions => {
+                        self.sidebar_open = true;
                         let _ = self.dispatch_action(WebAction::ListSessions, transport);
                     }
                     WebView::Transcript => {}
@@ -409,8 +567,291 @@ impl WebUiState {
                     ThemeMode::Light => ThemeMode::Dark,
                 };
             }
+            UiEvent::SetTheme { theme } => {
+                self.theme = theme;
+            }
+            UiEvent::ToggleSidebar => {
+                self.sidebar_open = !self.sidebar_open;
+            }
+            UiEvent::SetSidebarOpen { open } => {
+                self.sidebar_open = open;
+            }
+            UiEvent::ToggleInspector => {
+                self.inspector_open = !self.inspector_open;
+                if self.inspector_open {
+                    self.refresh_active_inspector_tab(transport);
+                } else if matches!(self.active_view, WebView::Tree | WebView::Swarm) {
+                    self.active_view = WebView::Transcript;
+                }
+            }
+            UiEvent::SetInspectorOpen { open } => {
+                self.inspector_open = open;
+                if !self.inspector_open
+                    && matches!(self.active_view, WebView::Tree | WebView::Swarm)
+                {
+                    self.active_view = WebView::Transcript;
+                }
+            }
+            UiEvent::SwitchInspectorTab { tab } => {
+                self.inspector_open = true;
+                self.inspector_tab = tab;
+                if tab == InspectorTab::Board
+                    && let Some(sw) = self.active_swarm_id.clone()
+                {
+                    self.unread_mentions_by_swarm.remove(&sw);
+                }
+                self.refresh_active_inspector_tab(transport);
+            }
+            UiEvent::ToggleSwarmGroup { swarm_id } => {
+                let sw = SwarmId::from(swarm_id);
+                if !self.collapsed_swarms.remove(&sw) {
+                    self.collapsed_swarms.insert(sw);
+                }
+            }
+            UiEvent::OpenUserAgent => {
+                if let Some(ua) = self.user_agent.clone() {
+                    self.active_view = WebView::Transcript;
+                    let _ = self.dispatch_action(
+                        WebAction::OpenSession {
+                            session_id: ua.session_id,
+                        },
+                        transport,
+                    );
+                } else {
+                    let _ = self.dispatch_action(
+                        WebAction::UserAgentInit {
+                            server_id: "local".to_owned(),
+                            model: Some(self.model_config.clone()),
+                        },
+                        transport,
+                    );
+                }
+            }
+            UiEvent::RefreshProjects => {
+                let _ = self.dispatch_action(WebAction::ListProjects, transport);
+            }
+            UiEvent::RefreshTasks => {
+                let _ = self.dispatch_action(WebAction::ListTasks { session_id: None }, transport);
+            }
+            UiEvent::KillTask { task_id } => {
+                let _ = self.dispatch_action(
+                    WebAction::KillTask {
+                        task_id: TaskId::from(task_id),
+                    },
+                    transport,
+                );
+            }
+            UiEvent::SetModelName { model } => {
+                let trimmed = model.trim();
+                if trimmed.is_empty() {
+                    return;
+                }
+                let mut next = self.model_config.clone();
+                next.model = trimmed.to_owned();
+                self.model_config = next.clone();
+                if let Some(session_id) = self.active_session_id.clone() {
+                    let _ = self.dispatch_action(
+                        WebAction::SetModel {
+                            session_id,
+                            model: next,
+                        },
+                        transport,
+                    );
+                }
+            }
+            UiEvent::SetThinkingLevel { level } => {
+                let mut next = self.model_config.clone();
+                next.thinking_level = level;
+                self.model_config = next.clone();
+                if let Some(session_id) = self.active_session_id.clone() {
+                    let _ = self.dispatch_action(
+                        WebAction::SetModel {
+                            session_id,
+                            model: next,
+                        },
+                        transport,
+                    );
+                }
+            }
+            UiEvent::ToggleToolFlag { tool } => {
+                let mut google_search = None;
+                let mut url_context = None;
+                let mut code_execution = None;
+                let mut persistent_mode = None;
+                match tool.as_str() {
+                    "search" => {
+                        let v = !self.model_config.google_search;
+                        self.model_config.google_search = v;
+                        google_search = Some(v);
+                    }
+                    "url" => {
+                        let v = !self.model_config.url_context;
+                        self.model_config.url_context = v;
+                        url_context = Some(v);
+                    }
+                    "code" => {
+                        let v = !self.model_config.code_execution;
+                        self.model_config.code_execution = v;
+                        code_execution = Some(v);
+                    }
+                    "persistent" => {
+                        let v = !self.model_config.persistent_mode;
+                        self.model_config.persistent_mode = v;
+                        persistent_mode = Some(v);
+                    }
+                    _ => return,
+                }
+                if let Some(session_id) = self.active_session_id.clone() {
+                    let _ = self.dispatch_action(
+                        WebAction::SetTools {
+                            session_id,
+                            google_search,
+                            url_context,
+                            code_execution,
+                            persistent_mode,
+                        },
+                        transport,
+                    );
+                }
+            }
+            UiEvent::CompactSession { focus } => {
+                if let Some(session_id) = self.active_session_id.clone() {
+                    let _ = self.dispatch_action(
+                        WebAction::CompactSession { session_id, focus },
+                        transport,
+                    );
+                } else {
+                    self.status_banner = Some("No active session selected.".to_owned());
+                }
+            }
+            UiEvent::OpenModal { modal } => {
+                self.active_modal = modal;
+                if modal == ActiveModal::CommandPalette {
+                    self.palette_query.clear();
+                    self.palette_selected_index = 0;
+                }
+            }
+            UiEvent::CloseModal => {
+                self.active_modal = ActiveModal::None;
+                self.palette_query.clear();
+                self.palette_selected_index = 0;
+            }
+            UiEvent::CreateSession {
+                workspace_path,
+                title,
+            } => {
+                let ws = workspace_path.trim();
+                if ws.is_empty() {
+                    self.status_banner = Some("Workspace path is required.".to_owned());
+                    return;
+                }
+                self.active_modal = ActiveModal::None;
+                let clean_title = title.and_then(|t| {
+                    let tr = t.trim();
+                    if tr.is_empty() {
+                        None
+                    } else {
+                        Some(tr.to_owned())
+                    }
+                });
+                let _ = self.dispatch_action(
+                    WebAction::CreateSession {
+                        workspace_path: ws.to_owned(),
+                        title: clean_title,
+                    },
+                    transport,
+                );
+            }
+            UiEvent::CreateSwarm {
+                title,
+                base_repo_path,
+                swarm_id,
+                project,
+            } => {
+                let clean_title = title.trim();
+                let clean_repo = base_repo_path.trim();
+                if clean_title.is_empty() || clean_repo.is_empty() {
+                    self.status_banner =
+                        Some("Swarm title and repository path are required.".to_owned());
+                    return;
+                }
+                self.active_modal = ActiveModal::None;
+                let clean_id = swarm_id.and_then(|s| {
+                    let t = s.trim();
+                    if t.is_empty() {
+                        None
+                    } else {
+                        Some(SwarmId::from(t))
+                    }
+                });
+                let clean_proj = project.and_then(|p| {
+                    let t = p.trim();
+                    if t.is_empty() {
+                        None
+                    } else {
+                        Some(ProjectSlug::from(t))
+                    }
+                });
+                let _ = self.dispatch_action(
+                    WebAction::CreateSwarm {
+                        title: clean_title.to_owned(),
+                        base_repo_path: clean_repo.to_owned(),
+                        swarm_id: clean_id,
+                        project: clean_proj,
+                    },
+                    transport,
+                );
+            }
+            UiEvent::UpdatePaletteQuery { query } => {
+                self.palette_query = query;
+                self.palette_selected_index = 0;
+            }
+            UiEvent::PaletteMove { delta } => {
+                let count = build_palette_items(self, &self.palette_query).len();
+                if count > 0 {
+                    let cur = self.palette_selected_index.min(count - 1) as isize;
+                    let next = (cur + delta as isize).rem_euclid(count as isize) as usize;
+                    self.palette_selected_index = next;
+                }
+            }
+            UiEvent::PaletteSelect { index } => {
+                let items = build_palette_items(self, &self.palette_query);
+                let idx = index.unwrap_or(self.palette_selected_index);
+                if let Some(item) = items.get(idx).cloned() {
+                    self.active_modal = ActiveModal::None;
+                    self.palette_query.clear();
+                    self.palette_selected_index = 0;
+                    self.execute_palette_action(item.action, transport);
+                }
+            }
+            UiEvent::SlashMove { delta } => {
+                let count = filter_slash_commands(&self.composer_text).len();
+                if count > 0 {
+                    let cur = self.slash_selected_index.min(count - 1) as isize;
+                    let next = (cur + delta as isize).rem_euclid(count as isize) as usize;
+                    self.slash_selected_index = next;
+                }
+            }
+            UiEvent::SlashSelect { index } => {
+                let matches = filter_slash_commands(&self.composer_text);
+                let idx = index.unwrap_or(self.slash_selected_index);
+                if let Some(spec) = matches.get(idx) {
+                    if spec.takes_arg {
+                        self.composer_text = format!("{} ", spec.name);
+                        self.slash_selected_index = 0;
+                    } else {
+                        self.composer_text.clear();
+                        self.slash_selected_index = 0;
+                        self.execute_slash_command(spec.name, transport);
+                    }
+                }
+            }
+            UiEvent::DismissBanner => {
+                self.status_banner = None;
+            }
             UiEvent::UpdateComposer { text } => {
                 self.composer_text = text;
+                self.slash_selected_index = 0;
             }
             UiEvent::SetPromptMode { mode } => {
                 self.composer_mode = mode;
@@ -420,14 +861,35 @@ impl WebUiState {
                 if trimmed.is_empty() {
                     return;
                 }
-                if let Some(session_id) = self.active_session_id.clone() {
+                if trimmed.starts_with('/') {
                     self.composer_text.clear();
+                    self.slash_selected_index = 0;
+                    self.execute_slash_command(trimmed, transport);
+                    return;
+                }
+                if let Some(session_id) = self.active_session_id.clone() {
+                    let effective_mode = if self.is_session_busy() && mode == PromptMode::Normal {
+                        match self.composer_mode {
+                            PromptMode::Steer => PromptMode::Steer,
+                            PromptMode::FollowUp | PromptMode::Normal => PromptMode::FollowUp,
+                        }
+                    } else {
+                        mode
+                    };
+                    if self.is_session_busy() {
+                        self.queued_prompts.push(QueuedPromptChip {
+                            text: trimmed.to_owned(),
+                            mode: effective_mode,
+                        });
+                    }
+                    self.composer_text.clear();
+                    self.slash_selected_index = 0;
                     self.status_banner = None;
                     let _ = self.dispatch_action(
                         WebAction::SendPrompt {
                             session_id,
                             text: trimmed.to_owned(),
-                            mode,
+                            mode: effective_mode,
                         },
                         transport,
                     );
@@ -437,6 +899,7 @@ impl WebUiState {
             }
             UiEvent::CancelTurn => {
                 if let Some(session_id) = self.active_session_id.clone() {
+                    self.queued_prompts.clear();
                     let _ = self.dispatch_action(WebAction::CancelTurn { session_id }, transport);
                 }
             }
@@ -445,6 +908,7 @@ impl WebUiState {
                     if let WebTranscriptItem::BashBlock(block) = item
                         && block.call_id == call_id
                     {
+                        block.user_toggled = true;
                         block.collapsed = !block.collapsed;
                     }
                 }
@@ -484,6 +948,7 @@ impl WebUiState {
             UiEvent::OpenSession { session_id } => {
                 let sid = SessionId::from(session_id);
                 self.active_view = WebView::Transcript;
+                self.queued_prompts.clear();
                 let _ = self.dispatch_action(WebAction::OpenSession { session_id: sid }, transport);
             }
             UiEvent::RefreshSessions => {
@@ -492,6 +957,9 @@ impl WebUiState {
             UiEvent::OpenSwarm { swarm_id } => {
                 let sw = SwarmId::from(swarm_id);
                 self.active_view = WebView::Swarm;
+                self.inspector_open = true;
+                self.inspector_tab = InspectorTab::Board;
+                self.unread_mentions_by_swarm.remove(&sw);
                 let _ = self.dispatch_action(WebAction::OpenSwarm { swarm_id: sw }, transport);
             }
             UiEvent::RefreshSwarm => {
@@ -504,15 +972,41 @@ impl WebUiState {
             UiEvent::SelectSwarmMember { name } => {
                 self.selected_swarm_member = Some(name);
             }
-            UiEvent::JumpToWorker { name } => {
-                let target_session = self
-                    .swarm_roster
-                    .as_ref()
-                    .and_then(|r| r.members.get(&name))
-                    .map(|m| m.session_id.clone());
-                if let Some(session_id) = target_session {
+            UiEvent::JumpToWorker { name, swarm_id } => {
+                let target_session = if let Some(sw_raw) = swarm_id {
+                    let sw = SwarmId::from(sw_raw);
+                    self.swarm_rosters
+                        .get(&sw)
+                        .or_else(|| self.swarm_roster.as_ref().filter(|r| r.swarm_id == sw))
+                        .and_then(|r| r.members.get(&name))
+                        .map(|m| (Some(sw), m.session_id.clone()))
+                } else {
+                    self.swarm_roster
+                        .as_ref()
+                        .and_then(|r| r.members.get(&name))
+                        .map(|m| (self.active_swarm_id.clone(), m.session_id.clone()))
+                        .or_else(|| {
+                            self.swarm_rosters.iter().find_map(|(sw_id, roster)| {
+                                roster
+                                    .members
+                                    .get(&name)
+                                    .map(|m| (Some(sw_id.clone()), m.session_id.clone()))
+                            })
+                        })
+                };
+                if let Some((sw_opt, session_id)) = target_session {
+                    if let Some(sw) = sw_opt {
+                        if let Some(map) = self.unread_mentions_by_swarm.get_mut(&sw) {
+                            map.remove(&name);
+                        }
+                        if self.active_swarm_id.as_ref() != Some(&sw) {
+                            let _ = self
+                                .dispatch_action(WebAction::OpenSwarm { swarm_id: sw }, transport);
+                        }
+                    }
                     self.selected_swarm_member = Some(name);
                     self.active_view = WebView::Transcript;
+                    self.queued_prompts.clear();
                     let _ = self.dispatch_action(WebAction::OpenSession { session_id }, transport);
                 } else {
                     self.status_banner =
@@ -530,6 +1024,7 @@ impl WebUiState {
                     } else {
                         from.trim().to_owned()
                     };
+                    self.board_author = sender.clone();
                     let to = extract_mentions(trimmed);
                     let _ = self.dispatch_action(
                         WebAction::PostBoard {
@@ -595,6 +1090,20 @@ impl WebUiState {
             WebAction::ListSessions => {
                 let req =
                     self.alloc_request("session.list", json!({}), PendingRequest::SessionList);
+                transport.enqueue_request(req)?;
+            }
+            WebAction::CreateSession {
+                workspace_path,
+                title,
+            } => {
+                let mut params = json!({ "workspace_path": workspace_path });
+                if let Some(t) = title
+                    && let Some(obj) = params.as_object_mut()
+                {
+                    obj.insert("title".to_owned(), Value::String(t));
+                }
+                let req =
+                    self.alloc_request("session.create", params, PendingRequest::SessionCreate);
                 transport.enqueue_request(req)?;
             }
             WebAction::OpenSession { session_id } => {
@@ -663,8 +1172,82 @@ impl WebUiState {
                 );
                 transport.enqueue_request(req)?;
             }
+            WebAction::SetTools {
+                session_id,
+                google_search,
+                url_context,
+                code_execution,
+                persistent_mode,
+            } => {
+                let mut params = json!({ "session_id": session_id });
+                if let Some(obj) = params.as_object_mut() {
+                    if let Some(v) = google_search {
+                        obj.insert("google_search".to_owned(), Value::Bool(v));
+                    }
+                    if let Some(v) = url_context {
+                        obj.insert("url_context".to_owned(), Value::Bool(v));
+                    }
+                    if let Some(v) = code_execution {
+                        obj.insert("code_execution".to_owned(), Value::Bool(v));
+                    }
+                    if let Some(v) = persistent_mode {
+                        obj.insert("persistent_mode".to_owned(), Value::Bool(v));
+                    }
+                }
+                let req = self.alloc_request("session.set_tools", params, PendingRequest::SetTools);
+                transport.enqueue_request(req)?;
+            }
+            WebAction::ListModels => {
+                let req = self.alloc_request("models.list", json!({}), PendingRequest::ModelsList);
+                transport.enqueue_request(req)?;
+            }
+            WebAction::ListProjects => {
+                let req =
+                    self.alloc_request("project.list", json!({}), PendingRequest::ProjectList);
+                transport.enqueue_request(req)?;
+            }
+            WebAction::UserAgentStatus => {
+                let req = self.alloc_request(
+                    "user_agent.status",
+                    json!({}),
+                    PendingRequest::UserAgentStatus,
+                );
+                transport.enqueue_request(req)?;
+            }
+            WebAction::UserAgentInit { server_id, model } => {
+                let mut params = json!({ "server_id": server_id });
+                if let Some(m) = model
+                    && let Some(obj) = params.as_object_mut()
+                {
+                    obj.insert("model".to_owned(), json!(m));
+                }
+                let req =
+                    self.alloc_request("user_agent.init", params, PendingRequest::UserAgentInit);
+                transport.enqueue_request(req)?;
+            }
             WebAction::ListSwarms => {
                 let req = self.alloc_request("swarm.list", json!({}), PendingRequest::SwarmList);
+                transport.enqueue_request(req)?;
+            }
+            WebAction::CreateSwarm {
+                title,
+                base_repo_path,
+                swarm_id,
+                project,
+            } => {
+                let mut params = json!({
+                    "title": title,
+                    "base_repo_path": base_repo_path,
+                });
+                if let Some(obj) = params.as_object_mut() {
+                    if let Some(sw) = swarm_id {
+                        obj.insert("swarm_id".to_owned(), json!(sw));
+                    }
+                    if let Some(proj) = project {
+                        obj.insert("project".to_owned(), json!(proj));
+                    }
+                }
+                let req = self.alloc_request("swarm.create", params, PendingRequest::SwarmCreate);
                 transport.enqueue_request(req)?;
             }
             WebAction::OpenSwarm { swarm_id } => {
@@ -712,6 +1295,22 @@ impl WebUiState {
                 let req = self.alloc_request("board.post", params, PendingRequest::BoardPost);
                 transport.enqueue_request(req)?;
             }
+            WebAction::ListTasks { session_id } => {
+                let params = match session_id {
+                    Some(sid) => json!({ "session_id": sid }),
+                    None => json!({}),
+                };
+                let req = self.alloc_request("task.list", params, PendingRequest::TaskList);
+                transport.enqueue_request(req)?;
+            }
+            WebAction::KillTask { task_id } => {
+                let req = self.alloc_request(
+                    "task.kill",
+                    json!({ "task_id": task_id }),
+                    PendingRequest::TaskKill(task_id),
+                );
+                transport.enqueue_request(req)?;
+            }
             WebAction::Subscribe { scope, after_seq } => {
                 let req = self.alloc_request(
                     "events.subscribe",
@@ -740,26 +1339,26 @@ impl WebUiState {
         }
     }
 
-    /// Apply a decoded [`ServerFrame`] (either RPC response or sequenced event).
-    /// Returns `true` if state was updated (or `false` if a duplicate event was ignored).
+    /// Apply a decoded [`ServerFrame`] (either an `RpcResponse` or a sequenced
+    /// `EventEnvelope`). Returns `true` when the frame was processed and `false`
+    /// when a duplicate or out-of-order event sequence was safely ignored (`PR-05`).
     pub fn apply_server_frame(&mut self, frame: ServerFrame) -> bool {
         match frame {
             ServerFrame::Response(resp) => {
                 self.apply_rpc_response(resp);
                 true
             }
-            ServerFrame::Event(env) => self.apply_event(*env),
+            ServerFrame::Event(env) => self.apply_event_envelope(*env),
         }
     }
 
-    /// Apply a sequenced [`EventEnvelope`] with strict `PR-05` deduplication.
-    pub fn apply_event(&mut self, env: EventEnvelope) -> bool {
-        let last = self.after_seq(&env.scope);
-        let is_snapshot = matches!(env.event, DaemonEvent::SnapshotCatchUp { .. });
-        if !is_snapshot && env.seq > 0 && env.seq <= last {
-            return false;
-        }
-        if env.seq > last {
+    /// Apply one sequenced [`EventEnvelope`], deduplicating strictly by `(scope, seq)` (`PR-05`).
+    pub fn apply_event_envelope(&mut self, env: EventEnvelope) -> bool {
+        if env.seq > 0 {
+            let last = self.after_seq(&env.scope);
+            if env.seq <= last {
+                return false;
+            }
             self.last_seq_by_scope.insert(env.scope.clone(), env.seq);
         }
 
@@ -767,21 +1366,20 @@ impl WebUiState {
             DaemonEvent::TurnStarted { session_id, .. } => {
                 if self.is_active_session(&session_id) {
                     self.session_state = SessionState::Streaming;
-                    self.ensure_streaming_turn();
+                    let _ = self.ensure_streaming_turn();
                 }
             }
             DaemonEvent::ThoughtDelta { session_id, delta } => {
                 if self.is_active_session(&session_id) {
                     self.session_state = SessionState::Streaming;
                     let turn = self.ensure_streaming_turn();
-                    match &mut turn.thought {
-                        Some(thought) => thought.text.push_str(&delta),
-                        None => {
-                            turn.thought = Some(ThoughtBlockState {
-                                text: delta,
-                                collapsed: false,
-                            });
-                        }
+                    if let Some(thought) = &mut turn.thought {
+                        thought.text.push_str(&delta);
+                    } else {
+                        turn.thought = Some(ThoughtBlockState {
+                            text: delta,
+                            collapsed: false,
+                        });
                     }
                 }
             }
@@ -799,6 +1397,7 @@ impl WebUiState {
             } => {
                 if self.is_active_session(&session_id) {
                     self.session_state = SessionState::Idle;
+                    self.queued_prompts.clear();
                     if self.rendered_entry_ids.insert(entry_id.clone()) {
                         if let Some(u) = usage {
                             self.total_usage = self.total_usage.saturating_add(u);
@@ -823,11 +1422,13 @@ impl WebUiState {
             } => {
                 if self.is_active_session(&session_id) {
                     self.session_state = SessionState::Idle;
+                    self.queued_prompts.clear();
                     if let Some(WebTranscriptItem::AssistantTurn(turn)) = self.transcript.last_mut()
                         && turn.streaming
                     {
                         turn.streaming = false;
                     }
+                    self.auto_collapse_previous_successful_bash_blocks();
                     self.status_banner = Some(message.clone());
                     self.transcript
                         .push(WebTranscriptItem::TurnError { message });
@@ -856,6 +1457,7 @@ impl WebUiState {
                             StreamChannel::Stderr => block.stderr.push_str(&chunk),
                         }
                     } else {
+                        self.auto_collapse_previous_successful_bash_blocks();
                         let mut block = BashBlockView {
                             call_id,
                             task_id,
@@ -865,6 +1467,7 @@ impl WebUiState {
                             stderr: String::new(),
                             output_summary: None,
                             collapsed: false,
+                            user_toggled: false,
                             running: true,
                             exit_code: None,
                             is_error: false,
@@ -887,6 +1490,9 @@ impl WebUiState {
             DaemonEvent::SessionStateChanged { session_id, state } => {
                 if self.is_active_session(&session_id) {
                     self.session_state = state;
+                    if state == SessionState::Idle {
+                        self.queued_prompts.clear();
+                    }
                 }
                 for summary in &mut self.sessions {
                     if summary.session_id == session_id {
@@ -916,6 +1522,25 @@ impl WebUiState {
                 if self.active_swarm_id.is_none() {
                     self.active_swarm_id = Some(message.swarm_id.clone());
                 }
+                let is_viewing_board = self.inspector_open
+                    && self.inspector_tab == InspectorTab::Board
+                    && self.active_swarm_id.as_ref() == Some(&message.swarm_id);
+                if !is_viewing_board {
+                    let targets = if message.mentions.is_empty() {
+                        extract_mentions(&message.body)
+                    } else {
+                        message.mentions.clone()
+                    };
+                    if !targets.is_empty() {
+                        let entry = self
+                            .unread_mentions_by_swarm
+                            .entry(message.swarm_id.clone())
+                            .or_default();
+                        for target in targets {
+                            *entry.entry(target).or_insert(0) += 1;
+                        }
+                    }
+                }
                 if self.active_swarm_id.as_ref() == Some(&message.swarm_id) {
                     self.insert_board_message(message);
                 }
@@ -927,6 +1552,11 @@ impl WebUiState {
             } => {
                 if let Some(roster) = &mut self.swarm_roster
                     && roster.swarm_id == swarm_id
+                    && let Some(m) = roster.members.get_mut(&member)
+                {
+                    m.state = state;
+                }
+                if let Some(roster) = self.swarm_rosters.get_mut(&swarm_id)
                     && let Some(m) = roster.members.get_mut(&member)
                 {
                     m.state = state;
@@ -952,7 +1582,14 @@ impl WebUiState {
                     EventScope::Global => {}
                 }
             }
-            DaemonEvent::TaskExited { .. } | DaemonEvent::ScheduleFired { .. } => {}
+            DaemonEvent::TaskExited { task } => {
+                if let Some(existing) = self.tasks.iter_mut().find(|t| t.id == task.id) {
+                    *existing = task;
+                } else {
+                    self.tasks.push(task);
+                }
+            }
+            DaemonEvent::ScheduleFired { .. } => {}
         }
         true
     }
@@ -1002,13 +1639,18 @@ impl WebUiState {
         rows
     }
 
-    /// Build deterministic hierarchical parent-child Swarm worker rows preferring
-    /// `SwarmMember.parent` and falling back to `SwarmMember.spawned_by` (`[D45]`, ADR 0014).
-    /// Guards against missing parents and cycles.
+    /// Build deterministic hierarchical parent-child Swarm worker rows for the
+    /// active swarm roster preferring `SwarmMember.parent` and falling back to
+    /// `SwarmMember.spawned_by` (`[D45]`, ADR 0014). Guards against missing parents and cycles.
     pub fn build_swarm_tree_rows(&self) -> Vec<SwarmTreeRow> {
         let Some(roster) = &self.swarm_roster else {
             return Vec::new();
         };
+        self.build_swarm_tree_rows_for(roster)
+    }
+
+    /// Build deterministic hierarchical parent-child Swarm worker rows for any [`SwarmRoster`].
+    pub fn build_swarm_tree_rows_for(&self, roster: &SwarmRoster) -> Vec<SwarmTreeRow> {
         if roster.members.is_empty() {
             return Vec::new();
         }
@@ -1087,6 +1729,15 @@ impl WebUiState {
             self.selected_swarm_member = None;
         }
         self.active_swarm_id = Some(sw.clone());
+        self.swarm_rosters.insert(sw.clone(), roster.clone());
+        if !self.swarms.iter().any(|s| s.swarm_id == sw) {
+            self.swarms.push(WebSwarmSummary {
+                swarm_id: sw.clone(),
+                title: roster.title.clone(),
+                member_count: roster.members.len(),
+                project: roster.project.clone(),
+            });
+        }
         self.swarm_roster = Some(roster);
         self.board_messages.clear();
         for msg in board {
@@ -1099,6 +1750,226 @@ impl WebUiState {
     }
 
     // ---- Internal helpers ----
+
+    fn refresh_active_inspector_tab<T: WebTransport>(&mut self, transport: &mut T) {
+        match self.inspector_tab {
+            InspectorTab::Board => {
+                if let Some(swarm_id) = self.active_swarm_id.clone() {
+                    let _ = self.dispatch_action(WebAction::OpenSwarm { swarm_id }, transport);
+                } else {
+                    let _ = self.dispatch_action(WebAction::ListSwarms, transport);
+                }
+            }
+            InspectorTab::Tree => {
+                if let Some(session_id) = self.active_session_id.clone() {
+                    let _ = self.dispatch_action(WebAction::OpenTree { session_id }, transport);
+                }
+            }
+            InspectorTab::Tasks => {
+                let _ = self.dispatch_action(WebAction::ListTasks { session_id: None }, transport);
+            }
+        }
+    }
+
+    fn execute_palette_action<T: WebTransport>(
+        &mut self,
+        action: PaletteAction,
+        transport: &mut T,
+    ) {
+        match action {
+            PaletteAction::OpenUserAgent => {
+                self.handle_ui_event(UiEvent::OpenUserAgent, transport);
+            }
+            PaletteAction::OpenSession(sid) => {
+                self.handle_ui_event(
+                    UiEvent::OpenSession {
+                        session_id: sid.as_str().to_owned(),
+                    },
+                    transport,
+                );
+            }
+            PaletteAction::OpenSwarm(sw) => {
+                self.handle_ui_event(
+                    UiEvent::OpenSwarm {
+                        swarm_id: sw.as_str().to_owned(),
+                    },
+                    transport,
+                );
+            }
+            PaletteAction::JumpToWorker { swarm_id, name } => {
+                self.handle_ui_event(
+                    UiEvent::JumpToWorker {
+                        name,
+                        swarm_id: Some(swarm_id.as_str().to_owned()),
+                    },
+                    transport,
+                );
+            }
+            PaletteAction::ToggleTheme => {
+                self.handle_ui_event(UiEvent::ToggleTheme, transport);
+            }
+            PaletteAction::CompactSession => {
+                self.handle_ui_event(UiEvent::CompactSession { focus: None }, transport);
+            }
+            PaletteAction::OpenInspector(tab) => {
+                self.handle_ui_event(UiEvent::SwitchInspectorTab { tab }, transport);
+            }
+            PaletteAction::OpenModal(modal) => {
+                self.handle_ui_event(UiEvent::OpenModal { modal }, transport);
+            }
+        }
+    }
+
+    fn execute_slash_command<T: WebTransport>(&mut self, raw: &str, transport: &mut T) {
+        let trimmed = raw.trim();
+        let (cmd, rest) = match trimmed.find(char::is_whitespace) {
+            Some(idx) => (&trimmed[..idx], trimmed[idx..].trim()),
+            None => (trimmed, ""),
+        };
+        let cmd_lower = cmd.to_ascii_lowercase();
+        match cmd_lower.as_str() {
+            "/model" => {
+                if rest.is_empty() {
+                    self.status_banner = Some(format!(
+                        "Active model: {} ({}). Usage: /model <name>",
+                        self.model_config.model,
+                        thinking_level_label(self.model_config.thinking_level)
+                    ));
+                } else {
+                    self.handle_ui_event(
+                        UiEvent::SetModelName {
+                            model: rest.to_owned(),
+                        },
+                        transport,
+                    );
+                }
+            }
+            "/thinking" => {
+                if let Some(level) = parse_thinking_level(rest) {
+                    self.handle_ui_event(UiEvent::SetThinkingLevel { level }, transport);
+                } else {
+                    self.status_banner =
+                        Some("Usage: /thinking <off|minimal|low|medium|high|xhigh|max>".to_owned());
+                }
+            }
+            "/search" => {
+                self.apply_slash_tool_toggle(
+                    "search",
+                    rest,
+                    self.model_config.google_search,
+                    transport,
+                );
+            }
+            "/url-context" | "/url" => {
+                self.apply_slash_tool_toggle("url", rest, self.model_config.url_context, transport);
+            }
+            "/code-exec" | "/code" => {
+                self.apply_slash_tool_toggle(
+                    "code",
+                    rest,
+                    self.model_config.code_execution,
+                    transport,
+                );
+            }
+            "/persistent" => {
+                self.apply_slash_tool_toggle(
+                    "persistent",
+                    rest,
+                    self.model_config.persistent_mode,
+                    transport,
+                );
+            }
+            "/compact" => {
+                let focus = if rest.is_empty() {
+                    None
+                } else {
+                    Some(rest.to_owned())
+                };
+                self.handle_ui_event(UiEvent::CompactSession { focus }, transport);
+            }
+            "/tree" => {
+                self.handle_ui_event(
+                    UiEvent::SwitchInspectorTab {
+                        tab: InspectorTab::Tree,
+                    },
+                    transport,
+                );
+            }
+            "/user-agent" => {
+                self.handle_ui_event(UiEvent::OpenUserAgent, transport);
+            }
+            "/new-session" => {
+                if rest.is_empty() {
+                    self.handle_ui_event(
+                        UiEvent::OpenModal {
+                            modal: ActiveModal::NewSession,
+                        },
+                        transport,
+                    );
+                } else {
+                    self.handle_ui_event(
+                        UiEvent::CreateSession {
+                            workspace_path: rest.to_owned(),
+                            title: None,
+                        },
+                        transport,
+                    );
+                }
+            }
+            "/new-swarm" => {
+                self.handle_ui_event(
+                    UiEvent::OpenModal {
+                        modal: ActiveModal::NewSwarm,
+                    },
+                    transport,
+                );
+            }
+            _ => {
+                self.status_banner = Some(format!(
+                    "Unknown slash command '{cmd}'. Type / to see available commands."
+                ));
+            }
+        }
+    }
+
+    fn apply_slash_tool_toggle<T: WebTransport>(
+        &mut self,
+        tool: &str,
+        arg: &str,
+        current: bool,
+        transport: &mut T,
+    ) {
+        let Some(target) = parse_toggle_arg(arg, current) else {
+            self.status_banner = Some(format!("Usage: /{tool} [on|off]"));
+            return;
+        };
+        if target != current {
+            self.handle_ui_event(
+                UiEvent::ToggleToolFlag {
+                    tool: tool.to_owned(),
+                },
+                transport,
+            );
+        } else if let Some(session_id) = self.active_session_id.clone() {
+            let (google_search, url_context, code_execution, persistent_mode) = match tool {
+                "search" => (Some(target), None, None, None),
+                "url" => (None, Some(target), None, None),
+                "code" => (None, None, Some(target), None),
+                "persistent" => (None, None, None, Some(target)),
+                _ => return,
+            };
+            let _ = self.dispatch_action(
+                WebAction::SetTools {
+                    session_id,
+                    google_search,
+                    url_context,
+                    code_execution,
+                    persistent_mode,
+                },
+                transport,
+            );
+        }
+    }
 
     fn alloc_request(
         &mut self,
@@ -1116,12 +1987,19 @@ impl WebUiState {
         let pending = self.pending_requests.remove(&resp.id);
         match resp.outcome {
             RpcOutcome::Err(err) => {
-                self.status_banner = Some(format!("RPC error ({}): {}", err.code, err.message));
+                // `models.list` may fail offline or when no API key is configured; fall back
+                // silently to default models instead of showing an error banner on boot.
+                if !matches!(pending, Some(PendingRequest::ModelsList)) {
+                    self.status_banner = Some(format!("RPC error ({}): {}", err.code, err.message));
+                }
             }
             RpcOutcome::Ok(val) => {
-                self.status_banner = None;
+                if !matches!(pending, Some(PendingRequest::ModelsList)) {
+                    self.status_banner = None;
+                }
                 match pending {
                     Some(PendingRequest::SessionList) => self.apply_session_list_payload(&val),
+                    Some(PendingRequest::SessionCreate) => self.apply_session_create_payload(&val),
                     Some(PendingRequest::SessionOpen(sid)) => {
                         self.apply_session_open_payload(sid, &val);
                     }
@@ -1143,10 +2021,27 @@ impl WebUiState {
                         }
                     }
                     Some(PendingRequest::SwarmList) => self.apply_swarm_list_payload(&val),
+                    Some(PendingRequest::SwarmCreate) => self.apply_swarm_create_payload(&val),
                     Some(PendingRequest::SwarmStatus(sw)) => {
                         self.apply_swarm_status_payload(sw, &val);
                     }
                     Some(PendingRequest::BoardTail(sw)) => self.apply_board_tail_payload(sw, &val),
+                    Some(PendingRequest::ProjectList) => self.apply_project_list_payload(&val),
+                    Some(PendingRequest::UserAgentStatus) => {
+                        self.apply_user_agent_payload(&val, false);
+                    }
+                    Some(PendingRequest::UserAgentInit) => {
+                        self.apply_user_agent_payload(&val, true);
+                    }
+                    Some(PendingRequest::ModelsList) => self.apply_models_list_payload(&val),
+                    Some(PendingRequest::TaskList) => self.apply_task_list_payload(&val),
+                    Some(PendingRequest::TaskKill(tid)) => {
+                        for t in &mut self.tasks {
+                            if t.id == tid {
+                                t.state = TaskState::Killed;
+                            }
+                        }
+                    }
                     Some(PendingRequest::Subscribe(scope)) => {
                         if let Some(latest) = val.get("latest_seq").and_then(Value::as_u64) {
                             let current = self.after_seq(&scope);
@@ -1158,7 +2053,7 @@ impl WebUiState {
                             }
                         }
                     }
-                    Some(PendingRequest::SetModel) => {
+                    Some(PendingRequest::SetModel | PendingRequest::SetTools) => {
                         if let Some(m) = val
                             .get("model")
                             .and_then(|v| serde_json::from_value::<ModelConfig>(v.clone()).ok())
@@ -1210,6 +2105,35 @@ impl WebUiState {
             }
         }
         self.sessions = parsed;
+    }
+
+    fn apply_session_create_payload(&mut self, val: &Value) {
+        if let Ok(summary) = serde_json::from_value::<WebSessionSummary>(val.clone()) {
+            let sid = summary.session_id.clone();
+            let model = summary
+                .model
+                .clone()
+                .unwrap_or_else(|| self.model_config.clone());
+            let meta = SessionMeta {
+                session_id: sid.clone(),
+                project_key: String::new(),
+                workspace_path: summary.workspace_path.clone(),
+                title: summary.title.clone(),
+                model,
+                created_at_ms: 0,
+                head_id: None,
+                swarm_id: summary.swarm_id.clone(),
+                agent_name: summary.agent_name.clone(),
+            };
+            if !self.sessions.iter().any(|s| s.session_id == sid) {
+                self.sessions.insert(0, summary);
+            }
+            self.hydrate_session(meta, SessionState::Idle, Vec::new(), 0);
+            self.pending_followups.push(WebAction::Subscribe {
+                scope: EventScope::Session(sid),
+                after_seq: 0,
+            });
+        }
     }
 
     fn apply_session_open_payload(&mut self, sid: SessionId, val: &Value) {
@@ -1287,8 +2211,6 @@ impl WebUiState {
                 }
             })?;
 
-        // Overlay authoritative live summary fields from `val["session"]` (such as
-        // `epsilon-daemon`'s `SnapshotCatchUp` SessionSummary, which has no `"meta"` key).
         if let Some(sess) = val.get("session").and_then(Value::as_object) {
             if let Some(session_id) = sess
                 .get("session_id")
@@ -1378,15 +2300,121 @@ impl WebUiState {
         for item in arr {
             if let Ok(roster) = serde_json::from_value::<SwarmRoster>(item.clone()) {
                 parsed.push(WebSwarmSummary {
-                    swarm_id: roster.swarm_id,
-                    title: roster.title,
+                    swarm_id: roster.swarm_id.clone(),
+                    title: roster.title.clone(),
                     member_count: roster.members.len(),
+                    project: roster.project.clone(),
                 });
+                self.swarm_rosters.insert(roster.swarm_id.clone(), roster);
             } else if let Ok(summary) = serde_json::from_value::<WebSwarmSummary>(item.clone()) {
                 parsed.push(summary);
             }
         }
         self.swarms = parsed;
+    }
+
+    fn apply_swarm_create_payload(&mut self, val: &Value) {
+        if let Some(roster) = val
+            .get("roster")
+            .and_then(|v| serde_json::from_value::<SwarmRoster>(v.clone()).ok())
+            .or_else(|| serde_json::from_value::<SwarmRoster>(val.clone()).ok())
+        {
+            let sw = roster.swarm_id.clone();
+            self.hydrate_swarm(roster, Vec::new(), 0);
+            self.collapsed_swarms.remove(&sw);
+            self.inspector_open = true;
+            self.inspector_tab = InspectorTab::Board;
+            self.pending_followups.push(WebAction::Subscribe {
+                scope: EventScope::Swarm(sw),
+                after_seq: 0,
+            });
+        }
+    }
+
+    fn apply_project_list_payload(&mut self, val: &Value) {
+        let Some(arr) = val
+            .get("projects")
+            .and_then(Value::as_array)
+            .or_else(|| val.as_array())
+        else {
+            return;
+        };
+        let mut parsed = Vec::with_capacity(arr.len());
+        for item in arr {
+            if let Ok(rec) = serde_json::from_value::<ProjectRecord>(item.clone()) {
+                parsed.push(rec);
+            }
+        }
+        self.projects = parsed;
+    }
+
+    fn apply_user_agent_payload(&mut self, val: &Value, focus_session: bool) {
+        let rec = val
+            .get("user_agent")
+            .and_then(|v| {
+                if v.is_null() {
+                    None
+                } else {
+                    serde_json::from_value::<UserAgentRecord>(v.clone()).ok()
+                }
+            })
+            .or_else(|| serde_json::from_value::<UserAgentRecord>(val.clone()).ok());
+        if focus_session && let Some(ref ua) = rec {
+            let meta = SessionMeta {
+                session_id: ua.session_id.clone(),
+                project_key: "user-agent".to_owned(),
+                workspace_path: ua.home_dir.clone(),
+                title: Some("User Agent".to_owned()),
+                model: ua.model.clone(),
+                created_at_ms: ua.created_at_ms,
+                head_id: None,
+                swarm_id: None,
+                agent_name: Some("user-agent".to_owned()),
+            };
+            self.hydrate_session(meta, SessionState::Idle, Vec::new(), 0);
+            self.pending_followups.push(WebAction::Subscribe {
+                scope: EventScope::Session(ua.session_id.clone()),
+                after_seq: 0,
+            });
+        }
+        self.user_agent = rec;
+    }
+
+    fn apply_models_list_payload(&mut self, val: &Value) {
+        let Some(arr) = val
+            .get("models")
+            .and_then(Value::as_array)
+            .or_else(|| val.as_array())
+        else {
+            return;
+        };
+        let mut seen = BTreeSet::new();
+        let mut names = Vec::new();
+        for item in arr {
+            let raw_name = item
+                .as_str()
+                .or_else(|| item.get("baseModelId").and_then(Value::as_str))
+                .or_else(|| item.get("name").and_then(Value::as_str));
+            if let Some(raw) = raw_name {
+                let normalized = raw.strip_prefix("models/").unwrap_or(raw).trim();
+                if !normalized.is_empty() && seen.insert(normalized.to_owned()) {
+                    names.push(normalized.to_owned());
+                }
+            }
+        }
+        if !names.is_empty() {
+            self.available_models = names;
+        }
+    }
+
+    fn apply_task_list_payload(&mut self, val: &Value) {
+        if let Some(tasks) = val
+            .get("tasks")
+            .and_then(|v| serde_json::from_value::<Vec<TaskInfo>>(v.clone()).ok())
+            .or_else(|| serde_json::from_value::<Vec<TaskInfo>>(val.clone()).ok())
+        {
+            self.tasks = tasks;
+        }
     }
 
     fn switch_active_swarm(&mut self, swarm_id: SwarmId) {
@@ -1413,6 +2441,8 @@ impl WebUiState {
                 return;
             }
             self.active_swarm_id = Some(roster.swarm_id.clone());
+            self.swarm_rosters
+                .insert(roster.swarm_id.clone(), roster.clone());
             self.swarm_roster = Some(roster);
         } else {
             self.active_swarm_id = Some(sw);
@@ -1446,12 +2476,27 @@ impl WebUiState {
         self.active_session_id.as_ref() == Some(session_id)
     }
 
+    /// Smart auto-collapse (`[D65]`): whenever a newer transcript item/step appears,
+    /// auto-collapse any earlier completed successful (`!is_error && exit 0`) bash
+    /// blocks unless the user explicitly toggled them (`user_toggled`).
+    fn auto_collapse_previous_successful_bash_blocks(&mut self) {
+        for item in &mut self.transcript {
+            if let WebTranscriptItem::BashBlock(block) = item
+                && block.is_successful_complete()
+                && !block.user_toggled
+            {
+                block.collapsed = true;
+            }
+        }
+    }
+
     fn ensure_streaming_turn(&mut self) -> &mut AssistantTurnView {
         let needs_new = !matches!(
             self.transcript.last(),
             Some(WebTranscriptItem::AssistantTurn(turn)) if turn.streaming
         );
         if needs_new {
+            self.auto_collapse_previous_successful_bash_blocks();
             self.transcript
                 .push(WebTranscriptItem::AssistantTurn(AssistantTurnView {
                     id: None,
@@ -1476,6 +2521,13 @@ impl WebUiState {
                 WebTranscriptItem::BashBlock(block) if block.call_id == call_id => Some(block),
                 _ => None,
             })
+    }
+
+    fn find_bash_block_index(&self, call_id: &str) -> Option<usize> {
+        self.transcript.iter().rposition(|item| match item {
+            WebTranscriptItem::BashBlock(block) => block.call_id == call_id,
+            _ => false,
+        })
     }
 
     fn find_image_marker_mut(&mut self, call_id: &str) -> Option<&mut ImageMarkerView> {
@@ -1513,6 +2565,7 @@ impl WebUiState {
                         existing.running = true;
                     }
                 } else {
+                    self.auto_collapse_previous_successful_bash_blocks();
                     self.transcript
                         .push(WebTranscriptItem::BashBlock(BashBlockView {
                             call_id: call.id,
@@ -1523,6 +2576,7 @@ impl WebUiState {
                             stderr: String::new(),
                             output_summary: None,
                             collapsed: false,
+                            user_toggled: false,
                             running: true,
                             exit_code: None,
                             is_error: false,
@@ -1540,12 +2594,14 @@ impl WebUiState {
                         existing.path = path;
                     }
                 } else {
+                    self.auto_collapse_previous_successful_bash_blocks();
                     self.transcript
                         .push(WebTranscriptItem::ImageAttachment(ImageMarkerView {
                             call_id: call.id,
                             path,
                             mime_type: String::new(),
                             byte_len: 0,
+                            inline_data_uri: None,
                             is_error: false,
                             skipped: false,
                             error_message: None,
@@ -1558,20 +2614,32 @@ impl WebUiState {
     fn apply_tool_completed(&mut self, result: ToolResult) {
         match result.tool {
             CoreTool::Bash => {
-                if let Some(block) = self.find_bash_block_mut(&result.call_id) {
-                    block.running = false;
-                    block.exit_code = result.exit_code;
-                    block.is_error = result.is_error;
-                    block.skipped = result.skipped;
-                    block.spilled_log_path = result.spilled_log_path;
-                    if result.task_id.is_some() {
-                        block.task_id = result.task_id;
+                let idx_opt = self.find_bash_block_index(&result.call_id);
+                if let Some(idx) = idx_opt {
+                    let has_newer_item = idx + 1 < self.transcript.len();
+                    if let Some(WebTranscriptItem::BashBlock(block)) = self.transcript.get_mut(idx)
+                    {
+                        block.running = false;
+                        block.exit_code = result.exit_code;
+                        block.is_error = result.is_error;
+                        block.skipped = result.skipped;
+                        block.spilled_log_path = result.spilled_log_path;
+                        if result.task_id.is_some() {
+                            block.task_id = result.task_id;
+                        }
+                        if !result.output.is_empty() {
+                            block.output_summary = Some(result.output);
+                        }
+                        if !block.user_toggled {
+                            if block.is_failed() {
+                                block.collapsed = false;
+                            } else if block.is_successful_complete() && has_newer_item {
+                                block.collapsed = true;
+                            }
+                        }
                     }
-                    if !result.output.is_empty() {
-                        block.output_summary = Some(result.output);
-                    }
-                    block.collapsed = !result.is_error;
                 } else {
+                    self.auto_collapse_previous_successful_bash_blocks();
                     self.transcript
                         .push(WebTranscriptItem::BashBlock(BashBlockView {
                             call_id: result.call_id,
@@ -1585,7 +2653,8 @@ impl WebUiState {
                             } else {
                                 Some(result.output)
                             },
-                            collapsed: !result.is_error,
+                            collapsed: false,
+                            user_toggled: false,
                             running: false,
                             exit_code: result.exit_code,
                             is_error: result.is_error,
@@ -1595,41 +2664,39 @@ impl WebUiState {
                 }
             }
             CoreTool::ViewImage => {
-                let (mime, byte_len, path) = match result.image {
-                    Some(img) => (img.mime_type, img.base64_data.len(), img.path),
-                    None => (String::new(), 0, None),
+                let (mime, byte_len, path, inline_data_uri) = match result.image {
+                    Some(img) => {
+                        let uri = build_safe_image_data_uri(&img.mime_type, &img.base64_data);
+                        (img.mime_type, img.base64_data.len(), img.path, uri)
+                    }
+                    None => (String::new(), 0, None, None),
                 };
-                let existing = self
-                    .transcript
-                    .iter_mut()
-                    .rev()
-                    .find_map(|item| match item {
-                        WebTranscriptItem::ImageAttachment(m) if m.call_id == result.call_id => {
-                            Some(m)
-                        }
-                        _ => None,
-                    });
-                if let Some(marker) = existing {
+                if let Some(marker) = self.find_image_marker_mut(&result.call_id) {
                     if path.is_some() {
                         marker.path = path;
                     }
-                    marker.mime_type = mime;
+                    if !mime.is_empty() {
+                        marker.mime_type = mime;
+                    }
                     marker.byte_len = byte_len;
+                    marker.inline_data_uri = inline_data_uri;
                     marker.is_error = result.is_error;
                     marker.skipped = result.skipped;
                     if result.is_error && !result.output.is_empty() {
                         marker.error_message = Some(result.output);
                     }
                 } else {
+                    self.auto_collapse_previous_successful_bash_blocks();
                     self.transcript
                         .push(WebTranscriptItem::ImageAttachment(ImageMarkerView {
                             call_id: result.call_id,
                             path,
                             mime_type: mime,
                             byte_len,
+                            inline_data_uri,
                             is_error: result.is_error,
                             skipped: result.skipped,
-                            error_message: if result.is_error {
+                            error_message: if result.is_error && !result.output.is_empty() {
                                 Some(result.output)
                             } else {
                                 None
@@ -1702,6 +2769,10 @@ impl WebUiState {
                 }
             }
             EntryKind::UserMessage { text, mode } => {
+                if let Some(pos) = self.queued_prompts.iter().position(|q| q.text == *text) {
+                    self.queued_prompts.remove(pos);
+                }
+                self.auto_collapse_previous_successful_bash_blocks();
                 self.transcript.push(WebTranscriptItem::UserMessage {
                     id: Some(entry.id.clone()),
                     text: text.clone(),
@@ -1748,6 +2819,7 @@ impl WebUiState {
                     {
                         *existing = finalized;
                     } else {
+                        self.auto_collapse_previous_successful_bash_blocks();
                         self.transcript
                             .push(WebTranscriptItem::AssistantTurn(finalized));
                     }
@@ -1761,6 +2833,7 @@ impl WebUiState {
             EntryKind::SystemNotice {
                 kind, source, body, ..
             } => {
+                self.auto_collapse_previous_successful_bash_blocks();
                 self.transcript.push(WebTranscriptItem::SystemNotice {
                     id: Some(entry.id.clone()),
                     kind: *kind,
@@ -1772,6 +2845,7 @@ impl WebUiState {
                 summary,
                 replaces_through_id,
             } => {
+                self.auto_collapse_previous_successful_bash_blocks();
                 self.transcript.push(WebTranscriptItem::Compaction {
                     id: Some(entry.id.clone()),
                     summary: summary.clone(),
@@ -1782,6 +2856,7 @@ impl WebUiState {
                 summary,
                 abandoned_head_id,
             } => {
+                self.auto_collapse_previous_successful_bash_blocks();
                 self.transcript.push(WebTranscriptItem::BranchSummary {
                     id: Some(entry.id.clone()),
                     summary: summary.clone(),
@@ -1789,6 +2864,7 @@ impl WebUiState {
                 });
             }
             EntryKind::ModelChange { model } => {
+                self.auto_collapse_previous_successful_bash_blocks();
                 self.model_config = model.clone();
                 self.transcript.push(WebTranscriptItem::ModelChange {
                     id: Some(entry.id.clone()),
@@ -1796,6 +2872,8 @@ impl WebUiState {
                 });
             }
             EntryKind::Cancelled { reason } => {
+                self.auto_collapse_previous_successful_bash_blocks();
+                self.queued_prompts.clear();
                 self.transcript.push(WebTranscriptItem::Cancelled {
                     id: Some(entry.id.clone()),
                     reason: reason.clone(),
@@ -1977,7 +3055,7 @@ fn summarize_entry_kind(kind: &EntryKind) -> (&'static str, String) {
     }
 }
 
-fn truncate_single_line(s: &str, max_chars: usize) -> String {
+pub(crate) fn truncate_single_line(s: &str, max_chars: usize) -> String {
     let single: String = s
         .lines()
         .next()

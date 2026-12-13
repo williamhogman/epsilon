@@ -41,6 +41,7 @@ impl WasmHostBridge {
             .map_err(|_| ABI_ERR_JSON)?;
         while let Some(frame) = self.transport.pop_incoming_frame() {
             self.state.apply_server_frame(frame);
+            self.state.flush_followups(&mut self.transport);
         }
         Ok(())
     }

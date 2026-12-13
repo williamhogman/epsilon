@@ -11,7 +11,8 @@ use std::collections::VecDeque;
 use std::fmt;
 
 use epsilon_proto::{
-    EntryId, EventScope, ModelConfig, PromptMode, RpcRequest, ServerFrame, SessionId, SwarmId,
+    EntryId, EventScope, ModelConfig, ProjectSlug, PromptMode, RpcRequest, ServerFrame, SessionId,
+    SwarmId, TaskId, ThinkingLevel,
 };
 use serde::{Deserialize, Serialize};
 
@@ -173,7 +174,7 @@ impl<C: EnvelopeCodec> WebTransport for QueueTransport<C> {
     }
 }
 
-/// Top-level UI tab rendered by the WebUI.
+/// Top-level UI tab / legacy view focus preserved for backwards compatibility.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WebView {
@@ -182,6 +183,27 @@ pub enum WebView {
     Tree,
     Swarm,
     Sessions,
+}
+
+/// Active tab inside the collapsible right-hand Inspector Drawer (`[D65]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InspectorTab {
+    #[default]
+    Board,
+    Tree,
+    Tasks,
+}
+
+/// Active overlay modal dialog (`[D65]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActiveModal {
+    #[default]
+    None,
+    NewSession,
+    NewSwarm,
+    CommandPalette,
 }
 
 /// Visual color theme.
@@ -207,6 +229,11 @@ pub enum WebAction {
         session_id: SessionId,
     },
     ListSessions,
+    CreateSession {
+        workspace_path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+    },
     OpenSession {
         session_id: SessionId,
     },
@@ -228,7 +255,34 @@ pub enum WebAction {
         session_id: SessionId,
         model: ModelConfig,
     },
+    SetTools {
+        session_id: SessionId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        google_search: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url_context: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code_execution: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        persistent_mode: Option<bool>,
+    },
+    ListModels,
+    ListProjects,
+    UserAgentStatus,
+    UserAgentInit {
+        server_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<ModelConfig>,
+    },
     ListSwarms,
+    CreateSwarm {
+        title: String,
+        base_repo_path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        swarm_id: Option<SwarmId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<ProjectSlug>,
+    },
     OpenSwarm {
         swarm_id: SwarmId,
     },
@@ -240,6 +294,13 @@ pub enum WebAction {
         to: Vec<String>,
         #[serde(default)]
         urgent: bool,
+    },
+    ListTasks {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<SessionId>,
+    },
+    KillTask {
+        task_id: TaskId,
     },
     Subscribe {
         scope: EventScope,
@@ -255,6 +316,77 @@ pub enum UiEvent {
         view: WebView,
     },
     ToggleTheme,
+    SetTheme {
+        theme: ThemeMode,
+    },
+    ToggleSidebar,
+    SetSidebarOpen {
+        open: bool,
+    },
+    ToggleInspector,
+    SetInspectorOpen {
+        open: bool,
+    },
+    SwitchInspectorTab {
+        tab: InspectorTab,
+    },
+    ToggleSwarmGroup {
+        swarm_id: String,
+    },
+    OpenUserAgent,
+    RefreshProjects,
+    RefreshTasks,
+    KillTask {
+        task_id: String,
+    },
+    SetModelName {
+        model: String,
+    },
+    SetThinkingLevel {
+        level: ThinkingLevel,
+    },
+    ToggleToolFlag {
+        tool: String,
+    },
+    CompactSession {
+        #[serde(default)]
+        focus: Option<String>,
+    },
+    OpenModal {
+        modal: ActiveModal,
+    },
+    CloseModal,
+    CreateSession {
+        workspace_path: String,
+        #[serde(default)]
+        title: Option<String>,
+    },
+    CreateSwarm {
+        title: String,
+        base_repo_path: String,
+        #[serde(default)]
+        swarm_id: Option<String>,
+        #[serde(default)]
+        project: Option<String>,
+    },
+    UpdatePaletteQuery {
+        query: String,
+    },
+    PaletteMove {
+        delta: i32,
+    },
+    PaletteSelect {
+        #[serde(default)]
+        index: Option<usize>,
+    },
+    SlashMove {
+        delta: i32,
+    },
+    SlashSelect {
+        #[serde(default)]
+        index: Option<usize>,
+    },
+    DismissBanner,
     UpdateComposer {
         text: String,
     },
@@ -293,6 +425,8 @@ pub enum UiEvent {
     },
     JumpToWorker {
         name: String,
+        #[serde(default)]
+        swarm_id: Option<String>,
     },
     PostBoard {
         #[serde(default)]

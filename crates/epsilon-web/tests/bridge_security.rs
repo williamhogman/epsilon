@@ -816,3 +816,73 @@ async fn bridge_handles_fragmented_large_daemon_line_with_concurrent_ws_frames_a
     server.shutdown().await;
     daemon_task.abort();
 }
+
+#[tokio::test]
+async fn csp_allows_inline_data_images_while_preserving_strict_directives_and_offline_assets() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cfg = WebServerConfig::loopback(0, tmp.path().join("daemon.sock"));
+    let server = WebServer::bind(cfg).await.expect("bind");
+    let port = server.port();
+
+    let (status, headers, index_body) = http_get(
+        server.addr(),
+        &format!("/?token={}", server.token().expose_secret()),
+        &[],
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(
+        headers.contains("default-src 'self'"),
+        "missing default-src 'self' in CSP: {headers}"
+    );
+    assert!(
+        headers.contains("script-src 'self' 'wasm-unsafe-eval'"),
+        "missing script-src in CSP: {headers}"
+    );
+    assert!(
+        headers.contains("style-src 'self'"),
+        "missing strict style-src 'self' in CSP: {headers}"
+    );
+    assert!(
+        headers.contains("img-src 'self' data:"),
+        "missing img-src 'self' data: in CSP for view_image previews: {headers}"
+    );
+    assert!(
+        headers.contains(&format!(
+            "connect-src 'self' ws://127.0.0.1:{port} ws://localhost:{port}"
+        )),
+        "missing loopback connect-src in CSP: {headers}"
+    );
+    assert!(
+        headers.contains("object-src 'none'"),
+        "missing object-src 'none' in CSP: {headers}"
+    );
+    assert!(
+        headers.contains("frame-ancestors 'none'"),
+        "missing frame-ancestors 'none' in CSP: {headers}"
+    );
+
+    let (css_status, _, css_body) = http_get(server.addr(), "/style.css", &[]).await;
+    assert_eq!(css_status, 200);
+    let (js_status, _, js_body) = http_get(server.addr(), "/app.js", &[]).await;
+    assert_eq!(js_status, 200);
+
+    // 100% offline assets: zero external CDN links, zero eval / new Function.
+    for (name, body) in [
+        ("index.html", index_body),
+        ("style.css", css_body),
+        ("app.js", js_body),
+    ] {
+        let text = String::from_utf8_lossy(&body);
+        assert!(
+            !text.contains("http://") && !text.contains("https://"),
+            "{name} must not reference external URLs or CDNs"
+        );
+        assert!(
+            !text.contains("eval(") && !text.contains("new Function("),
+            "{name} must not use dynamic code evaluation"
+        );
+    }
+
+    server.shutdown().await;
+}

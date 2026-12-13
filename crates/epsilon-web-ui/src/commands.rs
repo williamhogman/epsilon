@@ -1,0 +1,323 @@
+//! Slash-command autocomplete/execution and `Cmd/Ctrl+K` Command Palette (`[D65]`).
+
+use epsilon_proto::{SessionId, SwarmId, ThinkingLevel};
+
+use crate::state::WebUiState;
+use crate::transport::{ActiveModal, InspectorTab};
+
+/// Descriptor for one `/` composer slash command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlashCommandSpec {
+    pub name: &'static str,
+    pub usage: &'static str,
+    pub description: &'static str,
+    pub takes_arg: bool,
+}
+
+/// All supported `/` composer slash commands in deterministic order.
+pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
+    SlashCommandSpec {
+        name: "/model",
+        usage: "/model <name>",
+        description: "Switch active session model",
+        takes_arg: true,
+    },
+    SlashCommandSpec {
+        name: "/thinking",
+        usage: "/thinking <off|minimal|low|medium|high|xhigh|max>",
+        description: "Set reasoning thinking level",
+        takes_arg: true,
+    },
+    SlashCommandSpec {
+        name: "/search",
+        usage: "/search [on|off]",
+        description: "Toggle Google Search grounding",
+        takes_arg: false,
+    },
+    SlashCommandSpec {
+        name: "/url-context",
+        usage: "/url-context [on|off]",
+        description: "Toggle URL Context retrieval",
+        takes_arg: false,
+    },
+    SlashCommandSpec {
+        name: "/code-exec",
+        usage: "/code-exec [on|off]",
+        description: "Toggle server-side Code Execution",
+        takes_arg: false,
+    },
+    SlashCommandSpec {
+        name: "/persistent",
+        usage: "/persistent [on|off]",
+        description: "Toggle Persistent background mode",
+        takes_arg: false,
+    },
+    SlashCommandSpec {
+        name: "/compact",
+        usage: "/compact [focus]",
+        description: "Compact session conversation history",
+        takes_arg: false,
+    },
+    SlashCommandSpec {
+        name: "/tree",
+        usage: "/tree",
+        description: "Open the Session Tree inspector",
+        takes_arg: false,
+    },
+    SlashCommandSpec {
+        name: "/user-agent",
+        usage: "/user-agent",
+        description: "Focus or initialize the persistent User Agent",
+        takes_arg: false,
+    },
+    SlashCommandSpec {
+        name: "/new-session",
+        usage: "/new-session [workspace_path]",
+        description: "Create a new solo session",
+        takes_arg: false,
+    },
+    SlashCommandSpec {
+        name: "/new-swarm",
+        usage: "/new-swarm",
+        description: "Create a new coordinated swarm",
+        takes_arg: false,
+    },
+];
+
+/// Return matching slash commands when `composer_text` begins with `/` and has no newline.
+pub fn filter_slash_commands(composer_text: &str) -> Vec<&'static SlashCommandSpec> {
+    let trimmed = composer_text.trim_start();
+    if !trimmed.starts_with('/') || trimmed.contains('\n') {
+        return Vec::new();
+    }
+    let token = trimmed
+        .split_whitespace()
+        .next()
+        .unwrap_or("/")
+        .to_ascii_lowercase();
+    // Hide autocomplete once user has already finished typing a command + space + args,
+    // except keep showing matching command while typing the command token itself.
+    if trimmed.contains(' ') {
+        return Vec::new();
+    }
+    SLASH_COMMANDS
+        .iter()
+        .filter(|spec| {
+            spec.name.starts_with(&token) || spec.name.contains(token.trim_start_matches('/'))
+        })
+        .collect()
+}
+
+/// Parse a `ThinkingLevel` from a case-insensitive label.
+pub fn parse_thinking_level(raw: &str) -> Option<ThinkingLevel> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" => Some(ThinkingLevel::Off),
+        "minimal" | "min" => Some(ThinkingLevel::Minimal),
+        "low" => Some(ThinkingLevel::Low),
+        "medium" | "med" => Some(ThinkingLevel::Medium),
+        "high" => Some(ThinkingLevel::High),
+        "xhigh" | "x-high" => Some(ThinkingLevel::XHigh),
+        "max" => Some(ThinkingLevel::Max),
+        _ => None,
+    }
+}
+
+/// Parse an optional `on`/`off` boolean override for toggle slash commands.
+pub fn parse_toggle_arg(raw: &str, current: bool) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" => Some(!current),
+        "on" | "true" | "1" | "enable" => Some(true),
+        "off" | "false" | "0" | "disable" => Some(false),
+        _ => None,
+    }
+}
+
+/// Semantic target executed when selecting a Command Palette entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PaletteAction {
+    OpenUserAgent,
+    OpenSession(SessionId),
+    OpenSwarm(SwarmId),
+    JumpToWorker { swarm_id: SwarmId, name: String },
+    ToggleTheme,
+    CompactSession,
+    OpenInspector(InspectorTab),
+    OpenModal(ActiveModal),
+}
+
+/// One filtered row displayed inside the `Cmd/Ctrl+K` Command Palette.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaletteItem {
+    pub category: &'static str,
+    pub title: String,
+    pub subtitle: String,
+    pub badge: Option<String>,
+    pub action: PaletteAction,
+}
+
+/// Build deterministic, filtered Command Palette items for `state` and `query`.
+pub fn build_palette_items(state: &WebUiState, query: &str) -> Vec<PaletteItem> {
+    let mut all = Vec::new();
+
+    // 1. User Agent
+    let ua_sub = if let Some(ua) = &state.user_agent {
+        format!("session {} · epoch {}", ua.session_id, ua.epoch)
+    } else {
+        "Initialize persistent singleton User Agent".to_owned()
+    };
+    all.push(PaletteItem {
+        category: "User Agent",
+        title: "User Agent".to_owned(),
+        subtitle: ua_sub,
+        badge: Some(if state.user_agent.is_some() {
+            "active".to_owned()
+        } else {
+            "init".to_owned()
+        }),
+        action: PaletteAction::OpenUserAgent,
+    });
+
+    // 2. Quick Actions
+    all.push(PaletteItem {
+        category: "Action",
+        title: "New Session".to_owned(),
+        subtitle: "Create a new solo workspace session".to_owned(),
+        badge: Some("/new-session".to_owned()),
+        action: PaletteAction::OpenModal(ActiveModal::NewSession),
+    });
+    all.push(PaletteItem {
+        category: "Action",
+        title: "New Swarm".to_owned(),
+        subtitle: "Create a coordinated multi-agent swarm".to_owned(),
+        badge: Some("/new-swarm".to_owned()),
+        action: PaletteAction::OpenModal(ActiveModal::NewSwarm),
+    });
+    all.push(PaletteItem {
+        category: "Action",
+        title: "Toggle Theme".to_owned(),
+        subtitle: "Switch between Dark and Light appearance".to_owned(),
+        badge: None,
+        action: PaletteAction::ToggleTheme,
+    });
+    all.push(PaletteItem {
+        category: "Action",
+        title: "Compact Session".to_owned(),
+        subtitle: "Summarize older turns to reclaim context window".to_owned(),
+        badge: Some("/compact".to_owned()),
+        action: PaletteAction::CompactSession,
+    });
+    all.push(PaletteItem {
+        category: "Action",
+        title: "Open Board Inspector".to_owned(),
+        subtitle: "Show live swarm board and @mentions".to_owned(),
+        badge: Some("⌘.".to_owned()),
+        action: PaletteAction::OpenInspector(InspectorTab::Board),
+    });
+    all.push(PaletteItem {
+        category: "Action",
+        title: "Open Tree Inspector".to_owned(),
+        subtitle: "Navigate and switch JSONL conversation branches".to_owned(),
+        badge: Some("/tree".to_owned()),
+        action: PaletteAction::OpenInspector(InspectorTab::Tree),
+    });
+    all.push(PaletteItem {
+        category: "Action",
+        title: "Open Tasks Inspector".to_owned(),
+        subtitle: "View and kill background bash tasks".to_owned(),
+        badge: None,
+        action: PaletteAction::OpenInspector(InspectorTab::Tasks),
+    });
+
+    // 3. Projects
+    for proj in &state.projects {
+        let budget_badge = proj.token_budget.as_ref().map(|b| {
+            if let Some(max) = b.max_total_tokens {
+                format!("{}/{} tok", b.spent_total_tokens, max)
+            } else {
+                format!("{} tok", b.spent_total_tokens)
+            }
+        });
+        // Selecting a project focuses its first swarm if any, else opens New Swarm modal.
+        let target = state
+            .swarm_rosters
+            .values()
+            .find(|r| r.project.as_ref() == Some(&proj.slug))
+            .map(|r| PaletteAction::OpenSwarm(r.swarm_id.clone()))
+            .unwrap_or(PaletteAction::OpenModal(ActiveModal::NewSwarm));
+        all.push(PaletteItem {
+            category: "Project",
+            title: proj.title.clone(),
+            subtitle: format!("{} · {}", proj.slug, proj.repo_path),
+            badge: budget_badge,
+            action: target,
+        });
+    }
+
+    // 4. Swarms & nested Workers
+    for sw in &state.swarms {
+        let proj_str = sw
+            .project
+            .as_ref()
+            .map(|p| format!("proj:{p} · "))
+            .unwrap_or_default();
+        all.push(PaletteItem {
+            category: "Swarm",
+            title: if sw.title.is_empty() {
+                sw.swarm_id.as_str().to_owned()
+            } else {
+                sw.title.clone()
+            },
+            subtitle: format!("{proj_str}{} ({} agents)", sw.swarm_id, sw.member_count),
+            badge: Some(sw.swarm_id.as_str().to_owned()),
+            action: PaletteAction::OpenSwarm(sw.swarm_id.clone()),
+        });
+
+        if let Some(roster) = state.swarm_rosters.get(&sw.swarm_id) {
+            for member in roster.members.values() {
+                all.push(PaletteItem {
+                    category: "Worker",
+                    title: format!("{} / {}", sw.swarm_id, member.name),
+                    subtitle: format!("{} · {}", member.model.model, member.session_id),
+                    badge: Some(format!("{:?}", member.state).to_ascii_lowercase()),
+                    action: PaletteAction::JumpToWorker {
+                        swarm_id: sw.swarm_id.clone(),
+                        name: member.name.clone(),
+                    },
+                });
+            }
+        }
+    }
+
+    // 5. Solo Sessions
+    for s in &state.sessions {
+        let title = s
+            .title
+            .clone()
+            .unwrap_or_else(|| s.session_id.as_str().to_owned());
+        all.push(PaletteItem {
+            category: "Session",
+            title,
+            subtitle: format!("{} · {}", s.session_id, s.workspace_path),
+            badge: Some(format!("{:?}", s.state).to_ascii_lowercase()),
+            action: PaletteAction::OpenSession(s.session_id.clone()),
+        });
+    }
+
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return all;
+    }
+    let terms: Vec<&str> = q.split_whitespace().collect();
+    all.into_iter()
+        .filter(|item| {
+            let hay = format!(
+                "{} {} {} {}",
+                item.category.to_ascii_lowercase(),
+                item.title.to_ascii_lowercase(),
+                item.subtitle.to_ascii_lowercase(),
+                item.badge.as_deref().unwrap_or("").to_ascii_lowercase()
+            );
+            terms.iter().all(|term| hay.contains(term))
+        })
+        .collect()
+}
