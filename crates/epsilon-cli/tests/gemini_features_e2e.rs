@@ -38,6 +38,8 @@ const HERMETIC_STRIP_ENV_VARS: &[&str] = &[
     "GOOGLE_OAUTH_ACCESS_TOKEN",
     "GOOGLE_APPLICATION_CREDENTIALS",
     "CLOUDSDK_CONFIG",
+    "OPENAI_API_KEY",
+    "OPENAI_BASE_URL",
 ];
 
 fn epsilon_bin() -> &'static str {

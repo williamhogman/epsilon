@@ -138,6 +138,8 @@ fn isolate_daemon_auth_env(cmd: &mut TokioCommand, empty_gcloud_dir: &Path) {
         .env_remove("GOOGLE_CLOUD_LOCATION")
         .env_remove("GOOGLE_OAUTH_ACCESS_TOKEN")
         .env_remove("GOOGLE_APPLICATION_CREDENTIALS")
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("OPENAI_BASE_URL")
         .env("CLOUDSDK_CONFIG", empty_gcloud_dir);
 }
 
@@ -660,6 +662,8 @@ async fn mock_ssh_e2e_swarm_board_schedule_mcp_and_host_injection_rejected() {
                 .env("EPSILON_SSH_BIN", ssh_bin)
                 .env_remove("GEMINI_API_KEY")
                 .env_remove("GOOGLE_API_KEY")
+                .env_remove("OPENAI_API_KEY")
+                .env_remove("OPENAI_BASE_URL")
                 .args(["--ssh", "mock-vm", "run", "hello default remote cwd"])
                 .output()
                 .expect("run remote default cwd")
@@ -681,6 +685,8 @@ async fn mock_ssh_e2e_swarm_board_schedule_mcp_and_host_injection_rejected() {
                 .env("EPSILON_SSH_BIN", ssh_bin)
                 .env_remove("GEMINI_API_KEY")
                 .env_remove("GOOGLE_API_KEY")
+                .env_remove("OPENAI_API_KEY")
+                .env_remove("OPENAI_BASE_URL")
                 .args([
                     "--ssh",
                     "mock-vm",
@@ -737,6 +743,8 @@ async fn mock_ssh_e2e_swarm_board_schedule_mcp_and_host_injection_rejected() {
                 .env("EPSILON_SSH_BIN", ssh_bin)
                 .env_remove("GEMINI_API_KEY")
                 .env_remove("GOOGLE_API_KEY")
+                .env_remove("OPENAI_API_KEY")
+                .env_remove("OPENAI_BASE_URL")
                 .args([
                     "--ssh",
                     "mock-vm",

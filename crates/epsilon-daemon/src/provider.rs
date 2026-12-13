@@ -70,7 +70,11 @@ pub fn provider_for_model(model: &str) -> ModelProvider {
 /// Fails closed if the normalized model identifier is empty (`PR-08`).
 pub fn normalize_openai_model_id(model: &str) -> CoreResult<String> {
     let trimmed = model.trim();
-    let stripped = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("openai/") {
+    let stripped = if trimmed
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"openai/"))
+    {
         trimmed[7..].trim()
     } else {
         trimmed
@@ -378,6 +382,25 @@ mod tests {
         assert!(normalize_openai_model_id("   ").is_err());
         assert!(normalize_openai_model_id("openai/").is_err());
         assert!(normalize_openai_model_id("openai/   ").is_err());
+    }
+
+    #[test]
+    fn normalize_openai_model_id_handles_multibyte_utf8_across_byte_7_without_panicking() {
+        for (input, expected) in [
+            ("gpt-4oé", "gpt-4oé"),
+            ("gpt-🎉", "gpt-🎉"),
+            ("o3-a🔥", "o3-a🔥"),
+            ("éééé", "éééé"),
+            ("OPENAI/gpt-6.3-astra", "gpt-6.3-astra"),
+            ("OPENAI/gpt-4oé", "gpt-4oé"),
+            ("  openai/  gpt-🎉  ", "gpt-🎉"),
+        ] {
+            assert_eq!(
+                normalize_openai_model_id(input).unwrap(),
+                expected,
+                "unexpected normalization for {input:?}"
+            );
+        }
     }
 
     #[tokio::test]
