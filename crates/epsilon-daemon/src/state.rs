@@ -9,11 +9,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use epsilon_core::{
     AddWorkerRequest, AgentControlHandle, AgentLoop, AgentLoopConfig, AgentRuntimeDeps, Clock,
-    CoreError, CoreResult, CreateProjectRequest, CreateSwarmConfig, DiscoveryConfig,
+    CoreError, CoreResult, CreateProjectRequest, CreateSwarmConfig, DirtyStatus, DiscoveryConfig,
     FileTransferReceiver, McpClient, ModelClient, ProcessRunner, ProjectStore, QueuedSystemNotice,
-    RngSource, Scheduler, SchedulerTrigger, SessionTree, SwarmDeps, SwarmManager,
+    RngSource, SalvageReport, Scheduler, SchedulerTrigger, SessionTree, SwarmDeps, SwarmManager,
     SwarmPromptContext, SystemPromptInput, TurnRunSummary, UpdateProjectRequest, UserAgentStore,
     WakeUpDelivery, WakeUpMode, WorkspaceBackend, WorkspaceFs, WorkspaceHandle,
     build_system_prompt, build_user_agent_system_prompt, discover_context, encode_base64,
@@ -39,7 +40,7 @@ use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
 use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
-use tracing::warn;
+use tracing::{info, warn};
 
 use crate::events::{DEFAULT_EVENT_RING_CAPACITY, EventHub, EventSubscription};
 use crate::os_seams::{OsProcessRunner, OsWorkspaceFs, SystemClock, SystemRng};
@@ -70,6 +71,17 @@ pub const DEFAULT_DRAIN_TIMEOUT_MS: u64 = 30_000;
 pub const DRAIN_REVIVE_FILENAME: &str = "drain_revive.json";
 
 const DRAIN_REVIVE_SCHEMA_VERSION: u32 = 1;
+
+/// Default number of most recent active-branch entries kept verbatim by manual lossless compaction.
+pub const DEFAULT_COMPACT_KEEP_RECENT: usize = 16;
+
+/// Default prompt-token threshold triggering between-turn lossless auto-compaction (`ADR 0004`).
+pub const DEFAULT_AUTO_COMPACT_PROMPT_TOKENS: u64 = 350_000;
+
+/// Default number of most recent active-branch entries kept verbatim by between-turn auto-compaction.
+pub const DEFAULT_AUTO_COMPACT_KEEP_RECENT: usize = 24;
+
+const MAX_LOSSLESS_COMPACTION_SUMMARY_BYTES: usize = 6_000;
 
 /// Domain JSON-RPC error codes (`-32000..-32099`, `PR-08`, `PR-09`).
 pub mod error_codes {
@@ -105,6 +117,8 @@ pub struct DaemonConfig {
     pub max_transfer_bytes: u64,
     pub max_concurrent_transfers: usize,
     pub transfer_idle_timeout_ms: u64,
+    pub auto_compact_prompt_tokens: Option<u64>,
+    pub auto_compact_keep_recent: usize,
     pub model: Option<Arc<dyn ModelClient>>,
     pub gemini_client: Option<Arc<GeminiClient>>,
     pub openai_client: Option<Arc<OpenAiClient>>,
@@ -135,6 +149,11 @@ impl fmt::Debug for DaemonConfig {
             .field("max_transfer_bytes", &self.max_transfer_bytes)
             .field("max_concurrent_transfers", &self.max_concurrent_transfers)
             .field("transfer_idle_timeout_ms", &self.transfer_idle_timeout_ms)
+            .field(
+                "auto_compact_prompt_tokens",
+                &self.auto_compact_prompt_tokens,
+            )
+            .field("auto_compact_keep_recent", &self.auto_compact_keep_recent)
             .finish_non_exhaustive()
     }
 }
@@ -175,6 +194,8 @@ impl DaemonConfig {
             max_transfer_bytes: DEFAULT_MAX_TRANSFER_BYTES,
             max_concurrent_transfers: MAX_CONCURRENT_TRANSFERS,
             transfer_idle_timeout_ms: DEFAULT_TRANSFER_IDLE_TIMEOUT_MS,
+            auto_compact_prompt_tokens: Some(DEFAULT_AUTO_COMPACT_PROMPT_TOKENS),
+            auto_compact_keep_recent: DEFAULT_AUTO_COMPACT_KEEP_RECENT,
             model: None,
             gemini_client: None,
             openai_client: None,
@@ -215,6 +236,16 @@ impl DaemonConfig {
 
     pub fn with_scheduler_tick_ms(mut self, tick_ms: u64) -> Self {
         self.scheduler_tick_ms = tick_ms;
+        self
+    }
+
+    pub fn with_auto_compact_prompt_tokens(mut self, threshold: Option<u64>) -> Self {
+        self.auto_compact_prompt_tokens = threshold;
+        self
+    }
+
+    pub fn with_auto_compact_keep_recent(mut self, keep_recent: usize) -> Self {
+        self.auto_compact_keep_recent = keep_recent;
         self
     }
 
@@ -431,6 +462,13 @@ pub enum DrainReviveWork {
     TaskCompleted {
         task: TaskInfo,
     },
+    Compact {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+        keep_recent: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        focus: Option<String>,
+    },
     RunExistingHead,
 }
 
@@ -475,6 +513,11 @@ enum PendingSessionWork {
     },
     TaskCompleted(TaskInfo),
     TaskCompletedBatch(Vec<TaskInfo>),
+    Compact {
+        summary: Option<String>,
+        keep_recent: usize,
+        focus: Option<String>,
+    },
     RunExistingHead,
     ConsumeCancel,
 }
@@ -618,6 +661,7 @@ pub struct DaemonState {
     user_agent_store: AsyncMutex<UserAgentStore<dyn WorkspaceFs>>,
     swarms: AsyncMutex<BTreeMap<SwarmId, Arc<AsyncMutex<SwarmManager>>>>,
     swarm_event_flushers: StdMutex<BTreeMap<SwarmId, mpsc::UnboundedSender<oneshot::Sender<()>>>>,
+    swarm_workspace_overrides: StdMutex<BTreeMap<SwarmId, Arc<StdMutex<Option<String>>>>>,
     killed_sessions: StdMutex<BTreeSet<SessionId>>,
     waking_sessions: StdMutex<BTreeMap<SessionId, usize>>,
     scheduler: AsyncMutex<Scheduler>,
@@ -749,6 +793,7 @@ impl DaemonState {
             user_agent_store: AsyncMutex::new(user_agent_store),
             swarms: AsyncMutex::new(BTreeMap::new()),
             swarm_event_flushers: StdMutex::new(BTreeMap::new()),
+            swarm_workspace_overrides: StdMutex::new(BTreeMap::new()),
             killed_sessions: StdMutex::new(BTreeSet::new()),
             waking_sessions: StdMutex::new(BTreeMap::new()),
             scheduler: AsyncMutex::new(scheduler),
@@ -781,7 +826,12 @@ impl DaemonState {
             if !self.fs.exists(&roster_path).await? {
                 continue;
             }
-            let mut manager = SwarmManager::load(self.swarm_deps(), &swarm_dir).await?;
+            let override_slot = Arc::new(StdMutex::new(None));
+            let mut manager = SwarmManager::load(
+                self.swarm_deps_with_override(Arc::clone(&override_slot)),
+                &swarm_dir,
+            )
+            .await?;
             // Crash/restart recovery (ADR 0007): mark all previously-running non-killed members
             // `Stopped` so dead workers never falsely report `MemberState::Working`.
             manager.mark_all_stopped().await?;
@@ -791,6 +841,7 @@ impl DaemonState {
                 }
             }
             let swarm_id = manager.swarm_id().clone();
+            self.register_swarm_workspace_override(swarm_id.clone(), override_slot);
             self.wire_swarm_events(&mut manager, swarm_id.clone());
             self.swarms
                 .lock()
@@ -1829,16 +1880,171 @@ impl DaemonState {
             .await
             .map_err(map_core_err)?;
 
-        let mut agent = record.agent.lock().await;
-        let entry = agent
-            .compact(params.focus.as_deref())
-            .await
-            .map_err(map_core_err)?;
-        self.flush_session_events(&record).await;
-        Ok(json!({
-            "session_id": params.session_id,
-            "entry": entry,
-        }))
+        let mut explicit_summary = params
+            .summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let mut focus = params
+            .focus
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let keep_recent_opt = params.keep_recent;
+
+        // Deadlock elimination (`#192` P0 #2) + TOCTOU closure (`#203` MUST #2):
+        // inspect `dispatch` BEFORE awaiting `record.agent.lock().await`. Fail closed on
+        // `killed` or `terminating`; defer onto `dispatch.inbox` when a turn/driver is
+        // active or the daemon is draining; otherwise atomically claim a panic-safe
+        // `SessionDriverGuard` via `dispatch.begin_driver()` before releasing `dispatch`.
+        let (deferred, driver_guard) = {
+            let mut dispatch = record
+                .dispatch
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if dispatch.killed || self.is_session_killed(&record.session_id) {
+                dispatch.killed = true;
+                return Err(RpcError::new(
+                    error_codes::INVALID_STATE,
+                    format!(
+                        "session '{}' is killed and cannot compact",
+                        record.session_id
+                    ),
+                ));
+            }
+            if dispatch.terminating {
+                return Err(RpcError::new(
+                    error_codes::INVALID_STATE,
+                    format!(
+                        "session '{}' is terminating and cannot compact",
+                        record.session_id
+                    ),
+                ));
+            }
+            if dispatch.in_turn || dispatch.running || self.is_draining() {
+                dispatch.inbox.push_back(PendingSessionWork::Compact {
+                    summary: explicit_summary.take(),
+                    keep_recent: keep_recent_opt.unwrap_or(DEFAULT_COMPACT_KEEP_RECENT),
+                    focus: focus.take(),
+                });
+                (true, None)
+            } else {
+                dispatch.begin_driver();
+                (
+                    false,
+                    Some(SessionDriverGuard::new(
+                        Arc::clone(self),
+                        Arc::clone(&record),
+                    )),
+                )
+            }
+        };
+
+        if deferred {
+            return Ok(json!({
+                "session_id": params.session_id,
+                "deferred": true,
+            }));
+        }
+
+        let mut driver_guard = driver_guard.expect("idle compact acquired driver guard");
+        let compact_result: Result<Option<SessionEntry>, RpcError> = async {
+            let mut agent = record.agent.lock().await;
+            {
+                let mut dispatch = record
+                    .dispatch
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if dispatch.killed || self.is_session_killed(&record.session_id) {
+                    dispatch.killed = true;
+                    return Err(RpcError::new(
+                        error_codes::INVALID_STATE,
+                        format!(
+                            "session '{}' is killed and cannot compact",
+                            record.session_id
+                        ),
+                    ));
+                }
+                if dispatch.terminating {
+                    return Err(RpcError::new(
+                        error_codes::INVALID_STATE,
+                        format!(
+                            "session '{}' is terminating and cannot compact",
+                            record.session_id
+                        ),
+                    ));
+                }
+            }
+
+            if explicit_summary.is_none() && keep_recent_opt.is_none() {
+                let entry = agent
+                    .compact(focus.as_deref())
+                    .await
+                    .map_err(map_core_err)?;
+                self.flush_session_events(&record).await;
+                Ok(Some(entry))
+            } else {
+                let keep_recent = keep_recent_opt.unwrap_or(DEFAULT_COMPACT_KEEP_RECENT);
+                self.append_lossless_compaction(
+                    &record,
+                    &mut agent,
+                    explicit_summary.as_deref(),
+                    keep_recent,
+                    focus.as_deref(),
+                    false,
+                )
+                .await
+                .map_err(map_core_err)
+            }
+        }
+        .await;
+
+        // Release `dispatch.running` atomically or hand off to a driver if concurrent work
+        // was enqueued while idle compaction held the driver slot (never strand inbox work).
+        let should_spawn = {
+            let mut dispatch = record
+                .dispatch
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let ctrl = record.control();
+            let has_more_work = !dispatch.inbox.is_empty()
+                || ctrl.has_pending_steer()
+                || ctrl.has_pending_follow_up()
+                || ctrl.is_cancel_requested();
+            if !dispatch.terminating && !dispatch.killed && !self.is_draining() && has_more_work {
+                dispatch.begin_driver();
+                driver_guard.mark_loop_exited();
+                true
+            } else {
+                dispatch.running = false;
+                driver_guard.mark_loop_exited();
+                false
+            }
+        };
+        if should_spawn {
+            self.spawn_session_driver(Arc::clone(&record));
+        }
+        drop(driver_guard);
+
+        match compact_result? {
+            Some(entry) => Ok(json!({
+                "session_id": params.session_id,
+                "deferred": false,
+                "compacted": true,
+                "entry": entry,
+                "compaction": entry,
+            })),
+            None => Ok(json!({
+                "session_id": params.session_id,
+                "deferred": false,
+                "compacted": false,
+                "noop": true,
+                "entry": Value::Null,
+                "compaction": Value::Null,
+            })),
+        }
     }
 
     async fn rpc_session_set_model(self: &Arc<Self>, params: Value) -> Result<Value, RpcError> {
@@ -2150,8 +2356,10 @@ impl DaemonState {
         )?;
         validate_model_config_rpc(&coordinator_model)?;
 
+        let override_slot = Arc::new(StdMutex::new(None));
+        self.register_swarm_workspace_override(swarm_id.clone(), Arc::clone(&override_slot));
         let mut manager = SwarmManager::create_with_shared_cache(
-            self.swarm_deps(),
+            self.swarm_deps_with_override(override_slot),
             CreateSwarmConfig {
                 swarm_id: Some(swarm_id.clone()),
                 title: params.title,
@@ -2433,6 +2641,43 @@ impl DaemonState {
             .unwrap_or_else(|| epsilon_core::COORDINATOR_NAME.to_owned());
         let brief = params.brief.unwrap_or_default();
         let start = params.start.unwrap_or(true);
+        let workspace_mode = params.workspace_mode.unwrap_or(WorkspaceMode::Inherit);
+
+        let validated_workspace_dir = match params.workspace_dir {
+            None => None,
+            Some(raw_dir) => {
+                if workspace_mode != WorkspaceMode::Inherit {
+                    return Err(RpcError::new(
+                        RpcError::INVALID_PARAMS,
+                        "workspace_dir is only allowed with workspace_mode 'inherit'",
+                    ));
+                }
+                let trimmed = raw_dir.trim();
+                if trimmed.is_empty() {
+                    return Err(RpcError::new(
+                        RpcError::INVALID_PARAMS,
+                        "workspace_dir must not be empty",
+                    ));
+                }
+                let meta = tokio::fs::metadata(trimmed).await.map_err(|_| {
+                    RpcError::new(
+                        RpcError::INVALID_PARAMS,
+                        format!("workspace_dir '{trimmed}' does not exist"),
+                    )
+                })?;
+                if !meta.is_dir() {
+                    return Err(RpcError::new(
+                        RpcError::INVALID_PARAMS,
+                        format!("workspace_dir '{trimmed}' is not a directory"),
+                    ));
+                }
+                let resolved = tokio::fs::canonicalize(trimmed)
+                    .await
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|_| normalize_posix_path(trimmed));
+                Some(resolved)
+            }
+        };
 
         let cached_content_override = match params.cached_content {
             None => None,
@@ -2442,6 +2687,9 @@ impl DaemonState {
 
         let (spawned, session_paths, wakeup_guards) = {
             let mut swarm = swarm_arc.lock().await;
+            let _workspace_dir_guard = validated_workspace_dir
+                .as_ref()
+                .map(|dir| self.activate_swarm_workspace_override(&params.swarm_id, dir.clone()));
             let has_tool_override = params.google_search.is_some()
                 || params.url_context.is_some()
                 || params.code_execution.is_some()
@@ -2484,7 +2732,7 @@ impl DaemonState {
                     AddWorkerRequest {
                         requester,
                         name: params.name,
-                        workspace_mode: params.workspace_mode.unwrap_or(WorkspaceMode::Inherit),
+                        workspace_mode,
                         fork_from_member: params.fork_from_member,
                         model: resolved_model,
                         shards: params.shards,
@@ -4235,13 +4483,42 @@ impl DaemonState {
         }
     }
 
-    fn swarm_deps(&self) -> SwarmDeps {
+    fn swarm_deps_with_override(&self, override_slot: Arc<StdMutex<Option<String>>>) -> SwarmDeps {
         SwarmDeps {
             clock: Arc::clone(&self.clock),
             rng: Arc::clone(&self.rng),
             fs: Arc::clone(&self.fs),
-            workspace: Arc::clone(&self.workspace),
+            workspace: Arc::new(InheritOverrideWorkspaceBackend {
+                inner: Arc::clone(&self.workspace),
+                override_dir: override_slot,
+            }),
         }
+    }
+
+    fn register_swarm_workspace_override(
+        &self,
+        swarm_id: SwarmId,
+        slot: Arc<StdMutex<Option<String>>>,
+    ) {
+        self.swarm_workspace_overrides
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(swarm_id, slot);
+    }
+
+    fn activate_swarm_workspace_override(
+        &self,
+        swarm_id: &SwarmId,
+        dir: String,
+    ) -> Option<WorkspaceOverrideGuard> {
+        let slot = self
+            .swarm_workspace_overrides
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(swarm_id)
+            .cloned()?;
+        *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(dir);
+        Some(WorkspaceOverrideGuard { slot })
     }
 
     fn session_path_for(&self, project_key: &str, session_id: &SessionId) -> String {
@@ -5033,6 +5310,17 @@ impl DaemonState {
                                     .push(DrainReviveWork::TaskCompleted { task: task.clone() });
                             }
                         }
+                        PendingSessionWork::Compact {
+                            summary,
+                            keep_recent,
+                            focus,
+                        } => {
+                            work_items.push(DrainReviveWork::Compact {
+                                summary: summary.clone(),
+                                keep_recent: *keep_recent,
+                                focus: focus.clone(),
+                            });
+                        }
                         PendingSessionWork::RunExistingHead => {
                             work_items.push(DrainReviveWork::RunExistingHead);
                         }
@@ -5276,6 +5564,18 @@ impl DaemonState {
                         DrainReviveWork::TaskCompleted { task } => {
                             (PendingSessionWork::TaskCompleted(task), false)
                         }
+                        DrainReviveWork::Compact {
+                            summary,
+                            keep_recent,
+                            focus,
+                        } => (
+                            PendingSessionWork::Compact {
+                                summary,
+                                keep_recent,
+                                focus,
+                            },
+                            false,
+                        ),
                         DrainReviveWork::RunExistingHead => {
                             (PendingSessionWork::RunExistingHead, false)
                         }
@@ -5483,6 +5783,17 @@ impl DaemonState {
                             .inbox
                             .push_back(PendingSessionWork::TaskCompletedBatch(tasks));
                     }
+                    PendingSessionWork::Compact {
+                        summary,
+                        keep_recent,
+                        focus,
+                    } => {
+                        dispatch.inbox.push_back(PendingSessionWork::Compact {
+                            summary,
+                            keep_recent,
+                            focus,
+                        });
+                    }
                     PendingSessionWork::RunExistingHead | PendingSessionWork::ConsumeCancel => {}
                 }
                 return true;
@@ -5577,13 +5888,64 @@ impl DaemonState {
                     );
                     break;
                 }
-                if self.is_draining() {
+                if dispatch.terminating || self.is_draining() {
                     dispatch.inbox.push_front(next_work);
                     dispatch.running = false;
                     driver_guard.mark_loop_exited();
                     break;
                 }
-                dispatch.in_turn = true;
+                if !matches!(next_work, PendingSessionWork::Compact { .. }) {
+                    dispatch.in_turn = true;
+                }
+            }
+
+            if let PendingSessionWork::Compact {
+                summary,
+                keep_recent,
+                focus,
+            } = next_work
+            {
+                if let Err(err) = self
+                    .append_lossless_compaction(
+                        &record,
+                        &mut agent,
+                        summary.as_deref(),
+                        keep_recent,
+                        focus.as_deref(),
+                        false,
+                    )
+                    .await
+                {
+                    warn!(
+                        "deferred compaction failed for session '{}': {err}",
+                        record.session_id
+                    );
+                }
+                drop(agent);
+                let exiting = {
+                    let mut dispatch = record
+                        .dispatch
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let ctrl = record.control();
+                    let has_more_work = !dispatch.inbox.is_empty()
+                        || ctrl.has_pending_steer()
+                        || ctrl.has_pending_follow_up()
+                        || ctrl.is_cancel_requested();
+                    let exiting = dispatch.terminating
+                        || dispatch.killed
+                        || self.is_draining()
+                        || !has_more_work;
+                    if exiting {
+                        dispatch.running = false;
+                        driver_guard.mark_loop_exited();
+                    }
+                    exiting
+                };
+                if exiting {
+                    break;
+                }
+                continue;
             }
 
             let was_run_existing_head = matches!(next_work, PendingSessionWork::RunExistingHead);
@@ -5715,6 +6077,9 @@ impl DaemonState {
                         };
                         (res, None)
                     }
+                    PendingSessionWork::Compact { .. } => {
+                        unreachable!("PendingSessionWork::Compact handled before turn dispatch")
+                    }
                     PendingSessionWork::RunExistingHead => (agent.run_pending().await, None),
                     PendingSessionWork::ConsumeCancel => {
                         let reason = record
@@ -5818,6 +6183,47 @@ impl DaemonState {
                 dispatch.in_turn = false;
                 dispatch.pending_cancel_reason = None;
                 break;
+            }
+
+            // Between-turn lossless auto-compaction (`#192` P0 #2, ADR 0004): after the turn
+            // completes and `dispatch.in_turn` is cleared, compact earlier entries into a single
+            // lossless `EntryKind::Compaction` node when prompt tokens reach the configured
+            // threshold and enough entries exist beyond `auto_compact_keep_recent`.
+            if let Ok(ref summary) = result
+                && !summary.cancelled
+                && summary.model_turns > 0
+                && !self.is_draining()
+                && let Some(threshold) = self.config.auto_compact_prompt_tokens
+            {
+                let observed_prompt_tokens = last_assistant_prompt_tokens(&agent)
+                    .unwrap_or(summary.total_usage.prompt_tokens);
+                if observed_prompt_tokens >= threshold {
+                    match self
+                        .append_lossless_compaction(
+                            &record,
+                            &mut agent,
+                            None,
+                            self.config.auto_compact_keep_recent,
+                            Some("between-turn auto-compaction"),
+                            true,
+                        )
+                        .await
+                    {
+                        Ok(Some(entry)) => {
+                            info!(
+                                "auto-compacted session '{}' at prompt_tokens={} (threshold={}, entry={})",
+                                record.session_id, observed_prompt_tokens, threshold, entry.id
+                            );
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            warn!(
+                                "auto-compaction failed for session '{}': {err}",
+                                record.session_id
+                            );
+                        }
+                    }
+                }
             }
 
             // Flush session event forwarder BEFORE resolving waiters or releasing `agent` so
@@ -5926,6 +6332,106 @@ impl DaemonState {
         if let Some(waiters) = final_waiters {
             resolve_turn_waiters(waiters.control_waiters, waiters.done_tx, waiters.result);
         }
+    }
+
+    async fn append_lossless_compaction(
+        self: &Arc<Self>,
+        record: &Arc<SessionRecord>,
+        agent: &mut AgentLoop,
+        explicit_summary: Option<&str>,
+        keep_recent: usize,
+        focus: Option<&str>,
+        auto_mode: bool,
+    ) -> CoreResult<Option<SessionEntry>> {
+        let branch = agent.tree().active_branch()?;
+        if branch.is_empty() {
+            if auto_mode {
+                return Ok(None);
+            }
+            return Err(CoreError::InvalidState(
+                "cannot compact an empty session tree".to_owned(),
+            ));
+        }
+
+        let projected = agent.tree().project_context()?;
+        if auto_mode && projected.len() <= keep_recent.saturating_add(1) {
+            return Ok(None);
+        }
+
+        let Some(replaces_idx) = select_lossless_compaction_replaces_idx(&branch, keep_recent)
+        else {
+            return Ok(None);
+        };
+
+        let replaces_through_id = branch[replaces_idx].id.clone();
+        let kept_ids: HashSet<&EntryId> = branch
+            .iter()
+            .skip(replaces_idx + 1)
+            .map(|entry| &entry.id)
+            .collect();
+        let compacted_entries: Vec<&SessionEntry> = projected
+            .iter()
+            .copied()
+            .filter(|entry| !kept_ids.contains(&entry.id))
+            .collect();
+
+        if auto_mode && compacted_entries.is_empty() {
+            return Ok(None);
+        }
+
+        let summary = match explicit_summary.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(text) => text.to_owned(),
+            None => synthesize_lossless_compaction_summary(
+                &compacted_entries,
+                &replaces_through_id,
+                focus,
+            ),
+        };
+
+        let entry = SessionEntry {
+            id: EntryId::from(self.rng.next_id("ent")),
+            parent_id: agent.tree().head_id().cloned(),
+            ts_ms: self.clock.now_ms(),
+            kind: EntryKind::Compaction {
+                summary,
+                replaces_through_id,
+            },
+        };
+
+        agent.tree().validate_append(&entry)?;
+        let line = serde_json::to_string(&entry)
+            .map_err(|err| CoreError::InvalidEntry(err.to_string()))?;
+        self.fs
+            .append_line(&agent.config().session_path, &line)
+            .await?;
+
+        let mut reloaded = AgentLoop::load(self.agent_deps(), agent.config().clone()).await?;
+        let post_projected = reloaded.tree().project_context()?;
+        if has_orphaned_tool_result(&post_projected) {
+            return Err(CoreError::InvalidState(
+                "lossless compaction invariant violated: orphaned ToolResult in projected context"
+                    .to_owned(),
+            ));
+        }
+        reloaded.set_event_sink(Some(record.event_tx.clone()));
+        {
+            let _dispatch = record
+                .dispatch
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            record.set_control(reloaded.control_handle());
+        }
+        *agent = reloaded;
+
+        let _ = record
+            .event_tx
+            .unbounded_send(DaemonEvent::SessionEntryAppended {
+                session_id: record.session_id.clone(),
+                entry: entry.clone(),
+            });
+        self.flush_session_events(record).await;
+
+        Ok(Some(entry))
     }
 
     async fn post_worker_turn_error_alert(
@@ -6714,6 +7220,10 @@ struct SessionSwitchBranchParams {
 struct SessionCompactParams {
     session_id: SessionId,
     #[serde(default)]
+    summary: Option<String>,
+    #[serde(default)]
+    keep_recent: Option<usize>,
+    #[serde(default)]
     focus: Option<String>,
 }
 
@@ -6925,6 +7435,8 @@ struct SwarmAddParams {
     name: String,
     #[serde(default)]
     workspace_mode: Option<WorkspaceMode>,
+    #[serde(default)]
+    workspace_dir: Option<String>,
     #[serde(default)]
     fork_from_member: Option<String>,
     #[serde(default)]
@@ -7546,6 +8058,306 @@ fn detect_upload_mime_type(path: &Path, bytes: &[u8]) -> Option<&'static str> {
     None
 }
 
+struct WorkspaceOverrideGuard {
+    slot: Arc<StdMutex<Option<String>>>,
+}
+
+impl Drop for WorkspaceOverrideGuard {
+    fn drop(&mut self) {
+        *self
+            .slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+}
+
+struct InheritOverrideWorkspaceBackend {
+    inner: Arc<dyn WorkspaceBackend>,
+    override_dir: Arc<StdMutex<Option<String>>>,
+}
+
+#[async_trait]
+impl WorkspaceBackend for InheritOverrideWorkspaceBackend {
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+
+    async fn detect(&self, repo_path: &str) -> CoreResult<bool> {
+        self.inner.detect(repo_path).await
+    }
+
+    async fn create(
+        &self,
+        repo_path: &str,
+        name: &str,
+        mode: WorkspaceMode,
+    ) -> CoreResult<WorkspaceHandle> {
+        if mode == WorkspaceMode::Inherit {
+            let override_path = self
+                .override_dir
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            if let Some(path) = override_path {
+                return Ok(WorkspaceHandle {
+                    name: name.to_owned(),
+                    path,
+                    branch: None,
+                    mode: WorkspaceMode::Inherit,
+                    backend: self.inner.name().to_owned(),
+                });
+            }
+        }
+        self.inner.create(repo_path, name, mode).await
+    }
+
+    async fn fork(&self, source: &WorkspaceHandle, new_name: &str) -> CoreResult<WorkspaceHandle> {
+        self.inner.fork(source, new_name).await
+    }
+
+    async fn is_dirty(&self, handle: &WorkspaceHandle) -> CoreResult<DirtyStatus> {
+        self.inner.is_dirty(handle).await
+    }
+
+    async fn remove(&self, handle: &WorkspaceHandle, force: bool) -> CoreResult<()> {
+        self.inner.remove(handle, force).await
+    }
+
+    async fn salvage(&self, handle: &WorkspaceHandle) -> CoreResult<SalvageReport> {
+        self.inner.salvage(handle).await
+    }
+}
+
+fn has_orphaned_tool_result(entries: &[&SessionEntry]) -> bool {
+    let mut seen_call_ids: HashSet<&str> = HashSet::new();
+    for entry in entries {
+        match &entry.kind {
+            EntryKind::AssistantTurn { parts, .. } => {
+                for part in parts {
+                    if let AssistantPart::ToolCall(call) = part {
+                        seen_call_ids.insert(call.id.as_str());
+                    }
+                }
+            }
+            EntryKind::ToolCall(call) => {
+                seen_call_ids.insert(call.id.as_str());
+            }
+            EntryKind::ToolResult(result) if !seen_call_ids.contains(result.call_id.as_str()) => {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn is_unsafe_compaction_cut(branch: &[&SessionEntry], replaces_idx: usize) -> bool {
+    let kept_start = replaces_idx + 1;
+    kept_start < branch.len()
+        && (matches!(branch[kept_start].kind, EntryKind::ToolResult(_))
+            || has_orphaned_tool_result(&branch[kept_start..]))
+}
+
+/// Choose a safe lossless compaction cut index `replaces_idx` on `branch` (`#203` MUST #1 & #3).
+///
+/// - Counts entries strictly after `last_compaction_idx` (`new_since_last`). When
+///   `new_since_last <= effective_keep`, returns `None` (clean no-op) so consecutive
+///   compactions never advance `replaces_through_id` past/over the previous compaction node
+///   and wipe `keep_recent` verbatim entries.
+/// - Ensures `branch[replaces_idx + 1..]` NEVER starts with or contains an orphaned
+///   `EntryKind::ToolResult` whose owning `AssistantTurn(ToolCall)` was compacted away:
+///   prefers stepping `replaces_idx` backward while staying strictly after `SessionMeta`
+///   (index `0`) and any prior compaction node (`prev_idx`), or advances forward past the
+///   orphaned `ToolResult` run (stopping strictly before `branch.len() - 1`, or returning
+///   `None` if no safe compaction boundary exists).
+fn select_lossless_compaction_replaces_idx(
+    branch: &[&SessionEntry],
+    keep_recent: usize,
+) -> Option<usize> {
+    if branch.is_empty() {
+        return None;
+    }
+
+    let last_compaction_idx = branch
+        .iter()
+        .rposition(|entry| matches!(entry.kind, EntryKind::Compaction { .. }));
+
+    let effective_keep = keep_recent.min(branch.len().saturating_sub(1));
+    let new_since_last = match last_compaction_idx {
+        Some(prev) => branch.len().saturating_sub(1).saturating_sub(prev),
+        None => branch.len().saturating_sub(1),
+    };
+    if new_since_last <= effective_keep {
+        return None;
+    }
+
+    let min_replaces_idx = last_compaction_idx.map_or(1, |prev| prev + 1);
+    let mut replaces_idx = branch
+        .len()
+        .saturating_sub(1)
+        .saturating_sub(effective_keep);
+    debug_assert!(replaces_idx >= min_replaces_idx);
+
+    if is_unsafe_compaction_cut(branch, replaces_idx) {
+        let mut back_idx = replaces_idx;
+        let mut found_back = false;
+        while back_idx > min_replaces_idx {
+            back_idx -= 1;
+            if !is_unsafe_compaction_cut(branch, back_idx) {
+                replaces_idx = back_idx;
+                found_back = true;
+                break;
+            }
+        }
+        if !found_back {
+            let mut fwd_idx = replaces_idx;
+            let last_idx = branch.len().saturating_sub(1);
+            let mut found_fwd = false;
+            while fwd_idx + 1 < last_idx {
+                fwd_idx += 1;
+                if !is_unsafe_compaction_cut(branch, fwd_idx) {
+                    replaces_idx = fwd_idx;
+                    found_fwd = true;
+                    break;
+                }
+            }
+            if !found_fwd {
+                return None;
+            }
+        }
+    }
+
+    if is_unsafe_compaction_cut(branch, replaces_idx) {
+        return None;
+    }
+
+    Some(replaces_idx)
+}
+
+fn last_assistant_prompt_tokens(agent: &AgentLoop) -> Option<u64> {
+    let branch = agent.tree().active_branch().ok()?;
+    for entry in branch.iter().rev() {
+        match &entry.kind {
+            EntryKind::Compaction { .. } => return None,
+            EntryKind::AssistantTurn {
+                usage: Some(usage), ..
+            } => return Some(usage.prompt_tokens),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn truncate_utf8_chars(text: &str, max_bytes: usize) -> String {
+    let compact: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if compact.len() <= max_bytes {
+        return compact;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !compact.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &compact[..end])
+}
+
+fn synthesize_lossless_compaction_summary(
+    entries: &[&SessionEntry],
+    replaces_through_id: &EntryId,
+    focus: Option<&str>,
+) -> String {
+    let mut out = format!(
+        "Lossless compaction of {} earlier entry(s) through {replaces_through_id}.",
+        entries.len()
+    );
+    if let Some(focus_text) = focus.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push_str(&format!("\nFocus: {focus_text}"));
+    }
+
+    let mut lines = Vec::new();
+    for entry in entries {
+        let item = match &entry.kind {
+            EntryKind::SessionMeta(meta) => Some(format!(
+                "- [meta] workspace={} model={}",
+                meta.workspace_path, meta.model.model
+            )),
+            EntryKind::Compaction { summary, .. } => Some(format!(
+                "- [prior-compaction] {}",
+                truncate_utf8_chars(summary, 1_500)
+            )),
+            EntryKind::UserMessage { text, .. } => {
+                Some(format!("- [user] {}", truncate_utf8_chars(text, 240)))
+            }
+            EntryKind::AssistantTurn { parts, .. } => {
+                let mut text_buf = String::new();
+                let mut tools = Vec::new();
+                for part in parts {
+                    match part {
+                        AssistantPart::Text { text, .. } => {
+                            if !text_buf.is_empty() {
+                                text_buf.push(' ');
+                            }
+                            text_buf.push_str(text);
+                        }
+                        AssistantPart::ToolCall(call) => {
+                            tools.push(format!("{:?}", call.tool));
+                        }
+                        AssistantPart::Thought { .. } => {}
+                    }
+                }
+                let excerpt = if !text_buf.trim().is_empty() {
+                    truncate_utf8_chars(&text_buf, 240)
+                } else if !tools.is_empty() {
+                    format!("invoked tools: {}", tools.join(", "))
+                } else {
+                    "assistant turn".to_owned()
+                };
+                Some(format!("- [assistant] {excerpt}"))
+            }
+            EntryKind::ToolCall(call) => {
+                Some(format!("- [tool-call] {:?} ({})", call.tool, call.id))
+            }
+            EntryKind::ToolResult(res) => Some(format!(
+                "- [tool-result] {:?} error={} {}",
+                res.tool,
+                res.is_error,
+                truncate_utf8_chars(&res.output, 160)
+            )),
+            EntryKind::SystemNotice {
+                kind, source, body, ..
+            } => Some(format!(
+                "- [notice:{kind:?}] {source}: {}",
+                truncate_utf8_chars(body, 200)
+            )),
+            EntryKind::BranchSummary { summary, .. } => Some(format!(
+                "- [branch-summary] {}",
+                truncate_utf8_chars(summary, 240)
+            )),
+            EntryKind::ModelChange { model } => Some(format!("- [model-change] {}", model.model)),
+            EntryKind::Cancelled { reason } => Some(format!(
+                "- [cancelled] {}",
+                reason.as_deref().unwrap_or("cancelled")
+            )),
+        };
+        if let Some(line) = item {
+            lines.push(line);
+        }
+    }
+
+    if !lines.is_empty() {
+        out.push_str("\nSummary:\n");
+        for line in lines {
+            if out.len() + line.len() + 1 > MAX_LOSSLESS_COMPACTION_SUMMARY_BYTES {
+                out.push_str("- [truncated additional compacted entries; full raw history preserved in JSONL]\n");
+                break;
+            }
+            out.push_str(&line);
+            out.push('\n');
+        }
+    }
+
+    out.trim_end().to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7884,5 +8696,379 @@ mod tests {
             persisted.token_budget.as_ref().unwrap().spent_total_tokens,
             100
         );
+    }
+
+    #[test]
+    fn select_lossless_compaction_replaces_idx_forward_advances_or_noops_when_cannot_step_back() {
+        use epsilon_proto::{CoreTool, SessionMeta, ToolCall, ToolResult};
+
+        let mk = |id: &str, parent: Option<&str>, kind: EntryKind| SessionEntry {
+            id: EntryId::from(id),
+            parent_id: parent.map(EntryId::from),
+            ts_ms: 1,
+            kind,
+        };
+        let meta = || {
+            EntryKind::SessionMeta(SessionMeta {
+                session_id: SessionId::from("sess-cut"),
+                project_key: "proj".to_owned(),
+                workspace_path: "/tmp".to_owned(),
+                title: None,
+                model: ModelConfig::new("gemini-3-flash-preview"),
+                created_at_ms: 1,
+                head_id: None,
+                swarm_id: None,
+                agent_name: None,
+            })
+        };
+        let call_part = |cid: &str| {
+            AssistantPart::ToolCall(ToolCall {
+                id: cid.to_owned(),
+                tool: CoreTool::Bash,
+                arguments: json!({ "command": "echo hi" }),
+                thought_signature: None,
+            })
+        };
+        let tr = |cid: &str| {
+            EntryKind::ToolResult(ToolResult {
+                call_id: cid.to_owned(),
+                tool: CoreTool::Bash,
+                output: "hi".to_owned(),
+                is_error: false,
+                skipped: false,
+                exit_code: Some(0),
+                spilled_log_path: None,
+                task_id: None,
+                image: None,
+            })
+        };
+        let text_asst = |t: &str| EntryKind::AssistantTurn {
+            parts: vec![AssistantPart::Text {
+                text: t.to_owned(),
+                thought_signature: None,
+            }],
+            finish_reason: Some("STOP".to_owned()),
+            usage: None,
+        };
+
+        // Case 1: [Meta, Asst(ToolCall c1), TR(c1), Asst(text)] with keep_recent = 2.
+        // Stepping backward from index 1 would cross index 0 -> advances forward to index 2,
+        // keeping only [Asst(text)] with zero orphaned ToolResults.
+        let entries_fwd = [
+            mk("e0", None, meta()),
+            mk(
+                "e1",
+                Some("e0"),
+                EntryKind::AssistantTurn {
+                    parts: vec![call_part("c1")],
+                    finish_reason: Some("TOOL_CALLS".to_owned()),
+                    usage: None,
+                },
+            ),
+            mk("e2", Some("e1"), tr("c1")),
+            mk("e3", Some("e2"), text_asst("done")),
+        ];
+        let refs_fwd: Vec<&SessionEntry> = entries_fwd.iter().collect();
+        assert_eq!(
+            select_lossless_compaction_replaces_idx(&refs_fwd, 2),
+            Some(2)
+        );
+        assert!(!has_orphaned_tool_result(&refs_fwd[3..]));
+
+        // Case 2: [Meta, Asst(ToolCall c1, c2), TR(c1), TR(c2)] with keep_recent = 2.
+        // Backward crosses 0 and forward hits branch.len() - 1 -> clean no-op (None).
+        let entries_noop = [
+            mk("e0", None, meta()),
+            mk(
+                "e1",
+                Some("e0"),
+                EntryKind::AssistantTurn {
+                    parts: vec![call_part("c1"), call_part("c2")],
+                    finish_reason: Some("TOOL_CALLS".to_owned()),
+                    usage: None,
+                },
+            ),
+            mk("e2", Some("e1"), tr("c1")),
+            mk("e3", Some("e2"), tr("c2")),
+        ];
+        let refs_noop: Vec<&SessionEntry> = entries_noop.iter().collect();
+        assert_eq!(select_lossless_compaction_replaces_idx(&refs_noop, 2), None);
+
+        // Case 3: Prior compaction node at index 3:
+        // [Meta, U1, A1, Compaction(replaces=e1), Asst(ToolCall c1), TR(c1), Asst(text)]
+        // keep_recent = 2 -> backward cannot cross prev_idx = 3 -> advances forward to index 5.
+        let entries_prior = [
+            mk("e0", None, meta()),
+            mk(
+                "e1",
+                Some("e0"),
+                EntryKind::UserMessage {
+                    text: "u1".to_owned(),
+                    mode: PromptMode::Normal,
+                },
+            ),
+            mk("e2", Some("e1"), text_asst("a1")),
+            mk(
+                "e3",
+                Some("e2"),
+                EntryKind::Compaction {
+                    summary: "prior".to_owned(),
+                    replaces_through_id: EntryId::from("e1"),
+                },
+            ),
+            mk(
+                "e4",
+                Some("e3"),
+                EntryKind::AssistantTurn {
+                    parts: vec![call_part("c1")],
+                    finish_reason: Some("TOOL_CALLS".to_owned()),
+                    usage: None,
+                },
+            ),
+            mk("e5", Some("e4"), tr("c1")),
+            mk("e6", Some("e5"), text_asst("done")),
+        ];
+        let refs_prior: Vec<&SessionEntry> = entries_prior.iter().collect();
+        assert_eq!(
+            select_lossless_compaction_replaces_idx(&refs_prior, 2),
+            Some(5)
+        );
+        assert!(!has_orphaned_tool_result(&refs_prior[6..]));
+    }
+
+    #[tokio::test]
+    async fn last_assistant_prompt_tokens_stops_scanning_at_compaction_node() {
+        use epsilon_proto::{RpcId, RpcOutcome, TokenUsage};
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().unwrap();
+        let cfg = DaemonConfig::for_home_dir(tmp.path()).with_auto_compact_prompt_tokens(None);
+        let (state, _) = DaemonState::initialize(cfg).await.unwrap();
+        let created = state
+            .handle_request(RpcRequest::new(
+                RpcId::from(1u64),
+                "session.create",
+                json!({ "workspace_path": tmp.path().to_string_lossy() }),
+            ))
+            .await;
+        let RpcOutcome::Ok(val) = created.outcome else {
+            panic!("session.create failed");
+        };
+        let sid = SessionId::from(val["session_id"].as_str().unwrap().to_owned());
+        let session_path = val["session_path"].as_str().unwrap().to_owned();
+        let record = state.ensure_session_loaded(&sid).await.unwrap();
+
+        // Append a high-token AssistantTurn followed by a Compaction node directly to JSONL.
+        let root_id = {
+            let agent = record.agent.lock().await;
+            agent.tree().head_id().unwrap().clone()
+        };
+        let u1 = SessionEntry {
+            id: EntryId::from("ent-u1"),
+            parent_id: Some(root_id),
+            ts_ms: 10,
+            kind: EntryKind::UserMessage {
+                text: "hi".to_owned(),
+                mode: PromptMode::Normal,
+            },
+        };
+        let a1 = SessionEntry {
+            id: EntryId::from("ent-a1"),
+            parent_id: Some(u1.id.clone()),
+            ts_ms: 11,
+            kind: EntryKind::AssistantTurn {
+                parts: vec![AssistantPart::Text {
+                    text: "hello".to_owned(),
+                    thought_signature: None,
+                }],
+                finish_reason: Some("STOP".to_owned()),
+                usage: Some(TokenUsage {
+                    prompt_tokens: 450_000,
+                    output_tokens: 100,
+                    total_tokens: 450_100,
+                    ..TokenUsage::default()
+                }),
+            },
+        };
+        let c1 = SessionEntry {
+            id: EntryId::from("ent-c1"),
+            parent_id: Some(a1.id.clone()),
+            ts_ms: 12,
+            kind: EntryKind::Compaction {
+                summary: "compacted".to_owned(),
+                replaces_through_id: u1.id.clone(),
+            },
+        };
+        for entry in [&u1, &a1, &c1] {
+            let line = serde_json::to_string(entry).unwrap();
+            state.fs.append_line(&session_path, &line).await.unwrap();
+        }
+        let reloaded = AgentLoop::load(
+            state.agent_deps(),
+            record.agent.lock().await.config().clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            last_assistant_prompt_tokens(&reloaded),
+            None,
+            "last_assistant_prompt_tokens must stop scanning at EntryKind::Compaction"
+        );
+
+        // After a post-compaction AssistantTurn, scanning returns its fresh prompt_tokens.
+        let a2 = SessionEntry {
+            id: EntryId::from("ent-a2"),
+            parent_id: Some(c1.id.clone()),
+            ts_ms: 13,
+            kind: EntryKind::AssistantTurn {
+                parts: vec![AssistantPart::Text {
+                    text: "fresh".to_owned(),
+                    thought_signature: None,
+                }],
+                finish_reason: Some("STOP".to_owned()),
+                usage: Some(TokenUsage {
+                    prompt_tokens: 250,
+                    output_tokens: 20,
+                    total_tokens: 270,
+                    ..TokenUsage::default()
+                }),
+            },
+        };
+        state
+            .fs
+            .append_line(&session_path, &serde_json::to_string(&a2).unwrap())
+            .await
+            .unwrap();
+        let reloaded2 = AgentLoop::load(
+            state.agent_deps(),
+            record.agent.lock().await.config().clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(last_assistant_prompt_tokens(&reloaded2), Some(250));
+    }
+
+    #[tokio::test]
+    async fn rpc_session_compact_fails_closed_when_terminating_and_closes_toctou() {
+        use epsilon_proto::{RpcId, RpcOutcome};
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().unwrap();
+        let cfg = DaemonConfig::for_home_dir(tmp.path()).with_auto_compact_prompt_tokens(None);
+        let (state, _) = DaemonState::initialize(cfg).await.unwrap();
+
+        let created = state
+            .handle_request(RpcRequest::new(
+                RpcId::from(1u64),
+                "session.create",
+                json!({ "workspace_path": tmp.path().to_string_lossy() }),
+            ))
+            .await;
+        let RpcOutcome::Ok(val) = created.outcome else {
+            panic!("session.create failed");
+        };
+        let sid = SessionId::from(val["session_id"].as_str().unwrap().to_owned());
+        let session_path = val["session_path"].as_str().unwrap().to_owned();
+        let record = state.ensure_session_loaded(&sid).await.unwrap();
+        let raw_before = std::fs::read_to_string(&session_path).unwrap();
+
+        // Part A: terminating while idle -> fail closed with INVALID_STATE, never enqueue/defer.
+        {
+            let mut dispatch = record.dispatch.lock().unwrap_or_else(|p| p.into_inner());
+            dispatch.terminating = true;
+        }
+        let err_idle = state
+            .rpc_session_compact(json!({
+                "session_id": sid,
+                "keep_recent": 2,
+                "summary": "must-fail",
+            }))
+            .await
+            .expect_err("terminating idle session must fail closed");
+        assert_eq!(err_idle.code, error_codes::INVALID_STATE);
+        {
+            let dispatch = record.dispatch.lock().unwrap_or_else(|p| p.into_inner());
+            assert!(
+                dispatch.inbox.is_empty(),
+                "terminating session must never enqueue PendingSessionWork::Compact"
+            );
+            assert_eq!(dispatch.active_drivers, 0);
+            assert!(!dispatch.running);
+        }
+
+        // Part B: terminating while in_turn -> still fail closed (never defer).
+        {
+            let mut dispatch = record.dispatch.lock().unwrap_or_else(|p| p.into_inner());
+            dispatch.in_turn = true;
+        }
+        let err_in_turn = state
+            .rpc_session_compact(json!({
+                "session_id": sid,
+                "keep_recent": 2,
+            }))
+            .await
+            .expect_err("terminating in-turn session must fail closed");
+        assert_eq!(err_in_turn.code, error_codes::INVALID_STATE);
+        {
+            let mut dispatch = record.dispatch.lock().unwrap_or_else(|p| p.into_inner());
+            assert!(dispatch.inbox.is_empty());
+            dispatch.in_turn = false;
+            dispatch.terminating = false;
+        }
+
+        // Part C: TOCTOU window closure. Hold `record.agent` lock so `rpc_session_compact`
+        // claims `begin_driver()` (`running = true, active_drivers = 1`) and blocks on
+        // `record.agent.lock().await`; flip `dispatch.terminating = true` before releasing
+        // `record.agent` and verify it fails closed without mutating JSONL and drops its guard.
+        let agent_guard = record.agent.lock().await;
+        let state_bg = Arc::clone(&state);
+        let sid_bg = sid.clone();
+        let compact_handle = tokio::spawn(async move {
+            state_bg
+                .rpc_session_compact(json!({
+                    "session_id": sid_bg,
+                    "keep_recent": 0,
+                    "summary": "toctou-must-not-write",
+                }))
+                .await
+        });
+
+        // Wait deterministically until `rpc_session_compact` has claimed `begin_driver()`.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let claimed = {
+                let dispatch = record.dispatch.lock().unwrap_or_else(|p| p.into_inner());
+                dispatch.running && dispatch.active_drivers == 1
+            };
+            if claimed {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for rpc_session_compact to call begin_driver()"
+            );
+            tokio::task::yield_now().await;
+        }
+
+        // Flip terminating while compact is blocked on `record.agent`, then release `agent_guard`.
+        {
+            let mut dispatch = record.dispatch.lock().unwrap_or_else(|p| p.into_inner());
+            dispatch.terminating = true;
+        }
+        drop(agent_guard);
+
+        let err_toctou = compact_handle
+            .await
+            .expect("join compact task")
+            .expect_err("compact must re-check terminating after acquiring agent lock");
+        assert_eq!(err_toctou.code, error_codes::INVALID_STATE);
+        assert_eq!(
+            std::fs::read_to_string(&session_path).unwrap(),
+            raw_before,
+            "failed compact must not mutate session JSONL"
+        );
+        let dispatch = record.dispatch.lock().unwrap_or_else(|p| p.into_inner());
+        assert!(!dispatch.running);
+        assert_eq!(dispatch.active_drivers, 0);
     }
 }
