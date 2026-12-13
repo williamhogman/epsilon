@@ -6,11 +6,12 @@ use async_trait::async_trait;
 use epsilon_core::{
     AddWorkerRequest, AgentLoop, AgentLoopConfig, AgentRuntimeDeps, BashOutputEvent,
     BashRunRequest, BashRunResult, COORDINATOR_NAME, Clock, CoreError, CoreResult,
-    CreateSwarmConfig, CronExpr, DirtyStatus, DiscoveryConfig, ModelClient, ModelEventStream,
-    ModelMessageRole, ModelPart, ModelRequest, ModelStreamEvent, ProcessRunner, SalvageReport,
-    Scheduler, SchedulerTrigger, SessionTree, SwarmDeps, SwarmManager, SwarmPromptContext,
-    SystemPromptInput, ToolRegistry, WakeUpMode, WorkspaceBackend, WorkspaceFs, WorkspaceHandle,
-    build_system_prompt, detect_image_mime, discover_context, encode_base64, parse_mentions,
+    CreateSwarmConfig, CronExpr, DEFAULT_MAX_TURN_ITERATIONS, DirtyStatus, DiscoveryConfig,
+    ModelClient, ModelEventStream, ModelMessageRole, ModelPart, ModelRequest, ModelStreamEvent,
+    ProcessRunner, SalvageReport, Scheduler, SchedulerTrigger, SessionTree, SwarmDeps,
+    SwarmManager, SwarmPromptContext, SystemPromptInput, ToolRegistry, WakeUpMode,
+    WorkspaceBackend, WorkspaceFs, WorkspaceHandle, build_system_prompt, detect_image_mime,
+    discover_context, encode_base64, parse_mentions,
 };
 use epsilon_proto::{
     CoreTool, DaemonEvent, EntryKind, McpServerHealth, McpServerInfo, McpTransportKind,
@@ -272,11 +273,18 @@ async fn discovery_agents_order_skills_metadata_only_prompts_and_system_prompt()
         extra_instructions: Some("Stay concise."),
     });
 
-    // Strictly two core tools listed.
+    // Strictly two core tools listed, plus CLI helpers (`epsilon patch`, `epsilon board post --file -`).
     assert!(sys_prompt.contains("- `bash`:"));
     assert!(sys_prompt.contains("- `view_image`:"));
     assert!(!sys_prompt.contains("- `read`:"));
     assert!(!sys_prompt.contains("- `edit`:"));
+    assert!(sys_prompt.contains("`epsilon patch`"));
+    assert!(sys_prompt.contains("`epsilon board post --file -`"));
+    assert!(sys_prompt.contains("`epsilon mcp`"));
+    assert!(sys_prompt.contains("`epsilon task`"));
+    assert!(sys_prompt.contains("`epsilon schedule`"));
+    assert!(sys_prompt.contains("`epsilon swarm`"));
+    assert!(sys_prompt.contains("`epsilon board`"));
 
     // Skill metadata present, full bodies NEVER dumped into base system prompt (ADR 0006).
     assert!(sys_prompt.contains("rust-check"));
@@ -3591,4 +3599,182 @@ async fn pr06_post_board_does_not_drop_sender_unread_messages_with_pr01_determin
         run_a.2, run_b.2,
         "PR-01 replay seed={seed}: wake-up deliveries must be identical"
     );
+}
+
+fn request_budget_warning_count(req: &ModelRequest) -> usize {
+    req.contents
+        .iter()
+        .flat_map(|msg| msg.parts.iter())
+        .filter(|part| match part {
+            ModelPart::Text { text, .. } => {
+                text.contains("[System Notice (Info) from agent_loop:turn_budget]")
+            }
+            _ => false,
+        })
+        .count()
+}
+
+async fn run_turn_budget_warning_scenario(
+    seed: u64,
+    max_turn_iterations: usize,
+    tool_turns: usize,
+) -> (String, Vec<ModelRequest>, usize) {
+    let SimHarness {
+        fs,
+        process,
+        model,
+        deps,
+        ..
+    } = make_deps(seed, 1_700_000_200_000);
+
+    for step in 0..tool_turns {
+        model.push_turn(vec![
+            Ok(ModelStreamEvent::ToolCall(ToolCall {
+                id: format!("call-step-{step}"),
+                tool: CoreTool::Bash,
+                arguments: json!({ "command": format!("echo step-{step}") }),
+                thought_signature: None,
+            })),
+            Ok(ModelStreamEvent::Done {
+                usage: Some(TokenUsage {
+                    prompt_tokens: 10,
+                    cached_tokens: 0,
+                    thought_tokens: 0,
+                    output_tokens: 5,
+                    total_tokens: 15,
+                }),
+                finish_reason: Some("STOP".to_owned()),
+            }),
+        ]);
+        process.push_outcome(ScriptedBashOutcome {
+            chunks: Vec::new(),
+            result: BashRunResult {
+                exit_code: Some(0),
+                tail_output: format!("step-{step}\n"),
+                truncated: false,
+                spilled_log_path: None,
+                backgrounded_task: None,
+                cancelled: false,
+            },
+        });
+    }
+
+    // Final clean summary turn.
+    model.push_turn(vec![
+        Ok(ModelStreamEvent::TextDelta {
+            text: "Wrapped up cleanly before hitting cap.".to_owned(),
+            thought_signature: None,
+        }),
+        Ok(ModelStreamEvent::Done {
+            usage: Some(TokenUsage {
+                prompt_tokens: 20,
+                cached_tokens: 0,
+                thought_tokens: 0,
+                output_tokens: 8,
+                total_tokens: 28,
+            }),
+            finish_reason: Some("STOP".to_owned()),
+        }),
+    ]);
+
+    let mut cfg = AgentLoopConfig::new(
+        "/state/sessions/budget.jsonl",
+        "/work/repo",
+        "/state/logs",
+        "/run/epsilon.sock",
+    );
+    assert_eq!(cfg.max_turn_iterations, 128);
+    cfg.max_turn_iterations = max_turn_iterations;
+
+    let mut agent = AgentLoop::create(
+        deps,
+        cfg,
+        Some(SessionId::from("sess-budget")),
+        "proj",
+        ModelConfig::new("gemini-4-neon"),
+        Some("budget test".to_owned()),
+    )
+    .await
+    .unwrap();
+
+    let summary = agent
+        .submit_prompt("Execute multi-step task", PromptMode::Normal)
+        .await
+        .unwrap();
+    assert_eq!(summary.model_turns, tool_turns + 1);
+    assert_eq!(summary.tool_calls_executed, tool_turns);
+    assert_eq!(summary.final_state, SessionState::Idle);
+
+    let budget_notice_entries = agent
+        .tree()
+        .active_branch()
+        .unwrap()
+        .into_iter()
+        .filter(|entry| {
+            matches!(
+                &entry.kind,
+                EntryKind::SystemNotice {
+                    kind: SystemNoticeKind::Info,
+                    source,
+                    ..
+                } if source == "agent_loop:turn_budget"
+            )
+        })
+        .count();
+
+    let jsonl = fs
+        .read_to_string("/state/sessions/budget.jsonl")
+        .await
+        .unwrap();
+    (jsonl, model.requests(), budget_notice_entries)
+}
+
+#[tokio::test]
+async fn p0_turn_budget_default_128_and_soft_warning_fires_once() {
+    assert_eq!(DEFAULT_MAX_TURN_ITERATIONS, 128);
+
+    // 1. max_turn_iterations = 10 -> 80% threshold = 8.
+    //    Run 9 tool turns + 1 final summary turn (10 total turns):
+    //    - Requests 0..=7 see 0 budget warnings.
+    //    - Request 8 (iteration 8) and Request 9 (iteration 9) both see strictly 1 injected notice.
+    //    - Session JSONL persists strictly 1 `agent_loop:turn_budget` SystemNotice.
+    let seed = 0x5EED_0192u64;
+    let (jsonl_a, reqs_a, notice_count_a) = run_turn_budget_warning_scenario(seed, 10, 9).await;
+    let (jsonl_b, _reqs_b, notice_count_b) = run_turn_budget_warning_scenario(seed, 10, 9).await;
+    assert_eq!(
+        jsonl_a, jsonl_b,
+        "PR-01 replay seed={seed}: budget warning JSONL must be byte-identical"
+    );
+    assert_eq!(notice_count_a, 1);
+    assert_eq!(notice_count_b, 1);
+    assert_eq!(reqs_a.len(), 10);
+    for (idx, req) in reqs_a.iter().enumerate() {
+        let count = request_budget_warning_count(req);
+        if idx < 8 {
+            assert_eq!(
+                count, 0,
+                "request {idx} must not have soft budget warning before 80% threshold"
+            );
+        } else {
+            assert_eq!(
+                count, 1,
+                "request {idx} must carry exactly one soft budget warning at/after 80% threshold"
+            );
+        }
+    }
+    assert!(jsonl_a.contains("8/10 iterations used (2 remaining before hard cap)"));
+
+    // 2. Boundary max_turn_iterations = 5 -> 80% threshold = 4 (fires once before turn index 4).
+    let (jsonl_5, reqs_5, notice_count_5) = run_turn_budget_warning_scenario(seed + 1, 5, 4).await;
+    assert_eq!(notice_count_5, 1);
+    assert_eq!(reqs_5.len(), 5);
+    assert_eq!(request_budget_warning_count(&reqs_5[3]), 0);
+    assert_eq!(request_budget_warning_count(&reqs_5[4]), 1);
+    assert!(jsonl_5.contains("4/5 iterations used (1 remaining before hard cap)"));
+
+    // 3. Below minimum threshold (max_turn_iterations = 4 < 5): zero soft warnings emitted.
+    let (_jsonl_4, reqs_4, notice_count_4) = run_turn_budget_warning_scenario(seed + 2, 4, 3).await;
+    assert_eq!(notice_count_4, 0);
+    assert_eq!(reqs_4.len(), 4);
+    assert!(reqs_4.iter().all(|r| request_budget_warning_count(r) == 0));
 }

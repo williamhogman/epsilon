@@ -26,7 +26,17 @@ pub const DEFAULT_BASH_TAIL_MAX_BYTES: usize = 16 * 1024;
 pub const DEFAULT_VIEW_IMAGE_MAX_BYTES: usize = 10 * 1024 * 1024;
 
 /// Proposed default upper bound on consecutive model+tool turn iterations per invocation.
-pub const DEFAULT_MAX_TURN_ITERATIONS: usize = 64;
+pub const DEFAULT_MAX_TURN_ITERATIONS: usize = 128;
+
+/// Compute the deterministic 80% soft budget warning iteration threshold for `max_turn_iterations`.
+///
+/// Returns `None` when `max_turn_iterations < 5`.
+pub(crate) fn soft_budget_warning_threshold(max_turn_iterations: usize) -> Option<usize> {
+    if max_turn_iterations < 5 {
+        return None;
+    }
+    Some((max_turn_iterations / 5) * 4 + ((max_turn_iterations % 5) * 4) / 5)
+}
 
 /// Shared deterministic seam dependencies injected into `AgentLoop`.
 #[derive(Clone)]
@@ -552,6 +562,9 @@ impl AgentLoop {
 
     async fn run_pending_inner(&mut self) -> CoreResult<TurnRunSummary> {
         let mut summary = TurnRunSummary::default();
+        let max_turns = self.config.max_turn_iterations;
+        let soft_warning_at = soft_budget_warning_threshold(max_turns);
+        let mut budget_warning_emitted = false;
 
         loop {
             if let Some(reason) = self.control.take_cancel() {
@@ -561,12 +574,33 @@ impl AgentLoop {
                 return Ok(summary);
             }
 
-            if summary.model_turns >= self.config.max_turn_iterations {
+            if summary.model_turns >= max_turns {
                 self.transition_state(SessionState::Idle);
                 return Err(CoreError::InvalidState(format!(
-                    "exceeded max_turn_iterations ({})",
-                    self.config.max_turn_iterations
+                    "exceeded max_turn_iterations ({max_turns})"
                 )));
+            }
+
+            if !budget_warning_emitted
+                && let Some(threshold) = soft_warning_at
+                && summary.model_turns == threshold
+            {
+                budget_warning_emitted = true;
+                let remaining = max_turns.saturating_sub(summary.model_turns);
+                let mut metadata = BTreeMap::new();
+                metadata.insert("iteration".to_owned(), summary.model_turns.to_string());
+                metadata.insert("max_turn_iterations".to_owned(), max_turns.to_string());
+                metadata.insert("remaining_iterations".to_owned(), remaining.to_string());
+                self.deliver_system_notice(
+                    SystemNoticeKind::Info,
+                    "agent_loop:turn_budget",
+                    format!(
+                        "Turn iteration budget warning: {}/{max_turns} iterations used ({remaining} remaining before hard cap). Finish edits, verify, and commit or summarize cleanly now.",
+                        summary.model_turns,
+                    ),
+                    metadata,
+                )
+                .await?;
             }
 
             // 1. Streaming phase.
@@ -1652,5 +1686,22 @@ mod tests {
         assert!(truncated);
         assert_eq!(out, expected_tail);
         assert_eq!(out.len(), 40);
+    }
+
+    #[test]
+    fn default_turn_limit_and_soft_budget_threshold_are_exact_and_overflow_safe() {
+        assert_eq!(DEFAULT_MAX_TURN_ITERATIONS, 128);
+        assert_eq!(soft_budget_warning_threshold(0), None);
+        assert_eq!(soft_budget_warning_threshold(4), None);
+        assert_eq!(soft_budget_warning_threshold(5), Some(4));
+        assert_eq!(soft_budget_warning_threshold(10), Some(8));
+        assert_eq!(soft_budget_warning_threshold(64), Some(51));
+        assert_eq!(
+            soft_budget_warning_threshold(DEFAULT_MAX_TURN_ITERATIONS),
+            Some(102)
+        );
+        // Overflow-safe even at `usize::MAX`.
+        let max_threshold = soft_budget_warning_threshold(usize::MAX).expect("threshold");
+        assert!(max_threshold < usize::MAX);
     }
 }

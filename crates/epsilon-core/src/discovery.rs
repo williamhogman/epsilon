@@ -413,7 +413,7 @@ pub fn build_system_prompt(input: &SystemPromptInput<'_>) -> String {
         out.push_str(&format!("- `{}`: {}\n", def.name, def.description));
     }
     out.push_str(
-        "Use `bash` for file inspection/editing, git, builds, tests, `epsilon mcp`, `epsilon task`, `epsilon schedule`, `epsilon swarm`, and `epsilon board` commands.\n",
+        "Use `bash` for file inspection/editing (prefer `epsilon patch` for exact multi-line edits), git, builds, tests, `epsilon mcp`, `epsilon task`, `epsilon schedule`, `epsilon swarm`, and `epsilon board` commands (use `epsilon board post --file -` with a single-quoted heredoc so backticks and quotes never expand in the shell).\n",
     );
 
     // Discovered AGENTS.md files in exact deterministic order.

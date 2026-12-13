@@ -324,7 +324,7 @@ async fn daemon_upgrade_and_stop_drain_e2e() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn daemon_stop_drain_fails_closed_on_concurrent_cancel_and_timeout_without_stopping_daemon() {
     let home = TempDir::new().expect("home tempdir");
     let ws = TempDir::new().expect("workspace tempdir");
@@ -341,11 +341,13 @@ async fn daemon_stop_drain_fails_closed_on_concurrent_cancel_and_timeout_without
     let state = running.state();
 
     // Keep one background task running so `daemon.drain` waits cleanly until cancelled or timed out.
+    // Use a generous duration (killed explicitly below) so parallel load stalls cannot expire the
+    // hold task mid-test and let `daemon stop` signal this test process PID.
     let task = os_runner
         .spawn_background(BashRunRequest {
             session_id: SessionId::from("sess-drain-cancel"),
             call_id: "call-hold-drain".to_owned(),
-            command: "sleep 30".to_owned(),
+            command: "sleep 120".to_owned(),
             cwd: ws.path().to_string_lossy().into_owned(),
             env: BTreeMap::new(),
             wait_ms: None,
@@ -354,8 +356,23 @@ async fn daemon_stop_drain_fails_closed_on_concurrent_cancel_and_timeout_without
         .await
         .expect("spawn hold task");
 
+    // Pre-connect RPC client before spawning the CLI so the in-process daemon accept loop is
+    // confirmed active and `cancel_drain` can fire immediately once drain mode is entered.
+    let client = RpcClient::connect_unix(&sock_path)
+        .await
+        .expect("connect to live daemon");
+    let initial_info = client
+        .call("daemon.info", json!({}))
+        .await
+        .expect("initial daemon.info");
+    assert_eq!(initial_info["draining"], json!(false));
+    assert_eq!(initial_info["running_tasks"], json!(1));
+
     // 1. Run `epsilon daemon stop --drain` and cancel the drain concurrently via another client.
     //    CLI MUST fail closed with a non-zero exit WITHOUT sending SIGTERM to the live daemon.
+    //    Use `--drain-timeout 30s` (aborted immediately by `cancel_drain`, so 0ms extra runtime)
+    //    and 30s wait ceilings so parallel `cargo nextest` cold debug binary launches (5-11s on
+    //    macOS) cannot cause false timeouts or race against `cancel_drain`.
     let mut stop_cancel = hermetic_cmd(gcloud.path());
     stop_cancel.args([
         "--home",
@@ -366,22 +383,32 @@ async fn daemon_stop_drain_fails_closed_on_concurrent_cancel_and_timeout_without
         "stop",
         "--drain",
         "--drain-timeout",
-        "5s",
+        "30s",
     ]);
-    let cli_task = tokio::spawn(run_cmd(stop_cancel));
+    let mut cli_task = tokio::spawn(run_cmd(stop_cancel));
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while !state.is_draining() {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting for CLI daemon stop --drain to enter drain mode"
-        );
-        tokio::time::sleep(Duration::from_millis(15)).await;
-    }
+    let mut poll_tick = tokio::time::interval(Duration::from_millis(10));
+    poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !state.is_draining() {
+            tokio::select! {
+                biased;
+                res = &mut cli_task => {
+                    let out = res.expect("join CLI");
+                    panic!(
+                        "CLI `daemon stop --drain` exited before entering drain mode: status={} stdout={} stderr={}",
+                        out.status,
+                        String::from_utf8_lossy(&out.stdout),
+                        String::from_utf8_lossy(&out.stderr),
+                    );
+                }
+                _ = poll_tick.tick() => {}
+            }
+        }
+    })
+    .await
+    .expect("timed out after 30s waiting for CLI daemon stop --drain to enter drain mode");
 
-    let client = RpcClient::connect_unix(&sock_path)
-        .await
-        .expect("connect to live daemon");
     let cancel_resp = client
         .call("daemon.drain", json!({ "cancel_drain": true }))
         .await
@@ -389,7 +416,7 @@ async fn daemon_stop_drain_fails_closed_on_concurrent_cancel_and_timeout_without
     assert_eq!(cancel_resp["cancelled"], json!(true));
     assert_eq!(cancel_resp["draining"], json!(false));
 
-    let cancel_out = tokio::time::timeout(Duration::from_secs(5), cli_task)
+    let cancel_out = tokio::time::timeout(Duration::from_secs(30), cli_task)
         .await
         .expect("CLI exited after cancel")
         .expect("join CLI");
