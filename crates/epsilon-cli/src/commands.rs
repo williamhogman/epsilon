@@ -118,13 +118,14 @@ pub struct Cli {
     pub command: Option<Commands>,
 }
 
-/// Raw derived Clap parser backing [`Cli`].
-///
-/// [`Cli`] implements [`clap::Parser`] by running [`normalize_board_post_args`]
-/// before delegating to `RawCli`, so both binary execution (`Cli::parse()`) and
-/// tests (`parse_cli_from` / `Cli::try_parse_from`) share identical parsing.
+// Internal derived Clap parser backing `Cli` (after `normalize_board_post_args`).
+/// epsilon: deterministic coding-agent harness
 #[derive(Debug, Parser)]
-#[command(name = "epsilon", version, about = "Native Rust coding-agent harness")]
+#[command(
+    name = "epsilon",
+    version,
+    about = "epsilon: deterministic coding-agent harness"
+)]
 struct RawCli {
     /// Target a remote daemon over SSH (`epsilon --ssh <host> <subcommand>`).
     #[arg(long, global = true, allow_hyphen_values = true, value_name = "HOST")]
@@ -746,6 +747,21 @@ pub enum SessionCommands {
         #[arg(long)]
         no_persistent: bool,
     },
+    /// Append a lossless compaction node to a session (safe to self-call during a turn).
+    Compact {
+        /// Target session ID (defaults to `$EPSILON_SESSION`).
+        #[arg(long, value_name = "ID")]
+        session: Option<String>,
+        /// Number of most recent active-branch entries to keep verbatim after compaction.
+        #[arg(long, value_name = "N")]
+        keep_recent: Option<usize>,
+        /// Explicit compaction summary text (synthesized deterministically if omitted).
+        #[arg(long, value_name = "TEXT")]
+        summary: Option<String>,
+        /// Optional focus hint to highlight in the compaction summary.
+        #[arg(long, value_name = "TEXT")]
+        focus: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -830,6 +846,9 @@ pub enum SwarmCommands {
         /// Workspace isolation mode (`inherit`, `worktree`, or `fork`).
         #[arg(long, value_enum, default_value_t = CliWorkspaceMode::Inherit)]
         workspace: CliWorkspaceMode,
+        /// Explicit existing workspace directory (allowed only with `--workspace inherit`).
+        #[arg(long, value_name = "PATH")]
+        workspace_dir: Option<PathBuf>,
         /// Fork session tree (and workspace if `--workspace fork`) from an existing member.
         #[arg(long, value_name = "MEMBER")]
         fork: Option<String>,
@@ -2822,6 +2841,7 @@ async fn run_swarm_command(client: &RpcClient, is_remote: bool, args: SwarmArgs)
             name,
             swarm,
             workspace,
+            workspace_dir,
             fork,
             model,
             gemini_tools,
@@ -2837,6 +2857,23 @@ async fn run_swarm_command(client: &RpcClient, is_remote: bool, args: SwarmArgs)
             let requester_name = resolve_requester(requester);
             let brief_text = read_optional_text_or_file(brief, brief_file.as_deref())?;
             let ws_mode: WorkspaceMode = workspace.into();
+            let resolved_workspace_dir = match workspace_dir {
+                None => None,
+                Some(dir) => {
+                    if workspace != CliWorkspaceMode::Inherit {
+                        return Err(CliError::Usage(
+                            "`--workspace-dir` is only allowed with `--workspace inherit`"
+                                .to_owned(),
+                        ));
+                    }
+                    let resolved = if is_remote {
+                        dir.to_string_lossy().into_owned()
+                    } else {
+                        resolve_local_workspace(Some(&dir))?
+                    };
+                    Some(resolved)
+                }
+            };
             let mut params = json!({
                 "swarm_id": swarm_id,
                 "requester": requester_name,
@@ -2845,6 +2882,9 @@ async fn run_swarm_command(client: &RpcClient, is_remote: bool, args: SwarmArgs)
                 "start": !no_start,
             });
             if let Some(obj) = params.as_object_mut() {
+                if let Some(dir) = resolved_workspace_dir {
+                    obj.insert("workspace_dir".to_owned(), Value::String(dir));
+                }
                 if let Some(src) = fork {
                     obj.insert("fork_from_member".to_owned(), Value::String(src));
                 }
@@ -4087,6 +4127,44 @@ async fn run_session_command(client: &RpcClient, args: SessionArgs) -> CliResult
                     model.code_execution,
                     model.cached_content.as_deref().unwrap_or("-"),
                 );
+            } else {
+                print_json(&val)?;
+            }
+        }
+        SessionCommands::Compact {
+            session,
+            keep_recent,
+            summary,
+            focus,
+        } => {
+            let session_id = resolve_session_id(session)?;
+            let mut params = json!({
+                "session_id": session_id,
+                "keep_recent": keep_recent.unwrap_or(epsilon_daemon::DEFAULT_COMPACT_KEEP_RECENT),
+            });
+            if let Some(obj) = params.as_object_mut() {
+                if let Some(text) = summary {
+                    obj.insert("summary".to_owned(), Value::String(text));
+                }
+                if let Some(focus_text) = focus {
+                    obj.insert("focus".to_owned(), Value::String(focus_text));
+                }
+            }
+            let val = client.call("session.compact", params).await?;
+            if json_out {
+                print_json(&val)?;
+            } else if val.get("deferred").and_then(Value::as_bool) == Some(true) {
+                println!(
+                    "session {} compaction deferred until current turn yields",
+                    session_id
+                );
+            } else if let Some(entry_id) = val
+                .get("compaction")
+                .or_else(|| val.get("entry"))
+                .and_then(|e| e.get("id"))
+                .and_then(Value::as_str)
+            {
+                println!("compacted session {} entry={}", session_id, entry_id);
             } else {
                 print_json(&val)?;
             }
@@ -6610,6 +6688,7 @@ mod tests {
                     assert!(!persistent);
                     assert!(no_persistent);
                 }
+                other => panic!("expected SessionCommands::Tools, got {other:?}"),
             },
             other => panic!("expected Session, got {other:?}"),
         }
