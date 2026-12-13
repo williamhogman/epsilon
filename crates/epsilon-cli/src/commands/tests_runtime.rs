@@ -718,12 +718,47 @@ fn resolve_web_wasm_source_enforces_explicit_validation_and_candidate_order() {
     assert!(loaded);
     assert!(matches!(src, WasmAssetSource::FilePath(p) if p == parent_wasm));
 
-    // Sibling candidate overrides parent.
+    // Installed share candidate (<exe_dir>/../share/epsilon/epsilon_web_ui.wasm) overrides parent target dir.
+    let share_wasm = tmp
+        .path()
+        .join("target/debug/share/epsilon/epsilon_web_ui.wasm");
+    fs::create_dir_all(share_wasm.parent().unwrap()).unwrap();
+    fs::write(&share_wasm, valid_bytes).unwrap();
+    let (src, loaded) = resolve_web_wasm_source(None, Some(&exe_dir)).unwrap();
+    assert!(loaded);
+    assert!(matches!(src, WasmAssetSource::FilePath(p) if p == share_wasm));
+
+    // Sibling candidate overrides share candidate.
     let sibling_wasm = exe_dir.join("epsilon_web_ui.wasm");
     fs::write(&sibling_wasm, valid_bytes).unwrap();
     let (src, loaded) = resolve_web_wasm_source(None, Some(&exe_dir)).unwrap();
     assert!(loaded);
     assert!(matches!(src, WasmAssetSource::FilePath(p) if p == sibling_wasm));
+}
+#[test]
+fn resolve_web_wasm_source_discovers_fhs_share_path_and_rejects_invalid_magic() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bin_dir = tmp.path().join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    // Simulate installed binary at <root>/bin/epsilon.
+    let exe_path = bin_dir.join("epsilon");
+    fs::write(&exe_path, b"").unwrap();
+    let exe_dir = exe_path.parent().unwrap();
+
+    let share_wasm = tmp.path().join("share/epsilon/epsilon_web_ui.wasm");
+    fs::create_dir_all(share_wasm.parent().unwrap()).unwrap();
+
+    // Invalid magic fails closed (Unavailable, wasm_loaded = false).
+    fs::write(&share_wasm, b"not-wasm").unwrap();
+    let (src, loaded) = resolve_web_wasm_source(None, Some(exe_dir)).unwrap();
+    assert!(!loaded);
+    assert!(matches!(src, WasmAssetSource::Unavailable));
+
+    // Valid WASM magic (\0asm) is discovered from <root>/share/epsilon/epsilon_web_ui.wasm.
+    fs::write(&share_wasm, b"\0asm\x01\x00\x00\x00").unwrap();
+    let (src, loaded) = resolve_web_wasm_source(None, Some(exe_dir)).unwrap();
+    assert!(loaded);
+    assert!(matches!(src, WasmAssetSource::FilePath(p) if p == share_wasm));
 }
 #[tokio::test]
 async fn web_command_rejects_ssh_fail_closed() {

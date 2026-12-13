@@ -77,9 +77,10 @@ pub(super) fn resolve_web_wasm_source(
     }
 
     if let Some(dir) = exe_dir {
-        let mut candidates = Vec::with_capacity(3);
+        let mut candidates = Vec::with_capacity(4);
         candidates.push(dir.join("epsilon_web_ui.wasm"));
         if let Some(parent) = dir.parent() {
+            candidates.push(parent.join("share/epsilon/epsilon_web_ui.wasm"));
             candidates.push(parent.join("wasm32-unknown-unknown/release/epsilon_web_ui.wasm"));
             if let Some(grandparent) = parent.parent() {
                 candidates
