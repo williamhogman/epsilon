@@ -616,6 +616,9 @@ mod tests {
                 mentions: vec!["maker-a".to_owned()],
                 body: "@maker-a start Wave 2b".to_owned(),
                 ts_ms: 200,
+                op_id: None,
+                origin_peer: None,
+                lamport_ts: None,
             }],
             1,
         );
@@ -751,6 +754,9 @@ mod tests {
             mentions: vec![],
             body: "done".to_owned(),
             ts_ms: 10,
+            op_id: None,
+            origin_peer: None,
+            lamport_ts: None,
         };
         state.apply_server_frame(event_frame(
             1,
@@ -1266,6 +1272,9 @@ mod tests {
                 mentions: Vec::new(),
                 body: format!("Swarm A message #{seq}"),
                 ts_ms: seq * 10,
+                op_id: None,
+                origin_peer: None,
+                lamport_ts: None,
             })
             .collect();
         state.hydrate_swarm(roster_a, board_a, 50);
@@ -1897,6 +1906,7 @@ mod tests {
                     slug: ProjectSlug::from("epsilon"),
                     title: "Epsilon Core".to_owned(),
                     repo_path: "/home/dev/epsilon".to_owned(),
+                    canonical_git_remote: None,
                     default_model: None,
                     token_budget: Some(TokenBudget {
                         max_total_tokens: Some(100_000),

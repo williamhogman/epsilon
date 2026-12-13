@@ -1065,7 +1065,44 @@ impl DaemonState {
         self.mesh_dir().join("peers.json")
     }
 
-    async fn load_or_generate_bus_identity_key(&self) -> Result<Ed25519KeyPair, RpcError> {
+    pub(crate) async fn load_persisted_peer_store(&self) -> CoreResult<Option<PeerStore>> {
+        let _guard = self.mesh_lock().lock().await;
+        let mesh_dir = self.mesh_dir();
+        let peers_path = self.mesh_peers_path();
+        tokio::task::spawn_blocking(move || {
+            read_private_json::<PeerStore>(&mesh_dir, &peers_path, MAX_MESH_JSON_BYTES)
+        })
+        .await
+        .map_err(|err| CoreError::Io(format!("mesh peer store worker panicked: {err}")))?
+    }
+
+    pub(crate) async fn load_mesh_ca_public_key_hex(&self) -> CoreResult<Option<String>> {
+        let _guard = self.mesh_lock().lock().await;
+        let mesh_dir = self.mesh_dir();
+        let node_cert_path = self.mesh_node_cert_path();
+        let ca_key_path = self.mesh_ca_key_path();
+        tokio::task::spawn_blocking(move || {
+            if let Some(cert) = read_private_json::<SignedNodeCert>(
+                &mesh_dir,
+                &node_cert_path,
+                MAX_MESH_JSON_BYTES,
+            )? && let Some(root_ca) = cert.root_ca_public_key_hex()
+            {
+                return Ok(Some(root_ca.to_owned()));
+            }
+            if path_exists_no_symlink(&ca_key_path)? {
+                let ca_kp = Ed25519KeyPair::load_from_file(&ca_key_path)?;
+                return Ok(Some(ca_kp.public_key_hex()));
+            }
+            Ok(None)
+        })
+        .await
+        .map_err(|err| CoreError::Io(format!("mesh CA lookup worker panicked: {err}")))?
+    }
+
+    pub(crate) async fn load_or_generate_bus_identity_key(
+        &self,
+    ) -> Result<Ed25519KeyPair, RpcError> {
         let key_path = self.config().home_dir.join("bus.key");
         let _guard = self.bus_key_lock().lock().await;
         tokio::task::spawn_blocking(move || Ed25519KeyPair::load_or_generate(&key_path))

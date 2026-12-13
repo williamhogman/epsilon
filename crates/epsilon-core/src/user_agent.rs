@@ -1,10 +1,12 @@
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use epsilon_proto::{
-    EntryId, EntryKind, ModelConfig, SessionEntry, SessionId, SessionMeta, UserAgentPlacement,
-    UserAgentRecord,
+    EntryId, EntryKind, EpochFenceNotice, ModelConfig, PeerId, SessionEntry, SessionId,
+    SessionMeta, UserAgentBackupSnapshot, UserAgentPlacement, UserAgentRecord,
 };
 
+use crate::bus::{SignatureSigner, SignatureVerifier, constant_time_eq, sha256_hex};
 use crate::discovery::{join_posix_path, normalize_posix_path};
 use crate::error::{CoreError, CoreResult};
 use crate::seams::{Clock, RngSource, WorkspaceFs};
@@ -30,6 +32,254 @@ pub fn validate_server_id(server_id: &str) -> CoreResult<()> {
         )));
     }
     Ok(())
+}
+
+/// Return `true` iff `raw` is a 64-character lowercase hex Ed25519 public key / `PeerId`.
+pub fn is_ed25519_peer_id_hex(raw: &str) -> bool {
+    raw.len() == 64 && raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Sign a monotonic [`EpochFenceNotice`] announcing migration of the persistent User Agent to
+/// `new_home_peer` at `new_epoch > previous_epoch` (`[D56]`, `[D71]`, `PR-08`).
+pub fn sign_epoch_fence(
+    session_id: SessionId,
+    new_home_peer: PeerId,
+    new_epoch: u64,
+    previous_epoch: u64,
+    issued_at_ms: u64,
+    signer: &dyn SignatureSigner,
+) -> CoreResult<EpochFenceNotice> {
+    if session_id.as_str().trim().is_empty() {
+        return Err(CoreError::InvalidEntry(
+            "epoch fence session_id must not be empty".to_owned(),
+        ));
+    }
+    PeerId::parse(new_home_peer.as_str()).map_err(CoreError::InvalidEntry)?;
+    validate_server_id(new_home_peer.as_str())?;
+    if previous_epoch == 0 {
+        return Err(CoreError::InvalidEntry(
+            "epoch fence previous_epoch must be >= 1".to_owned(),
+        ));
+    }
+    if new_epoch <= previous_epoch {
+        return Err(CoreError::InvalidEntry(format!(
+            "epoch fence new_epoch ({new_epoch}) must be strictly greater than previous_epoch ({previous_epoch})"
+        )));
+    }
+    let issuer_public_key_hex = signer.public_key_hex();
+    if issuer_public_key_hex.is_empty() {
+        return Err(CoreError::InvalidEntry(
+            "epoch fence issuer_public_key_hex must not be empty".to_owned(),
+        ));
+    }
+    let mut notice = EpochFenceNotice {
+        session_id,
+        new_home_peer,
+        new_epoch,
+        previous_epoch,
+        issued_at_ms,
+        issuer_public_key_hex,
+        signature_hex: String::new(),
+    };
+    let payload = notice.canonical_bytes();
+    notice.signature_hex = signer.sign(&payload);
+    if notice.signature_hex.is_empty() {
+        return Err(CoreError::InvalidEntry(
+            "epoch fence signature_hex must not be empty".to_owned(),
+        ));
+    }
+    Ok(notice)
+}
+
+/// Verify structural invariants and cryptographic signature on an [`EpochFenceNotice`] fail-closed
+/// (`[D56]`, `[D71]`, `PR-08`).
+pub fn verify_epoch_fence(
+    notice: &EpochFenceNotice,
+    verifier: &dyn SignatureVerifier,
+) -> CoreResult<()> {
+    if notice.session_id.as_str().trim().is_empty() {
+        return Err(CoreError::InvalidEntry(
+            "epoch fence session_id must not be empty".to_owned(),
+        ));
+    }
+    PeerId::parse(notice.new_home_peer.as_str()).map_err(CoreError::InvalidEntry)?;
+    validate_server_id(notice.new_home_peer.as_str())?;
+    if notice.previous_epoch == 0 {
+        return Err(CoreError::InvalidEntry(
+            "epoch fence previous_epoch must be >= 1".to_owned(),
+        ));
+    }
+    if notice.new_epoch <= notice.previous_epoch {
+        return Err(CoreError::InvalidEntry(format!(
+            "epoch fence new_epoch ({}) must be strictly greater than previous_epoch ({})",
+            notice.new_epoch, notice.previous_epoch
+        )));
+    }
+    if notice.issuer_public_key_hex.is_empty() || notice.signature_hex.is_empty() {
+        return Err(CoreError::InvalidState(
+            "epoch fence missing issuer public key or signature".to_owned(),
+        ));
+    }
+    let payload = notice.canonical_bytes();
+    if !verifier.verify(
+        &notice.issuer_public_key_hex,
+        &payload,
+        &notice.signature_hex,
+    ) {
+        return Err(CoreError::InvalidState(
+            "epoch fence failed cryptographic signature verification".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Build and sign a verifiable [`UserAgentBackupSnapshot`] from the active home server's
+/// `SessionEntry` sequence (`[D56]`, `[D71]`, `PR-02`, `PR-08`).
+pub fn sign_backup_snapshot(
+    session_id: SessionId,
+    home_peer: PeerId,
+    epoch: u64,
+    entries: Vec<SessionEntry>,
+    created_at_ms: u64,
+    signer: &dyn SignatureSigner,
+) -> CoreResult<UserAgentBackupSnapshot> {
+    if session_id.as_str().trim().is_empty() {
+        return Err(CoreError::InvalidEntry(
+            "backup snapshot session_id must not be empty".to_owned(),
+        ));
+    }
+    PeerId::parse(home_peer.as_str()).map_err(CoreError::InvalidEntry)?;
+    validate_server_id(home_peer.as_str())?;
+    if epoch == 0 {
+        return Err(CoreError::InvalidEntry(
+            "backup snapshot epoch must be >= 1".to_owned(),
+        ));
+    }
+    let jsonl = validate_and_encode_backup_entries(&session_id, &entries)?;
+    let entries_sha256_hex = sha256_hex(jsonl.as_bytes());
+    let issuer_public_key_hex = signer.public_key_hex();
+    if issuer_public_key_hex.is_empty() {
+        return Err(CoreError::InvalidEntry(
+            "backup snapshot issuer_public_key_hex must not be empty".to_owned(),
+        ));
+    }
+    if is_ed25519_peer_id_hex(home_peer.as_str())
+        && !constant_time_eq(
+            issuer_public_key_hex.as_bytes(),
+            home_peer.as_str().as_bytes(),
+        )
+    {
+        return Err(CoreError::InvalidState(format!(
+            "backup snapshot signer '{}' does not match pinned home_peer '{}'",
+            issuer_public_key_hex, home_peer
+        )));
+    }
+    let mut snapshot = UserAgentBackupSnapshot {
+        session_id,
+        home_peer,
+        epoch,
+        entries_sha256_hex,
+        entries,
+        created_at_ms,
+        issuer_public_key_hex,
+        signature_hex: String::new(),
+    };
+    let payload = snapshot.canonical_bytes();
+    snapshot.signature_hex = signer.sign(&payload);
+    if snapshot.signature_hex.is_empty() {
+        return Err(CoreError::InvalidEntry(
+            "backup snapshot signature_hex must not be empty".to_owned(),
+        ));
+    }
+    Ok(snapshot)
+}
+
+/// Verify structural invariants, canonical JSONL SHA-256 digest, Ed25519 `home_peer` key binding,
+/// and cryptographic signature on a [`UserAgentBackupSnapshot`] fail-closed (`[D56]`, `[D71]`,
+/// `PR-02`, `PR-08`). Returns the verified canonical JSONL representation.
+pub fn verify_backup_snapshot(
+    snapshot: &UserAgentBackupSnapshot,
+    verifier: &dyn SignatureVerifier,
+) -> CoreResult<String> {
+    if snapshot.session_id.as_str().trim().is_empty() {
+        return Err(CoreError::InvalidEntry(
+            "backup snapshot session_id must not be empty".to_owned(),
+        ));
+    }
+    PeerId::parse(snapshot.home_peer.as_str()).map_err(CoreError::InvalidEntry)?;
+    validate_server_id(snapshot.home_peer.as_str())?;
+    if snapshot.epoch == 0 {
+        return Err(CoreError::InvalidEntry(
+            "backup snapshot epoch must be >= 1".to_owned(),
+        ));
+    }
+    if snapshot.issuer_public_key_hex.is_empty() || snapshot.signature_hex.is_empty() {
+        return Err(CoreError::InvalidState(
+            "backup snapshot missing issuer public key or signature".to_owned(),
+        ));
+    }
+    if is_ed25519_peer_id_hex(snapshot.home_peer.as_str())
+        && !constant_time_eq(
+            snapshot.issuer_public_key_hex.as_bytes(),
+            snapshot.home_peer.as_str().as_bytes(),
+        )
+    {
+        return Err(CoreError::InvalidState(format!(
+            "backup snapshot issuer '{}' does not match claimed home_peer '{}'",
+            snapshot.issuer_public_key_hex, snapshot.home_peer
+        )));
+    }
+    let jsonl = validate_and_encode_backup_entries(&snapshot.session_id, &snapshot.entries)?;
+    let actual_digest = sha256_hex(jsonl.as_bytes());
+    if !constant_time_eq(
+        actual_digest.as_bytes(),
+        snapshot.entries_sha256_hex.as_bytes(),
+    ) {
+        return Err(CoreError::InvalidState(
+            "backup snapshot entries_sha256_hex digest mismatch".to_owned(),
+        ));
+    }
+    let payload = snapshot.canonical_bytes();
+    if !verifier.verify(
+        &snapshot.issuer_public_key_hex,
+        &payload,
+        &snapshot.signature_hex,
+    ) {
+        return Err(CoreError::InvalidState(
+            "backup snapshot failed cryptographic signature verification".to_owned(),
+        ));
+    }
+    Ok(jsonl)
+}
+
+fn validate_and_encode_backup_entries(
+    expected_session_id: &SessionId,
+    entries: &[SessionEntry],
+) -> CoreResult<String> {
+    if entries.is_empty() {
+        return Err(CoreError::InvalidEntry(
+            "backup snapshot entries must not be empty".to_owned(),
+        ));
+    }
+    match &entries[0].kind {
+        EntryKind::SessionMeta(meta) if &meta.session_id == expected_session_id => {}
+        EntryKind::SessionMeta(meta) => {
+            return Err(CoreError::InvalidEntry(format!(
+                "backup snapshot root SessionMeta session_id '{}' does not match '{}'",
+                meta.session_id, expected_session_id
+            )));
+        }
+        _ => {
+            return Err(CoreError::InvalidEntry(
+                "backup snapshot first entry must be SessionMeta".to_owned(),
+            ));
+        }
+    }
+    let mut tree = SessionTree::new();
+    for entry in entries {
+        tree.append(entry.clone())?;
+    }
+    tree.to_jsonl()
 }
 
 /// Build the concise Chief-of-Staff system prompt for the persistent User Agent (ADR 0014, `[D57]`).
@@ -110,6 +360,14 @@ impl<F: WorkspaceFs + ?Sized> UserAgentStore<F> {
 
     pub fn session_path(&self) -> String {
         join_posix_path(&self.user_agent_dir(), "session.jsonl")
+    }
+
+    pub fn backup_session_path(&self) -> String {
+        join_posix_path(&self.user_agent_dir(), "backup.jsonl")
+    }
+
+    pub fn fence_path(&self) -> String {
+        join_posix_path(&self.user_agent_dir(), "fence.json")
     }
 
     /// Return the persisted [`UserAgentRecord`] if initialized, or `None` if not yet initialized.
@@ -288,6 +546,221 @@ impl<F: WorkspaceFs + ?Sized> UserAgentStore<F> {
             .map_err(|err| CoreError::InvalidEntry(err.to_string()))?;
         self.fs.append_line(&session_path, &line).await?;
         Ok(current)
+    }
+
+    /// Verify and apply a signed [`EpochFenceNotice`] (`[D56]`, `[D71]`, `PR-02`, `PR-08`):
+    /// - Strictly enforces cryptographic signature, issuer authority, matching `session_id`, and
+    ///   strictly increasing `new_epoch > current.epoch`.
+    /// - Updates `placement = Pinned { server_id: notice.new_home_peer }` and `epoch = notice.new_epoch`,
+    ///   fencing the previous home server against split-brain writes.
+    /// - Promotes verified `backup.jsonl` -> `session.jsonl` (atomically replacing any stale
+    ///   pre-fence `session.jsonl`) ONLY when `local_peer == Some(notice.new_home_peer)` and this
+    ///   node was not already the active home, preserving lossless history on round-trip
+    ///   (`A -> B -> A`) and multi-hop (`A -> B -> C`) migrations (`PR-02`).
+    pub async fn apply_epoch_fence(
+        &mut self,
+        notice: &EpochFenceNotice,
+        local_peer: Option<&str>,
+        verifier: &dyn SignatureVerifier,
+    ) -> CoreResult<UserAgentRecord> {
+        self.apply_epoch_fence_with_allowlist(notice, local_peer, None, verifier)
+            .await
+    }
+
+    /// Same as [`Self::apply_epoch_fence`], enforcing an explicit fail-closed issuer public-key
+    /// allowlist when `allowed_issuers` is `Some` (`PR-08`).
+    pub async fn apply_epoch_fence_with_allowlist(
+        &mut self,
+        notice: &EpochFenceNotice,
+        local_peer: Option<&str>,
+        allowed_issuers: Option<&BTreeSet<String>>,
+        verifier: &dyn SignatureVerifier,
+    ) -> CoreResult<UserAgentRecord> {
+        verify_epoch_fence(notice, verifier)?;
+        let current = self.require_record().await?;
+        if notice.session_id != current.session_id {
+            return Err(CoreError::InvalidState(format!(
+                "epoch fence session_id '{}' does not match local user-agent session '{}'",
+                notice.session_id, current.session_id
+            )));
+        }
+        if notice.new_epoch <= current.epoch {
+            return Err(CoreError::InvalidState(format!(
+                "stale user-agent epoch fence rejected: notice epoch {} <= current epoch {}",
+                notice.new_epoch, current.epoch
+            )));
+        }
+
+        let previous_home = match &current.placement {
+            UserAgentPlacement::Pinned { server_id } => server_id.clone(),
+        };
+
+        // Fail-closed issuer allowlist enforcement (`PR-08`).
+        match allowed_issuers {
+            Some(allowlist) => {
+                let permitted = allowlist.iter().any(|allowed_key| {
+                    constant_time_eq(
+                        allowed_key.as_bytes(),
+                        notice.issuer_public_key_hex.as_bytes(),
+                    )
+                });
+                if !permitted {
+                    return Err(CoreError::InvalidState(format!(
+                        "epoch fence issuer '{}' is not in the authorized issuer allowlist",
+                        notice.issuer_public_key_hex
+                    )));
+                }
+            }
+            None => {
+                if is_ed25519_peer_id_hex(&previous_home) {
+                    let is_current_home = constant_time_eq(
+                        previous_home.as_bytes(),
+                        notice.issuer_public_key_hex.as_bytes(),
+                    );
+                    let is_local = local_peer.is_some_and(|lp| {
+                        constant_time_eq(lp.as_bytes(), notice.issuer_public_key_hex.as_bytes())
+                    });
+                    if !is_current_home && !is_local {
+                        return Err(CoreError::InvalidState(format!(
+                            "epoch fence issuer '{}' is not the current pinned home '{}' or local peer",
+                            notice.issuer_public_key_hex, previous_home
+                        )));
+                    }
+                }
+            }
+        }
+
+        let is_new_home = local_peer.is_some_and(|lp| lp == notice.new_home_peer.as_str());
+        let was_already_home = local_peer.is_some_and(|lp| lp == previous_home.as_str());
+
+        // Validate backup BEFORE mutating `meta.json` if this node is becoming the new home so a
+        // corrupt backup fails closed atomically without leaving a partial transition (`PR-02`).
+        let promoted_backup_raw = if is_new_home && !was_already_home {
+            let backup_path = self.backup_session_path();
+            if self.fs.exists(&backup_path).await? {
+                let raw = self.fs.read_to_string(&backup_path).await?;
+                let _tree = SessionTree::from_jsonl(&raw)?;
+                Some(raw)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let next = UserAgentRecord {
+            placement: UserAgentPlacement::Pinned {
+                server_id: notice.new_home_peer.as_str().to_owned(),
+            },
+            epoch: notice.new_epoch,
+            updated_at_ms: self.clock.now_ms(),
+            ..current
+        };
+
+        let dir = self.user_agent_dir();
+        self.fs.create_dir_all(&dir).await?;
+        if let Some(backup_raw) = promoted_backup_raw {
+            self.fs
+                .write_bytes(&self.session_path(), backup_raw.as_bytes())
+                .await?;
+        }
+        self.write_meta(&next).await?;
+
+        let fence_json = serde_json::to_string_pretty(notice)
+            .map_err(|err| CoreError::InvalidEntry(err.to_string()))?;
+        self.fs
+            .write_bytes(&self.fence_path(), fence_json.as_bytes())
+            .await?;
+
+        Ok(next)
+    }
+
+    /// Fail-closed guard refusing writes on a fenced or non-home server (`[D56]`, `[D71]`, `PR-08`).
+    pub async fn assert_active_home_writer(&self, local_server_id: &str) -> CoreResult<()> {
+        validate_server_id(local_server_id)?;
+        let current = self.require_record().await?;
+        let active_server = match &current.placement {
+            UserAgentPlacement::Pinned { server_id } => server_id.as_str(),
+        };
+        if active_server != local_server_id {
+            return Err(CoreError::InvalidState(format!(
+                "user-agent writer '{local_server_id}' is fenced: active pinned home is '{active_server}' at epoch {}",
+                current.epoch
+            )));
+        }
+        Ok(())
+    }
+
+    /// Verify and atomically persist a read-only [`UserAgentBackupSnapshot`] (`[D56]`, `[D71]`,
+    /// `PR-02`, `PR-08`).
+    ///
+    /// Fails closed on invalid signature, digest mismatch, corrupt `SessionTree`, session ID
+    /// mismatch, stale epoch (`snapshot.epoch < current.epoch`), or mismatched home peer
+    /// (`snapshot.home_peer != active_pinned_home`). Returns the verified snapshot epoch.
+    pub async fn apply_backup_snapshot(
+        &mut self,
+        snapshot: &UserAgentBackupSnapshot,
+        verifier: &dyn SignatureVerifier,
+    ) -> CoreResult<u64> {
+        let jsonl = verify_backup_snapshot(snapshot, verifier)?;
+        let dir = self.user_agent_dir();
+        self.fs.create_dir_all(&dir).await?;
+
+        match self.status().await? {
+            Some(mut current) => {
+                if snapshot.session_id != current.session_id {
+                    return Err(CoreError::InvalidState(format!(
+                        "backup snapshot session_id '{}' does not match local user-agent session '{}'",
+                        snapshot.session_id, current.session_id
+                    )));
+                }
+                if snapshot.epoch < current.epoch {
+                    return Err(CoreError::InvalidState(format!(
+                        "stale backup snapshot rejected: snapshot epoch {} < current epoch {}",
+                        snapshot.epoch, current.epoch
+                    )));
+                }
+                let active_home = match &current.placement {
+                    UserAgentPlacement::Pinned { server_id } => server_id.as_str(),
+                };
+                if snapshot.home_peer.as_str() != active_home {
+                    return Err(CoreError::InvalidState(format!(
+                        "backup snapshot from fenced/non-home peer '{}' rejected (active pinned home is '{active_home}')",
+                        snapshot.home_peer
+                    )));
+                }
+                if snapshot.epoch > current.epoch {
+                    current.epoch = snapshot.epoch;
+                    current.updated_at_ms = self.clock.now_ms();
+                    self.write_meta(&current).await?;
+                }
+            }
+            None => {
+                let EntryKind::SessionMeta(meta) = &snapshot.entries[0].kind else {
+                    return Err(CoreError::InvalidEntry(
+                        "backup snapshot missing root SessionMeta".to_owned(),
+                    ));
+                };
+                let now_ms = self.clock.now_ms();
+                let record = UserAgentRecord {
+                    session_id: snapshot.session_id.clone(),
+                    placement: UserAgentPlacement::Pinned {
+                        server_id: snapshot.home_peer.as_str().to_owned(),
+                    },
+                    epoch: snapshot.epoch,
+                    home_dir: dir,
+                    model: meta.model.clone(),
+                    created_at_ms: meta.created_at_ms,
+                    updated_at_ms: now_ms,
+                };
+                self.write_meta(&record).await?;
+            }
+        }
+
+        self.fs
+            .write_bytes(&self.backup_session_path(), jsonl.as_bytes())
+            .await?;
+        Ok(snapshot.epoch)
     }
 
     async fn write_meta(&self, record: &UserAgentRecord) -> CoreResult<()> {

@@ -2,6 +2,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use crate::bus::PeerId;
 use crate::model::{ModelConfig, TokenUsage};
 
 /// Maximum length in bytes for a validated [`ProjectSlug`].
@@ -139,6 +140,8 @@ pub struct ProjectRecord {
     pub title: String,
     pub repo_path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_git_remote: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_model: Option<ModelConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_budget: Option<TokenBudget>,
@@ -148,6 +151,38 @@ pub struct ProjectRecord {
     pub skills_paths: Vec<String>,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
+}
+
+/// Summary of a project advertised by a paired mesh peer for cross-node slug resolution
+/// (`[D69]`, ADR 0019).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteProjectSummary {
+    pub peer_id: PeerId,
+    pub slug: ProjectSlug,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_git_remote: Option<String>,
+}
+
+/// Deterministic outcome of cross-node `ProjectSlug` resolution (`[D69]`, ADR 0019).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ProjectSlugResolution {
+    /// Normalized git remote matched an existing project on one or more paired peers.
+    AutoLinked {
+        slug: ProjectSlug,
+        matched_peers: Vec<PeerId>,
+        canonical_remote: String,
+    },
+    /// No remote match and no slug collision across paired peers; safe to create as a new project.
+    New { slug: ProjectSlug },
+    /// Candidate slug collides with an unrelated project on paired peers; fails closed with a
+    /// deterministic non-colliding suggestion.
+    Collision {
+        slug: ProjectSlug,
+        conflicting_peers: Vec<PeerId>,
+        suggested_slug: ProjectSlug,
+    },
 }
 
 #[cfg(test)]

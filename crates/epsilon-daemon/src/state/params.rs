@@ -3,8 +3,9 @@
 use epsilon_core::CoreError;
 use epsilon_gemini::{WireContent, WirePart, WireTool};
 use epsilon_proto::{
-    EntryId, FileTransferChunk, FileTransferHeader, ModelConfig, ProjectSlug, PromptMode, RpcError,
-    ScheduleId, SessionId, SwarmId, TaskId, ThinkingLevel, TokenBudget, WorkspaceMode,
+    EntryId, EpochFenceNotice, FileTransferChunk, FileTransferHeader, ModelConfig, ProjectSlug,
+    PromptMode, RemoteProjectSummary, RpcError, ScheduleId, SessionId, SwarmId, TaskId,
+    ThinkingLevel, TokenBudget, UserAgentBackupSnapshot, WorkspaceMode,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -328,6 +329,8 @@ pub(super) struct ProjectCreateParams {
     pub(super) title: Option<String>,
     pub(super) repo_path: String,
     #[serde(default)]
+    pub(super) canonical_git_remote: Option<String>,
+    #[serde(default)]
     pub(super) default_model: Option<ModelInput>,
     #[serde(default)]
     pub(super) token_budget: Option<TokenBudget>,
@@ -357,6 +360,8 @@ pub(super) struct ProjectUpdateParams {
     pub(super) title: Option<String>,
     #[serde(default)]
     pub(super) repo_path: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub(super) canonical_git_remote: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub(super) default_model: Option<Option<ModelInput>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
@@ -392,6 +397,37 @@ pub(super) struct UserAgentPromptParams {
     pub(super) mode: Option<PromptMode>,
     #[serde(default)]
     pub(super) wait: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ProjectResolveSlugParams {
+    #[serde(default)]
+    pub(super) proposed_slug: Option<ProjectSlug>,
+    pub(super) repo_path: String,
+    #[serde(default)]
+    pub(super) git_remote: Option<String>,
+    #[serde(default)]
+    pub(super) peer_projects: Option<Vec<RemoteProjectSummary>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct UserAgentFenceParams {
+    pub(super) notice: EpochFenceNotice,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct UserAgentBackupExportParams {
+    #[serde(default)]
+    pub(super) local_server_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct UserAgentBackupApplyParams {
+    pub(super) snapshot: UserAgentBackupSnapshot,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -517,6 +553,8 @@ pub(super) struct BoardTailParams {
     pub(super) swarm_id: SwarmId,
     #[serde(default)]
     pub(super) since_seq: Option<u64>,
+    #[serde(default)]
+    pub(super) canonical: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]

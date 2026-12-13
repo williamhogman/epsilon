@@ -1,22 +1,28 @@
 //! Project registry, user-agent lifecycle JSON-RPC handlers, and per-project token budget tracking.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use epsilon_bus::Ed25519Verifier;
 use epsilon_core::{
     AgentLoop, AgentLoopConfig, CoreError, CoreResult, CreateProjectRequest, SwarmManager,
-    UpdateProjectRequest, build_user_agent_system_prompt, validate_project_slug,
+    UpdateProjectRequest, build_user_agent_system_prompt, canonicalize_or_validate_git_remote,
+    constant_time_eq, is_ed25519_peer_id_hex, resolve_cross_node_project_slug,
+    sign_backup_snapshot, sign_epoch_fence, validate_project_slug,
 };
 use epsilon_proto::{
-    MemberState, ProjectSlug, PromptMode, RpcError, SwarmId, TokenBudget, TokenUsage,
+    EpochFenceNotice, MemberState, NodeTrustTier, PeerId, ProjectSlug, PromptMode, RpcError,
+    SwarmId, TokenBudget, TokenUsage, UserAgentBackupSnapshot, UserAgentPlacement, UserAgentRecord,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
 use tracing::warn;
 
 use super::params::{
-    EmptyParams, ModelInput, ProjectCreateParams, ProjectSlugParams, ProjectUpdateParams,
-    UserAgentInitParams, UserAgentMigrateParams, UserAgentPromptParams, map_core_err,
-    parse_optional_params, parse_params, validate_model_config_rpc,
+    EmptyParams, ModelInput, ProjectCreateParams, ProjectResolveSlugParams, ProjectSlugParams,
+    ProjectUpdateParams, UserAgentBackupApplyParams, UserAgentBackupExportParams,
+    UserAgentFenceParams, UserAgentInitParams, UserAgentMigrateParams, UserAgentPromptParams,
+    map_core_err, parse_optional_params, parse_params, validate_model_config_rpc,
 };
 use super::rpc_session::extract_last_assistant_text;
 use super::{DaemonState, PendingSessionWork, SessionRecord};
@@ -72,6 +78,7 @@ impl DaemonState {
                 slug: params.slug,
                 title,
                 repo_path: params.repo_path,
+                canonical_git_remote: params.canonical_git_remote,
                 default_model,
                 token_budget,
                 mcp_config_path: params.mcp_config_path,
@@ -128,6 +135,7 @@ impl DaemonState {
                 UpdateProjectRequest {
                     title: params.title,
                     repo_path: params.repo_path,
+                    canonical_git_remote: params.canonical_git_remote,
                     default_model,
                     token_budget: params.token_budget,
                     mcp_config_path: params.mcp_config_path,
@@ -182,6 +190,47 @@ impl DaemonState {
             .await
             .map_err(map_core_err)?;
         Ok(json!({ "project": project }))
+    }
+
+    pub(super) async fn rpc_project_resolve_slug(&self, params: Value) -> Result<Value, RpcError> {
+        let params: ProjectResolveSlugParams = parse_params(params)?;
+        if params.repo_path.trim().is_empty() {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                "project.resolve_slug 'repo_path' must not be empty",
+            ));
+        }
+
+        let canonical_remote = match params.git_remote.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => {
+                Some(canonicalize_or_validate_git_remote(raw).map_err(map_core_err)?)
+            }
+            _ => None,
+        };
+
+        let mut queried_peers: Vec<PeerId> = Vec::new();
+        let peer_projects = match params.peer_projects {
+            Some(explicit) => explicit,
+            None => {
+                let req_id = self.rng.next_id("catreq");
+                queried_peers = self.broadcast_project_catalog_request(&req_id).await;
+                self.local_project_summaries().await.map_err(map_core_err)?
+            }
+        };
+
+        let resolution = resolve_cross_node_project_slug(
+            params.proposed_slug.as_ref(),
+            canonical_remote.as_deref(),
+            &params.repo_path,
+            &peer_projects,
+        )
+        .map_err(map_core_err)?;
+
+        Ok(json!({
+            "resolution": resolution,
+            "canonical_git_remote": canonical_remote,
+            "queried_peers": queried_peers,
+        }))
     }
 
     pub(super) async fn rpc_user_agent_init(&self, params: Value) -> Result<Value, RpcError> {
@@ -249,6 +298,7 @@ impl DaemonState {
             None
         };
 
+        let new_server_id = params.server_id.clone();
         let (updated, session_path) = {
             let store = self.user_agent_store.lock().await;
             let rec = store
@@ -282,8 +332,331 @@ impl DaemonState {
             **agent = reloaded;
         }
         drop(agent_guard);
+        drop(_load_guard);
 
-        Ok(json!({ "user_agent": updated }))
+        let (fence_notice, broadcast_peers) = if PeerId::is_valid(&new_server_id) {
+            let bus_kp = self.load_or_generate_bus_identity_key().await?;
+            let notice = sign_epoch_fence(
+                updated.session_id.clone(),
+                PeerId::from(new_server_id),
+                updated.epoch,
+                params.expected_epoch,
+                updated.updated_at_ms,
+                &bus_kp,
+            )
+            .map_err(map_core_err)?;
+            let peers = self.broadcast_epoch_fence(&notice).await;
+            (Some(notice), peers)
+        } else {
+            (None, Vec::new())
+        };
+
+        Ok(json!({
+            "user_agent": updated,
+            "fence_notice": fence_notice,
+            "broadcast_peers": broadcast_peers,
+        }))
+    }
+
+    /// Build the strict fail-closed issuer public-key allowlist for [`EpochFenceNotice`] (`PR-08`):
+    /// `{ local daemon bus PeerId, Mesh Root CA public key, active non-revoked enrolled OwnerDevice
+    /// peers, current pinned 64-hex home_peer (if active non-revoked non-EphemeralVm) }`.
+    /// Unknown/un-enrolled keys and `EphemeralVm` peers are ALWAYS excluded.
+    async fn allowed_epoch_fence_issuers(
+        &self,
+        current: &UserAgentRecord,
+        local_peer: &PeerId,
+    ) -> Result<BTreeSet<String>, RpcError> {
+        let mut allowed = BTreeSet::new();
+        allowed.insert(local_peer.as_str().to_owned());
+
+        if let Some(ca_pub) = self
+            .load_mesh_ca_public_key_hex()
+            .await
+            .map_err(map_core_err)?
+        {
+            allowed.insert(ca_pub);
+        }
+
+        let peer_store_opt = self
+            .load_persisted_peer_store()
+            .await
+            .map_err(map_core_err)?;
+
+        let pinned_server = match &current.placement {
+            UserAgentPlacement::Pinned { server_id } => server_id.as_str(),
+        };
+
+        if let Some(ref ps) = peer_store_opt {
+            // Allow active non-revoked OwnerDevice peers.
+            for rec in ps.peers().values() {
+                if !rec.revoked
+                    && !ps.is_peer_revoked(&rec.peer_id)
+                    && rec.trust_tier == NodeTrustTier::OwnerDevice
+                {
+                    allowed.insert(rec.peer_id.as_str().to_owned());
+                }
+            }
+            // Allow current pinned 64-hex home_peer ONLY if active, non-revoked, and not EphemeralVm.
+            if is_ed25519_peer_id_hex(pinned_server) {
+                let pinned_peer = PeerId::from(pinned_server);
+                if let Some(rec) = ps.peers().get(&pinned_peer)
+                    && !rec.revoked
+                    && !ps.is_peer_revoked(&pinned_peer)
+                    && rec.trust_tier != NodeTrustTier::EphemeralVm
+                {
+                    allowed.insert(pinned_server.to_owned());
+                }
+            }
+        } else if is_ed25519_peer_id_hex(pinned_server) {
+            allowed.insert(pinned_server.to_owned());
+        }
+
+        Ok(allowed)
+    }
+
+    /// Fail-closed allowlist check for [`UserAgentBackupSnapshot`] issuers (`PR-08`).
+    ///
+    /// Rejects un-enrolled keypairs, revoked peers, and `EphemeralVm` peers — including on
+    /// uninitialized backup nodes (`status() == None`) and non-hex logical `home_peer` strings.
+    async fn authorize_backup_snapshot_issuer(
+        &self,
+        snapshot: &UserAgentBackupSnapshot,
+    ) -> Result<(), RpcError> {
+        let local_peer = self.load_or_generate_bus_identity_key().await?.peer_id();
+        let peer_store_opt = self
+            .load_persisted_peer_store()
+            .await
+            .map_err(map_core_err)?;
+        let current_opt = self
+            .user_agent_store
+            .lock()
+            .await
+            .status()
+            .await
+            .map_err(map_core_err)?;
+
+        if let Some(ref ps) = peer_store_opt {
+            if !is_ed25519_peer_id_hex(snapshot.home_peer.as_str()) {
+                return Err(map_core_err(CoreError::InvalidState(format!(
+                    "backup snapshot home_peer '{}' must be a 64-hex Ed25519 PeerId in a configured Personal Mesh",
+                    snapshot.home_peer
+                ))));
+            }
+            if !constant_time_eq(
+                snapshot.issuer_public_key_hex.as_bytes(),
+                snapshot.home_peer.as_str().as_bytes(),
+            ) {
+                return Err(map_core_err(CoreError::InvalidState(format!(
+                    "backup snapshot issuer '{}' does not match pinned home_peer '{}'",
+                    snapshot.issuer_public_key_hex, snapshot.home_peer
+                ))));
+            }
+            let is_local = constant_time_eq(
+                snapshot.issuer_public_key_hex.as_bytes(),
+                local_peer.as_str().as_bytes(),
+            );
+            if !is_local {
+                let rec = ps.peers().get(&snapshot.home_peer).ok_or_else(|| {
+                    map_core_err(CoreError::InvalidState(format!(
+                        "backup snapshot issuer '{}' is not an enrolled mesh peer",
+                        snapshot.issuer_public_key_hex
+                    )))
+                })?;
+                if rec.revoked || ps.is_peer_revoked(&rec.peer_id) {
+                    return Err(map_core_err(CoreError::InvalidState(format!(
+                        "backup snapshot issuer '{}' is revoked in mesh peer store",
+                        snapshot.issuer_public_key_hex
+                    ))));
+                }
+                if rec.trust_tier == NodeTrustTier::EphemeralVm {
+                    return Err(map_core_err(CoreError::InvalidState(format!(
+                        "ephemeral_vm peer '{}' is not authorized to replicate UserAgent backups",
+                        snapshot.issuer_public_key_hex
+                    ))));
+                }
+            }
+            return Ok(());
+        }
+
+        // Standalone (no PeerStore): only local daemon bus key OR already-pinned 64-hex home_peer
+        // may supply backups (prevents un-enrolled bootstrap or overwrite).
+        let is_local = constant_time_eq(
+            snapshot.issuer_public_key_hex.as_bytes(),
+            local_peer.as_str().as_bytes(),
+        );
+        let is_current_pinned_home = current_opt.as_ref().is_some_and(|cur| {
+            let pinned = match &cur.placement {
+                UserAgentPlacement::Pinned { server_id } => server_id.as_str(),
+            };
+            is_ed25519_peer_id_hex(pinned)
+                && constant_time_eq(snapshot.issuer_public_key_hex.as_bytes(), pinned.as_bytes())
+        });
+        if !is_local && !is_current_pinned_home {
+            return Err(map_core_err(CoreError::InvalidState(format!(
+                "backup snapshot issuer '{}' is not authorized (not local peer or pinned home)",
+                snapshot.issuer_public_key_hex
+            ))));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn apply_epoch_fence_notice(
+        self: &Arc<Self>,
+        notice: EpochFenceNotice,
+    ) -> Result<Value, RpcError> {
+        let local_peer = self.load_or_generate_bus_identity_key().await?.peer_id();
+
+        let _load_guard = self.session_load_lock.lock().await;
+        let current_record = self
+            .user_agent_store
+            .lock()
+            .await
+            .require_record()
+            .await
+            .map_err(map_core_err)?;
+
+        let allowed_issuers = self
+            .allowed_epoch_fence_issuers(&current_record, &local_peer)
+            .await?;
+
+        let existing_record = self
+            .sessions
+            .lock()
+            .await
+            .get(&current_record.session_id)
+            .cloned();
+        let mut agent_guard = if let Some(ref rec) = existing_record {
+            Some(rec.agent.lock().await)
+        } else {
+            None
+        };
+
+        let (updated, session_path) = {
+            let mut store = self.user_agent_store.lock().await;
+            let rec = store
+                .apply_epoch_fence_with_allowlist(
+                    &notice,
+                    Some(local_peer.as_str()),
+                    Some(&allowed_issuers),
+                    &Ed25519Verifier,
+                )
+                .await
+                .map_err(map_core_err)?;
+            (rec, store.session_path())
+        };
+
+        if let (Some(rec), Some(agent)) = (existing_record.as_ref(), agent_guard.as_mut())
+            && self.fs.exists(&session_path).await.unwrap_or(false)
+        {
+            let mut loop_cfg = AgentLoopConfig::new(
+                &session_path,
+                &updated.home_dir,
+                self.config.logs_dir.to_string_lossy().as_ref(),
+                self.config.socket_path.to_string_lossy().as_ref(),
+            );
+            loop_cfg.agent_name = "user-agent".to_owned();
+            loop_cfg.swarm_id = None;
+            loop_cfg.system_instruction = Some(build_user_agent_system_prompt(&updated));
+            let mut reloaded = AgentLoop::load(self.agent_deps(), loop_cfg)
+                .await
+                .map_err(map_core_err)?;
+            reloaded.set_event_sink(Some(rec.event_tx.clone()));
+            {
+                let _dispatch = rec
+                    .dispatch
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                rec.set_control(reloaded.control_handle());
+            }
+            **agent = reloaded;
+        }
+        drop(agent_guard);
+
+        Ok(json!({
+            "user_agent": updated,
+            "fenced": true,
+            "new_epoch": updated.epoch,
+        }))
+    }
+
+    pub(super) async fn rpc_user_agent_fence(
+        self: &Arc<Self>,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        let params: UserAgentFenceParams = parse_params(params)?;
+        self.apply_epoch_fence_notice(params.notice).await
+    }
+
+    pub(super) async fn rpc_user_agent_backup_export(
+        &self,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        let params: UserAgentBackupExportParams = parse_optional_params(params)?;
+        let bus_kp = self.load_or_generate_bus_identity_key().await?;
+        let local_server_id = params
+            .local_server_id
+            .unwrap_or_else(|| bus_kp.peer_id().as_str().to_owned());
+
+        let (record, tree) = {
+            let store = self.user_agent_store.lock().await;
+            store
+                .assert_active_home_writer(&local_server_id)
+                .await
+                .map_err(map_core_err)?;
+            let rec = store.require_record().await.map_err(map_core_err)?;
+            let tree = store.load_session_tree().await.map_err(map_core_err)?;
+            (rec, tree)
+        };
+
+        let entries: Vec<_> = tree
+            .entry_ids()
+            .iter()
+            .filter_map(|id| tree.get(id).cloned())
+            .collect();
+        let home_peer = match &record.placement {
+            UserAgentPlacement::Pinned { server_id } => PeerId::parse(server_id.clone())
+                .map_err(|err| map_core_err(CoreError::InvalidEntry(err)))?,
+        };
+        let now_ms = self.clock.now_ms();
+        let snapshot = sign_backup_snapshot(
+            record.session_id,
+            home_peer,
+            record.epoch,
+            entries,
+            now_ms,
+            &bus_kp,
+        )
+        .map_err(map_core_err)?;
+        Ok(json!({ "snapshot": snapshot }))
+    }
+
+    pub(super) async fn rpc_user_agent_backup_apply(
+        &self,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        let params: UserAgentBackupApplyParams = parse_params(params)?;
+        self.authorize_backup_snapshot_issuer(&params.snapshot)
+            .await?;
+
+        let entries_count = params.snapshot.entries.len();
+        let (applied_epoch, backup_path, record) = {
+            let mut store = self.user_agent_store.lock().await;
+            let epoch = store
+                .apply_backup_snapshot(&params.snapshot, &Ed25519Verifier)
+                .await
+                .map_err(map_core_err)?;
+            let backup_path = store.backup_session_path();
+            let rec = store.require_record().await.map_err(map_core_err)?;
+            (epoch, backup_path, rec)
+        };
+        Ok(json!({
+            "applied": true,
+            "epoch": applied_epoch,
+            "entries_count": entries_count,
+            "backup_path": backup_path,
+            "user_agent": record,
+        }))
     }
 
     pub(super) async fn rpc_user_agent_prompt(
@@ -306,6 +679,21 @@ impl DaemonState {
             };
             (rec, store.session_path())
         };
+
+        // Fail closed on fenced mesh-peer-pinned servers (`[D56]`, `[D71]`, `PR-08`): when the
+        // User Agent is pinned to a 64-hex Ed25519 PeerId, only that pinned home may write.
+        let pinned_server = match &ua_record.placement {
+            UserAgentPlacement::Pinned { server_id } => server_id.as_str(),
+        };
+        if is_ed25519_peer_id_hex(pinned_server) {
+            let local_peer = self.load_or_generate_bus_identity_key().await?.peer_id();
+            self.user_agent_store
+                .lock()
+                .await
+                .assert_active_home_writer(local_peer.as_str())
+                .await
+                .map_err(map_core_err)?;
+        }
 
         let record = self
             .ensure_user_agent_session_loaded(&ua_record, &session_path)

@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use async_trait::async_trait;
+use epsilon_bus::Ed25519Verifier;
 use epsilon_core::{
     AddWorkerRequest, AgentLoop, CoreError, CoreResult, CreateSwarmConfig, DirtyStatus,
     SalvageReport, SwarmDeps, SwarmManager, WakeUpDelivery, WakeUpMode, WorkspaceBackend,
@@ -30,7 +31,7 @@ use super::{DaemonState, PendingSessionWork, SessionRecord};
 
 /// RAII guard tracking an in-flight swarm member wake-up between `SwarmManager` transition and
 /// `enqueue_session_work` so a draining driver cannot clobber `Working` back to `Waiting`.
-pub(super) struct WakeupGuard {
+pub(crate) struct WakeupGuard {
     pub(super) state: Arc<DaemonState>,
     pub(super) session_id: SessionId,
 }
@@ -1140,10 +1141,20 @@ impl DaemonState {
         let explicit_to = params.to.unwrap_or_default();
         let urgent = params.urgent.unwrap_or(false);
 
+        let bus_kp = self.load_or_generate_bus_identity_key().await?;
+        let author_peer = bus_kp.peer_id();
         let (message, wake_ups, member_meta, wakeup_guards) = {
             let mut swarm = swarm_arc.lock().await;
-            let (msg, wakes) = swarm
-                .post_board(&params.from, params.body, &explicit_to, urgent)
+            let (msg, _env, wakes) = swarm
+                .post_board_signed(
+                    &params.from,
+                    params.body,
+                    &explicit_to,
+                    urgent,
+                    author_peer,
+                    &bus_kp,
+                    &Ed25519Verifier,
+                )
                 .await
                 .map_err(map_core_err)?;
             let mut meta = BTreeMap::new();
@@ -1189,7 +1200,15 @@ impl DaemonState {
         let swarm_arc = self.get_swarm(&params.swarm_id).await?;
         let swarm = swarm_arc.lock().await;
         let since_seq = params.since_seq.unwrap_or(0);
-        let messages = swarm.board_tail(since_seq);
+        let messages = if params.canonical.unwrap_or(false) {
+            swarm
+                .canonical_board_messages()
+                .into_iter()
+                .filter(|m| m.seq > since_seq)
+                .collect()
+        } else {
+            swarm.board_tail(since_seq)
+        };
         Ok(json!({
             "swarm_id": params.swarm_id,
             "last_seq": swarm.last_board_seq(),
@@ -1279,7 +1298,7 @@ impl DaemonState {
         });
     }
 
-    pub(super) fn begin_session_wakeup(self: &Arc<Self>, session_id: &SessionId) -> WakeupGuard {
+    pub(crate) fn begin_session_wakeup(self: &Arc<Self>, session_id: &SessionId) -> WakeupGuard {
         let mut map = self
             .waking_sessions
             .lock()
@@ -1312,7 +1331,7 @@ impl DaemonState {
             .contains_key(session_id)
     }
 
-    pub(super) async fn deliver_board_wakeups(
+    pub(crate) async fn deliver_board_wakeups(
         self: &Arc<Self>,
         swarm_id: &SwarmId,
         from: &str,
@@ -1370,11 +1389,11 @@ impl DaemonState {
         Ok(())
     }
 
-    pub(super) async fn notify_swarm_activity(&self, swarm_id: &SwarmId) {
+    pub(crate) async fn notify_swarm_activity(&self, swarm_id: &SwarmId) {
         self.scheduler.lock().await.notify_swarm_activity(swarm_id);
     }
 
-    pub(super) async fn sync_swarm_stall_status(&self, swarm_id: &SwarmId) {
+    pub(crate) async fn sync_swarm_stall_status(&self, swarm_id: &SwarmId) {
         let Some(swarm_arc) = self.swarms.lock().await.get(swarm_id).cloned() else {
             return;
         };
@@ -1403,7 +1422,7 @@ impl DaemonState {
             .report_swarm_waiting(swarm_id, all_waiting, has_active_workers);
     }
 
-    pub(super) async fn get_swarm(
+    pub(crate) async fn get_swarm(
         &self,
         swarm_id: &SwarmId,
     ) -> Result<Arc<AsyncMutex<SwarmManager>>, RpcError> {

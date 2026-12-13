@@ -672,9 +672,85 @@ impl OfflineSwarmSync {
             }
         }
 
+        self.dedup_and_commit_envelope(env, &payload, author_seq, Some(cert.claims.cert_id.clone()))
+    }
+
+    /// Verify, deduplicate, and apply a peer-signed [`SyncEnvelope`] when swarm membership is
+    /// already authenticated by an outer layer (e.g. local signed post or AEAD `SwarmKey`
+    /// rendezvous channel) without an explicit `JoinCertAuthorizer` (`[D40]`, `[D71]`, `PR-08`).
+    ///
+    /// Still strictly enforces structural validation, swarm scope match, author Ed25519 signature
+    /// verification, canonical digest equivocation protection, and `(author_peer, author_seq)`
+    /// equivocation protection fail-closed.
+    pub fn apply_peer_signed(
+        &mut self,
+        env: SyncEnvelope,
+        verifier: &dyn SignatureVerifier,
+    ) -> CoreResult<bool> {
+        if matches!(env.kind, SyncOpKind::RevokeCert { .. }) {
+            return Err(CoreError::InvalidState(
+                "SyncOpKind::RevokeCert requires authorized JoinCertAuthorizer admin role via OfflineSwarmSync::apply"
+                    .to_owned(),
+            ));
+        }
+        let author_seq = self.validate_envelope_structure(&env)?;
+        let payload = env.canonical_bytes();
+        if !verifier.verify(env.author_peer.as_str(), &payload, &env.signature_hex) {
+            return Err(CoreError::InvalidState(format!(
+                "sync envelope '{}' failed author peer signature verification",
+                env.op_id
+            )));
+        }
+        self.dedup_and_commit_envelope(env, &payload, author_seq, None)
+    }
+
+    /// Replay a previously verified [`SyncEnvelope`] from durable local `<swarm_dir>/sync_log.jsonl`
+    /// during daemon restart recovery without failing on expired historical join certs (`PR-01`,
+    /// `PR-08`). Still enforces structural validation, swarm scope, and equivocation invariants.
+    pub fn reload_persisted_envelope(&mut self, env: SyncEnvelope) -> CoreResult<bool> {
+        let author_seq = self.validate_envelope_structure(&env)?;
+        let payload = env.canonical_bytes();
+        self.dedup_and_commit_envelope(env, &payload, author_seq, None)
+    }
+
+    fn validate_envelope_structure(&self, env: &SyncEnvelope) -> CoreResult<u64> {
+        validate_non_empty_id("op_id", &env.op_id)?;
+        PeerId::parse(env.author_peer.as_str()).map_err(CoreError::InvalidEntry)?;
+        if env.swarm_id != self.swarm_id {
+            return Err(CoreError::InvalidState(format!(
+                "sync envelope swarm_id '{}' does not match local swarm '{}'",
+                env.swarm_id, self.swarm_id
+            )));
+        }
+        if env.signature_hex.is_empty() {
+            return Err(CoreError::InvalidState(
+                "sync envelope missing signature".to_owned(),
+            ));
+        }
+        for peer in env.clock.entries.keys() {
+            PeerId::parse(peer.as_str()).map_err(CoreError::InvalidEntry)?;
+        }
+        let author_seq = env.clock.get(&env.author_peer);
+        if author_seq == 0 {
+            return Err(CoreError::InvalidState(format!(
+                "sync envelope '{}' must have author_seq > 0 for author '{}'",
+                env.op_id, env.author_peer
+            )));
+        }
+        validate_sync_op_kind(&env.kind)?;
+        Ok(author_seq)
+    }
+
+    fn dedup_and_commit_envelope(
+        &mut self,
+        env: SyncEnvelope,
+        payload: &[u8],
+        author_seq: u64,
+        cert_id: Option<String>,
+    ) -> CoreResult<bool> {
         // Idempotent deduplication by op_id with canonical digest check (rejects same-peer
         // equivocation and cross-peer op_id hijacking fail-closed).
-        let incoming_digest = sha256(&payload);
+        let incoming_digest = sha256(payload);
         if let Some(existing_digest) = self.op_digests.get(&env.op_id) {
             if constant_time_eq(existing_digest, &incoming_digest) {
                 return Ok(false);
@@ -706,8 +782,9 @@ impl OfflineSwarmSync {
 
         self.seen_op_ids.insert(env.op_id.clone());
         self.op_digests.insert(env.op_id.clone(), incoming_digest);
-        self.op_certs
-            .insert(env.op_id.clone(), cert.claims.cert_id.clone());
+        if let Some(cid) = cert_id {
+            self.op_certs.insert(env.op_id.clone(), cid);
+        }
 
         let seqs = self.author_seqs.entry(env.author_peer.clone()).or_default();
         seqs.insert(author_seq, env.op_id.clone());
