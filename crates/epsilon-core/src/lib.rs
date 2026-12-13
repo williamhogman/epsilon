@@ -9,6 +9,7 @@ pub mod compute;
 pub mod discovery;
 pub mod error;
 pub mod project;
+pub mod safety;
 pub mod scheduler;
 pub mod seams;
 pub mod session_tree;
@@ -39,6 +40,7 @@ pub use error::{CoreError, CoreResult};
 pub use project::{
     CreateProjectRequest, ProjectStore, UpdateProjectRequest, validate_project_slug,
 };
+pub use safety::{BoundedSlotTable, PanicRollbackGuard, SlotTableError};
 pub use scheduler::{CronExpr, Scheduler, SchedulerTrigger, StallMonitorEntry};
 pub use seams::{
     BashOutputEvent, BashRunRequest, BashRunResult, Clock, DirtyStatus, McpClient, ModelClient,
