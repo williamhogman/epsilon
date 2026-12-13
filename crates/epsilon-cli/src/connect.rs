@@ -257,57 +257,77 @@ pub fn spawn_detached_daemon(exe: &Path, endpoints: &DaemonEndpoints) -> io::Res
     spawn_detached_daemon_with_model(exe, endpoints, None)
 }
 
-/// Same as [`spawn_detached_daemon`], passing an optional `--model` override to the spawned daemon
-/// (`[D63]`).
-pub fn spawn_detached_daemon_with_model(
-    exe: &Path,
-    endpoints: &DaemonEndpoints,
-    model: Option<&str>,
-) -> io::Result<()> {
-    // Fail fast if the target executable is absent before launching the detached wrapper.
-    let _ = std::fs::metadata(exe)?;
-
-    let logs_dir = endpoints.home_dir.join("logs");
-    std::fs::create_dir_all(&logs_dir)?;
+/// Ensure the parent directory of `log_path` exists (`0700` on Unix) and pre-create `log_path`
+/// in append mode (`0600` on Unix).
+pub fn ensure_private_log_file(log_path: &Path) -> io::Result<()> {
+    if let Some(logs_dir) = log_path.parent() {
+        std::fs::create_dir_all(logs_dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(logs_dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        std::fs::set_permissions(&logs_dir, std::fs::Permissions::from_mode(0o700))?;
-        let log_path = logs_dir.join("daemon.log");
         let _ = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .mode(0o600)
-            .open(&log_path)?;
+            .open(log_path)?;
+        std::fs::set_permissions(log_path, std::fs::Permissions::from_mode(0o600))?;
     }
+    #[cfg(not(unix))]
+    {
+        let _ = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_path)?;
+    }
+    Ok(())
+}
 
-    let log_path = logs_dir.join("daemon.log");
-    let daemon_args = daemon_autostart_args_with_model(endpoints, model);
+/// Spawn a detached background helper process fully isolated in a fresh Unix session via
+/// double-fork (`setsid` + background `exec` inside a short-lived `/bin/sh` child that is
+/// immediately reaped), with stdin on `/dev/null`, stdout/stderr redirected to `log_path` (`0600`
+/// inside a `0700` directory on Unix), zero inherited parent pipe FDs, and `strip_env_vars`
+/// removed from the child environment.
+pub fn spawn_detached_helper(
+    exe: &Path,
+    args: &[OsString],
+    log_path: &Path,
+    strip_env_vars: &[&str],
+) -> io::Result<()> {
+    // Fail fast if the target executable is absent before launching the detached wrapper.
+    let _ = std::fs::metadata(exe)?;
+
+    ensure_private_log_file(log_path)?;
 
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
 
         let mut cmd = std::process::Command::new("/bin/sh");
-        // Pass `exe` as `$0`, `log_path` as `$1`, and `daemon_args` as `$2..`; `shift` pops
-        // `$1` so `"$@"` forwards only `daemon_args` with zero shell interpolation.
+        // Pass `exe` as `$0`, `log_path` as `$1`, and `args` as `$2..`; `shift` pops
+        // `$1` so `"$@"` forwards only `args` with zero shell interpolation.
         cmd.arg("-c")
             .arg("log=$1; shift; exec \"$0\" \"$@\" </dev/null >>\"$log\" 2>&1 &")
             .arg(exe)
-            .arg(&log_path)
-            .args(&daemon_args)
+            .arg(log_path)
+            .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
 
-        if !endpoints.explicit_home {
-            cmd.env_remove(ENV_EPSILON_HOME);
+        for var in strip_env_vars {
+            cmd.env_remove(var);
         }
 
         // SAFETY: `libc::setsid()` is async-signal-safe and runs between `fork` and `exec` in the
         // intermediate `/bin/sh` child to start a fresh session with no controlling terminal.
-        // `/bin/sh` forks the daemon grandchild via `&` + `exec` and exits immediately so
-        // `cmd.status()` reaps it right away and the daemon is reparented to PID 1 with zero zombies.
+        // `/bin/sh` forks the detached grandchild via `&` + `exec` and exits immediately so
+        // `cmd.status()` reaps it right away and the grandchild is reparented to PID 1 with zero zombies.
         unsafe {
             cmd.pre_exec(|| {
                 if libc::setsid() == -1 {
@@ -320,7 +340,7 @@ pub fn spawn_detached_daemon_with_model(
         let status = cmd.status()?;
         if !status.success() {
             return Err(io::Error::other(format!(
-                "detached daemon launcher exited with {status}"
+                "detached launcher exited with {status}"
             )));
         }
         Ok(())
@@ -331,19 +351,36 @@ pub fn spawn_detached_daemon_with_model(
         let stdout_log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(&log_path)?;
+            .open(log_path)?;
         let stderr_log = stdout_log.try_clone()?;
         let mut cmd = std::process::Command::new(exe);
-        cmd.args(&daemon_args)
+        cmd.args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::from(stdout_log))
             .stderr(Stdio::from(stderr_log));
-        if !endpoints.explicit_home {
-            cmd.env_remove(ENV_EPSILON_HOME);
+        for var in strip_env_vars {
+            cmd.env_remove(var);
         }
         let _child = cmd.spawn()?;
         Ok(())
     }
+}
+
+/// Same as [`spawn_detached_daemon`], passing an optional `--model` override to the spawned daemon
+/// (`[D63]`).
+pub fn spawn_detached_daemon_with_model(
+    exe: &Path,
+    endpoints: &DaemonEndpoints,
+    model: Option<&str>,
+) -> io::Result<()> {
+    let log_path = endpoints.home_dir.join("logs").join("daemon.log");
+    let daemon_args = daemon_autostart_args_with_model(endpoints, model);
+    let strip_env: &[&str] = if endpoints.explicit_home {
+        &[]
+    } else {
+        &[ENV_EPSILON_HOME]
+    };
+    spawn_detached_helper(exe, &daemon_args, &log_path, strip_env)
 }
 
 /// Ensure the local daemon is reachable (auto-starting if `autostart` is true) and transparently

@@ -472,3 +472,509 @@ async fn daemon_stop_drain_fails_closed_on_concurrent_cancel_and_timeout_without
     os_runner.kill_task(&task.id).await.expect("kill hold task");
     running.shutdown().await.expect("clean shutdown");
 }
+
+#[tokio::test]
+async fn daemon_upgrade_synchronous_self_call_fails_closed_without_touching_daemon() {
+    let home = TempDir::new().expect("home tempdir");
+    let other_home = TempDir::new().expect("other home tempdir");
+    let gcloud = TempDir::new().expect("gcloud tempdir");
+    let sock_path = home.path().join("daemon.sock");
+    let other_sock_path = other_home.path().join("other-daemon.sock");
+
+    let _cleanup = DaemonCleanupGuard {
+        home_dir: home.path().to_path_buf(),
+        sock_path: sock_path.clone(),
+        empty_gcloud_dir: gcloud.path().to_path_buf(),
+    };
+
+    // Start daemon #1 cleanly.
+    let mut start_cmd = hermetic_cmd(gcloud.path());
+    start_cmd.args([
+        "--home",
+        &home.path().to_string_lossy(),
+        "--sock",
+        &sock_path.to_string_lossy(),
+        "daemon",
+        "upgrade",
+        "--binary",
+        epsilon_bin(),
+        "--json",
+    ]);
+    let start_out = run_cmd(start_cmd).await;
+    assert!(
+        start_out.status.success(),
+        "cold daemon start failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&start_out.stdout),
+        String::from_utf8_lossy(&start_out.stderr),
+    );
+    let start_json: Value = serde_json::from_slice(&start_out.stdout).expect("parse start JSON");
+    let pid1 = start_json["new_pid"].as_u64().expect("pid1");
+
+    // 1. Synchronous `epsilon daemon upgrade` with EPSILON_SESSION + matching EPSILON_SOCK
+    //    MUST fail closed immediately with the actionable `--detached` message.
+    let mut self_sync = hermetic_cmd(gcloud.path());
+    self_sync
+        .env("EPSILON_SESSION", "sess-self")
+        .env("EPSILON_SOCK", &sock_path)
+        .args([
+            "--home",
+            &home.path().to_string_lossy(),
+            "--sock",
+            &sock_path.to_string_lossy(),
+            "daemon",
+            "upgrade",
+            "--binary",
+            epsilon_bin(),
+        ]);
+    let self_out = run_cmd(self_sync).await;
+    assert!(
+        !self_out.status.success(),
+        "synchronous self-upgrade must fail closed: stdout={} stderr={}",
+        String::from_utf8_lossy(&self_out.stdout),
+        String::from_utf8_lossy(&self_out.stderr),
+    );
+    let stderr = String::from_utf8_lossy(&self_out.stderr);
+    assert!(
+        stderr.contains(
+            "refusing synchronous 'epsilon daemon upgrade' from inside an active daemon-hosted session (would deadlock daemon.drain); re-run with '--detached' and immediately end your turn without further tool calls"
+        ),
+        "expected actionable --detached error, got: {stderr}"
+    );
+
+    // Daemon #1 must be completely untouched (same PID, not draining).
+    let client1 = RpcClient::connect_unix(&sock_path)
+        .await
+        .expect("daemon #1 must remain alive");
+    let info1 = client1
+        .call("daemon.info", json!({}))
+        .await
+        .expect("daemon.info #1");
+    assert_eq!(info1["pid"].as_u64(), Some(pid1));
+    assert_eq!(info1["draining"], json!(false));
+    drop(client1);
+
+    // 2. Synchronous `epsilon daemon upgrade` targeting a DIFFERENT daemon socket than
+    //    `EPSILON_SOCK` MUST still succeed cleanly.
+    let mut other_target_sync = hermetic_cmd(gcloud.path());
+    other_target_sync
+        .env("EPSILON_SESSION", "sess-self")
+        .env("EPSILON_SOCK", &other_sock_path)
+        .args([
+            "--home",
+            &home.path().to_string_lossy(),
+            "--sock",
+            &sock_path.to_string_lossy(),
+            "daemon",
+            "upgrade",
+            "--binary",
+            epsilon_bin(),
+            "--json",
+        ]);
+    let other_out = run_cmd(other_target_sync).await;
+    assert!(
+        other_out.status.success(),
+        "synchronous upgrade targeting a different daemon must succeed: stdout={} stderr={}",
+        String::from_utf8_lossy(&other_out.stdout),
+        String::from_utf8_lossy(&other_out.stderr),
+    );
+    let other_json: Value = serde_json::from_slice(&other_out.stdout).expect("parse upgrade JSON");
+    let pid2 = other_json["new_pid"].as_u64().expect("pid2");
+    assert_eq!(other_json["old_pid"].as_u64(), Some(pid1));
+    assert_ne!(pid2, pid1);
+}
+
+#[tokio::test]
+async fn daemon_upgrade_detached_preflight_fails_closed_without_spawning_worker() {
+    let home = TempDir::new().expect("home tempdir");
+    let gcloud = TempDir::new().expect("gcloud tempdir");
+    let sock_path = home.path().join("daemon.sock");
+    let upgrade_log = home.path().join("logs").join("upgrade.log");
+
+    let _cleanup = DaemonCleanupGuard {
+        home_dir: home.path().to_path_buf(),
+        sock_path: sock_path.clone(),
+        empty_gcloud_dir: gcloud.path().to_path_buf(),
+    };
+
+    // Start daemon #1 cleanly.
+    let mut start_cmd = hermetic_cmd(gcloud.path());
+    start_cmd.args([
+        "--home",
+        &home.path().to_string_lossy(),
+        "--sock",
+        &sock_path.to_string_lossy(),
+        "daemon",
+        "upgrade",
+        "--binary",
+        epsilon_bin(),
+        "--json",
+    ]);
+    let start_out = run_cmd(start_cmd).await;
+    assert!(start_out.status.success(), "cold daemon start failed");
+    let start_json: Value = serde_json::from_slice(&start_out.stdout).expect("parse start JSON");
+    let pid1 = start_json["new_pid"].as_u64().expect("pid1");
+
+    // 1. Missing --binary fails closed immediately.
+    let missing_bin = home.path().join("nonexistent-epsilon");
+    let mut cmd_missing = hermetic_cmd(gcloud.path());
+    cmd_missing.args([
+        "--home",
+        &home.path().to_string_lossy(),
+        "--sock",
+        &sock_path.to_string_lossy(),
+        "daemon",
+        "upgrade",
+        "--detached",
+        "--binary",
+        &missing_bin.to_string_lossy(),
+    ]);
+    let out_missing = run_cmd(cmd_missing).await;
+    assert!(!out_missing.status.success());
+    assert!(
+        String::from_utf8_lossy(&out_missing.stderr).contains("does not exist"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&out_missing.stderr)
+    );
+
+    // 2. Non-executable regular file fails closed immediately.
+    let non_exec = home.path().join("non-exec-bin");
+    fs::write(&non_exec, b"#!/bin/sh\nexit 0\n").expect("write non-exec");
+    fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).expect("chmod 0644");
+    let mut cmd_non_exec = hermetic_cmd(gcloud.path());
+    cmd_non_exec.args([
+        "--home",
+        &home.path().to_string_lossy(),
+        "--sock",
+        &sock_path.to_string_lossy(),
+        "daemon",
+        "upgrade",
+        "--detached",
+        "--binary",
+        &non_exec.to_string_lossy(),
+    ]);
+    let out_non_exec = run_cmd(cmd_non_exec).await;
+    assert!(!out_non_exec.status.success());
+    assert!(
+        String::from_utf8_lossy(&out_non_exec.stderr).contains("not executable"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&out_non_exec.stderr)
+    );
+
+    // 3. Directory passed as --binary fails closed immediately.
+    let dir_bin = home.path().join("dir-not-a-file");
+    fs::create_dir(&dir_bin).expect("mkdir");
+    let mut cmd_dir = hermetic_cmd(gcloud.path());
+    cmd_dir.args([
+        "--home",
+        &home.path().to_string_lossy(),
+        "--sock",
+        &sock_path.to_string_lossy(),
+        "daemon",
+        "upgrade",
+        "--detached",
+        "--binary",
+        &dir_bin.to_string_lossy(),
+    ]);
+    let out_dir = run_cmd(cmd_dir).await;
+    assert!(!out_dir.status.success());
+    assert!(
+        String::from_utf8_lossy(&out_dir.stderr).contains("not a regular file"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&out_dir.stderr)
+    );
+
+    // 4. --ssh rejected fail-closed even with --detached.
+    let mut cmd_ssh = hermetic_cmd(gcloud.path());
+    cmd_ssh.args(["--ssh", "mock-vm", "daemon", "upgrade", "--detached"]);
+    let out_ssh = run_cmd(cmd_ssh).await;
+    assert!(!out_ssh.status.success());
+    let ssh_stderr = String::from_utf8_lossy(&out_ssh.stderr);
+    assert!(ssh_stderr.contains("--ssh") && ssh_stderr.contains("local-only"));
+
+    // Confirm no worker spawned (upgrade.log absent) and daemon #1 completely untouched.
+    assert!(
+        !upgrade_log.exists(),
+        "failed pre-flight checks must not create upgrade.log or spawn a worker"
+    );
+    let client = RpcClient::connect_unix(&sock_path)
+        .await
+        .expect("daemon #1 still alive");
+    let info = client
+        .call("daemon.info", json!({}))
+        .await
+        .expect("daemon.info");
+    assert_eq!(info["pid"].as_u64(), Some(pid1));
+    assert_eq!(info["draining"], json!(false));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn daemon_upgrade_detached_setsid_survives_caller_pgroup_kill_and_revives_session() {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+
+    let home = TempDir::new().expect("home tempdir");
+    let ws = TempDir::new().expect("workspace tempdir");
+    let gcloud = TempDir::new().expect("gcloud tempdir");
+    let sock_path = home.path().join("daemon.sock");
+    let logs_dir = home.path().join("logs");
+    let upgrade_log = logs_dir.join("upgrade.log");
+
+    let _cleanup = DaemonCleanupGuard {
+        home_dir: home.path().to_path_buf(),
+        sock_path: sock_path.clone(),
+        empty_gcloud_dir: gcloud.path().to_path_buf(),
+    };
+
+    // 1. Start daemon #1 with an explicit model to verify model preservation across detached upgrade.
+    let mut start_cmd = hermetic_cmd(gcloud.path());
+    start_cmd.args([
+        "--home",
+        &home.path().to_string_lossy(),
+        "--sock",
+        &sock_path.to_string_lossy(),
+        "daemon",
+        "upgrade",
+        "--binary",
+        epsilon_bin(),
+        "--model",
+        "gpt-5.4",
+        "--json",
+    ]);
+    let start_out = run_cmd(start_cmd).await;
+    assert!(
+        start_out.status.success(),
+        "cold daemon start failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&start_out.stdout),
+        String::from_utf8_lossy(&start_out.stderr),
+    );
+    let start_json: Value = serde_json::from_slice(&start_out.stdout).expect("parse start JSON");
+    let pid1 = start_json["new_pid"].as_u64().expect("pid1");
+
+    // Create a session on daemon #1 to receive the post-upgrade wake-up prompt.
+    let client1 = RpcClient::connect_unix(&sock_path)
+        .await
+        .expect("connect daemon #1");
+    let created = client1
+        .call(
+            "session.create",
+            json!({
+                "workspace_path": ws.path().to_string_lossy(),
+            }),
+        )
+        .await
+        .expect("session.create");
+    let sid = created["session_id"]
+        .as_str()
+        .expect("session_id")
+        .to_owned();
+    drop(client1);
+
+    // 2. Spawn `epsilon daemon upgrade --detached` inside a dedicated caller process group using
+    //    command substitution (`OUT="$(...)"`) which BLOCKS until stdout reaches EOF (proving zero
+    //    inherited pipe FDs in the detached worker), then IMMEDIATELY SIGTERM+SIGKILL the entire
+    //    caller process group right after `--detached` returns 0!
+    let mut wrapper = StdCommand::new("/bin/sh");
+    for var in HERMETIC_STRIP_ENV_VARS {
+        wrapper.env_remove(var);
+    }
+    wrapper
+        .env("CLOUDSDK_CONFIG", gcloud.path())
+        .env("EPSILON_SESSION", &sid)
+        .env("EPSILON_SOCK", &sock_path)
+        .arg("-c")
+        .arg(
+            r#"OUT="$("$0" --home "$1" --sock "$2" daemon upgrade --detached --binary "$0" --drain-timeout 10s --revive-session "$3" --revive-message "verify-ok" --json)" || exit $?; printf '%s\n---DETACHED_EXITED---\n' "$OUT"; sleep 60"#,
+        )
+        .arg(epsilon_bin())
+        .arg(home.path())
+        .arg(&sock_path)
+        .arg(&sid)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    // SAFETY: `libc::setpgid(0, 0)` is async-signal-safe and puts the wrapper in its own PGID
+    // so we can signal `-caller_pgid` without affecting the test runner process group.
+    unsafe {
+        wrapper.pre_exec(|| {
+            if libc::setpgid(0, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+
+    let mut child = wrapper.spawn().expect("spawn caller process-group wrapper");
+    let caller_pgid = child.id() as libc::pid_t;
+    let stdout = child.stdout.take().expect("wrapper stdout");
+
+    let json_text = tokio::time::timeout(
+        Duration::from_secs(15),
+        tokio::task::spawn_blocking(move || {
+            let reader = BufReader::new(stdout);
+            let mut buf = String::new();
+            for line in reader.lines() {
+                let line = line.expect("read wrapper line");
+                if line == "---DETACHED_EXITED---" {
+                    break;
+                }
+                buf.push_str(&line);
+                buf.push('\n');
+            }
+            buf
+        }),
+    )
+    .await
+    .expect(
+        "detached upgrade command substitution must reach stdout EOF promptly (no leaked pipe FDs)",
+    )
+    .expect("join stdout reader");
+
+    // Immediately terminate + kill the entire caller process group!
+    // SAFETY: `caller_pgid` is the dedicated PGID of our spawned wrapper child.
+    unsafe {
+        libc::kill(-caller_pgid, libc::SIGTERM);
+        libc::kill(-caller_pgid, libc::SIGKILL);
+    }
+    let _ = tokio::task::spawn_blocking(move || child.wait()).await;
+
+    let scheduled: Value = serde_json::from_str(&json_text)
+        .unwrap_or_else(|err| panic!("failed to parse detached JSON ({err}): {json_text}"));
+    assert_eq!(scheduled["scheduled"], json!(true));
+    assert_eq!(scheduled["revive_session"], json!(sid));
+    assert_eq!(scheduled["log_path"], json!(upgrade_log.to_string_lossy()));
+
+    // 3. Poll boundedly until the detached `setsid` worker completes the upgrade (`new_pid != pid1`).
+    let pid2 = tokio::time::timeout(Duration::from_secs(20), async {
+        let mut tick = tokio::time::interval(Duration::from_millis(25));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            if let Ok(client) = RpcClient::connect_unix(&sock_path).await
+                && let Ok(info) = client.call("daemon.info", json!({})).await
+                && let Some(pid) = info["pid"].as_u64()
+                && pid != pid1
+            {
+                assert_eq!(
+                    info["default_model"]["model"],
+                    json!("gpt-5.4"),
+                    "detached upgrade must preserve running daemon's default_model"
+                );
+                return pid;
+            }
+            tick.tick().await;
+        }
+    })
+    .await
+    .expect("timed out waiting for detached setsid worker to restart daemon with new PID");
+    assert_ne!(pid2, pid1);
+
+    // 4. Verify `<sid>` received the post-upgrade wake-up prompt on the new daemon.
+    let expected_pid_transition = format!("old_pid={pid1} -> new_pid={pid2}");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut tick = tokio::time::interval(Duration::from_millis(25));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            if let Ok(client) = RpcClient::connect_unix(&sock_path).await
+                && let Ok(open_resp) = client
+                    .call("session.open", json!({ "session_id": sid }))
+                    .await
+                && let Some(entries) = open_resp["entries"].as_array()
+            {
+                let found = entries.iter().any(|entry| {
+                    let kind = &entry["kind"];
+                    kind["type"].as_str() == Some("user_message")
+                        && kind["text"].as_str().is_some_and(|text| {
+                            text.contains("[daemon self-upgrade complete]")
+                                && text.contains(&expected_pid_transition)
+                                && text.contains("verify-ok")
+                                && text.contains("upgrade.log")
+                        })
+                });
+                if found {
+                    return;
+                }
+            }
+            tick.tick().await;
+        }
+    })
+    .await
+    .expect("timed out waiting for wake-up prompt on revived session");
+
+    // 5. Verify `<home>/logs/upgrade.log` permissions (`0700` dir, `0600` file), structured entries,
+    //    and `setsid` session/PGID isolation (`worker_pgid != caller_pgid && worker_pgid == worker_sid`).
+    let log_contents = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut tick = tokio::time::interval(Duration::from_millis(25));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            if let Ok(contents) = fs::read_to_string(&upgrade_log)
+                && contents.contains("stage=complete")
+            {
+                return contents;
+            }
+            tick.tick().await;
+        }
+    })
+    .await
+    .expect("timed out waiting for stage=complete in upgrade.log");
+
+    let logs_dir_mode = fs::metadata(&logs_dir)
+        .expect("logs dir metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(logs_dir_mode, 0o700, "logs dir must be mode 0700");
+
+    let log_file_mode = fs::metadata(&upgrade_log)
+        .expect("upgrade.log metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(log_file_mode, 0o600, "upgrade.log must be mode 0600");
+
+    for required in [
+        "stage=start",
+        "stage=preflight",
+        "stage=drain_done",
+        "stage=stop_old_done",
+        "stage=ready",
+        "stage=revive_ok",
+        "stage=complete",
+        &format!("old_pid={pid1}"),
+        &format!("new_pid={pid2}"),
+    ] {
+        assert!(
+            log_contents.contains(required),
+            "upgrade.log missing \'{required}\':\n{log_contents}"
+        );
+    }
+
+    let start_line = log_contents
+        .lines()
+        .find(|line| line.contains("stage=start"))
+        .expect("stage=start line");
+    let worker_pgid: libc::pid_t = start_line
+        .split_whitespace()
+        .find_map(|tok| tok.strip_prefix("worker_pgid="))
+        .expect("worker_pgid token")
+        .parse()
+        .expect("parse worker_pgid");
+    let worker_sid: libc::pid_t = start_line
+        .split_whitespace()
+        .find_map(|tok| tok.strip_prefix("worker_sid="))
+        .expect("worker_sid token")
+        .parse()
+        .expect("parse worker_sid");
+    assert_ne!(
+        worker_pgid, caller_pgid,
+        "detached worker must run in a different PGID than killed caller"
+    );
+    assert_ne!(
+        worker_sid, caller_pgid,
+        "detached worker must run in a fresh Unix session"
+    );
+    assert_eq!(
+        worker_pgid, worker_sid,
+        "detached worker PGID should match its new setsid session ID"
+    );
+}
