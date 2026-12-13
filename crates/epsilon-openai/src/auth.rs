@@ -134,20 +134,16 @@ impl OpenAiAuth {
 
 /// Fail-closed validation of an OpenAI `response_id` path segment (`PR-08`, `[D48]`).
 ///
-/// Rejects empty strings, `.`, `..`, path separators (`/`, `\`), query/fragment/percent
-/// characters (`?`, `#`, `%`), whitespace, and control characters.
+/// Enforces a strict ASCII allowlist: non-empty, not `.` or `..`, and every byte must be
+/// ASCII alphanumeric or one of `_`, `-`, `.` (rejecting `/`, `\`, `?`, `#`, `%`, `:`, `;`,
+/// `@`, whitespace, control characters, and non-ASCII bytes).
 pub fn validate_response_id(response_id: &str) -> CoreResult<&str> {
     if response_id.is_empty()
         || response_id == "."
         || response_id == ".."
-        || response_id.contains('/')
-        || response_id.contains('\\')
-        || response_id.contains('?')
-        || response_id.contains('#')
-        || response_id.contains('%')
-        || response_id
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control())
+        || !response_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
     {
         return Err(CoreError::Model(format!(
             "invalid OpenAI response_id '{response_id}': must be a single safe path segment"
@@ -304,6 +300,11 @@ mod tests {
             " resp_123",
             "resp_123\n",
             "resp_123\r",
+            "resp:123",
+            "resp;123",
+            "resp@evil.com",
+            "resp_é",
+            "resp_🔥",
         ] {
             assert!(
                 validate_response_id(bad).is_err(),

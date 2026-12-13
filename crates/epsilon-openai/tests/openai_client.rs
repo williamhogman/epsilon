@@ -283,6 +283,11 @@ async fn fail_closed_response_id_validation_blocks_requests_before_network() {
         "resp 123",
         "resp\t123",
         "resp\r\n",
+        "resp:123",
+        "resp;123",
+        "resp@evil.com",
+        "resp_é",
+        "resp_🔥",
     ] {
         assert!(validate_response_id(bad_id).is_err());
         let get_err = client.get_response(bad_id).await.unwrap_err();
@@ -355,6 +360,19 @@ fn wire_request_thinking_levels_web_search_and_pr03_enforcement() {
     assert_eq!(search_wire.tools.len(), 3);
     assert!(matches!(search_wire.tools[2], WireTool::WebSearch));
     let search_json = serde_json::to_value(&search_wire).expect("serialize");
+    let serialized_tools = search_json["tools"].as_array().expect("tools array");
+    let fn_tools: Vec<&Value> = serialized_tools
+        .iter()
+        .filter(|tool| tool["type"] == "function")
+        .collect();
+    assert_eq!(fn_tools.len(), 2);
+    for tool in fn_tools {
+        assert_eq!(
+            tool["strict"],
+            json!(false),
+            "every OpenAI function tool must serialize strict: false, got {tool}"
+        );
+    }
     assert_eq!(search_json["tools"][2], json!({ "type": "web_search" }));
 
     // PR-03: unknown tools are rejected fail-closed.
@@ -1585,6 +1603,318 @@ async fn loopback_poll_background_response_returns_cleanly_on_all_terminal_state
         .expect("terminal incomplete returned cleanly");
     assert_eq!(r_inc.status, ResponseStatus::Incomplete);
     assert_eq!(r_inc.terminal_finish_reason(), "incomplete:content_filter");
+
+    let _ = handle.await.expect("join server");
+}
+
+#[test]
+fn wire_tool_batch_keeps_function_call_outputs_contiguous_and_deduplicates_projected_image() {
+    let view_img = ImageAttachment {
+        mime_type: "image/png".to_owned(),
+        base64_data: "iVBORw0KGgoAAAANSUhEUg==".to_owned(),
+        path: Some("screen.png".to_owned()),
+    };
+    let standalone_img = ImageAttachment {
+        mime_type: "image/jpeg".to_owned(),
+        base64_data: "/9j/4AAQSkZJRg==".to_owned(),
+        path: Some("extra.jpg".to_owned()),
+    };
+
+    // Exact batch shape emitted by AgentLoop::project_model_request():
+    // [FunctionResponse(with_image), InlineImage(same_image), FunctionResponse(bash)]
+    let req = ModelRequest {
+        model: ModelConfig::new("gpt-6.3-astra"),
+        system_instruction: None,
+        contents: vec![ModelMessage {
+            role: ModelMessageRole::Tool,
+            parts: vec![
+                ModelPart::FunctionResponse(ToolResult {
+                    call_id: "call_view_img".to_owned(),
+                    tool: CoreTool::ViewImage,
+                    output: "loaded screen.png".to_owned(),
+                    is_error: false,
+                    skipped: false,
+                    exit_code: None,
+                    spilled_log_path: None,
+                    task_id: None,
+                    image: Some(view_img.clone()),
+                }),
+                ModelPart::InlineImage(view_img.clone()),
+                ModelPart::FunctionResponse(ToolResult {
+                    call_id: "call_bash_1".to_owned(),
+                    tool: CoreTool::Bash,
+                    output: "ok".to_owned(),
+                    is_error: false,
+                    skipped: false,
+                    exit_code: Some(0),
+                    spilled_log_path: None,
+                    task_id: None,
+                    image: None,
+                }),
+            ],
+        }],
+        tools: ToolRegistry::tool_definitions(),
+    };
+
+    let wire = ResponsesRequest::from_model_request(&req).expect("convert tool batch");
+    let v = serde_json::to_value(&wire).expect("serialize");
+    let items = v["input"].as_array().expect("input array");
+    assert_eq!(
+        items.len(),
+        3,
+        "expected 2 contiguous function_call_output items + 1 trailing user image message, got {items:?}"
+    );
+    assert_eq!(items[0]["type"], "function_call_output");
+    assert_eq!(items[0]["call_id"], "call_view_img");
+    assert_eq!(items[1]["type"], "function_call_output");
+    assert_eq!(items[1]["call_id"], "call_bash_1");
+    assert_eq!(items[2]["type"], "message");
+    assert_eq!(items[2]["role"], "user");
+    let content = items[2]["content"].as_array().expect("user content array");
+    assert_eq!(
+        content.len(),
+        1,
+        "projected view_image must not be duplicated"
+    );
+    assert_eq!(
+        content[0],
+        json!({
+            "type": "input_image",
+            "image_url": format!("data:{};base64,{}", view_img.mime_type, view_img.base64_data)
+        })
+    );
+
+    // Distinct standalone InlineImage parts inside ModelMessageRole::Tool must still be preserved.
+    let req_with_standalone = ModelRequest {
+        model: ModelConfig::new("gpt-6.3-astra"),
+        system_instruction: None,
+        contents: vec![ModelMessage {
+            role: ModelMessageRole::Tool,
+            parts: vec![
+                ModelPart::FunctionResponse(ToolResult {
+                    call_id: "call_view_img".to_owned(),
+                    tool: CoreTool::ViewImage,
+                    output: "loaded screen.png".to_owned(),
+                    is_error: false,
+                    skipped: false,
+                    exit_code: None,
+                    spilled_log_path: None,
+                    task_id: None,
+                    image: Some(view_img.clone()),
+                }),
+                ModelPart::InlineImage(view_img.clone()),
+                ModelPart::InlineImage(standalone_img.clone()),
+                ModelPart::FunctionResponse(ToolResult {
+                    call_id: "call_bash_2".to_owned(),
+                    tool: CoreTool::Bash,
+                    output: "done".to_owned(),
+                    is_error: false,
+                    skipped: false,
+                    exit_code: Some(0),
+                    spilled_log_path: None,
+                    task_id: None,
+                    image: None,
+                }),
+            ],
+        }],
+        tools: ToolRegistry::tool_definitions(),
+    };
+
+    let wire2 = ResponsesRequest::from_model_request(&req_with_standalone)
+        .expect("convert with standalone");
+    let v2 = serde_json::to_value(&wire2).expect("serialize");
+    let items2 = v2["input"].as_array().expect("input array");
+    assert_eq!(items2.len(), 3);
+    assert_eq!(items2[0]["type"], "function_call_output");
+    assert_eq!(items2[0]["call_id"], "call_view_img");
+    assert_eq!(items2[1]["type"], "function_call_output");
+    assert_eq!(items2[1]["call_id"], "call_bash_2");
+    assert_eq!(items2[2]["type"], "message");
+    assert_eq!(items2[2]["role"], "user");
+    let content2 = items2[2]["content"].as_array().expect("user content array");
+    assert_eq!(content2.len(), 2);
+    assert_eq!(
+        content2[0]["image_url"],
+        format!(
+            "data:{};base64,{}",
+            view_img.mime_type, view_img.base64_data
+        )
+    );
+    assert_eq!(
+        content2[1]["image_url"],
+        format!(
+            "data:{};base64,{}",
+            standalone_img.mime_type, standalone_img.base64_data
+        )
+    );
+}
+
+#[tokio::test]
+async fn loopback_sse_cancelled_premature_done_and_mismatched_terminal_status_fail_closed() {
+    let secret = "sk-sse-status-secret-42";
+
+    // 1. response.cancelled maps cleanly to CoreError::Cancelled.
+    let cancelled_sse = sse_frame(
+        "response.cancelled",
+        &json!({
+            "type": "response.cancelled",
+            "response": { "id": "resp_cancel_1", "status": "cancelled" }
+        }),
+    );
+
+    // 2. [DONE] without response.completed fails closed.
+    let premature_done_sse = format!(
+        "{}data: [DONE]\n\n",
+        sse_frame(
+            "response.output_text.delta",
+            &json!({
+                "type": "response.output_text.delta",
+                "item_id": "msg_1",
+                "output_index": 0,
+                "delta": "partial"
+            })
+        )
+    );
+
+    // 3. response.completed carrying status: "failed" fails closed with redacted error.
+    let completed_with_failed_status_sse = sse_frame(
+        "response.completed",
+        &json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_bad_status_1",
+                "status": "failed",
+                "error": {
+                    "code": "internal_failure",
+                    "message": format!("upstream failed for {secret}")
+                }
+            }
+        }),
+    );
+
+    // 4. response.completed carrying non-terminal status: "in_progress" fails closed.
+    let completed_with_in_progress_sse = sse_frame(
+        "response.completed",
+        &json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_bad_status_2",
+                "status": "in_progress"
+            }
+        }),
+    );
+
+    // 5. Valid response.completed followed by trailing [DONE] stays compatible.
+    let completed_then_done_sse = format!(
+        "{}data: [DONE]\n\n",
+        sse_frame(
+            "response.completed",
+            &json!({
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_ok_done",
+                    "status": "completed",
+                    "output": [
+                        {
+                            "type": "message",
+                            "id": "msg_ok",
+                            "role": "assistant",
+                            "status": "completed",
+                            "content": [{ "type": "output_text", "text": "hello" }]
+                        }
+                    ]
+                }
+            })
+        )
+    );
+
+    let (base_url, _count, handle) = spawn_mock_server(vec![
+        MockHttpResponse::sse(cancelled_sse),
+        MockHttpResponse::sse(premature_done_sse),
+        MockHttpResponse::sse(completed_with_failed_status_sse),
+        MockHttpResponse::sse(completed_with_in_progress_sse),
+        MockHttpResponse::sse(completed_then_done_sse),
+    ])
+    .await;
+
+    let auth = OpenAiAuth::with_base_url(secret, &base_url).expect("auth");
+    let client = OpenAiClient::new(auth)
+        .expect("client")
+        .with_retry_policy(RetryPolicy::no_retries());
+
+    // 1. response.cancelled -> CoreError::Cancelled
+    let mut s1 = client
+        .stream_turn(sample_request(ModelConfig::new("gpt-6.3-astra")))
+        .await
+        .expect("open s1");
+    let err1 = s1.next().await.expect("cancelled item").unwrap_err();
+    assert!(
+        matches!(err1, CoreError::Cancelled),
+        "expected CoreError::Cancelled, got {err1:?}"
+    );
+
+    // 2. [DONE] without response.completed -> CoreError::Model
+    let mut s2 = client
+        .stream_turn(sample_request(ModelConfig::new("gpt-6.3-astra")))
+        .await
+        .expect("open s2");
+    assert_eq!(
+        s2.next().await.expect("delta").expect("ok delta"),
+        ModelStreamEvent::TextDelta {
+            text: "partial".to_owned(),
+            thought_signature: None,
+        }
+    );
+    let err2 = s2.next().await.expect("premature done err").unwrap_err();
+    assert!(
+        matches!(err2, CoreError::Model(ref m) if m.contains("[DONE] before terminal response event")),
+        "expected premature [DONE] error, got {err2:?}"
+    );
+
+    // 3. response.completed with status: "failed" -> redacted CoreError::Model
+    let mut s3 = client
+        .stream_turn(sample_request(ModelConfig::new("gpt-6.3-astra")))
+        .await
+        .expect("open s3");
+    let err3 = s3.next().await.expect("failed status err").unwrap_err();
+    let msg3 = err3.to_string();
+    assert!(msg3.contains("internal_failure"), "got: {msg3}");
+    assert!(!msg3.contains(secret), "secret leaked: {msg3}");
+    assert!(msg3.contains("[REDACTED]"), "expected redaction: {msg3}");
+
+    // 4. response.completed with status: "in_progress" -> CoreError::Model
+    let mut s4 = client
+        .stream_turn(sample_request(ModelConfig::new("gpt-6.3-astra")))
+        .await
+        .expect("open s4");
+    let err4 = s4.next().await.expect("in_progress err").unwrap_err();
+    assert!(
+        matches!(err4, CoreError::Model(ref m) if m.contains("not terminal")),
+        "expected non-terminal status error, got {err4:?}"
+    );
+
+    // 5. response.completed followed by trailing [DONE] succeeds cleanly.
+    let mut s5 = client
+        .stream_turn(sample_request(ModelConfig::new("gpt-6.3-astra")))
+        .await
+        .expect("open s5");
+    let mut events5 = Vec::new();
+    while let Some(item) = s5.next().await {
+        events5.push(item.expect("valid event"));
+    }
+    assert_eq!(
+        events5,
+        vec![
+            ModelStreamEvent::TextDelta {
+                text: "hello".to_owned(),
+                thought_signature: None,
+            },
+            ModelStreamEvent::Done {
+                usage: None,
+                finish_reason: Some("completed".to_owned()),
+            },
+        ]
+    );
 
     let _ = handle.await.expect("join server");
 }

@@ -15,7 +15,7 @@ pub use client::{
     BackgroundResponseHandle, DEFAULT_MAX_POLLS, DEFAULT_POLL_INTERVAL, OpenAiClient, RetryPolicy,
     is_retryable_status, parse_retry_after,
 };
-pub use sse::{SseFrame, SseParser};
+pub use sse::{MAX_SSE_EVENT_BYTES, SseFrame, SseParser};
 pub use wire::{
     OpenAiResponseObject, RequestMode, ResponseStatus, ResponsesRequest, ResponsesStreamConverter,
     SYNTHETIC_CALL_ID_PREFIX, WireAnnotation, WireApiError, WireApiErrorEnvelope,

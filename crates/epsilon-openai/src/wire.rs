@@ -7,7 +7,7 @@ use epsilon_core::{
     CoreError, CoreResult, ModelMessageRole, ModelPart, ModelRequest, ModelStreamEvent,
     ToolRegistry,
 };
-use epsilon_proto::{ThinkingLevel, TokenUsage, ToolCall, ToolResult};
+use epsilon_proto::{ImageAttachment, ThinkingLevel, TokenUsage, ToolCall, ToolResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tracing::debug;
@@ -96,6 +96,8 @@ pub enum WireTool {
         description: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         parameters: Option<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        strict: Option<bool>,
     },
     WebSearch,
 }
@@ -335,33 +337,47 @@ fn convert_contents_to_input(
                 flush_message(&mut input, "assistant", &mut assistant_parts);
             }
             ModelMessageRole::Tool => {
-                let mut extra_user_parts = Vec::new();
+                let mut deferred_user_parts = Vec::new();
+                let mut deferred_other_items = Vec::new();
+                let mut prev_response_image: Option<(&str, &str)> = None;
+
                 for part in &message.parts {
                     match part {
                         ModelPart::FunctionResponse(result) => {
-                            flush_message(&mut input, "user", &mut extra_user_parts);
-                            push_function_result_items(&mut input, result)?;
+                            input.push(function_result_to_output_item(result)?);
+                            if let Some(ref image) = result.image {
+                                deferred_user_parts.push(inline_image_to_content_part(image));
+                                prev_response_image =
+                                    Some((image.mime_type.as_str(), image.base64_data.as_str()));
+                            } else {
+                                prev_response_image = None;
+                            }
                         }
                         ModelPart::InlineImage(image) => {
-                            extra_user_parts.push(WireInputContentPart::InputImage {
-                                image_url: format!(
-                                    "data:{};base64,{}",
-                                    image.mime_type, image.base64_data
-                                ),
-                            });
+                            let is_duplicate_of_prev = prev_response_image
+                                == Some((image.mime_type.as_str(), image.base64_data.as_str()));
+                            prev_response_image = None;
+                            if !is_duplicate_of_prev {
+                                deferred_user_parts.push(inline_image_to_content_part(image));
+                            }
                         }
                         ModelPart::Text { text, .. } => {
-                            extra_user_parts
+                            prev_response_image = None;
+                            deferred_user_parts
                                 .push(WireInputContentPart::InputText { text: text.clone() });
                         }
-                        ModelPart::Thought { .. } => {}
+                        ModelPart::Thought { .. } => {
+                            prev_response_image = None;
+                        }
                         ModelPart::FunctionCall(call) => {
-                            flush_message(&mut input, "user", &mut extra_user_parts);
-                            input.push(function_call_to_input_item(call)?);
+                            prev_response_image = None;
+                            deferred_other_items.push(function_call_to_input_item(call)?);
                         }
                     }
                 }
-                flush_message(&mut input, "user", &mut extra_user_parts);
+
+                flush_message(&mut input, "user", &mut deferred_user_parts);
+                input.extend(deferred_other_items);
             }
         }
     }
@@ -395,10 +411,13 @@ fn function_call_to_input_item(call: &ToolCall) -> CoreResult<WireInputItem> {
     })
 }
 
-fn push_function_result_items(
-    input: &mut Vec<WireInputItem>,
-    result: &ToolResult,
-) -> CoreResult<()> {
+fn inline_image_to_content_part(image: &ImageAttachment) -> WireInputContentPart {
+    WireInputContentPart::InputImage {
+        image_url: format!("data:{};base64,{}", image.mime_type, image.base64_data),
+    }
+}
+
+fn function_result_to_output_item(result: &ToolResult) -> CoreResult<WireInputItem> {
     let mut payload = Map::new();
     payload.insert("output".to_owned(), Value::String(result.output.clone()));
     if result.is_error {
@@ -427,17 +446,22 @@ fn push_function_result_items(
         ))
     })?;
 
-    input.push(WireInputItem::FunctionCallOutput {
+    Ok(WireInputItem::FunctionCallOutput {
         call_id: result.call_id.clone(),
         output,
-    });
+    })
+}
+
+fn push_function_result_items(
+    input: &mut Vec<WireInputItem>,
+    result: &ToolResult,
+) -> CoreResult<()> {
+    input.push(function_result_to_output_item(result)?);
 
     if let Some(ref image) = result.image {
         input.push(WireInputItem::Message {
             role: "user".to_owned(),
-            content: vec![WireInputContentPart::InputImage {
-                image_url: format!("data:{};base64,{}", image.mime_type, image.base64_data),
-            }],
+            content: vec![inline_image_to_content_part(image)],
         });
     }
 
@@ -466,6 +490,7 @@ fn convert_tools(req: &ModelRequest) -> CoreResult<Vec<WireTool>> {
             name: validated.as_str().to_owned(),
             description: def.description.clone(),
             parameters: Some(def.parameters_schema.clone()),
+            strict: Some(false),
         });
     }
 
@@ -827,11 +852,10 @@ pub(crate) fn decode_reasoning_signature(sig: &str) -> Option<(Option<String>, O
 /// Convert a terminal [`OpenAiResponseObject`] (e.g. from Persistent mode polling) into the
 /// exact canonical sequence of [`ModelStreamEvent`]s (`ThoughtDelta`, `TextDelta`, `ToolCall`,
 /// `Usage`, `Done`).
-pub fn response_object_to_events(
+fn ensure_terminal_success_status(
     response: &OpenAiResponseObject,
-    used_call_ids: &BTreeSet<String>,
     secret_to_redact: &str,
-) -> CoreResult<Vec<ModelStreamEvent>> {
+) -> CoreResult<()> {
     match response.status {
         ResponseStatus::Failed => {
             let summary = response
@@ -840,23 +864,27 @@ pub fn response_object_to_events(
                 .map(WireResponseError::format_summary)
                 .unwrap_or_else(|| "response failed without error details".to_owned());
             let safe = redact_secret(&summary, secret_to_redact);
-            return Err(CoreError::Model(format!(
+            Err(CoreError::Model(format!(
                 "OpenAI response '{}' failed: {safe}",
                 response.id
-            )));
+            )))
         }
-        ResponseStatus::Cancelled => {
-            return Err(CoreError::Cancelled);
-        }
-        ResponseStatus::Queued | ResponseStatus::InProgress => {
-            return Err(CoreError::Model(format!(
-                "OpenAI response '{}' is not terminal (status: {})",
-                response.id,
-                response.status.as_str()
-            )));
-        }
-        ResponseStatus::Completed | ResponseStatus::Incomplete => {}
+        ResponseStatus::Cancelled => Err(CoreError::Cancelled),
+        ResponseStatus::Queued | ResponseStatus::InProgress => Err(CoreError::Model(format!(
+            "OpenAI response '{}' is not terminal (status: {})",
+            response.id,
+            response.status.as_str()
+        ))),
+        ResponseStatus::Completed | ResponseStatus::Incomplete => Ok(()),
     }
+}
+
+pub fn response_object_to_events(
+    response: &OpenAiResponseObject,
+    used_call_ids: &BTreeSet<String>,
+    secret_to_redact: &str,
+) -> CoreResult<Vec<ModelStreamEvent>> {
+    ensure_terminal_success_status(response, secret_to_redact)?;
 
     let mut events = Vec::new();
     let mut allocator = CallIdAllocator::new(used_call_ids.clone());
@@ -1024,8 +1052,6 @@ pub struct ResponsesStreamConverter {
     allocator: CallIdAllocator,
     seen_any_event: bool,
     done_emitted: bool,
-    last_usage: Option<TokenUsage>,
-    last_finish_reason: Option<String>,
     pending_calls: BTreeMap<String, PendingFunctionCall>,
     call_key_by_index: BTreeMap<usize, String>,
     reasoning_items: BTreeMap<String, ReasoningTrack>,
@@ -1113,6 +1139,9 @@ impl ResponsesStreamConverter {
             "response.completed" | "response.incomplete" => {
                 self.handle_terminal_response(&payload, secret_to_redact, &mut events)?;
             }
+            "response.cancelled" | "response.canceled" => {
+                return Err(CoreError::Cancelled);
+            }
             "response.failed" => {
                 let err_summary = payload
                     .get("response")
@@ -1153,26 +1182,22 @@ impl ResponsesStreamConverter {
     }
 
     /// Finalize when an explicit `[DONE]` sentinel frame arrives.
+    ///
+    /// Returns `Ok(None)` when a terminal `response.completed` / `response.incomplete` event
+    /// has already emitted [`ModelStreamEvent::Done`], and fails closed otherwise (`PR-08`).
     pub fn finish_on_done(&mut self) -> CoreResult<Option<ModelStreamEvent>> {
         if self.done_emitted {
             return Ok(None);
         }
         self.check_no_incomplete_calls()?;
-        if !self.seen_any_event {
-            return Err(CoreError::Model(
-                "OpenAI SSE stream ended without any response events".to_owned(),
-            ));
-        }
-        self.done_emitted = true;
-        Ok(Some(ModelStreamEvent::Done {
-            usage: self.last_usage,
-            finish_reason: self.last_finish_reason.clone(),
-        }))
+        Err(CoreError::Model(
+            "OpenAI SSE stream ended with [DONE] before terminal response event".to_owned(),
+        ))
     }
 
     /// Finalize when the underlying HTTP body hits EOF.
     ///
-    /// Fails closed if EOF arrived before `response.completed` / `response.incomplete` / `[DONE]`
+    /// Fails closed if EOF arrived before `response.completed` / `response.incomplete`
     /// so truncated streams are never misreported as successful turns (`PR-08`).
     pub fn finish_on_eof(&mut self) -> CoreResult<Option<ModelStreamEvent>> {
         if self.done_emitted {
@@ -1614,23 +1639,23 @@ impl ResponsesStreamConverter {
                 CoreError::Model(format!("malformed OpenAI response object: {safe}"))
             })?;
 
+        ensure_terminal_success_status(&response, secret_to_redact)?;
+
         for (idx, item) in response.output.iter().enumerate() {
             self.finalize_output_item(Some(idx), item, secret_to_redact, events)?;
         }
 
         self.check_no_incomplete_calls()?;
 
-        if let Some(usage_wire) = response.usage {
-            let usage = TokenUsage::from(usage_wire);
-            self.last_usage = Some(usage);
-            events.push(ModelStreamEvent::Usage(usage));
+        let usage = response.usage.map(TokenUsage::from);
+        if let Some(u) = usage {
+            events.push(ModelStreamEvent::Usage(u));
         }
 
         let finish_reason = Some(response.terminal_finish_reason());
-        self.last_finish_reason = finish_reason.clone();
         self.done_emitted = true;
         events.push(ModelStreamEvent::Done {
-            usage: self.last_usage,
+            usage,
             finish_reason,
         });
         Ok(())
