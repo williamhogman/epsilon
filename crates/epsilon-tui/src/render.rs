@@ -657,14 +657,43 @@ fn render_status_bar(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
 
     if let Some(project) = &state.active_project {
         segments.push(format!("[proj:{}]", project.slug));
+        let cross_budget = state.cross_node_budget(&project.slug);
         if let Some(budget) = &project.token_budget
             && let Some(max_total) = budget.max_total_tokens
         {
-            segments.push(format!(
-                "[budget: {}/{}]",
-                budget.spent_total_tokens, max_total
-            ));
+            if let Some(cb) = cross_budget
+                && (cb.aggregate_spent_total > cb.local_spent_total || cb.per_node.len() > 1)
+            {
+                segments.push(format!(
+                    "[budget: {}/{} mesh:{}]",
+                    budget.spent_total_tokens, max_total, cb.aggregate_spent_total
+                ));
+            } else {
+                segments.push(format!(
+                    "[budget: {}/{}]",
+                    budget.spent_total_tokens, max_total
+                ));
+            }
+        } else if let Some(cb) = cross_budget
+            && cb.aggregate_spent_total > 0
+        {
+            segments.push(format!("[mesh:{}]", cb.aggregate_spent_total));
         }
+    } else if !state.cross_node_budgets.is_empty() {
+        let total: u64 = state
+            .cross_node_budgets
+            .iter()
+            .fold(0u64, |acc, b| acc.saturating_add(b.aggregate_spent_total));
+        if total > 0 {
+            segments.push(format!("[mesh:{total}]"));
+        }
+    }
+
+    if !state.mesh_nodes.is_empty() {
+        segments.push(format!("mesh:{} nodes", state.mesh_nodes.len()));
+    }
+    if state.pending_approvals_count > 0 {
+        segments.push(format!("inbox:{} pending", state.pending_approvals_count));
     }
 
     if let Some(swarm_id) = state.active_swarm_id() {
@@ -900,8 +929,12 @@ fn render_swarm_roster(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
             } else {
                 String::new()
             };
+            let node_pill = match &member.host_peer {
+                Some(peer_id) => format!(" [node:{}]", state.peer_label(peer_id)),
+                None => String::new(),
+            };
             let agent_label = format!(
-                "{active_marker}{}{fold_indicator}{}{collapsed_badge}",
+                "{active_marker}{}{fold_indicator}{}{collapsed_badge}{node_pill}",
                 tree_row.prefix, tree_row.name
             );
             let row_style = if is_selected {

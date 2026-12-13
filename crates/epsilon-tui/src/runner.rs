@@ -13,8 +13,8 @@ use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use epsilon_proto::{
-    BoardMessage, EventScope, ModelConfig, ProjectRecord, ProjectSlug, ServerFrame, SessionEntry,
-    SessionId, SwarmRoster, UserAgentRecord,
+    ApprovalRecord, ApprovalStatus, BoardMessage, EventScope, MeshGatewaySnapshot, ModelConfig,
+    ProjectRecord, ProjectSlug, ServerFrame, SessionEntry, SessionId, SwarmRoster, UserAgentRecord,
 };
 use ratatui::Terminal;
 use ratatui::backend::{Backend, CrosstermBackend};
@@ -561,6 +561,110 @@ pub async fn dispatch_action<T: TuiTransport>(
                 state.set_status_message(format!("board.post failed: {err}"));
             }
         }
+        TuiAction::RefreshGateway { refresh_remote } => {
+            match transport.mesh_gateway_snapshot(refresh_remote).await {
+                Ok(val) => match serde_json::from_value::<MeshGatewaySnapshot>(val) {
+                    Ok(snap) => {
+                        let node_count = snap.nodes.len();
+                        let pending = snap.pending_approvals_count;
+                        state.apply_gateway_snapshot(snap);
+                        state.set_status_message(format!(
+                            "Mesh synced: {node_count} node(s), {pending} pending approval(s)"
+                        ));
+                    }
+                    Err(err) => {
+                        state.set_status_message(format!(
+                            "mesh.gateway.snapshot returned malformed payload: {err}"
+                        ));
+                    }
+                },
+                Err(err) => {
+                    state.set_status_message(format!("mesh.gateway.snapshot failed: {err}"));
+                }
+            }
+        }
+        TuiAction::ListInbox => match transport.inbox_list(false).await {
+            Ok(val) => apply_inbox_list_response(state, val),
+            Err(err) => {
+                state.set_status_message(format!("inbox.list failed: {err}"));
+            }
+        },
+        TuiAction::ApproveInbox {
+            approval_id,
+            for_swarm,
+        } => match transport.inbox_approve(&approval_id, for_swarm).await {
+            Ok(val) => {
+                if let Some(rec) = val
+                    .get("approval")
+                    .and_then(|v| serde_json::from_value::<ApprovalRecord>(v.clone()).ok())
+                {
+                    let status = rec.status;
+                    state.apply_inbox_decision(rec);
+                    state.set_status_message(format!("Approval '{approval_id}' -> {status}"));
+                } else {
+                    state.set_status_message(format!("Approved '{approval_id}'"));
+                }
+            }
+            Err(err) => {
+                state.set_status_message(format!("inbox.approve failed: {err}"));
+            }
+        },
+        TuiAction::DenyInbox {
+            approval_id,
+            reason,
+        } => match transport.inbox_deny(&approval_id, reason.as_deref()).await {
+            Ok(val) => {
+                if let Some(rec) = val
+                    .get("approval")
+                    .and_then(|v| serde_json::from_value::<ApprovalRecord>(v.clone()).ok())
+                {
+                    let status = rec.status;
+                    state.apply_inbox_decision(rec);
+                    state.set_status_message(format!("Approval '{approval_id}' -> {status}"));
+                } else {
+                    state.set_status_message(format!("Denied '{approval_id}'"));
+                }
+            }
+            Err(err) => {
+                state.set_status_message(format!("inbox.deny failed: {err}"));
+            }
+        },
+        TuiAction::PromoteSession {
+            session_id,
+            swarm_id,
+            project,
+        } => {
+            let Some(sid) = session_id else {
+                state.set_status_message("No active solo session to promote.");
+                return false;
+            };
+            match transport
+                .session_promote(&sid, &swarm_id, None, project.as_ref())
+                .await
+            {
+                Ok(val) => {
+                    if let Some(roster) = val
+                        .get("roster")
+                        .and_then(|v| serde_json::from_value::<SwarmRoster>(v.clone()).ok())
+                    {
+                        state.set_swarm_roster(roster);
+                    }
+                    let coord_sid = val
+                        .get("coordinator_session_id")
+                        .and_then(Value::as_str)
+                        .map(SessionId::from);
+                    if let Some(coord) = coord_sid {
+                        switch_to_session(transport, state, coord).await;
+                    }
+                    state.set_status_message(format!(
+                        "Promoted session '{sid}' into swarm '{swarm_id}'"
+                    ));
+                }
+                Err(err) => {
+                    state.set_status_message(format!("session.promote failed: {err}"));
+                }
+            }
+        }
     }
     false
 }
@@ -632,6 +736,46 @@ fn apply_board_tail_response(state: &mut AppState, val: Value) {
         for msg in messages {
             state.swarm_overlay.push_board_message(msg);
         }
+    }
+}
+
+fn apply_inbox_list_response(state: &mut AppState, val: Value) {
+    let approvals: Option<Vec<ApprovalRecord>> = val
+        .get("approvals")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .or_else(|| serde_json::from_value(val.clone()).ok());
+    let Some(approvals) = approvals else {
+        state.set_status_message("inbox.list returned malformed payload");
+        return;
+    };
+    let derived_pending = approvals
+        .iter()
+        .filter(|a| a.status == ApprovalStatus::Pending)
+        .count();
+    let pending_count = val
+        .get("pending_count")
+        .and_then(Value::as_u64)
+        .map_or(derived_pending, |n| n as usize);
+    let summary: Vec<String> = approvals
+        .iter()
+        .filter(|a| a.status == ApprovalStatus::Pending)
+        .take(4)
+        .map(|a| {
+            format!(
+                "{} ({}: {})",
+                a.approval_id, a.requester_label, a.op_summary
+            )
+        })
+        .collect();
+    state.apply_inbox_list(approvals, pending_count);
+    if summary.is_empty() {
+        state.set_status_message("Inbox: 0 pending approvals");
+    } else {
+        state.set_status_message(format!(
+            "Inbox ({pending_count} pending): {}",
+            summary.join("; ")
+        ));
     }
 }
 

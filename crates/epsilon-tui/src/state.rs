@@ -8,11 +8,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use epsilon_proto::{
-    AssistantPart, BashArgs, BoardMessage, CoreTool, DaemonEvent, EntryId, EntryKind,
-    EventEnvelope, EventScope, MemberState, ModelConfig, ProjectRecord, ProjectSlug, PromptMode,
-    SessionEntry, SessionId, SessionMeta, SessionState, StreamChannel, SwarmId, SwarmMember,
-    SwarmRoster, SystemNoticeKind, TaskId, TaskInfo, TaskState, ThinkingLevel, TokenUsage,
-    ToolCall, ToolResult, UserAgentPlacement, UserAgentRecord, ViewImageArgs,
+    ApprovalRecord, ApprovalStatus, AssistantPart, BashArgs, BoardMessage, CoreTool,
+    CrossNodeBudgetSummary, DaemonEvent, EntryId, EntryKind, EventEnvelope, EventScope,
+    GatewayNodeSnapshot, MemberState, MeshGatewaySnapshot, ModelConfig, PeerId, ProjectRecord,
+    ProjectSlug, PromptMode, SessionEntry, SessionId, SessionMeta, SessionState, StreamChannel,
+    SwarmId, SwarmMember, SwarmRoster, SystemNoticeKind, TaskId, TaskInfo, TaskState,
+    ThinkingLevel, TokenUsage, ToolCall, ToolResult, UserAgentPlacement, UserAgentRecord,
+    ViewImageArgs,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -278,6 +280,23 @@ pub enum TuiAction {
     PostBoard {
         swarm_id: SwarmId,
         body: String,
+    },
+    RefreshGateway {
+        refresh_remote: bool,
+    },
+    ListInbox,
+    ApproveInbox {
+        approval_id: String,
+        for_swarm: bool,
+    },
+    DenyInbox {
+        approval_id: String,
+        reason: Option<String>,
+    },
+    PromoteSession {
+        session_id: Option<SessionId>,
+        swarm_id: SwarmId,
+        project: Option<ProjectSlug>,
     },
     Quit,
 }
@@ -747,6 +766,11 @@ pub struct AppState {
     pub projects_loading: bool,
     pub user_agent: Option<UserAgentRecord>,
     pub user_agent_loading: bool,
+    pub mesh_nodes: Vec<GatewayNodeSnapshot>,
+    pub peer_labels: BTreeMap<PeerId, String>,
+    pub cross_node_budgets: Vec<CrossNodeBudgetSummary>,
+    pub inbox_approvals: Vec<ApprovalRecord>,
+    pub pending_approvals_count: usize,
     pub prompt_templates: Vec<PromptTemplate>,
     pub discovered_models: Vec<DiscoveredModel>,
     pub models_loading: bool,
@@ -791,6 +815,11 @@ impl AppState {
             projects_loading: false,
             user_agent: None,
             user_agent_loading: false,
+            mesh_nodes: Vec::new(),
+            peer_labels: BTreeMap::new(),
+            cross_node_budgets: Vec::new(),
+            inbox_approvals: Vec::new(),
+            pending_approvals_count: 0,
             prompt_templates: Vec::new(),
             discovered_models: Vec::new(),
             models_loading: false,
@@ -844,6 +873,68 @@ impl AppState {
     pub fn active_swarm_last_seq(&self) -> u64 {
         self.active_swarm_id()
             .map_or(0, |id| self.last_seq(&EventScope::Swarm(id)))
+    }
+
+    /// Resolve a crisp display label for `peer_id` from mesh node metadata, falling back to a short peer prefix.
+    pub fn peer_label(&self, peer_id: &PeerId) -> String {
+        if let Some(lbl) = self.peer_labels.get(peer_id)
+            && !lbl.is_empty()
+        {
+            return lbl.clone();
+        }
+        if let Some(node) = self.mesh_nodes.iter().find(|n| &n.peer_id == peer_id)
+            && !node.label.is_empty()
+        {
+            return node.label.clone();
+        }
+        let raw = peer_id.as_str();
+        if raw.len() <= 16 {
+            raw.to_owned()
+        } else {
+            format!("{}…", &raw[..12])
+        }
+    }
+
+    /// Hydrate mesh nodes, peer labels, cross-node budgets, and pending inbox count from `mesh.gateway.snapshot`.
+    pub fn apply_gateway_snapshot(&mut self, snapshot: MeshGatewaySnapshot) {
+        for node in &snapshot.nodes {
+            if !node.label.is_empty() {
+                self.peer_labels
+                    .insert(node.peer_id.clone(), node.label.clone());
+            }
+        }
+        self.mesh_nodes = snapshot.nodes;
+        self.cross_node_budgets = snapshot.budgets;
+        self.pending_approvals_count = snapshot.pending_approvals_count;
+    }
+
+    /// Hydrate Attention Inbox approval records and pending count from `inbox.list`.
+    pub fn apply_inbox_list(&mut self, approvals: Vec<ApprovalRecord>, pending_count: usize) {
+        self.inbox_approvals = approvals;
+        self.pending_approvals_count = pending_count;
+    }
+
+    /// Update a single [`ApprovalRecord`] after `inbox.approve` or `inbox.deny`.
+    pub fn apply_inbox_decision(&mut self, record: ApprovalRecord) {
+        if let Some(existing) = self
+            .inbox_approvals
+            .iter_mut()
+            .find(|a| a.approval_id == record.approval_id)
+        {
+            *existing = record;
+        } else {
+            self.inbox_approvals.insert(0, record);
+        }
+        self.pending_approvals_count = self
+            .inbox_approvals
+            .iter()
+            .filter(|a| a.status == ApprovalStatus::Pending)
+            .count();
+    }
+
+    /// Look up cross-node budget summary for `slug` if present.
+    pub fn cross_node_budget(&self, slug: &ProjectSlug) -> Option<&CrossNodeBudgetSummary> {
+        self.cross_node_budgets.iter().find(|b| &b.project == slug)
     }
 
     /// Active swarm identifier, derived from either the loaded swarm roster or active session meta.
@@ -2118,6 +2209,105 @@ impl AppState {
                     Vec::new()
                 }
             },
+            "inbox" => {
+                let pending: Vec<String> = self
+                    .inbox_approvals
+                    .iter()
+                    .filter(|a| a.status == ApprovalStatus::Pending)
+                    .take(4)
+                    .map(|a| {
+                        format!(
+                            "{} ({}: {})",
+                            a.approval_id, a.requester_label, a.op_summary
+                        )
+                    })
+                    .collect();
+                if pending.is_empty() {
+                    self.set_status_message("Fetching Attention Inbox...");
+                } else {
+                    self.set_status_message(format!(
+                        "Pending approvals ({}): {} (refreshing...)",
+                        self.pending_approvals_count,
+                        pending.join("; ")
+                    ));
+                }
+                vec![TuiAction::ListInbox]
+            }
+            "approve" => {
+                let mut parts = arg.split_whitespace();
+                let Some(approval_id) = parts.next() else {
+                    self.set_status_message("Usage: /approve <approval-id> [swarm]");
+                    return Vec::new();
+                };
+                let mode_arg = parts.next();
+                let for_swarm = match mode_arg {
+                    None | Some("once") => false,
+                    Some("swarm") => true,
+                    Some(other) => {
+                        self.set_status_message(format!(
+                            "Invalid approval mode '{other}' (expected 'once' or 'swarm')"
+                        ));
+                        return Vec::new();
+                    }
+                };
+                self.set_status_message(format!(
+                    "Approving '{approval_id}' ({})...",
+                    if for_swarm { "swarm" } else { "once" }
+                ));
+                vec![TuiAction::ApproveInbox {
+                    approval_id: approval_id.to_owned(),
+                    for_swarm,
+                }]
+            }
+            "deny" => {
+                let mut parts = arg.splitn(2, char::is_whitespace);
+                let Some(approval_id) = parts.next().filter(|s| !s.is_empty()) else {
+                    self.set_status_message("Usage: /deny <approval-id> [reason]");
+                    return Vec::new();
+                };
+                let reason = parts
+                    .next()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                self.set_status_message(format!("Denying '{approval_id}'..."));
+                vec![TuiAction::DenyInbox {
+                    approval_id: approval_id.to_owned(),
+                    reason,
+                }]
+            }
+            "promote" => {
+                let mut parts = arg.split_whitespace();
+                let Some(swarm_id_raw) = parts.next() else {
+                    self.set_status_message("Usage: /promote <swarm-id> [project]");
+                    return Vec::new();
+                };
+                let project = match parts.next() {
+                    Some(proj_raw) => match ProjectSlug::parse(proj_raw) {
+                        Ok(slug) => Some(slug),
+                        Err(err) => {
+                            self.set_status_message(err);
+                            return Vec::new();
+                        }
+                    },
+                    None => None,
+                };
+                self.set_status_message(format!("Promoting session to swarm '{swarm_id_raw}'..."));
+                vec![TuiAction::PromoteSession {
+                    session_id: self.active_session_id.clone(),
+                    swarm_id: SwarmId::from(swarm_id_raw),
+                    project,
+                }]
+            }
+            "mesh" => {
+                let refresh_remote = arg == "refresh";
+                self.set_status_message(if refresh_remote {
+                    "Refreshing remote mesh nodes..."
+                } else {
+                    "Fetching mesh gateway snapshot..."
+                });
+                vec![TuiAction::RefreshGateway { refresh_remote }]
+            }
             "quit" | "exit" => vec![TuiAction::Quit],
             other => {
                 if let Some(template) = self

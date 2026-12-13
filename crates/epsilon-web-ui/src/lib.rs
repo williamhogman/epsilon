@@ -27,9 +27,9 @@ pub use markdown::{
 };
 pub use state::{
     ALL_THINKING_LEVELS, AssistantTurnView, BashBlockView, DEFAULT_MODEL_NAME, FALLBACK_MODELS,
-    ImageMarkerView, QueuedPromptChip, SwarmTreeRow, ThoughtBlockState, TreeNodeRow,
-    WebSessionSummary, WebSwarmSummary, WebTranscriptItem, WebUiState, extract_mentions,
-    model_badges, thinking_level_label,
+    ImageMarkerView, QueuedPromptChip, RemoteSessionContext, SwarmTreeRow, ThoughtBlockState,
+    TreeNodeRow, WebSessionSummary, WebSwarmSummary, WebTranscriptItem, WebUiState,
+    extract_mentions, model_badges, thinking_level_label,
 };
 pub use transport::{
     ActiveModal, ConnectionStatus, EnvelopeCodec, InspectorTab, PlaintextJsonCodec, QueueTransport,
@@ -42,12 +42,14 @@ mod tests {
     use std::collections::BTreeMap;
 
     use epsilon_proto::{
-        AssistantPart, BoardMessage, CoreTool, DaemonEvent, EntryId, EntryKind, EventEnvelope,
-        EventScope, ImageAttachment, MemberState, ModelConfig, ProjectRecord, ProjectSlug,
-        PromptMode, RpcError, RpcRequest, RpcResponse, ServerFrame, SessionEntry, SessionId,
-        SessionMeta, SessionState, StreamChannel, SwarmId, SwarmMember, SwarmRoster, TaskId,
-        TaskInfo, TaskState, ThinkingLevel, TokenBudget, TokenUsage, ToolCall, ToolResult,
-        UserAgentPlacement, UserAgentRecord, WorkspaceMode,
+        ApprovalRecord, ApprovalStatus, AssistantPart, BoardMessage, CoreTool,
+        CrossNodeBudgetSummary, DaemonEvent, EntryId, EntryKind, EventEnvelope, EventScope,
+        GatewayNodeSnapshot, ImageAttachment, MemberState, MeshGatewaySnapshot, ModelConfig,
+        NodeCapabilities, NodeTrustTier, PeerId, ProjectRecord, ProjectSlug, ProjectSpendReport,
+        PromptMode, RemoteDispatchOp, RemoteDispatchRequest, RpcError, RpcRequest, RpcResponse,
+        ServerFrame, SessionEntry, SessionId, SessionMeta, SessionState, StreamChannel, SwarmId,
+        SwarmMember, SwarmRoster, TaskId, TaskInfo, TaskState, ThinkingLevel, TokenBudget,
+        TokenUsage, ToolCall, ToolResult, UserAgentPlacement, UserAgentRecord, WorkspaceMode,
     };
     use serde_json::json;
 
@@ -937,13 +939,19 @@ mod tests {
 
         let bootstrap_json = bridge.take_outgoing_json_buf().to_owned();
         let reqs: Vec<RpcRequest> = serde_json::from_str(&bootstrap_json).expect("valid req array");
-        assert_eq!(reqs.len(), 6);
+        assert_eq!(reqs.len(), 9);
         assert_eq!(reqs[0].method, "session.list");
         assert_eq!(reqs[1].method, "swarm.list");
         assert_eq!(reqs[2].method, "project.list");
         assert_eq!(reqs[3].method, "user_agent.status");
         assert_eq!(reqs[4].method, "models.list");
         assert_eq!(reqs[5].method, "task.list");
+        assert_eq!(reqs[6].method, "mesh.gateway.snapshot");
+        assert_eq!(reqs[6].params, json!({ "refresh_remote": false }));
+        assert_eq!(reqs[7].method, "inbox.list");
+        assert_eq!(reqs[7].params, json!({ "pending_only": false }));
+        assert_eq!(reqs[8].method, "mesh.list");
+        assert_eq!(reqs[8].params, json!({}));
 
         // Second drain is empty.
         assert_eq!(bridge.take_outgoing_json_buf(), "[]");
@@ -1111,6 +1119,24 @@ mod tests {
                 "post_board" => {
                     json!({ "type": tag, "from": "owner", "body": "@worker-1 hi", "urgent": false })
                 }
+                "refresh_gateway" => json!({ "type": tag, "refresh_remote": true }),
+                "refresh_inbox" => json!({ "type": tag }),
+                "approve_inbox" => {
+                    json!({ "type": tag, "approval_id": "appr-1", "for_swarm": false })
+                }
+                "deny_inbox" => {
+                    json!({ "type": tag, "approval_id": "appr-1", "reason": null })
+                }
+                "open_promote_modal" => {
+                    json!({ "type": tag, "session_id": "sess-1" })
+                }
+                "promote_session" => json!({
+                    "type": tag,
+                    "session_id": "sess-1",
+                    "swarm_id": "sw-1",
+                    "title": "Promoted",
+                    "project": "epsilon"
+                }),
                 other => {
                     // Any newly added tag in app.js still gets deserialized (and fails loudly
                     // here if it has required fields or doesn't match a UiEvent variant).
@@ -2358,5 +2384,595 @@ mod tests {
         let tree_closed_html = state.render_app_html();
         assert!(tree_closed_html.contains(r#"data-inspector-open="0""#));
         assert!(!tree_closed_html.contains(r#"<aside class="eps-inspector""#));
+    }
+
+    fn sample_approval(
+        id: &str,
+        requester_label: &str,
+        op_summary: &str,
+        tier: NodeTrustTier,
+        status: ApprovalStatus,
+    ) -> ApprovalRecord {
+        let req = RemoteDispatchRequest {
+            dispatch_id: format!("disp-{id}"),
+            requester_peer: PeerId::from("peer-dev-1"),
+            target_peer: PeerId::from("peer-laptop"),
+            swarm_id: SwarmId::from("sw-mesh"),
+            project: ProjectSlug::from("epsilon"),
+            op: RemoteDispatchOp::SpawnMember {
+                swarm_id: SwarmId::from("sw-mesh"),
+                project: ProjectSlug::from("epsilon"),
+                member_name: "remote-worker".to_owned(),
+                brief: "Run verification suite".to_owned(),
+                model: Some(ModelConfig::new("gemini-4-neon")),
+                workspace_mode: WorkspaceMode::Worktree,
+                git_bundle_b64: None,
+                git_ref: None,
+            },
+            issued_at_ms: 10_000,
+            expires_at_ms: 310_000,
+            payload_sha256_hex: "aa".repeat(32),
+            signature_hex: "bb".repeat(64),
+        };
+        ApprovalRecord {
+            approval_id: id.to_owned(),
+            dispatch_id: req.dispatch_id.clone(),
+            requester_peer: req.requester_peer.clone(),
+            requester_label: requester_label.to_owned(),
+            requester_tier: tier,
+            swarm_id: req.swarm_id.clone(),
+            project: req.project.clone(),
+            op_summary: op_summary.to_owned(),
+            payload_sha256_hex: req.payload_sha256_hex.clone(),
+            request: req,
+            status,
+            created_at_ms: 10_000,
+            expires_at_ms: 310_000,
+            decided_at_ms: None,
+            decided_by: None,
+        }
+    }
+
+    #[test]
+    fn mesh_gateway_snapshot_hydrates_multi_node_projects_node_pills_and_remote_proxy_session_open()
+    {
+        let mut state = WebUiState::new();
+        let mut transport = QueueTransport::default();
+        state.bootstrap(&mut transport);
+        let reqs = transport.drain_outgoing_requests();
+        assert_eq!(reqs[6].method, "mesh.gateway.snapshot");
+
+        let mut local_members = BTreeMap::new();
+        local_members.insert(
+            "coordinator".to_owned(),
+            SwarmMember {
+                name: "coordinator".to_owned(),
+                session_id: SessionId::from("sess-local-coord"),
+                state: MemberState::Working,
+                model: ModelConfig::new("gemini-4-neon"),
+                workspace_mode: WorkspaceMode::Inherit,
+                workspace_path: "/repo".to_owned(),
+                branch: Some("main".to_owned()),
+                spawned_by: None,
+                parent: None,
+                depth: 0,
+                last_board_seq: 1,
+                host_peer: None,
+            },
+        );
+        local_members.insert(
+            "gpu-worker".to_owned(),
+            SwarmMember {
+                name: "gpu-worker".to_owned(),
+                session_id: SessionId::from("sess-remote-gpu"),
+                state: MemberState::Working,
+                model: ModelConfig::new("gemini-4-neon"),
+                workspace_mode: WorkspaceMode::Worktree,
+                workspace_path: "/srv/repo".to_owned(),
+                branch: Some("feat/gpu".to_owned()),
+                spawned_by: Some("coordinator".to_owned()),
+                parent: Some("coordinator".to_owned()),
+                depth: 1,
+                last_board_seq: 1,
+                host_peer: Some(PeerId::from("peer-dev")),
+            },
+        );
+        let local_swarm = SwarmRoster {
+            swarm_id: SwarmId::from("sw-hybrid"),
+            title: "Hybrid Mesh Swarm".to_owned(),
+            base_repo_path: "/repo".to_owned(),
+            project: Some(ProjectSlug::from("epsilon")),
+            members: local_members,
+            stall_timeout_ms: None,
+            created_at_ms: 100,
+        };
+
+        let mut remote_members = BTreeMap::new();
+        remote_members.insert(
+            "coordinator".to_owned(),
+            SwarmMember {
+                name: "coordinator".to_owned(),
+                session_id: SessionId::from("sess-dev-only"),
+                state: MemberState::Waiting,
+                model: ModelConfig::new("gemini-4-neon"),
+                workspace_mode: WorkspaceMode::Inherit,
+                workspace_path: "/srv/other".to_owned(),
+                branch: None,
+                spawned_by: None,
+                parent: None,
+                depth: 0,
+                last_board_seq: 0,
+                host_peer: None,
+            },
+        );
+        let remote_swarm = SwarmRoster {
+            swarm_id: SwarmId::from("sw-remote-only"),
+            title: "Remote Build Swarm".to_owned(),
+            base_repo_path: "/srv/other".to_owned(),
+            project: Some(ProjectSlug::from("infra")),
+            members: remote_members,
+            stall_timeout_ms: None,
+            created_at_ms: 200,
+        };
+
+        let snapshot = MeshGatewaySnapshot {
+            local_peer_id: PeerId::from("peer-laptop"),
+            nodes: vec![
+                GatewayNodeSnapshot {
+                    peer_id: PeerId::from("peer-laptop"),
+                    label: "laptop".to_owned(),
+                    trust_tier: NodeTrustTier::OwnerDevice,
+                    is_local: true,
+                    online: true,
+                    capabilities: NodeCapabilities::default(),
+                    projects: vec![ProjectRecord {
+                        slug: ProjectSlug::from("epsilon"),
+                        title: "Epsilon Core".to_owned(),
+                        repo_path: "/repo".to_owned(),
+                        canonical_git_remote: None,
+                        default_model: None,
+                        token_budget: Some(TokenBudget {
+                            max_total_tokens: Some(100_000),
+                            max_prompt_tokens: None,
+                            max_output_tokens: None,
+                            spent_prompt_tokens: 15_000,
+                            spent_output_tokens: 10_000,
+                            spent_total_tokens: 25_000,
+                        }),
+                        mcp_config_path: None,
+                        skills_paths: vec![],
+                        created_at_ms: 1,
+                        updated_at_ms: 2,
+                    }],
+                    swarms: vec![local_swarm],
+                    sessions: vec![],
+                    last_refreshed_ms: Some(1_000),
+                },
+                GatewayNodeSnapshot {
+                    peer_id: PeerId::from("peer-dev"),
+                    label: "dev-server".to_owned(),
+                    trust_tier: NodeTrustTier::DevServer,
+                    is_local: false,
+                    online: true,
+                    capabilities: NodeCapabilities::default(),
+                    projects: vec![ProjectRecord {
+                        slug: ProjectSlug::from("infra"),
+                        title: "Infra Tools".to_owned(),
+                        repo_path: "/srv/other".to_owned(),
+                        canonical_git_remote: None,
+                        default_model: None,
+                        token_budget: None,
+                        mcp_config_path: None,
+                        skills_paths: vec![],
+                        created_at_ms: 1,
+                        updated_at_ms: 2,
+                    }],
+                    swarms: vec![remote_swarm],
+                    sessions: vec![],
+                    last_refreshed_ms: Some(1_000),
+                },
+            ],
+            budgets: vec![CrossNodeBudgetSummary {
+                project: ProjectSlug::from("epsilon"),
+                local_spent_total: 25_000,
+                local_cap_total: Some(100_000),
+                aggregate_spent_total: 62_000,
+                per_node: vec![
+                    ProjectSpendReport {
+                        peer_id: PeerId::from("peer-laptop"),
+                        peer_label: "laptop".to_owned(),
+                        project: ProjectSlug::from("epsilon"),
+                        spent_prompt_tokens: 15_000,
+                        spent_output_tokens: 10_000,
+                        spent_total_tokens: 25_000,
+                        local_cap_total_tokens: Some(100_000),
+                        reported_at_ms: 1_000,
+                    },
+                    ProjectSpendReport {
+                        peer_id: PeerId::from("peer-dev"),
+                        peer_label: "dev-server".to_owned(),
+                        project: ProjectSlug::from("epsilon"),
+                        spent_prompt_tokens: 20_000,
+                        spent_output_tokens: 17_000,
+                        spent_total_tokens: 37_000,
+                        local_cap_total_tokens: None,
+                        reported_at_ms: 1_000,
+                    },
+                ],
+            }],
+            pending_approvals_count: 1,
+        };
+
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
+            reqs[6].id.clone(),
+            serde_json::to_value(snapshot).unwrap(),
+        )));
+
+        let html = state.render_app_html();
+        assert!(
+            !html.contains(r#"style=""#),
+            "zero inline style= attributes"
+        );
+        assert!(html.contains("laptop"));
+        assert!(html.contains("dev-server"));
+        assert!(html.contains("Epsilon Core"));
+        assert!(html.contains("Infra Tools"));
+        assert!(html.contains("25.0k / 100.0k (25%)"));
+        assert!(html.contains("mesh total: 62.0k"));
+        assert!(html.contains(r#"class="eps-node-pill""#));
+        assert!(html.contains("gpu-worker"));
+
+        // Clicking remote proxy worker emits `mesh.gateway.proxy` (`session.open`) instead of local `session.open`.
+        state.handle_ui_event(
+            UiEvent::JumpToWorker {
+                name: "gpu-worker".to_owned(),
+                swarm_id: Some("sw-hybrid".to_owned()),
+            },
+            &mut transport,
+        );
+        let jump_reqs = transport.drain_outgoing_requests();
+        let proxy_req = jump_reqs
+            .iter()
+            .find(|r| r.method == "mesh.gateway.proxy")
+            .expect("must emit mesh.gateway.proxy for remote proxy worker");
+        assert!(
+            !jump_reqs.iter().any(|r| r.method == "session.open"),
+            "must NOT send local session.open for remote worker"
+        );
+        assert_eq!(proxy_req.params["peer_id"], "peer-dev");
+        assert_eq!(proxy_req.params["method"], "session.open");
+        assert_eq!(proxy_req.params["params"]["session_id"], "sess-remote-gpu");
+
+        // Hydrate proxy response -> read-only banner + remote transcript rendered.
+        let remote_entry = SessionEntry {
+            id: EntryId::from("e-rem-1"),
+            parent_id: None,
+            ts_ms: 1_500,
+            kind: EntryKind::UserMessage {
+                text: "Remote GPU benchmark".to_owned(),
+                mode: PromptMode::Normal,
+            },
+        };
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
+            proxy_req.id.clone(),
+            json!({
+                "peer_id": "peer-dev",
+                "method": "session.open",
+                "result": {
+                    "meta": sample_meta("sess-remote-gpu", Some("e-rem-1")),
+                    "state": "idle",
+                    "entries": [remote_entry],
+                    "latest_seq": 3
+                }
+            }),
+        )));
+
+        let remote_html = state.render_app_html();
+        assert!(remote_html.contains("Viewing remote session on <strong>dev-server</strong>"));
+        assert!(remote_html.contains("read-only"));
+        assert!(remote_html.contains("Remote GPU benchmark"));
+        assert!(!remote_html.contains(r#"style=""#));
+
+        // Submitting a normal prompt on a remote read-only view fails closed without sending local session.prompt.
+        state.handle_ui_event(
+            UiEvent::SubmitPrompt {
+                text: "should not send".to_owned(),
+                mode: PromptMode::Normal,
+            },
+            &mut transport,
+        );
+        assert!(transport.drain_outgoing_requests().is_empty());
+        assert!(
+            state
+                .status_banner
+                .as_deref()
+                .is_some_and(|b| b.contains("read-only"))
+        );
+
+        // Switching back to a local session clears the read-only banner.
+        state.handle_ui_event(
+            UiEvent::OpenSession {
+                session_id: "sess-local-coord".to_owned(),
+            },
+            &mut transport,
+        );
+        assert!(state.remote_session_view.is_none());
+        let local_html = state.render_app_html();
+        assert!(!local_html.contains("Viewing remote session on"));
+    }
+
+    #[test]
+    fn attention_inbox_tab_approval_cards_decisions_and_strict_xss_escaping() {
+        let mut state = WebUiState::new();
+        let mut transport = QueueTransport::default();
+        state.bootstrap(&mut transport);
+        let reqs = transport.drain_outgoing_requests();
+        assert_eq!(reqs[7].method, "inbox.list");
+
+        let xss_pending = sample_approval(
+            "appr-xss-1",
+            r#"dev"><script>alert(1)</script>"#,
+            r#"spawn_member:<img src=x onerror=alert(2)>"#,
+            NodeTrustTier::DevServer,
+            ApprovalStatus::Pending,
+        );
+        let denied_rec = sample_approval(
+            "appr-done-2",
+            "ephemeral-vm",
+            "kill_member:worker-9",
+            NodeTrustTier::EphemeralVm,
+            ApprovalStatus::Denied,
+        );
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
+            reqs[7].id.clone(),
+            json!({
+                "approvals": [xss_pending, denied_rec],
+                "pending_count": 1
+            }),
+        )));
+
+        state.handle_ui_event(
+            UiEvent::SwitchInspectorTab {
+                tab: InspectorTab::Inbox,
+            },
+            &mut transport,
+        );
+        let tab_reqs = transport.drain_outgoing_requests();
+        assert_eq!(tab_reqs.len(), 1);
+        assert_eq!(tab_reqs[0].method, "inbox.list");
+
+        let html = state.render_app_html();
+        assert!(!html.contains(r#"style=""#));
+        assert!(!html.contains("<script>alert(1)</script>"));
+        assert!(!html.contains("<img src=x onerror=alert(2)>"));
+        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(html.contains("&lt;img src=x onerror=alert(2)&gt;"));
+        assert!(html.contains("Attention Inbox"));
+        assert!(html.contains("is-amber"));
+        assert!(html.contains("DevServer"));
+        assert!(html.contains("EphemeralVm"));
+        assert!(html.contains("Approve Once"));
+        assert!(html.contains("Approve for Swarm"));
+        assert!(html.contains("Deny"));
+
+        // Approve Once -> emits `inbox.approve` with `mode: "once"`
+        state.handle_ui_event(
+            UiEvent::ApproveInbox {
+                approval_id: "appr-xss-1".to_owned(),
+                for_swarm: false,
+            },
+            &mut transport,
+        );
+        let once_reqs = transport.drain_outgoing_requests();
+        assert_eq!(once_reqs.len(), 1);
+        assert_eq!(once_reqs[0].method, "inbox.approve");
+        assert_eq!(
+            once_reqs[0].params,
+            json!({ "approval_id": "appr-xss-1", "mode": "once" })
+        );
+
+        // Approve for Swarm -> emits `inbox.approve` with `mode: "swarm"`
+        state.handle_ui_event(
+            UiEvent::ApproveInbox {
+                approval_id: "appr-xss-1".to_owned(),
+                for_swarm: true,
+            },
+            &mut transport,
+        );
+        let swarm_reqs = transport.drain_outgoing_requests();
+        assert_eq!(swarm_reqs.len(), 1);
+        assert_eq!(swarm_reqs[0].method, "inbox.approve");
+        assert_eq!(
+            swarm_reqs[0].params,
+            json!({ "approval_id": "appr-xss-1", "mode": "swarm" })
+        );
+
+        // Deny -> emits `inbox.deny` and triggers follow-up inbox + swarm + gateway refresh on response
+        state.handle_ui_event(
+            UiEvent::DenyInbox {
+                approval_id: "appr-xss-1".to_owned(),
+                reason: Some("unexpected host".to_owned()),
+            },
+            &mut transport,
+        );
+        let deny_reqs = transport.drain_outgoing_requests();
+        assert_eq!(deny_reqs.len(), 1);
+        assert_eq!(deny_reqs[0].method, "inbox.deny");
+        assert_eq!(
+            deny_reqs[0].params,
+            json!({ "approval_id": "appr-xss-1", "reason": "unexpected host" })
+        );
+
+        let mut updated = sample_approval(
+            "appr-xss-1",
+            "dev-server",
+            "spawn_member:remote-worker",
+            NodeTrustTier::DevServer,
+            ApprovalStatus::Denied,
+        );
+        updated.decided_at_ms = Some(15_000);
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
+            deny_reqs[0].id.clone(),
+            json!({ "approval": updated }),
+        )));
+        assert_eq!(state.inbox_pending_count, 0);
+        state.flush_followups(&mut transport);
+        let followups: Vec<String> = transport
+            .drain_outgoing_requests()
+            .into_iter()
+            .map(|r| r.method)
+            .collect();
+        assert_eq!(
+            followups,
+            vec!["inbox.list", "swarm.list", "mesh.gateway.snapshot"]
+        );
+    }
+
+    #[test]
+    fn solo_to_swarm_promotion_via_modal_slash_command_and_palette() {
+        let mut state = WebUiState::new();
+        let mut transport = QueueTransport::default();
+
+        state.sessions.push(WebSessionSummary {
+            session_id: SessionId::from("sess-solo-7"),
+            title: Some("Solo Spike".to_owned()),
+            workspace_path: "/repo".to_owned(),
+            state: SessionState::Idle,
+            model: Some(ModelConfig::new("gemini-4-neon")),
+            swarm_id: None,
+            agent_name: None,
+        });
+        state.hydrate_session(
+            sample_meta("sess-solo-7", None),
+            SessionState::Idle,
+            vec![],
+            0,
+        );
+
+        // Sidebar renders subtle Promote button on solo session.
+        let sidebar_html = state.render_app_html();
+        assert!(sidebar_html.contains(r#"data-action="open-promote-modal""#));
+        assert!(sidebar_html.contains(r#"data-session-id="sess-solo-7""#));
+        assert!(!sidebar_html.contains(r#"style=""#));
+
+        // Command Palette includes Attention Inbox, Refresh Mesh Nodes, and Promote Session to Swarm.
+        let palette = build_palette_items(&state, "");
+        assert!(palette.iter().any(|p| p.title == "Open Attention Inbox"));
+        assert!(palette.iter().any(|p| p.title == "Refresh Mesh Nodes"));
+        assert!(
+            palette
+                .iter()
+                .any(|p| p.title == "Promote Session to Swarm")
+        );
+
+        // Open Promote modal -> renders PromoteSession modal form.
+        state.handle_ui_event(
+            UiEvent::OpenPromoteModal {
+                session_id: Some("sess-solo-7".to_owned()),
+            },
+            &mut transport,
+        );
+        assert_eq!(state.active_modal, ActiveModal::PromoteSession);
+        let modal_html = state.render_app_html();
+        assert!(modal_html.contains("Promote Solo Session to Swarm"));
+        assert!(modal_html.contains(r#"data-action="promote-session""#));
+        assert!(modal_html.contains("sess-solo-7"));
+
+        // Submit PromoteSession modal -> emits exact `session.promote` RPC.
+        state.handle_ui_event(
+            UiEvent::PromoteSession {
+                session_id: SessionId::from("sess-solo-7"),
+                swarm_id: SwarmId::from("sw-promoted"),
+                title: Some("Promoted Spike".to_owned()),
+                project: Some(ProjectSlug::from("epsilon")),
+            },
+            &mut transport,
+        );
+        let promote_reqs = transport.drain_outgoing_requests();
+        assert_eq!(promote_reqs.len(), 1);
+        assert_eq!(promote_reqs[0].method, "session.promote");
+        assert_eq!(
+            promote_reqs[0].params,
+            json!({
+                "session_id": "sess-solo-7",
+                "swarm_id": "sw-promoted",
+                "title": "Promoted Spike",
+                "project": "epsilon"
+            })
+        );
+
+        // Response hydrates promoted swarm, retires solo session, and opens coordinator.
+        let mut members = BTreeMap::new();
+        members.insert(
+            "coordinator".to_owned(),
+            SwarmMember {
+                name: "coordinator".to_owned(),
+                session_id: SessionId::from("sess-solo-7"),
+                state: MemberState::Waiting,
+                model: ModelConfig::new("gemini-4-neon"),
+                workspace_mode: WorkspaceMode::Inherit,
+                workspace_path: "/repo".to_owned(),
+                branch: None,
+                spawned_by: None,
+                parent: None,
+                depth: 0,
+                last_board_seq: 0,
+                host_peer: None,
+            },
+        );
+        let roster = SwarmRoster {
+            swarm_id: SwarmId::from("sw-promoted"),
+            title: "Promoted Spike".to_owned(),
+            base_repo_path: "/repo".to_owned(),
+            project: Some(ProjectSlug::from("epsilon")),
+            members,
+            stall_timeout_ms: None,
+            created_at_ms: 500,
+        };
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
+            promote_reqs[0].id.clone(),
+            json!({
+                "swarm_id": "sw-promoted",
+                "coordinator_session_id": "sess-solo-7",
+                "preserved_entries": 4,
+                "roster": roster
+            }),
+        )));
+        assert_eq!(state.active_swarm_id, Some(SwarmId::from("sw-promoted")));
+        assert!(state.sessions.is_empty());
+        state.flush_followups(&mut transport);
+        let follow_methods: Vec<String> = transport
+            .drain_outgoing_requests()
+            .into_iter()
+            .map(|r| r.method)
+            .collect();
+        assert!(follow_methods.contains(&"swarm.status".to_owned()));
+        assert!(follow_methods.contains(&"session.open".to_owned()));
+
+        // `/promote <swarm-id> [title]` composer slash command also emits `session.promote`.
+        state.hydrate_session(
+            sample_meta("sess-solo-8", None),
+            SessionState::Idle,
+            vec![],
+            0,
+        );
+        state.handle_ui_event(
+            UiEvent::SubmitPrompt {
+                text: "/promote sw-slash Delivery Swarm".to_owned(),
+                mode: PromptMode::Normal,
+            },
+            &mut transport,
+        );
+        let slash_reqs = transport.drain_outgoing_requests();
+        assert_eq!(slash_reqs.len(), 1);
+        assert_eq!(slash_reqs[0].method, "session.promote");
+        assert_eq!(
+            slash_reqs[0].params,
+            json!({
+                "session_id": "sess-solo-8",
+                "swarm_id": "sw-slash",
+                "title": "Delivery Swarm"
+            })
+        );
     }
 }

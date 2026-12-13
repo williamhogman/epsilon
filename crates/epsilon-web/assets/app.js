@@ -328,6 +328,11 @@
     }
     else if (action === "refresh-projects") dispatchUiEvent({ type: "refresh_projects" }, true);
     else if (action === "refresh-tasks") dispatchUiEvent({ type: "refresh_tasks" }, true);
+    else if (action === "refresh-gateway") dispatchUiEvent({ type: "refresh_gateway", refresh_remote: btn.dataset.refreshRemote === "true" }, true);
+    else if (action === "refresh-inbox") dispatchUiEvent({ type: "refresh_inbox" }, true);
+    else if (action === "approve-inbox") dispatchUiEvent({ type: "approve_inbox", approval_id: btn.dataset.approvalId, for_swarm: btn.dataset.forSwarm === "true" }, true);
+    else if (action === "deny-inbox") dispatchUiEvent({ type: "deny_inbox", approval_id: btn.dataset.approvalId, reason: null }, true);
+    else if (action === "open-promote-modal") dispatchUiEvent({ type: "open_promote_modal", session_id: btn.dataset.sessionId || null }, true);
     else if (action === "kill-task") dispatchUiEvent({ type: "kill_task", task_id: btn.dataset.taskId }, true);
     else if (action === "toggle-tool") dispatchUiEvent({ type: "toggle_tool_flag", tool: btn.dataset.tool }, true);
     else if (action === "compact-session") dispatchUiEvent({ type: "compact_session", focus: null }, true);
@@ -443,6 +448,21 @@
           base_repo_path: repoInput.value,
           swarm_id: idInput && idInput.value.trim() ? idInput.value : null,
           project: projInput && projInput.value.trim() ? projInput.value : null,
+        });
+      }
+    } else if (action === "promote-session") {
+      const sidInput = form.querySelector('input[name="session_id"]');
+      const swInput = form.querySelector('input[name="swarm_id"]');
+      const titleInput = form.querySelector('input[name="title"]');
+      const projInput = form.querySelector('[name="project"]');
+      if (sidInput && swInput && sidInput.value.trim() && swInput.value.trim()) {
+        stickToBottom = true;
+        dispatchUiEvent({
+          type: "promote_session",
+          session_id: sidInput.value.trim(),
+          swarm_id: swInput.value.trim(),
+          title: titleInput && titleInput.value.trim() ? titleInput.value.trim() : null,
+          project: projInput && projInput.value.trim() ? projInput.value.trim() : null,
         });
       }
     }

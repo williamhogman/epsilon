@@ -82,6 +82,18 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         description: "Create a new coordinated swarm",
         takes_arg: false,
     },
+    SlashCommandSpec {
+        name: "/promote",
+        usage: "/promote <swarm-id> [title]",
+        description: "Promote active solo session into a swarm",
+        takes_arg: true,
+    },
+    SlashCommandSpec {
+        name: "/inbox",
+        usage: "/inbox",
+        description: "Open the Attention Inbox for pending approvals",
+        takes_arg: false,
+    },
 ];
 
 /// Return matching slash commands when `composer_text` begins with `/` and has no newline.
@@ -141,6 +153,8 @@ pub enum PaletteAction {
     JumpToWorker { swarm_id: SwarmId, name: String },
     ToggleTheme,
     CompactSession,
+    RefreshMeshNodes,
+    OpenPromoteModal,
     OpenInspector(InspectorTab),
     OpenModal(ActiveModal),
 }
@@ -226,6 +240,31 @@ pub fn build_palette_items(state: &WebUiState, query: &str) -> Vec<PaletteItem> 
         subtitle: "View and kill background bash tasks".to_owned(),
         badge: None,
         action: PaletteAction::OpenInspector(InspectorTab::Tasks),
+    });
+    all.push(PaletteItem {
+        category: "Action",
+        title: "Open Attention Inbox".to_owned(),
+        subtitle: "Review and decide pending remote dispatch approvals".to_owned(),
+        badge: Some(if state.inbox_pending_count > 0 {
+            format!("{} pending", state.inbox_pending_count)
+        } else {
+            "/inbox".to_owned()
+        }),
+        action: PaletteAction::OpenInspector(InspectorTab::Inbox),
+    });
+    all.push(PaletteItem {
+        category: "Action",
+        title: "Refresh Mesh Nodes".to_owned(),
+        subtitle: "Poll paired Personal Mesh peers for projects, swarms, and spend".to_owned(),
+        badge: Some(format!("{} nodes", state.mesh_nodes.len())),
+        action: PaletteAction::RefreshMeshNodes,
+    });
+    all.push(PaletteItem {
+        category: "Action",
+        title: "Promote Session to Swarm".to_owned(),
+        subtitle: "Losslessly promote a solo session into a coordinated swarm".to_owned(),
+        badge: Some("/promote".to_owned()),
+        action: PaletteAction::OpenPromoteModal,
     });
 
     // 3. Projects
