@@ -3,11 +3,208 @@
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
 
-  outputs = { nixpkgs, ... }:
+  outputs = { self, nixpkgs, ... }:
     let
       systems = [ "aarch64-darwin" "aarch64-linux" "x86_64-linux" ];
       forAll = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
     in {
+      packages = forAll (pkgs:
+        let
+          epsilon = pkgs.rustPlatform.buildRustPackage {
+            pname = "epsilon";
+            version = "0.1.0";
+            src = ./.;
+
+            cargoLock = {
+              lockFile = ./Cargo.lock;
+            };
+
+            nativeBuildInputs = [
+              pkgs.pkg-config
+            ];
+
+            buildInputs = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [
+              pkgs.libiconv
+            ];
+
+            cargoBuildFlags = [ "-p" "epsilon-cli" "--bin" "epsilon" ];
+
+            # Full workspace verification (including Unix-socket and subprocess
+            # E2E suites) runs via `tools/verify full` outside the Nix sandbox.
+            doCheck = false;
+
+            meta = {
+              description = "Native Rust coding-agent harness";
+              license = with pkgs.lib.licenses; [ mit asl20 ];
+              mainProgram = "epsilon";
+              platforms = systems;
+            };
+          };
+        in {
+          inherit epsilon;
+          default = epsilon;
+        });
+
+      nixosModules =
+        let
+          epsilonModule = { config, lib, pkgs, utils, ... }:
+            let
+              cfg = config.services.epsilon;
+              isRuntimeAbsPath = p:
+                !(builtins.hasContext p)
+                && lib.hasPrefix "/" p
+                && p != builtins.storeDir
+                && !(lib.hasPrefix "${builtins.storeDir}/" p)
+                && !(lib.hasInfix "/../" p)
+                && !(lib.hasSuffix "/.." p);
+            in {
+              options.services.epsilon = {
+                enable = lib.mkEnableOption "epsilon persistent coding-agent daemon";
+
+                package = lib.mkOption {
+                  type = lib.types.package;
+                  default = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+                  defaultText = lib.literalExpression "self.packages.\${pkgs.stdenv.hostPlatform.system}.default";
+                  description = "The epsilon package providing the daemon binary.";
+                };
+
+                user = lib.mkOption {
+                  type = lib.types.nonEmptyStr;
+                  default = "epsilon";
+                  description = "System user account under which the epsilon daemon runs.";
+                };
+
+                group = lib.mkOption {
+                  type = lib.types.nonEmptyStr;
+                  default = "epsilon";
+                  description = "System group under which the epsilon daemon runs.";
+                };
+
+                createUser = lib.mkOption {
+                  type = lib.types.bool;
+                  default = true;
+                  description = "Whether to automatically create the configured system user and group.";
+                };
+
+                homeDir = lib.mkOption {
+                  type = lib.types.nonEmptyStr;
+                  default = "/var/lib/epsilon";
+                  description = "Runtime state directory for the epsilon daemon (must be an absolute path outside /nix/store).";
+                };
+
+                socketPath = lib.mkOption {
+                  type = lib.types.nullOr lib.types.nonEmptyStr;
+                  default = null;
+                  description = "Optional Unix socket path for the daemon (defaults to <homeDir>/daemon.sock when null).";
+                };
+
+                model = lib.mkOption {
+                  type = lib.types.nullOr lib.types.nonEmptyStr;
+                  default = null;
+                  description = "Optional default model identifier passed to the epsilon daemon.";
+                };
+
+                environmentFile = lib.mkOption {
+                  type = lib.types.nullOr lib.types.nonEmptyStr;
+                  default = null;
+                  description = "Optional runtime path outside /nix/store to a systemd EnvironmentFile (e.g. for API keys). Never store secrets in /nix/store.";
+                };
+
+                joinCertFile = lib.mkOption {
+                  type = lib.types.nullOr lib.types.nonEmptyStr;
+                  default = null;
+                  description = "Optional runtime mode 0600 path outside /nix/store to a swarm join certificate exported as EPSILON_JOIN_CERT_FILE. Never store secrets in /nix/store.";
+                };
+
+                extraArgs = lib.mkOption {
+                  type = lib.types.listOf lib.types.str;
+                  default = [ ];
+                  description = "Additional command-line arguments appended to the epsilon daemon invocation.";
+                };
+              };
+
+              config = lib.mkIf cfg.enable {
+                assertions = [
+                  {
+                    assertion = isRuntimeAbsPath cfg.homeDir;
+                    message = "services.epsilon.homeDir must be an absolute runtime path outside ${builtins.storeDir} (got: ${cfg.homeDir}).";
+                  }
+                  {
+                    assertion = cfg.socketPath == null || isRuntimeAbsPath cfg.socketPath;
+                    message = "services.epsilon.socketPath must be null or an absolute runtime path outside ${builtins.storeDir}.";
+                  }
+                  {
+                    assertion = cfg.environmentFile == null || isRuntimeAbsPath cfg.environmentFile;
+                    message = "services.epsilon.environmentFile must be null or an absolute runtime path outside ${builtins.storeDir}; never bake secrets into the Nix store.";
+                  }
+                  {
+                    assertion = cfg.joinCertFile == null || isRuntimeAbsPath cfg.joinCertFile;
+                    message = "services.epsilon.joinCertFile must be null or an absolute runtime path (mode 0600) outside ${builtins.storeDir}; never bake swarm join certs into the Nix store.";
+                  }
+                ];
+
+                users.users = lib.mkIf cfg.createUser {
+                  ${cfg.user} = {
+                    isSystemUser = true;
+                    group = cfg.group;
+                    home = cfg.homeDir;
+                    description = "epsilon daemon service user";
+                  };
+                };
+
+                users.groups = lib.mkIf cfg.createUser {
+                  ${cfg.group} = { };
+                };
+
+                systemd.services.epsilon = {
+                  description = "epsilon persistent coding-agent daemon";
+                  after = [ "network-online.target" ];
+                  wants = [ "network-online.target" ];
+                  wantedBy = [ "multi-user.target" ];
+
+                  path = [
+                    cfg.package
+                    pkgs.bash
+                    pkgs.git
+                  ];
+
+                  environment = {
+                    EPSILON_HOME = cfg.homeDir;
+                  } // lib.optionalAttrs (cfg.joinCertFile != null) {
+                    EPSILON_JOIN_CERT_FILE = cfg.joinCertFile;
+                  };
+
+                  serviceConfig = {
+                    Type = "simple";
+                    User = cfg.user;
+                    Group = cfg.group;
+                    ExecStart = utils.escapeSystemdExecArgs (
+                      [
+                        "${cfg.package}/bin/epsilon"
+                        "daemon"
+                        "--home"
+                        cfg.homeDir
+                      ]
+                      ++ lib.optionals (cfg.socketPath != null) [ "--socket" cfg.socketPath ]
+                      ++ lib.optionals (cfg.model != null) [ "--model" cfg.model ]
+                      ++ cfg.extraArgs
+                    );
+                    Restart = "on-failure";
+                    RestartSec = "5s";
+                    StateDirectory = "epsilon";
+                    StateDirectoryMode = "0700";
+                    UMask = "0077";
+                  } // lib.optionalAttrs (cfg.environmentFile != null) {
+                    EnvironmentFile = cfg.environmentFile;
+                  };
+                };
+              };
+            };
+        in {
+          default = epsilonModule;
+          epsilon = epsilonModule;
+        };
+
       devShells = forAll (pkgs:
         let
           coreutils = "${pkgs.coreutils}/bin";
