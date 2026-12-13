@@ -1,7 +1,7 @@
 # ADR 0002: Owner-led design and agent quorum acceptance
 
 - Date: 2026-12-11
-- Status: Accepted
+- Status: Superseded by 0015
 - Decided by: Owner [D3]
 - Related: [ADR 0001](0001-record-architecture-decisions.md), [docs/north-star/09-agent-workflow.md](../north-star/09-agent-workflow.md), [docs/open-questions.md](../open-questions.md)
 

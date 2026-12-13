@@ -1,12 +1,14 @@
 # Architecture decision records
 
-Status: Draft v0 (2026-12-11). Keeping ADRs and owner-led design plus agent
-quorum rules are Decided `[D3]` (ADR 0001, ADR 0002). Architectural ADRs
-0003 through 0010 are Accepted by owner design decisions `[D13]` through `[D36]`.
+Status: Draft v1 (2026-12-13). Keeping ADRs, owner-led design, and the lean
+risk-tiered operating model are Decided `[D3]` `[D64]` (ADR 0001) (ADR 0015).
+Architectural ADRs 0003 through 0010, 0013, and 0014 are Accepted by owner
+design decisions `[D13]` through `[D58]`.
 Scope: what an ADR is, when one is required, lifecycle rules, verdicts, and the
 index of all ADRs.
 Sources: [founding interview](../interviews/2026-12-11-founding-interview.md),
 [design interview](../interviews/2026-12-11-design-interview.md),
+[post-M1 interview](../interviews/2026-12-12-post-m1-interview.md),
 cited as `[D#]`; [open questions](../open-questions.md), cited as `[Q-...]`.
 
 ## What an ADR is
@@ -31,9 +33,9 @@ Allowed statuses: `Proposed`, `Accepted`, `Rejected`, `Superseded by NNNN`.
 - **Created as Accepted**: only for an owner decision recorded in an interview
   (`Decided by: Owner [D#]`).
 - **Proposed to Accepted**: owner decision in a design interview `[D3]` for
-  architectural ADRs, or at least 2 of 3 quorum reviewers fail to refute
-  (ADR 0002) for operational, gate, and protected-set ADRs.
-- **Proposed to Rejected**: owner rejects it, or quorum fails and the author
+  architectural ADRs, or 1 fresh-context Reviewer fails to refute (ADR 0015)
+  for non-owner operational, gate, and protected-set ADRs.
+- **Proposed to Rejected**: owner rejects it, or review fails and the author
   stops revising.
 - **Accepted to Superseded by NNNN**: ADR NNNN is Accepted and cites this ADR.
 
@@ -50,17 +52,20 @@ Allowed statuses: `Proposed`, `Accepted`, `Rejected`, `Superseded by NNNN`.
 
 ## Verdict files
 
-Each quorum verdict is `docs/adr/verdicts/NNNN-rR-<lens>.md` (<= 600 words)
-naming lens, reviewer session, commit or SHA-256 reviewed, concrete checks
-tried, and result (`REFUTED` or `NO REFUTATION`). The accepting ADR's
-`Decided by:` links all three verdicts so dissenting objections stay visible.
+Historical 3-lens quorum verdicts (ADRs 0011 and 0012, prior to ADR 0015) remain
+archived at `docs/adr/verdicts/NNNN-rR-<lens>.md` (<= 600 words) so dissenting
+objections stay visible. Under ADR 0015, non-owner operational, gate, and
+protected-set ADR reviews record a single fresh-context verdict at
+`docs/adr/verdicts/NNNN-rR-reviewer.md` (<= 600 words) naming reviewer session,
+commit or SHA-256 reviewed, concrete checks tried, and result (`REFUTED` or
+`NO REFUTATION`), linked from the accepting ADR's `Decided by:` field.
 
 ## Index
 
 | ADR | Title | Status | Decided by |
 | --- | --- | --- | --- |
 | [0001](0001-record-architecture-decisions.md) | Record architecture decisions | Accepted | Owner [D3] |
-| [0002](0002-agent-quorum-acceptance.md) | Owner-led design and agent quorum acceptance | Accepted | Owner [D3] |
+| [0002](0002-agent-quorum-acceptance.md) | Owner-led design and agent quorum acceptance | Superseded by 0015 | Owner [D3] |
 | [0003](0003-narrow-core-tools-and-yolo-execution.md) | Two-tool bash-first core and yolo execution | Accepted | Owner [D10], [D13], [D17], [D20], [D24] |
 | [0004](0004-tree-jsonl-sessions-compaction-and-steering.md) | Append-only JSONL tree sessions, compaction, and dual steering | Accepted | Owner [D9], [D14], [D15], [D16] |
 | [0005](0005-per-user-daemon-rpc-and-ssh-transport.md) | Per-user persistent daemon, RPC protocol, and SSH bridge | Accepted | Owner [D11], [D18], [D31], [D36] |
@@ -73,3 +78,4 @@ tried, and result (`REFUTED` or `NO REFUTATION`). The accepting ADR's
 | [0012](0012-gate-and-stamp-enforcement.md) | Enforce gates, stamps, and protected-set isolation in two tiers | Accepted | Quorum 3/3 ([correctness](verdicts/0012-r2-correctness.md), [verifiability](verdicts/0012-r2-verifiability.md), [simplicity](verdicts/0012-r2-simplicity.md)) |
 | [0013](0013-multi-provider-model-client-and-openai-responses.md) | Multi-provider ModelClient routing and native OpenAI Responses API | Accepted | Owner [D46], [D48], [D51] |
 | [0014](0014-projects-agent-tree-and-persistent-user-agent.md) | First-class Project boundary, hierarchical agent trees, and persistent User Agent | Accepted | Owner [D45], [D56], [D57], [D58] |
+| [0015](0015-lean-risk-tiered-workflow.md) | Lean risk-tiered operating model | Accepted | Owner [D64] |

@@ -23,10 +23,11 @@ native REST/SSE APIs directly from the VM `[D19]` `[D29]` `[D34]`.
 
 ## Development model
 
-`epsilon` uses owner-led design and autonomous implementation `[D3]` (ADR 0002):
-the owner drives architectural ADRs in recorded interviews, and autonomous
-makers, checkers, and correctness reviewers implement and land verified code
-slices using deterministic simulation and replay `[D6]`.
+`epsilon` uses owner-led design and autonomous implementation `[D3]` `[D64]`
+(ADR 0015): the owner drives architectural ADRs in recorded interviews, and
+autonomous makers (with a fresh-context correctness reviewer on high-risk or
+protected-set slices) implement and land verified code slices using
+deterministic simulation and replay `[D6]`.
 
 ## Where to start
 

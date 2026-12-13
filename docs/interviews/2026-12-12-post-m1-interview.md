@@ -226,3 +226,12 @@ Owner directive (verbatim, refining `[D44]`):
 > let's do this when the time is right and make sure we never have to do an unclean exit anymore
 
 Reading (interviewer note, non-owner text): Promote graceful daemon drain (`epsilon daemon stop --drain`) and clean in-place upgrade (`epsilon daemon upgrade`) alongside Wave 1 and Harness P0 self-healing so after one final manual bounce onto the upgraded binary, daemon upgrades drain in-flight turns and background tasks cleanly, hand off the daemon socket to the new binary, verify readiness, and revive pending work without unclean exits or orphaned processes.
+
+### D64. Lean risk-tiered operating model and in-place upgrade (2026-12-13)
+
+Owner directive (verbatim, refining `[D3]` and board #151):
+
+> 1. Change the operating model to ot need all these cherkers and stuff all the time
+> 2. start the inplace upgrade
+
+Reading (interviewer note, non-owner text): Retire separate Checker and Confirm Checker sessions and 3-lens Quorum (superseded by ADR 0015). Routine slices run Maker -> Coordinator merge (`tools/verify full`); high-risk slices (concurrency/locking, security/auth/crypto, wire protocols, core state-machine invariants, and standalone protected-set edits) add one fresh-context Correctness Reviewer with at most one fix round.
