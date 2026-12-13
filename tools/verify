@@ -129,6 +129,11 @@ else
   echo "verify: PASS (tier $tier)"
 fi
 # Stage everything you will commit before running this so Tree matches HEAD^{tree}.
+if [ "$tree" != "none" ] && [ "$(git rev-parse --is-inside-work-tree 2>/dev/null)" = "true" ]; then
+  if ! git diff --no-ext-diff --quiet 2>/dev/null || [ -n "$(git ls-files --others --exclude-standard 2>/dev/null)" ]; then
+    echo "WARNING: unstaged or untracked files exist; Tree: hashes the staged index only (run 'git add' before 'tools/verify' to avoid a stale Tree trailer)" >&2
+  fi
+fi
 echo "Verified: $tier"
 echo "Evidence: tools/verify $tier:$summary"
 echo "Tree: $tree"
