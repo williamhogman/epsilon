@@ -11,9 +11,34 @@
     window.history.replaceState(null, "", window.location.pathname);
   }
 
+  const STORAGE_KEYS = {
+    theme: "eps_theme",
+    sidebar: "eps_sidebar_open",
+    inspector: "eps_inspector_open",
+  };
+
   let wasm = null;
   let ws = null;
   let reconnectAttempt = 0;
+  let rafPending = false;
+  let stickToBottom = true;
+  let lastModalActive = false;
+
+  function storageGet(key) {
+    try {
+      return window.localStorage.getItem(key);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function storageSet(key, val) {
+    try {
+      window.localStorage.setItem(key, val);
+    } catch (_) {
+      // Ignore storage quota or privacy-mode errors.
+    }
+  }
 
   function callWithString(fn, str) {
     const bytes = enc.encode(str);
@@ -33,19 +58,150 @@
     return dec.decode(new Uint8Array(wasm.memory.buffer, ptr >>> 0, len >>> 0));
   }
 
-  function render() {
+  function autoResizeTextarea(ta) {
+    if (!ta) return;
+    ta.style.height = "auto";
+    ta.style.height = `${Math.min(ta.scrollHeight, 220)}px`;
+  }
+
+  function updateJumpLatestButton() {
+    const scroller = root.querySelector('[data-scroll-key="transcript"]');
+    const btn = root.querySelector('[data-action="jump-latest"]');
+    if (!scroller || !btn) return;
+    const distanceFromBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+    btn.hidden = stickToBottom || distanceFromBottom <= 48;
+  }
+
+  function captureDomSnapshot() {
+    const snap = {
+      scrolls: {},
+      activeName: null,
+      activeTag: null,
+      activeValue: null,
+      selStart: null,
+      selEnd: null,
+      composerDraft: null,
+      boardDraft: null,
+    };
+
+    root.querySelectorAll("[data-scroll-key]").forEach((el) => {
+      snap.scrolls[el.dataset.scrollKey] = el.scrollTop;
+    });
+
+    const ta = root.querySelector('textarea[name="prompt"]');
+    if (ta) snap.composerDraft = ta.value;
+
+    const boardInput = root.querySelector('form[data-action="post-board"] input[name="body"]');
+    if (boardInput && boardInput.value) snap.boardDraft = boardInput.value;
+
     const active = document.activeElement;
-    const composerVal = active && active.name === "prompt" ? active.value : null;
+    if (active && root.contains(active) && active.name) {
+      snap.activeName = active.name;
+      snap.activeTag = active.tagName;
+      if ("value" in active) snap.activeValue = active.value;
+      if (typeof active.selectionStart === "number") {
+        snap.selStart = active.selectionStart;
+        snap.selEnd = active.selectionEnd;
+      }
+    }
+    return snap;
+  }
+
+  function restoreDomSnapshot(snap, preserveDrafts) {
+    // Restore composer / board drafts when server streaming updates DOM mid-typing.
+    if (preserveDrafts) {
+      const ta = root.querySelector('textarea[name="prompt"]');
+      if (ta && snap.composerDraft !== null && ta.value === "" && snap.composerDraft !== "") {
+        ta.value = snap.composerDraft;
+      }
+      const boardInput = root.querySelector('form[data-action="post-board"] input[name="body"]');
+      if (boardInput && snap.boardDraft !== null && boardInput.value === "") {
+        boardInput.value = snap.boardDraft;
+      }
+    }
+
+    // Restore focus and selection range.
+    const modalOpen = Boolean(root.querySelector(".eps-modal"));
+    if (modalOpen && !lastModalActive) {
+      const autoFocusTarget =
+        root.querySelector('.eps-palette-input') ||
+        root.querySelector('.eps-modal input[type="text"]');
+      if (autoFocusTarget) {
+        autoFocusTarget.focus();
+        if (typeof autoFocusTarget.select === "function" && autoFocusTarget.value) {
+          autoFocusTarget.select();
+        }
+      }
+    } else if (snap.activeName) {
+      const next = Array.from(root.querySelectorAll(snap.activeTag.toLowerCase())).find(
+        (el) => el.name === snap.activeName
+      );
+      if (next) {
+        if (preserveDrafts && snap.activeValue !== null && next.value !== snap.activeValue) {
+          next.value = snap.activeValue;
+        }
+        next.focus();
+        if (
+          snap.selStart !== null &&
+          typeof next.setSelectionRange === "function" &&
+          (next.tagName === "TEXTAREA" || next.type === "text")
+        ) {
+          const maxLen = next.value.length;
+          next.setSelectionRange(Math.min(snap.selStart, maxLen), Math.min(snap.selEnd, maxLen));
+        }
+      }
+    }
+    lastModalActive = modalOpen;
+
+    autoResizeTextarea(root.querySelector('textarea[name="prompt"]'));
+
+    // Restore scroll positions + smart bottom-stick for transcript.
+    root.querySelectorAll("[data-scroll-key]").forEach((el) => {
+      const key = el.dataset.scrollKey;
+      if (key === "transcript") {
+        if (stickToBottom) {
+          el.scrollTop = el.scrollHeight;
+        } else if (typeof snap.scrolls[key] === "number") {
+          el.scrollTop = snap.scrolls[key];
+        }
+      } else if (typeof snap.scrolls[key] === "number") {
+        el.scrollTop = snap.scrolls[key];
+      }
+    });
+
+    const scroller = root.querySelector('[data-scroll-key="transcript"]');
+    if (scroller) {
+      scroller.addEventListener("scroll", () => {
+        const dist = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+        stickToBottom = dist <= 48;
+        updateJumpLatestButton();
+      });
+    }
+    updateJumpLatestButton();
+  }
+
+  function render(preserveDrafts) {
+    rafPending = false;
+    const snap = captureDomSnapshot();
     const len = wasm.render_html();
     const ptr = wasm.last_html_ptr();
     root.innerHTML = readBuffer(ptr, len);
-    if (composerVal !== null) {
-      const next = root.querySelector('textarea[name="prompt"]');
-      if (next) {
-        next.value = composerVal;
-        next.focus();
-      }
-    }
+    restoreDomSnapshot(snap, preserveDrafts);
+    syncPersistedPrefsFromDom();
+  }
+
+  function scheduleRender() {
+    if (rafPending) return;
+    rafPending = true;
+    window.requestAnimationFrame(() => render(true));
+  }
+
+  function syncPersistedPrefsFromDom() {
+    const shell = root.querySelector(".eps-shell");
+    if (!shell) return;
+    storageSet(STORAGE_KEYS.theme, shell.classList.contains("theme-light") ? "light" : "dark");
+    storageSet(STORAGE_KEYS.sidebar, shell.classList.contains("has-sidebar") ? "1" : "0");
+    storageSet(STORAGE_KEYS.inspector, shell.classList.contains("has-inspector") ? "1" : "0");
   }
 
   function flushOutgoing() {
@@ -58,10 +214,39 @@
     }
   }
 
-  function dispatchUiEvent(evt) {
+  function dispatchUiEvent(evt, preserveDrafts = false) {
     callWithString(wasm.handle_ui_event, JSON.stringify(evt));
-    render();
+    render(preserveDrafts);
     flushOutgoing();
+  }
+
+  function copyTextForButton(btn) {
+    let text = "";
+    const target = btn.dataset.copyTarget;
+    if (target === "code") {
+      const code = btn.closest(".eps-codeblock")?.querySelector("code.eps-code");
+      if (code) text = code.textContent || "";
+    } else if (target === "bash") {
+      const card = btn.closest(".eps-bash");
+      const out = card?.querySelector(".eps-bash-out");
+      const cmd = card?.querySelector(".eps-bash-cmd");
+      text = out ? out.textContent || "" : cmd ? (cmd.textContent || "").replace(/^\$\s*/, "") : "";
+    }
+    if (!text) return;
+
+    const showCopied = () => {
+      const orig = btn.textContent;
+      btn.textContent = "Copied";
+      btn.classList.add("is-copied");
+      window.setTimeout(() => {
+        btn.textContent = orig;
+        btn.classList.remove("is-copied");
+      }, 1200);
+    };
+
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(showCopied).catch(() => {});
+    }
   }
 
   function connectWs() {
@@ -71,70 +256,286 @@
 
     ws.addEventListener("open", () => {
       reconnectAttempt = 0;
-      dispatchUiEvent({ type: "connection_changed", status: { state: "connected" } });
+      dispatchUiEvent({ type: "connection_changed", status: { state: "connected" } }, true);
     });
 
     ws.addEventListener("message", (ev) => {
       if (typeof ev.data !== "string") return;
       callWithString(wasm.handle_server_frame, ev.data);
-      render();
+      scheduleRender();
       flushOutgoing();
     });
 
     ws.addEventListener("close", () => {
       reconnectAttempt += 1;
-      dispatchUiEvent({
-        type: "connection_changed",
-        status: { state: "reconnecting", attempt: reconnectAttempt },
-      });
+      dispatchUiEvent(
+        {
+          type: "connection_changed",
+          status: { state: "reconnecting", attempt: reconnectAttempt },
+        },
+        true
+      );
       const delayMs = Math.min(1000 * Math.pow(2, reconnectAttempt - 1), 10000);
       window.setTimeout(connectWs, delayMs);
     });
   }
 
+  // Click delegation
   root.addEventListener("click", (ev) => {
+    const stopEl = ev.target.closest("[data-stop-propagation]");
     const btn = ev.target.closest("[data-action]");
     if (!btn) return;
+    if (stopEl && btn.classList.contains("eps-modal-backdrop")) return;
+
     const action = btn.dataset.action;
-    if (action === "switch-view") dispatchUiEvent({ type: "switch_view", view: btn.dataset.view });
-    else if (action === "toggle-theme") dispatchUiEvent({ type: "toggle_theme" });
-    else if (action === "toggle-bash") dispatchUiEvent({ type: "toggle_bash_block", call_id: btn.dataset.callId });
-    else if (action === "toggle-thought") dispatchUiEvent({ type: "toggle_thought", turn_index: Number(btn.dataset.turnIndex) });
-    else if (action === "select-tree-node") dispatchUiEvent({ type: "select_tree_node", entry_id: btn.dataset.entryId });
-    else if (action === "switch-branch") dispatchUiEvent({ type: "switch_branch", target_id: btn.dataset.entryId });
-    else if (action === "refresh-tree") dispatchUiEvent({ type: "refresh_tree" });
-    else if (action === "open-session") dispatchUiEvent({ type: "open_session", session_id: btn.dataset.sessionId });
-    else if (action === "refresh-sessions") dispatchUiEvent({ type: "refresh_sessions" });
-    else if (action === "open-swarm") dispatchUiEvent({ type: "open_swarm", swarm_id: btn.dataset.swarmId });
-    else if (action === "refresh-swarm") dispatchUiEvent({ type: "refresh_swarm" });
-    else if (action === "select-swarm-member") dispatchUiEvent({ type: "select_swarm_member", name: btn.dataset.member });
-    else if (action === "jump-worker") dispatchUiEvent({ type: "jump_to_worker", name: btn.dataset.member });
-    else if (action === "cancel-turn") dispatchUiEvent({ type: "cancel_turn" });
+    if (action === "copy-text") {
+      copyTextForButton(btn);
+      return;
+    }
+    if (action === "jump-latest") {
+      stickToBottom = true;
+      const scroller = root.querySelector('[data-scroll-key="transcript"]');
+      if (scroller) scroller.scrollTo({ top: scroller.scrollHeight, behavior: "smooth" });
+      updateJumpLatestButton();
+      return;
+    }
+
+    if (action === "switch-view") dispatchUiEvent({ type: "switch_view", view: btn.dataset.view }, true);
+    else if (action === "toggle-theme") dispatchUiEvent({ type: "toggle_theme" }, true);
+    else if (action === "toggle-sidebar") dispatchUiEvent({ type: "toggle_sidebar" }, true);
+    else if (action === "toggle-inspector") dispatchUiEvent({ type: "toggle_inspector" }, true);
+    else if (action === "switch-inspector-tab") dispatchUiEvent({ type: "switch_inspector_tab", tab: btn.dataset.tab }, true);
+    else if (action === "toggle-swarm-group") dispatchUiEvent({ type: "toggle_swarm_group", swarm_id: btn.dataset.swarmId }, true);
+    else if (action === "open-user-agent") {
+      stickToBottom = true;
+      dispatchUiEvent({ type: "open_user_agent" });
+    }
+    else if (action === "refresh-projects") dispatchUiEvent({ type: "refresh_projects" }, true);
+    else if (action === "refresh-tasks") dispatchUiEvent({ type: "refresh_tasks" }, true);
+    else if (action === "kill-task") dispatchUiEvent({ type: "kill_task", task_id: btn.dataset.taskId }, true);
+    else if (action === "toggle-tool") dispatchUiEvent({ type: "toggle_tool_flag", tool: btn.dataset.tool }, true);
+    else if (action === "compact-session") dispatchUiEvent({ type: "compact_session", focus: null }, true);
+    else if (action === "open-modal") dispatchUiEvent({ type: "open_modal", modal: btn.dataset.modal }, true);
+    else if (action === "close-modal") dispatchUiEvent({ type: "close_modal" }, true);
+    else if (action === "palette-select") dispatchUiEvent({ type: "palette_select", index: Number(btn.dataset.index) });
+    else if (action === "slash-select") dispatchUiEvent({ type: "slash_select", index: Number(btn.dataset.index) });
+    else if (action === "dismiss-banner") dispatchUiEvent({ type: "dismiss_banner" }, true);
+    else if (action === "toggle-bash") dispatchUiEvent({ type: "toggle_bash_block", call_id: btn.dataset.callId }, true);
+    else if (action === "toggle-thought") dispatchUiEvent({ type: "toggle_thought", turn_index: Number(btn.dataset.turnIndex) }, true);
+    else if (action === "select-tree-node") dispatchUiEvent({ type: "select_tree_node", entry_id: btn.dataset.entryId }, true);
+    else if (action === "switch-branch") dispatchUiEvent({ type: "switch_branch", target_id: btn.dataset.entryId }, true);
+    else if (action === "refresh-tree") dispatchUiEvent({ type: "refresh_tree" }, true);
+    else if (action === "open-session") {
+      stickToBottom = true;
+      dispatchUiEvent({ type: "open_session", session_id: btn.dataset.sessionId });
+    }
+    else if (action === "refresh-sessions") dispatchUiEvent({ type: "refresh_sessions" }, true);
+    else if (action === "open-swarm") dispatchUiEvent({ type: "open_swarm", swarm_id: btn.dataset.swarmId }, true);
+    else if (action === "refresh-swarm") dispatchUiEvent({ type: "refresh_swarm" }, true);
+    else if (action === "select-swarm-member") dispatchUiEvent({ type: "select_swarm_member", name: btn.dataset.member }, true);
+    else if (action === "jump-worker") {
+      stickToBottom = true;
+      dispatchUiEvent({ type: "jump_to_worker", name: btn.dataset.member });
+    }
+    else if (action === "cancel-turn") dispatchUiEvent({ type: "cancel_turn" }, true);
     else if (action === "submit-prompt-mode") {
+      const mode = btn.dataset.mode || "normal";
       const ta = root.querySelector('textarea[name="prompt"]');
       if (ta && ta.value.trim()) {
-        dispatchUiEvent({ type: "submit_prompt", text: ta.value, mode: btn.dataset.mode || "normal" });
+        stickToBottom = true;
+        dispatchUiEvent({ type: "submit_prompt", text: ta.value, mode });
+      } else {
+        dispatchUiEvent({ type: "set_prompt_mode", mode }, true);
       }
     }
   });
 
+  // Select changes (Model / Thinking dropdowns)
+  root.addEventListener("change", (ev) => {
+    const sel = ev.target.closest("select[data-action]");
+    if (!sel) return;
+    if (sel.dataset.action === "set-model") {
+      dispatchUiEvent({ type: "set_model_name", model: sel.value }, true);
+    } else if (sel.dataset.action === "set-thinking") {
+      dispatchUiEvent({ type: "set_thinking_level", level: sel.value }, true);
+    }
+  });
+
+  // Live input handling (composer auto-resize + / slash menu + Command Palette search)
+  root.addEventListener("input", (ev) => {
+    const target = ev.target;
+    if (target.name === "prompt" && target.tagName === "TEXTAREA") {
+      autoResizeTextarea(target);
+      const val = target.value;
+      const slashOpen = Boolean(root.querySelector(".eps-slash-menu"));
+      if (val.trimStart().startsWith("/") || slashOpen) {
+        dispatchUiEvent({ type: "update_composer", text: val });
+      }
+    } else if (target.name === "palette_query") {
+      dispatchUiEvent({ type: "update_palette_query", query: target.value });
+    }
+  });
+
+  // Form submissions (composer, board, new session, new swarm)
   root.addEventListener("submit", (ev) => {
     const form = ev.target.closest("form[data-action]");
     if (!form) return;
     ev.preventDefault();
-    if (form.dataset.action === "submit-prompt") {
+    const action = form.dataset.action;
+    if (action === "submit-prompt") {
       const ta = form.querySelector('textarea[name="prompt"]');
       if (ta && ta.value.trim()) {
+        stickToBottom = true;
         dispatchUiEvent({ type: "submit_prompt", text: ta.value, mode: "normal" });
       }
-    } else if (form.dataset.action === "post-board") {
+    } else if (action === "post-board") {
       const from = form.querySelector('input[name="from"]');
       const body = form.querySelector('input[name="body"]');
+      const urgent = form.querySelector('input[name="urgent"]');
       if (body && body.value.trim()) {
-        dispatchUiEvent({ type: "post_board", from: from ? from.value : "", body: body.value, urgent: false });
+        dispatchUiEvent({
+          type: "post_board",
+          from: from ? from.value : "",
+          body: body.value,
+          urgent: Boolean(urgent && urgent.checked),
+        });
+      }
+    } else if (action === "create-session") {
+      const wsInput = form.querySelector('input[name="workspace_path"]');
+      const titleInput = form.querySelector('input[name="title"]');
+      if (wsInput && wsInput.value.trim()) {
+        stickToBottom = true;
+        dispatchUiEvent({
+          type: "create_session",
+          workspace_path: wsInput.value,
+          title: titleInput && titleInput.value.trim() ? titleInput.value : null,
+        });
+      }
+    } else if (action === "create-swarm") {
+      const titleInput = form.querySelector('input[name="title"]');
+      const repoInput = form.querySelector('input[name="base_repo_path"]');
+      const idInput = form.querySelector('input[name="swarm_id"]');
+      const projInput = form.querySelector('[name="project"]');
+      if (titleInput && repoInput && titleInput.value.trim() && repoInput.value.trim()) {
+        dispatchUiEvent({
+          type: "create_swarm",
+          title: titleInput.value,
+          base_repo_path: repoInput.value,
+          swarm_id: idInput && idInput.value.trim() ? idInput.value : null,
+          project: projInput && projInput.value.trim() ? projInput.value : null,
+        });
       }
     }
   });
+
+  // Keyboard ergonomics: Cmd/Ctrl+K, Cmd/Ctrl+B, Cmd/Ctrl+., Escape, Slash & Palette nav, Composer Enter/Cmd+Enter
+  window.addEventListener("keydown", (ev) => {
+    if (!wasm) return;
+    const mod = ev.metaKey || ev.ctrlKey;
+
+    if (mod && ev.key.toLowerCase() === "k") {
+      ev.preventDefault();
+      if (root.querySelector(".eps-palette")) {
+        dispatchUiEvent({ type: "close_modal" }, true);
+      } else {
+        dispatchUiEvent({ type: "open_modal", modal: "command_palette" }, true);
+      }
+      return;
+    }
+
+    if (mod && ev.key.toLowerCase() === "b") {
+      ev.preventDefault();
+      dispatchUiEvent({ type: "toggle_sidebar" }, true);
+      return;
+    }
+
+    if (mod && ev.key === ".") {
+      ev.preventDefault();
+      dispatchUiEvent({ type: "toggle_inspector" }, true);
+      return;
+    }
+
+    if (ev.key === "Escape" && root.querySelector(".eps-modal")) {
+      ev.preventDefault();
+      dispatchUiEvent({ type: "close_modal" }, true);
+      return;
+    }
+
+    // Palette keyboard navigation
+    if (ev.target && ev.target.name === "palette_query") {
+      if (ev.key === "ArrowDown") {
+        ev.preventDefault();
+        dispatchUiEvent({ type: "palette_move", delta: 1 });
+      } else if (ev.key === "ArrowUp") {
+        ev.preventDefault();
+        dispatchUiEvent({ type: "palette_move", delta: -1 });
+      } else if (ev.key === "Enter") {
+        ev.preventDefault();
+        dispatchUiEvent({ type: "palette_select", index: null });
+      }
+      return;
+    }
+
+    // Composer keyboard ergonomics
+    if (ev.target && ev.target.name === "prompt" && ev.target.tagName === "TEXTAREA") {
+      const slashMenu = root.querySelector(".eps-slash-menu");
+      if (slashMenu) {
+        if (ev.key === "ArrowDown") {
+          ev.preventDefault();
+          dispatchUiEvent({ type: "slash_move", delta: 1 });
+          return;
+        }
+        if (ev.key === "ArrowUp") {
+          ev.preventDefault();
+          dispatchUiEvent({ type: "slash_move", delta: -1 });
+          return;
+        }
+        if ((ev.key === "Tab" || (ev.key === "Enter" && !ev.shiftKey)) && !mod) {
+          ev.preventDefault();
+          dispatchUiEvent({ type: "slash_select", index: null });
+          return;
+        }
+      }
+
+      if (ev.key === "Enter" && mod) {
+        ev.preventDefault();
+        if (ev.target.value.trim()) {
+          stickToBottom = true;
+          dispatchUiEvent({ type: "submit_prompt", text: ev.target.value, mode: "steer" });
+        }
+        return;
+      }
+
+      if (ev.key === "Enter" && !ev.shiftKey && !ev.altKey) {
+        ev.preventDefault();
+        if (ev.target.value.trim()) {
+          stickToBottom = true;
+          dispatchUiEvent({ type: "submit_prompt", text: ev.target.value, mode: "normal" });
+        }
+      }
+    }
+  });
+
+  function hydratePersistedPrefs() {
+    const savedTheme = storageGet(STORAGE_KEYS.theme);
+    if (savedTheme === "light" || savedTheme === "dark") {
+      callWithString(wasm.handle_ui_event, JSON.stringify({ type: "set_theme", theme: savedTheme }));
+    }
+    const savedSidebar = storageGet(STORAGE_KEYS.sidebar);
+    if (savedSidebar === "0" || savedSidebar === "1") {
+      callWithString(
+        wasm.handle_ui_event,
+        JSON.stringify({ type: "set_sidebar_open", open: savedSidebar === "1" })
+      );
+    }
+    const savedInspector = storageGet(STORAGE_KEYS.inspector);
+    if (savedInspector === "0" || savedInspector === "1") {
+      callWithString(
+        wasm.handle_ui_event,
+        JSON.stringify({ type: "set_inspector_open", open: savedInspector === "1" })
+      );
+    }
+  }
 
   async function boot() {
     const resp = await fetch("/epsilon_web_ui.wasm", { cache: "no-store" });
@@ -146,7 +547,8 @@
     const mod = await WebAssembly.instantiate(bytes, {});
     wasm = mod.instance.exports;
     wasm.init_state();
-    render();
+    hydratePersistedPrefs();
+    render(false);
     connectWs();
   }
 

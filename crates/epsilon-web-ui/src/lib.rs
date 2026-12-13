@@ -8,20 +8,32 @@
 //! zero-knowledge E2E encrypted rendezvous channels (`[D49]`, `[D52]`) share
 //! one client implementation.
 
+pub mod commands;
 pub mod html;
+pub mod icons;
+pub mod markdown;
 pub mod state;
 pub mod transport;
 pub mod wasm_abi;
 
+pub use commands::{
+    PaletteAction, PaletteItem, SLASH_COMMANDS, SlashCommandSpec, build_palette_items,
+    filter_slash_commands,
+};
 pub use html::{escape_html, render_app_html};
+pub use markdown::{
+    MAX_INLINE_IMAGE_BASE64_BYTES, allowlisted_raster_mime, build_safe_image_data_uri,
+    highlight_code, is_safe_href, render_markdown, sanitize_inline_image_base64,
+};
 pub use state::{
-    AssistantTurnView, BashBlockView, DEFAULT_MODEL_NAME, ImageMarkerView, SwarmTreeRow,
-    ThoughtBlockState, TreeNodeRow, WebSessionSummary, WebSwarmSummary, WebTranscriptItem,
-    WebUiState, extract_mentions, model_badges, thinking_level_label,
+    ALL_THINKING_LEVELS, AssistantTurnView, BashBlockView, DEFAULT_MODEL_NAME, FALLBACK_MODELS,
+    ImageMarkerView, QueuedPromptChip, SwarmTreeRow, ThoughtBlockState, TreeNodeRow,
+    WebSessionSummary, WebSwarmSummary, WebTranscriptItem, WebUiState, extract_mentions,
+    model_badges, thinking_level_label,
 };
 pub use transport::{
-    ConnectionStatus, EnvelopeCodec, PlaintextJsonCodec, QueueTransport, ThemeMode, TransportError,
-    TransportKind, UiEvent, WebAction, WebTransport, WebView,
+    ActiveModal, ConnectionStatus, EnvelopeCodec, InspectorTab, PlaintextJsonCodec, QueueTransport,
+    ThemeMode, TransportError, TransportKind, UiEvent, WebAction, WebTransport, WebView,
 };
 pub use wasm_abi::{ABI_ERR_JSON, ABI_ERR_UNINITIALIZED, ABI_ERR_UTF8, ABI_OK, WasmHostBridge};
 
@@ -31,10 +43,11 @@ mod tests {
 
     use epsilon_proto::{
         AssistantPart, BoardMessage, CoreTool, DaemonEvent, EntryId, EntryKind, EventEnvelope,
-        EventScope, MemberState, ModelConfig, ProjectSlug, PromptMode, RpcError, RpcRequest,
-        RpcResponse, ServerFrame, SessionEntry, SessionId, SessionMeta, SessionState,
-        StreamChannel, SwarmId, SwarmMember, SwarmRoster, ThinkingLevel, TokenUsage, ToolCall,
-        ToolResult, WorkspaceMode,
+        EventScope, ImageAttachment, MemberState, ModelConfig, ProjectRecord, ProjectSlug,
+        PromptMode, RpcError, RpcRequest, RpcResponse, ServerFrame, SessionEntry, SessionId,
+        SessionMeta, SessionState, StreamChannel, SwarmId, SwarmMember, SwarmRoster, TaskId,
+        TaskInfo, TaskState, ThinkingLevel, TokenBudget, TokenUsage, ToolCall, ToolResult,
+        UserAgentPlacement, UserAgentRecord, WorkspaceMode,
     };
     use serde_json::json;
 
@@ -125,7 +138,8 @@ mod tests {
 
         let html = state.render_app_html();
         assert!(!html.contains("<script>"));
-        assert!(!html.contains("<svg "));
+        assert!(!html.contains("<svg onload"));
+        assert!(!html.contains("<svg onload="));
         assert!(!html.contains("<iframe "));
         assert!(!html.contains("<img "));
         assert!(html.contains("&lt;script&gt;steal()&lt;/script&gt;"));
@@ -281,13 +295,27 @@ mod tests {
             },
         ));
 
-        // Successful bash block collapses by default after completion.
+        // Right after completion (newest item), successful bash block stays visible.
+        let fresh_html = state.render_app_html();
+        assert!(fresh_html.contains("$ cargo test"));
+        assert!(fresh_html.contains("exit 0"));
+        assert!(fresh_html.contains("ok line 1"));
+
+        // Once a newer transcript step appears, completed exit-0 bash block auto-collapses.
+        state.apply_server_frame(event_frame(
+            5,
+            EventScope::Session(SessionId::from("sess-bash")),
+            DaemonEvent::TurnTextDelta {
+                session_id: SessionId::from("sess-bash"),
+                delta: "All tests passed.".to_owned(),
+            },
+        ));
         let collapsed_html = state.render_app_html();
         assert!(collapsed_html.contains("$ cargo test"));
         assert!(collapsed_html.contains("exit 0"));
         assert!(!collapsed_html.contains("ok line 1"));
 
-        // Expanding reveals stdout, stderr, and spilled log path.
+        // Explicit user toggle expands it and sets user_toggled so future items never re-collapse it.
         let mut transport = QueueTransport::default();
         state.handle_ui_event(
             UiEvent::ToggleBashBlock {
@@ -299,6 +327,16 @@ mod tests {
         assert!(expanded_html.contains("ok line 1"));
         assert!(expanded_html.contains("warn line 2"));
         assert!(expanded_html.contains("/tmp/spill.log"));
+
+        state.apply_server_frame(event_frame(
+            6,
+            EventScope::Session(SessionId::from("sess-bash")),
+            DaemonEvent::TurnError {
+                session_id: SessionId::from("sess-bash"),
+                message: "later step".to_owned(),
+            },
+        ));
+        assert!(state.render_app_html().contains("ok line 1"));
     }
 
     #[test]
@@ -887,9 +925,13 @@ mod tests {
 
         let bootstrap_json = bridge.take_outgoing_json_buf().to_owned();
         let reqs: Vec<RpcRequest> = serde_json::from_str(&bootstrap_json).expect("valid req array");
-        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs.len(), 6);
         assert_eq!(reqs[0].method, "session.list");
         assert_eq!(reqs[1].method, "swarm.list");
+        assert_eq!(reqs[2].method, "project.list");
+        assert_eq!(reqs[3].method, "user_agent.status");
+        assert_eq!(reqs[4].method, "models.list");
+        assert_eq!(reqs[5].method, "task.list");
 
         // Second drain is empty.
         assert_eq!(bridge.take_outgoing_json_buf(), "[]");
@@ -1010,14 +1052,41 @@ mod tests {
                     "status": { "state": "reconnecting", "attempt": 2 }
                 }),
                 "switch_view" => json!({ "type": tag, "view": "swarm" }),
-                "toggle_theme" | "refresh_tree" | "refresh_sessions" | "refresh_swarm"
-                | "cancel_turn" => json!({ "type": tag }),
+                "toggle_theme" | "toggle_sidebar" | "toggle_inspector" | "open_user_agent"
+                | "refresh_projects" | "refresh_tasks" | "close_modal" | "dismiss_banner"
+                | "refresh_tree" | "refresh_sessions" | "refresh_swarm" | "cancel_turn" => {
+                    json!({ "type": tag })
+                }
+                "set_theme" => json!({ "type": tag, "theme": "dark" }),
+                "set_sidebar_open" | "set_inspector_open" => json!({ "type": tag, "open": true }),
+                "switch_inspector_tab" => json!({ "type": tag, "tab": "board" }),
+                "toggle_swarm_group" | "open_swarm" => {
+                    json!({ "type": tag, "swarm_id": "swarm-1" })
+                }
+                "kill_task" => json!({ "type": tag, "task_id": "task-1" }),
+                "set_model_name" => json!({ "type": tag, "model": "gemini-4-neon" }),
+                "set_thinking_level" => json!({ "type": tag, "level": "high" }),
+                "toggle_tool_flag" => json!({ "type": tag, "tool": "search" }),
+                "compact_session" => json!({ "type": tag, "focus": null }),
+                "open_modal" => json!({ "type": tag, "modal": "command_palette" }),
+                "create_session" => json!({ "type": tag, "workspace_path": "/repo", "title": "T" }),
+                "create_swarm" => json!({
+                    "type": tag,
+                    "title": "Swarm",
+                    "base_repo_path": "/repo",
+                    "swarm_id": null,
+                    "project": null
+                }),
+                "update_palette_query" => json!({ "type": tag, "query": "test" }),
+                "palette_move" | "slash_move" => json!({ "type": tag, "delta": 1 }),
+                "palette_select" | "slash_select" => json!({ "type": tag, "index": 0 }),
+                "update_composer" => json!({ "type": tag, "text": "/model" }),
+                "set_prompt_mode" => json!({ "type": tag, "mode": "steer" }),
                 "toggle_bash_block" => json!({ "type": tag, "call_id": "call-1" }),
                 "toggle_thought" => json!({ "type": tag, "turn_index": 0 }),
                 "select_tree_node" => json!({ "type": tag, "entry_id": "e1" }),
                 "switch_branch" => json!({ "type": tag, "target_id": "e1" }),
                 "open_session" => json!({ "type": tag, "session_id": "sess-1" }),
-                "open_swarm" => json!({ "type": tag, "swarm_id": "swarm-1" }),
                 "select_swarm_member" | "jump_to_worker" => {
                     json!({ "type": tag, "name": "worker-1" })
                 }
@@ -1545,5 +1614,525 @@ mod tests {
         let html_xss = state.render_app_html();
         assert!(!html_xss.contains("<script>alert(1)</script>"));
         assert!(html_xss.contains("[proj:&lt;script&gt;alert(1)&lt;/script&gt;]"));
+    }
+
+    // =========================================================================
+    // [D65] Rich Markdown, Zero-XSS, Image Allowlist, 3-Pane UX, Slash & Palette
+    // =========================================================================
+
+    #[test]
+    fn markdown_renders_rich_blocks_tables_syntax_highlighting_and_copy_buttons() {
+        let md = concat!(
+            "# Overview\n\n",
+            "A **bold**, *italic*, ~~strike~~, `inline_code`, and snake_case_ident paragraph.\n",
+            "Visit [Docs](https://example.com/docs) or [Mail](mailto:dev@example.com).\n\n",
+            "- First item\n- Second item\n\n",
+            "1. Step one\n2. Step two\n\n",
+            "> Quoted wisdom\n\n",
+            "---\n\n",
+            "| Name | Score |\n",
+            "| :--- | ---: |\n",
+            "| alpha | 99 |\n\n",
+            "```rust\n",
+            "// comment\n",
+            "pub fn answer() -> usize { 42 }\n",
+            "```\n"
+        );
+        let html = render_markdown(md);
+        assert!(html.contains(r#"<h1 class="eps-md-h eps-md-h1">Overview</h1>"#));
+        assert!(html.contains("<strong>bold</strong>"));
+        assert!(html.contains("<em>italic</em>"));
+        assert!(html.contains("<del>strike</del>"));
+        assert!(html.contains(r#"<code class="eps-inline-code">inline_code</code>"#));
+        assert!(
+            html.contains("snake_case_ident"),
+            "underscores inside identifiers must not italicize"
+        );
+        assert!(html.contains(
+            r#"href="https://example.com/docs" target="_blank" rel="noopener noreferrer""#
+        ));
+        assert!(html.contains(
+            r#"href="mailto:dev@example.com" target="_blank" rel="noopener noreferrer""#
+        ));
+        assert!(html.contains(r#"<ul class="eps-md-ul">"#));
+        assert!(html.contains(r#"<ol class="eps-md-ol">"#));
+        assert!(html.contains(r#"<blockquote class="eps-md-quote">"#));
+        assert!(html.contains(r#"<hr class="eps-md-hr" />"#));
+        assert!(html.contains(r#"<table class="eps-md-table">"#));
+        assert!(html.contains(r#"<td class="is-right">99</td>"#));
+        assert!(html.contains(r#"<span class="eps-code-lang">rust</span>"#));
+        assert!(html.contains(r#"data-action="copy-text" data-copy-target="code""#));
+        assert!(html.contains(r#"<span class="tok-comment">// comment</span>"#));
+        assert!(html.contains(r#"<span class="tok-kw">pub</span>"#));
+        assert!(html.contains(r#"<span class="tok-kw">fn</span>"#));
+        assert!(html.contains(r#"<span class="tok-num">42</span>"#));
+    }
+
+    #[test]
+    fn markdown_blocks_all_xss_vectors_and_unsafe_link_schemes() {
+        let evil = concat!(
+            "<script>alert(1)</script>\n\n",
+            "<img src=x onerror=alert(1)>\n\n",
+            "<svg onload=alert(1)></svg>\n\n",
+            "[js](javascript:alert(1)) ",
+            "[JS](JaVaScRiPt:alert(2)) ",
+            "[data](data:text/html,<script>alert(3)</script>) ",
+            "[vb](vbscript:msgbox(4)) ",
+            "[space](https://evil.com\" onclick=\"alert(1))\n\n",
+            "```js\nconst s = \"<script>x</script>\";\n```\n"
+        );
+        let html = render_markdown(evil);
+        assert!(!html.contains("<script>"));
+        assert!(!html.contains("<img "));
+        assert!(!html.contains("<svg "));
+        // Verify zero raw HTML tags carry event-handler attributes.
+        for tag_part in html.split('<').skip(1) {
+            let tag_end = tag_part.find('>').unwrap_or(tag_part.len());
+            let tag = &tag_part[..tag_end];
+            assert!(
+                !tag.contains("onerror="),
+                "event handler leaked into tag: <{tag}>"
+            );
+            assert!(
+                !tag.contains("onload="),
+                "event handler leaked into tag: <{tag}>"
+            );
+            assert!(
+                !tag.contains("onclick="),
+                "event handler leaked into tag: <{tag}>"
+            );
+        }
+        assert!(
+            !html.contains("<a "),
+            "no unsafe link scheme may emit an <a> tag: {html}"
+        );
+        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(html.contains("&lt;img src=x onerror=alert(1)&gt;"));
+
+        // Pathological nesting and repeated delimiters remain bounded and terminate immediately.
+        let deep_quotes = format!("{} nested", "> ".repeat(64));
+        let deep_html = render_markdown(&deep_quotes);
+        assert!(deep_html.contains("nested"));
+        let many_stars = "*".repeat(4096);
+        let stars_html = render_markdown(&many_stars);
+        assert!(!stars_html.is_empty());
+    }
+
+    #[test]
+    fn view_image_previews_allowlist_rasters_and_reject_svg_invalid_and_oversized_base64() {
+        let mut state = WebUiState::new();
+        let sid = SessionId::from("sess-img");
+        state.hydrate_session(sample_meta("sess-img", None), SessionState::Idle, vec![], 0);
+        let scope = EventScope::Session(sid.clone());
+
+        // 1. Safe PNG preview
+        state.apply_server_frame(event_frame(
+            1,
+            scope.clone(),
+            DaemonEvent::ToolCompleted {
+                session_id: sid.clone(),
+                result: ToolResult {
+                    call_id: "img-png".to_owned(),
+                    tool: CoreTool::ViewImage,
+                    output: "ok".to_owned(),
+                    is_error: false,
+                    skipped: false,
+                    exit_code: None,
+                    spilled_log_path: None,
+                    task_id: None,
+                    image: Some(ImageAttachment {
+                        mime_type: "image/png".to_owned(),
+                        base64_data: "iVBORw0K".to_owned(),
+                        path: Some("shots/ui.png".to_owned()),
+                    }),
+                },
+            },
+        ));
+
+        // 2. SVG must NEVER render inline <img>
+        state.apply_server_frame(event_frame(
+            2,
+            scope.clone(),
+            DaemonEvent::ToolCompleted {
+                session_id: sid.clone(),
+                result: ToolResult {
+                    call_id: "img-svg".to_owned(),
+                    tool: CoreTool::ViewImage,
+                    output: "ok".to_owned(),
+                    is_error: false,
+                    skipped: false,
+                    exit_code: None,
+                    spilled_log_path: None,
+                    task_id: None,
+                    image: Some(ImageAttachment {
+                        mime_type: "image/svg+xml".to_owned(),
+                        base64_data: "PHN2Zz48L3N2Zz4=".to_owned(),
+                        path: Some("evil.svg".to_owned()),
+                    }),
+                },
+            },
+        ));
+
+        // 3. XSS injection in base64 payload rejected fail-closed
+        state.apply_server_frame(event_frame(
+            3,
+            scope,
+            DaemonEvent::ToolCompleted {
+                session_id: sid,
+                result: ToolResult {
+                    call_id: "img-bad-b64".to_owned(),
+                    tool: CoreTool::ViewImage,
+                    output: "ok".to_owned(),
+                    is_error: false,
+                    skipped: false,
+                    exit_code: None,
+                    spilled_log_path: None,
+                    task_id: None,
+                    image: Some(ImageAttachment {
+                        mime_type: "image/png".to_owned(),
+                        base64_data: r#"AAAA" onerror="alert(1)"#.to_owned(),
+                        path: Some("bad.png".to_owned()),
+                    }),
+                },
+            },
+        ));
+
+        let html = state.render_app_html();
+        assert!(html.contains(r#"src="data:image/png;base64,iVBORw0K""#));
+        assert!(!html.contains("data:image/svg+xml"));
+        assert!(!html.contains("onerror="));
+        assert!(html.contains("evil.svg"));
+        assert!(html.contains("bad.png"));
+
+        // 4. Oversized > 4 MiB rejected
+        assert!(allowlisted_raster_mime("image/svg+xml").is_none());
+        assert_eq!(allowlisted_raster_mime("IMAGE/WEBP"), Some("image/webp"));
+        let huge = "A".repeat(MAX_INLINE_IMAGE_BASE64_BYTES + 4);
+        assert!(build_safe_image_data_uri("image/png", &huge).is_none());
+    }
+
+    #[test]
+    fn failed_bash_block_stays_expanded_even_after_newer_transcript_items() {
+        let mut state = WebUiState::new();
+        let sid = SessionId::from("sess-fail-bash");
+        state.hydrate_session(
+            sample_meta("sess-fail-bash", None),
+            SessionState::Idle,
+            vec![],
+            0,
+        );
+        let scope = EventScope::Session(sid.clone());
+        state.apply_server_frame(event_frame(
+            1,
+            scope.clone(),
+            DaemonEvent::ToolStarted {
+                session_id: sid.clone(),
+                call: ToolCall {
+                    id: "call-fail".to_owned(),
+                    tool: CoreTool::Bash,
+                    arguments: json!({ "command": "cargo check" }),
+                    thought_signature: None,
+                },
+            },
+        ));
+        state.apply_server_frame(event_frame(
+            2,
+            scope.clone(),
+            DaemonEvent::BashOutputChunk {
+                session_id: sid.clone(),
+                call_id: "call-fail".to_owned(),
+                task_id: None,
+                channel: StreamChannel::Stderr,
+                chunk: "error[E0308]: mismatched types\n".to_owned(),
+            },
+        ));
+        state.apply_server_frame(event_frame(
+            3,
+            scope.clone(),
+            DaemonEvent::ToolCompleted {
+                session_id: sid.clone(),
+                result: ToolResult {
+                    call_id: "call-fail".to_owned(),
+                    tool: CoreTool::Bash,
+                    output: "failed".to_owned(),
+                    is_error: true,
+                    skipped: false,
+                    exit_code: Some(101),
+                    spilled_log_path: None,
+                    task_id: None,
+                    image: None,
+                },
+            },
+        ));
+        state.apply_server_frame(event_frame(
+            4,
+            scope,
+            DaemonEvent::TurnTextDelta {
+                session_id: sid,
+                delta: "Fixing the compile error now.".to_owned(),
+            },
+        ));
+        let html = state.render_app_html();
+        assert!(html.contains("exit 101"));
+        assert!(html.contains("mismatched types"));
+    }
+
+    #[test]
+    fn three_pane_layout_projects_user_agent_tasks_and_zero_inline_styles() {
+        let mut state = WebUiState::new();
+        let mut transport = QueueTransport::default();
+
+        // Hydrate User Agent + Project with TokenBudget + Swarm + Tasks
+        state.bootstrap(&mut transport);
+        let reqs = transport.drain_outgoing_requests();
+        // project.list
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
+            reqs[2].id.clone(),
+            json!({
+                "projects": [ProjectRecord {
+                    slug: ProjectSlug::from("epsilon"),
+                    title: "Epsilon Core".to_owned(),
+                    repo_path: "/home/dev/epsilon".to_owned(),
+                    default_model: None,
+                    token_budget: Some(TokenBudget {
+                        max_total_tokens: Some(100_000),
+                        max_prompt_tokens: None,
+                        max_output_tokens: None,
+                        spent_prompt_tokens: 50_000,
+                        spent_output_tokens: 35_000,
+                        spent_total_tokens: 85_000,
+                    }),
+                    mcp_config_path: None,
+                    skills_paths: vec![],
+                    created_at_ms: 1,
+                    updated_at_ms: 2,
+                }]
+            }),
+        )));
+        // user_agent.status -> initialized
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
+            reqs[3].id.clone(),
+            json!({
+                "initialized": true,
+                "user_agent": UserAgentRecord {
+                    session_id: SessionId::from("ua-sess"),
+                    placement: UserAgentPlacement::Pinned { server_id: "home-box".to_owned() },
+                    epoch: 4,
+                    home_dir: "/home/dev/.epsilon/user-agent".to_owned(),
+                    model: ModelConfig::new("gemini-4-neon"),
+                    created_at_ms: 1,
+                    updated_at_ms: 2,
+                }
+            }),
+        )));
+        // models.list
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
+            reqs[4].id.clone(),
+            json!({
+                "models": [
+                    { "name": "models/gemini-4-neon", "displayName": "Gemini 4 Neon" },
+                    { "name": "models/gemini-2.5-pro", "displayName": "Gemini 2.5 Pro" }
+                ]
+            }),
+        )));
+        // task.list
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
+            reqs[5].id.clone(),
+            json!({
+                "tasks": [TaskInfo {
+                    id: TaskId::from("task-bg-1"),
+                    session_id: SessionId::from("sess-1"),
+                    command: "cargo test --workspace".to_owned(),
+                    cwd: "/home/dev/epsilon".to_owned(),
+                    state: TaskState::Running,
+                    started_at_ms: 10,
+                    finished_at_ms: None,
+                    log_path: Some("/tmp/task-bg-1.log".to_owned()),
+                }]
+            }),
+        )));
+
+        // Switch inspector to Tasks tab and verify rendering + zero inline style="..."
+        state.handle_ui_event(
+            UiEvent::SwitchInspectorTab {
+                tab: InspectorTab::Tasks,
+            },
+            &mut transport,
+        );
+        let html = state.render_app_html();
+        assert!(html.contains("User Agent"));
+        assert!(html.contains("home-box"));
+        assert!(html.contains("Epsilon Core"));
+        assert!(html.contains("85%"));
+        assert!(html.contains("is-warn"));
+        assert!(html.contains("task-bg-1"));
+        assert!(html.contains("cargo test --workspace"));
+        assert!(html.contains(r#"data-action="kill-task""#));
+        assert!(
+            !html.contains("style=\""),
+            "rendered HTML must never emit inline style attributes under strict CSP style-src 'self'"
+        );
+
+        // Kill task emits exact `task.kill` RPC
+        let _ = transport.drain_outgoing_requests();
+        state.handle_ui_event(
+            UiEvent::KillTask {
+                task_id: "task-bg-1".to_owned(),
+            },
+            &mut transport,
+        );
+        let kill_reqs = transport.drain_outgoing_requests();
+        assert_eq!(kill_reqs.len(), 1);
+        assert_eq!(kill_reqs[0].method, "task.kill");
+        assert_eq!(kill_reqs[0].params["task_id"], json!("task-bg-1"));
+
+        // Sidebar and inspector collapse toggles work cleanly
+        state.handle_ui_event(UiEvent::ToggleSidebar, &mut transport);
+        assert!(!state.sidebar_open);
+        assert!(state.render_app_html().contains("is-sidebar-collapsed"));
+        state.handle_ui_event(UiEvent::ToggleInspector, &mut transport);
+        assert!(!state.inspector_open);
+        assert!(state.render_app_html().contains("is-inspector-collapsed"));
+    }
+
+    #[test]
+    fn slash_commands_command_palette_and_queued_steer_chips_work_end_to_end() {
+        let mut state = WebUiState::new();
+        let mut transport = QueueTransport::default();
+        state.hydrate_session(
+            sample_meta("sess-cmd", None),
+            SessionState::Streaming,
+            vec![],
+            0,
+        );
+
+        // 1. Queued Steer chip while streaming
+        state.handle_ui_event(
+            UiEvent::SubmitPrompt {
+                text: "focus on tests".to_owned(),
+                mode: PromptMode::Steer,
+            },
+            &mut transport,
+        );
+        assert_eq!(state.queued_prompts.len(), 1);
+        assert_eq!(state.queued_prompts[0].mode, PromptMode::Steer);
+        let html = state.render_app_html();
+        assert!(html.contains("eps-queued-chip"));
+        assert!(html.contains("focus on tests"));
+        let _ = transport.drain_outgoing_requests();
+
+        // 2. Slash autocomplete filtering
+        state.handle_ui_event(
+            UiEvent::UpdateComposer {
+                text: "/th".to_owned(),
+            },
+            &mut transport,
+        );
+        let matches = filter_slash_commands(&state.composer_text);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].name, "/thinking");
+        assert!(state.render_app_html().contains("eps-slash-menu"));
+
+        // 3. Direct slash-command execution -> exact daemon RPCs
+        state.handle_ui_event(
+            UiEvent::SubmitPrompt {
+                text: "/thinking max".to_owned(),
+                mode: PromptMode::Normal,
+            },
+            &mut transport,
+        );
+        state.handle_ui_event(
+            UiEvent::SubmitPrompt {
+                text: "/search on".to_owned(),
+                mode: PromptMode::Normal,
+            },
+            &mut transport,
+        );
+        state.handle_ui_event(
+            UiEvent::SubmitPrompt {
+                text: "/compact keep decisions".to_owned(),
+                mode: PromptMode::Normal,
+            },
+            &mut transport,
+        );
+        let reqs = transport.drain_outgoing_requests();
+        assert_eq!(reqs[0].method, "session.set_model");
+        assert_eq!(reqs[0].params["model"]["thinking_level"], json!("max"));
+        assert_eq!(reqs[1].method, "session.set_tools");
+        assert_eq!(reqs[1].params["google_search"], json!(true));
+        assert_eq!(reqs[2].method, "session.compact");
+        assert_eq!(reqs[2].params["focus"], json!("keep decisions"));
+
+        // 4. Command Palette open, filter, move, select
+        state.handle_ui_event(
+            UiEvent::OpenModal {
+                modal: ActiveModal::CommandPalette,
+            },
+            &mut transport,
+        );
+        assert!(state.render_app_html().contains("eps-palette"));
+        state.handle_ui_event(
+            UiEvent::UpdatePaletteQuery {
+                query: "toggle theme".to_owned(),
+            },
+            &mut transport,
+        );
+        let items = build_palette_items(&state, &state.palette_query);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].action, PaletteAction::ToggleTheme);
+        state.handle_ui_event(UiEvent::PaletteSelect { index: None }, &mut transport);
+        assert_eq!(state.active_modal, ActiveModal::None);
+        assert_eq!(state.theme, ThemeMode::Light);
+
+        // 5. Uninitialized User Agent click dispatches `user_agent.init` with required `server_id`
+        state.handle_ui_event(UiEvent::OpenUserAgent, &mut transport);
+        let ua_reqs = transport.drain_outgoing_requests();
+        assert_eq!(ua_reqs.len(), 1);
+        assert_eq!(ua_reqs[0].method, "user_agent.init");
+        assert_eq!(ua_reqs[0].params["server_id"], json!("local"));
+    }
+
+    #[test]
+    fn wasm_bridge_auto_subscribes_after_session_create_and_user_agent_init() {
+        let mut bridge = WasmHostBridge::default();
+        bridge.init();
+        let _ = bridge.take_outgoing_json_buf();
+
+        bridge
+            .handle_ui_event_str(
+                r#"{"type":"create_session","workspace_path":"/tmp/new-ws","title":"Fresh"}"#,
+            )
+            .expect("create_session event");
+        let reqs: Vec<RpcRequest> =
+            serde_json::from_str(bridge.take_outgoing_json_buf()).expect("reqs");
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].method, "session.create");
+        assert_eq!(reqs[0].params["workspace_path"], json!("/tmp/new-ws"));
+
+        let resp = ServerFrame::Response(RpcResponse::ok(
+            reqs[0].id.clone(),
+            json!({
+                "session_id": "sess-fresh",
+                "title": "Fresh",
+                "workspace_path": "/tmp/new-ws",
+                "state": "idle"
+            }),
+        ));
+        bridge
+            .handle_server_frame_str(&serde_json::to_string(&resp).unwrap())
+            .expect("apply session.create response");
+
+        let followups: Vec<RpcRequest> =
+            serde_json::from_str(bridge.take_outgoing_json_buf()).expect("followups");
+        assert_eq!(followups.len(), 1);
+        assert_eq!(followups[0].method, "events.subscribe");
+        assert_eq!(
+            followups[0].params["scope"],
+            json!(EventScope::Session(SessionId::from("sess-fresh")))
+        );
+        assert_eq!(
+            bridge.state.active_session_id,
+            Some(SessionId::from("sess-fresh"))
+        );
     }
 }
