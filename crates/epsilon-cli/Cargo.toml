@@ -19,6 +19,7 @@ epsilon-core = { workspace = true }
 epsilon-daemon = { workspace = true }
 epsilon-proto = { workspace = true }
 epsilon-tui = { workspace = true }
+epsilon-web = { workspace = true }
 libc = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

@@ -383,6 +383,7 @@ dependencies = [
  "epsilon-daemon",
  "epsilon-proto",
  "epsilon-tui",
+ "epsilon-web",
  "libc",
  "ratatui",
  "serde",

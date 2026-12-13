@@ -16,6 +16,7 @@ use epsilon_proto::{
     WorkspaceMode,
 };
 use epsilon_tui::{AppState, ConnectionTarget, SessionSnapshot, TuiTransport, run_tui};
+use epsilon_web::{WASM_MAGIC, WasmAssetSource, WebServer, WebServerConfig, WebServerError};
 use serde_json::{Value, json};
 use thiserror::Error;
 
@@ -67,6 +68,9 @@ pub enum CliError {
 
     #[error("{0}")]
     Runner(#[from] epsilon_tui::RunnerError),
+
+    #[error("{0}")]
+    Web(#[from] WebServerError),
 
     #[error("{0}")]
     Patch(#[from] PatchError),
@@ -431,6 +435,8 @@ where
 pub enum Commands {
     /// Launch the interactive TUI attached to the local (or `--ssh`) daemon.
     Tui(TuiArgs),
+    /// Serve the fail-closed Rust/WASM WebUI thin RPC client on `127.0.0.1` (`[D55]`, ADR 0017).
+    Web(WebArgs),
     /// Run the per-user persistent `epsilon` daemon in the foreground until SIGINT/SIGTERM.
     Daemon(DaemonArgs),
     /// Bridge stdio JSON-RPC frames to the local per-user daemon (`epsilon attach --stdio`).
@@ -505,6 +511,25 @@ impl GeminiToolFlags {
             obj.insert("cached_content".to_owned(), Value::String(name.clone()));
         }
     }
+}
+
+/// Default loopback TCP port for `epsilon web` (proposed, ADR 0017).
+pub const DEFAULT_WEB_PORT: u16 = 8787;
+
+#[derive(Debug, Args)]
+pub struct WebArgs {
+    /// Loopback TCP port to bind on `127.0.0.1` (`0` assigns an ephemeral OS port).
+    #[arg(long, default_value_t = DEFAULT_WEB_PORT, value_name = "PORT")]
+    pub port: u16,
+    /// Explicit path to a compiled `epsilon_web_ui.wasm` asset.
+    #[arg(long, value_name = "PATH")]
+    pub wasm: Option<PathBuf>,
+    /// Open the authenticated launch URL in the default system browser.
+    #[arg(long)]
+    pub open: bool,
+    /// Emit launch metadata as a single JSON object on stdout.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Args, Default)]
@@ -1318,6 +1343,10 @@ pub async fn run_cli(cli: Cli) -> CliResult<()> {
     match cli.command {
         None => run_tui_command(ssh_host, &endpoints, autostart, TuiArgs::default()).await,
         Some(Commands::Tui(args)) => run_tui_command(ssh_host, &endpoints, autostart, args).await,
+        Some(Commands::Web(args)) => {
+            reject_ssh_for_local_command(ssh_host, "web")?;
+            run_web_command(&endpoints, autostart, args).await
+        }
         Some(Commands::Daemon(args)) => {
             reject_ssh_for_local_command(ssh_host, "daemon")?;
             run_daemon_command(&endpoints, args).await
@@ -1971,6 +2000,168 @@ async fn run_attach_command(endpoints: &DaemonEndpoints, args: AttachArgs) -> Cl
         ));
     }
     attach_stdio(endpoints, args.autostart).await?;
+    Ok(())
+}
+
+// -----------------------------------------------------------------------------
+// Local WASM WebUI thin RPC bridge (`epsilon web`, `[D55]`, ADR 0017)
+// -----------------------------------------------------------------------------
+
+const WEB_WASM_BUILD_HINT: &str =
+    "tools/dev cargo build -p epsilon-web-ui --target wasm32-unknown-unknown --release";
+
+fn validate_wasm_file(path: &Path) -> CliResult<()> {
+    let meta = fs::metadata(path).map_err(|err| {
+        CliError::Usage(format!("invalid `--wasm` path '{}': {err}", path.display()))
+    })?;
+    if !meta.is_file() {
+        return Err(CliError::Usage(format!(
+            "invalid `--wasm` path '{}': not a regular file",
+            path.display()
+        )));
+    }
+    let mut file = fs::File::open(path).map_err(|err| {
+        CliError::Usage(format!(
+            "failed to read `--wasm` file '{}': {err}",
+            path.display()
+        ))
+    })?;
+    let mut magic = [0u8; 4];
+    if file.read_exact(&mut magic).is_err() || magic != WASM_MAGIC {
+        return Err(CliError::Usage(format!(
+            "invalid `--wasm` file '{}': missing WebAssembly magic header (\\0asm)",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn resolve_web_wasm_source(
+    explicit: Option<&Path>,
+    exe_dir: Option<&Path>,
+) -> CliResult<(WasmAssetSource, bool)> {
+    if let Some(path) = explicit {
+        validate_wasm_file(path)?;
+        return Ok((WasmAssetSource::FilePath(path.to_path_buf()), true));
+    }
+
+    if let Some(dir) = exe_dir {
+        let mut candidates = Vec::with_capacity(3);
+        candidates.push(dir.join("epsilon_web_ui.wasm"));
+        if let Some(parent) = dir.parent() {
+            candidates.push(parent.join("wasm32-unknown-unknown/release/epsilon_web_ui.wasm"));
+            if let Some(grandparent) = parent.parent() {
+                candidates
+                    .push(grandparent.join("wasm32-unknown-unknown/release/epsilon_web_ui.wasm"));
+            }
+        }
+        for candidate in candidates {
+            if validate_wasm_file(&candidate).is_ok() {
+                return Ok((WasmAssetSource::FilePath(candidate), true));
+            }
+        }
+    }
+
+    Ok((WasmAssetSource::Unavailable, false))
+}
+
+fn open_url_in_browser(url: &str) {
+    #[cfg(target_os = "macos")]
+    let launcher = Some("open");
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let launcher = Some("xdg-open");
+    #[cfg(not(unix))]
+    let launcher: Option<&str> = None;
+
+    let Some(program) = launcher else {
+        eprintln!("warning: automatic browser launch (`--open`) is not supported on this platform");
+        return;
+    };
+
+    if let Err(err) = std::process::Command::new(program)
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        eprintln!("warning: failed to launch browser via `{program}`: {err}");
+    }
+}
+
+async fn run_web_command(
+    endpoints: &DaemonEndpoints,
+    autostart: bool,
+    args: WebArgs,
+) -> CliResult<()> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let (wasm_source, wasm_loaded) =
+        resolve_web_wasm_source(args.wasm.as_deref(), exe_dir.as_deref())?;
+
+    // Ensure the local daemon Unix socket is running and reachable before binding HTTP/WS.
+    let probe_client = connect_local_daemon(endpoints, autostart).await?;
+    drop(probe_client);
+
+    // Install SIGTERM handler before binding / announcing readiness so a rapid SIGTERM
+    // immediately after stdout readiness never races with default signal termination.
+    #[cfg(unix)]
+    let mut sigterm =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+
+    let mut config = WebServerConfig::loopback(args.port, &endpoints.socket_path);
+    config.wasm_source = wasm_source;
+    let handle = WebServer::bind(config).await?;
+
+    let url = handle.launch_url();
+    let port = handle.port();
+
+    if !wasm_loaded {
+        eprintln!("hint: epsilon_web_ui.wasm not found; build it with: {WEB_WASM_BUILD_HINT}");
+    }
+
+    {
+        let mut out = io::stdout().lock();
+        if args.json {
+            let payload = json!({
+                "url": url,
+                "port": port,
+                "daemon_socket": endpoints.socket_path.display().to_string(),
+                "wasm_loaded": wasm_loaded,
+            });
+            writeln!(out, "{payload}")?;
+        } else {
+            writeln!(out, "{url}")?;
+        }
+        out.flush()?;
+    }
+
+    if args.open {
+        open_url_in_browser(&url);
+    }
+
+    #[cfg(unix)]
+    {
+        let ctrl_c = tokio::signal::ctrl_c();
+        match sigterm.as_mut() {
+            Some(term) => {
+                tokio::select! {
+                    _ = ctrl_c => {}
+                    _ = term.recv() => {}
+                }
+            }
+            None => {
+                let _ = ctrl_c.await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+
+    handle.shutdown().await;
     Ok(())
 }
 
@@ -5798,6 +5989,117 @@ mod tests {
                 "`-- worker-b [stopped] depth=1 model=gpt-6.3-astra mode=Fork branch=epsilon/worker-b session=sess-b
 ",
             )
+        );
+    }
+
+    #[test]
+    fn web_cli_parses_defaults_and_flags() {
+        let cli_default = parse_cli_from(["epsilon", "web"]).expect("web defaults parse");
+        assert!(matches!(
+            cli_default.command,
+            Some(Commands::Web(WebArgs {
+                port: DEFAULT_WEB_PORT,
+                wasm: None,
+                open: false,
+                json: false,
+            }))
+        ));
+
+        let cli_flags = parse_cli_from([
+            "epsilon",
+            "web",
+            "--port",
+            "0",
+            "--wasm",
+            "/tmp/custom.wasm",
+            "--open",
+            "--json",
+        ])
+        .expect("web flags parse");
+        assert!(matches!(
+            cli_flags.command,
+            Some(Commands::Web(WebArgs {
+                port: 0,
+                wasm: Some(ref p),
+                open: true,
+                json: true,
+            })) if p == Path::new("/tmp/custom.wasm")
+        ));
+    }
+
+    #[test]
+    fn resolve_web_wasm_source_enforces_explicit_validation_and_candidate_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let valid_bytes = b"\0asm\x01\x00\x00\x00";
+
+        // 1. Explicit missing path fails closed with Usage error.
+        let missing = tmp.path().join("nope.wasm");
+        assert!(matches!(
+            resolve_web_wasm_source(Some(&missing), None),
+            Err(CliError::Usage(_))
+        ));
+
+        // 2. Explicit invalid magic fails closed with Usage error.
+        let bad_wasm = tmp.path().join("bad.wasm");
+        fs::write(&bad_wasm, b"not-wasm").unwrap();
+        assert!(matches!(
+            resolve_web_wasm_source(Some(&bad_wasm), None),
+            Err(CliError::Usage(_))
+        ));
+
+        // 3. Explicit valid path succeeds.
+        let good_wasm = tmp.path().join("good.wasm");
+        fs::write(&good_wasm, valid_bytes).unwrap();
+        let (src, loaded) = resolve_web_wasm_source(Some(&good_wasm), None).unwrap();
+        assert!(loaded);
+        assert!(matches!(src, WasmAssetSource::FilePath(p) if p == good_wasm));
+
+        // 4. Auto-discovery checks <exe_dir>, <exe_dir>/../..., <exe_dir>/../../... in order.
+        let exe_dir = tmp.path().join("target/debug/deps");
+        fs::create_dir_all(&exe_dir).unwrap();
+
+        // None present -> Unavailable, wasm_loaded = false.
+        let (src, loaded) = resolve_web_wasm_source(None, Some(&exe_dir)).unwrap();
+        assert!(!loaded);
+        assert!(matches!(src, WasmAssetSource::Unavailable));
+
+        // Grandparent candidate (<exe_dir>/../../wasm32-unknown-unknown/release/epsilon_web_ui.wasm).
+        let gp_wasm = tmp
+            .path()
+            .join("target/wasm32-unknown-unknown/release/epsilon_web_ui.wasm");
+        fs::create_dir_all(gp_wasm.parent().unwrap()).unwrap();
+        fs::write(&gp_wasm, valid_bytes).unwrap();
+        let (src, loaded) = resolve_web_wasm_source(None, Some(&exe_dir)).unwrap();
+        assert!(loaded);
+        assert!(matches!(src, WasmAssetSource::FilePath(p) if p == gp_wasm));
+
+        // Parent candidate overrides grandparent.
+        let parent_wasm = tmp
+            .path()
+            .join("target/debug/wasm32-unknown-unknown/release/epsilon_web_ui.wasm");
+        fs::create_dir_all(parent_wasm.parent().unwrap()).unwrap();
+        fs::write(&parent_wasm, valid_bytes).unwrap();
+        let (src, loaded) = resolve_web_wasm_source(None, Some(&exe_dir)).unwrap();
+        assert!(loaded);
+        assert!(matches!(src, WasmAssetSource::FilePath(p) if p == parent_wasm));
+
+        // Sibling candidate overrides parent.
+        let sibling_wasm = exe_dir.join("epsilon_web_ui.wasm");
+        fs::write(&sibling_wasm, valid_bytes).unwrap();
+        let (src, loaded) = resolve_web_wasm_source(None, Some(&exe_dir)).unwrap();
+        assert!(loaded);
+        assert!(matches!(src, WasmAssetSource::FilePath(p) if p == sibling_wasm));
+    }
+
+    #[tokio::test]
+    async fn web_command_rejects_ssh_fail_closed() {
+        let cli = parse_cli_from(["epsilon", "--ssh", "remote-box", "web"]).unwrap();
+        let err = run_cli(cli)
+            .await
+            .expect_err("--ssh must fail closed for web");
+        assert!(
+            matches!(err, CliError::Usage(ref msg) if msg.contains("--ssh") && msg.contains("web")),
+            "unexpected error: {err:?}"
         );
     }
 }

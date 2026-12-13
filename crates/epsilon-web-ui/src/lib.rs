@@ -31,9 +31,10 @@ mod tests {
 
     use epsilon_proto::{
         AssistantPart, BoardMessage, CoreTool, DaemonEvent, EntryId, EntryKind, EventEnvelope,
-        EventScope, MemberState, ModelConfig, PromptMode, RpcError, RpcRequest, RpcResponse,
-        ServerFrame, SessionEntry, SessionId, SessionMeta, SessionState, StreamChannel, SwarmId,
-        SwarmMember, SwarmRoster, ThinkingLevel, TokenUsage, ToolCall, ToolResult, WorkspaceMode,
+        EventScope, MemberState, ModelConfig, ProjectSlug, PromptMode, RpcError, RpcRequest,
+        RpcResponse, ServerFrame, SessionEntry, SessionId, SessionMeta, SessionState,
+        StreamChannel, SwarmId, SwarmMember, SwarmRoster, ThinkingLevel, TokenUsage, ToolCall,
+        ToolResult, WorkspaceMode,
     };
     use serde_json::json;
 
@@ -1398,5 +1399,151 @@ mod tests {
         assert!(!bash_blocks[0].is_error);
         assert_eq!(bash_blocks[0].command, "cargo test -p epsilon-web-ui");
         assert!(bash_blocks[0].stdout.contains("all tests passed"));
+    }
+
+    #[test]
+    fn swarm_tree_prefers_member_parent_over_spawned_by_and_falls_back() {
+        let mut members = BTreeMap::new();
+        members.insert(
+            "coordinator".to_owned(),
+            SwarmMember {
+                name: "coordinator".to_owned(),
+                session_id: SessionId::from("sess-coord"),
+                state: MemberState::Working,
+                model: ModelConfig::new("gemini-4-neon"),
+                workspace_mode: WorkspaceMode::Inherit,
+                workspace_path: "/tmp/repo".to_owned(),
+                branch: None,
+                spawned_by: None,
+                parent: None,
+                depth: 0,
+                last_board_seq: 0,
+            },
+        );
+        members.insert(
+            "lead".to_owned(),
+            SwarmMember {
+                name: "lead".to_owned(),
+                session_id: SessionId::from("sess-lead"),
+                state: MemberState::Working,
+                model: ModelConfig::new("gemini-4-neon"),
+                workspace_mode: WorkspaceMode::Worktree,
+                workspace_path: "/tmp/wt-lead".to_owned(),
+                branch: Some("epsilon/lead".to_owned()),
+                spawned_by: Some("coordinator".to_owned()),
+                parent: Some("coordinator".to_owned()),
+                depth: 1,
+                last_board_seq: 0,
+            },
+        );
+        // `parent` explicitly differs from `spawned_by`: `parent` MUST win.
+        members.insert(
+            "worker-reparented".to_owned(),
+            SwarmMember {
+                name: "worker-reparented".to_owned(),
+                session_id: SessionId::from("sess-reparented"),
+                state: MemberState::Working,
+                model: ModelConfig::new("gemini-4-neon"),
+                workspace_mode: WorkspaceMode::Worktree,
+                workspace_path: "/tmp/wt-rep".to_owned(),
+                branch: None,
+                spawned_by: Some("coordinator".to_owned()),
+                parent: Some("lead".to_owned()),
+                depth: 2,
+                last_board_seq: 0,
+            },
+        );
+        // Legacy member without `parent`: MUST fall back to `spawned_by`.
+        members.insert(
+            "worker-legacy".to_owned(),
+            SwarmMember {
+                name: "worker-legacy".to_owned(),
+                session_id: SessionId::from("sess-legacy"),
+                state: MemberState::Waiting,
+                model: ModelConfig::new("gemini-4-neon"),
+                workspace_mode: WorkspaceMode::Worktree,
+                workspace_path: "/tmp/wt-leg".to_owned(),
+                branch: None,
+                spawned_by: Some("lead".to_owned()),
+                parent: None,
+                depth: 0,
+                last_board_seq: 0,
+            },
+        );
+
+        let mut state = WebUiState::new();
+        state.hydrate_swarm(
+            SwarmRoster {
+                swarm_id: SwarmId::from("sw-parent"),
+                title: "Parent Priority Swarm".to_owned(),
+                base_repo_path: "/tmp/repo".to_owned(),
+                project: Some(ProjectSlug::from("mesh-core")),
+                members,
+                stall_timeout_ms: None,
+                created_at_ms: 100,
+            },
+            vec![],
+            0,
+        );
+        state.active_view = WebView::Swarm;
+
+        let rows = state.build_swarm_tree_rows();
+        let summary: Vec<(&str, usize, Option<&str>)> = rows
+            .iter()
+            .map(|r| (r.name.as_str(), r.depth, r.parent.as_deref()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("coordinator", 0, None),
+                ("lead", 1, Some("coordinator")),
+                ("worker-legacy", 2, Some("lead")),
+                ("worker-reparented", 2, Some("lead")),
+            ]
+        );
+
+        let html = state.render_app_html();
+        assert!(html.contains("[proj:mesh-core]"));
+    }
+
+    #[test]
+    fn swarm_header_escapes_project_badge_and_omits_when_absent() {
+        let mut state = WebUiState::new();
+        state.active_view = WebView::Swarm;
+
+        // Absent project -> no [proj:...] badge.
+        state.hydrate_swarm(
+            SwarmRoster {
+                swarm_id: SwarmId::from("sw-no-proj"),
+                title: "No Project Swarm".to_owned(),
+                base_repo_path: "/tmp/repo".to_owned(),
+                project: None,
+                members: BTreeMap::new(),
+                stall_timeout_ms: None,
+                created_at_ms: 100,
+            },
+            vec![],
+            0,
+        );
+        let html_no_proj = state.render_app_html();
+        assert!(!html_no_proj.contains("[proj:"));
+
+        // Adversarial project slug -> strictly XSS-escaped.
+        state.hydrate_swarm(
+            SwarmRoster {
+                swarm_id: SwarmId::from("sw-xss-proj"),
+                title: "XSS Project Swarm".to_owned(),
+                base_repo_path: "/tmp/repo".to_owned(),
+                project: Some(ProjectSlug::from("<script>alert(1)</script>")),
+                members: BTreeMap::new(),
+                stall_timeout_ms: None,
+                created_at_ms: 100,
+            },
+            vec![],
+            0,
+        );
+        let html_xss = state.render_app_html();
+        assert!(!html_xss.contains("<script>alert(1)</script>"));
+        assert!(html_xss.contains("[proj:&lt;script&gt;alert(1)&lt;/script&gt;]"));
     }
 }
