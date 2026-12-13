@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use epsilon_proto::{
@@ -788,6 +788,10 @@ impl SwarmManager {
             message: msg.clone(),
         });
 
+        // Do not advance the sender's `last_board_seq` on send: cursors advance strictly on
+        // wake-up delivery so posting never skips unread messages from other members (`PR-06`),
+        // while `entry.from != target` prevents self-echoes on subsequent wake-ups.
+
         // Resolve recipients in deterministic sorted order.
         let mut recipients = BTreeSet::new();
         let broadcast = mentions.iter().any(|m| m == "all");
@@ -817,10 +821,17 @@ impl SwarmManager {
                     .get_mut(&target)
                     .ok_or_else(|| CoreError::NotFound(format!("swarm member '{target}'")))?;
                 let prev = member.state;
+                let is_coordinator = target == COORDINATOR_NAME;
                 let unread: Vec<BoardMessage> = self
                     .board
                     .iter()
-                    .filter(|entry| entry.seq > member.last_board_seq)
+                    .filter(|entry| {
+                        entry.seq > member.last_board_seq
+                            && entry.from != target
+                            && (is_coordinator
+                                || entry.seq == seq
+                                || entry.mentions.iter().any(|m| m == &target || m == "all"))
+                    })
                     .cloned()
                     .collect();
 
@@ -1133,7 +1144,8 @@ pub fn validate_member_slug(name: &str) -> CoreResult<()> {
 }
 
 /// Deterministically parse `@mention` and `@all` targets from a message body plus explicit `--to`
-/// recipients, ignoring email addresses like `alice@example.com` (ADR 0007, PR-06).
+/// recipients, ignoring email addresses like `alice@example.com` as well as Markdown fenced code
+/// blocks (```` ``` ```` / `~~~`) and inline code spans (`` `...` ``) (ADR 0007, PR-06).
 pub fn parse_mentions(body: &str, explicit_to: &[String]) -> Vec<String> {
     let mut targets = BTreeSet::new();
 
@@ -1145,8 +1157,139 @@ pub fn parse_mentions(body: &str, explicit_to: &[String]) -> Vec<String> {
     }
 
     let bytes = body.as_bytes();
+    let mut fence: Option<(u8, usize)> = None;
+    let mut para_start: Option<usize> = None;
+    let mut line_start = 0usize;
+
+    while line_start < bytes.len() {
+        let mut line_end = line_start;
+        while line_end < bytes.len() && bytes[line_end] != b'\n' {
+            line_end += 1;
+        }
+        let next_line_start = if line_end < bytes.len() {
+            line_end + 1
+        } else {
+            line_end
+        };
+        let raw_line = &bytes[line_start..line_end];
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+
+        if let Some((fence_char, fence_len)) = fence {
+            if is_closing_fence(line, fence_char, fence_len) {
+                fence = None;
+            }
+        } else if let Some(opened) = parse_opening_fence(line) {
+            if let Some(start) = para_start.take() {
+                scan_mentions_in_paragraph(&body[start..line_start], &mut targets);
+            }
+            fence = Some(opened);
+        } else if is_blank_line(line) {
+            if let Some(start) = para_start.take() {
+                scan_mentions_in_paragraph(&body[start..line_start], &mut targets);
+            }
+        } else if para_start.is_none() {
+            para_start = Some(line_start);
+        }
+
+        line_start = next_line_start;
+    }
+
+    if let Some(start) = para_start {
+        scan_mentions_in_paragraph(&body[start..], &mut targets);
+    }
+
+    targets.into_iter().collect()
+}
+
+fn trim_leading_ws(line: &[u8]) -> &[u8] {
+    let mut i = 0;
+    while i < line.len() && (line[i] == b' ' || line[i] == b'\t') {
+        i += 1;
+    }
+    &line[i..]
+}
+
+fn is_blank_line(line: &[u8]) -> bool {
+    trim_leading_ws(line).is_empty()
+}
+
+fn parse_opening_fence(line: &[u8]) -> Option<(u8, usize)> {
+    let rest = trim_leading_ws(line);
+    let first = *rest.first()?;
+    if first != b'`' && first != b'~' {
+        return None;
+    }
+    let mut count = 0usize;
+    while count < rest.len() && rest[count] == first {
+        count += 1;
+    }
+    if count < 3 {
+        return None;
+    }
+    let info = &rest[count..];
+    // Per CommonMark, a backtick fence info string cannot contain backticks
+    // (otherwise the line contains an inline code span such as ```@foo```).
+    if first == b'`' && info.contains(&b'`') {
+        return None;
+    }
+    Some((first, count))
+}
+
+fn is_closing_fence(line: &[u8], fence_char: u8, fence_len: usize) -> bool {
+    let rest = trim_leading_ws(line);
+    let mut count = 0usize;
+    while count < rest.len() && rest[count] == fence_char {
+        count += 1;
+    }
+    count >= fence_len && trim_leading_ws(&rest[count..]).is_empty()
+}
+
+fn scan_mentions_in_paragraph(para: &str, targets: &mut BTreeSet<String>) {
+    let bytes = para.as_bytes();
+
+    // Pre-index contiguous backtick runs by length for linear-pass matching with
+    // zero quadratic backtracking on unclosed backticks.
+    let mut runs_by_len: BTreeMap<usize, VecDeque<(usize, usize)>> = BTreeMap::new();
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if bytes[idx] == b'`' {
+            let start = idx;
+            while idx < bytes.len() && bytes[idx] == b'`' {
+                idx += 1;
+            }
+            runs_by_len
+                .entry(idx - start)
+                .or_default()
+                .push_back((start, idx));
+        } else {
+            idx += 1;
+        }
+    }
+
     let mut i = 0usize;
     while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let run_start = i;
+            while i < bytes.len() && bytes[i] == b'`' {
+                i += 1;
+            }
+            let run_len = i - run_start;
+            if let Some(queue) = runs_by_len.get_mut(&run_len) {
+                while let Some(&(pos, _)) = queue.front() {
+                    if pos <= run_start {
+                        queue.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                if let Some(&(_, close_end)) = queue.front() {
+                    queue.pop_front();
+                    i = close_end;
+                }
+            }
+            continue;
+        }
+
         if bytes[i] == b'@' {
             let preceded_by_ident = i > 0
                 && (bytes[i - 1].is_ascii_alphanumeric()
@@ -1163,7 +1306,7 @@ pub fn parse_mentions(body: &str, explicit_to: &[String]) -> Vec<String> {
                     end += 1;
                 }
                 if end > start {
-                    let token = body[start..end].to_ascii_lowercase();
+                    let token = para[start..end].to_ascii_lowercase();
                     targets.insert(token);
                     i = end;
                     continue;
@@ -1172,8 +1315,6 @@ pub fn parse_mentions(body: &str, explicit_to: &[String]) -> Vec<String> {
         }
         i += 1;
     }
-
-    targets.into_iter().collect()
 }
 
 fn normalize_optional_cached_content(raw: Option<String>) -> CoreResult<Option<String>> {
@@ -1188,5 +1329,88 @@ fn normalize_optional_cached_content(raw: Option<String>) -> CoreResult<Option<S
             }
             Ok(Some(trimmed.to_owned()))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_mentions;
+
+    #[test]
+    fn parse_mentions_ignores_inline_code_and_fenced_blocks() {
+        let body = concat!(
+            "Ping @worker-1 (not `@ghost-1`, not `` `@ghost-2` ``, adjacent `code`@worker-2 is outside).\n",
+            "Use `\\` to escape `@ghost-3` and email dev@example.com.\n",
+            "```@ghost-inline``` and @checker\n",
+            "```bash\n",
+            "epsilon board post --to @ghost-4 \"hi @all\"\n",
+            "```\n",
+            "    ````markdown\n",
+            "    ```\n",
+            "    @ghost-nested\n",
+            "    ````\n",
+            "~~~rust\r\n",
+            "// @ghost-tilde\r\n",
+            "~~~\r\n",
+            "Done @coordinator!\n",
+        );
+        assert_eq!(
+            parse_mentions(body, &["@explicit-target".to_owned()]),
+            vec![
+                "checker",
+                "coordinator",
+                "explicit-target",
+                "worker-1",
+                "worker-2",
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_mentions_explicit_to_honored_even_with_code_only_body() {
+        let body = "```\n@ghost\n```\n`@ghost-2`";
+        assert_eq!(
+            parse_mentions(body, &["@worker-1".to_owned(), "all".to_owned()]),
+            vec!["all", "worker-1"]
+        );
+    }
+
+    #[test]
+    fn parse_mentions_handles_unclosed_backticks_and_fences_safely() {
+        // Unclosed inline backtick is literal text, so trailing mentions still parse.
+        assert_eq!(
+            parse_mentions("Oops ` typo, notify @worker-1", &[]),
+            vec!["worker-1"]
+        );
+
+        // Unclosed backtick in paragraph 1 does not swallow paragraph 2's mention.
+        assert_eq!(
+            parse_mentions(
+                "Para 1 has `unclosed.\n\nHey @worker-2 check `@ghost`.",
+                &[]
+            ),
+            vec!["worker-2"]
+        );
+
+        // Unclosed fenced code blocks run to EOF without panicking.
+        assert_eq!(
+            parse_mentions("Before @worker-1\n```bash\n@ghost-inside\n", &[]),
+            vec!["worker-1"]
+        );
+        assert_eq!(
+            parse_mentions("Before @worker-2\n~~~\n@ghost-tilde\n", &[]),
+            vec!["worker-2"]
+        );
+
+        // Many distinct unclosed backtick run lengths complete linearly without backtracking.
+        let mut adversarial = String::new();
+        for run_len in 1..=250 {
+            for _ in 0..run_len {
+                adversarial.push('`');
+            }
+            adversarial.push(' ');
+        }
+        adversarial.push_str("@worker-fast");
+        assert_eq!(parse_mentions(&adversarial, &[]), vec!["worker-fast"]);
     }
 }

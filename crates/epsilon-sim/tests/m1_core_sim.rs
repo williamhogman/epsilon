@@ -1071,10 +1071,11 @@ async fn pr03_view_image_magic_bytes_size_bound_and_inline_projection() {
 #[tokio::test]
 async fn pr06_swarm_board_mentions_sharding_fork_and_ownership() {
     let seed = 0x5EED_0006u64;
-    // Verify mention parsing ignores emails and handles @all + explicit_to deterministically.
+    // Verify mention parsing ignores emails, inline code spans, and fenced code blocks
+    // while handling @all + explicit_to deterministically.
     assert_eq!(
         parse_mentions(
-            "Hi @worker-2 and @worker-1, email dev@example.com about @all!",
+            "Hi @worker-2 and @worker-1 (not `@ghost`), email dev@example.com about @all!\n```\n@ghost-fence\n```",
             &["@checker".to_owned()]
         ),
         vec!["all", "checker", "worker-1", "worker-2"]
@@ -1192,7 +1193,7 @@ async fn pr06_swarm_board_mentions_sharding_fork_and_ownership() {
         .await
         .unwrap();
 
-    // Post 1: unmentioned informational post (seq = 1) so worker-1 & worker-2 have an unread post.
+    // Post 1: unmentioned informational post (seq = 1) does not address non-coordinator workers.
     let (m1, w1) = swarm
         .post_board(COORDINATOR_NAME, "Build started on CI.", &[], false)
         .await
@@ -1200,7 +1201,8 @@ async fn pr06_swarm_board_mentions_sharding_fork_and_ownership() {
     assert_eq!(m1.seq, 1);
     assert!(w1.is_empty());
 
-    // Post 2: mention @worker-1 and @worker-2 -> both wake to Working and receive unread seq 1 & 2!
+    // Post 2: mention @worker-1 and @worker-2 -> both wake to Working and receive only seq 2
+    // (unmentioned seq 1 is filtered from non-coordinator worker wake-ups while kept in board_tail).
     clock.advance(200);
     let (m2, w2) = swarm
         .post_board(
@@ -1217,13 +1219,15 @@ async fn pr06_swarm_board_mentions_sharding_fork_and_ownership() {
     assert_eq!(w2[0].previous_state, MemberState::Waiting);
     assert_eq!(w2[0].new_state, MemberState::Working);
     assert_eq!(w2[0].delivery_mode, WakeUpMode::WakeFromSleep);
-    assert_eq!(w2[0].unread_messages.len(), 2);
+    assert_eq!(w2[0].unread_messages.len(), 1);
+    assert_eq!(w2[0].unread_messages[0].seq, 2);
 
     assert_eq!(w2[1].member, "worker-2");
     assert_eq!(w2[1].previous_state, MemberState::Stopped);
     assert_eq!(w2[1].new_state, MemberState::Working);
     assert_eq!(w2[1].delivery_mode, WakeUpMode::WakeFromSleep);
-    assert_eq!(w2[1].unread_messages.len(), 2);
+    assert_eq!(w2[1].unread_messages.len(), 1);
+    assert_eq!(w2[1].unread_messages[0].seq, 2);
 
     // Post 3: urgent mention to already-Working @worker-3 queues as QueueSteer.
     let (m3, w3) = swarm
@@ -3174,5 +3178,409 @@ async fn p22_spilled_bash_output_uses_head_and_tail_truncation_within_budget() {
             .contains(&format!("bytes omitted; full log: {expected_spill}] ...")),
         "expected inline omission marker with full log path: {}",
         tool_result.output
+    );
+}
+
+async fn run_board_filtering_scenario(
+    seed: u64,
+) -> (String, String, Vec<Vec<epsilon_core::WakeUpDelivery>>) {
+    let clock = Arc::new(VirtualClock::new(1_700_000_090_000));
+    let rng = Arc::new(SeededRng::new(seed));
+    let fs = Arc::new(FakeFs::new());
+    let ws = Arc::new(FakeWorkspaceBackend::new());
+    let deps = SwarmDeps {
+        clock: clock.clone(),
+        rng: rng.clone(),
+        fs: fs.clone(),
+        workspace: ws.clone(),
+    };
+
+    let mut swarm = SwarmManager::create(
+        deps,
+        CreateSwarmConfig {
+            swarm_id: Some(SwarmId::from("swarm-p21")),
+            title: "p21-board-filtering".to_owned(),
+            base_repo_path: "/work/repo".to_owned(),
+            swarm_dir: "/state/swarms/p21".to_owned(),
+            coordinator_model: ModelConfig::new("gemini-2.5-pro"),
+            stall_timeout_ms: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    swarm
+        .add_worker(AddWorkerRequest {
+            requester: COORDINATOR_NAME.to_owned(),
+            name: "worker".to_owned(),
+            workspace_mode: WorkspaceMode::Worktree,
+            fork_from_member: None,
+            model: None,
+            shards: Some(3),
+            brief: "Run assigned task.".to_owned(),
+        })
+        .await
+        .unwrap();
+
+    let mut all_wakes = Vec::new();
+
+    // Seq 1: worker-1 posts to @coordinator with code-quoted `@worker-2` and fenced @worker-3.
+    // Only coordinator should wake; sender's cursor stays at 0 (advances strictly on delivery).
+    clock.advance(100);
+    let (m1, w1) = swarm
+        .post_board(
+            "worker-1",
+            "Report for @coordinator: do not ping `@worker-2`\n```bash\nepsilon board post --to @worker-3 hi\n```",
+            &[],
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(m1.seq, 1, "replay seed={seed}");
+    assert_eq!(m1.mentions, vec!["coordinator"], "replay seed={seed}");
+    assert_eq!(w1.len(), 1, "replay seed={seed}");
+    assert_eq!(w1[0].member, COORDINATOR_NAME);
+    assert_eq!(swarm.member("worker-1").unwrap().last_board_seq, 0);
+    assert_eq!(swarm.member(COORDINATOR_NAME).unwrap().last_board_seq, 1);
+    all_wakes.push(w1);
+
+    // Seq 2: worker-2 posts unmentioned status update (stays unread for coordinator).
+    clock.advance(100);
+    let (m2, w2) = swarm
+        .post_board("worker-2", "Worker-2 running local checks.", &[], false)
+        .await
+        .unwrap();
+    assert_eq!(m2.seq, 2);
+    assert!(w2.is_empty());
+    assert_eq!(swarm.member("worker-2").unwrap().last_board_seq, 0);
+    all_wakes.push(w2);
+
+    // Seq 3: worker-2 reports to @coordinator -> coordinator sees full unread board context [2, 3].
+    clock.advance(100);
+    let (m3, w3) = swarm
+        .post_board("worker-2", "@coordinator worker-2 large report", &[], false)
+        .await
+        .unwrap();
+    assert_eq!(m3.seq, 3);
+    assert_eq!(w3.len(), 1);
+    assert_eq!(w3[0].member, COORDINATOR_NAME);
+    let coord_seqs_3: Vec<u64> = w3[0].unread_messages.iter().map(|m| m.seq).collect();
+    assert_eq!(
+        coord_seqs_3,
+        vec![2, 3],
+        "coordinator must keep full unread board context (replay seed={seed})"
+    );
+    all_wakes.push(w3);
+
+    // Seq 4: coordinator posts an unmentioned note -> cursor stays at 3 (delivery cursor only).
+    clock.advance(100);
+    let (m4, w4) = swarm
+        .post_board(
+            COORDINATOR_NAME,
+            "Coordinator tracking slice progress.",
+            &[],
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(m4.seq, 4);
+    assert!(w4.is_empty());
+    assert_eq!(swarm.member(COORDINATOR_NAME).unwrap().last_board_seq, 3);
+    all_wakes.push(w4);
+
+    // Seq 5: coordinator wakes worker-3 (whose last_board_seq is still 0!).
+    // worker-3 must ONLY receive seq 5 (no unrelated sibling chatter from seq 1..4!).
+    clock.advance(100);
+    assert_eq!(swarm.member("worker-3").unwrap().last_board_seq, 0);
+    let (m5, w5) = swarm
+        .post_board(COORDINATOR_NAME, "@worker-3 please audit slice", &[], false)
+        .await
+        .unwrap();
+    assert_eq!(m5.seq, 5);
+    assert_eq!(w5.len(), 1);
+    assert_eq!(w5[0].member, "worker-3");
+    let w3_seqs_5: Vec<u64> = w5[0].unread_messages.iter().map(|m| m.seq).collect();
+    assert_eq!(
+        w3_seqs_5,
+        vec![5],
+        "non-coordinator worker must not receive unrelated sibling chatter (replay seed={seed})"
+    );
+    all_wakes.push(w5);
+
+    // Seq 6: coordinator wakes worker-1 -> worker-1 must NOT self-echo seq 1 or see seq 2..5.
+    clock.advance(100);
+    let (m6, w6) = swarm
+        .post_board(
+            COORDINATOR_NAME,
+            "@worker-1 please address feedback",
+            &[],
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(m6.seq, 6);
+    assert_eq!(w6.len(), 1);
+    assert_eq!(w6[0].member, "worker-1");
+    let w1_seqs_6: Vec<u64> = w6[0].unread_messages.iter().map(|m| m.seq).collect();
+    assert_eq!(
+        w1_seqs_6,
+        vec![6],
+        "worker-1 must not self-echo own posts or unrelated chatter (replay seed={seed})"
+    );
+    all_wakes.push(w6);
+
+    // Seq 7: worker-3 explicitly self-mentions @worker-3 alongside @coordinator.
+    // worker-3's cursor stays at 5, coordinator wakes and does NOT self-echo seq 4..6!
+    clock.advance(100);
+    let (m7, w7) = swarm
+        .post_board(
+            "worker-3",
+            "@coordinator audit complete (note for @worker-3)",
+            &[],
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(m7.seq, 7);
+    assert_eq!(w7.len(), 1);
+    assert_eq!(w7[0].member, COORDINATOR_NAME);
+    let coord_seqs_7: Vec<u64> = w7[0].unread_messages.iter().map(|m| m.seq).collect();
+    assert_eq!(
+        coord_seqs_7,
+        vec![7],
+        "coordinator must never self-echo its own posts seq 4..6 (replay seed={seed})"
+    );
+    assert_eq!(swarm.member("worker-3").unwrap().last_board_seq, 5);
+    all_wakes.push(w7);
+
+    // Seq 8: coordinator wakes worker-3 again -> even though worker-3.last_board_seq was 5,
+    // seq 7 was authored by worker-3 so `entry.from != target` MUST prevent self-echo!
+    clock.advance(100);
+    let (m8, w8) = swarm
+        .post_board(COORDINATOR_NAME, "@worker-3 thanks, wrap up", &[], false)
+        .await
+        .unwrap();
+    assert_eq!(m8.seq, 8);
+    assert_eq!(w8.len(), 1);
+    assert_eq!(w8[0].member, "worker-3");
+    let w3_seqs_8: Vec<u64> = w8[0].unread_messages.iter().map(|m| m.seq).collect();
+    assert_eq!(
+        w3_seqs_8,
+        vec![8],
+        "entry.from == target must always be excluded from unread slices (replay seed={seed})"
+    );
+    all_wakes.push(w8);
+
+    // Seq 9: @all broadcast wakes all workers with [seq 9], never self-wakes coordinator.
+    clock.advance(100);
+    let (m9, w9) = swarm
+        .post_board(COORDINATOR_NAME, "@all freeze merges now", &[], false)
+        .await
+        .unwrap();
+    assert_eq!(m9.seq, 9);
+    let broadcast_members: Vec<&str> = w9.iter().map(|w| w.member.as_str()).collect();
+    assert_eq!(broadcast_members, vec!["worker-1", "worker-2", "worker-3"]);
+    for delivery in &w9 {
+        let seqs: Vec<u64> = delivery.unread_messages.iter().map(|m| m.seq).collect();
+        assert_eq!(seqs, vec![9], "replay seed={seed}");
+    }
+    all_wakes.push(w9);
+
+    // Durable board_tail(0) must still return all 9 messages unchanged in monotonic order.
+    let full_tail = swarm.board_tail(0);
+    let full_seqs: Vec<u64> = full_tail.iter().map(|m| m.seq).collect();
+    assert_eq!(full_seqs, vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
+
+    let roster_json = fs
+        .read_to_string("/state/swarms/p21/roster.json")
+        .await
+        .unwrap();
+    let board_jsonl = fs
+        .read_to_string("/state/swarms/p21/board.jsonl")
+        .await
+        .unwrap();
+    (roster_json, board_jsonl, all_wakes)
+}
+
+#[tokio::test]
+async fn pr06_board_no_self_echo_and_filtered_worker_unread_with_pr01_determinism() {
+    let seed = 0x5EED_0013u64;
+    let run_a = run_board_filtering_scenario(seed).await;
+    let run_b = run_board_filtering_scenario(seed).await;
+
+    assert_eq!(
+        run_a.0, run_b.0,
+        "PR-01 replay seed={seed}: roster.json must be byte-identical"
+    );
+    assert_eq!(
+        run_a.1, run_b.1,
+        "PR-01 replay seed={seed}: board.jsonl must be byte-identical"
+    );
+    assert_eq!(
+        run_a.2, run_b.2,
+        "PR-01 replay seed={seed}: wake-up deliveries must be identical"
+    );
+}
+
+async fn run_post_board_preserves_sender_unread_scenario(
+    seed: u64,
+) -> (String, String, Vec<Vec<epsilon_core::WakeUpDelivery>>) {
+    let clock = Arc::new(VirtualClock::new(1_700_000_095_000));
+    let rng = Arc::new(SeededRng::new(seed));
+    let fs = Arc::new(FakeFs::new());
+    let ws = Arc::new(FakeWorkspaceBackend::new());
+    let deps = SwarmDeps {
+        clock: clock.clone(),
+        rng: rng.clone(),
+        fs: fs.clone(),
+        workspace: ws.clone(),
+    };
+
+    let mut swarm = SwarmManager::create(
+        deps.clone(),
+        CreateSwarmConfig {
+            swarm_id: Some(SwarmId::from("swarm-129")),
+            title: "pr06-sender-unread-preservation".to_owned(),
+            base_repo_path: "/work/repo".to_owned(),
+            swarm_dir: "/state/swarms/129".to_owned(),
+            coordinator_model: ModelConfig::new("gemini-2.5-pro"),
+            stall_timeout_ms: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    swarm
+        .add_worker(AddWorkerRequest {
+            requester: COORDINATOR_NAME.to_owned(),
+            name: "worker".to_owned(),
+            workspace_mode: WorkspaceMode::Worktree,
+            fork_from_member: None,
+            model: None,
+            shards: Some(3),
+            brief: "Execute assigned slice.".to_owned(),
+        })
+        .await
+        .unwrap();
+
+    let mut all_wakes = Vec::new();
+
+    // Exact #129 trace:
+    // Seq 1: worker-1 posts to @worker-2 (coordinator is not woken; cursor remains 0).
+    clock.advance(100);
+    let (m1, w1) = swarm
+        .post_board("worker-1", "@worker-2 handoff ready", &[], false)
+        .await
+        .unwrap();
+    assert_eq!(m1.seq, 1, "replay seed={seed}");
+    assert_eq!(w1.len(), 1, "replay seed={seed}");
+    assert_eq!(w1[0].member, "worker-2");
+    assert_eq!(swarm.member(COORDINATOR_NAME).unwrap().last_board_seq, 0);
+    all_wakes.push(w1);
+
+    // Seq 2: coordinator posts to @worker-3 -> MUST NOT jump coordinator.last_board_seq past seq 1!
+    clock.advance(100);
+    let (m2, w2) = swarm
+        .post_board(COORDINATOR_NAME, "@worker-3 start verification", &[], false)
+        .await
+        .unwrap();
+    assert_eq!(m2.seq, 2, "replay seed={seed}");
+    assert_eq!(w2.len(), 1, "replay seed={seed}");
+    assert_eq!(w2[0].member, "worker-3");
+    assert_eq!(
+        swarm.member(COORDINATOR_NAME).unwrap().last_board_seq,
+        0,
+        "posting must never jump sender cursor past unread messages (replay seed={seed})"
+    );
+    all_wakes.push(w2);
+
+    // Seq 3: worker-2 posts to @coordinator -> coordinator MUST receive BOTH [seq 1, seq 3]
+    // (excluding its own seq 2, never dropping seq 1).
+    clock.advance(100);
+    let (m3, w3) = swarm
+        .post_board("worker-2", "@coordinator handoff verified", &[], false)
+        .await
+        .unwrap();
+    assert_eq!(m3.seq, 3, "replay seed={seed}");
+    assert_eq!(w3.len(), 1, "replay seed={seed}");
+    assert_eq!(w3[0].member, COORDINATOR_NAME);
+    let coord_seqs_3: Vec<u64> = w3[0].unread_messages.iter().map(|m| m.seq).collect();
+    assert_eq!(
+        coord_seqs_3,
+        vec![1, 3],
+        "PR-06 regression #129: coordinator must receive [1, 3] without dropping seq 1 or self-echoing seq 2 (replay seed={seed})"
+    );
+    assert_eq!(swarm.member(COORDINATOR_NAME).unwrap().last_board_seq, 3);
+    all_wakes.push(w3);
+
+    // Also verify unmentioned status update + reload durability:
+    // Seq 4: worker-1 posts unmentioned status update (coordinator is not woken).
+    clock.advance(100);
+    let (m4, w4) = swarm
+        .post_board("worker-1", "Background benchmark finished.", &[], false)
+        .await
+        .unwrap();
+    assert_eq!(m4.seq, 4, "replay seed={seed}");
+    assert!(w4.is_empty());
+    all_wakes.push(w4);
+
+    // Seq 5: coordinator posts to @worker-1 (must keep coordinator.last_board_seq at 3).
+    clock.advance(100);
+    let (m5, w5) = swarm
+        .post_board(COORDINATOR_NAME, "@worker-1 proceed to cleanup", &[], false)
+        .await
+        .unwrap();
+    assert_eq!(m5.seq, 5, "replay seed={seed}");
+    assert_eq!(swarm.member(COORDINATOR_NAME).unwrap().last_board_seq, 3);
+    all_wakes.push(w5);
+
+    // Reload swarm from durable files and wake coordinator at seq 6 -> must receive [4, 6].
+    let mut reloaded = SwarmManager::load(deps, "/state/swarms/129").await.unwrap();
+    assert_eq!(reloaded.member(COORDINATOR_NAME).unwrap().last_board_seq, 3);
+    clock.advance(100);
+    let (m6, w6) = reloaded
+        .post_board("worker-3", "@coordinator checks green", &[], false)
+        .await
+        .unwrap();
+    assert_eq!(m6.seq, 6, "replay seed={seed}");
+    assert_eq!(w6.len(), 1, "replay seed={seed}");
+    assert_eq!(w6[0].member, COORDINATOR_NAME);
+    let coord_seqs_6: Vec<u64> = w6[0].unread_messages.iter().map(|m| m.seq).collect();
+    assert_eq!(
+        coord_seqs_6,
+        vec![4, 6],
+        "PR-06 reload regression #129: coordinator must receive [4, 6] across restart (replay seed={seed})"
+    );
+    assert_eq!(reloaded.member(COORDINATOR_NAME).unwrap().last_board_seq, 6);
+    all_wakes.push(w6);
+
+    let roster_json = fs
+        .read_to_string("/state/swarms/129/roster.json")
+        .await
+        .unwrap();
+    let board_jsonl = fs
+        .read_to_string("/state/swarms/129/board.jsonl")
+        .await
+        .unwrap();
+    (roster_json, board_jsonl, all_wakes)
+}
+
+#[tokio::test]
+async fn pr06_post_board_does_not_drop_sender_unread_messages_with_pr01_determinism() {
+    let seed = 0x5EED_0129u64;
+    let run_a = run_post_board_preserves_sender_unread_scenario(seed).await;
+    let run_b = run_post_board_preserves_sender_unread_scenario(seed).await;
+
+    assert_eq!(
+        run_a.0, run_b.0,
+        "PR-01 replay seed={seed}: roster.json must be byte-identical"
+    );
+    assert_eq!(
+        run_a.1, run_b.1,
+        "PR-01 replay seed={seed}: board.jsonl must be byte-identical"
+    );
+    assert_eq!(
+        run_a.2, run_b.2,
+        "PR-01 replay seed={seed}: wake-up deliveries must be identical"
     );
 }
