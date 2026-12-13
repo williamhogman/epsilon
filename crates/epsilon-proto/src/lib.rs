@@ -5,6 +5,7 @@
 
 pub mod bus;
 pub mod compute;
+pub mod dispatch;
 pub mod event;
 pub mod mcp;
 pub mod mesh;
@@ -24,6 +25,12 @@ pub use bus::{
     SyncOpKind, TransportLayer,
 };
 pub use compute::{BootstrapCommandPlan, ComputeBudget, VmHandle, VmSpec, VmState};
+pub use dispatch::{
+    ApprovalDecisionKind, ApprovalRecord, ApprovalStatus, DEFAULT_MAX_CONCURRENT_REMOTE_WORKERS,
+    DEFAULT_MAX_DISPATCH_TTL_MS, DispatchAck, DispatchAckStatus, DispatchWireFrame,
+    InboundPolicyConfig, InboundPolicyMode, MAX_DISPATCH_ID_LEN, ProjectInboundPolicy,
+    RemoteDispatchOp, RemoteDispatchRequest,
+};
 pub use event::{DaemonEvent, StreamChannel};
 pub use mcp::{McpCallResult, McpServerHealth, McpServerInfo, McpToolInfo, McpTransportKind};
 pub use mesh::{

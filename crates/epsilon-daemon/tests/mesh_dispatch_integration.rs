@@ -1,0 +1,1051 @@
+//! Hermetic offline loopback integration tests for Wave 5 Slice 5c:
+//! - Live two-daemon + three-daemon Personal Mesh E2E over `IrohBusTransport` (`ALPN_DISPATCH`)
+//! - `dev-server` -> `laptop` (`OwnerDevice`) remote `swarm.add --node laptop` -> `inbox.list`
+//!   (`PendingApproval`) -> duplicate `dispatch_id` idempotency (no duplicate inbox row) ->
+//!   `inbox.approve` -> isolated worktree worker spawned on `laptop` -> duplicate `dispatch_id`
+//!   across daemon restart returns cached `Admitted` without spawning a second worker
+//! - Remote `PR-09` dirty-worktree guard: `swarm.kill` on dirty worktree returns
+//!   `DirtyWorktreeBlocked` preserving uncommitted changes; `force: true` succeeds
+//! - Local-only `0600` `policy.set` per-project `auto` admits subsequent `dev-server` dispatch
+//!   (routed via `--node-selector`) without prompting
+//! - `policy.set` refuses `default_ephemeral_vm = auto`, `default_unknown != off`, and
+//!   `per_peer[ephemeral_vm] = auto` on `OwnerDevice`
+//! - `EphemeralVm` pivot attempt over live `ALPN_DISPATCH` denied fail-closed even when project
+//!   policy is `auto` (`[D68]`, `[D70]`, `PR-08`, `PR-09`, ADR 0019).
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use async_trait::async_trait;
+use epsilon_bus::Ed25519KeyPair;
+use epsilon_core::{
+    BusTransport, Clock, CoreResult, ModelClient, ModelEventStream, ModelRequest, ModelStreamEvent,
+    sign_dispatch_request,
+};
+use epsilon_daemon::{DaemonConfig, DaemonServer, RpcClient, RpcClientError, error_codes};
+use epsilon_proto::{
+    ALPN_DISPATCH, DispatchAck, DispatchAckStatus, DispatchWireFrame, MemberState,
+    NodeCapabilities, PeerId, ProjectSlug, RemoteDispatchOp, RemoteDispatchRequest, SignedNodeCert,
+    StreamScope, SwarmId, TokenUsage, WorkspaceMode,
+};
+use futures::stream;
+use serde_json::json;
+use tempfile::TempDir;
+
+#[derive(Debug)]
+struct ManualClock {
+    now_ms: AtomicU64,
+}
+
+impl ManualClock {
+    fn new(initial_ms: u64) -> Self {
+        Self {
+            now_ms: AtomicU64::new(initial_ms),
+        }
+    }
+}
+
+impl Clock for ManualClock {
+    fn now_ms(&self) -> u64 {
+        self.now_ms.load(Ordering::SeqCst)
+    }
+}
+
+struct StubModelClient {
+    reply: String,
+}
+
+#[async_trait]
+impl ModelClient for StubModelClient {
+    async fn stream_turn(&self, _req: ModelRequest) -> CoreResult<ModelEventStream> {
+        let events = vec![
+            Ok(ModelStreamEvent::TextDelta {
+                text: self.reply.clone(),
+                thought_signature: None,
+            }),
+            Ok(ModelStreamEvent::Done {
+                usage: Some(TokenUsage {
+                    prompt_tokens: 12,
+                    cached_tokens: 0,
+                    thought_tokens: 0,
+                    output_tokens: 6,
+                    total_tokens: 18,
+                }),
+                finish_reason: Some("STOP".to_owned()),
+            }),
+        ];
+        Ok(Box::pin(stream::iter(events)))
+    }
+}
+
+struct TestNode {
+    _tmp: TempDir,
+    home_dir: PathBuf,
+    repo_dir: PathBuf,
+    socket_path: PathBuf,
+    model: Arc<dyn ModelClient>,
+    running: Option<epsilon_daemon::RunningDaemon>,
+}
+
+impl TestNode {
+    async fn start(clock: Arc<ManualClock>, model_reply: &str) -> Self {
+        let tmp = TempDir::new().expect("tempdir");
+        let home_dir = tmp.path().join("home");
+        let repo_dir = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "test@epsilon.local"],
+            vec!["config", "user.name", "Epsilon Test"],
+        ] {
+            let status = std::process::Command::new("git")
+                .args(&args)
+                .current_dir(&repo_dir)
+                .status()
+                .expect("git setup");
+            assert!(status.success(), "git {args:?} must succeed");
+        }
+        std::fs::write(repo_dir.join("README.md"), "# epsilon\n").expect("write readme");
+        for args in [
+            vec!["add", "README.md"],
+            vec!["commit", "-q", "-m", "initial commit"],
+        ] {
+            let status = std::process::Command::new("git")
+                .args(&args)
+                .current_dir(&repo_dir)
+                .status()
+                .expect("git commit");
+            assert!(status.success(), "git {args:?} must succeed");
+        }
+
+        let socket_path = home_dir.join("daemon.sock");
+        let model: Arc<dyn ModelClient> = Arc::new(StubModelClient {
+            reply: model_reply.to_owned(),
+        });
+        let cfg = DaemonConfig::for_home_dir(&home_dir)
+            .with_clock(clock)
+            .with_model(Arc::clone(&model));
+        let server = DaemonServer::bind(cfg).await.expect("bind daemon");
+        let running = server.spawn();
+        Self {
+            _tmp: tmp,
+            home_dir,
+            repo_dir,
+            socket_path,
+            model,
+            running: Some(running),
+        }
+    }
+
+    async fn restart(&mut self, clock: Arc<ManualClock>) {
+        if let Some(running) = self.running.take() {
+            running.shutdown().await.expect("shutdown before restart");
+        }
+        let cfg = DaemonConfig::for_home_dir(&self.home_dir)
+            .with_clock(clock)
+            .with_model(Arc::clone(&self.model));
+        let server = DaemonServer::bind(cfg).await.expect("rebind daemon");
+        self.running = Some(server.spawn());
+    }
+
+    async fn client(&self) -> RpcClient {
+        RpcClient::connect_unix(&self.socket_path)
+            .await
+            .expect("connect rpc client")
+    }
+
+    fn state(&self) -> Arc<epsilon_daemon::DaemonState> {
+        self.running.as_ref().expect("running").state()
+    }
+
+    async fn shutdown(mut self) {
+        if let Some(running) = self.running.take() {
+            running.shutdown().await.expect("shutdown daemon");
+        }
+    }
+}
+
+/// Event-driven helper: wait for one `ALPN_DISPATCH` frame on `node`'s live `IrohBusTransport`
+/// and handle it through `DaemonState::handle_dispatch_frame` (zero sleeps!).
+async fn recv_and_handle_one_dispatch(node: &TestNode) -> DispatchAck {
+    let transport = node
+        .state()
+        .iroh_transport()
+        .await
+        .expect("node live transport");
+    let (from_peer, alpn, payload) = transport
+        .recv_frame()
+        .await
+        .expect("recv frame")
+        .expect("frame present");
+    assert_eq!(alpn, ALPN_DISPATCH);
+    node.state()
+        .handle_dispatch_frame(&from_peer, &payload)
+        .await
+        .expect("handle dispatch frame")
+        .expect("request produces signed ack")
+}
+
+#[tokio::test]
+async fn live_two_daemon_dispatch_approval_dedup_pr09_policy_and_ephemeral_pivot_e2e() {
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let mut laptop = TestNode::start(Arc::clone(&clock), "laptop worker done").await;
+    let dev = TestNode::start(Arc::clone(&clock), "dev coordinator done").await;
+    let vm = TestNode::start(Arc::clone(&clock), "vm worker done").await;
+
+    let rpc_laptop = laptop.client().await;
+    let rpc_dev = dev.client().await;
+    let rpc_vm = vm.client().await;
+
+    // 1. Pair `laptop` (OwnerDevice) + `dev-server` (DevServer, can_enroll_ephemeral=true)
+    //    + delegated `ephemeral-vm` (EphemeralVm scoped to ["epsilon"]) over live loopback QUIC.
+    let init_laptop = rpc_laptop
+        .call(
+            "mesh.init",
+            json!({
+                "label": "laptop",
+                "capabilities": NodeCapabilities {
+                    os: "linux".to_owned(),
+                    arch: "x86_64".to_owned(),
+                    tags: vec!["laptop-gui".to_owned()],
+                    has_gui: true,
+                    has_gpu: false,
+                    can_enroll_ephemeral: false,
+                }
+            }),
+        )
+        .await
+        .expect("mesh.init laptop");
+    let peer_laptop = PeerId::from(init_laptop["peer_id"].as_str().unwrap());
+    let addrs_laptop: Vec<String> =
+        serde_json::from_value(init_laptop["bound_addrs"].clone()).unwrap();
+    assert!(!addrs_laptop.is_empty());
+
+    let peer_dev = PeerId::from(
+        rpc_dev.call("bus.id", json!({})).await.expect("bus.id dev")["peer_id"]
+            .as_str()
+            .unwrap(),
+    );
+    let peer_vm = PeerId::from(
+        rpc_vm.call("bus.id", json!({})).await.expect("bus.id vm")["peer_id"]
+            .as_str()
+            .unwrap(),
+    );
+
+    let inv_dev = rpc_laptop
+        .call(
+            "mesh.invite",
+            json!({
+                "peer_id": peer_dev,
+                "label": "dev-server",
+                "trust_tier": "dev_server",
+                "can_enroll_ephemeral": true,
+                "ttl_ms": 3_600_000,
+            }),
+        )
+        .await
+        .expect("invite dev");
+    let joined_dev = rpc_dev
+        .call("mesh.join", json!({ "token": inv_dev["token"] }))
+        .await
+        .expect("join dev");
+    let addrs_dev: Vec<String> = serde_json::from_value(joined_dev["bound_addrs"].clone()).unwrap();
+    let cert_dev: SignedNodeCert =
+        serde_json::from_value(inv_dev["token"]["issued_cert"].clone()).unwrap();
+    rpc_laptop
+        .call(
+            "mesh.pair",
+            json!({
+                "cert": cert_dev,
+                "direct_addrs": addrs_dev,
+            }),
+        )
+        .await
+        .expect("pair dev on laptop");
+    // Ensure dev has laptop's capabilities + direct_addrs registered in dev's PeerStore.
+    let laptop_cert: SignedNodeCert =
+        serde_json::from_value(init_laptop["node_cert"].clone()).expect("laptop cert");
+    rpc_dev
+        .call(
+            "mesh.pair",
+            json!({
+                "cert": laptop_cert,
+                "direct_addrs": addrs_laptop,
+                "capabilities": NodeCapabilities {
+                    os: "linux".to_owned(),
+                    arch: "x86_64".to_owned(),
+                    tags: vec!["laptop-gui".to_owned()],
+                    has_gui: true,
+                    has_gpu: false,
+                    can_enroll_ephemeral: false,
+                }
+            }),
+        )
+        .await
+        .expect("pair laptop caps on dev");
+
+    // Delegate-enroll `ephemeral-vm` from `dev-server` scoped strictly to project "epsilon".
+    let inv_vm = rpc_dev
+        .call(
+            "mesh.invite",
+            json!({
+                "peer_id": peer_vm,
+                "label": "ephemeral-vm",
+                "trust_tier": "ephemeral_vm",
+                "allowed_projects": ["epsilon"],
+                "ttl_ms": 600_000,
+            }),
+        )
+        .await
+        .expect("delegated invite vm");
+    let joined_vm = rpc_vm
+        .call("mesh.join", json!({ "token": inv_vm["token"] }))
+        .await
+        .expect("join vm");
+    let addrs_vm: Vec<String> = serde_json::from_value(joined_vm["bound_addrs"].clone()).unwrap();
+    let cert_vm: SignedNodeCert =
+        serde_json::from_value(inv_vm["token"]["issued_cert"].clone()).unwrap();
+    rpc_laptop
+        .call(
+            "mesh.pair",
+            json!({
+                "cert": cert_vm,
+                "direct_addrs": addrs_vm,
+            }),
+        )
+        .await
+        .expect("pair vm on laptop");
+    rpc_vm
+        .call(
+            "mesh.pair",
+            json!({
+                "cert": laptop_cert,
+                "direct_addrs": addrs_laptop,
+            }),
+        )
+        .await
+        .expect("pair laptop on vm");
+
+    // Register project "epsilon" on BOTH laptop and dev-server, and create swarm on dev-server.
+    rpc_laptop
+        .call(
+            "project.create",
+            json!({
+                "slug": "epsilon",
+                "title": "Epsilon",
+                "repo_path": laptop.repo_dir.to_string_lossy(),
+            }),
+        )
+        .await
+        .expect("project.create laptop");
+    rpc_dev
+        .call(
+            "project.create",
+            json!({
+                "slug": "epsilon",
+                "title": "Epsilon",
+                "repo_path": dev.repo_dir.to_string_lossy(),
+            }),
+        )
+        .await
+        .expect("project.create dev");
+
+    rpc_dev
+        .call(
+            "swarm.create",
+            json!({
+                "swarm_id": "sw-mesh-5c",
+                "title": "Mesh Dispatch E2E",
+                "base_repo_path": dev.repo_dir.to_string_lossy(),
+                "project": "epsilon",
+            }),
+        )
+        .await
+        .expect("swarm.create dev");
+
+    // Reject remote swarm.add with workspace_mode="inherit" fail-closed!
+    let inherit_err = rpc_dev
+        .call(
+            "swarm.add",
+            json!({
+                "swarm_id": "sw-mesh-5c",
+                "name": "bad-inherit",
+                "workspace_mode": "inherit",
+                "node": "laptop",
+                "brief": "should fail",
+            }),
+        )
+        .await
+        .expect_err("inherit must fail closed on remote dispatch");
+    assert!(matches!(inherit_err, RpcClientError::Rpc { .. }));
+
+    // 2. `dev-server` dispatches `swarm.add --node laptop` -> lands in `laptop` inbox as `PendingApproval`!
+    let (add_res, first_ack) = tokio::join!(
+        rpc_dev.call(
+            "swarm.add",
+            json!({
+                "swarm_id": "sw-mesh-5c",
+                "name": "laptop-worker-1",
+                "workspace_mode": "worktree",
+                "node": "laptop",
+                "brief": "Inspect local workspace",
+                "await_ack_ms": 5_000,
+            }),
+        ),
+        recv_and_handle_one_dispatch(&laptop),
+    );
+    let add_val = add_res.expect("remote swarm.add");
+    let dispatch_id = add_val["dispatch_id"].as_str().unwrap().to_owned();
+    assert_eq!(add_val["target_peer"], json!(peer_laptop));
+    assert_eq!(add_val["members"][0]["host_peer"], json!(peer_laptop));
+    let approval_id = match &first_ack.status {
+        DispatchAckStatus::PendingApproval { approval_id, .. } => approval_id.clone(),
+        other => panic!("expected PendingApproval, got {other:?}"),
+    };
+    assert_eq!(
+        add_val["ack"]["status"]["status"],
+        json!("pending_approval")
+    );
+    assert_eq!(add_val["ack"]["status"]["approval_id"], json!(approval_id));
+
+    // Verify `laptop` inbox.list shows exactly 1 pending approval and file mode is 0600 on Unix.
+    let inbox_val = rpc_laptop
+        .call("inbox.list", json!({ "pending_only": true }))
+        .await
+        .expect("inbox.list");
+    assert_eq!(inbox_val["pending_count"], json!(1));
+    assert_eq!(inbox_val["approvals"][0]["approval_id"], json!(approval_id));
+    let original_req: RemoteDispatchRequest =
+        serde_json::from_value(inbox_val["approvals"][0]["request"].clone()).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(laptop.home_dir.join("mesh/approvals.jsonl"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "approvals.jsonl must be 0600");
+    }
+
+    // 3. Re-delivering the EXACT same `dispatch_id` while pending MUST NOT create a duplicate inbox row!
+    let dev_transport = dev.state().iroh_transport().await.expect("dev transport");
+    let dup_wire = serde_json::to_vec(&DispatchWireFrame::Request(original_req.clone())).unwrap();
+    dev_transport
+        .send_scoped_frame(
+            &peer_laptop,
+            ALPN_DISPATCH,
+            StreamScope::MeshControl,
+            &dup_wire,
+        )
+        .await
+        .expect("send duplicate pending request");
+    let dup_pending_ack = recv_and_handle_one_dispatch(&laptop).await;
+    assert_eq!(
+        dup_pending_ack.status, first_ack.status,
+        "duplicate pending dispatch must return identical approval_id"
+    );
+    let inbox_after_dup = rpc_laptop
+        .call("inbox.list", json!({ "pending_only": true }))
+        .await
+        .expect("inbox.list after dup");
+    assert_eq!(inbox_after_dup["approvals"].as_array().unwrap().len(), 1);
+
+    // 4. `laptop` approves via `inbox.approve` -> spawns isolated worktree worker on `laptop`!
+    let approve_val = rpc_laptop
+        .call(
+            "inbox.approve",
+            json!({
+                "approval_id": approval_id,
+                "mode": "once",
+            }),
+        )
+        .await
+        .expect("inbox.approve");
+    assert_eq!(approve_val["approval"]["status"], json!("approved_once"));
+    assert_eq!(approve_val["ack"]["status"]["status"], json!("admitted"));
+    let admitted_ack: DispatchAck = serde_json::from_value(approve_val["ack"].clone()).unwrap();
+    let admitted_session_id = approve_val["ack"]["status"]["session_id"]
+        .as_str()
+        .expect("admitted session_id")
+        .to_owned();
+
+    // Verify isolated worktree exists on laptop and is NOT the base repo path!
+    let laptop_status = rpc_laptop
+        .call("swarm.status", json!({ "swarm_id": "sw-mesh-5c" }))
+        .await
+        .expect("laptop swarm.status");
+    let laptop_worker = &laptop_status["roster"]["members"]["laptop-worker-1"];
+    assert_eq!(laptop_worker["workspace_mode"], json!("worktree"));
+    assert!(laptop_worker.get("host_peer").is_none());
+    let worker_ws_path = PathBuf::from(laptop_worker["workspace_path"].as_str().unwrap());
+    assert_ne!(worker_ws_path, laptop.repo_dir);
+    assert!(worker_ws_path.is_dir(), "isolated git worktree must exist");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(laptop.home_dir.join("mesh/dispatch_dedup.jsonl"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "dispatch_dedup.jsonl must be 0600");
+    }
+
+    // Drain async ack on `dev-server` so remote proxy reconciles its `session_id` & `Working` state.
+    let dev_ack_wait = dev
+        .state()
+        .wait_for_dispatch_ack(&dispatch_id, 5_000)
+        .await
+        .expect("dev wait ack");
+    assert_eq!(dev_ack_wait, Some(admitted_ack.clone()));
+    let dev_status = rpc_dev
+        .call("swarm.status", json!({ "swarm_id": "sw-mesh-5c" }))
+        .await
+        .expect("dev swarm.status");
+    assert_eq!(
+        dev_status["roster"]["members"]["laptop-worker-1"]["session_id"],
+        json!(admitted_session_id)
+    );
+
+    // 5. Restart `laptop` daemon and re-deliver duplicate `dispatch_id` -> MUST return exact cached
+    //    `Admitted` ack WITHOUT spawning a second worker!
+    laptop.restart(Arc::clone(&clock)).await;
+    let rpc_laptop = laptop.client().await;
+    // Update dev's PeerStore with laptop's new bound socket after restart.
+    let laptop_status_mesh = rpc_laptop
+        .call("mesh.status", json!({}))
+        .await
+        .expect("laptop mesh.status after restart");
+    let new_laptop_addrs: Vec<String> =
+        serde_json::from_value(laptop_status_mesh["bound_addrs"].clone()).unwrap();
+    rpc_dev
+        .call(
+            "mesh.pair",
+            json!({
+                "cert": laptop_cert,
+                "direct_addrs": new_laptop_addrs,
+                "capabilities": NodeCapabilities {
+                    os: "linux".to_owned(),
+                    arch: "x86_64".to_owned(),
+                    tags: vec!["laptop-gui".to_owned()],
+                    has_gui: true,
+                    has_gpu: false,
+                    can_enroll_ephemeral: false,
+                }
+            }),
+        )
+        .await
+        .expect("re-pair laptop addrs on dev");
+    rpc_vm
+        .call(
+            "mesh.pair",
+            json!({
+                "cert": laptop_cert,
+                "direct_addrs": new_laptop_addrs,
+            }),
+        )
+        .await
+        .expect("re-pair laptop addrs on vm");
+
+    dev_transport
+        .send_scoped_frame(
+            &peer_laptop,
+            ALPN_DISPATCH,
+            StreamScope::MeshControl,
+            &dup_wire,
+        )
+        .await
+        .expect("send duplicate after restart");
+    let replayed_ack = recv_and_handle_one_dispatch(&laptop).await;
+    assert_eq!(replayed_ack, admitted_ack);
+    let laptop_roster_after_dup = rpc_laptop
+        .call("swarm.status", json!({ "swarm_id": "sw-mesh-5c" }))
+        .await
+        .expect("laptop status after dup");
+    assert_eq!(
+        laptop_roster_after_dup["roster"]["members"]
+            .as_object()
+            .unwrap()
+            .len(),
+        2,
+        "must only have coordinator + laptop-worker-1 (no duplicate worker)"
+    );
+
+    // 6. PR-09 remote dirty-worktree guard: write uncommitted file in `laptop-worker-1`'s worktree!
+    let dirty_file = worker_ws_path.join("uncommitted-precious.txt");
+    std::fs::write(&dirty_file, "do not lose me\n").expect("write dirty file");
+
+    // Because step 4 used `mode: "once"`, the first remote kill prompts (`PendingApproval`).
+    let (pending_kill_res, pending_kill_ack) = tokio::join!(
+        rpc_dev.call(
+            "swarm.kill",
+            json!({
+                "swarm_id": "sw-mesh-5c",
+                "member": "laptop-worker-1",
+                "force": false,
+                "await_ack_ms": 5_000,
+            }),
+        ),
+        recv_and_handle_one_dispatch(&laptop),
+    );
+    let kill_approval_id = match &pending_kill_ack.status {
+        DispatchAckStatus::PendingApproval { approval_id, .. } => approval_id.clone(),
+        other => panic!("expected PendingApproval for kill after ApproveOnce, got {other:?}"),
+    };
+    let pending_kill_val = pending_kill_res.expect("pending kill returns pending ack");
+    assert_eq!(pending_kill_val["pending"], json!(true));
+    assert_ne!(pending_kill_val["member"]["state"], json!("killed"));
+
+    // Approving with `mode: "swarm"` executes the kill -> blocked by PR-09 `DirtyWorktreeBlocked`!
+    let approve_kill_val = rpc_laptop
+        .call(
+            "inbox.approve",
+            json!({
+                "approval_id": kill_approval_id,
+                "mode": "swarm",
+            }),
+        )
+        .await
+        .expect("approve kill for swarm");
+    assert_eq!(
+        approve_kill_val["ack"]["status"]["status"],
+        json!("dirty_worktree_blocked")
+    );
+    assert!(
+        dirty_file.exists(),
+        "PR-09: dirty file preserved on inbox.approve"
+    );
+    // Drain the async DirtyWorktreeBlocked ack on dev.
+    let _ = dev.state().poll_inbound_dispatch_frames().await;
+
+    // Now that `ApproveForSwarm` is active, a direct `swarm.kill` (force=false) is admitted
+    // immediately over ALPN_DISPATCH and surfaces `DIRTY_WORKSPACE` (`DirtyWorktreeBlocked`)!
+    let (kill_res, kill_ack) = tokio::join!(
+        rpc_dev.call(
+            "swarm.kill",
+            json!({
+                "swarm_id": "sw-mesh-5c",
+                "member": "laptop-worker-1",
+                "force": false,
+                "await_ack_ms": 5_000,
+            }),
+        ),
+        recv_and_handle_one_dispatch(&laptop),
+    );
+    assert!(
+        matches!(
+            kill_ack.status,
+            DispatchAckStatus::DirtyWorktreeBlocked { .. }
+        ),
+        "expected DirtyWorktreeBlocked, got {:?}",
+        kill_ack.status
+    );
+    match kill_res {
+        Err(RpcClientError::Rpc { code, data, .. }) => {
+            assert_eq!(code, error_codes::DIRTY_WORKSPACE);
+            assert_eq!(
+                data.as_ref().unwrap()["ack"]["status"]["status"],
+                json!("dirty_worktree_blocked")
+            );
+        }
+        other => panic!("expected DIRTY_WORKSPACE error, got {other:?}"),
+    }
+    assert!(
+        dirty_file.exists(),
+        "PR-09: uncommitted file MUST stay intact when force=false"
+    );
+    let dev_status_still_alive = rpc_dev
+        .call("swarm.status", json!({ "swarm_id": "sw-mesh-5c" }))
+        .await
+        .expect("dev status");
+    assert_ne!(
+        dev_status_still_alive["roster"]["members"]["laptop-worker-1"]["state"],
+        json!(MemberState::Killed)
+    );
+
+    // Force kill (`force: true`) succeeds and marks proxy member `Killed` on dev!
+    let (force_kill_res, force_kill_ack) = tokio::join!(
+        rpc_dev.call(
+            "swarm.kill",
+            json!({
+                "swarm_id": "sw-mesh-5c",
+                "member": "laptop-worker-1",
+                "force": true,
+                "await_ack_ms": 5_000,
+            }),
+        ),
+        recv_and_handle_one_dispatch(&laptop),
+    );
+    assert!(matches!(
+        force_kill_ack.status,
+        DispatchAckStatus::Killed { .. }
+    ));
+    let force_kill_val = force_kill_res.expect("force kill succeeds");
+    assert_eq!(force_kill_val["member"]["state"], json!("killed"));
+
+    // 7. `policy.set` per-project `auto` on `laptop` admits subsequent `dev-server` dispatch
+    //    (using `--node-selector laptop-gui`) WITHOUT prompting!
+    let pol_val = rpc_laptop
+        .call(
+            "policy.set",
+            json!({
+                "project": {
+                    "slug": "epsilon",
+                    "mode": "auto",
+                }
+            }),
+        )
+        .await
+        .expect("policy.set per-project auto");
+    assert_eq!(
+        pol_val["policy"]["per_project"]["epsilon"]["mode"],
+        json!("auto")
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(laptop.home_dir.join("inbound-policy.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "inbound-policy.json must be 0600");
+    }
+
+    let (auto_add_res, auto_ack) = tokio::join!(
+        rpc_dev.call(
+            "swarm.add",
+            json!({
+                "swarm_id": "sw-mesh-5c",
+                "name": "laptop-worker-2",
+                "workspace_mode": "worktree",
+                "node_selector": "laptop-gui",
+                "brief": "Auto admitted task",
+                "await_ack_ms": 5_000,
+            }),
+        ),
+        recv_and_handle_one_dispatch(&laptop),
+    );
+    assert!(matches!(
+        auto_ack.status,
+        DispatchAckStatus::Admitted { .. }
+    ));
+    let auto_add_val = auto_add_res.expect("auto-admitted remote swarm.add");
+    assert_eq!(auto_add_val["ack"]["status"]["status"], json!("admitted"));
+    let inbox_still_empty = rpc_laptop
+        .call("inbox.list", json!({ "pending_only": true }))
+        .await
+        .expect("inbox.list empty");
+    assert_eq!(inbox_still_empty["pending_count"], json!(0));
+
+    // 8. `policy.set` refuses `default_ephemeral_vm = auto`, `default_unknown = ask`, and
+    //    `per_peer[ephemeral_vm] = auto` on OwnerDevice fail-closed!
+    assert!(
+        rpc_laptop
+            .call("policy.set", json!({ "default_ephemeral_vm": "auto" }))
+            .await
+            .is_err()
+    );
+    assert!(
+        rpc_laptop
+            .call("policy.set", json!({ "default_unknown": "ask" }))
+            .await
+            .is_err()
+    );
+    assert!(
+        rpc_laptop
+            .call(
+                "policy.set",
+                json!({ "peer": { "peer_id": peer_vm, "mode": "auto" } })
+            )
+            .await
+            .is_err()
+    );
+
+    // 9. `EphemeralVm` pivot attempt over live `ALPN_DISPATCH` against `laptop` (even while
+    //    `per_project["epsilon"] == auto`!) MUST be Denied fail-closed!
+    let vm_key = Ed25519KeyPair::load_from_file(&vm.home_dir.join("bus.key")).expect("vm bus key");
+    let vm_req = sign_dispatch_request(
+        RemoteDispatchRequest {
+            dispatch_id: "disp-vm-pivot-1".to_owned(),
+            requester_peer: peer_vm.clone(),
+            target_peer: peer_laptop.clone(),
+            swarm_id: SwarmId::from("sw-mesh-5c"),
+            project: ProjectSlug::from("epsilon"),
+            op: RemoteDispatchOp::SpawnMember {
+                swarm_id: SwarmId::from("sw-mesh-5c"),
+                project: ProjectSlug::from("epsilon"),
+                member_name: "vm-pivot-worker".to_owned(),
+                brief: "pivot attempt".to_owned(),
+                model: None,
+                workspace_mode: WorkspaceMode::Worktree,
+                git_bundle_b64: None,
+                git_ref: None,
+            },
+            issued_at_ms: clock.now_ms(),
+            expires_at_ms: clock.now_ms() + 60_000,
+            payload_sha256_hex: String::new(),
+            signature_hex: String::new(),
+        },
+        &vm_key,
+    )
+    .expect("sign vm pivot request");
+    let vm_transport = vm.state().iroh_transport().await.expect("vm transport");
+    let vm_wire = serde_json::to_vec(&DispatchWireFrame::Request(vm_req)).unwrap();
+    vm_transport
+        .send_scoped_frame(
+            &peer_laptop,
+            ALPN_DISPATCH,
+            StreamScope::MeshControl,
+            &vm_wire,
+        )
+        .await
+        .expect("send vm pivot frame");
+    let vm_ack = recv_and_handle_one_dispatch(&laptop).await;
+    assert!(
+        matches!(vm_ack.status, DispatchAckStatus::Denied { .. }),
+        "EphemeralVm pivot MUST be Denied on OwnerDevice, got {:?}",
+        vm_ack.status
+    );
+
+    vm.shutdown().await;
+    dev.shutdown().await;
+    laptop.shutdown().await;
+}
+
+#[tokio::test]
+async fn live_dispatch_poll_inbox_deny_and_git_bundle_sync_e2e() {
+    let clock = Arc::new(ManualClock::new(1_700_000_500_000));
+    let laptop = TestNode::start(Arc::clone(&clock), "laptop done").await;
+    let dev = TestNode::start(Arc::clone(&clock), "dev done").await;
+
+    let rpc_laptop = laptop.client().await;
+    let rpc_dev = dev.client().await;
+
+    // Pair laptop (OwnerDevice) and dev (DevServer).
+    let init_laptop = rpc_laptop
+        .call("mesh.init", json!({ "label": "laptop" }))
+        .await
+        .expect("mesh.init laptop");
+    let peer_laptop = PeerId::from(init_laptop["peer_id"].as_str().unwrap());
+    let addrs_laptop: Vec<String> =
+        serde_json::from_value(init_laptop["bound_addrs"].clone()).unwrap();
+    let laptop_cert: SignedNodeCert =
+        serde_json::from_value(init_laptop["node_cert"].clone()).unwrap();
+    let peer_dev = PeerId::from(
+        rpc_dev.call("bus.id", json!({})).await.expect("bus.id dev")["peer_id"]
+            .as_str()
+            .unwrap(),
+    );
+
+    let inv_dev = rpc_laptop
+        .call(
+            "mesh.invite",
+            json!({
+                "peer_id": peer_dev,
+                "label": "dev-server",
+                "trust_tier": "dev_server",
+                "ttl_ms": 3_600_000,
+            }),
+        )
+        .await
+        .expect("invite dev");
+    let joined_dev = rpc_dev
+        .call("mesh.join", json!({ "token": inv_dev["token"] }))
+        .await
+        .expect("join dev");
+    let addrs_dev: Vec<String> = serde_json::from_value(joined_dev["bound_addrs"].clone()).unwrap();
+    let cert_dev: SignedNodeCert =
+        serde_json::from_value(inv_dev["token"]["issued_cert"].clone()).unwrap();
+    rpc_laptop
+        .call(
+            "mesh.pair",
+            json!({ "cert": cert_dev, "direct_addrs": addrs_dev }),
+        )
+        .await
+        .expect("pair dev on laptop");
+    rpc_dev
+        .call(
+            "mesh.pair",
+            json!({ "cert": laptop_cert, "direct_addrs": addrs_laptop }),
+        )
+        .await
+        .expect("pair laptop on dev");
+
+    // Verify default `policy.get` returns fail-closed defaults (`unknown=off`, `dev_server=ask`, `ephemeral_vm=off`).
+    let pol = rpc_laptop
+        .call("policy.get", json!({}))
+        .await
+        .expect("policy.get");
+    assert_eq!(pol["policy"]["default_unknown"], json!("off"));
+    assert_eq!(pol["policy"]["default_dev_server"], json!("ask"));
+    assert_eq!(pol["policy"]["default_ephemeral_vm"], json!("off"));
+
+    // Register project "epsilon" on both nodes.
+    rpc_laptop
+        .call(
+            "project.create",
+            json!({
+                "slug": "epsilon",
+                "title": "Epsilon",
+                "repo_path": laptop.repo_dir.to_string_lossy(),
+            }),
+        )
+        .await
+        .expect("project.create laptop");
+    rpc_dev
+        .call(
+            "project.create",
+            json!({
+                "slug": "epsilon",
+                "title": "Epsilon",
+                "repo_path": dev.repo_dir.to_string_lossy(),
+            }),
+        )
+        .await
+        .expect("project.create dev");
+
+    // Make a unique branch commit on `dev` to test PeerGitSync `sync_git_bundle: true`.
+    let status = std::process::Command::new("git")
+        .args(["checkout", "-q", "-b", "feat/remote-bundle"])
+        .current_dir(&dev.repo_dir)
+        .status()
+        .expect("git checkout -b");
+    assert!(status.success());
+    std::fs::write(dev.repo_dir.join("synced.txt"), "from dev-server\n").expect("write synced");
+    for args in [
+        vec!["add", "synced.txt"],
+        vec!["commit", "-q", "-m", "remote bundle commit"],
+    ] {
+        let st = std::process::Command::new("git")
+            .args(&args)
+            .current_dir(&dev.repo_dir)
+            .status()
+            .expect("git commit");
+        assert!(st.success());
+    }
+
+    rpc_dev
+        .call(
+            "swarm.create",
+            json!({
+                "swarm_id": "sw-deny-bundle",
+                "title": "Deny + Bundle E2E",
+                "base_repo_path": dev.repo_dir.to_string_lossy(),
+                "project": "epsilon",
+            }),
+        )
+        .await
+        .expect("swarm.create dev");
+
+    // 1. Dispatch worker-deny -> `inbox.deny` -> requester receives signed `Denied` ack!
+    let (add_deny_res, pending_ack) = tokio::join!(
+        rpc_dev.call(
+            "swarm.add",
+            json!({
+                "swarm_id": "sw-deny-bundle",
+                "name": "worker-deny",
+                "workspace_mode": "worktree",
+                "node": "laptop",
+                "brief": "should be denied",
+                "await_ack_ms": 5_000,
+            }),
+        ),
+        recv_and_handle_one_dispatch(&laptop),
+    );
+    let add_deny_val = add_deny_res.expect("add worker-deny");
+    let deny_dispatch_id = add_deny_val["dispatch_id"].as_str().unwrap().to_owned();
+    let deny_appr_id = match pending_ack.status {
+        DispatchAckStatus::PendingApproval { approval_id, .. } => approval_id,
+        other => panic!("expected PendingApproval, got {other:?}"),
+    };
+
+    let deny_val = rpc_laptop
+        .call(
+            "inbox.deny",
+            json!({
+                "approval_id": deny_appr_id,
+                "reason": "not now",
+            }),
+        )
+        .await
+        .expect("inbox.deny");
+    assert_eq!(deny_val["approval"]["status"], json!("denied"));
+    assert_eq!(deny_val["ack"]["status"]["status"], json!("denied"));
+    assert_eq!(deny_val["ack"]["status"]["reason"], json!("not now"));
+
+    let dev_denied_ack = dev
+        .state()
+        .wait_for_dispatch_ack(&deny_dispatch_id, 5_000)
+        .await
+        .expect("wait denied ack")
+        .expect("denied ack received");
+    assert_eq!(
+        dev_denied_ack.status,
+        DispatchAckStatus::Denied {
+            reason: "not now".to_owned()
+        }
+    );
+
+    // 2. Enable per-project `auto` and dispatch with `sync_git_bundle: true` + `git_ref` ->
+    //    `laptop` applies the verified git bundle into `refs/heads/feat/remote-bundle` and spawns worker!
+    rpc_laptop
+        .call(
+            "policy.set",
+            json!({ "project": { "slug": "epsilon", "mode": "auto" } }),
+        )
+        .await
+        .expect("policy.set auto");
+
+    let (bundle_res, bundle_ack) = tokio::join!(
+        rpc_dev.call(
+            "swarm.add",
+            json!({
+                "swarm_id": "sw-deny-bundle",
+                "name": "worker-bundle",
+                "workspace_mode": "worktree",
+                "node": peer_laptop,
+                "sync_git_bundle": true,
+                "git_ref": "feat/remote-bundle",
+                "brief": "use synced branch",
+                "await_ack_ms": 5_000,
+            }),
+        ),
+        recv_and_handle_one_dispatch(&laptop),
+    );
+    let _ = bundle_res.expect("bundle swarm.add");
+    assert!(
+        matches!(bundle_ack.status, DispatchAckStatus::Admitted { .. }),
+        "expected Admitted after git bundle sync, got {:?}",
+        bundle_ack.status
+    );
+
+    // Verify `refs/heads/feat/remote-bundle` now exists on `laptop.repo_dir` and staging dir cleaned up!
+    let verify_ref = std::process::Command::new("git")
+        .args(["rev-parse", "--verify", "refs/heads/feat/remote-bundle"])
+        .current_dir(&laptop.repo_dir)
+        .output()
+        .expect("git rev-parse");
+    assert!(
+        verify_ref.status.success(),
+        "synced git branch must exist on receiver repo"
+    );
+    assert!(
+        !laptop.repo_dir.join(".epsilon-git-sync").exists(),
+        "git-sync staging directory must be cleaned up"
+    );
+
+    // Exercise `dispatch.poll` RPC cleanly (idempotent 0 frames when idle).
+    let poll_val = rpc_laptop
+        .call("dispatch.poll", json!({}))
+        .await
+        .expect("dispatch.poll");
+    assert_eq!(poll_val["processed"], json!(0));
+
+    dev.shutdown().await;
+    laptop.shutdown().await;
+}

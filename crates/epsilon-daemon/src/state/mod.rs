@@ -29,9 +29,9 @@ use epsilon_core::{
 use epsilon_gemini::GeminiClient;
 use epsilon_mcp::{McpConfig, McpPool};
 use epsilon_proto::{
-    BoardMessage, DaemonEvent, EntryId, EventEnvelope, EventScope, MemberState, ModelConfig,
-    PromptMode, RpcError, RpcRequest, RpcResponse, SessionId, SessionState, SwarmId, SwarmRoster,
-    SystemNoticeKind, TaskId, TaskInfo,
+    BoardMessage, DaemonEvent, DispatchAck, EntryId, EventEnvelope, EventScope, MemberState,
+    ModelConfig, PromptMode, RpcError, RpcRequest, RpcResponse, SessionId, SessionState, SwarmId,
+    SwarmRoster, SystemNoticeKind, TaskId, TaskInfo,
 };
 use epsilon_workspace::CompositeWorkspaceBackend;
 use serde::{Deserialize, Serialize};
@@ -264,9 +264,13 @@ pub struct DaemonState {
     transfer_temp_seq: AtomicU64,
     bus_key_lock: AsyncMutex<()>,
     mesh_lock: AsyncMutex<()>,
+    dispatch_lock: AsyncMutex<()>,
     iroh_transport: AsyncMutex<Option<Arc<IrohBusTransport>>>,
     swarm_syncs: AsyncMutex<BTreeMap<SwarmId, SwarmSyncRuntime>>,
     inbound_bus_demux: AsyncMutex<InboundBusDemux>,
+    received_dispatch_acks: AsyncMutex<BTreeMap<String, DispatchAck>>,
+    remote_dispatched_workers: AsyncMutex<BTreeSet<(SwarmId, String)>>,
+    outbound_dispatch_targets: AsyncMutex<BTreeMap<String, (SwarmId, String)>>,
 }
 
 impl DaemonState {
@@ -401,9 +405,13 @@ impl DaemonState {
             transfer_temp_seq: AtomicU64::new(0),
             bus_key_lock: AsyncMutex::new(()),
             mesh_lock: AsyncMutex::new(()),
+            dispatch_lock: AsyncMutex::new(()),
             iroh_transport: AsyncMutex::new(None),
             swarm_syncs: AsyncMutex::new(BTreeMap::new()),
             inbound_bus_demux: AsyncMutex::new(InboundBusDemux::default()),
+            received_dispatch_acks: AsyncMutex::new(BTreeMap::new()),
+            remote_dispatched_workers: AsyncMutex::new(BTreeSet::new()),
+            outbound_dispatch_targets: AsyncMutex::new(BTreeMap::new()),
         });
 
         state.reload_persisted_swarms().await?;
@@ -536,6 +544,44 @@ impl DaemonState {
 
     pub(crate) fn mesh_lock(&self) -> &AsyncMutex<()> {
         &self.mesh_lock
+    }
+
+    pub(crate) fn dispatch_lock(&self) -> &AsyncMutex<()> {
+        &self.dispatch_lock
+    }
+
+    pub(crate) fn rng(&self) -> &Arc<dyn RngSource> {
+        &self.rng
+    }
+
+    pub(crate) fn transfer_temp_seq(&self) -> &AtomicU64 {
+        &self.transfer_temp_seq
+    }
+
+    pub(crate) fn received_dispatch_acks(&self) -> &AsyncMutex<BTreeMap<String, DispatchAck>> {
+        &self.received_dispatch_acks
+    }
+
+    pub(crate) fn remote_dispatched_workers(&self) -> &AsyncMutex<BTreeSet<(SwarmId, String)>> {
+        &self.remote_dispatched_workers
+    }
+
+    pub(crate) fn outbound_dispatch_targets(
+        &self,
+    ) -> &AsyncMutex<BTreeMap<String, (SwarmId, String)>> {
+        &self.outbound_dispatch_targets
+    }
+
+    pub(crate) async fn cancel_session_for_dispatch(
+        self: &Arc<Self>,
+        session_id: &SessionId,
+        reason: &str,
+    ) -> Result<Value, RpcError> {
+        self.rpc_session_cancel(json!({
+            "session_id": session_id,
+            "reason": reason,
+        }))
+        .await
     }
 
     pub(crate) fn fs(&self) -> &Arc<dyn WorkspaceFs> {
@@ -1011,6 +1057,12 @@ impl DaemonState {
             "mesh.list" => self.rpc_mesh_list(req.params).await,
             "mesh.revoke" => self.rpc_mesh_revoke(req.params).await,
             "mesh.ca.export" => self.rpc_mesh_ca_export(req.params).await,
+            "policy.get" => self.rpc_policy_get(req.params).await,
+            "policy.set" => self.rpc_policy_set(req.params).await,
+            "inbox.list" => self.rpc_inbox_list(req.params).await,
+            "inbox.approve" => self.rpc_inbox_approve(req.params).await,
+            "inbox.deny" => self.rpc_inbox_deny(req.params).await,
+            "dispatch.poll" => self.rpc_dispatch_poll(req.params).await,
             "events.subscribe" => Err(RpcError::new(
                 RpcError::INVALID_REQUEST,
                 "events.subscribe must be invoked over a streaming RPC connection",

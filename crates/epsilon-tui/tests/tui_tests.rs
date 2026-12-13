@@ -96,6 +96,7 @@ fn sample_swarm_snapshot() -> SwarmSnapshot {
             parent: None,
             depth: 0,
             last_board_seq: 2,
+            host_peer: None,
         },
     );
     members.insert(
@@ -112,6 +113,7 @@ fn sample_swarm_snapshot() -> SwarmSnapshot {
             parent: Some("coordinator".to_owned()),
             depth: 1,
             last_board_seq: 2,
+            host_peer: None,
         },
     );
     members.insert(
@@ -128,6 +130,7 @@ fn sample_swarm_snapshot() -> SwarmSnapshot {
             parent: Some("coordinator".to_owned()),
             depth: 1,
             last_board_seq: 1,
+            host_peer: None,
         },
     );
 
@@ -2360,6 +2363,7 @@ fn sample_member(
         parent: parent.map(ToOwned::to_owned),
         depth,
         last_board_seq: 0,
+        host_peer: None,
     }
 }
 

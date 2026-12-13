@@ -191,6 +191,8 @@ pub(super) async fn run_swarm_command(
             brief_file,
             no_start,
             requester,
+            node,
+            node_selector,
         } => {
             let swarm_id = resolve_swarm_id(swarm)?;
             let requester_name = resolve_requester(requester);
@@ -242,6 +244,12 @@ pub(super) async fn run_swarm_command(
                 }
                 if let Some(b) = brief_text {
                     obj.insert("brief".to_owned(), Value::String(b));
+                }
+                if let Some(n) = node {
+                    obj.insert("node".to_owned(), Value::String(n));
+                }
+                if let Some(sel) = node_selector {
+                    obj.insert("node_selector".to_owned(), Value::String(sel));
                 }
             }
             let val = client.call("swarm.add", params).await?;

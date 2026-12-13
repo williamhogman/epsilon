@@ -89,6 +89,23 @@ impl InboundBusDemux {
         }
         q.push_back((from, payload));
     }
+
+    pub(crate) fn push_raw_frame(&mut self, from_peer: PeerId, alpn: String, payload: Vec<u8>) {
+        if alpn == ALPN_SWARM_SYNC {
+            match serde_json::from_slice::<SyncEnvelope>(&payload) {
+                Ok(env) => self.push_swarm_sync(from_peer, env),
+                Err(err) => {
+                    warn!(
+                        "discarding malformed direct ALPN_SWARM_SYNC frame from '{from_peer}': {err}"
+                    );
+                }
+            }
+        } else if alpn == ALPN_MESH_CTRL {
+            self.push_mesh_ctrl(from_peer, payload);
+        } else {
+            self.push_other_alpn(alpn, from_peer, payload);
+        }
+    }
 }
 
 /// Wire control-plane messages exchanged over `ALPN_MESH_CTRL` (`[D66]`, `[D69]`, `[D71]`, ADR 0019).
@@ -584,20 +601,7 @@ impl DaemonState {
                 )));
             }
             let mut demux = self.inbound_bus_demux().lock().await;
-            if alpn == ALPN_SWARM_SYNC {
-                match serde_json::from_slice::<SyncEnvelope>(&payload) {
-                    Ok(env) => demux.push_swarm_sync(from_peer, env),
-                    Err(err) => {
-                        warn!(
-                            "discarding malformed direct ALPN_SWARM_SYNC frame from '{from_peer}': {err}"
-                        );
-                    }
-                }
-            } else if alpn == ALPN_MESH_CTRL {
-                demux.push_mesh_ctrl(from_peer, payload);
-            } else {
-                demux.push_other_alpn(alpn, from_peer, payload);
-            }
+            demux.push_raw_frame(from_peer, alpn, payload);
             drained += 1;
         }
         Ok(drained)

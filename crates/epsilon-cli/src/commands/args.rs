@@ -413,6 +413,10 @@ pub enum Commands {
     Bus(crate::bus::BusArgs),
     /// Manage Personal Mesh Root CA, delegated enrollment, peer pairing, and cascading revocation (`[D66]` `[D67]`, ADR 0019).
     Mesh(crate::mesh::MeshArgs),
+    /// Inspect or configure local-only receiver-side inbound execution policy (`[D68]`, ADR 0019).
+    Policy(crate::policy_inbox::PolicyArgs),
+    /// Inspect, approve, or deny pending remote dispatch requests in the local Attention Inbox (`[D70]`, ADR 0019).
+    Inbox(crate::policy_inbox::InboxArgs),
 }
 
 /// Native Gemini server-side tool and explicit prefix-cache flags (`[D29]`).
@@ -839,6 +843,12 @@ pub enum SwarmCommands {
         /// Requester agent name (defaults to `$EPSILON_AGENT`, else `coordinator`).
         #[arg(long, value_name = "NAME")]
         requester: Option<String>,
+        /// Dispatch worker to a remote Personal Mesh peer by `PeerId` or label (`[D68]`, ADR 0019).
+        #[arg(long, value_name = "PEER_ID|LABEL", conflicts_with = "node_selector")]
+        node: Option<String>,
+        /// Dispatch worker to a remote Personal Mesh peer matching a tag/capability/tier selector (`[D68]`, ADR 0019).
+        #[arg(long, value_name = "TAG", conflicts_with = "node")]
+        node_selector: Option<String>,
     },
     /// Switch the model, server-side tools, or `CachedContent` prefix for a swarm member.
     Model {

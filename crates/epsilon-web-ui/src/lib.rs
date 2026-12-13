@@ -561,6 +561,7 @@ mod tests {
                 last_board_seq: 0,
                 parent: None,
                 depth: 0,
+                host_peer: None,
             },
         );
         members.insert(
@@ -577,6 +578,7 @@ mod tests {
                 last_board_seq: 0,
                 parent: None,
                 depth: 0,
+                host_peer: None,
             },
         );
         members.insert(
@@ -593,6 +595,7 @@ mod tests {
                 last_board_seq: 0,
                 parent: None,
                 depth: 0,
+                host_peer: None,
             },
         );
 
@@ -684,6 +687,7 @@ mod tests {
                     last_board_seq: 0,
                     parent: None,
                     depth: 0,
+                    host_peer: None,
                 },
             );
         }
@@ -730,6 +734,7 @@ mod tests {
                 last_board_seq: 0,
                 parent: None,
                 depth: 0,
+                host_peer: None,
             },
         );
         let mut state = WebUiState::new();
@@ -1253,6 +1258,7 @@ mod tests {
                 last_board_seq: 50,
                 parent: None,
                 depth: 0,
+                host_peer: None,
             },
         );
         let roster_a = SwarmRoster {
@@ -1500,6 +1506,7 @@ mod tests {
                 parent: None,
                 depth: 0,
                 last_board_seq: 0,
+                host_peer: None,
             },
         );
         members.insert(
@@ -1516,6 +1523,7 @@ mod tests {
                 parent: Some("coordinator".to_owned()),
                 depth: 1,
                 last_board_seq: 0,
+                host_peer: None,
             },
         );
         // `parent` explicitly differs from `spawned_by`: `parent` MUST win.
@@ -1533,6 +1541,7 @@ mod tests {
                 parent: Some("lead".to_owned()),
                 depth: 2,
                 last_board_seq: 0,
+                host_peer: None,
             },
         );
         // Legacy member without `parent`: MUST fall back to `spawned_by`.
@@ -1550,6 +1559,7 @@ mod tests {
                 parent: None,
                 depth: 0,
                 last_board_seq: 0,
+                host_peer: None,
             },
         );
 
@@ -2230,6 +2240,7 @@ mod tests {
                     spawned_by: None,
                     last_board_seq: 0,
                     depth: 0,
+                    host_peer: None,
                 },
             );
             SwarmRoster {

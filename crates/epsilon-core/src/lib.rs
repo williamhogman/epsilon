@@ -7,6 +7,7 @@ pub mod agent_loop;
 pub mod bus;
 pub mod compute;
 pub mod discovery;
+pub mod dispatch;
 pub mod error;
 pub mod mesh;
 pub mod project;
@@ -36,6 +37,11 @@ pub use discovery::{
     AgentsDoc, DiscoveryBundle, DiscoveryConfig, PromptTemplate, SkillSummary, SwarmPromptContext,
     SystemPromptInput, build_system_prompt, discover_context, join_posix_path,
     normalize_posix_path,
+};
+pub use dispatch::{
+    ApprovalQueueStore, DispatchDedupLog, InboundDecision, InboundEvalContext, InboundPolicyEngine,
+    InboundRequesterInfo, compute_dispatch_payload_sha256_hex, sign_dispatch_ack,
+    sign_dispatch_request, validate_policy_config, verify_dispatch_ack, verify_dispatch_request,
 };
 pub use error::{CoreError, CoreResult};
 pub use mesh::{
