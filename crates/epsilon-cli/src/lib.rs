@@ -5,5 +5,6 @@
 pub mod bus;
 pub mod commands;
 pub mod connect;
+pub mod mesh;
 pub mod patch;
 pub mod ssh;

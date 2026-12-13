@@ -411,6 +411,8 @@ pub enum Commands {
     GitSync(GitSyncArgs),
     /// Manage layered zero-trust `epsilon-bus` identities, swarm CA certs, and rendezvous (`[D39]` `[D50]` `[D52]`, ADR 0016).
     Bus(crate::bus::BusArgs),
+    /// Manage Personal Mesh Root CA, delegated enrollment, peer pairing, and cascading revocation (`[D66]` `[D67]`, ADR 0019).
+    Mesh(crate::mesh::MeshArgs),
 }
 
 /// Native Gemini server-side tool and explicit prefix-cache flags (`[D29]`).

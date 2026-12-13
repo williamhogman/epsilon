@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
+use epsilon_bus::IrohBusTransport;
 use epsilon_core::{
     AgentControlHandle, AgentLoop, AgentRuntimeDeps, Clock, CoreError, CoreResult, McpClient,
     ModelClient, ProcessRunner, ProjectStore, QueuedSystemNotice, RngSource, Scheduler,
@@ -260,6 +261,8 @@ pub struct DaemonState {
     active_transfers: AsyncMutex<BTreeMap<String, ActiveTransfer>>,
     transfer_temp_seq: AtomicU64,
     bus_key_lock: AsyncMutex<()>,
+    mesh_lock: AsyncMutex<()>,
+    iroh_transport: AsyncMutex<Option<Arc<IrohBusTransport>>>,
 }
 
 impl DaemonState {
@@ -393,9 +396,12 @@ impl DaemonState {
             active_transfers: AsyncMutex::new(BTreeMap::new()),
             transfer_temp_seq: AtomicU64::new(0),
             bus_key_lock: AsyncMutex::new(()),
+            mesh_lock: AsyncMutex::new(()),
+            iroh_transport: AsyncMutex::new(None),
         });
 
         state.reload_persisted_swarms().await?;
+        state.reload_persisted_mesh().await?;
         state.revive_from_drain_manifest().await;
         Ok((state, task_exit_rx))
     }
@@ -520,6 +526,19 @@ impl DaemonState {
 
     pub(crate) fn bus_key_lock(&self) -> &AsyncMutex<()> {
         &self.bus_key_lock
+    }
+
+    pub(crate) fn mesh_lock(&self) -> &AsyncMutex<()> {
+        &self.mesh_lock
+    }
+
+    pub(crate) fn iroh_transport_slot(&self) -> &AsyncMutex<Option<Arc<IrohBusTransport>>> {
+        &self.iroh_transport
+    }
+
+    /// Return the live `IrohBusTransport` listener if currently started.
+    pub async fn iroh_transport(&self) -> Option<Arc<IrohBusTransport>> {
+        self.iroh_transport.lock().await.clone()
     }
 
     pub fn events(&self) -> &Arc<EventHub> {
@@ -954,6 +973,14 @@ impl DaemonState {
             "bus.rendezvous.discover" => self.rpc_bus_rendezvous_discover(req.params).await,
             "bus.rendezvous.post" => self.rpc_bus_rendezvous_post(req.params).await,
             "bus.rendezvous.poll" => self.rpc_bus_rendezvous_poll(req.params).await,
+            "mesh.init" => self.rpc_mesh_init(req.params).await,
+            "mesh.status" => self.rpc_mesh_status(req.params).await,
+            "mesh.invite" => self.rpc_mesh_invite(req.params).await,
+            "mesh.join" => self.rpc_mesh_join(req.params).await,
+            "mesh.pair" => self.rpc_mesh_pair(req.params).await,
+            "mesh.list" => self.rpc_mesh_list(req.params).await,
+            "mesh.revoke" => self.rpc_mesh_revoke(req.params).await,
+            "mesh.ca.export" => self.rpc_mesh_ca_export(req.params).await,
             "events.subscribe" => Err(RpcError::new(
                 RpcError::INVALID_REQUEST,
                 "events.subscribe must be invoked over a streaming RPC connection",
@@ -987,6 +1014,12 @@ impl DaemonState {
         };
         for pool in pools {
             pool.shutdown().await;
+        }
+        let transport = self.iroh_transport.lock().await.take();
+        if let Some(transport) = transport
+            && let Err(err) = transport.shutdown().await
+        {
+            warn!("failed to shut down live iroh bus transport cleanly: {err}");
         }
     }
 

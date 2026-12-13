@@ -18,6 +18,15 @@ pub const ALPN_FILE_TRANSFER: &str = "epsilon/file-transfer/1";
 /// Canonical ALPN identifier for zero-knowledge rendezvous envelopes (`[D52]`, ADR 0016).
 pub const ALPN_RENDEZVOUS: &str = "epsilon/rendezvous/1";
 
+/// Canonical ALPN identifier for personal mesh control plane frames (`[D66]`, ADR 0019).
+pub const ALPN_MESH_CTRL: &str = "epsilon/mesh-ctrl/1";
+
+/// Canonical ALPN identifier for cross-node agent dispatch frames (`[D66]` `[D68]`, ADR 0019).
+pub const ALPN_DISPATCH: &str = "epsilon/dispatch/1";
+
+/// Canonical ALPN identifier for cross-node proxied RPC frames (`[D66]` `[D71]`, ADR 0019).
+pub const ALPN_RPC_PROXY: &str = "epsilon/rpc-proxy/1";
+
 /// Validated opaque peer identity (for example a hex or base32 Ed25519 EndpointId).
 ///
 /// Must be 1..=128 ASCII bytes containing strictly alphanumeric characters, `-`, or `_` (`PR-08`).

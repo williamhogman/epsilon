@@ -195,6 +195,9 @@ pub async fn run_cli(cli: Cli) -> CliResult<()> {
         Some(Commands::Bus(args)) => {
             crate::bus::run_bus(ssh_host, ssh_key, &endpoints, autostart, args).await
         }
+        Some(Commands::Mesh(args)) => {
+            crate::mesh::run_mesh(ssh_host, ssh_key, &endpoints, autostart, args).await
+        }
     }
 }
 

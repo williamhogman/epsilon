@@ -1,5 +1,6 @@
-//! Real `iroh 1.7.0` QUIC `BusTransport` with mutual zero-trust `SignedJoinCert`
-//! stream handshakes (`[D39]` `[D42]` `[D43]` `[D50]`, `PR-08`, ADR 0016).
+//! Real `iroh 1.7.0` QUIC `BusTransport` with mutual zero-trust `MultiScopeAuthorizer`
+//! (`MeshNodeAuthorizer` + per-swarm `JoinCertAuthorizer`) stream handshakes
+//! (`[D39]` `[D42]` `[D43]` `[D50]` `[D66]` `[D67]`, `PR-08`, ADR 0016, ADR 0019).
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -12,9 +13,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use epsilon_core::{
-    BusTransport, Clock, CoreError, CoreResult, JoinCertAuthorizer, OfflineSwarmSync,
+    BusTransport, Clock, CoreError, CoreResult, JoinCertAuthorizer, MeshNodeAuthorizer,
+    MultiScopeAuthorizer, OfflineSwarmSync, PeerStore,
 };
-use epsilon_proto::{PeerId, SignedJoinCert, TransportLayer};
+use epsilon_proto::{
+    ALPN_DISPATCH, ALPN_FILE_TRANSFER, ALPN_MESH_CTRL, ALPN_RENDEZVOUS, ALPN_RPC_PROXY,
+    ALPN_SWARM_SYNC, PeerId, SignedJoinCert, SignedNodeCert, StreamScope, SwarmId, TransportLayer,
+};
 use iroh::endpoint::{
     Connection, NetReportConfig, PortmapperConfig, RecvStream, SendStream, VarInt, presets,
 };
@@ -78,7 +83,7 @@ pub enum KeySource {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RelayConfig {
     /// Use default public relays (`[D39]`), strictly protected by TLS 1.3 mTLS and
-    /// `JoinCertAuthorizer` fail-closed stream authorization.
+    /// `MultiScopeAuthorizer` fail-closed stream authorization.
     PublicDefault,
     /// Use a custom user-configured HTTP(S) relay URL.
     Custom(Url),
@@ -87,13 +92,28 @@ pub enum RelayConfig {
     DisabledLocalOnly,
 }
 
+/// Validate that `raw` is a well-formed `http://` or `https://` relay URL with an explicit host.
+pub fn validate_http_relay_url(raw: &str) -> CoreResult<()> {
+    let url = Url::parse(raw)
+        .map_err(|err| CoreError::InvalidEntry(format!("invalid relay_url '{raw}': {err}")))?;
+    if !matches!(url.scheme(), "https" | "http") || url.host().is_none() {
+        return Err(CoreError::InvalidEntry(format!(
+            "invalid relay_url '{raw}': expected http(s) URL with host"
+        )));
+    }
+    Ok(())
+}
+
 /// Configuration for [`IrohBusTransport`].
 #[derive(Clone)]
 pub struct IrohBusConfig {
     pub key_source: KeySource,
     pub relay: RelayConfig,
     pub authorizer: Option<JoinCertAuthorizer>,
+    pub multi_scope_authorizer: Option<MultiScopeAuthorizer>,
     pub local_join_cert: Option<SignedJoinCert>,
+    pub local_node_cert: Option<SignedNodeCert>,
+    pub local_swarm_certs: BTreeMap<SwarmId, SignedJoinCert>,
     pub clock: Option<Arc<dyn Clock>>,
     pub handshake_timeout: Duration,
     pub frame_timeout: Duration,
@@ -107,7 +127,10 @@ impl fmt::Debug for IrohBusConfig {
             .field("key_source", &self.key_source)
             .field("relay", &self.relay)
             .field("authorizer", &self.authorizer)
+            .field("multi_scope_authorizer", &self.multi_scope_authorizer)
             .field("local_join_cert", &self.local_join_cert)
+            .field("local_node_cert", &self.local_node_cert)
+            .field("local_swarm_certs_count", &self.local_swarm_certs.len())
             .field("has_custom_clock", &self.clock.is_some())
             .field("handshake_timeout", &self.handshake_timeout)
             .field("frame_timeout", &self.frame_timeout)
@@ -124,7 +147,10 @@ impl IrohBusConfig {
             key_source,
             relay: RelayConfig::DisabledLocalOnly,
             authorizer: None,
+            multi_scope_authorizer: None,
             local_join_cert: None,
+            local_node_cert: None,
+            local_swarm_certs: BTreeMap::new(),
             clock: None,
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
             frame_timeout: DEFAULT_FRAME_TIMEOUT,
@@ -139,7 +165,10 @@ impl IrohBusConfig {
             key_source,
             relay,
             authorizer: None,
+            multi_scope_authorizer: None,
             local_join_cert: None,
+            local_node_cert: None,
+            local_swarm_certs: BTreeMap::new(),
             clock: None,
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
             frame_timeout: DEFAULT_FRAME_TIMEOUT,
@@ -148,19 +177,41 @@ impl IrohBusConfig {
         }
     }
 
-    /// Attach a fail-closed [`JoinCertAuthorizer`] enforced on every bidirectional stream handshake.
+    /// Attach a fail-closed single-swarm [`JoinCertAuthorizer`] enforced on stream handshakes
+    /// (backwards-compatible with ADR 0016 callers).
     pub fn with_authorizer(mut self, authorizer: JoinCertAuthorizer) -> Self {
         self.authorizer = Some(authorizer);
         self
     }
 
-    /// Attach the local peer's CA-signed [`SignedJoinCert`] presented on every stream handshake.
+    /// Attach a multiplexed [`MultiScopeAuthorizer`] supporting both `StreamScope::MeshControl`
+    /// and multiple `StreamScope::Swarm` scopes on one node identity (`[D66]`, ADR 0019).
+    pub fn with_multi_scope_authorizer(mut self, authorizer: MultiScopeAuthorizer) -> Self {
+        self.multi_scope_authorizer = Some(authorizer);
+        self
+    }
+
+    /// Attach the local peer's CA-signed [`SignedJoinCert`] presented on swarm stream handshakes
+    /// (backwards-compatible with ADR 0016 callers).
     pub fn with_join_cert(mut self, cert: SignedJoinCert) -> Self {
         self.local_join_cert = Some(cert);
         self
     }
 
-    /// Override the wall clock used for join-cert validity window checks (useful for deterministic tests).
+    /// Attach the local peer's Personal Mesh [`SignedNodeCert`] presented on `MeshControl` streams
+    /// (`[D66]`, `[D67]`, ADR 0019).
+    pub fn with_node_cert(mut self, cert: SignedNodeCert) -> Self {
+        self.local_node_cert = Some(cert);
+        self
+    }
+
+    /// Register a local [`SignedJoinCert`] scoped to `swarm_id` (`[D66]`, ADR 0019).
+    pub fn with_swarm_cert(mut self, swarm_id: SwarmId, cert: SignedJoinCert) -> Self {
+        self.local_swarm_certs.insert(swarm_id, cert);
+        self
+    }
+
+    /// Override the wall clock used for cert validity window checks (useful for deterministic tests).
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
         self.clock = Some(clock);
         self
@@ -179,15 +230,43 @@ impl IrohBusConfig {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+struct LocalCertStore {
+    node_cert: Option<SignedNodeCert>,
+    default_join_cert: Option<SignedJoinCert>,
+    swarm_certs: BTreeMap<SwarmId, SignedJoinCert>,
+}
+
+impl LocalCertStore {
+    fn join_cert_for_swarm(&self, swarm_id: &SwarmId) -> Option<SignedJoinCert> {
+        self.swarm_certs
+            .get(swarm_id)
+            .cloned()
+            .or_else(|| self.default_join_cert.clone())
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct ClientHello {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scope: Option<StreamScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     join_cert: Option<SignedJoinCert>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    node_cert: Option<SignedNodeCert>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 enum ServerHello {
-    Accepted { join_cert: Option<SignedJoinCert> },
-    Rejected { reason: String },
+    Accepted {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        join_cert: Option<Box<SignedJoinCert>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        node_cert: Option<Box<SignedNodeCert>>,
+    },
+    Rejected {
+        reason: String,
+    },
 }
 
 enum StreamFailure {
@@ -198,8 +277,8 @@ enum StreamFailure {
 
 #[derive(Clone)]
 struct BusProtocolHandler {
-    authorizer: Arc<StdRwLock<Option<JoinCertAuthorizer>>>,
-    local_join_cert: Arc<StdRwLock<Option<SignedJoinCert>>>,
+    authorizer: Arc<StdRwLock<MultiScopeAuthorizer>>,
+    local_certs: Arc<StdRwLock<LocalCertStore>>,
     clock: Option<Arc<dyn Clock>>,
     inbox_tx: Arc<StdMutex<Option<mpsc::Sender<InboundFrame>>>>,
     shutdown_tx: watch::Sender<bool>,
@@ -243,51 +322,118 @@ impl BusProtocolHandler {
             };
 
         // Step 2: Fail-closed zero-trust authorization against TLS-authenticated conn.remote_id().
-        let auth_result = {
+        let auth_result: Result<StreamScope, String> = {
             let guard = self
                 .authorizer
                 .read()
                 .map_err(|_| StreamFailure::Unauthorized)?;
-            match (&*guard, &client_hello.join_cert) {
-                (None, _) => Err("peer authorizer is not configured (fail-closed)".to_owned()),
-                (Some(_), None) => Err("missing join certificate in stream handshake".to_owned()),
-                (Some(authz), Some(cert)) => {
-                    let now_ms = current_time_ms(self.clock.as_deref());
-                    authz
-                        .authorize(cert, remote_peer_id, now_ms, &Ed25519Verifier)
-                        .map(|_role| ())
-                        .map_err(|err| err.to_string())
+            if !guard.has_any_authorizer() {
+                Err("peer authorizer is not configured (fail-closed)".to_owned())
+            } else {
+                let now_ms = current_time_ms(self.clock.as_deref());
+                match (
+                    &client_hello.scope,
+                    &client_hello.node_cert,
+                    &client_hello.join_cert,
+                ) {
+                    (Some(StreamScope::MeshControl), Some(node_cert), None) => guard
+                        .authorize_mesh_control(node_cert, remote_peer_id, now_ms, &Ed25519Verifier)
+                        .map(|_| StreamScope::MeshControl)
+                        .map_err(|err| err.to_string()),
+                    (Some(StreamScope::MeshControl), None, _) => {
+                        Err("missing node certificate in mesh_control stream handshake".to_owned())
+                    }
+                    (Some(StreamScope::MeshControl), Some(_), Some(_)) => {
+                        Err("mesh_control stream handshake must not include a join_cert".to_owned())
+                    }
+                    (Some(StreamScope::Swarm { swarm_id, project }), None, Some(join_cert)) => {
+                        guard
+                            .authorize_swarm(
+                                swarm_id,
+                                project.as_ref(),
+                                join_cert,
+                                remote_peer_id,
+                                now_ms,
+                                &Ed25519Verifier,
+                            )
+                            .map(|_| StreamScope::Swarm {
+                                swarm_id: swarm_id.clone(),
+                                project: project.clone(),
+                            })
+                            .map_err(|err| err.to_string())
+                    }
+                    (Some(StreamScope::Swarm { .. }), _, None) => {
+                        Err("missing join certificate in swarm stream handshake".to_owned())
+                    }
+                    (Some(StreamScope::Swarm { .. }), Some(_), Some(_)) => {
+                        Err("swarm stream handshake must not include a node_cert".to_owned())
+                    }
+                    // Backwards-compatible legacy v1 ClientHello without explicit `scope`.
+                    (None, None, Some(join_cert)) => {
+                        let inferred_scope = StreamScope::Swarm {
+                            swarm_id: join_cert.claims.swarm_id.clone(),
+                            project: join_cert.claims.project.clone(),
+                        };
+                        guard
+                            .authorize_swarm(
+                                &join_cert.claims.swarm_id,
+                                join_cert.claims.project.as_ref(),
+                                join_cert,
+                                remote_peer_id,
+                                now_ms,
+                                &Ed25519Verifier,
+                            )
+                            .map(|_| inferred_scope)
+                            .map_err(|err| err.to_string())
+                    }
+                    (None, Some(node_cert), None) => guard
+                        .authorize_mesh_control(node_cert, remote_peer_id, now_ms, &Ed25519Verifier)
+                        .map(|_| StreamScope::MeshControl)
+                        .map_err(|err| err.to_string()),
+                    (None, None, None) => Err("missing certificate in stream handshake".to_owned()),
+                    (None, Some(_), Some(_)) => Err(
+                        "ambiguous handshake containing both node_cert and join_cert".to_owned(),
+                    ),
                 }
             }
         };
 
-        if let Err(reason) = auth_result {
-            tracing::warn!(
-                peer = %remote_peer_id,
-                %reason,
-                "rejecting unauthorized iroh bus stream"
-            );
-            let rejection = ServerHello::Rejected {
-                reason: reason.clone(),
-            };
-            let _ = tokio::time::timeout(
-                Duration::from_secs(1),
-                write_handshake_msg(&mut send, &rejection),
-            )
-            .await;
-            let _ = send.finish();
-            return Err(StreamFailure::Unauthorized);
-        }
-
-        // Step 3: Present local join cert so the client can mutually authenticate us.
-        let local_cert = self
-            .local_join_cert
-            .read()
-            .map_err(|_| StreamFailure::Protocol("local join cert lock poisoned".to_owned()))?
-            .clone();
-        let accepted = ServerHello::Accepted {
-            join_cert: local_cert,
+        let authorized_scope = match auth_result {
+            Ok(scope) => scope,
+            Err(reason) => {
+                tracing::warn!(
+                    peer = %remote_peer_id,
+                    %reason,
+                    "rejecting unauthorized iroh bus stream"
+                );
+                let rejection = ServerHello::Rejected { reason };
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(1),
+                    write_handshake_msg(&mut send, &rejection),
+                )
+                .await;
+                let _ = send.finish();
+                return Err(StreamFailure::Unauthorized);
+            }
         };
+
+        // Step 3: Present matching local cert so the client can mutually authenticate us.
+        let accepted = {
+            let guard = self.local_certs.read().map_err(|_| {
+                StreamFailure::Protocol("local cert store lock poisoned".to_owned())
+            })?;
+            match &authorized_scope {
+                StreamScope::MeshControl => ServerHello::Accepted {
+                    join_cert: None,
+                    node_cert: guard.node_cert.clone().map(Box::new),
+                },
+                StreamScope::Swarm { swarm_id, .. } => ServerHello::Accepted {
+                    join_cert: guard.join_cert_for_swarm(swarm_id).map(Box::new),
+                    node_cert: None,
+                },
+            }
+        };
+
         match tokio::time::timeout(
             self.handshake_timeout,
             write_handshake_msg(&mut send, &accepted),
@@ -325,6 +471,19 @@ impl BusProtocolHandler {
                     )));
                 }
             };
+
+        // Enforce strict StreamScope <-> sub-ALPN separation (blocks cross-scope escalation).
+        if let Err(err) = validate_scope_alpn_binding(&authorized_scope, &alpn) {
+            tracing::warn!(
+                peer = %remote_peer_id,
+                %alpn,
+                reason = %err,
+                "rejecting cross-scope application frame"
+            );
+            let _ = send.write_all(&[FRAME_ACK_ERR]).await;
+            let _ = send.finish();
+            return Err(StreamFailure::Unauthorized);
+        }
 
         // Step 5: Deliver into bounded inbox (cancel-aware on transport shutdown).
         let tx = {
@@ -478,13 +637,14 @@ impl ProtocolHandler for BusProtocolHandler {
     }
 }
 
-/// Real `iroh 1.7.0` QUIC [`BusTransport`] implementation (`[D39]` `[D42]` `[D43]` `[D50]`, ADR 0016).
+/// Real `iroh 1.7.0` QUIC [`BusTransport`] implementation supporting single-identity
+/// multi-scope multiplexing (`[D39]` `[D42]` `[D43]` `[D50]` `[D66]` `[D67]`, ADR 0016, ADR 0019).
 pub struct IrohBusTransport {
     local_peer_id: PeerId,
     relay_disabled_local_only: bool,
     router: Router,
-    authorizer: Arc<StdRwLock<Option<JoinCertAuthorizer>>>,
-    local_join_cert: Arc<StdRwLock<Option<SignedJoinCert>>>,
+    authorizer: Arc<StdRwLock<MultiScopeAuthorizer>>,
+    local_certs: Arc<StdRwLock<LocalCertStore>>,
     clock: Option<Arc<dyn Clock>>,
     peer_addrs: Arc<StdRwLock<BTreeMap<PeerId, EndpointAddr>>>,
     outbound_conns: Arc<StdRwLock<BTreeMap<PeerId, Connection>>>,
@@ -520,10 +680,15 @@ impl IrohBusTransport {
             ));
         }
 
+        let mut effective_authorizer = config.multi_scope_authorizer.unwrap_or_default();
+        if let Some(swarm_authz) = config.authorizer {
+            effective_authorizer.register_swarm_authorizer(swarm_authz);
+        }
+
         let relay_disabled_local_only = matches!(config.relay, RelayConfig::DisabledLocalOnly);
-        if !relay_disabled_local_only && config.authorizer.is_none() {
+        if !relay_disabled_local_only && !effective_authorizer.has_any_authorizer() {
             return Err(CoreError::InvalidState(
-                "JoinCertAuthorizer is required when relay networking is enabled (ADR 0016)"
+                "MultiScopeAuthorizer (MeshNodeAuthorizer or JoinCertAuthorizer) is required when relay networking is enabled (ADR 0016/0019)"
                     .to_owned(),
             ));
         }
@@ -589,15 +754,26 @@ impl IrohBusTransport {
                 })?,
         };
 
-        let authorizer = Arc::new(StdRwLock::new(config.authorizer));
-        let local_join_cert = Arc::new(StdRwLock::new(config.local_join_cert));
+        let mut swarm_certs = config.local_swarm_certs;
+        if let Some(ref cert) = config.local_join_cert {
+            swarm_certs
+                .entry(cert.claims.swarm_id.clone())
+                .or_insert_with(|| cert.clone());
+        }
+        let local_certs = Arc::new(StdRwLock::new(LocalCertStore {
+            node_cert: config.local_node_cert,
+            default_join_cert: config.local_join_cert,
+            swarm_certs,
+        }));
+
+        let authorizer = Arc::new(StdRwLock::new(effective_authorizer));
         let (inbox_tx_raw, inbox_rx_raw) = mpsc::channel(config.max_inbox_frames);
         let inbox_tx = Arc::new(StdMutex::new(Some(inbox_tx_raw)));
         let (shutdown_tx, _shutdown_rx) = watch::channel(false);
 
         let handler = BusProtocolHandler {
             authorizer: Arc::clone(&authorizer),
-            local_join_cert: Arc::clone(&local_join_cert),
+            local_certs: Arc::clone(&local_certs),
             clock: config.clock.clone(),
             inbox_tx: Arc::clone(&inbox_tx),
             shutdown_tx: shutdown_tx.clone(),
@@ -616,7 +792,7 @@ impl IrohBusTransport {
             relay_disabled_local_only,
             router,
             authorizer,
-            local_join_cert,
+            local_certs,
             clock: config.clock,
             peer_addrs: Arc::new(StdRwLock::new(BTreeMap::new())),
             outbound_conns: Arc::new(StdRwLock::new(BTreeMap::new())),
@@ -661,6 +837,36 @@ impl IrohBusTransport {
         Ok(peer_id)
     }
 
+    /// Build and register a peer's [`EndpointAddr`] from string socket addresses and an optional
+    /// HTTP(S) relay URL, failing closed on any invalid peer ID, socket address, or relay URL.
+    pub fn register_peer_endpoints(
+        &self,
+        peer_id: &PeerId,
+        direct_addrs: &[String],
+        relay_url: Option<&str>,
+    ) -> CoreResult<()> {
+        PeerId::parse(peer_id.as_str()).map_err(CoreError::InvalidEntry)?;
+        let endpoint_id = EndpointId::from_str(peer_id.as_str()).map_err(|err| {
+            CoreError::InvalidEntry(format!("invalid iroh EndpointId peer '{peer_id}': {err}"))
+        })?;
+        let mut addr = EndpointAddr::new(endpoint_id);
+        for raw_sock in direct_addrs {
+            let sock: SocketAddr = raw_sock.parse().map_err(|err| {
+                CoreError::InvalidEntry(format!("invalid direct_addr '{raw_sock}': {err}"))
+            })?;
+            addr = addr.with_ip_addr(sock);
+        }
+        if let Some(raw_relay) = relay_url {
+            validate_http_relay_url(raw_relay)?;
+            let parsed = Url::parse(raw_relay).map_err(|err| {
+                CoreError::InvalidEntry(format!("invalid relay_url '{raw_relay}': {err}"))
+            })?;
+            addr = addr.with_relay_url(RelayUrl::from(parsed));
+        }
+        self.register_peer_addr(addr)?;
+        Ok(())
+    }
+
     /// Remove a previously registered peer address and close any cached outbound connection.
     pub fn remove_peer_addr(&self, peer: &PeerId) {
         if let Ok(mut guard) = self.peer_addrs.write() {
@@ -669,44 +875,183 @@ impl IrohBusTransport {
         self.evict_outbound_conn(peer, ERR_SHUTDOWN, b"peer removed");
     }
 
-    /// Replace the local peer's presented [`SignedJoinCert`] (for example upon cert rotation).
-    pub fn update_local_join_cert(&self, cert: Option<SignedJoinCert>) -> CoreResult<()> {
-        let mut guard = self
-            .local_join_cert
-            .write()
-            .map_err(|_| CoreError::InvalidState("local_join_cert lock poisoned".to_owned()))?;
-        *guard = cert;
-        Ok(())
-    }
-
-    /// Revoke a `cert_id` on this transport's live [`JoinCertAuthorizer`] and close cached
-    /// outbound connections so future streams re-authenticate immediately.
-    pub fn revoke_cert(&self, cert_id: impl Into<String>) -> CoreResult<()> {
+    /// Set or replace the live [`MeshNodeAuthorizer`] used for `StreamScope::MeshControl` streams.
+    pub fn set_mesh_authorizer(&self, authz: Option<MeshNodeAuthorizer>) -> CoreResult<()> {
         let mut guard = self
             .authorizer
             .write()
             .map_err(|_| CoreError::InvalidState("authorizer lock poisoned".to_owned()))?;
-        let Some(ref mut authz) = *guard else {
+        let changed = guard.mesh_authorizer() != authz.as_ref();
+        guard.set_mesh_authorizer(authz);
+        drop(guard);
+        if changed {
+            self.close_all_outbound_conns(ERR_UNAUTHORIZED, b"mesh authorizer updated");
+        }
+        Ok(())
+    }
+
+    /// Register or replace a per-swarm [`JoinCertAuthorizer`] on this live transport.
+    pub fn register_swarm_authorizer(&self, authz: JoinCertAuthorizer) -> CoreResult<()> {
+        let mut guard = self
+            .authorizer
+            .write()
+            .map_err(|_| CoreError::InvalidState("authorizer lock poisoned".to_owned()))?;
+        guard.register_swarm_authorizer(authz);
+        Ok(())
+    }
+
+    /// Remove a registered per-swarm [`JoinCertAuthorizer`] and close cached outbound connections.
+    pub fn remove_swarm_authorizer(
+        &self,
+        swarm_id: &SwarmId,
+    ) -> CoreResult<Option<JoinCertAuthorizer>> {
+        let mut guard = self
+            .authorizer
+            .write()
+            .map_err(|_| CoreError::InvalidState("authorizer lock poisoned".to_owned()))?;
+        let removed = guard.remove_swarm_authorizer(swarm_id);
+        drop(guard);
+        if removed.is_some() {
+            self.close_all_outbound_conns(ERR_UNAUTHORIZED, b"swarm authorizer removed");
+        }
+        Ok(removed)
+    }
+
+    /// Replace the local peer's presented Personal Mesh [`SignedNodeCert`].
+    pub fn update_local_node_cert(&self, cert: Option<SignedNodeCert>) -> CoreResult<()> {
+        let mut guard = self
+            .local_certs
+            .write()
+            .map_err(|_| CoreError::InvalidState("local_certs lock poisoned".to_owned()))?;
+        guard.node_cert = cert;
+        Ok(())
+    }
+
+    /// Register or rotate a local [`SignedJoinCert`] for `swarm_id`.
+    pub fn register_local_swarm_cert(
+        &self,
+        swarm_id: SwarmId,
+        cert: SignedJoinCert,
+    ) -> CoreResult<()> {
+        let mut guard = self
+            .local_certs
+            .write()
+            .map_err(|_| CoreError::InvalidState("local_certs lock poisoned".to_owned()))?;
+        guard.swarm_certs.insert(swarm_id, cert);
+        Ok(())
+    }
+
+    /// Replace the local peer's default [`SignedJoinCert`] (backwards-compatible ADR 0016 API).
+    pub fn update_local_join_cert(&self, cert: Option<SignedJoinCert>) -> CoreResult<()> {
+        let mut guard = self
+            .local_certs
+            .write()
+            .map_err(|_| CoreError::InvalidState("local_certs lock poisoned".to_owned()))?;
+        if let Some(prev_swarm_id) = guard
+            .default_join_cert
+            .as_ref()
+            .map(|c| c.claims.swarm_id.clone())
+        {
+            guard.swarm_certs.remove(&prev_swarm_id);
+        }
+        if let Some(ref next) = cert {
+            guard
+                .swarm_certs
+                .insert(next.claims.swarm_id.clone(), next.clone());
+        }
+        guard.default_join_cert = cert;
+        Ok(())
+    }
+
+    /// Revoke a Personal Mesh certificate ID on this transport's live [`MeshNodeAuthorizer`] and
+    /// close cached outbound connections so future streams re-authenticate immediately.
+    pub fn revoke_mesh_cert(&self, cert_id: impl Into<String>) -> CoreResult<()> {
+        let mut guard = self
+            .authorizer
+            .write()
+            .map_err(|_| CoreError::InvalidState("authorizer lock poisoned".to_owned()))?;
+        guard.revoke_mesh_cert(cert_id)?;
+        drop(guard);
+        self.close_all_outbound_conns(ERR_UNAUTHORIZED, b"mesh cert revoked");
+        Ok(())
+    }
+
+    /// Revoke a Personal Mesh peer ID on this transport's live [`MeshNodeAuthorizer`], evict its
+    /// peer address, and close cached outbound connections (immediately cascading to delegated
+    /// `EphemeralVm` children!).
+    pub fn revoke_mesh_peer(&self, peer_id: PeerId) -> CoreResult<()> {
+        let mut guard = self
+            .authorizer
+            .write()
+            .map_err(|_| CoreError::InvalidState("authorizer lock poisoned".to_owned()))?;
+        guard.revoke_mesh_peer(peer_id.clone())?;
+        drop(guard);
+        self.remove_peer_addr(&peer_id);
+        self.close_all_outbound_conns(ERR_UNAUTHORIZED, b"mesh peer revoked");
+        Ok(())
+    }
+
+    /// Sync all peer and certificate revocations from `store` onto this transport's live
+    /// [`MeshNodeAuthorizer`].
+    pub fn sync_mesh_revocations_from(&self, store: &PeerStore) -> CoreResult<()> {
+        let mut guard = self
+            .authorizer
+            .write()
+            .map_err(|_| CoreError::InvalidState("authorizer lock poisoned".to_owned()))?;
+        let Some(mesh_authz) = guard.mesh_authorizer_mut() else {
+            return Err(CoreError::InvalidState(
+                "cannot sync mesh revocations: no MeshNodeAuthorizer configured".to_owned(),
+            ));
+        };
+        let before_certs = mesh_authz.revoked_cert_ids().len();
+        let before_peers = mesh_authz.revoked_peers().len();
+        store.sync_revocations_to(mesh_authz);
+        let changed = mesh_authz.revoked_cert_ids().len() != before_certs
+            || mesh_authz.revoked_peers().len() != before_peers;
+        drop(guard);
+        if changed {
+            for peer_id in store.revoked_peers() {
+                self.remove_peer_addr(peer_id);
+            }
+            self.close_all_outbound_conns(ERR_UNAUTHORIZED, b"mesh revoked");
+        }
+        Ok(())
+    }
+
+    /// Revoke a `cert_id` on this transport's registered swarm [`JoinCertAuthorizer`]s and close
+    /// cached outbound connections so future streams re-authenticate immediately (ADR 0016 API).
+    pub fn revoke_cert(&self, cert_id: impl Into<String>) -> CoreResult<()> {
+        let cert_id = cert_id.into();
+        let mut guard = self
+            .authorizer
+            .write()
+            .map_err(|_| CoreError::InvalidState("authorizer lock poisoned".to_owned()))?;
+        let swarm_ids: Vec<SwarmId> = guard.swarm_authorizers().keys().cloned().collect();
+        if swarm_ids.is_empty() {
             return Err(CoreError::InvalidState(
                 "cannot revoke cert: no JoinCertAuthorizer configured".to_owned(),
             ));
-        };
-        authz.revoke_cert(cert_id);
+        }
+        for swarm_id in swarm_ids {
+            guard.revoke_swarm_cert(&swarm_id, cert_id.clone())?;
+        }
         drop(guard);
         self.close_all_outbound_conns(ERR_UNAUTHORIZED, b"cert revoked");
         Ok(())
     }
 
-    /// Propagate all certificate revocations recorded in `sync` into this transport's authorizer.
+    /// Propagate all certificate revocations recorded in `sync` into this transport's matching
+    /// swarm authorizer.
     pub fn sync_revocations_from(&self, sync: &OfflineSwarmSync) -> CoreResult<()> {
         let mut guard = self
             .authorizer
             .write()
             .map_err(|_| CoreError::InvalidState("authorizer lock poisoned".to_owned()))?;
-        let Some(ref mut authz) = *guard else {
-            return Err(CoreError::InvalidState(
-                "cannot sync revocations: no JoinCertAuthorizer configured".to_owned(),
-            ));
+        let Some(authz) = guard.swarm_authorizer_mut(sync.swarm_id()) else {
+            return Err(CoreError::InvalidState(format!(
+                "cannot sync revocations: no JoinCertAuthorizer configured for swarm '{}'",
+                sync.swarm_id()
+            )));
         };
         let before = authz.revoked_cert_ids().len();
         sync.sync_revocations_to(authz);
@@ -716,6 +1061,20 @@ impl IrohBusTransport {
             self.close_all_outbound_conns(ERR_UNAUTHORIZED, b"cert revoked");
         }
         Ok(())
+    }
+
+    /// Send a bounded application frame authenticated under an explicit [`StreamScope`]
+    /// (`MeshControl` or `Swarm { swarm_id, project }`) (`[D66]`, ADR 0019).
+    pub async fn send_scoped_frame(
+        &self,
+        peer: &PeerId,
+        alpn: &str,
+        scope: StreamScope,
+        payload: &[u8],
+    ) -> CoreResult<()> {
+        validate_scope_alpn_binding(&scope, alpn)?;
+        self.send_frame_inner(peer, alpn, Some(scope), payload)
+            .await
     }
 
     /// Gracefully shut down the `iroh` router, close all active connections, and signal EOF to
@@ -731,6 +1090,220 @@ impl IrohBusTransport {
             .shutdown()
             .await
             .map_err(|err| CoreError::Io(format!("iroh router shutdown failed: {err}")))
+    }
+
+    async fn send_frame_inner(
+        &self,
+        peer: &PeerId,
+        alpn: &str,
+        scope: Option<StreamScope>,
+        payload: &[u8],
+    ) -> CoreResult<()> {
+        if self.is_shutdown.load(Ordering::SeqCst) {
+            return Err(CoreError::InvalidState(
+                "iroh bus transport is shut down".to_owned(),
+            ));
+        }
+        PeerId::parse(peer.as_str()).map_err(CoreError::InvalidEntry)?;
+        let expected_id = EndpointId::from_str(peer.as_str()).map_err(|err| {
+            CoreError::InvalidEntry(format!("invalid iroh EndpointId peer '{peer}': {err}"))
+        })?;
+        validate_app_alpn(alpn)?;
+        if payload.len() > MAX_FRAME_BYTES {
+            return Err(CoreError::InvalidEntry(format!(
+                "frame payload size {} exceeds MAX_FRAME_BYTES ({MAX_FRAME_BYTES})",
+                payload.len()
+            )));
+        }
+
+        let target_addr = self.resolve_peer_addr(peer, expected_id)?;
+        let (conn, mut send, mut recv) = self
+            .open_stream_for_peer(peer, expected_id, target_addr)
+            .await?;
+
+        // Step 1: Build ClientHello for the selected StreamScope.
+        let client_hello = {
+            let guard = self
+                .local_certs
+                .read()
+                .map_err(|_| CoreError::InvalidState("local_certs lock poisoned".to_owned()))?;
+            match &scope {
+                Some(StreamScope::MeshControl) => ClientHello {
+                    scope: Some(StreamScope::MeshControl),
+                    join_cert: None,
+                    node_cert: guard.node_cert.clone(),
+                },
+                Some(StreamScope::Swarm { swarm_id, project }) => ClientHello {
+                    scope: Some(StreamScope::Swarm {
+                        swarm_id: swarm_id.clone(),
+                        project: project.clone(),
+                    }),
+                    join_cert: guard.join_cert_for_swarm(swarm_id),
+                    node_cert: None,
+                },
+                None => ClientHello {
+                    scope: None,
+                    join_cert: None,
+                    node_cert: None,
+                },
+            }
+        };
+
+        if let Err(err) = tokio::time::timeout(
+            self.handshake_timeout,
+            write_handshake_msg(&mut send, &client_hello),
+        )
+        .await
+        .map_err(|_| CoreError::Io(format!("handshake write timed out to '{peer}'")))
+        .and_then(|r| r)
+        {
+            self.evict_outbound_conn_if_same(peer, &conn, ERR_PROTOCOL, b"handshake write failed");
+            return Err(err);
+        }
+
+        // Step 2: Receive ServerHello and verify mutual authorization BEFORE sending any frame.
+        let server_hello: ServerHello =
+            match tokio::time::timeout(self.handshake_timeout, read_handshake_msg(&mut recv)).await
+            {
+                Ok(Ok(hello)) => hello,
+                Ok(Err(err)) => {
+                    self.evict_outbound_conn_if_same(
+                        peer,
+                        &conn,
+                        ERR_UNAUTHORIZED,
+                        b"handshake failed",
+                    );
+                    return Err(CoreError::InvalidState(format!(
+                        "peer '{peer}' rejected or closed handshake: {err}"
+                    )));
+                }
+                Err(_) => {
+                    self.evict_outbound_conn_if_same(
+                        peer,
+                        &conn,
+                        ERR_PROTOCOL,
+                        b"handshake timeout",
+                    );
+                    return Err(CoreError::Io(format!(
+                        "handshake response timed out from '{peer}'"
+                    )));
+                }
+            };
+
+        match server_hello {
+            ServerHello::Rejected { reason } => {
+                self.evict_outbound_conn_if_same(peer, &conn, ERR_UNAUTHORIZED, b"rejected");
+                return Err(CoreError::InvalidState(format!(
+                    "peer '{peer}' rejected certificate: {reason}"
+                )));
+            }
+            ServerHello::Accepted {
+                join_cert,
+                node_cert,
+            } => {
+                if let Err(err) = self.verify_server_certs(
+                    peer,
+                    scope.as_ref(),
+                    join_cert.as_deref(),
+                    node_cert.as_deref(),
+                ) {
+                    self.evict_outbound_conn_if_same(
+                        peer,
+                        &conn,
+                        ERR_UNAUTHORIZED,
+                        b"server unauthorized",
+                    );
+                    return Err(err);
+                }
+            }
+        }
+
+        // Step 3: Write bounded application frame and finish send side.
+        let write_frame_res = tokio::time::timeout(
+            self.frame_timeout,
+            write_application_frame(&mut send, alpn, payload),
+        )
+        .await
+        .map_err(|_| CoreError::Io(format!("frame write timed out to '{peer}'")))
+        .and_then(|r| r);
+        if let Err(err) = write_frame_res {
+            self.evict_outbound_conn_if_same(peer, &conn, ERR_PROTOCOL, b"frame write failed");
+            return Err(err);
+        }
+
+        // Step 4: Wait for frame delivery ACK.
+        let mut ack = [0u8; 1];
+        let ack_res = tokio::time::timeout(self.frame_timeout, recv.read_exact(&mut ack)).await;
+        match ack_res {
+            Ok(Ok(())) if ack[0] == FRAME_ACK_OK => Ok(()),
+            Ok(Ok(())) => {
+                self.evict_outbound_conn_if_same(peer, &conn, ERR_PROTOCOL, b"frame rejected");
+                Err(CoreError::InvalidState(format!(
+                    "peer '{peer}' rejected application frame"
+                )))
+            }
+            Ok(Err(err)) => {
+                self.evict_outbound_conn_if_same(peer, &conn, ERR_PROTOCOL, b"ack read failed");
+                Err(CoreError::Io(format!(
+                    "failed to read frame ack from '{peer}': {err}"
+                )))
+            }
+            Err(_) => {
+                self.evict_outbound_conn_if_same(peer, &conn, ERR_PROTOCOL, b"ack timeout");
+                Err(CoreError::Io(format!(
+                    "timed out waiting for frame ack from '{peer}'"
+                )))
+            }
+        }
+    }
+
+    fn infer_default_scope(&self, alpn: &str) -> CoreResult<Option<StreamScope>> {
+        if matches!(alpn, ALPN_MESH_CTRL | ALPN_DISPATCH | ALPN_RPC_PROXY) {
+            return Ok(Some(StreamScope::MeshControl));
+        }
+        let certs = self
+            .local_certs
+            .read()
+            .map_err(|_| CoreError::InvalidState("local_certs lock poisoned".to_owned()))?;
+        if let Some(ref cert) = certs.default_join_cert {
+            return Ok(Some(StreamScope::Swarm {
+                swarm_id: cert.claims.swarm_id.clone(),
+                project: cert.claims.project.clone(),
+            }));
+        }
+        if certs.swarm_certs.len() == 1
+            && let Some(cert) = certs.swarm_certs.values().next()
+        {
+            return Ok(Some(StreamScope::Swarm {
+                swarm_id: cert.claims.swarm_id.clone(),
+                project: cert.claims.project.clone(),
+            }));
+        }
+        if certs.node_cert.is_some()
+            && !matches!(alpn, ALPN_SWARM_SYNC | ALPN_FILE_TRANSFER | ALPN_RENDEZVOUS)
+        {
+            return Ok(Some(StreamScope::MeshControl));
+        }
+        drop(certs);
+
+        let authz = self
+            .authorizer
+            .read()
+            .map_err(|_| CoreError::InvalidState("authorizer lock poisoned".to_owned()))?;
+        if authz.swarm_authorizers().len() == 1
+            && let Some(swarm_authz) = authz.swarm_authorizers().values().next()
+        {
+            return Ok(Some(StreamScope::Swarm {
+                swarm_id: swarm_authz.swarm_id().clone(),
+                project: swarm_authz.project().cloned(),
+            }));
+        }
+        if authz.mesh_authorizer().is_some()
+            && !matches!(alpn, ALPN_SWARM_SYNC | ALPN_FILE_TRANSFER | ALPN_RENDEZVOUS)
+        {
+            return Ok(Some(StreamScope::MeshControl));
+        }
+        Ok(None)
     }
 
     fn resolve_peer_addr(
@@ -880,29 +1453,65 @@ impl IrohBusTransport {
         Ok((conn, send, recv))
     }
 
-    fn verify_server_cert(
+    fn verify_server_certs(
         &self,
         peer: &PeerId,
-        server_cert: Option<&SignedJoinCert>,
+        scope: Option<&StreamScope>,
+        server_join_cert: Option<&SignedJoinCert>,
+        server_node_cert: Option<&SignedNodeCert>,
     ) -> CoreResult<()> {
         let guard = self
             .authorizer
             .read()
             .map_err(|_| CoreError::InvalidState("authorizer lock poisoned".to_owned()))?;
-        let Some(ref authz) = *guard else {
+        if !guard.has_any_authorizer() {
             return Err(CoreError::InvalidState(
                 "peer authorizer is not configured (fail-closed)".to_owned(),
             ));
-        };
-        let Some(cert) = server_cert else {
-            return Err(CoreError::InvalidState(format!(
-                "peer '{peer}' omitted join certificate during mutual handshake"
-            )));
-        };
+        }
         let now_ms = current_time_ms(self.clock.as_deref());
-        authz
-            .authorize(cert, peer, now_ms, &Ed25519Verifier)
-            .map(|_role| ())
+        match scope {
+            Some(StreamScope::MeshControl) => {
+                if server_join_cert.is_some() {
+                    return Err(CoreError::InvalidState(format!(
+                        "peer '{peer}' sent unexpected join_cert during mesh_control mutual handshake"
+                    )));
+                }
+                let Some(cert) = server_node_cert else {
+                    return Err(CoreError::InvalidState(format!(
+                        "peer '{peer}' omitted node certificate during mesh_control mutual handshake"
+                    )));
+                };
+                guard
+                    .authorize_mesh_control(cert, peer, now_ms, &Ed25519Verifier)
+                    .map(|_| ())
+            }
+            Some(StreamScope::Swarm { swarm_id, project }) => {
+                if server_node_cert.is_some() {
+                    return Err(CoreError::InvalidState(format!(
+                        "peer '{peer}' sent unexpected node_cert during swarm mutual handshake"
+                    )));
+                }
+                let Some(cert) = server_join_cert else {
+                    return Err(CoreError::InvalidState(format!(
+                        "peer '{peer}' omitted join certificate during swarm mutual handshake"
+                    )));
+                };
+                guard
+                    .authorize_swarm(
+                        swarm_id,
+                        project.as_ref(),
+                        cert,
+                        peer,
+                        now_ms,
+                        &Ed25519Verifier,
+                    )
+                    .map(|_| ())
+            }
+            None => Err(CoreError::InvalidState(format!(
+                "cannot mutually authenticate peer '{peer}' without an explicit stream scope"
+            ))),
+        }
     }
 }
 
@@ -928,141 +1537,39 @@ impl BusTransport for IrohBusTransport {
     }
 
     async fn send_frame(&self, peer: &PeerId, alpn: &str, payload: Vec<u8>) -> CoreResult<()> {
-        if self.is_shutdown.load(Ordering::SeqCst) {
-            return Err(CoreError::InvalidState(
-                "iroh bus transport is shut down".to_owned(),
-            ));
+        let scope = self.infer_default_scope(alpn)?;
+        if let Some(ref s) = scope {
+            validate_scope_alpn_binding(s, alpn)?;
         }
-        PeerId::parse(peer.as_str()).map_err(CoreError::InvalidEntry)?;
-        let expected_id = EndpointId::from_str(peer.as_str()).map_err(|err| {
-            CoreError::InvalidEntry(format!("invalid iroh EndpointId peer '{peer}': {err}"))
-        })?;
-        validate_app_alpn(alpn)?;
-        if payload.len() > MAX_FRAME_BYTES {
-            return Err(CoreError::InvalidEntry(format!(
-                "frame payload size {} exceeds MAX_FRAME_BYTES ({MAX_FRAME_BYTES})",
-                payload.len()
-            )));
-        }
-
-        let target_addr = self.resolve_peer_addr(peer, expected_id)?;
-        let (conn, mut send, mut recv) = self
-            .open_stream_for_peer(peer, expected_id, target_addr)
-            .await?;
-
-        // Step 1: Present local join cert on this bidirectional stream.
-        let local_cert = self
-            .local_join_cert
-            .read()
-            .map_err(|_| CoreError::InvalidState("local_join_cert lock poisoned".to_owned()))?
-            .clone();
-        let client_hello = ClientHello {
-            join_cert: local_cert,
-        };
-        if let Err(err) = tokio::time::timeout(
-            self.handshake_timeout,
-            write_handshake_msg(&mut send, &client_hello),
-        )
-        .await
-        .map_err(|_| CoreError::Io(format!("handshake write timed out to '{peer}'")))
-        .and_then(|r| r)
-        {
-            self.evict_outbound_conn_if_same(peer, &conn, ERR_PROTOCOL, b"handshake write failed");
-            return Err(err);
-        }
-
-        // Step 2: Receive ServerHello and verify mutual authorization BEFORE sending any frame.
-        let server_hello: ServerHello =
-            match tokio::time::timeout(self.handshake_timeout, read_handshake_msg(&mut recv)).await
-            {
-                Ok(Ok(hello)) => hello,
-                Ok(Err(err)) => {
-                    self.evict_outbound_conn_if_same(
-                        peer,
-                        &conn,
-                        ERR_UNAUTHORIZED,
-                        b"handshake failed",
-                    );
-                    return Err(CoreError::InvalidState(format!(
-                        "peer '{peer}' rejected or closed handshake: {err}"
-                    )));
-                }
-                Err(_) => {
-                    self.evict_outbound_conn_if_same(
-                        peer,
-                        &conn,
-                        ERR_PROTOCOL,
-                        b"handshake timeout",
-                    );
-                    return Err(CoreError::Io(format!(
-                        "handshake response timed out from '{peer}'"
-                    )));
-                }
-            };
-
-        match server_hello {
-            ServerHello::Rejected { reason } => {
-                self.evict_outbound_conn_if_same(peer, &conn, ERR_UNAUTHORIZED, b"rejected");
-                return Err(CoreError::InvalidState(format!(
-                    "peer '{peer}' rejected join certificate: {reason}"
-                )));
-            }
-            ServerHello::Accepted { join_cert } => {
-                if let Err(err) = self.verify_server_cert(peer, join_cert.as_ref()) {
-                    self.evict_outbound_conn_if_same(
-                        peer,
-                        &conn,
-                        ERR_UNAUTHORIZED,
-                        b"server unauthorized",
-                    );
-                    return Err(err);
-                }
-            }
-        }
-
-        // Step 3: Write bounded application frame and finish send side.
-        let write_frame_res = tokio::time::timeout(
-            self.frame_timeout,
-            write_application_frame(&mut send, alpn, &payload),
-        )
-        .await
-        .map_err(|_| CoreError::Io(format!("frame write timed out to '{peer}'")))
-        .and_then(|r| r);
-        if let Err(err) = write_frame_res {
-            self.evict_outbound_conn_if_same(peer, &conn, ERR_PROTOCOL, b"frame write failed");
-            return Err(err);
-        }
-
-        // Step 4: Wait for frame delivery ACK.
-        let mut ack = [0u8; 1];
-        let ack_res = tokio::time::timeout(self.frame_timeout, recv.read_exact(&mut ack)).await;
-        match ack_res {
-            Ok(Ok(())) if ack[0] == FRAME_ACK_OK => Ok(()),
-            Ok(Ok(())) => {
-                self.evict_outbound_conn_if_same(peer, &conn, ERR_PROTOCOL, b"frame rejected");
-                Err(CoreError::InvalidState(format!(
-                    "peer '{peer}' rejected application frame"
-                )))
-            }
-            Ok(Err(err)) => {
-                self.evict_outbound_conn_if_same(peer, &conn, ERR_PROTOCOL, b"ack read failed");
-                Err(CoreError::Io(format!(
-                    "failed to read frame ack from '{peer}': {err}"
-                )))
-            }
-            Err(_) => {
-                self.evict_outbound_conn_if_same(peer, &conn, ERR_PROTOCOL, b"ack timeout");
-                Err(CoreError::Io(format!(
-                    "timed out waiting for frame ack from '{peer}'"
-                )))
-            }
-        }
+        self.send_frame_inner(peer, alpn, scope, &payload).await
     }
 
     async fn recv_frame(&self) -> CoreResult<Option<(PeerId, String, Vec<u8>)>> {
         let mut rx = self.inbox_rx.lock().await;
         Ok(rx.recv().await)
     }
+}
+
+fn validate_scope_alpn_binding(scope: &StreamScope, alpn: &str) -> CoreResult<()> {
+    let is_mesh_alpn = matches!(alpn, ALPN_MESH_CTRL | ALPN_DISPATCH | ALPN_RPC_PROXY);
+    let is_swarm_alpn = matches!(alpn, ALPN_SWARM_SYNC | ALPN_FILE_TRANSFER | ALPN_RENDEZVOUS);
+    match scope {
+        StreamScope::MeshControl => {
+            if is_swarm_alpn {
+                return Err(CoreError::InvalidState(format!(
+                    "ALPN '{alpn}' requires a swarm stream scope, not mesh_control"
+                )));
+            }
+        }
+        StreamScope::Swarm { .. } => {
+            if is_mesh_alpn {
+                return Err(CoreError::InvalidState(format!(
+                    "ALPN '{alpn}' requires mesh_control stream scope, not swarm"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn current_time_ms(clock: Option<&dyn Clock>) -> u64 {

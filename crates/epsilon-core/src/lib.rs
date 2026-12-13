@@ -8,6 +8,7 @@ pub mod bus;
 pub mod compute;
 pub mod discovery;
 pub mod error;
+pub mod mesh;
 pub mod project;
 pub mod safety;
 pub mod scheduler;
@@ -37,6 +38,10 @@ pub use discovery::{
     normalize_posix_path,
 };
 pub use error::{CoreError, CoreResult};
+pub use mesh::{
+    AuthorizedNode, MeshNodeAuthorizer, MultiScopeAuthorizer, PeerStore,
+    issue_delegated_ephemeral_cert, issue_root_node_cert,
+};
 pub use project::{
     CreateProjectRequest, ProjectStore, UpdateProjectRequest, validate_project_slug,
 };
