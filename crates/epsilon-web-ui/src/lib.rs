@@ -651,6 +651,7 @@ mod tests {
         state.handle_ui_event(
             UiEvent::JumpToWorker {
                 name: "sub-checker".to_owned(),
+                swarm_id: None,
             },
             &mut transport,
         );
@@ -1087,8 +1088,11 @@ mod tests {
                 "select_tree_node" => json!({ "type": tag, "entry_id": "e1" }),
                 "switch_branch" => json!({ "type": tag, "target_id": "e1" }),
                 "open_session" => json!({ "type": tag, "session_id": "sess-1" }),
-                "select_swarm_member" | "jump_to_worker" => {
+                "select_swarm_member" => {
                     json!({ "type": tag, "name": "worker-1" })
+                }
+                "jump_to_worker" => {
+                    json!({ "type": tag, "name": "worker-1", "swarm_id": "swarm-1" })
                 }
                 "submit_prompt" => {
                     json!({ "type": tag, "text": "hello", "mode": "normal" })
@@ -2134,5 +2138,204 @@ mod tests {
             bridge.state.active_session_id,
             Some(SessionId::from("sess-fresh"))
         );
+    }
+
+    // =========================================================================
+    // Correctness Review Fix Round Regression Tests (MUST #1, #2, #3)
+    // =========================================================================
+
+    #[test]
+    fn busy_submit_prompt_sends_effective_mode_steer_and_follow_up() {
+        let mut state = WebUiState::new();
+        let mut transport = QueueTransport::default();
+        state.hydrate_session(
+            sample_meta("sess-busy", None),
+            SessionState::Streaming,
+            vec![],
+            0,
+        );
+
+        // Selecting Steer mode while busy and submitting with Normal emits "steer" on the wire.
+        state.handle_ui_event(
+            UiEvent::SetPromptMode {
+                mode: PromptMode::Steer,
+            },
+            &mut transport,
+        );
+        state.handle_ui_event(
+            UiEvent::SubmitPrompt {
+                text: "pivot immediately".to_owned(),
+                mode: PromptMode::Normal,
+            },
+            &mut transport,
+        );
+        let steer_reqs = transport.drain_outgoing_requests();
+        assert_eq!(steer_reqs.len(), 1);
+        assert_eq!(steer_reqs[0].method, "session.prompt");
+        assert_eq!(steer_reqs[0].params["mode"], json!("steer"));
+        assert_eq!(state.queued_prompts.last().unwrap().mode, PromptMode::Steer);
+
+        // Selecting FollowUp (or Normal while busy) and submitting with Normal emits "follow_up".
+        state.handle_ui_event(
+            UiEvent::SetPromptMode {
+                mode: PromptMode::FollowUp,
+            },
+            &mut transport,
+        );
+        state.handle_ui_event(
+            UiEvent::SubmitPrompt {
+                text: "run clippy next".to_owned(),
+                mode: PromptMode::Normal,
+            },
+            &mut transport,
+        );
+        let fu_reqs = transport.drain_outgoing_requests();
+        assert_eq!(fu_reqs.len(), 1);
+        assert_eq!(fu_reqs[0].method, "session.prompt");
+        assert_eq!(fu_reqs[0].params["mode"], json!("follow_up"));
+        assert_eq!(
+            state.queued_prompts.last().unwrap().mode,
+            PromptMode::FollowUp
+        );
+    }
+
+    #[test]
+    fn multi_swarm_jump_to_worker_and_palette_open_exact_swarm_coordinator() {
+        let mut state = WebUiState::new();
+        let mut transport = QueueTransport::default();
+
+        let make_roster = |sw: &str, sess: &str| {
+            let mut members = BTreeMap::new();
+            members.insert(
+                "coordinator".to_owned(),
+                SwarmMember {
+                    name: "coordinator".to_owned(),
+                    session_id: SessionId::from(sess),
+                    state: MemberState::Working,
+                    model: ModelConfig::new("gemini-4-neon"),
+                    workspace_mode: WorkspaceMode::Inherit,
+                    workspace_path: format!("/tmp/{sw}"),
+                    branch: Some("main".to_owned()),
+                    parent: None,
+                    spawned_by: None,
+                    last_board_seq: 0,
+                    depth: 0,
+                },
+            );
+            SwarmRoster {
+                swarm_id: SwarmId::from(sw),
+                title: format!("Swarm {sw}"),
+                base_repo_path: format!("/tmp/{sw}"),
+                project: None,
+                members,
+                stall_timeout_ms: None,
+                created_at_ms: 100,
+            }
+        };
+
+        let roster_a = make_roster("swarm-a", "sess-coord-a");
+        let roster_b = make_roster("swarm-b", "sess-coord-b");
+
+        // Hydrate both swarms via swarm.list, with swarm-a active.
+        state.bootstrap(&mut transport);
+        let boot_reqs = transport.drain_outgoing_requests();
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
+            boot_reqs[1].id.clone(),
+            json!({ "swarms": [roster_a.clone(), roster_b.clone()] }),
+        )));
+        state.hydrate_swarm(roster_a, vec![], 0);
+        assert_eq!(state.active_swarm_id, Some(SwarmId::from("swarm-a")));
+
+        // Verify sidebar jump buttons include explicit data-swarm-id for both swarms.
+        let html = state.render_app_html();
+        assert!(html.contains(
+            r#"data-action="jump-worker" data-swarm-id="swarm-a" data-member="coordinator""#
+        ));
+        assert!(html.contains(
+            r#"data-action="jump-worker" data-swarm-id="swarm-b" data-member="coordinator""#
+        ));
+
+        // 1. Direct JumpToWorker specifying swarm-b opens sess-coord-b (NOT sess-coord-a).
+        state.handle_ui_event(
+            UiEvent::JumpToWorker {
+                name: "coordinator".to_owned(),
+                swarm_id: Some("swarm-b".to_owned()),
+            },
+            &mut transport,
+        );
+        let reqs = transport.drain_outgoing_requests();
+        let opened: Vec<&RpcRequest> = reqs.iter().filter(|r| r.method == "session.open").collect();
+        assert_eq!(opened.len(), 1);
+        assert_eq!(opened[0].params["session_id"], json!("sess-coord-b"));
+
+        // 2. Switch active swarm back to swarm-a and jump via Command Palette to swarm-b / coordinator.
+        state.hydrate_swarm(make_roster("swarm-a", "sess-coord-a"), vec![], 0);
+        state.handle_ui_event(
+            UiEvent::OpenModal {
+                modal: ActiveModal::CommandPalette,
+            },
+            &mut transport,
+        );
+        state.handle_ui_event(
+            UiEvent::UpdatePaletteQuery {
+                query: "swarm-b / coordinator".to_owned(),
+            },
+            &mut transport,
+        );
+        let items = build_palette_items(&state, &state.palette_query);
+        assert_eq!(items.len(), 1);
+        state.handle_ui_event(UiEvent::PaletteSelect { index: None }, &mut transport);
+        let pal_reqs = transport.drain_outgoing_requests();
+        let pal_opened: Vec<&RpcRequest> = pal_reqs
+            .iter()
+            .filter(|r| r.method == "session.open")
+            .collect();
+        assert_eq!(pal_opened.len(), 1);
+        assert_eq!(pal_opened[0].params["session_id"], json!("sess-coord-b"));
+    }
+
+    #[test]
+    fn inspector_drawer_closes_cleanly_after_open_swarm_or_tree_view() {
+        let mut state = WebUiState::new();
+        let mut transport = QueueTransport::default();
+
+        // OpenSwarm opens inspector with active_view == WebView::Swarm.
+        state.handle_ui_event(
+            UiEvent::OpenSwarm {
+                swarm_id: "sw-1".to_owned(),
+            },
+            &mut transport,
+        );
+        let open_html = state.render_app_html();
+        assert!(open_html.contains(r#"data-inspector-open="1""#));
+        assert!(open_html.contains(r#"<aside class="eps-inspector""#));
+
+        // ToggleInspector must actually close the drawer and reset active_view.
+        state.handle_ui_event(UiEvent::ToggleInspector, &mut transport);
+        assert!(!state.inspector_open);
+        assert_eq!(state.active_view, WebView::Transcript);
+        let closed_html = state.render_app_html();
+        assert!(closed_html.contains(r#"data-inspector-open="0""#));
+        assert!(closed_html.contains("is-inspector-collapsed"));
+        assert!(!closed_html.contains(r#"<aside class="eps-inspector""#));
+
+        // SwitchView(Tree) followed by SetInspectorOpen { open: false } also closes cleanly.
+        state.handle_ui_event(
+            UiEvent::SwitchView {
+                view: WebView::Tree,
+            },
+            &mut transport,
+        );
+        assert!(
+            state
+                .render_app_html()
+                .contains(r#"data-inspector-open="1""#)
+        );
+        state.handle_ui_event(UiEvent::SetInspectorOpen { open: false }, &mut transport);
+        assert!(!state.inspector_open);
+        assert_eq!(state.active_view, WebView::Transcript);
+        let tree_closed_html = state.render_app_html();
+        assert!(tree_closed_html.contains(r#"data-inspector-open="0""#));
+        assert!(!tree_closed_html.contains(r#"<aside class="eps-inspector""#));
     }
 }

@@ -425,6 +425,8 @@ pub enum UiEvent {
     },
     JumpToWorker {
         name: String,
+        #[serde(default)]
+        swarm_id: Option<String>,
     },
     PostBoard {
         #[serde(default)]

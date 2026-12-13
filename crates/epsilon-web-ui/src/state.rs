@@ -580,10 +580,17 @@ impl WebUiState {
                 self.inspector_open = !self.inspector_open;
                 if self.inspector_open {
                     self.refresh_active_inspector_tab(transport);
+                } else if matches!(self.active_view, WebView::Tree | WebView::Swarm) {
+                    self.active_view = WebView::Transcript;
                 }
             }
             UiEvent::SetInspectorOpen { open } => {
                 self.inspector_open = open;
+                if !self.inspector_open
+                    && matches!(self.active_view, WebView::Tree | WebView::Swarm)
+                {
+                    self.active_view = WebView::Transcript;
+                }
             }
             UiEvent::SwitchInspectorTab { tab } => {
                 self.inspector_open = true;
@@ -882,7 +889,7 @@ impl WebUiState {
                         WebAction::SendPrompt {
                             session_id,
                             text: trimmed.to_owned(),
-                            mode,
+                            mode: effective_mode,
                         },
                         transport,
                     );
@@ -965,20 +972,28 @@ impl WebUiState {
             UiEvent::SelectSwarmMember { name } => {
                 self.selected_swarm_member = Some(name);
             }
-            UiEvent::JumpToWorker { name } => {
-                let mut target_session = self
-                    .swarm_roster
-                    .as_ref()
-                    .and_then(|r| r.members.get(&name))
-                    .map(|m| (self.active_swarm_id.clone(), m.session_id.clone()));
-                if target_session.is_none() {
-                    for (sw_id, roster) in &self.swarm_rosters {
-                        if let Some(m) = roster.members.get(&name) {
-                            target_session = Some((Some(sw_id.clone()), m.session_id.clone()));
-                            break;
-                        }
-                    }
-                }
+            UiEvent::JumpToWorker { name, swarm_id } => {
+                let target_session = if let Some(sw_raw) = swarm_id {
+                    let sw = SwarmId::from(sw_raw);
+                    self.swarm_rosters
+                        .get(&sw)
+                        .or_else(|| self.swarm_roster.as_ref().filter(|r| r.swarm_id == sw))
+                        .and_then(|r| r.members.get(&name))
+                        .map(|m| (Some(sw), m.session_id.clone()))
+                } else {
+                    self.swarm_roster
+                        .as_ref()
+                        .and_then(|r| r.members.get(&name))
+                        .map(|m| (self.active_swarm_id.clone(), m.session_id.clone()))
+                        .or_else(|| {
+                            self.swarm_rosters.iter().find_map(|(sw_id, roster)| {
+                                roster
+                                    .members
+                                    .get(&name)
+                                    .map(|m| (Some(sw_id.clone()), m.session_id.clone()))
+                            })
+                        })
+                };
                 if let Some((sw_opt, session_id)) = target_session {
                     if let Some(sw) = sw_opt {
                         if let Some(map) = self.unread_mentions_by_swarm.get_mut(&sw) {
@@ -1782,10 +1797,13 @@ impl WebUiState {
                 );
             }
             PaletteAction::JumpToWorker { swarm_id, name } => {
-                if self.active_swarm_id.as_ref() != Some(&swarm_id) {
-                    let _ = self.dispatch_action(WebAction::OpenSwarm { swarm_id }, transport);
-                }
-                self.handle_ui_event(UiEvent::JumpToWorker { name }, transport);
+                self.handle_ui_event(
+                    UiEvent::JumpToWorker {
+                        name,
+                        swarm_id: Some(swarm_id.as_str().to_owned()),
+                    },
+                    transport,
+                );
             }
             PaletteAction::ToggleTheme => {
                 self.handle_ui_event(UiEvent::ToggleTheme, transport);

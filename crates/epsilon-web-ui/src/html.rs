@@ -48,9 +48,10 @@ pub fn render_app_html(state: &WebUiState) -> String {
         " is-inspector-collapsed"
     };
 
+    let inspector_open_attr = if show_inspector { "1" } else { "0" };
     let _ = write!(
         html,
-        r#"<div class="eps-shell {theme_class}{sidebar_cls}{inspector_cls}">"#
+        r#"<div class="eps-shell {theme_class}{sidebar_cls}{inspector_cls}" data-inspector-open="{inspector_open_attr}">"#
     );
 
     if state.sidebar_open {
@@ -352,7 +353,7 @@ fn render_sidebar_swarm_group(
                 let clamped_depth = row.depth.min(4);
                 let _ = write!(
                     out,
-                    r#"<li><button type="button" class="eps-agent-node{row_active}" data-depth="{clamped_depth}" data-action="jump-worker" data-member="{mname}" title="Jump to {} ({})"><span class="eps-dot {dot_cls}"></span><span class="eps-agent-name">{mname}</span>"#,
+                    r#"<li><button type="button" class="eps-agent-node{row_active}" data-depth="{clamped_depth}" data-action="jump-worker" data-swarm-id="{sid}" data-member="{mname}" title="Jump to {} ({})"><span class="eps-dot {dot_cls}"></span><span class="eps-agent-name">{mname}</span>"#,
                     mname,
                     member_state_label(row.state)
                 );
@@ -1136,9 +1137,10 @@ fn render_board_inspector(state: &WebUiState, out: &mut String) {
                     member_state_label(row.state),
                     member_state_label(row.state)
                 );
+                let roster_sid = escape_html(roster.swarm_id.as_str());
                 let _ = write!(
                     out,
-                    r#"<button type="button" class="eps-btn eps-btn-ghost eps-btn-xs" data-action="jump-worker" data-member="{name}">Jump</button></li>"#
+                    r#"<button type="button" class="eps-btn eps-btn-ghost eps-btn-xs" data-action="jump-worker" data-swarm-id="{roster_sid}" data-member="{name}">Jump</button></li>"#
                 );
             }
             out.push_str("</ul>");

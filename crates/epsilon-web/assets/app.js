@@ -82,6 +82,7 @@
       selEnd: null,
       composerDraft: null,
       boardDraft: null,
+      modalFields: {},
     };
 
     root.querySelectorAll("[data-scroll-key]").forEach((el) => {
@@ -93,6 +94,10 @@
 
     const boardInput = root.querySelector('form[data-action="post-board"] input[name="body"]');
     if (boardInput && boardInput.value) snap.boardDraft = boardInput.value;
+
+    root.querySelectorAll(".eps-modal-form [name]").forEach((el) => {
+      if ("value" in el) snap.modalFields[el.name] = el.value;
+    });
 
     const active = document.activeElement;
     if (active && root.contains(active) && active.name) {
@@ -118,6 +123,11 @@
       if (boardInput && snap.boardDraft !== null && boardInput.value === "") {
         boardInput.value = snap.boardDraft;
       }
+      root.querySelectorAll(".eps-modal-form [name]").forEach((el) => {
+        if (Object.prototype.hasOwnProperty.call(snap.modalFields, el.name)) {
+          el.value = snap.modalFields[el.name];
+        }
+      });
     }
 
     // Restore focus and selection range.
@@ -215,7 +225,10 @@
   }
 
   function dispatchUiEvent(evt, preserveDrafts = false) {
-    callWithString(wasm.handle_ui_event, JSON.stringify(evt));
+    const rc = callWithString(wasm.handle_ui_event, JSON.stringify(evt));
+    if (rc < 0) {
+      console.error("epsilon WASM handle_ui_event failed", rc, evt);
+    }
     render(preserveDrafts);
     flushOutgoing();
   }
@@ -261,7 +274,10 @@
 
     ws.addEventListener("message", (ev) => {
       if (typeof ev.data !== "string") return;
-      callWithString(wasm.handle_server_frame, ev.data);
+      const rc = callWithString(wasm.handle_server_frame, ev.data);
+      if (rc < 0) {
+        console.error("epsilon WASM handle_server_frame failed", rc);
+      }
       scheduleRender();
       flushOutgoing();
     });
@@ -335,7 +351,11 @@
     else if (action === "select-swarm-member") dispatchUiEvent({ type: "select_swarm_member", name: btn.dataset.member }, true);
     else if (action === "jump-worker") {
       stickToBottom = true;
-      dispatchUiEvent({ type: "jump_to_worker", name: btn.dataset.member });
+      dispatchUiEvent({
+        type: "jump_to_worker",
+        name: btn.dataset.member,
+        swarm_id: btn.dataset.swarmId || null,
+      });
     }
     else if (action === "cancel-turn") dispatchUiEvent({ type: "cancel_turn" }, true);
     else if (action === "submit-prompt-mode") {
