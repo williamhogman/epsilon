@@ -1,0 +1,1344 @@
+//! Session, task, and schedule JSON-RPC handlers plus on-disk session loading and loop registration.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex as StdMutex};
+
+use epsilon_core::{
+    AgentLoop, AgentLoopConfig, CoreError, CoreResult, DiscoveryConfig, SessionTree, SwarmManager,
+    SwarmPromptContext, SystemPromptInput, build_system_prompt, build_user_agent_system_prompt,
+    discover_context, join_posix_path, normalize_posix_path,
+};
+use epsilon_proto::{
+    AssistantPart, DaemonEvent, EntryId, EntryKind, EventScope, McpServerInfo, PromptMode,
+    RpcError, SessionEntry, SessionId, SessionState, SwarmId, TaskId, TaskInfo, UserAgentRecord,
+};
+use futures::StreamExt;
+use serde_json::{Value, json};
+use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
+
+use super::driver::SessionDriverGuard;
+use super::params::{
+    ModelInput, OptionalSessionIdParams, ScheduleCancelParams, ScheduleCreateParams,
+    SessionCancelParams, SessionCompactParams, SessionCreateParams, SessionIdParams,
+    SessionListParams, SessionPromptParams, SessionSetModelParams, SessionSetToolsParams,
+    SessionSwitchBranchParams, TaskIdParams, TaskInputParams, apply_model_tool_overrides,
+    error_codes, map_core_err, map_serde_err, parse_optional_params, parse_params,
+    resolve_updated_model_config, validate_id_slug, validate_model_config_rpc,
+};
+use super::{
+    DEFAULT_COMPACT_KEEP_RECENT, DaemonState, DispatchState, PendingSessionWork, SessionRecord,
+    SessionSnapshot, SessionSummary, project_key_for_workspace, sanitize_id_component,
+};
+
+impl DaemonState {
+    pub(super) async fn rpc_session_create(
+        self: &Arc<Self>,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        let params: SessionCreateParams = parse_params(params)?;
+        if params.workspace_path.trim().is_empty() {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                "workspace_path must not be empty",
+            ));
+        }
+        if let Some(ref sid) = params.session_id {
+            validate_id_slug("session_id", sid.as_str())?;
+        }
+        if let Some(ref swid) = params.swarm_id {
+            validate_id_slug("swarm_id", swid.as_str())?;
+        }
+
+        let norm_ws = normalize_posix_path(&params.workspace_path);
+        let project_key = project_key_for_workspace(&norm_ws);
+        let session_id = params
+            .session_id
+            .unwrap_or_else(|| SessionId::from(self.rng.next_id("sess")));
+
+        let _load_guard = self.session_load_lock.lock().await;
+        if self.sessions.lock().await.contains_key(&session_id) {
+            return Err(RpcError::new(
+                error_codes::INVALID_STATE,
+                format!("session '{session_id}' already exists"),
+            ));
+        }
+
+        let session_path = self.session_path_for(&project_key, &session_id);
+        if self.fs.exists(&session_path).await.map_err(map_core_err)? {
+            return Err(RpcError::new(
+                error_codes::INVALID_STATE,
+                format!("session file '{session_path}' already exists"),
+            ));
+        }
+
+        let mut model = params
+            .model
+            .map(ModelInput::into_config)
+            .unwrap_or_else(|| self.config.default_model.clone());
+        apply_model_tool_overrides(
+            &mut model,
+            params.google_search,
+            params.url_context,
+            params.code_execution,
+            params.cached_content.map(Some),
+            params.persistent_mode,
+        )?;
+        validate_model_config_rpc(&model)?;
+        let agent_name = params.agent_name.unwrap_or_else(|| "solo".to_owned());
+
+        let system_instruction = self
+            .build_session_system_prompt(
+                &norm_ws,
+                params.swarm_id.as_ref(),
+                &agent_name,
+                params.extra_instructions.as_deref(),
+            )
+            .await;
+
+        let mut loop_cfg = AgentLoopConfig::new(
+            &session_path,
+            &norm_ws,
+            self.config.logs_dir.to_string_lossy().as_ref(),
+            self.config.socket_path.to_string_lossy().as_ref(),
+        );
+        loop_cfg.agent_name = agent_name;
+        loop_cfg.swarm_id = params.swarm_id;
+        loop_cfg.system_instruction = Some(system_instruction);
+
+        let agent = AgentLoop::create(
+            self.agent_deps(),
+            loop_cfg,
+            Some(session_id.clone()),
+            project_key,
+            model,
+            params.title,
+        )
+        .await
+        .map_err(map_core_err)?;
+
+        let record = self.register_agent_loop(agent).await;
+        let summary = record.summary();
+        serde_json::to_value(summary).map_err(map_serde_err)
+    }
+
+    pub(super) async fn rpc_session_list(&self, params: Value) -> Result<Value, RpcError> {
+        let params: SessionListParams = parse_optional_params(params)?;
+        let ws_filter = params.workspace_path.as_deref().map(normalize_posix_path);
+        let sessions = self
+            .collect_session_summaries(ws_filter.as_deref())
+            .await
+            .map_err(map_core_err)?;
+        Ok(json!({ "sessions": sessions }))
+    }
+
+    pub(super) async fn rpc_session_open(
+        self: &Arc<Self>,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        let params: SessionIdParams = parse_params(params)?;
+        validate_id_slug("session_id", params.session_id.as_str())?;
+        let record = self
+            .ensure_session_loaded(&params.session_id)
+            .await
+            .map_err(map_core_err)?;
+        let summary = record.summary();
+        let (entries, active_branch, meta) = {
+            let agent = record.agent.lock().await;
+            let entries = collect_tree_entries(agent.tree());
+            let active_branch: Vec<SessionEntry> = agent
+                .tree()
+                .active_branch()
+                .map_err(map_core_err)?
+                .into_iter()
+                .cloned()
+                .collect();
+            let meta = active_branch.first().and_then(|e| match &e.kind {
+                EntryKind::SessionMeta(m) => Some(m.clone()),
+                _ => None,
+            });
+            (entries, active_branch, meta)
+        };
+        Ok(json!({
+            "session": summary,
+            "meta": meta,
+            "entries": entries,
+            "active_branch": active_branch,
+            "latest_seq": self.events.latest_seq(),
+        }))
+    }
+
+    pub(super) async fn rpc_session_prompt(
+        self: &Arc<Self>,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        let params: SessionPromptParams = parse_params(params)?;
+        validate_id_slug("session_id", params.session_id.as_str())?;
+        if params.text.trim().is_empty() {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                "prompt text must not be empty",
+            ));
+        }
+        if self.is_session_killed(&params.session_id) {
+            return Err(RpcError::new(
+                error_codes::INVALID_STATE,
+                format!(
+                    "session '{}' belongs to a killed worker and cannot accept prompts",
+                    params.session_id
+                ),
+            ));
+        }
+        let record = self
+            .ensure_session_loaded(&params.session_id)
+            .await
+            .map_err(map_core_err)?;
+
+        // Fail closed on exhausted project token budgets before enqueuing a turn ([D62]).
+        self.check_session_project_budget(&record)
+            .await
+            .map_err(map_core_err)?;
+
+        if let Some(ref swid) = record.swarm_id {
+            self.notify_swarm_activity(swid).await;
+        }
+
+        // Cancel any matching `Once` timers with `cancel_on: "any" | "user"`.
+        {
+            let mut sched = self.scheduler.lock().await;
+            let cancelled = sched.notify_message(&params.session_id, "user");
+            if !cancelled.is_empty() {
+                let path = self.config.scheduler_path.to_string_lossy().into_owned();
+                let _ = sched.save(self.fs.as_ref(), &path).await;
+            }
+        }
+
+        let mode = params.mode.unwrap_or(PromptMode::Normal);
+        let wait = params.wait.unwrap_or(false);
+
+        let (done_tx, done_rx) = if wait {
+            let (tx, rx) = oneshot::channel();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+
+        let was_running = self.enqueue_session_work(
+            record,
+            PendingSessionWork::Prompt {
+                text: params.text,
+                mode,
+                expected_epoch: None,
+                done_tx,
+            },
+            mode == PromptMode::Steer,
+        );
+
+        if let Some(rx) = done_rx {
+            let summary = rx
+                .await
+                .map_err(|_| {
+                    RpcError::new(
+                        RpcError::INTERNAL_ERROR,
+                        "session turn runner dropped before completing",
+                    )
+                })?
+                .map_err(map_core_err)?;
+            return Ok(json!({
+                "session_id": params.session_id,
+                "accepted": true,
+                "mode": mode,
+                "was_running": was_running,
+                "summary": {
+                    "model_turns": summary.model_turns,
+                    "tool_calls_executed": summary.tool_calls_executed,
+                    "tool_calls_skipped": summary.tool_calls_skipped,
+                    "cancelled": summary.cancelled,
+                    "total_usage": summary.total_usage,
+                    "final_state": summary.final_state,
+                }
+            }));
+        }
+
+        Ok(json!({
+            "session_id": params.session_id,
+            "accepted": true,
+            "mode": mode,
+            "was_running": was_running,
+        }))
+    }
+
+    pub(super) async fn rpc_session_cancel(
+        self: &Arc<Self>,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        let params: SessionCancelParams = parse_params(params)?;
+        validate_id_slug("session_id", params.session_id.as_str())?;
+        let record = self
+            .ensure_session_loaded(&params.session_id)
+            .await
+            .map_err(map_core_err)?;
+
+        // Arm `control.request_cancel` ONLY while a turn is genuinely executing (`in_turn == true`)
+        // under the dispatch lock so an unconsumed cancel can never poison a future prompt.
+        let armed_in_turn = {
+            let mut dispatch = record
+                .dispatch
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if dispatch.in_turn {
+                record.control().request_cancel(params.reason.clone());
+                dispatch.pending_cancel_reason = params.reason.clone();
+                true
+            } else {
+                false
+            }
+        };
+
+        let killed_fg = self
+            .process
+            .cancel_foreground(&params.session_id)
+            .await
+            .map_err(map_core_err)?;
+
+        if !armed_in_turn {
+            let mut agent = record.agent.lock().await;
+            agent.cancel(params.reason).await.map_err(map_core_err)?;
+            self.flush_session_events(&record).await;
+        }
+
+        Ok(json!({
+            "session_id": params.session_id,
+            "cancelled": true,
+            "foreground_process_cancelled": killed_fg,
+        }))
+    }
+
+    pub(super) async fn rpc_session_tree(
+        self: &Arc<Self>,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        let params: SessionIdParams = parse_params(params)?;
+        validate_id_slug("session_id", params.session_id.as_str())?;
+        let record = self
+            .ensure_session_loaded(&params.session_id)
+            .await
+            .map_err(map_core_err)?;
+
+        let (head_id, entries, active_branch_ids) = if let Ok(agent) = record.agent.try_lock() {
+            let head = agent.tree().head_id().cloned();
+            let entries = collect_tree_entries(agent.tree());
+            let branch_ids: Vec<EntryId> = agent
+                .tree()
+                .active_branch()
+                .map_err(map_core_err)?
+                .into_iter()
+                .map(|e| e.id.clone())
+                .collect();
+            (head, entries, branch_ids)
+        } else {
+            let summary = record.summary();
+            let raw = self
+                .fs
+                .read_to_string(&summary.session_path)
+                .await
+                .map_err(map_core_err)?;
+            let tree = SessionTree::from_jsonl(&raw).map_err(map_core_err)?;
+            let head = summary.head_id.or_else(|| tree.head_id().cloned());
+            let entries = collect_tree_entries(&tree);
+            let branch_ids: Vec<EntryId> = tree
+                .active_branch()
+                .map_err(map_core_err)?
+                .into_iter()
+                .map(|e| e.id.clone())
+                .collect();
+            (head, entries, branch_ids)
+        };
+
+        Ok(json!({
+            "session_id": params.session_id,
+            "head_id": head_id,
+            "entries": entries,
+            "active_branch_ids": active_branch_ids,
+        }))
+    }
+
+    pub(super) async fn rpc_session_switch_branch(
+        self: &Arc<Self>,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        let params: SessionSwitchBranchParams = parse_params(params)?;
+        validate_id_slug("session_id", params.session_id.as_str())?;
+        let record = self
+            .ensure_session_loaded(&params.session_id)
+            .await
+            .map_err(map_core_err)?;
+
+        let mut agent = record.agent.lock().await;
+        let previous = agent
+            .switch_branch(&params.target_id, params.summary)
+            .await
+            .map_err(map_core_err)?;
+        let new_head = agent.tree().head_id().cloned();
+        let active_model = agent.model_config().clone();
+        self.flush_session_events(&record).await;
+        drop(agent);
+
+        {
+            let mut snap = record
+                .snapshot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            snap.summary.head_id = new_head.clone();
+            snap.summary.model = active_model;
+        }
+
+        Ok(json!({
+            "session_id": params.session_id,
+            "previous_head_id": previous,
+            "new_head_id": new_head,
+        }))
+    }
+
+    pub(super) async fn rpc_session_compact(
+        self: &Arc<Self>,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        let params: SessionCompactParams = parse_params(params)?;
+        validate_id_slug("session_id", params.session_id.as_str())?;
+        let record = self
+            .ensure_session_loaded(&params.session_id)
+            .await
+            .map_err(map_core_err)?;
+
+        let mut explicit_summary = params
+            .summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let mut focus = params
+            .focus
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let keep_recent_opt = params.keep_recent;
+
+        // Deadlock elimination (`#192` P0 #2) + TOCTOU closure (`#203` MUST #2):
+        // inspect `dispatch` BEFORE awaiting `record.agent.lock().await`. Fail closed on
+        // `killed` or `terminating`; defer onto `dispatch.inbox` when a turn/driver is
+        // active or the daemon is draining; otherwise atomically claim a panic-safe
+        // `SessionDriverGuard` via `dispatch.begin_driver()` before releasing `dispatch`.
+        let (deferred, driver_guard) = {
+            let mut dispatch = record
+                .dispatch
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if dispatch.killed || self.is_session_killed(&record.session_id) {
+                dispatch.killed = true;
+                return Err(RpcError::new(
+                    error_codes::INVALID_STATE,
+                    format!(
+                        "session '{}' is killed and cannot compact",
+                        record.session_id
+                    ),
+                ));
+            }
+            if dispatch.terminating {
+                return Err(RpcError::new(
+                    error_codes::INVALID_STATE,
+                    format!(
+                        "session '{}' is terminating and cannot compact",
+                        record.session_id
+                    ),
+                ));
+            }
+            if dispatch.in_turn || dispatch.running || self.is_draining() {
+                dispatch.inbox.push_back(PendingSessionWork::Compact {
+                    summary: explicit_summary.take(),
+                    keep_recent: keep_recent_opt.unwrap_or(DEFAULT_COMPACT_KEEP_RECENT),
+                    focus: focus.take(),
+                });
+                (true, None)
+            } else {
+                dispatch.begin_driver();
+                (
+                    false,
+                    Some(SessionDriverGuard::new(
+                        Arc::clone(self),
+                        Arc::clone(&record),
+                    )),
+                )
+            }
+        };
+
+        if deferred {
+            return Ok(json!({
+                "session_id": params.session_id,
+                "deferred": true,
+            }));
+        }
+
+        let mut driver_guard = driver_guard.expect("idle compact acquired driver guard");
+        let compact_result: Result<Option<SessionEntry>, RpcError> = async {
+            let mut agent = record.agent.lock().await;
+            {
+                let mut dispatch = record
+                    .dispatch
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if dispatch.killed || self.is_session_killed(&record.session_id) {
+                    dispatch.killed = true;
+                    return Err(RpcError::new(
+                        error_codes::INVALID_STATE,
+                        format!(
+                            "session '{}' is killed and cannot compact",
+                            record.session_id
+                        ),
+                    ));
+                }
+                if dispatch.terminating {
+                    return Err(RpcError::new(
+                        error_codes::INVALID_STATE,
+                        format!(
+                            "session '{}' is terminating and cannot compact",
+                            record.session_id
+                        ),
+                    ));
+                }
+            }
+
+            if explicit_summary.is_none() && keep_recent_opt.is_none() {
+                let entry = agent
+                    .compact(focus.as_deref())
+                    .await
+                    .map_err(map_core_err)?;
+                self.flush_session_events(&record).await;
+                Ok(Some(entry))
+            } else {
+                let keep_recent = keep_recent_opt.unwrap_or(DEFAULT_COMPACT_KEEP_RECENT);
+                self.append_lossless_compaction(
+                    &record,
+                    &mut agent,
+                    explicit_summary.as_deref(),
+                    keep_recent,
+                    focus.as_deref(),
+                    false,
+                )
+                .await
+                .map_err(map_core_err)
+            }
+        }
+        .await;
+
+        // Release `dispatch.running` atomically or hand off to a driver if concurrent work
+        // was enqueued while idle compaction held the driver slot (never strand inbox work).
+        let should_spawn = {
+            let mut dispatch = record
+                .dispatch
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let ctrl = record.control();
+            let has_more_work = !dispatch.inbox.is_empty()
+                || ctrl.has_pending_steer()
+                || ctrl.has_pending_follow_up()
+                || ctrl.is_cancel_requested();
+            if !dispatch.terminating && !dispatch.killed && !self.is_draining() && has_more_work {
+                dispatch.begin_driver();
+                driver_guard.mark_loop_exited();
+                true
+            } else {
+                dispatch.running = false;
+                driver_guard.mark_loop_exited();
+                false
+            }
+        };
+        if should_spawn {
+            self.spawn_session_driver(Arc::clone(&record));
+        }
+        drop(driver_guard);
+
+        match compact_result? {
+            Some(entry) => Ok(json!({
+                "session_id": params.session_id,
+                "deferred": false,
+                "compacted": true,
+                "entry": entry,
+                "compaction": entry,
+            })),
+            None => Ok(json!({
+                "session_id": params.session_id,
+                "deferred": false,
+                "compacted": false,
+                "noop": true,
+                "entry": Value::Null,
+                "compaction": Value::Null,
+            })),
+        }
+    }
+
+    pub(super) async fn rpc_session_set_model(
+        self: &Arc<Self>,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        let params: SessionSetModelParams = parse_params(params)?;
+        validate_id_slug("session_id", params.session_id.as_str())?;
+        if params.model.is_none()
+            && params.google_search.is_none()
+            && params.url_context.is_none()
+            && params.code_execution.is_none()
+            && params.cached_content.is_none()
+            && params.persistent_mode.is_none()
+        {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                "session.set_model requires 'model' or at least one tool / cached_content / persistent_mode field",
+            ));
+        }
+
+        let record = self
+            .ensure_session_loaded(&params.session_id)
+            .await
+            .map_err(map_core_err)?;
+
+        let mut agent = record.agent.lock().await;
+        let model = resolve_updated_model_config(
+            agent.model_config(),
+            params.model,
+            params.google_search,
+            params.url_context,
+            params.code_execution,
+            params.cached_content,
+            params.persistent_mode,
+        )?;
+        let entry = agent.set_model(model.clone()).await.map_err(map_core_err)?;
+        self.flush_session_events(&record).await;
+        drop(agent);
+
+        {
+            let mut snap = record
+                .snapshot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            snap.summary.model = model.clone();
+        }
+
+        Ok(json!({
+            "session_id": params.session_id,
+            "model": model,
+            "entry": entry,
+        }))
+    }
+
+    pub(super) async fn rpc_session_set_tools(
+        self: &Arc<Self>,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        let params: SessionSetToolsParams = parse_params(params)?;
+        validate_id_slug("session_id", params.session_id.as_str())?;
+        if params.google_search.is_none()
+            && params.url_context.is_none()
+            && params.code_execution.is_none()
+            && params.cached_content.is_none()
+            && params.persistent_mode.is_none()
+        {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                "session.set_tools requires at least one of google_search, url_context, code_execution, cached_content, or persistent_mode",
+            ));
+        }
+
+        let record = self
+            .ensure_session_loaded(&params.session_id)
+            .await
+            .map_err(map_core_err)?;
+
+        let mut agent = record.agent.lock().await;
+        let model = resolve_updated_model_config(
+            agent.model_config(),
+            None,
+            params.google_search,
+            params.url_context,
+            params.code_execution,
+            params.cached_content,
+            params.persistent_mode,
+        )?;
+        let entry = agent.set_model(model.clone()).await.map_err(map_core_err)?;
+        self.flush_session_events(&record).await;
+        drop(agent);
+
+        {
+            let mut snap = record
+                .snapshot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            snap.summary.model = model.clone();
+        }
+
+        Ok(json!({
+            "session_id": params.session_id,
+            "model": model,
+            "entry": entry,
+        }))
+    }
+
+    pub(super) async fn rpc_task_list(&self, params: Value) -> Result<Value, RpcError> {
+        let params: OptionalSessionIdParams = parse_optional_params(params)?;
+        let tasks = self.list_all_tasks(params.session_id.as_ref()).await;
+        Ok(json!({ "tasks": tasks }))
+    }
+
+    pub(super) async fn rpc_task_status(&self, params: Value) -> Result<Value, RpcError> {
+        let params: TaskIdParams = parse_params(params)?;
+        let info = self
+            .process
+            .task_status(&params.task_id)
+            .await
+            .map_err(map_core_err)?;
+        self.record_task(info.clone());
+        Ok(json!({ "task": info }))
+    }
+
+    pub(super) async fn rpc_task_input(&self, params: Value) -> Result<Value, RpcError> {
+        let params: TaskInputParams = parse_params(params)?;
+        self.process
+            .send_input(&params.task_id, &params.input)
+            .await
+            .map_err(map_core_err)?;
+        Ok(json!({
+            "task_id": params.task_id,
+            "sent": true,
+        }))
+    }
+
+    pub(super) async fn rpc_task_kill(&self, params: Value) -> Result<Value, RpcError> {
+        let params: TaskIdParams = parse_params(params)?;
+        self.process
+            .kill_task(&params.task_id)
+            .await
+            .map_err(map_core_err)?;
+        let updated_session = if let Ok(updated) = self.process.task_status(&params.task_id).await {
+            let sid = updated.session_id.clone();
+            self.record_task(updated);
+            Some(sid)
+        } else {
+            None
+        };
+        self.drain_notify.notify_waiters();
+        if let Some(sid) = updated_session {
+            let record_opt = self.sessions.lock().await.get(&sid).cloned();
+            if let Some(record) = record_opt {
+                self.maybe_transition_swarm_member_to_waiting(&record).await;
+            }
+        }
+        Ok(json!({
+            "task_id": params.task_id,
+            "killed": true,
+        }))
+    }
+
+    pub(super) async fn rpc_schedule_create(&self, params: Value) -> Result<Value, RpcError> {
+        let params: ScheduleCreateParams = parse_params(params)?;
+        validate_id_slug("session_id", params.session_id.as_str())?;
+        let info = {
+            let mut sched = self.scheduler.lock().await;
+            let info = match params.kind.as_str() {
+                "once" => {
+                    if params.expression.is_some() || params.max_runs.is_some() {
+                        return Err(RpcError::new(
+                            RpcError::INVALID_PARAMS,
+                            "once schedule must not specify expression or max_runs",
+                        ));
+                    }
+                    let duration_ms = params.duration_ms.ok_or_else(|| {
+                        RpcError::new(
+                            RpcError::INVALID_PARAMS,
+                            "once schedule requires duration_ms",
+                        )
+                    })?;
+                    sched
+                        .schedule_once(
+                            params.session_id,
+                            duration_ms,
+                            params.prompt,
+                            params.cancel_on,
+                        )
+                        .map_err(map_core_err)?
+                }
+                "cron" => {
+                    if params.duration_ms.is_some() || params.cancel_on.is_some() {
+                        return Err(RpcError::new(
+                            RpcError::INVALID_PARAMS,
+                            "cron schedule must not specify duration_ms or cancel_on",
+                        ));
+                    }
+                    let expression = params.expression.ok_or_else(|| {
+                        RpcError::new(
+                            RpcError::INVALID_PARAMS,
+                            "cron schedule requires expression",
+                        )
+                    })?;
+                    sched
+                        .schedule_cron(
+                            params.session_id,
+                            expression,
+                            params.prompt,
+                            params.max_runs,
+                        )
+                        .map_err(map_core_err)?
+                }
+                other => {
+                    return Err(RpcError::new(
+                        RpcError::INVALID_PARAMS,
+                        format!("invalid schedule kind '{other}' (expected 'once' or 'cron')"),
+                    ));
+                }
+            };
+            let path = self.config.scheduler_path.to_string_lossy().into_owned();
+            sched
+                .save(self.fs.as_ref(), &path)
+                .await
+                .map_err(map_core_err)?;
+            info
+        };
+
+        Ok(json!({ "schedule": info }))
+    }
+
+    pub(super) async fn rpc_schedule_list(&self, params: Value) -> Result<Value, RpcError> {
+        let params: OptionalSessionIdParams = parse_optional_params(params)?;
+        let schedules = self.scheduler.lock().await.list(params.session_id.as_ref());
+        Ok(json!({ "schedules": schedules }))
+    }
+
+    pub(super) async fn rpc_schedule_cancel(&self, params: Value) -> Result<Value, RpcError> {
+        let params: ScheduleCancelParams = parse_params(params)?;
+        let info = {
+            let mut sched = self.scheduler.lock().await;
+            let info = sched.cancel(&params.schedule_id).map_err(map_core_err)?;
+            let path = self.config.scheduler_path.to_string_lossy().into_owned();
+            sched
+                .save(self.fs.as_ref(), &path)
+                .await
+                .map_err(map_core_err)?;
+            info
+        };
+        Ok(json!({ "schedule": info }))
+    }
+
+    pub(super) async fn build_session_system_prompt(
+        &self,
+        workspace_path: &str,
+        swarm_id: Option<&SwarmId>,
+        agent_name: &str,
+        extra_instructions: Option<&str>,
+    ) -> String {
+        let discovery_cfg = DiscoveryConfig::new(
+            self.config.global_config_dir.to_string_lossy().as_ref(),
+            workspace_path,
+        );
+        let discovery = discover_context(self.fs.as_ref(), &discovery_cfg)
+            .await
+            .unwrap_or_default();
+
+        let mcp_servers: Vec<McpServerInfo> = match self.mcp_client_for(Some(workspace_path)).await
+        {
+            Ok(client) => client.list_servers().await.unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+
+        let swarm_ctx = swarm_id.map(|sid| SwarmPromptContext {
+            swarm_id: sid.clone(),
+            agent_name: agent_name.to_owned(),
+        });
+
+        build_system_prompt(&SystemPromptInput {
+            workspace_path,
+            discovery: &discovery,
+            mcp_servers: &mcp_servers,
+            swarm: swarm_ctx.as_ref(),
+            extra_instructions,
+        })
+    }
+
+    pub(super) async fn register_agent_loop(
+        self: &Arc<Self>,
+        mut agent: AgentLoop,
+    ) -> Arc<SessionRecord> {
+        let session_id = agent.session_id().clone();
+        // Fast check + atomic `entry()` insertion so two concurrent callers can NEVER overwrite
+        // an existing live `AgentLoop` or spawn duplicate event forwarders.
+        let mut sessions = self.sessions.lock().await;
+        if let Some(existing) = sessions.get(&session_id) {
+            return Arc::clone(existing);
+        }
+
+        let control = agent.control_handle();
+        let summary = build_summary_from_agent(&agent);
+        let swarm_id = summary.swarm_id.clone();
+        let agent_name = summary.agent_name.clone();
+
+        let (ev_tx, mut ev_rx) = futures::channel::mpsc::unbounded::<DaemonEvent>();
+        let (flush_tx, mut flush_rx) = mpsc::unbounded_channel::<oneshot::Sender<()>>();
+        agent.set_event_sink(Some(ev_tx.clone()));
+
+        let mut dispatch_state = DispatchState::default();
+        if self.is_session_killed(&session_id) {
+            dispatch_state.killed = true;
+        }
+
+        let record = Arc::new(SessionRecord {
+            session_id: session_id.clone(),
+            swarm_id,
+            agent_name,
+            control: StdMutex::new(control),
+            event_tx: ev_tx,
+            flush_events_tx: flush_tx,
+            dispatch: StdMutex::new(dispatch_state),
+            snapshot: StdMutex::new(SessionSnapshot { summary }),
+            agent: AsyncMutex::new(agent),
+        });
+
+        // Spawn flushable event forwarder updating snapshot/tasks and publishing to EventHub.
+        let state = Arc::clone(self);
+        let rec_weak = Arc::downgrade(&record);
+        let sid_clone = session_id.clone();
+        tokio::spawn(async move {
+            let apply_event = |event: DaemonEvent| {
+                if let Some(rec) = rec_weak.upgrade() {
+                    let mut snap = rec
+                        .snapshot
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    match &event {
+                        DaemonEvent::SessionStateChanged { state: st, .. } => {
+                            snap.summary.state = *st;
+                        }
+                        DaemonEvent::SessionEntryAppended { entry, .. } => {
+                            snap.summary.head_id = Some(entry.id.clone());
+                            snap.summary.entries_count =
+                                snap.summary.entries_count.saturating_add(1);
+                            if let EntryKind::ModelChange { model } = &entry.kind {
+                                snap.summary.model = model.clone();
+                            }
+                        }
+                        DaemonEvent::BranchSwitched { new_head_id, .. } => {
+                            snap.summary.head_id = Some(new_head_id.clone());
+                        }
+                        DaemonEvent::ToolCompleted { result, .. } => {
+                            if let Some(ref tid) = result.task_id {
+                                let state_for_lookup = Arc::clone(&state);
+                                let tid_clone = tid.clone();
+                                tokio::spawn(async move {
+                                    if let Ok(info) =
+                                        state_for_lookup.process.task_status(&tid_clone).await
+                                    {
+                                        state_for_lookup.record_task(info);
+                                    }
+                                });
+                            }
+                        }
+                        DaemonEvent::TaskExited { task } => {
+                            state.record_task(task.clone());
+                        }
+                        _ => {}
+                    }
+                }
+                state
+                    .events
+                    .publish(EventScope::Session(sid_clone.clone()), event);
+            };
+
+            loop {
+                tokio::select! {
+                    biased;
+                    maybe_event = ev_rx.next() => {
+                        match maybe_event {
+                            Some(event) => apply_event(event),
+                            None => break,
+                        }
+                    }
+                    maybe_ack = flush_rx.recv() => {
+                        while let Ok(event) = ev_rx.try_recv() {
+                            apply_event(event);
+                        }
+                        if let Some(ack) = maybe_ack {
+                            let _ = ack.send(());
+                        }
+                    }
+                }
+            }
+        });
+
+        sessions.insert(session_id, Arc::clone(&record));
+        record
+    }
+
+    pub(super) async fn load_swarm_member_session(
+        self: &Arc<Self>,
+        swarm_id: &SwarmId,
+        member_name: &str,
+        workspace_path: &str,
+        session_path: &str,
+    ) -> CoreResult<Arc<SessionRecord>> {
+        let _load_guard = self.session_load_lock.lock().await;
+        self.load_swarm_member_session_unlocked(swarm_id, member_name, workspace_path, session_path)
+            .await
+    }
+
+    pub(super) async fn load_swarm_member_session_unlocked(
+        self: &Arc<Self>,
+        swarm_id: &SwarmId,
+        member_name: &str,
+        workspace_path: &str,
+        session_path: &str,
+    ) -> CoreResult<Arc<SessionRecord>> {
+        let system_instruction = self
+            .build_session_system_prompt(workspace_path, Some(swarm_id), member_name, None)
+            .await;
+
+        let mut loop_cfg = AgentLoopConfig::new(
+            session_path,
+            workspace_path,
+            self.config.logs_dir.to_string_lossy().as_ref(),
+            self.config.socket_path.to_string_lossy().as_ref(),
+        );
+        loop_cfg.agent_name = member_name.to_owned();
+        loop_cfg.swarm_id = Some(swarm_id.clone());
+        loop_cfg.system_instruction = Some(system_instruction);
+
+        let agent = AgentLoop::load(self.agent_deps(), loop_cfg).await?;
+        let sid = agent.session_id().clone();
+        if let Some(existing) = self.sessions.lock().await.get(&sid).cloned() {
+            return Ok(existing);
+        }
+        Ok(self.register_agent_loop(agent).await)
+    }
+
+    pub(super) async fn ensure_session_loaded(
+        self: &Arc<Self>,
+        session_id: &SessionId,
+    ) -> CoreResult<Arc<SessionRecord>> {
+        if let Some(record) = self.sessions.lock().await.get(session_id).cloned() {
+            return Ok(record);
+        }
+
+        // Serialize loading of unloaded sessions so concurrent RPCs never create split-brain
+        // `AgentLoop` instances over the same JSONL file.
+        let _load_guard = self.session_load_lock.lock().await;
+        if let Some(record) = self.sessions.lock().await.get(session_id).cloned() {
+            return Ok(record);
+        }
+
+        // Check persisted solo sessions under `sessions_dir/<project_key>/<session_id>.jsonl`.
+        let sessions_root = self.config.sessions_dir.to_string_lossy().into_owned();
+        if self.fs.exists(&sessions_root).await? {
+            let project_dirs = self.fs.list_dir(&sessions_root).await.unwrap_or_default();
+            for proj in project_dirs {
+                let candidate = join_posix_path(
+                    &join_posix_path(&sessions_root, &proj),
+                    &format!("{}.jsonl", sanitize_id_component(session_id.as_str())),
+                );
+                if self.fs.exists(&candidate).await? {
+                    return self.load_solo_session_from_disk_unlocked(&candidate).await;
+                }
+            }
+        }
+
+        // Check persisted swarm member sessions.
+        let swarm_arcs: Vec<Arc<AsyncMutex<SwarmManager>>> =
+            self.swarms.lock().await.values().cloned().collect();
+        for swarm_arc in swarm_arcs {
+            let found = {
+                let swarm = swarm_arc.lock().await;
+                swarm.roster().members.values().find_map(|m| {
+                    if &m.session_id == session_id {
+                        Some((
+                            swarm.swarm_id().clone(),
+                            m.name.clone(),
+                            m.workspace_path.clone(),
+                            swarm.member_session_path(&m.name),
+                        ))
+                    } else {
+                        None
+                    }
+                })
+            };
+            if let Some((swid, name, ws_path, sess_path)) = found {
+                return self
+                    .load_swarm_member_session_unlocked(&swid, &name, &ws_path, &sess_path)
+                    .await;
+            }
+        }
+
+        // Check persisted User Agent session under `<home>/user-agent/session.jsonl`.
+        let ua_match = {
+            let store = self.user_agent_store.lock().await;
+            match store.status().await? {
+                Some(rec) if &rec.session_id == session_id => Some((rec, store.session_path())),
+                _ => None,
+            }
+        };
+        if let Some((ua_rec, sess_path)) = ua_match {
+            return self
+                .load_user_agent_session_unlocked(&ua_rec, &sess_path)
+                .await;
+        }
+
+        Err(CoreError::NotFound(format!("session '{session_id}'")))
+    }
+
+    pub(super) async fn ensure_user_agent_session_loaded(
+        self: &Arc<Self>,
+        ua_record: &UserAgentRecord,
+        _session_path: &str,
+    ) -> CoreResult<Arc<SessionRecord>> {
+        if let Some(record) = self
+            .sessions
+            .lock()
+            .await
+            .get(&ua_record.session_id)
+            .cloned()
+        {
+            return Ok(record);
+        }
+        let _load_guard = self.session_load_lock.lock().await;
+        if let Some(record) = self
+            .sessions
+            .lock()
+            .await
+            .get(&ua_record.session_id)
+            .cloned()
+        {
+            return Ok(record);
+        }
+        // Re-read the latest persisted `UserAgentRecord` under `session_load_lock` so a concurrent
+        // `user_agent.migrate` cannot leave us loading a stale pre-migration epoch system prompt.
+        let (fresh_ua, fresh_session_path) = {
+            let store = self.user_agent_store.lock().await;
+            let rec = store.require_record().await?;
+            (rec, store.session_path())
+        };
+        self.load_user_agent_session_unlocked(&fresh_ua, &fresh_session_path)
+            .await
+    }
+
+    pub(super) async fn load_user_agent_session_unlocked(
+        self: &Arc<Self>,
+        ua_record: &UserAgentRecord,
+        session_path: &str,
+    ) -> CoreResult<Arc<SessionRecord>> {
+        let mut loop_cfg = AgentLoopConfig::new(
+            session_path,
+            &ua_record.home_dir,
+            self.config.logs_dir.to_string_lossy().as_ref(),
+            self.config.socket_path.to_string_lossy().as_ref(),
+        );
+        loop_cfg.agent_name = "user-agent".to_owned();
+        loop_cfg.swarm_id = None;
+        loop_cfg.system_instruction = Some(build_user_agent_system_prompt(ua_record));
+        let agent = AgentLoop::load(self.agent_deps(), loop_cfg).await?;
+        let sid = agent.session_id().clone();
+        if let Some(existing) = self.sessions.lock().await.get(&sid).cloned() {
+            return Ok(existing);
+        }
+        Ok(self.register_agent_loop(agent).await)
+    }
+
+    pub(super) async fn load_solo_session_from_disk_unlocked(
+        self: &Arc<Self>,
+        session_path: &str,
+    ) -> CoreResult<Arc<SessionRecord>> {
+        let raw = self.fs.read_to_string(session_path).await?;
+        let tree = SessionTree::from_jsonl(&raw)?;
+        let branch = tree.active_branch()?;
+        let meta = match branch.first().map(|e| &e.kind) {
+            Some(EntryKind::SessionMeta(meta)) => meta.clone(),
+            _ => {
+                return Err(CoreError::InvalidState(format!(
+                    "session '{session_path}' missing SessionMeta root"
+                )));
+            }
+        };
+
+        let agent_name = meta.agent_name.clone().unwrap_or_else(|| "solo".to_owned());
+        let system_instruction = self
+            .build_session_system_prompt(
+                &meta.workspace_path,
+                meta.swarm_id.as_ref(),
+                &agent_name,
+                None,
+            )
+            .await;
+
+        let mut loop_cfg = AgentLoopConfig::new(
+            session_path,
+            &meta.workspace_path,
+            self.config.logs_dir.to_string_lossy().as_ref(),
+            self.config.socket_path.to_string_lossy().as_ref(),
+        );
+        loop_cfg.agent_name = agent_name;
+        loop_cfg.swarm_id = meta.swarm_id;
+        loop_cfg.system_instruction = Some(system_instruction);
+
+        let agent = AgentLoop::load(self.agent_deps(), loop_cfg).await?;
+        Ok(self.register_agent_loop(agent).await)
+    }
+
+    pub(super) async fn collect_session_summaries(
+        &self,
+        workspace_filter: Option<&str>,
+    ) -> CoreResult<Vec<SessionSummary>> {
+        let mut by_id: BTreeMap<SessionId, SessionSummary> = BTreeMap::new();
+
+        // 1. In-memory active sessions take precedence.
+        {
+            let map = self.sessions.lock().await;
+            for (sid, rec) in map.iter() {
+                let summary = rec.summary();
+                if workspace_filter.is_none_or(|w| summary.workspace_path == w) {
+                    by_id.insert(sid.clone(), summary);
+                }
+            }
+        }
+
+        // 2. Discover any persisted solo sessions not yet loaded in memory.
+        let sessions_root = self.config.sessions_dir.to_string_lossy().into_owned();
+        if self.fs.exists(&sessions_root).await? {
+            for proj in self.fs.list_dir(&sessions_root).await.unwrap_or_default() {
+                let proj_dir = join_posix_path(&sessions_root, &proj);
+                let files = self.fs.list_dir(&proj_dir).await.unwrap_or_default();
+                for file in files {
+                    if !file.ends_with(".jsonl") {
+                        continue;
+                    }
+                    let path = join_posix_path(&proj_dir, &file);
+                    let Ok(raw) = self.fs.read_to_string(&path).await else {
+                        continue;
+                    };
+                    let Ok(tree) = SessionTree::from_jsonl(&raw) else {
+                        continue;
+                    };
+                    let Ok(branch) = tree.active_branch() else {
+                        continue;
+                    };
+                    let Some(EntryKind::SessionMeta(meta)) = branch.first().map(|e| &e.kind) else {
+                        continue;
+                    };
+                    if by_id.contains_key(&meta.session_id) {
+                        continue;
+                    }
+                    if workspace_filter.is_some_and(|w| meta.workspace_path != w) {
+                        continue;
+                    }
+                    let mut active_model = meta.model.clone();
+                    for entry in &branch {
+                        if let EntryKind::ModelChange { model } = &entry.kind {
+                            active_model = model.clone();
+                        }
+                    }
+                    by_id.insert(
+                        meta.session_id.clone(),
+                        SessionSummary {
+                            session_id: meta.session_id.clone(),
+                            project_key: meta.project_key.clone(),
+                            workspace_path: meta.workspace_path.clone(),
+                            session_path: path,
+                            title: meta.title.clone(),
+                            model: active_model,
+                            state: SessionState::Idle,
+                            head_id: tree.head_id().cloned(),
+                            swarm_id: meta.swarm_id.clone(),
+                            agent_name: meta.agent_name.clone(),
+                            created_at_ms: meta.created_at_ms,
+                            entries_count: tree.len(),
+                        },
+                    );
+                }
+            }
+        }
+
+        Ok(by_id.into_values().collect())
+    }
+
+    pub(super) async fn list_all_tasks(&self, session_id: Option<&SessionId>) -> Vec<TaskInfo> {
+        if let Some(os_runner) = &self.os_process {
+            for info in os_runner.list_tasks(None) {
+                self.record_task(info);
+            }
+        }
+
+        let ids: Vec<TaskId> = {
+            let guard = self
+                .tasks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.keys().cloned().collect()
+        };
+
+        for id in ids {
+            if let Ok(fresh) = self.process.task_status(&id).await {
+                self.record_task(fresh);
+            }
+        }
+
+        let guard = self
+            .tasks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .values()
+            .filter(|t| session_id.is_none_or(|sid| &t.session_id == sid))
+            .cloned()
+            .collect()
+    }
+}
+
+pub(super) fn build_summary_from_agent(agent: &AgentLoop) -> SessionSummary {
+    let branch = agent.tree().active_branch().unwrap_or_default();
+    let meta = branch.first().and_then(|e| match &e.kind {
+        EntryKind::SessionMeta(m) => Some(m),
+        _ => None,
+    });
+    SessionSummary {
+        session_id: agent.session_id().clone(),
+        project_key: meta.map(|m| m.project_key.clone()).unwrap_or_default(),
+        workspace_path: meta
+            .map(|m| m.workspace_path.clone())
+            .unwrap_or_else(|| agent.config().workspace_path.clone()),
+        session_path: agent.config().session_path.clone(),
+        title: meta.and_then(|m| m.title.clone()),
+        model: agent.model_config().clone(),
+        state: agent.state(),
+        head_id: agent.tree().head_id().cloned(),
+        swarm_id: agent.config().swarm_id.clone(),
+        agent_name: Some(agent.config().agent_name.clone()),
+        created_at_ms: meta.map(|m| m.created_at_ms).unwrap_or(0),
+        entries_count: agent.tree().len(),
+    }
+}
+
+pub(super) fn collect_tree_entries(tree: &SessionTree) -> Vec<SessionEntry> {
+    tree.entry_ids()
+        .iter()
+        .filter_map(|id| tree.get(id).cloned())
+        .collect()
+}
+
+pub(super) fn extract_last_assistant_text(tree: &SessionTree) -> String {
+    let Ok(branch) = tree.active_branch() else {
+        return String::new();
+    };
+    for entry in branch.iter().rev() {
+        if let EntryKind::AssistantTurn { parts, .. } = &entry.kind {
+            let mut out = String::new();
+            for part in parts {
+                if let AssistantPart::Text { text, .. } = part {
+                    out.push_str(text);
+                }
+            }
+            return out;
+        }
+    }
+    String::new()
+}
