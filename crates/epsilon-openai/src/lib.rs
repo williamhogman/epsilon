@@ -1,0 +1,26 @@
+//! Native direct OpenAI Responses API (`/v1/responses`) client implementing
+//! `epsilon_core::ModelClient` with SSE streaming and Persistent mode background
+//! polling/resume (`[D46]`, `[D48]`, `[D51]`).
+
+pub mod auth;
+pub mod client;
+pub mod sse;
+pub mod wire;
+
+pub use auth::{
+    DEFAULT_OPENAI_BASE_URL, ENV_OPENAI_API_KEY, ENV_OPENAI_BASE_URL, OpenAiAuth,
+    validate_response_id,
+};
+pub use client::{
+    BackgroundResponseHandle, DEFAULT_MAX_POLLS, DEFAULT_POLL_INTERVAL, OpenAiClient, RetryPolicy,
+    is_retryable_status, parse_retry_after,
+};
+pub use sse::{SseFrame, SseParser};
+pub use wire::{
+    OpenAiResponseObject, RequestMode, ResponseStatus, ResponsesRequest, ResponsesStreamConverter,
+    SYNTHETIC_CALL_ID_PREFIX, WireAnnotation, WireApiError, WireApiErrorEnvelope,
+    WireIncompleteDetails, WireInputContentPart, WireInputItem, WireMessageContentPart,
+    WireOutputItem, WireReasoningConfig, WireReasoningEffort, WireReasoningSummaryPart,
+    WireResponseError, WireResponseUsage, WireTool, WireUsageInputDetails, WireUsageOutputDetails,
+    collect_request_call_ids, response_object_to_events,
+};

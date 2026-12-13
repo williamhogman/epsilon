@@ -360,7 +360,8 @@ impl ThinkingConfig {
                 thinking_budget: None,
                 thinking_level: Some(WireThinkingLevel::High),
             },
-            ThinkingLevel::XHigh => Self {
+            // Gemini's highest native wire thinking level is `XHIGH`; map `Max` cleanly to `XHIGH`.
+            ThinkingLevel::XHigh | ThinkingLevel::Max => Self {
                 include_thoughts: Some(true),
                 thinking_budget: None,
                 thinking_level: Some(WireThinkingLevel::XHigh),
@@ -930,4 +931,17 @@ fn wire_call_id(id: &str) -> Option<String> {
 
 fn default_empty_object() -> Value {
     json!({})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thinking_level_max_maps_cleanly_to_gemini_xhigh() {
+        let cfg = ThinkingConfig::from_level_and_budget(ThinkingLevel::Max, None);
+        assert_eq!(cfg.include_thoughts, Some(true));
+        assert_eq!(cfg.thinking_budget, None);
+        assert_eq!(cfg.thinking_level, Some(WireThinkingLevel::XHigh));
+    }
 }
