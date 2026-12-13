@@ -656,6 +656,45 @@ pub(super) async fn run_session_command(client: &RpcClient, args: SessionArgs) -
                 print_json(&val)?;
             }
         }
+        SessionCommands::Promote {
+            session_id,
+            swarm,
+            title,
+            project,
+        } => {
+            let mut params = json!({
+                "session_id": session_id,
+                "swarm_id": swarm,
+            });
+            if let Some(obj) = params.as_object_mut() {
+                if let Some(t) = title {
+                    obj.insert("title".to_owned(), Value::String(t));
+                }
+                if let Some(p) = project {
+                    obj.insert("project".to_owned(), Value::String(p));
+                }
+            }
+            let val = client.call("session.promote", params).await?;
+            if json_out {
+                print_json(&val)?;
+            } else {
+                let swid = val
+                    .get("swarm_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&swarm);
+                let coord_sid = val
+                    .get("coordinator_session_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&session_id);
+                let preserved = val
+                    .get("preserved_entries")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                println!(
+                    "promoted session {coord_sid} -> swarm {swid} coordinator ({preserved} preserved entries)"
+                );
+            }
+        }
     }
     Ok(())
 }

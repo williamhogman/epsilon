@@ -727,6 +727,21 @@ pub enum SessionCommands {
         #[arg(long, value_name = "TEXT")]
         focus: Option<String>,
     },
+    /// Losslessly promote a solo session into a new swarm's `coordinator` (`[D71]`, `PR-02`).
+    Promote {
+        /// Solo session ID to promote into the new swarm's coordinator.
+        #[arg(value_name = "SESSION_ID")]
+        session_id: String,
+        /// Target swarm ID for the newly created swarm.
+        #[arg(long, value_name = "SWARM_ID")]
+        swarm: String,
+        /// Optional human-readable swarm title.
+        #[arg(long, value_name = "TITLE")]
+        title: Option<String>,
+        /// Optional registered project slug owning the new swarm.
+        #[arg(long, value_name = "SLUG")]
+        project: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]

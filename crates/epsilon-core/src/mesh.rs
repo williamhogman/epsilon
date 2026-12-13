@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use epsilon_proto::{
     MAX_NODE_LABEL_LEN, NodeCertClaims, NodeTrustTier, PeerId, PeerRecord, PeerRole, ProjectSlug,
-    SignedJoinCert, SignedNodeCert, SwarmId,
+    RpcProxyRequest, RpcProxyResponse, SignedJoinCert, SignedNodeCert, SwarmId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -16,6 +16,262 @@ use crate::error::{CoreError, CoreResult};
 
 const MAX_CERT_ID_LEN: usize = 128;
 const MAX_ALLOWED_PROJECTS: usize = 256;
+
+/// Default maximum permitted TTL for a signed read-only `epsilon/rpc-proxy/1` request (60s, `PR-08`).
+pub const DEFAULT_MAX_RPC_PROXY_TTL_MS: u64 = 60_000;
+
+/// Maximum length in bytes for a validated `RpcProxyRequest::request_id` (`PR-08`).
+pub const MAX_RPC_PROXY_REQUEST_ID_LEN: usize = 128;
+
+/// Strict read-only method allowlist for `ALPN_RPC_PROXY` (`epsilon/rpc-proxy/1`, `[D68]`, `PR-08`).
+///
+/// Every mutating, executing, policy, approval, mesh, bus, transfer, git, MCP, or User Agent RPC
+/// is HARD-BLOCKED from remote proxy execution.
+pub const RPC_PROXY_READ_ONLY_METHODS: &[&str] = &[
+    "daemon.info",
+    "project.list",
+    "project.get",
+    "swarm.list",
+    "swarm.status",
+    "swarm.tree",
+    "board.tail",
+    "session.list",
+    "session.open",
+    "session.tree",
+    "task.list",
+    "task.status",
+];
+
+/// Return `true` iff `method` is strictly in [`RPC_PROXY_READ_ONLY_METHODS`] (`[D68]`, `PR-08`).
+pub fn is_rpc_proxy_method_allowed(method: &str) -> bool {
+    RPC_PROXY_READ_ONLY_METHODS.contains(&method)
+}
+
+/// Sign a read-only [`RpcProxyRequest`] with `signer`, failing closed on disallowed methods,
+/// malformed IDs/peers, or invalid TTL windows (`[D68]`, `PR-08`).
+pub fn sign_rpc_proxy_request(
+    mut req: RpcProxyRequest,
+    signer: &dyn SignatureSigner,
+) -> CoreResult<RpcProxyRequest> {
+    validate_rpc_proxy_request_id(&req.request_id)?;
+    PeerId::parse(req.requester_peer.as_str()).map_err(CoreError::InvalidEntry)?;
+    PeerId::parse(req.target_peer.as_str()).map_err(CoreError::InvalidEntry)?;
+    if !is_rpc_proxy_method_allowed(&req.method) {
+        return Err(CoreError::InvalidState(format!(
+            "rpc proxy method '{}' is blocked (strict read-only allowlist)",
+            req.method
+        )));
+    }
+    validate_rpc_proxy_ttl(
+        &req.request_id,
+        req.issued_at_ms,
+        req.expires_at_ms,
+        DEFAULT_MAX_RPC_PROXY_TTL_MS,
+    )?;
+
+    let sig = signer.sign(&req.canonical_bytes());
+    if sig.is_empty() {
+        return Err(CoreError::InvalidEntry(
+            "rpc proxy request signature must not be empty".to_owned(),
+        ));
+    }
+    req.signature_hex = sig;
+    Ok(req)
+}
+
+/// Verify an inbound [`RpcProxyRequest`]'s peer binding, TTL window, and Ed25519 signature
+/// WITHOUT checking the method allowlist yet, so callers can return a signed denial for
+/// authenticated forbidden-method requests while still failing closed on unauthenticated frames.
+pub fn verify_rpc_proxy_request_envelope(
+    req: &RpcProxyRequest,
+    expected_from_peer: &PeerId,
+    expected_target_peer: &PeerId,
+    now_ms: u64,
+    max_ttl_ms: u64,
+    verifier: &dyn SignatureVerifier,
+) -> CoreResult<()> {
+    validate_rpc_proxy_request_id(&req.request_id)?;
+    PeerId::parse(req.requester_peer.as_str()).map_err(CoreError::InvalidEntry)?;
+    PeerId::parse(req.target_peer.as_str()).map_err(CoreError::InvalidEntry)?;
+    if req.requester_peer != *expected_from_peer {
+        return Err(CoreError::InvalidState(format!(
+            "rpc proxy request '{}' requester_peer '{}' does not match transport peer '{expected_from_peer}'",
+            req.request_id, req.requester_peer
+        )));
+    }
+    if req.target_peer != *expected_target_peer {
+        return Err(CoreError::InvalidState(format!(
+            "rpc proxy request '{}' target_peer '{}' does not match local peer '{expected_target_peer}'",
+            req.request_id, req.target_peer
+        )));
+    }
+    validate_rpc_proxy_ttl(
+        &req.request_id,
+        req.issued_at_ms,
+        req.expires_at_ms,
+        max_ttl_ms,
+    )?;
+    if now_ms < req.issued_at_ms {
+        return Err(CoreError::InvalidState(format!(
+            "rpc proxy request '{}' is not yet valid at {now_ms} (issued_at_ms={})",
+            req.request_id, req.issued_at_ms
+        )));
+    }
+    if now_ms >= req.expires_at_ms {
+        return Err(CoreError::InvalidState(format!(
+            "rpc proxy request '{}' expired at {} (now_ms={now_ms})",
+            req.request_id, req.expires_at_ms
+        )));
+    }
+    if req.signature_hex.is_empty() {
+        return Err(CoreError::InvalidState(format!(
+            "rpc proxy request '{}' missing signature",
+            req.request_id
+        )));
+    }
+    if !verifier.verify(
+        expected_from_peer.as_str(),
+        &req.canonical_bytes(),
+        &req.signature_hex,
+    ) {
+        return Err(CoreError::InvalidState(format!(
+            "rpc proxy request '{}' signature verification failed for peer '{expected_from_peer}'",
+            req.request_id
+        )));
+    }
+    Ok(())
+}
+
+/// Full fail-closed verification of an inbound [`RpcProxyRequest`]: checks envelope authenticity,
+/// peer binding, TTL window, AND [`is_rpc_proxy_method_allowed`] (`[D68]`, `PR-08`).
+pub fn verify_rpc_proxy_request(
+    req: &RpcProxyRequest,
+    expected_from_peer: &PeerId,
+    expected_target_peer: &PeerId,
+    now_ms: u64,
+    max_ttl_ms: u64,
+    verifier: &dyn SignatureVerifier,
+) -> CoreResult<()> {
+    verify_rpc_proxy_request_envelope(
+        req,
+        expected_from_peer,
+        expected_target_peer,
+        now_ms,
+        max_ttl_ms,
+        verifier,
+    )?;
+    if !is_rpc_proxy_method_allowed(&req.method) {
+        return Err(CoreError::InvalidState(format!(
+            "rpc proxy method '{}' is blocked (strict read-only allowlist)",
+            req.method
+        )));
+    }
+    Ok(())
+}
+
+/// Sign an [`RpcProxyResponse`] with `signer` (`[D68]`, `PR-08`).
+pub fn sign_rpc_proxy_response(
+    mut resp: RpcProxyResponse,
+    signer: &dyn SignatureSigner,
+) -> CoreResult<RpcProxyResponse> {
+    validate_rpc_proxy_request_id(&resp.request_id)?;
+    PeerId::parse(resp.responder_peer.as_str()).map_err(CoreError::InvalidEntry)?;
+    if resp.ok && resp.error.is_some() {
+        return Err(CoreError::InvalidEntry(
+            "successful rpc proxy response must not carry an error".to_owned(),
+        ));
+    }
+    if !resp.ok && resp.error.as_deref().is_none_or(|e| e.trim().is_empty()) {
+        return Err(CoreError::InvalidEntry(
+            "failed rpc proxy response must carry a non-empty error".to_owned(),
+        ));
+    }
+    let sig = signer.sign(&resp.canonical_bytes());
+    if sig.is_empty() {
+        return Err(CoreError::InvalidEntry(
+            "rpc proxy response signature must not be empty".to_owned(),
+        ));
+    }
+    resp.signature_hex = sig;
+    Ok(resp)
+}
+
+/// Verify an inbound [`RpcProxyResponse`] bound strictly to `(expected_responder_peer, expected_request_id)`
+/// (`[D68]`, `PR-08`).
+pub fn verify_rpc_proxy_response(
+    resp: &RpcProxyResponse,
+    expected_responder_peer: &PeerId,
+    expected_request_id: &str,
+    verifier: &dyn SignatureVerifier,
+) -> CoreResult<()> {
+    validate_rpc_proxy_request_id(&resp.request_id)?;
+    if resp.request_id != expected_request_id {
+        return Err(CoreError::InvalidState(format!(
+            "rpc proxy response request_id '{}' does not match expected '{expected_request_id}'",
+            resp.request_id
+        )));
+    }
+    if resp.responder_peer != *expected_responder_peer {
+        return Err(CoreError::InvalidState(format!(
+            "rpc proxy response responder_peer '{}' does not match expected '{expected_responder_peer}'",
+            resp.responder_peer
+        )));
+    }
+    if resp.signature_hex.is_empty() {
+        return Err(CoreError::InvalidState(format!(
+            "rpc proxy response '{}' missing signature",
+            resp.request_id
+        )));
+    }
+    if !verifier.verify(
+        expected_responder_peer.as_str(),
+        &resp.canonical_bytes(),
+        &resp.signature_hex,
+    ) {
+        return Err(CoreError::InvalidState(format!(
+            "rpc proxy response '{}' signature verification failed for peer '{expected_responder_peer}'",
+            resp.request_id
+        )));
+    }
+    Ok(())
+}
+
+fn validate_rpc_proxy_request_id(request_id: &str) -> CoreResult<()> {
+    if request_id.is_empty() || request_id.len() > MAX_RPC_PROXY_REQUEST_ID_LEN {
+        return Err(CoreError::InvalidEntry(format!(
+            "invalid rpc proxy request_id: must be 1..={MAX_RPC_PROXY_REQUEST_ID_LEN} bytes"
+        )));
+    }
+    if request_id.chars().any(|c| c == ' ' || c.is_control()) {
+        return Err(CoreError::InvalidEntry(
+            "invalid rpc proxy request_id: contains NUL or control characters".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_rpc_proxy_ttl(
+    request_id: &str,
+    issued_at_ms: u64,
+    expires_at_ms: u64,
+    max_ttl_ms: u64,
+) -> CoreResult<()> {
+    if max_ttl_ms == 0 {
+        return Err(CoreError::InvalidEntry("max_ttl_ms must be > 0".to_owned()));
+    }
+    if issued_at_ms >= expires_at_ms {
+        return Err(CoreError::InvalidState(format!(
+            "rpc proxy request '{request_id}' has invalid TTL window [{issued_at_ms}, {expires_at_ms})"
+        )));
+    }
+    let ttl = expires_at_ms - issued_at_ms;
+    if ttl > max_ttl_ms {
+        return Err(CoreError::InvalidState(format!(
+            "rpc proxy request '{request_id}' TTL {ttl}ms exceeds max {max_ttl_ms}ms"
+        )));
+    }
+    Ok(())
+}
 
 /// Verified identity and authorization attributes extracted from a [`SignedNodeCert`].
 #[derive(Debug, Clone, PartialEq, Eq)]

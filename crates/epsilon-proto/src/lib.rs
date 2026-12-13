@@ -34,8 +34,10 @@ pub use dispatch::{
 pub use event::{DaemonEvent, StreamChannel};
 pub use mcp::{McpCallResult, McpServerHealth, McpServerInfo, McpToolInfo, McpTransportKind};
 pub use mesh::{
-    MAX_NODE_LABEL_LEN, MESH_INVITE_TOKEN_VERSION, MeshInviteToken, NodeCapabilities,
-    NodeCertClaims, NodeTrustTier, PeerRecord, SignedNodeCert, StreamScope,
+    CrossNodeBudgetSummary, GatewayNodeSnapshot, MAX_NODE_LABEL_LEN, MESH_INVITE_TOKEN_VERSION,
+    MeshGatewaySnapshot, MeshInviteToken, NodeCapabilities, NodeCertClaims, NodeTrustTier,
+    PeerRecord, ProjectSpendReport, RpcProxyRequest, RpcProxyResponse, RpcProxyWireFrame,
+    SignedNodeCert, StreamScope,
 };
 pub use model::{ModelConfig, PromptMode, ThinkingLevel, TokenUsage};
 pub use project::{

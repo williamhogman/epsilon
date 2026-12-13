@@ -254,6 +254,19 @@ pub(super) struct SessionCompactParams {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(super) struct SessionPromoteParams {
+    pub(super) session_id: SessionId,
+    pub(super) swarm_id: SwarmId,
+    #[serde(default)]
+    pub(super) title: Option<String>,
+    #[serde(default)]
+    pub(super) project: Option<ProjectSlug>,
+    #[serde(default)]
+    pub(super) stall_timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct SessionSetModelParams {
     pub(super) session_id: SessionId,
     #[serde(default)]

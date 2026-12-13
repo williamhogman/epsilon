@@ -46,13 +46,16 @@ pub use dispatch::{
 };
 pub use error::{CoreError, CoreResult};
 pub use mesh::{
-    AuthorizedNode, MeshNodeAuthorizer, MultiScopeAuthorizer, PeerStore,
-    issue_delegated_ephemeral_cert, issue_root_node_cert,
+    AuthorizedNode, DEFAULT_MAX_RPC_PROXY_TTL_MS, MAX_RPC_PROXY_REQUEST_ID_LEN, MeshNodeAuthorizer,
+    MultiScopeAuthorizer, PeerStore, RPC_PROXY_READ_ONLY_METHODS, is_rpc_proxy_method_allowed,
+    issue_delegated_ephemeral_cert, issue_root_node_cert, sign_rpc_proxy_request,
+    sign_rpc_proxy_response, verify_rpc_proxy_request, verify_rpc_proxy_request_envelope,
+    verify_rpc_proxy_response,
 };
 pub use project::{
-    CreateProjectRequest, ProjectStore, UpdateProjectRequest, canonicalize_or_validate_git_remote,
-    normalize_git_remote, resolve_cross_node_project_slug, suggest_project_slug,
-    validate_project_slug,
+    CreateProjectRequest, ProjectStore, UpdateProjectRequest, aggregate_cross_node_budgets,
+    canonicalize_or_validate_git_remote, normalize_git_remote, resolve_cross_node_project_slug,
+    suggest_project_slug, validate_project_slug,
 };
 pub use safety::{BoundedSlotTable, PanicRollbackGuard, SlotTableError};
 pub use scheduler::{CronExpr, Scheduler, SchedulerTrigger, StallMonitorEntry};
