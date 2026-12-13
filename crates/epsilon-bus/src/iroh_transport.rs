@@ -1,0 +1,1237 @@
+//! Real `iroh 1.7.0` QUIC `BusTransport` with mutual zero-trust `SignedJoinCert`
+//! stream handshakes (`[D39]` `[D42]` `[D43]` `[D50]`, `PR-08`, ADR 0016).
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use epsilon_core::{
+    BusTransport, Clock, CoreError, CoreResult, JoinCertAuthorizer, OfflineSwarmSync,
+};
+use epsilon_proto::{PeerId, SignedJoinCert, TransportLayer};
+use iroh::endpoint::{
+    Connection, NetReportConfig, PortmapperConfig, RecvStream, SendStream, VarInt, presets,
+};
+use iroh::protocol::{AcceptError, ProtocolHandler, Router};
+use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc, watch};
+use url::Url;
+
+use crate::crypto::{Ed25519KeyPair, Ed25519Verifier};
+
+/// Canonical QUIC ALPN for the epsilon peer bus (ADR 0016).
+pub const EPSILON_BUS_ALPN: &[u8] = b"/epsilon/bus/1";
+
+/// Maximum application frame payload size in bytes (16 MiB, `PR-08`).
+pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum serialized handshake message size in bytes (64 KiB, `PR-08`).
+pub const MAX_HANDSHAKE_BYTES: usize = 64 * 1024;
+
+/// Maximum application-level sub-ALPN length in bytes (`PR-08`).
+pub const MAX_ALPN_LEN: usize = 256;
+
+/// Default timeout for the mutual zero-trust stream handshake.
+pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Default timeout for reading or writing a single bounded application frame.
+pub const DEFAULT_FRAME_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Default bounded inbox queue capacity for received application frames.
+pub const DEFAULT_MAX_INBOX_FRAMES: usize = 256;
+
+/// Default maximum concurrent incoming bidirectional stream handlers.
+pub const DEFAULT_MAX_CONCURRENT_STREAMS: usize = 128;
+
+const WIRE_VERSION: u8 = 1;
+const FRAME_ACK_OK: u8 = 0x00;
+const FRAME_ACK_ERR: u8 = 0x01;
+const READ_CHUNK_CAP: usize = 64 * 1024;
+
+const ERR_SHUTDOWN: VarInt = VarInt::from_u32(0);
+const ERR_UNAUTHORIZED: VarInt = VarInt::from_u32(1);
+const ERR_PROTOCOL: VarInt = VarInt::from_u32(2);
+
+type InboundFrame = (PeerId, String, Vec<u8>);
+
+/// Key provisioning strategy for an [`IrohBusTransport`] endpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeySource {
+    /// Load an existing `0600` Ed25519 key from disk or generate and atomically save one at `path`.
+    /// Fails closed if the file exists with insecure Unix permissions.
+    Persisted(PathBuf),
+    /// Use an explicit in-memory Ed25519 keypair.
+    InMemory(Ed25519KeyPair),
+    /// Generate a fresh ephemeral Ed25519 keypair via the OS CSPRNG (useful for tests).
+    Ephemeral,
+}
+
+/// Relay and network reachability configuration for [`IrohBusTransport`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RelayConfig {
+    /// Use default public relays (`[D39]`), strictly protected by TLS 1.3 mTLS and
+    /// `JoinCertAuthorizer` fail-closed stream authorization.
+    PublicDefault,
+    /// Use a custom user-configured HTTP(S) relay URL.
+    Custom(Url),
+    /// Disable relays, public DNS lookups, and portmapping; bind strictly to `127.0.0.1:0`
+    /// for offline deterministic tests (`[D8]`).
+    DisabledLocalOnly,
+}
+
+/// Configuration for [`IrohBusTransport`].
+#[derive(Clone)]
+pub struct IrohBusConfig {
+    pub key_source: KeySource,
+    pub relay: RelayConfig,
+    pub authorizer: Option<JoinCertAuthorizer>,
+    pub local_join_cert: Option<SignedJoinCert>,
+    pub clock: Option<Arc<dyn Clock>>,
+    pub handshake_timeout: Duration,
+    pub frame_timeout: Duration,
+    pub max_inbox_frames: usize,
+    pub max_concurrent_streams: usize,
+}
+
+impl fmt::Debug for IrohBusConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IrohBusConfig")
+            .field("key_source", &self.key_source)
+            .field("relay", &self.relay)
+            .field("authorizer", &self.authorizer)
+            .field("local_join_cert", &self.local_join_cert)
+            .field("has_custom_clock", &self.clock.is_some())
+            .field("handshake_timeout", &self.handshake_timeout)
+            .field("frame_timeout", &self.frame_timeout)
+            .field("max_inbox_frames", &self.max_inbox_frames)
+            .field("max_concurrent_streams", &self.max_concurrent_streams)
+            .finish()
+    }
+}
+
+impl IrohBusConfig {
+    /// Create an offline loopback-only configuration bound strictly to `127.0.0.1:0` (`[D8]`).
+    pub fn local_only(key_source: KeySource) -> Self {
+        Self {
+            key_source,
+            relay: RelayConfig::DisabledLocalOnly,
+            authorizer: None,
+            local_join_cert: None,
+            clock: None,
+            handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
+            frame_timeout: DEFAULT_FRAME_TIMEOUT,
+            max_inbox_frames: DEFAULT_MAX_INBOX_FRAMES,
+            max_concurrent_streams: DEFAULT_MAX_CONCURRENT_STREAMS,
+        }
+    }
+
+    /// Create a configuration with an explicit [`RelayConfig`].
+    pub fn new(key_source: KeySource, relay: RelayConfig) -> Self {
+        Self {
+            key_source,
+            relay,
+            authorizer: None,
+            local_join_cert: None,
+            clock: None,
+            handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
+            frame_timeout: DEFAULT_FRAME_TIMEOUT,
+            max_inbox_frames: DEFAULT_MAX_INBOX_FRAMES,
+            max_concurrent_streams: DEFAULT_MAX_CONCURRENT_STREAMS,
+        }
+    }
+
+    /// Attach a fail-closed [`JoinCertAuthorizer`] enforced on every bidirectional stream handshake.
+    pub fn with_authorizer(mut self, authorizer: JoinCertAuthorizer) -> Self {
+        self.authorizer = Some(authorizer);
+        self
+    }
+
+    /// Attach the local peer's CA-signed [`SignedJoinCert`] presented on every stream handshake.
+    pub fn with_join_cert(mut self, cert: SignedJoinCert) -> Self {
+        self.local_join_cert = Some(cert);
+        self
+    }
+
+    /// Override the wall clock used for join-cert validity window checks (useful for deterministic tests).
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = Some(clock);
+        self
+    }
+
+    /// Override the mutual handshake timeout.
+    pub fn with_handshake_timeout(mut self, timeout: Duration) -> Self {
+        self.handshake_timeout = timeout;
+        self
+    }
+
+    /// Override the bounded application frame I/O timeout.
+    pub fn with_frame_timeout(mut self, timeout: Duration) -> Self {
+        self.frame_timeout = timeout;
+        self
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct ClientHello {
+    join_cert: Option<SignedJoinCert>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+enum ServerHello {
+    Accepted { join_cert: Option<SignedJoinCert> },
+    Rejected { reason: String },
+}
+
+enum StreamFailure {
+    Unauthorized,
+    Protocol(String),
+    Shutdown,
+}
+
+#[derive(Clone)]
+struct BusProtocolHandler {
+    authorizer: Arc<StdRwLock<Option<JoinCertAuthorizer>>>,
+    local_join_cert: Arc<StdRwLock<Option<SignedJoinCert>>>,
+    clock: Option<Arc<dyn Clock>>,
+    inbox_tx: Arc<StdMutex<Option<mpsc::Sender<InboundFrame>>>>,
+    shutdown_tx: watch::Sender<bool>,
+    conn_permits: Arc<Semaphore>,
+    stream_permits: Arc<Semaphore>,
+    handshake_timeout: Duration,
+    frame_timeout: Duration,
+}
+
+impl fmt::Debug for BusProtocolHandler {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BusProtocolHandler")
+            .field("handshake_timeout", &self.handshake_timeout)
+            .field("frame_timeout", &self.frame_timeout)
+            .finish()
+    }
+}
+
+impl BusProtocolHandler {
+    async fn handle_incoming_stream(
+        &self,
+        remote_peer_id: &PeerId,
+        mut send: SendStream,
+        mut recv: RecvStream,
+    ) -> Result<(), StreamFailure> {
+        // Step 1: Read ClientHello with strict length and timeout bounds BEFORE any frame data.
+        let client_hello: ClientHello =
+            match tokio::time::timeout(self.handshake_timeout, read_handshake_msg(&mut recv)).await
+            {
+                Ok(Ok(hello)) => hello,
+                Ok(Err(err)) => {
+                    return Err(StreamFailure::Protocol(format!(
+                        "invalid client handshake from '{remote_peer_id}': {err}"
+                    )));
+                }
+                Err(_) => {
+                    return Err(StreamFailure::Protocol(format!(
+                        "client handshake timed out for '{remote_peer_id}'"
+                    )));
+                }
+            };
+
+        // Step 2: Fail-closed zero-trust authorization against TLS-authenticated conn.remote_id().
+        let auth_result = {
+            let guard = self
+                .authorizer
+                .read()
+                .map_err(|_| StreamFailure::Unauthorized)?;
+            match (&*guard, &client_hello.join_cert) {
+                (None, _) => Err("peer authorizer is not configured (fail-closed)".to_owned()),
+                (Some(_), None) => Err("missing join certificate in stream handshake".to_owned()),
+                (Some(authz), Some(cert)) => {
+                    let now_ms = current_time_ms(self.clock.as_deref());
+                    authz
+                        .authorize(cert, remote_peer_id, now_ms, &Ed25519Verifier)
+                        .map(|_role| ())
+                        .map_err(|err| err.to_string())
+                }
+            }
+        };
+
+        if let Err(reason) = auth_result {
+            tracing::warn!(
+                peer = %remote_peer_id,
+                %reason,
+                "rejecting unauthorized iroh bus stream"
+            );
+            let rejection = ServerHello::Rejected {
+                reason: reason.clone(),
+            };
+            let _ = tokio::time::timeout(
+                Duration::from_secs(1),
+                write_handshake_msg(&mut send, &rejection),
+            )
+            .await;
+            let _ = send.finish();
+            return Err(StreamFailure::Unauthorized);
+        }
+
+        // Step 3: Present local join cert so the client can mutually authenticate us.
+        let local_cert = self
+            .local_join_cert
+            .read()
+            .map_err(|_| StreamFailure::Protocol("local join cert lock poisoned".to_owned()))?
+            .clone();
+        let accepted = ServerHello::Accepted {
+            join_cert: local_cert,
+        };
+        match tokio::time::timeout(
+            self.handshake_timeout,
+            write_handshake_msg(&mut send, &accepted),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                return Err(StreamFailure::Protocol(format!(
+                    "failed to write server handshake to '{remote_peer_id}': {err}"
+                )));
+            }
+            Err(_) => {
+                return Err(StreamFailure::Protocol(format!(
+                    "server handshake write timed out for '{remote_peer_id}'"
+                )));
+            }
+        }
+
+        // Step 4: Read strictly bounded application frame (MAX_FRAME_BYTES = 16 MiB, PR-08).
+        let (alpn, payload) =
+            match tokio::time::timeout(self.frame_timeout, read_application_frame(&mut recv)).await
+            {
+                Ok(Ok(frame)) => frame,
+                Ok(Err(err)) => {
+                    let _ = send.write_all(&[FRAME_ACK_ERR]).await;
+                    let _ = send.finish();
+                    return Err(StreamFailure::Protocol(format!(
+                        "invalid application frame from '{remote_peer_id}': {err}"
+                    )));
+                }
+                Err(_) => {
+                    return Err(StreamFailure::Protocol(format!(
+                        "application frame read timed out for '{remote_peer_id}'"
+                    )));
+                }
+            };
+
+        // Step 5: Deliver into bounded inbox (cancel-aware on transport shutdown).
+        let tx = {
+            let guard = self.inbox_tx.lock().map_err(|_| StreamFailure::Shutdown)?;
+            guard.clone()
+        };
+        let Some(tx) = tx else {
+            let _ = send.write_all(&[FRAME_ACK_ERR]).await;
+            let _ = send.finish();
+            return Err(StreamFailure::Shutdown);
+        };
+
+        let mut shutdown_rx = self.shutdown_tx.subscribe();
+        let delivered = tokio::select! {
+            biased;
+            _ = shutdown_rx.changed() => false,
+            res = tx.send((remote_peer_id.clone(), alpn, payload)) => res.is_ok(),
+        };
+        if !delivered {
+            let _ = send.write_all(&[FRAME_ACK_ERR]).await;
+            let _ = send.finish();
+            return Err(StreamFailure::Shutdown);
+        }
+
+        // Step 6: Acknowledge frame receipt.
+        match tokio::time::timeout(self.handshake_timeout, send.write_all(&[FRAME_ACK_OK])).await {
+            Ok(Ok(())) => {
+                let _ = send.finish();
+                Ok(())
+            }
+            Ok(Err(err)) => Err(StreamFailure::Protocol(format!(
+                "failed to write frame ack to '{remote_peer_id}': {err}"
+            ))),
+            Err(_) => Err(StreamFailure::Protocol(format!(
+                "frame ack timed out for '{remote_peer_id}'"
+            ))),
+        }
+    }
+}
+
+impl ProtocolHandler for BusProtocolHandler {
+    async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+        let Ok(_conn_permit) = self.conn_permits.try_acquire() else {
+            connection.close(ERR_PROTOCOL, b"connection limit reached");
+            return Ok(());
+        };
+
+        if connection.alpn() != EPSILON_BUS_ALPN {
+            connection.close(ERR_PROTOCOL, b"unexpected alpn");
+            return Ok(());
+        }
+
+        let remote_id_str = connection.remote_id().to_string();
+        let Ok(remote_peer_id) = PeerId::parse(remote_id_str) else {
+            connection.close(ERR_UNAUTHORIZED, b"invalid remote peer id");
+            return Ok(());
+        };
+
+        let mut shutdown_rx = self.shutdown_tx.subscribe();
+        if *shutdown_rx.borrow() {
+            connection.close(ERR_SHUTDOWN, b"shutdown");
+            return Ok(());
+        }
+
+        let mut authenticated_once = false;
+        loop {
+            let bi = if authenticated_once {
+                tokio::select! {
+                    biased;
+                    _ = shutdown_rx.changed() => {
+                        connection.close(ERR_SHUTDOWN, b"shutdown");
+                        break;
+                    }
+                    res = connection.accept_bi() => Some(res),
+                }
+            } else {
+                // Fail closed if an unauthenticated peer holds a connection open without
+                // starting the zero-trust stream handshake within handshake_timeout (PR-08).
+                tokio::select! {
+                    biased;
+                    _ = shutdown_rx.changed() => {
+                        connection.close(ERR_SHUTDOWN, b"shutdown");
+                        break;
+                    }
+                    res = tokio::time::timeout(self.handshake_timeout, connection.accept_bi()) => {
+                        match res {
+                            Ok(inner) => Some(inner),
+                            Err(_) => {
+                                tracing::warn!(peer = %remote_peer_id, "closing idle unauthenticated iroh connection");
+                                connection.close(ERR_UNAUTHORIZED, b"handshake timeout");
+                                break;
+                            }
+                        }
+                    }
+                }
+            };
+
+            let (send, recv) = match bi {
+                Some(Ok(pair)) => pair,
+                _ => break,
+            };
+
+            let permit = tokio::select! {
+                biased;
+                _ = shutdown_rx.changed() => {
+                    connection.close(ERR_SHUTDOWN, b"shutdown");
+                    break;
+                }
+                res = self.stream_permits.acquire() => match res {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        connection.close(ERR_SHUTDOWN, b"shutdown");
+                        break;
+                    }
+                }
+            };
+
+            let outcome = self
+                .handle_incoming_stream(&remote_peer_id, send, recv)
+                .await;
+            drop(permit);
+
+            match outcome {
+                Ok(()) => {
+                    authenticated_once = true;
+                }
+                Err(StreamFailure::Unauthorized) => {
+                    connection.close(ERR_UNAUTHORIZED, b"unauthorized");
+                    break;
+                }
+                Err(StreamFailure::Protocol(reason)) => {
+                    tracing::warn!(peer = %remote_peer_id, %reason, "closing iroh bus connection on protocol error");
+                    connection.close(ERR_PROTOCOL, b"protocol error");
+                    break;
+                }
+                Err(StreamFailure::Shutdown) => {
+                    connection.close(ERR_SHUTDOWN, b"shutdown");
+                    break;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+        if let Ok(mut guard) = self.inbox_tx.lock() {
+            guard.take();
+        }
+    }
+}
+
+/// Real `iroh 1.7.0` QUIC [`BusTransport`] implementation (`[D39]` `[D42]` `[D43]` `[D50]`, ADR 0016).
+pub struct IrohBusTransport {
+    local_peer_id: PeerId,
+    relay_disabled_local_only: bool,
+    router: Router,
+    authorizer: Arc<StdRwLock<Option<JoinCertAuthorizer>>>,
+    local_join_cert: Arc<StdRwLock<Option<SignedJoinCert>>>,
+    clock: Option<Arc<dyn Clock>>,
+    peer_addrs: Arc<StdRwLock<BTreeMap<PeerId, EndpointAddr>>>,
+    outbound_conns: Arc<StdRwLock<BTreeMap<PeerId, Connection>>>,
+    inbox_tx: Arc<StdMutex<Option<mpsc::Sender<InboundFrame>>>>,
+    inbox_rx: AsyncMutex<mpsc::Receiver<InboundFrame>>,
+    shutdown_tx: watch::Sender<bool>,
+    is_shutdown: Arc<AtomicBool>,
+    handshake_timeout: Duration,
+    frame_timeout: Duration,
+}
+
+impl fmt::Debug for IrohBusTransport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IrohBusTransport")
+            .field("local_peer_id", &self.local_peer_id)
+            .field("relay_disabled_local_only", &self.relay_disabled_local_only)
+            .field("is_shutdown", &self.is_shutdown.load(Ordering::Relaxed))
+            .finish()
+    }
+}
+
+impl IrohBusTransport {
+    /// Bind a real `iroh` QUIC endpoint and spawn the `Router` accept loop for [`EPSILON_BUS_ALPN`].
+    pub async fn bind(config: IrohBusConfig) -> CoreResult<Self> {
+        if config.max_inbox_frames == 0 {
+            return Err(CoreError::InvalidEntry(
+                "max_inbox_frames must be greater than 0".to_owned(),
+            ));
+        }
+        if config.max_concurrent_streams == 0 {
+            return Err(CoreError::InvalidEntry(
+                "max_concurrent_streams must be greater than 0".to_owned(),
+            ));
+        }
+
+        let relay_disabled_local_only = matches!(config.relay, RelayConfig::DisabledLocalOnly);
+        if !relay_disabled_local_only && config.authorizer.is_none() {
+            return Err(CoreError::InvalidState(
+                "JoinCertAuthorizer is required when relay networking is enabled (ADR 0016)"
+                    .to_owned(),
+            ));
+        }
+
+        if let RelayConfig::Custom(ref url) = config.relay
+            && (!matches!(url.scheme(), "https" | "http") || url.host().is_none())
+        {
+            return Err(CoreError::InvalidEntry(format!(
+                "invalid custom relay URL '{url}': expected http(s) URL with host"
+            )));
+        }
+
+        let keypair = match config.key_source {
+            KeySource::Persisted(path) => Ed25519KeyPair::load_or_generate(&path)?,
+            KeySource::InMemory(kp) => kp,
+            KeySource::Ephemeral => Ed25519KeyPair::try_generate()?,
+        };
+        let local_peer_id = keypair.peer_id();
+        let iroh_secret = keypair.to_iroh_secret_key();
+        if iroh_secret.public().to_string() != local_peer_id.as_str() {
+            return Err(CoreError::InvalidState(
+                "Ed25519 public key mismatch with iroh EndpointId".to_owned(),
+            ));
+        }
+
+        let endpoint = match config.relay {
+            RelayConfig::DisabledLocalOnly => Endpoint::builder(presets::Minimal)
+                .secret_key(iroh_secret)
+                .alpns(vec![EPSILON_BUS_ALPN.to_vec()])
+                .clear_ip_transports()
+                .bind_addr((Ipv4Addr::LOCALHOST, 0))
+                .map_err(|err| {
+                    CoreError::Io(format!("failed to configure local bind addr: {err}"))
+                })?
+                .relay_mode(RelayMode::Disabled)
+                .portmapper_config(PortmapperConfig::Disabled)
+                .net_report_config(NetReportConfig::minimal())
+                .bind()
+                .await
+                .map_err(|err| {
+                    CoreError::Io(format!("failed to bind local iroh endpoint: {err}"))
+                })?,
+            RelayConfig::Custom(url) => {
+                let relay_url = RelayUrl::from(url);
+                Endpoint::builder(presets::Minimal)
+                    .secret_key(iroh_secret)
+                    .alpns(vec![EPSILON_BUS_ALPN.to_vec()])
+                    .relay_mode(RelayMode::custom([relay_url]))
+                    .bind()
+                    .await
+                    .map_err(|err| {
+                        CoreError::Io(format!("failed to bind custom-relay iroh endpoint: {err}"))
+                    })?
+            }
+            RelayConfig::PublicDefault => Endpoint::builder(presets::N0)
+                .secret_key(iroh_secret)
+                .alpns(vec![EPSILON_BUS_ALPN.to_vec()])
+                .relay_mode(RelayMode::Default)
+                .bind()
+                .await
+                .map_err(|err| {
+                    CoreError::Io(format!("failed to bind public-relay iroh endpoint: {err}"))
+                })?,
+        };
+
+        let authorizer = Arc::new(StdRwLock::new(config.authorizer));
+        let local_join_cert = Arc::new(StdRwLock::new(config.local_join_cert));
+        let (inbox_tx_raw, inbox_rx_raw) = mpsc::channel(config.max_inbox_frames);
+        let inbox_tx = Arc::new(StdMutex::new(Some(inbox_tx_raw)));
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+
+        let handler = BusProtocolHandler {
+            authorizer: Arc::clone(&authorizer),
+            local_join_cert: Arc::clone(&local_join_cert),
+            clock: config.clock.clone(),
+            inbox_tx: Arc::clone(&inbox_tx),
+            shutdown_tx: shutdown_tx.clone(),
+            conn_permits: Arc::new(Semaphore::new(config.max_concurrent_streams)),
+            stream_permits: Arc::new(Semaphore::new(config.max_concurrent_streams)),
+            handshake_timeout: config.handshake_timeout,
+            frame_timeout: config.frame_timeout,
+        };
+
+        let router = Router::builder(endpoint)
+            .accept(EPSILON_BUS_ALPN, handler)
+            .spawn();
+
+        Ok(Self {
+            local_peer_id,
+            relay_disabled_local_only,
+            router,
+            authorizer,
+            local_join_cert,
+            clock: config.clock,
+            peer_addrs: Arc::new(StdRwLock::new(BTreeMap::new())),
+            outbound_conns: Arc::new(StdRwLock::new(BTreeMap::new())),
+            inbox_tx,
+            inbox_rx: AsyncMutex::new(inbox_rx_raw),
+            shutdown_tx,
+            is_shutdown: Arc::new(AtomicBool::new(false)),
+            handshake_timeout: config.handshake_timeout,
+            frame_timeout: config.frame_timeout,
+        })
+    }
+
+    /// Return the local `iroh` [`EndpointId`].
+    pub fn local_endpoint_id(&self) -> EndpointId {
+        self.router.endpoint().id()
+    }
+
+    /// Return the local [`EndpointAddr`], always including immediately bound non-unspecified sockets.
+    pub fn local_endpoint_addr(&self) -> EndpointAddr {
+        let mut addr = self.router.endpoint().addr();
+        for sock in self.router.endpoint().bound_sockets() {
+            if !sock.ip().is_unspecified() {
+                addr = addr.with_ip_addr(sock);
+            }
+        }
+        addr
+    }
+
+    /// Return the locally bound UDP socket addresses of the underlying `iroh` endpoint.
+    pub fn bound_sockets(&self) -> Vec<SocketAddr> {
+        self.router.endpoint().bound_sockets()
+    }
+
+    /// Register or update a peer's [`EndpointAddr`] for direct/relay dialing.
+    pub fn register_peer_addr(&self, addr: EndpointAddr) -> CoreResult<PeerId> {
+        let peer_id = PeerId::parse(addr.id.to_string()).map_err(CoreError::InvalidEntry)?;
+        let mut guard = self
+            .peer_addrs
+            .write()
+            .map_err(|_| CoreError::InvalidState("peer_addrs lock poisoned".to_owned()))?;
+        guard.insert(peer_id.clone(), addr);
+        Ok(peer_id)
+    }
+
+    /// Remove a previously registered peer address and close any cached outbound connection.
+    pub fn remove_peer_addr(&self, peer: &PeerId) {
+        if let Ok(mut guard) = self.peer_addrs.write() {
+            guard.remove(peer);
+        }
+        self.evict_outbound_conn(peer, ERR_SHUTDOWN, b"peer removed");
+    }
+
+    /// Replace the local peer's presented [`SignedJoinCert`] (for example upon cert rotation).
+    pub fn update_local_join_cert(&self, cert: Option<SignedJoinCert>) -> CoreResult<()> {
+        let mut guard = self
+            .local_join_cert
+            .write()
+            .map_err(|_| CoreError::InvalidState("local_join_cert lock poisoned".to_owned()))?;
+        *guard = cert;
+        Ok(())
+    }
+
+    /// Revoke a `cert_id` on this transport's live [`JoinCertAuthorizer`] and close cached
+    /// outbound connections so future streams re-authenticate immediately.
+    pub fn revoke_cert(&self, cert_id: impl Into<String>) -> CoreResult<()> {
+        let mut guard = self
+            .authorizer
+            .write()
+            .map_err(|_| CoreError::InvalidState("authorizer lock poisoned".to_owned()))?;
+        let Some(ref mut authz) = *guard else {
+            return Err(CoreError::InvalidState(
+                "cannot revoke cert: no JoinCertAuthorizer configured".to_owned(),
+            ));
+        };
+        authz.revoke_cert(cert_id);
+        drop(guard);
+        self.close_all_outbound_conns(ERR_UNAUTHORIZED, b"cert revoked");
+        Ok(())
+    }
+
+    /// Propagate all certificate revocations recorded in `sync` into this transport's authorizer.
+    pub fn sync_revocations_from(&self, sync: &OfflineSwarmSync) -> CoreResult<()> {
+        let mut guard = self
+            .authorizer
+            .write()
+            .map_err(|_| CoreError::InvalidState("authorizer lock poisoned".to_owned()))?;
+        let Some(ref mut authz) = *guard else {
+            return Err(CoreError::InvalidState(
+                "cannot sync revocations: no JoinCertAuthorizer configured".to_owned(),
+            ));
+        };
+        let before = authz.revoked_cert_ids().len();
+        sync.sync_revocations_to(authz);
+        let changed = authz.revoked_cert_ids().len() != before;
+        drop(guard);
+        if changed {
+            self.close_all_outbound_conns(ERR_UNAUTHORIZED, b"cert revoked");
+        }
+        Ok(())
+    }
+
+    /// Gracefully shut down the `iroh` router, close all active connections, and signal EOF to
+    /// any pending [`BusTransport::recv_frame`] callers. Idempotent.
+    pub async fn shutdown(&self) -> CoreResult<()> {
+        self.is_shutdown.store(true, Ordering::SeqCst);
+        let _ = self.shutdown_tx.send(true);
+        if let Ok(mut guard) = self.inbox_tx.lock() {
+            guard.take();
+        }
+        self.close_all_outbound_conns(ERR_SHUTDOWN, b"shutdown");
+        self.router
+            .shutdown()
+            .await
+            .map_err(|err| CoreError::Io(format!("iroh router shutdown failed: {err}")))
+    }
+
+    fn resolve_peer_addr(
+        &self,
+        peer: &PeerId,
+        expected_id: EndpointId,
+    ) -> CoreResult<EndpointAddr> {
+        let guard = self
+            .peer_addrs
+            .read()
+            .map_err(|_| CoreError::InvalidState("peer_addrs lock poisoned".to_owned()))?;
+        if let Some(addr) = guard.get(peer) {
+            if addr.id != expected_id {
+                return Err(CoreError::InvalidState(format!(
+                    "registered EndpointAddr id '{}' does not match target peer '{peer}'",
+                    addr.id
+                )));
+            }
+            return Ok(addr.clone());
+        }
+        if self.relay_disabled_local_only {
+            return Err(CoreError::NotFound(format!(
+                "no registered EndpointAddr for local-only peer '{peer}'"
+            )));
+        }
+        Ok(EndpointAddr::new(expected_id))
+    }
+
+    fn cached_outbound_conn(&self, peer: &PeerId) -> Option<Connection> {
+        let guard = self.outbound_conns.read().ok()?;
+        let conn = guard.get(peer)?;
+        if conn.close_reason().is_none() {
+            Some(conn.clone())
+        } else {
+            None
+        }
+    }
+
+    fn cache_outbound_conn(&self, peer: PeerId, conn: Connection) {
+        if let Ok(mut guard) = self.outbound_conns.write() {
+            guard.insert(peer, conn);
+        }
+    }
+
+    fn evict_outbound_conn(&self, peer: &PeerId, code: VarInt, reason: &[u8]) {
+        let removed = self
+            .outbound_conns
+            .write()
+            .ok()
+            .and_then(|mut guard| guard.remove(peer));
+        if let Some(conn) = removed {
+            conn.close(code, reason);
+        }
+    }
+
+    fn evict_outbound_conn_if_same(
+        &self,
+        peer: &PeerId,
+        conn: &Connection,
+        code: VarInt,
+        reason: &[u8],
+    ) {
+        let stable_id = conn.stable_id();
+        let removed = self.outbound_conns.write().ok().and_then(|mut guard| {
+            if guard.get(peer).is_some_and(|c| c.stable_id() == stable_id) {
+                guard.remove(peer)
+            } else {
+                None
+            }
+        });
+        if let Some(removed_conn) = removed {
+            removed_conn.close(code, reason);
+        } else {
+            conn.close(code, reason);
+        }
+    }
+
+    fn close_all_outbound_conns(&self, code: VarInt, reason: &[u8]) {
+        let conns: Vec<Connection> = self
+            .outbound_conns
+            .write()
+            .ok()
+            .map(|mut guard| std::mem::take(&mut *guard).into_values().collect())
+            .unwrap_or_default();
+        for conn in conns {
+            conn.close(code, reason);
+        }
+    }
+
+    async fn dial_peer(
+        &self,
+        peer: &PeerId,
+        expected_id: EndpointId,
+        target_addr: EndpointAddr,
+    ) -> CoreResult<Connection> {
+        let conn = tokio::time::timeout(
+            self.handshake_timeout,
+            self.router
+                .endpoint()
+                .connect(target_addr, EPSILON_BUS_ALPN),
+        )
+        .await
+        .map_err(|_| CoreError::Io(format!("timed out connecting to iroh peer '{peer}'")))?
+        .map_err(|err| CoreError::Io(format!("failed to connect to iroh peer '{peer}': {err}")))?;
+
+        if conn.remote_id() != expected_id {
+            conn.close(ERR_UNAUTHORIZED, b"peer id mismatch");
+            return Err(CoreError::InvalidState(format!(
+                "TLS authenticated remote id '{}' does not match target peer '{peer}'",
+                conn.remote_id()
+            )));
+        }
+
+        self.cache_outbound_conn(peer.clone(), conn.clone());
+        Ok(conn)
+    }
+
+    async fn open_stream_for_peer(
+        &self,
+        peer: &PeerId,
+        expected_id: EndpointId,
+        target_addr: EndpointAddr,
+    ) -> CoreResult<(Connection, SendStream, RecvStream)> {
+        if let Some(cached) = self.cached_outbound_conn(peer) {
+            if let Ok(Ok((send, recv))) =
+                tokio::time::timeout(self.handshake_timeout, cached.open_bi()).await
+            {
+                return Ok((cached, send, recv));
+            }
+            self.evict_outbound_conn_if_same(peer, &cached, ERR_SHUTDOWN, b"stale connection");
+        }
+
+        let conn = self.dial_peer(peer, expected_id, target_addr).await?;
+        let (send, recv) = tokio::time::timeout(self.handshake_timeout, conn.open_bi())
+            .await
+            .map_err(|_| {
+                CoreError::Io(format!(
+                    "timed out opening bidirectional stream to '{peer}'"
+                ))
+            })?
+            .map_err(|err| {
+                self.evict_outbound_conn_if_same(peer, &conn, ERR_PROTOCOL, b"open_bi failed");
+                CoreError::Io(format!(
+                    "failed to open bidirectional stream to '{peer}': {err}"
+                ))
+            })?;
+        Ok((conn, send, recv))
+    }
+
+    fn verify_server_cert(
+        &self,
+        peer: &PeerId,
+        server_cert: Option<&SignedJoinCert>,
+    ) -> CoreResult<()> {
+        let guard = self
+            .authorizer
+            .read()
+            .map_err(|_| CoreError::InvalidState("authorizer lock poisoned".to_owned()))?;
+        let Some(ref authz) = *guard else {
+            return Err(CoreError::InvalidState(
+                "peer authorizer is not configured (fail-closed)".to_owned(),
+            ));
+        };
+        let Some(cert) = server_cert else {
+            return Err(CoreError::InvalidState(format!(
+                "peer '{peer}' omitted join certificate during mutual handshake"
+            )));
+        };
+        let now_ms = current_time_ms(self.clock.as_deref());
+        authz
+            .authorize(cert, peer, now_ms, &Ed25519Verifier)
+            .map(|_role| ())
+    }
+}
+
+impl Drop for IrohBusTransport {
+    fn drop(&mut self) {
+        self.is_shutdown.store(true, Ordering::SeqCst);
+        let _ = self.shutdown_tx.send(true);
+        if let Ok(mut guard) = self.inbox_tx.lock() {
+            guard.take();
+        }
+        self.close_all_outbound_conns(ERR_SHUTDOWN, b"transport dropped");
+    }
+}
+
+#[async_trait]
+impl BusTransport for IrohBusTransport {
+    fn layer(&self) -> TransportLayer {
+        TransportLayer::IrohQuic
+    }
+
+    fn local_peer_id(&self) -> &PeerId {
+        &self.local_peer_id
+    }
+
+    async fn send_frame(&self, peer: &PeerId, alpn: &str, payload: Vec<u8>) -> CoreResult<()> {
+        if self.is_shutdown.load(Ordering::SeqCst) {
+            return Err(CoreError::InvalidState(
+                "iroh bus transport is shut down".to_owned(),
+            ));
+        }
+        PeerId::parse(peer.as_str()).map_err(CoreError::InvalidEntry)?;
+        let expected_id = EndpointId::from_str(peer.as_str()).map_err(|err| {
+            CoreError::InvalidEntry(format!("invalid iroh EndpointId peer '{peer}': {err}"))
+        })?;
+        validate_app_alpn(alpn)?;
+        if payload.len() > MAX_FRAME_BYTES {
+            return Err(CoreError::InvalidEntry(format!(
+                "frame payload size {} exceeds MAX_FRAME_BYTES ({MAX_FRAME_BYTES})",
+                payload.len()
+            )));
+        }
+
+        let target_addr = self.resolve_peer_addr(peer, expected_id)?;
+        let (conn, mut send, mut recv) = self
+            .open_stream_for_peer(peer, expected_id, target_addr)
+            .await?;
+
+        // Step 1: Present local join cert on this bidirectional stream.
+        let local_cert = self
+            .local_join_cert
+            .read()
+            .map_err(|_| CoreError::InvalidState("local_join_cert lock poisoned".to_owned()))?
+            .clone();
+        let client_hello = ClientHello {
+            join_cert: local_cert,
+        };
+        if let Err(err) = tokio::time::timeout(
+            self.handshake_timeout,
+            write_handshake_msg(&mut send, &client_hello),
+        )
+        .await
+        .map_err(|_| CoreError::Io(format!("handshake write timed out to '{peer}'")))
+        .and_then(|r| r)
+        {
+            self.evict_outbound_conn_if_same(peer, &conn, ERR_PROTOCOL, b"handshake write failed");
+            return Err(err);
+        }
+
+        // Step 2: Receive ServerHello and verify mutual authorization BEFORE sending any frame.
+        let server_hello: ServerHello =
+            match tokio::time::timeout(self.handshake_timeout, read_handshake_msg(&mut recv)).await
+            {
+                Ok(Ok(hello)) => hello,
+                Ok(Err(err)) => {
+                    self.evict_outbound_conn_if_same(
+                        peer,
+                        &conn,
+                        ERR_UNAUTHORIZED,
+                        b"handshake failed",
+                    );
+                    return Err(CoreError::InvalidState(format!(
+                        "peer '{peer}' rejected or closed handshake: {err}"
+                    )));
+                }
+                Err(_) => {
+                    self.evict_outbound_conn_if_same(
+                        peer,
+                        &conn,
+                        ERR_PROTOCOL,
+                        b"handshake timeout",
+                    );
+                    return Err(CoreError::Io(format!(
+                        "handshake response timed out from '{peer}'"
+                    )));
+                }
+            };
+
+        match server_hello {
+            ServerHello::Rejected { reason } => {
+                self.evict_outbound_conn_if_same(peer, &conn, ERR_UNAUTHORIZED, b"rejected");
+                return Err(CoreError::InvalidState(format!(
+                    "peer '{peer}' rejected join certificate: {reason}"
+                )));
+            }
+            ServerHello::Accepted { join_cert } => {
+                if let Err(err) = self.verify_server_cert(peer, join_cert.as_ref()) {
+                    self.evict_outbound_conn_if_same(
+                        peer,
+                        &conn,
+                        ERR_UNAUTHORIZED,
+                        b"server unauthorized",
+                    );
+                    return Err(err);
+                }
+            }
+        }
+
+        // Step 3: Write bounded application frame and finish send side.
+        let write_frame_res = tokio::time::timeout(
+            self.frame_timeout,
+            write_application_frame(&mut send, alpn, &payload),
+        )
+        .await
+        .map_err(|_| CoreError::Io(format!("frame write timed out to '{peer}'")))
+        .and_then(|r| r);
+        if let Err(err) = write_frame_res {
+            self.evict_outbound_conn_if_same(peer, &conn, ERR_PROTOCOL, b"frame write failed");
+            return Err(err);
+        }
+
+        // Step 4: Wait for frame delivery ACK.
+        let mut ack = [0u8; 1];
+        let ack_res = tokio::time::timeout(self.frame_timeout, recv.read_exact(&mut ack)).await;
+        match ack_res {
+            Ok(Ok(())) if ack[0] == FRAME_ACK_OK => Ok(()),
+            Ok(Ok(())) => {
+                self.evict_outbound_conn_if_same(peer, &conn, ERR_PROTOCOL, b"frame rejected");
+                Err(CoreError::InvalidState(format!(
+                    "peer '{peer}' rejected application frame"
+                )))
+            }
+            Ok(Err(err)) => {
+                self.evict_outbound_conn_if_same(peer, &conn, ERR_PROTOCOL, b"ack read failed");
+                Err(CoreError::Io(format!(
+                    "failed to read frame ack from '{peer}': {err}"
+                )))
+            }
+            Err(_) => {
+                self.evict_outbound_conn_if_same(peer, &conn, ERR_PROTOCOL, b"ack timeout");
+                Err(CoreError::Io(format!(
+                    "timed out waiting for frame ack from '{peer}'"
+                )))
+            }
+        }
+    }
+
+    async fn recv_frame(&self) -> CoreResult<Option<(PeerId, String, Vec<u8>)>> {
+        let mut rx = self.inbox_rx.lock().await;
+        Ok(rx.recv().await)
+    }
+}
+
+fn current_time_ms(clock: Option<&dyn Clock>) -> u64 {
+    if let Some(clock) = clock {
+        return clock.now_ms();
+    }
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis().min(u128::from(u64::MAX)) as u64)
+        .unwrap_or(0)
+}
+
+fn validate_app_alpn(alpn: &str) -> CoreResult<()> {
+    if alpn.is_empty() || alpn.len() > MAX_ALPN_LEN {
+        return Err(CoreError::InvalidEntry(format!(
+            "invalid bus frame ALPN length {}: must be 1..={MAX_ALPN_LEN} bytes",
+            alpn.len()
+        )));
+    }
+    if alpn.chars().any(|c| c == '\0' || c.is_control()) {
+        return Err(CoreError::InvalidEntry(
+            "invalid bus frame ALPN: contains NUL or control characters".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+async fn write_handshake_msg<T: Serialize>(send: &mut SendStream, msg: &T) -> CoreResult<()> {
+    let body = serde_json::to_vec(msg)
+        .map_err(|err| CoreError::InvalidEntry(format!("serialize handshake failed: {err}")))?;
+    if body.is_empty() || body.len() > MAX_HANDSHAKE_BYTES {
+        return Err(CoreError::InvalidEntry(format!(
+            "handshake size {} out of bounds (1..={MAX_HANDSHAKE_BYTES})",
+            body.len()
+        )));
+    }
+    let mut header = [0u8; 5];
+    header[0] = WIRE_VERSION;
+    header[1..5].copy_from_slice(&(body.len() as u32).to_be_bytes());
+    send.write_all(&header)
+        .await
+        .map_err(|err| CoreError::Io(format!("write handshake header failed: {err}")))?;
+    send.write_all(&body)
+        .await
+        .map_err(|err| CoreError::Io(format!("write handshake body failed: {err}")))?;
+    Ok(())
+}
+
+async fn read_handshake_msg<T: DeserializeOwned>(recv: &mut RecvStream) -> CoreResult<T> {
+    let mut header = [0u8; 5];
+    recv.read_exact(&mut header)
+        .await
+        .map_err(|err| CoreError::Io(format!("read handshake header failed: {err}")))?;
+    if header[0] != WIRE_VERSION {
+        return Err(CoreError::InvalidEntry(format!(
+            "unsupported handshake wire version {}",
+            header[0]
+        )));
+    }
+    let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
+    if len == 0 || len > MAX_HANDSHAKE_BYTES {
+        return Err(CoreError::InvalidEntry(format!(
+            "handshake length {len} exceeds allowed bounds (1..={MAX_HANDSHAKE_BYTES})"
+        )));
+    }
+    let body = read_bounded_exact(recv, len).await?;
+    serde_json::from_slice(&body)
+        .map_err(|err| CoreError::InvalidEntry(format!("invalid handshake JSON: {err}")))
+}
+
+async fn write_application_frame(
+    send: &mut SendStream,
+    alpn: &str,
+    payload: &[u8],
+) -> CoreResult<()> {
+    validate_app_alpn(alpn)?;
+    if payload.len() > MAX_FRAME_BYTES {
+        return Err(CoreError::InvalidEntry(format!(
+            "frame payload size {} exceeds MAX_FRAME_BYTES ({MAX_FRAME_BYTES})",
+            payload.len()
+        )));
+    }
+    let alpn_len = u16::try_from(alpn.len())
+        .map_err(|_| CoreError::InvalidEntry("ALPN length overflow".to_owned()))?;
+    let payload_len = u32::try_from(payload.len())
+        .map_err(|_| CoreError::InvalidEntry("payload length overflow".to_owned()))?;
+
+    send.write_all(&alpn_len.to_be_bytes())
+        .await
+        .map_err(|err| CoreError::Io(format!("write frame alpn_len failed: {err}")))?;
+    send.write_all(alpn.as_bytes())
+        .await
+        .map_err(|err| CoreError::Io(format!("write frame alpn failed: {err}")))?;
+    send.write_all(&payload_len.to_be_bytes())
+        .await
+        .map_err(|err| CoreError::Io(format!("write frame payload_len failed: {err}")))?;
+    send.write_all(payload)
+        .await
+        .map_err(|err| CoreError::Io(format!("write frame payload failed: {err}")))?;
+    send.finish()
+        .map_err(|err| CoreError::Io(format!("finish frame send stream failed: {err}")))?;
+    Ok(())
+}
+
+async fn read_application_frame(recv: &mut RecvStream) -> CoreResult<(String, Vec<u8>)> {
+    let mut alpn_len_buf = [0u8; 2];
+    recv.read_exact(&mut alpn_len_buf)
+        .await
+        .map_err(|err| CoreError::Io(format!("read frame alpn_len failed: {err}")))?;
+    let alpn_len = u16::from_be_bytes(alpn_len_buf) as usize;
+    if alpn_len == 0 || alpn_len > MAX_ALPN_LEN {
+        return Err(CoreError::InvalidEntry(format!(
+            "frame ALPN length {alpn_len} out of bounds (1..={MAX_ALPN_LEN})"
+        )));
+    }
+    let alpn_bytes = read_bounded_exact(recv, alpn_len).await?;
+    let alpn = String::from_utf8(alpn_bytes)
+        .map_err(|_| CoreError::InvalidEntry("frame ALPN is not valid UTF-8".to_owned()))?;
+    validate_app_alpn(&alpn)?;
+
+    let mut payload_len_buf = [0u8; 4];
+    recv.read_exact(&mut payload_len_buf)
+        .await
+        .map_err(|err| CoreError::Io(format!("read frame payload_len failed: {err}")))?;
+    let payload_len = u32::from_be_bytes(payload_len_buf) as usize;
+    if payload_len > MAX_FRAME_BYTES {
+        return Err(CoreError::InvalidEntry(format!(
+            "frame payload length {payload_len} exceeds MAX_FRAME_BYTES ({MAX_FRAME_BYTES})"
+        )));
+    }
+    let payload = read_bounded_exact(recv, payload_len).await?;
+
+    // Reject trailing bytes after the declared frame payload (strict framing, PR-08).
+    let mut extra = [0u8; 1];
+    match recv.read(&mut extra).await {
+        Ok(None) | Ok(Some(0)) => Ok((alpn, payload)),
+        Ok(Some(_)) => Err(CoreError::InvalidEntry(
+            "unexpected trailing bytes after framed payload".to_owned(),
+        )),
+        Err(err) => Err(CoreError::Io(format!(
+            "error verifying stream EOF after frame: {err}"
+        ))),
+    }
+}
+
+/// Read exactly `len` bytes incrementally without allocating `len` bytes upfront (`PR-08` OOM defense).
+async fn read_bounded_exact(recv: &mut RecvStream, len: usize) -> CoreResult<Vec<u8>> {
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::with_capacity(len.min(READ_CHUNK_CAP));
+    let mut chunk = [0u8; 8192];
+    while out.len() < len {
+        let want = (len - out.len()).min(chunk.len());
+        match recv.read(&mut chunk[..want]).await {
+            Ok(Some(0)) | Ok(None) => {
+                return Err(CoreError::Io(format!(
+                    "unexpected EOF after {}/{len} bytes",
+                    out.len()
+                )));
+            }
+            Ok(Some(n)) => out.extend_from_slice(&chunk[..n]),
+            Err(err) => {
+                return Err(CoreError::Io(format!(
+                    "stream read error after {}/{len} bytes: {err}",
+                    out.len()
+                )));
+            }
+        }
+    }
+    Ok(out)
+}
