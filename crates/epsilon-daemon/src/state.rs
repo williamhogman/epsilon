@@ -671,6 +671,7 @@ pub struct DaemonState {
     revive_temp_seq: AtomicU64,
     active_transfers: AsyncMutex<BTreeMap<String, ActiveTransfer>>,
     transfer_temp_seq: AtomicU64,
+    bus_key_lock: AsyncMutex<()>,
 }
 
 impl DaemonState {
@@ -803,6 +804,7 @@ impl DaemonState {
             revive_temp_seq: AtomicU64::new(0),
             active_transfers: AsyncMutex::new(BTreeMap::new()),
             transfer_temp_seq: AtomicU64::new(0),
+            bus_key_lock: AsyncMutex::new(()),
         });
 
         state.reload_persisted_swarms().await?;
@@ -922,6 +924,14 @@ impl DaemonState {
 
     pub fn config(&self) -> &DaemonConfig {
         &self.config
+    }
+
+    pub(crate) fn clock(&self) -> &Arc<dyn Clock> {
+        &self.clock
+    }
+
+    pub(crate) fn bus_key_lock(&self) -> &AsyncMutex<()> {
+        &self.bus_key_lock
     }
 
     pub fn events(&self) -> &Arc<EventHub> {
@@ -1349,6 +1359,13 @@ impl DaemonState {
             "git.bundle_apply" => self.rpc_git_bundle_apply(req.params).await,
             "git.bundle_create" => self.rpc_git_bundle_create(req.params).await,
             "git.bundle_cleanup" => self.rpc_git_bundle_cleanup(req.params).await,
+            "bus.id" => self.rpc_bus_id(req.params).await,
+            "bus.cert.issue" => self.rpc_bus_cert_issue(req.params).await,
+            "bus.cert.verify" => self.rpc_bus_cert_verify(req.params).await,
+            "bus.rendezvous.announce" => self.rpc_bus_rendezvous_announce(req.params).await,
+            "bus.rendezvous.discover" => self.rpc_bus_rendezvous_discover(req.params).await,
+            "bus.rendezvous.post" => self.rpc_bus_rendezvous_post(req.params).await,
+            "bus.rendezvous.poll" => self.rpc_bus_rendezvous_poll(req.params).await,
             "events.subscribe" => Err(RpcError::new(
                 RpcError::INVALID_REQUEST,
                 "events.subscribe must be invoked over a streaming RPC connection",
@@ -6724,7 +6741,7 @@ pub fn project_key_for_workspace(workspace_path: &str) -> String {
     format!("{hash:016x}")
 }
 
-fn validate_id_slug(kind: &str, raw: &str) -> Result<(), RpcError> {
+pub(crate) fn validate_id_slug(kind: &str, raw: &str) -> Result<(), RpcError> {
     let bytes = raw.as_bytes();
     if bytes.is_empty() || bytes.len() > 64 {
         return Err(RpcError::new(
@@ -7048,19 +7065,21 @@ pub fn map_core_err(err: CoreError) -> RpcError {
     RpcError::new(code, err.to_string())
 }
 
-fn map_serde_err(err: serde_json::Error) -> RpcError {
+pub(crate) fn map_serde_err(err: serde_json::Error) -> RpcError {
     RpcError::new(
         RpcError::INTERNAL_ERROR,
         format!("failed to serialize RPC result: {err}"),
     )
 }
 
-fn parse_params<T: for<'de> Deserialize<'de>>(params: Value) -> Result<T, RpcError> {
+pub(crate) fn parse_params<T: for<'de> Deserialize<'de>>(params: Value) -> Result<T, RpcError> {
     serde_json::from_value(params)
         .map_err(|err| RpcError::new(RpcError::INVALID_PARAMS, format!("invalid params: {err}")))
 }
 
-fn parse_optional_params<T: for<'de> Deserialize<'de>>(params: Value) -> Result<T, RpcError> {
+pub(crate) fn parse_optional_params<T: for<'de> Deserialize<'de>>(
+    params: Value,
+) -> Result<T, RpcError> {
     let normalized = if params.is_null() { json!({}) } else { params };
     parse_params(normalized)
 }

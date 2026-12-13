@@ -2,6 +2,7 @@
 //! seams, sequenced event replay, reactive timers, multi-agent swarms, and persistent MCP pools
 //! (ADR 0003..0009, ADR 0013, ADR 0016, PR-03..PR-09).
 
+pub mod bus_rpc;
 pub mod client;
 pub mod events;
 pub mod os_seams;
@@ -10,6 +11,7 @@ pub mod server;
 pub mod state;
 pub mod transfer;
 
+pub use bus_rpc::{DEFAULT_RENDEZVOUS_ANNOUNCE_TTL_MS, MAX_JOIN_CERT_TTL_MS};
 pub use client::{RpcClient, RpcClientError, RpcClientResult};
 pub use events::{DEFAULT_EVENT_RING_CAPACITY, EventHub, EventSubscription, scope_matches};
 pub use os_seams::{
