@@ -137,6 +137,16 @@ pub trait TuiTransport: Send {
     /// Invoke a JSON-RPC method and await its decoded JSON result value.
     fn call(&self, method: &str, params: Value) -> BoxFuture<'_, Result<Value, TransportError>>;
 
+    /// Optional detached `'static` JSON-RPC call allowing the TUI event loop to execute
+    /// background requests (such as `/models` discovery) without blocking UI input or rendering.
+    fn call_detached(
+        &self,
+        _method: &str,
+        _params: Value,
+    ) -> Option<BoxFuture<'static, Result<Value, TransportError>>> {
+        None
+    }
+
     /// Receive the next incoming [`ServerFrame`] or [`ConnectionStatus`] transition.
     /// Returns `None` once the transport is permanently closed.
     fn next_event(&mut self) -> BoxFuture<'_, Option<TransportEvent>>;
@@ -241,6 +251,28 @@ impl TuiTransport for ChannelTransport {
                 .await
                 .map_err(|_| TransportError::Disconnected("rpc reply channel dropped".to_owned()))?
         })
+    }
+
+    fn call_detached(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Option<BoxFuture<'static, Result<Value, TransportError>>> {
+        let method = method.to_owned();
+        let rpc_tx = self.rpc_tx.clone();
+        Some(Box::pin(async move {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            rpc_tx
+                .send(PendingRpcCall {
+                    method,
+                    params,
+                    reply: reply_tx,
+                })
+                .map_err(|_| TransportError::Disconnected("rpc channel closed".to_owned()))?;
+            reply_rx
+                .await
+                .map_err(|_| TransportError::Disconnected("rpc reply channel dropped".to_owned()))?
+        }))
     }
 
     fn next_event(&mut self) -> BoxFuture<'_, Option<TransportEvent>> {

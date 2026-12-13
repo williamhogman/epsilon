@@ -113,7 +113,10 @@ pub enum Commands {
     /// Attach the interactive TUI to a remote VM over SSH with auto-reconnect.
     Ssh(SshArgs),
     /// Run a headless prompt against a session, streaming output to stdout.
+    #[command(alias = "prompt")]
     Run(RunArgs),
+    /// Inspect or configure session-level Gemini tools and prefix caching.
+    Session(SessionArgs),
     /// Create, inspect, and manage multi-agent swarms.
     Swarm(SwarmArgs),
     /// Post to or tail a swarm's durable message board.
@@ -124,8 +127,55 @@ pub enum Commands {
     Schedule(ScheduleArgs),
     /// Inspect or invoke daemon-managed MCP servers and tools.
     Mcp(McpArgs),
+    /// Manage explicit Gemini `CachedContent` prefix caches (`[D29]`).
+    Cache(CacheArgs),
+    /// Upload and manage multimodal files via the Gemini File API (`[D29]`).
+    File(FileArgs),
+    /// Discover available Gemini models from the configured endpoint (`[D29]`).
+    Models(ModelsArgs),
     /// Apply deterministic atomic search/replace edits cleanly from `bash`.
     Patch(PatchArgs),
+}
+
+/// Native Gemini server-side tool and explicit prefix-cache flags (`[D29]`).
+#[derive(Debug, Args, Default, Clone)]
+pub struct GeminiToolFlags {
+    /// Enable native Gemini Google Search grounding (`[D29]`).
+    #[arg(long)]
+    pub google_search: bool,
+    /// Enable native Gemini URL Context server-side tool (`[D29]`).
+    #[arg(long)]
+    pub url_context: bool,
+    /// Enable native Gemini Code Execution server-side tool (`[D29]`).
+    #[arg(long)]
+    pub code_execution: bool,
+    /// Explicit Gemini `CachedContent` resource name (e.g. `cachedContents/...`) (`[D29]`).
+    #[arg(long, value_name = "NAME")]
+    pub cached_content: Option<String>,
+}
+
+impl GeminiToolFlags {
+    fn any_set(&self) -> bool {
+        self.google_search
+            || self.url_context
+            || self.code_execution
+            || self.cached_content.is_some()
+    }
+
+    fn insert_enabled_into(&self, obj: &mut serde_json::Map<String, Value>, include_cache: bool) {
+        if self.google_search {
+            obj.insert("google_search".to_owned(), json!(true));
+        }
+        if self.url_context {
+            obj.insert("url_context".to_owned(), json!(true));
+        }
+        if self.code_execution {
+            obj.insert("code_execution".to_owned(), json!(true));
+        }
+        if include_cache && let Some(ref name) = self.cached_content {
+            obj.insert("cached_content".to_owned(), Value::String(name.clone()));
+        }
+    }
 }
 
 #[derive(Debug, Args, Default)]
@@ -138,6 +188,8 @@ pub struct TuiArgs {
     /// Model identifier used if creating a fresh session.
     #[arg(long, value_name = "MODEL")]
     pub model: Option<String>,
+    #[command(flatten)]
+    pub gemini_tools: GeminiToolFlags,
 }
 
 #[derive(Debug, Args)]
@@ -179,6 +231,8 @@ pub struct SshArgs {
     /// Model identifier used if creating a fresh remote session.
     #[arg(long, value_name = "MODEL")]
     pub model: Option<String>,
+    #[command(flatten)]
+    pub gemini_tools: GeminiToolFlags,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -212,12 +266,58 @@ pub struct RunArgs {
     /// Model identifier used when creating a new session.
     #[arg(long, value_name = "MODEL")]
     pub model: Option<String>,
+    #[command(flatten)]
+    pub gemini_tools: GeminiToolFlags,
     /// Turn submission mode (`normal`, `steer`, or `follow-up`).
     #[arg(long, value_enum, default_value_t = CliPromptMode::Normal)]
     pub mode: CliPromptMode,
     /// Emit machine-readable JSON frames and summary.
     #[arg(long)]
     pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct SessionArgs {
+    /// Emit machine-readable JSON output.
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    #[command(subcommand)]
+    pub command: SessionCommands,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SessionCommands {
+    /// Inspect or toggle Gemini server-side tools and explicit prefix caching on a session (`[D29]`).
+    Tools {
+        /// Target session ID (defaults to `$EPSILON_SESSION`).
+        #[arg(long, value_name = "ID")]
+        session: Option<String>,
+        /// Enable Google Search grounding.
+        #[arg(long, conflicts_with = "no_google_search")]
+        google_search: bool,
+        /// Disable Google Search grounding.
+        #[arg(long)]
+        no_google_search: bool,
+        /// Enable URL Context tool.
+        #[arg(long, conflicts_with = "no_url_context")]
+        url_context: bool,
+        /// Disable URL Context tool.
+        #[arg(long)]
+        no_url_context: bool,
+        /// Enable Code Execution tool.
+        #[arg(long, conflicts_with = "no_code_execution")]
+        code_execution: bool,
+        /// Disable Code Execution tool.
+        #[arg(long)]
+        no_code_execution: bool,
+        /// Set explicit `CachedContent` resource name.
+        #[arg(long, value_name = "NAME", conflicts_with = "clear_cached_content")]
+        cached_content: Option<String>,
+        /// Clear explicit `CachedContent` prefix from this session.
+        #[arg(long)]
+        clear_cached_content: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -262,6 +362,8 @@ pub enum SwarmCommands {
         /// Optional coordinator model identifier.
         #[arg(long, value_name = "MODEL")]
         model: Option<String>,
+        #[command(flatten)]
+        gemini_tools: GeminiToolFlags,
         /// Optional stall monitor timeout in milliseconds.
         #[arg(long, value_name = "MS")]
         stall_timeout_ms: Option<u64>,
@@ -290,6 +392,11 @@ pub enum SwarmCommands {
         /// Override model identifier for the spawned worker(s).
         #[arg(long, value_name = "MODEL")]
         model: Option<String>,
+        #[command(flatten)]
+        gemini_tools: GeminiToolFlags,
+        /// Explicitly opt this worker out of inheriting the swarm's shared `CachedContent` prefix.
+        #[arg(long, conflicts_with = "cached_content")]
+        no_cached_content: bool,
         /// Spawn `<name>-1` .. `<name>-<n>` sharded workers.
         #[arg(long, value_name = "N")]
         shard: Option<u32>,
@@ -306,12 +413,36 @@ pub enum SwarmCommands {
         #[arg(long, value_name = "NAME")]
         requester: Option<String>,
     },
-    /// Switch the model for a swarm member.
+    /// Switch the model, server-side tools, or `CachedContent` prefix for a swarm member.
     Model {
         /// Target swarm member name.
         name: String,
-        /// New Gemini model identifier.
-        model: String,
+        /// Optional new Gemini model identifier (preserves current model if omitted when toggling tools/cache).
+        model: Option<String>,
+        /// Enable Google Search grounding on this member.
+        #[arg(long, conflicts_with = "no_google_search")]
+        google_search: bool,
+        /// Disable Google Search grounding on this member.
+        #[arg(long)]
+        no_google_search: bool,
+        /// Enable URL Context tool on this member.
+        #[arg(long, conflicts_with = "no_url_context")]
+        url_context: bool,
+        /// Disable URL Context tool on this member.
+        #[arg(long)]
+        no_url_context: bool,
+        /// Enable Code Execution tool on this member.
+        #[arg(long, conflicts_with = "no_code_execution")]
+        code_execution: bool,
+        /// Disable Code Execution tool on this member.
+        #[arg(long)]
+        no_code_execution: bool,
+        /// Set explicit `CachedContent` resource name on this member.
+        #[arg(long, value_name = "NAME", conflicts_with = "clear_cached_content")]
+        cached_content: Option<String>,
+        /// Clear explicit `CachedContent` prefix from this member.
+        #[arg(long)]
+        clear_cached_content: bool,
         /// Target swarm ID (defaults to `$EPSILON_SWARM`).
         #[arg(long, value_name = "ID")]
         swarm: Option<String>,
@@ -517,6 +648,124 @@ pub enum McpCommands {
 }
 
 #[derive(Debug, Args)]
+pub struct CacheArgs {
+    /// Emit machine-readable JSON output.
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    #[command(subcommand)]
+    pub command: CacheCommands,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CacheCommands {
+    /// Create a new explicit Gemini `CachedContent` prefix cache (`[D29]`).
+    Create {
+        /// Target Gemini model identifier (defaults to the daemon's default model).
+        #[arg(long, value_name = "MODEL")]
+        model: Option<String>,
+        /// Cache TTL duration in Gemini protobuf format (for example `3600s`).
+        #[arg(long, value_name = "DURATION", conflicts_with = "expire_time")]
+        ttl: Option<String>,
+        /// Explicit RFC3339 expiration timestamp (mutually exclusive with `--ttl`).
+        #[arg(long, value_name = "RFC3339")]
+        expire_time: Option<String>,
+        /// Optional human-readable cache display name.
+        #[arg(long, value_name = "NAME")]
+        display_name: Option<String>,
+        /// Read system instruction text from a file path, or `-` for stdin.
+        #[arg(long, value_name = "PATH|-", conflicts_with = "system")]
+        system_file: Option<String>,
+        /// Inline system instruction text.
+        #[arg(long, value_name = "TEXT")]
+        system: Option<String>,
+        /// Local text file(s) whose contents are added to the cached prefix (repeatable).
+        #[arg(long = "file", value_name = "PATH")]
+        files: Vec<PathBuf>,
+        /// Inline text content block(s) added to the cached prefix (repeatable).
+        #[arg(long = "text", value_name = "TEXT")]
+        texts: Vec<String>,
+    },
+    /// Retrieve metadata for an existing `CachedContent` resource.
+    Get {
+        /// Resource name (for example `cachedContents/abc123`).
+        name: String,
+    },
+    /// List `CachedContent` resources.
+    List {
+        /// Optional maximum items per page.
+        #[arg(long, value_name = "N")]
+        page_size: Option<u32>,
+        /// Optional pagination token from a previous listing.
+        #[arg(long, value_name = "TOKEN")]
+        page_token: Option<String>,
+    },
+    /// Update the TTL of an existing `CachedContent` resource.
+    Ttl {
+        /// Resource name (for example `cachedContents/abc123`).
+        name: String,
+        /// New TTL duration (for example `7200s`).
+        ttl: String,
+    },
+    /// Delete an existing `CachedContent` resource.
+    Delete {
+        /// Resource name (for example `cachedContents/abc123`).
+        name: String,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct FileArgs {
+    /// Emit machine-readable JSON output.
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    #[command(subcommand)]
+    pub command: FileCommands,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum FileCommands {
+    /// Upload a local multimodal file via Gemini's resumable File API (`[D29]`).
+    Upload {
+        /// Local path to upload (or remote path when invoked with `--ssh`).
+        path: PathBuf,
+        /// Explicit MIME type (auto-detected by magic bytes / extension if omitted).
+        #[arg(long, value_name = "MIME")]
+        mime_type: Option<String>,
+        /// Optional human-readable display name.
+        #[arg(long, value_name = "NAME")]
+        display_name: Option<String>,
+    },
+    /// Retrieve metadata for an uploaded Gemini File API resource.
+    Get {
+        /// Resource name (for example `files/abc123`).
+        name: String,
+    },
+    /// List uploaded Gemini File API resources.
+    List {
+        /// Optional maximum items per page.
+        #[arg(long, value_name = "N")]
+        page_size: Option<u32>,
+        /// Optional pagination token from a previous listing.
+        #[arg(long, value_name = "TOKEN")]
+        page_token: Option<String>,
+    },
+    /// Delete an uploaded Gemini File API resource.
+    Delete {
+        /// Resource name (for example `files/abc123`).
+        name: String,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct ModelsArgs {
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
 pub struct PatchArgs {
     /// Target file path (omit or pass `--stdin` to read a JSON patch spec from stdin).
     #[arg(long, value_name = "PATH")]
@@ -570,6 +819,10 @@ pub async fn run_cli(cli: Cli) -> CliResult<()> {
             let conn = connect_rpc(ssh_host, &endpoints, autostart).await?;
             run_prompt_command(conn.client(), is_remote, args).await
         }
+        Some(Commands::Session(args)) => {
+            let conn = connect_rpc(ssh_host, &endpoints, autostart).await?;
+            run_session_command(conn.client(), args).await
+        }
         Some(Commands::Swarm(args)) => {
             if is_remote && matches!(args.command, SwarmCommands::Create { repo: None, .. }) {
                 return Err(CliError::Usage(
@@ -595,6 +848,18 @@ pub async fn run_cli(cli: Cli) -> CliResult<()> {
         Some(Commands::Mcp(args)) => {
             let conn = connect_rpc(ssh_host, &endpoints, autostart).await?;
             run_mcp_command(conn.client(), is_remote, args).await
+        }
+        Some(Commands::Cache(args)) => {
+            let conn = connect_rpc(ssh_host, &endpoints, autostart).await?;
+            run_cache_command(conn.client(), args).await
+        }
+        Some(Commands::File(args)) => {
+            let conn = connect_rpc(ssh_host, &endpoints, autostart).await?;
+            run_file_command(conn.client(), is_remote, args).await
+        }
+        Some(Commands::Models(args)) => {
+            let conn = connect_rpc(ssh_host, &endpoints, autostart).await?;
+            run_models_command(conn.client(), args).await
         }
         Some(Commands::Patch(args)) => {
             reject_ssh_for_local_command(ssh_host, "patch")?;
@@ -881,6 +1146,7 @@ async fn run_tui_command(
             path: args.path.map(|p| p.to_string_lossy().into_owned()),
             session: args.session,
             model: args.model,
+            gemini_tools: args.gemini_tools,
         };
         return run_ssh_tui_command(ssh_args).await;
     }
@@ -894,6 +1160,7 @@ async fn run_tui_command(
         Some(workspace_path),
         args.session.as_deref(),
         args.model.as_deref(),
+        &args.gemini_tools,
     )
     .await?;
     run_tui(transport, initial_state).await?;
@@ -910,6 +1177,7 @@ async fn run_ssh_tui_command(args: SshArgs) -> CliResult<()> {
         args.path,
         args.session.as_deref(),
         args.model.as_deref(),
+        &args.gemini_tools,
     )
     .await?;
     run_tui(transport, initial_state).await?;
@@ -922,6 +1190,7 @@ async fn hydrate_tui_state<T: TuiTransport>(
     workspace_path: Option<String>,
     explicit_session: Option<&str>,
     model: Option<&str>,
+    gemini_tools: &GeminiToolFlags,
 ) -> CliResult<AppState> {
     let mut state = AppState::new(target);
 
@@ -941,8 +1210,8 @@ async fn hydrate_tui_state<T: TuiTransport>(
 
     // Choose target session: explicit `--session`, else latest session matching workspace, else
     // create a new session in the resolved workspace.
-    let chosen_session_id = if let Some(sid) = explicit_session {
-        SessionId::from(sid)
+    let (chosen_session_id, created_fresh) = if let Some(sid) = explicit_session {
+        (SessionId::from(sid), false)
     } else if let Some(ws) = workspace_path.as_deref() {
         let existing = all_sessions
             .iter()
@@ -950,11 +1219,14 @@ async fn hydrate_tui_state<T: TuiTransport>(
             .max_by_key(|s| s.meta.created_at_ms)
             .map(|s| s.meta.session_id.clone());
         match existing {
-            Some(id) => id,
-            None => create_session_via_transport(transport, ws, model).await?,
+            Some(id) => (id, false),
+            None => (
+                create_session_via_transport(transport, ws, model, gemini_tools).await?,
+                true,
+            ),
         }
     } else if let Some(latest) = all_sessions.iter().max_by_key(|s| s.meta.created_at_ms) {
-        latest.meta.session_id.clone()
+        (latest.meta.session_id.clone(), false)
     } else {
         // Remote SSH without explicit path and zero prior sessions: fall back to remote home_dir.
         let info = match daemon_info.as_ref() {
@@ -966,8 +1238,19 @@ async fn hydrate_tui_state<T: TuiTransport>(
             .and_then(Value::as_str)
             .unwrap_or(".")
             .to_owned();
-        create_session_via_transport(transport, &remote_ws, model).await?
+        (
+            create_session_via_transport(transport, &remote_ws, model, gemini_tools).await?,
+            true,
+        )
     };
+
+    if !created_fresh && gemini_tools.any_set() {
+        let mut tool_params = json!({ "session_id": chosen_session_id });
+        if let Some(obj) = tool_params.as_object_mut() {
+            gemini_tools.insert_enabled_into(obj, true);
+        }
+        let _ = transport.call("session.set_tools", tool_params).await?;
+    }
 
     let open_val = transport
         .call("session.open", json!({ "session_id": chosen_session_id }))
@@ -1021,12 +1304,14 @@ async fn create_session_via_transport<T: TuiTransport>(
     transport: &T,
     workspace_path: &str,
     model: Option<&str>,
+    gemini_tools: &GeminiToolFlags,
 ) -> CliResult<SessionId> {
     let mut params = json!({ "workspace_path": workspace_path });
-    if let Some(m) = model
-        && let Some(obj) = params.as_object_mut()
-    {
-        obj.insert("model".to_owned(), Value::String(m.to_owned()));
+    if let Some(obj) = params.as_object_mut() {
+        if let Some(m) = model {
+            obj.insert("model".to_owned(), Value::String(m.to_owned()));
+        }
+        gemini_tools.insert_enabled_into(obj, true);
     }
     let created = transport.call("session.create", params).await?;
     let sid_str = created
@@ -1051,7 +1336,20 @@ async fn run_prompt_command(client: &RpcClient, is_remote: bool, args: RunArgs) 
         .session
         .or_else(|| non_empty_env_string(ENV_EPSILON_SESSION))
     {
-        Some(sid) => SessionId::from(sid),
+        Some(sid) => {
+            let sid = SessionId::from(sid);
+            if args.model.is_some() || args.gemini_tools.any_set() {
+                let mut update_params = json!({ "session_id": sid });
+                if let Some(obj) = update_params.as_object_mut() {
+                    if let Some(ref model) = args.model {
+                        obj.insert("model".to_owned(), Value::String(model.clone()));
+                    }
+                    args.gemini_tools.insert_enabled_into(obj, true);
+                }
+                client.call("session.set_model", update_params).await?;
+            }
+            sid
+        }
         None => {
             let cwd = if is_remote {
                 match args.cwd.as_deref() {
@@ -1073,10 +1371,11 @@ async fn run_prompt_command(client: &RpcClient, is_remote: bool, args: RunArgs) 
                 resolve_local_workspace(args.cwd.as_deref())?
             };
             let mut create_params = json!({ "workspace_path": cwd });
-            if let Some(model) = args.model.as_deref()
-                && let Some(obj) = create_params.as_object_mut()
-            {
-                obj.insert("model".to_owned(), Value::String(model.to_owned()));
+            if let Some(obj) = create_params.as_object_mut() {
+                if let Some(model) = args.model.as_deref() {
+                    obj.insert("model".to_owned(), Value::String(model.to_owned()));
+                }
+                args.gemini_tools.insert_enabled_into(obj, true);
             }
             let created = client.call("session.create", create_params).await?;
             let sid = created
@@ -1184,6 +1483,7 @@ async fn run_swarm_command(client: &RpcClient, is_remote: bool, args: SwarmArgs)
             repo,
             id,
             model,
+            gemini_tools,
             stall_timeout_ms,
         } => {
             let base_repo_path = if is_remote {
@@ -1207,6 +1507,13 @@ async fn run_swarm_command(client: &RpcClient, is_remote: bool, args: SwarmArgs)
                 }
                 if let Some(m) = model {
                     obj.insert("coordinator_model".to_owned(), Value::String(m));
+                }
+                gemini_tools.insert_enabled_into(obj, false);
+                if let Some(shared_cache) = gemini_tools.cached_content {
+                    obj.insert(
+                        "shared_cached_content".to_owned(),
+                        Value::String(shared_cache),
+                    );
                 }
                 if let Some(ms) = stall_timeout_ms {
                     obj.insert("stall_timeout_ms".to_owned(), json!(ms));
@@ -1267,8 +1574,13 @@ async fn run_swarm_command(client: &RpcClient, is_remote: bool, args: SwarmArgs)
                     .get("last_board_seq")
                     .and_then(Value::as_u64)
                     .unwrap_or(0);
+                let shared_cache_suffix = val
+                    .get("shared_cached_content")
+                    .and_then(Value::as_str)
+                    .map(|c| format!(" shared_cache={c}"))
+                    .unwrap_or_default();
                 println!(
-                    "swarm {} ({}) board_seq={}",
+                    "swarm {} ({}) board_seq={}{shared_cache_suffix}",
                     roster.swarm_id, roster.title, last_seq
                 );
                 for member in roster.members.values() {
@@ -1293,6 +1605,8 @@ async fn run_swarm_command(client: &RpcClient, is_remote: bool, args: SwarmArgs)
             workspace,
             fork,
             model,
+            gemini_tools,
+            no_cached_content,
             shard,
             brief,
             brief_file,
@@ -1316,6 +1630,10 @@ async fn run_swarm_command(client: &RpcClient, is_remote: bool, args: SwarmArgs)
                 }
                 if let Some(m) = model {
                     obj.insert("model".to_owned(), Value::String(m));
+                }
+                gemini_tools.insert_enabled_into(obj, true);
+                if no_cached_content {
+                    obj.insert("cached_content".to_owned(), Value::Null);
                 }
                 if let Some(n) = shard {
                     obj.insert("shards".to_owned(), json!(n));
@@ -1347,29 +1665,74 @@ async fn run_swarm_command(client: &RpcClient, is_remote: bool, args: SwarmArgs)
         SwarmCommands::Model {
             name,
             model,
+            google_search,
+            no_google_search,
+            url_context,
+            no_url_context,
+            code_execution,
+            no_code_execution,
+            cached_content,
+            clear_cached_content,
             swarm,
             requester,
         } => {
             let swarm_id = resolve_swarm_id(swarm)?;
             let requester_name = resolve_requester(requester);
-            let val = client
-                .call(
-                    "swarm.model",
-                    json!({
-                        "swarm_id": swarm_id,
-                        "requester": requester_name,
-                        "member": name,
-                        "model": model,
-                    }),
-                )
-                .await?;
+            let gs = bool_toggle_pair(google_search, no_google_search);
+            let uc = bool_toggle_pair(url_context, no_url_context);
+            let ce = bool_toggle_pair(code_execution, no_code_execution);
+            if model.is_none()
+                && gs.is_none()
+                && uc.is_none()
+                && ce.is_none()
+                && cached_content.is_none()
+                && !clear_cached_content
+            {
+                return Err(CliError::Usage(
+                    "`epsilon swarm model` requires a model identifier or at least one tool/cache flag"
+                        .to_owned(),
+                ));
+            }
+            let mut params = json!({
+                "swarm_id": swarm_id,
+                "requester": requester_name,
+                "member": name,
+            });
+            if let Some(obj) = params.as_object_mut() {
+                if let Some(m) = model {
+                    obj.insert("model".to_owned(), Value::String(m));
+                }
+                if let Some(v) = gs {
+                    obj.insert("google_search".to_owned(), json!(v));
+                }
+                if let Some(v) = uc {
+                    obj.insert("url_context".to_owned(), json!(v));
+                }
+                if let Some(v) = ce {
+                    obj.insert("code_execution".to_owned(), json!(v));
+                }
+                if clear_cached_content {
+                    obj.insert("cached_content".to_owned(), Value::Null);
+                } else if let Some(c) = cached_content {
+                    obj.insert("cached_content".to_owned(), Value::String(c));
+                }
+            }
+            let val = client.call("swarm.model", params).await?;
             if json_out {
                 print_json(&val)?;
             } else if let Some(member) = val
                 .get("member")
                 .and_then(|v| serde_json::from_value::<SwarmMember>(v.clone()).ok())
             {
-                println!("updated {} model -> {}", member.name, member.model.model);
+                println!(
+                    "updated {} model -> {} (search={} url_context={} code_exec={} cache={})",
+                    member.name,
+                    member.model.model,
+                    member.model.google_search,
+                    member.model.url_context,
+                    member.model.code_execution,
+                    member.model.cached_content.as_deref().unwrap_or("-"),
+                );
             } else {
                 print_json(&val)?;
             }
@@ -1909,6 +2272,454 @@ fn parse_mcp_call_arguments(raw_arg: Option<&str>) -> CliResult<Value> {
 }
 
 // -----------------------------------------------------------------------------
+// Session tools command (`epsilon session tools`)
+// -----------------------------------------------------------------------------
+
+async fn run_session_command(client: &RpcClient, args: SessionArgs) -> CliResult<()> {
+    let json_out = args.json;
+    match args.command {
+        SessionCommands::Tools {
+            session,
+            google_search,
+            no_google_search,
+            url_context,
+            no_url_context,
+            code_execution,
+            no_code_execution,
+            cached_content,
+            clear_cached_content,
+        } => {
+            let session_id = resolve_session_id(session)?;
+            let gs = bool_toggle_pair(google_search, no_google_search);
+            let uc = bool_toggle_pair(url_context, no_url_context);
+            let ce = bool_toggle_pair(code_execution, no_code_execution);
+
+            let has_mutation = gs.is_some()
+                || uc.is_some()
+                || ce.is_some()
+                || cached_content.is_some()
+                || clear_cached_content;
+
+            if !has_mutation {
+                let opened = client
+                    .call("session.open", json!({ "session_id": session_id }))
+                    .await?;
+                if json_out {
+                    print_json(&json!({
+                        "session_id": session_id,
+                        "model": opened.get("session").and_then(|s| s.get("model")).cloned().unwrap_or(Value::Null),
+                    }))?;
+                } else if let Some(model) = opened
+                    .get("session")
+                    .and_then(|s| s.get("model"))
+                    .cloned()
+                    .and_then(|v| serde_json::from_value::<ModelConfig>(v).ok())
+                {
+                    println!(
+                        "session {} model={} search={} url_context={} code_exec={} cache={}",
+                        session_id,
+                        model.model,
+                        model.google_search,
+                        model.url_context,
+                        model.code_execution,
+                        model.cached_content.as_deref().unwrap_or("-"),
+                    );
+                } else {
+                    print_json(&opened)?;
+                }
+                return Ok(());
+            }
+
+            let mut params = json!({ "session_id": session_id });
+            if let Some(obj) = params.as_object_mut() {
+                if let Some(v) = gs {
+                    obj.insert("google_search".to_owned(), json!(v));
+                }
+                if let Some(v) = uc {
+                    obj.insert("url_context".to_owned(), json!(v));
+                }
+                if let Some(v) = ce {
+                    obj.insert("code_execution".to_owned(), json!(v));
+                }
+                if clear_cached_content {
+                    obj.insert("cached_content".to_owned(), Value::Null);
+                } else if let Some(c) = cached_content {
+                    obj.insert("cached_content".to_owned(), Value::String(c));
+                }
+            }
+
+            let val = client.call("session.set_tools", params).await?;
+            if json_out {
+                print_json(&val)?;
+            } else if let Some(model) = val
+                .get("model")
+                .cloned()
+                .and_then(|v| serde_json::from_value::<ModelConfig>(v).ok())
+            {
+                println!(
+                    "updated session {} model={} search={} url_context={} code_exec={} cache={}",
+                    session_id,
+                    model.model,
+                    model.google_search,
+                    model.url_context,
+                    model.code_execution,
+                    model.cached_content.as_deref().unwrap_or("-"),
+                );
+            } else {
+                print_json(&val)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+// -----------------------------------------------------------------------------
+// Gemini CachedContent commands (`epsilon cache`)
+// -----------------------------------------------------------------------------
+
+async fn run_cache_command(client: &RpcClient, args: CacheArgs) -> CliResult<()> {
+    let json_out = args.json;
+    match args.command {
+        CacheCommands::Create {
+            model,
+            ttl,
+            expire_time,
+            display_name,
+            system_file,
+            system,
+            files,
+            texts,
+        } => {
+            let system_instruction = read_optional_text_or_file(system, system_file.as_deref())?;
+            let mut contents: Vec<Value> = Vec::with_capacity(files.len() + texts.len());
+            for path in files {
+                let text = fs::read_to_string(&path)?;
+                contents.push(Value::String(text));
+            }
+            for text in texts {
+                contents.push(Value::String(text));
+            }
+
+            let mut params = json!({});
+            if let Some(obj) = params.as_object_mut() {
+                if let Some(m) = model {
+                    obj.insert("model".to_owned(), Value::String(m));
+                }
+                if let Some(t) = ttl {
+                    obj.insert("ttl".to_owned(), Value::String(t));
+                }
+                if let Some(exp) = expire_time {
+                    obj.insert("expire_time".to_owned(), Value::String(exp));
+                }
+                if let Some(name) = display_name {
+                    obj.insert("display_name".to_owned(), Value::String(name));
+                }
+                if let Some(sys) = system_instruction {
+                    obj.insert("system_instruction".to_owned(), Value::String(sys));
+                }
+                if !contents.is_empty() {
+                    obj.insert("contents".to_owned(), Value::Array(contents));
+                }
+            }
+
+            let val = client.call("gemini.cache.create", params).await?;
+            if json_out {
+                print_json(&val)?;
+            } else {
+                print_cached_content_summary("created cache", &val);
+            }
+        }
+        CacheCommands::Get { name } => {
+            let val = client
+                .call("gemini.cache.get", json!({ "name": name }))
+                .await?;
+            if json_out {
+                print_json(&val)?;
+            } else {
+                print_cached_content_summary("cache", &val);
+            }
+        }
+        CacheCommands::List {
+            page_size,
+            page_token,
+        } => {
+            let mut params = json!({});
+            if let Some(obj) = params.as_object_mut() {
+                if let Some(ps) = page_size {
+                    obj.insert("page_size".to_owned(), json!(ps));
+                }
+                if let Some(pt) = page_token {
+                    obj.insert("page_token".to_owned(), Value::String(pt));
+                }
+            }
+            let val = client.call("gemini.cache.list", params).await?;
+            if json_out {
+                print_json(&val)?;
+            } else {
+                let items = val
+                    .get("cachedContents")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                if items.is_empty() {
+                    println!("no cached contents");
+                } else {
+                    for item in &items {
+                        let name = item.get("name").and_then(Value::as_str).unwrap_or("-");
+                        let display = item
+                            .get("displayName")
+                            .and_then(Value::as_str)
+                            .unwrap_or("-");
+                        let model = item.get("model").and_then(Value::as_str).unwrap_or("-");
+                        let expire = item
+                            .get("expireTime")
+                            .and_then(Value::as_str)
+                            .unwrap_or("-");
+                        let tokens = item
+                            .get("usageMetadata")
+                            .and_then(|u| u.get("totalTokenCount"))
+                            .and_then(Value::as_u64)
+                            .map(|n| n.to_string())
+                            .unwrap_or_else(|| "-".to_owned());
+                        println!("{name}	{display}	model={model}	tokens={tokens}	expires={expire}");
+                    }
+                }
+            }
+        }
+        CacheCommands::Ttl { name, ttl } => {
+            let val = client
+                .call(
+                    "gemini.cache.update_ttl",
+                    json!({ "name": name, "ttl": ttl }),
+                )
+                .await?;
+            if json_out {
+                print_json(&val)?;
+            } else {
+                print_cached_content_summary("updated cache", &val);
+            }
+        }
+        CacheCommands::Delete { name } => {
+            let val = client
+                .call("gemini.cache.delete", json!({ "name": name }))
+                .await?;
+            if json_out {
+                print_json(&val)?;
+            } else {
+                println!("deleted cache {name}");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn print_cached_content_summary(prefix: &str, val: &Value) {
+    let name = val.get("name").and_then(Value::as_str).unwrap_or("-");
+    let model = val.get("model").and_then(Value::as_str).unwrap_or("-");
+    let display = val
+        .get("displayName")
+        .and_then(Value::as_str)
+        .unwrap_or("-");
+    let expire = val.get("expireTime").and_then(Value::as_str).unwrap_or("-");
+    let tokens = val
+        .get("usageMetadata")
+        .and_then(|u| u.get("totalTokenCount"))
+        .and_then(Value::as_u64)
+        .map(|n| n.to_string())
+        .unwrap_or_else(|| "-".to_owned());
+    println!("{prefix} {name} display={display} model={model} tokens={tokens} expires={expire}");
+}
+
+// -----------------------------------------------------------------------------
+// Gemini File API commands (`epsilon file`)
+// -----------------------------------------------------------------------------
+
+async fn run_file_command(client: &RpcClient, is_remote: bool, args: FileArgs) -> CliResult<()> {
+    let json_out = args.json;
+    match args.command {
+        FileCommands::Upload {
+            path,
+            mime_type,
+            display_name,
+        } => {
+            let resolved_path = if is_remote {
+                path.to_string_lossy().into_owned()
+            } else {
+                let candidate = if path.is_absolute() {
+                    path
+                } else {
+                    std::env::current_dir()?.join(path)
+                };
+                fs::canonicalize(&candidate)
+                    .unwrap_or(candidate)
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            let mut params = json!({ "path": resolved_path });
+            if let Some(obj) = params.as_object_mut() {
+                if let Some(mime) = mime_type {
+                    obj.insert("mime_type".to_owned(), Value::String(mime));
+                }
+                if let Some(name) = display_name {
+                    obj.insert("display_name".to_owned(), Value::String(name));
+                }
+            }
+            let val = client.call("gemini.file.upload", params).await?;
+            if json_out {
+                print_json(&val)?;
+            } else {
+                print_gemini_file_summary("uploaded file", &val);
+            }
+        }
+        FileCommands::Get { name } => {
+            let val = client
+                .call("gemini.file.get", json!({ "name": name }))
+                .await?;
+            if json_out {
+                print_json(&val)?;
+            } else {
+                print_gemini_file_summary("file", &val);
+            }
+        }
+        FileCommands::List {
+            page_size,
+            page_token,
+        } => {
+            let mut params = json!({});
+            if let Some(obj) = params.as_object_mut() {
+                if let Some(ps) = page_size {
+                    obj.insert("page_size".to_owned(), json!(ps));
+                }
+                if let Some(pt) = page_token {
+                    obj.insert("page_token".to_owned(), Value::String(pt));
+                }
+            }
+            let val = client.call("gemini.file.list", params).await?;
+            if json_out {
+                print_json(&val)?;
+            } else {
+                let files = val
+                    .get("files")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                if files.is_empty() {
+                    println!("no uploaded files");
+                } else {
+                    for file in &files {
+                        let name = file.get("name").and_then(Value::as_str).unwrap_or("-");
+                        let display = file
+                            .get("displayName")
+                            .and_then(Value::as_str)
+                            .unwrap_or("-");
+                        let mime = file.get("mimeType").and_then(Value::as_str).unwrap_or("-");
+                        let size = file
+                            .get("sizeBytes")
+                            .and_then(|v| {
+                                v.as_str()
+                                    .map(ToOwned::to_owned)
+                                    .or_else(|| v.as_u64().map(|n| n.to_string()))
+                            })
+                            .unwrap_or_else(|| "-".to_owned());
+                        let state = file.get("state").and_then(Value::as_str).unwrap_or("-");
+                        let uri = file.get("uri").and_then(Value::as_str).unwrap_or("-");
+                        println!("{name}	{display}	{mime}	bytes={size}	state={state}	uri={uri}");
+                    }
+                }
+            }
+        }
+        FileCommands::Delete { name } => {
+            let val = client
+                .call("gemini.file.delete", json!({ "name": name }))
+                .await?;
+            if json_out {
+                print_json(&val)?;
+            } else {
+                println!("deleted file {name}");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn print_gemini_file_summary(prefix: &str, val: &Value) {
+    let name = val.get("name").and_then(Value::as_str).unwrap_or("-");
+    let display = val
+        .get("displayName")
+        .and_then(Value::as_str)
+        .unwrap_or("-");
+    let mime = val.get("mimeType").and_then(Value::as_str).unwrap_or("-");
+    let state = val.get("state").and_then(Value::as_str).unwrap_or("-");
+    let uri = val.get("uri").and_then(Value::as_str).unwrap_or("-");
+    println!("{prefix} {name} display={display} mime={mime} state={state} uri={uri}");
+}
+
+// -----------------------------------------------------------------------------
+// Gemini Model Discovery command (`epsilon models`)
+// -----------------------------------------------------------------------------
+
+async fn run_models_command(client: &RpcClient, args: ModelsArgs) -> CliResult<()> {
+    let val = client.call("models.list", json!({})).await?;
+    if args.json {
+        print_json(&val)?;
+        return Ok(());
+    }
+
+    let models = val
+        .get("models")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if models.is_empty() {
+        println!("no models found");
+        return Ok(());
+    }
+
+    println!(
+        "{:<36} {:<30} {:>10} {:>10} {:<8}",
+        "MODEL", "DISPLAY NAME", "INPUT", "OUTPUT", "THINKING"
+    );
+    for model in &models {
+        let raw_name = model.get("name").and_then(Value::as_str).unwrap_or("-");
+        let short_id = raw_name.strip_prefix("models/").unwrap_or(raw_name);
+        let display = model
+            .get("displayName")
+            .and_then(Value::as_str)
+            .unwrap_or("-");
+        let input_limit = model
+            .get("inputTokenLimit")
+            .and_then(Value::as_u64)
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "-".to_owned());
+        let output_limit = model
+            .get("outputTokenLimit")
+            .and_then(Value::as_u64)
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "-".to_owned());
+        let thinking = match model.get("thinking").and_then(Value::as_bool) {
+            Some(true) => "yes",
+            Some(false) => "no",
+            None => "-",
+        };
+        println!(
+            "{:<36} {:<30} {:>10} {:>10} {:<8}",
+            short_id, display, input_limit, output_limit, thinking
+        );
+    }
+    Ok(())
+}
+
+fn bool_toggle_pair(enable: bool, disable: bool) -> Option<bool> {
+    if enable {
+        Some(true)
+    } else if disable {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+// -----------------------------------------------------------------------------
 // Deterministic atomic `epsilon patch`
 // -----------------------------------------------------------------------------
 
@@ -2196,6 +3007,7 @@ mod tests {
                 Some("/tmp/ws".to_owned()),
                 None,
                 None,
+                &GeminiToolFlags::default(),
             )
             .await
             .expect("hydrate_tui_state");
@@ -2219,6 +3031,96 @@ mod tests {
             configured.status_message.is_none(),
             "expected no startup warning when model_configured is true, got: {:?}",
             configured.status_message
+        );
+    }
+
+    #[test]
+    fn gemini_feature_cli_flags_and_subcommands_parse_cleanly() {
+        let prompt = Cli::try_parse_from([
+            "epsilon",
+            "prompt",
+            "--google-search",
+            "--url-context",
+            "--code-execution",
+            "--cached-content",
+            "cachedContents/c1",
+            "hello",
+        ])
+        .expect("parse prompt alias with tool flags");
+        match prompt.command {
+            Some(Commands::Run(args)) => {
+                assert_eq!(args.prompt, "hello");
+                assert!(args.gemini_tools.google_search);
+                assert!(args.gemini_tools.url_context);
+                assert!(args.gemini_tools.code_execution);
+                assert_eq!(
+                    args.gemini_tools.cached_content.as_deref(),
+                    Some("cachedContents/c1")
+                );
+            }
+            other => panic!("expected Run command, got {other:?}"),
+        }
+
+        let tui = Cli::try_parse_from([
+            "epsilon",
+            "tui",
+            "--google-search",
+            "--cached-content",
+            "cachedContents/c2",
+        ])
+        .expect("parse tui with tool flags");
+        match tui.command {
+            Some(Commands::Tui(args)) => {
+                assert!(args.gemini_tools.google_search);
+                assert_eq!(
+                    args.gemini_tools.cached_content.as_deref(),
+                    Some("cachedContents/c2")
+                );
+            }
+            other => panic!("expected Tui command, got {other:?}"),
+        }
+
+        assert!(Cli::try_parse_from(["epsilon", "models", "--json"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "epsilon",
+                "cache",
+                "create",
+                "--model",
+                "gemini-2.5-pro",
+                "--ttl",
+                "3600s",
+                "--display-name",
+                "repo",
+                "--file",
+                "README.md",
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "epsilon",
+                "file",
+                "upload",
+                "diagram.png",
+                "--mime-type",
+                "image/png",
+                "--display-name",
+                "diag",
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "epsilon",
+                "session",
+                "tools",
+                "--session",
+                "sess-1",
+                "--google-search",
+                "--no-code-execution",
+            ])
+            .is_ok()
         );
     }
 }

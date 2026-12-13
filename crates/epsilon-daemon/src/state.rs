@@ -16,7 +16,9 @@ use epsilon_core::{
     TurnRunSummary, WakeUpMode, WorkspaceBackend, WorkspaceFs, WorkspaceHandle,
     build_system_prompt, discover_context, join_posix_path, normalize_posix_path,
 };
-use epsilon_gemini::{GeminiAuth, GeminiClient};
+use epsilon_gemini::{
+    CreateCachedContentRequest, GeminiAuth, GeminiClient, WireContent, WirePart, WireTool,
+};
 use epsilon_mcp::{McpConfig, McpPool};
 use epsilon_proto::{
     DaemonEvent, EntryId, EntryKind, EventEnvelope, EventScope, McpServerInfo, MemberState,
@@ -28,6 +30,7 @@ use epsilon_workspace::CompositeWorkspaceBackend;
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::io::AsyncReadExt;
 use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tracing::warn;
@@ -40,6 +43,9 @@ pub const DEFAULT_MODEL_NAME: &str = "gemini-4-neon";
 
 /// Proposed default scheduler evaluation tick interval in milliseconds.
 pub const DEFAULT_SCHEDULER_TICK_MS: u64 = 250;
+
+/// Proposed maximum local file size accepted by `gemini.file.upload` (50 MiB, bounded read `[D29]`).
+pub const MAX_GEMINI_FILE_UPLOAD_BYTES: usize = 50 * 1024 * 1024;
 
 /// Domain JSON-RPC error codes (`-32000..-32099`, `PR-08`, `PR-09`).
 pub mod error_codes {
@@ -86,7 +92,9 @@ pub struct DaemonConfig {
     pub default_model: ModelConfig,
     pub event_ring_capacity: usize,
     pub scheduler_tick_ms: u64,
+    pub max_file_upload_bytes: usize,
     pub model: Option<Arc<dyn ModelClient>>,
+    pub gemini_client: Option<Arc<GeminiClient>>,
     pub workspace: Option<Arc<dyn WorkspaceBackend>>,
     pub mcp: Option<Arc<dyn McpClient>>,
     pub process: Option<Arc<dyn ProcessRunner>>,
@@ -110,6 +118,7 @@ impl fmt::Debug for DaemonConfig {
             .field("default_model", &self.default_model)
             .field("event_ring_capacity", &self.event_ring_capacity)
             .field("scheduler_tick_ms", &self.scheduler_tick_ms)
+            .field("max_file_upload_bytes", &self.max_file_upload_bytes)
             .finish_non_exhaustive()
     }
 }
@@ -146,7 +155,9 @@ impl DaemonConfig {
             default_model: ModelConfig::new(DEFAULT_MODEL_NAME),
             event_ring_capacity: DEFAULT_EVENT_RING_CAPACITY,
             scheduler_tick_ms: DEFAULT_SCHEDULER_TICK_MS,
+            max_file_upload_bytes: MAX_GEMINI_FILE_UPLOAD_BYTES,
             model: None,
+            gemini_client: None,
             workspace: None,
             mcp: None,
             process: None,
@@ -189,6 +200,16 @@ impl DaemonConfig {
 
     pub fn with_model(mut self, model: Arc<dyn ModelClient>) -> Self {
         self.model = Some(model);
+        self
+    }
+
+    pub fn with_gemini_client(mut self, client: Arc<GeminiClient>) -> Self {
+        self.gemini_client = Some(client);
+        self
+    }
+
+    pub fn with_max_file_upload_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_file_upload_bytes = max_bytes;
         self
     }
 
@@ -252,6 +273,11 @@ impl DaemonConfig {
         if self.scheduler_tick_ms == 0 {
             return Err(CoreError::InvalidState(
                 "daemon scheduler_tick_ms must be >= 1".to_owned(),
+            ));
+        }
+        if self.max_file_upload_bytes == 0 {
+            return Err(CoreError::InvalidState(
+                "daemon max_file_upload_bytes must be >= 1".to_owned(),
             ));
         }
         Ok(())
@@ -407,6 +433,7 @@ pub struct DaemonState {
     process: Arc<dyn ProcessRunner>,
     os_process: Option<Arc<OsProcessRunner>>,
     model: Arc<dyn ModelClient>,
+    gemini_client: Option<Arc<GeminiClient>>,
     model_auth_error: Option<String>,
     workspace: Arc<dyn WorkspaceBackend>,
     injected_mcp: Option<Arc<dyn McpClient>>,
@@ -460,24 +487,35 @@ impl DaemonState {
             (dyn_runner, Some(runner), Some(rx))
         };
 
-        let (model, model_auth_error): (Arc<dyn ModelClient>, Option<String>) =
-            if let Some(m) = config.model.clone() {
-                (m, None)
-            } else {
-                match GeminiAuth::from_env().and_then(GeminiClient::new) {
-                    Ok(client) => (Arc::new(client), None),
-                    Err(err) => {
-                        let reason = err.to_string();
-                        warn!("Gemini model client is not configured: {reason}");
-                        (
-                            Arc::new(UnconfiguredModelClient {
-                                reason: reason.clone(),
-                            }),
-                            Some(reason),
-                        )
-                    }
+        let (model, gemini_client, model_auth_error): (
+            Arc<dyn ModelClient>,
+            Option<Arc<GeminiClient>>,
+            Option<String>,
+        ) = match (config.model.clone(), config.gemini_client.clone()) {
+            (Some(m), g) => (m, g, None),
+            (None, Some(g)) => {
+                let m: Arc<dyn ModelClient> = Arc::clone(&g) as Arc<dyn ModelClient>;
+                (m, Some(g), None)
+            }
+            (None, None) => match GeminiAuth::from_env().and_then(GeminiClient::new) {
+                Ok(client) => {
+                    let arc = Arc::new(client);
+                    let m: Arc<dyn ModelClient> = Arc::clone(&arc) as Arc<dyn ModelClient>;
+                    (m, Some(arc), None)
                 }
-            };
+                Err(err) => {
+                    let reason = err.to_string();
+                    warn!("Gemini model client is not configured: {reason}");
+                    (
+                        Arc::new(UnconfiguredModelClient {
+                            reason: reason.clone(),
+                        }),
+                        None,
+                        Some(reason),
+                    )
+                }
+            },
+        };
 
         let workspace: Arc<dyn WorkspaceBackend> = config
             .workspace
@@ -515,6 +553,7 @@ impl DaemonState {
             process,
             os_process,
             model,
+            gemini_client,
             model_auth_error,
             workspace,
             injected_mcp,
@@ -976,6 +1015,17 @@ impl DaemonState {
             "session.switch_branch" => self.rpc_session_switch_branch(req.params).await,
             "session.compact" => self.rpc_session_compact(req.params).await,
             "session.set_model" => self.rpc_session_set_model(req.params).await,
+            "session.set_tools" => self.rpc_session_set_tools(req.params).await,
+            "models.list" => self.rpc_models_list(req.params).await,
+            "gemini.cache.create" => self.rpc_gemini_cache_create(req.params).await,
+            "gemini.cache.get" => self.rpc_gemini_cache_get(req.params).await,
+            "gemini.cache.list" => self.rpc_gemini_cache_list(req.params).await,
+            "gemini.cache.update_ttl" => self.rpc_gemini_cache_update_ttl(req.params).await,
+            "gemini.cache.delete" => self.rpc_gemini_cache_delete(req.params).await,
+            "gemini.file.upload" => self.rpc_gemini_file_upload(req.params).await,
+            "gemini.file.get" => self.rpc_gemini_file_get(req.params).await,
+            "gemini.file.list" => self.rpc_gemini_file_list(req.params).await,
+            "gemini.file.delete" => self.rpc_gemini_file_delete(req.params).await,
             "task.list" => self.rpc_task_list(req.params).await,
             "task.status" => self.rpc_task_status(req.params).await,
             "task.input" => self.rpc_task_input(req.params).await,
@@ -1096,10 +1146,18 @@ impl DaemonState {
             ));
         }
 
-        let model = params
+        let mut model = params
             .model
             .map(ModelInput::into_config)
             .unwrap_or_else(|| self.config.default_model.clone());
+        apply_model_tool_overrides(
+            &mut model,
+            params.google_search,
+            params.url_context,
+            params.code_execution,
+            params.cached_content.map(Some),
+        )?;
+        validate_model_config_rpc(&model)?;
         let agent_name = params.agent_name.unwrap_or_else(|| "solo".to_owned());
 
         let system_instruction = self
@@ -1413,11 +1471,15 @@ impl DaemonState {
     async fn rpc_session_set_model(self: &Arc<Self>, params: Value) -> Result<Value, RpcError> {
         let params: SessionSetModelParams = parse_params(params)?;
         validate_id_slug("session_id", params.session_id.as_str())?;
-        let model = params.model.into_config();
-        if model.model.trim().is_empty() {
+        if params.model.is_none()
+            && params.google_search.is_none()
+            && params.url_context.is_none()
+            && params.code_execution.is_none()
+            && params.cached_content.is_none()
+        {
             return Err(RpcError::new(
                 RpcError::INVALID_PARAMS,
-                "model name must not be empty",
+                "session.set_model requires 'model' or at least one server-side tool / cached_content field",
             ));
         }
 
@@ -1427,6 +1489,61 @@ impl DaemonState {
             .map_err(map_core_err)?;
 
         let mut agent = record.agent.lock().await;
+        let model = resolve_updated_model_config(
+            agent.model_config(),
+            params.model,
+            params.google_search,
+            params.url_context,
+            params.code_execution,
+            params.cached_content,
+        )?;
+        let entry = agent.set_model(model.clone()).await.map_err(map_core_err)?;
+        self.flush_session_events(&record).await;
+        drop(agent);
+
+        {
+            let mut snap = record
+                .snapshot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            snap.summary.model = model.clone();
+        }
+
+        Ok(json!({
+            "session_id": params.session_id,
+            "model": model,
+            "entry": entry,
+        }))
+    }
+
+    async fn rpc_session_set_tools(self: &Arc<Self>, params: Value) -> Result<Value, RpcError> {
+        let params: SessionSetToolsParams = parse_params(params)?;
+        validate_id_slug("session_id", params.session_id.as_str())?;
+        if params.google_search.is_none()
+            && params.url_context.is_none()
+            && params.code_execution.is_none()
+            && params.cached_content.is_none()
+        {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                "session.set_tools requires at least one of google_search, url_context, code_execution, or cached_content",
+            ));
+        }
+
+        let record = self
+            .ensure_session_loaded(&params.session_id)
+            .await
+            .map_err(map_core_err)?;
+
+        let mut agent = record.agent.lock().await;
+        let model = resolve_updated_model_config(
+            agent.model_config(),
+            None,
+            params.google_search,
+            params.url_context,
+            params.code_execution,
+            params.cached_content,
+        )?;
         let entry = agent.set_model(model.clone()).await.map_err(map_core_err)?;
         self.flush_session_events(&record).await;
         drop(agent);
@@ -1611,12 +1728,21 @@ impl DaemonState {
             self.config.swarms_dir.to_string_lossy().as_ref(),
             swarm_id.as_str(),
         );
-        let coordinator_model = params
+        let shared_cached_content = normalize_rpc_cached_content(params.shared_cached_content)?;
+        let mut coordinator_model = params
             .coordinator_model
             .map(ModelInput::into_config)
             .unwrap_or_else(|| self.config.default_model.clone());
+        apply_model_tool_overrides(
+            &mut coordinator_model,
+            params.google_search,
+            params.url_context,
+            params.code_execution,
+            None,
+        )?;
+        validate_model_config_rpc(&coordinator_model)?;
 
-        let mut manager = SwarmManager::create(
+        let mut manager = SwarmManager::create_with_shared_cache(
             self.swarm_deps(),
             CreateSwarmConfig {
                 swarm_id: Some(swarm_id.clone()),
@@ -1626,6 +1752,7 @@ impl DaemonState {
                 coordinator_model,
                 stall_timeout_ms: params.stall_timeout_ms,
             },
+            shared_cached_content.clone(),
         )
         .await
         .map_err(map_core_err)?;
@@ -1667,7 +1794,10 @@ impl DaemonState {
         }
 
         self.flush_swarm_events(&swarm_id).await;
-        Ok(json!({ "roster": roster }))
+        Ok(json!({
+            "roster": roster,
+            "shared_cached_content": shared_cached_content,
+        }))
     }
 
     async fn rpc_swarm_list(&self, params: Value) -> Result<Value, RpcError> {
@@ -1689,6 +1819,7 @@ impl DaemonState {
         Ok(json!({
             "roster": swarm.roster(),
             "last_board_seq": swarm.last_board_seq(),
+            "shared_cached_content": swarm.shared_cached_content(),
         }))
     }
 
@@ -1703,18 +1834,61 @@ impl DaemonState {
         let brief = params.brief.unwrap_or_default();
         let start = params.start.unwrap_or(true);
 
+        let cached_content_override = match params.cached_content {
+            None => None,
+            Some(None) => Some(None),
+            Some(Some(raw)) => Some(normalize_rpc_cached_content(Some(raw))?),
+        };
+
         let (spawned, session_paths, wakeup_guards) = {
             let mut swarm = swarm_arc.lock().await;
+            let has_tool_override = params.google_search.is_some()
+                || params.url_context.is_some()
+                || params.code_execution.is_some();
+            let resolved_model = match params.model {
+                Some(model_input) => {
+                    let mut cfg = model_input.into_config();
+                    apply_model_tool_overrides(
+                        &mut cfg,
+                        params.google_search,
+                        params.url_context,
+                        params.code_execution,
+                        None,
+                    )?;
+                    validate_model_config_rpc(&cfg)?;
+                    Some(cfg)
+                }
+                None if has_tool_override => {
+                    if let Some(req_member) = swarm.member(&requester) {
+                        let mut cfg = req_member.model.clone();
+                        apply_model_tool_overrides(
+                            &mut cfg,
+                            params.google_search,
+                            params.url_context,
+                            params.code_execution,
+                            None,
+                        )?;
+                        validate_model_config_rpc(&cfg)?;
+                        Some(cfg)
+                    } else {
+                        None
+                    }
+                }
+                None => None,
+            };
             let members = swarm
-                .add_worker(AddWorkerRequest {
-                    requester,
-                    name: params.name,
-                    workspace_mode: params.workspace_mode.unwrap_or(WorkspaceMode::Inherit),
-                    fork_from_member: params.fork_from_member,
-                    model: params.model.map(ModelInput::into_config),
-                    shards: params.shards,
-                    brief: brief.clone(),
-                })
+                .add_worker_with_cache_override(
+                    AddWorkerRequest {
+                        requester,
+                        name: params.name,
+                        workspace_mode: params.workspace_mode.unwrap_or(WorkspaceMode::Inherit),
+                        fork_from_member: params.fork_from_member,
+                        model: resolved_model,
+                        shards: params.shards,
+                        brief: brief.clone(),
+                    },
+                    cached_content_override,
+                )
                 .await
                 .map_err(map_core_err)?;
             let mut guards = Vec::new();
@@ -1753,11 +1927,15 @@ impl DaemonState {
     async fn rpc_swarm_model(self: &Arc<Self>, params: Value) -> Result<Value, RpcError> {
         let params: SwarmModelParams = parse_params(params)?;
         validate_id_slug("swarm_id", params.swarm_id.as_str())?;
-        let model = params.model.into_config();
-        if model.model.trim().is_empty() {
+        if params.model.is_none()
+            && params.google_search.is_none()
+            && params.url_context.is_none()
+            && params.code_execution.is_none()
+            && params.cached_content.is_none()
+        {
             return Err(RpcError::new(
                 RpcError::INVALID_PARAMS,
-                "model name must not be empty",
+                "swarm.model requires 'model' or at least one server-side tool / cached_content field",
             ));
         }
 
@@ -1766,11 +1944,22 @@ impl DaemonState {
             .requester
             .unwrap_or_else(|| epsilon_core::COORDINATOR_NAME.to_owned());
 
+        let SwarmModelParams {
+            swarm_id,
+            member,
+            model: model_input,
+            google_search,
+            url_context,
+            code_execution,
+            cached_content,
+            ..
+        } = params;
+
         // Resolve target member's session_id so we can serialize cleanly with any loaded AgentLoop
         // and write exactly ONE canonical `ModelChange` entry to JSONL without sibling forks.
         let target_session_id = {
             let swarm = swarm_arc.lock().await;
-            swarm.member(&params.member).map(|m| m.session_id.clone())
+            swarm.member(&member).map(|m| m.session_id.clone())
         };
 
         let existing_record = match target_session_id {
@@ -1786,28 +1975,39 @@ impl DaemonState {
                     } else {
                         let updated = {
                             let mut swarm = swarm_arc.lock().await;
+                            let current = swarm
+                                .member(&member)
+                                .ok_or_else(|| {
+                                    map_core_err(CoreError::NotFound(format!(
+                                        "swarm member '{member}'"
+                                    )))
+                                })?
+                                .model
+                                .clone();
+                            let next = resolve_updated_model_config(
+                                &current,
+                                model_input,
+                                google_search,
+                                url_context,
+                                code_execution,
+                                cached_content,
+                            )?;
                             swarm
-                                .set_member_model(&requester, &params.member, model.clone())
+                                .set_member_model(&requester, &member, next)
                                 .await
                                 .map_err(map_core_err)?
                         };
                         drop(_load_guard);
-                        self.flush_swarm_events(&params.swarm_id).await;
+                        self.flush_swarm_events(&swarm_id).await;
                         return Ok(json!({ "member": updated }));
                     }
                 }
             }
             None => {
-                // Unknown member: let `set_member_model` fail closed with canonical NotFound error.
-                let updated = {
-                    let mut swarm = swarm_arc.lock().await;
-                    swarm
-                        .set_member_model(&requester, &params.member, model.clone())
-                        .await
-                        .map_err(map_core_err)?
-                };
-                self.flush_swarm_events(&params.swarm_id).await;
-                return Ok(json!({ "member": updated }));
+                // Unknown member: fail closed with canonical NotFound error.
+                return Err(map_core_err(CoreError::NotFound(format!(
+                    "swarm member '{member}'"
+                ))));
             }
         };
 
@@ -1817,8 +2017,23 @@ impl DaemonState {
         let mut agent = record.agent.lock().await;
         let updated = {
             let mut swarm = swarm_arc.lock().await;
+            let current = swarm
+                .member(&member)
+                .ok_or_else(|| {
+                    map_core_err(CoreError::NotFound(format!("swarm member '{member}'")))
+                })?
+                .model
+                .clone();
+            let next = resolve_updated_model_config(
+                &current,
+                model_input,
+                google_search,
+                url_context,
+                code_execution,
+                cached_content,
+            )?;
             swarm
-                .set_member_model(&requester, &params.member, model)
+                .set_member_model(&requester, &member, next)
                 .await
                 .map_err(map_core_err)?
         };
@@ -1862,7 +2077,7 @@ impl DaemonState {
         }
         drop(agent);
 
-        self.flush_swarm_events(&params.swarm_id).await;
+        self.flush_swarm_events(&swarm_id).await;
         Ok(json!({ "member": updated }))
     }
 
@@ -2248,6 +2463,201 @@ impl DaemonState {
             .await
             .map_err(map_core_err)?;
         Ok(json!({ "server": server }))
+    }
+
+    // -------------------------------------------------------------------------
+    // Native Gemini REST API RPCs (`models.list`, `gemini.cache.*`, `gemini.file.*`, `[D29]`)
+    // -------------------------------------------------------------------------
+
+    fn require_gemini_client(&self) -> Result<&Arc<GeminiClient>, RpcError> {
+        self.gemini_client.as_ref().ok_or_else(|| {
+            let detail = self
+                .model_auth_error
+                .as_deref()
+                .unwrap_or("no native Gemini client is configured on this daemon");
+            RpcError::new(
+                error_codes::MODEL_ERROR,
+                format!("Gemini REST API unavailable: {detail}"),
+            )
+        })
+    }
+
+    async fn rpc_models_list(&self, params: Value) -> Result<Value, RpcError> {
+        let _: EmptyParams = parse_optional_params(params)?;
+        let client = self.require_gemini_client()?;
+        let models = client.list_all_models().await.map_err(map_core_err)?;
+        Ok(json!({ "models": models }))
+    }
+
+    async fn rpc_gemini_cache_create(&self, params: Value) -> Result<Value, RpcError> {
+        let params: GeminiCacheCreateParams = parse_params(params)?;
+        let client = self.require_gemini_client()?;
+
+        let raw_model = params
+            .model
+            .unwrap_or_else(|| self.config.default_model.model.clone());
+        let trimmed_model = raw_model.trim();
+        if trimmed_model.is_empty() {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                "model name must not be empty",
+            ));
+        }
+        let normalized_model = if trimmed_model.contains('/') {
+            trimmed_model.to_owned()
+        } else {
+            match client.auth() {
+                GeminiAuth::ApiKey { .. } => format!("models/{trimmed_model}"),
+                GeminiAuth::VertexAi {
+                    project, location, ..
+                } => format!(
+                    "projects/{project}/locations/{location}/publishers/google/models/{trimmed_model}"
+                ),
+            }
+        };
+
+        let system_instruction = params
+            .system_instruction
+            .map(|item| item.into_wire_content(None));
+        let contents = params
+            .contents
+            .into_iter()
+            .map(|item| item.into_wire_content(Some("user")))
+            .collect();
+
+        let req = CreateCachedContentRequest {
+            model: normalized_model,
+            display_name: params
+                .display_name
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty()),
+            system_instruction,
+            contents,
+            tools: params.tools,
+            ttl: params.ttl,
+            expire_time: params.expire_time,
+        };
+        let created = client
+            .create_cached_content(&req)
+            .await
+            .map_err(map_core_err)?;
+        serde_json::to_value(created).map_err(map_serde_err)
+    }
+
+    async fn rpc_gemini_cache_get(&self, params: Value) -> Result<Value, RpcError> {
+        let params: GeminiResourceNameParams = parse_params(params)?;
+        let name = validate_non_empty_param("name", &params.name)?;
+        let client = self.require_gemini_client()?;
+        let cached = client
+            .get_cached_content(name)
+            .await
+            .map_err(map_core_err)?;
+        serde_json::to_value(cached).map_err(map_serde_err)
+    }
+
+    async fn rpc_gemini_cache_list(&self, params: Value) -> Result<Value, RpcError> {
+        let params: GeminiListParams = parse_optional_params(params)?;
+        let client = self.require_gemini_client()?;
+        let listed = client
+            .list_cached_contents(params.page_size, params.page_token.as_deref())
+            .await
+            .map_err(map_core_err)?;
+        serde_json::to_value(listed).map_err(map_serde_err)
+    }
+
+    async fn rpc_gemini_cache_update_ttl(&self, params: Value) -> Result<Value, RpcError> {
+        let params: GeminiCacheUpdateTtlParams = parse_params(params)?;
+        let name = validate_non_empty_param("name", &params.name)?;
+        let ttl = validate_non_empty_param("ttl", &params.ttl)?;
+        let client = self.require_gemini_client()?;
+        let updated = client
+            .update_cached_content_ttl(name, ttl)
+            .await
+            .map_err(map_core_err)?;
+        serde_json::to_value(updated).map_err(map_serde_err)
+    }
+
+    async fn rpc_gemini_cache_delete(&self, params: Value) -> Result<Value, RpcError> {
+        let params: GeminiResourceNameParams = parse_params(params)?;
+        let name = validate_non_empty_param("name", &params.name)?;
+        let client = self.require_gemini_client()?;
+        client
+            .delete_cached_content(name)
+            .await
+            .map_err(map_core_err)?;
+        Ok(json!({
+            "name": name,
+            "deleted": true,
+        }))
+    }
+
+    async fn rpc_gemini_file_upload(&self, params: Value) -> Result<Value, RpcError> {
+        let params: GeminiFileUploadParams = parse_params(params)?;
+        let client = self.require_gemini_client()?;
+        let path_str = validate_non_empty_param("path", &params.path)?;
+        let path = Path::new(path_str);
+
+        let bytes = read_bounded_upload_file(path, self.config.max_file_upload_bytes).await?;
+
+        let mime_type = match params.mime_type {
+            Some(explicit) => validate_non_empty_param("mime_type", &explicit)?.to_owned(),
+            None => detect_upload_mime_type(path, &bytes)
+                .ok_or_else(|| {
+                    RpcError::new(
+                        RpcError::INVALID_PARAMS,
+                        format!(
+                            "could not auto-detect MIME type for '{}'; specify explicit 'mime_type'",
+                            path.display()
+                        ),
+                    )
+                })?
+                .to_owned(),
+        };
+
+        let display_name = params
+            .display_name
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(ToOwned::to_owned)
+            });
+
+        let uploaded = client
+            .upload_file(&mime_type, display_name.as_deref(), bytes)
+            .await
+            .map_err(map_core_err)?;
+        serde_json::to_value(uploaded).map_err(map_serde_err)
+    }
+
+    async fn rpc_gemini_file_get(&self, params: Value) -> Result<Value, RpcError> {
+        let params: GeminiResourceNameParams = parse_params(params)?;
+        let name = validate_non_empty_param("name", &params.name)?;
+        let client = self.require_gemini_client()?;
+        let file = client.get_file(name).await.map_err(map_core_err)?;
+        serde_json::to_value(file).map_err(map_serde_err)
+    }
+
+    async fn rpc_gemini_file_list(&self, params: Value) -> Result<Value, RpcError> {
+        let params: GeminiListParams = parse_optional_params(params)?;
+        let client = self.require_gemini_client()?;
+        let listed = client
+            .list_files(params.page_size, params.page_token.as_deref())
+            .await
+            .map_err(map_core_err)?;
+        serde_json::to_value(listed).map_err(map_serde_err)
+    }
+
+    async fn rpc_gemini_file_delete(&self, params: Value) -> Result<Value, RpcError> {
+        let params: GeminiResourceNameParams = parse_params(params)?;
+        let name = validate_non_empty_param("name", &params.name)?;
+        let client = self.require_gemini_client()?;
+        client.delete_file(name).await.map_err(map_core_err)?;
+        Ok(json!({
+            "name": name,
+            "deleted": true,
+        }))
     }
 
     // -------------------------------------------------------------------------
@@ -3464,6 +3874,14 @@ struct SessionCreateParams {
     #[serde(default)]
     model: Option<ModelInput>,
     #[serde(default)]
+    google_search: Option<bool>,
+    #[serde(default)]
+    url_context: Option<bool>,
+    #[serde(default)]
+    code_execution: Option<bool>,
+    #[serde(default)]
+    cached_content: Option<String>,
+    #[serde(default)]
     agent_name: Option<String>,
     #[serde(default)]
     swarm_id: Option<SwarmId>,
@@ -3531,7 +3949,30 @@ struct SessionCompactParams {
 #[serde(deny_unknown_fields)]
 struct SessionSetModelParams {
     session_id: SessionId,
-    model: ModelInput,
+    #[serde(default)]
+    model: Option<ModelInput>,
+    #[serde(default)]
+    google_search: Option<bool>,
+    #[serde(default)]
+    url_context: Option<bool>,
+    #[serde(default)]
+    code_execution: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    cached_content: Option<Option<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SessionSetToolsParams {
+    session_id: SessionId,
+    #[serde(default)]
+    google_search: Option<bool>,
+    #[serde(default)]
+    url_context: Option<bool>,
+    #[serde(default)]
+    code_execution: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    cached_content: Option<Option<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3578,6 +4019,14 @@ struct SwarmCreateParams {
     swarm_id: Option<SwarmId>,
     #[serde(default)]
     coordinator_model: Option<ModelInput>,
+    #[serde(default, alias = "cached_content")]
+    shared_cached_content: Option<String>,
+    #[serde(default)]
+    google_search: Option<bool>,
+    #[serde(default)]
+    url_context: Option<bool>,
+    #[serde(default)]
+    code_execution: Option<bool>,
     #[serde(default)]
     stall_timeout_ms: Option<u64>,
 }
@@ -3602,6 +4051,14 @@ struct SwarmAddParams {
     #[serde(default)]
     model: Option<ModelInput>,
     #[serde(default)]
+    google_search: Option<bool>,
+    #[serde(default)]
+    url_context: Option<bool>,
+    #[serde(default)]
+    code_execution: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    cached_content: Option<Option<String>>,
+    #[serde(default)]
     shards: Option<u32>,
     #[serde(default)]
     brief: Option<String>,
@@ -3616,7 +4073,16 @@ struct SwarmModelParams {
     #[serde(default)]
     requester: Option<String>,
     member: String,
-    model: ModelInput,
+    #[serde(default)]
+    model: Option<ModelInput>,
+    #[serde(default)]
+    google_search: Option<bool>,
+    #[serde(default)]
+    url_context: Option<bool>,
+    #[serde(default)]
+    code_execution: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    cached_content: Option<Option<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3684,4 +4150,304 @@ struct McpRestartParams {
     server: String,
     #[serde(default)]
     workspace_path: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum CacheTextOrContent {
+    Text(String),
+    Content(WireContent),
+}
+
+impl CacheTextOrContent {
+    fn into_wire_content(self, default_role: Option<&str>) -> WireContent {
+        match self {
+            Self::Text(text) => WireContent {
+                role: default_role.map(ToOwned::to_owned),
+                parts: vec![WirePart::text(text)],
+            },
+            Self::Content(content) => content,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GeminiCacheCreateParams {
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    system_instruction: Option<CacheTextOrContent>,
+    #[serde(default)]
+    contents: Vec<CacheTextOrContent>,
+    #[serde(default)]
+    tools: Vec<WireTool>,
+    #[serde(default)]
+    ttl: Option<String>,
+    #[serde(default)]
+    expire_time: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GeminiResourceNameParams {
+    name: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GeminiListParams {
+    #[serde(default)]
+    page_size: Option<u32>,
+    #[serde(default)]
+    page_token: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GeminiCacheUpdateTtlParams {
+    name: String,
+    ttl: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GeminiFileUploadParams {
+    path: String,
+    #[serde(default)]
+    mime_type: Option<String>,
+    #[serde(default)]
+    display_name: Option<String>,
+}
+
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::<T>::deserialize(deserializer)?))
+}
+
+fn validate_non_empty_param<'a>(field: &str, value: &'a str) -> Result<&'a str, RpcError> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(RpcError::new(
+            RpcError::INVALID_PARAMS,
+            format!("{field} must not be empty"),
+        ));
+    }
+    Ok(trimmed)
+}
+
+fn normalize_rpc_cached_content(raw: Option<String>) -> Result<Option<String>, RpcError> {
+    match raw {
+        None => Ok(None),
+        Some(value) => {
+            let trimmed = validate_non_empty_param("cached_content", &value)?;
+            Ok(Some(trimmed.to_owned()))
+        }
+    }
+}
+
+fn validate_model_config_rpc(model: &ModelConfig) -> Result<(), RpcError> {
+    if model.model.trim().is_empty() {
+        return Err(RpcError::new(
+            RpcError::INVALID_PARAMS,
+            "model name must not be empty",
+        ));
+    }
+    if let Some(ref cached) = model.cached_content {
+        validate_non_empty_param("cached_content", cached)?;
+    }
+    Ok(())
+}
+
+fn apply_model_tool_overrides(
+    model: &mut ModelConfig,
+    google_search: Option<bool>,
+    url_context: Option<bool>,
+    code_execution: Option<bool>,
+    cached_content: Option<Option<String>>,
+) -> Result<(), RpcError> {
+    if let Some(enabled) = google_search {
+        model.google_search = enabled;
+    }
+    if let Some(enabled) = url_context {
+        model.url_context = enabled;
+    }
+    if let Some(enabled) = code_execution {
+        model.code_execution = enabled;
+    }
+    if let Some(cache_opt) = cached_content {
+        model.cached_content = normalize_rpc_cached_content(cache_opt)?;
+    } else {
+        model.cached_content = normalize_rpc_cached_content(model.cached_content.take())?;
+    }
+    Ok(())
+}
+
+fn resolve_updated_model_config(
+    current: &ModelConfig,
+    model_input: Option<ModelInput>,
+    google_search: Option<bool>,
+    url_context: Option<bool>,
+    code_execution: Option<bool>,
+    cached_content: Option<Option<String>>,
+) -> Result<ModelConfig, RpcError> {
+    let mut next = match model_input {
+        Some(ModelInput::Config(cfg)) => cfg,
+        Some(ModelInput::Name(name)) => {
+            let mut updated = current.clone();
+            updated.model = name;
+            updated
+        }
+        None => current.clone(),
+    };
+    apply_model_tool_overrides(
+        &mut next,
+        google_search,
+        url_context,
+        code_execution,
+        cached_content,
+    )?;
+    validate_model_config_rpc(&next)?;
+    Ok(next)
+}
+
+async fn read_bounded_upload_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, RpcError> {
+    let file = tokio::fs::File::open(path).await.map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            RpcError::new(
+                error_codes::NOT_FOUND,
+                format!("upload file '{}' not found", path.display()),
+            )
+        } else {
+            RpcError::new(
+                error_codes::IO_ERROR,
+                format!("failed to open upload file '{}': {err}", path.display()),
+            )
+        }
+    })?;
+
+    let metadata = file.metadata().await.map_err(|err| {
+        RpcError::new(
+            error_codes::IO_ERROR,
+            format!("failed to stat upload file '{}': {err}", path.display()),
+        )
+    })?;
+    if !metadata.is_file() {
+        return Err(RpcError::new(
+            RpcError::INVALID_PARAMS,
+            format!("upload path '{}' must be a regular file", path.display()),
+        ));
+    }
+    if metadata.len() > max_bytes as u64 {
+        return Err(RpcError::new(
+            RpcError::INVALID_PARAMS,
+            format!(
+                "upload file '{}' ({} bytes) exceeds maximum allowed size ({max_bytes} bytes)",
+                path.display(),
+                metadata.len()
+            ),
+        ));
+    }
+
+    let limit = (max_bytes as u64).saturating_add(1);
+    let mut buf = Vec::with_capacity((metadata.len() as usize).min(max_bytes));
+    file.take(limit)
+        .read_to_end(&mut buf)
+        .await
+        .map_err(|err| {
+            RpcError::new(
+                error_codes::IO_ERROR,
+                format!("failed to read upload file '{}': {err}", path.display()),
+            )
+        })?;
+    if buf.len() > max_bytes {
+        return Err(RpcError::new(
+            RpcError::INVALID_PARAMS,
+            format!(
+                "upload file '{}' exceeded maximum allowed size ({max_bytes} bytes) while reading",
+                path.display()
+            ),
+        ));
+    }
+    Ok(buf)
+}
+
+fn detect_upload_mime_type(path: &Path, bytes: &[u8]) -> Option<&'static str> {
+    // 1. Magic-byte detection for binary multimodal formats.
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some("image/png");
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some("image/jpeg");
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some("image/gif");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+        return Some("audio/wav");
+    }
+    if bytes.starts_with(b"%PDF-") {
+        return Some("application/pdf");
+    }
+    if bytes.starts_with(b"OggS") {
+        return Some("audio/ogg");
+    }
+    if bytes.starts_with(b"fLaC") {
+        return Some("audio/flac");
+    }
+    if bytes.starts_with(b"ID3")
+        || (bytes.len() >= 2 && bytes[0] == 0xFF && matches!(bytes[1], 0xFB | 0xF3 | 0xF2))
+    {
+        return Some("audio/mpeg");
+    }
+    if bytes.len() >= 8 && &bytes[4..8] == b"ftyp" {
+        return Some("video/mp4");
+    }
+
+    // 2. File extension fallback.
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        match ext.to_ascii_lowercase().as_str() {
+            "png" => return Some("image/png"),
+            "jpg" | "jpeg" => return Some("image/jpeg"),
+            "gif" => return Some("image/gif"),
+            "webp" => return Some("image/webp"),
+            "heic" => return Some("image/heic"),
+            "heif" => return Some("image/heif"),
+            "pdf" => return Some("application/pdf"),
+            "json" => return Some("application/json"),
+            "xml" => return Some("application/xml"),
+            "csv" => return Some("text/csv"),
+            "html" | "htm" => return Some("text/html"),
+            "css" => return Some("text/css"),
+            "md" | "markdown" => return Some("text/markdown"),
+            "txt" | "log" | "rs" | "py" | "js" | "ts" | "tsx" | "jsx" | "toml" | "yaml" | "yml"
+            | "sh" | "c" | "h" | "cpp" | "go" | "java" => return Some("text/plain"),
+            "mp3" => return Some("audio/mpeg"),
+            "wav" => return Some("audio/wav"),
+            "ogg" => return Some("audio/ogg"),
+            "flac" => return Some("audio/flac"),
+            "aac" => return Some("audio/aac"),
+            "m4a" => return Some("audio/mp4"),
+            "mp4" => return Some("video/mp4"),
+            "webm" => return Some("video/webm"),
+            "mov" => return Some("video/quicktime"),
+            "avi" => return Some("video/x-msvideo"),
+            _ => {}
+        }
+    }
+
+    // 3. UTF-8 text fallback (no NUL bytes).
+    if !bytes.is_empty() && !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok() {
+        return Some("text/plain");
+    }
+
+    None
 }

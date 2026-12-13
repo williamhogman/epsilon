@@ -95,10 +95,19 @@ pub struct SwarmStallAlert {
 /// Pure deterministic swarm coordinator managing durable board posts, roster metadata,
 /// helper ownership checks, `@mention` wake-ups, `--fork` session cloning, and `PR-09`
 /// dirty worktree guards (ADR 0007, ADR 0008, PR-06, PR-09).
+#[derive(Debug, Serialize, Deserialize)]
+struct PersistedSwarmRoster {
+    #[serde(flatten)]
+    roster: SwarmRoster,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shared_cached_content: Option<String>,
+}
+
 pub struct SwarmManager {
     deps: SwarmDeps,
     swarm_dir: String,
     roster: SwarmRoster,
+    shared_cached_content: Option<String>,
     board: Vec<BoardMessage>,
     last_seq: u64,
     workspace_handles: BTreeMap<String, WorkspaceHandle>,
@@ -110,6 +119,25 @@ pub struct SwarmManager {
 impl SwarmManager {
     /// Create a brand-new swarm with a durable `coordinator`, empty board, and persisted `roster.json`.
     pub async fn create(deps: SwarmDeps, config: CreateSwarmConfig) -> CoreResult<Self> {
+        Self::create_with_shared_cache(deps, config, None).await
+    }
+
+    /// Create a brand-new swarm with an optional shared read-only Gemini `CachedContent` prefix
+    /// inherited by the coordinator and every newly added worker unless overridden (`[D29]`).
+    pub async fn create_with_shared_cache(
+        deps: SwarmDeps,
+        mut config: CreateSwarmConfig,
+        shared_cached_content: Option<String>,
+    ) -> CoreResult<Self> {
+        let shared_cached_content = normalize_optional_cached_content(shared_cached_content)?;
+        config.coordinator_model.cached_content =
+            normalize_optional_cached_content(config.coordinator_model.cached_content)?;
+        if config.coordinator_model.cached_content.is_none()
+            && let Some(ref shared) = shared_cached_content
+        {
+            config.coordinator_model.cached_content = Some(shared.clone());
+        }
+
         let swarm_id = config
             .swarm_id
             .unwrap_or_else(|| SwarmId::from(deps.rng.next_id("swarm")));
@@ -172,6 +200,7 @@ impl SwarmManager {
             deps,
             swarm_dir,
             roster,
+            shared_cached_content,
             board: Vec::new(),
             last_seq: 0,
             workspace_handles: BTreeMap::new(),
@@ -190,9 +219,12 @@ impl SwarmManager {
         let swarm_dir = normalize_posix_path(&swarm_dir.into());
         let roster_path = join_posix_path(&swarm_dir, "roster.json");
         let roster_raw = deps.fs.read_to_string(&roster_path).await?;
-        let roster: SwarmRoster = serde_json::from_str(&roster_raw).map_err(|err| {
+        let persisted: PersistedSwarmRoster = serde_json::from_str(&roster_raw).map_err(|err| {
             CoreError::InvalidEntry(format!("corrupt swarm roster '{roster_path}': {err}"))
         })?;
+        let roster = persisted.roster;
+        let shared_cached_content =
+            normalize_optional_cached_content(persisted.shared_cached_content)?;
 
         let board_path = join_posix_path(&swarm_dir, "board.jsonl");
         let mut board = Vec::new();
@@ -244,6 +276,7 @@ impl SwarmManager {
             deps,
             swarm_dir,
             roster,
+            shared_cached_content,
             board,
             last_seq,
             workspace_handles,
@@ -271,6 +304,11 @@ impl SwarmManager {
         &self.roster
     }
 
+    /// Optional shared read-only Gemini `CachedContent` prefix configured for this swarm (`[D29]`).
+    pub fn shared_cached_content(&self) -> Option<&str> {
+        self.shared_cached_content.as_deref()
+    }
+
     pub fn member(&self, name: &str) -> Option<&SwarmMember> {
         self.roster.members.get(name)
     }
@@ -294,6 +332,17 @@ impl SwarmManager {
 
     /// Spawn one named worker or a sharded group `<name>-1` .. `<name>-<n>` (`PR-06`, ADR 0007).
     pub async fn add_worker(&mut self, req: AddWorkerRequest) -> CoreResult<Vec<SwarmMember>> {
+        self.add_worker_with_cache_override(req, None).await
+    }
+
+    /// Spawn one named worker or a sharded group with an optional explicit `cached_content`
+    /// override (`None` inherits the swarm's `shared_cached_content`, `Some(None)` explicitly
+    /// clears `cached_content`, `Some(Some(name))` overrides with `name`, `[D29]`).
+    pub async fn add_worker_with_cache_override(
+        &mut self,
+        req: AddWorkerRequest,
+        cached_content_override: Option<Option<String>>,
+    ) -> CoreResult<Vec<SwarmMember>> {
         let requester_member = self
             .roster
             .members
@@ -343,7 +392,23 @@ impl SwarmManager {
             None
         };
 
-        let model = req.model.unwrap_or(requester_member.model);
+        let mut model = req.model.unwrap_or(requester_member.model);
+        model.cached_content = normalize_optional_cached_content(model.cached_content)?;
+        match cached_content_override {
+            Some(Some(explicit)) => {
+                model.cached_content = normalize_optional_cached_content(Some(explicit))?;
+            }
+            Some(None) => {
+                model.cached_content = None;
+            }
+            None => {
+                if model.cached_content.is_none()
+                    && let Some(ref shared) = self.shared_cached_content
+                {
+                    model.cached_content = Some(shared.clone());
+                }
+            }
+        }
         let mut spawned = Vec::with_capacity(names.len());
 
         for worker_name in names {
@@ -460,8 +525,9 @@ impl SwarmManager {
         &mut self,
         requester: &str,
         target: &str,
-        model: ModelConfig,
+        mut model: ModelConfig,
     ) -> CoreResult<SwarmMember> {
+        model.cached_content = normalize_optional_cached_content(model.cached_content)?;
         let req_member = self
             .roster
             .members
@@ -1010,7 +1076,11 @@ impl SwarmManager {
 
     async fn persist_roster(&self) -> CoreResult<()> {
         let roster_path = join_posix_path(&self.swarm_dir, "roster.json");
-        let json = serde_json::to_string_pretty(&self.roster)
+        let persisted = PersistedSwarmRoster {
+            roster: self.roster.clone(),
+            shared_cached_content: self.shared_cached_content.clone(),
+        };
+        let json = serde_json::to_string_pretty(&persisted)
             .map_err(|err| CoreError::InvalidEntry(err.to_string()))?;
         self.deps
             .fs
@@ -1104,4 +1174,19 @@ pub fn parse_mentions(body: &str, explicit_to: &[String]) -> Vec<String> {
     }
 
     targets.into_iter().collect()
+}
+
+fn normalize_optional_cached_content(raw: Option<String>) -> CoreResult<Option<String>> {
+    match raw {
+        None => Ok(None),
+        Some(value) => {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                return Err(CoreError::InvalidEntry(
+                    "cached_content resource name must not be empty".to_owned(),
+                ));
+            }
+            Ok(Some(trimmed.to_owned()))
+        }
+    }
 }
