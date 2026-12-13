@@ -42,4 +42,10 @@ pub const ARROW_DOWN: &str = r#"<svg class="eps-ico eps-ico-xs" viewBox="0 0 16 
 
 pub const IMAGE: &str = r#"<svg class="eps-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="1.8"/><circle cx="5.6" cy="6" r="1.1"/><path d="M2.5 11.8 6.2 8.2 9.2 11l2-2 2.3 2.5"/></svg>"#;
 
+pub const INBOX: &str = r#"<svg class="eps-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 9.5 4 3.5h8l1.5 6v3a1.5 1.5 0 0 1-1.5 1.5H4a1.5 1.5 0 0 1-1.5-1.5Z"/><path d="M2.5 9.5H6l1 1.8h2l1-1.8h3.5"/></svg>"#;
+
+pub const NODE: &str = r#"<svg class="eps-ico eps-ico-xs" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="3" width="11" height="7.5" rx="1.6"/><line x1="5.5" y1="13" x2="10.5" y2="13"/><line x1="8" y1="10.5" x2="8" y2="13"/></svg>"#;
+
+pub const PROMOTE: &str = r#"<svg class="eps-ico eps-ico-xs" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="8" y1="12.5" x2="8" y2="3.5"/><polyline points="4.5 7 8 3.5 11.5 7"/></svg>"#;
+
 pub const BRAND_MARK: &str = r#"<svg class="eps-brand-svg" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.2" y="2.2" width="15.6" height="15.6" rx="4.2"/><path d="M12.8 6.8H8.6a2.3 2.3 0 0 0 0 4.6h3.2M8.6 11.4a2.3 2.3 0 0 0 0 4.6h4.2"/></svg>"#;

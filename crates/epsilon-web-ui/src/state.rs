@@ -7,12 +7,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use epsilon_proto::{
-    AssistantPart, BashArgs, BoardMessage, CoreTool, DaemonEvent, EntryId, EntryKind,
-    EventEnvelope, EventScope, MemberState, ModelConfig, ProjectRecord, ProjectSlug, PromptMode,
-    RpcId, RpcOutcome, RpcRequest, RpcResponse, ServerFrame, SessionEntry, SessionId, SessionMeta,
-    SessionState, StreamChannel, SwarmId, SwarmMember, SwarmRoster, SystemNoticeKind, TaskId,
-    TaskInfo, TaskState, ThinkingLevel, TokenUsage, ToolCall, ToolResult, UserAgentRecord,
-    ViewImageArgs, WorkspaceMode,
+    ApprovalRecord, ApprovalStatus, AssistantPart, BashArgs, BoardMessage, CoreTool,
+    CrossNodeBudgetSummary, DaemonEvent, EntryId, EntryKind, EventEnvelope, EventScope,
+    GatewayNodeSnapshot, MemberState, MeshGatewaySnapshot, ModelConfig, PeerId, PeerRecord,
+    ProjectRecord, ProjectSlug, PromptMode, RpcId, RpcOutcome, RpcRequest, RpcResponse,
+    ServerFrame, SessionEntry, SessionId, SessionMeta, SessionState, StreamChannel, SwarmId,
+    SwarmMember, SwarmRoster, SystemNoticeKind, TaskId, TaskInfo, TaskState, ThinkingLevel,
+    TokenUsage, ToolCall, ToolResult, UserAgentRecord, ViewImageArgs, WorkspaceMode,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -300,7 +301,15 @@ pub struct TreeNodeRow {
     pub is_selected: bool,
 }
 
-/// One deterministic row in the hierarchical Swarm worker tree (`[D45]`).
+/// Context when viewing a read-only remote session fetched via `mesh.gateway.proxy` (`[D71]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteSessionContext {
+    pub peer_id: PeerId,
+    pub node_label: String,
+    pub session_id: SessionId,
+}
+
+/// One deterministic row in the hierarchical Swarm worker tree (`[D45]`, `[D71]`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SwarmTreeRow {
     pub name: String,
@@ -311,6 +320,7 @@ pub struct SwarmTreeRow {
     pub branch: Option<String>,
     pub parent: Option<String>,
     pub spawned_by: Option<String>,
+    pub host_peer: Option<PeerId>,
     pub depth: usize,
     pub prefix: String,
     pub is_selected: bool,
@@ -338,6 +348,21 @@ enum PendingRequest {
     TaskList,
     TaskKill(TaskId),
     Subscribe(EventScope),
+    GatewaySnapshot,
+    MeshList,
+    ProxyRemoteRpc {
+        peer_id: PeerId,
+        method: String,
+        target_session_id: Option<SessionId>,
+        target_swarm_id: Option<SwarmId>,
+    },
+    InboxList,
+    InboxApprove,
+    InboxDeny,
+    PromoteSession {
+        session_id: SessionId,
+        swarm_id: SwarmId,
+    },
     Prompt,
     Cancel,
     Compact,
@@ -385,6 +410,16 @@ pub struct WebUiState {
     pub composer_text: String,
     pub composer_mode: PromptMode,
     pub board_author: String,
+    pub local_peer_id: Option<PeerId>,
+    pub mesh_nodes: Vec<GatewayNodeSnapshot>,
+    pub mesh_peers: Vec<PeerRecord>,
+    pub peer_labels: BTreeMap<PeerId, String>,
+    pub swarm_host_peers: BTreeMap<SwarmId, PeerId>,
+    pub cross_node_budgets: Vec<CrossNodeBudgetSummary>,
+    pub inbox_approvals: Vec<ApprovalRecord>,
+    pub inbox_pending_count: usize,
+    pub remote_session_view: Option<RemoteSessionContext>,
+    pub promote_target_session: Option<SessionId>,
     last_seq_by_scope: BTreeMap<EventScope, u64>,
     next_rpc_id: u64,
     pending_requests: BTreeMap<RpcId, PendingRequest>,
@@ -438,6 +473,16 @@ impl WebUiState {
             composer_text: String::new(),
             composer_mode: PromptMode::Normal,
             board_author: "owner".to_owned(),
+            local_peer_id: None,
+            mesh_nodes: Vec::new(),
+            mesh_peers: Vec::new(),
+            peer_labels: BTreeMap::new(),
+            swarm_host_peers: BTreeMap::new(),
+            cross_node_budgets: Vec::new(),
+            inbox_approvals: Vec::new(),
+            inbox_pending_count: 0,
+            remote_session_view: None,
+            promote_target_session: None,
             last_seq_by_scope: BTreeMap::new(),
             next_rpc_id: 1,
             pending_requests: BTreeMap::new(),
@@ -504,6 +549,36 @@ impl WebUiState {
             .unwrap_or(0)
     }
 
+    /// Resolve a human-friendly node label for `peer_id`, falling back to a compact peer ID prefix.
+    pub fn peer_label(&self, peer_id: &PeerId) -> String {
+        if let Some(lbl) = self.peer_labels.get(peer_id)
+            && !lbl.is_empty()
+        {
+            return lbl.clone();
+        }
+        if let Some(node) = self.mesh_nodes.iter().find(|n| &n.peer_id == peer_id)
+            && !node.label.is_empty()
+        {
+            return node.label.clone();
+        }
+        let raw = peer_id.as_str();
+        if raw.len() <= 16 {
+            raw.to_owned()
+        } else {
+            format!("{}…", &raw[..12])
+        }
+    }
+
+    /// True if `peer_id` refers to a paired remote peer (distinct from `local_peer_id`).
+    pub fn is_remote_peer(&self, peer_id: &PeerId) -> bool {
+        self.local_peer_id.as_ref() != Some(peer_id)
+    }
+
+    /// Look up the cross-node budget summary for `slug` if present.
+    pub fn cross_node_budget(&self, slug: &ProjectSlug) -> Option<&CrossNodeBudgetSummary> {
+        self.cross_node_budgets.iter().find(|b| &b.project == slug)
+    }
+
     /// Render the complete, XSS-safe declarative HTML view of the current state.
     pub fn render_app_html(&self) -> String {
         crate::html::render_app_html(self)
@@ -519,7 +594,8 @@ impl WebUiState {
     }
 
     /// Enqueue initial bootstrap RPC calls (`session.list`, `swarm.list`,
-    /// `project.list`, `user_agent.status`, `models.list`, `task.list`).
+    /// `project.list`, `user_agent.status`, `models.list`, `task.list`,
+    /// `mesh.gateway.snapshot`, `inbox.list`, `mesh.list`).
     pub fn bootstrap<T: WebTransport>(&mut self, transport: &mut T) {
         let _ = self.dispatch_action(WebAction::ListSessions, transport);
         let _ = self.dispatch_action(WebAction::ListSwarms, transport);
@@ -527,6 +603,14 @@ impl WebUiState {
         let _ = self.dispatch_action(WebAction::UserAgentStatus, transport);
         let _ = self.dispatch_action(WebAction::ListModels, transport);
         let _ = self.dispatch_action(WebAction::ListTasks { session_id: None }, transport);
+        let _ = self.dispatch_action(
+            WebAction::RefreshGateway {
+                refresh_remote: false,
+            },
+            transport,
+        );
+        let _ = self.dispatch_action(WebAction::RefreshInbox, transport);
+        let _ = self.dispatch_action(WebAction::ListMeshPeers, transport);
     }
 
     /// Handle one UI/host event, mutating state and emitting any required RPC requests.
@@ -609,6 +693,7 @@ impl WebUiState {
                 }
             }
             UiEvent::OpenUserAgent => {
+                self.remote_session_view = None;
                 if let Some(ua) = self.user_agent.clone() {
                     self.active_view = WebView::Transcript;
                     let _ = self.dispatch_action(
@@ -867,6 +952,13 @@ impl WebUiState {
                     self.execute_slash_command(trimmed, transport);
                     return;
                 }
+                if let Some(remote) = &self.remote_session_view {
+                    self.status_banner = Some(format!(
+                        "Viewing read-only remote session on {}; switch to a local session to send prompts.",
+                        remote.node_label
+                    ));
+                    return;
+                }
                 if let Some(session_id) = self.active_session_id.clone() {
                     let effective_mode = if self.is_session_busy() && mode == PromptMode::Normal {
                         match self.composer_mode {
@@ -947,6 +1039,7 @@ impl WebUiState {
             }
             UiEvent::OpenSession { session_id } => {
                 let sid = SessionId::from(session_id);
+                self.remote_session_view = None;
                 self.active_view = WebView::Transcript;
                 self.queued_prompts.clear();
                 let _ = self.dispatch_action(WebAction::OpenSession { session_id: sid }, transport);
@@ -960,11 +1053,37 @@ impl WebUiState {
                 self.inspector_open = true;
                 self.inspector_tab = InspectorTab::Board;
                 self.unread_mentions_by_swarm.remove(&sw);
-                let _ = self.dispatch_action(WebAction::OpenSwarm { swarm_id: sw }, transport);
+                if let Some(remote_peer) = self.swarm_host_peers.get(&sw).cloned()
+                    && self.is_remote_peer(&remote_peer)
+                {
+                    self.switch_active_swarm(sw.clone());
+                    self.swarm_roster = self.swarm_rosters.get(&sw).cloned();
+                    let _ = self.dispatch_action(
+                        WebAction::ProxyRemoteRpc {
+                            peer_id: remote_peer,
+                            method: "board.tail".to_owned(),
+                            params: json!({ "swarm_id": sw, "since_seq": 0 }),
+                        },
+                        transport,
+                    );
+                } else {
+                    let _ = self.dispatch_action(WebAction::OpenSwarm { swarm_id: sw }, transport);
+                }
             }
             UiEvent::RefreshSwarm => {
                 if let Some(swarm_id) = self.active_swarm_id.clone() {
-                    let _ = self.dispatch_action(WebAction::OpenSwarm { swarm_id }, transport);
+                    if let Some(remote_peer) = self.swarm_host_peers.get(&swarm_id).cloned()
+                        && self.is_remote_peer(&remote_peer)
+                    {
+                        let _ = self.dispatch_action(
+                            WebAction::RefreshGateway {
+                                refresh_remote: true,
+                            },
+                            transport,
+                        );
+                    } else {
+                        let _ = self.dispatch_action(WebAction::OpenSwarm { swarm_id }, transport);
+                    }
                 } else {
                     let _ = self.dispatch_action(WebAction::ListSwarms, transport);
                 }
@@ -979,35 +1098,79 @@ impl WebUiState {
                         .get(&sw)
                         .or_else(|| self.swarm_roster.as_ref().filter(|r| r.swarm_id == sw))
                         .and_then(|r| r.members.get(&name))
-                        .map(|m| (Some(sw), m.session_id.clone()))
+                        .map(|m| (Some(sw), m.session_id.clone(), m.host_peer.clone()))
                 } else {
                     self.swarm_roster
                         .as_ref()
                         .and_then(|r| r.members.get(&name))
-                        .map(|m| (self.active_swarm_id.clone(), m.session_id.clone()))
+                        .map(|m| {
+                            (
+                                self.active_swarm_id.clone(),
+                                m.session_id.clone(),
+                                m.host_peer.clone(),
+                            )
+                        })
                         .or_else(|| {
                             self.swarm_rosters.iter().find_map(|(sw_id, roster)| {
-                                roster
-                                    .members
-                                    .get(&name)
-                                    .map(|m| (Some(sw_id.clone()), m.session_id.clone()))
+                                roster.members.get(&name).map(|m| {
+                                    (
+                                        Some(sw_id.clone()),
+                                        m.session_id.clone(),
+                                        m.host_peer.clone(),
+                                    )
+                                })
                             })
                         })
                 };
-                if let Some((sw_opt, session_id)) = target_session {
+                if let Some((sw_opt, session_id, member_host_peer)) = target_session {
+                    let swarm_remote_peer = sw_opt
+                        .as_ref()
+                        .and_then(|sw| self.swarm_host_peers.get(sw).cloned());
+                    let remote_peer = member_host_peer
+                        .or_else(|| swarm_remote_peer.clone())
+                        .filter(|p| self.is_remote_peer(p));
                     if let Some(sw) = sw_opt {
                         if let Some(map) = self.unread_mentions_by_swarm.get_mut(&sw) {
                             map.remove(&name);
                         }
                         if self.active_swarm_id.as_ref() != Some(&sw) {
-                            let _ = self
-                                .dispatch_action(WebAction::OpenSwarm { swarm_id: sw }, transport);
+                            if swarm_remote_peer
+                                .as_ref()
+                                .is_some_and(|p| self.is_remote_peer(p))
+                            {
+                                self.switch_active_swarm(sw.clone());
+                                self.swarm_roster = self.swarm_rosters.get(&sw).cloned();
+                            } else {
+                                let _ = self.dispatch_action(
+                                    WebAction::OpenSwarm { swarm_id: sw },
+                                    transport,
+                                );
+                            }
                         }
                     }
                     self.selected_swarm_member = Some(name);
                     self.active_view = WebView::Transcript;
                     self.queued_prompts.clear();
-                    let _ = self.dispatch_action(WebAction::OpenSession { session_id }, transport);
+                    if let Some(peer_id) = remote_peer {
+                        let node_label = self.peer_label(&peer_id);
+                        self.remote_session_view = Some(RemoteSessionContext {
+                            peer_id: peer_id.clone(),
+                            node_label,
+                            session_id: session_id.clone(),
+                        });
+                        let _ = self.dispatch_action(
+                            WebAction::ProxyRemoteRpc {
+                                peer_id,
+                                method: "session.open".to_owned(),
+                                params: json!({ "session_id": session_id }),
+                            },
+                            transport,
+                        );
+                    } else {
+                        self.remote_session_view = None;
+                        let _ =
+                            self.dispatch_action(WebAction::OpenSession { session_id }, transport);
+                    }
                 } else {
                     self.status_banner =
                         Some(format!("Swarm member '{name}' not found in roster."));
@@ -1039,6 +1202,132 @@ impl WebUiState {
                 } else {
                     self.status_banner = Some("No active swarm selected.".to_owned());
                 }
+            }
+            UiEvent::RefreshGateway { refresh_remote } => {
+                let _ =
+                    self.dispatch_action(WebAction::RefreshGateway { refresh_remote }, transport);
+                let _ = self.dispatch_action(WebAction::ListMeshPeers, transport);
+            }
+            UiEvent::ProxyRemoteRpc {
+                peer_id,
+                method,
+                params,
+            } => {
+                let _ = self.dispatch_action(
+                    WebAction::ProxyRemoteRpc {
+                        peer_id,
+                        method,
+                        params,
+                    },
+                    transport,
+                );
+            }
+            UiEvent::RefreshInbox => {
+                let _ = self.dispatch_action(WebAction::RefreshInbox, transport);
+            }
+            UiEvent::ApproveInbox {
+                approval_id,
+                for_swarm,
+            } => {
+                let trimmed = approval_id.trim();
+                if trimmed.is_empty() {
+                    self.status_banner = Some("Approval ID is required.".to_owned());
+                    return;
+                }
+                let _ = self.dispatch_action(
+                    WebAction::ApproveInbox {
+                        approval_id: trimmed.to_owned(),
+                        for_swarm,
+                    },
+                    transport,
+                );
+            }
+            UiEvent::DenyInbox {
+                approval_id,
+                reason,
+            } => {
+                let trimmed = approval_id.trim();
+                if trimmed.is_empty() {
+                    self.status_banner = Some("Approval ID is required.".to_owned());
+                    return;
+                }
+                let clean_reason = reason.and_then(|r| {
+                    let t = r.trim();
+                    if t.is_empty() {
+                        None
+                    } else {
+                        Some(t.to_owned())
+                    }
+                });
+                let _ = self.dispatch_action(
+                    WebAction::DenyInbox {
+                        approval_id: trimmed.to_owned(),
+                        reason: clean_reason,
+                    },
+                    transport,
+                );
+            }
+            UiEvent::OpenPromoteModal { session_id } => {
+                let target = session_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(SessionId::from)
+                    .or_else(|| self.active_session_id.clone())
+                    .or_else(|| {
+                        self.sessions
+                            .iter()
+                            .find(|s| {
+                                s.swarm_id.is_none()
+                                    && self
+                                        .user_agent
+                                        .as_ref()
+                                        .is_none_or(|ua| ua.session_id != s.session_id)
+                            })
+                            .map(|s| s.session_id.clone())
+                    });
+                self.promote_target_session = target;
+                self.active_modal = ActiveModal::PromoteSession;
+            }
+            UiEvent::PromoteSession {
+                session_id,
+                swarm_id,
+                title,
+                project,
+            } => {
+                let sid = session_id.as_str().trim();
+                let sw = swarm_id.as_str().trim();
+                if sid.is_empty() || sw.is_empty() {
+                    self.status_banner =
+                        Some("Session ID and Swarm ID are required to promote.".to_owned());
+                    return;
+                }
+                self.active_modal = ActiveModal::None;
+                let clean_title = title.and_then(|t| {
+                    let tr = t.trim();
+                    if tr.is_empty() {
+                        None
+                    } else {
+                        Some(tr.to_owned())
+                    }
+                });
+                let clean_proj = project.and_then(|p| {
+                    let tr = p.as_str().trim();
+                    if tr.is_empty() {
+                        None
+                    } else {
+                        Some(ProjectSlug::from(tr))
+                    }
+                });
+                let _ = self.dispatch_action(
+                    WebAction::PromoteSession {
+                        session_id: SessionId::from(sid),
+                        swarm_id: SwarmId::from(sw),
+                        title: clean_title,
+                        project: clean_proj,
+                    },
+                    transport,
+                );
             }
             UiEvent::ConnectionChanged { status } => {
                 let was_reconnecting = matches!(
@@ -1316,6 +1605,113 @@ impl WebUiState {
                     "events.subscribe",
                     json!({ "scope": scope, "after_seq": after_seq }),
                     PendingRequest::Subscribe(scope),
+                );
+                transport.enqueue_request(req)?;
+            }
+            WebAction::RefreshGateway { refresh_remote } => {
+                let req = self.alloc_request(
+                    "mesh.gateway.snapshot",
+                    json!({ "refresh_remote": refresh_remote }),
+                    PendingRequest::GatewaySnapshot,
+                );
+                transport.enqueue_request(req)?;
+            }
+            WebAction::ListMeshPeers => {
+                let req = self.alloc_request("mesh.list", json!({}), PendingRequest::MeshList);
+                transport.enqueue_request(req)?;
+            }
+            WebAction::ProxyRemoteRpc {
+                peer_id,
+                method,
+                params,
+            } => {
+                let target_session_id = params
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                    .map(SessionId::from);
+                let target_swarm_id = params
+                    .get("swarm_id")
+                    .and_then(Value::as_str)
+                    .map(SwarmId::from);
+                let req = self.alloc_request(
+                    "mesh.gateway.proxy",
+                    json!({
+                        "peer_id": peer_id,
+                        "method": method,
+                        "params": params,
+                    }),
+                    PendingRequest::ProxyRemoteRpc {
+                        peer_id,
+                        method,
+                        target_session_id,
+                        target_swarm_id,
+                    },
+                );
+                transport.enqueue_request(req)?;
+            }
+            WebAction::RefreshInbox => {
+                let req = self.alloc_request(
+                    "inbox.list",
+                    json!({ "pending_only": false }),
+                    PendingRequest::InboxList,
+                );
+                transport.enqueue_request(req)?;
+            }
+            WebAction::ApproveInbox {
+                approval_id,
+                for_swarm,
+            } => {
+                let mode = if for_swarm { "swarm" } else { "once" };
+                let req = self.alloc_request(
+                    "inbox.approve",
+                    json!({
+                        "approval_id": approval_id,
+                        "mode": mode,
+                    }),
+                    PendingRequest::InboxApprove,
+                );
+                transport.enqueue_request(req)?;
+            }
+            WebAction::DenyInbox {
+                approval_id,
+                reason,
+            } => {
+                let mut params = json!({ "approval_id": approval_id });
+                if let Some(r) = reason
+                    && let Some(obj) = params.as_object_mut()
+                {
+                    obj.insert("reason".to_owned(), Value::String(r));
+                }
+                let req = self.alloc_request("inbox.deny", params, PendingRequest::InboxDeny);
+                transport.enqueue_request(req)?;
+            }
+            WebAction::PromoteSession {
+                session_id,
+                swarm_id,
+                title,
+                project,
+            } => {
+                let mut params = json!({
+                    "session_id": session_id,
+                    "swarm_id": swarm_id,
+                });
+                if let Some(t) = title
+                    && let Some(obj) = params.as_object_mut()
+                {
+                    obj.insert("title".to_owned(), Value::String(t));
+                }
+                if let Some(p) = project
+                    && let Some(obj) = params.as_object_mut()
+                {
+                    obj.insert("project".to_owned(), Value::String(p.as_str().to_owned()));
+                }
+                let req = self.alloc_request(
+                    "session.promote",
+                    params,
+                    PendingRequest::PromoteSession {
+                        session_id,
+                        swarm_id,
+                    },
                 );
                 transport.enqueue_request(req)?;
             }
@@ -1768,6 +2164,9 @@ impl WebUiState {
             InspectorTab::Tasks => {
                 let _ = self.dispatch_action(WebAction::ListTasks { session_id: None }, transport);
             }
+            InspectorTab::Inbox => {
+                let _ = self.dispatch_action(WebAction::RefreshInbox, transport);
+            }
         }
     }
 
@@ -1810,6 +2209,17 @@ impl WebUiState {
             }
             PaletteAction::CompactSession => {
                 self.handle_ui_event(UiEvent::CompactSession { focus: None }, transport);
+            }
+            PaletteAction::RefreshMeshNodes => {
+                self.handle_ui_event(
+                    UiEvent::RefreshGateway {
+                        refresh_remote: true,
+                    },
+                    transport,
+                );
+            }
+            PaletteAction::OpenPromoteModal => {
+                self.handle_ui_event(UiEvent::OpenPromoteModal { session_id: None }, transport);
             }
             PaletteAction::OpenInspector(tab) => {
                 self.handle_ui_event(UiEvent::SwitchInspectorTab { tab }, transport);
@@ -1924,6 +2334,48 @@ impl WebUiState {
                     transport,
                 );
             }
+            "/inbox" => {
+                self.handle_ui_event(
+                    UiEvent::SwitchInspectorTab {
+                        tab: InspectorTab::Inbox,
+                    },
+                    transport,
+                );
+            }
+            "/promote" => {
+                if rest.is_empty() {
+                    self.handle_ui_event(
+                        UiEvent::OpenPromoteModal {
+                            session_id: self
+                                .active_session_id
+                                .as_ref()
+                                .map(|s| s.as_str().to_owned()),
+                        },
+                        transport,
+                    );
+                } else if let Some(session_id) = self.active_session_id.clone() {
+                    let (swarm_id_raw, title_raw) = match rest.find(char::is_whitespace) {
+                        Some(idx) => (&rest[..idx], rest[idx..].trim()),
+                        None => (rest, ""),
+                    };
+                    let title = if title_raw.is_empty() {
+                        None
+                    } else {
+                        Some(title_raw.to_owned())
+                    };
+                    self.handle_ui_event(
+                        UiEvent::PromoteSession {
+                            session_id,
+                            swarm_id: SwarmId::from(swarm_id_raw),
+                            title,
+                            project: None,
+                        },
+                        transport,
+                    );
+                } else {
+                    self.status_banner = Some("No active solo session to promote.".to_owned());
+                }
+            }
             _ => {
                 self.status_banner = Some(format!(
                     "Unknown slash command '{cmd}'. Type / to see available commands."
@@ -1989,12 +2441,28 @@ impl WebUiState {
             RpcOutcome::Err(err) => {
                 // `models.list` may fail offline or when no API key is configured; fall back
                 // silently to default models instead of showing an error banner on boot.
-                if !matches!(pending, Some(PendingRequest::ModelsList)) {
+                if !matches!(
+                    pending,
+                    Some(
+                        PendingRequest::ModelsList
+                            | PendingRequest::GatewaySnapshot
+                            | PendingRequest::MeshList
+                            | PendingRequest::InboxList
+                    )
+                ) {
                     self.status_banner = Some(format!("RPC error ({}): {}", err.code, err.message));
                 }
             }
             RpcOutcome::Ok(val) => {
-                if !matches!(pending, Some(PendingRequest::ModelsList)) {
+                if !matches!(
+                    pending,
+                    Some(
+                        PendingRequest::ModelsList
+                            | PendingRequest::GatewaySnapshot
+                            | PendingRequest::MeshList
+                            | PendingRequest::InboxList
+                    )
+                ) {
                     self.status_banner = None;
                 }
                 match pending {
@@ -2052,6 +2520,41 @@ impl WebUiState {
                                 self.last_seq_by_scope.insert(scope, latest);
                             }
                         }
+                    }
+                    Some(PendingRequest::GatewaySnapshot) => {
+                        self.apply_gateway_snapshot_payload(&val);
+                    }
+                    Some(PendingRequest::MeshList) => {
+                        self.apply_mesh_list_payload(&val);
+                    }
+                    Some(PendingRequest::ProxyRemoteRpc {
+                        peer_id,
+                        method,
+                        target_session_id,
+                        target_swarm_id,
+                    }) => {
+                        self.apply_proxy_remote_rpc_payload(
+                            peer_id,
+                            &method,
+                            target_session_id,
+                            target_swarm_id,
+                            &val,
+                        );
+                    }
+                    Some(PendingRequest::InboxList) => {
+                        self.apply_inbox_list_payload(&val);
+                    }
+                    Some(PendingRequest::InboxApprove) => {
+                        self.apply_inbox_decision_payload(&val, true);
+                    }
+                    Some(PendingRequest::InboxDeny) => {
+                        self.apply_inbox_decision_payload(&val, false);
+                    }
+                    Some(PendingRequest::PromoteSession {
+                        session_id,
+                        swarm_id,
+                    }) => {
+                        self.apply_promote_session_payload(session_id, swarm_id, &val);
                     }
                     Some(PendingRequest::SetModel | PendingRequest::SetTools) => {
                         if let Some(m) = val
@@ -2415,6 +2918,267 @@ impl WebUiState {
         {
             self.tasks = tasks;
         }
+    }
+
+    fn apply_gateway_snapshot_payload(&mut self, val: &Value) {
+        let Ok(snap) = serde_json::from_value::<MeshGatewaySnapshot>(val.clone()) else {
+            return;
+        };
+        self.local_peer_id = Some(snap.local_peer_id.clone());
+        self.cross_node_budgets = snap.budgets;
+        self.inbox_pending_count = snap.pending_approvals_count;
+
+        let mut known_project_slugs: BTreeSet<ProjectSlug> =
+            self.projects.iter().map(|p| p.slug.clone()).collect();
+        let mut local_swarm_ids: BTreeSet<SwarmId> = BTreeSet::new();
+        for node in &snap.nodes {
+            if !node.label.is_empty() {
+                self.peer_labels
+                    .insert(node.peer_id.clone(), node.label.clone());
+            }
+            if node.is_local {
+                for sw in &node.swarms {
+                    local_swarm_ids.insert(sw.swarm_id.clone());
+                }
+            }
+        }
+        // Any locally known swarm not marked remote stays local.
+        for sw in &self.swarms {
+            if !self.swarm_host_peers.contains_key(&sw.swarm_id) {
+                local_swarm_ids.insert(sw.swarm_id.clone());
+            }
+        }
+
+        for node in &snap.nodes {
+            for proj in &node.projects {
+                if node.is_local {
+                    if let Some(existing) = self.projects.iter_mut().find(|p| p.slug == proj.slug) {
+                        *existing = proj.clone();
+                    } else {
+                        known_project_slugs.insert(proj.slug.clone());
+                        self.projects.push(proj.clone());
+                    }
+                } else if known_project_slugs.insert(proj.slug.clone()) {
+                    self.projects.push(proj.clone());
+                }
+            }
+
+            for roster in &node.swarms {
+                let sw_id = roster.swarm_id.clone();
+                if node.is_local {
+                    self.swarm_host_peers.remove(&sw_id);
+                } else if !local_swarm_ids.contains(&sw_id) {
+                    self.swarm_host_peers
+                        .insert(sw_id.clone(), node.peer_id.clone());
+                }
+                let summary = WebSwarmSummary {
+                    swarm_id: sw_id.clone(),
+                    title: roster.title.clone(),
+                    member_count: roster.members.len(),
+                    project: roster.project.clone(),
+                };
+                if let Some(existing) = self.swarms.iter_mut().find(|s| s.swarm_id == sw_id) {
+                    if node.is_local || !local_swarm_ids.contains(&sw_id) {
+                        *existing = summary;
+                    }
+                } else {
+                    self.swarms.push(summary);
+                }
+                if node.is_local || !self.swarm_rosters.contains_key(&sw_id) {
+                    self.swarm_rosters.insert(sw_id, roster.clone());
+                }
+            }
+        }
+
+        self.mesh_nodes = snap.nodes;
+    }
+
+    fn apply_mesh_list_payload(&mut self, val: &Value) {
+        let Some(arr) = val
+            .get("peers")
+            .and_then(Value::as_array)
+            .or_else(|| val.as_array())
+        else {
+            return;
+        };
+        let mut parsed = Vec::with_capacity(arr.len());
+        for item in arr {
+            if let Ok(rec) = serde_json::from_value::<PeerRecord>(item.clone()) {
+                if !rec.cert.claims.label.is_empty() {
+                    self.peer_labels
+                        .insert(rec.peer_id.clone(), rec.cert.claims.label.clone());
+                }
+                parsed.push(rec);
+            }
+        }
+        self.mesh_peers = parsed;
+    }
+
+    fn apply_proxy_remote_rpc_payload(
+        &mut self,
+        peer_id: PeerId,
+        method: &str,
+        target_session_id: Option<SessionId>,
+        target_swarm_id: Option<SwarmId>,
+        val: &Value,
+    ) {
+        let inner = val.get("result").unwrap_or(val);
+        let node_label = self.peer_label(&peer_id);
+        match method {
+            "session.open" => {
+                let sid = target_session_id
+                    .or_else(|| {
+                        inner
+                            .get("session")
+                            .and_then(|s| s.get("session_id"))
+                            .and_then(Value::as_str)
+                            .map(SessionId::from)
+                    })
+                    .or_else(|| {
+                        inner
+                            .get("meta")
+                            .and_then(|m| m.get("session_id"))
+                            .and_then(Value::as_str)
+                            .map(SessionId::from)
+                    });
+                if let Some(sid) = sid {
+                    self.apply_session_open_payload(sid.clone(), inner);
+                    self.remote_session_view = Some(RemoteSessionContext {
+                        peer_id,
+                        node_label,
+                        session_id: sid,
+                    });
+                }
+            }
+            "board.tail" => {
+                if let Some(sw) = target_swarm_id {
+                    self.apply_board_tail_payload(sw, inner);
+                }
+            }
+            "swarm.status" => {
+                if let Some(sw) = target_swarm_id {
+                    self.apply_swarm_status_payload(sw, inner);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_inbox_list_payload(&mut self, val: &Value) {
+        if let Some(approvals) = val
+            .get("approvals")
+            .and_then(|v| serde_json::from_value::<Vec<ApprovalRecord>>(v.clone()).ok())
+            .or_else(|| serde_json::from_value::<Vec<ApprovalRecord>>(val.clone()).ok())
+        {
+            let derived_pending = approvals
+                .iter()
+                .filter(|r| r.status == ApprovalStatus::Pending)
+                .count();
+            self.inbox_approvals = approvals;
+            self.inbox_pending_count = val
+                .get("pending_count")
+                .and_then(Value::as_u64)
+                .map_or(derived_pending, |n| n as usize);
+        } else if let Some(count) = val.get("pending_count").and_then(Value::as_u64) {
+            self.inbox_pending_count = count as usize;
+        }
+    }
+
+    fn apply_inbox_decision_payload(&mut self, val: &Value, approved: bool) {
+        if let Some(rec) = val
+            .get("approval")
+            .and_then(|v| serde_json::from_value::<ApprovalRecord>(v.clone()).ok())
+        {
+            let id = rec.approval_id.clone();
+            let status_str = rec.status.as_str();
+            if let Some(existing) = self
+                .inbox_approvals
+                .iter_mut()
+                .find(|a| a.approval_id == rec.approval_id)
+            {
+                *existing = rec;
+            } else {
+                self.inbox_approvals.insert(0, rec);
+            }
+            self.inbox_pending_count = self
+                .inbox_approvals
+                .iter()
+                .filter(|a| a.status == ApprovalStatus::Pending)
+                .count();
+            self.status_banner = Some(format!("Approval '{id}' {status_str}."));
+        } else {
+            self.status_banner = Some(if approved {
+                "Approval granted.".to_owned()
+            } else {
+                "Approval denied.".to_owned()
+            });
+        }
+        self.pending_followups.push(WebAction::RefreshInbox);
+        self.pending_followups.push(WebAction::ListSwarms);
+        self.pending_followups.push(WebAction::RefreshGateway {
+            refresh_remote: false,
+        });
+    }
+
+    fn apply_promote_session_payload(
+        &mut self,
+        retired_session_id: SessionId,
+        requested_swarm_id: SwarmId,
+        val: &Value,
+    ) {
+        self.sessions.retain(|s| s.session_id != retired_session_id);
+        self.promote_target_session = None;
+        self.remote_session_view = None;
+
+        let roster_opt = val
+            .get("roster")
+            .and_then(|v| serde_json::from_value::<SwarmRoster>(v.clone()).ok());
+        let sw_id = roster_opt
+            .as_ref()
+            .map(|r| r.swarm_id.clone())
+            .or_else(|| {
+                val.get("swarm_id")
+                    .and_then(Value::as_str)
+                    .map(SwarmId::from)
+            })
+            .unwrap_or(requested_swarm_id);
+        let coord_session_id = val
+            .get("coordinator_session_id")
+            .and_then(Value::as_str)
+            .map(SessionId::from)
+            .or_else(|| {
+                roster_opt
+                    .as_ref()
+                    .and_then(|r| r.members.get("coordinator"))
+                    .map(|m| m.session_id.clone())
+            });
+
+        if let Some(roster) = roster_opt {
+            self.hydrate_swarm(roster, Vec::new(), 0);
+        } else {
+            self.active_swarm_id = Some(sw_id.clone());
+        }
+        self.collapsed_swarms.remove(&sw_id);
+        self.inspector_open = true;
+        self.inspector_tab = InspectorTab::Board;
+        self.active_view = WebView::Swarm;
+        self.status_banner = Some(format!(
+            "Promoted session '{}' into swarm '{}'.",
+            retired_session_id, sw_id
+        ));
+
+        self.pending_followups
+            .push(WebAction::OpenSwarm { swarm_id: sw_id });
+        if let Some(coord_sid) = coord_session_id {
+            self.pending_followups.push(WebAction::OpenSession {
+                session_id: coord_sid,
+            });
+        }
+        self.pending_followups.push(WebAction::ListSessions);
+        self.pending_followups.push(WebAction::ListSwarms);
+        self.pending_followups.push(WebAction::RefreshGateway {
+            refresh_remote: false,
+        });
     }
 
     fn switch_active_swarm(&mut self, swarm_id: SwarmId) {
@@ -2990,6 +3754,7 @@ impl WebUiState {
             branch: member.branch.clone(),
             parent: member.parent.clone().or_else(|| member.spawned_by.clone()),
             spawned_by: member.spawned_by.clone(),
+            host_peer: member.host_peer.clone(),
             depth,
             prefix,
             is_selected: self.selected_swarm_member.as_deref() == Some(member.name.as_str()),

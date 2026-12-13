@@ -5,8 +5,8 @@ use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 
-use epsilon_proto::{EventEnvelope, RpcError, ServerFrame};
-use serde_json::Value;
+use epsilon_proto::{EventEnvelope, ProjectSlug, RpcError, ServerFrame, SessionId, SwarmId};
+use serde_json::{Value, json};
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
 
@@ -153,6 +153,76 @@ pub trait TuiTransport: Send {
 
     /// Snapshot of the current connection status.
     fn status(&self) -> ConnectionStatus;
+
+    /// Query `mesh.gateway.snapshot` (`[D71]`, ADR 0019).
+    fn mesh_gateway_snapshot(
+        &self,
+        refresh_remote: bool,
+    ) -> BoxFuture<'_, Result<Value, TransportError>> {
+        self.call(
+            "mesh.gateway.snapshot",
+            json!({ "refresh_remote": refresh_remote }),
+        )
+    }
+
+    /// Query `inbox.list` (`[D70]`, ADR 0019).
+    fn inbox_list(&self, pending_only: bool) -> BoxFuture<'_, Result<Value, TransportError>> {
+        self.call("inbox.list", json!({ "pending_only": pending_only }))
+    }
+
+    /// Approve a pending local Attention Inbox item via `inbox.approve` (`[D70]`, ADR 0019).
+    fn inbox_approve(
+        &self,
+        approval_id: &str,
+        for_swarm: bool,
+    ) -> BoxFuture<'_, Result<Value, TransportError>> {
+        let mode = if for_swarm { "swarm" } else { "once" };
+        self.call(
+            "inbox.approve",
+            json!({ "approval_id": approval_id, "mode": mode }),
+        )
+    }
+
+    /// Deny a pending local Attention Inbox item via `inbox.deny` (`[D70]`, ADR 0019).
+    fn inbox_deny(
+        &self,
+        approval_id: &str,
+        reason: Option<&str>,
+    ) -> BoxFuture<'_, Result<Value, TransportError>> {
+        let mut params = json!({ "approval_id": approval_id });
+        if let Some(r) = reason
+            && !r.trim().is_empty()
+            && let Some(obj) = params.as_object_mut()
+        {
+            obj.insert("reason".to_owned(), Value::String(r.trim().to_owned()));
+        }
+        self.call("inbox.deny", params)
+    }
+
+    /// Promote a solo session into a coordinated Swarm via `session.promote` (`[D71]`, ADR 0019).
+    fn session_promote(
+        &self,
+        session_id: &SessionId,
+        swarm_id: &SwarmId,
+        title: Option<&str>,
+        project: Option<&ProjectSlug>,
+    ) -> BoxFuture<'_, Result<Value, TransportError>> {
+        let mut params = json!({
+            "session_id": session_id,
+            "swarm_id": swarm_id,
+        });
+        if let Some(obj) = params.as_object_mut() {
+            if let Some(t) = title
+                && !t.trim().is_empty()
+            {
+                obj.insert("title".to_owned(), Value::String(t.trim().to_owned()));
+            }
+            if let Some(p) = project {
+                obj.insert("project".to_owned(), Value::String(p.as_str().to_owned()));
+            }
+        }
+        self.call("session.promote", params)
+    }
 }
 
 /// One outgoing JSON-RPC request bridged over an in-process channel.

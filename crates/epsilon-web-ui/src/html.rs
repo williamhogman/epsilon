@@ -8,7 +8,8 @@
 use std::fmt::Write as _;
 
 use epsilon_proto::{
-    MemberState, ProjectRecord, PromptMode, SessionState, TaskState, TokenUsage, UserAgentPlacement,
+    ApprovalRecord, ApprovalStatus, CrossNodeBudgetSummary, MemberState, NodeTrustTier,
+    ProjectRecord, PromptMode, SessionState, TaskState, TokenUsage, UserAgentPlacement,
 };
 
 use crate::commands::{build_palette_items, filter_slash_commands};
@@ -69,6 +70,7 @@ pub fn render_app_html(state: &WebUiState) -> String {
         ActiveModal::CommandPalette => render_command_palette(state, &mut html),
         ActiveModal::NewSession => render_new_session_modal(state, &mut html),
         ActiveModal::NewSwarm => render_new_swarm_modal(state, &mut html),
+        ActiveModal::PromoteSession => render_promote_session_modal(state, &mut html),
     }
 
     html.push_str("</div>");
@@ -105,8 +107,12 @@ fn render_sidebar(state: &WebUiState, out: &mut String) {
     // Scrollable navigation body
     out.push_str(r#"<div class="eps-sidebar-scroll" data-scroll-key="sidebar">"#);
 
-    // 1. Pinned User Agent card
+    // 1. Pinned User Agent card + Attention Inbox shortcut pill
     render_user_agent_card(state, out);
+    render_inbox_shortcut(state, out);
+
+    // 1b. Mesh Nodes strip (compact pills with trust-tier & online status + refresh)
+    render_mesh_nodes_strip(state, out);
 
     // 2. Projects with token budgets and nested swarms
     let mut rendered_swarm_ids = std::collections::BTreeSet::new();
@@ -179,12 +185,26 @@ fn render_sidebar(state: &WebUiState, out: &mut String) {
             };
             let title = s.title.as_deref().unwrap_or(s.session_id.as_str());
             let dot_cls = session_dot_class(s.state);
+            let is_promotable_solo = s.swarm_id.is_none()
+                && state
+                    .user_agent
+                    .as_ref()
+                    .is_none_or(|ua| ua.session_id != s.session_id);
+            out.push_str(r#"<li class="eps-session-li">"#);
             let _ = write!(
                 out,
-                r#"<li><button type="button" class="eps-nav-item eps-session-row{active}" data-action="open-session" data-session-id="{sid}"><span class="eps-dot {dot_cls}"></span><span class="eps-nav-item-text"><span class="eps-nav-title">{}</span><span class="eps-nav-sub">{}</span></span></button></li>"#,
+                r#"<button type="button" class="eps-nav-item eps-session-row{active}" data-action="open-session" data-session-id="{sid}"><span class="eps-dot {dot_cls}"></span><span class="eps-nav-item-text"><span class="eps-nav-title">{}</span><span class="eps-nav-sub">{}</span></span></button>"#,
                 escape_html(title),
                 escape_html(&short_path(&s.workspace_path, s.session_id.as_str()))
             );
+            if is_promotable_solo {
+                let _ = write!(
+                    out,
+                    r#"<button type="button" class="eps-btn eps-btn-ghost eps-btn-xs eps-promote-btn" data-action="open-promote-modal" data-session-id="{sid}" title="Promote solo session to a Swarm">{} Promote</button>"#,
+                    icons::PROMOTE
+                );
+            }
+            out.push_str("</li>");
         }
         out.push_str("</ul>");
     }
@@ -236,6 +256,50 @@ fn render_user_agent_card(state: &WebUiState, out: &mut String) {
     );
 }
 
+fn render_inbox_shortcut(state: &WebUiState, out: &mut String) {
+    let pending = state.inbox_pending_count;
+    let is_active = state.inspector_open && state.inspector_tab == InspectorTab::Inbox;
+    let active_cls = if is_active { " is-active" } else { "" };
+    let pending_cls = if pending > 0 { " has-pending" } else { "" };
+    let badge_cls = if pending > 0 {
+        "eps-inbox-badge is-amber eps-tabular"
+    } else {
+        "eps-inbox-badge eps-tabular"
+    };
+    let _ = write!(
+        out,
+        r#"<div class="eps-inbox-shortcut-wrap"><button type="button" class="eps-inbox-shortcut{active_cls}{pending_cls}" data-action="switch-inspector-tab" data-tab="inbox"><span class="eps-inbox-ico">{}</span><span class="eps-nav-title">Attention Inbox</span><span class="{badge_cls}">{pending}</span></button></div>"#,
+        icons::INBOX
+    );
+}
+
+fn render_mesh_nodes_strip(state: &WebUiState, out: &mut String) {
+    if state.mesh_nodes.is_empty() {
+        return;
+    }
+    out.push_str(r#"<section class="eps-sidebar-section eps-nodes-section">"#);
+    let _ = write!(
+        out,
+        r#"<div class="eps-section-head"><span>Mesh Nodes</span><button type="button" class="eps-icon-btn eps-icon-btn-xs" data-action="refresh-gateway" data-refresh-remote="true" title="Refresh remote mesh nodes">{}</button></div>"#,
+        icons::REFRESH
+    );
+    out.push_str(r#"<div class="eps-nodes-strip">"#);
+    for node in &state.mesh_nodes {
+        let dot_cls = if node.online { "dot-ok" } else { "dot-muted" };
+        let tier_cls = trust_tier_class(node.trust_tier);
+        let tier_lbl = trust_tier_label(node.trust_tier);
+        let local_tag = if node.is_local { " (local)" } else { "" };
+        let title_attr = escape_html(&format!("{}{} · {}", node.label, local_tag, tier_lbl));
+        let _ = write!(
+            out,
+            r#"<span class="eps-node-chip {tier_cls}" title="{title_attr}"><span class="eps-dot {dot_cls}"></span>{}<span class="eps-node-label">{}</span></span>"#,
+            icons::NODE,
+            escape_html(&node.label)
+        );
+    }
+    out.push_str("</div></section>");
+}
+
 fn render_project_block(
     state: &WebUiState,
     proj: &ProjectRecord,
@@ -251,8 +315,11 @@ fn render_project_block(
         escape_html(proj.slug.as_str())
     );
 
+    let cross_budget = state.cross_node_budget(&proj.slug);
     if let Some(budget) = &proj.token_budget {
-        render_token_budget_bar(budget, out);
+        render_token_budget_bar(budget, cross_budget, out);
+    } else if let Some(cb) = cross_budget {
+        render_cross_node_budget_summary(cb, out);
     }
 
     // Nested swarms belonging to this project
@@ -272,10 +339,22 @@ fn render_project_block(
     out.push_str("</div>");
 }
 
-fn render_token_budget_bar(budget: &epsilon_proto::TokenBudget, out: &mut String) {
-    if let Some(max) = budget.max_total_tokens {
-        let pct = budget
-            .spent_total_tokens
+fn render_token_budget_bar(
+    budget: &epsilon_proto::TokenBudget,
+    cross_budget: Option<&CrossNodeBudgetSummary>,
+    out: &mut String,
+) {
+    let local_spent = cross_budget
+        .map(|cb| cb.local_spent_total)
+        .unwrap_or(budget.spent_total_tokens);
+    let local_cap = cross_budget
+        .and_then(|cb| cb.local_cap_total)
+        .or(budget.max_total_tokens);
+    let show_mesh_pill = cross_budget
+        .is_some_and(|cb| cb.aggregate_spent_total > cb.local_spent_total || cb.per_node.len() > 1);
+
+    if let Some(max) = local_cap {
+        let pct = local_spent
             .saturating_mul(100)
             .checked_div(max)
             .map_or(100, |v| v.min(100));
@@ -288,15 +367,67 @@ fn render_token_budget_bar(budget: &epsilon_proto::TokenBudget, out: &mut String
         };
         let _ = write!(
             out,
-            r#"<div class="eps-budget{tone}"><div class="eps-budget-meta"><span>Budget</span><span class="eps-tabular">{} / {} ({pct}%)</span></div><progress class="eps-budget-progress" value="{pct}" max="100"></progress></div>"#,
-            format_compact_tokens(budget.spent_total_tokens),
+            r#"<div class="eps-budget{tone}"><div class="eps-budget-meta"><span>Budget</span><span class="eps-tabular">{} / {} ({pct}%)</span></div><progress class="eps-budget-progress" value="{pct}" max="100"></progress>"#,
+            format_compact_tokens(local_spent),
             format_compact_tokens(max)
         );
-    } else if budget.spent_total_tokens > 0 {
+        if show_mesh_pill && let Some(cb) = cross_budget {
+            let _ = write!(
+                out,
+                r#"<div class="eps-budget-mesh"><span class="eps-chip eps-chip-subtle eps-tabular" title="Best-effort cross-node spend across {} node(s)">mesh total: {}</span></div>"#,
+                cb.per_node.len().max(1),
+                format_compact_tokens(cb.aggregate_spent_total)
+            );
+        }
+        out.push_str("</div>");
+    } else if local_spent > 0 || show_mesh_pill {
+        out.push_str(r#"<div class="eps-budget"><div class="eps-budget-meta"><span>Tokens spent</span><span class="eps-tabular">"#);
+        out.push_str(&format_compact_tokens(local_spent));
+        out.push_str("</span></div>");
+        if show_mesh_pill && let Some(cb) = cross_budget {
+            let _ = write!(
+                out,
+                r#"<div class="eps-budget-mesh"><span class="eps-chip eps-chip-subtle eps-tabular">mesh total: {}</span></div>"#,
+                format_compact_tokens(cb.aggregate_spent_total)
+            );
+        }
+        out.push_str("</div>");
+    }
+}
+
+fn render_cross_node_budget_summary(cb: &CrossNodeBudgetSummary, out: &mut String) {
+    if let Some(max) = cb.local_cap_total {
+        let pct = cb
+            .local_spent_total
+            .saturating_mul(100)
+            .checked_div(max)
+            .map_or(100, |v| v.min(100));
+        let tone = if pct >= 100 {
+            " is-over"
+        } else if pct >= 80 {
+            " is-warn"
+        } else {
+            ""
+        };
         let _ = write!(
             out,
-            r#"<div class="eps-budget"><div class="eps-budget-meta"><span>Tokens spent</span><span class="eps-tabular">{}</span></div></div>"#,
-            format_compact_tokens(budget.spent_total_tokens)
+            r#"<div class="eps-budget{tone}"><div class="eps-budget-meta"><span>Budget</span><span class="eps-tabular">{} / {} ({pct}%)</span></div><progress class="eps-budget-progress" value="{pct}" max="100"></progress>"#,
+            format_compact_tokens(cb.local_spent_total),
+            format_compact_tokens(max)
+        );
+        if cb.aggregate_spent_total > cb.local_spent_total || cb.per_node.len() > 1 {
+            let _ = write!(
+                out,
+                r#"<div class="eps-budget-mesh"><span class="eps-chip eps-chip-subtle eps-tabular">mesh total: {}</span></div>"#,
+                format_compact_tokens(cb.aggregate_spent_total)
+            );
+        }
+        out.push_str("</div>");
+    } else if cb.aggregate_spent_total > 0 || cb.local_spent_total > 0 {
+        let _ = write!(
+            out,
+            r#"<div class="eps-budget"><div class="eps-budget-meta"><span>Mesh spend</span><span class="eps-tabular">mesh total: {}</span></div></div>"#,
+            format_compact_tokens(cb.aggregate_spent_total)
         );
     }
 }
@@ -322,15 +453,29 @@ fn render_sidebar_swarm_group(
     out.push_str(r#"<div class="eps-swarm-group">"#);
     let _ = write!(
         out,
-        r#"<div class="eps-swarm-group-head{active_cls}"><button type="button" class="eps-icon-btn eps-icon-btn-xs" data-action="toggle-swarm-group" data-swarm-id="{sid}" aria-label="Toggle swarm">{}</button><button type="button" class="eps-swarm-group-btn" data-action="open-swarm" data-swarm-id="{sid}">{}<span class="eps-nav-title">{}</span></button><span class="eps-chip eps-chip-subtle eps-tabular">{}</span>"#,
+        r#"<div class="eps-swarm-group-head{active_cls}"><button type="button" class="eps-icon-btn eps-icon-btn-xs" data-action="toggle-swarm-group" data-swarm-id="{sid}" aria-label="Toggle swarm">{}</button><button type="button" class="eps-swarm-group-btn" data-action="open-swarm" data-swarm-id="{sid}">{}<span class="eps-nav-title">{}</span></button>"#,
         if collapsed {
             icons::CHEVRON_RIGHT
         } else {
             icons::CHEVRON_DOWN
         },
         icons::SWARM,
-        escape_html(display_title),
-        member_count
+        escape_html(display_title)
+    );
+    if let Some(peer) = state.swarm_host_peers.get(swarm_id)
+        && state.is_remote_peer(peer)
+    {
+        let label = state.peer_label(peer);
+        let _ = write!(
+            out,
+            r#"<span class="eps-node-pill" title="Hosted on remote node {}">{}</span>"#,
+            escape_html(&label),
+            escape_html(&label)
+        );
+    }
+    let _ = write!(
+        out,
+        r#"<span class="eps-chip eps-chip-subtle eps-tabular">{member_count}</span>"#
     );
     if unread > 0 {
         let _ = write!(
@@ -357,6 +502,17 @@ fn render_sidebar_swarm_group(
                     mname,
                     member_state_label(row.state)
                 );
+                if let Some(peer) = &row.host_peer
+                    && state.is_remote_peer(peer)
+                {
+                    let label = state.peer_label(peer);
+                    let _ = write!(
+                        out,
+                        r#"<span class="eps-node-pill" title="Remote proxy worker on {}">{}</span>"#,
+                        escape_html(&label),
+                        escape_html(&label)
+                    );
+                }
                 if m_unread > 0 {
                     let _ = write!(
                         out,
@@ -569,6 +725,15 @@ fn render_banners(state: &WebUiState, out: &mut String) {
             );
         }
         ConnectionStatus::Connecting | ConnectionStatus::Connected => {}
+    }
+
+    if let Some(remote) = &state.remote_session_view {
+        let _ = write!(
+            out,
+            r#"<div class="eps-banner eps-banner-remote" role="status"><span class="eps-remote-banner-text">{} Viewing remote session on <strong>{}</strong></span><span class="eps-chip eps-chip-subtle">read-only</span></div>"#,
+            icons::NODE,
+            escape_html(&remote.node_label)
+        );
     }
 
     if let Some(msg) = &state.status_banner {
@@ -944,16 +1109,27 @@ fn render_composer_dock(state: &WebUiState, out: &mut String) {
     }
 
     let is_busy = state.is_session_busy();
-    let placeholder = if is_busy {
-        "Queue a Follow-up, or press ⌘⏎ to Steer mid-turn..."
+    let is_remote_readonly = state.remote_session_view.is_some();
+    let placeholder = if let Some(remote) = &state.remote_session_view {
+        format!(
+            "Read-only remote transcript on {} (type / for commands or switch to a local session)",
+            remote.node_label
+        )
+    } else if is_busy {
+        "Queue a Follow-up, or press ⌘⏎ to Steer mid-turn...".to_owned()
     } else {
-        "Message epsilon... (type / for commands, ⌘K to switch)"
+        "Message epsilon... (type / for commands, ⌘K to switch)".to_owned()
     };
 
-    out.push_str(r#"<form class="eps-composer" data-action="submit-prompt">"#);
+    let form_cls = if is_remote_readonly {
+        "eps-composer is-readonly"
+    } else {
+        "eps-composer"
+    };
     let _ = write!(
         out,
-        r#"<textarea name="prompt" class="eps-composer-input" rows="2" placeholder="{placeholder}">{}</textarea>"#,
+        r#"<form class="{form_cls}" data-action="submit-prompt"><textarea name="prompt" class="eps-composer-input" rows="2" placeholder="{}">{}</textarea>"#,
+        escape_html(&placeholder),
         escape_html(&state.composer_text)
     );
 
@@ -1037,9 +1213,10 @@ fn render_inspector(state: &WebUiState, active_tab: InspectorTab, out: &mut Stri
     let total_tasks = state.tasks.len();
 
     out.push_str(r#"<div class="eps-inspector-top"><div class="eps-seg-tabs" role="tablist">"#);
-    for (tab, key, label, badge, highlight) in [
-        (InspectorTab::Board, "board", "Board", board_count, false),
-        (InspectorTab::Tree, "tree", "Tree", tree_count, false),
+    let pending_inbox = state.inbox_pending_count;
+    for (tab, key, label, badge, tone_cls) in [
+        (InspectorTab::Board, "board", "Board", board_count, ""),
+        (InspectorTab::Tree, "tree", "Tree", tree_count, ""),
         (
             InspectorTab::Tasks,
             "tasks",
@@ -1049,18 +1226,20 @@ fn render_inspector(state: &WebUiState, active_tab: InspectorTab, out: &mut Stri
             } else {
                 total_tasks
             },
-            running_tasks > 0,
+            if running_tasks > 0 { " is-accent" } else { "" },
+        ),
+        (
+            InspectorTab::Inbox,
+            "inbox",
+            "Inbox",
+            pending_inbox,
+            if pending_inbox > 0 { " is-amber" } else { "" },
         ),
     ] {
         let active = if active_tab == tab { " is-active" } else { "" };
-        let badge_cls = if highlight {
-            "eps-tab-count is-accent"
-        } else {
-            "eps-tab-count"
-        };
         let _ = write!(
             out,
-            r#"<button type="button" role="tab" class="eps-seg-tab{active}" data-action="switch-inspector-tab" data-tab="{key}"><span>{label}</span><span class="{badge_cls} eps-tabular">{badge}</span></button>"#
+            r#"<button type="button" role="tab" class="eps-seg-tab{active}" data-action="switch-inspector-tab" data-tab="{key}"><span>{label}</span><span class="eps-tab-count{tone_cls} eps-tabular">{badge}</span></button>"#
         );
     }
     let _ = write!(
@@ -1074,6 +1253,7 @@ fn render_inspector(state: &WebUiState, active_tab: InspectorTab, out: &mut Stri
         InspectorTab::Board => render_board_inspector(state, out),
         InspectorTab::Tree => render_tree_inspector(state, out),
         InspectorTab::Tasks => render_tasks_inspector(state, out),
+        InspectorTab::Inbox => render_inbox_inspector(state, out),
     }
     out.push_str("</div></aside>");
 }
@@ -1137,6 +1317,17 @@ fn render_board_inspector(state: &WebUiState, out: &mut String) {
                     member_state_label(row.state),
                     member_state_label(row.state)
                 );
+                if let Some(peer) = &row.host_peer
+                    && state.is_remote_peer(peer)
+                {
+                    let label = state.peer_label(peer);
+                    let _ = write!(
+                        out,
+                        r#"<span class="eps-node-pill" title="Remote node {}">{}</span>"#,
+                        escape_html(&label),
+                        escape_html(&label)
+                    );
+                }
                 let roster_sid = escape_html(roster.swarm_id.as_str());
                 let _ = write!(
                     out,
@@ -1348,8 +1539,74 @@ fn render_tasks_inspector(state: &WebUiState, out: &mut String) {
     out.push_str("</section>");
 }
 
+fn render_inbox_inspector(state: &WebUiState, out: &mut String) {
+    out.push_str(r#"<section class="eps-panel eps-inbox">"#);
+    out.push_str(r#"<div class="eps-panel-header"><h3>Attention Inbox</h3>"#);
+    let _ = write!(
+        out,
+        r#"<button type="button" class="eps-icon-btn eps-icon-btn-xs" data-action="refresh-inbox" title="Refresh approvals">{}</button></div>"#,
+        icons::REFRESH
+    );
+
+    if state.inbox_approvals.is_empty() {
+        out.push_str(
+            r#"<div class="eps-empty">No remote dispatch approvals yet. Incoming <code>ask</code>-policy requests from paired mesh nodes appear here.</div>"#,
+        );
+    } else {
+        out.push_str(r#"<ul class="eps-approval-list">"#);
+        for rec in &state.inbox_approvals {
+            render_approval_card(rec, out);
+        }
+        out.push_str("</ul>");
+    }
+    out.push_str("</section>");
+}
+
+fn render_approval_card(rec: &ApprovalRecord, out: &mut String) {
+    let aid = escape_html(&rec.approval_id);
+    let req_label = escape_html(&rec.requester_label);
+    let tier_cls = trust_tier_class(rec.requester_tier);
+    let tier_lbl = trust_tier_label(rec.requester_tier);
+    let proj = escape_html(rec.project.as_str());
+    let sw = escape_html(rec.swarm_id.as_str());
+    let op = escape_html(&rec.op_summary);
+    let (status_cls, status_lbl) = approval_status_badge(rec.status);
+    let pending_cls = if rec.status == ApprovalStatus::Pending {
+        " is-pending"
+    } else {
+        ""
+    };
+
+    let _ = write!(
+        out,
+        r#"<li class="eps-approval-card{pending_cls}" data-approval-id="{aid}"><div class="eps-approval-head"><span class="eps-approval-requester">{}<strong>{req_label}</strong><span class="eps-chip {tier_cls}">{tier_lbl}</span></span><span class="eps-chip {status_cls}">{status_lbl}</span></div>"#,
+        icons::NODE
+    );
+    let _ = write!(
+        out,
+        r#"<div class="eps-approval-targets"><span class="eps-chip eps-chip-mono">proj:{proj}</span><span class="eps-chip eps-chip-subtle">swarm:{sw}</span></div>"#
+    );
+    let _ = write!(
+        out,
+        r#"<div class="eps-approval-op"><code>{op}</code></div>"#
+    );
+    let _ = write!(
+        out,
+        r#"<div class="eps-approval-meta eps-tabular"><span>id: {aid}</span><span>expires: {} ms</span></div>"#,
+        rec.expires_at_ms
+    );
+
+    if rec.status == ApprovalStatus::Pending {
+        let _ = write!(
+            out,
+            r#"<div class="eps-approval-actions"><button type="button" class="eps-btn eps-btn-primary eps-btn-xs" data-action="approve-inbox" data-approval-id="{aid}" data-for-swarm="false">Approve Once</button><button type="button" class="eps-btn eps-btn-xs" data-action="approve-inbox" data-approval-id="{aid}" data-for-swarm="true">Approve for Swarm</button><button type="button" class="eps-btn eps-btn-danger eps-btn-xs" data-action="deny-inbox" data-approval-id="{aid}">Deny</button></div>"#
+        );
+    }
+    out.push_str("</li>");
+}
+
 // -----------------------------------------------------------------------------
-// Modals: Command Palette, New Session, New Swarm
+// Modals: Command Palette, New Session, New Swarm, Promote Session
 // -----------------------------------------------------------------------------
 
 fn render_command_palette(state: &WebUiState, out: &mut String) {
@@ -1487,9 +1744,94 @@ fn render_new_swarm_modal(state: &WebUiState, out: &mut String) {
     );
 }
 
+fn render_promote_session_modal(state: &WebUiState, out: &mut String) {
+    let default_sid = state
+        .promote_target_session
+        .as_ref()
+        .or(state.active_session_id.as_ref())
+        .map(|s| s.as_str())
+        .unwrap_or("");
+    let default_swarm_id = if default_sid.is_empty() {
+        String::new()
+    } else {
+        format!("swarm-{}", default_sid.trim_start_matches("sess-"))
+    };
+
+    out.push_str(
+        r#"<div class="eps-modal-backdrop" data-action="close-modal" role="dialog" aria-modal="true" aria-label="Promote Session to Swarm">"#,
+    );
+    out.push_str(r#"<div class="eps-modal" data-stop-propagation="true">"#);
+    let _ = write!(
+        out,
+        r#"<div class="eps-modal-head"><h3>Promote Solo Session to Swarm</h3><button type="button" class="eps-icon-btn eps-icon-btn-xs" data-action="close-modal" aria-label="Close">{}</button></div>"#,
+        icons::CLOSE
+    );
+    out.push_str(r#"<form class="eps-modal-form" data-action="promote-session">"#);
+    let _ = write!(
+        out,
+        r#"<label class="eps-field"><span>Solo session ID</span><input type="text" name="session_id" class="eps-input" value="{}" placeholder="sess-..." required /></label>"#,
+        escape_html(default_sid)
+    );
+    let _ = write!(
+        out,
+        r#"<label class="eps-field"><span>New Swarm ID</span><input type="text" name="swarm_id" class="eps-input" value="{}" placeholder="e.g. feature-swarm" required /></label>"#,
+        escape_html(&default_swarm_id)
+    );
+    out.push_str(
+        r#"<label class="eps-field"><span>Swarm title <em class="eps-muted">(optional)</em></span><input type="text" name="title" class="eps-input" placeholder="e.g. Promoted Refactor Swarm" /></label>"#,
+    );
+    if !state.projects.is_empty() {
+        out.push_str(
+            r#"<label class="eps-field"><span>Project <em class="eps-muted">(optional)</em></span><select name="project" class="eps-input"><option value="">None (standalone)</option>"#,
+        );
+        for proj in &state.projects {
+            let slug = escape_html(proj.slug.as_str());
+            let _ = write!(
+                out,
+                r#"<option value="{slug}">{} ({slug})</option>"#,
+                escape_html(&proj.title)
+            );
+        }
+        out.push_str("</select></label>");
+    } else {
+        out.push_str(
+            r#"<label class="eps-field"><span>Project slug <em class="eps-muted">(optional)</em></span><input type="text" name="project" class="eps-input" placeholder="e.g. epsilon" /></label>"#,
+        );
+    }
+    out.push_str(
+        r#"<div class="eps-modal-actions"><button type="button" class="eps-btn eps-btn-ghost" data-action="close-modal">Cancel</button><button type="submit" class="eps-btn eps-btn-primary">Promote to Swarm</button></div></form></div></div>"#,
+    );
+}
+
 // -----------------------------------------------------------------------------
 // Formatting Helpers
 // -----------------------------------------------------------------------------
+
+const fn trust_tier_label(tier: NodeTrustTier) -> &'static str {
+    match tier {
+        NodeTrustTier::OwnerDevice => "OwnerDevice",
+        NodeTrustTier::DevServer => "DevServer",
+        NodeTrustTier::EphemeralVm => "EphemeralVm",
+    }
+}
+
+const fn trust_tier_class(tier: NodeTrustTier) -> &'static str {
+    match tier {
+        NodeTrustTier::OwnerDevice => "eps-tier-owner",
+        NodeTrustTier::DevServer => "eps-tier-dev",
+        NodeTrustTier::EphemeralVm => "eps-tier-ephemeral",
+    }
+}
+
+const fn approval_status_badge(status: ApprovalStatus) -> (&'static str, &'static str) {
+    match status {
+        ApprovalStatus::Pending => ("eps-chip-warn", "Pending"),
+        ApprovalStatus::ApprovedOnce => ("eps-chip-ok", "ApprovedOnce"),
+        ApprovalStatus::ApprovedForSwarm => ("eps-chip-accent", "ApprovedForSwarm"),
+        ApprovalStatus::Denied => ("eps-chip-err", "Denied"),
+        ApprovalStatus::Expired => ("eps-chip-subtle", "Expired"),
+    }
+}
 
 fn active_member_branch(state: &WebUiState) -> Option<&str> {
     let sid = state.active_session_id.as_ref()?;

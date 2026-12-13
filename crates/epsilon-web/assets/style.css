@@ -2176,6 +2176,263 @@ kbd {
 }
 
 /* ============================================================================
+   Personal Multi-Node Mesh, Attention Inbox, Cross-Node Budgets & Promotion
+   ============================================================================ */
+
+.eps-inbox-shortcut-wrap {
+  padding: 0 10px 8px;
+}
+
+.eps-inbox-shortcut {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--fg);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+  transition: background var(--ease), border-color var(--ease);
+}
+
+.eps-inbox-shortcut:hover {
+  background: var(--surface-hover);
+  border-color: var(--border-strong);
+}
+
+.eps-inbox-shortcut.is-active {
+  background: var(--surface-active);
+  border-color: var(--accent);
+}
+
+.eps-inbox-shortcut.has-pending {
+  border-color: var(--warn);
+  background: var(--warn-soft);
+}
+
+.eps-inbox-ico {
+  display: inline-flex;
+  color: var(--muted);
+}
+
+.eps-inbox-shortcut.has-pending .eps-inbox-ico {
+  color: var(--warn);
+}
+
+.eps-inbox-badge {
+  margin-left: auto;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--surface-2);
+  color: var(--muted);
+}
+
+.eps-inbox-badge.is-amber,
+.eps-tab-count.is-amber {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.eps-nodes-section {
+  padding-top: 2px;
+}
+
+.eps-nodes-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding: 2px 0 4px;
+}
+
+.eps-node-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--fg-soft);
+  font-size: 11px;
+  font-family: var(--mono);
+  max-width: 100%;
+}
+
+.eps-node-chip.eps-tier-owner {
+  border-color: var(--accent-soft);
+}
+
+.eps-node-chip.eps-tier-dev {
+  border-color: var(--ok-soft);
+}
+
+.eps-node-chip.eps-tier-ephemeral {
+  border-color: var(--warn-soft);
+}
+
+.eps-node-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.eps-node-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-2);
+  color: var(--fg-soft);
+  font-size: 10px;
+  font-family: var(--mono);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.eps-budget-mesh {
+  margin-top: 4px;
+  display: flex;
+  justify-content: flex-end;
+}
+
+.eps-session-li {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.eps-session-li .eps-session-row {
+  flex: 1;
+  min-width: 0;
+}
+
+.eps-promote-btn {
+  flex-shrink: 0;
+  opacity: 0.72;
+  padding: 3px 6px;
+  font-size: 11px;
+  gap: 3px;
+}
+
+.eps-session-li:hover .eps-promote-btn,
+.eps-promote-btn:focus-visible {
+  opacity: 1;
+}
+
+.eps-banner-remote {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--border-strong);
+  color: var(--fg-soft);
+}
+
+.eps-remote-banner-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.eps-composer.is-readonly {
+  opacity: 0.78;
+  border-style: dashed;
+}
+
+.eps-approval-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.eps-approval-card {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  box-shadow: var(--shadow-sm);
+}
+
+.eps-approval-card.is-pending {
+  border-color: var(--warn);
+}
+
+.eps-approval-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.eps-approval-requester {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+}
+
+.eps-approval-targets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.eps-approval-op {
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--code-bg);
+  border: 1px solid var(--border);
+  font-family: var(--mono);
+  font-size: 12px;
+  overflow-x: auto;
+}
+
+.eps-approval-meta {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.eps-approval-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 2px;
+}
+
+.eps-tier-owner {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.eps-tier-dev {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+.eps-tier-ephemeral {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+/* ============================================================================
    Responsive Narrow / Mobile Viewports
    ============================================================================ */
 

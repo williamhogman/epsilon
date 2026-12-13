@@ -5,11 +5,14 @@ use std::time::Duration;
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use epsilon_proto::{
-    AssistantPart, BoardMessage, CoreTool, DaemonEvent, EntryId, EntryKind, EventEnvelope,
-    EventScope, ImageAttachment, MemberState, ModelConfig, ProjectRecord, ProjectSlug, PromptMode,
-    SessionEntry, SessionId, SessionMeta, SessionState, StreamChannel, SwarmId, SwarmMember,
-    SwarmRoster, SystemNoticeKind, TaskId, TaskInfo, TaskState, ThinkingLevel, TokenBudget,
-    TokenUsage, ToolCall, ToolResult, UserAgentPlacement, UserAgentRecord, WorkspaceMode,
+    ApprovalRecord, ApprovalStatus, AssistantPart, BoardMessage, CoreTool, CrossNodeBudgetSummary,
+    DaemonEvent, EntryId, EntryKind, EventEnvelope, EventScope, GatewayNodeSnapshot,
+    ImageAttachment, MemberState, MeshGatewaySnapshot, ModelConfig, NodeCapabilities,
+    NodeTrustTier, PeerId, ProjectRecord, ProjectSlug, ProjectSpendReport, PromptMode,
+    RemoteDispatchOp, RemoteDispatchRequest, SessionEntry, SessionId, SessionMeta, SessionState,
+    StreamChannel, SwarmId, SwarmMember, SwarmRoster, SystemNoticeKind, TaskId, TaskInfo,
+    TaskState, ThinkingLevel, TokenBudget, TokenUsage, ToolCall, ToolResult, UserAgentPlacement,
+    UserAgentRecord, WorkspaceMode,
 };
 use epsilon_tui::state::{DEFAULT_MODEL_LABEL, thinking_level_label};
 use epsilon_tui::{
@@ -2931,5 +2934,381 @@ async fn slash_projects_project_get_and_user_agent_non_blocking_in_event_loop() 
             .status_message
             .as_deref()
             .is_some_and(|m| m.contains("not initialized"))
+    );
+}
+
+#[test]
+fn mesh_node_pills_status_bar_counts_and_cross_node_budget_render() {
+    let mut state = AppState::new(ConnectionTarget::Local);
+    state.active_project = Some(sample_project_record("epsilon", Some(10_000), 1_200));
+
+    let gateway = MeshGatewaySnapshot {
+        local_peer_id: PeerId::from("peer-laptop"),
+        nodes: vec![
+            GatewayNodeSnapshot {
+                peer_id: PeerId::from("peer-laptop"),
+                label: "laptop".to_owned(),
+                trust_tier: NodeTrustTier::OwnerDevice,
+                is_local: true,
+                online: true,
+                capabilities: NodeCapabilities::default(),
+                projects: vec![],
+                swarms: vec![],
+                sessions: vec![],
+                last_refreshed_ms: Some(1_000),
+            },
+            GatewayNodeSnapshot {
+                peer_id: PeerId::from("peer-dev"),
+                label: "dev-server".to_owned(),
+                trust_tier: NodeTrustTier::DevServer,
+                is_local: false,
+                online: true,
+                capabilities: NodeCapabilities::default(),
+                projects: vec![],
+                swarms: vec![],
+                sessions: vec![],
+                last_refreshed_ms: Some(1_000),
+            },
+        ],
+        budgets: vec![CrossNodeBudgetSummary {
+            project: ProjectSlug::from("epsilon"),
+            local_spent_total: 1_200,
+            local_cap_total: Some(10_000),
+            aggregate_spent_total: 4_500,
+            per_node: vec![
+                ProjectSpendReport {
+                    peer_id: PeerId::from("peer-laptop"),
+                    peer_label: "laptop".to_owned(),
+                    project: ProjectSlug::from("epsilon"),
+                    spent_prompt_tokens: 700,
+                    spent_output_tokens: 500,
+                    spent_total_tokens: 1_200,
+                    local_cap_total_tokens: Some(10_000),
+                    reported_at_ms: 1_000,
+                },
+                ProjectSpendReport {
+                    peer_id: PeerId::from("peer-dev"),
+                    peer_label: "dev-server".to_owned(),
+                    project: ProjectSlug::from("epsilon"),
+                    spent_prompt_tokens: 2_000,
+                    spent_output_tokens: 1_300,
+                    spent_total_tokens: 3_300,
+                    local_cap_total_tokens: None,
+                    reported_at_ms: 1_000,
+                },
+            ],
+        }],
+        pending_approvals_count: 2,
+    };
+    state.apply_gateway_snapshot(gateway);
+
+    let mut members = BTreeMap::new();
+    members.insert(
+        "coordinator".to_owned(),
+        sample_member(
+            "coordinator",
+            "sess-coord",
+            MemberState::Working,
+            None,
+            None,
+            0,
+        ),
+    );
+    let mut remote_worker = sample_member(
+        "gpu-worker",
+        "sess-remote-gpu",
+        MemberState::Working,
+        Some("coordinator"),
+        Some("coordinator"),
+        1,
+    );
+    remote_worker.host_peer = Some(PeerId::from("peer-dev"));
+    members.insert("gpu-worker".to_owned(), remote_worker);
+
+    state.set_swarm_roster(SwarmRoster {
+        swarm_id: SwarmId::from("sw-mesh"),
+        title: "Mesh Swarm".to_owned(),
+        base_repo_path: "/repo".to_owned(),
+        project: Some(ProjectSlug::from("epsilon")),
+        members,
+        stall_timeout_ms: None,
+        created_at_ms: 1_000,
+    });
+
+    // Status bar shows cross-node budget, mesh node count, and pending inbox count.
+    let main_screen = render_to_string(&state, 160, 14);
+    assert!(
+        main_screen.contains("[budget: 1200/10000 mesh:4500]"),
+        "expected cross-node budget in status bar:
+{main_screen}"
+    );
+    assert!(
+        main_screen.contains("mesh:2 nodes"),
+        "expected mesh node count in status bar:
+{main_screen}"
+    );
+    assert!(
+        main_screen.contains("inbox:2 pending"),
+        "expected pending inbox badge in status bar:
+{main_screen}"
+    );
+
+    // Swarm overlay renders `[node:dev-server]` next to the remote proxy worker only.
+    state.active_view = ActiveView::SwarmOverlay;
+    let swarm_screen = render_to_string(&state, 140, 22);
+    assert!(
+        swarm_screen.contains("gpu-worker [node:dev-server]"),
+        "expected remote proxy node pill in swarm roster:
+{swarm_screen}"
+    );
+    assert!(
+        !swarm_screen.contains("coordinator [node:"),
+        "local coordinator must not render remote node pill:
+{swarm_screen}"
+    );
+
+    // Zero panics on tiny terminal with mesh state populated.
+    let _ = render_to_string(&state, 20, 6);
+}
+
+#[tokio::test]
+async fn tui_slash_inbox_approve_deny_and_promote_dispatch_exact_rpcs() {
+    let (transport, mut handle) =
+        ChannelTransport::pair(ConnectionStatus::connected(ConnectionTarget::Local));
+    let mut state = AppState::new(ConnectionTarget::Local);
+    state.apply_session_snapshot(SessionSnapshot {
+        meta: sample_meta("sess-solo-9", None, None),
+        state: SessionState::Idle,
+        entries: vec![],
+        tree_entries: vec![],
+        running_tasks: vec![],
+        last_seq: 0,
+        prompt_templates: vec![],
+    });
+
+    let req = RemoteDispatchRequest {
+        dispatch_id: "disp-1".to_owned(),
+        requester_peer: PeerId::from("peer-dev"),
+        target_peer: PeerId::from("peer-laptop"),
+        swarm_id: SwarmId::from("sw-1"),
+        project: ProjectSlug::from("epsilon"),
+        op: RemoteDispatchOp::SpawnMember {
+            swarm_id: SwarmId::from("sw-1"),
+            project: ProjectSlug::from("epsilon"),
+            member_name: "w1".to_owned(),
+            brief: "Run tests".to_owned(),
+            model: None,
+            workspace_mode: WorkspaceMode::Worktree,
+            git_bundle_b64: None,
+            git_ref: None,
+        },
+        issued_at_ms: 100,
+        expires_at_ms: 300_100,
+        payload_sha256_hex: "aa".repeat(32),
+        signature_hex: "bb".repeat(64),
+    };
+    let pending_approval = ApprovalRecord {
+        approval_id: "appr-1".to_owned(),
+        dispatch_id: req.dispatch_id.clone(),
+        requester_peer: req.requester_peer.clone(),
+        requester_label: "dev-server".to_owned(),
+        requester_tier: NodeTrustTier::DevServer,
+        swarm_id: req.swarm_id.clone(),
+        project: req.project.clone(),
+        op_summary: "spawn_member:w1 (worktree)".to_owned(),
+        payload_sha256_hex: req.payload_sha256_hex.clone(),
+        request: req,
+        status: ApprovalStatus::Pending,
+        created_at_ms: 100,
+        expires_at_ms: 300_100,
+        decided_at_ms: None,
+        decided_by: None,
+    };
+
+    let mut approved_once = pending_approval.clone();
+    approved_once.status = ApprovalStatus::ApprovedOnce;
+
+    let mut denied_rec = pending_approval.clone();
+    denied_rec.approval_id = "appr-2".to_owned();
+    denied_rec.status = ApprovalStatus::Denied;
+
+    let promoted_roster = SwarmRoster {
+        swarm_id: SwarmId::from("sw-promoted"),
+        title: "Promoted sw-promoted".to_owned(),
+        base_repo_path: "/repo".to_owned(),
+        project: Some(ProjectSlug::from("epsilon")),
+        members: BTreeMap::from([(
+            "coordinator".to_owned(),
+            sample_member(
+                "coordinator",
+                "sess-solo-9",
+                MemberState::Waiting,
+                None,
+                None,
+                0,
+            ),
+        )]),
+        stall_timeout_ms: None,
+        created_at_ms: 500,
+    };
+    let promoted_snap = SessionSnapshot {
+        meta: sample_meta("sess-solo-9", None, Some("sw-promoted")),
+        state: SessionState::Idle,
+        entries: vec![],
+        tree_entries: vec![],
+        running_tasks: vec![],
+        last_seq: 1,
+        prompt_templates: vec![],
+    };
+
+    let pending_for_server = pending_approval.clone();
+    let approved_for_server = approved_once.clone();
+    let denied_for_server = denied_rec.clone();
+    let roster_for_server = promoted_roster.clone();
+    let snap_for_server = promoted_snap.clone();
+
+    let server = tokio::spawn(async move {
+        let mut seen = Vec::new();
+        while let Some(call) = handle.rpc_rx.recv().await {
+            seen.push((call.method.clone(), call.params.clone()));
+            let resp = match call.method.as_str() {
+                "inbox.list" => Ok(json!({
+                    "approvals": [pending_for_server],
+                    "pending_count": 1
+                })),
+                "inbox.approve" => Ok(json!({ "approval": approved_for_server })),
+                "inbox.deny" => Ok(json!({ "approval": denied_for_server })),
+                "session.promote" => Ok(json!({
+                    "swarm_id": "sw-promoted",
+                    "coordinator_session_id": "sess-solo-9",
+                    "preserved_entries": 2,
+                    "roster": roster_for_server
+                })),
+                "session.open" => Ok(serde_json::to_value(&snap_for_server).unwrap()),
+                "events.subscribe" => Ok(json!({ "latest_seq": 1 })),
+                other => panic!("unexpected RPC method: {other}"),
+            };
+            let _ = call.reply.send(resp);
+        }
+        seen
+    });
+
+    // 1. `/inbox`
+    type_text(&mut state, "/inbox");
+    let actions = state.handle_key(key(KeyCode::Enter));
+    assert_eq!(actions, vec![TuiAction::ListInbox]);
+    for act in actions {
+        assert!(!dispatch_action(&transport, &mut state, act).await);
+    }
+    assert_eq!(state.pending_approvals_count, 1);
+    assert_eq!(state.inbox_approvals.len(), 1);
+    assert!(
+        state
+            .status_message
+            .as_deref()
+            .is_some_and(|m| m.contains("appr-1") && m.contains("dev-server"))
+    );
+
+    // 2. `/approve appr-1` (once) and `/approve appr-1 swarm`
+    type_text(&mut state, "/approve appr-1");
+    let actions = state.handle_key(key(KeyCode::Enter));
+    assert_eq!(
+        actions,
+        vec![TuiAction::ApproveInbox {
+            approval_id: "appr-1".to_owned(),
+            for_swarm: false,
+        }]
+    );
+    for act in actions {
+        assert!(!dispatch_action(&transport, &mut state, act).await);
+    }
+    assert_eq!(state.pending_approvals_count, 0);
+
+    type_text(&mut state, "/approve appr-1 swarm");
+    let actions = state.handle_key(key(KeyCode::Enter));
+    assert_eq!(
+        actions,
+        vec![TuiAction::ApproveInbox {
+            approval_id: "appr-1".to_owned(),
+            for_swarm: true,
+        }]
+    );
+    for act in actions {
+        assert!(!dispatch_action(&transport, &mut state, act).await);
+    }
+
+    // 3. `/deny appr-2 untrusted node`
+    type_text(&mut state, "/deny appr-2 untrusted node");
+    let actions = state.handle_key(key(KeyCode::Enter));
+    assert_eq!(
+        actions,
+        vec![TuiAction::DenyInbox {
+            approval_id: "appr-2".to_owned(),
+            reason: Some("untrusted node".to_owned()),
+        }]
+    );
+    for act in actions {
+        assert!(!dispatch_action(&transport, &mut state, act).await);
+    }
+
+    // 4. `/promote sw-promoted epsilon`
+    type_text(&mut state, "/promote sw-promoted epsilon");
+    let actions = state.handle_key(key(KeyCode::Enter));
+    assert_eq!(
+        actions,
+        vec![TuiAction::PromoteSession {
+            session_id: Some(SessionId::from("sess-solo-9")),
+            swarm_id: SwarmId::from("sw-promoted"),
+            project: Some(ProjectSlug::from("epsilon")),
+        }]
+    );
+    for act in actions {
+        assert!(!dispatch_action(&transport, &mut state, act).await);
+    }
+    assert_eq!(state.active_swarm_id(), Some(SwarmId::from("sw-promoted")));
+    assert!(
+        state
+            .status_message
+            .as_deref()
+            .is_some_and(|m| m.contains("Promoted session 'sess-solo-9'"))
+    );
+
+    drop(transport);
+    let seen = server.await.expect("server join");
+    assert_eq!(
+        seen[0],
+        ("inbox.list".to_owned(), json!({ "pending_only": false }))
+    );
+    assert_eq!(
+        seen[1],
+        (
+            "inbox.approve".to_owned(),
+            json!({ "approval_id": "appr-1", "mode": "once" })
+        )
+    );
+    assert_eq!(
+        seen[2],
+        (
+            "inbox.approve".to_owned(),
+            json!({ "approval_id": "appr-1", "mode": "swarm" })
+        )
+    );
+    assert_eq!(
+        seen[3],
+        (
+            "inbox.deny".to_owned(),
+            json!({ "approval_id": "appr-2", "reason": "untrusted node" })
+        )
+    );
+    assert_eq!(
+        seen[4],
+        (
+            "session.promote".to_owned(),
+            json!({
+                "session_id": "sess-solo-9",
+                "swarm_id": "sw-promoted",
+                "project": "epsilon"
+            })
+        )
     );
 }

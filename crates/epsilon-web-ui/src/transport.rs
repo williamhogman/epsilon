@@ -11,10 +11,11 @@ use std::collections::VecDeque;
 use std::fmt;
 
 use epsilon_proto::{
-    EntryId, EventScope, ModelConfig, ProjectSlug, PromptMode, RpcRequest, ServerFrame, SessionId,
-    SwarmId, TaskId, ThinkingLevel,
+    EntryId, EventScope, ModelConfig, PeerId, ProjectSlug, PromptMode, RpcRequest, ServerFrame,
+    SessionId, SwarmId, TaskId, ThinkingLevel,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 /// Underlying wire transport class backing a [`WebTransport`] implementation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -185,7 +186,7 @@ pub enum WebView {
     Sessions,
 }
 
-/// Active tab inside the collapsible right-hand Inspector Drawer (`[D65]`).
+/// Active tab inside the collapsible right-hand Inspector Drawer (`[D65]`, `[D70]`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InspectorTab {
@@ -193,9 +194,10 @@ pub enum InspectorTab {
     Board,
     Tree,
     Tasks,
+    Inbox,
 }
 
-/// Active overlay modal dialog (`[D65]`).
+/// Active overlay modal dialog (`[D65]`, `[D71]`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ActiveModal {
@@ -203,6 +205,7 @@ pub enum ActiveModal {
     None,
     NewSession,
     NewSwarm,
+    PromoteSession,
     CommandPalette,
 }
 
@@ -305,6 +308,36 @@ pub enum WebAction {
     Subscribe {
         scope: EventScope,
         after_seq: u64,
+    },
+    RefreshGateway {
+        #[serde(default)]
+        refresh_remote: bool,
+    },
+    ListMeshPeers,
+    ProxyRemoteRpc {
+        peer_id: PeerId,
+        method: String,
+        #[serde(default)]
+        params: Value,
+    },
+    RefreshInbox,
+    ApproveInbox {
+        approval_id: String,
+        #[serde(default)]
+        for_swarm: bool,
+    },
+    DenyInbox {
+        approval_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    PromoteSession {
+        session_id: SessionId,
+        swarm_id: SwarmId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<ProjectSlug>,
     },
 }
 
@@ -434,6 +467,39 @@ pub enum UiEvent {
         body: String,
         #[serde(default)]
         urgent: bool,
+    },
+    RefreshGateway {
+        #[serde(default)]
+        refresh_remote: bool,
+    },
+    ProxyRemoteRpc {
+        peer_id: PeerId,
+        method: String,
+        #[serde(default)]
+        params: Value,
+    },
+    RefreshInbox,
+    ApproveInbox {
+        approval_id: String,
+        #[serde(default)]
+        for_swarm: bool,
+    },
+    DenyInbox {
+        approval_id: String,
+        #[serde(default)]
+        reason: Option<String>,
+    },
+    OpenPromoteModal {
+        #[serde(default)]
+        session_id: Option<String>,
+    },
+    PromoteSession {
+        session_id: SessionId,
+        swarm_id: SwarmId,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        project: Option<ProjectSlug>,
     },
     ConnectionChanged {
         status: ConnectionStatus,
