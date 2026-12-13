@@ -1,10 +1,11 @@
 //! Per-user persistent `epsilon` daemon hosting multi-workspace sessions, real OS process/FS
 //! seams, sequenced event replay, reactive timers, multi-agent swarms, and persistent MCP pools
-//! (ADR 0003..0009, PR-03..PR-09).
+//! (ADR 0003..0009, ADR 0013, PR-03..PR-09).
 
 pub mod client;
 pub mod events;
 pub mod os_seams;
+pub mod provider;
 pub mod server;
 pub mod state;
 
@@ -13,6 +14,10 @@ pub use events::{DEFAULT_EVENT_RING_CAPACITY, EventHub, EventSubscription, scope
 pub use os_seams::{
     DEFAULT_BASH_WAIT_MS, DEFAULT_KILL_GRACE_MS, OsProcessRunner, OsWorkspaceFs, SystemClock,
     SystemRng,
+};
+pub use provider::{
+    ModelProvider, MultiProviderEnvInit, MultiProviderModelClient, normalize_openai_model_id,
+    provider_for_model,
 };
 pub use server::{
     DaemonError, DaemonResult, DaemonServer, RunningDaemon, ShutdownHandle, serve_stream,

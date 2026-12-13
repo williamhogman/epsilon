@@ -1660,7 +1660,9 @@ impl AppState {
                     }]
                 }
                 None => {
-                    self.set_status_message("Usage: /thinking <off|minimal|low|medium|high|xhigh>");
+                    self.set_status_message(
+                        "Usage: /thinking <off|minimal|low|medium|high|xhigh|max>",
+                    );
                     Vec::new()
                 }
             },
@@ -1718,6 +1720,26 @@ impl AppState {
                     }
                     None => {
                         self.set_status_message("Usage: /code-exec [on|off]");
+                        Vec::new()
+                    }
+                }
+            }
+            "persistent" | "persistent-mode" | "persistent_mode" => {
+                match parse_tool_toggle(arg, self.model_config.persistent_mode) {
+                    Some(enabled) => {
+                        let mut next = self.model_config.clone();
+                        next.persistent_mode = enabled;
+                        self.set_status_message(format!(
+                            "Persistent mode: {}",
+                            if enabled { "on" } else { "off" }
+                        ));
+                        vec![TuiAction::SetModel {
+                            session_id: self.active_session_id.clone(),
+                            model: next,
+                        }]
+                    }
+                    None => {
+                        self.set_status_message("Usage: /persistent [on|off]");
                         Vec::new()
                     }
                 }

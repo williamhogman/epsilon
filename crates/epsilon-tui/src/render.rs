@@ -1154,7 +1154,7 @@ fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
 }
 
 fn format_server_tool_badges(model: &epsilon_proto::ModelConfig) -> String {
-    let mut badges: Vec<&str> = Vec::with_capacity(4);
+    let mut badges: Vec<&str> = Vec::with_capacity(5);
     if model.google_search {
         badges.push("[search]");
     }
@@ -1166,6 +1166,9 @@ fn format_server_tool_badges(model: &epsilon_proto::ModelConfig) -> String {
     }
     if model.cached_content.is_some() {
         badges.push("[cache]");
+    }
+    if model.persistent_mode {
+        badges.push("[persistent]");
     }
     badges.join(" ")
 }

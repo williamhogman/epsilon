@@ -11,6 +11,7 @@ dirs = { workspace = true }
 epsilon-core = { workspace = true }
 epsilon-gemini = { workspace = true }
 epsilon-mcp = { workspace = true }
+epsilon-openai = { workspace = true }
 epsilon-proto = { workspace = true }
 epsilon-workspace = { workspace = true }
 futures = { workspace = true }
