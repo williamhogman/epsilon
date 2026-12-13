@@ -788,12 +788,9 @@ impl SwarmManager {
             message: msg.clone(),
         });
 
-        // Advance the sender's own read cursor unless explicitly self-mentioned so agents
-        // do not accumulate self-echoes of their own board posts.
-        let self_mentioned = mentions.iter().any(|m| m == from);
-        if !self_mentioned && let Some(sender) = self.roster.members.get_mut(from) {
-            sender.last_board_seq = seq;
-        }
+        // Do not advance the sender's `last_board_seq` on send: cursors advance strictly on
+        // wake-up delivery so posting never skips unread messages from other members (`PR-06`),
+        // while `entry.from != target` prevents self-echoes on subsequent wake-ups.
 
         // Resolve recipients in deterministic sorted order.
         let mut recipients = BTreeSet::new();
