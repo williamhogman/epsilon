@@ -50,13 +50,49 @@
           epsilonModule = { config, lib, pkgs, utils, ... }:
             let
               cfg = config.services.epsilon;
+              storeDirNormalized =
+                let
+                  segs = builtins.filter (seg: seg != "" && seg != ".") (lib.splitString "/" builtins.storeDir);
+                in
+                "/" + lib.concatStringsSep "/" segs;
               isRuntimeAbsPath = p:
-                !(builtins.hasContext p)
+                let
+                  rawSegments = lib.splitString "/" (lib.removePrefix "/" p);
+                  hasCanonicalSegments =
+                    rawSegments != [ ]
+                    && builtins.all (seg: seg != "" && seg != "." && seg != "..") rawSegments;
+                  normSegments = builtins.filter (seg: seg != "" && seg != ".") rawSegments;
+                  normalized = "/" + lib.concatStringsSep "/" normSegments;
+                in
+                builtins.isString p
+                && !(builtins.hasContext p)
+                && !(lib.hasInfix "\n" p)
+                && !(lib.hasInfix "\r" p)
                 && lib.hasPrefix "/" p
-                && p != builtins.storeDir
-                && !(lib.hasPrefix "${builtins.storeDir}/" p)
+                && !(lib.hasSuffix "/" p)
+                && !(lib.hasInfix "//" p)
+                && !(lib.hasInfix "/./" p)
+                && !(lib.hasSuffix "/." p)
                 && !(lib.hasInfix "/../" p)
-                && !(lib.hasSuffix "/.." p);
+                && !(lib.hasSuffix "/.." p)
+                && hasCanonicalSegments
+                && normalized != storeDirNormalized
+                && !(lib.hasPrefix "${storeDirNormalized}/" normalized);
+              stateDirectory =
+                let
+                  rel = lib.removePrefix "/var/lib/" cfg.homeDir;
+                in
+                if
+                  isRuntimeAbsPath cfg.homeDir
+                  && lib.hasPrefix "/var/lib/" cfg.homeDir
+                  && rel != ""
+                  && !(lib.hasInfix " " rel)
+                  && !(lib.hasInfix "\t" rel)
+                  && !(lib.hasInfix ":" rel)
+                then
+                  rel
+                else
+                  null;
             in {
               options.services.epsilon = {
                 enable = lib.mkEnableOption "epsilon persistent coding-agent daemon";
@@ -127,19 +163,19 @@
                 assertions = [
                   {
                     assertion = isRuntimeAbsPath cfg.homeDir;
-                    message = "services.epsilon.homeDir must be an absolute runtime path outside ${builtins.storeDir} (got: ${cfg.homeDir}).";
+                    message = "services.epsilon.homeDir must be a canonical single-line absolute runtime path outside ${builtins.storeDir} (got: ${cfg.homeDir}).";
                   }
                   {
                     assertion = cfg.socketPath == null || isRuntimeAbsPath cfg.socketPath;
-                    message = "services.epsilon.socketPath must be null or an absolute runtime path outside ${builtins.storeDir}.";
+                    message = "services.epsilon.socketPath must be null or a canonical single-line absolute runtime path outside ${builtins.storeDir}.";
                   }
                   {
                     assertion = cfg.environmentFile == null || isRuntimeAbsPath cfg.environmentFile;
-                    message = "services.epsilon.environmentFile must be null or an absolute runtime path outside ${builtins.storeDir}; never bake secrets into the Nix store.";
+                    message = "services.epsilon.environmentFile must be null or a canonical single-line absolute runtime path outside ${builtins.storeDir}; never bake secrets into the Nix store.";
                   }
                   {
                     assertion = cfg.joinCertFile == null || isRuntimeAbsPath cfg.joinCertFile;
-                    message = "services.epsilon.joinCertFile must be null or an absolute runtime path (mode 0600) outside ${builtins.storeDir}; never bake swarm join certs into the Nix store.";
+                    message = "services.epsilon.joinCertFile must be null or a canonical single-line absolute runtime path (mode 0600) outside ${builtins.storeDir}; never bake swarm join certs into the Nix store.";
                   }
                 ];
 
@@ -191,9 +227,10 @@
                     );
                     Restart = "on-failure";
                     RestartSec = "5s";
-                    StateDirectory = "epsilon";
-                    StateDirectoryMode = "0700";
                     UMask = "0077";
+                  } // lib.optionalAttrs (stateDirectory != null) {
+                    StateDirectory = stateDirectory;
+                    StateDirectoryMode = "0700";
                   } // lib.optionalAttrs (cfg.environmentFile != null) {
                     EnvironmentFile = cfg.environmentFile;
                   };
