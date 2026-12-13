@@ -17,8 +17,11 @@
 
   function callWithString(fn, str) {
     const bytes = enc.encode(str);
-    const ptr = wasm.wasm_alloc(bytes.length);
-    new Uint8Array(wasm.memory.buffer, ptr, bytes.length).set(bytes);
+    const ptr = wasm.wasm_alloc(bytes.length) >>> 0;
+    if (bytes.length > 0 && ptr === 0) {
+      throw new Error("WASM allocation failed");
+    }
+    new Uint8Array(wasm.memory.buffer, ptr >>> 0, bytes.length >>> 0).set(bytes);
     try {
       return fn(ptr, bytes.length);
     } finally {
@@ -27,7 +30,7 @@
   }
 
   function readBuffer(ptr, len) {
-    return dec.decode(new Uint8Array(wasm.memory.buffer, ptr, len));
+    return dec.decode(new Uint8Array(wasm.memory.buffer, ptr >>> 0, len >>> 0));
   }
 
   function render() {
@@ -105,7 +108,7 @@
     else if (action === "open-swarm") dispatchUiEvent({ type: "open_swarm", swarm_id: btn.dataset.swarmId });
     else if (action === "refresh-swarm") dispatchUiEvent({ type: "refresh_swarm" });
     else if (action === "select-swarm-member") dispatchUiEvent({ type: "select_swarm_member", name: btn.dataset.member });
-    else if (action === "jump-worker") dispatchUiEvent({ type: "jump_worker", name: btn.dataset.member });
+    else if (action === "jump-worker") dispatchUiEvent({ type: "jump_to_worker", name: btn.dataset.member });
     else if (action === "cancel-turn") dispatchUiEvent({ type: "cancel_turn" });
     else if (action === "submit-prompt-mode") {
       const ta = root.querySelector('textarea[name="prompt"]');

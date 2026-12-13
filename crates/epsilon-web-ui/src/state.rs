@@ -490,7 +490,6 @@ impl WebUiState {
             }
             UiEvent::OpenSwarm { swarm_id } => {
                 let sw = SwarmId::from(swarm_id);
-                self.active_swarm_id = Some(sw.clone());
                 self.active_view = WebView::Swarm;
                 let _ = self.dispatch_action(WebAction::OpenSwarm { swarm_id: sw }, transport);
             }
@@ -668,6 +667,7 @@ impl WebUiState {
                 transport.enqueue_request(req)?;
             }
             WebAction::OpenSwarm { swarm_id } => {
+                self.switch_active_swarm(swarm_id.clone());
                 let status_req = self.alloc_request(
                     "swarm.status",
                     json!({ "swarm_id": swarm_id }),
@@ -798,20 +798,22 @@ impl WebUiState {
             } => {
                 if self.is_active_session(&session_id) {
                     self.session_state = SessionState::Idle;
-                    if let Some(u) = usage {
-                        self.total_usage = self.total_usage.saturating_add(u);
-                    }
-                    if let Some(WebTranscriptItem::AssistantTurn(turn)) = self.transcript.last_mut()
-                        && turn.streaming
-                    {
-                        turn.streaming = false;
-                        turn.id = Some(entry_id.clone());
-                        turn.usage = usage;
-                        if let Some(thought) = &mut turn.thought {
-                            thought.collapsed = true;
+                    if self.rendered_entry_ids.insert(entry_id.clone()) {
+                        if let Some(u) = usage {
+                            self.total_usage = self.total_usage.saturating_add(u);
+                        }
+                        if let Some(WebTranscriptItem::AssistantTurn(turn)) =
+                            self.transcript.last_mut()
+                            && turn.streaming
+                        {
+                            turn.streaming = false;
+                            turn.id = Some(entry_id);
+                            turn.usage = usage;
+                            if let Some(thought) = &mut turn.thought {
+                                thought.collapsed = true;
+                            }
                         }
                     }
-                    self.rendered_entry_ids.insert(entry_id);
                 }
             }
             DaemonEvent::TurnError {
@@ -1078,6 +1080,9 @@ impl WebUiState {
         latest_seq: u64,
     ) {
         let sw = roster.swarm_id.clone();
+        if self.active_swarm_id.as_ref() != Some(&sw) {
+            self.selected_swarm_member = None;
+        }
         self.active_swarm_id = Some(sw.clone());
         self.swarm_roster = Some(roster);
         self.board_messages.clear();
@@ -1205,9 +1210,10 @@ impl WebUiState {
     }
 
     fn apply_session_open_payload(&mut self, sid: SessionId, val: &Value) {
-        let meta = val
-            .get("meta")
-            .and_then(|v| serde_json::from_value::<SessionMeta>(v.clone()).ok());
+        if val.get("found").and_then(Value::as_bool) == Some(false) {
+            self.status_banner = Some(format!("Session '{sid}' not found."));
+            return;
+        }
         let entries = val
             .get("entries")
             .and_then(|v| serde_json::from_value::<Vec<SessionEntry>>(v.clone()).ok())
@@ -1224,22 +1230,120 @@ impl WebUiState {
             .and_then(Value::as_u64)
             .unwrap_or(0);
 
-        if let Some(mut meta) = meta {
-            if meta.head_id.is_none()
-                && let Some(head) = val
-                    .get("session")
-                    .and_then(|s| s.get("head_id"))
-                    .and_then(|v| serde_json::from_value::<EntryId>(v.clone()).ok())
-            {
-                meta.head_id = Some(head);
-            }
+        if let Some(meta) = self.hydrate_session_meta_from_payload(&sid, val, &entries) {
             self.hydrate_session(meta, state, entries, latest_seq);
         } else {
             self.active_session_id = Some(sid);
+            self.session_meta = None;
             self.session_state = state;
             self.tree_entries = entries;
             self.rebuild_transcript_from_tree();
         }
+    }
+
+    fn hydrate_session_meta_from_payload(
+        &self,
+        sid: &SessionId,
+        val: &Value,
+        entries: &[SessionEntry],
+    ) -> Option<SessionMeta> {
+        let mut meta = val
+            .get("meta")
+            .and_then(|v| serde_json::from_value::<SessionMeta>(v.clone()).ok())
+            .or_else(|| {
+                val.get("session")
+                    .and_then(|v| serde_json::from_value::<SessionMeta>(v.clone()).ok())
+            })
+            .or_else(|| {
+                entries.iter().find_map(|entry| match &entry.kind {
+                    EntryKind::SessionMeta(m) => Some(m.clone()),
+                    _ => None,
+                })
+            })
+            .or_else(|| {
+                if val.get("session").is_some() || val.get("active_branch_ids").is_some() {
+                    self.session_meta
+                        .as_ref()
+                        .filter(|m| &m.session_id == sid)
+                        .cloned()
+                        .or_else(|| {
+                            Some(SessionMeta {
+                                session_id: sid.clone(),
+                                project_key: String::new(),
+                                workspace_path: String::new(),
+                                title: None,
+                                model: self.model_config.clone(),
+                                created_at_ms: 0,
+                                head_id: None,
+                                swarm_id: None,
+                                agent_name: None,
+                            })
+                        })
+                } else {
+                    None
+                }
+            })?;
+
+        // Overlay authoritative live summary fields from `val["session"]` (such as
+        // `epsilon-daemon`'s `SnapshotCatchUp` SessionSummary, which has no `"meta"` key).
+        if let Some(sess) = val.get("session").and_then(Value::as_object) {
+            if let Some(session_id) = sess
+                .get("session_id")
+                .and_then(|v| serde_json::from_value::<SessionId>(v.clone()).ok())
+            {
+                meta.session_id = session_id;
+            }
+            if let Some(project_key) = sess.get("project_key").and_then(Value::as_str) {
+                meta.project_key = project_key.to_owned();
+            }
+            if let Some(workspace) = sess
+                .get("workspace_path")
+                .or_else(|| sess.get("workspace"))
+                .and_then(Value::as_str)
+            {
+                meta.workspace_path = workspace.to_owned();
+            }
+            if let Some(title) = sess.get("title") {
+                meta.title = title.as_str().map(str::to_owned);
+            }
+            if let Some(model) = sess
+                .get("model")
+                .and_then(|v| serde_json::from_value::<ModelConfig>(v.clone()).ok())
+            {
+                meta.model = model;
+            }
+            if let Some(created_at_ms) = sess.get("created_at_ms").and_then(Value::as_u64) {
+                meta.created_at_ms = created_at_ms;
+            }
+            if let Some(head) = sess
+                .get("head_id")
+                .and_then(|v| serde_json::from_value::<EntryId>(v.clone()).ok())
+            {
+                meta.head_id = Some(head);
+            }
+            if let Some(swarm_id) = sess
+                .get("swarm_id")
+                .and_then(|v| serde_json::from_value::<SwarmId>(v.clone()).ok())
+            {
+                meta.swarm_id = Some(swarm_id);
+            }
+            if let Some(agent_name) = sess.get("agent_name").and_then(Value::as_str) {
+                meta.agent_name = Some(agent_name.to_owned());
+            }
+        }
+
+        if meta.head_id.is_none() {
+            meta.head_id = val
+                .get("head_id")
+                .and_then(|v| serde_json::from_value::<EntryId>(v.clone()).ok())
+                .or_else(|| {
+                    val.get("active_branch_ids")
+                        .and_then(|v| serde_json::from_value::<Vec<EntryId>>(v.clone()).ok())
+                        .and_then(|ids| ids.into_iter().last())
+                });
+        }
+
+        Some(meta)
     }
 
     fn apply_session_tree_payload(&mut self, val: &Value) {
@@ -1282,12 +1386,29 @@ impl WebUiState {
         self.swarms = parsed;
     }
 
+    fn switch_active_swarm(&mut self, swarm_id: SwarmId) {
+        if self.active_swarm_id.as_ref() != Some(&swarm_id) {
+            self.active_swarm_id = Some(swarm_id);
+            self.swarm_roster = None;
+            self.selected_swarm_member = None;
+            self.board_messages.clear();
+        }
+    }
+
     fn apply_swarm_status_payload(&mut self, sw: SwarmId, val: &Value) {
+        if self.active_swarm_id.as_ref() != Some(&sw) && self.active_swarm_id.is_some() {
+            return;
+        }
         let roster = val
             .get("roster")
             .and_then(|v| serde_json::from_value::<SwarmRoster>(v.clone()).ok())
             .or_else(|| serde_json::from_value::<SwarmRoster>(val.clone()).ok());
         if let Some(roster) = roster {
+            if self.active_swarm_id.as_ref() != Some(&roster.swarm_id)
+                && self.active_swarm_id.is_some()
+            {
+                return;
+            }
             self.active_swarm_id = Some(roster.swarm_id.clone());
             self.swarm_roster = Some(roster);
         } else {
@@ -1354,6 +1475,18 @@ impl WebUiState {
             })
     }
 
+    fn find_image_marker_mut(&mut self, call_id: &str) -> Option<&mut ImageMarkerView> {
+        self.transcript
+            .iter_mut()
+            .rev()
+            .find_map(|item| match item {
+                WebTranscriptItem::ImageAttachment(marker) if marker.call_id == call_id => {
+                    Some(marker)
+                }
+                _ => None,
+            })
+    }
+
     fn push_tool_started(&mut self, call: ToolCall) {
         match call.tool {
             CoreTool::Bash => {
@@ -1362,37 +1495,59 @@ impl WebUiState {
                         Ok(args) => (args.command, args.cwd),
                         Err(_) => (call.arguments.to_string(), None),
                     };
-                self.transcript
-                    .push(WebTranscriptItem::BashBlock(BashBlockView {
-                        call_id: call.id,
-                        task_id: None,
-                        command,
-                        cwd,
-                        stdout: String::new(),
-                        stderr: String::new(),
-                        output_summary: None,
-                        collapsed: false,
-                        running: true,
-                        exit_code: None,
-                        is_error: false,
-                        skipped: false,
-                        spilled_log_path: None,
-                    }));
+                if let Some(existing) = self.find_bash_block_mut(&call.id) {
+                    if !command.is_empty() {
+                        existing.command = command;
+                    }
+                    if cwd.is_some() {
+                        existing.cwd = cwd;
+                    }
+                    if existing.exit_code.is_none()
+                        && existing.output_summary.is_none()
+                        && !existing.is_error
+                        && !existing.skipped
+                    {
+                        existing.running = true;
+                    }
+                } else {
+                    self.transcript
+                        .push(WebTranscriptItem::BashBlock(BashBlockView {
+                            call_id: call.id,
+                            task_id: None,
+                            command,
+                            cwd,
+                            stdout: String::new(),
+                            stderr: String::new(),
+                            output_summary: None,
+                            collapsed: false,
+                            running: true,
+                            exit_code: None,
+                            is_error: false,
+                            skipped: false,
+                            spilled_log_path: None,
+                        }));
+                }
             }
             CoreTool::ViewImage => {
                 let path = serde_json::from_value::<ViewImageArgs>(call.arguments)
                     .ok()
                     .map(|a| a.path);
-                self.transcript
-                    .push(WebTranscriptItem::ImageAttachment(ImageMarkerView {
-                        call_id: call.id,
-                        path,
-                        mime_type: String::new(),
-                        byte_len: 0,
-                        is_error: false,
-                        skipped: false,
-                        error_message: None,
-                    }));
+                if let Some(existing) = self.find_image_marker_mut(&call.id) {
+                    if path.is_some() {
+                        existing.path = path;
+                    }
+                } else {
+                    self.transcript
+                        .push(WebTranscriptItem::ImageAttachment(ImageMarkerView {
+                            call_id: call.id,
+                            path,
+                            mime_type: String::new(),
+                            byte_len: 0,
+                            is_error: false,
+                            skipped: false,
+                            error_message: None,
+                        }));
+                }
             }
         }
     }
@@ -1539,7 +1694,9 @@ impl WebUiState {
     fn push_entry_to_transcript(&mut self, entry: &SessionEntry) {
         match &entry.kind {
             EntryKind::SessionMeta(meta) => {
-                self.model_config = meta.model.clone();
+                if self.session_meta.is_none() {
+                    self.model_config = meta.model.clone();
+                }
             }
             EntryKind::UserMessage { text, mode } => {
                 self.transcript.push(WebTranscriptItem::UserMessage {

@@ -559,3 +559,260 @@ async fn bridge_rejects_malformed_jsonrpc_newline_injection_and_missing_daemon()
     daemon_task.abort();
     assert_eq!(forwarded_lines.load(Ordering::SeqCst), 0);
 }
+
+#[tokio::test]
+async fn bridge_handles_fragmented_large_daemon_line_with_concurrent_ws_frames_and_rejects_multichunk_overflow()
+ {
+    let dir = TempDir::new().unwrap();
+    let sock = dir.path().join("daemon.sock");
+    let listener = UnixListener::bind(&sock).expect("bind mock daemon");
+
+    // Payload > 16 KiB (~20 KiB serialized JSON-RPC response) under a 24 KiB frame cap.
+    let large_payload = "0123456789abcdef".repeat(1280); // 20,480 bytes
+    let expected_resp =
+        ServerFrame::Response(RpcResponse::ok(99u64, json!({ "blob": large_payload })));
+    let serialized_valid = format!("{}\n", serde_json::to_string(&expected_resp).unwrap());
+    assert!(
+        serialized_valid.len() > 16 * 1024,
+        "valid fragmented line must exceed 16 KiB"
+    );
+    let max_frame_bytes = 24 * 1024;
+    assert!(serialized_valid.len() < max_frame_bytes);
+
+    let daemon_valid_line = serialized_valid.clone();
+    let daemon_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let valid_line = daemon_valid_line.clone();
+            tokio::spawn(async move {
+                let (read_half, mut write_half) = stream.into_split();
+                let mut reader = BufReader::new(read_half);
+                let mut req_line = String::new();
+                while let Ok(n) = reader.read_line(&mut req_line).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let req: RpcRequest = serde_json::from_str(req_line.trim()).unwrap();
+                    req_line.clear();
+
+                    if req.method == "start_fragmented_valid" {
+                        // Split the >16 KiB JSON-RPC line into 4 chunks and gate each chunk
+                        // on receiving a client Text RPC request through the bridge so
+                        // `tokio::select!` MUST cancel `next_line` mid-line on both Ping
+                        // and Text frames.
+                        let bytes = valid_line.as_bytes();
+                        let chunk_size = bytes.len() / 4;
+                        let chunks = [
+                            &bytes[..chunk_size],
+                            &bytes[chunk_size..chunk_size * 2],
+                            &bytes[chunk_size * 2..chunk_size * 3],
+                            &bytes[chunk_size * 3..],
+                        ];
+                        for (idx, chunk) in chunks.iter().enumerate() {
+                            if write_half.write_all(chunk).await.is_err()
+                                || write_half.flush().await.is_err()
+                            {
+                                return;
+                            }
+                            if idx + 1 < chunks.len() {
+                                // Wait for the next Text RPC frame from client before sending
+                                // the next chunk of the same JSON-RPC line.
+                                let mut gate_line = String::new();
+                                match reader.read_line(&mut gate_line).await {
+                                    Ok(0) | Err(_) => return,
+                                    Ok(_) => {
+                                        let gate_req: RpcRequest =
+                                            serde_json::from_str(gate_line.trim()).unwrap();
+                                        assert_eq!(gate_req.method, format!("next_chunk_{idx}"));
+                                    }
+                                }
+                            }
+                        }
+                    } else if req.method == "start_fragmented_oversized" {
+                        // Send 7 x 4 KiB = 28 KiB (> 24 KiB max_frame_bytes) with NO newline,
+                        // gating each chunk on a client Text RPC request so every individual
+                        // chunk is well below the limit while the cumulative line overflows.
+                        let chunk = vec![b'z'; 4096];
+                        for idx in 0..7 {
+                            if write_half.write_all(&chunk).await.is_err()
+                                || write_half.flush().await.is_err()
+                            {
+                                return;
+                            }
+                            if idx < 6 {
+                                let mut gate_line = String::new();
+                                match reader.read_line(&mut gate_line).await {
+                                    Ok(0) | Err(_) => return,
+                                    Ok(_) => {}
+                                }
+                            }
+                        }
+                        let _ = write_half.write_all(b"\n").await;
+                        let _ = write_half.flush().await;
+                    }
+                }
+            });
+        }
+    });
+
+    let server = WebServer::bind(
+        WebServerConfig::loopback(0, &sock)
+            .with_max_frame_bytes(max_frame_bytes)
+            .without_wasm(),
+    )
+    .await
+    .expect("bind");
+    let port = server.port();
+    let url = format!(
+        "{}?token={}",
+        server.ws_url(),
+        server.token().expose_secret()
+    );
+    let origin = format!("http://127.0.0.1:{port}");
+
+    // 1. Valid >16 KiB fragmented daemon JSON-RPC line interleaved with WS Ping + Text frames.
+    let (mut ws1, _) = connect_async(ws_request(&url, Some(&origin), None))
+        .await
+        .expect("connect ws1");
+    ws1.send(Message::Text(
+        serde_json::to_string(&RpcRequest::new(1u64, "start_fragmented_valid", json!({})))
+            .unwrap()
+            .into(),
+    ))
+    .await
+    .expect("trigger valid fragmented line");
+
+    for idx in 0..3usize {
+        // Send a WebSocket Ping and await its Pong, then send a Text RPC frame to unlock the
+        // next chunk of the fragmented daemon line.
+        let ping_payload = format!("ping-{idx}").into_bytes();
+        ws1.send(Message::Ping(ping_payload.clone().into()))
+            .await
+            .expect("send ping");
+        let pong = tokio::time::timeout(Duration::from_secs(2), ws1.next())
+            .await
+            .expect("pong timeout")
+            .expect("pong stream item")
+            .expect("pong ok");
+        assert_eq!(pong, Message::Pong(ping_payload.into()));
+
+        ws1.send(Message::Text(
+            serde_json::to_string(&RpcRequest::new(
+                (idx + 10) as u64,
+                format!("next_chunk_{idx}"),
+                json!({}),
+            ))
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .expect("send chunk gate text");
+    }
+
+    let frame = tokio::time::timeout(Duration::from_secs(2), ws1.next())
+        .await
+        .expect("fragmented line timeout")
+        .expect("fragmented line item")
+        .expect("fragmented line ok");
+    let text = frame.into_text().expect("text frame");
+    let decoded: ServerFrame =
+        serde_json::from_str(&text).expect("full >16 KiB JSON-RPC line must arrive intact");
+    assert_eq!(decoded, expected_resp);
+
+    ws1.close(None).await.expect("close ws1");
+
+    // 2. Oversized multi-chunk daemon line interleaved with WS Ping + Text frames fails closed!
+    let (mut ws2, _) = connect_async(ws_request(&url, Some(&origin), None))
+        .await
+        .expect("connect ws2");
+    ws2.send(Message::Text(
+        serde_json::to_string(&RpcRequest::new(
+            2u64,
+            "start_fragmented_oversized",
+            json!({}),
+        ))
+        .unwrap()
+        .into(),
+    ))
+    .await
+    .expect("trigger oversized fragmented line");
+
+    let mut closed_fail_closed = false;
+    for idx in 0..7usize {
+        if ws2
+            .send(Message::Ping(format!("ovf-{idx}").into_bytes().into()))
+            .await
+            .is_err()
+        {
+            closed_fail_closed = true;
+            break;
+        }
+        match tokio::time::timeout(Duration::from_secs(2), ws2.next())
+            .await
+            .expect("ws2 response timeout")
+        {
+            Some(Ok(Message::Pong(_))) => {
+                // Still below limit; send Text RPC to release next 4 KiB chunk.
+                if ws2
+                    .send(Message::Text(
+                        serde_json::to_string(&RpcRequest::new(
+                            (idx + 100) as u64,
+                            format!("ovf_next_{idx}"),
+                            json!({}),
+                        ))
+                        .unwrap()
+                        .into(),
+                    ))
+                    .await
+                    .is_err()
+                {
+                    closed_fail_closed = true;
+                    break;
+                }
+            }
+            Some(Ok(Message::Close(frame))) => {
+                if let Some(cf) = frame {
+                    assert_eq!(
+                        cf.code,
+                        tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Size
+                    );
+                }
+                closed_fail_closed = true;
+                break;
+            }
+            None | Some(Err(_)) => {
+                closed_fail_closed = true;
+                break;
+            }
+            other => panic!("unexpected frame during multi-chunk overflow: {other:?}"),
+        }
+    }
+    if !closed_fail_closed {
+        // All 7 x 4 KiB chunks (28 KiB > 24 KiB) have been unlocked; the bridge must
+        // now close the WebSocket fail-closed with CloseCode::Size.
+        match tokio::time::timeout(Duration::from_secs(2), ws2.next())
+            .await
+            .expect("ws2 final close timeout")
+        {
+            Some(Ok(Message::Close(frame))) => {
+                if let Some(cf) = frame {
+                    assert_eq!(
+                        cf.code,
+                        tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Size
+                    );
+                }
+                closed_fail_closed = true;
+            }
+            None | Some(Err(_)) => {
+                closed_fail_closed = true;
+            }
+            other => panic!("expected Close(Size) after 28 KiB multi-chunk line, got {other:?}"),
+        }
+    }
+    assert!(
+        closed_fail_closed,
+        "oversized multi-chunk daemon line must fail closed even when interleaved with Ping/Text frames"
+    );
+
+    server.shutdown().await;
+    daemon_task.abort();
+}

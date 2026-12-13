@@ -11,43 +11,86 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role, WebSocketConfig};
 use tracing::{debug, warn};
 
-/// Read a single newline-delimited frame from `reader` without allocating past
-/// `max_bytes + 1` (`PR-08`).
+/// Fail-closed error returned by [`BoundedLineReader`].
+#[derive(Debug, thiserror::Error)]
+pub enum BridgeError {
+    /// A newline-delimited daemon frame exceeded `max_frame_bytes` (`PR-08`).
+    #[error("daemon frame exceeded maximum size ({bytes} > {limit} bytes)")]
+    FrameTooLarge { bytes: usize, limit: usize },
+    /// Underlying Unix socket I/O error.
+    #[error("daemon socket read failed: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// Stateful, cancellation-safe bounded newline-delimited line reader (`PR-08`).
 ///
-/// Returns:
-/// - `Ok(0)` on clean EOF.
-/// - `Ok(n)` where `n <= max_bytes` on a complete bounded line.
-/// - `Ok(n)` where `n > max_bytes` if the line exceeded `max_bytes` (the caller
-///   must fail closed and tear down the stream).
-pub async fn read_bounded_line<R: AsyncBufRead + Unpin>(
-    reader: &mut R,
-    buf: &mut Vec<u8>,
-    max_bytes: usize,
-) -> std::io::Result<usize> {
-    buf.clear();
-    let mut total = 0usize;
-    loop {
-        let available = reader.fill_buf().await?;
-        if available.is_empty() {
-            return Ok(total);
+/// Owns its partial line buffer across `tokio::select!` polls so cancelling
+/// [`Self::next_line`] between chunks never drops already-consumed bytes and
+/// never resets the cumulative `max_frame_bytes` bound.
+#[derive(Debug)]
+pub struct BoundedLineReader {
+    buf: Vec<u8>,
+    max_frame_bytes: usize,
+}
+
+impl BoundedLineReader {
+    /// Create a new reader enforcing an upper bound of `max_frame_bytes` per line.
+    pub fn new(max_frame_bytes: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(4096.min(max_frame_bytes)),
+            max_frame_bytes,
         }
-        if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
-            let take = nl_pos + 1;
-            let allowed = max_bytes.saturating_add(1).saturating_sub(buf.len());
-            let copy_len = take.min(allowed);
-            buf.extend_from_slice(&available[..copy_len]);
-            total = total.saturating_add(take);
-            reader.consume(take);
-            return Ok(total);
-        }
-        let len = available.len();
-        let allowed = max_bytes.saturating_add(1).saturating_sub(buf.len());
-        let copy_len = len.min(allowed);
-        buf.extend_from_slice(&available[..copy_len]);
-        total = total.saturating_add(len);
-        reader.consume(len);
-        if total > max_bytes {
-            return Ok(total);
+    }
+
+    /// Read the next complete `\n`-terminated line (or final trailing line before EOF).
+    ///
+    /// Cancellation safety:
+    /// - `self.buf` is NEVER cleared until a complete line, EOF, or `FrameTooLarge`
+    ///   error is returned.
+    /// - Checks `self.buf.len() + chunk_len > self.max_frame_bytes` fail-closed
+    ///   BEFORE copying into `self.buf`.
+    /// - Returns `Ok(None)` on clean EOF when no partial bytes remain.
+    pub async fn next_line<R: AsyncBufRead + Unpin>(
+        &mut self,
+        reader: &mut R,
+    ) -> Result<Option<Vec<u8>>, BridgeError> {
+        loop {
+            let available = reader.fill_buf().await?;
+            if available.is_empty() {
+                if self.buf.is_empty() {
+                    return Ok(None);
+                }
+                return Ok(Some(std::mem::take(&mut self.buf)));
+            }
+
+            if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
+                let chunk_len = nl_pos + 1;
+                let total = self.buf.len().saturating_add(chunk_len);
+                if total > self.max_frame_bytes {
+                    reader.consume(chunk_len);
+                    self.buf.clear();
+                    return Err(BridgeError::FrameTooLarge {
+                        bytes: total,
+                        limit: self.max_frame_bytes,
+                    });
+                }
+                self.buf.extend_from_slice(&available[..chunk_len]);
+                reader.consume(chunk_len);
+                return Ok(Some(std::mem::take(&mut self.buf)));
+            }
+
+            let chunk_len = available.len();
+            let total = self.buf.len().saturating_add(chunk_len);
+            if total > self.max_frame_bytes {
+                reader.consume(chunk_len);
+                self.buf.clear();
+                return Err(BridgeError::FrameTooLarge {
+                    bytes: total,
+                    limit: self.max_frame_bytes,
+                });
+            }
+            self.buf.extend_from_slice(available);
+            reader.consume(chunk_len);
         }
     }
 }
@@ -57,6 +100,7 @@ pub async fn read_bounded_line<R: AsyncBufRead + Unpin>(
 ///
 /// Guarantees:
 /// - Strict `max_frame_bytes` enforcement in BOTH directions (`PR-08`).
+/// - Cancellation-safe daemon framing across concurrent `tokio::select!` polls.
 /// - Rejects non-text (binary) messages, newline framing injection, and malformed
 ///   JSON-RPC requests fail-closed.
 /// - Single `select!` loop with zero spawned child tasks: when either side closes
@@ -77,7 +121,7 @@ pub async fn bridge_ws_to_daemon<S>(
     let (mut ws_tx, mut ws_rx) = ws.split();
     let (unix_read, mut unix_write) = daemon_stream.into_split();
     let mut daemon_reader = BufReader::new(unix_read);
-    let mut line_buf: Vec<u8> = Vec::with_capacity(4096);
+    let mut daemon_lines = BoundedLineReader::new(max_frame_bytes);
 
     let close_frame: Option<CloseFrame> = loop {
         tokio::select! {
@@ -176,40 +220,40 @@ pub async fn bridge_ws_to_daemon<S>(
                     }
                 }
             }
-            daemon_res = read_bounded_line(&mut daemon_reader, &mut line_buf, max_frame_bytes) => {
+            daemon_res = daemon_lines.next_line(&mut daemon_reader) => {
                 match daemon_res {
-                    Ok(0) => {
+                    Ok(None) => {
                         break Some(CloseFrame {
                             code: CloseCode::Normal,
                             reason: "daemon closed stream".into(),
                         });
                     }
-                    Ok(n) if n > max_frame_bytes => {
-                        warn!(bytes = n, limit = max_frame_bytes, "daemon frame exceeded MAX_FRAME_BYTES");
-                        break Some(CloseFrame {
-                            code: CloseCode::Size,
-                            reason: "daemon frame exceeded maximum size".into(),
-                        });
-                    }
-                    Ok(_) => {
-                        while matches!(line_buf.last(), Some(b'\n' | b'\r')) {
-                            line_buf.pop();
+                    Ok(Some(mut line)) => {
+                        while matches!(line.last(), Some(b'\n' | b'\r')) {
+                            line.pop();
                         }
-                        if line_buf.is_empty() {
+                        if line.is_empty() {
                             continue;
                         }
-                        let Ok(text) = std::str::from_utf8(&line_buf) else {
+                        let Ok(text) = String::from_utf8(line) else {
                             warn!("daemon emitted non-UTF-8 frame; failing closed");
                             break Some(CloseFrame {
                                 code: CloseCode::Invalid,
                                 reason: "non-UTF-8 daemon frame".into(),
                             });
                         };
-                        if ws_tx.send(Message::Text(text.to_owned().into())).await.is_err() {
+                        if ws_tx.send(Message::Text(text.into())).await.is_err() {
                             break None;
                         }
                     }
-                    Err(err) => {
+                    Err(BridgeError::FrameTooLarge { bytes, limit }) => {
+                        warn!(bytes, limit, "daemon frame exceeded MAX_FRAME_BYTES");
+                        break Some(CloseFrame {
+                            code: CloseCode::Size,
+                            reason: "daemon frame exceeded maximum size".into(),
+                        });
+                    }
+                    Err(BridgeError::Io(err)) => {
                         debug!(error = %err, "daemon socket read failed");
                         break Some(CloseFrame {
                             code: CloseCode::Error,
@@ -226,4 +270,96 @@ pub async fn bridge_ws_to_daemon<S>(
     }
     let _ = ws_tx.close().await;
     let _ = unix_write.shutdown().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncWriteExt, BufReader};
+    use tokio::sync::mpsc;
+
+    use super::{BoundedLineReader, BridgeError};
+
+    #[tokio::test]
+    async fn bounded_line_reader_preserves_partial_bytes_across_select_cancellation() {
+        let (mut writer, reader_half) = tokio::io::duplex(64 * 1024);
+        let mut reader = BufReader::new(reader_half);
+        let mut lines = BoundedLineReader::new(32 * 1024);
+        let (cancel_tx, mut cancel_rx) = mpsc::channel::<()>(8);
+
+        let part1 = "a".repeat(9_000);
+        let part2 = "b".repeat(9_000);
+        let part3 = "c".repeat(2_000);
+        let expected = format!("{part1}{part2}{part3}\n");
+
+        // Write chunk 1 (no newline), poll `next_line` first (`biased;`) so it consumes
+        // chunk 1 into `lines.buf` and yields Pending, then cancel via `tokio::select!`.
+        writer.write_all(part1.as_bytes()).await.unwrap();
+        writer.flush().await.unwrap();
+        cancel_tx.send(()).await.unwrap();
+        tokio::select! {
+            biased;
+            _ = lines.next_line(&mut reader) => panic!("chunk 1 has no newline"),
+            _ = cancel_rx.recv() => {}
+        }
+        assert_eq!(lines.buf.len(), part1.len());
+
+        // Write chunk 2 and cancel again mid-line.
+        writer.write_all(part2.as_bytes()).await.unwrap();
+        writer.flush().await.unwrap();
+        cancel_tx.send(()).await.unwrap();
+        tokio::select! {
+            biased;
+            _ = lines.next_line(&mut reader) => panic!("chunk 2 has no newline"),
+            _ = cancel_rx.recv() => {}
+        }
+        assert_eq!(lines.buf.len(), part1.len() + part2.len());
+
+        // Write chunk 3 with newline; full >20 KiB line MUST be returned intact.
+        writer.write_all(part3.as_bytes()).await.unwrap();
+        writer.write_all(b"\n").await.unwrap();
+        writer.flush().await.unwrap();
+
+        let got = lines
+            .next_line(&mut reader)
+            .await
+            .expect("valid line")
+            .expect("some line");
+        assert_eq!(got, expected.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn bounded_line_reader_fails_closed_on_multi_chunk_overflow_across_cancellations() {
+        let (mut writer, reader_half) = tokio::io::duplex(64 * 1024);
+        let mut reader = BufReader::new(reader_half);
+        let mut lines = BoundedLineReader::new(1024);
+        let (cancel_tx, mut cancel_rx) = mpsc::channel::<()>(8);
+
+        // Two 400-byte chunks (total 800 <= 1024), each cancelled in `select!`.
+        for i in 1..=2 {
+            writer.write_all(&vec![b'x'; 400]).await.unwrap();
+            writer.flush().await.unwrap();
+            cancel_tx.send(()).await.unwrap();
+            tokio::select! {
+                biased;
+                _ = lines.next_line(&mut reader) => panic!("incomplete line"),
+                _ = cancel_rx.recv() => {}
+            }
+            assert_eq!(lines.buf.len(), i * 400);
+        }
+
+        // Third 400-byte chunk pushes cumulative total to 1200 > 1024 -> MUST fail closed!
+        writer.write_all(&vec![b'y'; 400]).await.unwrap();
+        writer.flush().await.unwrap();
+        let err = lines
+            .next_line(&mut reader)
+            .await
+            .expect_err("multi-chunk overflow must fail closed");
+        assert!(matches!(
+            err,
+            BridgeError::FrameTooLarge {
+                bytes: 1200,
+                limit: 1024
+            }
+        ));
+    }
 }

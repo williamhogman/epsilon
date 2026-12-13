@@ -951,4 +951,436 @@ mod tests {
         );
         assert!(state.render_app_html().contains("Hello daemon"));
     }
+
+    #[test]
+    fn app_js_every_dispatched_ui_event_type_deserializes_into_ui_event() {
+        const APP_JS: &str = include_str!("../../epsilon-web/assets/app.js");
+
+        // Regression guard for Finding #2 (null-pointer check + unsigned >>> 0) and #3.
+        assert!(
+            APP_JS.contains("bytes.length > 0 && ptr === 0"),
+            "app.js must guard against null WASM allocation before writing memory"
+        );
+        assert!(
+            APP_JS.contains("ptr >>> 0") && APP_JS.contains("len >>> 0"),
+            "app.js must coerce WASM linear-memory offsets/lengths with >>> 0"
+        );
+        assert!(
+            !APP_JS.contains(r#""jump_worker""#),
+            "app.js must not use mismatched jump_worker tag"
+        );
+
+        // Extract every `type: "..."` literal from `app.js`.
+        let mut extracted_types = std::collections::BTreeSet::new();
+        let mut rest = APP_JS;
+        while let Some(pos) = rest.find("type: \"") {
+            let after = &rest[pos + "type: \"".len()..];
+            let end = after
+                .find('"')
+                .expect("unterminated type literal in app.js");
+            extracted_types.insert(after[..end].to_owned());
+            rest = &after[end + 1..];
+        }
+        assert!(
+            extracted_types.len() >= 15,
+            "expected all dispatched UiEvent tags from app.js, found {extracted_types:?}"
+        );
+        assert!(extracted_types.contains("jump_to_worker"));
+
+        // Construct a sample payload matching app.js's exact field names for each extracted tag
+        // and assert every single one deserializes cleanly into `UiEvent`.
+        for tag in &extracted_types {
+            let sample = match tag.as_str() {
+                "connection_changed" => json!({
+                    "type": tag,
+                    "status": { "state": "reconnecting", "attempt": 2 }
+                }),
+                "switch_view" => json!({ "type": tag, "view": "swarm" }),
+                "toggle_theme" | "refresh_tree" | "refresh_sessions" | "refresh_swarm"
+                | "cancel_turn" => json!({ "type": tag }),
+                "toggle_bash_block" => json!({ "type": tag, "call_id": "call-1" }),
+                "toggle_thought" => json!({ "type": tag, "turn_index": 0 }),
+                "select_tree_node" => json!({ "type": tag, "entry_id": "e1" }),
+                "switch_branch" => json!({ "type": tag, "target_id": "e1" }),
+                "open_session" => json!({ "type": tag, "session_id": "sess-1" }),
+                "open_swarm" => json!({ "type": tag, "swarm_id": "swarm-1" }),
+                "select_swarm_member" | "jump_to_worker" => {
+                    json!({ "type": tag, "name": "worker-1" })
+                }
+                "submit_prompt" => {
+                    json!({ "type": tag, "text": "hello", "mode": "normal" })
+                }
+                "post_board" => {
+                    json!({ "type": tag, "from": "owner", "body": "@worker-1 hi", "urgent": false })
+                }
+                other => {
+                    // Any newly added tag in app.js still gets deserialized (and fails loudly
+                    // here if it has required fields or doesn't match a UiEvent variant).
+                    json!({ "type": other })
+                }
+            };
+            let decoded: UiEvent = serde_json::from_value(sample.clone()).unwrap_or_else(|err| {
+                panic!("app.js UiEvent tag '{tag}' failed to deserialize ({sample}): {err}")
+            });
+            // Verify round-trip preserves the exact tag.
+            let round_tripped = serde_json::to_value(&decoded).expect("serialize UiEvent");
+            assert_eq!(round_tripped["type"].as_str(), Some(tag.as_str()));
+        }
+    }
+
+    #[test]
+    fn snapshot_catchup_without_top_level_meta_hydrates_summary_advances_head_and_keeps_post_disconnect_entries()
+     {
+        let mut state = WebUiState::new();
+        let sid = SessionId::from("sess-reconnect");
+
+        // Pre-disconnect hydrated session at head `e2`.
+        let initial_meta = sample_meta("sess-reconnect", Some("e2"));
+        let e1 = SessionEntry {
+            id: EntryId::from("e1"),
+            parent_id: None,
+            ts_ms: 100,
+            kind: EntryKind::SessionMeta(SessionMeta {
+                head_id: None,
+                ..initial_meta.clone()
+            }),
+        };
+        let e2 = SessionEntry {
+            id: EntryId::from("e2"),
+            parent_id: Some(EntryId::from("e1")),
+            ts_ms: 200,
+            kind: EntryKind::UserMessage {
+                text: "Before disconnect".to_owned(),
+                mode: PromptMode::Normal,
+            },
+        };
+        state.hydrate_session(
+            initial_meta,
+            SessionState::Idle,
+            vec![e1.clone(), e2.clone()],
+            10,
+        );
+        assert_eq!(state.head_id(), Some(&EntryId::from("e2")));
+        assert_eq!(state.transcript.len(), 1);
+
+        // Post-disconnect entries appended on daemon while client was offline.
+        let e3 = SessionEntry {
+            id: EntryId::from("e3"),
+            parent_id: Some(EntryId::from("e2")),
+            ts_ms: 300,
+            kind: EntryKind::UserMessage {
+                text: "Queued during disconnect".to_owned(),
+                mode: PromptMode::FollowUp,
+            },
+        };
+        let e4 = SessionEntry {
+            id: EntryId::from("e4"),
+            parent_id: Some(EntryId::from("e3")),
+            ts_ms: 400,
+            kind: EntryKind::AssistantTurn {
+                parts: vec![AssistantPart::Text {
+                    text: "Post-disconnect reply".to_owned(),
+                    thought_signature: None,
+                }],
+                usage: Some(TokenUsage {
+                    prompt_tokens: 42,
+                    output_tokens: 18,
+                    total_tokens: 60,
+                    ..TokenUsage::default()
+                }),
+                finish_reason: Some("STOP".to_owned()),
+            },
+        };
+
+        // Feed the EXACT `epsilon-daemon` `build_snapshot_consistent` JSON shape: NO `"meta"` key!
+        let mut updated_model = ModelConfig::new("gemini-4-neon");
+        updated_model.google_search = true;
+        state.apply_server_frame(event_frame(
+            95,
+            EventScope::Session(sid.clone()),
+            DaemonEvent::SnapshotCatchUp {
+                scope: EventScope::Session(sid.clone()),
+                latest_seq: 95,
+                snapshot: json!({
+                    "found": true,
+                    "session": {
+                        "session_id": "sess-reconnect",
+                        "project_key": "proj-test",
+                        "workspace_path": "/tmp/ws-reconnected",
+                        "session_path": "/tmp/ws-reconnected/sess-reconnect.jsonl",
+                        "title": "Reconnected Session",
+                        "model": updated_model,
+                        "state": "waiting",
+                        "head_id": "e4",
+                        "created_at_ms": 1000,
+                        "entries_count": 4
+                    },
+                    "entries": [e1, e2, e3, e4],
+                    "active_branch_ids": ["e1", "e2", "e3", "e4"]
+                }),
+            },
+        ));
+
+        // `head_id`, `session_meta`, `session_state`, and transcript MUST all advance!
+        assert_eq!(state.head_id(), Some(&EntryId::from("e4")));
+        assert_eq!(state.session_state, SessionState::Waiting);
+        assert_eq!(state.after_seq(&EventScope::Session(sid)), 95);
+        let meta = state.session_meta.as_ref().expect("session_meta hydrated");
+        assert_eq!(meta.title.as_deref(), Some("Reconnected Session"));
+        assert_eq!(meta.workspace_path, "/tmp/ws-reconnected");
+        assert!(state.model_config.google_search);
+
+        // Post-disconnect entries e3 and e4 MUST be present in rebuilt transcript & HTML!
+        assert_eq!(state.transcript.len(), 3);
+        let html = state.render_app_html();
+        assert!(html.contains("Before disconnect"));
+        assert!(html.contains("Queued during disconnect"));
+        assert!(html.contains("Post-disconnect reply"));
+    }
+
+    #[test]
+    fn switching_swarms_resets_board_roster_selection_and_requests_since_seq_zero() {
+        let mut state = WebUiState::new();
+        let mut transport = QueueTransport::default();
+
+        // Hydrate Swarm A with roster, selected member, and board messages seq 1..=50.
+        let swarm_a = SwarmId::from("swarm-a");
+        let mut members_a = BTreeMap::new();
+        members_a.insert(
+            "coord-a".to_owned(),
+            SwarmMember {
+                name: "coord-a".to_owned(),
+                session_id: SessionId::from("sess-coord-a"),
+                workspace_path: "/tmp/a".to_owned(),
+                workspace_mode: WorkspaceMode::Worktree,
+                branch: None,
+                model: ModelConfig::new("gemini-4-neon"),
+                state: MemberState::Working,
+                spawned_by: None,
+                last_board_seq: 50,
+            },
+        );
+        let roster_a = SwarmRoster {
+            swarm_id: swarm_a.clone(),
+            title: "Swarm A".to_owned(),
+            base_repo_path: "/tmp/a".to_owned(),
+            members: members_a,
+            stall_timeout_ms: None,
+            created_at_ms: 100,
+        };
+        let board_a: Vec<BoardMessage> = (1..=50)
+            .map(|seq| BoardMessage {
+                seq,
+                swarm_id: swarm_a.clone(),
+                from: "coord-a".to_owned(),
+                mentions: Vec::new(),
+                body: format!("Swarm A message #{seq}"),
+                ts_ms: seq * 10,
+            })
+            .collect();
+        state.hydrate_swarm(roster_a, board_a, 50);
+        state.handle_ui_event(
+            UiEvent::SelectSwarmMember {
+                name: "coord-a".to_owned(),
+            },
+            &mut transport,
+        );
+        assert_eq!(state.board_messages.len(), 50);
+        assert_eq!(state.selected_swarm_member.as_deref(), Some("coord-a"));
+
+        // Refreshing the SAME Swarm A should preserve board messages and tail from seq 50.
+        state.handle_ui_event(UiEvent::RefreshSwarm, &mut transport);
+        let refresh_reqs = transport.drain_outgoing_requests();
+        let refresh_tail = refresh_reqs
+            .iter()
+            .find(|r| r.method == "board.tail")
+            .expect("board.tail on refresh");
+        assert_eq!(refresh_tail.params["since_seq"], json!(50));
+        assert_eq!(state.board_messages.len(), 50);
+
+        // Switching to Swarm B MUST clear board_messages, swarm_roster, and selected_swarm_member,
+        // and request `board.tail` with `since_seq: 0`.
+        state.handle_ui_event(
+            UiEvent::OpenSwarm {
+                swarm_id: "swarm-b".to_owned(),
+            },
+            &mut transport,
+        );
+        assert_eq!(state.active_swarm_id, Some(SwarmId::from("swarm-b")));
+        assert!(state.board_messages.is_empty());
+        assert!(state.swarm_roster.is_none());
+        assert!(state.selected_swarm_member.is_none());
+
+        let switch_reqs = transport.drain_outgoing_requests();
+        let tail_req = switch_reqs
+            .iter()
+            .find(|r| r.method == "board.tail")
+            .expect("board.tail on switch");
+        assert_eq!(tail_req.params["swarm_id"], json!("swarm-b"));
+        assert_eq!(tail_req.params["since_seq"], json!(0));
+        assert!(!state.render_app_html().contains("Swarm A message #1"));
+    }
+
+    #[test]
+    fn live_agent_loop_event_order_counts_usage_once_and_produces_single_finished_bash_block() {
+        let mut state = WebUiState::new();
+        let sid = SessionId::from("sess-live-order");
+        let scope = EventScope::Session(sid.clone());
+        state.hydrate_session(
+            sample_meta("sess-live-order", None),
+            SessionState::Idle,
+            vec![],
+            0,
+        );
+
+        let entry_id = EntryId::from("turn-entry-1");
+        let call_id = "call-bash-live-1".to_owned();
+        let tool_call = ToolCall {
+            id: call_id.clone(),
+            tool: CoreTool::Bash,
+            arguments: json!({ "command": "cargo test -p epsilon-web-ui" }),
+            thought_signature: None,
+        };
+        let usage = TokenUsage {
+            prompt_tokens: 1_000,
+            output_tokens: 250,
+            thought_tokens: 100,
+            cached_tokens: 50,
+            total_tokens: 1_400,
+        };
+
+        // Exact live `AgentLoop` event sequence:
+        // 1. Streaming start + text delta
+        state.apply_server_frame(event_frame(
+            1,
+            scope.clone(),
+            DaemonEvent::TurnStarted {
+                session_id: sid.clone(),
+                turn_entry_id: None,
+            },
+        ));
+        state.apply_server_frame(event_frame(
+            2,
+            scope.clone(),
+            DaemonEvent::TurnTextDelta {
+                session_id: sid.clone(),
+                delta: "Running tests now.".to_owned(),
+            },
+        ));
+
+        // 2. SessionEntryAppended(AssistantTurn with ToolCall + usage)
+        state.apply_server_frame(event_frame(
+            3,
+            scope.clone(),
+            DaemonEvent::SessionEntryAppended {
+                session_id: sid.clone(),
+                entry: SessionEntry {
+                    id: entry_id.clone(),
+                    parent_id: None,
+                    ts_ms: 1_000,
+                    kind: EntryKind::AssistantTurn {
+                        parts: vec![
+                            AssistantPart::Text {
+                                text: "Running tests now.".to_owned(),
+                                thought_signature: None,
+                            },
+                            AssistantPart::ToolCall(tool_call.clone()),
+                        ],
+                        usage: Some(usage),
+                        finish_reason: Some("STOP".to_owned()),
+                    },
+                },
+            },
+        ));
+
+        // 3. TurnCompleted(same entry_id + usage) -> MUST NOT double-count total_usage!
+        state.apply_server_frame(event_frame(
+            4,
+            scope.clone(),
+            DaemonEvent::TurnCompleted {
+                session_id: sid.clone(),
+                entry_id: entry_id.clone(),
+                usage: Some(usage),
+            },
+        ));
+
+        // 4. ToolStarted(same call_id) -> MUST upsert existing BashBlock, not push a duplicate!
+        state.apply_server_frame(event_frame(
+            5,
+            scope.clone(),
+            DaemonEvent::ToolStarted {
+                session_id: sid.clone(),
+                call: tool_call,
+            },
+        ));
+
+        // 5. BashOutputChunk + SessionEntryAppended(ToolResult) + ToolCompleted(same call_id)
+        state.apply_server_frame(event_frame(
+            6,
+            scope.clone(),
+            DaemonEvent::BashOutputChunk {
+                session_id: sid.clone(),
+                call_id: call_id.clone(),
+                task_id: None,
+                channel: StreamChannel::Stdout,
+                chunk: "all tests passed\n".to_owned(),
+            },
+        ));
+        let tool_result = ToolResult {
+            call_id: call_id.clone(),
+            tool: CoreTool::Bash,
+            output: "all tests passed\n".to_owned(),
+            is_error: false,
+            skipped: false,
+            exit_code: Some(0),
+            spilled_log_path: None,
+            task_id: None,
+            image: None,
+        };
+        state.apply_server_frame(event_frame(
+            7,
+            scope.clone(),
+            DaemonEvent::SessionEntryAppended {
+                session_id: sid.clone(),
+                entry: SessionEntry {
+                    id: EntryId::from("tool-res-1"),
+                    parent_id: Some(entry_id),
+                    ts_ms: 1_100,
+                    kind: EntryKind::ToolResult(tool_result.clone()),
+                },
+            },
+        ));
+        state.apply_server_frame(event_frame(
+            8,
+            scope,
+            DaemonEvent::ToolCompleted {
+                session_id: sid,
+                result: tool_result,
+            },
+        ));
+
+        // Assert total_usage counted ONCE (never doubled!).
+        assert_eq!(state.total_usage, usage);
+
+        // Assert strictly ONE BashBlock exists and it is in finished state (no stuck running duplicate!).
+        let bash_blocks: Vec<&BashBlockView> = state
+            .transcript
+            .iter()
+            .filter_map(|item| match item {
+                WebTranscriptItem::BashBlock(b) => Some(b),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            bash_blocks.len(),
+            1,
+            "expected strictly one BashBlock, got {bash_blocks:?}"
+        );
+        assert_eq!(bash_blocks[0].call_id, call_id);
+        assert!(!bash_blocks[0].running);
+        assert_eq!(bash_blocks[0].exit_code, Some(0));
+        assert!(!bash_blocks[0].is_error);
+        assert_eq!(bash_blocks[0].command, "cargo test -p epsilon-web-ui");
+        assert!(bash_blocks[0].stdout.contains("all tests passed"));
+    }
 }
