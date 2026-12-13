@@ -275,6 +275,7 @@ pub struct DaemonState {
     outbound_dispatch_targets: AsyncMutex<BTreeMap<String, OutboundDispatchTarget>>,
     outbound_proxy_requests: StdMutex<BTreeMap<String, PeerId>>,
     received_proxy_responses: AsyncMutex<BTreeMap<(PeerId, String), RpcProxyResponse>>,
+    proxy_response_notify: Arc<Notify>,
     remote_budget_reports: AsyncMutex<BTreeMap<(PeerId, ProjectSlug), ProjectSpendReport>>,
     remote_gateway_snapshots: AsyncMutex<BTreeMap<PeerId, GatewayNodeSnapshot>>,
 }
@@ -420,6 +421,7 @@ impl DaemonState {
             outbound_dispatch_targets: AsyncMutex::new(BTreeMap::new()),
             outbound_proxy_requests: StdMutex::new(BTreeMap::new()),
             received_proxy_responses: AsyncMutex::new(BTreeMap::new()),
+            proxy_response_notify: Arc::new(Notify::new()),
             remote_budget_reports: AsyncMutex::new(BTreeMap::new()),
             remote_gateway_snapshots: AsyncMutex::new(BTreeMap::new()),
         });
@@ -603,6 +605,10 @@ impl DaemonState {
         &self,
     ) -> &AsyncMutex<BTreeMap<(PeerId, String), RpcProxyResponse>> {
         &self.received_proxy_responses
+    }
+
+    pub(crate) fn proxy_response_notify(&self) -> &Arc<Notify> {
+        &self.proxy_response_notify
     }
 
     pub(crate) fn remote_budget_reports(

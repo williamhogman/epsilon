@@ -613,6 +613,12 @@ impl DaemonState {
                 "swarm title must not be empty",
             ));
         }
+        if params.stall_timeout_ms == Some(0) {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                "stall_timeout_ms must be > 0",
+            ));
+        }
 
         if let Some(ref slug) = params.project {
             validate_project_slug(slug.as_str()).map_err(map_core_err)?;
@@ -832,9 +838,31 @@ impl DaemonState {
                     .unwrap_or_else(|| format!("Promoted {}", params.swarm_id))
             });
 
+        struct SwarmOverrideCleanupGuard<'a> {
+            state: &'a DaemonState,
+            swarm_id: SwarmId,
+            active: bool,
+        }
+        impl Drop for SwarmOverrideCleanupGuard<'_> {
+            fn drop(&mut self) {
+                if self.active {
+                    self.state
+                        .swarm_workspace_overrides
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .remove(&self.swarm_id);
+                }
+            }
+        }
+
         let override_slot = Arc::new(StdMutex::new(None));
         self.register_swarm_workspace_override(params.swarm_id.clone(), Arc::clone(&override_slot));
-        let mut manager = match SwarmManager::promote_solo_session(
+        let mut override_guard = SwarmOverrideCleanupGuard {
+            state: self,
+            swarm_id: params.swarm_id.clone(),
+            active: true,
+        };
+        let mut manager = SwarmManager::promote_solo_session(
             self.swarm_deps_with_override(override_slot),
             CreateSwarmConfig {
                 swarm_id: Some(params.swarm_id.clone()),
@@ -848,16 +876,7 @@ impl DaemonState {
             &solo_jsonl,
         )
         .await
-        {
-            Ok(mgr) => mgr,
-            Err(err) => {
-                self.swarm_workspace_overrides
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .remove(&params.swarm_id);
-                return Err(map_core_err(err));
-            }
-        };
+        .map_err(map_core_err)?;
 
         // Newly promoted coordinator starts truthfully in `Waiting` until its next turn.
         manager
@@ -922,6 +941,7 @@ impl DaemonState {
                 .map_err(map_core_err)?;
         }
 
+        override_guard.active = false;
         self.swarms
             .lock()
             .await

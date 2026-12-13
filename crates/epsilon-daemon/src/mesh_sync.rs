@@ -1033,6 +1033,33 @@ impl DaemonState {
                 Ok(None)
             }
             MeshControlFrame::BudgetSpendReport { ref reports } => {
+                let auth_node = self
+                    .authorize_rpc_proxy_peer(from_peer, self.clock().now_ms())
+                    .await?;
+                if reports.len() > crate::mesh_gateway::MAX_REMOTE_BUDGET_REPORTS_PER_PEER {
+                    return Err(CoreError::InvalidState(format!(
+                        "BudgetSpendReport from '{from_peer}' exceeded max {} reports per peer (got {})",
+                        crate::mesh_gateway::MAX_REMOTE_BUDGET_REPORTS_PER_PEER,
+                        reports.len()
+                    )));
+                }
+                let allowed_scope: Option<BTreeSet<epsilon_proto::ProjectSlug>> = if auth_node
+                    .trust_tier
+                    == NodeTrustTier::EphemeralVm
+                    || !auth_node.allowed_projects.is_empty()
+                {
+                    let allowed: BTreeSet<epsilon_proto::ProjectSlug> =
+                        auth_node.allowed_projects.iter().cloned().collect();
+                    if allowed.is_empty() {
+                        return Err(CoreError::InvalidState(format!(
+                            "peer '{from_peer}' ({}) has no allowed_projects for BudgetSpendReport",
+                            auth_node.trust_tier
+                        )));
+                    }
+                    Some(allowed)
+                } else {
+                    None
+                };
                 for report in reports {
                     if report.peer_id != *from_peer {
                         return Err(CoreError::InvalidState(format!(
@@ -1041,6 +1068,14 @@ impl DaemonState {
                         )));
                     }
                     validate_project_slug(report.project.as_str())?;
+                    if let Some(ref allowed) = allowed_scope
+                        && !allowed.contains(&report.project)
+                    {
+                        return Err(CoreError::InvalidState(format!(
+                            "peer '{from_peer}' ({}) is not authorized to report budget spend for project '{}'",
+                            auth_node.trust_tier, report.project
+                        )));
+                    }
                 }
                 self.ingest_remote_budget_reports(from_peer, reports).await;
                 Ok(Some(frame))

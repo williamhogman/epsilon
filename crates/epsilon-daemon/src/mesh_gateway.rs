@@ -38,8 +38,8 @@ pub const DEFAULT_GATEWAY_SNAPSHOT_TIMEOUT_MS: u64 = 2_000;
 /// Maximum accepted timeout for outbound `mesh.gateway.proxy` / `mesh.gateway.snapshot` calls.
 pub const MAX_RPC_PROXY_TIMEOUT_MS: u64 = 60_000;
 
-/// Maximum serialized `ALPN_RPC_PROXY` wire frame size (8 MiB, `PR-08`).
-const MAX_RPC_PROXY_FRAME_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum serialized `ALPN_RPC_PROXY` wire frame size (4 MiB, aligned with `InboundBusDemux`, `PR-08`).
+const MAX_RPC_PROXY_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
 /// Maximum concurrent tracked outbound proxy requests (`PR-08`).
 const MAX_OUTBOUND_PROXY_REQUESTS: usize = 1024;
@@ -47,7 +47,10 @@ const MAX_OUTBOUND_PROXY_REQUESTS: usize = 1024;
 /// Maximum cached verified inbound `RpcProxyResponse` entries (`PR-08`).
 const MAX_CACHED_PROXY_RESPONSES: usize = 1024;
 
-/// Maximum cached remote `(PeerId, ProjectSlug) -> ProjectSpendReport` entries (`PR-08`).
+/// Maximum cached remote `(PeerId, ProjectSlug) -> ProjectSpendReport` entries per peer (`PR-08`).
+pub const MAX_REMOTE_BUDGET_REPORTS_PER_PEER: usize = 64;
+
+/// Maximum total cached remote `(PeerId, ProjectSlug) -> ProjectSpendReport` entries (`PR-08`).
 const MAX_REMOTE_BUDGET_REPORTS: usize = 4096;
 
 /// Maximum cached remote `GatewayNodeSnapshot` entries (`PR-08`).
@@ -428,21 +431,38 @@ impl DaemonState {
         };
         let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
         loop {
-            match tokio::time::timeout_at(deadline, transport.recv_frame()).await {
+            // Register notification waiter BEFORE checking `received_proxy_responses` so any
+            // concurrent caller draining our response from `transport.recv_frame()` can NEVER
+            // cause a lost wakeup!
+            let notified = self.proxy_response_notify().notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            if let Some(resp) = self
+                .received_proxy_responses()
+                .lock()
+                .await
+                .remove(&resp_key)
+            {
+                return Ok(Some(resp));
+            }
+
+            let event = tokio::time::timeout_at(deadline, async {
+                tokio::select! {
+                    _ = notified.as_mut() => Ok(None),
+                    frame_res = transport.recv_frame() => frame_res.map(Some),
+                }
+            })
+            .await;
+
+            match event {
                 Err(_) => return Ok(None),
                 Ok(Err(err)) => return Err(err),
-                Ok(Ok(None)) => return Ok(None),
-                Ok(Ok(Some((from_peer, alpn, payload)))) => {
+                Ok(Ok(None)) => continue,
+                Ok(Ok(Some(None))) => return Ok(None),
+                Ok(Ok(Some(Some((from_peer, alpn, payload))))) => {
                     if alpn == ALPN_RPC_PROXY {
                         let _ = self.handle_rpc_proxy_frame(&from_peer, &payload).await;
-                        if let Some(resp) = self
-                            .received_proxy_responses()
-                            .lock()
-                            .await
-                            .remove(&resp_key)
-                        {
-                            return Ok(Some(resp));
-                        }
                     } else {
                         let mut demux = self.inbound_bus_demux().lock().await;
                         demux.push_raw_frame(from_peer, alpn, payload);
@@ -502,6 +522,9 @@ impl DaemonState {
     }
 
     /// Store verified remote spend reports strictly bound to the authenticated `from_peer`.
+    ///
+    /// Enforces a per-peer cap ([`MAX_REMOTE_BUDGET_REPORTS_PER_PEER`]) so a single peer flooding
+    /// distinct project slugs can ONLY ever evict its own oldest entries, never another peer's!
     pub(crate) async fn ingest_remote_budget_reports(
         &self,
         from_peer: &PeerId,
@@ -513,16 +536,38 @@ impl DaemonState {
                 continue;
             }
             let key = (from_peer.clone(), report.project.clone());
-            if let Some(existing) = cache.get(&key)
-                && report.reported_at_ms < existing.reported_at_ms
-            {
+            if let Some(existing) = cache.get(&key) {
+                if report.reported_at_ms < existing.reported_at_ms {
+                    continue;
+                }
+                cache.insert(key, report.clone());
                 continue;
             }
-            if cache.len() >= MAX_REMOTE_BUDGET_REPORTS
-                && !cache.contains_key(&key)
-                && let Some(oldest_key) = cache.keys().next().cloned()
+
+            // Enforce per-peer quota BEFORE global cap so one peer never evicts another peer.
+            let peer_entries: Vec<((PeerId, ProjectSlug), u64)> = cache
+                .iter()
+                .filter(|((p, _), _)| p == from_peer)
+                .map(|(k, v)| (k.clone(), v.reported_at_ms))
+                .collect();
+            if peer_entries.len() >= MAX_REMOTE_BUDGET_REPORTS_PER_PEER {
+                if let Some((evict_key, _)) = peer_entries
+                    .iter()
+                    .min_by(|(ka, tsa), (kb, tsb)| tsa.cmp(tsb).then_with(|| ka.1.cmp(&kb.1)))
+                {
+                    cache.remove(evict_key);
+                }
+            } else if cache.len() >= MAX_REMOTE_BUDGET_REPORTS
+                && let Some((evict_key, _)) = cache
+                    .iter()
+                    .min_by(|(ka, va), (kb, vb)| {
+                        va.reported_at_ms
+                            .cmp(&vb.reported_at_ms)
+                            .then_with(|| ka.cmp(kb))
+                    })
+                    .map(|(k, v)| (k.clone(), v.reported_at_ms))
             {
-                cache.remove(&oldest_key);
+                cache.remove(&evict_key);
             }
             cache.insert(key, report.clone());
         }
@@ -532,7 +577,7 @@ impl DaemonState {
     // Internal Fail-Closed Authorization & Scoping Helpers
     // -------------------------------------------------------------------------
 
-    async fn authorize_rpc_proxy_peer(
+    pub(crate) async fn authorize_rpc_proxy_peer(
         &self,
         from_peer: &PeerId,
         now_ms: u64,
@@ -739,6 +784,8 @@ impl DaemonState {
             cache.remove(&oldest_key);
         }
         cache.insert(key, resp);
+        drop(cache);
+        self.proxy_response_notify().notify_waiters();
         Ok(())
     }
 
@@ -972,15 +1019,30 @@ impl DaemonState {
             return self.cached_or_offline_node_snapshot(peer).await;
         };
 
-        let projects: Vec<ProjectRecord> = projects_val
+        let mut projects: Vec<ProjectRecord> = projects_val
             .get("projects")
             .cloned()
             .and_then(|v| serde_json::from_value(v).ok())
             .unwrap_or_default();
 
-        // Update best-effort remote spend reports from authenticated remote project records.
+        // Apply the same `allowed_projects` scoping when ingesting polled project records/spend
+        // reports from an `EphemeralVm` or project-restricted peer (`PR-08`).
+        let peer_allowed_scope: Option<BTreeSet<ProjectSlug>> = if peer.trust_tier
+            == NodeTrustTier::EphemeralVm
+            || !peer.cert.claims.allowed_projects.is_empty()
+        {
+            Some(peer.cert.claims.allowed_projects.iter().cloned().collect())
+        } else {
+            None
+        };
+        if let Some(ref allowed) = peer_allowed_scope {
+            projects.retain(|p| allowed.contains(&p.slug));
+        }
+
+        // Update best-effort remote spend reports from authenticated, scope-checked remote projects.
         let reports: Vec<ProjectSpendReport> = projects
             .iter()
+            .take(MAX_REMOTE_BUDGET_REPORTS_PER_PEER)
             .map(|p| project_record_to_spend_report(&peer.peer_id, &peer.label, p, now_ms))
             .collect();
         self.ingest_remote_budget_reports(&peer.peer_id, &reports)
@@ -998,6 +1060,14 @@ impl DaemonState {
                 .unwrap_or_default(),
             Err(_) => Vec::new(),
         };
+
+        if let Some(ref allowed) = peer_allowed_scope {
+            swarms.retain(|r| {
+                r.project
+                    .as_ref()
+                    .is_some_and(|slug| allowed.contains(slug))
+            });
+        }
 
         for roster in &mut swarms {
             if let Ok(status_val) = self

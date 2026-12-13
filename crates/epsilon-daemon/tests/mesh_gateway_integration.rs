@@ -551,6 +551,42 @@ async fn live_rpc_proxy_allowlist_ephemeral_scoping_spoofing_snapshot_and_budget
         json!("dev-server board message #1")
     );
 
+    // MUST #3 regression test: two concurrent `mesh.gateway.proxy` calls over the same live
+    // transport MUST both complete promptly without lost wakeups or spurious timeouts!
+    {
+        let rpc_laptop_a = laptop.client().await;
+        let rpc_laptop_b = laptop.client().await;
+        let (res_a, res_b, _) = tokio::join!(
+            rpc_laptop_a.call(
+                "mesh.gateway.proxy",
+                json!({
+                    "peer_id": peer_dev,
+                    "method": "project.list",
+                    "params": {},
+                    "timeout_ms": 5_000,
+                }),
+            ),
+            rpc_laptop_b.call(
+                "mesh.gateway.proxy",
+                json!({
+                    "peer_id": peer_dev,
+                    "method": "swarm.list",
+                    "params": {},
+                    "timeout_ms": 5_000,
+                }),
+            ),
+            serve_rpc_proxy_frames(&dev, 2),
+        );
+        assert_eq!(
+            res_a.expect("concurrent proxy A")["result"]["projects"][0]["slug"],
+            json!("alpha")
+        );
+        assert_eq!(
+            res_b.expect("concurrent proxy B")["result"]["swarms"][0]["swarm_id"],
+            json!("sw-dev-alpha")
+        );
+    }
+
     // Verify `mesh.gateway.poll` RPC works cleanly when idle.
     let idle_poll = rpc_dev
         .call("mesh.gateway.poll", json!({}))
@@ -783,6 +819,114 @@ async fn live_rpc_proxy_allowlist_ephemeral_scoping_spoofing_snapshot_and_budget
         "spoofed response MUST be rejected and legitimate dev-server response accepted"
     );
 
+    // MUST #1a regression test: `EphemeralVm` scoped to `["alpha"]` CANNOT inject a
+    // `BudgetSpendReport` for `"secret-beta"` (rejected fail-closed), while `"alpha"` is allowed!
+    {
+        let out_of_scope_report = MeshControlFrame::BudgetSpendReport {
+            reports: vec![ProjectSpendReport {
+                peer_id: peer_vm.clone(),
+                peer_label: "ephemeral-vm".to_owned(),
+                project: ProjectSlug::from("secret-beta"),
+                spent_prompt_tokens: 100,
+                spent_output_tokens: 100,
+                spent_total_tokens: 200,
+                local_cap_total_tokens: None,
+                reported_at_ms: now_ms + 100,
+            }],
+        };
+        let bad_bytes = serde_json::to_vec(&out_of_scope_report).unwrap();
+        let err = laptop
+            .state()
+            .handle_mesh_control_frame(&peer_vm, &bad_bytes)
+            .await
+            .expect_err("EphemeralVm BudgetSpendReport for out-of-scope project MUST fail closed");
+        assert!(
+            err.to_string().contains("not authorized"),
+            "expected authorization error, got: {err}"
+        );
+
+        let in_scope_report = MeshControlFrame::BudgetSpendReport {
+            reports: vec![ProjectSpendReport {
+                peer_id: peer_vm.clone(),
+                peer_label: "ephemeral-vm".to_owned(),
+                project: ProjectSlug::from("alpha"),
+                spent_prompt_tokens: 20,
+                spent_output_tokens: 5,
+                spent_total_tokens: 25,
+                local_cap_total_tokens: None,
+                reported_at_ms: now_ms + 101,
+            }],
+        };
+        let ok_bytes = serde_json::to_vec(&in_scope_report).unwrap();
+        laptop
+            .state()
+            .handle_mesh_control_frame(&peer_vm, &ok_bytes)
+            .await
+            .expect("EphemeralVm BudgetSpendReport for allowed project succeeds");
+    }
+
+    // MUST #1b regression test: one peer flooding > MAX_REMOTE_BUDGET_REPORTS_PER_PEER distinct
+    // project slugs can ONLY evict its own oldest entries, NEVER another peer's cached reports!
+    {
+        // `vm` already has a cached report for `alpha` (25 tokens).
+        // Now `dev` floods 80 distinct slugs across two compliant batches (40 + 40).
+        let make_batch = |start: usize, count: usize| -> Vec<u8> {
+            let reports: Vec<ProjectSpendReport> = (start..start + count)
+                .map(|i| ProjectSpendReport {
+                    peer_id: peer_dev.clone(),
+                    peer_label: "dev-server".to_owned(),
+                    project: ProjectSlug::from(format!("flood-{i:03}")),
+                    spent_prompt_tokens: 1,
+                    spent_output_tokens: 0,
+                    spent_total_tokens: 1,
+                    local_cap_total_tokens: None,
+                    reported_at_ms: now_ms + 200 + i as u64,
+                })
+                .collect();
+            serde_json::to_vec(&MeshControlFrame::BudgetSpendReport { reports }).unwrap()
+        };
+        laptop
+            .state()
+            .handle_mesh_control_frame(&peer_dev, &make_batch(0, 40))
+            .await
+            .expect("first dev batch");
+        laptop
+            .state()
+            .handle_mesh_control_frame(&peer_dev, &make_batch(40, 40))
+            .await
+            .expect("second dev batch");
+
+        // Oversized single batch (> MAX_REMOTE_BUDGET_REPORTS_PER_PEER) is rejected fail-closed!
+        let oversized = make_batch(
+            100,
+            epsilon_daemon::mesh_gateway::MAX_REMOTE_BUDGET_REPORTS_PER_PEER + 1,
+        );
+        assert!(
+            laptop
+                .state()
+                .handle_mesh_control_frame(&peer_dev, &oversized)
+                .await
+                .is_err(),
+            "oversized BudgetSpendReport batch must fail closed"
+        );
+
+        // Verify `vm`'s `"alpha"` report was NOT evicted by `dev`'s flood!
+        let summary_val = rpc_laptop
+            .call("mesh.budget.summary", json!({ "project": "alpha" }))
+            .await
+            .expect("budget summary after flood");
+        let summaries: Vec<CrossNodeBudgetSummary> =
+            serde_json::from_value(summary_val["budgets"].clone()).unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert!(
+            summaries[0]
+                .per_node
+                .iter()
+                .any(|r| r.peer_id == peer_vm && r.spent_total_tokens == 25),
+            "dev's flood must NEVER evict vm's cached spend report"
+        );
+    }
+
     // -------------------------------------------------------------------------
     // Test 5: Revoked peer attempting `ALPN_RPC_PROXY` request -> hard-rejected!
     // -------------------------------------------------------------------------
@@ -1007,6 +1151,38 @@ async fn lossless_session_promote_e2e_preserves_tree_and_rejects_swarm_and_user_
     let before_entries: Vec<Value> = before_open["entries"].as_array().unwrap().clone();
     let before_head = before_open["session"]["head_id"].clone();
     assert_eq!(before_entries.len(), 5); // SessionMeta + 2*(UserMessage + AssistantTurn)
+
+    // MUST #2 regression test: `stall_timeout_ms: 0` fails closed with INVALID_PARAMS BEFORE
+    // creating any `<swarm_dir>` on disk, leaving the original solo session completely intact!
+    let zero_stall_err = rpc
+        .call(
+            "session.promote",
+            json!({
+                "session_id": solo_sid,
+                "swarm_id": "sw-zero-stall",
+                "title": "Should Fail",
+                "project": "alpha",
+                "stall_timeout_ms": 0,
+            }),
+        )
+        .await
+        .expect_err("stall_timeout_ms == 0 must fail closed");
+    assert!(matches!(
+        zero_stall_err,
+        RpcClientError::Rpc { code, .. } if code == epsilon_proto::RpcError::INVALID_PARAMS
+    ));
+    assert!(
+        !laptop
+            .home_dir
+            .join("swarms")
+            .join("sw-zero-stall")
+            .exists(),
+        "failed promote with stall_timeout_ms == 0 must not leave orphan swarm dir on disk"
+    );
+    assert!(
+        PathBuf::from(&orig_session_path).exists(),
+        "original solo session file must remain intact after rejected promote"
+    );
 
     // 2. Promote the solo session into a brand-new swarm `sw-promoted-e2e`!
     let promoted = rpc

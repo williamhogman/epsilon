@@ -242,7 +242,7 @@ fn validate_rpc_proxy_request_id(request_id: &str) -> CoreResult<()> {
             "invalid rpc proxy request_id: must be 1..={MAX_RPC_PROXY_REQUEST_ID_LEN} bytes"
         )));
     }
-    if request_id.chars().any(|c| c == ' ' || c.is_control()) {
+    if request_id.chars().any(|c| c == '\0' || c.is_control()) {
         return Err(CoreError::InvalidEntry(
             "invalid rpc proxy request_id: contains NUL or control characters".to_owned(),
         ));
