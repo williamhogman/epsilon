@@ -1,0 +1,1500 @@
+//! Daemon JSON-RPC handlers and live `iroh` listener lifecycle for the Personal Mesh
+//! (`[D66]`, `[D67]`, `PR-08`, ADR 0019):
+//! - Durable `0600` atomic symlink-guarded state under `<home>/mesh/`:
+//!   - `ca.key`: OwnerDevice Personal Mesh Root CA Ed25519 key (zeroized on drop, never exposed)
+//!   - `node.cert.json`: local node's `SignedNodeCert`
+//!   - `peers.json`: `PeerStore` JSON
+//! - Fail-closed `#[serde(deny_unknown_fields)]` RPCs:
+//!   - `mesh.init`, `mesh.status`, `mesh.invite`, `mesh.join`, `mesh.pair`, `mesh.list`,
+//!     `mesh.revoke`, `mesh.ca.export`
+
+use std::fmt;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{Ordering, compiler_fence};
+
+use epsilon_bus::{
+    CHACHA20_POLY1305_KEY_LEN, ChaCha20Poly1305Cipher, Ed25519KeyPair, Ed25519Verifier,
+    IrohBusConfig, IrohBusTransport, KeySource, SwarmKey, validate_http_relay_url,
+};
+use epsilon_core::{
+    CoreError, CoreResult, EnvelopeCipher, MeshNodeAuthorizer, MultiScopeAuthorizer, PeerStore,
+    constant_time_eq, encode_base64, issue_delegated_ephemeral_cert, issue_root_node_cert,
+};
+use epsilon_proto::{
+    MAX_NODE_LABEL_LEN, MESH_INVITE_TOKEN_VERSION, MeshInviteToken, NodeCapabilities,
+    NodeCertClaims, NodeTrustTier, PeerId, PeerRecord, ProjectSlug, RpcError, SignedNodeCert,
+};
+use rand::TryRngCore;
+use rand::rngs::OsRng;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::state::{DaemonState, map_core_err, map_serde_err, parse_optional_params, parse_params};
+
+/// Default validity window for a root-issued node certificate when `ttl_ms` is omitted (365 days).
+pub const DEFAULT_ROOT_NODE_CERT_TTL_MS: u64 = 365 * 24 * 60 * 60 * 1000;
+
+/// Maximum permitted validity window for any issued Personal Mesh node certificate (5 years).
+pub const MAX_NODE_CERT_TTL_MS: u64 = 5 * 365 * 24 * 60 * 60 * 1000;
+
+/// Maximum JSON file size loaded from `<home>/mesh/{node.cert.json,peers.json}` (4 MiB, `PR-08`).
+const MAX_MESH_JSON_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Maximum direct socket addresses accepted per peer record (`PR-08`).
+const MAX_DIRECT_ADDRS: usize = 32;
+
+/// Encrypted CA recovery bundle schema version.
+const CA_RECOVERY_VERSION: u32 = 1;
+
+// -----------------------------------------------------------------------------
+// Typed fail-closed RPC parameter structs (`#[serde(deny_unknown_fields)]`)
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MeshInitParams {
+    label: String,
+    #[serde(default)]
+    ttl_ms: Option<u64>,
+    #[serde(default)]
+    capabilities: Option<NodeCapabilities>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MeshStatusParams {}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MeshInviteParams {
+    peer_id: PeerId,
+    label: String,
+    trust_tier: NodeTrustTier,
+    #[serde(default)]
+    can_enroll_ephemeral: bool,
+    #[serde(default)]
+    allowed_projects: Vec<ProjectSlug>,
+    ttl_ms: u64,
+    #[serde(default)]
+    relay_url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MeshJoinParams {
+    token: MeshInviteToken,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MeshPairParams {
+    cert: SignedNodeCert,
+    #[serde(default)]
+    direct_addrs: Vec<String>,
+    #[serde(default)]
+    relay_url: Option<String>,
+    #[serde(default)]
+    capabilities: Option<NodeCapabilities>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MeshListParams {}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MeshRevokeParams {
+    #[serde(default)]
+    peer_id: Option<PeerId>,
+    #[serde(default)]
+    cert_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MeshCaExportParams {
+    recovery_key_hex: String,
+}
+
+impl fmt::Debug for MeshCaExportParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MeshCaExportParams")
+            .field("recovery_key_hex", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Drop for MeshCaExportParams {
+    fn drop(&mut self) {
+        zeroize_string(&mut self.recovery_key_hex);
+    }
+}
+
+/// Encrypted Personal Mesh Root CA recovery bundle (ChaCha20-Poly1305 AEAD, ADR 0019).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EncryptedCaRecovery {
+    pub version: u32,
+    pub ca_public_key_hex: String,
+    pub nonce_b64: String,
+    pub ciphertext_b64: String,
+}
+
+// -----------------------------------------------------------------------------
+// DaemonState Personal Mesh Lifecycle & RPC Handlers
+// -----------------------------------------------------------------------------
+
+impl DaemonState {
+    /// Reload persisted Personal Mesh state (if present) and start the live `iroh` listener when
+    /// mesh state exists or `DaemonConfig::enable_iroh_listener` is enabled.
+    pub(crate) async fn reload_persisted_mesh(&self) -> CoreResult<()> {
+        let _guard = self.mesh_lock().lock().await;
+        let mesh_dir = self.mesh_dir();
+        let node_cert_path = self.mesh_node_cert_path();
+        let peers_path = self.mesh_peers_path();
+
+        let (node_cert, peer_store): (Option<SignedNodeCert>, PeerStore) =
+            tokio::task::spawn_blocking(move || -> CoreResult<_> {
+                let cert = read_private_json::<SignedNodeCert>(
+                    &mesh_dir,
+                    &node_cert_path,
+                    MAX_MESH_JSON_BYTES,
+                )?;
+                let store =
+                    read_private_json::<PeerStore>(&mesh_dir, &peers_path, MAX_MESH_JSON_BYTES)?
+                        .unwrap_or_default();
+                Ok((cert, store))
+            })
+            .await
+            .map_err(|err| CoreError::Io(format!("mesh reload worker panicked: {err}")))??;
+
+        if let Some(cert) = node_cert {
+            let ca_pub = cert
+                .root_ca_public_key_hex()
+                .ok_or_else(|| {
+                    CoreError::InvalidState(
+                        "persisted mesh node.cert.json has malformed delegation chain".to_owned(),
+                    )
+                })?
+                .to_owned();
+            let mut authz = MeshNodeAuthorizer::new(ca_pub);
+            peer_store.sync_revocations_to(&mut authz);
+            let transport = self
+                .ensure_live_iroh_transport(Some(authz), Some(cert))
+                .await?;
+            register_active_peers_on_transport(&transport, &peer_store);
+        } else if self.config().enable_iroh_listener {
+            let _ = self.ensure_live_iroh_transport(None, None).await?;
+        }
+
+        Ok(())
+    }
+
+    pub(crate) async fn rpc_mesh_init(&self, params: Value) -> Result<Value, RpcError> {
+        let params: MeshInitParams = parse_params(params)?;
+        validate_label_rpc(&params.label)?;
+        let ttl_ms = params.ttl_ms.unwrap_or(DEFAULT_ROOT_NODE_CERT_TTL_MS);
+        validate_ttl_rpc(ttl_ms)?;
+
+        let _mesh_guard = self.mesh_lock().lock().await;
+        let mesh_dir = self.mesh_dir();
+        let ca_key_path = self.mesh_ca_key_path();
+        let node_cert_path = self.mesh_node_cert_path();
+        let peers_path = self.mesh_peers_path();
+
+        let bus_key = self.load_or_generate_bus_identity_key().await?;
+        let local_peer_id = bus_key.peer_id();
+        drop(bus_key);
+
+        let now_ms = self.clock().now_ms();
+        let expires_at_ms = now_ms.checked_add(ttl_ms).ok_or_else(|| {
+            RpcError::new(
+                RpcError::INVALID_PARAMS,
+                "ttl_ms overflowed current timestamp",
+            )
+        })?;
+        let cert_id = generate_mesh_cert_id()?;
+        let label = params.label.clone();
+
+        let (ca_pub_hex, self_cert, peer_store) = tokio::task::spawn_blocking(
+            move || -> CoreResult<(String, SignedNodeCert, PeerStore)> {
+                ensure_non_symlink_dir(&mesh_dir)?;
+                if path_exists_no_symlink(&ca_key_path)? || path_exists_no_symlink(&node_cert_path)?
+                {
+                    return Err(CoreError::InvalidState(
+                        "personal mesh is already initialized on this node".to_owned(),
+                    ));
+                }
+
+                let ca_keypair = Ed25519KeyPair::try_generate()?;
+                let ca_pub_hex = ca_keypair.public_key_hex();
+                let claims = NodeCertClaims {
+                    cert_id,
+                    peer_id: local_peer_id,
+                    label,
+                    trust_tier: NodeTrustTier::OwnerDevice,
+                    can_enroll_ephemeral: false,
+                    allowed_projects: Vec::new(),
+                    issued_at_ms: now_ms,
+                    expires_at_ms,
+                    delegation_depth: 0,
+                    issuer_cert_id: None,
+                };
+                let self_cert = issue_root_node_cert(claims, &ca_keypair)?;
+
+                ca_keypair.save_to_file(&ca_key_path)?;
+                drop(ca_keypair);
+
+                let peer_store = PeerStore::new();
+                write_private_json_atomic(&mesh_dir, &node_cert_path, &self_cert)?;
+                write_private_json_atomic(&mesh_dir, &peers_path, &peer_store)?;
+                Ok((ca_pub_hex, self_cert, peer_store))
+            },
+        )
+        .await
+        .map_err(|err| {
+            RpcError::new(
+                RpcError::INTERNAL_ERROR,
+                format!("mesh init worker panicked: {err}"),
+            )
+        })?
+        .map_err(map_core_err)?;
+
+        let mut authz = MeshNodeAuthorizer::new(ca_pub_hex.clone());
+        peer_store.sync_revocations_to(&mut authz);
+        let transport = self
+            .ensure_live_iroh_transport(Some(authz), Some(self_cert.clone()))
+            .await
+            .map_err(map_core_err)?;
+        let bound_addrs = format_bound_addrs(&transport);
+
+        let node_cert_json = serde_json::to_value(&self_cert).map_err(map_serde_err)?;
+        let caps_json = params
+            .capabilities
+            .map(|c| serde_json::to_value(&c))
+            .transpose()
+            .map_err(map_serde_err)?;
+
+        Ok(json!({
+            "peer_id": self_cert.claims.peer_id,
+            "mesh_ca_public_key_hex": ca_pub_hex,
+            "node_cert": node_cert_json,
+            "capabilities": caps_json,
+            "iroh_listening": true,
+            "bound_addrs": bound_addrs,
+        }))
+    }
+
+    pub(crate) async fn rpc_mesh_status(&self, params: Value) -> Result<Value, RpcError> {
+        let _: MeshStatusParams = parse_optional_params(params)?;
+        let _mesh_guard = self.mesh_lock().lock().await;
+
+        let bus_key = self.load_or_generate_bus_identity_key().await?;
+        let peer_id = bus_key.peer_id();
+        drop(bus_key);
+
+        let mesh_dir = self.mesh_dir();
+        let ca_key_path = self.mesh_ca_key_path();
+        let node_cert_path = self.mesh_node_cert_path();
+        let peers_path = self.mesh_peers_path();
+
+        let (has_root_ca, node_cert, peer_store) = tokio::task::spawn_blocking(
+            move || -> CoreResult<(bool, Option<SignedNodeCert>, PeerStore)> {
+                let has_ca = path_exists_no_symlink(&ca_key_path)?;
+                let cert = read_private_json::<SignedNodeCert>(
+                    &mesh_dir,
+                    &node_cert_path,
+                    MAX_MESH_JSON_BYTES,
+                )?;
+                let store =
+                    read_private_json::<PeerStore>(&mesh_dir, &peers_path, MAX_MESH_JSON_BYTES)?
+                        .unwrap_or_default();
+                Ok((has_ca, cert, store))
+            },
+        )
+        .await
+        .map_err(|err| {
+            RpcError::new(
+                RpcError::INTERNAL_ERROR,
+                format!("mesh status worker panicked: {err}"),
+            )
+        })?
+        .map_err(map_core_err)?;
+
+        let transport_opt = self.iroh_transport_slot().lock().await.clone();
+        let (iroh_listening, bound_addrs) = match transport_opt {
+            Some(ref transport) => (true, format_bound_addrs(transport)),
+            None => (false, Vec::new()),
+        };
+
+        let initialized = node_cert.is_some();
+        let mesh_ca_public_key_hex = node_cert
+            .as_ref()
+            .and_then(|c| c.root_ca_public_key_hex().map(str::to_owned));
+        let peer_count = peer_store.peers().len();
+        let revoked_count = peer_store
+            .revoked_peers()
+            .len()
+            .max(peer_store.revoked_cert_ids().len());
+        let node_cert_json = serde_json::to_value(&node_cert).map_err(map_serde_err)?;
+
+        Ok(json!({
+            "peer_id": peer_id,
+            "initialized": initialized,
+            "has_root_ca": has_root_ca,
+            "mesh_ca_public_key_hex": mesh_ca_public_key_hex,
+            "node_cert": node_cert_json,
+            "iroh_listening": iroh_listening,
+            "bound_addrs": bound_addrs,
+            "peer_count": peer_count,
+            "revoked_count": revoked_count,
+        }))
+    }
+
+    pub(crate) async fn rpc_mesh_invite(&self, params: Value) -> Result<Value, RpcError> {
+        let params: MeshInviteParams = parse_params(params)?;
+        PeerId::parse(params.peer_id.as_str())
+            .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
+        validate_label_rpc(&params.label)?;
+        validate_ttl_rpc(params.ttl_ms)?;
+        for slug in &params.allowed_projects {
+            ProjectSlug::parse(slug.as_str())
+                .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
+        }
+        if let Some(ref relay_url) = params.relay_url {
+            validate_http_relay_url(relay_url)
+                .map_err(|err| RpcError::new(RpcError::INVALID_PARAMS, err.to_string()))?;
+        }
+
+        let _mesh_guard = self.mesh_lock().lock().await;
+        let bus_key = self.load_or_generate_bus_identity_key().await?;
+        let local_peer_id = bus_key.peer_id();
+
+        let mesh_dir = self.mesh_dir();
+        let ca_key_path = self.mesh_ca_key_path();
+        let node_cert_path = self.mesh_node_cert_path();
+        let peers_path = self.mesh_peers_path();
+
+        let now_ms = self.clock().now_ms();
+        let cert_id = generate_mesh_cert_id()?;
+
+        let mesh_dir_read = mesh_dir.clone();
+        let ca_key_path_read = ca_key_path.clone();
+        let node_cert_path_read = node_cert_path.clone();
+        let peers_path_read = peers_path.clone();
+
+        let (has_ca, local_cert, mut peer_store) = tokio::task::spawn_blocking(
+            move || -> CoreResult<(bool, SignedNodeCert, PeerStore)> {
+                ensure_non_symlink_dir(&mesh_dir_read)?;
+                let has_ca = path_exists_no_symlink(&ca_key_path_read)?;
+                let local_cert = read_private_json::<SignedNodeCert>(
+                    &mesh_dir_read,
+                    &node_cert_path_read,
+                    MAX_MESH_JSON_BYTES,
+                )?
+                .ok_or_else(|| {
+                    CoreError::InvalidState(
+                        "personal mesh is not initialized on this node (run mesh.init or mesh.join first)"
+                            .to_owned(),
+                    )
+                })?;
+                let store = read_private_json::<PeerStore>(
+                    &mesh_dir_read,
+                    &peers_path_read,
+                    MAX_MESH_JSON_BYTES,
+                )?
+                .unwrap_or_default();
+                Ok((has_ca, local_cert, store))
+            },
+        )
+        .await
+        .map_err(|err| {
+            RpcError::new(
+                RpcError::INTERNAL_ERROR,
+                format!("mesh invite state worker panicked: {err}"),
+            )
+        })?
+        .map_err(map_core_err)?;
+
+        if peer_store.is_peer_revoked(&params.peer_id) {
+            return Err(map_core_err(CoreError::InvalidState(format!(
+                "cannot invite revoked peer '{}'",
+                params.peer_id
+            ))));
+        }
+
+        let mesh_ca_public_key_hex = local_cert
+            .root_ca_public_key_hex()
+            .ok_or_else(|| {
+                map_core_err(CoreError::InvalidState(
+                    "local node certificate has invalid delegation chain".to_owned(),
+                ))
+            })?
+            .to_owned();
+
+        let issued_cert = if has_ca {
+            let expires_at_ms = now_ms.checked_add(params.ttl_ms).ok_or_else(|| {
+                RpcError::new(
+                    RpcError::INVALID_PARAMS,
+                    "ttl_ms overflowed current timestamp",
+                )
+            })?;
+            let expected_ca_pub = mesh_ca_public_key_hex.clone();
+            let ca_path = ca_key_path.clone();
+            let claims = NodeCertClaims {
+                cert_id,
+                peer_id: params.peer_id.clone(),
+                label: params.label.clone(),
+                trust_tier: params.trust_tier,
+                can_enroll_ephemeral: params.can_enroll_ephemeral,
+                allowed_projects: params.allowed_projects.clone(),
+                issued_at_ms: now_ms,
+                expires_at_ms,
+                delegation_depth: 0,
+                issuer_cert_id: None,
+            };
+            tokio::task::spawn_blocking(move || -> CoreResult<SignedNodeCert> {
+                let ca_keypair = Ed25519KeyPair::load_from_file(&ca_path)?;
+                let loaded_pub = ca_keypair.public_key_hex();
+                if !constant_time_eq(loaded_pub.as_bytes(), expected_ca_pub.as_bytes()) {
+                    return Err(CoreError::InvalidState(
+                        "persisted ca.key public key does not match local node certificate Root CA"
+                            .to_owned(),
+                    ));
+                }
+                let cert = issue_root_node_cert(claims, &ca_keypair)?;
+                drop(ca_keypair);
+                Ok(cert)
+            })
+            .await
+            .map_err(|err| {
+                RpcError::new(
+                    RpcError::INTERNAL_ERROR,
+                    format!("mesh root CA signing worker panicked: {err}"),
+                )
+            })?
+            .map_err(map_core_err)?
+        } else {
+            // Delegated enrollment via DevServer (`[D67]`).
+            // Clamp TTL to remaining delegate lifetime while failing closed if delegate is expired
+            // or lacks `--can-enroll-ephemeral` or violates any depth-2 invariant.
+            let requested_expires = now_ms.saturating_add(params.ttl_ms);
+            let clamped_expires = requested_expires.min(local_cert.claims.expires_at_ms);
+            let claims = NodeCertClaims {
+                cert_id,
+                peer_id: params.peer_id.clone(),
+                label: params.label.clone(),
+                trust_tier: params.trust_tier,
+                can_enroll_ephemeral: params.can_enroll_ephemeral,
+                allowed_projects: params.allowed_projects.clone(),
+                issued_at_ms: now_ms,
+                expires_at_ms: clamped_expires,
+                delegation_depth: 1,
+                issuer_cert_id: Some(local_cert.claims.cert_id.clone()),
+            };
+            issue_delegated_ephemeral_cert(
+                claims,
+                &local_cert,
+                &bus_key,
+                &mesh_ca_public_key_hex,
+                now_ms,
+                &Ed25519Verifier,
+            )
+            .map_err(map_core_err)?
+        };
+        drop(bus_key);
+
+        // Ensure live iroh transport is running so inviter_direct_addrs are concrete & reachable.
+        let mut authz = MeshNodeAuthorizer::new(mesh_ca_public_key_hex.clone());
+        peer_store.sync_revocations_to(&mut authz);
+        let transport = self
+            .ensure_live_iroh_transport(Some(authz), Some(local_cert.clone()))
+            .await
+            .map_err(map_core_err)?;
+        let inviter_direct_addrs = format_bound_addrs(&transport);
+
+        let token = MeshInviteToken {
+            version: MESH_INVITE_TOKEN_VERSION,
+            mesh_ca_public_key_hex: mesh_ca_public_key_hex.clone(),
+            inviter_peer_id: local_peer_id.clone(),
+            inviter_label: local_cert.claims.label.clone(),
+            inviter_direct_addrs,
+            inviter_relay_url: params.relay_url.clone(),
+            inviter_cert: local_cert,
+            issued_cert: issued_cert.clone(),
+            expires_at_ms: issued_cert.claims.expires_at_ms,
+        };
+
+        // Pre-register invited peer in PeerStore (skip self).
+        if params.peer_id != local_peer_id {
+            let record = PeerRecord {
+                peer_id: issued_cert.claims.peer_id.clone(),
+                label: issued_cert.claims.label.clone(),
+                trust_tier: issued_cert.claims.trust_tier,
+                can_enroll_ephemeral: issued_cert.claims.can_enroll_ephemeral,
+                cert: issued_cert.clone(),
+                direct_addrs: Vec::new(),
+                relay_url: params.relay_url,
+                capabilities: NodeCapabilities {
+                    can_enroll_ephemeral: issued_cert.claims.can_enroll_ephemeral,
+                    ..NodeCapabilities::default()
+                },
+                revoked: false,
+                enrolled_by_cert_id: issued_cert.claims.issuer_cert_id.clone(),
+                paired_at_ms: now_ms,
+                last_seen_ms: None,
+            };
+            peer_store.upsert_peer(record).map_err(map_core_err)?;
+            let store_to_save = peer_store.clone();
+            tokio::task::spawn_blocking(move || {
+                write_private_json_atomic(&mesh_dir, &peers_path, &store_to_save)
+            })
+            .await
+            .map_err(|err| {
+                RpcError::new(
+                    RpcError::INTERNAL_ERROR,
+                    format!("mesh peers save worker panicked: {err}"),
+                )
+            })?
+            .map_err(map_core_err)?;
+        }
+
+        let token_json = serde_json::to_value(&token).map_err(map_serde_err)?;
+        let cert_json = serde_json::to_value(&issued_cert).map_err(map_serde_err)?;
+        Ok(json!({
+            "token": token_json,
+            "cert": cert_json,
+        }))
+    }
+
+    pub(crate) async fn rpc_mesh_join(&self, params: Value) -> Result<Value, RpcError> {
+        let params: MeshJoinParams = parse_params(params)?;
+        let token = params.token;
+        if token.version != MESH_INVITE_TOKEN_VERSION {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                format!(
+                    "unsupported mesh invite token version {} (expected {MESH_INVITE_TOKEN_VERSION})",
+                    token.version
+                ),
+            ));
+        }
+        validate_direct_addrs_rpc(&token.inviter_direct_addrs)?;
+        if let Some(ref relay_url) = token.inviter_relay_url {
+            validate_http_relay_url(relay_url)
+                .map_err(|err| RpcError::new(RpcError::INVALID_PARAMS, err.to_string()))?;
+        }
+
+        let _mesh_guard = self.mesh_lock().lock().await;
+        let bus_key = self.load_or_generate_bus_identity_key().await?;
+        let local_peer_id = bus_key.peer_id();
+        drop(bus_key);
+
+        let now_ms = self.clock().now_ms();
+        if now_ms >= token.expires_at_ms {
+            return Err(map_core_err(CoreError::InvalidState(format!(
+                "mesh invite token expired at {} (now_ms={now_ms})",
+                token.expires_at_ms
+            ))));
+        }
+
+        let mesh_dir = self.mesh_dir();
+        let ca_key_path = self.mesh_ca_key_path();
+        let node_cert_path = self.mesh_node_cert_path();
+        let peers_path = self.mesh_peers_path();
+
+        let mesh_dir_r = mesh_dir.clone();
+        let ca_key_path_r = ca_key_path.clone();
+        let node_cert_path_r = node_cert_path.clone();
+        let peers_path_r = peers_path.clone();
+
+        let (has_ca, existing_cert, mut peer_store) = tokio::task::spawn_blocking(
+            move || -> CoreResult<(bool, Option<SignedNodeCert>, PeerStore)> {
+                ensure_non_symlink_dir(&mesh_dir_r)?;
+                let has_ca = path_exists_no_symlink(&ca_key_path_r)?;
+                let cert = read_private_json::<SignedNodeCert>(
+                    &mesh_dir_r,
+                    &node_cert_path_r,
+                    MAX_MESH_JSON_BYTES,
+                )?;
+                let store = read_private_json::<PeerStore>(
+                    &mesh_dir_r,
+                    &peers_path_r,
+                    MAX_MESH_JSON_BYTES,
+                )?
+                .unwrap_or_default();
+                Ok((has_ca, cert, store))
+            },
+        )
+        .await
+        .map_err(|err| {
+            RpcError::new(
+                RpcError::INTERNAL_ERROR,
+                format!("mesh join load worker panicked: {err}"),
+            )
+        })?
+        .map_err(map_core_err)?;
+
+        if has_ca {
+            return Err(map_core_err(CoreError::InvalidState(
+                "cannot run mesh.join on a node that owns a Personal Mesh Root CA".to_owned(),
+            )));
+        }
+        if let Some(ref prev_cert) = existing_cert {
+            let prev_ca = prev_cert.root_ca_public_key_hex().unwrap_or("");
+            if !constant_time_eq(prev_ca.as_bytes(), token.mesh_ca_public_key_hex.as_bytes()) {
+                return Err(map_core_err(CoreError::InvalidState(
+                    "node is already joined to a different Personal Mesh Root CA".to_owned(),
+                )));
+            }
+        }
+
+        // Verify BOTH issued_cert (bound to our local_peer_id!) and inviter_cert under token CA.
+        let mut authz = MeshNodeAuthorizer::new(token.mesh_ca_public_key_hex.clone());
+        peer_store.sync_revocations_to(&mut authz);
+
+        authz
+            .authorize(&token.issued_cert, &local_peer_id, now_ms, &Ed25519Verifier)
+            .map_err(map_core_err)?;
+        authz
+            .authorize(
+                &token.inviter_cert,
+                &token.inviter_peer_id,
+                now_ms,
+                &Ed25519Verifier,
+            )
+            .map_err(map_core_err)?;
+
+        if token.inviter_peer_id != local_peer_id {
+            let inviter_record = PeerRecord {
+                peer_id: token.inviter_peer_id.clone(),
+                label: token.inviter_cert.claims.label.clone(),
+                trust_tier: token.inviter_cert.claims.trust_tier,
+                can_enroll_ephemeral: token.inviter_cert.claims.can_enroll_ephemeral,
+                cert: token.inviter_cert.clone(),
+                direct_addrs: token.inviter_direct_addrs.clone(),
+                relay_url: token.inviter_relay_url.clone(),
+                capabilities: NodeCapabilities {
+                    can_enroll_ephemeral: token.inviter_cert.claims.can_enroll_ephemeral,
+                    ..NodeCapabilities::default()
+                },
+                revoked: false,
+                enrolled_by_cert_id: token.inviter_cert.claims.issuer_cert_id.clone(),
+                paired_at_ms: now_ms,
+                last_seen_ms: Some(now_ms),
+            };
+            peer_store
+                .upsert_peer(inviter_record)
+                .map_err(map_core_err)?;
+        }
+
+        let issued_cert_to_save = token.issued_cert.clone();
+        let store_to_save = peer_store.clone();
+        tokio::task::spawn_blocking(move || -> CoreResult<()> {
+            write_private_json_atomic(&mesh_dir, &node_cert_path, &issued_cert_to_save)?;
+            write_private_json_atomic(&mesh_dir, &peers_path, &store_to_save)?;
+            Ok(())
+        })
+        .await
+        .map_err(|err| {
+            RpcError::new(
+                RpcError::INTERNAL_ERROR,
+                format!("mesh join save worker panicked: {err}"),
+            )
+        })?
+        .map_err(map_core_err)?;
+
+        let transport = self
+            .ensure_live_iroh_transport(Some(authz), Some(token.issued_cert.clone()))
+            .await
+            .map_err(map_core_err)?;
+        register_active_peers_on_transport(&transport, &peer_store);
+        let bound_addrs = format_bound_addrs(&transport);
+
+        let node_cert_json = serde_json::to_value(&token.issued_cert).map_err(map_serde_err)?;
+        Ok(json!({
+            "peer_id": local_peer_id,
+            "mesh_ca_public_key_hex": token.mesh_ca_public_key_hex,
+            "node_cert": node_cert_json,
+            "inviter_peer_id": token.inviter_peer_id,
+            "iroh_listening": true,
+            "bound_addrs": bound_addrs,
+        }))
+    }
+
+    pub(crate) async fn rpc_mesh_pair(&self, params: Value) -> Result<Value, RpcError> {
+        let params: MeshPairParams = parse_params(params)?;
+        validate_direct_addrs_rpc(&params.direct_addrs)?;
+        if let Some(ref relay_url) = params.relay_url {
+            validate_http_relay_url(relay_url)
+                .map_err(|err| RpcError::new(RpcError::INVALID_PARAMS, err.to_string()))?;
+        }
+
+        let _mesh_guard = self.mesh_lock().lock().await;
+        let mesh_dir = self.mesh_dir();
+        let node_cert_path = self.mesh_node_cert_path();
+        let peers_path = self.mesh_peers_path();
+
+        let mesh_dir_r = mesh_dir.clone();
+        let node_cert_path_r = node_cert_path.clone();
+        let peers_path_r = peers_path.clone();
+
+        let (local_cert, mut peer_store) =
+            tokio::task::spawn_blocking(move || -> CoreResult<(SignedNodeCert, PeerStore)> {
+                ensure_non_symlink_dir(&mesh_dir_r)?;
+                let local_cert = read_private_json::<SignedNodeCert>(
+                    &mesh_dir_r,
+                    &node_cert_path_r,
+                    MAX_MESH_JSON_BYTES,
+                )?
+                .ok_or_else(|| {
+                    CoreError::InvalidState(
+                        "personal mesh is not initialized on this node (run mesh.init or mesh.join first)"
+                            .to_owned(),
+                    )
+                })?;
+                let store = read_private_json::<PeerStore>(
+                    &mesh_dir_r,
+                    &peers_path_r,
+                    MAX_MESH_JSON_BYTES,
+                )?
+                .unwrap_or_default();
+                Ok((local_cert, store))
+            })
+            .await
+            .map_err(|err| {
+                RpcError::new(
+                    RpcError::INTERNAL_ERROR,
+                    format!("mesh pair load worker panicked: {err}"),
+                )
+            })?
+            .map_err(map_core_err)?;
+
+        let mesh_ca_public_key_hex = local_cert
+            .root_ca_public_key_hex()
+            .ok_or_else(|| {
+                map_core_err(CoreError::InvalidState(
+                    "local node certificate has invalid delegation chain".to_owned(),
+                ))
+            })?
+            .to_owned();
+
+        let mut authz = MeshNodeAuthorizer::new(mesh_ca_public_key_hex);
+        peer_store.sync_revocations_to(&mut authz);
+
+        let now_ms = self.clock().now_ms();
+        let peer_id = params.cert.claims.peer_id.clone();
+        authz
+            .authorize(&params.cert, &peer_id, now_ms, &Ed25519Verifier)
+            .map_err(map_core_err)?;
+
+        let prev_paired_at = peer_store
+            .get_peer(&peer_id)
+            .map(|existing| existing.paired_at_ms);
+        let mut capabilities = params.capabilities.unwrap_or_default();
+        capabilities.can_enroll_ephemeral = params.cert.claims.can_enroll_ephemeral;
+
+        let enrolled_by_cert_id = params.cert.claims.issuer_cert_id.clone();
+        let record = PeerRecord {
+            peer_id: peer_id.clone(),
+            label: params.cert.claims.label.clone(),
+            trust_tier: params.cert.claims.trust_tier,
+            can_enroll_ephemeral: params.cert.claims.can_enroll_ephemeral,
+            cert: params.cert,
+            direct_addrs: params.direct_addrs.clone(),
+            relay_url: params.relay_url.clone(),
+            capabilities,
+            revoked: false,
+            enrolled_by_cert_id,
+            paired_at_ms: prev_paired_at.unwrap_or(now_ms),
+            last_seen_ms: Some(now_ms),
+        };
+
+        peer_store
+            .upsert_peer(record.clone())
+            .map_err(map_core_err)?;
+        let store_to_save = peer_store.clone();
+        tokio::task::spawn_blocking(move || {
+            write_private_json_atomic(&mesh_dir, &peers_path, &store_to_save)
+        })
+        .await
+        .map_err(|err| {
+            RpcError::new(
+                RpcError::INTERNAL_ERROR,
+                format!("mesh pair save worker panicked: {err}"),
+            )
+        })?
+        .map_err(map_core_err)?;
+
+        let transport = self
+            .ensure_live_iroh_transport(Some(authz), Some(local_cert))
+            .await
+            .map_err(map_core_err)?;
+        if !record.direct_addrs.is_empty() || record.relay_url.is_some() {
+            transport
+                .register_peer_endpoints(
+                    &record.peer_id,
+                    &record.direct_addrs,
+                    record.relay_url.as_deref(),
+                )
+                .map_err(map_core_err)?;
+        }
+
+        let peer_json = serde_json::to_value(&record).map_err(map_serde_err)?;
+        Ok(json!({
+            "peer": peer_json,
+        }))
+    }
+
+    pub(crate) async fn rpc_mesh_list(&self, params: Value) -> Result<Value, RpcError> {
+        let _: MeshListParams = parse_optional_params(params)?;
+        let _mesh_guard = self.mesh_lock().lock().await;
+
+        let mesh_dir = self.mesh_dir();
+        let peers_path = self.mesh_peers_path();
+
+        let peer_store = tokio::task::spawn_blocking(move || -> CoreResult<PeerStore> {
+            Ok(
+                read_private_json::<PeerStore>(&mesh_dir, &peers_path, MAX_MESH_JSON_BYTES)?
+                    .unwrap_or_default(),
+            )
+        })
+        .await
+        .map_err(|err| {
+            RpcError::new(
+                RpcError::INTERNAL_ERROR,
+                format!("mesh list worker panicked: {err}"),
+            )
+        })?
+        .map_err(map_core_err)?;
+
+        let peers: Vec<&PeerRecord> = peer_store.peers().values().collect();
+        let revoked_count = peer_store
+            .revoked_peers()
+            .len()
+            .max(peer_store.revoked_cert_ids().len());
+
+        Ok(json!({
+            "peers": serde_json::to_value(&peers).map_err(map_serde_err)?,
+            "revoked_peers": serde_json::to_value(peer_store.revoked_peers()).map_err(map_serde_err)?,
+            "revoked_cert_ids": serde_json::to_value(peer_store.revoked_cert_ids()).map_err(map_serde_err)?,
+            "peer_count": peers.len(),
+            "revoked_count": revoked_count,
+        }))
+    }
+
+    pub(crate) async fn rpc_mesh_revoke(&self, params: Value) -> Result<Value, RpcError> {
+        let params: MeshRevokeParams = parse_params(params)?;
+        if params.peer_id.is_none() && params.cert_id.is_none() {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                "mesh.revoke requires at least one of 'peer_id' or 'cert_id'",
+            ));
+        }
+        if let Some(ref peer_id) = params.peer_id {
+            PeerId::parse(peer_id.as_str())
+                .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
+        }
+        if let Some(ref cert_id) = params.cert_id
+            && (cert_id.is_empty()
+                || cert_id.len() > 128
+                || cert_id.chars().any(|c| c == '\0' || c.is_control()))
+        {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                "invalid cert_id: must be 1..=128 non-control bytes",
+            ));
+        }
+
+        let _mesh_guard = self.mesh_lock().lock().await;
+        let mesh_dir = self.mesh_dir();
+        let node_cert_path = self.mesh_node_cert_path();
+        let peers_path = self.mesh_peers_path();
+
+        let mesh_dir_r = mesh_dir.clone();
+        let node_cert_path_r = node_cert_path.clone();
+        let peers_path_r = peers_path.clone();
+
+        let mut peer_store = tokio::task::spawn_blocking(move || -> CoreResult<PeerStore> {
+            ensure_non_symlink_dir(&mesh_dir_r)?;
+            let local_cert = read_private_json::<SignedNodeCert>(
+                &mesh_dir_r,
+                &node_cert_path_r,
+                MAX_MESH_JSON_BYTES,
+            )?;
+            if local_cert.is_none() {
+                return Err(CoreError::InvalidState(
+                    "personal mesh is not initialized on this node".to_owned(),
+                ));
+            }
+            Ok(
+                read_private_json::<PeerStore>(&mesh_dir_r, &peers_path_r, MAX_MESH_JSON_BYTES)?
+                    .unwrap_or_default(),
+            )
+        })
+        .await
+        .map_err(|err| {
+            RpcError::new(
+                RpcError::INTERNAL_ERROR,
+                format!("mesh revoke load worker panicked: {err}"),
+            )
+        })?
+        .map_err(map_core_err)?;
+
+        let mut affected_set = std::collections::BTreeSet::new();
+        if let Some(ref peer_id) = params.peer_id {
+            for p in peer_store.revoke_peer(peer_id) {
+                affected_set.insert(p);
+            }
+        }
+        if let Some(ref cert_id) = params.cert_id {
+            for p in peer_store.revoke_cert_id(cert_id.clone()) {
+                affected_set.insert(p);
+            }
+        }
+
+        let store_to_save = peer_store.clone();
+        tokio::task::spawn_blocking(move || {
+            write_private_json_atomic(&mesh_dir, &peers_path, &store_to_save)
+        })
+        .await
+        .map_err(|err| {
+            RpcError::new(
+                RpcError::INTERNAL_ERROR,
+                format!("mesh revoke save worker panicked: {err}"),
+            )
+        })?
+        .map_err(map_core_err)?;
+
+        // Immediately propagate cascading revocations to the live IrohBusTransport!
+        let transport_opt = self.iroh_transport_slot().lock().await.clone();
+        if let Some(transport) = transport_opt {
+            transport
+                .sync_mesh_revocations_from(&peer_store)
+                .map_err(map_core_err)?;
+        }
+
+        let affected_peers: Vec<PeerId> = affected_set.into_iter().collect();
+        let revoked_count = peer_store
+            .revoked_peers()
+            .len()
+            .max(peer_store.revoked_cert_ids().len());
+
+        Ok(json!({
+            "affected_peers": serde_json::to_value(&affected_peers).map_err(map_serde_err)?,
+            "revoked_peers": serde_json::to_value(peer_store.revoked_peers()).map_err(map_serde_err)?,
+            "revoked_cert_ids": serde_json::to_value(peer_store.revoked_cert_ids()).map_err(map_serde_err)?,
+            "revoked_count": revoked_count,
+        }))
+    }
+
+    /// Export an AEAD-encrypted recovery bundle for `<home>/mesh/ca.key` using a caller-supplied
+    /// 32-byte ChaCha20-Poly1305 recovery key (hex). Plaintext key bytes are zeroized on drop.
+    pub async fn export_encrypted_ca_recovery(
+        &self,
+        recovery_key_hex: &str,
+    ) -> Result<EncryptedCaRecovery, RpcError> {
+        let key = parse_recovery_key_hex(recovery_key_hex)?;
+        let _mesh_guard = self.mesh_lock().lock().await;
+        let mesh_dir = self.mesh_dir();
+        let ca_key_path = self.mesh_ca_key_path();
+
+        tokio::task::spawn_blocking(move || -> CoreResult<EncryptedCaRecovery> {
+            ensure_non_symlink_dir(&mesh_dir)?;
+            let ca_keypair = Ed25519KeyPair::load_from_file(&ca_key_path)?;
+            let ca_pub_hex = ca_keypair.public_key_hex();
+            let mut secret = ca_keypair.secret_bytes();
+            drop(ca_keypair);
+
+            let nonce = ChaCha20Poly1305Cipher::try_generate_nonce()?;
+            let mut aad = Vec::with_capacity(32 + ca_pub_hex.len());
+            aad.extend_from_slice(b"epsilon.mesh.ca_recovery.v1\0");
+            aad.extend_from_slice(ca_pub_hex.as_bytes());
+
+            let cipher = ChaCha20Poly1305Cipher;
+            let encrypt_res = cipher.encrypt(key.as_bytes(), &nonce, &aad, &secret);
+            zeroize_bytes(&mut secret);
+            let ciphertext = encrypt_res?;
+
+            Ok(EncryptedCaRecovery {
+                version: CA_RECOVERY_VERSION,
+                ca_public_key_hex: ca_pub_hex,
+                nonce_b64: encode_base64(&nonce),
+                ciphertext_b64: encode_base64(&ciphertext),
+            })
+        })
+        .await
+        .map_err(|err| {
+            RpcError::new(
+                RpcError::INTERNAL_ERROR,
+                format!("mesh CA recovery export worker panicked: {err}"),
+            )
+        })?
+        .map_err(map_core_err)
+    }
+
+    pub(crate) async fn rpc_mesh_ca_export(&self, params: Value) -> Result<Value, RpcError> {
+        let params: MeshCaExportParams = parse_params(params)?;
+        let bundle = self
+            .export_encrypted_ca_recovery(&params.recovery_key_hex)
+            .await?;
+        serde_json::to_value(&bundle).map_err(map_serde_err)
+    }
+
+    // -------------------------------------------------------------------------
+    // Internal Helpers
+    // -------------------------------------------------------------------------
+
+    fn mesh_dir(&self) -> PathBuf {
+        self.config().home_dir.join("mesh")
+    }
+
+    fn mesh_ca_key_path(&self) -> PathBuf {
+        self.mesh_dir().join("ca.key")
+    }
+
+    fn mesh_node_cert_path(&self) -> PathBuf {
+        self.mesh_dir().join("node.cert.json")
+    }
+
+    fn mesh_peers_path(&self) -> PathBuf {
+        self.mesh_dir().join("peers.json")
+    }
+
+    async fn load_or_generate_bus_identity_key(&self) -> Result<Ed25519KeyPair, RpcError> {
+        let key_path = self.config().home_dir.join("bus.key");
+        let _guard = self.bus_key_lock().lock().await;
+        tokio::task::spawn_blocking(move || Ed25519KeyPair::load_or_generate(&key_path))
+            .await
+            .map_err(|err| {
+                RpcError::new(
+                    RpcError::INTERNAL_ERROR,
+                    format!("bus key worker panicked: {err}"),
+                )
+            })?
+            .map_err(map_core_err)
+    }
+
+    async fn ensure_live_iroh_transport(
+        &self,
+        mesh_authz: Option<MeshNodeAuthorizer>,
+        node_cert: Option<SignedNodeCert>,
+    ) -> CoreResult<Arc<IrohBusTransport>> {
+        let mut slot = self.iroh_transport_slot().lock().await;
+        if let Some(ref existing) = *slot {
+            if let Some(authz) = mesh_authz {
+                existing.set_mesh_authorizer(Some(authz))?;
+            }
+            if let Some(cert) = node_cert {
+                existing.update_local_node_cert(Some(cert))?;
+            }
+            return Ok(Arc::clone(existing));
+        }
+
+        let key_path = self.config().home_dir.join("bus.key");
+        let keypair = {
+            let _key_guard = self.bus_key_lock().lock().await;
+            tokio::task::spawn_blocking(move || Ed25519KeyPair::load_or_generate(&key_path))
+                .await
+                .map_err(|err| CoreError::Io(format!("bus key worker panicked: {err}")))??
+        };
+
+        let mut cfg = IrohBusConfig::new(
+            KeySource::InMemory(keypair),
+            self.config().iroh_relay_config.clone(),
+        )
+        .with_clock(Arc::clone(self.clock()));
+
+        if let Some(authz) = mesh_authz {
+            cfg = cfg.with_multi_scope_authorizer(
+                MultiScopeAuthorizer::new().with_mesh_authorizer(authz),
+            );
+        }
+        if let Some(cert) = node_cert {
+            cfg = cfg.with_node_cert(cert);
+        }
+
+        let transport = Arc::new(IrohBusTransport::bind(cfg).await?);
+        *slot = Some(Arc::clone(&transport));
+        Ok(transport)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Private File I/O & Validation Helpers (`0600`, Symlink-Guarded, Bounded)
+// -----------------------------------------------------------------------------
+
+fn format_bound_addrs(transport: &IrohBusTransport) -> Vec<String> {
+    transport
+        .bound_sockets()
+        .into_iter()
+        .filter(|sock| !sock.ip().is_unspecified())
+        .map(|sock| sock.to_string())
+        .collect()
+}
+
+fn register_active_peers_on_transport(transport: &IrohBusTransport, store: &PeerStore) {
+    for record in store.peers().values() {
+        if record.revoked || store.is_peer_revoked(&record.peer_id) {
+            continue;
+        }
+        if record.direct_addrs.is_empty() && record.relay_url.is_none() {
+            continue;
+        }
+        let _ = transport.register_peer_endpoints(
+            &record.peer_id,
+            &record.direct_addrs,
+            record.relay_url.as_deref(),
+        );
+    }
+}
+
+fn validate_label_rpc(label: &str) -> Result<(), RpcError> {
+    if label.trim().is_empty() || label.len() > MAX_NODE_LABEL_LEN {
+        return Err(RpcError::new(
+            RpcError::INVALID_PARAMS,
+            format!("label must be non-empty and at most {MAX_NODE_LABEL_LEN} bytes"),
+        ));
+    }
+    if label.chars().any(|c| c == '\0' || c.is_control()) {
+        return Err(RpcError::new(
+            RpcError::INVALID_PARAMS,
+            "label must not contain NUL or control characters",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_ttl_rpc(ttl_ms: u64) -> Result<(), RpcError> {
+    if ttl_ms == 0 || ttl_ms > MAX_NODE_CERT_TTL_MS {
+        return Err(RpcError::new(
+            RpcError::INVALID_PARAMS,
+            format!("ttl_ms must be in 1..={MAX_NODE_CERT_TTL_MS} (got {ttl_ms})"),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_direct_addrs_rpc(addrs: &[String]) -> Result<(), RpcError> {
+    if addrs.len() > MAX_DIRECT_ADDRS {
+        return Err(RpcError::new(
+            RpcError::INVALID_PARAMS,
+            format!(
+                "direct_addrs count {} exceeds limit {MAX_DIRECT_ADDRS}",
+                addrs.len()
+            ),
+        ));
+    }
+    for addr in addrs {
+        addr.parse::<SocketAddr>().map_err(|err| {
+            RpcError::new(
+                RpcError::INVALID_PARAMS,
+                format!("invalid direct_addr '{addr}': {err}"),
+            )
+        })?;
+    }
+    Ok(())
+}
+
+fn ensure_non_symlink_dir(path: &Path) -> CoreResult<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(CoreError::InvalidState(format!(
+                    "refusing to traverse symlink directory '{}'",
+                    path.display()
+                )));
+            }
+            if !meta.is_dir() {
+                return Err(CoreError::InvalidState(format!(
+                    "expected directory at '{}'",
+                    path.display()
+                )));
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(CoreError::Io(format!(
+            "failed to inspect directory '{}': {err}",
+            path.display()
+        ))),
+    }
+}
+
+fn ensure_private_dir_created(dir: &Path) -> CoreResult<()> {
+    ensure_non_symlink_dir(dir)?;
+    if dir.exists() {
+        return Ok(());
+    }
+    fs::create_dir_all(dir).map_err(|err| {
+        CoreError::Io(format!(
+            "failed to create mesh directory '{}': {err}",
+            dir.display()
+        ))
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|err| {
+            CoreError::Io(format!(
+                "failed to set 0700 permissions on '{}': {err}",
+                dir.display()
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+fn path_exists_no_symlink(path: &Path) -> CoreResult<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(CoreError::InvalidState(format!(
+                    "refusing symlink at '{}'",
+                    path.display()
+                )));
+            }
+            if !meta.is_file() {
+                return Err(CoreError::InvalidState(format!(
+                    "refusing non-regular file at '{}'",
+                    path.display()
+                )));
+            }
+            Ok(true)
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(CoreError::Io(format!(
+            "failed to inspect '{}': {err}",
+            path.display()
+        ))),
+    }
+}
+
+fn write_private_json_atomic<T: Serialize>(dir: &Path, path: &Path, value: &T) -> CoreResult<()> {
+    ensure_private_dir_created(dir)?;
+    let _ = path_exists_no_symlink(path)?;
+
+    let body = serde_json::to_vec_pretty(value)
+        .map_err(|err| CoreError::InvalidEntry(format!("serialize mesh JSON failed: {err}")))?;
+
+    let mut rand_bytes = [0u8; 8];
+    OsRng
+        .try_fill_bytes(&mut rand_bytes)
+        .map_err(|err| CoreError::Io(format!("OS CSPRNG failed: {err}")))?;
+    let base = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty() && !n.contains('/') && !n.contains('\\'))
+        .unwrap_or("mesh");
+    let mut suffix = String::with_capacity(16);
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for b in rand_bytes {
+        suffix.push(HEX[(b >> 4) as usize] as char);
+        suffix.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    let tmp_path = dir.join(format!(".{base}.tmp.{}.{suffix}", std::process::id()));
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+
+    let mut file = opts.open(&tmp_path).map_err(|err| {
+        CoreError::Io(format!(
+            "failed to create temp mesh file '{}': {err}",
+            tmp_path.display()
+        ))
+    })?;
+
+    if let Err(err) = file
+        .write_all(&body)
+        .and_then(|()| file.write_all(b"\n"))
+        .and_then(|()| file.sync_all())
+    {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(CoreError::Io(format!(
+            "failed to write temp mesh file '{}': {err}",
+            tmp_path.display()
+        )));
+    }
+    drop(file);
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(CoreError::Io(format!(
+            "failed to commit mesh file '{}': {err}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn read_private_json<T: DeserializeOwned>(
+    dir: &Path,
+    path: &Path,
+    max_bytes: u64,
+) -> CoreResult<Option<T>> {
+    ensure_non_symlink_dir(dir)?;
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+
+    let file = match opts.open(path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        #[cfg(unix)]
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(CoreError::InvalidState(format!(
+                "refusing symlink mesh file '{}'",
+                path.display()
+            )));
+        }
+        Err(err) => {
+            return Err(CoreError::Io(format!(
+                "failed to open mesh file '{}': {err}",
+                path.display()
+            )));
+        }
+    };
+
+    let meta = file.metadata().map_err(|err| {
+        CoreError::Io(format!(
+            "failed to stat mesh file '{}': {err}",
+            path.display()
+        ))
+    })?;
+    if !meta.is_file() {
+        return Err(CoreError::InvalidState(format!(
+            "refusing non-regular mesh file '{}'",
+            path.display()
+        )));
+    }
+    if meta.len() > max_bytes {
+        return Err(CoreError::InvalidState(format!(
+            "mesh file '{}' size {} exceeds limit {max_bytes}",
+            path.display(),
+            meta.len()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode() & 0o777;
+        if (mode & 0o077) != 0 {
+            return Err(CoreError::InvalidState(format!(
+                "refusing mesh file '{}' with insecure permissions {:04o} (expected 0600)",
+                path.display(),
+                mode
+            )));
+        }
+    }
+
+    let mut raw = Vec::new();
+    file.take(max_bytes + 1)
+        .read_to_end(&mut raw)
+        .map_err(|err| {
+            CoreError::Io(format!(
+                "failed to read mesh file '{}': {err}",
+                path.display()
+            ))
+        })?;
+    if raw.len() as u64 > max_bytes {
+        return Err(CoreError::InvalidState(format!(
+            "mesh file '{}' exceeded {max_bytes} byte limit",
+            path.display()
+        )));
+    }
+
+    let parsed: T = serde_json::from_slice(&raw).map_err(|err| {
+        CoreError::InvalidState(format!(
+            "corrupt JSON in mesh file '{}': {err}",
+            path.display()
+        ))
+    })?;
+    Ok(Some(parsed))
+}
+
+fn generate_mesh_cert_id() -> Result<String, RpcError> {
+    let mut raw = [0u8; 16];
+    OsRng
+        .try_fill_bytes(&mut raw)
+        .map_err(|err| map_core_err(CoreError::Io(format!("OS CSPRNG failed: {err}"))))?;
+    let mut out = String::with_capacity(6 + 32);
+    out.push_str("mcert-");
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for b in raw {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    Ok(out)
+}
+
+fn parse_recovery_key_hex(key_hex: &str) -> Result<SwarmKey, RpcError> {
+    let bytes = key_hex.as_bytes();
+    if bytes.len() != CHACHA20_POLY1305_KEY_LEN * 2 {
+        return Err(RpcError::new(
+            RpcError::INVALID_PARAMS,
+            format!(
+                "invalid recovery_key_hex: expected exactly {} hexadecimal characters",
+                CHACHA20_POLY1305_KEY_LEN * 2
+            ),
+        ));
+    }
+    let mut raw = [0u8; CHACHA20_POLY1305_KEY_LEN];
+    let (pairs, _) = bytes.as_chunks::<2>();
+    for (i, pair) in pairs.iter().enumerate() {
+        let Some(hi) = decode_hex_nibble(pair[0]) else {
+            zeroize_bytes(&mut raw);
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                "invalid recovery_key_hex: non-hexadecimal character",
+            ));
+        };
+        let Some(lo) = decode_hex_nibble(pair[1]) else {
+            zeroize_bytes(&mut raw);
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                "invalid recovery_key_hex: non-hexadecimal character",
+            ));
+        };
+        raw[i] = (hi << 4) | lo;
+    }
+    let key = SwarmKey::from_bytes(raw);
+    zeroize_bytes(&mut raw);
+    Ok(key)
+}
+
+fn decode_hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn zeroize_bytes(buf: &mut [u8]) {
+    for byte in buf.iter_mut() {
+        // SAFETY: `byte` is a valid, aligned mutable reference to a `u8` inside `buf`.
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
+fn zeroize_string(s: &mut String) {
+    // SAFETY: zeroing every byte produces valid all-NUL UTF-8 before clearing.
+    unsafe { zeroize_bytes(s.as_bytes_mut()) };
+    s.clear();
+}

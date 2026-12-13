@@ -4,6 +4,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use epsilon_bus::RelayConfig;
 use epsilon_core::{
     Clock, CoreError, CoreResult, McpClient, ModelClient, ProcessRunner, RngSource,
     WorkspaceBackend, WorkspaceFs,
@@ -45,6 +46,8 @@ pub struct DaemonConfig {
     pub transfer_idle_timeout_ms: u64,
     pub auto_compact_prompt_tokens: Option<u64>,
     pub auto_compact_keep_recent: usize,
+    pub enable_iroh_listener: bool,
+    pub iroh_relay_config: RelayConfig,
     pub model: Option<Arc<dyn ModelClient>>,
     pub gemini_client: Option<Arc<GeminiClient>>,
     pub openai_client: Option<Arc<OpenAiClient>>,
@@ -80,6 +83,8 @@ impl fmt::Debug for DaemonConfig {
                 &self.auto_compact_prompt_tokens,
             )
             .field("auto_compact_keep_recent", &self.auto_compact_keep_recent)
+            .field("enable_iroh_listener", &self.enable_iroh_listener)
+            .field("iroh_relay_config", &self.iroh_relay_config)
             .finish_non_exhaustive()
     }
 }
@@ -122,6 +127,8 @@ impl DaemonConfig {
             transfer_idle_timeout_ms: DEFAULT_TRANSFER_IDLE_TIMEOUT_MS,
             auto_compact_prompt_tokens: Some(DEFAULT_AUTO_COMPACT_PROMPT_TOKENS),
             auto_compact_keep_recent: DEFAULT_AUTO_COMPACT_KEEP_RECENT,
+            enable_iroh_listener: false,
+            iroh_relay_config: RelayConfig::DisabledLocalOnly,
             model: None,
             gemini_client: None,
             openai_client: None,
@@ -172,6 +179,16 @@ impl DaemonConfig {
 
     pub fn with_auto_compact_keep_recent(mut self, keep_recent: usize) -> Self {
         self.auto_compact_keep_recent = keep_recent;
+        self
+    }
+
+    pub fn with_enable_iroh_listener(mut self, enabled: bool) -> Self {
+        self.enable_iroh_listener = enabled;
+        self
+    }
+
+    pub fn with_iroh_relay_config(mut self, relay: RelayConfig) -> Self {
+        self.iroh_relay_config = relay;
         self
     }
 

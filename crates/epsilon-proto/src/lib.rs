@@ -7,6 +7,7 @@ pub mod bus;
 pub mod compute;
 pub mod event;
 pub mod mcp;
+pub mod mesh;
 pub mod model;
 pub mod project;
 pub mod rpc;
@@ -17,13 +18,18 @@ pub mod tool;
 pub mod user_agent;
 
 pub use bus::{
-    ALPN_FILE_TRANSFER, ALPN_RENDEZVOUS, ALPN_SWARM_SYNC, CausalClock, FileTransferChunk,
-    FileTransferHeader, JoinCertClaims, MAX_PEER_ID_LEN, PeerId, PeerRole, RendezvousEnvelope,
-    SignedJoinCert, SyncEnvelope, SyncOpKind, TransportLayer,
+    ALPN_DISPATCH, ALPN_FILE_TRANSFER, ALPN_MESH_CTRL, ALPN_RENDEZVOUS, ALPN_RPC_PROXY,
+    ALPN_SWARM_SYNC, CausalClock, FileTransferChunk, FileTransferHeader, JoinCertClaims,
+    MAX_PEER_ID_LEN, PeerId, PeerRole, RendezvousEnvelope, SignedJoinCert, SyncEnvelope,
+    SyncOpKind, TransportLayer,
 };
 pub use compute::{BootstrapCommandPlan, ComputeBudget, VmHandle, VmSpec, VmState};
 pub use event::{DaemonEvent, StreamChannel};
 pub use mcp::{McpCallResult, McpServerHealth, McpServerInfo, McpToolInfo, McpTransportKind};
+pub use mesh::{
+    MAX_NODE_LABEL_LEN, MESH_INVITE_TOKEN_VERSION, MeshInviteToken, NodeCapabilities,
+    NodeCertClaims, NodeTrustTier, PeerRecord, SignedNodeCert, StreamScope,
+};
 pub use model::{ModelConfig, PromptMode, ThinkingLevel, TokenUsage};
 pub use project::{MAX_PROJECT_SLUG_LEN, ProjectRecord, ProjectSlug, TokenBudget};
 pub use rpc::{
