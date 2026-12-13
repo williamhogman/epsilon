@@ -994,6 +994,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "dirs",
+ "epsilon-bus",
  "epsilon-core",
  "epsilon-gemini",
  "epsilon-mcp",
