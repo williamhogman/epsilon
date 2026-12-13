@@ -482,6 +482,7 @@ async fn run_swarm_scenario(seed: u64) -> (String, String, String, Vec<Scheduler
             swarm_dir: "/state/swarms/s1".to_owned(),
             coordinator_model: ModelConfig::new("gemini-2.5-pro"),
             stall_timeout_ms: Some(30_000),
+            project: None,
         },
     )
     .await
@@ -1101,6 +1102,7 @@ async fn pr06_swarm_board_mentions_sharding_fork_and_ownership() {
             swarm_dir: "/state/swarms/pr06".to_owned(),
             coordinator_model: ModelConfig::new("gemini-2.5-pro"),
             stall_timeout_ms: Some(15_000),
+            project: None,
         },
     )
     .await
@@ -1437,6 +1439,7 @@ async fn pr09_swarm_kill_refuses_dirty_worktree_unless_forced() {
             swarm_dir: "/state/swarms/pr09".to_owned(),
             coordinator_model: ModelConfig::new("gemini-2.5-pro"),
             stall_timeout_ms: None,
+            project: None,
         },
     )
     .await
@@ -1807,6 +1810,7 @@ async fn must1_inherit_workspace_uses_spawning_parent_workspace_path() {
             swarm_dir: "/state/swarms/must1".to_owned(),
             coordinator_model: ModelConfig::new("gemini-2.5-pro"),
             stall_timeout_ms: None,
+            project: None,
         },
     )
     .await
@@ -2388,6 +2392,7 @@ async fn must6_model_change_persists_across_set_member_model_and_fork_override()
             swarm_dir: "/state/swarms/must6".to_owned(),
             coordinator_model: ModelConfig::new("gemini-2.5-pro"),
             stall_timeout_ms: None,
+            project: None,
         },
     )
     .await
@@ -2663,6 +2668,7 @@ async fn should2_and_should4_sanitized_spilled_log_and_force_kill_skips_is_dirty
             swarm_dir: "/state/swarms/should4".to_owned(),
             coordinator_model: ModelConfig::new("gemini-2.5-pro"),
             stall_timeout_ms: None,
+            project: None,
         },
     )
     .await
@@ -3204,6 +3210,7 @@ async fn run_board_filtering_scenario(
             swarm_dir: "/state/swarms/p21".to_owned(),
             coordinator_model: ModelConfig::new("gemini-2.5-pro"),
             stall_timeout_ms: None,
+            project: None,
         },
     )
     .await
@@ -3445,6 +3452,7 @@ async fn run_post_board_preserves_sender_unread_scenario(
             swarm_dir: "/state/swarms/129".to_owned(),
             coordinator_model: ModelConfig::new("gemini-2.5-pro"),
             stall_timeout_ms: None,
+            project: None,
         },
     )
     .await

@@ -2,8 +2,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use epsilon_proto::{
-    BoardMessage, DaemonEvent, EntryId, EntryKind, MemberState, ModelConfig, PromptMode,
-    SessionEntry, SessionId, SessionMeta, SwarmId, SwarmMember, SwarmRoster, WorkspaceMode,
+    BoardMessage, DaemonEvent, EntryId, EntryKind, MemberState, ModelConfig, ProjectSlug,
+    PromptMode, SessionEntry, SessionId, SessionMeta, SwarmId, SwarmMember, SwarmRoster,
+    SwarmTreeNode, WorkspaceMode,
 };
 use futures::channel::mpsc::UnboundedSender;
 use serde::{Deserialize, Serialize};
@@ -37,6 +38,8 @@ pub struct CreateSwarmConfig {
     pub coordinator_model: ModelConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stall_timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<ProjectSlug>,
 }
 
 /// Request parameters for spawning one or more (sharded) swarm workers (ADR 0007, ADR 0008).
@@ -113,6 +116,7 @@ pub struct SwarmManager {
     workspace_handles: BTreeMap<String, WorkspaceHandle>,
     has_open_work: bool,
     all_waiting_since_ms: Option<u64>,
+    stall_fired: bool,
     event_tx: Option<UnboundedSender<DaemonEvent>>,
 }
 
@@ -157,6 +161,8 @@ impl SwarmManager {
             workspace_path: base_repo_path.clone(),
             branch: None,
             spawned_by: None,
+            parent: None,
+            depth: 0,
             last_board_seq: 0,
         };
 
@@ -167,6 +173,7 @@ impl SwarmManager {
             swarm_id: swarm_id.clone(),
             title: config.title,
             base_repo_path: base_repo_path.clone(),
+            project: config.project,
             members,
             stall_timeout_ms: config.stall_timeout_ms,
             created_at_ms: now_ms,
@@ -206,6 +213,7 @@ impl SwarmManager {
             workspace_handles: BTreeMap::new(),
             has_open_work: true,
             all_waiting_since_ms: None,
+            stall_fired: false,
             event_tx: None,
         };
         manager.persist_roster().await?;
@@ -222,7 +230,8 @@ impl SwarmManager {
         let persisted: PersistedSwarmRoster = serde_json::from_str(&roster_raw).map_err(|err| {
             CoreError::InvalidEntry(format!("corrupt swarm roster '{roster_path}': {err}"))
         })?;
-        let roster = persisted.roster;
+        let mut roster = persisted.roster;
+        backfill_hierarchy(&mut roster.members);
         let shared_cached_content =
             normalize_optional_cached_content(persisted.shared_cached_content)?;
 
@@ -282,6 +291,7 @@ impl SwarmManager {
             workspace_handles,
             has_open_work: true,
             all_waiting_since_ms: None,
+            stall_fired: false,
             event_tx: None,
         };
         manager.refresh_stall_timer();
@@ -327,7 +337,121 @@ impl SwarmManager {
 
     pub fn set_open_work(&mut self, has_open_work: bool) {
         self.has_open_work = has_open_work;
+        if has_open_work {
+            self.stall_fired = false;
+        }
         self.refresh_stall_timer();
+    }
+
+    /// Build a deterministic, cycle-safe hierarchical agent tree rooted at `coordinator`
+    /// (`PR-01`, `[D45]`, ADR 0014).
+    pub fn build_tree(&self) -> SwarmTreeNode {
+        let children_by_parent = self.children_by_parent_map();
+        let mut visited = BTreeSet::new();
+
+        let mut root = if let Some(coord) = self.roster.members.get(COORDINATOR_NAME) {
+            build_tree_node_recursive(
+                coord,
+                &self.roster.members,
+                &children_by_parent,
+                &mut visited,
+            )
+        } else {
+            SwarmTreeNode {
+                name: COORDINATOR_NAME.to_owned(),
+                parent: None,
+                depth: 0,
+                state: MemberState::Stopped,
+                model: String::new(),
+                workspace_mode: WorkspaceMode::Inherit,
+                branch: None,
+                session_id: SessionId::from("missing-coordinator"),
+                children: Vec::new(),
+            }
+        };
+
+        // Attach any orphan/cyclic members not reachable from coordinator so none are silently dropped.
+        for (name, member) in &self.roster.members {
+            if !visited.contains(name) {
+                root.children.push(build_tree_node_recursive(
+                    member,
+                    &self.roster.members,
+                    &children_by_parent,
+                    &mut visited,
+                ));
+            }
+        }
+        root
+    }
+
+    /// Return all strict descendants of `name` in cycle-safe post-order (deepest children first,
+    /// direct children last, excluding `name` itself) (`PR-01`, `[D45]`, ADR 0014).
+    pub fn descendants_postorder(&self, name: &str) -> CoreResult<Vec<String>> {
+        if !self.roster.members.contains_key(name) {
+            return Err(CoreError::NotFound(format!("swarm member '{name}'")));
+        }
+        let children_by_parent = self.children_by_parent_map();
+        let mut visited = BTreeSet::new();
+        visited.insert(name.to_owned());
+        let mut out = Vec::new();
+        if let Some(children) = children_by_parent.get(name) {
+            for child in children {
+                visit_postorder(child, &children_by_parent, &mut visited, &mut out);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Return the full subtree rooted at `name` in cycle-safe post-order (children before parents,
+    /// with `name` last).
+    pub fn subtree_postorder(&self, name: &str) -> CoreResult<Vec<String>> {
+        let mut nodes = self.descendants_postorder(name)?;
+        nodes.push(name.to_owned());
+        Ok(nodes)
+    }
+
+    /// Return `true` iff `ancestor` is a strict ancestor of `member` in the delegation tree
+    /// (cycle-safe via visited `BTreeSet`).
+    pub fn is_strict_ancestor(&self, ancestor: &str, member: &str) -> bool {
+        if ancestor == member {
+            return false;
+        }
+        let mut visited = BTreeSet::new();
+        visited.insert(member.to_owned());
+        let mut cur = self
+            .roster
+            .members
+            .get(member)
+            .and_then(|m| m.parent.as_deref().or(m.spawned_by.as_deref()))
+            .map(str::to_owned);
+        while let Some(parent_name) = cur {
+            if parent_name == ancestor {
+                return true;
+            }
+            if !visited.insert(parent_name.clone()) {
+                return false;
+            }
+            cur = self
+                .roster
+                .members
+                .get(&parent_name)
+                .and_then(|m| m.parent.as_deref().or(m.spawned_by.as_deref()))
+                .map(str::to_owned);
+        }
+        false
+    }
+
+    fn children_by_parent_map(&self) -> BTreeMap<String, Vec<String>> {
+        let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (name, member) in &self.roster.members {
+            if name == COORDINATOR_NAME {
+                continue;
+            }
+            if let Some(parent) = member.parent.as_deref().or(member.spawned_by.as_deref()) {
+                map.entry(parent.to_owned()).or_default().push(name.clone());
+            }
+        }
+        map
     }
 
     /// Spawn one named worker or a sharded group `<name>-1` .. `<name>-<n>` (`PR-06`, ADR 0007).
@@ -497,6 +621,8 @@ impl SwarmManager {
                 workspace_path: handle.path.clone(),
                 branch: handle.branch.clone(),
                 spawned_by: Some(req.requester.clone()),
+                parent: Some(req.requester.clone()),
+                depth: requester_member.depth.saturating_add(1),
                 last_board_seq: self.last_seq,
             };
 
@@ -514,6 +640,7 @@ impl SwarmManager {
             spawned.push(member);
         }
 
+        self.stall_fired = false;
         self.refresh_stall_timer();
         self.persist_roster().await?;
         Ok(spawned)
@@ -679,9 +806,135 @@ impl SwarmManager {
             member: target.to_owned(),
             state: MemberState::Killed,
         });
+        self.stall_fired = false;
         self.refresh_stall_timer();
         self.persist_roster().await?;
         Ok(killed_member)
+    }
+
+    /// Recursively kill a worker and all of its non-killed descendants in post-order (children
+    /// before parents), checking `PR-09` `is_dirty` on EVERY member in the subtree BEFORE
+    /// removing ANY worktree so a dirty child never leaves a half-killed parent or sibling
+    /// (atomic fail-closed unless `force == true`, `[D45]`, ADR 0014).
+    pub async fn kill_worker_subtree(
+        &mut self,
+        requester: &str,
+        name: &str,
+        force: bool,
+    ) -> CoreResult<Vec<SwarmMember>> {
+        if name == COORDINATOR_NAME {
+            return Err(CoreError::InvalidState(
+                "cannot kill the swarm coordinator".to_owned(),
+            ));
+        }
+        let req_member = self
+            .roster
+            .members
+            .get(requester)
+            .ok_or_else(|| CoreError::NotFound(format!("swarm member '{requester}'")))?;
+        if req_member.state == MemberState::Killed {
+            return Err(CoreError::InvalidState(format!(
+                "killed member '{requester}' cannot kill other workers"
+            )));
+        }
+
+        let target_member = self
+            .roster
+            .members
+            .get(name)
+            .ok_or_else(|| CoreError::NotFound(format!("swarm member '{name}'")))?;
+        if target_member.state == MemberState::Killed {
+            return Err(CoreError::InvalidState(format!(
+                "swarm member '{name}' is already killed"
+            )));
+        }
+
+        if requester != COORDINATOR_NAME && !self.is_strict_ancestor(requester, name) {
+            return Err(CoreError::InvalidState(format!(
+                "worker '{requester}' may only kill subtrees it owns (not '{name}')"
+            )));
+        }
+
+        let postorder = self.subtree_postorder(name)?;
+        let mut live_targets: Vec<String> = Vec::with_capacity(postorder.len());
+        for member_name in postorder {
+            if member_name == COORDINATOR_NAME {
+                return Err(CoreError::InvalidState(
+                    "cannot kill the swarm coordinator".to_owned(),
+                ));
+            }
+            if let Some(m) = self.roster.members.get(&member_name)
+                && m.state != MemberState::Killed
+            {
+                live_targets.push(member_name);
+            }
+        }
+
+        // Phase 1 (Atomic PR-09 check): verify EVERY isolated workspace in the subtree is clean
+        // before mutating state or removing ANY worktree.
+        let mut handles_to_remove: BTreeMap<String, WorkspaceHandle> = BTreeMap::new();
+        for target_name in &live_targets {
+            let member = self
+                .roster
+                .members
+                .get(target_name)
+                .ok_or_else(|| CoreError::NotFound(format!("swarm member '{target_name}'")))?;
+            if member.workspace_mode != WorkspaceMode::Inherit {
+                let handle = self
+                    .workspace_handles
+                    .get(target_name)
+                    .cloned()
+                    .unwrap_or_else(|| WorkspaceHandle {
+                        name: target_name.clone(),
+                        path: member.workspace_path.clone(),
+                        branch: member.branch.clone(),
+                        mode: member.workspace_mode,
+                        backend: self.deps.workspace.name().to_owned(),
+                    });
+                if !force {
+                    let dirty = self.deps.workspace.is_dirty(&handle).await?;
+                    if dirty.has_uncommitted_work() {
+                        return Err(CoreError::DirtyWorkspace {
+                            path: handle.path,
+                            reason: format!(
+                                "subtree member '{target_name}' has {} uncommitted file(s), {} unmerged commit(s)",
+                                dirty.uncommitted_files.len(),
+                                dirty.unmerged_commits
+                            ),
+                        });
+                    }
+                }
+                handles_to_remove.insert(target_name.clone(), handle);
+            }
+        }
+
+        // Phase 2: remove worktrees and mark Killed strictly in post-order (children before parents).
+        let mut killed = Vec::with_capacity(live_targets.len());
+        for target_name in live_targets {
+            if let Some(handle) = handles_to_remove.remove(&target_name) {
+                self.deps.workspace.remove(&handle, force).await?;
+                self.workspace_handles.remove(&target_name);
+            }
+            let killed_member = {
+                let member =
+                    self.roster.members.get_mut(&target_name).ok_or_else(|| {
+                        CoreError::NotFound(format!("swarm member '{target_name}'"))
+                    })?;
+                member.state = MemberState::Killed;
+                member.clone()
+            };
+            self.emit(DaemonEvent::MemberStateChanged {
+                swarm_id: self.roster.swarm_id.clone(),
+                member: target_name,
+                state: MemberState::Killed,
+            });
+            killed.push(killed_member);
+        }
+
+        self.stall_fired = false;
+        self.refresh_stall_timer();
+        self.persist_roster().await?;
+        Ok(killed)
     }
 
     /// Explicitly transition a member's lifecycle state (for example `Working` -> `Waiting`,
@@ -711,6 +964,9 @@ impl SwarmManager {
             member: name.to_owned(),
             state,
         });
+        if name != COORDINATOR_NAME {
+            self.stall_fired = false;
+        }
         self.refresh_stall_timer();
         self.persist_roster().await?;
         Ok(updated)
@@ -873,6 +1129,7 @@ impl SwarmManager {
             });
         }
 
+        self.stall_fired = false;
         self.refresh_stall_timer();
         self.persist_roster().await?;
         Ok((msg, wake_ups))
@@ -925,6 +1182,7 @@ impl SwarmManager {
         };
 
         self.all_waiting_since_ms = None;
+        self.stall_fired = true;
         self.emit(DaemonEvent::MemberStateChanged {
             swarm_id: self.roster.swarm_id.clone(),
             member: COORDINATOR_NAME.to_owned(),
@@ -941,24 +1199,27 @@ impl SwarmManager {
     }
 
     fn refresh_stall_timer(&mut self) {
-        if self.roster.stall_timeout_ms.is_none() || !self.has_open_work {
+        if self.roster.stall_timeout_ms.is_none() || !self.has_open_work || self.stall_fired {
             self.all_waiting_since_ms = None;
             return;
         }
-        let mut has_active_member = false;
+        let mut has_active_workers = false;
         let mut all_waiting = true;
-        for member in self.roster.members.values() {
+        for (name, member) in &self.roster.members {
             if member.state == MemberState::Killed {
                 continue;
             }
-            has_active_member = true;
+            if name != COORDINATOR_NAME
+                && matches!(member.state, MemberState::Working | MemberState::Waiting)
+            {
+                has_active_workers = true;
+            }
             if member.state != MemberState::Waiting {
                 all_waiting = false;
-                break;
             }
         }
 
-        if has_active_member && all_waiting {
+        if has_active_workers && all_waiting {
             if self.all_waiting_since_ms.is_none() {
                 self.all_waiting_since_ms = Some(self.deps.clock.now_ms());
             }
@@ -1111,6 +1372,95 @@ impl SwarmManager {
             let _ = tx.unbounded_send(event);
         }
     }
+}
+
+/// Backfill `parent` from `spawned_by` and compute cycle-safe `depth` deterministically
+/// when loading legacy `roster.json` files (ADR 0014, `[D45]`).
+fn backfill_hierarchy(members: &mut BTreeMap<String, SwarmMember>) {
+    for (name, member) in members.iter_mut() {
+        if name == COORDINATOR_NAME {
+            member.parent = None;
+            member.depth = 0;
+        } else if member.parent.is_none() {
+            member.parent = member.spawned_by.clone();
+        }
+    }
+
+    let parents: BTreeMap<String, Option<String>> = members
+        .iter()
+        .map(|(name, m)| (name.clone(), m.parent.clone()))
+        .collect();
+
+    for (name, member) in members.iter_mut() {
+        if name == COORDINATOR_NAME {
+            member.depth = 0;
+            continue;
+        }
+        let mut visited = BTreeSet::new();
+        visited.insert(name.clone());
+        let mut depth = 0u32;
+        let mut cur = parents.get(name).and_then(|p| p.clone());
+        while let Some(parent_name) = cur {
+            if !visited.insert(parent_name.clone()) {
+                break;
+            }
+            depth = depth.saturating_add(1);
+            cur = parents.get(&parent_name).and_then(|gp| gp.clone());
+        }
+        member.depth = depth;
+    }
+}
+
+fn build_tree_node_recursive(
+    member: &SwarmMember,
+    members: &BTreeMap<String, SwarmMember>,
+    children_by_parent: &BTreeMap<String, Vec<String>>,
+    visited: &mut BTreeSet<String>,
+) -> SwarmTreeNode {
+    visited.insert(member.name.clone());
+    let mut children = Vec::new();
+    if let Some(child_names) = children_by_parent.get(&member.name) {
+        for child_name in child_names {
+            if !visited.contains(child_name)
+                && let Some(child_member) = members.get(child_name)
+            {
+                children.push(build_tree_node_recursive(
+                    child_member,
+                    members,
+                    children_by_parent,
+                    visited,
+                ));
+            }
+        }
+    }
+    SwarmTreeNode {
+        name: member.name.clone(),
+        parent: member.parent.clone(),
+        depth: member.depth,
+        state: member.state,
+        model: member.model.model.clone(),
+        workspace_mode: member.workspace_mode,
+        branch: member.branch.clone(),
+        session_id: member.session_id.clone(),
+        children,
+    }
+}
+
+fn visit_postorder(
+    node: &str,
+    children_by_parent: &BTreeMap<String, Vec<String>>,
+    visited: &mut BTreeSet<String>,
+    out: &mut Vec<String>,
+) {
+    if !visited.insert(node.to_owned()) {
+        return;
+    }
+    if let Some(children) = children_by_parent.get(node) {
+        for child in children {
+            visit_postorder(child, children_by_parent, visited, out);
+        }
+    }
+    out.push(node.to_owned());
 }
 
 /// Validate that a swarm worker slug is non-empty, lowercase ASCII (`[a-z0-9][a-z0-9_-]*`),

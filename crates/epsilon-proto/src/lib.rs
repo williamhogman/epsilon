@@ -6,15 +6,18 @@
 pub mod event;
 pub mod mcp;
 pub mod model;
+pub mod project;
 pub mod rpc;
 pub mod session;
 pub mod swarm;
 pub mod task;
 pub mod tool;
+pub mod user_agent;
 
 pub use event::{DaemonEvent, StreamChannel};
 pub use mcp::{McpCallResult, McpServerHealth, McpServerInfo, McpToolInfo, McpTransportKind};
 pub use model::{ModelConfig, PromptMode, ThinkingLevel, TokenUsage};
+pub use project::{MAX_PROJECT_SLUG_LEN, ProjectRecord, ProjectSlug, TokenBudget};
 pub use rpc::{
     EventEnvelope, EventScope, RpcError, RpcId, RpcOutcome, RpcRequest, RpcResponse, ServerFrame,
 };
@@ -22,8 +25,11 @@ pub use session::{
     AssistantPart, EntryId, EntryKind, SessionEntry, SessionId, SessionMeta, SessionState,
     SystemNoticeKind,
 };
-pub use swarm::{BoardMessage, MemberState, SwarmId, SwarmMember, SwarmRoster, WorkspaceMode};
+pub use swarm::{
+    BoardMessage, MemberState, SwarmId, SwarmMember, SwarmRoster, SwarmTreeNode, WorkspaceMode,
+};
 pub use task::{ScheduleId, ScheduleInfo, ScheduleKind, TaskId, TaskInfo, TaskState};
 pub use tool::{
     BashArgs, CoreTool, ImageAttachment, ToolCall, ToolDefinition, ToolResult, ViewImageArgs,
 };
+pub use user_agent::{UserAgentPlacement, UserAgentRecord};

@@ -315,6 +315,10 @@ pub struct StallMonitorEntry {
     pub timeout_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting_since_ms: Option<u64>,
+    /// Set to `true` after a `SwarmStallCheck` fires so the monitor does not re-arm
+    /// endlessly while idle until genuine new board or worker activity occurs.
+    #[serde(default)]
+    pub fired: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -508,6 +512,7 @@ impl Scheduler {
                 coordinator_session_id,
                 timeout_ms,
                 waiting_since_ms: None,
+                fired: false,
             },
         );
         Ok(())
@@ -518,7 +523,24 @@ impl Scheduler {
         self.stall_monitors.remove(swarm_id);
     }
 
-    /// Report whether all non-killed members of a swarm are currently `Waiting` while open work exists.
+    /// Inspect a registered swarm stall monitor.
+    pub fn stall_monitor(&self, swarm_id: &SwarmId) -> Option<&StallMonitorEntry> {
+        self.stall_monitors.get(swarm_id)
+    }
+
+    /// Record genuine new swarm activity (new board post or member state/roster change),
+    /// clearing the one-shot `fired` latch so a future genuine stall can alert once again.
+    pub fn notify_swarm_activity(&mut self, swarm_id: &SwarmId) {
+        if let Some(mon) = self.stall_monitors.get_mut(swarm_id) {
+            mon.fired = false;
+            mon.waiting_since_ms = None;
+        }
+    }
+
+    /// Report whether all active members of a swarm are currently `Waiting` while open work exists.
+    ///
+    /// Once a `SwarmStallCheck` fires (`fired == true`), this method will NOT re-arm the stall
+    /// timer until [`Self::notify_swarm_activity`] clears the latch.
     pub fn report_swarm_waiting(
         &mut self,
         swarm_id: &SwarmId,
@@ -527,7 +549,7 @@ impl Scheduler {
     ) {
         if let Some(mon) = self.stall_monitors.get_mut(swarm_id) {
             if all_waiting && has_open_work {
-                if mon.waiting_since_ms.is_none() {
+                if !mon.fired && mon.waiting_since_ms.is_none() {
                     mon.waiting_since_ms = Some(self.clock.now_ms());
                 }
             } else {
@@ -598,6 +620,7 @@ impl Scheduler {
                 let elapsed = now_ms.saturating_sub(since_ms);
                 if elapsed >= mon.timeout_ms {
                     mon.waiting_since_ms = None;
+                    mon.fired = true;
                     triggers.push(SchedulerTrigger::SwarmStallCheck {
                         swarm_id: mon.swarm_id.clone(),
                         coordinator_session_id: mon.coordinator_session_id.clone(),

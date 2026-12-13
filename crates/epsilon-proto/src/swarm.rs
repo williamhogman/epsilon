@@ -4,6 +4,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::model::ModelConfig;
+use crate::project::ProjectSlug;
 use crate::session::SessionId;
 
 /// Unique identifier for a coordinated multi-agent swarm (ADR 0007).
@@ -75,20 +76,43 @@ pub struct SwarmMember {
     pub branch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spawned_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    #[serde(default)]
+    pub depth: u32,
     #[serde(default)]
     pub last_board_seq: u64,
 }
 
-/// Persistent swarm roster metadata (`roster.json`, ADR 0007).
+/// Persistent swarm roster metadata (`roster.json`, ADR 0007, ADR 0014).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SwarmRoster {
     pub swarm_id: SwarmId,
     pub title: String,
     pub base_repo_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<ProjectSlug>,
     pub members: BTreeMap<String, SwarmMember>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stall_timeout_ms: Option<u64>,
     pub created_at_ms: u64,
+}
+
+/// Hierarchical agent tree node exposed by `swarm.tree` and rendered in CLI/TUI/WebUI (ADR 0014, `[D45]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwarmTreeNode {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    pub depth: u32,
+    pub state: MemberState,
+    pub model: String,
+    pub workspace_mode: WorkspaceMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    pub session_id: SessionId,
+    #[serde(default)]
+    pub children: Vec<SwarmTreeNode>,
 }
 
 /// Totally ordered message persisted to a swarm's durable JSONL board (ADR 0007, PR-06).
@@ -101,4 +125,34 @@ pub struct BoardMessage {
     pub mentions: Vec<String>,
     pub body: String,
     pub ts_ms: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_roster_and_member_deserialize_backwards_compatibly() {
+        let legacy = r#"{
+            "swarm_id": "sw-1",
+            "title": "Legacy",
+            "base_repo_path": "/repo",
+            "members": {
+                "coordinator": {
+                    "name": "coordinator",
+                    "session_id": "sess-1",
+                    "state": "waiting",
+                    "model": {"model": "gemini-4-neon"},
+                    "workspace_mode": "inherit",
+                    "workspace_path": "/repo"
+                }
+            },
+            "created_at_ms": 42
+        }"#;
+        let roster: SwarmRoster = serde_json::from_str(legacy).expect("legacy roster parses");
+        assert!(roster.project.is_none());
+        let coord = roster.members.get("coordinator").expect("coordinator");
+        assert!(coord.parent.is_none());
+        assert_eq!(coord.depth, 0);
+    }
 }

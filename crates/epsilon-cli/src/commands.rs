@@ -11,8 +11,9 @@ use clap::{
 use epsilon_daemon::{DaemonServer, RpcClient};
 use epsilon_proto::{
     BoardMessage, DaemonEvent, EventScope, McpCallResult, McpServerInfo, McpToolInfo, ModelConfig,
-    PromptMode, ScheduleInfo, ScheduleKind, SessionId, StreamChannel, SwarmId, SwarmMember,
-    SwarmRoster, TaskInfo, WorkspaceMode,
+    ProjectRecord, PromptMode, ScheduleInfo, ScheduleKind, SessionId, StreamChannel, SwarmId,
+    SwarmMember, SwarmRoster, SwarmTreeNode, TaskInfo, UserAgentPlacement, UserAgentRecord,
+    WorkspaceMode,
 };
 use epsilon_tui::{AppState, ConnectionTarget, SessionSnapshot, TuiTransport, run_tui};
 use serde_json::{Value, json};
@@ -441,8 +442,12 @@ pub enum Commands {
     Run(RunArgs),
     /// Inspect or configure session-level Gemini tools and prefix caching.
     Session(SessionArgs),
+    /// Create, inspect, and manage first-class `Project` boundaries (ADR 0014, `[D58]`).
+    Project(ProjectArgs),
     /// Create, inspect, and manage multi-agent swarms.
     Swarm(SwarmArgs),
+    /// Manage and converse with the pinned persistent User Agent (ADR 0014, `[D56]`, `[D57]`).
+    UserAgent(UserAgentArgs),
     /// Post to or tail a swarm's durable message board.
     Board(BoardArgs),
     /// Inspect or control daemon-supervised background bash tasks.
@@ -729,10 +734,13 @@ pub enum SwarmCommands {
         /// Base repository path (defaults to current working directory).
         #[arg(long, value_name = "PATH")]
         repo: Option<PathBuf>,
+        /// Optional owning Project slug (`[D58]`, ADR 0014).
+        #[arg(long, value_name = "SLUG")]
+        project: Option<String>,
         /// Optional explicit swarm ID slug.
         #[arg(long, value_name = "ID")]
         id: Option<String>,
-        /// Optional coordinator model identifier.
+        /// Optional coordinator model identifier (inherits Project default_model if omitted).
         #[arg(long, value_name = "MODEL")]
         model: Option<String>,
         #[command(flatten)]
@@ -744,10 +752,20 @@ pub enum SwarmCommands {
         #[arg(long, value_name = "MS")]
         stall_timeout_ms: Option<u64>,
     },
-    /// List all swarms managed by the daemon.
-    List,
+    /// List all swarms managed by the daemon (optionally filtered by `--project`).
+    List {
+        /// Filter swarms belonging to a specific Project slug.
+        #[arg(long, value_name = "SLUG")]
+        project: Option<String>,
+    },
     /// Show roster status for a swarm.
     Status {
+        /// Target swarm ID (defaults to `$EPSILON_SWARM`).
+        #[arg(long, value_name = "ID")]
+        swarm: Option<String>,
+    },
+    /// Render the hierarchical parent-child agent tree for a swarm (`[D45]`, ADR 0014).
+    Tree {
         /// Target swarm ID (defaults to `$EPSILON_SWARM`).
         #[arg(long, value_name = "ID")]
         swarm: Option<String>,
@@ -835,19 +853,121 @@ pub enum SwarmCommands {
         #[arg(long, value_name = "NAME")]
         requester: Option<String>,
     },
-    /// Terminate a worker and clean up its worktree (refuses dirty worktrees without `--force`).
+    /// Terminate a worker (or its full descendant subtree with `--recursive`) and clean up worktrees.
     Kill {
         /// Target swarm worker name.
         name: String,
         /// Target swarm ID (defaults to `$EPSILON_SWARM`).
         #[arg(long, value_name = "ID")]
         swarm: Option<String>,
-        /// Force-remove a dirty isolated worktree (`PR-09`).
+        /// Recursively kill the target worker and all its non-killed descendants atomically (`PR-09`).
+        #[arg(long, short = 'r')]
+        recursive: bool,
+        /// Force-remove dirty isolated worktrees (`PR-09`).
         #[arg(long)]
         force: bool,
         /// Requester agent name (defaults to `$EPSILON_AGENT`, else `coordinator`).
         #[arg(long, value_name = "NAME")]
         requester: Option<String>,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct ProjectArgs {
+    /// Emit machine-readable JSON output.
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    #[command(subcommand)]
+    pub command: ProjectCommands,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ProjectCommands {
+    /// Create a new first-class Project boundary (`<home>/projects/<slug>/project.json`).
+    Create {
+        /// Lowercase ASCII project slug (`^[a-z0-9][a-z0-9_-]{0,63}$`).
+        slug: String,
+        /// Repository root path for this project.
+        #[arg(long, value_name = "PATH")]
+        repo: PathBuf,
+        /// Optional human-readable project title (defaults to `<slug>`).
+        #[arg(long, value_name = "TITLE")]
+        title: Option<String>,
+        /// Optional default model identifier inherited by swarms created in this project.
+        #[arg(long, value_name = "MODEL")]
+        model: Option<String>,
+        /// Fail-closed total token budget cap (`[D62]`).
+        #[arg(long, value_name = "N")]
+        max_tokens: Option<u64>,
+        /// Fail-closed prompt token budget cap (`[D62]`).
+        #[arg(long, value_name = "N")]
+        max_prompt_tokens: Option<u64>,
+        /// Fail-closed output token budget cap (`[D62]`).
+        #[arg(long, value_name = "N")]
+        max_output_tokens: Option<u64>,
+        /// Optional project-scoped MCP configuration path.
+        #[arg(long, value_name = "PATH")]
+        mcp_config: Option<String>,
+        /// Optional project-scoped skills search path(s).
+        #[arg(long = "skills-path", value_name = "PATH")]
+        skills_paths: Vec<String>,
+    },
+    /// List all persisted projects in deterministic slug order.
+    List,
+    /// Show full details (including token budget spend) for one project.
+    #[command(alias = "get")]
+    Show {
+        /// Project slug.
+        slug: String,
+    },
+    /// Delete a project record.
+    Delete {
+        /// Project slug.
+        slug: String,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct UserAgentArgs {
+    /// Emit machine-readable JSON output.
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    #[command(subcommand)]
+    pub command: UserAgentCommands,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum UserAgentCommands {
+    /// Initialize the persistent User Agent pinned to a chosen home server (`[D56]`).
+    Init {
+        /// Home server identifier to pin the User Agent to.
+        #[arg(long, value_name = "ID")]
+        server: String,
+        /// Optional model identifier for the User Agent.
+        #[arg(long, value_name = "MODEL")]
+        model: Option<String>,
+    },
+    /// Show the current User Agent placement, monotonic epoch, and session ID.
+    Status,
+    /// Migrate the User Agent to a new pinned home server, bumping `epoch += 1` (`[D56]`).
+    Migrate {
+        /// New home server identifier.
+        #[arg(long, value_name = "ID")]
+        server: String,
+        /// Required current epoch fence to prevent split-brain migration.
+        #[arg(long, value_name = "N")]
+        expected_epoch: u64,
+    },
+    /// Ask the persistent User Agent a question or coordinate across projects/swarms (`[D57]`).
+    Ask {
+        /// Optional expected epoch fence.
+        #[arg(long, value_name = "N")]
+        expected_epoch: Option<u64>,
+        /// Prompt words joined with spaces.
+        #[arg(required = true, num_args = 1.., value_name = "PROMPT")]
+        prompt: Vec<String>,
     },
 }
 
@@ -1218,6 +1338,10 @@ pub async fn run_cli(cli: Cli) -> CliResult<()> {
             let conn = connect_rpc(ssh_host, &endpoints, autostart).await?;
             run_session_command(conn.client(), args).await
         }
+        Some(Commands::Project(args)) => {
+            let conn = connect_rpc(ssh_host, &endpoints, autostart).await?;
+            run_project_command(conn.client(), is_remote, args).await
+        }
         Some(Commands::Swarm(args)) => {
             if is_remote && matches!(args.command, SwarmCommands::Create { repo: None, .. }) {
                 return Err(CliError::Usage(
@@ -1227,6 +1351,10 @@ pub async fn run_cli(cli: Cli) -> CliResult<()> {
             }
             let conn = connect_rpc(ssh_host, &endpoints, autostart).await?;
             run_swarm_command(conn.client(), is_remote, args).await
+        }
+        Some(Commands::UserAgent(args)) => {
+            let conn = connect_rpc(ssh_host, &endpoints, autostart).await?;
+            run_user_agent_command(conn.client(), args).await
         }
         Some(Commands::Board(args)) => {
             let conn = connect_rpc(ssh_host, &endpoints, autostart).await?;
@@ -2216,6 +2344,7 @@ async fn run_swarm_command(client: &RpcClient, is_remote: bool, args: SwarmArgs)
         SwarmCommands::Create {
             title,
             repo,
+            project,
             id,
             model,
             gemini_tools,
@@ -2238,6 +2367,9 @@ async fn run_swarm_command(client: &RpcClient, is_remote: bool, args: SwarmArgs)
                 "base_repo_path": base_repo_path,
             });
             if let Some(obj) = params.as_object_mut() {
+                if let Some(proj) = project {
+                    obj.insert("project".to_owned(), Value::String(proj));
+                }
                 if let Some(swid) = id {
                     obj.insert("swarm_id".to_owned(), Value::String(swid));
                 }
@@ -2273,8 +2405,12 @@ async fn run_swarm_command(client: &RpcClient, is_remote: bool, args: SwarmArgs)
                 print_json(&val)?;
             }
         }
-        SwarmCommands::List => {
-            let val = client.call("swarm.list", json!({})).await?;
+        SwarmCommands::List { project } => {
+            let mut params = serde_json::Map::new();
+            if let Some(proj) = project {
+                params.insert("project".to_owned(), Value::String(proj));
+            }
+            let val = client.call("swarm.list", Value::Object(params)).await?;
             if json_out {
                 print_json(&val)?;
             } else {
@@ -2287,8 +2423,13 @@ async fn run_swarm_command(client: &RpcClient, is_remote: bool, args: SwarmArgs)
                     println!("no swarms");
                 } else {
                     for roster in swarms {
+                        let proj_suffix = roster
+                            .project
+                            .as_ref()
+                            .map(|p| format!("\tproject={p}"))
+                            .unwrap_or_default();
                         println!(
-                            "{}\t{}\tmembers={}\trepo={}",
+                            "{}\t{}\tmembers={}\trepo={}{proj_suffix}",
                             roster.swarm_id,
                             roster.title,
                             roster.members.len(),
@@ -2296,6 +2437,22 @@ async fn run_swarm_command(client: &RpcClient, is_remote: bool, args: SwarmArgs)
                         );
                     }
                 }
+            }
+        }
+        SwarmCommands::Tree { swarm } => {
+            let swarm_id = resolve_swarm_id(swarm)?;
+            let val = client
+                .call("swarm.tree", json!({ "swarm_id": swarm_id }))
+                .await?;
+            if json_out {
+                print_json(&val)?;
+            } else if let Some(tree) = val
+                .get("tree")
+                .and_then(|v| serde_json::from_value::<SwarmTreeNode>(v.clone()).ok())
+            {
+                print!("{}", format_swarm_tree(&tree));
+            } else {
+                print_json(&val)?;
             }
         }
         SwarmCommands::Status { swarm } => {
@@ -2490,24 +2647,34 @@ async fn run_swarm_command(client: &RpcClient, is_remote: bool, args: SwarmArgs)
         SwarmCommands::Kill {
             name,
             swarm,
+            recursive,
             force,
             requester,
         } => {
             let swarm_id = resolve_swarm_id(swarm)?;
             let requester_name = resolve_requester(requester);
-            let val = client
-                .call(
-                    "swarm.kill",
-                    json!({
-                        "swarm_id": swarm_id,
-                        "requester": requester_name,
-                        "member": name,
-                        "force": force,
-                    }),
-                )
-                .await?;
+            let mut params = json!({
+                "swarm_id": swarm_id,
+                "requester": requester_name,
+                "member": name,
+                "force": force,
+            });
+            if recursive && let Some(obj) = params.as_object_mut() {
+                obj.insert("recursive".to_owned(), json!(true));
+            }
+            let val = client.call("swarm.kill", params).await?;
             if json_out {
                 print_json(&val)?;
+            } else if let Some(killed_list) = val
+                .get("killed_members")
+                .and_then(|v| serde_json::from_value::<Vec<SwarmMember>>(v.clone()).ok())
+            {
+                for member in killed_list {
+                    println!(
+                        "killed worker {} (session {})",
+                        member.name, member.session_id
+                    );
+                }
             } else if let Some(member) = val
                 .get("member")
                 .and_then(|v| serde_json::from_value::<SwarmMember>(v.clone()).ok())
@@ -2516,6 +2683,319 @@ async fn run_swarm_command(client: &RpcClient, is_remote: bool, args: SwarmArgs)
                     "killed worker {} (session {})",
                     member.name, member.session_id
                 );
+            } else {
+                print_json(&val)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Format a [`SwarmTreeNode`] hierarchy as a deterministic ASCII tree showing depth, state,
+/// model, workspace mode, branch, and session ID (`[D45]`, ADR 0014).
+pub fn format_swarm_tree(root: &SwarmTreeNode) -> String {
+    fn render_node(
+        node: &SwarmTreeNode,
+        prefix: &str,
+        is_root: bool,
+        is_last: bool,
+        out: &mut String,
+    ) {
+        let connector = if is_root {
+            ""
+        } else if is_last {
+            "`-- "
+        } else {
+            "|-- "
+        };
+        let branch = node.branch.as_deref().unwrap_or("-");
+        out.push_str(&format!(
+            "{prefix}{connector}{} [{}] depth={} model={} mode={:?} branch={} session={}\n",
+            node.name,
+            member_state_str(node.state),
+            node.depth,
+            node.model,
+            node.workspace_mode,
+            branch,
+            node.session_id
+        ));
+        let child_prefix = if is_root {
+            String::new()
+        } else if is_last {
+            format!("{prefix}    ")
+        } else {
+            format!("{prefix}|   ")
+        };
+        let len = node.children.len();
+        for (idx, child) in node.children.iter().enumerate() {
+            render_node(child, &child_prefix, false, idx + 1 == len, out);
+        }
+    }
+
+    let mut out = String::new();
+    render_node(root, "", true, true, &mut out);
+    out
+}
+
+// -----------------------------------------------------------------------------
+// Project commands (ADR 0014, [D58], [D62])
+// -----------------------------------------------------------------------------
+
+async fn run_project_command(
+    client: &RpcClient,
+    is_remote: bool,
+    args: ProjectArgs,
+) -> CliResult<()> {
+    let json_out = args.json;
+    match args.command {
+        ProjectCommands::Create {
+            slug,
+            repo,
+            title,
+            model,
+            max_tokens,
+            max_prompt_tokens,
+            max_output_tokens,
+            mcp_config,
+            skills_paths,
+        } => {
+            let repo_path = if is_remote {
+                repo.to_string_lossy().into_owned()
+            } else {
+                resolve_local_workspace(Some(repo.as_path()))?
+            };
+            let mut params = json!({
+                "slug": slug,
+                "repo_path": repo_path,
+            });
+            if let Some(obj) = params.as_object_mut() {
+                if let Some(t) = title {
+                    obj.insert("title".to_owned(), Value::String(t));
+                }
+                if let Some(m) = model {
+                    obj.insert("default_model".to_owned(), Value::String(m));
+                }
+                if let Some(v) = max_tokens {
+                    obj.insert("max_total_tokens".to_owned(), json!(v));
+                }
+                if let Some(v) = max_prompt_tokens {
+                    obj.insert("max_prompt_tokens".to_owned(), json!(v));
+                }
+                if let Some(v) = max_output_tokens {
+                    obj.insert("max_output_tokens".to_owned(), json!(v));
+                }
+                if let Some(mcp) = mcp_config {
+                    obj.insert("mcp_config_path".to_owned(), Value::String(mcp));
+                }
+                if !skills_paths.is_empty() {
+                    obj.insert("skills_paths".to_owned(), json!(skills_paths));
+                }
+            }
+            let val = client.call("project.create", params).await?;
+            if json_out {
+                print_json(&val)?;
+            } else if let Some(proj) = val
+                .get("project")
+                .and_then(|v| serde_json::from_value::<ProjectRecord>(v.clone()).ok())
+            {
+                println!(
+                    "created project {} ({}) repo={}",
+                    proj.slug, proj.title, proj.repo_path
+                );
+            } else {
+                print_json(&val)?;
+            }
+        }
+        ProjectCommands::List => {
+            let val = client.call("project.list", json!({})).await?;
+            if json_out {
+                print_json(&val)?;
+            } else {
+                let projects: Vec<ProjectRecord> = val
+                    .get("projects")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or_default();
+                if projects.is_empty() {
+                    println!("no projects");
+                } else {
+                    for proj in projects {
+                        let model = proj
+                            .default_model
+                            .as_ref()
+                            .map(|m| m.model.as_str())
+                            .unwrap_or("-");
+                        let budget = proj
+                            .token_budget
+                            .as_ref()
+                            .map(|b| {
+                                format!(
+                                    "{}/{}",
+                                    b.spent_total_tokens,
+                                    b.max_total_tokens
+                                        .map(|m| m.to_string())
+                                        .unwrap_or_else(|| "inf".to_owned())
+                                )
+                            })
+                            .unwrap_or_else(|| "-".to_owned());
+                        println!(
+                            "{}\t{}\tmodel={}\ttokens={}\trepo={}",
+                            proj.slug, proj.title, model, budget, proj.repo_path
+                        );
+                    }
+                }
+            }
+        }
+        ProjectCommands::Show { slug } => {
+            let val = client.call("project.get", json!({ "slug": slug })).await?;
+            if json_out {
+                print_json(&val)?;
+            } else if let Some(proj) = val
+                .get("project")
+                .and_then(|v| serde_json::from_value::<ProjectRecord>(v.clone()).ok())
+            {
+                println!("project {} ({})", proj.slug, proj.title);
+                println!("  repo:  {}", proj.repo_path);
+                if let Some(ref model) = proj.default_model {
+                    println!("  model: {}", model.model);
+                }
+                if let Some(ref budget) = proj.token_budget {
+                    println!(
+                        "  token_budget: spent_total={} max_total={:?} spent_prompt={} max_prompt={:?} spent_output={} max_output={:?}",
+                        budget.spent_total_tokens,
+                        budget.max_total_tokens,
+                        budget.spent_prompt_tokens,
+                        budget.max_prompt_tokens,
+                        budget.spent_output_tokens,
+                        budget.max_output_tokens
+                    );
+                }
+                if let Some(ref mcp) = proj.mcp_config_path {
+                    println!("  mcp_config: {mcp}");
+                }
+                if !proj.skills_paths.is_empty() {
+                    println!("  skills_paths: {}", proj.skills_paths.join(", "));
+                }
+            } else {
+                print_json(&val)?;
+            }
+        }
+        ProjectCommands::Delete { slug } => {
+            let val = client
+                .call("project.delete", json!({ "slug": slug }))
+                .await?;
+            if json_out {
+                print_json(&val)?;
+            } else if let Some(proj) = val
+                .get("project")
+                .and_then(|v| serde_json::from_value::<ProjectRecord>(v.clone()).ok())
+            {
+                println!("deleted project {}", proj.slug);
+            } else {
+                print_json(&val)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+// -----------------------------------------------------------------------------
+// User Agent commands (ADR 0014, [D56], [D57])
+// -----------------------------------------------------------------------------
+
+async fn run_user_agent_command(client: &RpcClient, args: UserAgentArgs) -> CliResult<()> {
+    let json_out = args.json;
+    match args.command {
+        UserAgentCommands::Init { server, model } => {
+            let mut params = json!({ "server_id": server });
+            if let Some(m) = model
+                && let Some(obj) = params.as_object_mut()
+            {
+                obj.insert("model".to_owned(), Value::String(m));
+            }
+            let val = client.call("user_agent.init", params).await?;
+            if json_out {
+                print_json(&val)?;
+            } else if let Some(rec) = val
+                .get("user_agent")
+                .and_then(|v| serde_json::from_value::<UserAgentRecord>(v.clone()).ok())
+            {
+                let UserAgentPlacement::Pinned { server_id } = &rec.placement;
+                println!(
+                    "initialized user-agent session={} server={} epoch={} model={}",
+                    rec.session_id, server_id, rec.epoch, rec.model.model
+                );
+            } else {
+                print_json(&val)?;
+            }
+        }
+        UserAgentCommands::Status => {
+            let val = client.call("user_agent.status", json!({})).await?;
+            if json_out {
+                print_json(&val)?;
+            } else if let Some(rec) = val
+                .get("user_agent")
+                .and_then(|v| serde_json::from_value::<UserAgentRecord>(v.clone()).ok())
+            {
+                let UserAgentPlacement::Pinned { server_id } = &rec.placement;
+                println!(
+                    "user-agent session={} placement=pinned({}) epoch={} model={} home={}",
+                    rec.session_id, server_id, rec.epoch, rec.model.model, rec.home_dir
+                );
+            } else {
+                println!("user-agent not initialized");
+            }
+        }
+        UserAgentCommands::Migrate {
+            server,
+            expected_epoch,
+        } => {
+            let val = client
+                .call(
+                    "user_agent.migrate",
+                    json!({
+                        "server_id": server,
+                        "expected_epoch": expected_epoch,
+                    }),
+                )
+                .await?;
+            if json_out {
+                print_json(&val)?;
+            } else if let Some(rec) = val
+                .get("user_agent")
+                .and_then(|v| serde_json::from_value::<UserAgentRecord>(v.clone()).ok())
+            {
+                let UserAgentPlacement::Pinned { server_id } = &rec.placement;
+                println!(
+                    "migrated user-agent -> server={} epoch={}",
+                    server_id, rec.epoch
+                );
+            } else {
+                print_json(&val)?;
+            }
+        }
+        UserAgentCommands::Ask {
+            expected_epoch,
+            prompt,
+        } => {
+            let text = prompt.join(" ");
+            if text.trim().is_empty() {
+                return Err(CliError::Usage("prompt must not be empty".to_owned()));
+            }
+            let mut params = json!({
+                "prompt": text,
+                "wait": true,
+            });
+            if let Some(ep) = expected_epoch
+                && let Some(obj) = params.as_object_mut()
+            {
+                obj.insert("expected_epoch".to_owned(), json!(ep));
+            }
+            let val = client.call("user_agent.prompt", params).await?;
+            if json_out {
+                print_json(&val)?;
+            } else if let Some(reply) = val.get("reply").and_then(Value::as_str) {
+                println!("{reply}");
             } else {
                 print_json(&val)?;
             }
@@ -5155,5 +5635,169 @@ mod tests {
         assert!(!outcome.drained);
         assert_eq!(outcome.revive_count, 2);
         assert_eq!(calls.len(), 1);
+    }
+
+    #[test]
+    fn parse_wave2_project_swarm_and_user_agent_cli_commands() {
+        let cli = parse_cli_from([
+            "epsilon",
+            "project",
+            "create",
+            "my-proj",
+            "--repo",
+            "/tmp/repo",
+            "--title",
+            "My Project",
+            "--model",
+            "gemini-4-neon",
+            "--max-tokens",
+            "25000",
+        ])
+        .expect("project create parses");
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Project(ProjectArgs {
+                command: ProjectCommands::Create {
+                    slug,
+                    max_tokens: Some(25000),
+                    ..
+                },
+                ..
+            })) if slug == "my-proj"
+        ));
+
+        let cli_tree = parse_cli_from(["epsilon", "swarm", "tree", "--swarm", "sw-1", "--json"])
+            .expect("swarm tree parses");
+        assert!(matches!(
+            cli_tree.command,
+            Some(Commands::Swarm(SwarmArgs {
+                json: true,
+                command: SwarmCommands::Tree { swarm: Some(ref s) },
+            })) if s == "sw-1"
+        ));
+
+        let cli_kill = parse_cli_from([
+            "epsilon",
+            "swarm",
+            "kill",
+            "worker-a",
+            "--swarm",
+            "sw-1",
+            "--recursive",
+            "--force",
+        ])
+        .expect("swarm kill --recursive parses");
+        assert!(matches!(
+            cli_kill.command,
+            Some(Commands::Swarm(SwarmArgs {
+                command: SwarmCommands::Kill {
+                    recursive: true,
+                    force: true,
+                    ..
+                },
+                ..
+            }))
+        ));
+
+        let cli_ua = parse_cli_from([
+            "epsilon",
+            "user-agent",
+            "migrate",
+            "--server",
+            "box-2",
+            "--expected-epoch",
+            "3",
+        ])
+        .expect("user-agent migrate parses");
+        assert!(matches!(
+            cli_ua.command,
+            Some(Commands::UserAgent(UserAgentArgs {
+                command: UserAgentCommands::Migrate {
+                    ref server,
+                    expected_epoch: 3,
+                },
+                ..
+            })) if server == "box-2"
+        ));
+
+        let cli_ask = parse_cli_from([
+            "epsilon",
+            "user-agent",
+            "ask",
+            "How",
+            "are",
+            "all",
+            "projects?",
+        ])
+        .expect("user-agent ask parses");
+        assert!(matches!(
+            cli_ask.command,
+            Some(Commands::UserAgent(UserAgentArgs {
+                command: UserAgentCommands::Ask { ref prompt, .. },
+                ..
+            })) if prompt == &["How", "are", "all", "projects?"]
+        ));
+    }
+
+    #[test]
+    fn format_swarm_tree_renders_deterministic_ascii_hierarchy() {
+        let tree = SwarmTreeNode {
+            name: "coordinator".to_owned(),
+            parent: None,
+            depth: 0,
+            state: epsilon_proto::MemberState::Waiting,
+            model: "gemini-4-neon".to_owned(),
+            workspace_mode: WorkspaceMode::Inherit,
+            branch: None,
+            session_id: SessionId::from("sess-coord"),
+            children: vec![
+                SwarmTreeNode {
+                    name: "worker-a".to_owned(),
+                    parent: Some("coordinator".to_owned()),
+                    depth: 1,
+                    state: epsilon_proto::MemberState::Working,
+                    model: "gemini-4-neon".to_owned(),
+                    workspace_mode: WorkspaceMode::Worktree,
+                    branch: Some("epsilon/worker-a".to_owned()),
+                    session_id: SessionId::from("sess-a"),
+                    children: vec![SwarmTreeNode {
+                        name: "helper-1".to_owned(),
+                        parent: Some("worker-a".to_owned()),
+                        depth: 2,
+                        state: epsilon_proto::MemberState::Waiting,
+                        model: "gemini-4-neon".to_owned(),
+                        workspace_mode: WorkspaceMode::Inherit,
+                        branch: None,
+                        session_id: SessionId::from("sess-h1"),
+                        children: Vec::new(),
+                    }],
+                },
+                SwarmTreeNode {
+                    name: "worker-b".to_owned(),
+                    parent: Some("coordinator".to_owned()),
+                    depth: 1,
+                    state: epsilon_proto::MemberState::Stopped,
+                    model: "gpt-6.3-astra".to_owned(),
+                    workspace_mode: WorkspaceMode::Fork,
+                    branch: Some("epsilon/worker-b".to_owned()),
+                    session_id: SessionId::from("sess-b"),
+                    children: Vec::new(),
+                },
+            ],
+        };
+        let rendered = format_swarm_tree(&tree);
+        assert_eq!(
+            rendered,
+            concat!(
+                "coordinator [waiting] depth=0 model=gemini-4-neon mode=Inherit branch=- session=sess-coord
+",
+                "|-- worker-a [working] depth=1 model=gemini-4-neon mode=Worktree branch=epsilon/worker-a session=sess-a
+",
+                "|   `-- helper-1 [waiting] depth=2 model=gemini-4-neon mode=Inherit branch=- session=sess-h1
+",
+                "`-- worker-b [stopped] depth=1 model=gpt-6.3-astra mode=Fork branch=epsilon/worker-b session=sess-b
+",
+            )
+        );
     }
 }

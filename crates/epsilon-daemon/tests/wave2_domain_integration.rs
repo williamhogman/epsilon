@@ -1,0 +1,885 @@
+//! Deterministic integration tests for Wave 2a Daemon RPCs (ADR 0014, `[D45]`, `[D56]`..`[D58]`, `[D62]`):
+//! - `project.{create,list,get,update,delete}` + `swarm.create --project` + `swarm.list --project`
+//! - Fail-closed project `TokenBudget` enforcement across turns (`[D62]`)
+//! - `swarm.tree` + `swarm.kill --recursive` (atomic `PR-09` dirty-child refusal & background task cleanup)
+//! - `user_agent.{init,status,migrate,prompt}` with monotonic `epoch` fencing & strict 2-tool core (`[D57]`)
+//! - `StallCheck` silence when 0 non-coordinator workers exist + non-spam one-shot latch
+
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use epsilon_core::{
+    Clock, CoreError, CoreResult, DirtyStatus, ModelClient, ModelEventStream, ModelRequest,
+    ModelStreamEvent, RngSource, SalvageReport, SchedulerTrigger, WorkspaceBackend,
+    WorkspaceHandle,
+};
+use epsilon_daemon::{DaemonConfig, DaemonState, error_codes};
+use epsilon_proto::{
+    CoreTool, MemberState, ProjectRecord, RpcError, RpcId, RpcOutcome, RpcRequest, SwarmTreeNode,
+    TaskState, TokenUsage, ToolCall, UserAgentPlacement, UserAgentRecord, WorkspaceMode,
+};
+use futures::stream;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+type ScriptedTurn = Vec<CoreResult<ModelStreamEvent>>;
+
+struct TestClock(AtomicU64);
+
+impl TestClock {
+    fn new(start_ms: u64) -> Self {
+        Self(AtomicU64::new(start_ms))
+    }
+
+    fn advance(&self, delta_ms: u64) {
+        self.0.fetch_add(delta_ms, Ordering::SeqCst);
+    }
+}
+
+impl Clock for TestClock {
+    fn now_ms(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+struct TestRng(AtomicU64);
+
+impl TestRng {
+    fn new(seed: u64) -> Self {
+        Self(AtomicU64::new(seed))
+    }
+}
+
+impl RngSource for TestRng {
+    fn next_u64(&self) -> u64 {
+        self.0.fetch_add(1, Ordering::SeqCst)
+    }
+}
+
+struct ScriptedModelClient {
+    turns: Mutex<VecDeque<ScriptedTurn>>,
+    requests: Mutex<Vec<ModelRequest>>,
+}
+
+impl ScriptedModelClient {
+    fn new(turns: Vec<ScriptedTurn>) -> Self {
+        Self {
+            turns: Mutex::new(turns.into()),
+            requests: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn requests(&self) -> Vec<ModelRequest> {
+        self.requests
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+}
+
+#[async_trait]
+impl ModelClient for ScriptedModelClient {
+    async fn stream_turn(&self, req: ModelRequest) -> CoreResult<ModelEventStream> {
+        self.requests
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(req);
+        let events = self
+            .turns
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pop_front()
+            .unwrap_or_else(|| text_turn("ok", 5, 5, 10));
+        Ok(Box::pin(stream::iter(events)))
+    }
+}
+
+fn text_turn(
+    text: &str,
+    prompt_tokens: u64,
+    output_tokens: u64,
+    total_tokens: u64,
+) -> ScriptedTurn {
+    vec![
+        Ok(ModelStreamEvent::TextDelta {
+            text: text.to_owned(),
+            thought_signature: None,
+        }),
+        Ok(ModelStreamEvent::Done {
+            finish_reason: Some("STOP".to_owned()),
+            usage: Some(TokenUsage {
+                prompt_tokens,
+                cached_tokens: 0,
+                thought_tokens: 0,
+                output_tokens,
+                total_tokens,
+            }),
+        }),
+    ]
+}
+
+fn bash_call_turn(call_id: &str, command: &str, background: bool) -> ScriptedTurn {
+    vec![
+        Ok(ModelStreamEvent::ToolCall(ToolCall {
+            id: call_id.to_owned(),
+            tool: CoreTool::Bash,
+            arguments: json!({
+                "command": command,
+                "background": background,
+            }),
+            thought_signature: None,
+        })),
+        Ok(ModelStreamEvent::Done {
+            finish_reason: Some("STOP".to_owned()),
+            usage: Some(TokenUsage {
+                prompt_tokens: 10,
+                cached_tokens: 0,
+                thought_tokens: 0,
+                output_tokens: 5,
+                total_tokens: 15,
+            }),
+        }),
+    ]
+}
+
+struct RecordingWorkspace {
+    handles: Mutex<BTreeMap<String, WorkspaceHandle>>,
+    dirty: Mutex<BTreeMap<String, DirtyStatus>>,
+    removed: Mutex<Vec<String>>,
+}
+
+impl RecordingWorkspace {
+    fn new() -> Self {
+        Self {
+            handles: Mutex::new(BTreeMap::new()),
+            dirty: Mutex::new(BTreeMap::new()),
+            removed: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn set_dirty(&self, name: &str, status: DirtyStatus) {
+        self.dirty
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(name.to_owned(), status);
+    }
+
+    fn removed(&self) -> Vec<String> {
+        self.removed
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+}
+
+#[async_trait]
+impl WorkspaceBackend for RecordingWorkspace {
+    fn name(&self) -> &'static str {
+        "recording-fake"
+    }
+
+    async fn detect(&self, _path: &str) -> CoreResult<bool> {
+        Ok(true)
+    }
+
+    async fn create(
+        &self,
+        base_repo: &str,
+        name: &str,
+        mode: WorkspaceMode,
+    ) -> CoreResult<WorkspaceHandle> {
+        let handle = WorkspaceHandle {
+            name: name.to_owned(),
+            path: base_repo.to_owned(),
+            branch: if mode == WorkspaceMode::Inherit {
+                None
+            } else {
+                Some(format!("epsilon/{name}"))
+            },
+            mode,
+            backend: self.name().to_owned(),
+        };
+        if mode != WorkspaceMode::Inherit {
+            self.handles
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(name.to_owned(), handle.clone());
+        }
+        Ok(handle)
+    }
+
+    async fn fork(&self, source: &WorkspaceHandle, name: &str) -> CoreResult<WorkspaceHandle> {
+        self.create(&source.path, name, WorkspaceMode::Fork).await
+    }
+
+    async fn is_dirty(&self, handle: &WorkspaceHandle) -> CoreResult<DirtyStatus> {
+        Ok(self
+            .dirty
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&handle.name)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    async fn salvage(&self, handle: &WorkspaceHandle) -> CoreResult<SalvageReport> {
+        let _ = handle;
+        Ok(SalvageReport {
+            patch_path: None,
+            preserved_files: Vec::new(),
+            notes: String::new(),
+        })
+    }
+
+    async fn remove(&self, handle: &WorkspaceHandle, force: bool) -> CoreResult<()> {
+        if !force {
+            let status = self.is_dirty(handle).await?;
+            if status.has_uncommitted_work() {
+                return Err(CoreError::DirtyWorkspace {
+                    path: handle.path.clone(),
+                    reason: "dirty".to_owned(),
+                });
+            }
+        }
+        self.handles
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&handle.name);
+        self.removed
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(handle.name.clone());
+        Ok(())
+    }
+}
+
+async fn rpc_ok(state: &Arc<DaemonState>, method: &str, params: Value) -> Value {
+    let resp = state
+        .handle_request(RpcRequest::new(RpcId::from(1u64), method, params))
+        .await;
+    match resp.outcome {
+        RpcOutcome::Ok(result) => result,
+        RpcOutcome::Err(error) => {
+            panic!(
+                "RPC '{method}' unexpectedly failed: {} ({})",
+                error.message, error.code
+            );
+        }
+    }
+}
+
+async fn rpc_err(state: &Arc<DaemonState>, method: &str, params: Value) -> RpcError {
+    let resp = state
+        .handle_request(RpcRequest::new(RpcId::from(1u64), method, params))
+        .await;
+    match resp.outcome {
+        RpcOutcome::Err(error) => error,
+        RpcOutcome::Ok(result) => {
+            panic!("RPC '{method}' unexpectedly succeeded: {result}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn project_rpc_crud_swarm_inheritance_and_filter() {
+    let tmp = TempDir::new().unwrap();
+    let model = Arc::new(ScriptedModelClient::new(vec![]));
+    let cfg = DaemonConfig::for_home_dir(tmp.path())
+        .with_model(model)
+        .with_workspace(Arc::new(RecordingWorkspace::new()));
+    let (state, _) = DaemonState::initialize(cfg).await.unwrap();
+
+    // Create two projects.
+    let created_a = rpc_ok(
+        &state,
+        "project.create",
+        json!({
+            "slug": "proj-a",
+            "title": "Project A",
+            "repo_path": "/repos/proj-a",
+            "default_model": "gpt-6.3-astra",
+            "max_total_tokens": 5000,
+        }),
+    )
+    .await;
+    let proj_a: ProjectRecord = serde_json::from_value(created_a["project"].clone()).unwrap();
+    assert_eq!(proj_a.slug.as_str(), "proj-a");
+    assert_eq!(
+        proj_a.default_model.as_ref().unwrap().model,
+        "gpt-6.3-astra"
+    );
+    assert_eq!(
+        proj_a.token_budget.as_ref().unwrap().max_total_tokens,
+        Some(5000)
+    );
+
+    rpc_ok(
+        &state,
+        "project.create",
+        json!({
+            "slug": "proj-b",
+            "repo_path": "/repos/proj-b",
+        }),
+    )
+    .await;
+
+    // List returns deterministic order.
+    let list_val = rpc_ok(&state, "project.list", json!({})).await;
+    let listed: Vec<ProjectRecord> = serde_json::from_value(list_val["projects"].clone()).unwrap();
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0].slug.as_str(), "proj-a");
+    assert_eq!(listed[1].slug.as_str(), "proj-b");
+
+    // Get + Update.
+    let got = rpc_ok(&state, "project.get", json!({ "slug": "proj-b" })).await;
+    assert_eq!(got["project"]["title"], "proj-b");
+
+    let updated = rpc_ok(
+        &state,
+        "project.update",
+        json!({ "slug": "proj-b", "title": "Project B Renamed" }),
+    )
+    .await;
+    assert_eq!(updated["project"]["title"], "Project B Renamed");
+
+    // swarm.create with missing project fails closed.
+    let err = rpc_err(
+        &state,
+        "swarm.create",
+        json!({
+            "title": "Ghost Swarm",
+            "base_repo_path": "/repos/ghost",
+            "project": "no-such-project",
+        }),
+    )
+    .await;
+    assert_eq!(err.code, error_codes::NOT_FOUND);
+
+    // swarm.create with proj-a inherits proj-a's default_model when coordinator_model is omitted!
+    let sw_a = rpc_ok(
+        &state,
+        "swarm.create",
+        json!({
+            "swarm_id": "sw-a",
+            "title": "Swarm A",
+            "base_repo_path": "/repos/proj-a",
+            "project": "proj-a",
+        }),
+    )
+    .await;
+    assert_eq!(sw_a["roster"]["project"], "proj-a");
+    assert_eq!(
+        sw_a["roster"]["members"]["coordinator"]["model"]["model"],
+        "gpt-6.3-astra"
+    );
+
+    rpc_ok(
+        &state,
+        "swarm.create",
+        json!({
+            "swarm_id": "sw-b",
+            "title": "Swarm B",
+            "base_repo_path": "/repos/proj-b",
+            "project": "proj-b",
+        }),
+    )
+    .await;
+
+    // swarm.list filtered by project returns ONLY matching swarms.
+    let filtered = rpc_ok(&state, "swarm.list", json!({ "project": "proj-a" })).await;
+    let swarms = filtered["swarms"].as_array().unwrap();
+    assert_eq!(swarms.len(), 1);
+    assert_eq!(swarms[0]["swarm_id"], "sw-a");
+
+    // project.delete removes record.
+    rpc_ok(&state, "project.delete", json!({ "slug": "proj-b" })).await;
+    let get_deleted = rpc_err(&state, "project.get", json!({ "slug": "proj-b" })).await;
+    assert_eq!(get_deleted.code, error_codes::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn project_token_budget_enforced_fail_closed_across_turns() {
+    let tmp = TempDir::new().unwrap();
+    let model = Arc::new(ScriptedModelClient::new(vec![
+        text_turn("Turn 1 reply", 40, 20, 60),
+        text_turn("Turn 2 reply", 30, 20, 50),
+        text_turn("Turn 3 must never run", 10, 10, 20),
+    ]));
+    let cfg = DaemonConfig::for_home_dir(tmp.path())
+        .with_model(model.clone())
+        .with_workspace(Arc::new(RecordingWorkspace::new()));
+    let (state, _) = DaemonState::initialize(cfg).await.unwrap();
+
+    rpc_ok(
+        &state,
+        "project.create",
+        json!({
+            "slug": "budgeted",
+            "repo_path": tmp.path().to_string_lossy(),
+            "max_total_tokens": 100,
+        }),
+    )
+    .await;
+
+    let sw = rpc_ok(
+        &state,
+        "swarm.create",
+        json!({
+            "swarm_id": "sw-budget",
+            "title": "Budgeted Swarm",
+            "base_repo_path": tmp.path().to_string_lossy(),
+            "project": "budgeted",
+        }),
+    )
+    .await;
+    let coord_sid = sw["roster"]["members"]["coordinator"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Turn 1: spends 60 / 100 -> allowed.
+    rpc_ok(
+        &state,
+        "session.prompt",
+        json!({ "session_id": coord_sid, "text": "Hello 1", "wait": true }),
+    )
+    .await;
+    let p1 = rpc_ok(&state, "project.get", json!({ "slug": "budgeted" })).await;
+    assert_eq!(p1["project"]["token_budget"]["spent_total_tokens"], 60);
+
+    // Turn 2: spends 50 -> total 110 >= 100 -> persisted.
+    rpc_ok(
+        &state,
+        "session.prompt",
+        json!({ "session_id": coord_sid, "text": "Hello 2", "wait": true }),
+    )
+    .await;
+    let p2 = rpc_ok(&state, "project.get", json!({ "slug": "budgeted" })).await;
+    assert_eq!(p2["project"]["token_budget"]["spent_total_tokens"], 110);
+
+    // Turn 3: MUST fail closed without invoking ModelClient!
+    let err = rpc_err(
+        &state,
+        "session.prompt",
+        json!({ "session_id": coord_sid, "text": "Hello 3", "wait": true }),
+    )
+    .await;
+    assert_eq!(err.code, error_codes::INVALID_STATE);
+    assert!(
+        err.message.contains("total token budget exceeded"),
+        "unexpected error message: {}",
+        err.message
+    );
+    assert_eq!(
+        model.requests().len(),
+        2,
+        "over-budget turn must not call ModelClient"
+    );
+}
+
+#[tokio::test]
+async fn swarm_tree_and_recursive_kill_enforces_atomic_pr09_and_kills_tasks() {
+    let tmp = TempDir::new().unwrap();
+    let ws = Arc::new(RecordingWorkspace::new());
+    let model = Arc::new(ScriptedModelClient::new(vec![
+        bash_call_turn("call-bg-1", "sleep 60", true),
+        text_turn("Background task started.", 10, 5, 15),
+    ]));
+    let cfg = DaemonConfig::for_home_dir(tmp.path())
+        .with_model(model)
+        .with_workspace(ws.clone());
+    let (state, _) = DaemonState::initialize(cfg).await.unwrap();
+
+    rpc_ok(
+        &state,
+        "swarm.create",
+        json!({
+            "swarm_id": "sw-tree",
+            "title": "Tree Swarm",
+            "base_repo_path": tmp.path().to_string_lossy(),
+        }),
+    )
+    .await;
+
+    rpc_ok(
+        &state,
+        "swarm.add",
+        json!({
+            "swarm_id": "sw-tree",
+            "requester": "coordinator",
+            "name": "worker-a",
+            "workspace_mode": "worktree",
+            "start": false,
+        }),
+    )
+    .await;
+    rpc_ok(
+        &state,
+        "swarm.add",
+        json!({
+            "swarm_id": "sw-tree",
+            "requester": "coordinator",
+            "name": "worker-b",
+            "workspace_mode": "worktree",
+            "start": false,
+        }),
+    )
+    .await;
+    let helper_resp = rpc_ok(
+        &state,
+        "swarm.add",
+        json!({
+            "swarm_id": "sw-tree",
+            "requester": "worker-a",
+            "name": "helper-1",
+            "workspace_mode": "worktree",
+            "start": false,
+        }),
+    )
+    .await;
+    let helper_sid = helper_resp["members"][0]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Verify swarm.tree RPC hierarchy.
+    let tree_val = rpc_ok(&state, "swarm.tree", json!({ "swarm_id": "sw-tree" })).await;
+    let tree: SwarmTreeNode = serde_json::from_value(tree_val["tree"].clone()).unwrap();
+    assert_eq!(tree.name, "coordinator");
+    assert_eq!(tree.depth, 0);
+    assert_eq!(tree.children.len(), 2);
+    assert_eq!(tree.children[0].name, "worker-a");
+    assert_eq!(tree.children[0].depth, 1);
+    assert_eq!(tree.children[0].children.len(), 1);
+    assert_eq!(tree.children[0].children[0].name, "helper-1");
+    assert_eq!(tree.children[0].children[0].depth, 2);
+
+    // Spawn a real running background task inside helper-1.
+    rpc_ok(
+        &state,
+        "session.prompt",
+        json!({ "session_id": helper_sid, "text": "Start background job", "wait": true }),
+    )
+    .await;
+    let tasks_before = rpc_ok(&state, "task.list", json!({ "session_id": helper_sid })).await;
+    let task_list = tasks_before["tasks"].as_array().unwrap();
+    assert_eq!(task_list.len(), 1);
+    assert_eq!(
+        serde_json::from_value::<TaskState>(task_list[0]["state"].clone()).unwrap(),
+        TaskState::Running
+    );
+
+    // Mark helper-1 dirty: recursive kill MUST fail closed atomically, leaving parent & task intact!
+    ws.set_dirty(
+        "helper-1",
+        DirtyStatus {
+            is_dirty: true,
+            uncommitted_files: vec!["dirty.txt".to_owned()],
+            unmerged_commits: 0,
+        },
+    );
+
+    let dirty_err = rpc_err(
+        &state,
+        "swarm.kill",
+        json!({
+            "swarm_id": "sw-tree",
+            "requester": "coordinator",
+            "member": "worker-a",
+            "recursive": true,
+            "force": false,
+        }),
+    )
+    .await;
+    assert_eq!(dirty_err.code, error_codes::DIRTY_WORKSPACE);
+    assert!(
+        ws.removed().is_empty(),
+        "dirty child must leave parent intact"
+    );
+
+    // Clean helper-1 and perform recursive kill -> stops background task & removes worktrees in post-order!
+    ws.set_dirty("helper-1", DirtyStatus::default());
+    let kill_val = rpc_ok(
+        &state,
+        "swarm.kill",
+        json!({
+            "swarm_id": "sw-tree",
+            "requester": "coordinator",
+            "member": "worker-a",
+            "recursive": true,
+            "force": false,
+        }),
+    )
+    .await;
+    let killed = kill_val["killed_members"].as_array().unwrap();
+    assert_eq!(killed.len(), 2);
+    assert_eq!(killed[0]["name"], "helper-1");
+    assert_eq!(killed[1]["name"], "worker-a");
+    assert_eq!(ws.removed(), vec!["helper-1", "worker-a"]);
+
+    // Verify helper-1's background task was killed BEFORE worktree removal.
+    let tasks_after = rpc_ok(&state, "task.list", json!({ "session_id": helper_sid })).await;
+    let task_after = &tasks_after["tasks"].as_array().unwrap()[0];
+    assert_ne!(
+        serde_json::from_value::<TaskState>(task_after["state"].clone()).unwrap(),
+        TaskState::Running
+    );
+
+    // Verify worker-b is still alive and helper-1 / worker-a are Killed.
+    let status = rpc_ok(&state, "swarm.status", json!({ "swarm_id": "sw-tree" })).await;
+    assert_eq!(status["roster"]["members"]["helper-1"]["state"], "killed");
+    assert_eq!(status["roster"]["members"]["worker-a"]["state"], "killed");
+    assert_ne!(status["roster"]["members"]["worker-b"]["state"], "killed");
+}
+
+#[tokio::test]
+async fn user_agent_rpc_init_migrate_epoch_fencing_and_strict_two_tool_prompt() {
+    let tmp = TempDir::new().unwrap();
+    let model = Arc::new(ScriptedModelClient::new(vec![
+        text_turn("Epoch 1 chief-of-staff answer.", 20, 10, 30),
+        text_turn("Epoch 2 migrated answer.", 20, 10, 30),
+    ]));
+    let cfg = DaemonConfig::for_home_dir(tmp.path())
+        .with_model(model.clone())
+        .with_workspace(Arc::new(RecordingWorkspace::new()));
+    let (state, _) = DaemonState::initialize(cfg).await.unwrap();
+
+    // Uninitialized status & fail-closed prompt.
+    let st0 = rpc_ok(&state, "user_agent.status", json!({})).await;
+    assert_eq!(st0["initialized"], false);
+    assert!(st0["user_agent"].is_null());
+
+    let pre_err = rpc_err(&state, "user_agent.prompt", json!({ "prompt": "Hello?" })).await;
+    assert_eq!(pre_err.code, error_codes::NOT_FOUND);
+
+    // Initialize pinned on srv-a.
+    let init_val = rpc_ok(
+        &state,
+        "user_agent.init",
+        json!({ "server_id": "srv-a", "model": "gemini-4-neon" }),
+    )
+    .await;
+    let rec1: UserAgentRecord = serde_json::from_value(init_val["user_agent"].clone()).unwrap();
+    assert_eq!(rec1.epoch, 1);
+    assert_eq!(
+        rec1.placement,
+        UserAgentPlacement::Pinned {
+            server_id: "srv-a".to_owned()
+        }
+    );
+
+    // Prompt at epoch 1 succeeds with strict 2-tool core ([D57]).
+    let resp1 = rpc_ok(
+        &state,
+        "user_agent.prompt",
+        json!({
+            "prompt": "List all projects.",
+            "expected_epoch": 1,
+            "wait": true,
+        }),
+    )
+    .await;
+    assert_eq!(resp1["epoch"], 1);
+    assert_eq!(resp1["reply"], "Epoch 1 chief-of-staff answer.");
+
+    // Verify ModelRequest used ONLY bash + view_image and chief-of-staff prompt.
+    let reqs = model.requests();
+    assert_eq!(reqs.len(), 1);
+    let tool_names: Vec<&str> = reqs[0].tools.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(tool_names, vec!["bash", "view_image"]);
+    let sys1 = reqs[0].system_instruction.as_deref().unwrap_or("");
+    assert!(sys1.contains("srv-a"));
+    assert!(sys1.contains("epoch 1"));
+    assert!(sys1.contains("epsilon"));
+
+    // Migration with wrong epoch fails closed.
+    let bad_mig = rpc_err(
+        &state,
+        "user_agent.migrate",
+        json!({ "expected_epoch": 99, "server_id": "srv-b" }),
+    )
+    .await;
+    assert_eq!(bad_mig.code, error_codes::INVALID_STATE);
+
+    // Migration with epoch 1 -> epoch 2 succeeds.
+    let mig_val = rpc_ok(
+        &state,
+        "user_agent.migrate",
+        json!({ "expected_epoch": 1, "server_id": "srv-b" }),
+    )
+    .await;
+    let rec2: UserAgentRecord = serde_json::from_value(mig_val["user_agent"].clone()).unwrap();
+    assert_eq!(rec2.epoch, 2);
+    assert_eq!(
+        rec2.placement,
+        UserAgentPlacement::Pinned {
+            server_id: "srv-b".to_owned()
+        }
+    );
+
+    // Stale epoch 1 prompt fails closed!
+    let stale_prompt = rpc_err(
+        &state,
+        "user_agent.prompt",
+        json!({ "prompt": "Stale", "expected_epoch": 1 }),
+    )
+    .await;
+    assert_eq!(stale_prompt.code, error_codes::INVALID_STATE);
+
+    // Epoch 2 prompt succeeds with refreshed system prompt mentioning srv-b and epoch 2!
+    let resp2 = rpc_ok(
+        &state,
+        "user_agent.prompt",
+        json!({ "prompt": "Verify home", "expected_epoch": 2, "wait": true }),
+    )
+    .await;
+    assert_eq!(resp2["epoch"], 2);
+    assert_eq!(resp2["reply"], "Epoch 2 migrated answer.");
+    let reqs2 = model.requests();
+    assert_eq!(reqs2.len(), 2);
+    let sys2 = reqs2[1].system_instruction.as_deref().unwrap_or("");
+    assert!(sys2.contains("srv-b"));
+    assert!(sys2.contains("epoch 2"));
+}
+
+#[tokio::test]
+async fn stall_check_silent_without_workers_and_does_not_spam_overnight() {
+    let tmp = TempDir::new().unwrap();
+    let clock = Arc::new(TestClock::new(1_000_000));
+    let rng = Arc::new(TestRng::new(0x5EED_2B01));
+    let model = Arc::new(ScriptedModelClient::new(vec![
+        text_turn("Coordinator ready", 10, 5, 15),
+        text_turn("StallCheck reviewed; staying idle.", 10, 5, 15),
+        text_turn("Handled new board post.", 10, 5, 15),
+        text_turn("Second legitimate StallCheck.", 10, 5, 15),
+    ]));
+    let cfg = DaemonConfig::for_home_dir(tmp.path())
+        .with_clock(clock.clone())
+        .with_rng(rng)
+        .with_model(model)
+        .with_workspace(Arc::new(RecordingWorkspace::new()));
+    let (state, _) = DaemonState::initialize(cfg).await.unwrap();
+
+    let sw = rpc_ok(
+        &state,
+        "swarm.create",
+        json!({
+            "swarm_id": "sw-stall",
+            "title": "Stall Guard Swarm",
+            "base_repo_path": tmp.path().to_string_lossy(),
+            "stall_timeout_ms": 300_000,
+        }),
+    )
+    .await;
+    let coord_sid = sw["roster"]["members"]["coordinator"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Run one coordinator turn so coordinator transitions Working -> Waiting with 0 workers.
+    rpc_ok(
+        &state,
+        "session.prompt",
+        json!({ "session_id": coord_sid, "text": "Finish up", "wait": true }),
+    )
+    .await;
+
+    for _ in 0..50 {
+        let st = rpc_ok(&state, "swarm.status", json!({ "swarm_id": "sw-stall" })).await;
+        if st["roster"]["members"]["coordinator"]["state"] == "waiting" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // 0 non-coordinator workers => ZERO StallChecks over 12 x 5min!
+    for _ in 0..12 {
+        clock.advance(300_000);
+        let fired = state.tick_scheduler().await;
+        assert!(
+            fired.is_empty(),
+            "0 non-coordinator workers must produce ZERO StallChecks, got: {fired:?}"
+        );
+    }
+
+    // Add one non-coordinator worker in Waiting state (start=false, empty brief).
+    rpc_ok(
+        &state,
+        "swarm.add",
+        json!({
+            "swarm_id": "sw-stall",
+            "requester": "coordinator",
+            "name": "worker-1",
+            "workspace_mode": "inherit",
+            "start": false,
+        }),
+    )
+    .await;
+
+    // Now 1 active worker is Waiting + coordinator is Waiting => fires ONCE after 300_000ms.
+    clock.advance(300_000);
+    let fired1 = state.tick_scheduler().await;
+    assert_eq!(fired1.len(), 1);
+    assert!(matches!(
+        fired1[0],
+        SchedulerTrigger::SwarmStallCheck { .. }
+    ));
+
+    // Wait for coordinator to finish its StallCheck turn and return to Waiting.
+    for _ in 0..50 {
+        let st = rpc_ok(&state, "swarm.status", json!({ "swarm_id": "sw-stall" })).await;
+        if st["roster"]["members"]["coordinator"]["state"] == "waiting" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let st = rpc_ok(&state, "swarm.status", json!({ "swarm_id": "sw-stall" })).await;
+    assert_eq!(
+        serde_json::from_value::<MemberState>(
+            st["roster"]["members"]["coordinator"]["state"].clone()
+        )
+        .unwrap(),
+        MemberState::Waiting
+    );
+
+    // Overnight: advancing 10 more 5-minute intervals MUST NOT spam StallCheck again!
+    for _ in 0..10 {
+        clock.advance(300_000);
+        let fired_again = state.tick_scheduler().await;
+        assert!(
+            fired_again.is_empty(),
+            "StallCheck must NOT re-arm endlessly without new board/worker activity, got: {fired_again:?}"
+        );
+    }
+
+    // Genuine new board activity mentioning @coordinator resets the latch!
+    rpc_ok(
+        &state,
+        "board.post",
+        json!({
+            "swarm_id": "sw-stall",
+            "from": "user",
+            "body": "@coordinator please check worker-1",
+        }),
+    )
+    .await;
+    for _ in 0..50 {
+        let st = rpc_ok(&state, "swarm.status", json!({ "swarm_id": "sw-stall" })).await;
+        if st["roster"]["members"]["coordinator"]["state"] == "waiting" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // After genuine board activity and settling back to Waiting, a new stall fires once again.
+    clock.advance(300_000);
+    let fired2 = state.tick_scheduler().await;
+    assert_eq!(fired2.len(), 1);
+    assert!(matches!(
+        fired2[0],
+        SchedulerTrigger::SwarmStallCheck { .. }
+    ));
+}
