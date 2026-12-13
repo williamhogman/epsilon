@@ -2148,3 +2148,174 @@ async fn slash_models_and_bare_model_fetch_non_blocking_in_event_loop() {
     assert!(status.contains("gemini-2.5-pro"), "status={status}");
     assert!(status.contains("gemini-2.5-flash"), "status={status}");
 }
+
+#[test]
+fn slash_thinking_max_parses_emits_set_model_and_renders_status_bar() {
+    assert_eq!(parse_thinking_level("max"), Some(ThinkingLevel::Max));
+    assert_eq!(parse_thinking_level("MAX"), Some(ThinkingLevel::Max));
+    assert_eq!(thinking_level_label(ThinkingLevel::Max), "max");
+
+    let mut state = AppState::new(ConnectionTarget::Local);
+    let mut meta = sample_meta("sess-thinking-max", None, None);
+    meta.model = ModelConfig::new("gpt-6.3-astra");
+    meta.model.persistent_mode = true;
+    state.apply_session_snapshot(SessionSnapshot {
+        meta,
+        state: SessionState::Idle,
+        entries: Vec::new(),
+        tree_entries: Vec::new(),
+        running_tasks: Vec::new(),
+        last_seq: 0,
+        prompt_templates: Vec::new(),
+    });
+
+    type_text(&mut state, "/thinking max");
+    let actions = state.handle_key(key(KeyCode::Enter));
+    assert_eq!(actions.len(), 1);
+    let updated = match &actions[0] {
+        TuiAction::SetModel { session_id, model } => {
+            assert_eq!(
+                session_id.as_ref().map(SessionId::as_str),
+                Some("sess-thinking-max")
+            );
+            model.clone()
+        }
+        other => panic!("expected SetModel, got {other:?}"),
+    };
+    assert_eq!(updated.model, "gpt-6.3-astra");
+    assert_eq!(updated.thinking_level, ThinkingLevel::Max);
+    assert!(updated.persistent_mode);
+    state.model_config = updated;
+
+    let rendered = render_to_string(&state, 140, 20);
+    assert!(rendered.contains("gpt-6.3-astra"), "rendered=\n{rendered}");
+    assert!(rendered.contains("think:max"), "rendered=\n{rendered}");
+    assert!(rendered.contains("[persistent]"), "rendered=\n{rendered}");
+
+    // Invalid thinking level fails closed and usage mentions `max`.
+    type_text(&mut state, "/thinking invalid");
+    assert!(state.handle_key(key(KeyCode::Enter)).is_empty());
+    assert_eq!(
+        state.status_message.as_deref(),
+        Some("Usage: /thinking <off|minimal|low|medium|high|xhigh|max>")
+    );
+}
+
+#[test]
+fn slash_persistent_toggles_preserves_model_fields_and_renders_badge() {
+    let mut state = AppState::new(ConnectionTarget::Local);
+    let mut meta = sample_meta("sess-persistent", None, None);
+    meta.model = ModelConfig::new("gpt-6.3-astra");
+    meta.model.thinking_level = ThinkingLevel::Max;
+    meta.model.google_search = true;
+    meta.model.url_context = true;
+    meta.model.code_execution = true;
+    meta.model.cached_content = Some("cachedContents/repo-2".to_owned());
+    meta.model.persistent_mode = false;
+    state.apply_session_snapshot(SessionSnapshot {
+        meta,
+        state: SessionState::Idle,
+        entries: Vec::new(),
+        tree_entries: Vec::new(),
+        running_tasks: Vec::new(),
+        last_seq: 0,
+        prompt_templates: Vec::new(),
+    });
+
+    // Initially no [persistent] badge appears.
+    let base_render = render_to_string(&state, 140, 20);
+    assert!(base_render.contains("[search]"));
+    assert!(base_render.contains("[url]"));
+    assert!(base_render.contains("[code]"));
+    assert!(base_render.contains("[cache]"));
+    assert!(!base_render.contains("[persistent]"));
+
+    // `/persistent` with no arg toggles false -> true while preserving all other model fields.
+    type_text(&mut state, "/persistent");
+    let actions = state.handle_key(key(KeyCode::Enter));
+    assert_eq!(actions.len(), 1);
+    let updated = match &actions[0] {
+        TuiAction::SetModel { model, .. } => model.clone(),
+        other => panic!("expected SetModel, got {other:?}"),
+    };
+    assert!(updated.persistent_mode);
+    assert_eq!(updated.model, "gpt-6.3-astra");
+    assert_eq!(updated.thinking_level, ThinkingLevel::Max);
+    assert!(updated.google_search);
+    assert!(updated.url_context);
+    assert!(updated.code_execution);
+    assert_eq!(
+        updated.cached_content.as_deref(),
+        Some("cachedContents/repo-2")
+    );
+    assert_eq!(state.status_message.as_deref(), Some("Persistent mode: on"));
+    state.model_config = updated.clone();
+
+    // Status bar renders `[persistent]` alongside existing tool badges.
+    let active_render = render_to_string(&state, 160, 20);
+    assert!(active_render.contains("[search]"));
+    assert!(active_render.contains("[url]"));
+    assert!(active_render.contains("[code]"));
+    assert!(active_render.contains("[cache]"));
+    assert!(active_render.contains("[persistent]"));
+
+    // ModelChange transcript divider also renders `[persistent]`.
+    state.apply_event(EventEnvelope {
+        seq: 1,
+        scope: EventScope::Session(SessionId::from("sess-persistent")),
+        event: DaemonEvent::SessionEntryAppended {
+            session_id: SessionId::from("sess-persistent"),
+            entry: SessionEntry {
+                id: EntryId::from("e-model-persist"),
+                parent_id: None,
+                ts_ms: 1_700_000_000_000,
+                kind: EntryKind::ModelChange { model: updated },
+            },
+        },
+    });
+    let with_divider = render_to_string(&state, 160, 20);
+    assert!(
+        with_divider.contains("── model: gpt-6.3-astra (max)")
+            && with_divider.contains("[persistent]"),
+        "rendered=\n{with_divider}"
+    );
+
+    // `/persistent off` disables persistent_mode while preserving all other fields.
+    type_text(&mut state, "/persistent off");
+    let actions = state.handle_key(key(KeyCode::Enter));
+    assert_eq!(actions.len(), 1);
+    let disabled = match &actions[0] {
+        TuiAction::SetModel { model, .. } => model.clone(),
+        other => panic!("expected SetModel, got {other:?}"),
+    };
+    assert!(!disabled.persistent_mode);
+    assert_eq!(disabled.model, "gpt-6.3-astra");
+    assert_eq!(disabled.thinking_level, ThinkingLevel::Max);
+    assert!(disabled.google_search);
+    assert_eq!(
+        disabled.cached_content.as_deref(),
+        Some("cachedContents/repo-2")
+    );
+    assert_eq!(
+        state.status_message.as_deref(),
+        Some("Persistent mode: off")
+    );
+    state.model_config = disabled;
+
+    // `/persistent on` explicitly re-enables persistent_mode.
+    type_text(&mut state, "/persistent on");
+    let actions = state.handle_key(key(KeyCode::Enter));
+    assert_eq!(actions.len(), 1);
+    match &actions[0] {
+        TuiAction::SetModel { model, .. } => assert!(model.persistent_mode),
+        other => panic!("expected SetModel, got {other:?}"),
+    }
+
+    // Invalid argument fails closed with usage.
+    type_text(&mut state, "/persistent maybe");
+    assert!(state.handle_key(key(KeyCode::Enter)).is_empty());
+    assert_eq!(
+        state.status_message.as_deref(),
+        Some("Usage: /persistent [on|off]")
+    );
+}

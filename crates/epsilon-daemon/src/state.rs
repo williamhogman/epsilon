@@ -7,24 +7,24 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
-use async_trait::async_trait;
 use epsilon_core::{
     AddWorkerRequest, AgentControlHandle, AgentLoop, AgentLoopConfig, AgentRuntimeDeps, Clock,
     CoreError, CoreResult, CreateSwarmConfig, DiscoveryConfig, McpClient, ModelClient,
-    ModelEventStream, ModelRequest, ProcessRunner, QueuedSystemNotice, RngSource, Scheduler,
-    SchedulerTrigger, SessionTree, SwarmDeps, SwarmManager, SwarmPromptContext, SystemPromptInput,
-    TurnRunSummary, WakeUpMode, WorkspaceBackend, WorkspaceFs, WorkspaceHandle,
-    build_system_prompt, discover_context, join_posix_path, normalize_posix_path,
+    ProcessRunner, QueuedSystemNotice, RngSource, Scheduler, SchedulerTrigger, SessionTree,
+    SwarmDeps, SwarmManager, SwarmPromptContext, SystemPromptInput, TurnRunSummary, WakeUpMode,
+    WorkspaceBackend, WorkspaceFs, WorkspaceHandle, build_system_prompt, discover_context,
+    join_posix_path, normalize_posix_path,
 };
 use epsilon_gemini::{
     CreateCachedContentRequest, GeminiAuth, GeminiClient, WireContent, WirePart, WireTool,
 };
 use epsilon_mcp::{McpConfig, McpPool};
+use epsilon_openai::OpenAiClient;
 use epsilon_proto::{
     DaemonEvent, EntryId, EntryKind, EventEnvelope, EventScope, McpServerInfo, MemberState,
     ModelConfig, PromptMode, RpcError, RpcRequest, RpcResponse, ScheduleId, SessionEntry,
     SessionId, SessionState, SwarmId, SwarmRoster, SystemNoticeKind, TaskId, TaskInfo, TaskState,
-    WorkspaceMode,
+    ThinkingLevel, WorkspaceMode,
 };
 use epsilon_workspace::CompositeWorkspaceBackend;
 use futures::StreamExt;
@@ -37,6 +37,7 @@ use tracing::warn;
 
 use crate::events::{DEFAULT_EVENT_RING_CAPACITY, EventHub, EventSubscription};
 use crate::os_seams::{OsProcessRunner, OsWorkspaceFs, SystemClock, SystemRng};
+use crate::provider::MultiProviderModelClient;
 
 /// Default Gemini model for new sessions when unspecified (`[D37]`).
 pub const DEFAULT_MODEL_NAME: &str = "gemini-4-neon";
@@ -61,21 +62,6 @@ pub mod error_codes {
     pub const CANCELLED: i32 = -32017;
 }
 
-/// Fail-closed fallback `ModelClient` used when no Gemini credentials or fake model are configured.
-struct UnconfiguredModelClient {
-    reason: String,
-}
-
-#[async_trait]
-impl ModelClient for UnconfiguredModelClient {
-    async fn stream_turn(&self, _req: ModelRequest) -> CoreResult<ModelEventStream> {
-        Err(CoreError::Model(format!(
-            "Gemini model client is not configured: {}",
-            self.reason
-        )))
-    }
-}
-
 /// Configuration for the per-user Unix-socket daemon (`~/.epsilon/daemon.sock`, ADR 0005).
 ///
 /// Supports both real OS defaults and full seam injection for deterministic end-to-end tests.
@@ -95,6 +81,7 @@ pub struct DaemonConfig {
     pub max_file_upload_bytes: usize,
     pub model: Option<Arc<dyn ModelClient>>,
     pub gemini_client: Option<Arc<GeminiClient>>,
+    pub openai_client: Option<Arc<OpenAiClient>>,
     pub workspace: Option<Arc<dyn WorkspaceBackend>>,
     pub mcp: Option<Arc<dyn McpClient>>,
     pub process: Option<Arc<dyn ProcessRunner>>,
@@ -158,6 +145,7 @@ impl DaemonConfig {
             max_file_upload_bytes: MAX_GEMINI_FILE_UPLOAD_BYTES,
             model: None,
             gemini_client: None,
+            openai_client: None,
             workspace: None,
             mcp: None,
             process: None,
@@ -205,6 +193,11 @@ impl DaemonConfig {
 
     pub fn with_gemini_client(mut self, client: Arc<GeminiClient>) -> Self {
         self.gemini_client = Some(client);
+        self
+    }
+
+    pub fn with_openai_client(mut self, client: Arc<OpenAiClient>) -> Self {
+        self.openai_client = Some(client);
         self
     }
 
@@ -434,6 +427,7 @@ pub struct DaemonState {
     os_process: Option<Arc<OsProcessRunner>>,
     model: Arc<dyn ModelClient>,
     gemini_client: Option<Arc<GeminiClient>>,
+    gemini_auth_error: Option<String>,
     model_auth_error: Option<String>,
     workspace: Arc<dyn WorkspaceBackend>,
     injected_mcp: Option<Arc<dyn McpClient>>,
@@ -487,34 +481,28 @@ impl DaemonState {
             (dyn_runner, Some(runner), Some(rx))
         };
 
-        let (model, gemini_client, model_auth_error): (
-            Arc<dyn ModelClient>,
-            Option<Arc<GeminiClient>>,
-            Option<String>,
-        ) = match (config.model.clone(), config.gemini_client.clone()) {
-            (Some(m), g) => (m, g, None),
-            (None, Some(g)) => {
-                let m: Arc<dyn ModelClient> = Arc::clone(&g) as Arc<dyn ModelClient>;
-                (m, Some(g), None)
+        let (model, gemini_client, gemini_auth_error, model_auth_error) = match (
+            config.model.clone(),
+            config.gemini_client.clone(),
+            config.openai_client.clone(),
+        ) {
+            (Some(m), g, _o) => (m, g, None, None),
+            (None, None, None) => {
+                let init = MultiProviderModelClient::from_env();
+                let combined_err = init.combined_auth_error();
+                if let Some(ref reason) = combined_err {
+                    warn!("No model provider clients are configured: {reason}");
+                }
+                let model: Arc<dyn ModelClient> = Arc::new(init.router);
+                (model, init.gemini_client, init.gemini_error, combined_err)
             }
-            (None, None) => match GeminiAuth::from_env().and_then(GeminiClient::new) {
-                Ok(client) => {
-                    let arc = Arc::new(client);
-                    let m: Arc<dyn ModelClient> = Arc::clone(&arc) as Arc<dyn ModelClient>;
-                    (m, Some(arc), None)
-                }
-                Err(err) => {
-                    let reason = err.to_string();
-                    warn!("Gemini model client is not configured: {reason}");
-                    (
-                        Arc::new(UnconfiguredModelClient {
-                            reason: reason.clone(),
-                        }),
-                        None,
-                        Some(reason),
-                    )
-                }
-            },
+            (None, g, o) => {
+                let gemini_dyn = g.as_ref().map(|c| Arc::clone(c) as Arc<dyn ModelClient>);
+                let openai_dyn = o.as_ref().map(|c| Arc::clone(c) as Arc<dyn ModelClient>);
+                let model: Arc<dyn ModelClient> =
+                    Arc::new(MultiProviderModelClient::new(gemini_dyn, openai_dyn));
+                (model, g, None, None)
+            }
         };
 
         let workspace: Arc<dyn WorkspaceBackend> = config
@@ -554,6 +542,7 @@ impl DaemonState {
             os_process,
             model,
             gemini_client,
+            gemini_auth_error,
             model_auth_error,
             workspace,
             injected_mcp,
@@ -1156,6 +1145,7 @@ impl DaemonState {
             params.url_context,
             params.code_execution,
             params.cached_content.map(Some),
+            params.persistent_mode,
         )?;
         validate_model_config_rpc(&model)?;
         let agent_name = params.agent_name.unwrap_or_else(|| "solo".to_owned());
@@ -1476,10 +1466,11 @@ impl DaemonState {
             && params.url_context.is_none()
             && params.code_execution.is_none()
             && params.cached_content.is_none()
+            && params.persistent_mode.is_none()
         {
             return Err(RpcError::new(
                 RpcError::INVALID_PARAMS,
-                "session.set_model requires 'model' or at least one server-side tool / cached_content field",
+                "session.set_model requires 'model' or at least one tool / cached_content / persistent_mode field",
             ));
         }
 
@@ -1496,6 +1487,7 @@ impl DaemonState {
             params.url_context,
             params.code_execution,
             params.cached_content,
+            params.persistent_mode,
         )?;
         let entry = agent.set_model(model.clone()).await.map_err(map_core_err)?;
         self.flush_session_events(&record).await;
@@ -1523,10 +1515,11 @@ impl DaemonState {
             && params.url_context.is_none()
             && params.code_execution.is_none()
             && params.cached_content.is_none()
+            && params.persistent_mode.is_none()
         {
             return Err(RpcError::new(
                 RpcError::INVALID_PARAMS,
-                "session.set_tools requires at least one of google_search, url_context, code_execution, or cached_content",
+                "session.set_tools requires at least one of google_search, url_context, code_execution, cached_content, or persistent_mode",
             ));
         }
 
@@ -1543,6 +1536,7 @@ impl DaemonState {
             params.url_context,
             params.code_execution,
             params.cached_content,
+            params.persistent_mode,
         )?;
         let entry = agent.set_model(model.clone()).await.map_err(map_core_err)?;
         self.flush_session_events(&record).await;
@@ -1739,6 +1733,7 @@ impl DaemonState {
             params.url_context,
             params.code_execution,
             None,
+            params.persistent_mode,
         )?;
         validate_model_config_rpc(&coordinator_model)?;
 
@@ -1844,7 +1839,8 @@ impl DaemonState {
             let mut swarm = swarm_arc.lock().await;
             let has_tool_override = params.google_search.is_some()
                 || params.url_context.is_some()
-                || params.code_execution.is_some();
+                || params.code_execution.is_some()
+                || params.persistent_mode.is_some();
             let resolved_model = match params.model {
                 Some(model_input) => {
                     let mut cfg = model_input.into_config();
@@ -1854,6 +1850,7 @@ impl DaemonState {
                         params.url_context,
                         params.code_execution,
                         None,
+                        params.persistent_mode,
                     )?;
                     validate_model_config_rpc(&cfg)?;
                     Some(cfg)
@@ -1867,6 +1864,7 @@ impl DaemonState {
                             params.url_context,
                             params.code_execution,
                             None,
+                            params.persistent_mode,
                         )?;
                         validate_model_config_rpc(&cfg)?;
                         Some(cfg)
@@ -1932,10 +1930,11 @@ impl DaemonState {
             && params.url_context.is_none()
             && params.code_execution.is_none()
             && params.cached_content.is_none()
+            && params.persistent_mode.is_none()
         {
             return Err(RpcError::new(
                 RpcError::INVALID_PARAMS,
-                "swarm.model requires 'model' or at least one server-side tool / cached_content field",
+                "swarm.model requires 'model' or at least one tool / cached_content / persistent_mode field",
             ));
         }
 
@@ -1952,6 +1951,7 @@ impl DaemonState {
             url_context,
             code_execution,
             cached_content,
+            persistent_mode,
             ..
         } = params;
 
@@ -1991,6 +1991,7 @@ impl DaemonState {
                                 url_context,
                                 code_execution,
                                 cached_content,
+                                persistent_mode,
                             )?;
                             swarm
                                 .set_member_model(&requester, &member, next)
@@ -2031,6 +2032,7 @@ impl DaemonState {
                 url_context,
                 code_execution,
                 cached_content,
+                persistent_mode,
             )?;
             swarm
                 .set_member_model(&requester, &member, next)
@@ -2472,8 +2474,9 @@ impl DaemonState {
     fn require_gemini_client(&self) -> Result<&Arc<GeminiClient>, RpcError> {
         self.gemini_client.as_ref().ok_or_else(|| {
             let detail = self
-                .model_auth_error
+                .gemini_auth_error
                 .as_deref()
+                .or(self.model_auth_error.as_deref())
                 .unwrap_or("no native Gemini client is configured on this daemon");
             RpcError::new(
                 error_codes::MODEL_ERROR,
@@ -3826,17 +3829,58 @@ fn parse_optional_params<T: for<'de> Deserialize<'de>>(params: Value) -> Result<
 // -----------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModelConfigInput {
+    model: String,
+    #[serde(default)]
+    thinking_level: ThinkingLevel,
+    #[serde(default)]
+    thinking_budget: Option<u32>,
+    #[serde(default)]
+    temperature: Option<f32>,
+    #[serde(default)]
+    max_output_tokens: Option<u32>,
+    #[serde(default)]
+    cached_content: Option<String>,
+    #[serde(default)]
+    google_search: bool,
+    #[serde(default)]
+    url_context: bool,
+    #[serde(default)]
+    code_execution: bool,
+    #[serde(default)]
+    persistent_mode: Option<bool>,
+}
+
+impl ModelConfigInput {
+    fn into_config(self, fallback_persistent_mode: bool) -> ModelConfig {
+        ModelConfig {
+            model: self.model,
+            thinking_level: self.thinking_level,
+            thinking_budget: self.thinking_budget,
+            temperature: self.temperature,
+            max_output_tokens: self.max_output_tokens,
+            cached_content: self.cached_content,
+            google_search: self.google_search,
+            url_context: self.url_context,
+            code_execution: self.code_execution,
+            persistent_mode: self.persistent_mode.unwrap_or(fallback_persistent_mode),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(untagged)]
 enum ModelInput {
     Name(String),
-    Config(ModelConfig),
+    Config(ModelConfigInput),
 }
 
 impl ModelInput {
     fn into_config(self) -> ModelConfig {
         match self {
             Self::Name(name) => ModelConfig::new(name),
-            Self::Config(cfg) => cfg,
+            Self::Config(cfg) => cfg.into_config(false),
         }
     }
 }
@@ -3863,6 +3907,8 @@ struct SessionCreateParams {
     code_execution: Option<bool>,
     #[serde(default)]
     cached_content: Option<String>,
+    #[serde(default)]
+    persistent_mode: Option<bool>,
     #[serde(default)]
     agent_name: Option<String>,
     #[serde(default)]
@@ -3941,6 +3987,8 @@ struct SessionSetModelParams {
     code_execution: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     cached_content: Option<Option<String>>,
+    #[serde(default)]
+    persistent_mode: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3955,6 +4003,8 @@ struct SessionSetToolsParams {
     code_execution: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     cached_content: Option<Option<String>>,
+    #[serde(default)]
+    persistent_mode: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -4010,6 +4060,8 @@ struct SwarmCreateParams {
     #[serde(default)]
     code_execution: Option<bool>,
     #[serde(default)]
+    persistent_mode: Option<bool>,
+    #[serde(default)]
     stall_timeout_ms: Option<u64>,
 }
 
@@ -4041,6 +4093,8 @@ struct SwarmAddParams {
     #[serde(default, deserialize_with = "deserialize_double_option")]
     cached_content: Option<Option<String>>,
     #[serde(default)]
+    persistent_mode: Option<bool>,
+    #[serde(default)]
     shards: Option<u32>,
     #[serde(default)]
     brief: Option<String>,
@@ -4065,6 +4119,8 @@ struct SwarmModelParams {
     code_execution: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     cached_content: Option<Option<String>>,
+    #[serde(default)]
+    persistent_mode: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -4252,6 +4308,7 @@ fn apply_model_tool_overrides(
     url_context: Option<bool>,
     code_execution: Option<bool>,
     cached_content: Option<Option<String>>,
+    persistent_mode: Option<bool>,
 ) -> Result<(), RpcError> {
     if let Some(enabled) = google_search {
         model.google_search = enabled;
@@ -4267,6 +4324,9 @@ fn apply_model_tool_overrides(
     } else {
         model.cached_content = normalize_rpc_cached_content(model.cached_content.take())?;
     }
+    if let Some(enabled) = persistent_mode {
+        model.persistent_mode = enabled;
+    }
     Ok(())
 }
 
@@ -4277,9 +4337,10 @@ fn resolve_updated_model_config(
     url_context: Option<bool>,
     code_execution: Option<bool>,
     cached_content: Option<Option<String>>,
+    persistent_mode: Option<bool>,
 ) -> Result<ModelConfig, RpcError> {
     let mut next = match model_input {
-        Some(ModelInput::Config(cfg)) => cfg,
+        Some(ModelInput::Config(cfg)) => cfg.into_config(current.persistent_mode),
         Some(ModelInput::Name(name)) => {
             let mut updated = current.clone();
             updated.model = name;
@@ -4293,6 +4354,7 @@ fn resolve_updated_model_config(
         url_context,
         code_execution,
         cached_content,
+        persistent_mode,
     )?;
     validate_model_config_rpc(&next)?;
     Ok(next)
