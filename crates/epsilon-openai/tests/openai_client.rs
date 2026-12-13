@@ -1,0 +1,1920 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use epsilon_core::{
+    CoreError, ModelClient, ModelMessage, ModelMessageRole, ModelPart, ModelRequest,
+    ModelStreamEvent, ToolRegistry,
+};
+use epsilon_openai::{
+    DEFAULT_OPENAI_BASE_URL, ENV_OPENAI_API_KEY, ENV_OPENAI_BASE_URL, OpenAiAuth, OpenAiClient,
+    ResponseStatus, ResponsesRequest, RetryPolicy, SseFrame, SseParser, WireReasoningEffort,
+    WireTool, is_retryable_status, parse_retry_after, validate_response_id,
+};
+use epsilon_proto::{
+    CoreTool, ImageAttachment, ModelConfig, TaskId, ThinkingLevel, TokenUsage, ToolCall,
+    ToolDefinition, ToolResult,
+};
+use futures::StreamExt;
+use reqwest::StatusCode;
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+// ---------------------------------------------------------------------------
+// Deterministic Loopback HTTP Mock Server (zero live API calls, [D8])
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct CapturedHttpRequest {
+    method: String,
+    path: String,
+    headers: BTreeMap<String, String>,
+    body: String,
+}
+
+#[derive(Debug, Clone)]
+struct MockHttpResponse {
+    status_line: &'static str,
+    headers: Vec<(&'static str, String)>,
+    chunks: Vec<Vec<u8>>,
+}
+
+impl MockHttpResponse {
+    fn json(status_line: &'static str, value: &Value) -> Self {
+        Self {
+            status_line,
+            headers: vec![("Content-Type", "application/json".to_owned())],
+            chunks: vec![serde_json::to_vec(value).expect("serialize mock json")],
+        }
+    }
+
+    fn sse(body: impl Into<String>) -> Self {
+        Self {
+            status_line: "200 OK",
+            headers: vec![("Content-Type", "text/event-stream".to_owned())],
+            chunks: vec![body.into().into_bytes()],
+        }
+    }
+
+    fn sse_chunks(chunks: Vec<Vec<u8>>) -> Self {
+        Self {
+            status_line: "200 OK",
+            headers: vec![("Content-Type", "text/event-stream".to_owned())],
+            chunks,
+        }
+    }
+
+    fn text(status_line: &'static str, body: impl Into<String>) -> Self {
+        Self {
+            status_line,
+            headers: vec![("Content-Type", "text/plain".to_owned())],
+            chunks: vec![body.into().into_bytes()],
+        }
+    }
+
+    fn with_header(mut self, name: &'static str, value: impl Into<String>) -> Self {
+        self.headers.push((name, value.into()));
+        self
+    }
+}
+
+async fn read_http_request(socket: &mut tokio::net::TcpStream) -> CapturedHttpRequest {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let header_end;
+    loop {
+        let n = socket.read(&mut tmp).await.expect("read request bytes");
+        assert!(n > 0, "unexpected EOF while reading HTTP headers");
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            header_end = pos + 4;
+            break;
+        }
+    }
+
+    let header_str = String::from_utf8_lossy(&buf[..header_end - 4]);
+    let mut lines = header_str.split("\r\n");
+    let request_line = lines.next().expect("request line");
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().expect("method").to_owned();
+    let path = parts.next().expect("path").to_owned();
+
+    let mut headers = BTreeMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+        }
+    }
+
+    let content_length: usize = headers
+        .get("content-length")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+
+    while buf.len() < header_end + content_length {
+        let n = socket.read(&mut tmp).await.expect("read request body");
+        assert!(n > 0, "unexpected EOF while reading HTTP body");
+        buf.extend_from_slice(&tmp[..n]);
+    }
+
+    let body = String::from_utf8_lossy(&buf[header_end..header_end + content_length]).into_owned();
+
+    CapturedHttpRequest {
+        method,
+        path,
+        headers,
+        body,
+    }
+}
+
+async fn spawn_mock_server(
+    responses: Vec<MockHttpResponse>,
+) -> (
+    String,
+    Arc<AtomicUsize>,
+    tokio::task::JoinHandle<Vec<CapturedHttpRequest>>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback listener");
+    let addr = listener.local_addr().expect("local addr");
+    let count = Arc::new(AtomicUsize::new(0));
+    let count_clone = Arc::clone(&count);
+
+    let handle = tokio::spawn(async move {
+        let mut captured = Vec::new();
+        for resp in responses {
+            let (mut socket, _) = listener.accept().await.expect("accept connection");
+            let req = read_http_request(&mut socket).await;
+            count_clone.fetch_add(1, Ordering::SeqCst);
+            captured.push(req);
+
+            let total_len: usize = resp.chunks.iter().map(Vec::len).sum();
+            let mut header_block = format!("HTTP/1.1 {}\r\n", resp.status_line);
+            for (k, v) in &resp.headers {
+                header_block.push_str(&format!("{k}: {v}\r\n"));
+            }
+            header_block.push_str(&format!(
+                "Content-Length: {total_len}\r\nConnection: close\r\n\r\n"
+            ));
+            socket
+                .write_all(header_block.as_bytes())
+                .await
+                .expect("write response headers");
+            for chunk in &resp.chunks {
+                socket
+                    .write_all(chunk)
+                    .await
+                    .expect("write response body chunk");
+                socket.flush().await.expect("flush chunk");
+            }
+            let _ = socket.shutdown().await;
+        }
+        captured
+    });
+
+    (format!("http://{addr}"), count, handle)
+}
+
+fn sample_request(model: ModelConfig) -> ModelRequest {
+    ModelRequest {
+        model,
+        system_instruction: Some("Be deterministic and concise.".to_owned()),
+        contents: vec![ModelMessage {
+            role: ModelMessageRole::User,
+            parts: vec![ModelPart::Text {
+                text: "Inspect the workspace.".to_owned(),
+                thought_signature: None,
+            }],
+        }],
+        tools: ToolRegistry::tool_definitions(),
+    }
+}
+
+fn sse_frame(event: &str, data: &Value) -> String {
+    format!("event: {event}\ndata: {data}\n\n")
+}
+
+// ---------------------------------------------------------------------------
+// 1. Auth, Config, URL & Fail-Closed response_id Validation
+// ---------------------------------------------------------------------------
+
+#[test]
+fn auth_env_lookup_redaction_and_fail_closed_validation() {
+    let secret = "sk-proj-SuperSecretOpenAiKey98765";
+
+    let empty: BTreeMap<&str, &str> = BTreeMap::new();
+    let err = OpenAiAuth::from_env_lookup(|k| empty.get(k).map(|v| (*v).to_owned())).unwrap_err();
+    assert!(matches!(err, CoreError::Model(ref msg) if msg.contains(ENV_OPENAI_API_KEY)));
+
+    let mut env = BTreeMap::new();
+    env.insert(ENV_OPENAI_API_KEY, secret);
+    let auth =
+        OpenAiAuth::from_env_lookup(|k| env.get(k).map(|v| (*v).to_owned())).expect("default auth");
+    assert_eq!(auth.base_url(), DEFAULT_OPENAI_BASE_URL);
+    assert_eq!(
+        auth.responses_url(None).expect("responses url").as_str(),
+        "https://api.openai.com/v1/responses"
+    );
+    assert_eq!(
+        auth.response_url("resp_abc123", None)
+            .expect("response url")
+            .as_str(),
+        "https://api.openai.com/v1/responses/resp_abc123"
+    );
+    assert_eq!(
+        auth.cancel_response_url("resp_abc123", None)
+            .expect("cancel url")
+            .as_str(),
+        "https://api.openai.com/v1/responses/resp_abc123/cancel"
+    );
+
+    let debug_str = format!("{auth:?}");
+    assert!(!debug_str.contains(secret));
+    assert!(debug_str.contains("[REDACTED]"));
+
+    let client = OpenAiClient::new(auth).expect("build client");
+    let client_debug = format!("{client:?}");
+    assert!(!client_debug.contains(secret));
+    assert!(client_debug.contains("[REDACTED]"));
+
+    // Custom base URL with or without `/v1` avoids `/v1/v1/responses`.
+    env.insert(ENV_OPENAI_BASE_URL, "https://gateway.example.test/v1/");
+    let gw =
+        OpenAiAuth::from_env_lookup(|k| env.get(k).map(|v| (*v).to_owned())).expect("gateway auth");
+    assert_eq!(
+        gw.responses_url(None).expect("gateway url").as_str(),
+        "https://gateway.example.test/v1/responses"
+    );
+
+    // Reject invalid base URLs (query strings, fragments, non-http schemes, embedded credentials).
+    for bad_base in [
+        "ftp://api.openai.com",
+        "https://api.openai.com?key=leak",
+        "https://api.openai.com#frag",
+        "https://user:pass@api.openai.com",
+    ] {
+        assert!(
+            OpenAiAuth::with_base_url(secret, bad_base).is_err(),
+            "expected invalid base URL '{bad_base}' to fail closed"
+        );
+    }
+}
+
+#[tokio::test]
+async fn fail_closed_response_id_validation_blocks_requests_before_network() {
+    let auth = OpenAiAuth::with_base_url("sk-test-key", "http://127.0.0.1:1").expect("auth");
+    let client = OpenAiClient::new(auth)
+        .expect("client")
+        .with_retry_policy(RetryPolicy::no_retries());
+
+    for bad_id in [
+        "",
+        ".",
+        "..",
+        "../v1/models",
+        "resp/cancel",
+        "resp\\cancel",
+        "resp?include=all",
+        "resp#frag",
+        "resp%2f123",
+        "resp 123",
+        "resp\t123",
+        "resp\r\n",
+        "resp:123",
+        "resp;123",
+        "resp@evil.com",
+        "resp_é",
+        "resp_🔥",
+    ] {
+        assert!(validate_response_id(bad_id).is_err());
+        let get_err = client.get_response(bad_id).await.unwrap_err();
+        assert!(
+            matches!(get_err, CoreError::Model(ref msg) if msg.contains("invalid OpenAI response_id")),
+            "get_response should fail closed for '{bad_id}', got {get_err:?}"
+        );
+        let cancel_err = client.cancel_response(bad_id).await.unwrap_err();
+        assert!(
+            matches!(cancel_err, CoreError::Model(ref msg) if msg.contains("invalid OpenAI response_id")),
+            "cancel_response should fail closed for '{bad_id}', got {cancel_err:?}"
+        );
+        let poll_err = client
+            .poll_background_response(bad_id, Duration::ZERO, 3)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(poll_err, CoreError::Model(ref msg) if msg.contains("invalid OpenAI response_id")),
+            "poll_background_response should fail closed for '{bad_id}', got {poll_err:?}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Wire Request Conversion (ThinkingLevel, Persistent mode, Tools, History)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn wire_request_thinking_levels_web_search_and_pr03_enforcement() {
+    // ThinkingLevel::Off omits `reasoning`.
+    let mut off_model = ModelConfig::new("gpt-6.3-astra");
+    off_model.thinking_level = ThinkingLevel::Off;
+    let off_wire =
+        ResponsesRequest::from_model_request(&sample_request(off_model)).expect("off wire request");
+    let off_json = serde_json::to_value(&off_wire).expect("serialize off");
+    assert!(off_json.get("reasoning").is_none());
+    assert_eq!(off_json["stream"], json!(true));
+    assert!(off_json.get("background").is_none());
+
+    // Non-persistent levels map to reasoning.effort + summary: "auto".
+    for (level, expected_effort, expected_str) in [
+        (
+            ThinkingLevel::Minimal,
+            WireReasoningEffort::Minimal,
+            "minimal",
+        ),
+        (ThinkingLevel::Low, WireReasoningEffort::Low, "low"),
+        (ThinkingLevel::Medium, WireReasoningEffort::Medium, "medium"),
+        (ThinkingLevel::High, WireReasoningEffort::High, "high"),
+        (ThinkingLevel::XHigh, WireReasoningEffort::XHigh, "xhigh"),
+        (ThinkingLevel::Max, WireReasoningEffort::Max, "max"),
+    ] {
+        let mut model = ModelConfig::new("gpt-6.3-astra");
+        model.thinking_level = level;
+        let wire = ResponsesRequest::from_model_request(&sample_request(model))
+            .expect("streaming wire request");
+        let reasoning = wire.reasoning.as_ref().expect("reasoning present");
+        assert_eq!(reasoning.effort, Some(expected_effort));
+        assert_eq!(reasoning.summary.as_deref(), Some("auto"));
+        let v = serde_json::to_value(&wire).expect("serialize");
+        assert_eq!(v["reasoning"]["effort"], json!(expected_str));
+        assert_eq!(v["reasoning"]["summary"], json!("auto"));
+    }
+
+    // `google_search: true` appends native `{ "type": "web_search" }` alongside bash & view_image.
+    let mut search_model = ModelConfig::new("gpt-6.3-astra");
+    search_model.google_search = true;
+    let search_wire = ResponsesRequest::from_model_request(&sample_request(search_model))
+        .expect("web_search wire request");
+    assert_eq!(search_wire.tools.len(), 3);
+    assert!(matches!(search_wire.tools[2], WireTool::WebSearch));
+    let search_json = serde_json::to_value(&search_wire).expect("serialize");
+    let serialized_tools = search_json["tools"].as_array().expect("tools array");
+    let fn_tools: Vec<&Value> = serialized_tools
+        .iter()
+        .filter(|tool| tool["type"] == "function")
+        .collect();
+    assert_eq!(fn_tools.len(), 2);
+    for tool in fn_tools {
+        assert_eq!(
+            tool["strict"],
+            json!(false),
+            "every OpenAI function tool must serialize strict: false, got {tool}"
+        );
+    }
+    assert_eq!(search_json["tools"][2], json!({ "type": "web_search" }));
+
+    // PR-03: unknown tools are rejected fail-closed.
+    let mut bad_req = sample_request(ModelConfig::new("gpt-6.3-astra"));
+    bad_req.tools.push(ToolDefinition {
+        tool: CoreTool::Bash,
+        name: "read_file".to_owned(),
+        description: "disallowed".to_owned(),
+        parameters_schema: json!({}),
+    });
+    let err = ResponsesRequest::from_model_request(&bad_req).unwrap_err();
+    assert!(matches!(err, CoreError::UnknownTool(ref name) if name == "read_file"));
+}
+
+#[test]
+fn wire_request_roundtrips_history_tool_results_images_and_reasoning_signatures() {
+    let req = ModelRequest {
+        model: ModelConfig::new("gpt-6.3-astra"),
+        system_instruction: Some("System rules.".to_owned()),
+        contents: vec![
+            ModelMessage {
+                role: ModelMessageRole::User,
+                parts: vec![
+                    ModelPart::Text {
+                        text: "Check screenshot".to_owned(),
+                        thought_signature: None,
+                    },
+                    ModelPart::InlineImage(ImageAttachment {
+                        mime_type: "image/png".to_owned(),
+                        base64_data: "AAAA".to_owned(),
+                        path: Some("a.png".to_owned()),
+                    }),
+                ],
+            },
+            ModelMessage {
+                role: ModelMessageRole::Model,
+                parts: vec![
+                    ModelPart::Thought {
+                        text: "Checking file first.".to_owned(),
+                        thought_signature: Some(
+                            r#"{"id":"rs_01","encrypted_content":"enc_opaque_blob"}"#.to_owned(),
+                        ),
+                    },
+                    ModelPart::FunctionCall(ToolCall {
+                        id: "call_view_1".to_owned(),
+                        tool: CoreTool::ViewImage,
+                        arguments: json!({ "path": "shot.png" }),
+                        thought_signature: None,
+                    }),
+                ],
+            },
+            ModelMessage {
+                role: ModelMessageRole::Tool,
+                parts: vec![ModelPart::FunctionResponse(ToolResult {
+                    call_id: "call_view_1".to_owned(),
+                    tool: CoreTool::ViewImage,
+                    output: "loaded shot.png".to_owned(),
+                    is_error: false,
+                    skipped: false,
+                    exit_code: None,
+                    spilled_log_path: None,
+                    task_id: Some(TaskId::from("task-1")),
+                    image: Some(ImageAttachment {
+                        mime_type: "image/jpeg".to_owned(),
+                        base64_data: "BBBB".to_owned(),
+                        path: Some("shot.png".to_owned()),
+                    }),
+                })],
+            },
+        ],
+        tools: ToolRegistry::tool_definitions(),
+    };
+
+    let wire = ResponsesRequest::from_model_request(&req).expect("convert history");
+    let v = serde_json::to_value(&wire).expect("serialize");
+    let items = v["input"].as_array().expect("input array");
+    assert_eq!(items.len(), 5);
+    assert_eq!(items[0]["type"], "message");
+    assert_eq!(items[0]["role"], "user");
+    assert_eq!(
+        items[0]["content"][1]["image_url"],
+        "data:image/png;base64,AAAA"
+    );
+    assert_eq!(items[1]["type"], "reasoning");
+    assert_eq!(items[1]["id"], "rs_01");
+    assert_eq!(items[1]["encrypted_content"], "enc_opaque_blob");
+    assert_eq!(items[2]["type"], "function_call");
+    assert_eq!(items[2]["call_id"], "call_view_1");
+    assert_eq!(items[2]["name"], "view_image");
+    assert_eq!(items[3]["type"], "function_call_output");
+    assert_eq!(items[3]["call_id"], "call_view_1");
+    assert_eq!(items[4]["type"], "message");
+    assert_eq!(
+        items[4]["content"][0]["image_url"],
+        "data:image/jpeg;base64,BBBB"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 3. Normal SSE Streaming Loopback Tests (gpt-6.3-astra, Reasoning, Multi-Tool,
+//    web_search + url_citation, TokenUsage, Chunked UTF-8, Errors)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn loopback_streaming_sse_reasoning_text_web_search_multi_tool_and_usage() {
+    let secret = "sk-test-stream-secret-42";
+
+    let sse_stream_body = [
+        sse_frame(
+            "response.created",
+            &json!({
+                "type": "response.created",
+                "response": { "id": "resp_stream_1", "status": "in_progress", "model": "gpt-6.3-astra" }
+            }),
+        ),
+        sse_frame(
+            "response.output_item.added",
+            &json!({
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": { "id": "rs_item_1", "type": "reasoning", "summary": [] }
+            }),
+        ),
+        sse_frame(
+            "response.reasoning_summary_text.delta",
+            &json!({
+                "type": "response.reasoning_summary_text.delta",
+                "item_id": "rs_item_1",
+                "output_index": 0,
+                "delta": "Inspecting "
+            }),
+        ),
+        sse_frame(
+            "response.reasoning_summary_text.delta",
+            &json!({
+                "type": "response.reasoning_summary_text.delta",
+                "item_id": "rs_item_1",
+                "output_index": 0,
+                "delta": "git status."
+            }),
+        ),
+        sse_frame(
+            "response.output_item.done",
+            &json!({
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": {
+                    "id": "rs_item_1",
+                    "type": "reasoning",
+                    "summary": [{ "type": "summary_text", "text": "Inspecting git status." }],
+                    "encrypted_content": "gAAAA_opaque_reasoning_sig"
+                }
+            }),
+        ),
+        // Server-side web_search_call item must be handled cleanly without failing.
+        sse_frame(
+            "response.output_item.added",
+            &json!({
+                "type": "response.output_item.added",
+                "output_index": 1,
+                "item": { "id": "ws_1", "type": "web_search_call", "status": "in_progress" }
+            }),
+        ),
+        sse_frame(
+            "response.web_search_call.completed",
+            &json!({
+                "type": "response.web_search_call.completed",
+                "item_id": "ws_1",
+                "output_index": 1
+            }),
+        ),
+        sse_frame(
+            "response.output_item.done",
+            &json!({
+                "type": "response.output_item.done",
+                "output_index": 1,
+                "item": {
+                    "id": "ws_1",
+                    "type": "web_search_call",
+                    "status": "completed",
+                    "action": { "type": "search", "query": "rust edition 2024" }
+                }
+            }),
+        ),
+        // Assistant text with url_citation annotation.
+        sse_frame(
+            "response.output_item.added",
+            &json!({
+                "type": "response.output_item.added",
+                "output_index": 2,
+                "item": { "id": "msg_1", "type": "message", "role": "assistant", "content": [] }
+            }),
+        ),
+        sse_frame(
+            "response.output_text.delta",
+            &json!({
+                "type": "response.output_text.delta",
+                "item_id": "msg_1",
+                "output_index": 2,
+                "delta": "Running checks — "
+            }),
+        ),
+        sse_frame(
+            "response.output_text.delta",
+            &json!({
+                "type": "response.output_text.delta",
+                "item_id": "msg_1",
+                "output_index": 2,
+                "delta": "see docs."
+            }),
+        ),
+        sse_frame(
+            "response.output_text.annotation.added",
+            &json!({
+                "type": "response.output_text.annotation.added",
+                "item_id": "msg_1",
+                "output_index": 2,
+                "annotation": {
+                    "type": "url_citation",
+                    "url": "https://doc.rust-lang.org/edition-guide/",
+                    "title": "Rust Edition Guide",
+                    "start_index": 17,
+                    "end_index": 26
+                }
+            }),
+        ),
+        sse_frame(
+            "response.output_item.done",
+            &json!({
+                "type": "response.output_item.done",
+                "output_index": 2,
+                "item": {
+                    "id": "msg_1",
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{
+                        "type": "output_text",
+                        "text": "Running checks — see docs.",
+                        "annotations": [{
+                            "type": "url_citation",
+                            "url": "https://doc.rust-lang.org/edition-guide/",
+                            "title": "Rust Edition Guide"
+                        }]
+                    }]
+                }
+            }),
+        ),
+        // Two tool calls in the same turn (`bash` + `view_image`).
+        sse_frame(
+            "response.output_item.added",
+            &json!({
+                "type": "response.output_item.added",
+                "output_index": 3,
+                "item": {
+                    "id": "fc_1",
+                    "type": "function_call",
+                    "call_id": "call_bash_1",
+                    "name": "bash",
+                    "arguments": ""
+                }
+            }),
+        ),
+        sse_frame(
+            "response.function_call_arguments.delta",
+            &json!({
+                "type": "response.function_call_arguments.delta",
+                "item_id": "fc_1",
+                "output_index": 3,
+                "delta": "{\"command\":\"git "
+            }),
+        ),
+        sse_frame(
+            "response.function_call_arguments.delta",
+            &json!({
+                "type": "response.function_call_arguments.delta",
+                "item_id": "fc_1",
+                "output_index": 3,
+                "delta": "status\"}"
+            }),
+        ),
+        sse_frame(
+            "response.function_call_arguments.done",
+            &json!({
+                "type": "response.function_call_arguments.done",
+                "item_id": "fc_1",
+                "output_index": 3,
+                "arguments": "{\"command\":\"git status\"}"
+            }),
+        ),
+        sse_frame(
+            "response.output_item.added",
+            &json!({
+                "type": "response.output_item.added",
+                "output_index": 4,
+                "item": {
+                    "id": "fc_2",
+                    "type": "function_call",
+                    "call_id": "call_img_2",
+                    "name": "view_image",
+                    "arguments": ""
+                }
+            }),
+        ),
+        sse_frame(
+            "response.function_call_arguments.done",
+            &json!({
+                "type": "response.function_call_arguments.done",
+                "item_id": "fc_2",
+                "output_index": 4,
+                "arguments": "{\"path\":\"ui.png\"}"
+            }),
+        ),
+        sse_frame(
+            "response.completed",
+            &json!({
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_stream_1",
+                    "status": "completed",
+                    "model": "gpt-6.3-astra",
+                    "output": [
+                        {
+                            "id": "rs_item_1",
+                            "type": "reasoning",
+                            "summary": [{ "type": "summary_text", "text": "Inspecting git status." }],
+                            "encrypted_content": "gAAAA_opaque_reasoning_sig"
+                        },
+                        { "id": "ws_1", "type": "web_search_call", "status": "completed" },
+                        {
+                            "id": "msg_1",
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [{
+                                "type": "output_text",
+                                "text": "Running checks — see docs.",
+                                "annotations": [{
+                                    "type": "url_citation",
+                                    "url": "https://doc.rust-lang.org/edition-guide/"
+                                }]
+                            }]
+                        },
+                        {
+                            "id": "fc_1",
+                            "type": "function_call",
+                            "call_id": "call_bash_1",
+                            "name": "bash",
+                            "arguments": "{\"command\":\"git status\"}"
+                        },
+                        {
+                            "id": "fc_2",
+                            "type": "function_call",
+                            "call_id": "call_img_2",
+                            "name": "view_image",
+                            "arguments": "{\"path\":\"ui.png\"}"
+                        }
+                    ],
+                    "usage": {
+                        "input_tokens": 1200,
+                        "input_tokens_details": { "cached_tokens": 400 },
+                        "output_tokens": 350,
+                        "output_tokens_details": { "reasoning_tokens": 190 },
+                        "total_tokens": 1550
+                    }
+                }
+            }),
+        ),
+    ]
+    .concat();
+
+    // Split across awkward 17-byte chunks (splitting multi-byte UTF-8 em-dash & CRLF boundaries).
+    let chunks: Vec<Vec<u8>> = sse_stream_body
+        .as_bytes()
+        .chunks(17)
+        .map(<[u8]>::to_vec)
+        .collect();
+
+    let (base_url, _count, handle) =
+        spawn_mock_server(vec![MockHttpResponse::sse_chunks(chunks)]).await;
+    let auth = OpenAiAuth::with_base_url(secret, &base_url).expect("auth");
+    let client = OpenAiClient::new(auth)
+        .expect("client")
+        .with_retry_policy(RetryPolicy::no_retries());
+
+    let mut model = ModelConfig::new("gpt-6.3-astra");
+    model.thinking_level = ThinkingLevel::XHigh;
+    model.google_search = true;
+    let req = sample_request(model);
+
+    let mut stream = client.stream_turn(req).await.expect("start stream");
+    let mut events = Vec::new();
+    while let Some(item) = stream.next().await {
+        events.push(item.expect("stream event"));
+    }
+
+    let captured = handle.await.expect("join server");
+    assert_eq!(captured.len(), 1);
+    assert_eq!(captured[0].method, "POST");
+    assert_eq!(captured[0].path, "/v1/responses");
+    assert_eq!(
+        captured[0].headers.get("authorization").map(String::as_str),
+        Some("Bearer sk-test-stream-secret-42")
+    );
+    let sent_body: Value = serde_json::from_str(&captured[0].body).expect("parse request json");
+    assert_eq!(sent_body["model"], "gpt-6.3-astra");
+    assert_eq!(sent_body["stream"], true);
+    assert_eq!(sent_body["reasoning"]["effort"], "xhigh");
+    assert_eq!(sent_body["reasoning"]["summary"], "auto");
+    assert!(sent_body.get("background").is_none());
+    assert_eq!(sent_body["tools"][2], json!({ "type": "web_search" }));
+
+    // Verify exact event sequence: reasoning deltas + signature, text deltas, 2 tool calls, usage, done.
+    let expected_usage = TokenUsage {
+        prompt_tokens: 1200,
+        cached_tokens: 400,
+        thought_tokens: 190,
+        output_tokens: 350,
+        total_tokens: 1550,
+    };
+    assert_eq!(
+        events,
+        vec![
+            ModelStreamEvent::ThoughtDelta {
+                text: "Inspecting ".to_owned(),
+                thought_signature: None,
+            },
+            ModelStreamEvent::ThoughtDelta {
+                text: "git status.".to_owned(),
+                thought_signature: None,
+            },
+            ModelStreamEvent::ThoughtDelta {
+                text: String::new(),
+                thought_signature: Some(
+                    r#"{"id":"rs_item_1","encrypted_content":"gAAAA_opaque_reasoning_sig"}"#
+                        .to_owned()
+                ),
+            },
+            ModelStreamEvent::TextDelta {
+                text: "Running checks — ".to_owned(),
+                thought_signature: None,
+            },
+            ModelStreamEvent::TextDelta {
+                text: "see docs.".to_owned(),
+                thought_signature: None,
+            },
+            ModelStreamEvent::ToolCall(ToolCall {
+                id: "call_bash_1".to_owned(),
+                tool: CoreTool::Bash,
+                arguments: json!({ "command": "git status" }),
+                thought_signature: None,
+            }),
+            ModelStreamEvent::ToolCall(ToolCall {
+                id: "call_img_2".to_owned(),
+                tool: CoreTool::ViewImage,
+                arguments: json!({ "path": "ui.png" }),
+                thought_signature: None,
+            }),
+            ModelStreamEvent::Usage(expected_usage),
+            ModelStreamEvent::Done {
+                usage: Some(expected_usage),
+                finish_reason: Some("completed".to_owned()),
+            },
+        ]
+    );
+}
+
+#[tokio::test]
+async fn loopback_sse_error_and_truncated_stream_fail_closed_with_redaction() {
+    let secret = "sk-redact-sse-key-777";
+    let failed_sse = sse_frame(
+        "response.failed",
+        &json!({
+            "type": "response.failed",
+            "response": {
+                "id": "resp_fail_1",
+                "status": "failed",
+                "error": {
+                    "code": "server_error",
+                    "message": format!("upstream failed for key {secret}")
+                }
+            }
+        }),
+    );
+    let truncated_sse = sse_frame(
+        "response.output_text.delta",
+        &json!({
+            "type": "response.output_text.delta",
+            "item_id": "msg_trunc",
+            "output_index": 0,
+            "delta": "partial"
+        }),
+    );
+
+    let (base_url, _count, handle) = spawn_mock_server(vec![
+        MockHttpResponse::sse(failed_sse),
+        MockHttpResponse::sse(truncated_sse),
+    ])
+    .await;
+
+    let auth = OpenAiAuth::with_base_url(secret, &base_url).expect("auth");
+    let client = OpenAiClient::new(auth)
+        .expect("client")
+        .with_retry_policy(RetryPolicy::no_retries());
+
+    // 1. response.failed surfaces redacted CoreError::Model.
+    let mut s1 = client
+        .stream_turn(sample_request(ModelConfig::new("gpt-6.3-astra")))
+        .await
+        .expect("open s1");
+    let err1 = s1.next().await.expect("first item").unwrap_err();
+    let msg1 = err1.to_string();
+    assert!(msg1.contains("server_error"), "got: {msg1}");
+    assert!(!msg1.contains(secret), "secret leaked: {msg1}");
+    assert!(
+        msg1.contains("[REDACTED]"),
+        "expected redaction marker: {msg1}"
+    );
+
+    // 2. Truncated stream without response.completed fails closed on EOF.
+    let mut s2 = client
+        .stream_turn(sample_request(ModelConfig::new("gpt-6.3-astra")))
+        .await
+        .expect("open s2");
+    assert_eq!(
+        s2.next().await.expect("delta").expect("ok delta"),
+        ModelStreamEvent::TextDelta {
+            text: "partial".to_owned(),
+            thought_signature: None,
+        }
+    );
+    let err2 = s2.next().await.expect("eof err").unwrap_err();
+    assert!(
+        matches!(err2, CoreError::Model(ref m) if m.contains("before response.completed")),
+        "expected truncated stream error, got {err2:?}"
+    );
+
+    let _ = handle.await.expect("join server");
+}
+
+// ---------------------------------------------------------------------------
+// 4. Persistent Mode ([D48]): Create, Poll, Resume, Cancel, Stream Turn,
+//    Failed/Incomplete, Max-Polls Bound
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn loopback_persistent_mode_create_poll_resume_and_cancel() {
+    let secret = "sk-persistent-secret-99";
+    let (base_url, _count, handle) = spawn_mock_server(vec![
+        // 1. POST /v1/responses -> queued
+        MockHttpResponse::json(
+            "200 OK",
+            &json!({
+                "id": "resp_bg_001",
+                "status": "queued",
+                "model": "gpt-6.3-astra",
+                "background": true
+            }),
+        ),
+        // 2. GET /v1/responses/resp_bg_001 -> in_progress
+        MockHttpResponse::json(
+            "200 OK",
+            &json!({
+                "id": "resp_bg_001",
+                "status": "in_progress",
+                "model": "gpt-6.3-astra",
+                "background": true
+            }),
+        ),
+        // 3. GET /v1/responses/resp_bg_001 -> completed
+        MockHttpResponse::json(
+            "200 OK",
+            &json!({
+                "id": "resp_bg_001",
+                "status": "completed",
+                "model": "gpt-6.3-astra",
+                "output": [{
+                    "id": "msg_bg",
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{ "type": "output_text", "text": "Deep analysis complete." }]
+                }],
+                "usage": {
+                    "input_tokens": 500,
+                    "input_tokens_details": { "cached_tokens": 100 },
+                    "output_tokens": 200,
+                    "output_tokens_details": { "reasoning_tokens": 120 },
+                    "total_tokens": 700
+                }
+            }),
+        ),
+        // 4. GET /v1/responses/resp_bg_001 -> direct resume fetch
+        MockHttpResponse::json(
+            "200 OK",
+            &json!({
+                "id": "resp_bg_001",
+                "status": "completed",
+                "model": "gpt-6.3-astra",
+                "output": []
+            }),
+        ),
+        // 5. POST /v1/responses/resp_bg_002/cancel -> cancelled
+        MockHttpResponse::json(
+            "200 OK",
+            &json!({
+                "id": "resp_bg_002",
+                "status": "cancelled",
+                "model": "gpt-6.3-astra"
+            }),
+        ),
+    ])
+    .await;
+
+    let auth = OpenAiAuth::with_base_url(secret, &base_url).expect("auth");
+    let client = OpenAiClient::new(auth)
+        .expect("client")
+        .with_retry_policy(RetryPolicy::no_retries());
+
+    let mut model = ModelConfig::new("gpt-6.3-astra");
+    model.thinking_level = ThinkingLevel::Max;
+    model.persistent_mode = true;
+    let req = sample_request(model);
+
+    // Create background response.
+    let bg = client
+        .create_background_response(&req)
+        .await
+        .expect("create background");
+    assert_eq!(bg.response_id, "resp_bg_001");
+    assert_eq!(bg.status, ResponseStatus::Queued);
+    assert_eq!(bg.model.as_deref(), Some("gpt-6.3-astra"));
+
+    // Poll queued/in_progress -> completed.
+    let completed = client
+        .poll_background_response(&bg.response_id, Duration::ZERO, 5)
+        .await
+        .expect("poll to completion");
+    assert_eq!(completed.status, ResponseStatus::Completed);
+    assert_eq!(completed.id, "resp_bg_001");
+
+    // Resume via direct get_response.
+    let resumed = client
+        .get_response("resp_bg_001")
+        .await
+        .expect("resume response");
+    assert_eq!(resumed.status, ResponseStatus::Completed);
+
+    // Cancel a background response.
+    let cancelled = client
+        .cancel_response("resp_bg_002")
+        .await
+        .expect("cancel response");
+    assert_eq!(cancelled.status, ResponseStatus::Cancelled);
+
+    let captured = handle.await.expect("join server");
+    assert_eq!(captured.len(), 5);
+    assert_eq!(captured[0].method, "POST");
+    assert_eq!(captured[0].path, "/v1/responses");
+    let create_body: Value = serde_json::from_str(&captured[0].body).expect("parse create body");
+    assert_eq!(create_body["background"], json!(true));
+    assert_eq!(create_body["store"], json!(true));
+    assert!(create_body.get("stream").is_none());
+    assert!(
+        create_body
+            .get("reasoning")
+            .and_then(|r| r.get("effort"))
+            .is_none(),
+        "[D48]: reasoning.effort must be strictly omitted in Persistent mode"
+    );
+
+    assert_eq!(captured[1].method, "GET");
+    assert_eq!(captured[1].path, "/v1/responses/resp_bg_001");
+    assert_eq!(captured[2].method, "GET");
+    assert_eq!(captured[2].path, "/v1/responses/resp_bg_001");
+    assert_eq!(captured[3].method, "GET");
+    assert_eq!(captured[3].path, "/v1/responses/resp_bg_001");
+    assert_eq!(captured[4].method, "POST");
+    assert_eq!(captured[4].path, "/v1/responses/resp_bg_002/cancel");
+}
+
+#[tokio::test]
+async fn loopback_persistent_mode_stream_turn_emits_canonical_event_sequence() {
+    let (base_url, _count, handle) = spawn_mock_server(vec![
+        MockHttpResponse::json(
+            "200 OK",
+            &json!({
+                "id": "resp_persist_turn",
+                "status": "queued",
+                "model": "gpt-6.3-astra",
+                "background": true
+            }),
+        ),
+        MockHttpResponse::json(
+            "200 OK",
+            &json!({
+                "id": "resp_persist_turn",
+                "status": "in_progress",
+                "model": "gpt-6.3-astra"
+            }),
+        ),
+        MockHttpResponse::json(
+            "200 OK",
+            &json!({
+                "id": "resp_persist_turn",
+                "status": "completed",
+                "model": "gpt-6.3-astra",
+                "output": [
+                    {
+                        "id": "rs_p1",
+                        "type": "reasoning",
+                        "summary": [{ "type": "summary_text", "text": "Long horizon plan." }],
+                        "encrypted_content": "enc_persist_blob"
+                    },
+                    {
+                        "id": "ws_p1",
+                        "type": "web_search_call",
+                        "status": "completed"
+                    },
+                    {
+                        "id": "msg_p1",
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{
+                            "type": "output_text",
+                            "text": "Verified with citation.",
+                            "annotations": [{
+                                "type": "url_citation",
+                                "url": "https://example.com",
+                                "title": "Example"
+                            }]
+                        }]
+                    },
+                    {
+                        "id": "fc_p1",
+                        "type": "function_call",
+                        "call_id": "call_bg_bash",
+                        "name": "bash",
+                        "arguments": "{\"command\":\"cargo test\"}"
+                    }
+                ],
+                "usage": {
+                    "input_tokens": 2000,
+                    "input_tokens_details": { "cached_tokens": 800 },
+                    "output_tokens": 600,
+                    "output_tokens_details": { "reasoning_tokens": 450 },
+                    "total_tokens": 2600
+                }
+            }),
+        ),
+    ])
+    .await;
+
+    let auth = OpenAiAuth::with_base_url("sk-persist-key", &base_url).expect("auth");
+    let client = OpenAiClient::new(auth)
+        .expect("client")
+        .with_retry_policy(RetryPolicy::no_retries())
+        .with_poll_config(Duration::ZERO, 10);
+
+    let mut model = ModelConfig::new("gpt-6.3-astra");
+    model.thinking_level = ThinkingLevel::Max;
+    model.persistent_mode = true;
+    model.google_search = true;
+
+    let mut stream = client
+        .stream_turn(sample_request(model))
+        .await
+        .expect("persistent stream_turn");
+    let mut events = Vec::new();
+    while let Some(item) = stream.next().await {
+        events.push(item.expect("event"));
+    }
+
+    let expected_usage = TokenUsage {
+        prompt_tokens: 2000,
+        cached_tokens: 800,
+        thought_tokens: 450,
+        output_tokens: 600,
+        total_tokens: 2600,
+    };
+    assert_eq!(
+        events,
+        vec![
+            ModelStreamEvent::ThoughtDelta {
+                text: "Long horizon plan.".to_owned(),
+                thought_signature: Some(
+                    r#"{"id":"rs_p1","encrypted_content":"enc_persist_blob"}"#.to_owned()
+                ),
+            },
+            ModelStreamEvent::TextDelta {
+                text: "Verified with citation.".to_owned(),
+                thought_signature: None,
+            },
+            ModelStreamEvent::ToolCall(ToolCall {
+                id: "call_bg_bash".to_owned(),
+                tool: CoreTool::Bash,
+                arguments: json!({ "command": "cargo test" }),
+                thought_signature: None,
+            }),
+            ModelStreamEvent::Usage(expected_usage),
+            ModelStreamEvent::Done {
+                usage: Some(expected_usage),
+                finish_reason: Some("completed".to_owned()),
+            },
+        ]
+    );
+
+    let captured = handle.await.expect("join server");
+    let body: Value = serde_json::from_str(&captured[0].body).expect("parse json");
+    assert_eq!(body["background"], json!(true));
+    assert_eq!(body["store"], json!(true));
+    assert!(
+        body.get("reasoning")
+            .and_then(|r| r.get("effort"))
+            .is_none()
+    );
+    assert_eq!(body["tools"][2], json!({ "type": "web_search" }));
+}
+
+#[tokio::test]
+async fn loopback_persistent_mode_failed_incomplete_and_max_polls_bound() {
+    let (base_url, _count, handle) = spawn_mock_server(vec![
+        // Case 1: poll returns terminal `failed` cleanly; stream_turn surfaces CoreError::Model.
+        MockHttpResponse::json(
+            "200 OK",
+            &json!({
+                "id": "resp_failed",
+                "status": "queued"
+            }),
+        ),
+        MockHttpResponse::json(
+            "200 OK",
+            &json!({
+                "id": "resp_failed",
+                "status": "failed",
+                "error": { "code": "rate_limit_exceeded", "message": "quota exhausted" }
+            }),
+        ),
+        // Case 2: stream_turn receives terminal `incomplete` -> partial text + finish_reason.
+        MockHttpResponse::json(
+            "200 OK",
+            &json!({
+                "id": "resp_inc",
+                "status": "queued"
+            }),
+        ),
+        MockHttpResponse::json(
+            "200 OK",
+            &json!({
+                "id": "resp_inc",
+                "status": "incomplete",
+                "incomplete_details": { "reason": "max_output_tokens" },
+                "output": [{
+                    "id": "msg_inc",
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{ "type": "output_text", "text": "Partial answer." }]
+                }],
+                "usage": { "input_tokens": 100, "output_tokens": 50, "total_tokens": 150 }
+            }),
+        ),
+        // Case 3: poll_background_response exceeds max_polls (2 polls both still in_progress).
+        MockHttpResponse::json("200 OK", &json!({ "id": "resp_stuck", "status": "queued" })),
+        MockHttpResponse::json(
+            "200 OK",
+            &json!({ "id": "resp_stuck", "status": "in_progress" }),
+        ),
+    ])
+    .await;
+
+    let auth = OpenAiAuth::with_base_url("sk-bound-key", &base_url).expect("auth");
+    let client = OpenAiClient::new(auth)
+        .expect("client")
+        .with_retry_policy(RetryPolicy::no_retries())
+        .with_poll_config(Duration::ZERO, 4);
+
+    let mut persistent_model = ModelConfig::new("gpt-6.3-astra");
+    persistent_model.persistent_mode = true;
+
+    // 1. Failed background turn surfaces CoreError::Model.
+    let mut s_fail = client
+        .stream_turn(sample_request(persistent_model.clone()))
+        .await
+        .expect("create failed stream");
+    let fail_err = s_fail.next().await.expect("err item").unwrap_err();
+    assert!(
+        matches!(fail_err, CoreError::Model(ref m) if m.contains("rate_limit_exceeded") && m.contains("quota exhausted")),
+        "got {fail_err:?}"
+    );
+
+    // 2. Incomplete background turn emits partial text + usage + Done(incomplete:max_output_tokens).
+    let mut s_inc = client
+        .stream_turn(sample_request(persistent_model))
+        .await
+        .expect("create incomplete stream");
+    let mut inc_events = Vec::new();
+    while let Some(item) = s_inc.next().await {
+        inc_events.push(item.expect("inc event"));
+    }
+    assert_eq!(inc_events.len(), 3);
+    assert_eq!(
+        inc_events[0],
+        ModelStreamEvent::TextDelta {
+            text: "Partial answer.".to_owned(),
+            thought_signature: None,
+        }
+    );
+    assert!(matches!(
+        inc_events[2],
+        ModelStreamEvent::Done {
+            finish_reason: Some(ref r),
+            ..
+        } if r == "incomplete:max_output_tokens"
+    ));
+
+    // 3. Exceeding max_polls fails closed, and max_polls == 0 fails closed before network.
+    assert!(
+        client
+            .poll_background_response("resp_stuck", Duration::ZERO, 0)
+            .await
+            .is_err()
+    );
+    let timeout_err = client
+        .poll_background_response("resp_stuck", Duration::ZERO, 2)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(timeout_err, CoreError::Model(ref m) if m.contains("did not reach a terminal state after 2 polls") && m.contains("in_progress")),
+        "got {timeout_err:?}"
+    );
+
+    let _ = handle.await.expect("join server");
+}
+
+// ---------------------------------------------------------------------------
+// 5. Retries (GET polling retries vs no blind POST retry), Redirects,
+//    and Strict Secret Redaction across HTTP & Transport Errors
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn loopback_get_polling_retries_429_503_but_background_post_never_blind_retries() {
+    let secret = "sk-retry-secret-key-555";
+    let (base_url, count, handle) = spawn_mock_server(vec![
+        // 1. Background POST returns 503 -> MUST NOT retry!
+        MockHttpResponse::json(
+            "503 Service Unavailable",
+            &json!({
+                "error": {
+                    "type": "server_error",
+                    "message": format!("temporary outage for {secret}")
+                }
+            }),
+        ),
+        // 2. GET /v1/responses/resp_retry -> 429 (with Retry-After), 503, then 200 OK!
+        MockHttpResponse::json(
+            "429 Too Many Requests",
+            &json!({ "error": { "type": "rate_limit_error", "message": "slow down" } }),
+        )
+        .with_header("Retry-After", "1"),
+        MockHttpResponse::text("503 Service Unavailable", "upstream busy"),
+        MockHttpResponse::json(
+            "200 OK",
+            &json!({
+                "id": "resp_retry",
+                "status": "completed",
+                "model": "gpt-6.3-astra",
+                "output": []
+            }),
+        ),
+        // 3. Redirect 302 MUST NOT be followed.
+        MockHttpResponse::text("302 Found", "redirected")
+            .with_header("Location", "http://127.0.0.1:9/evil"),
+    ])
+    .await;
+
+    let auth = OpenAiAuth::with_base_url(secret, &base_url).expect("auth");
+    let client = OpenAiClient::new(auth)
+        .expect("client")
+        .with_retry_policy(RetryPolicy::no_delay(3));
+
+    // 1. Non-idempotent POST background creation fails immediately on 503 with zero retries + redacted secret.
+    let mut bg_model = ModelConfig::new("gpt-6.3-astra");
+    bg_model.persistent_mode = true;
+    let post_err = client
+        .create_background_response(&sample_request(bg_model))
+        .await
+        .unwrap_err();
+    let post_err_str = post_err.to_string();
+    assert!(post_err_str.contains("503"), "got: {post_err_str}");
+    assert!(
+        !post_err_str.contains(secret),
+        "secret leaked: {post_err_str}"
+    );
+    assert!(post_err_str.contains("[REDACTED]"));
+    assert_eq!(
+        count.load(Ordering::SeqCst),
+        1,
+        "create_background_response must not blindly retry non-idempotent POST"
+    );
+
+    // 2. Idempotent GET polling retries 429 + 503 and succeeds on attempt 3.
+    let polled = client
+        .poll_background_response("resp_retry", Duration::ZERO, 2)
+        .await
+        .expect("GET poll should recover after transient 429/503");
+    assert_eq!(polled.status, ResponseStatus::Completed);
+    assert_eq!(count.load(Ordering::SeqCst), 4);
+
+    // 3. 302 Redirect is rejected (redirects disabled).
+    let redirect_err = client.get_response("resp_redir").await.unwrap_err();
+    assert!(
+        matches!(redirect_err, CoreError::Model(ref m) if m.contains("302")),
+        "expected 302 non-followed error, got {redirect_err:?}"
+    );
+
+    let _ = handle.await.expect("join server");
+}
+
+#[tokio::test]
+async fn loopback_transport_error_redacts_api_key_and_sse_parser_handles_edge_cases() {
+    // Bind and immediately drop a loopback port to trigger a deterministic connection-refused error.
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral port");
+    let dead_addr = listener.local_addr().expect("addr");
+    drop(listener);
+
+    let secret = "sk-transport-secret-999";
+    let auth = OpenAiAuth::with_base_url(secret, format!("http://{dead_addr}")).expect("auth");
+    let client = OpenAiClient::new(auth)
+        .expect("client")
+        .with_retry_policy(RetryPolicy::no_retries());
+
+    let err = client.get_response("resp_dead").await.unwrap_err();
+    let err_str = err.to_string();
+    assert!(err_str.contains("OpenAI transport error"), "got: {err_str}");
+    assert!(!err_str.contains(secret), "secret leaked: {err_str}");
+
+    // Verify retry helpers and SSE parser edge cases (BOM, CRLF, comments, [DONE], invalid UTF-8).
+    assert!(is_retryable_status(StatusCode::TOO_MANY_REQUESTS));
+    assert!(is_retryable_status(StatusCode::SERVICE_UNAVAILABLE));
+    assert!(!is_retryable_status(StatusCode::BAD_REQUEST));
+    assert_eq!(parse_retry_after(" 5 "), Some(Duration::from_secs(5)));
+    assert_eq!(parse_retry_after("not-a-number"), None);
+
+    let mut parser = SseParser::new();
+    let raw = b"\xEF\xBB\xBF: keepalive\r\nevent: response.output_text.delta\r\ndata: {\"a\":1}\r\n\r\ndata: [DONE]\r\n\r\n";
+    let mut frames = Vec::new();
+    for byte in raw {
+        frames.extend(parser.push_bytes(&[*byte]).expect("byte chunk"));
+    }
+    frames.extend(parser.finish().expect("finish"));
+    assert_eq!(
+        frames,
+        vec![
+            SseFrame::Event {
+                event: Some("response.output_text.delta".to_owned()),
+                data: "{\"a\":1}".to_owned(),
+            },
+            SseFrame::Done,
+        ]
+    );
+
+    let mut bad_parser = SseParser::new();
+    assert!(bad_parser.push_bytes(&[0xFF, 0xFE, b'\n']).is_err());
+}
+
+#[tokio::test]
+async fn loopback_streaming_pre_emit_retry_and_pr03_unknown_tool_fail_closed() {
+    let secret = "sk-stream-retry-secret-88";
+    let ok_sse = [
+        sse_frame(
+            "response.output_text.delta",
+            &json!({
+                "type": "response.output_text.delta",
+                "item_id": "msg_ok",
+                "output_index": 0,
+                "delta": "Recovered!"
+            }),
+        ),
+        sse_frame(
+            "response.completed",
+            &json!({
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_rec",
+                    "status": "completed",
+                    "output": [{
+                        "id": "msg_ok",
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{ "type": "output_text", "text": "Recovered!" }]
+                    }],
+                    "usage": { "input_tokens": 10, "output_tokens": 5, "total_tokens": 15 }
+                }
+            }),
+        ),
+    ]
+    .concat();
+
+    let unknown_tool_sse = sse_frame(
+        "response.output_item.added",
+        &json!({
+            "type": "response.output_item.added",
+            "output_index": 0,
+            "item": {
+                "id": "fc_bad",
+                "type": "function_call",
+                "call_id": "call_bad",
+                "name": "write_file",
+                "arguments": "{}"
+            }
+        }),
+    );
+
+    let sse_error_event = sse_frame(
+        "error",
+        &json!({
+            "type": "error",
+            "error": {
+                "type": "invalid_request_error",
+                "code": "bad_payload",
+                "message": format!("bad payload with {secret}")
+            }
+        }),
+    );
+
+    let (base_url, count, handle) = spawn_mock_server(vec![
+        // 1. Pre-stream 429 -> 503 -> 200 SSE recovery.
+        MockHttpResponse::json(
+            "429 Too Many Requests",
+            &json!({ "error": { "type": "rate_limit_error", "message": "retry" } }),
+        ),
+        MockHttpResponse::text("503 Service Unavailable", "busy"),
+        MockHttpResponse::sse(ok_sse),
+        // 2. PR-03 unknown tool in SSE stream -> CoreError::UnknownTool.
+        MockHttpResponse::sse(unknown_tool_sse),
+        // 3. Top-level SSE `error` event -> CoreError::Model with redaction.
+        MockHttpResponse::sse(sse_error_event),
+    ])
+    .await;
+
+    let auth = OpenAiAuth::with_base_url(secret, &base_url).expect("auth");
+    let client = OpenAiClient::new(auth)
+        .expect("client")
+        .with_retry_policy(RetryPolicy::no_delay(3));
+
+    // 1. Safe pre-stream retry recovery.
+    let mut s1 = client
+        .stream_turn(sample_request(ModelConfig::new("gpt-6.3-astra")))
+        .await
+        .expect("pre-stream retry should succeed");
+    let mut events = Vec::new();
+    while let Some(item) = s1.next().await {
+        events.push(item.expect("event"));
+    }
+    assert_eq!(count.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        events[0],
+        ModelStreamEvent::TextDelta {
+            text: "Recovered!".to_owned(),
+            thought_signature: None,
+        }
+    );
+
+    // 2. Unknown tool fails closed (`PR-03`).
+    let mut s2 = client
+        .stream_turn(sample_request(ModelConfig::new("gpt-6.3-astra")))
+        .await
+        .expect("open s2");
+    let err2 = s2.next().await.expect("err2").unwrap_err();
+    assert!(matches!(err2, CoreError::UnknownTool(ref name) if name == "write_file"));
+
+    // 3. SSE `error` event fails closed with redacted secret.
+    let mut s3 = client
+        .stream_turn(sample_request(ModelConfig::new("gpt-6.3-astra")))
+        .await
+        .expect("open s3");
+    let err3 = s3.next().await.expect("err3").unwrap_err();
+    let msg3 = err3.to_string();
+    assert!(msg3.contains("bad_payload"), "got: {msg3}");
+    assert!(!msg3.contains(secret), "secret leaked: {msg3}");
+    assert!(msg3.contains("[REDACTED]"));
+
+    let _ = handle.await.expect("join server");
+}
+
+#[tokio::test]
+async fn loopback_poll_background_response_returns_cleanly_on_all_terminal_states() {
+    let (base_url, _count, handle) = spawn_mock_server(vec![
+        MockHttpResponse::json(
+            "200 OK",
+            &json!({ "id": "resp_t_fail", "status": "failed", "error": { "message": "boom" } }),
+        ),
+        MockHttpResponse::json(
+            "200 OK",
+            &json!({ "id": "resp_t_cancel", "status": "cancelled" }),
+        ),
+        MockHttpResponse::json(
+            "200 OK",
+            &json!({
+                "id": "resp_t_inc",
+                "status": "incomplete",
+                "incomplete_details": { "reason": "content_filter" }
+            }),
+        ),
+    ])
+    .await;
+
+    let auth = OpenAiAuth::with_base_url("sk-term-key", &base_url).expect("auth");
+    let client = OpenAiClient::new(auth)
+        .expect("client")
+        .with_retry_policy(RetryPolicy::no_retries());
+
+    let r_fail = client
+        .poll_background_response("resp_t_fail", Duration::ZERO, 3)
+        .await
+        .expect("terminal failed returned cleanly");
+    assert_eq!(r_fail.status, ResponseStatus::Failed);
+
+    let r_cancel = client
+        .poll_background_response("resp_t_cancel", Duration::ZERO, 3)
+        .await
+        .expect("terminal cancelled returned cleanly");
+    assert_eq!(r_cancel.status, ResponseStatus::Cancelled);
+
+    let r_inc = client
+        .poll_background_response("resp_t_inc", Duration::ZERO, 3)
+        .await
+        .expect("terminal incomplete returned cleanly");
+    assert_eq!(r_inc.status, ResponseStatus::Incomplete);
+    assert_eq!(r_inc.terminal_finish_reason(), "incomplete:content_filter");
+
+    let _ = handle.await.expect("join server");
+}
+
+#[test]
+fn wire_tool_batch_keeps_function_call_outputs_contiguous_and_deduplicates_projected_image() {
+    let view_img = ImageAttachment {
+        mime_type: "image/png".to_owned(),
+        base64_data: "iVBORw0KGgoAAAANSUhEUg==".to_owned(),
+        path: Some("screen.png".to_owned()),
+    };
+    let standalone_img = ImageAttachment {
+        mime_type: "image/jpeg".to_owned(),
+        base64_data: "/9j/4AAQSkZJRg==".to_owned(),
+        path: Some("extra.jpg".to_owned()),
+    };
+
+    // Exact batch shape emitted by AgentLoop::project_model_request():
+    // [FunctionResponse(with_image), InlineImage(same_image), FunctionResponse(bash)]
+    let req = ModelRequest {
+        model: ModelConfig::new("gpt-6.3-astra"),
+        system_instruction: None,
+        contents: vec![ModelMessage {
+            role: ModelMessageRole::Tool,
+            parts: vec![
+                ModelPart::FunctionResponse(ToolResult {
+                    call_id: "call_view_img".to_owned(),
+                    tool: CoreTool::ViewImage,
+                    output: "loaded screen.png".to_owned(),
+                    is_error: false,
+                    skipped: false,
+                    exit_code: None,
+                    spilled_log_path: None,
+                    task_id: None,
+                    image: Some(view_img.clone()),
+                }),
+                ModelPart::InlineImage(view_img.clone()),
+                ModelPart::FunctionResponse(ToolResult {
+                    call_id: "call_bash_1".to_owned(),
+                    tool: CoreTool::Bash,
+                    output: "ok".to_owned(),
+                    is_error: false,
+                    skipped: false,
+                    exit_code: Some(0),
+                    spilled_log_path: None,
+                    task_id: None,
+                    image: None,
+                }),
+            ],
+        }],
+        tools: ToolRegistry::tool_definitions(),
+    };
+
+    let wire = ResponsesRequest::from_model_request(&req).expect("convert tool batch");
+    let v = serde_json::to_value(&wire).expect("serialize");
+    let items = v["input"].as_array().expect("input array");
+    assert_eq!(
+        items.len(),
+        3,
+        "expected 2 contiguous function_call_output items + 1 trailing user image message, got {items:?}"
+    );
+    assert_eq!(items[0]["type"], "function_call_output");
+    assert_eq!(items[0]["call_id"], "call_view_img");
+    assert_eq!(items[1]["type"], "function_call_output");
+    assert_eq!(items[1]["call_id"], "call_bash_1");
+    assert_eq!(items[2]["type"], "message");
+    assert_eq!(items[2]["role"], "user");
+    let content = items[2]["content"].as_array().expect("user content array");
+    assert_eq!(
+        content.len(),
+        1,
+        "projected view_image must not be duplicated"
+    );
+    assert_eq!(
+        content[0],
+        json!({
+            "type": "input_image",
+            "image_url": format!("data:{};base64,{}", view_img.mime_type, view_img.base64_data)
+        })
+    );
+
+    // Distinct standalone InlineImage parts inside ModelMessageRole::Tool must still be preserved.
+    let req_with_standalone = ModelRequest {
+        model: ModelConfig::new("gpt-6.3-astra"),
+        system_instruction: None,
+        contents: vec![ModelMessage {
+            role: ModelMessageRole::Tool,
+            parts: vec![
+                ModelPart::FunctionResponse(ToolResult {
+                    call_id: "call_view_img".to_owned(),
+                    tool: CoreTool::ViewImage,
+                    output: "loaded screen.png".to_owned(),
+                    is_error: false,
+                    skipped: false,
+                    exit_code: None,
+                    spilled_log_path: None,
+                    task_id: None,
+                    image: Some(view_img.clone()),
+                }),
+                ModelPart::InlineImage(view_img.clone()),
+                ModelPart::InlineImage(standalone_img.clone()),
+                ModelPart::FunctionResponse(ToolResult {
+                    call_id: "call_bash_2".to_owned(),
+                    tool: CoreTool::Bash,
+                    output: "done".to_owned(),
+                    is_error: false,
+                    skipped: false,
+                    exit_code: Some(0),
+                    spilled_log_path: None,
+                    task_id: None,
+                    image: None,
+                }),
+            ],
+        }],
+        tools: ToolRegistry::tool_definitions(),
+    };
+
+    let wire2 = ResponsesRequest::from_model_request(&req_with_standalone)
+        .expect("convert with standalone");
+    let v2 = serde_json::to_value(&wire2).expect("serialize");
+    let items2 = v2["input"].as_array().expect("input array");
+    assert_eq!(items2.len(), 3);
+    assert_eq!(items2[0]["type"], "function_call_output");
+    assert_eq!(items2[0]["call_id"], "call_view_img");
+    assert_eq!(items2[1]["type"], "function_call_output");
+    assert_eq!(items2[1]["call_id"], "call_bash_2");
+    assert_eq!(items2[2]["type"], "message");
+    assert_eq!(items2[2]["role"], "user");
+    let content2 = items2[2]["content"].as_array().expect("user content array");
+    assert_eq!(content2.len(), 2);
+    assert_eq!(
+        content2[0]["image_url"],
+        format!(
+            "data:{};base64,{}",
+            view_img.mime_type, view_img.base64_data
+        )
+    );
+    assert_eq!(
+        content2[1]["image_url"],
+        format!(
+            "data:{};base64,{}",
+            standalone_img.mime_type, standalone_img.base64_data
+        )
+    );
+}
+
+#[tokio::test]
+async fn loopback_sse_cancelled_premature_done_and_mismatched_terminal_status_fail_closed() {
+    let secret = "sk-sse-status-secret-42";
+
+    // 1. response.cancelled maps cleanly to CoreError::Cancelled.
+    let cancelled_sse = sse_frame(
+        "response.cancelled",
+        &json!({
+            "type": "response.cancelled",
+            "response": { "id": "resp_cancel_1", "status": "cancelled" }
+        }),
+    );
+
+    // 2. [DONE] without response.completed fails closed.
+    let premature_done_sse = format!(
+        "{}data: [DONE]\n\n",
+        sse_frame(
+            "response.output_text.delta",
+            &json!({
+                "type": "response.output_text.delta",
+                "item_id": "msg_1",
+                "output_index": 0,
+                "delta": "partial"
+            })
+        )
+    );
+
+    // 3. response.completed carrying status: "failed" fails closed with redacted error.
+    let completed_with_failed_status_sse = sse_frame(
+        "response.completed",
+        &json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_bad_status_1",
+                "status": "failed",
+                "error": {
+                    "code": "internal_failure",
+                    "message": format!("upstream failed for {secret}")
+                }
+            }
+        }),
+    );
+
+    // 4. response.completed carrying non-terminal status: "in_progress" fails closed.
+    let completed_with_in_progress_sse = sse_frame(
+        "response.completed",
+        &json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_bad_status_2",
+                "status": "in_progress"
+            }
+        }),
+    );
+
+    // 5. Valid response.completed followed by trailing [DONE] stays compatible.
+    let completed_then_done_sse = format!(
+        "{}data: [DONE]\n\n",
+        sse_frame(
+            "response.completed",
+            &json!({
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_ok_done",
+                    "status": "completed",
+                    "output": [
+                        {
+                            "type": "message",
+                            "id": "msg_ok",
+                            "role": "assistant",
+                            "status": "completed",
+                            "content": [{ "type": "output_text", "text": "hello" }]
+                        }
+                    ]
+                }
+            })
+        )
+    );
+
+    let (base_url, _count, handle) = spawn_mock_server(vec![
+        MockHttpResponse::sse(cancelled_sse),
+        MockHttpResponse::sse(premature_done_sse),
+        MockHttpResponse::sse(completed_with_failed_status_sse),
+        MockHttpResponse::sse(completed_with_in_progress_sse),
+        MockHttpResponse::sse(completed_then_done_sse),
+    ])
+    .await;
+
+    let auth = OpenAiAuth::with_base_url(secret, &base_url).expect("auth");
+    let client = OpenAiClient::new(auth)
+        .expect("client")
+        .with_retry_policy(RetryPolicy::no_retries());
+
+    // 1. response.cancelled -> CoreError::Cancelled
+    let mut s1 = client
+        .stream_turn(sample_request(ModelConfig::new("gpt-6.3-astra")))
+        .await
+        .expect("open s1");
+    let err1 = s1.next().await.expect("cancelled item").unwrap_err();
+    assert!(
+        matches!(err1, CoreError::Cancelled),
+        "expected CoreError::Cancelled, got {err1:?}"
+    );
+
+    // 2. [DONE] without response.completed -> CoreError::Model
+    let mut s2 = client
+        .stream_turn(sample_request(ModelConfig::new("gpt-6.3-astra")))
+        .await
+        .expect("open s2");
+    assert_eq!(
+        s2.next().await.expect("delta").expect("ok delta"),
+        ModelStreamEvent::TextDelta {
+            text: "partial".to_owned(),
+            thought_signature: None,
+        }
+    );
+    let err2 = s2.next().await.expect("premature done err").unwrap_err();
+    assert!(
+        matches!(err2, CoreError::Model(ref m) if m.contains("[DONE] before terminal response event")),
+        "expected premature [DONE] error, got {err2:?}"
+    );
+
+    // 3. response.completed with status: "failed" -> redacted CoreError::Model
+    let mut s3 = client
+        .stream_turn(sample_request(ModelConfig::new("gpt-6.3-astra")))
+        .await
+        .expect("open s3");
+    let err3 = s3.next().await.expect("failed status err").unwrap_err();
+    let msg3 = err3.to_string();
+    assert!(msg3.contains("internal_failure"), "got: {msg3}");
+    assert!(!msg3.contains(secret), "secret leaked: {msg3}");
+    assert!(msg3.contains("[REDACTED]"), "expected redaction: {msg3}");
+
+    // 4. response.completed with status: "in_progress" -> CoreError::Model
+    let mut s4 = client
+        .stream_turn(sample_request(ModelConfig::new("gpt-6.3-astra")))
+        .await
+        .expect("open s4");
+    let err4 = s4.next().await.expect("in_progress err").unwrap_err();
+    assert!(
+        matches!(err4, CoreError::Model(ref m) if m.contains("not terminal")),
+        "expected non-terminal status error, got {err4:?}"
+    );
+
+    // 5. response.completed followed by trailing [DONE] succeeds cleanly.
+    let mut s5 = client
+        .stream_turn(sample_request(ModelConfig::new("gpt-6.3-astra")))
+        .await
+        .expect("open s5");
+    let mut events5 = Vec::new();
+    while let Some(item) = s5.next().await {
+        events5.push(item.expect("valid event"));
+    }
+    assert_eq!(
+        events5,
+        vec![
+            ModelStreamEvent::TextDelta {
+                text: "hello".to_owned(),
+                thought_signature: None,
+            },
+            ModelStreamEvent::Done {
+                usage: None,
+                finish_reason: Some("completed".to_owned()),
+            },
+        ]
+    );
+
+    let _ = handle.await.expect("join server");
+}

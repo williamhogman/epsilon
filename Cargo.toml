@@ -4,6 +4,7 @@ members = [
     "crates/epsilon-proto",
     "crates/epsilon-core",
     "crates/epsilon-gemini",
+    "crates/epsilon-openai",
     "crates/epsilon-mcp",
     "crates/epsilon-workspace",
     "crates/epsilon-daemon",
@@ -21,6 +22,7 @@ license = "MIT OR Apache-2.0"
 epsilon-proto = { path = "crates/epsilon-proto" }
 epsilon-core = { path = "crates/epsilon-core" }
 epsilon-gemini = { path = "crates/epsilon-gemini" }
+epsilon-openai = { path = "crates/epsilon-openai" }
 epsilon-mcp = { path = "crates/epsilon-mcp" }
 epsilon-workspace = { path = "crates/epsilon-workspace" }
 epsilon-daemon = { path = "crates/epsilon-daemon" }

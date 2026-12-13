@@ -14,7 +14,7 @@ pub enum PromptMode {
     FollowUp,
 }
 
-/// Configurable Gemini thinking level per session or swarm worker (ADR 0009, `[D37]`).
+/// Configurable model thinking/reasoning level per session or swarm worker (ADR 0009, `[D37]`, `[D48]`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[derive(Default)]
@@ -27,6 +27,7 @@ pub enum ThinkingLevel {
     High,
     #[serde(rename = "xhigh")]
     XHigh,
+    Max,
 }
 
 /// Native Gemini model configuration (ADR 0009).
@@ -49,10 +50,13 @@ pub struct ModelConfig {
     pub url_context: bool,
     #[serde(default)]
     pub code_execution: bool,
+    /// Enable OpenAI Persistent / background Responses API mode (`[D48]`).
+    #[serde(default)]
+    pub persistent_mode: bool,
 }
 
 impl ModelConfig {
-    /// Construct a default configuration for the given Gemini model identifier.
+    /// Construct a default configuration for the given model identifier.
     pub fn new(model: impl Into<String>) -> Self {
         Self {
             model: model.into(),
@@ -64,6 +68,7 @@ impl ModelConfig {
             google_search: false,
             url_context: false,
             code_execution: false,
+            persistent_mode: false,
         }
     }
 }
@@ -116,11 +121,30 @@ mod tests {
             (ThinkingLevel::Medium, "\"medium\""),
             (ThinkingLevel::High, "\"high\""),
             (ThinkingLevel::XHigh, "\"xhigh\""),
+            (ThinkingLevel::Max, "\"max\""),
         ] {
             let json = serde_json::to_string(&level).expect("serialize level");
             assert_eq!(json, expected);
             let roundtrip: ThinkingLevel = serde_json::from_str(&json).expect("deserialize level");
             assert_eq!(roundtrip, level);
         }
+    }
+
+    #[test]
+    fn model_config_persistent_mode_defaults_false_for_backwards_compat() {
+        let cfg = ModelConfig::new("gpt-6.3-astra");
+        assert!(!cfg.persistent_mode);
+
+        let legacy_json = r#"{"model":"gemini-4-neon","thinking_level":"high"}"#;
+        let parsed: ModelConfig =
+            serde_json::from_str(legacy_json).expect("deserialize legacy ModelConfig");
+        assert!(!parsed.persistent_mode);
+
+        let persistent_json =
+            r#"{"model":"gpt-6.3-astra","thinking_level":"max","persistent_mode":true}"#;
+        let parsed_persistent: ModelConfig =
+            serde_json::from_str(persistent_json).expect("deserialize persistent ModelConfig");
+        assert_eq!(parsed_persistent.thinking_level, ThinkingLevel::Max);
+        assert!(parsed_persistent.persistent_mode);
     }
 }

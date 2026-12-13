@@ -417,6 +417,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "epsilon-openai"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "epsilon-core",
+ "epsilon-proto",
+ "futures",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "url",
+]
+
+[[package]]
 name = "epsilon-proto"
 version = "0.1.0"
 dependencies = [
