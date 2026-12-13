@@ -3,7 +3,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fmt;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -11,9 +13,9 @@ use epsilon_core::{
     AddWorkerRequest, AgentControlHandle, AgentLoop, AgentLoopConfig, AgentRuntimeDeps, Clock,
     CoreError, CoreResult, CreateSwarmConfig, DiscoveryConfig, McpClient, ModelClient,
     ProcessRunner, QueuedSystemNotice, RngSource, Scheduler, SchedulerTrigger, SessionTree,
-    SwarmDeps, SwarmManager, SwarmPromptContext, SystemPromptInput, TurnRunSummary, WakeUpMode,
-    WorkspaceBackend, WorkspaceFs, WorkspaceHandle, build_system_prompt, discover_context,
-    join_posix_path, normalize_posix_path,
+    SwarmDeps, SwarmManager, SwarmPromptContext, SystemPromptInput, TurnRunSummary, WakeUpDelivery,
+    WakeUpMode, WorkspaceBackend, WorkspaceFs, WorkspaceHandle, build_system_prompt,
+    discover_context, join_posix_path, normalize_posix_path,
 };
 use epsilon_gemini::{
     CreateCachedContentRequest, GeminiAuth, GeminiClient, WireContent, WirePart, WireTool,
@@ -21,17 +23,17 @@ use epsilon_gemini::{
 use epsilon_mcp::{McpConfig, McpPool};
 use epsilon_openai::OpenAiClient;
 use epsilon_proto::{
-    DaemonEvent, EntryId, EntryKind, EventEnvelope, EventScope, McpServerInfo, MemberState,
-    ModelConfig, PromptMode, RpcError, RpcRequest, RpcResponse, ScheduleId, SessionEntry,
-    SessionId, SessionState, SwarmId, SwarmRoster, SystemNoticeKind, TaskId, TaskInfo, TaskState,
-    ThinkingLevel, WorkspaceMode,
+    BoardMessage, DaemonEvent, EntryId, EntryKind, EventEnvelope, EventScope, McpServerInfo,
+    MemberState, ModelConfig, PromptMode, RpcError, RpcRequest, RpcResponse, ScheduleId,
+    SessionEntry, SessionId, SessionState, SwarmId, SwarmRoster, SystemNoticeKind, TaskId,
+    TaskInfo, TaskState, ThinkingLevel, WorkspaceMode,
 };
 use epsilon_workspace::CompositeWorkspaceBackend;
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
-use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc, oneshot, watch};
+use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tracing::warn;
 
@@ -47,6 +49,14 @@ pub const DEFAULT_SCHEDULER_TICK_MS: u64 = 250;
 
 /// Proposed maximum local file size accepted by `gemini.file.upload` (50 MiB, bounded read `[D29]`).
 pub const MAX_GEMINI_FILE_UPLOAD_BYTES: usize = 50 * 1024 * 1024;
+
+/// Proposed default timeout for `daemon.drain` waiting for in-flight turns and tasks (`[D63]`).
+pub const DEFAULT_DRAIN_TIMEOUT_MS: u64 = 30_000;
+
+/// Filename inside `DaemonConfig::home_dir` storing pending queued work across graceful upgrades (`[D63]`).
+pub const DRAIN_REVIVE_FILENAME: &str = "drain_revive.json";
+
+const DRAIN_REVIVE_SCHEMA_VERSION: u32 = 1;
 
 /// Domain JSON-RPC error codes (`-32000..-32099`, `PR-08`, `PR-09`).
 pub mod error_codes {
@@ -342,6 +352,56 @@ struct SessionSnapshot {
     summary: SessionSummary,
 }
 
+/// One typed pending work item persisted in `drain_revive.json` across graceful daemon restart (`[D63]`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DrainReviveWork {
+    Prompt {
+        text: String,
+        mode: PromptMode,
+    },
+    Notice {
+        notice_kind: SystemNoticeKind,
+        source: String,
+        body: String,
+        #[serde(default)]
+        metadata: BTreeMap<String, String>,
+    },
+    SwarmMention {
+        swarm_id: SwarmId,
+        from: String,
+        board_seq: u64,
+        #[serde(default)]
+        unread_messages: Vec<BoardMessage>,
+    },
+    TaskCompleted {
+        task: TaskInfo,
+    },
+    RunExistingHead,
+}
+
+/// Per-session queued work entry recorded by `daemon.drain` for startup auto-revival (`[D63]`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DrainReviveEntry {
+    pub session_id: SessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swarm_id: Option<SwarmId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member: Option<String>,
+    #[serde(default)]
+    pub queued_prompts: Vec<String>,
+    #[serde(default)]
+    pub pending_work: Vec<DrainReviveWork>,
+}
+
+/// Versioned manifest atomically written to `<home_dir>/drain_revive.json` during drain (`[D63]`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DrainReviveManifest {
+    pub version: u32,
+    pub created_at_ms: u64,
+    pub entries: Vec<DrainReviveEntry>,
+}
+
 enum PendingSessionWork {
     Prompt {
         text: String,
@@ -352,7 +412,14 @@ enum PendingSessionWork {
         notice: QueuedSystemNotice,
         done_tx: Option<oneshot::Sender<CoreResult<TurnRunSummary>>>,
     },
+    SwarmMention {
+        swarm_id: SwarmId,
+        from: String,
+        board_seq: u64,
+        unread_messages: Vec<BoardMessage>,
+    },
     TaskCompleted(TaskInfo),
+    TaskCompletedBatch(Vec<TaskInfo>),
     RunExistingHead,
     ConsumeCancel,
 }
@@ -442,6 +509,9 @@ pub struct DaemonState {
     waking_sessions: StdMutex<BTreeMap<SessionId, usize>>,
     scheduler: AsyncMutex<Scheduler>,
     tasks: StdMutex<BTreeMap<TaskId, TaskInfo>>,
+    draining: AtomicBool,
+    drain_notify: Arc<Notify>,
+    revive_temp_seq: AtomicU64,
 }
 
 impl DaemonState {
@@ -557,9 +627,13 @@ impl DaemonState {
             waking_sessions: StdMutex::new(BTreeMap::new()),
             scheduler: AsyncMutex::new(scheduler),
             tasks: StdMutex::new(BTreeMap::new()),
+            draining: AtomicBool::new(false),
+            drain_notify: Arc::new(Notify::new()),
+            revive_temp_seq: AtomicU64::new(0),
         });
 
         state.reload_persisted_swarms().await?;
+        state.revive_from_drain_manifest().await;
         Ok((state, task_exit_rx))
     }
 
@@ -673,7 +747,14 @@ impl DaemonState {
 
     /// Evaluate due schedules and swarm stall monitors, persisting updates and waking target
     /// sessions reactively (`ADR 0007`, `PR-06`).
+    pub fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::SeqCst)
+    }
+
     pub async fn tick_scheduler(self: &Arc<Self>) -> Vec<SchedulerTrigger> {
+        if self.is_draining() {
+            return Vec::new();
+        }
         let triggers = {
             let mut sched = self.scheduler.lock().await;
             let fired = sched.tick();
@@ -775,6 +856,7 @@ impl DaemonState {
     /// Route a completed background `bash` task to its owning session reactively (`PR-03`).
     pub async fn handle_task_exited(self: &Arc<Self>, task: TaskInfo) {
         self.record_task(task.clone());
+        self.drain_notify.notify_waiters();
         if self.is_session_killed(&task.session_id) {
             self.events.publish(
                 EventScope::Session(task.session_id.clone()),
@@ -995,6 +1077,7 @@ impl DaemonState {
         let outcome = match req.method.as_str() {
             "daemon.ping" => self.rpc_daemon_ping(req.params).await,
             "daemon.info" => self.rpc_daemon_info(req.params).await,
+            "daemon.drain" => self.rpc_daemon_drain(req.params).await,
             "session.create" => self.rpc_session_create(req.params).await,
             "session.list" => self.rpc_session_list(req.params).await,
             "session.open" => self.rpc_session_open(req.params).await,
@@ -1050,8 +1133,14 @@ impl DaemonState {
         }
     }
 
-    /// Gracefully shut down all daemon-owned MCP pools.
+    /// Gracefully flush pending drain state (if draining) and shut down all daemon-owned MCP pools.
     pub async fn shutdown(&self) {
+        if self.is_draining() {
+            let entries = self.collect_drain_revive_entries().await;
+            if let Err(err) = self.write_drain_revive_manifest(&entries) {
+                warn!("failed to flush final drain revive manifest during shutdown: {err}");
+            }
+        }
         if let Some(pool) = &self.global_mcp_pool {
             pool.shutdown().await;
         }
@@ -1081,7 +1170,13 @@ impl DaemonState {
         let _: EmptyParams = parse_optional_params(params)?;
         let sessions_count = self.sessions.lock().await.len();
         let swarms_count = self.swarms.lock().await.len();
-        let tasks_count = self.list_all_tasks(None).await.len();
+        let all_tasks = self.list_all_tasks(None).await;
+        let tasks_count = all_tasks.len();
+        let running_tasks = all_tasks
+            .iter()
+            .filter(|t| t.state == TaskState::Running)
+            .count();
+        let active_turns = self.active_turns_count().await;
         let schedules_count = self.scheduler.lock().await.list(None).len();
         Ok(json!({
             "pid": std::process::id(),
@@ -1095,6 +1190,106 @@ impl DaemonState {
             "default_model": self.config.default_model,
             "model_configured": self.model_auth_error.is_none(),
             "model_auth_error": self.model_auth_error,
+            "draining": self.is_draining(),
+            "active_turns": active_turns,
+            "running_tasks": running_tasks,
+        }))
+    }
+
+    async fn rpc_daemon_drain(self: &Arc<Self>, params: Value) -> Result<Value, RpcError> {
+        let params: DaemonDrainParams = parse_optional_params(params)?;
+        if params.cancel_drain == Some(true) {
+            self.draining.store(false, Ordering::SeqCst);
+            let revive_path = self.drain_revive_path();
+            if let Err(err) = std::fs::remove_file(&revive_path)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                warn!(
+                    "failed to remove '{}' during cancel_drain: {err}",
+                    revive_path.display()
+                );
+            }
+            self.resume_paused_sessions().await;
+            self.drain_notify.notify_waiters();
+            let active_turns = self.active_turns_count().await;
+            let running_tasks = self.running_tasks_count().await;
+            return Ok(json!({
+                "drained": false,
+                "timed_out": false,
+                "cancelled": true,
+                "draining": false,
+                "active_turns": active_turns,
+                "running_tasks": running_tasks,
+                "revive_count": 0,
+            }));
+        }
+
+        self.draining.store(true, Ordering::SeqCst);
+        let timeout_ms = params.timeout_ms.unwrap_or(DEFAULT_DRAIN_TIMEOUT_MS);
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+
+        let mut timed_out = false;
+        let mut cancelled = false;
+        loop {
+            let notified = self.drain_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            if !self.is_draining() {
+                cancelled = true;
+                break;
+            }
+
+            let active_turns = self.active_turns_count().await;
+            let running_tasks = self.running_tasks_count().await;
+            if active_turns == 0 && running_tasks == 0 {
+                break;
+            }
+
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                timed_out = true;
+                break;
+            }
+
+            let poll_sleep = Duration::from_millis(25).min(deadline.saturating_duration_since(now));
+            tokio::select! {
+                _ = &mut notified => {}
+                _ = tokio::time::sleep(poll_sleep) => {}
+            }
+        }
+
+        let active_turns = self.active_turns_count().await;
+        let running_tasks = self.running_tasks_count().await;
+
+        if cancelled || !self.is_draining() {
+            return Ok(json!({
+                "drained": false,
+                "timed_out": false,
+                "cancelled": true,
+                "draining": false,
+                "active_turns": active_turns,
+                "running_tasks": running_tasks,
+                "revive_count": 0,
+            }));
+        }
+
+        let entries = self.collect_drain_revive_entries().await;
+        let revive_count = entries.len();
+        self.write_drain_revive_manifest(&entries).map_err(|err| {
+            RpcError::new(
+                error_codes::IO_ERROR,
+                format!("failed to persist drain revive manifest: {err}"),
+            )
+        })?;
+
+        let drained = !timed_out && active_turns == 0 && running_tasks == 0;
+        Ok(json!({
+            "drained": drained,
+            "timed_out": timed_out,
+            "active_turns": active_turns,
+            "running_tasks": running_tasks,
+            "revive_count": revive_count,
         }))
     }
 
@@ -1592,8 +1787,19 @@ impl DaemonState {
             .kill_task(&params.task_id)
             .await
             .map_err(map_core_err)?;
-        if let Ok(updated) = self.process.task_status(&params.task_id).await {
+        let updated_session = if let Ok(updated) = self.process.task_status(&params.task_id).await {
+            let sid = updated.session_id.clone();
             self.record_task(updated);
+            Some(sid)
+        } else {
+            None
+        };
+        self.drain_notify.notify_waiters();
+        if let Some(sid) = updated_session {
+            let record_opt = self.sessions.lock().await.get(&sid).cloned();
+            if let Some(record) = record_opt {
+                self.maybe_transition_swarm_member_to_waiting(&record).await;
+            }
         }
         Ok(json!({
             "task_id": params.task_id,
@@ -2201,6 +2407,7 @@ impl DaemonState {
                 }
             }
         }
+        self.drain_notify.notify_waiters();
 
         // 4. Execute `SwarmManager::kill_worker` (re-checking `is_dirty` unless `force` and
         //    removing the worktree safely now that no process in this worker is running).
@@ -2221,7 +2428,11 @@ impl DaemonState {
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
                         dispatch.terminating = false;
-                        if !dispatch.running && !dispatch.inbox.is_empty() && !dispatch.killed {
+                        if !dispatch.running
+                            && !dispatch.inbox.is_empty()
+                            && !dispatch.killed
+                            && !self.is_draining()
+                        {
                             dispatch.running = true;
                             true
                         } else {
@@ -2327,72 +2538,15 @@ impl DaemonState {
             (msg, wakes, meta, guards)
         };
 
-        // Deliver reactive wake-ups to every addressed member.
-        for delivery in &wake_ups {
-            if self.is_session_killed(&delivery.session_id) {
-                continue;
-            }
-            {
-                let mut sched = self.scheduler.lock().await;
-                let cancelled = sched.notify_message(&delivery.session_id, &params.from);
-                if !cancelled.is_empty() {
-                    let path = self.config.scheduler_path.to_string_lossy().into_owned();
-                    let _ = sched.save(self.fs.as_ref(), &path).await;
-                }
-            }
-
-            let existing_record = self
-                .sessions
-                .lock()
-                .await
-                .get(&delivery.session_id)
-                .cloned();
-            let record = match existing_record {
-                Some(r) => r,
-                None => {
-                    if let Some((ws_path, sess_path)) = member_meta.get(&delivery.member) {
-                        self.load_swarm_member_session(
-                            &params.swarm_id,
-                            &delivery.member,
-                            ws_path,
-                            sess_path,
-                        )
-                        .await
-                        .map_err(map_core_err)?
-                    } else {
-                        continue;
-                    }
-                }
-            };
-
-            let mut body_lines = Vec::with_capacity(delivery.unread_messages.len());
-            for unread in &delivery.unread_messages {
-                body_lines.push(format!(
-                    "[#{} from @{}] {}",
-                    unread.seq, unread.from, unread.body
-                ));
-            }
-            let mut metadata = BTreeMap::new();
-            metadata.insert("swarm_id".to_owned(), params.swarm_id.as_str().to_owned());
-            metadata.insert("from".to_owned(), params.from.clone());
-            metadata.insert("board_seq".to_owned(), message.seq.to_string());
-
-            let notice = QueuedSystemNotice {
-                kind: SystemNoticeKind::SwarmMention,
-                source: format!("swarm:{}/{}", params.swarm_id, params.from),
-                body: body_lines.join("\n"),
-                metadata,
-            };
-
-            self.enqueue_session_work(
-                record,
-                PendingSessionWork::Notice {
-                    notice,
-                    done_tx: None,
-                },
-                delivery.delivery_mode == WakeUpMode::QueueSteer,
-            );
-        }
+        self.deliver_board_wakeups(
+            &params.swarm_id,
+            &params.from,
+            message.seq,
+            &wake_ups,
+            &member_meta,
+        )
+        .await
+        .map_err(map_core_err)?;
         drop(wakeup_guards);
 
         self.flush_swarm_events(&params.swarm_id).await;
@@ -3202,6 +3356,507 @@ impl DaemonState {
         Ok(by_id.into_values().collect())
     }
 
+    async fn deliver_board_wakeups(
+        self: &Arc<Self>,
+        swarm_id: &SwarmId,
+        from: &str,
+        message_seq: u64,
+        wake_ups: &[WakeUpDelivery],
+        member_meta: &BTreeMap<String, (String, String)>,
+    ) -> CoreResult<()> {
+        for delivery in wake_ups {
+            if self.is_session_killed(&delivery.session_id) {
+                continue;
+            }
+            {
+                let mut sched = self.scheduler.lock().await;
+                let cancelled = sched.notify_message(&delivery.session_id, from);
+                if !cancelled.is_empty() {
+                    let path = self.config.scheduler_path.to_string_lossy().into_owned();
+                    let _ = sched.save(self.fs.as_ref(), &path).await;
+                }
+            }
+
+            let existing_record = self
+                .sessions
+                .lock()
+                .await
+                .get(&delivery.session_id)
+                .cloned();
+            let record = match existing_record {
+                Some(r) => r,
+                None => {
+                    if let Some((ws_path, sess_path)) = member_meta.get(&delivery.member) {
+                        self.load_swarm_member_session(
+                            swarm_id,
+                            &delivery.member,
+                            ws_path,
+                            sess_path,
+                        )
+                        .await?
+                    } else {
+                        continue;
+                    }
+                }
+            };
+
+            self.enqueue_session_work(
+                record,
+                PendingSessionWork::SwarmMention {
+                    swarm_id: swarm_id.clone(),
+                    from: from.to_owned(),
+                    board_seq: message_seq,
+                    unread_messages: delivery.unread_messages.clone(),
+                },
+                delivery.delivery_mode == WakeUpMode::QueueSteer,
+            );
+        }
+        Ok(())
+    }
+
+    async fn active_turns_count(&self) -> usize {
+        let records: Vec<Arc<SessionRecord>> =
+            self.sessions.lock().await.values().cloned().collect();
+        records
+            .iter()
+            .filter(|rec| {
+                rec.dispatch
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .in_turn
+            })
+            .count()
+    }
+
+    async fn running_tasks_count(&self) -> usize {
+        if let Some(os_runner) = &self.os_process {
+            return os_runner
+                .list_tasks(None)
+                .into_iter()
+                .filter(|t| t.state == TaskState::Running)
+                .count();
+        }
+        self.list_all_tasks(None)
+            .await
+            .into_iter()
+            .filter(|t| t.state == TaskState::Running)
+            .count()
+    }
+
+    fn has_running_tasks_for_session(&self, session_id: &SessionId) -> bool {
+        if let Some(os_runner) = &self.os_process {
+            return os_runner
+                .list_tasks(Some(session_id))
+                .iter()
+                .any(|t| t.state == TaskState::Running);
+        }
+        let guard = self
+            .tasks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .values()
+            .any(|t| &t.session_id == session_id && t.state == TaskState::Running)
+    }
+
+    fn drain_revive_path(&self) -> PathBuf {
+        self.config.home_dir.join(DRAIN_REVIVE_FILENAME)
+    }
+
+    async fn collect_drain_revive_entries(&self) -> Vec<DrainReviveEntry> {
+        let records: Vec<Arc<SessionRecord>> =
+            self.sessions.lock().await.values().cloned().collect();
+        let mut entries = Vec::new();
+        for record in records {
+            if self.is_session_killed(&record.session_id) {
+                continue;
+            }
+            let (queued_prompts, pending_work) = {
+                let dispatch = record
+                    .dispatch
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if dispatch.killed {
+                    continue;
+                }
+                let mut prompts = Vec::new();
+                let mut work_items = Vec::new();
+                for item in &dispatch.inbox {
+                    match item {
+                        PendingSessionWork::Prompt { text, mode, .. } => {
+                            prompts.push(text.clone());
+                            work_items.push(DrainReviveWork::Prompt {
+                                text: text.clone(),
+                                mode: *mode,
+                            });
+                        }
+                        PendingSessionWork::Notice { notice, .. } => {
+                            prompts.push(notice.body.clone());
+                            work_items.push(DrainReviveWork::Notice {
+                                notice_kind: notice.kind,
+                                source: notice.source.clone(),
+                                body: notice.body.clone(),
+                                metadata: notice.metadata.clone(),
+                            });
+                        }
+                        PendingSessionWork::SwarmMention {
+                            swarm_id,
+                            from,
+                            board_seq,
+                            unread_messages,
+                        } => {
+                            let notice = build_swarm_mention_notice(
+                                swarm_id,
+                                from,
+                                *board_seq,
+                                unread_messages,
+                                1,
+                            );
+                            prompts.push(notice.body);
+                            work_items.push(DrainReviveWork::SwarmMention {
+                                swarm_id: swarm_id.clone(),
+                                from: from.clone(),
+                                board_seq: *board_seq,
+                                unread_messages: unread_messages.clone(),
+                            });
+                        }
+                        PendingSessionWork::TaskCompleted(task) => {
+                            prompts.push(format!("task:{}", task.id));
+                            work_items.push(DrainReviveWork::TaskCompleted { task: task.clone() });
+                        }
+                        PendingSessionWork::TaskCompletedBatch(tasks) => {
+                            for task in tasks {
+                                prompts.push(format!("task:{}", task.id));
+                                work_items
+                                    .push(DrainReviveWork::TaskCompleted { task: task.clone() });
+                            }
+                        }
+                        PendingSessionWork::RunExistingHead => {
+                            work_items.push(DrainReviveWork::RunExistingHead);
+                        }
+                        PendingSessionWork::ConsumeCancel => {}
+                    }
+                }
+                let ctrl = record.control();
+                if work_items.is_empty()
+                    && (ctrl.has_pending_steer() || ctrl.has_pending_follow_up())
+                {
+                    work_items.push(DrainReviveWork::RunExistingHead);
+                }
+                (prompts, work_items)
+            };
+
+            if !pending_work.is_empty() {
+                entries.push(DrainReviveEntry {
+                    session_id: record.session_id.clone(),
+                    swarm_id: record.swarm_id.clone(),
+                    member: record.agent_name.clone(),
+                    queued_prompts,
+                    pending_work,
+                });
+            }
+        }
+        entries
+    }
+
+    fn write_drain_revive_manifest(&self, entries: &[DrainReviveEntry]) -> std::io::Result<()> {
+        std::fs::create_dir_all(&self.config.home_dir)?;
+        let manifest = DrainReviveManifest {
+            version: DRAIN_REVIVE_SCHEMA_VERSION,
+            created_at_ms: self.clock.now_ms(),
+            entries: entries.to_vec(),
+        };
+        let payload = serde_json::to_vec_pretty(&manifest)
+            .map_err(|err| std::io::Error::other(format!("serialize drain manifest: {err}")))?;
+
+        let final_path = self.drain_revive_path();
+        let seq = self.revive_temp_seq.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(".{DRAIN_REVIVE_FILENAME}.tmp.{}.{seq}", std::process::id());
+        let tmp_path = self.config.home_dir.join(tmp_name);
+
+        let write_result = (|| -> std::io::Result<()> {
+            #[cfg(unix)]
+            let mut file = {
+                use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+                let f = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&tmp_path)?;
+                std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))?;
+                f
+            };
+            #[cfg(not(unix))]
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)?;
+
+            file.write_all(&payload)?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&tmp_path, &final_path)?;
+            Ok(())
+        })();
+
+        if write_result.is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+        write_result
+    }
+
+    async fn revive_from_drain_manifest(self: &Arc<Self>) {
+        let revive_path = self.drain_revive_path();
+        let raw = match std::fs::read_to_string(&revive_path) {
+            Ok(content) => content,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+            Err(err) => {
+                warn!(
+                    "failed to read drain revive manifest '{}': {err}",
+                    revive_path.display()
+                );
+                self.quarantine_corrupt_revive_manifest(&revive_path);
+                return;
+            }
+        };
+
+        let manifest = match serde_json::from_str::<DrainReviveManifest>(&raw) {
+            Ok(parsed) if parsed.version == DRAIN_REVIVE_SCHEMA_VERSION => parsed,
+            Ok(parsed) => {
+                warn!(
+                    "ignoring drain revive manifest '{}' with unsupported version {}",
+                    revive_path.display(),
+                    parsed.version
+                );
+                self.quarantine_corrupt_revive_manifest(&revive_path);
+                return;
+            }
+            Err(err) => {
+                warn!(
+                    "ignoring corrupt drain revive manifest '{}': {err}",
+                    revive_path.display()
+                );
+                self.quarantine_corrupt_revive_manifest(&revive_path);
+                return;
+            }
+        };
+
+        // Fail-closed validation of all slugs before queueing anything.
+        for entry in &manifest.entries {
+            if validate_id_slug("session_id", entry.session_id.as_str()).is_err() {
+                warn!(
+                    "ignoring corrupt drain revive manifest '{}' with invalid session_id '{}'",
+                    revive_path.display(),
+                    entry.session_id
+                );
+                self.quarantine_corrupt_revive_manifest(&revive_path);
+                return;
+            }
+            if let Some(ref swid) = entry.swarm_id
+                && validate_id_slug("swarm_id", swid.as_str()).is_err()
+            {
+                warn!(
+                    "ignoring corrupt drain revive manifest '{}' with invalid swarm_id '{}'",
+                    revive_path.display(),
+                    swid
+                );
+                self.quarantine_corrupt_revive_manifest(&revive_path);
+                return;
+            }
+        }
+
+        for entry in manifest.entries {
+            if self.is_session_killed(&entry.session_id) {
+                continue;
+            }
+
+            let mut wakeup_guard = None;
+            let record_res = if let (Some(swarm_id), Some(member_name)) =
+                (&entry.swarm_id, &entry.member)
+            {
+                let swarm_opt = self.swarms.lock().await.get(swarm_id).cloned();
+                let Some(swarm_arc) = swarm_opt else {
+                    warn!(
+                        "skipping drain revive for session '{}': swarm '{}' not found",
+                        entry.session_id, swarm_id
+                    );
+                    continue;
+                };
+                let member_info = {
+                    let mut swarm = swarm_arc.lock().await;
+                    let Some(m) = swarm.member(member_name) else {
+                        warn!(
+                            "skipping drain revive for session '{}': member '{}' not found in swarm '{}'",
+                            entry.session_id, member_name, swarm_id
+                        );
+                        continue;
+                    };
+                    if m.state == MemberState::Killed || m.session_id != entry.session_id {
+                        continue;
+                    }
+                    let workspace_path = m.workspace_path.clone();
+                    wakeup_guard = Some(self.begin_session_wakeup(&entry.session_id));
+                    let _ = swarm
+                        .set_member_state(member_name, MemberState::Working)
+                        .await;
+                    (workspace_path, swarm.member_session_path(member_name))
+                };
+                self.load_swarm_member_session(
+                    swarm_id,
+                    member_name,
+                    &member_info.0,
+                    &member_info.1,
+                )
+                .await
+            } else {
+                self.ensure_session_loaded(&entry.session_id).await
+            };
+
+            let record = match record_res {
+                Ok(rec) => rec,
+                Err(err) => {
+                    warn!(
+                        "skipping drain revive for session '{}': failed to load session: {err}",
+                        entry.session_id
+                    );
+                    drop(wakeup_guard);
+                    continue;
+                }
+            };
+
+            if !entry.pending_work.is_empty() {
+                for item in entry.pending_work {
+                    let (work, urgent) = match item {
+                        DrainReviveWork::Prompt { text, mode } => (
+                            PendingSessionWork::Prompt {
+                                text,
+                                mode,
+                                done_tx: None,
+                            },
+                            mode == PromptMode::Steer,
+                        ),
+                        DrainReviveWork::Notice {
+                            notice_kind,
+                            source,
+                            body,
+                            metadata,
+                        } => (
+                            PendingSessionWork::Notice {
+                                notice: QueuedSystemNotice {
+                                    kind: notice_kind,
+                                    source,
+                                    body,
+                                    metadata,
+                                },
+                                done_tx: None,
+                            },
+                            false,
+                        ),
+                        DrainReviveWork::SwarmMention {
+                            swarm_id,
+                            from,
+                            board_seq,
+                            unread_messages,
+                        } => (
+                            PendingSessionWork::SwarmMention {
+                                swarm_id,
+                                from,
+                                board_seq,
+                                unread_messages,
+                            },
+                            false,
+                        ),
+                        DrainReviveWork::TaskCompleted { task } => {
+                            (PendingSessionWork::TaskCompleted(task), false)
+                        }
+                        DrainReviveWork::RunExistingHead => {
+                            (PendingSessionWork::RunExistingHead, false)
+                        }
+                    };
+                    self.enqueue_session_work(Arc::clone(&record), work, urgent);
+                }
+            } else if !entry.queued_prompts.is_empty() {
+                for text in entry.queued_prompts {
+                    self.enqueue_session_work(
+                        Arc::clone(&record),
+                        PendingSessionWork::Prompt {
+                            text,
+                            mode: PromptMode::FollowUp,
+                            done_tx: None,
+                        },
+                        false,
+                    );
+                }
+            } else {
+                self.enqueue_session_work(
+                    Arc::clone(&record),
+                    PendingSessionWork::RunExistingHead,
+                    false,
+                );
+            }
+
+            drop(wakeup_guard);
+        }
+
+        // Consume manifest cleanly after queueing all entries so it cannot replay twice.
+        if let Err(err) = std::fs::remove_file(&revive_path)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            warn!(
+                "failed to remove consumed drain revive manifest '{}': {err}",
+                revive_path.display()
+            );
+        }
+    }
+
+    fn quarantine_corrupt_revive_manifest(&self, path: &Path) {
+        let corrupt_path = self
+            .config
+            .home_dir
+            .join(format!("{DRAIN_REVIVE_FILENAME}.corrupt"));
+        if std::fs::rename(path, &corrupt_path).is_err() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    async fn resume_paused_sessions(self: &Arc<Self>) {
+        let records: Vec<Arc<SessionRecord>> =
+            self.sessions.lock().await.values().cloned().collect();
+        for record in records {
+            if self.is_session_killed(&record.session_id) {
+                continue;
+            }
+            let should_spawn = {
+                let mut dispatch = record
+                    .dispatch
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let ctrl = record.control();
+                let has_work = !dispatch.inbox.is_empty()
+                    || ctrl.has_pending_steer()
+                    || ctrl.has_pending_follow_up()
+                    || ctrl.is_cancel_requested();
+                if !dispatch.running
+                    && !dispatch.killed
+                    && !dispatch.terminating
+                    && has_work
+                    && !self.is_draining()
+                {
+                    dispatch.running = true;
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_spawn {
+                let state = Arc::clone(self);
+                tokio::spawn(async move {
+                    state.run_session_driver(record).await;
+                });
+            }
+        }
+    }
+
     /// Enqueue work onto a session's deterministic runner. Returns `true` if a turn was already
     /// actively running (urgent steers interrupt mid-turn via `AgentControlHandle`; follow-ups
     /// and non-urgent work queue in `dispatch.inbox` with honest `done_tx` completion semantics).
@@ -3211,6 +3866,7 @@ impl DaemonState {
         work: PendingSessionWork,
         urgent: bool,
     ) -> bool {
+        let draining = self.is_draining();
         let should_spawn = {
             let mut dispatch = record
                 .dispatch
@@ -3234,7 +3890,7 @@ impl DaemonState {
                         mode: PromptMode::Steer,
                         done_tx,
                     } => {
-                        if dispatch.in_turn {
+                        if !draining && dispatch.in_turn {
                             record.control().enqueue_steer(text);
                             if let Some(tx) = done_tx {
                                 dispatch.control_waiters.push(tx);
@@ -3262,7 +3918,7 @@ impl DaemonState {
                         });
                     }
                     PendingSessionWork::Notice { notice, done_tx } => {
-                        if urgent && dispatch.in_turn {
+                        if !draining && urgent && dispatch.in_turn {
                             record.control().enqueue_system_notice(notice, true);
                             if let Some(tx) = done_tx {
                                 dispatch.control_waiters.push(tx);
@@ -3277,23 +3933,66 @@ impl DaemonState {
                                 .push_back(PendingSessionWork::Notice { notice, done_tx });
                         }
                     }
+                    PendingSessionWork::SwarmMention {
+                        swarm_id,
+                        from,
+                        board_seq,
+                        unread_messages,
+                    } => {
+                        if !draining && urgent && dispatch.in_turn {
+                            let notice = build_swarm_mention_notice(
+                                &swarm_id,
+                                &from,
+                                board_seq,
+                                &unread_messages,
+                                1,
+                            );
+                            record.control().enqueue_system_notice(notice, true);
+                        } else if urgent {
+                            dispatch.inbox.push_front(PendingSessionWork::SwarmMention {
+                                swarm_id,
+                                from,
+                                board_seq,
+                                unread_messages,
+                            });
+                        } else {
+                            dispatch.inbox.push_back(PendingSessionWork::SwarmMention {
+                                swarm_id,
+                                from,
+                                board_seq,
+                                unread_messages,
+                            });
+                        }
+                    }
                     PendingSessionWork::TaskCompleted(task) => {
                         dispatch
                             .inbox
                             .push_back(PendingSessionWork::TaskCompleted(task));
                     }
+                    PendingSessionWork::TaskCompletedBatch(tasks) => {
+                        dispatch
+                            .inbox
+                            .push_back(PendingSessionWork::TaskCompletedBatch(tasks));
+                    }
                     PendingSessionWork::RunExistingHead | PendingSessionWork::ConsumeCancel => {}
                 }
                 return true;
-            } else if dispatch.terminating {
-                // Hold work in inbox while `rpc_swarm_kill` is stopping the worker: if kill is
-                // refused on `DirtyWorkspace`, `rpc_swarm_kill` resumes the driver; if kill
-                // succeeds, `rpc_swarm_kill` drains and fails pending items cleanly.
-                dispatch.inbox.push_back(work);
+            } else if dispatch.terminating || draining {
+                // Hold work cleanly in `dispatch.inbox` without starting new LLM turns while
+                // `rpc_swarm_kill` is stopping the worker OR while daemon drain mode is active.
+                if urgent {
+                    dispatch.inbox.push_front(work);
+                } else {
+                    dispatch.inbox.push_back(work);
+                }
                 return false;
             } else {
                 dispatch.running = true;
-                dispatch.inbox.push_back(work);
+                if urgent {
+                    dispatch.inbox.push_front(work);
+                } else {
+                    dispatch.inbox.push_back(work);
+                }
                 true
             }
         };
@@ -3314,12 +4013,12 @@ impl DaemonState {
                     .dispatch
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if dispatch.terminating || dispatch.killed {
+                if dispatch.terminating || dispatch.killed || self.is_draining() {
                     dispatch.running = false;
                     break;
                 }
                 match dispatch.inbox.pop_front() {
-                    Some(item) => item,
+                    Some(item) => coalesce_next_work(item, &mut dispatch.inbox),
                     None => {
                         let ctrl = record.control();
                         if ctrl.has_pending_steer() || ctrl.has_pending_follow_up() {
@@ -3352,6 +4051,11 @@ impl DaemonState {
                     );
                     break;
                 }
+                if self.is_draining() {
+                    dispatch.inbox.push_front(next_work);
+                    dispatch.running = false;
+                    break;
+                }
                 dispatch.in_turn = true;
             }
 
@@ -3376,8 +4080,56 @@ impl DaemonState {
                     };
                     (res, done_tx)
                 }
+                PendingSessionWork::SwarmMention {
+                    swarm_id,
+                    from,
+                    board_seq,
+                    unread_messages,
+                } => {
+                    let notice = build_swarm_mention_notice(
+                        &swarm_id,
+                        &from,
+                        board_seq,
+                        &unread_messages,
+                        unread_messages.len().max(1),
+                    );
+                    let res = match agent
+                        .deliver_system_notice(
+                            notice.kind,
+                            notice.source,
+                            notice.body,
+                            notice.metadata,
+                        )
+                        .await
+                    {
+                        Ok(_) => agent.run_pending().await,
+                        Err(err) => Err(err),
+                    };
+                    (res, None)
+                }
                 PendingSessionWork::TaskCompleted(task) => {
                     let res = match agent.deliver_task_completed(&task).await {
+                        Ok(_) => agent.run_pending().await,
+                        Err(err) => Err(err),
+                    };
+                    (res, None)
+                }
+                PendingSessionWork::TaskCompletedBatch(tasks) => {
+                    for task in &tasks {
+                        let _ = record
+                            .event_tx
+                            .unbounded_send(DaemonEvent::TaskExited { task: task.clone() });
+                    }
+                    let notice = build_task_completed_batch_notice(&tasks);
+                    let res = match agent
+                        .deliver_system_notice(
+                            notice.kind,
+                            notice.source,
+                            notice.body,
+                            notice.metadata,
+                        )
+                        .await
+                    {
                         Ok(_) => agent.run_pending().await,
                         Err(err) => Err(err),
                     };
@@ -3461,14 +4213,18 @@ impl DaemonState {
                 dispatch.pending_cancel_reason = None;
                 break;
             }
+            self.drain_notify.notify_waiters();
 
             // Flush session event forwarder BEFORE resolving waiters or releasing `agent` so
             // `EventHub` and `record.snapshot` reflect the finished turn immediately and cannot
             // race with another `record.agent` holder (such as `rpc_session_compact`).
             self.flush_session_events(&record).await;
 
+            let mut turn_err_msg: Option<String> = None;
             if let Err(ref err) = result {
                 warn!("session '{}' turn error: {err}", record.session_id);
+                let msg = err.to_string();
+                turn_err_msg = Some(msg.clone());
                 let was_idle = {
                     let mut snap = record
                         .snapshot
@@ -3483,7 +4239,7 @@ impl DaemonState {
                     scope.clone(),
                     DaemonEvent::TurnError {
                         session_id: record.session_id.clone(),
-                        message: err.to_string(),
+                        message: msg,
                     },
                 );
                 if !was_idle {
@@ -3498,6 +4254,32 @@ impl DaemonState {
             }
 
             drop(agent);
+
+            // P0.4: Surface unrecoverable non-coordinator worker turn errors to `@coordinator`
+            // on the swarm's durable board so crashed workers never silently hang in `waiting`.
+            if let Some(err_text) = turn_err_msg
+                && let (Some(swarm_id), Some(member_name)) = (&record.swarm_id, &record.agent_name)
+                && member_name != epsilon_core::COORDINATOR_NAME
+            {
+                let should_alert = {
+                    let dispatch = record
+                        .dispatch
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    !dispatch.killed
+                        && !dispatch.terminating
+                        && !self.is_session_killed(&record.session_id)
+                };
+                if should_alert {
+                    self.post_worker_turn_error_alert(
+                        swarm_id,
+                        member_name,
+                        &record.session_id,
+                        &err_text,
+                    )
+                    .await;
+                }
+            }
 
             let control_waiters = {
                 let mut dispatch = record
@@ -3519,7 +4301,78 @@ impl DaemonState {
         }
 
         // Driver exited (`dispatch.running == false`). Transition non-killed swarm member from
-        // `Working` -> `Waiting` ONLY if no new work or concurrent board/stall wake-up arrived.
+        // `Working` -> `Waiting` ONLY if no new work, running background tasks, or concurrent
+        // board/stall wake-up arrived (P0.3).
+        self.maybe_transition_swarm_member_to_waiting(&record).await;
+    }
+
+    async fn post_worker_turn_error_alert(
+        self: &Arc<Self>,
+        swarm_id: &SwarmId,
+        member_name: &str,
+        session_id: &SessionId,
+        err_text: &str,
+    ) {
+        let Some(swarm_arc) = self.swarms.lock().await.get(swarm_id).cloned() else {
+            return;
+        };
+
+        let sanitized = sanitize_fault_alert_text(err_text, 400);
+        let body = format!(
+            "[daemon fault alert] @coordinator worker '{member_name}' (session '{session_id}') hit an unrecoverable turn error: {sanitized}"
+        );
+        let explicit_to = vec![epsilon_core::COORDINATOR_NAME.to_owned()];
+
+        let post_outcome = {
+            let mut swarm = swarm_arc.lock().await;
+            let res = swarm
+                .post_board(member_name, body, &explicit_to, false)
+                .await;
+            match res {
+                Ok((msg, wakes)) => {
+                    let mut meta = BTreeMap::new();
+                    let mut guards = Vec::with_capacity(wakes.len());
+                    for w in &wakes {
+                        guards.push(self.begin_session_wakeup(&w.session_id));
+                        if let Some(m) = swarm.member(&w.member) {
+                            meta.insert(
+                                w.member.clone(),
+                                (
+                                    m.workspace_path.clone(),
+                                    swarm.member_session_path(&w.member),
+                                ),
+                            );
+                        }
+                    }
+                    Ok((msg, wakes, meta, guards))
+                }
+                Err(err) => Err(err),
+            }
+        };
+
+        match post_outcome {
+            Ok((msg, wakes, meta, guards)) => {
+                if let Err(err) = self
+                    .deliver_board_wakeups(swarm_id, member_name, msg.seq, &wakes, &meta)
+                    .await
+                {
+                    warn!(
+                        "failed to wake coordinator for worker '{member_name}' turn error in swarm '{swarm_id}': {err}"
+                    );
+                }
+                drop(guards);
+                self.flush_swarm_events(swarm_id).await;
+                self.sync_swarm_stall_status(swarm_id).await;
+            }
+            Err(err) => {
+                warn!(
+                    "failed to post worker fault alert for '{member_name}' in swarm '{swarm_id}': {err}"
+                );
+            }
+        }
+    }
+
+    async fn maybe_transition_swarm_member_to_waiting(&self, record: &SessionRecord) {
         if let (Some(swarm_id), Some(member_name)) = (&record.swarm_id, &record.agent_name) {
             let swarm_opt = self.swarms.lock().await.get(swarm_id).cloned();
             if let Some(swarm_arc) = swarm_opt {
@@ -3538,6 +4391,7 @@ impl DaemonState {
                             && !ctrl.has_pending_steer()
                             && !ctrl.has_pending_follow_up()
                             && !self.is_session_waking(&record.session_id)
+                            && !self.has_running_tasks_for_session(&record.session_id)
                     };
                     if still_idle
                         && let Some(m) = swarm.member(member_name)
@@ -3709,6 +4563,186 @@ fn validate_id_slug(kind: &str, raw: &str) -> Result<(), RpcError> {
         ));
     }
     Ok(())
+}
+
+/// Coalesce consecutive queued `TaskCompleted` or `SwarmMention` follow-up items for the same
+/// session into a single turn (`#57` P0.1 / P1.3).
+fn coalesce_next_work(
+    first: PendingSessionWork,
+    inbox: &mut VecDeque<PendingSessionWork>,
+) -> PendingSessionWork {
+    match first {
+        PendingSessionWork::TaskCompleted(first_task) => {
+            let mut batch = vec![first_task];
+            while matches!(
+                inbox.front(),
+                Some(
+                    PendingSessionWork::TaskCompleted(_)
+                        | PendingSessionWork::TaskCompletedBatch(_)
+                )
+            ) {
+                match inbox.pop_front() {
+                    Some(PendingSessionWork::TaskCompleted(task)) => batch.push(task),
+                    Some(PendingSessionWork::TaskCompletedBatch(tasks)) => batch.extend(tasks),
+                    _ => break,
+                }
+            }
+            if batch.len() == 1 {
+                PendingSessionWork::TaskCompleted(batch.pop().expect("single task"))
+            } else {
+                PendingSessionWork::TaskCompletedBatch(batch)
+            }
+        }
+        PendingSessionWork::TaskCompletedBatch(mut batch) => {
+            while matches!(
+                inbox.front(),
+                Some(
+                    PendingSessionWork::TaskCompleted(_)
+                        | PendingSessionWork::TaskCompletedBatch(_)
+                )
+            ) {
+                match inbox.pop_front() {
+                    Some(PendingSessionWork::TaskCompleted(task)) => batch.push(task),
+                    Some(PendingSessionWork::TaskCompletedBatch(tasks)) => batch.extend(tasks),
+                    _ => break,
+                }
+            }
+            if batch.len() == 1 {
+                PendingSessionWork::TaskCompleted(batch.pop().expect("single task"))
+            } else {
+                PendingSessionWork::TaskCompletedBatch(batch)
+            }
+        }
+        PendingSessionWork::SwarmMention {
+            swarm_id,
+            mut from,
+            mut board_seq,
+            unread_messages,
+        } => {
+            let mut by_seq: BTreeMap<u64, BoardMessage> = BTreeMap::new();
+            for msg in unread_messages {
+                by_seq.insert(msg.seq, msg);
+            }
+            let mut senders: Vec<String> = vec![from.clone()];
+            while let Some(PendingSessionWork::SwarmMention {
+                swarm_id: next_swarm,
+                ..
+            }) = inbox.front()
+            {
+                if next_swarm != &swarm_id {
+                    break;
+                }
+                if let Some(PendingSessionWork::SwarmMention {
+                    from: next_from,
+                    board_seq: next_seq,
+                    unread_messages: next_unread,
+                    ..
+                }) = inbox.pop_front()
+                {
+                    if next_seq >= board_seq {
+                        board_seq = next_seq;
+                    }
+                    if !senders.contains(&next_from) {
+                        senders.push(next_from);
+                    }
+                    for msg in next_unread {
+                        by_seq.insert(msg.seq, msg);
+                    }
+                }
+            }
+            if senders.len() > 1 {
+                from = senders.join(",");
+            }
+            let merged_unread: Vec<BoardMessage> = by_seq.into_values().collect();
+            if let Some(last) = merged_unread.last()
+                && last.seq > board_seq
+            {
+                board_seq = last.seq;
+            }
+            PendingSessionWork::SwarmMention {
+                swarm_id,
+                from,
+                board_seq,
+                unread_messages: merged_unread,
+            }
+        }
+        other => other,
+    }
+}
+
+fn build_swarm_mention_notice(
+    swarm_id: &SwarmId,
+    from: &str,
+    board_seq: u64,
+    unread_messages: &[BoardMessage],
+    coalesced_count: usize,
+) -> QueuedSystemNotice {
+    let mut by_seq: BTreeMap<u64, &BoardMessage> = BTreeMap::new();
+    for unread in unread_messages {
+        by_seq.insert(unread.seq, unread);
+    }
+    let mut body_lines = Vec::with_capacity(by_seq.len());
+    for unread in by_seq.values() {
+        body_lines.push(format!(
+            "[#{} from @{}] {}",
+            unread.seq, unread.from, unread.body
+        ));
+    }
+    let mut metadata = BTreeMap::new();
+    metadata.insert("swarm_id".to_owned(), swarm_id.as_str().to_owned());
+    metadata.insert("from".to_owned(), from.to_owned());
+    metadata.insert("board_seq".to_owned(), board_seq.to_string());
+    if coalesced_count > 1 {
+        metadata.insert("coalesced_count".to_owned(), coalesced_count.to_string());
+    }
+    QueuedSystemNotice {
+        kind: SystemNoticeKind::SwarmMention,
+        source: format!("swarm:{swarm_id}/{from}"),
+        body: body_lines.join("\n"),
+        metadata,
+    }
+}
+
+fn build_task_completed_batch_notice(tasks: &[TaskInfo]) -> QueuedSystemNotice {
+    let mut lines = Vec::with_capacity(tasks.len() + 1);
+    lines.push(format!("{} background tasks finished:", tasks.len()));
+    let mut ids = Vec::with_capacity(tasks.len());
+    for task in tasks {
+        ids.push(task.id.as_str().to_owned());
+        lines.push(format!(
+            "- Background task {} (`{}`) finished with state {:?}. Log: {}",
+            task.id,
+            task.command,
+            task.state,
+            task.log_path.as_deref().unwrap_or("none")
+        ));
+    }
+    let mut metadata = BTreeMap::new();
+    metadata.insert("count".to_owned(), tasks.len().to_string());
+    metadata.insert("task_ids".to_owned(), ids.join(","));
+    if let Some(last) = tasks.last() {
+        metadata.insert("task_id".to_owned(), last.id.as_str().to_owned());
+        if let Some(log_path) = &last.log_path {
+            metadata.insert("log_path".to_owned(), log_path.clone());
+        }
+    }
+    QueuedSystemNotice {
+        kind: SystemNoticeKind::TaskCompleted,
+        source: "tasks:batch".to_owned(),
+        body: lines.join("\n"),
+        metadata,
+    }
+}
+
+fn sanitize_fault_alert_text(raw: &str, max_chars: usize) -> String {
+    let normalized = raw.replace('@', "(at)").replace(['\r', '\n'], " ");
+    let trimmed = normalized.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_owned()
+    } else {
+        let truncated: String = trimmed.chars().take(max_chars).collect();
+        format!("{truncated}...")
+    }
 }
 
 fn merge_turn_summaries(base: &mut TurnRunSummary, extra: TurnRunSummary) {
@@ -3888,6 +4922,15 @@ impl ModelInput {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EmptyParams {}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DaemonDrainParams {
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+    #[serde(default)]
+    cancel_drain: Option<bool>,
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

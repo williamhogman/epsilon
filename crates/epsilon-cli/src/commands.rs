@@ -18,7 +18,10 @@ use epsilon_tui::{AppState, ConnectionTarget, SessionSnapshot, TuiTransport, run
 use serde_json::{Value, json};
 use thiserror::Error;
 
-use crate::connect::{ConnectError, DaemonEndpoints, attach_stdio, connect_local_daemon};
+use crate::connect::{
+    ConnectError, DaemonEndpoints, attach_stdio, connect_local_daemon,
+    connect_local_daemon_with_options,
+};
 use crate::patch::{FileEdit, JsonPatchSpec, PatchError, apply_edits, apply_single_edit};
 use crate::ssh::{
     ConnectedClient, ReconnectingTransport, SshError, connect_ssh_client,
@@ -529,7 +532,41 @@ pub struct DaemonArgs {
 #[derive(Debug, Subcommand)]
 pub enum DaemonAction {
     /// Stop the running local per-user daemon gracefully via SIGTERM.
-    Stop,
+    Stop(DaemonStopArgs),
+    /// Gracefully drain, stop, and restart the local daemon with a replacement binary (`[D63]`).
+    Upgrade(DaemonUpgradeArgs),
+}
+
+#[derive(Debug, Args, Default)]
+pub struct DaemonStopArgs {
+    /// Gracefully drain in-flight turns and background tasks before stopping (`[D63]`).
+    #[arg(long)]
+    pub drain: bool,
+    /// Maximum duration to wait for graceful drain (e.g. `30s`, `2m`, `5000ms`).
+    #[arg(long, value_name = "DURATION", default_value = "30s")]
+    pub drain_timeout: String,
+    /// Proceed with stopping even if graceful drain times out.
+    #[arg(long)]
+    pub force: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct DaemonUpgradeArgs {
+    /// Path to the replacement `epsilon` executable (defaults to the current executable).
+    #[arg(long, value_name = "PATH")]
+    pub binary: Option<PathBuf>,
+    /// Maximum duration to wait for graceful drain (e.g. `30s`, `2m`, `5000ms`).
+    #[arg(long, value_name = "DURATION", default_value = "30s")]
+    pub drain_timeout: String,
+    /// Proceed with stopping the running daemon even if graceful drain times out.
+    #[arg(long)]
+    pub force: bool,
+    /// Override default model for the restarted daemon (otherwise preserves running daemon's `default_model`).
+    #[arg(long, value_name = "MODEL")]
+    pub model: Option<String>,
+    /// Emit machine-readable JSON upgrade summary.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -1253,13 +1290,27 @@ async fn connect_rpc(
 // -----------------------------------------------------------------------------
 
 async fn run_daemon_command(endpoints: &DaemonEndpoints, args: DaemonArgs) -> CliResult<()> {
-    if let Some(DaemonAction::Stop) = args.action {
-        if args.model.is_some() {
-            return Err(CliError::Usage(
-                "`--model` cannot be combined with `epsilon daemon stop`".to_owned(),
-            ));
+    match args.action {
+        Some(DaemonAction::Stop(stop_args)) => {
+            if args.model.is_some() {
+                return Err(CliError::Usage(
+                    "`--model` cannot be combined with `epsilon daemon stop`".to_owned(),
+                ));
+            }
+            return run_daemon_stop(endpoints, stop_args).await;
         }
-        return run_daemon_stop(endpoints).await;
+        Some(DaemonAction::Upgrade(mut upgrade_args)) => {
+            if let Some(top_model) = args.model {
+                if upgrade_args.model.is_some() {
+                    return Err(CliError::Usage(
+                        "`--model` was specified both before and after `upgrade`".to_owned(),
+                    ));
+                }
+                upgrade_args.model = Some(top_model);
+            }
+            return run_daemon_upgrade(endpoints, upgrade_args).await;
+        }
+        None => {}
     }
 
     init_daemon_tracing();
@@ -1311,10 +1362,108 @@ fn init_daemon_tracing() {
         .try_init();
 }
 
-async fn run_daemon_stop(endpoints: &DaemonEndpoints) -> CliResult<()> {
+struct DrainOutcome {
+    drained: bool,
+    revive_count: u64,
+}
+
+fn validate_upgrade_binary(path: &Path) -> CliResult<PathBuf> {
+    let meta = match fs::metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Err(CliError::Usage(format!(
+                "upgrade binary '{}' does not exist",
+                path.display()
+            )));
+        }
+        Err(err) => return Err(CliError::Io(err)),
+    };
+    if !meta.is_file() {
+        return Err(CliError::Usage(format!(
+            "upgrade binary '{}' is not a regular file",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if (meta.permissions().mode() & 0o111) == 0 {
+            return Err(CliError::Usage(format!(
+                "upgrade binary '{}' is not executable",
+                path.display()
+            )));
+        }
+    }
+    Ok(fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
+}
+
+fn extract_default_model_name(info: &Value) -> Option<String> {
+    info.get("default_model")
+        .and_then(|v| {
+            v.get("model")
+                .and_then(Value::as_str)
+                .or_else(|| v.as_str())
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+async fn drain_running_daemon(
+    socket_path: &Path,
+    drain_timeout_ms: u64,
+    force: bool,
+) -> CliResult<DrainOutcome> {
+    let client = RpcClient::connect_unix(socket_path).await?;
+    let resp = client
+        .call("daemon.drain", json!({ "timeout_ms": drain_timeout_ms }))
+        .await?;
+    let drained = resp
+        .get("drained")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let timed_out = resp
+        .get("timed_out")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let active_turns = resp
+        .get("active_turns")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let running_tasks = resp
+        .get("running_tasks")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let revive_count = resp
+        .get("revive_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+
+    if timed_out && !force {
+        let _ = client
+            .call("daemon.drain", json!({ "cancel_drain": true }))
+            .await;
+        drop(client);
+        return Err(CliError::Io(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!(
+                "daemon drain timed out after {drain_timeout_ms}ms (active_turns={active_turns}, running_tasks={running_tasks}); drain cancelled (pass --force to stop anyway)"
+            ),
+        )));
+    }
+    drop(client);
+    Ok(DrainOutcome {
+        drained,
+        revive_count,
+    })
+}
+
+async fn run_daemon_stop(endpoints: &DaemonEndpoints, args: DaemonStopArgs) -> CliResult<()> {
+    let drain_timeout_ms = parse_duration_ms(&args.drain_timeout)?;
+
     #[cfg(not(unix))]
     {
-        let _ = endpoints;
+        let _ = (endpoints, drain_timeout_ms, args);
         Err(CliError::Usage(
             "`epsilon daemon stop` is only supported on Unix platforms".to_owned(),
         ))
@@ -1322,14 +1471,10 @@ async fn run_daemon_stop(endpoints: &DaemonEndpoints) -> CliResult<()> {
 
     #[cfg(unix)]
     {
-        use std::io::Read;
-
         let daemon_cfg = endpoints.to_daemon_config();
-        let pid_path = daemon_cfg.lock_path;
+        let pid_path = &daemon_cfg.lock_path;
 
-        // Open `pid_path` ONCE and probe `flock` on that exact fd FIRST so we can never race
-        // between reading a stale PID and checking a recreated lockfile inode.
-        let mut lock_file = match fs::OpenOptions::new().read(true).open(&pid_path) {
+        let lock_file = match fs::OpenOptions::new().read(true).open(pid_path) {
             Ok(file) => file,
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 println!(
@@ -1342,8 +1487,6 @@ async fn run_daemon_stop(endpoints: &DaemonEndpoints) -> CliResult<()> {
         };
 
         if !probe_fd_lock_held(&lock_file)? {
-            // Exclusive lock succeeded -> no live daemon holds this inode; drop to release
-            // immediately and treat the PID file as stale without signaling any process.
             drop(lock_file);
             println!(
                 "epsilon daemon is not running (stale PID file at {})",
@@ -1351,79 +1494,265 @@ async fn run_daemon_stop(endpoints: &DaemonEndpoints) -> CliResult<()> {
             );
             return Ok(());
         }
+        drop(lock_file);
 
-        // Only on `EWOULDBLOCK`, read and validate the PID from that exact same open fd.
-        let mut raw = String::new();
-        lock_file.read_to_string(&mut raw)?;
-        let raw_pid = raw.trim();
-        let pid: u32 = raw_pid.parse().map_err(|_| {
-            CliError::Usage(format!(
-                "invalid PID '{}' in '{}'",
-                raw_pid,
-                pid_path.display()
-            ))
-        })?;
-        if pid <= 1 || pid > i32::MAX as u32 || pid == std::process::id() {
-            return Err(CliError::Usage(format!(
-                "refusing to signal unsafe PID {pid} from '{}'",
-                pid_path.display()
-            )));
+        if args.drain {
+            let _ =
+                drain_running_daemon(&daemon_cfg.socket_path, drain_timeout_ms, args.force).await?;
         }
 
-        // Best-effort cross-check against `daemon.info` over the local socket with a short
-        // timeout so a wedged daemon can still be stopped, while a PID mismatch fails closed.
-        if let Ok(Ok(info_pid)) = tokio::time::timeout(
+        match stop_running_daemon_pid(endpoints, None).await? {
+            Some(pid) => println!("stopped epsilon daemon (pid {pid})"),
+            None => println!("epsilon daemon is not running"),
+        }
+        Ok(())
+    }
+}
+
+async fn run_daemon_upgrade(endpoints: &DaemonEndpoints, args: DaemonUpgradeArgs) -> CliResult<()> {
+    let drain_timeout_ms = parse_duration_ms(&args.drain_timeout)?;
+
+    #[cfg(not(unix))]
+    {
+        let _ = (endpoints, drain_timeout_ms, args);
+        Err(CliError::Usage(
+            "`epsilon daemon upgrade` is only supported on Unix platforms".to_owned(),
+        ))
+    }
+
+    #[cfg(unix)]
+    {
+        // 1. Validate target binary strictly BEFORE touching any running daemon ([D63]).
+        let raw_binary = match args.binary {
+            Some(path) => path,
+            None => std::env::current_exe()?,
+        };
+        let target_binary = validate_upgrade_binary(&raw_binary)?;
+
+        let daemon_cfg = endpoints.to_daemon_config();
+
+        // 2. Query running daemon.info (or detect cleanly that no daemon is currently running).
+        let (old_pid, target_model, drain_outcome) = match query_daemon_info(
+            &daemon_cfg.socket_path,
+        )
+        .await
+        {
+            Ok(info) => {
+                let old_pid = info.get("pid").and_then(Value::as_u64).ok_or_else(|| {
+                    CliError::Usage("running daemon.info response missing numeric 'pid'".to_owned())
+                })?;
+                let preserved_model = extract_default_model_name(&info);
+                let target_model = args.model.clone().or(preserved_model);
+
+                // 3. Drain in-flight turns & tasks before stopping.
+                let outcome =
+                    drain_running_daemon(&daemon_cfg.socket_path, drain_timeout_ms, args.force)
+                        .await?;
+
+                // 4. Stop old daemon cleanly (SIGTERM + wait for exit & flock release).
+                let _ = stop_running_daemon_pid(endpoints, Some(old_pid)).await?;
+
+                (Some(old_pid), target_model, outcome)
+            }
+            Err(err) if is_rpc_not_running(&err) => {
+                // Confirm no live daemon still holds the lockfile before starting a fresh one.
+                if let Ok(lock_file) = fs::OpenOptions::new()
+                    .read(true)
+                    .open(&daemon_cfg.lock_path)
+                    && probe_fd_lock_held(&lock_file)?
+                {
+                    return Err(CliError::Usage(format!(
+                        "daemon lockfile '{}' is held by a live process but socket '{}' is unreachable ({err}); stop it explicitly before upgrading",
+                        daemon_cfg.lock_path.display(),
+                        daemon_cfg.socket_path.display()
+                    )));
+                }
+                (
+                    None,
+                    args.model.clone(),
+                    DrainOutcome {
+                        drained: true,
+                        revive_count: 0,
+                    },
+                )
+            }
+            Err(err) => return Err(CliError::Rpc(err)),
+        };
+
+        // 5. Spawn the replacement detached daemon binary and verify readiness.
+        let client = connect_local_daemon_with_options(
+            endpoints,
+            true,
+            Some(&target_binary),
+            target_model.as_deref(),
+            std::time::Duration::from_secs(15),
+        )
+        .await?;
+
+        let new_info = client.call("daemon.info", json!({})).await?;
+        let new_pid = new_info.get("pid").and_then(Value::as_u64).ok_or_else(|| {
+            CliError::Usage("upgraded daemon.info response missing numeric 'pid'".to_owned())
+        })?;
+        if let Some(old) = old_pid
+            && new_pid == old
+        {
+            return Err(CliError::Usage(format!(
+                "daemon upgrade verification failed: restarted daemon reported unchanged pid {new_pid}"
+            )));
+        }
+        let new_default_model = extract_default_model_name(&new_info);
+
+        if args.json {
+            let summary = json!({
+                "old_pid": old_pid,
+                "new_pid": new_pid,
+                "binary": target_binary.to_string_lossy(),
+                "revive_count": drain_outcome.revive_count,
+                "drained": drain_outcome.drained,
+                "default_model": new_default_model,
+            });
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+        } else if let Some(old) = old_pid {
+            println!(
+                "upgraded epsilon daemon (old_pid={old}, new_pid={new_pid}, binary={}, drained={}, revive_count={})",
+                target_binary.display(),
+                drain_outcome.drained,
+                drain_outcome.revive_count
+            );
+        } else {
+            println!(
+                "started epsilon daemon (new_pid={new_pid}, binary={}, drained={}, revive_count={})",
+                target_binary.display(),
+                drain_outcome.drained,
+                drain_outcome.revive_count
+            );
+        }
+
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn is_rpc_not_running(err: &epsilon_daemon::RpcClientError) -> bool {
+    match err {
+        epsilon_daemon::RpcClientError::Io(io_err) => matches!(
+            io_err.kind(),
+            io::ErrorKind::NotFound
+                | io::ErrorKind::ConnectionRefused
+                | io::ErrorKind::ConnectionReset
+        ),
+        epsilon_daemon::RpcClientError::Disconnected(_) => true,
+        epsilon_daemon::RpcClientError::Rpc { .. }
+        | epsilon_daemon::RpcClientError::Protocol(_) => false,
+    }
+}
+
+#[cfg(unix)]
+async fn stop_running_daemon_pid(
+    endpoints: &DaemonEndpoints,
+    expected_pid: Option<u64>,
+) -> CliResult<Option<u32>> {
+    let daemon_cfg = endpoints.to_daemon_config();
+    let pid_path = daemon_cfg.lock_path;
+
+    // Open `pid_path` ONCE and probe `flock` on that exact fd FIRST so we can never race
+    // between reading a stale PID and checking a recreated lockfile inode.
+    let mut lock_file = match fs::OpenOptions::new().read(true).open(&pid_path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(CliError::Io(err)),
+    };
+
+    if !probe_fd_lock_held(&lock_file)? {
+        drop(lock_file);
+        return Ok(None);
+    }
+
+    // Only on `EWOULDBLOCK`, read and validate the PID from that exact same open fd.
+    let mut raw = String::new();
+    lock_file.read_to_string(&mut raw)?;
+    let raw_pid = raw.trim();
+    let pid: u32 = raw_pid.parse().map_err(|_| {
+        CliError::Usage(format!(
+            "invalid PID '{}' in '{}'",
+            raw_pid,
+            pid_path.display()
+        ))
+    })?;
+    if pid <= 1 || pid > i32::MAX as u32 || pid == std::process::id() {
+        return Err(CliError::Usage(format!(
+            "refusing to signal unsafe PID {pid} from '{}'",
+            pid_path.display()
+        )));
+    }
+
+    if let Some(exp) = expected_pid
+        && u64::from(pid) != exp
+    {
+        return Err(CliError::Usage(format!(
+            "refusing to signal mismatched daemon PID (lockfile reports {pid}, daemon.info reports {exp})"
+        )));
+    }
+
+    // Best-effort cross-check against `daemon.info` over the local socket with a short
+    // timeout so a wedged daemon can still be stopped, while a PID mismatch fails closed.
+    if expected_pid.is_none()
+        && let Ok(Ok(info_pid)) = tokio::time::timeout(
             std::time::Duration::from_millis(250),
             query_daemon_info_pid(&daemon_cfg.socket_path),
         )
         .await
-            && let Some(info_pid) = info_pid
-            && info_pid != u64::from(pid)
-        {
-            return Err(CliError::Usage(format!(
-                "refusing to signal mismatched daemon PID (lockfile reports {pid}, daemon.info on '{}' reports {info_pid})",
-                daemon_cfg.socket_path.display()
+        && let Some(info_pid) = info_pid
+        && info_pid != u64::from(pid)
+    {
+        return Err(CliError::Usage(format!(
+            "refusing to signal mismatched daemon PID (lockfile reports {pid}, daemon.info on '{}' reports {info_pid})",
+            daemon_cfg.socket_path.display()
+        )));
+    }
+
+    // SAFETY: `pid` has been validated to be in `2..=i32::MAX`, distinct from our own PID,
+    // read from the exact `flock`-held fd, and (when reachable) cross-checked against
+    // `daemon.info`.
+    let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+    if rc != 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ESRCH) {
+            drop(lock_file);
+            return Ok(None);
+        }
+        return Err(CliError::Io(err));
+    }
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if !process_is_alive(pid) || !probe_fd_lock_held(&lock_file)? {
+            drop(lock_file);
+            return Ok(Some(pid));
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(CliError::Io(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "timed out after 5s waiting for epsilon daemon (pid {pid}) to exit after SIGTERM"
+                ),
             )));
         }
-
-        // SAFETY: `pid` has been validated to be in `2..=i32::MAX`, distinct from our own PID,
-        // read from the exact `flock`-held fd, and (when reachable) cross-checked against
-        // `daemon.info`.
-        let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
-        if rc != 0 {
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::ESRCH) {
-                println!("epsilon daemon (pid {pid}) is not running");
-                return Ok(());
-            }
-            return Err(CliError::Io(err));
-        }
-
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        loop {
-            if !process_is_alive(pid) || !probe_fd_lock_held(&lock_file)? {
-                println!("stopped epsilon daemon (pid {pid})");
-                return Ok(());
-            }
-            if std::time::Instant::now() >= deadline {
-                return Err(CliError::Io(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!(
-                        "timed out after 2s waiting for epsilon daemon (pid {pid}) to exit after SIGTERM"
-                    ),
-                )));
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
+}
+
+#[cfg(unix)]
+async fn query_daemon_info(socket_path: &Path) -> Result<Value, epsilon_daemon::RpcClientError> {
+    let client = RpcClient::connect_unix(socket_path).await?;
+    client.call("daemon.info", json!({})).await
 }
 
 #[cfg(unix)]
 async fn query_daemon_info_pid(
     socket_path: &Path,
 ) -> Result<Option<u64>, epsilon_daemon::RpcClientError> {
-    let client = RpcClient::connect_unix(socket_path).await?;
-    let info = client.call("daemon.info", json!({})).await?;
+    let info = query_daemon_info(socket_path).await?;
     Ok(info.get("pid").and_then(Value::as_u64))
 }
 
@@ -1434,6 +1763,10 @@ fn probe_fd_lock_held(file: &fs::File) -> io::Result<bool> {
     // SAFETY: `file.as_raw_fd()` is a valid open file descriptor owned by `file`.
     let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     if rc == 0 {
+        // Release immediately so this probe never holds an exclusive lock on the lockfile.
+        unsafe {
+            let _ = libc::flock(file.as_raw_fd(), libc::LOCK_UN);
+        }
         Ok(false)
     } else {
         let err = io::Error::last_os_error();
@@ -3673,10 +4006,65 @@ mod tests {
             .expect("parse daemon stop");
         assert_eq!(stop.home.as_deref(), Some(Path::new("/tmp/eps-home")));
         match stop.command {
-            Some(Commands::Daemon(args)) => {
-                assert!(matches!(args.action, Some(DaemonAction::Stop)));
-            }
+            Some(Commands::Daemon(args)) => match args.action {
+                Some(DaemonAction::Stop(stop_args)) => {
+                    assert!(!stop_args.drain);
+                    assert_eq!(stop_args.drain_timeout, "30s");
+                    assert!(!stop_args.force);
+                }
+                other => panic!("expected DaemonAction::Stop, got {other:?}"),
+            },
             other => panic!("expected Daemon Stop command, got {other:?}"),
+        }
+
+        let stop_drain = Cli::try_parse_from([
+            "epsilon",
+            "daemon",
+            "stop",
+            "--drain",
+            "--drain-timeout",
+            "15s",
+            "--force",
+        ])
+        .expect("parse daemon stop --drain");
+        match stop_drain.command {
+            Some(Commands::Daemon(args)) => match args.action {
+                Some(DaemonAction::Stop(stop_args)) => {
+                    assert!(stop_args.drain);
+                    assert_eq!(stop_args.drain_timeout, "15s");
+                    assert!(stop_args.force);
+                }
+                other => panic!("expected DaemonAction::Stop, got {other:?}"),
+            },
+            other => panic!("expected Daemon Stop command, got {other:?}"),
+        }
+
+        let upgrade = Cli::try_parse_from([
+            "epsilon",
+            "daemon",
+            "upgrade",
+            "--binary",
+            "/tmp/new-epsilon",
+            "--drain-timeout",
+            "45s",
+            "--force",
+            "--model",
+            "gpt-5.4",
+            "--json",
+        ])
+        .expect("parse daemon upgrade");
+        match upgrade.command {
+            Some(Commands::Daemon(args)) => match args.action {
+                Some(DaemonAction::Upgrade(u)) => {
+                    assert_eq!(u.binary.as_deref(), Some(Path::new("/tmp/new-epsilon")));
+                    assert_eq!(u.drain_timeout, "45s");
+                    assert!(u.force);
+                    assert_eq!(u.model.as_deref(), Some("gpt-5.4"));
+                    assert!(u.json);
+                }
+                other => panic!("expected DaemonAction::Upgrade, got {other:?}"),
+            },
+            other => panic!("expected Daemon Upgrade command, got {other:?}"),
         }
     }
 

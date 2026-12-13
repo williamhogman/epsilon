@@ -127,6 +127,25 @@ pub async fn connect_local_daemon_with_exe(
     autostart: bool,
     exe_override: Option<&Path>,
 ) -> ConnectResult<RpcClient> {
+    connect_local_daemon_with_options(
+        endpoints,
+        autostart,
+        exe_override,
+        None,
+        DEFAULT_AUTOSTART_TIMEOUT,
+    )
+    .await
+}
+
+/// Connect to the local daemon (or spawn a detached daemon with optional executable path,
+/// `--model` override, and custom readiness timeout; used by `epsilon daemon upgrade`, `[D63]`).
+pub async fn connect_local_daemon_with_options(
+    endpoints: &DaemonEndpoints,
+    autostart: bool,
+    exe_override: Option<&Path>,
+    model_override: Option<&str>,
+    readiness_timeout: Duration,
+) -> ConnectResult<RpcClient> {
     match try_connect_and_ping(&endpoints.socket_path).await {
         Ok(client) => return Ok(client),
         Err(err) if is_not_running_error(&err) => {
@@ -145,14 +164,17 @@ pub async fn connect_local_daemon_with_exe(
     };
 
     let spawn_endpoints = endpoints.clone();
-    tokio::task::spawn_blocking(move || spawn_detached_daemon(&exe, &spawn_endpoints))
-        .await
-        .map_err(|err| ConnectError::AutostartFailed {
-            socket_path: endpoints.socket_path.clone(),
-            reason: format!("detached daemon launcher task failed: {err}"),
-        })??;
+    let spawn_model = model_override.map(str::to_owned);
+    tokio::task::spawn_blocking(move || {
+        spawn_detached_daemon_with_model(&exe, &spawn_endpoints, spawn_model.as_deref())
+    })
+    .await
+    .map_err(|err| ConnectError::AutostartFailed {
+        socket_path: endpoints.socket_path.clone(),
+        reason: format!("detached daemon launcher task failed: {err}"),
+    })??;
 
-    let deadline = Instant::now() + DEFAULT_AUTOSTART_TIMEOUT;
+    let deadline = Instant::now() + readiness_timeout;
     let mut poll_delay = DEFAULT_AUTOSTART_INITIAL_POLL;
 
     loop {
@@ -167,7 +189,7 @@ pub async fn connect_local_daemon_with_exe(
                 socket_path: endpoints.socket_path.clone(),
                 reason: format!(
                     "timed out after {}ms waiting for daemon.ping (last error: {last_error})",
-                    DEFAULT_AUTOSTART_TIMEOUT.as_millis()
+                    readiness_timeout.as_millis()
                 ),
             });
         }
@@ -202,6 +224,15 @@ fn is_not_running_error(err: &RpcClientError) -> bool {
 /// Omits `--home` when `endpoints.explicit_home` is `false` so the auto-started daemon resolves
 /// `DaemonConfig::default_paths()` and preserves `~/.config/epsilon` (ADR 0006).
 pub fn daemon_autostart_args(endpoints: &DaemonEndpoints) -> Vec<OsString> {
+    daemon_autostart_args_with_model(endpoints, None)
+}
+
+/// Build the CLI arguments passed to `epsilon` when spawning a detached local daemon with an
+/// optional explicit `--model` override (`[D63]`).
+pub fn daemon_autostart_args_with_model(
+    endpoints: &DaemonEndpoints,
+    model: Option<&str>,
+) -> Vec<OsString> {
     let mut args = vec![OsString::from("daemon")];
     if endpoints.explicit_home {
         args.push(OsString::from("--home"));
@@ -209,6 +240,10 @@ pub fn daemon_autostart_args(endpoints: &DaemonEndpoints) -> Vec<OsString> {
     }
     args.push(OsString::from("--socket"));
     args.push(endpoints.socket_path.as_os_str().to_os_string());
+    if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push(OsString::from("--model"));
+        args.push(OsString::from(m));
+    }
     args
 }
 
@@ -219,6 +254,16 @@ pub fn daemon_autostart_args(endpoints: &DaemonEndpoints) -> Vec<OsString> {
 /// Creates `<home>/logs` (`0700` on Unix) and redirects daemon stdout/stderr to
 /// `<home>/logs/daemon.log` without shell interpolation of any paths.
 pub fn spawn_detached_daemon(exe: &Path, endpoints: &DaemonEndpoints) -> io::Result<()> {
+    spawn_detached_daemon_with_model(exe, endpoints, None)
+}
+
+/// Same as [`spawn_detached_daemon`], passing an optional `--model` override to the spawned daemon
+/// (`[D63]`).
+pub fn spawn_detached_daemon_with_model(
+    exe: &Path,
+    endpoints: &DaemonEndpoints,
+    model: Option<&str>,
+) -> io::Result<()> {
     // Fail fast if the target executable is absent before launching the detached wrapper.
     let _ = std::fs::metadata(exe)?;
 
@@ -237,7 +282,7 @@ pub fn spawn_detached_daemon(exe: &Path, endpoints: &DaemonEndpoints) -> io::Res
     }
 
     let log_path = logs_dir.join("daemon.log");
-    let daemon_args = daemon_autostart_args(endpoints);
+    let daemon_args = daemon_autostart_args_with_model(endpoints, model);
 
     #[cfg(unix)]
     {

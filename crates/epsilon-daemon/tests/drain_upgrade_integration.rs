@@ -1,0 +1,1243 @@
+//! Deterministic integration tests for graceful daemon drain & startup revival (`[D63]`) and
+//! Harness P0 self-healing fixes in `state.rs` (`#57` P0.1/P0.3/P0.4/P1.3).
+//!
+//! Zero live API calls (`[D8]`); 100% generic fixtures (`[D59]`).
+
+use std::collections::VecDeque;
+use std::path::Path;
+use std::process::Command as StdCommand;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use epsilon_core::{
+    CoreError, CoreResult, ModelClient, ModelEventStream, ModelRequest, ModelStreamEvent,
+};
+use epsilon_daemon::{
+    DRAIN_REVIVE_FILENAME, DaemonConfig, DaemonServer, DrainReviveManifest, OsProcessRunner,
+    RpcClient, SystemClock, SystemRng,
+};
+use epsilon_proto::{
+    CoreTool, MemberState, SessionId, TaskId, TaskInfo, TaskState, TokenUsage, ToolCall,
+};
+use futures::stream;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::sync::Notify;
+
+fn init_git_repo(dir: &Path) {
+    let run = |args: &[&str]| {
+        let out = StdCommand::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run(&["init", "-q"]);
+    run(&["config", "user.email", "test@epsilon.local"]);
+    run(&["config", "user.name", "Epsilon Test"]);
+    run(&["commit", "--allow-empty", "-q", "-m", "initial commit"]);
+}
+
+fn ok_text_events(text: &str) -> Vec<CoreResult<ModelStreamEvent>> {
+    vec![
+        Ok(ModelStreamEvent::TextDelta {
+            text: text.to_owned(),
+            thought_signature: None,
+        }),
+        Ok(ModelStreamEvent::Done {
+            usage: Some(TokenUsage {
+                prompt_tokens: 10,
+                cached_tokens: 0,
+                thought_tokens: 0,
+                output_tokens: 5,
+                total_tokens: 15,
+            }),
+            finish_reason: Some("STOP".to_owned()),
+        }),
+    ]
+}
+
+fn tool_call_events(call_id: &str, args: Value) -> Vec<CoreResult<ModelStreamEvent>> {
+    vec![
+        Ok(ModelStreamEvent::ToolCall(ToolCall {
+            id: call_id.to_owned(),
+            tool: CoreTool::Bash,
+            arguments: args,
+            thought_signature: None,
+        })),
+        Ok(ModelStreamEvent::Done {
+            usage: Some(TokenUsage {
+                prompt_tokens: 10,
+                cached_tokens: 0,
+                thought_tokens: 0,
+                output_tokens: 5,
+                total_tokens: 15,
+            }),
+            finish_reason: Some("TOOL_CALLS".to_owned()),
+        }),
+    ]
+}
+
+type ScriptedTurnEvents = Vec<CoreResult<ModelStreamEvent>>;
+type ScriptedTurnQueue = VecDeque<CoreResult<ScriptedTurnEvents>>;
+type ScriptedTurnMap = Vec<(String, ScriptedTurnQueue)>;
+
+/// Deterministic gated model client allowing tests to hold a specific turn in-flight on a
+/// `Notify` barrier without flaky sleeps.
+struct GatedModelClient {
+    entered_notify: Arc<Notify>,
+    release_notify: Arc<Notify>,
+    gate_first_turn_for_substring: Option<String>,
+    gate_triggered: Mutex<bool>,
+    scripted_by_substring: Mutex<ScriptedTurnMap>,
+    recorded: Mutex<Vec<ModelRequest>>,
+    turn_completed_notify: Arc<Notify>,
+}
+
+impl GatedModelClient {
+    fn new(gate_substring: Option<&str>) -> Self {
+        Self {
+            entered_notify: Arc::new(Notify::new()),
+            release_notify: Arc::new(Notify::new()),
+            gate_first_turn_for_substring: gate_substring.map(str::to_owned),
+            gate_triggered: Mutex::new(false),
+            scripted_by_substring: Mutex::new(Vec::new()),
+            recorded: Mutex::new(Vec::new()),
+            turn_completed_notify: Arc::new(Notify::new()),
+        }
+    }
+
+    fn push_script(
+        &self,
+        match_substring: &str,
+        response: CoreResult<Vec<CoreResult<ModelStreamEvent>>>,
+    ) {
+        let mut guard = self
+            .scripted_by_substring
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some((_, queue)) = guard.iter_mut().find(|(k, _)| k == match_substring) {
+            queue.push_back(response);
+        } else {
+            let mut q = VecDeque::new();
+            q.push_back(response);
+            guard.push((match_substring.to_owned(), q));
+        }
+    }
+
+    fn requests(&self) -> Vec<ModelRequest> {
+        self.recorded
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    fn request_text(req: &ModelRequest) -> String {
+        let mut out = String::new();
+        if let Some(sys) = &req.system_instruction {
+            out.push_str(sys);
+            out.push('\n');
+        }
+        for msg in &req.contents {
+            for part in &msg.parts {
+                if let epsilon_core::ModelPart::Text { text: t, .. } = part {
+                    out.push_str(t);
+                    out.push('\n');
+                }
+            }
+        }
+        out
+    }
+}
+
+#[async_trait]
+impl ModelClient for GatedModelClient {
+    async fn stream_turn(&self, req: ModelRequest) -> CoreResult<ModelEventStream> {
+        let full_text = Self::request_text(&req);
+        self.recorded
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(req);
+
+        let should_gate = if let Some(ref needle) = self.gate_first_turn_for_substring {
+            if full_text.contains(needle) {
+                let mut triggered = self
+                    .gate_triggered
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                if !*triggered {
+                    *triggered = true;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        if should_gate {
+            self.entered_notify.notify_waiters();
+            self.release_notify.notified().await;
+        }
+
+        let scripted = {
+            let mut guard = self
+                .scripted_by_substring
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let mut found = None;
+            for (needle, q) in guard.iter_mut() {
+                if full_text.contains(needle.as_str())
+                    && let Some(item) = q.pop_front()
+                {
+                    found = Some(item);
+                    break;
+                }
+            }
+            found
+        };
+
+        self.turn_completed_notify.notify_waiters();
+        match scripted {
+            Some(Ok(events)) => Ok(Box::pin(stream::iter(events))),
+            Some(Err(err)) => Err(err),
+            None => Ok(Box::pin(stream::iter(ok_text_events("ack-ok")))),
+        }
+    }
+}
+
+async fn wait_for_condition<F, Fut>(timeout: Duration, mut pred: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if pred().await {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for condition after {}ms",
+            timeout.as_millis()
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+}
+
+fn member_state(status: &Value, name: &str) -> MemberState {
+    let raw = status["roster"]["members"][name]["state"].clone();
+    serde_json::from_value(raw).expect("valid MemberState")
+}
+
+#[tokio::test]
+async fn daemon_drain_pauses_new_turns_waits_for_inflight_and_persists_revive_manifest() {
+    let home = TempDir::new().expect("home tempdir");
+    let repo = TempDir::new().expect("repo tempdir");
+    init_git_repo(repo.path());
+
+    // 1. Start daemon #1 with a gated model client that pauses worker-1's first turn.
+    let model1 = Arc::new(GatedModelClient::new(Some("worker-1-inflight-task")));
+    let cfg1 = DaemonConfig::for_home_dir(home.path()).with_model(model1.clone());
+    let running1 = DaemonServer::bind(cfg1)
+        .await
+        .expect("bind daemon #1")
+        .spawn();
+    let client1 = RpcClient::connect_unix(running1.socket_path())
+        .await
+        .expect("connect daemon #1");
+
+    let swarm_resp = client1
+        .call(
+            "swarm.create",
+            json!({
+                "title": "Drain Swarm",
+                "swarm_id": "drain-swarm",
+                "base_repo_path": repo.path().to_string_lossy(),
+            }),
+        )
+        .await
+        .expect("swarm.create");
+    assert_eq!(swarm_resp["roster"]["swarm_id"], json!("drain-swarm"));
+
+    let add_resp = client1
+        .call(
+            "swarm.add",
+            json!({
+                "swarm_id": "drain-swarm",
+                "name": "worker-1",
+                "workspace_mode": "inherit",
+                "brief": "worker-1-inflight-task", "start": true,
+            }),
+        )
+        .await
+        .expect("swarm.add");
+    let worker_sid = add_resp["members"][0]["session_id"]
+        .as_str()
+        .expect("worker session_id")
+        .to_owned();
+
+    // Create a solo session as well to verify non-swarm queued prompts also revive.
+    let solo_resp = client1
+        .call(
+            "session.create",
+            json!({
+                "workspace_path": repo.path().to_string_lossy(),
+                "title": "solo-drain-test",
+            }),
+        )
+        .await
+        .expect("session.create");
+    let solo_sid = solo_resp["session_id"]
+        .as_str()
+        .expect("solo session_id")
+        .to_owned();
+
+    // Wait until worker-1's in-flight turn is parked inside ModelClient::stream_turn.
+    wait_for_condition(Duration::from_secs(3), || {
+        let m = model1.clone();
+        async move { *m.gate_triggered.lock().unwrap_or_else(|p| p.into_inner()) }
+    })
+    .await;
+
+    let info_before = client1
+        .call("daemon.info", json!({}))
+        .await
+        .expect("daemon.info before drain");
+    assert_eq!(info_before["draining"], json!(false));
+    assert_eq!(info_before["active_turns"], json!(1));
+    assert_eq!(info_before["running_tasks"], json!(0));
+
+    // Spawn `daemon.drain` concurrently while worker-1's turn is in-flight.
+    let sock_for_drain = running1.socket_path().to_path_buf();
+    let drain_task = tokio::spawn(async move {
+        let drain_client = RpcClient::connect_unix(&sock_for_drain)
+            .await
+            .expect("connect drain client");
+        drain_client
+            .call("daemon.drain", json!({ "timeout_ms": 5000 }))
+            .await
+            .expect("daemon.drain")
+    });
+
+    // Wait until daemon enters draining mode.
+    wait_for_condition(Duration::from_secs(3), || {
+        let c = &client1;
+        async move {
+            c.call("daemon.info", json!({}))
+                .await
+                .ok()
+                .and_then(|v| v["draining"].as_bool())
+                == Some(true)
+        }
+    })
+    .await;
+
+    // While draining: board.post and session.prompt MUST still succeed and persist without
+    // starting any new LLM turns!
+    let post_resp = client1
+        .call(
+            "board.post",
+            json!({
+                "swarm_id": "drain-swarm",
+                "from": "coordinator",
+                "body": "@worker-1 drain-time-followup-work",
+            }),
+        )
+        .await
+        .expect("board.post during drain");
+    assert!(post_resp["message"]["seq"].as_u64().unwrap_or(0) >= 1);
+
+    let solo_prompt_resp = client1
+        .call(
+            "session.prompt",
+            json!({
+                "session_id": solo_sid,
+                "text": "solo-drain-queued-prompt",
+                "mode": "follow_up",
+                "wait": false,
+            }),
+        )
+        .await
+        .expect("session.prompt during drain");
+    assert_eq!(solo_prompt_resp["accepted"], json!(true));
+
+    // Verify no extra LLM turn started during drain (still only worker-1's 1 in-flight request).
+    assert_eq!(model1.requests().len(), 1);
+
+    // Release worker-1's in-flight turn -> drain must finish cleanly!
+    model1.release_notify.notify_waiters();
+    let drain_resp = drain_task.await.expect("join drain task");
+    assert_eq!(drain_resp["drained"], json!(true));
+    assert_eq!(drain_resp["timed_out"], json!(false));
+    assert_eq!(drain_resp["active_turns"], json!(0));
+    assert_eq!(drain_resp["running_tasks"], json!(0));
+    assert_eq!(drain_resp["revive_count"], json!(2));
+
+    // Confirm still only 1 LLM turn executed on daemon #1 (queued work was NOT executed).
+    assert_eq!(model1.requests().len(), 1);
+
+    // Verify drain_revive.json exists, is 0600 on Unix, and records both sessions deterministically.
+    let revive_path = home.path().join(DRAIN_REVIVE_FILENAME);
+    assert!(revive_path.exists(), "drain_revive.json must exist");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&revive_path)
+            .expect("revive metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "drain_revive.json must have 0600 permissions");
+    }
+    let manifest: DrainReviveManifest =
+        serde_json::from_str(&std::fs::read_to_string(&revive_path).expect("read revive"))
+            .expect("parse drain_revive.json");
+    assert_eq!(manifest.version, 1);
+    assert_eq!(manifest.entries.len(), 2);
+    assert!(
+        manifest
+            .entries
+            .iter()
+            .any(|e| e.session_id.as_str() == worker_sid
+                && e.swarm_id.as_ref().map(|s| s.as_str()) == Some("drain-swarm")
+                && e.member.as_deref() == Some("worker-1"))
+    );
+    assert!(manifest.entries.iter().any(|e| {
+        e.session_id.as_str() == solo_sid
+            && e.queued_prompts
+                .iter()
+                .any(|p| p.contains("solo-drain-queued-prompt"))
+    }));
+
+    // Cleanly shut down daemon #1 and verify socket/lock cleaned up.
+    drop(client1);
+    let sock_path = running1.socket_path().to_path_buf();
+    running1.shutdown().await.expect("shutdown daemon #1");
+    assert!(
+        !sock_path.exists(),
+        "daemon socket must be removed before shutdown returns"
+    );
+
+    // 2. Start fresh daemon #2 on the SAME home dir -> must auto-revive BOTH pending items!
+    let model2 = Arc::new(GatedModelClient::new(None));
+    let cfg2 = DaemonConfig::for_home_dir(home.path()).with_model(model2.clone());
+    let running2 = DaemonServer::bind(cfg2)
+        .await
+        .expect("bind daemon #2")
+        .spawn();
+    let client2 = RpcClient::connect_unix(running2.socket_path())
+        .await
+        .expect("connect daemon #2");
+
+    // Revive manifest must have been consumed and removed cleanly on startup.
+    assert!(
+        !revive_path.exists(),
+        "drain_revive.json must be removed after startup revival"
+    );
+
+    // Wait until both revived sessions execute their queued turns on daemon #2.
+    wait_for_condition(Duration::from_secs(5), || {
+        let m = model2.clone();
+        async move { m.requests().len() >= 2 }
+    })
+    .await;
+
+    let revived_texts: Vec<String> = model2
+        .requests()
+        .iter()
+        .map(GatedModelClient::request_text)
+        .collect();
+    assert!(
+        revived_texts
+            .iter()
+            .any(|t| t.contains("drain-time-followup-work")),
+        "worker-1 drain-time board follow-up must auto-revive: {revived_texts:?}"
+    );
+    assert!(
+        revived_texts
+            .iter()
+            .any(|t| t.contains("solo-drain-queued-prompt")),
+        "solo session drain-time prompt must auto-revive: {revived_texts:?}"
+    );
+
+    drop(client2);
+    running2.shutdown().await.expect("shutdown daemon #2");
+
+    // 3. Corrupt drain_revive.json must fail closed without crashing daemon startup.
+    std::fs::write(&revive_path, "{corrupt json").expect("write corrupt revive");
+    let model3 = Arc::new(GatedModelClient::new(None));
+    let cfg3 = DaemonConfig::for_home_dir(home.path()).with_model(model3);
+    let running3 = DaemonServer::bind(cfg3)
+        .await
+        .expect("daemon startup must survive corrupt drain_revive.json")
+        .spawn();
+    assert!(
+        !revive_path.exists(),
+        "corrupt drain_revive.json must be quarantined/removed"
+    );
+    running3.shutdown().await.expect("shutdown daemon #3");
+}
+
+#[tokio::test]
+async fn daemon_drain_timeout_fails_closed_and_cancel_drain_resumes() {
+    let home = TempDir::new().expect("home tempdir");
+    let repo = TempDir::new().expect("repo tempdir");
+    init_git_repo(repo.path());
+
+    let model = Arc::new(GatedModelClient::new(Some("hold-turn-open")));
+    let cfg = DaemonConfig::for_home_dir(home.path()).with_model(model.clone());
+    let running = DaemonServer::bind(cfg).await.expect("bind daemon").spawn();
+    let client = RpcClient::connect_unix(running.socket_path())
+        .await
+        .expect("connect");
+
+    let s1 = client
+        .call(
+            "session.create",
+            json!({ "workspace_path": repo.path().to_string_lossy(), "title": "s1" }),
+        )
+        .await
+        .expect("create s1")["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let s2 = client
+        .call(
+            "session.create",
+            json!({ "workspace_path": repo.path().to_string_lossy(), "title": "s2" }),
+        )
+        .await
+        .expect("create s2")["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Start blocked turn on s1.
+    client
+        .call(
+            "session.prompt",
+            json!({ "session_id": s1, "text": "hold-turn-open", "wait": false }),
+        )
+        .await
+        .expect("prompt s1");
+
+    wait_for_condition(Duration::from_secs(3), || {
+        let m = model.clone();
+        async move { *m.gate_triggered.lock().unwrap_or_else(|p| p.into_inner()) }
+    })
+    .await;
+
+    // Drain with short timeout -> must report timed_out: true, active_turns: 1, and stay draining!
+    let drain_resp = client
+        .call("daemon.drain", json!({ "timeout_ms": 80 }))
+        .await
+        .expect("daemon.drain timeout");
+    assert_eq!(drain_resp["drained"], json!(false));
+    assert_eq!(drain_resp["timed_out"], json!(true));
+    assert_eq!(drain_resp["active_turns"], json!(1));
+    assert_eq!(drain_resp["running_tasks"], json!(0));
+
+    let info_draining = client
+        .call("daemon.info", json!({}))
+        .await
+        .expect("daemon.info");
+    assert_eq!(info_draining["draining"], json!(true));
+
+    // Queue work on s2 while still draining -> must NOT execute yet.
+    client
+        .call(
+            "session.prompt",
+            json!({ "session_id": s2, "text": "resume-after-cancel", "wait": false }),
+        )
+        .await
+        .expect("prompt s2 during drain");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        model.requests().len(),
+        1,
+        "s2 must stay paused while draining"
+    );
+
+    // Cancel drain -> s2 must resume immediately and execute its queued turn!
+    let cancel_resp = client
+        .call("daemon.drain", json!({ "cancel_drain": true }))
+        .await
+        .expect("cancel_drain");
+    assert_eq!(cancel_resp["draining"], json!(false));
+
+    wait_for_condition(Duration::from_secs(3), || {
+        let m = model.clone();
+        async move { m.requests().len() >= 2 }
+    })
+    .await;
+    assert!(
+        model
+            .requests()
+            .iter()
+            .map(GatedModelClient::request_text)
+            .any(|t| t.contains("resume-after-cancel"))
+    );
+
+    // Release s1 so shutdown is completely clean.
+    model.release_notify.notify_waiters();
+    wait_for_condition(Duration::from_secs(3), || {
+        let c = &client;
+        async move {
+            c.call("daemon.info", json!({}))
+                .await
+                .ok()
+                .and_then(|v| v["active_turns"].as_u64())
+                == Some(0)
+        }
+    })
+    .await;
+
+    drop(client);
+    running.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn p03_worker_stays_working_while_background_bash_task_runs() {
+    let home = TempDir::new().expect("home tempdir");
+    let repo = TempDir::new().expect("repo tempdir");
+    init_git_repo(repo.path());
+
+    let model = Arc::new(GatedModelClient::new(None));
+    // Turn 1: launch a background bash task that runs long enough to observe Running state,
+    // then yield an assistant text reply so the turn finishes while the task is still Running.
+    model.push_script(
+        "start-bg-job",
+        Ok(tool_call_events(
+            "call_bg_1",
+            json!({
+                "command": "sleep 0.45 && echo bg-task-finished",
+                "background": true,
+            }),
+        )),
+    );
+    model.push_script(
+        "start-bg-job",
+        Ok(ok_text_events(
+            "background job launched; awaiting completion",
+        )),
+    );
+    // Turn 2 (after background task exits): acknowledge completion cleanly.
+    model.push_script(
+        "Background task",
+        Ok(ok_text_events("observed background task completion")),
+    );
+
+    let os_runner = Arc::new(OsProcessRunner::new(
+        home.path().join("logs"),
+        Arc::new(SystemClock),
+        Arc::new(SystemRng),
+    ));
+    let cfg = DaemonConfig::for_home_dir(home.path())
+        .with_os_process(os_runner)
+        .with_model(model.clone());
+    let running = DaemonServer::bind(cfg).await.expect("bind daemon").spawn();
+    let client = RpcClient::connect_unix(running.socket_path())
+        .await
+        .expect("connect");
+
+    client
+        .call(
+            "swarm.create",
+            json!({
+                "title": "BG Swarm",
+                "swarm_id": "bg-swarm",
+                "base_repo_path": repo.path().to_string_lossy(),
+            }),
+        )
+        .await
+        .expect("swarm.create");
+
+    let add_resp = client
+        .call(
+            "swarm.add",
+            json!({
+                "swarm_id": "bg-swarm",
+                "name": "worker-bg",
+                "workspace_mode": "inherit",
+                "brief": "start-bg-job", "start": true,
+            }),
+        )
+        .await
+        .expect("swarm.add");
+    let worker_sid = SessionId::from(add_resp["members"][0]["session_id"].as_str().unwrap());
+
+    // Wait until turn 1 has finished (2 model calls: tool_call + final reply) while the background
+    // task is STILL running!
+    wait_for_condition(Duration::from_secs(3), || {
+        let m = model.clone();
+        let c = &client;
+        async move {
+            let reqs = m.requests().len();
+            if reqs < 2 {
+                return false;
+            }
+            c.call("daemon.info", json!({}))
+                .await
+                .ok()
+                .map(|v| v["active_turns"] == json!(0) && v["running_tasks"] == json!(1))
+                .unwrap_or(false)
+        }
+    })
+    .await;
+
+    // P0.3 invariant: worker-bg MUST remain `MemberState::Working` while its background task runs!
+    let status_during_bg = client
+        .call("swarm.status", json!({ "swarm_id": "bg-swarm" }))
+        .await
+        .expect("swarm.status during bg task");
+    assert_eq!(
+        member_state(&status_during_bg, "worker-bg"),
+        MemberState::Working,
+        "worker with running background bash task must stay Working (P0.3)"
+    );
+
+    // Once the background task exits and its completion turn finishes, worker-bg MUST transition
+    // cleanly to `MemberState::Waiting`!
+    wait_for_condition(Duration::from_secs(5), || {
+        let c = &client;
+        async move {
+            let Ok(status) = c
+                .call("swarm.status", json!({ "swarm_id": "bg-swarm" }))
+                .await
+            else {
+                return false;
+            };
+            member_state(&status, "worker-bg") == MemberState::Waiting
+        }
+    })
+    .await;
+
+    assert!(
+        model.requests().len() >= 3,
+        "worker-bg must have run its task completion turn before transitioning to Waiting"
+    );
+
+    // Also verify killing a long-running background task transitions worker back to Waiting.
+    model.push_script(
+        "start-killable-bg",
+        Ok(tool_call_events(
+            "call_bg_kill",
+            json!({
+                "command": "sleep 30",
+                "background": true,
+            }),
+        )),
+    );
+    model.push_script(
+        "start-killable-bg",
+        Ok(ok_text_events("launched long sleep")),
+    );
+    client
+        .call(
+            "board.post",
+            json!({
+                "swarm_id": "bg-swarm",
+                "from": "coordinator",
+                "body": "@worker-bg start-killable-bg",
+            }),
+        )
+        .await
+        .expect("board.post killable");
+
+    wait_for_condition(Duration::from_secs(3), || {
+        let c = &client;
+        async move {
+            c.call("daemon.info", json!({}))
+                .await
+                .ok()
+                .map(|v| v["active_turns"] == json!(0) && v["running_tasks"] == json!(1))
+                .unwrap_or(false)
+        }
+    })
+    .await;
+
+    let tasks_resp = client
+        .call("task.list", json!({ "session_id": worker_sid.as_str() }))
+        .await
+        .expect("task.list");
+    let running_task_id = tasks_resp["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| {
+            serde_json::from_value::<TaskState>(t["state"].clone()).ok() == Some(TaskState::Running)
+        })
+        .expect("running task")["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    client
+        .call("task.kill", json!({ "task_id": running_task_id }))
+        .await
+        .expect("task.kill");
+
+    wait_for_condition(Duration::from_secs(5), || {
+        let c = &client;
+        async move {
+            let Ok(status) = c
+                .call("swarm.status", json!({ "swarm_id": "bg-swarm" }))
+                .await
+            else {
+                return false;
+            };
+            member_state(&status, "worker-bg") == MemberState::Waiting
+        }
+    })
+    .await;
+
+    drop(client);
+    running.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn p01_p13_coalesces_queued_task_completed_and_swarm_mentions() {
+    let home = TempDir::new().expect("home tempdir");
+    let repo = TempDir::new().expect("repo tempdir");
+    init_git_repo(repo.path());
+
+    // Part A: Coalesce 4 consecutive non-urgent SwarmMention follow-ups into ONE turn!
+    let model = Arc::new(GatedModelClient::new(Some("hold-worker-coalesce")));
+    let cfg = DaemonConfig::for_home_dir(home.path()).with_model(model.clone());
+    let running = DaemonServer::bind(cfg).await.expect("bind daemon").spawn();
+    let client = RpcClient::connect_unix(running.socket_path())
+        .await
+        .expect("connect");
+
+    client
+        .call(
+            "swarm.create",
+            json!({
+                "title": "Coalesce Swarm",
+                "swarm_id": "coal-swarm",
+                "base_repo_path": repo.path().to_string_lossy(),
+            }),
+        )
+        .await
+        .expect("swarm.create");
+
+    client
+        .call(
+            "swarm.add",
+            json!({
+                "swarm_id": "coal-swarm",
+                "name": "worker-c",
+                "workspace_mode": "inherit",
+                "brief": "hold-worker-coalesce", "start": true,
+            }),
+        )
+        .await
+        .expect("swarm.add");
+
+    wait_for_condition(Duration::from_secs(3), || {
+        let m = model.clone();
+        async move { *m.gate_triggered.lock().unwrap_or_else(|p| p.into_inner()) }
+    })
+    .await;
+
+    // Post 4 consecutive non-urgent board mentions while worker-c is busy in turn 1.
+    for idx in 1..=4 {
+        client
+            .call(
+                "board.post",
+                json!({
+                    "swarm_id": "coal-swarm",
+                    "from": "coordinator",
+                    "body": format!("@worker-c batch-msg-{idx}"),
+                }),
+            )
+            .await
+            .expect("board.post");
+    }
+
+    // Release turn 1 -> all 4 mentions must coalesce into ONE single turn (total 2 requests)!
+    model.release_notify.notify_waiters();
+    wait_for_condition(Duration::from_secs(4), || {
+        let c = &client;
+        async move {
+            let Ok(status) = c
+                .call("swarm.status", json!({ "swarm_id": "coal-swarm" }))
+                .await
+            else {
+                return false;
+            };
+            member_state(&status, "worker-c") == MemberState::Waiting
+        }
+    })
+    .await;
+
+    let reqs = model.requests();
+    assert_eq!(
+        reqs.len(),
+        2,
+        "4 queued SwarmMention follow-ups must coalesce into 1 turn (total 2 requests), got {}",
+        reqs.len()
+    );
+    let coalesced_text = GatedModelClient::request_text(&reqs[1]);
+    let pos1 = coalesced_text.find("batch-msg-1").expect("batch-msg-1");
+    let pos2 = coalesced_text.find("batch-msg-2").expect("batch-msg-2");
+    let pos3 = coalesced_text.find("batch-msg-3").expect("batch-msg-3");
+    let pos4 = coalesced_text.find("batch-msg-4").expect("batch-msg-4");
+    assert!(
+        pos1 < pos2 && pos2 < pos3 && pos3 < pos4,
+        "coalesced board messages must appear in strictly ascending seq order: {coalesced_text}"
+    );
+
+    drop(client);
+    running.shutdown().await.expect("shutdown swarm daemon");
+
+    // Part B: Coalesce 3 consecutive queued TaskCompleted notices into ONE turn!
+    let home2 = TempDir::new().expect("home2 tempdir");
+    let model2 = Arc::new(GatedModelClient::new(Some("hold-task-coalesce")));
+    let cfg2 = DaemonConfig::for_home_dir(home2.path()).with_model(model2.clone());
+    let running2 = DaemonServer::bind(cfg2)
+        .await
+        .expect("bind daemon 2")
+        .spawn();
+    let state2 = running2.state();
+    let client2 = RpcClient::connect_unix(running2.socket_path())
+        .await
+        .expect("connect 2");
+
+    let solo_sid = SessionId::from(
+        client2
+            .call(
+                "session.create",
+                json!({
+                    "workspace_path": repo.path().to_string_lossy(),
+                    "title": "task-coalesce",
+                }),
+            )
+            .await
+            .expect("create solo")["session_id"]
+            .as_str()
+            .unwrap(),
+    );
+
+    client2
+        .call(
+            "session.prompt",
+            json!({
+                "session_id": solo_sid.as_str(),
+                "text": "hold-task-coalesce",
+                "wait": false,
+            }),
+        )
+        .await
+        .expect("prompt solo");
+
+    wait_for_condition(Duration::from_secs(3), || {
+        let m = model2.clone();
+        async move { *m.gate_triggered.lock().unwrap_or_else(|p| p.into_inner()) }
+    })
+    .await;
+
+    // Queue 3 TaskCompleted notices while turn 1 is executing.
+    for idx in 1..=3 {
+        let info = TaskInfo {
+            id: TaskId::from(format!("task-batch-{idx}")),
+            session_id: solo_sid.clone(),
+            command: format!("echo job-{idx}"),
+            cwd: repo.path().to_string_lossy().into_owned(),
+            state: TaskState::Exited { exit_code: 0 },
+            started_at_ms: 1_000 + idx,
+            finished_at_ms: Some(2_000 + idx),
+            log_path: Some(format!("/tmp/task-batch-{idx}.log")),
+        };
+        state2.handle_task_exited(info).await;
+    }
+
+    // Release turn 1 -> all 3 TaskCompleted notices must coalesce into ONE turn (total 2 requests)!
+    model2.release_notify.notify_waiters();
+    wait_for_condition(Duration::from_secs(4), || {
+        let c = &client2;
+        let m = model2.clone();
+        async move {
+            m.requests().len() >= 2
+                && c.call("daemon.info", json!({}))
+                    .await
+                    .ok()
+                    .and_then(|v| v["active_turns"].as_u64())
+                    == Some(0)
+        }
+    })
+    .await;
+
+    let reqs2 = model2.requests();
+    assert_eq!(
+        reqs2.len(),
+        2,
+        "3 queued TaskCompleted notices must coalesce into 1 turn (total 2 requests), got {}",
+        reqs2.len()
+    );
+    let batch_text = GatedModelClient::request_text(&reqs2[1]);
+    assert!(
+        batch_text.contains("task-batch-1"),
+        "missing task-batch-1: {batch_text}"
+    );
+    assert!(
+        batch_text.contains("task-batch-2"),
+        "missing task-batch-2: {batch_text}"
+    );
+    assert!(
+        batch_text.contains("task-batch-3"),
+        "missing task-batch-3: {batch_text}"
+    );
+
+    drop(client2);
+    running2.shutdown().await.expect("shutdown daemon 2");
+}
+
+#[tokio::test]
+async fn p04_worker_turn_error_posts_fault_alert_to_coordinator() {
+    let home = TempDir::new().expect("home tempdir");
+    let repo = TempDir::new().expect("repo tempdir");
+    init_git_repo(repo.path());
+
+    let model = Arc::new(GatedModelClient::new(None));
+    model.push_script(
+        "trigger-worker-crash",
+        Err(CoreError::Model(
+            "simulated ENOSPC / upstream failure mentioning @all".to_owned(),
+        )),
+    );
+    model.push_script(
+        "daemon fault alert",
+        Ok(ok_text_events("coordinator saw fault alert")),
+    );
+
+    let cfg = DaemonConfig::for_home_dir(home.path()).with_model(model.clone());
+    let running = DaemonServer::bind(cfg).await.expect("bind daemon").spawn();
+    let client = RpcClient::connect_unix(running.socket_path())
+        .await
+        .expect("connect");
+
+    let swarm_resp = client
+        .call(
+            "swarm.create",
+            json!({
+                "title": "Fault Swarm",
+                "swarm_id": "fault-swarm",
+                "base_repo_path": repo.path().to_string_lossy(),
+            }),
+        )
+        .await
+        .expect("swarm.create");
+    let coord_sid = swarm_resp["roster"]["members"]["coordinator"]["session_id"]
+        .as_str()
+        .expect("coord session_id")
+        .to_owned();
+
+    let add_resp = client
+        .call(
+            "swarm.add",
+            json!({
+                "swarm_id": "fault-swarm",
+                "name": "worker-err",
+                "workspace_mode": "inherit",
+                "brief": "trigger-worker-crash", "start": true,
+            }),
+        )
+        .await
+        .expect("swarm.add");
+    let worker_sid = add_resp["members"][0]["session_id"]
+        .as_str()
+        .expect("worker session_id")
+        .to_owned();
+
+    // Wait for coordinator to be woken and finish handling the fault alert.
+    wait_for_condition(Duration::from_secs(4), || {
+        let m = model.clone();
+        async move {
+            m.requests()
+                .iter()
+                .map(GatedModelClient::request_text)
+                .any(|t| t.contains("daemon fault alert"))
+        }
+    })
+    .await;
+
+    // Verify the durable board contains the fault alert mentioning @coordinator and worker-err,
+    // with stray `@all` neutralized!
+    let tail = client
+        .call(
+            "board.tail",
+            json!({ "swarm_id": "fault-swarm", "since_seq": 0 }),
+        )
+        .await
+        .expect("board.tail");
+    let messages = tail["messages"].as_array().expect("messages array");
+    assert_eq!(messages.len(), 1, "expected exactly 1 fault alert message");
+    let alert_body = messages[0]["body"].as_str().expect("body");
+    assert!(
+        alert_body.contains("@coordinator"),
+        "alert must mention @coordinator: {alert_body}"
+    );
+    assert!(
+        alert_body.contains("worker-err"),
+        "alert must name worker-err: {alert_body}"
+    );
+    assert!(
+        alert_body.contains(&worker_sid),
+        "alert must include session_id: {alert_body}"
+    );
+    assert!(
+        alert_body.contains("simulated ENOSPC"),
+        "alert must include error summary: {alert_body}"
+    );
+    assert!(
+        !alert_body.contains("@all"),
+        "stray @mentions in error text must be neutralized: {alert_body}"
+    );
+
+    // Wait for coordinator to settle back to Waiting.
+    wait_for_condition(Duration::from_secs(3), || {
+        let c = &client;
+        async move {
+            c.call("swarm.status", json!({ "swarm_id": "fault-swarm" }))
+                .await
+                .ok()
+                .map(|s| member_state(&s, "coordinator") == MemberState::Waiting)
+                .unwrap_or(false)
+        }
+    })
+    .await;
+
+    // Verify a TurnError on `coordinator` itself does NOT post a recursive fault alert!
+    model.push_script(
+        "trigger-coord-crash",
+        Err(CoreError::Model("coordinator-level error".to_owned())),
+    );
+    let _ = client
+        .call(
+            "session.prompt",
+            json!({
+                "session_id": coord_sid,
+                "text": "trigger-coord-crash",
+                "wait": true,
+            }),
+        )
+        .await;
+
+    let tail_after = client
+        .call(
+            "board.tail",
+            json!({ "swarm_id": "fault-swarm", "since_seq": 0 }),
+        )
+        .await
+        .expect("board.tail after coord err");
+    assert_eq!(
+        tail_after["messages"].as_array().unwrap().len(),
+        1,
+        "coordinator TurnError must NOT recursively post another board alert"
+    );
+
+    drop(client);
+    running.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn daemon_drain_waits_for_running_background_task() {
+    let home = TempDir::new().expect("home tempdir");
+    let repo = TempDir::new().expect("repo tempdir");
+    init_git_repo(repo.path());
+
+    let model = Arc::new(GatedModelClient::new(None));
+    model.push_script(
+        "launch-drain-bg",
+        Ok(tool_call_events(
+            "call_drain_bg",
+            json!({
+                "command": "sleep 0.35 && echo drain-bg-ok",
+                "background": true,
+            }),
+        )),
+    );
+    model.push_script("launch-drain-bg", Ok(ok_text_events("launched bg task")));
+
+    let os_runner = Arc::new(OsProcessRunner::new(
+        home.path().join("logs"),
+        Arc::new(SystemClock),
+        Arc::new(SystemRng),
+    ));
+    let cfg = DaemonConfig::for_home_dir(home.path())
+        .with_os_process(os_runner)
+        .with_model(model.clone());
+    let running = DaemonServer::bind(cfg).await.expect("bind daemon").spawn();
+    let client = RpcClient::connect_unix(running.socket_path())
+        .await
+        .expect("connect");
+
+    let sid = client
+        .call(
+            "session.create",
+            json!({
+                "workspace_path": repo.path().to_string_lossy(),
+                "title": "bg-drain-session",
+            }),
+        )
+        .await
+        .expect("session.create")["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    client
+        .call(
+            "session.prompt",
+            json!({ "session_id": sid, "text": "launch-drain-bg", "wait": true }),
+        )
+        .await
+        .expect("prompt");
+
+    // Verify turn is done (active_turns == 0) while background task is STILL running!
+    let info_mid = client
+        .call("daemon.info", json!({}))
+        .await
+        .expect("daemon.info");
+    assert_eq!(info_mid["active_turns"], json!(0));
+    assert_eq!(info_mid["running_tasks"], json!(1));
+
+    // Short timeout drain must report timed_out: true, running_tasks: 1!
+    let short_drain = client
+        .call("daemon.drain", json!({ "timeout_ms": 50 }))
+        .await
+        .expect("short drain");
+    assert_eq!(short_drain["drained"], json!(false));
+    assert_eq!(short_drain["timed_out"], json!(true));
+    assert_eq!(short_drain["running_tasks"], json!(1));
+
+    // Longer drain must wait for the background task to finish, NOT start the completion turn
+    // during drain, and record the TaskCompleted notice in drain_revive.json!
+    let full_drain = client
+        .call("daemon.drain", json!({ "timeout_ms": 5000 }))
+        .await
+        .expect("full drain");
+    assert_eq!(full_drain["drained"], json!(true));
+    assert_eq!(full_drain["timed_out"], json!(false));
+    assert_eq!(full_drain["active_turns"], json!(0));
+    assert_eq!(full_drain["running_tasks"], json!(0));
+    assert_eq!(full_drain["revive_count"], json!(1));
+
+    // Completion turn must NOT have started while draining (still only the 2 initial model calls).
+    assert_eq!(model.requests().len(), 2);
+
+    drop(client);
+    running.shutdown().await.expect("shutdown");
+}
