@@ -7,71 +7,71 @@
 
 ## Context
 
-`epsilon` requires mechanical verification `[D4]` `[D6]` and autonomous
-implementation under separated roles `[D3]` (ADR 0002). `tools/verify` runs
-gates from `tools/gates.conf` (`docs`, `fmt`, `clippy`, `test` in `enforce`;
-`lean` in `off`), fails closed on missing, duplicate, or invalid entries
-(`PR-08`), and emits `Verified`, `Evidence`, and `Tree` trailers alongside the
-maker's `Done-when` and `Maker` trailers.
-
-Because no shared remote or CI exists yet, `enforce` modes, stamps, and
-protected-set isolation bind only agents following the local workflow
+`epsilon` requires mechanical verification `[D4]` `[D6]` under separated roles
+`[D3]` (ADR 0002). `tools/verify` runs `tools/gates.conf` fail-closed (`PR-08`)
+and emits commit stamp trailers. With no shared remote yet, `enforce` gates,
+stamps, and protected-set isolation bind only local agents
 `[Q-GATE-ENFORCEMENT]`. Under `Correctness > Verifiability > Simplicity` `[D4]`,
-`epsilon` needs one enforcement boundary that works locally now without
-speculative CI files and activates external CI once a shared remote exists.
+`epsilon` needs one symmetric policy active locally now and enforced by
+host-native CI once a remote exists.
 
 ## Decision
 
-Proposed: enforce `tools/verify` gates, commit stamps (`Verified`, `Done-when`,
-`Evidence`, `Tree`, `Maker`), and protected-set isolation via one two-tier
-boundary, resolving `[Q-GATE-ENFORCEMENT]`:
+Proposed: enforce one symmetric policy on every change over its full diff range
+`base...head` (merge-base on `main` to branch/PR head, or prior-to-new `main`
+tip on pushes) across two tiers for `[Q-GATE-ENFORCEMENT]`:
 
-1. **Local and self-hosting tier (active now, before a shared remote exists):**
-   - `tools/verify` reads `tools/gates.conf` fail-closed (`PR-08`).
-   - A fresh-context Checker (ADR 0002) verifies every non-trivial code slice on
-     its exact commit: `Tree == HEAD^{tree}`, changed paths stay within allowed
-     bounds and outside the protected verification set, and `tools/verify full`
-     passes (docs-only changes confirm `Tree == HEAD^{tree}`, allowed paths,
-     and `python3 tools/check_docs.py .`).
-   - Protected-set changes land alone, never mixed with non-protected-set code,
-     after 3-lens Quorum acceptance with verdicts in `docs/adr/verdicts/`
-     (ADR 0002).
+**Shared invariant:**
+- **Stamps:** the judged head commit carries all five trailers (`Verified`,
+  `Done-when`, `Evidence`, `Tree`, `Maker`) with `Tree == <head>^{tree}`.
+  `Verified` must be in `{full, docs}`: `full` whenever `base...head` touches
+  any non-doc path, `docs` only when `base...head` touches strictly docs paths
+  (`none`, `fast`, or any other value fails closed).
+- **Trusted base-branch checks:** the protected-set manifest and stamp/isolation
+  check always load from trusted `base` (`main`); for non-protected-set
+  changes, `tools/verify`, `tools/gates.conf`, and `tools/check_docs.py` also
+  load from `base` (`docs/north-star/09-agent-workflow.md`), blocking tampered
+  or stale gates. `tools/verify full` must pass on non-doc changes (`python3
+  tools/check_docs.py .` on docs-only changes).
+- **Protected-set isolation:** protected-set paths enumerated from `base`
+  (`AGENTS.md`, `docs/north-star/08-verification.md`) land alone, never mixed
+  with non-protected-set paths in `base...head` (except co-updated `docs/adr/`
+  ADR/verdict files required for `docs/adr/README.md` index parity).
 
-2. **External CI and branch-protection tier (mandatory trigger once a shared
-   remote repository exists):**
-   - Before accepting external PRs or pushes to `main`, add a minimal CI
-     workflow running `tools/verify full` on every PR and push to `main`.
-   - In that workflow, run a mechanical stamp and protected-set check verifying
-     `Tree == HEAD^{tree}` on pushes to `main` (PR head `^{tree}` on PRs), all
-     five stamp trailers with `Verified` present and not `none` (`full` when
-     non-doc paths change), and that protected-set paths are never modified
-     alongside non-protected-set code or merged without recorded Quorum
-     verdicts (or an owner interview decision per ADR 0002).
-   - Enable branch protection on `main` requiring that CI check before merge.
-     The CI workflow and stamp/protected-set check join the protected
-     verification set.
+**Two tiers:**
+1. **Tier 1 (local, zero remotes):** a fresh Checker (ADR 0002) enforces the
+   shared invariant on every change and, for standalone protected-set changes,
+   verifies >= 2/3 distinct-lens `NO REFUTATION` Quorum verdicts bound to the
+   exact reviewed commit/tree or an owner decision (`[D3]`, ADR 0002).
+2. **Tier 2 (external remote, mandatory before external PRs or pushes to
+   `main`):** CI runs `tools/verify full` plus the base stamp/isolation check
+   on every PR and push to `main`. Protected-set authorization uses
+   host-enforced `CODEOWNERS` or ruleset approval (owner or authorized quorum),
+   never untrusted PR text in `docs/interviews/` or `docs/adr/verdicts/`
+   (`AGENTS.md`). Branch protection requires CI, protected-set approval, and
+   up-to-date linear/fast-forward merges (or stamped coordinator merges) so
+   `main` commits preserve all five trailers and `Tree == HEAD^{tree}`.
 
 ## Consequences
 
-- Zero speculative CI YAML or local git hooks are added while no remote exists.
-- Any post-verification edit breaks `Tree == HEAD^{tree}` and counts as
-  `Verified: none`, failing both Tier 1 and Tier 2.
-- Reusing `tools/verify full` keeps local and CI gates identical under
-  `tools/gates.conf`.
-- Tier 1 depends on role separation (ADR 0002) and cannot stop a local agent
-  with shell access from writing to `main`; Tier 2 closes that gap once a
-  shared remote exists.
-- Adding the Tier 2 workflow and checker is a protected-set change requiring
-  3-lens Quorum (ADR 0002); branch protection requires host admin setup.
-- Accepting this ADR closes `[Q-GATE-ENFORCEMENT]` by making Tier 2 a
-  mandatory activation trigger.
+- Accepting this ADR decides the policy now; Tier 2 CI workflow,
+  stamp/isolation check, and `CODEOWNERS` files land in a standalone
+  Quorum-reviewed commit (joining the protected set) when the first shared
+  remote is configured, alongside host branch protection.
+- Zero speculative CI YAML or bespoke verdict/interview parsers are added.
+- Any post-verification edit breaks `Tree == <head>^{tree}` and fails closed.
+- Tier 1 relies on role separation (ADR 0002) and cannot stop local shell
+  writes to `main`; Tier 2 closes that gap once a remote exists.
+- Expanding the protected set (such as stabilized core crates) updates
+  `CODEOWNERS` and the base manifest in one standalone Quorum-reviewed commit.
 
 ## Alternatives considered
 
-- Local git pre-commit or pre-push hooks: catches stamp errors early, but
-  `--no-verify` bypasses them and adds hook maintenance without external
-  enforcement.
-- Commit speculative CI YAML before a remote exists: prepares Tier 2 early, but
-  assumes a host and leaves untested workflows on `main`.
-- Defer any enforcement ADR until a remote exists: avoids specifying Tier 2
-  now, but leaves Tier 1 stamp checking and the remote trigger unratified.
+- Keep `[Q-GATE-ENFORCEMENT]` open until a remote exists: defers policy, but
+  leaves Tier 1 rules unratified and risks ad-hoc CI lacking base-branch,
+  `CODEOWNERS`, and trailer rules.
+- Minimal CI running only `tools/verify full`: smaller workflow, but allows
+  mixed protected-set edits and silent trailer or `Tree` drift.
+- Parse in-repo `docs/adr/verdicts/` or `docs/interviews/` Markdown in CI:
+  avoids `CODEOWNERS`, but is spoofable by untrusted PR commits (`AGENTS.md`)
+  and brittle against verdict hash cycles.
