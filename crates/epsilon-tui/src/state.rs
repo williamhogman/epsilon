@@ -9,9 +9,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use epsilon_proto::{
     AssistantPart, BashArgs, BoardMessage, CoreTool, DaemonEvent, EntryId, EntryKind,
-    EventEnvelope, EventScope, MemberState, ModelConfig, PromptMode, SessionEntry, SessionId,
-    SessionMeta, SessionState, StreamChannel, SwarmId, SwarmMember, SwarmRoster, SystemNoticeKind,
-    TaskId, TaskInfo, TaskState, ThinkingLevel, TokenUsage, ToolCall, ToolResult, ViewImageArgs,
+    EventEnvelope, EventScope, MemberState, ModelConfig, ProjectRecord, ProjectSlug, PromptMode,
+    SessionEntry, SessionId, SessionMeta, SessionState, StreamChannel, SwarmId, SwarmMember,
+    SwarmRoster, SystemNoticeKind, TaskId, TaskInfo, TaskState, ThinkingLevel, TokenUsage,
+    ToolCall, ToolResult, UserAgentPlacement, UserAgentRecord, ViewImageArgs,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -257,6 +258,13 @@ pub enum TuiAction {
         model: ModelConfig,
     },
     ListModels,
+    ListProjects,
+    GetProject {
+        slug: ProjectSlug,
+    },
+    UserAgentStatus {
+        open: bool,
+    },
     SwitchSession {
         session_id: SessionId,
     },
@@ -535,7 +543,22 @@ impl TreeOverlayState {
     }
 }
 
-/// Interactive Swarm overlay view state: worker roster + live durable board tail (ADR 0010).
+/// One flattened visible row in the Swarm hierarchical agent tree (ADR 0014, `[D45]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwarmTreeRow {
+    pub name: String,
+    pub depth: usize,
+    /// Box-drawing tree connector prefix (e.g. `""`, `"├─ "`, `"│ └─ "`).
+    pub prefix: String,
+    pub has_children: bool,
+    pub collapsed: bool,
+    /// Direct child count in the cycle-broken agent tree.
+    pub child_count: usize,
+    /// Total hidden/nested descendant count beneath this node.
+    pub descendant_count: usize,
+}
+
+/// Interactive Swarm overlay view state: worker roster + live durable board tail (ADR 0010, ADR 0014).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SwarmOverlayState {
     pub roster: Option<SwarmRoster>,
@@ -547,26 +570,44 @@ pub struct SwarmOverlayState {
 }
 
 impl SwarmOverlayState {
-    /// Deterministic member ordering: `coordinator` first, then alphabetical by name.
+    /// Build deterministic, cycle-safe visible tree rows from `roster.members` using
+    /// `member.parent` (falling back to `member.spawned_by`), sorted alphabetically among
+    /// siblings with `coordinator` at root depth 0 (ADR 0014, `[D45]`).
+    pub fn visible_tree_rows(&self, collapsed_nodes: &BTreeSet<String>) -> Vec<SwarmTreeRow> {
+        let Some(roster) = &self.roster else {
+            return Vec::new();
+        };
+        build_swarm_tree_rows(roster, collapsed_nodes)
+    }
+
+    /// Deterministic tree-ordered member list (all nodes expanded).
     pub fn ordered_members(&self) -> Vec<&SwarmMember> {
         let Some(roster) = &self.roster else {
             return Vec::new();
         };
-        let mut out: Vec<&SwarmMember> = Vec::with_capacity(roster.members.len());
-        if let Some(coord) = roster.members.get("coordinator") {
-            out.push(coord);
-        }
-        for (name, member) in &roster.members {
-            if name != "coordinator" {
-                out.push(member);
-            }
-        }
-        out
+        let rows = build_swarm_tree_rows(roster, &BTreeSet::new());
+        rows.into_iter()
+            .filter_map(|row| roster.members.get(&row.name))
+            .collect()
+    }
+
+    pub fn selected_tree_row(&self, collapsed_nodes: &BTreeSet<String>) -> Option<SwarmTreeRow> {
+        let rows = self.visible_tree_rows(collapsed_nodes);
+        rows.into_iter().nth(self.selected_member)
     }
 
     pub fn selected_member(&self) -> Option<&SwarmMember> {
         let members = self.ordered_members();
         members.get(self.selected_member).copied()
+    }
+
+    pub fn selected_member_in_tree(
+        &self,
+        collapsed_nodes: &BTreeSet<String>,
+    ) -> Option<&SwarmMember> {
+        let roster = self.roster.as_ref()?;
+        let row = self.selected_tree_row(collapsed_nodes)?;
+        roster.members.get(&row.name)
     }
 
     pub fn select_prev(&mut self) {
@@ -580,8 +621,24 @@ impl SwarmOverlayState {
         }
     }
 
+    pub fn select_next_in_tree(&mut self, collapsed_nodes: &BTreeSet<String>) {
+        let count = self.visible_tree_rows(collapsed_nodes).len();
+        if count > 0 {
+            self.selected_member = (self.selected_member + 1).min(count - 1);
+        }
+    }
+
     pub fn clamp_selection(&mut self) {
         let count = self.ordered_members().len();
+        if count == 0 {
+            self.selected_member = 0;
+        } else if self.selected_member >= count {
+            self.selected_member = count - 1;
+        }
+    }
+
+    pub fn clamp_selection_in_tree(&mut self, collapsed_nodes: &BTreeSet<String>) {
+        let count = self.visible_tree_rows(collapsed_nodes).len();
         if count == 0 {
             self.selected_member = 0;
         } else if self.selected_member >= count {
@@ -684,6 +741,12 @@ pub struct AppState {
     pub tree_overlay: TreeOverlayState,
     pub swarm_overlay: SwarmOverlayState,
     pub sessions_overlay: SessionsOverlayState,
+    pub collapsed_tree_nodes: BTreeSet<String>,
+    pub active_project: Option<ProjectRecord>,
+    pub projects: Vec<ProjectRecord>,
+    pub projects_loading: bool,
+    pub user_agent: Option<UserAgentRecord>,
+    pub user_agent_loading: bool,
     pub prompt_templates: Vec<PromptTemplate>,
     pub discovered_models: Vec<DiscoveredModel>,
     pub models_loading: bool,
@@ -722,6 +785,12 @@ impl AppState {
             tree_overlay: TreeOverlayState::default(),
             swarm_overlay: SwarmOverlayState::default(),
             sessions_overlay: SessionsOverlayState::default(),
+            collapsed_tree_nodes: BTreeSet::new(),
+            active_project: None,
+            projects: Vec::new(),
+            projects_loading: false,
+            user_agent: None,
+            user_agent_loading: false,
             prompt_templates: Vec::new(),
             discovered_models: Vec::new(),
             models_loading: false,
@@ -880,18 +949,194 @@ impl AppState {
         self.transcript_scroll_from_bottom = 0;
     }
 
+    /// Replace the loaded swarm roster while preserving fold state for the same swarm and
+    /// clearing it when switching to a different swarm.
+    pub fn set_swarm_roster(&mut self, roster: SwarmRoster) {
+        let same_swarm = self
+            .swarm_overlay
+            .roster
+            .as_ref()
+            .is_some_and(|existing| existing.swarm_id == roster.swarm_id);
+        if !same_swarm {
+            self.collapsed_tree_nodes.clear();
+        }
+        self.swarm_overlay.roster = Some(roster);
+        self.swarm_overlay
+            .clamp_selection_in_tree(&self.collapsed_tree_nodes);
+    }
+
+    /// Return the visible hierarchical Swarm tree rows respecting `collapsed_tree_nodes` (`[D45]`).
+    pub fn swarm_tree_rows(&self) -> Vec<SwarmTreeRow> {
+        self.swarm_overlay
+            .visible_tree_rows(&self.collapsed_tree_nodes)
+    }
+
+    /// Collapse or expand the currently selected Swarm tree node if it has children (`[D45]`).
+    /// Returns `true` if fold state changed.
+    pub fn toggle_swarm_node_collapse(&mut self) -> bool {
+        let Some(row) = self
+            .swarm_overlay
+            .selected_tree_row(&self.collapsed_tree_nodes)
+        else {
+            return false;
+        };
+        if !row.has_children {
+            return false;
+        }
+        if !self.collapsed_tree_nodes.remove(&row.name) {
+            self.collapsed_tree_nodes.insert(row.name);
+        }
+        self.swarm_overlay
+            .clamp_selection_in_tree(&self.collapsed_tree_nodes);
+        true
+    }
+
     /// Hydrate Swarm view roster and durable message board from a [`SwarmSnapshot`].
     pub fn apply_swarm_snapshot(&mut self, snapshot: SwarmSnapshot) {
         let swarm_id = snapshot.roster.swarm_id.clone();
-        self.swarm_overlay.roster = Some(snapshot.roster);
+        self.set_swarm_roster(snapshot.roster);
         self.swarm_overlay.board.clear();
         for msg in snapshot.board {
             self.swarm_overlay.push_board_message(msg);
         }
-        self.swarm_overlay.clamp_selection();
 
         let scope = EventScope::Swarm(swarm_id);
         self.last_seq_by_scope.insert(scope, snapshot.last_seq);
+    }
+
+    /// Explicitly set or clear the active [`ProjectRecord`] displayed in the status bar (`[D58]`).
+    pub fn set_active_project(&mut self, project: Option<ProjectRecord>) {
+        self.active_project = project;
+    }
+
+    /// Apply a completed `project.list` RPC response (`[D58]`).
+    pub fn apply_projects_list(&mut self, projects: Vec<ProjectRecord>) {
+        self.projects_loading = false;
+        if let Some(active_slug) = self.active_project.as_ref().map(|p| p.slug.clone())
+            && let Some(updated) = projects.iter().find(|p| p.slug == active_slug).cloned()
+        {
+            self.active_project = Some(updated);
+        }
+        self.projects = projects;
+        if self.projects.is_empty() {
+            self.set_status_message("Projects: none");
+        } else {
+            let active_slug = self.active_project.as_ref().map(|p| p.slug.as_str());
+            let preview: Vec<String> = self
+                .projects
+                .iter()
+                .take(8)
+                .map(|p| {
+                    if active_slug == Some(p.slug.as_str()) {
+                        format!("*{}", p.slug)
+                    } else {
+                        p.slug.as_str().to_owned()
+                    }
+                })
+                .collect();
+            let more = self.projects.len().saturating_sub(preview.len());
+            let suffix = if more > 0 {
+                format!(" (+{more} more)")
+            } else {
+                String::new()
+            };
+            self.set_status_message(format!(
+                "Projects ({}): {}{suffix} (use /project <slug>)",
+                self.projects.len(),
+                preview.join(", ")
+            ));
+        }
+    }
+
+    /// Record a failed `project.list` RPC attempt cleanly.
+    pub fn apply_projects_list_error(&mut self, error: impl Into<String>) {
+        self.projects_loading = false;
+        self.set_status_message(format!("project.list failed: {}", error.into()));
+    }
+
+    /// Apply a completed `project.get` RPC response and select the project (`[D58]`, `[D62]`).
+    pub fn apply_project_record(&mut self, project: ProjectRecord) {
+        self.projects_loading = false;
+        if let Some(existing) = self.projects.iter_mut().find(|p| p.slug == project.slug) {
+            *existing = project.clone();
+        } else {
+            self.projects.push(project.clone());
+            self.projects.sort_by(|a, b| a.slug.cmp(&b.slug));
+        }
+        let budget_suffix = project
+            .token_budget
+            .as_ref()
+            .and_then(|b| {
+                b.max_total_tokens
+                    .map(|max| format!(" | [budget: {}/{}]", b.spent_total_tokens, max))
+            })
+            .unwrap_or_default();
+        self.set_status_message(format!(
+            "Project: {} ({}) | repo: {}{budget_suffix}",
+            project.slug, project.title, project.repo_path
+        ));
+        self.active_project = Some(project);
+    }
+
+    /// Record a failed `project.get` RPC attempt cleanly.
+    pub fn apply_project_get_error(&mut self, slug: &str, error: impl Into<String>) {
+        self.projects_loading = false;
+        self.set_status_message(format!("project.get '{slug}' failed: {}", error.into()));
+    }
+
+    /// Apply a completed `user_agent.status` RPC response (`[D56]`, `[D57]`).
+    ///
+    /// Displays placement `Pinned(server_id)`, `epoch`, `session_id`, and `model` cleanly in
+    /// the transcript and status line. Returns `Some(session_id)` when `open` is `true` and
+    /// the User Agent is initialized so the runner can switch to its session.
+    pub fn apply_user_agent_status(
+        &mut self,
+        record: Option<UserAgentRecord>,
+        open: bool,
+    ) -> Option<SessionId> {
+        self.user_agent_loading = false;
+        self.user_agent = record.clone();
+        match record {
+            Some(rec) => {
+                let placement = match &rec.placement {
+                    UserAgentPlacement::Pinned { server_id } => format!("Pinned({server_id})"),
+                };
+                let summary = format!(
+                    "placement={placement} epoch={} session_id={} model={}",
+                    rec.epoch, rec.session_id, rec.model.model
+                );
+                self.transcript.push(TranscriptItem::SystemNotice {
+                    id: None,
+                    kind: SystemNoticeKind::Info,
+                    source: "user-agent".to_owned(),
+                    body: summary.clone(),
+                });
+                if open {
+                    self.set_status_message(format!("Opening User Agent: {summary}"));
+                    Some(rec.session_id)
+                } else {
+                    self.set_status_message(format!("User Agent: {summary}"));
+                    None
+                }
+            }
+            None => {
+                let msg = "User Agent not initialized (run `epsilon user-agent init`)".to_owned();
+                self.transcript.push(TranscriptItem::SystemNotice {
+                    id: None,
+                    kind: SystemNoticeKind::Info,
+                    source: "user-agent".to_owned(),
+                    body: msg.clone(),
+                });
+                self.set_status_message(msg);
+                None
+            }
+        }
+    }
+
+    /// Record a failed `user_agent.status` RPC attempt cleanly.
+    pub fn apply_user_agent_status_error(&mut self, error: impl Into<String>) {
+        self.user_agent_loading = false;
+        self.set_status_message(format!("user_agent.status failed: {}", error.into()));
     }
 
     /// Update the `/sessions` picker list.
@@ -1456,7 +1701,38 @@ impl AppState {
                 Vec::new()
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                self.swarm_overlay.select_next();
+                self.swarm_overlay
+                    .select_next_in_tree(&self.collapsed_tree_nodes);
+                Vec::new()
+            }
+            KeyCode::Char(' ') => {
+                self.toggle_swarm_node_collapse();
+                Vec::new()
+            }
+            KeyCode::Left => {
+                if let Some(row) = self
+                    .swarm_overlay
+                    .selected_tree_row(&self.collapsed_tree_nodes)
+                    && row.has_children
+                    && !row.collapsed
+                {
+                    self.collapsed_tree_nodes.insert(row.name);
+                    self.swarm_overlay
+                        .clamp_selection_in_tree(&self.collapsed_tree_nodes);
+                }
+                Vec::new()
+            }
+            KeyCode::Right => {
+                if let Some(row) = self
+                    .swarm_overlay
+                    .selected_tree_row(&self.collapsed_tree_nodes)
+                    && row.has_children
+                    && row.collapsed
+                {
+                    self.collapsed_tree_nodes.remove(&row.name);
+                    self.swarm_overlay
+                        .clamp_selection_in_tree(&self.collapsed_tree_nodes);
+                }
                 Vec::new()
             }
             KeyCode::PageUp | KeyCode::Char('K') => {
@@ -1495,7 +1771,11 @@ impl AppState {
                 }
             }
             KeyCode::Enter => {
-                if let Some(member) = self.swarm_overlay.selected_member().cloned() {
+                if let Some(member) = self
+                    .swarm_overlay
+                    .selected_member_in_tree(&self.collapsed_tree_nodes)
+                    .cloned()
+                {
                     self.active_view = ActiveView::Transcript;
                     self.jumped_from_swarm = member.name != "coordinator";
                     vec![TuiAction::SwitchSession {
@@ -1773,6 +2053,71 @@ impl AppState {
                     Vec::new()
                 }
             }
+            "projects" => {
+                self.projects_loading = true;
+                if self.projects.is_empty() {
+                    self.set_status_message("Fetching projects...");
+                } else {
+                    let preview: Vec<&str> = self
+                        .projects
+                        .iter()
+                        .take(6)
+                        .map(|p| p.slug.as_str())
+                        .collect();
+                    self.set_status_message(format!(
+                        "Projects: {} (refreshing...)",
+                        preview.join(", ")
+                    ));
+                }
+                vec![TuiAction::ListProjects]
+            }
+            "project" => {
+                if arg.is_empty() {
+                    self.projects_loading = true;
+                    match &self.active_project {
+                        Some(active) => {
+                            self.set_status_message(format!(
+                                "Project: {} ({}) — fetching projects... (Usage: /project <slug>)",
+                                active.slug, active.title
+                            ));
+                        }
+                        None => {
+                            self.set_status_message(
+                                "No active project — fetching projects... (Usage: /project <slug>)",
+                            );
+                        }
+                    }
+                    vec![TuiAction::ListProjects]
+                } else {
+                    match ProjectSlug::parse(arg) {
+                        Ok(slug) => {
+                            self.projects_loading = true;
+                            self.set_status_message(format!("Loading project '{slug}'..."));
+                            vec![TuiAction::GetProject { slug }]
+                        }
+                        Err(err) => {
+                            self.set_status_message(err);
+                            Vec::new()
+                        }
+                    }
+                }
+            }
+            "user-agent" | "user_agent" => match arg {
+                "" | "status" => {
+                    self.user_agent_loading = true;
+                    self.set_status_message("Fetching User Agent status...");
+                    vec![TuiAction::UserAgentStatus { open: false }]
+                }
+                "open" => {
+                    self.user_agent_loading = true;
+                    self.set_status_message("Opening User Agent session...");
+                    vec![TuiAction::UserAgentStatus { open: true }]
+                }
+                _ => {
+                    self.set_status_message("Usage: /user-agent [status|open]");
+                    Vec::new()
+                }
+            },
             "quit" | "exit" => vec![TuiAction::Quit],
             other => {
                 if let Some(template) = self
@@ -2653,4 +2998,172 @@ pub fn parse_tool_toggle(raw: &str, current: bool) -> Option<bool> {
         "off" | "false" | "0" | "disable" | "disabled" => Some(false),
         _ => None,
     }
+}
+
+struct SwarmTreeNodeRef {
+    name: String,
+    children: Vec<SwarmTreeNodeRef>,
+    descendant_count: usize,
+}
+
+fn effective_swarm_parent<'a>(
+    member: &'a SwarmMember,
+    members: &BTreeMap<String, SwarmMember>,
+) -> Option<&'a str> {
+    if member.name == "coordinator" {
+        return None;
+    }
+    let candidate = member.parent.as_deref().or(member.spawned_by.as_deref())?;
+    if candidate == member.name.as_str() || !members.contains_key(candidate) {
+        return None;
+    }
+    Some(candidate)
+}
+
+fn build_swarm_subtree(
+    name: &str,
+    children_by_parent: &BTreeMap<String, Vec<String>>,
+    visited: &mut BTreeSet<String>,
+) -> SwarmTreeNodeRef {
+    visited.insert(name.to_owned());
+    let mut children = Vec::new();
+    let mut descendant_count = 0usize;
+    if let Some(child_names) = children_by_parent.get(name) {
+        for child_name in child_names {
+            if !visited.contains(child_name) {
+                let subtree = build_swarm_subtree(child_name, children_by_parent, visited);
+                descendant_count = descendant_count
+                    .saturating_add(1)
+                    .saturating_add(subtree.descendant_count);
+                children.push(subtree);
+            }
+        }
+    }
+    SwarmTreeNodeRef {
+        name: name.to_owned(),
+        children,
+        descendant_count,
+    }
+}
+
+fn flatten_swarm_tree_node(
+    node: &SwarmTreeNodeRef,
+    depth: usize,
+    is_last: bool,
+    ancestor_has_more: &mut Vec<bool>,
+    collapsed_nodes: &BTreeSet<String>,
+    out: &mut Vec<SwarmTreeRow>,
+) {
+    let mut prefix = String::new();
+    if depth > 0 {
+        for &has_more in ancestor_has_more.iter().take(depth.saturating_sub(1)) {
+            if has_more {
+                prefix.push_str("│ ");
+            } else {
+                prefix.push_str("  ");
+            }
+        }
+        prefix.push_str(if is_last { "└─ " } else { "├─ " });
+    }
+
+    let has_children = !node.children.is_empty();
+    let collapsed = has_children && collapsed_nodes.contains(&node.name);
+    out.push(SwarmTreeRow {
+        name: node.name.clone(),
+        depth,
+        prefix,
+        has_children,
+        collapsed,
+        child_count: node.children.len(),
+        descendant_count: node.descendant_count,
+    });
+
+    if collapsed || !has_children {
+        return;
+    }
+
+    if depth > 0 {
+        ancestor_has_more.push(!is_last);
+    }
+    let len = node.children.len();
+    for (idx, child) in node.children.iter().enumerate() {
+        flatten_swarm_tree_node(
+            child,
+            depth + 1,
+            idx + 1 == len,
+            ancestor_has_more,
+            collapsed_nodes,
+            out,
+        );
+    }
+    if depth > 0 {
+        ancestor_has_more.pop();
+    }
+}
+
+fn build_swarm_tree_rows(
+    roster: &SwarmRoster,
+    collapsed_nodes: &BTreeSet<String>,
+) -> Vec<SwarmTreeRow> {
+    if roster.members.is_empty() {
+        return Vec::new();
+    }
+
+    let mut children_by_parent: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut root_candidates: Vec<String> = Vec::new();
+
+    if roster.members.contains_key("coordinator") {
+        root_candidates.push("coordinator".to_owned());
+    }
+
+    for (name, member) in &roster.members {
+        if name == "coordinator" {
+            continue;
+        }
+        if let Some(parent) = effective_swarm_parent(member, &roster.members) {
+            children_by_parent
+                .entry(parent.to_owned())
+                .or_default()
+                .push(name.clone());
+        } else {
+            root_candidates.push(name.clone());
+        }
+    }
+
+    let mut visited: BTreeSet<String> = BTreeSet::new();
+    let mut forest: Vec<SwarmTreeNodeRef> = Vec::new();
+
+    for root_name in root_candidates {
+        if !visited.contains(&root_name) {
+            forest.push(build_swarm_subtree(
+                &root_name,
+                &children_by_parent,
+                &mut visited,
+            ));
+        }
+    }
+
+    // Cycle-safe fallback: any members trapped in a disconnected parent cycle are broken
+    // deterministically in alphabetical order so no member is ever silently dropped.
+    for name in roster.members.keys() {
+        if !visited.contains(name) {
+            forest.push(build_swarm_subtree(name, &children_by_parent, &mut visited));
+        }
+    }
+
+    let mut rows = Vec::with_capacity(roster.members.len());
+    let mut ancestor_has_more = Vec::new();
+    let root_len = forest.len();
+    for (idx, root) in forest.iter().enumerate() {
+        ancestor_has_more.clear();
+        flatten_swarm_tree_node(
+            root,
+            0,
+            idx + 1 == root_len,
+            &mut ancestor_has_more,
+            collapsed_nodes,
+            &mut rows,
+        );
+    }
+    rows
 }

@@ -13,7 +13,8 @@ use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use epsilon_proto::{
-    BoardMessage, EventScope, ModelConfig, ServerFrame, SessionEntry, SwarmRoster,
+    BoardMessage, EventScope, ModelConfig, ProjectRecord, ProjectSlug, ServerFrame, SessionEntry,
+    SessionId, SwarmRoster, UserAgentRecord,
 };
 use ratatui::Terminal;
 use ratatui::backend::{Backend, CrosstermBackend};
@@ -196,16 +197,15 @@ where
     terminal.draw(|frame| render(frame, &state))?;
 
     let mut transport_closed = false;
-    let (models_tx, mut models_rx) =
-        mpsc::unbounded_channel::<(u64, Result<Value, TransportError>)>();
-    let mut models_req_gen: u64 = 0;
+    let (detached_tx, mut detached_rx) = mpsc::unbounded_channel::<DetachedRpcResult>();
+    let mut detached_gens = DetachedRequestGens::default();
 
     loop {
         if transport_closed {
             let Some(ev) = input_rx.recv().await else {
                 break;
             };
-            if handle_terminal_event(&transport, &mut state, ev, &models_tx, &mut models_req_gen)
+            if handle_terminal_event(&transport, &mut state, ev, &detached_tx, &mut detached_gens)
                 .await
             {
                 break;
@@ -223,18 +223,16 @@ where
                     &transport,
                     &mut state,
                     ev,
-                    &models_tx,
-                    &mut models_req_gen,
+                    &detached_tx,
+                    &mut detached_gens,
                 )
                 .await
                 {
                     break;
                 }
             }
-            Some((req_gen, models_res)) = models_rx.recv() => {
-                if req_gen == models_req_gen {
-                    apply_models_list_result(&mut state, models_res);
-                }
+            Some(detached) = detached_rx.recv() => {
+                apply_detached_rpc_result(&transport, &mut state, &detached_gens, detached).await;
             }
             maybe_transport = transport.next_event() => {
                 match maybe_transport {
@@ -272,28 +270,138 @@ where
     Ok(state)
 }
 
+enum DetachedRpcResult {
+    ModelsList {
+        req_gen: u64,
+        res: Result<Value, TransportError>,
+    },
+    ProjectsList {
+        req_gen: u64,
+        res: Result<Value, TransportError>,
+    },
+    ProjectGet {
+        req_gen: u64,
+        slug: ProjectSlug,
+        res: Result<Value, TransportError>,
+    },
+    UserAgentStatus {
+        req_gen: u64,
+        open: bool,
+        res: Result<Value, TransportError>,
+    },
+}
+
+#[derive(Default)]
+struct DetachedRequestGens {
+    models: u64,
+    projects_list: u64,
+    project_get: u64,
+    user_agent: u64,
+}
+
+async fn apply_detached_rpc_result<T: TuiTransport>(
+    transport: &T,
+    state: &mut AppState,
+    gens: &DetachedRequestGens,
+    detached: DetachedRpcResult,
+) {
+    match detached {
+        DetachedRpcResult::ModelsList { req_gen, res } => {
+            if req_gen == gens.models {
+                apply_models_list_result(state, res);
+            }
+        }
+        DetachedRpcResult::ProjectsList { req_gen, res } => {
+            if req_gen == gens.projects_list {
+                apply_projects_list_result(state, res);
+            }
+        }
+        DetachedRpcResult::ProjectGet { req_gen, slug, res } => {
+            if req_gen == gens.project_get {
+                apply_project_get_result(state, slug.as_str(), res);
+            }
+        }
+        DetachedRpcResult::UserAgentStatus { req_gen, open, res } => {
+            if req_gen == gens.user_agent
+                && let Some(session_id) = apply_user_agent_status_result(state, res, open)
+            {
+                let _ = dispatch_action(transport, state, TuiAction::SwitchSession { session_id })
+                    .await;
+            }
+        }
+    }
+}
+
 async fn handle_terminal_event<T: TuiTransport>(
     transport: &T,
     state: &mut AppState,
     ev: Event,
-    models_tx: &mpsc::UnboundedSender<(u64, Result<Value, TransportError>)>,
-    models_req_gen: &mut u64,
+    detached_tx: &mpsc::UnboundedSender<DetachedRpcResult>,
+    detached_gens: &mut DetachedRequestGens,
 ) -> bool {
     match ev {
         Event::Key(key) => {
             let actions = state.handle_key(key);
             for action in actions {
-                if matches!(action, TuiAction::ListModels)
-                    && let Some(fut) = transport.call_detached("models.list", json!({}))
-                {
-                    *models_req_gen = models_req_gen.saturating_add(1);
-                    let req_gen = *models_req_gen;
-                    let tx = models_tx.clone();
-                    tokio::spawn(async move {
-                        let res = fut.await;
-                        let _ = tx.send((req_gen, res));
-                    });
-                    continue;
+                match action {
+                    TuiAction::ListModels => {
+                        if let Some(fut) = transport.call_detached("models.list", json!({})) {
+                            detached_gens.models = detached_gens.models.saturating_add(1);
+                            let req_gen = detached_gens.models;
+                            let tx = detached_tx.clone();
+                            tokio::spawn(async move {
+                                let res = fut.await;
+                                let _ = tx.send(DetachedRpcResult::ModelsList { req_gen, res });
+                            });
+                            continue;
+                        }
+                    }
+                    TuiAction::ListProjects => {
+                        if let Some(fut) = transport.call_detached("project.list", json!({})) {
+                            detached_gens.projects_list =
+                                detached_gens.projects_list.saturating_add(1);
+                            let req_gen = detached_gens.projects_list;
+                            let tx = detached_tx.clone();
+                            tokio::spawn(async move {
+                                let res = fut.await;
+                                let _ = tx.send(DetachedRpcResult::ProjectsList { req_gen, res });
+                            });
+                            continue;
+                        }
+                    }
+                    TuiAction::GetProject { ref slug } => {
+                        if let Some(fut) =
+                            transport.call_detached("project.get", json!({ "slug": slug }))
+                        {
+                            detached_gens.project_get = detached_gens.project_get.saturating_add(1);
+                            let req_gen = detached_gens.project_get;
+                            let slug = slug.clone();
+                            let tx = detached_tx.clone();
+                            tokio::spawn(async move {
+                                let res = fut.await;
+                                let _ =
+                                    tx.send(DetachedRpcResult::ProjectGet { req_gen, slug, res });
+                            });
+                            continue;
+                        }
+                    }
+                    TuiAction::UserAgentStatus { open } => {
+                        if let Some(fut) = transport.call_detached("user_agent.status", json!({})) {
+                            detached_gens.user_agent = detached_gens.user_agent.saturating_add(1);
+                            let req_gen = detached_gens.user_agent;
+                            let tx = detached_tx.clone();
+                            tokio::spawn(async move {
+                                let res = fut.await;
+                                let _ = tx.send(DetachedRpcResult::UserAgentStatus {
+                                    req_gen,
+                                    open,
+                                    res,
+                                });
+                            });
+                            continue;
+                        }
+                    }
+                    _ => {}
                 }
                 if dispatch_action(transport, state, action).await {
                     return true;
@@ -387,41 +495,22 @@ pub async fn dispatch_action<T: TuiTransport>(
             let res = transport.call("models.list", json!({})).await;
             apply_models_list_result(state, res);
         }
+        TuiAction::ListProjects => {
+            let res = transport.call("project.list", json!({})).await;
+            apply_projects_list_result(state, res);
+        }
+        TuiAction::GetProject { slug } => {
+            let res = transport.call("project.get", json!({ "slug": slug })).await;
+            apply_project_get_result(state, slug.as_str(), res);
+        }
+        TuiAction::UserAgentStatus { open } => {
+            let res = transport.call("user_agent.status", json!({})).await;
+            if let Some(session_id) = apply_user_agent_status_result(state, res, open) {
+                switch_to_session(transport, state, session_id).await;
+            }
+        }
         TuiAction::SwitchSession { session_id } => {
-            let open_params = json!({ "session_id": session_id });
-            match transport.call("session.open", open_params).await {
-                Ok(val) => match serde_json::from_value::<SessionSnapshot>(val) {
-                    Ok(snap) if snap.meta.session_id == session_id => {
-                        state.apply_session_snapshot(snap);
-                    }
-                    Ok(snap) => {
-                        state.set_status_message(format!(
-                            "session.open returned mismatched session {} (expected {session_id})",
-                            snap.meta.session_id
-                        ));
-                        return false;
-                    }
-                    Err(err) => {
-                        state.set_status_message(format!(
-                            "session.open returned malformed snapshot: {err}"
-                        ));
-                        return false;
-                    }
-                },
-                Err(err) => {
-                    state.set_status_message(format!("session.open failed: {err}"));
-                    return false;
-                }
-            }
-            let scope = EventScope::Session(session_id);
-            let after_seq = state.last_seq(&scope);
-            let sub_params = json!({
-                "scope": scope,
-                "after_seq": after_seq,
-            });
-            if let Err(err) = transport.call("events.subscribe", sub_params).await {
-                state.set_status_message(format!("events.subscribe failed: {err}"));
-            }
+            switch_to_session(transport, state, session_id).await;
         }
         TuiAction::OpenTree { session_id } => {
             let params = json!({ "session_id": session_id });
@@ -522,15 +611,13 @@ fn apply_swarm_status_response(state: &mut AppState, val: Value) {
         return;
     }
     if let Ok(roster) = serde_json::from_value::<SwarmRoster>(val.clone()) {
-        state.swarm_overlay.roster = Some(roster);
-        state.swarm_overlay.clamp_selection();
+        state.set_swarm_roster(roster);
         return;
     }
     if let Some(roster_val) = val.get("roster").cloned()
         && let Ok(roster) = serde_json::from_value::<SwarmRoster>(roster_val)
     {
-        state.swarm_overlay.roster = Some(roster);
-        state.swarm_overlay.clamp_selection();
+        state.set_swarm_roster(roster);
     }
 }
 
@@ -576,6 +663,136 @@ fn apply_models_list_result(state: &mut AppState, res: Result<Value, TransportEr
         }
         Err(err) => {
             state.apply_models_list_error(err.to_string());
+        }
+    }
+}
+
+async fn switch_to_session<T: TuiTransport>(
+    transport: &T,
+    state: &mut AppState,
+    session_id: SessionId,
+) {
+    let open_params = json!({ "session_id": session_id });
+    match transport.call("session.open", open_params).await {
+        Ok(val) => match serde_json::from_value::<SessionSnapshot>(val) {
+            Ok(snap) if snap.meta.session_id == session_id => {
+                state.apply_session_snapshot(snap);
+            }
+            Ok(snap) => {
+                state.set_status_message(format!(
+                    "session.open returned mismatched session {} (expected {session_id})",
+                    snap.meta.session_id
+                ));
+                return;
+            }
+            Err(err) => {
+                state
+                    .set_status_message(format!("session.open returned malformed snapshot: {err}"));
+                return;
+            }
+        },
+        Err(err) => {
+            state.set_status_message(format!("session.open failed: {err}"));
+            return;
+        }
+    }
+    let scope = EventScope::Session(session_id);
+    let after_seq = state.last_seq(&scope);
+    let sub_params = json!({
+        "scope": scope,
+        "after_seq": after_seq,
+    });
+    if let Err(err) = transport.call("events.subscribe", sub_params).await {
+        state.set_status_message(format!("events.subscribe failed: {err}"));
+    }
+}
+
+fn apply_projects_list_result(state: &mut AppState, res: Result<Value, TransportError>) {
+    match res {
+        Ok(val) => {
+            let projects: Option<Vec<ProjectRecord>> =
+                serde_json::from_value(val.clone()).ok().or_else(|| {
+                    val.get("projects")
+                        .cloned()
+                        .and_then(|v| serde_json::from_value(v).ok())
+                });
+            match projects {
+                Some(list) => state.apply_projects_list(list),
+                None => state.apply_projects_list_error("malformed project.list payload"),
+            }
+        }
+        Err(err) => {
+            state.apply_projects_list_error(err.to_string());
+        }
+    }
+}
+
+fn apply_project_get_result(state: &mut AppState, slug: &str, res: Result<Value, TransportError>) {
+    match res {
+        Ok(val) => {
+            let project: Option<ProjectRecord> =
+                serde_json::from_value(val.clone()).ok().or_else(|| {
+                    val.get("project")
+                        .cloned()
+                        .and_then(|v| serde_json::from_value(v).ok())
+                });
+            match project {
+                Some(record) => state.apply_project_record(record),
+                None => state.apply_project_get_error(slug, "malformed project.get payload"),
+            }
+        }
+        Err(err) => {
+            state.apply_project_get_error(slug, err.to_string());
+        }
+    }
+}
+
+fn parse_user_agent_status_value(val: Value) -> Result<Option<UserAgentRecord>, String> {
+    if val.is_null() {
+        return Ok(None);
+    }
+    if let Some(obj) = val.as_object()
+        && (obj.contains_key("user_agent") || obj.contains_key("initialized"))
+    {
+        let initialized = obj.get("initialized").and_then(Value::as_bool);
+        match obj.get("user_agent") {
+            None | Some(Value::Null) => {
+                if initialized == Some(true) {
+                    return Err(
+                        "malformed user_agent.status payload: initialized=true without user_agent"
+                            .to_owned(),
+                    );
+                }
+                return Ok(None);
+            }
+            Some(ua_val) => {
+                let rec = serde_json::from_value::<UserAgentRecord>(ua_val.clone())
+                    .map_err(|err| format!("malformed user_agent.status payload: {err}"))?;
+                return Ok(Some(rec));
+            }
+        }
+    }
+    serde_json::from_value::<UserAgentRecord>(val)
+        .map(Some)
+        .map_err(|err| format!("malformed user_agent.status payload: {err}"))
+}
+
+fn apply_user_agent_status_result(
+    state: &mut AppState,
+    res: Result<Value, TransportError>,
+    open: bool,
+) -> Option<SessionId> {
+    match res {
+        Ok(val) => match parse_user_agent_status_value(val) {
+            Ok(record) => state.apply_user_agent_status(record, open),
+            Err(err) => {
+                state.apply_user_agent_status_error(err);
+                None
+            }
+        },
+        Err(err) => {
+            state.apply_user_agent_status_error(err.to_string());
+            None
         }
     }
 }
