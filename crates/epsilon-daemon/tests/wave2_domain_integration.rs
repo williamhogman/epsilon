@@ -780,6 +780,51 @@ async fn stall_check_silent_without_workers_and_does_not_spam_overnight() {
         .unwrap()
         .to_owned();
 
+    // Deterministically wait for coordinator turn completion, `MemberState::Waiting`, AND
+    // `daemon.info()["active_turns"] == 0` (which reads `active_drivers_count()`, strictly
+    // ordered AFTER `sync_swarm_stall_status` completes and `driver_guard` drops).
+    async fn wait_for_coordinator_settled(
+        state: &Arc<DaemonState>,
+        swarm_id: &str,
+        coord_sid: &str,
+        expected_assistant_turns: usize,
+    ) {
+        let mut last_turns = 0usize;
+        let mut last_state = serde_json::Value::Null;
+        let mut last_active_turns = None;
+        for _ in 0..50 {
+            let opened = rpc_ok(state, "session.open", json!({ "session_id": coord_sid })).await;
+            last_turns = opened["active_branch"]
+                .as_array()
+                .map(|entries| {
+                    entries
+                        .iter()
+                        .filter(|e| e["kind"]["type"] == "assistant_turn")
+                        .count()
+                })
+                .unwrap_or(0);
+            let st = rpc_ok(state, "swarm.status", json!({ "swarm_id": swarm_id })).await;
+            last_state = st["roster"]["members"]["coordinator"]["state"].clone();
+            let info = rpc_ok(state, "daemon.info", json!({})).await;
+            last_active_turns = info["active_turns"].as_u64();
+
+            if last_turns == expected_assistant_turns
+                && last_state == "waiting"
+                && last_active_turns == Some(0)
+            {
+                assert_eq!(
+                    serde_json::from_value::<MemberState>(last_state).unwrap(),
+                    MemberState::Waiting
+                );
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!(
+            "coordinator did not settle: assistant_turns={last_turns} (expected {expected_assistant_turns}), member_state={last_state}, active_turns={last_active_turns:?}"
+        );
+    }
+
     // Run one coordinator turn so coordinator transitions Working -> Waiting with 0 workers.
     rpc_ok(
         &state,
@@ -787,14 +832,7 @@ async fn stall_check_silent_without_workers_and_does_not_spam_overnight() {
         json!({ "session_id": coord_sid, "text": "Finish up", "wait": true }),
     )
     .await;
-
-    for _ in 0..50 {
-        let st = rpc_ok(&state, "swarm.status", json!({ "swarm_id": "sw-stall" })).await;
-        if st["roster"]["members"]["coordinator"]["state"] == "waiting" {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    wait_for_coordinator_settled(&state, "sw-stall", &coord_sid, 1).await;
 
     // 0 non-coordinator workers => ZERO StallChecks over 12 x 5min!
     for _ in 0..12 {
@@ -829,22 +867,8 @@ async fn stall_check_silent_without_workers_and_does_not_spam_overnight() {
         SchedulerTrigger::SwarmStallCheck { .. }
     ));
 
-    // Wait for coordinator to finish its StallCheck turn and return to Waiting.
-    for _ in 0..50 {
-        let st = rpc_ok(&state, "swarm.status", json!({ "swarm_id": "sw-stall" })).await;
-        if st["roster"]["members"]["coordinator"]["state"] == "waiting" {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    let st = rpc_ok(&state, "swarm.status", json!({ "swarm_id": "sw-stall" })).await;
-    assert_eq!(
-        serde_json::from_value::<MemberState>(
-            st["roster"]["members"]["coordinator"]["state"].clone()
-        )
-        .unwrap(),
-        MemberState::Waiting
-    );
+    // Wait for coordinator to finish its StallCheck turn, return to Waiting, and drop its driver.
+    wait_for_coordinator_settled(&state, "sw-stall", &coord_sid, 2).await;
 
     // Overnight: advancing 10 more 5-minute intervals MUST NOT spam StallCheck again!
     for _ in 0..10 {
@@ -867,13 +891,7 @@ async fn stall_check_silent_without_workers_and_does_not_spam_overnight() {
         }),
     )
     .await;
-    for _ in 0..50 {
-        let st = rpc_ok(&state, "swarm.status", json!({ "swarm_id": "sw-stall" })).await;
-        if st["roster"]["members"]["coordinator"]["state"] == "waiting" {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    wait_for_coordinator_settled(&state, "sw-stall", &coord_sid, 3).await;
 
     // After genuine board activity and settling back to Waiting, a new stall fires once again.
     clock.advance(300_000);
@@ -883,6 +901,7 @@ async fn stall_check_silent_without_workers_and_does_not_spam_overnight() {
         fired2[0],
         SchedulerTrigger::SwarmStallCheck { .. }
     ));
+    wait_for_coordinator_settled(&state, "sw-stall", &coord_sid, 4).await;
 }
 
 struct GatedModelClient {
