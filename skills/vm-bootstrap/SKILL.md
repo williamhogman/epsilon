@@ -47,7 +47,7 @@ outside `/nix/store`:
           services.epsilon = {
             enable = true;
             # Runtime files must be mode 0600 outside /nix/store (PR-08).
-            configFile = "/etc/epsilon/config.toml";
+            environmentFile = "/etc/epsilon/epsilon.env";
             joinCertFile = "/var/lib/epsilon/join-cert.json";
           };
         }
@@ -84,14 +84,14 @@ chmod 600 <ssh-key-path>
 
 Create a private temporary staging directory (`chmod 700`) mirroring the target
 runtime paths outside `/nix/store`, and copy the short-lived swarm join
-certificate and runtime config with mode `0600`:
+certificate and runtime environment file with mode `0600`:
 
 ```bash
 EXTRA_DIR="$(mktemp -d)"
 chmod 700 "$EXTRA_DIR"
 mkdir -p "$EXTRA_DIR/var/lib/epsilon" "$EXTRA_DIR/etc/epsilon"
 install -m 600 ~/.epsilon/staging/join-cert.json "$EXTRA_DIR/var/lib/epsilon/join-cert.json"
-install -m 600 ~/.epsilon/staging/config.toml "$EXTRA_DIR/etc/epsilon/config.toml"
+install -m 600 ~/.epsilon/staging/epsilon.env "$EXTRA_DIR/etc/epsilon/epsilon.env"
 ```
 
 Remove `$EXTRA_DIR` immediately after bootstrap finishes or fails.

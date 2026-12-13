@@ -40,7 +40,52 @@ struct BudgetState {
     budget: ComputeBudget,
     tracked_active_ids: BTreeSet<String>,
     destroyed_ids: BTreeSet<String>,
+    preexisting_untracked: u32,
     last_updated_ms: u64,
+}
+
+struct ProvisionReservationGuard<'a> {
+    manager: &'a BudgetedComputeManager,
+    reserved_cost_cents: u64,
+    armed: bool,
+}
+
+impl<'a> ProvisionReservationGuard<'a> {
+    fn new(manager: &'a BudgetedComputeManager, reserved_cost_cents: u64) -> Self {
+        Self {
+            manager,
+            reserved_cost_cents,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    fn rollback(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        let mut guard = self.manager.lock_state();
+        guard.budget.active_instances = guard.budget.active_instances.saturating_sub(1);
+        guard.budget.spent_cents = guard
+            .budget
+            .spent_cents
+            .saturating_sub(self.reserved_cost_cents);
+        guard.last_updated_ms = self.manager.clock.now_ms();
+    }
+}
+
+impl Drop for ProvisionReservationGuard<'_> {
+    fn drop(&mut self) {
+        // Roll back on panic unwind, but NOT on normal async cancellation where an
+        // in-flight cloud VM may already have been created (fail-closed [D8]).
+        if self.armed && std::thread::panicking() {
+            self.rollback();
+        }
+    }
 }
 
 /// Fail-closed budget and validation wrapper around [`ComputeProvider`]
@@ -64,6 +109,7 @@ impl BudgetedComputeManager {
         clock: Arc<dyn Clock>,
     ) -> Self {
         let now_ms = clock.now_ms();
+        let preexisting_untracked = budget.active_instances;
         Self {
             provider,
             clock,
@@ -71,6 +117,7 @@ impl BudgetedComputeManager {
                 budget,
                 tracked_active_ids: BTreeSet::new(),
                 destroyed_ids: BTreeSet::new(),
+                preexisting_untracked,
                 last_updated_ms: now_ms,
             }),
         }
@@ -113,7 +160,7 @@ impl BudgetedComputeManager {
     /// 4. `spec` fails strict slug/path/injection validation.
     pub async fn provision(&self, spec: &VmSpec) -> CoreResult<VmHandle> {
         // Atomically check all invariants and reserve budget before releasing the lock.
-        {
+        let mut reservation = {
             let mut guard = self.lock_state();
             if !guard.budget.owner_approved {
                 return Err(CoreError::InvalidState(
@@ -154,10 +201,12 @@ impl BudgetedComputeManager {
             guard.budget.active_instances = next_active;
             guard.budget.spent_cents = next_spent;
             guard.last_updated_ms = self.clock.now_ms();
-        }
+            ProvisionReservationGuard::new(self, spec.estimated_cost_cents)
+        };
 
         match self.provider.provision(spec).await {
             Ok(handle) => {
+                reservation.disarm();
                 let mut guard = self.lock_state();
                 if !handle.id.is_empty() {
                     guard.destroyed_ids.remove(&handle.id);
@@ -167,13 +216,7 @@ impl BudgetedComputeManager {
                 Ok(handle)
             }
             Err(err) => {
-                let mut guard = self.lock_state();
-                guard.budget.active_instances = guard.budget.active_instances.saturating_sub(1);
-                guard.budget.spent_cents = guard
-                    .budget
-                    .spent_cents
-                    .saturating_sub(spec.estimated_cost_cents);
-                guard.last_updated_ms = self.clock.now_ms();
+                reservation.rollback();
                 Err(err)
             }
         }
@@ -194,11 +237,13 @@ impl BudgetedComputeManager {
         self.provider.destroy(id).await?;
 
         let mut guard = self.lock_state();
-        let was_tracked = guard.tracked_active_ids.remove(id);
-        let already_destroyed = guard.destroyed_ids.contains(id);
-        if was_tracked || !already_destroyed {
-            guard.budget.active_instances = guard.budget.active_instances.saturating_sub(1);
+        if guard.tracked_active_ids.remove(id) {
             guard.destroyed_ids.insert(id.to_owned());
+            guard.budget.active_instances = guard.budget.active_instances.saturating_sub(1);
+        } else if !guard.destroyed_ids.contains(id) && guard.preexisting_untracked > 0 {
+            guard.destroyed_ids.insert(id.to_owned());
+            guard.preexisting_untracked -= 1;
+            guard.budget.active_instances = guard.budget.active_instances.saturating_sub(1);
         }
         guard.last_updated_ms = self.clock.now_ms();
         Ok(())
@@ -403,6 +448,11 @@ fn validate_nix_flake_ref(value: &str) -> CoreResult<()> {
             "nix_flake_ref must not contain backslashes".to_owned(),
         ));
     }
+    if value.contains("..") {
+        return Err(CoreError::InvalidEntry(format!(
+            "nix_flake_ref '{value}' must not contain '..' path traversal"
+        )));
+    }
     if value
         .bytes()
         .any(|b| matches!(b, b';' | b'|' | b'$' | b'`' | b'\'' | b'"' | b'<' | b'>'))
@@ -416,6 +466,14 @@ fn validate_nix_flake_ref(value: &str) -> CoreResult<()> {
 
 fn validate_target_host(host: &str) -> CoreResult<()> {
     reject_common_bad_chars("target_host", host, MAX_HOST_LEN)?;
+    if host.contains(':') {
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(CoreError::InvalidEntry(format!(
+                "target_host '{host}' with ':' must be a valid bare IPv6 address"
+            )));
+        }
+        return Ok(());
+    }
     let bytes = host.as_bytes();
     if !bytes[0].is_ascii_alphanumeric() {
         return Err(CoreError::InvalidEntry(format!(
@@ -429,7 +487,7 @@ fn validate_target_host(host: &str) -> CoreResult<()> {
     }
     if !bytes
         .iter()
-        .all(|b| b.is_ascii_alphanumeric() || *b == b'.' || *b == b'-' || *b == b':')
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'.' || *b == b'-')
     {
         return Err(CoreError::InvalidEntry(format!(
             "target_host '{host}' contains invalid hostname or IP characters"
@@ -670,5 +728,35 @@ mod tests {
         );
         assert!(build_nixos_anywhere_bootstrap_plan(&spec, "203.0.113.10", "-evil").is_err());
         assert!(build_nixos_anywhere_bootstrap_plan(&spec, "203.0.113.10", "/").is_err());
+
+        // MUST-3: reject non-IPv6 colon hosts, allow valid bare IPv6 addresses.
+        for bad_colon_host in ["203.0.113.10:2222", "example.com:evil", "a:::::", "[::1]"] {
+            assert!(
+                build_nixos_anywhere_bootstrap_plan(&spec, bad_colon_host, "/tmp/ef").is_err(),
+                "expected target_host '{bad_colon_host}' to be rejected"
+            );
+        }
+        for valid_ipv6 in ["::1", "2001:db8::1"] {
+            let plan = build_nixos_anywhere_bootstrap_plan(&spec, valid_ipv6, "/tmp/ef")
+                .expect("valid bare IPv6 target_host must succeed");
+            assert_eq!(
+                plan.argv[1].last().map(String::as_str),
+                Some(format!("nixos@{valid_ipv6}").as_str())
+            );
+        }
+
+        // MUST-4: reject '..' path traversal in nix_flake_ref.
+        for bad_flake_ref in ["/home/operator/../../etc#vm", "path:/tmp/../etc#vm"] {
+            let mut bad_flake = valid_spec();
+            bad_flake.nix_flake_ref = bad_flake_ref.to_owned();
+            assert!(
+                validate_vm_spec(&bad_flake).is_err(),
+                "expected nix_flake_ref '{bad_flake_ref}' to be rejected"
+            );
+            assert!(
+                build_nixos_anywhere_bootstrap_plan(&bad_flake, "203.0.113.10", "/tmp/ef").is_err(),
+                "expected planner to reject nix_flake_ref '{bad_flake_ref}'"
+            );
+        }
     }
 }

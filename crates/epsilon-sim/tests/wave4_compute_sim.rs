@@ -9,7 +9,7 @@
 //! 6. Concurrent reservation safety and `PR-01` double-run seeded determinism.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use epsilon_core::{
@@ -341,6 +341,220 @@ async fn idempotent_provider_double_destroy_cannot_corrupt_active_instance_count
 }
 
 #[tokio::test]
+async fn unknown_destroy_against_idempotent_provider_cannot_bypass_max_instances() {
+    let clock = Arc::new(VirtualClock::new(2_000));
+    let provider = Arc::new(IdempotentDestroyProvider {
+        next_id: AtomicU64::new(0),
+    });
+    let manager = BudgetedComputeManager::new(provider, approved_budget(1, 1_000), clock);
+
+    let vm1 = manager
+        .provision(&sample_spec("worker-01", 100))
+        .await
+        .expect("vm1");
+    assert_eq!(manager.budget().active_instances, 1);
+
+    // Destroying an unknown ID on an idempotent provider must NOT release vm1's slot.
+    manager
+        .destroy("unknown-1")
+        .await
+        .expect("idempotent provider returns Ok for unknown id");
+    assert_eq!(manager.budget().active_instances, 1);
+    assert_eq!(manager.budget().spent_cents, 100);
+
+    // With max_instances == 1, a 2nd provision must still be refused fail-closed.
+    let err = manager
+        .provision(&sample_spec("worker-02", 100))
+        .await
+        .expect_err("max_instances == 1 must still reject 2nd provision");
+    assert!(matches!(err, CoreError::InvalidState(_)));
+    assert_eq!(manager.budget().active_instances, 1);
+    assert_eq!(manager.budget().spent_cents, 100);
+
+    // Destroying the real active VM releases the slot.
+    manager.destroy(&vm1.id).await.expect("destroy vm1");
+    assert_eq!(manager.budget().active_instances, 0);
+}
+
+#[tokio::test]
+async fn preexisting_untracked_instances_destroy_at_most_initial_count() {
+    let clock = Arc::new(VirtualClock::new(2_500));
+    let provider = Arc::new(IdempotentDestroyProvider {
+        next_id: AtomicU64::new(0),
+    });
+    let initial = ComputeBudget {
+        max_instances: 2,
+        max_spend_cents: 1_000,
+        active_instances: 1,
+        spent_cents: 100,
+        owner_approved: true,
+    };
+    let manager = BudgetedComputeManager::new(provider, initial, clock);
+
+    let vm1 = manager
+        .provision(&sample_spec("worker-01", 100))
+        .await
+        .expect("vm1 occupies second slot");
+    assert_eq!(manager.budget().active_instances, 2);
+
+    // First destroy of a preexisting untracked VM consumes the 1 preexisting slot.
+    manager
+        .destroy("legacy-vm-1")
+        .await
+        .expect("destroy preexisting vm");
+    assert_eq!(manager.budget().active_instances, 1);
+
+    // Repeating legacy-vm-1 or passing another unknown ID must NOT decrement vm1's slot.
+    manager
+        .destroy("legacy-vm-1")
+        .await
+        .expect("repeat destroy legacy vm");
+    manager
+        .destroy("unknown-99")
+        .await
+        .expect("unknown destroy after preexisting exhausted");
+    assert_eq!(manager.budget().active_instances, 1);
+
+    manager.destroy(&vm1.id).await.expect("destroy vm1");
+    assert_eq!(manager.budget().active_instances, 0);
+}
+
+struct PanickingOnceProvider {
+    should_panic: AtomicBool,
+    next_id: AtomicU64,
+}
+
+#[async_trait]
+impl ComputeProvider for PanickingOnceProvider {
+    fn provider_name(&self) -> &str {
+        "panicking"
+    }
+
+    async fn provision(&self, spec: &VmSpec) -> CoreResult<VmHandle> {
+        if self.should_panic.swap(false, Ordering::SeqCst) {
+            panic!("simulated provider panic during provision");
+        }
+        let seq = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
+        Ok(VmHandle {
+            id: format!("recovered-vm-{seq}"),
+            name: spec.name.clone(),
+            provider: spec.provider.clone(),
+            address: format!("203.0.113.{seq}"),
+            state: VmState::Running,
+            estimated_cost_cents: spec.estimated_cost_cents,
+            created_at_ms: 3_000 * seq,
+        })
+    }
+
+    async fn status(&self, id: &str) -> CoreResult<VmHandle> {
+        Err(CoreError::NotFound(id.to_owned()))
+    }
+
+    async fn destroy(&self, _id: &str) -> CoreResult<()> {
+        Ok(())
+    }
+
+    async fn list(&self) -> CoreResult<Vec<VmHandle>> {
+        Ok(Vec::new())
+    }
+}
+
+#[tokio::test]
+async fn panicking_provider_rolls_back_budget_reservation_via_raii_guard() {
+    let clock = Arc::new(VirtualClock::new(3_000));
+    let provider = Arc::new(PanickingOnceProvider {
+        should_panic: AtomicBool::new(true),
+        next_id: AtomicU64::new(0),
+    });
+    let manager = Arc::new(BudgetedComputeManager::new(
+        provider,
+        approved_budget(1, 200),
+        clock,
+    ));
+
+    let mgr_for_task = manager.clone();
+    let join_err = tokio::spawn(async move {
+        let _ = mgr_for_task
+            .provision(&sample_spec("worker-panic", 200))
+            .await;
+    })
+    .await
+    .expect_err("panicking provider must unwind spawned task");
+    assert!(join_err.is_panic());
+
+    // RAII Drop guard must have rolled back both active_instances and spent_cents.
+    assert_eq!(manager.budget().active_instances, 0);
+    assert_eq!(manager.budget().spent_cents, 0);
+
+    // Subsequent provision within the same 1-instance / 200-cent budget must succeed.
+    let vm = manager
+        .provision(&sample_spec("worker-recovered", 200))
+        .await
+        .expect("subsequent provision succeeds after panic rollback");
+    assert_eq!(vm.id, "recovered-vm-1");
+    assert_eq!(manager.budget().active_instances, 1);
+    assert_eq!(manager.budget().spent_cents, 200);
+}
+
+struct PendingProvisionProvider {
+    started: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl ComputeProvider for PendingProvisionProvider {
+    fn provider_name(&self) -> &str {
+        "pending"
+    }
+
+    async fn provision(&self, _spec: &VmSpec) -> CoreResult<VmHandle> {
+        self.started.notify_one();
+        std::future::pending::<CoreResult<VmHandle>>().await
+    }
+
+    async fn status(&self, id: &str) -> CoreResult<VmHandle> {
+        Err(CoreError::NotFound(id.to_owned()))
+    }
+
+    async fn destroy(&self, _id: &str) -> CoreResult<()> {
+        Ok(())
+    }
+
+    async fn list(&self) -> CoreResult<Vec<VmHandle>> {
+        Ok(Vec::new())
+    }
+}
+
+#[tokio::test]
+async fn cancelled_provision_retains_reservation_fail_closed() {
+    let clock = Arc::new(VirtualClock::new(4_000));
+    let started = Arc::new(tokio::sync::Notify::new());
+    let provider = Arc::new(PendingProvisionProvider {
+        started: started.clone(),
+    });
+    let manager = Arc::new(BudgetedComputeManager::new(
+        provider,
+        approved_budget(1, 300),
+        clock,
+    ));
+
+    let mgr_for_task = manager.clone();
+    let handle = tokio::spawn(async move {
+        let _ = mgr_for_task
+            .provision(&sample_spec("worker-cancel", 150))
+            .await;
+    });
+
+    started.notified().await;
+    handle.abort();
+    let join_err = handle.await.expect_err("aborted task returns JoinError");
+    assert!(join_err.is_cancelled());
+
+    // Normal async cancellation must NOT refund reservation (in-flight cloud VM may exist).
+    assert_eq!(manager.budget().active_instances, 1);
+    assert_eq!(manager.budget().spent_cents, 150);
+}
+
+#[tokio::test]
 async fn invalid_vm_spec_fails_closed_before_provider_and_bootstrap_plan_rejects_injections() {
     let clock = Arc::new(VirtualClock::new(1_700_000_000_000));
     let rng = Arc::new(SeededRng::new(77));
@@ -420,6 +634,12 @@ async fn invalid_vm_spec_fails_closed_before_provider_and_bootstrap_plan_rejects
     flag_flake.nix_flake_ref = "--build-on=local".to_owned();
     bad_specs.push(flag_flake);
 
+    for bad_flake_ref in ["/home/operator/../../etc#vm", "path:/tmp/../etc#vm"] {
+        let mut traversal_flake = valid.clone();
+        traversal_flake.nix_flake_ref = bad_flake_ref.to_owned();
+        bad_specs.push(traversal_flake);
+    }
+
     for bad_path in [
         "/nix/store/abc123-secret-key",
         "/NIX/STORE/abc123-secret-key",
@@ -455,7 +675,7 @@ async fn invalid_vm_spec_fails_closed_before_provider_and_bootstrap_plan_rejects
     assert_eq!(manager.budget().active_instances, 0);
     assert_eq!(manager.budget().spent_cents, 0);
 
-    // Reject target_host and extra_files_dir injections.
+    // Reject target_host and extra_files_dir injections (including non-IPv6 colon hosts).
     for bad_host in [
         "",
         "-oProxyCommand=id",
@@ -463,6 +683,10 @@ async fn invalid_vm_spec_fails_closed_before_provider_and_bootstrap_plan_rejects
         "user@203.0.113.1",
         "host with space",
         "host;id",
+        "203.0.113.10:2222",
+        "example.com:evil",
+        "a:::::",
+        "[::1]",
     ] {
         assert!(
             build_nixos_anywhere_bootstrap_plan(&valid, bad_host, "/tmp/epsilon-extra").is_err(),
@@ -482,6 +706,17 @@ async fn invalid_vm_spec_fails_closed_before_provider_and_bootstrap_plan_rejects
         assert!(
             build_nixos_anywhere_bootstrap_plan(&valid, "203.0.113.42", bad_dir).is_err(),
             "planner must reject extra_files_dir '{bad_dir}'"
+        );
+    }
+
+    // Valid bare IPv6 target_host addresses remain accepted.
+    for valid_ipv6 in ["::1", "2001:db8::1"] {
+        let ipv6_plan =
+            build_nixos_anywhere_bootstrap_plan(&valid, valid_ipv6, "/tmp/epsilon-extra")
+                .expect("valid bare IPv6 target_host must succeed");
+        assert_eq!(
+            ipv6_plan.argv[1].last().map(String::as_str),
+            Some(format!("nixos@{valid_ipv6}").as_str())
         );
     }
 }
