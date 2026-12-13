@@ -1,8 +1,8 @@
 # epsilon documentation
 
 Status: Draft v2 (2026-12-12). Founding, detailed architectural, and
-post-Milestone 1 design decisions are Decided `[D1]` through `[D62]` and
-Accepted (ADRs 0001 through 0011). Remaining operational and post-Milestone 1
+post-Milestone 1 design decisions are Decided `[D1]` through `[D63]` and
+Accepted (ADRs 0001 through 0014). Remaining operational and post-Milestone 1
 items are Proposed.
 
 ## Reading order
@@ -24,7 +24,7 @@ items are Proposed.
 | [docs/open-questions.md](open-questions.md) | Open operational questions, tensions, closed design list |
 | [docs/interviews/2026-12-11-founding-interview.md](interviews/2026-12-11-founding-interview.md) | Founding owner decisions `[D1]`..`[D12]`, verbatim |
 | [docs/interviews/2026-12-11-design-interview.md](interviews/2026-12-11-design-interview.md) | Detailed design decisions `[D13]`..`[D38]`, verbatim |
-| [docs/interviews/2026-12-12-post-m1-interview.md](interviews/2026-12-12-post-m1-interview.md) | Post-Milestone 1 owner decisions `[D39]`..`[D62]`, verbatim |
+| [docs/interviews/2026-12-12-post-m1-interview.md](interviews/2026-12-12-post-m1-interview.md) | Post-Milestone 1 owner decisions `[D39]`..`[D63]`, verbatim |
 | [docs/north-star/01-vision.md](north-star/01-vision.md) | Problem, audience, goals, non-goals, Milestone 1 Done |
 | [docs/north-star/02-values.md](north-star/02-values.md) | Ranked values and tie-breaks |
 | [docs/north-star/03-semantics.md](north-star/03-semantics.md) | System contract; defines properties `PR-01` .. `PR-10` |
@@ -35,7 +35,7 @@ items are Proposed.
 | [docs/north-star/08-verification.md](north-star/08-verification.md) | Verification pillars, `PR-*` matrix, protected set |
 | [docs/north-star/09-agent-workflow.md](north-star/09-agent-workflow.md) | Roles, owner-led design, quorum, code review, gates, escalation |
 | [docs/north-star/10-roadmap.md](north-star/10-roadmap.md) | Milestones and checkable exit criteria (no dates) |
-| [docs/adr/README.md](adr/README.md) | ADR rules, statuses, index (ADRs 0001..0011) |
+| [docs/adr/README.md](adr/README.md) | ADR rules, statuses, index (ADRs 0001..0014) |
 | [docs/adr/template.md](adr/template.md) | ADR template |
 | [docs/research/2026-12-11-hyperrepo-worktrees.md](research/2026-12-11-hyperrepo-worktrees.md) | Read-only digest of `hyperrepo` mounted worktrees |
 | `docs/adr/verdicts/` | One verdict per reviewer and round (ADR 0002) |

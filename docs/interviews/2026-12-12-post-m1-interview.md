@@ -218,3 +218,11 @@ Owner answer (verbatim, board #68):
 > optional LLM maybe later or some kind of gateway I dunno
 
 Reading (interviewer note, non-owner text): Prioritize hard, fail-closed token and API spend budgets per Project/Swarm/Session (`[D8]`, `[D58]`) ahead of VM autoscaling; treat an optional `iroh`-based LLM gateway/proxy as a future extension.
+
+### D63. Graceful daemon drain and clean in-place upgrade (2026-12-13)
+
+Owner directive (verbatim, refining `[D44]`):
+
+> let's do this when the time is right and make sure we never have to do an unclean exit anymore
+
+Reading (interviewer note, non-owner text): Promote graceful daemon drain (`epsilon daemon stop --drain`) and clean in-place upgrade (`epsilon daemon upgrade`) alongside Wave 1 and Harness P0 self-healing so after one final manual bounce onto the upgraded binary, daemon upgrades drain in-flight turns and background tasks cleanly, hand off the daemon socket to the new binary, verify readiness, and revive pending work without unclean exits or orphaned processes.
