@@ -235,3 +235,11 @@ Owner directive (verbatim, refining `[D3]` and board #151):
 > 2. start the inplace upgrade
 
 Reading (interviewer note, non-owner text): Retire separate Checker and Confirm Checker sessions and 3-lens Quorum (superseded by ADR 0015). Routine slices run Maker -> Coordinator merge (`tools/verify full`); high-risk slices (concurrency/locking, security/auth/crypto, wire protocols, core state-machine invariants, and standalone protected-set edits) add one fresh-context Correctness Reviewer with at most one fix round.
+
+### D65. Codex Desktop-caliber WebUI craft and UX (2026-12-13)
+
+Owner directive (verbatim, refining `[D55]` and board #17):
+
+> I think we need to get a webui that is as good as Codex's desktop UI and feels similar with an equally high amount of quality and very good webdessign
+
+Reading (interviewer note, non-owner text): Elevate `epsilon web` (`epsilon-web-ui` Rust/WASM and `epsilon-web` assets/server) to Codex Desktop-caliber visual craft, spatial layout (collapsible sidebar, spacious transcript workspace, collapsible Board/Tree/Tasks inspector drawer), safe rich Markdown and collapsible reasoning/`bash`/image cards, slash-command autocomplete, `Cmd/Ctrl+K` quick switcher, and keyboard ergonomics while staying 100% offline-capable, fail-closed, XSS-safe, and `[D59]` open-source clean.
