@@ -1,5 +1,6 @@
 //! Deterministic simulation and replay harness implementing every `epsilon-core` seam (`PR-01`).
 
+pub mod bus;
 pub mod clock;
 pub mod fs;
 pub mod mcp;
@@ -7,6 +8,10 @@ pub mod model;
 pub mod process;
 pub mod workspace;
 
+pub use bus::{
+    FakeBusNetwork, FakeBusStats, FakeBusTransport, FakeEd25519Signer, FakeEd25519Verifier,
+    FakeEnvelopeCipher, FaultProfile,
+};
 pub use clock::{SeededRng, VirtualClock};
 pub use fs::FakeFs;
 pub use mcp::FakeMcpClient;

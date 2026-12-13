@@ -4,6 +4,7 @@
 //! preserve deterministic replay (`PR-01`).
 
 pub mod agent_loop;
+pub mod bus;
 pub mod discovery;
 pub mod error;
 pub mod project;
@@ -18,6 +19,12 @@ pub use agent_loop::{
     AgentControlHandle, AgentLoop, AgentLoopConfig, AgentRuntimeDeps, DEFAULT_BASH_TAIL_MAX_BYTES,
     DEFAULT_MAX_TURN_ITERATIONS, DEFAULT_VIEW_IMAGE_MAX_BYTES, QueuedSystemNotice, TurnRunSummary,
     detect_image_mime, encode_base64, truncate_tail_utf8,
+};
+pub use bus::{
+    BusTransport, EnvelopeCipher, FileTransferReceiver, JoinCertAuthorizer, OfflineSwarmSync,
+    SignatureSigner, SignatureVerifier, chunk_file_for_transfer, constant_time_eq, decode_base64,
+    hash_swarm_id, issue_join_cert, open_rendezvous_envelope, seal_rendezvous_envelope, sha256,
+    sha256_hex, validate_transfer_rel_path,
 };
 pub use discovery::{
     AgentsDoc, DiscoveryBundle, DiscoveryConfig, PromptTemplate, SkillSummary, SwarmPromptContext,
