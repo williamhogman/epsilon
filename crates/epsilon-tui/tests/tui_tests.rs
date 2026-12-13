@@ -6,9 +6,10 @@ use std::time::Duration;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use epsilon_proto::{
     AssistantPart, BoardMessage, CoreTool, DaemonEvent, EntryId, EntryKind, EventEnvelope,
-    EventScope, ImageAttachment, MemberState, ModelConfig, PromptMode, SessionEntry, SessionId,
-    SessionMeta, SessionState, StreamChannel, SwarmId, SwarmMember, SwarmRoster, SystemNoticeKind,
-    TaskId, TaskInfo, TaskState, ThinkingLevel, TokenUsage, ToolCall, ToolResult, WorkspaceMode,
+    EventScope, ImageAttachment, MemberState, ModelConfig, ProjectRecord, ProjectSlug, PromptMode,
+    SessionEntry, SessionId, SessionMeta, SessionState, StreamChannel, SwarmId, SwarmMember,
+    SwarmRoster, SystemNoticeKind, TaskId, TaskInfo, TaskState, ThinkingLevel, TokenBudget,
+    TokenUsage, ToolCall, ToolResult, UserAgentPlacement, UserAgentRecord, WorkspaceMode,
 };
 use epsilon_tui::state::{DEFAULT_MODEL_LABEL, thinking_level_label};
 use epsilon_tui::{
@@ -2324,5 +2325,594 @@ fn slash_persistent_toggles_preserves_model_fields_and_renders_badge() {
     assert_eq!(
         state.status_message.as_deref(),
         Some("Usage: /persistent [on|off]")
+    );
+}
+
+fn sample_member(
+    name: &str,
+    session_id: &str,
+    state: MemberState,
+    parent: Option<&str>,
+    spawned_by: Option<&str>,
+    depth: u32,
+) -> SwarmMember {
+    SwarmMember {
+        name: name.to_owned(),
+        session_id: SessionId::from(session_id),
+        state,
+        model: ModelConfig::new("gemini-4-neon"),
+        workspace_mode: WorkspaceMode::Worktree,
+        workspace_path: format!("/workspace/demo/.wt/{name}"),
+        branch: Some(format!("feat/{name}")),
+        spawned_by: spawned_by.map(ToOwned::to_owned),
+        parent: parent.map(ToOwned::to_owned),
+        depth,
+        last_board_seq: 0,
+    }
+}
+
+fn sample_project_record(slug: &str, max_total: Option<u64>, spent_total: u64) -> ProjectRecord {
+    ProjectRecord {
+        slug: ProjectSlug::from(slug),
+        title: format!("Demo Project {slug}"),
+        repo_path: format!("/workspace/{slug}"),
+        default_model: Some(ModelConfig::new("gemini-4-neon")),
+        token_budget: max_total.map(|max| TokenBudget {
+            max_total_tokens: Some(max),
+            max_prompt_tokens: None,
+            max_output_tokens: None,
+            spent_prompt_tokens: spent_total / 2,
+            spent_output_tokens: spent_total - (spent_total / 2),
+            spent_total_tokens: spent_total,
+        }),
+        mcp_config_path: None,
+        skills_paths: vec![],
+        created_at_ms: 1_000,
+        updated_at_ms: 2_000,
+    }
+}
+
+#[test]
+fn swarm_hierarchical_tree_ordering_collapse_expand_and_visible_row_jump() {
+    let swarm_id = SwarmId::from("sw-tree");
+    let mut members = BTreeMap::new();
+    members.insert(
+        "coordinator".to_owned(),
+        sample_member(
+            "coordinator",
+            "sess-coord",
+            MemberState::Waiting,
+            None,
+            None,
+            0,
+        ),
+    );
+    members.insert(
+        "worker-z".to_owned(),
+        sample_member(
+            "worker-z",
+            "sess-worker-z",
+            MemberState::Working,
+            Some("coordinator"),
+            Some("coordinator"),
+            1,
+        ),
+    );
+    members.insert(
+        "lead-a".to_owned(),
+        sample_member(
+            "lead-a",
+            "sess-lead-a",
+            MemberState::Working,
+            Some("coordinator"),
+            None,
+            1,
+        ),
+    );
+    members.insert(
+        "sub-1".to_owned(),
+        sample_member(
+            "sub-1",
+            "sess-sub-1",
+            MemberState::Waiting,
+            Some("lead-a"),
+            Some("lead-a"),
+            2,
+        ),
+    );
+    // `parent: None` falls back to `spawned_by: Some("lead-a")`.
+    members.insert(
+        "sub-2".to_owned(),
+        sample_member(
+            "sub-2",
+            "sess-sub-2",
+            MemberState::Working,
+            None,
+            Some("lead-a"),
+            2,
+        ),
+    );
+    members.insert(
+        "leaf-x".to_owned(),
+        sample_member(
+            "leaf-x",
+            "sess-leaf-x",
+            MemberState::Stopped,
+            Some("sub-2"),
+            Some("sub-2"),
+            3,
+        ),
+    );
+
+    let mut state = AppState::new(ConnectionTarget::Local);
+    state.apply_session_snapshot(SessionSnapshot {
+        meta: sample_meta("sess-coord", None, Some("sw-tree")),
+        state: SessionState::Idle,
+        entries: vec![],
+        tree_entries: vec![],
+        running_tasks: vec![],
+        last_seq: 1,
+        prompt_templates: vec![],
+    });
+    state.apply_swarm_snapshot(SwarmSnapshot {
+        roster: SwarmRoster {
+            swarm_id: swarm_id.clone(),
+            title: "Tree Swarm".to_owned(),
+            base_repo_path: "/workspace/demo".to_owned(),
+            project: Some(ProjectSlug::from("demo-proj")),
+            members,
+            stall_timeout_ms: None,
+            created_at_ms: 1_000,
+        },
+        board: vec![],
+        last_seq: 1,
+    });
+
+    // Deterministic tree order: coordinator -> lead-a -> sub-1, sub-2 -> leaf-x -> worker-z.
+    let rows = state.swarm_tree_rows();
+    let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(
+        names,
+        vec![
+            "coordinator",
+            "lead-a",
+            "sub-1",
+            "sub-2",
+            "leaf-x",
+            "worker-z"
+        ]
+    );
+    assert_eq!(rows[0].depth, 0);
+    assert_eq!(rows[0].prefix, "");
+    assert!(rows[0].has_children);
+    assert_eq!(rows[0].descendant_count, 5);
+    assert_eq!(rows[1].prefix, "├─ ");
+    assert_eq!(rows[1].descendant_count, 3);
+    assert_eq!(rows[2].prefix, "│ ├─ ");
+    assert_eq!(rows[3].prefix, "│ └─ ");
+    assert_eq!(rows[4].prefix, "│   └─ ");
+    assert_eq!(rows[5].prefix, "└─ ");
+
+    // Open Swarm overlay and verify rendered tree connectors and expanded chevrons.
+    state.handle_key(key(KeyCode::Tab));
+    assert_eq!(state.active_view, ActiveView::SwarmOverlay);
+    let expanded_screen = render_to_string(&state, 110, 26);
+    assert!(expanded_screen.contains("*▾ coordinator"));
+    assert!(expanded_screen.contains("├─ ▾ lead-a"));
+    assert!(expanded_screen.contains("│ ├─ sub-1"));
+    assert!(expanded_screen.contains("│ └─ ▾ sub-2"));
+    assert!(expanded_screen.contains("│   └─ leaf-x"));
+    assert!(expanded_screen.contains("└─ worker-z"));
+
+    // Move Down to `lead-a` (index 1) and collapse it via Space.
+    state.handle_key(key(KeyCode::Down));
+    assert!(state.handle_key(key(KeyCode::Char(' '))).is_empty());
+    assert!(state.collapsed_tree_nodes.contains("lead-a"));
+
+    let collapsed_rows = state.swarm_tree_rows();
+    let collapsed_names: Vec<&str> = collapsed_rows.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(collapsed_names, vec!["coordinator", "lead-a", "worker-z"]);
+    assert!(collapsed_rows[1].collapsed);
+    assert_eq!(collapsed_rows[1].descendant_count, 3);
+
+    let collapsed_screen = render_to_string(&state, 110, 26);
+    assert!(collapsed_screen.contains("├─ ▸ lead-a (+3)"));
+    assert!(!collapsed_screen.contains("sub-1"));
+    assert!(!collapsed_screen.contains("sub-2"));
+    assert!(!collapsed_screen.contains("leaf-x"));
+    assert!(collapsed_screen.contains("└─ worker-z"));
+
+    // Move Down once from collapsed `lead-a` -> lands on visible `worker-z`, not hidden `sub-1`.
+    state.handle_key(key(KeyCode::Down));
+    // Pressing Space on a leaf node (`worker-z`) is a clean no-op.
+    assert!(state.handle_key(key(KeyCode::Char(' '))).is_empty());
+    assert!(!state.collapsed_tree_nodes.contains("worker-z"));
+
+    // Enter jumps directly to `worker-z`, and Esc returns to Swarm overlay cleanly.
+    assert_eq!(
+        state.handle_key(key(KeyCode::Enter)),
+        vec![TuiAction::SwitchSession {
+            session_id: SessionId::from("sess-worker-z"),
+        }]
+    );
+    assert_eq!(state.active_view, ActiveView::Transcript);
+    assert!(state.jumped_from_swarm);
+
+    assert_eq!(
+        state.handle_key(key(KeyCode::Esc)),
+        vec![TuiAction::OpenSwarm {
+            swarm_id: Some(swarm_id),
+        }]
+    );
+    assert_eq!(state.active_view, ActiveView::SwarmOverlay);
+
+    // Move Up back to `lead-a` and expand via Right arrow (and Space re-collapses/expands).
+    state.handle_key(key(KeyCode::Up));
+    state.handle_key(key(KeyCode::Right));
+    assert!(!state.collapsed_tree_nodes.contains("lead-a"));
+    assert_eq!(state.swarm_tree_rows().len(), 6);
+
+    // Left arrow collapses `lead-a` again, Space expands it back.
+    state.handle_key(key(KeyCode::Left));
+    assert!(state.collapsed_tree_nodes.contains("lead-a"));
+    assert_eq!(state.swarm_tree_rows().len(), 3);
+    state.handle_key(key(KeyCode::Char(' ')));
+    assert!(!state.collapsed_tree_nodes.contains("lead-a"));
+    assert_eq!(state.swarm_tree_rows().len(), 6);
+}
+
+#[test]
+fn swarm_tree_cycle_safety_handles_self_and_mutual_parent_cycles() {
+    let mut members = BTreeMap::new();
+    members.insert(
+        "coordinator".to_owned(),
+        sample_member(
+            "coordinator",
+            "sess-coord",
+            MemberState::Waiting,
+            None,
+            None,
+            0,
+        ),
+    );
+    members.insert(
+        "self-loop".to_owned(),
+        sample_member(
+            "self-loop",
+            "sess-self",
+            MemberState::Working,
+            Some("self-loop"),
+            None,
+            1,
+        ),
+    );
+    members.insert(
+        "cycle-a".to_owned(),
+        sample_member(
+            "cycle-a",
+            "sess-ca",
+            MemberState::Working,
+            Some("cycle-b"),
+            None,
+            1,
+        ),
+    );
+    members.insert(
+        "cycle-b".to_owned(),
+        sample_member(
+            "cycle-b",
+            "sess-cb",
+            MemberState::Working,
+            Some("cycle-a"),
+            None,
+            1,
+        ),
+    );
+    members.insert(
+        "orphan".to_owned(),
+        sample_member(
+            "orphan",
+            "sess-orphan",
+            MemberState::Stopped,
+            Some("does-not-exist"),
+            None,
+            1,
+        ),
+    );
+
+    let mut state = AppState::new(ConnectionTarget::Local);
+    state.apply_swarm_snapshot(SwarmSnapshot {
+        roster: SwarmRoster {
+            swarm_id: SwarmId::from("sw-cycle"),
+            title: "Cycle Safety".to_owned(),
+            base_repo_path: "/workspace/demo".to_owned(),
+            project: None,
+            members,
+            stall_timeout_ms: None,
+            created_at_ms: 1_000,
+        },
+        board: vec![],
+        last_seq: 1,
+    });
+
+    let rows = state.swarm_tree_rows();
+    // Every member visited exactly once despite self-cycle, 2-cycle, and missing parent.
+    assert_eq!(rows.len(), 5);
+    assert_eq!(rows[0].name, "coordinator");
+    assert_eq!(rows[0].depth, 0);
+    let mut unique: Vec<String> = rows.iter().map(|r| r.name.clone()).collect();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(
+        unique,
+        vec!["coordinator", "cycle-a", "cycle-b", "orphan", "self-loop"]
+    );
+
+    // Rendering in Swarm view does not panic or loop infinitely.
+    state.active_view = ActiveView::SwarmOverlay;
+    let screen = render_to_string(&state, 100, 24);
+    assert!(screen.contains("coordinator"));
+    assert!(screen.contains("cycle-a"));
+    assert!(screen.contains("cycle-b"));
+    assert!(screen.contains("self-loop"));
+    assert!(screen.contains("orphan"));
+}
+
+#[test]
+fn project_status_bar_budget_badge_and_narrow_terminal_zero_panic_render() {
+    let mut state = AppState::new(ConnectionTarget::Local);
+    state.apply_session_snapshot(SessionSnapshot {
+        meta: sample_meta("sess-proj", None, Some("sw-42")),
+        state: SessionState::Idle,
+        entries: vec![],
+        tree_entries: vec![],
+        running_tasks: vec![],
+        last_seq: 1,
+        prompt_templates: vec![],
+    });
+    state.apply_swarm_snapshot(sample_swarm_snapshot());
+
+    // Without active project, status bar stays clean.
+    let solo_bar = render_to_string(&state, 120, 12);
+    assert!(!solo_bar.contains("[proj:"));
+    assert!(!solo_bar.contains("[budget:"));
+
+    // Active project with max_total_tokens shows `[proj:<slug>]` and `[budget: spent/max]`.
+    state.set_active_project(Some(sample_project_record(
+        "demo-proj",
+        Some(50_000),
+        12_500,
+    )));
+    let budgeted_screen = render_to_string(&state, 130, 12);
+    assert!(budgeted_screen.contains("[proj:demo-proj]"));
+    assert!(budgeted_screen.contains("[budget: 12500/50000]"));
+
+    // Active project without max_total_tokens shows `[proj:<slug>]` only.
+    state.set_active_project(Some(sample_project_record("demo-proj", None, 0)));
+    let unbudgeted_screen = render_to_string(&state, 130, 12);
+    assert!(unbudgeted_screen.contains("[proj:demo-proj]"));
+    assert!(!unbudgeted_screen.contains("[budget:"));
+
+    // Restore budgeted project and verify narrow terminals (24x8, 40x12, 0x0) render panic-free
+    // across Transcript and SwarmOverlay (expanded & collapsed tree).
+    state.set_active_project(Some(sample_project_record(
+        "demo-proj",
+        Some(50_000),
+        12_500,
+    )));
+    for &(w, h) in &[(0, 0), (24, 8), (40, 12), (80, 20)] {
+        state.active_view = ActiveView::Transcript;
+        let _ = render_to_string(&state, w, h);
+
+        state.active_view = ActiveView::SwarmOverlay;
+        state.collapsed_tree_nodes.clear();
+        let _ = render_to_string(&state, w, h);
+
+        state.collapsed_tree_nodes.insert("coordinator".to_owned());
+        let _ = render_to_string(&state, w, h);
+    }
+
+    // Invalid project slug fails closed before dispatching any RPC action.
+    state.active_view = ActiveView::Transcript;
+    type_text(&mut state, "/project ../escape");
+    assert!(state.handle_key(key(KeyCode::Enter)).is_empty());
+    assert!(
+        state
+            .status_message
+            .as_deref()
+            .is_some_and(|m| m.contains("invalid project slug"))
+    );
+}
+
+#[tokio::test]
+async fn slash_projects_project_get_and_user_agent_non_blocking_in_event_loop() {
+    let mut initial_state = AppState::new(ConnectionTarget::Local);
+    initial_state.apply_session_snapshot(SessionSnapshot {
+        meta: sample_meta("sess-main", None, None),
+        state: SessionState::Idle,
+        entries: vec![],
+        tree_entries: vec![],
+        running_tasks: vec![],
+        last_seq: 1,
+        prompt_templates: vec![],
+    });
+
+    let (transport, mut handle) =
+        ChannelTransport::pair(ConnectionStatus::connected(ConnectionTarget::Local));
+    let (input_tx, input_rx) = mpsc::unbounded_channel::<Event>();
+    let mut terminal = Terminal::new(TestBackend::new(130, 24)).expect("test backend");
+
+    let loop_task = tokio::spawn(async move {
+        run_tui_loop(&mut terminal, transport, initial_state, input_rx).await
+    });
+
+    let send_line = |tx: &mpsc::UnboundedSender<Event>, line: &str| {
+        for ch in line.chars() {
+            tx.send(Event::Key(key(KeyCode::Char(ch)))).unwrap();
+        }
+        tx.send(Event::Key(key(KeyCode::Enter))).unwrap();
+    };
+
+    // 1. Submit `/projects` -> spawns detached `project.list`. Do NOT reply yet!
+    send_line(&input_tx, "/projects");
+    let pending_list = tokio::time::timeout(Duration::from_secs(2), handle.rpc_rx.recv())
+        .await
+        .expect("project.list timeout")
+        .expect("project.list call");
+    assert_eq!(pending_list.method, "project.list");
+
+    // 2. While `project.list` is still in-flight, submit `/project demo-proj` -> proves non-blocking!
+    send_line(&input_tx, "/project demo-proj");
+    let pending_get = tokio::time::timeout(Duration::from_secs(2), handle.rpc_rx.recv())
+        .await
+        .expect("project.get while project.list in flight must not block")
+        .expect("project.get call");
+    assert_eq!(pending_get.method, "project.get");
+    assert_eq!(pending_get.params["slug"], "demo-proj");
+
+    let proj_a = sample_project_record("alpha-proj", None, 0);
+    let proj_demo = sample_project_record("demo-proj", Some(100_000), 4_200);
+    let _ = pending_list.reply.send(Ok(json!({
+        "projects": [proj_a, proj_demo.clone()]
+    })));
+    let _ = pending_get.reply.send(Ok(json!({
+        "project": proj_demo
+    })));
+    tokio::task::yield_now().await;
+
+    // 3. Submit `/user-agent` -> spawns detached `user_agent.status`. Do NOT reply yet!
+    send_line(&input_tx, "/user-agent");
+    let pending_ua = tokio::time::timeout(Duration::from_secs(2), handle.rpc_rx.recv())
+        .await
+        .expect("user_agent.status timeout")
+        .expect("user_agent.status call");
+    assert_eq!(pending_ua.method, "user_agent.status");
+
+    // 4. While `user_agent.status` is in-flight, submit `/search on` -> proves non-blocking!
+    send_line(&input_tx, "/search on");
+    let search_call = tokio::time::timeout(Duration::from_secs(2), handle.rpc_rx.recv())
+        .await
+        .expect("session.set_model while user_agent.status in flight must not block")
+        .expect("session.set_model call");
+    assert_eq!(search_call.method, "session.set_model");
+
+    let ua_record = UserAgentRecord {
+        session_id: SessionId::from("sess-ua-1"),
+        placement: UserAgentPlacement::Pinned {
+            server_id: "home-node-1".to_owned(),
+        },
+        epoch: 4,
+        home_dir: "/workspace/user-agent".to_owned(),
+        model: ModelConfig::new("gemini-4-neon"),
+        created_at_ms: 1_000,
+        updated_at_ms: 2_000,
+    };
+    let _ = pending_ua.reply.send(Ok(json!({
+        "initialized": true,
+        "user_agent": ua_record,
+    })));
+    tokio::task::yield_now().await;
+    let _ = search_call.reply.send(Ok(json!({
+        "session_id": "sess-main",
+        "model": search_call.params["model"].clone(),
+    })));
+    tokio::task::yield_now().await;
+
+    // 5. Submit `/user-agent open` -> queries `user_agent.status` and switches to `sess-ua-1`.
+    send_line(&input_tx, "/user-agent open");
+    let ua_open_status = tokio::time::timeout(Duration::from_secs(2), handle.rpc_rx.recv())
+        .await
+        .expect("user_agent.status (open) timeout")
+        .expect("user_agent.status (open) call");
+    assert_eq!(ua_open_status.method, "user_agent.status");
+    let _ = ua_open_status.reply.send(Ok(json!({
+        "initialized": true,
+        "user_agent": ua_record,
+    })));
+
+    let open_call = tokio::time::timeout(Duration::from_secs(2), handle.rpc_rx.recv())
+        .await
+        .expect("session.open for user agent timeout")
+        .expect("session.open call");
+    assert_eq!(open_call.method, "session.open");
+    assert_eq!(open_call.params["session_id"], "sess-ua-1");
+    let ua_snap = SessionSnapshot {
+        meta: sample_meta("sess-ua-1", None, None),
+        state: SessionState::Idle,
+        entries: vec![],
+        tree_entries: vec![],
+        running_tasks: vec![],
+        last_seq: 7,
+        prompt_templates: vec![],
+    };
+    let _ = open_call
+        .reply
+        .send(Ok(serde_json::to_value(&ua_snap).unwrap()));
+
+    let sub_call = tokio::time::timeout(Duration::from_secs(2), handle.rpc_rx.recv())
+        .await
+        .expect("events.subscribe for user agent timeout")
+        .expect("events.subscribe call");
+    assert_eq!(sub_call.method, "events.subscribe");
+    let _ = sub_call.reply.send(Ok(json!({})));
+    tokio::task::yield_now().await;
+
+    // Quit cleanly via Ctrl+Q (preserving status_message) and verify final state + rendered output.
+    input_tx.send(Event::Key(ctrl('q'))).unwrap();
+    let final_state = loop_task
+        .await
+        .expect("loop task join")
+        .expect("run_tui_loop ok");
+
+    assert!(!final_state.projects_loading);
+    assert_eq!(final_state.projects.len(), 2);
+    let active_proj = final_state
+        .active_project
+        .as_ref()
+        .expect("active_project populated");
+    assert_eq!(active_proj.slug.as_str(), "demo-proj");
+    assert_eq!(
+        active_proj
+            .token_budget
+            .as_ref()
+            .and_then(|b| b.max_total_tokens),
+        Some(100_000)
+    );
+    assert!(!final_state.user_agent_loading);
+    assert_eq!(
+        final_state.active_session_id,
+        Some(SessionId::from("sess-ua-1"))
+    );
+    let status = final_state
+        .status_message
+        .as_deref()
+        .expect("user agent status line");
+    assert!(status.contains("Pinned(home-node-1)"), "got: {status}");
+    assert!(status.contains("epoch=4"), "got: {status}");
+    assert!(status.contains("session_id=sess-ua-1"), "got: {status}");
+    assert!(status.contains("model=gemini-4-neon"), "got: {status}");
+
+    let rendered = render_to_string(&final_state, 130, 20);
+    assert!(rendered.contains("[proj:demo-proj]"));
+    assert!(rendered.contains("[budget: 4200/100000]"));
+
+    // Verify direct status notice formatting for `/user-agent` (non-open) & uninitialized state.
+    let mut ua_state = AppState::new(ConnectionTarget::Local);
+    assert_eq!(
+        ua_state.apply_user_agent_status(Some(ua_record), false),
+        None
+    );
+    let ua_screen = render_to_string(&ua_state, 130, 14);
+    assert!(ua_screen.contains("Pinned(home-node-1)"));
+    assert!(ua_screen.contains("epoch=4"));
+    assert!(ua_screen.contains("session_id=sess-ua-1"));
+    assert!(ua_screen.contains("model=gemini-4-neon"));
+
+    assert_eq!(ua_state.apply_user_agent_status(None, true), None);
+    assert!(
+        ua_state
+            .status_message
+            .as_deref()
+            .is_some_and(|m| m.contains("not initialized"))
     );
 }

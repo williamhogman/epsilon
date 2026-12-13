@@ -655,6 +655,18 @@ fn render_status_bar(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     segments.push(state.target().label());
     segments.push(format!("bg:{}", state.running_task_count()));
 
+    if let Some(project) = &state.active_project {
+        segments.push(format!("[proj:{}]", project.slug));
+        if let Some(budget) = &project.token_budget
+            && let Some(max_total) = budget.max_total_tokens
+        {
+            segments.push(format!(
+                "[budget: {}/{}]",
+                budget.spent_total_tokens, max_total
+            ));
+        }
+    }
+
     if let Some(swarm_id) = state.active_swarm_id() {
         let total = state.swarm_overlay.total_member_count();
         if total > 0 {
@@ -756,7 +768,7 @@ fn render_swarm_overlay(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
 
     let title = match &state.swarm_overlay.roster {
         Some(roster) => format!(
-            " Swarm: {} ({}) — Enter: inspect | m: post | Tab/Esc: close ",
+            " Swarm: {} ({}) — Enter: inspect | Space: fold | m: post | Tab/Esc: close ",
             roster.title, roster.swarm_id
         ),
         None => " Swarm View — No active swarm | Tab/Esc: close ".to_owned(),
@@ -822,8 +834,15 @@ fn render_swarm_roster(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let members = state.swarm_overlay.ordered_members();
-    if members.is_empty() {
+    let Some(roster) = &state.swarm_overlay.roster else {
+        frame.render_widget(
+            Paragraph::new("No swarm members loaded.").style(Style::default().fg(Color::DarkGray)),
+            area,
+        );
+        return;
+    };
+    let tree_rows = state.swarm_tree_rows();
+    if tree_rows.is_empty() {
         frame.render_widget(
             Paragraph::new("No swarm members loaded.").style(Style::default().fg(Color::DarkGray)),
             area,
@@ -837,11 +856,20 @@ fn render_swarm_roster(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
             .add_modifier(Modifier::BOLD),
     );
 
-    let rows: Vec<Row<'static>> = members
+    let selected = state
+        .swarm_overlay
+        .selected_member
+        .min(tree_rows.len().saturating_sub(1));
+    let body_viewport = (area.height.saturating_sub(1) as usize).max(1);
+    let scroll = selected.saturating_sub(body_viewport.saturating_sub(1));
+
+    let rows: Vec<Row<'static>> = tree_rows
         .iter()
         .enumerate()
-        .map(|(idx, member)| {
-            let is_selected = idx == state.swarm_overlay.selected_member;
+        .skip(scroll)
+        .filter_map(|(idx, tree_row)| {
+            let member = roster.members.get(&tree_row.name)?;
+            let is_selected = idx == selected;
             let state_color = match member.state {
                 MemberState::Working => Color::Green,
                 MemberState::Waiting => Color::Yellow,
@@ -862,6 +890,20 @@ fn render_swarm_roster(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
             } else {
                 " "
             };
+            let fold_indicator = if tree_row.has_children {
+                if tree_row.collapsed { "▸ " } else { "▾ " }
+            } else {
+                ""
+            };
+            let collapsed_badge = if tree_row.collapsed && tree_row.descendant_count > 0 {
+                format!(" (+{})", tree_row.descendant_count)
+            } else {
+                String::new()
+            };
+            let agent_label = format!(
+                "{active_marker}{}{fold_indicator}{}{collapsed_badge}",
+                tree_row.prefix, tree_row.name
+            );
             let row_style = if is_selected {
                 Style::default()
                     .fg(Color::Black)
@@ -878,23 +920,25 @@ fn render_swarm_roster(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
                     Style::default().fg(state_color),
                 ))
             };
-            Row::new(vec![
-                Cell::from(format!("{active_marker}{}", member.name)),
-                state_cell,
-                Cell::from(member.model.model.clone()),
-                Cell::from(ws_label),
-            ])
-            .style(row_style)
+            Some(
+                Row::new(vec![
+                    Cell::from(agent_label),
+                    state_cell,
+                    Cell::from(member.model.model.clone()),
+                    Cell::from(ws_label),
+                ])
+                .style(row_style),
+            )
         })
         .collect();
 
     let table = Table::new(
         rows,
         [
-            Constraint::Percentage(24),
-            Constraint::Percentage(16),
-            Constraint::Percentage(30),
-            Constraint::Percentage(30),
+            Constraint::Percentage(34),
+            Constraint::Percentage(14),
+            Constraint::Percentage(26),
+            Constraint::Percentage(26),
         ],
     )
     .header(header);
