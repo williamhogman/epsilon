@@ -362,6 +362,8 @@ pub enum DrainReviveWork {
     Prompt {
         text: String,
         mode: PromptMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_epoch: Option<u64>,
     },
     Notice {
         notice_kind: SystemNoticeKind,
@@ -409,6 +411,7 @@ enum PendingSessionWork {
     Prompt {
         text: String,
         mode: PromptMode,
+        expected_epoch: Option<u64>,
         done_tx: Option<oneshot::Sender<CoreResult<TurnRunSummary>>>,
     },
     Notice {
@@ -1595,6 +1598,7 @@ impl DaemonState {
             PendingSessionWork::Prompt {
                 text: params.text,
                 mode,
+                expected_epoch: None,
                 done_tx,
             },
             mode == PromptMode::Steer,
@@ -2102,6 +2106,13 @@ impl DaemonState {
         .await
         .map_err(map_core_err)?;
 
+        // A newly created swarm coordinator has no active turn yet; start truthfully in `Waiting`
+        // until a turn actually begins (`run_session_driver` transitions it to `Working`).
+        manager
+            .set_member_state(epsilon_core::COORDINATOR_NAME, MemberState::Waiting)
+            .await
+            .map_err(map_core_err)?;
+
         self.wire_swarm_events(&mut manager, swarm_id.clone());
         let roster = manager.roster().clone();
         let coord_session_path = manager.member_session_path(epsilon_core::COORDINATOR_NAME);
@@ -2265,6 +2276,38 @@ impl DaemonState {
     async fn rpc_project_delete(&self, params: Value) -> Result<Value, RpcError> {
         let params: ProjectSlugParams = parse_params(params)?;
         validate_project_slug(params.slug.as_str()).map_err(map_core_err)?;
+
+        // Fail closed if any active swarm still references this project (`[D62]`, ADR 0014):
+        // refuse deletion when any referencing swarm has a `Working` member or any
+        // non-coordinator worker in `Working` or `Waiting`.
+        let swarm_arcs: Vec<Arc<AsyncMutex<SwarmManager>>> =
+            self.swarms.lock().await.values().cloned().collect();
+        for swarm_arc in swarm_arcs {
+            let swarm = swarm_arc.lock().await;
+            let roster = swarm.roster();
+            if roster.project.as_ref() != Some(&params.slug) {
+                continue;
+            }
+            let active_members: Vec<&str> = roster
+                .members
+                .values()
+                .filter(|m| {
+                    m.state == MemberState::Working
+                        || (m.name != epsilon_core::COORDINATOR_NAME
+                            && m.state == MemberState::Waiting)
+                })
+                .map(|m| m.name.as_str())
+                .collect();
+            if !active_members.is_empty() {
+                return Err(map_core_err(CoreError::InvalidState(format!(
+                    "cannot delete project '{}': active swarm '{}' still references it (active members: {})",
+                    params.slug,
+                    roster.swarm_id,
+                    active_members.join(", ")
+                ))));
+            }
+        }
+
         let project = self
             .project_store
             .lock()
@@ -2807,6 +2850,60 @@ impl DaemonState {
         Ok(json!({ "member": killed }))
     }
 
+    fn collect_live_subtree_targets(
+        swarm: &SwarmManager,
+        root_member: &str,
+        backend_name: &str,
+    ) -> Result<Vec<(String, SessionId, Option<WorkspaceHandle>)>, RpcError> {
+        let postorder = swarm.subtree_postorder(root_member).map_err(map_core_err)?;
+        let mut out = Vec::with_capacity(postorder.len());
+        for name in postorder {
+            if name == epsilon_core::COORDINATOR_NAME {
+                return Err(map_core_err(CoreError::InvalidState(
+                    "cannot kill the swarm coordinator".to_owned(),
+                )));
+            }
+            if let Some(m) = swarm.member(&name)
+                && m.state != MemberState::Killed
+            {
+                let handle = if m.workspace_mode != WorkspaceMode::Inherit {
+                    Some(swarm.workspace_handle(&name).cloned().unwrap_or_else(|| {
+                        WorkspaceHandle {
+                            name: name.clone(),
+                            path: m.workspace_path.clone(),
+                            branch: m.branch.clone(),
+                            mode: m.workspace_mode,
+                            backend: backend_name.to_owned(),
+                        }
+                    }))
+                } else {
+                    None
+                };
+                out.push((name, m.session_id.clone(), handle));
+            }
+        }
+        Ok(out)
+    }
+
+    fn prepare_rollback_paused_records(
+        paused_records: &BTreeMap<SessionId, (String, Arc<SessionRecord>)>,
+        is_draining: bool,
+    ) -> Vec<Arc<SessionRecord>> {
+        let mut to_resume = Vec::new();
+        for (_name, record) in paused_records.values() {
+            let mut dispatch = record
+                .dispatch
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            dispatch.terminating = false;
+            if !dispatch.running && !dispatch.inbox.is_empty() && !dispatch.killed && !is_draining {
+                dispatch.begin_driver();
+                to_resume.push(Arc::clone(record));
+            }
+        }
+        to_resume
+    }
+
     async fn rpc_swarm_kill_recursive(
         self: &Arc<Self>,
         swarm_id: &SwarmId,
@@ -2815,9 +2912,11 @@ impl DaemonState {
         root_member: &str,
         force: bool,
     ) -> Result<Value, RpcError> {
+        const MAX_CONVERGENCE_ITERS: usize = 16;
+
         // 1. Validate requester, root target, ownership, and resolve live post-order targets
         //    BEFORE pausing or cancelling any running turns or touching any worktree.
-        let targets: Vec<(String, SessionId, Option<WorkspaceHandle>)> = {
+        let mut targets: Vec<(String, SessionId, Option<WorkspaceHandle>)> = {
             let swarm = swarm_arc.lock().await;
             if root_member == epsilon_core::COORDINATOR_NAME {
                 return Err(map_core_err(CoreError::InvalidState(
@@ -2847,183 +2946,246 @@ impl DaemonState {
                     "worker '{requester}' may only kill subtrees it owns (not '{root_member}')"
                 ))));
             }
-            let postorder = swarm.subtree_postorder(root_member).map_err(map_core_err)?;
-            let mut out = Vec::with_capacity(postorder.len());
-            for name in postorder {
-                if name == epsilon_core::COORDINATOR_NAME {
-                    return Err(map_core_err(CoreError::InvalidState(
-                        "cannot kill the swarm coordinator".to_owned(),
-                    )));
-                }
-                if let Some(m) = swarm.member(&name)
-                    && m.state != MemberState::Killed
-                {
-                    let handle = if m.workspace_mode != WorkspaceMode::Inherit {
-                        Some(swarm.workspace_handle(&name).cloned().unwrap_or_else(|| {
-                            WorkspaceHandle {
-                                name: name.clone(),
-                                path: m.workspace_path.clone(),
-                                branch: m.branch.clone(),
-                                mode: m.workspace_mode,
-                                backend: self.workspace.name().to_owned(),
-                            }
-                        }))
-                    } else {
-                        None
-                    };
-                    out.push((name, m.session_id.clone(), handle));
-                }
-            }
-            out
+            Self::collect_live_subtree_targets(&swarm, root_member, self.workspace.name())?
         };
 
-        // 2. Fast-fail atomic PR-09 dirty check across EVERY target before cancelling any session.
-        if !force {
-            for (name, _sid, handle_opt) in &targets {
-                if let Some(handle) = handle_opt {
-                    let dirty = self
-                        .workspace
-                        .is_dirty(handle)
-                        .await
-                        .map_err(map_core_err)?;
-                    if dirty.has_uncommitted_work() {
-                        return Err(map_core_err(CoreError::DirtyWorkspace {
-                            path: handle.path.clone(),
-                            reason: format!(
-                                "subtree member '{name}' has {} uncommitted file(s), {} unmerged commit(s)",
-                                dirty.uncommitted_files.len(),
-                                dirty.unmerged_commits
-                            ),
-                        }));
+        // Track every loaded session paused (`dispatch.terminating = true`) across convergence
+        // iterations so any error exit cleanly restores dispatch state and resumes drivers.
+        let mut paused_records: BTreeMap<SessionId, (String, Arc<SessionRecord>)> = BTreeMap::new();
+
+        // Bounded convergence loop over Steps 2-4: if any live descendant is spawned or any
+        // target session is loaded between Step 1 and Step 4, drop locks, adopt the updated
+        // live subtree, and re-run dirty checks, cancellation, sorted `agent` locking, and
+        // background task teardown until the entire subtree is frozen and converged.
+        let mut converged: Option<Vec<epsilon_proto::SwarmMember>> = None;
+
+        for _iter in 0..MAX_CONVERGENCE_ITERS {
+            // 2. Fast-fail atomic PR-09 dirty check across EVERY target before cancelling new turns.
+            if !force {
+                for (name, _sid, handle_opt) in &targets {
+                    if let Some(handle) = handle_opt {
+                        let dirty = match self.workspace.is_dirty(handle).await {
+                            Ok(d) => d,
+                            Err(err) => {
+                                let to_resume = Self::prepare_rollback_paused_records(
+                                    &paused_records,
+                                    self.is_draining(),
+                                );
+                                for record in to_resume {
+                                    self.spawn_session_driver(record);
+                                }
+                                return Err(map_core_err(err));
+                            }
+                        };
+                        if dirty.has_uncommitted_work() {
+                            let to_resume = Self::prepare_rollback_paused_records(
+                                &paused_records,
+                                self.is_draining(),
+                            );
+                            for record in to_resume {
+                                self.spawn_session_driver(record);
+                            }
+                            return Err(map_core_err(CoreError::DirtyWorkspace {
+                                path: handle.path.clone(),
+                                reason: format!(
+                                    "subtree member '{name}' has {} uncommitted file(s), {} unmerged commit(s)",
+                                    dirty.uncommitted_files.len(),
+                                    dirty.unmerged_commits
+                                ),
+                            }));
+                        }
                     }
                 }
             }
-        }
 
-        // 3. Stop ALL target sessions cleanly and kill ALL their running background tasks BEFORE
-        //    removing ANY worktree. Acquire `record.agent` locks in sorted `SessionId` order to
-        //    prevent any lock-order inversion.
-        let mut loaded_records: BTreeMap<SessionId, (String, Arc<SessionRecord>)> = BTreeMap::new();
-        {
-            let sessions = self.sessions.lock().await;
-            for (name, sid, _) in &targets {
-                if let Some(rec) = sessions.get(sid).cloned() {
-                    loaded_records.insert(sid.clone(), (name.clone(), rec));
-                }
-            }
-        }
-
-        for (sid, (name, record)) in &loaded_records {
-            let cancel_reason = format!("worker '{name}' killed (recursive from '{root_member}')");
+            // 3. Stop ALL target sessions cleanly and kill ALL their running background tasks BEFORE
+            //    removing ANY worktree. Acquire `record.agent` locks in sorted `SessionId` order to
+            //    prevent any lock-order inversion.
+            let mut loaded_records: BTreeMap<SessionId, (String, Arc<SessionRecord>)> =
+                BTreeMap::new();
             {
-                let mut dispatch = record
-                    .dispatch
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                dispatch.terminating = true;
-                if dispatch.in_turn {
-                    record.control().request_cancel(Some(cancel_reason.clone()));
-                    dispatch.pending_cancel_reason = Some(cancel_reason);
+                let sessions = self.sessions.lock().await;
+                for (name, sid, _) in &targets {
+                    if let Some(rec) = sessions.get(sid).cloned() {
+                        loaded_records.insert(sid.clone(), (name.clone(), rec));
+                    }
                 }
             }
-            let _ = self.process.cancel_foreground(sid).await;
-        }
-        // Cancel foreground on any target session not currently loaded in `self.sessions`.
-        for (_name, sid, _) in &targets {
-            if !loaded_records.contains_key(sid) {
+
+            for (sid, (name, record)) in &loaded_records {
+                paused_records
+                    .entry(sid.clone())
+                    .or_insert_with(|| (name.clone(), Arc::clone(record)));
+                let cancel_reason =
+                    format!("worker '{name}' killed (recursive from '{root_member}')");
+                {
+                    let mut dispatch = record
+                        .dispatch
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    dispatch.terminating = true;
+                    if dispatch.in_turn {
+                        record.control().request_cancel(Some(cancel_reason.clone()));
+                        dispatch.pending_cancel_reason = Some(cancel_reason);
+                    }
+                }
                 let _ = self.process.cancel_foreground(sid).await;
             }
-        }
+            // Cancel foreground on any target session not currently loaded in `self.sessions`.
+            for (_name, sid, _) in &targets {
+                if !loaded_records.contains_key(sid) {
+                    let _ = self.process.cancel_foreground(sid).await;
+                }
+            }
 
-        let mut agent_guards = Vec::with_capacity(loaded_records.len());
-        for (_name, record) in loaded_records.values() {
-            agent_guards.push(record.agent.lock().await);
-        }
+            // Acquire `agent` guards in deterministic sorted `SessionId` order (`BTreeMap` order).
+            let mut agent_guards = Vec::with_capacity(loaded_records.len());
+            for (_name, record) in loaded_records.values() {
+                agent_guards.push(record.agent.lock().await);
+            }
 
-        for (_name, sid, _) in &targets {
-            let member_tasks = self.list_all_tasks(Some(sid)).await;
-            for task in member_tasks {
-                if task.state == TaskState::Running {
-                    let _ = self.process.kill_task(&task.id).await;
-                    if let Ok(updated) = self.process.task_status(&task.id).await {
-                        self.record_task(updated);
+            for (_name, sid, _) in &targets {
+                let member_tasks = self.list_all_tasks(Some(sid)).await;
+                for task in member_tasks {
+                    if task.state == TaskState::Running {
+                        let _ = self.process.kill_task(&task.id).await;
+                        if let Ok(updated) = self.process.task_status(&task.id).await {
+                            self.record_task(updated);
+                        }
                     }
                 }
             }
-        }
-        self.drain_notify.notify_waiters();
+            self.drain_notify.notify_waiters();
 
-        // 4. Execute atomic `SwarmManager::kill_worker_subtree` (re-checks `is_dirty` across the
-        //    entire subtree unless `force` and removes worktrees in post-order).
-        let kill_result = {
+            // 4. Acquire `swarm_arc` and verify the live subtree is 100% frozen & converged before
+            //    executing atomic `SwarmManager::kill_worker_subtree`.
             let mut swarm = swarm_arc.lock().await;
-            swarm
-                .kill_worker_subtree(requester, root_member, force)
-                .await
-        };
-
-        let killed_members = match kill_result {
-            Ok(list) => list,
-            Err(err) => {
-                // Rollback: restore dispatch state on every paused target cleanly.
-                let mut to_resume = Vec::new();
-                for (_name, record) in loaded_records.values() {
-                    let mut dispatch = record
-                        .dispatch
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    dispatch.terminating = false;
-                    if !dispatch.running
-                        && !dispatch.inbox.is_empty()
-                        && !dispatch.killed
-                        && !self.is_draining()
-                    {
-                        dispatch.begin_driver();
-                        to_resume.push(Arc::clone(record));
+            let fresh_targets = match Self::collect_live_subtree_targets(
+                &swarm,
+                root_member,
+                self.workspace.name(),
+            ) {
+                Ok(list) => list,
+                Err(err) => {
+                    drop(swarm);
+                    let to_resume =
+                        Self::prepare_rollback_paused_records(&paused_records, self.is_draining());
+                    drop(agent_guards);
+                    for record in to_resume {
+                        self.spawn_session_driver(record);
                     }
+                    return Err(err);
                 }
-                drop(agent_guards);
-                for record in to_resume {
-                    self.spawn_session_driver(record);
-                }
-                return Err(map_core_err(err));
-            }
-        };
-
-        // 5. Permanently mark all killed sessions dead and drain their inboxes/waiters.
-        for member in &killed_members {
-            self.mark_session_killed(&member.session_id);
-            let record_opt = loaded_records
-                .get(&member.session_id)
-                .map(|(_, rec)| Arc::clone(rec));
-            let record_opt = match record_opt {
-                Some(rec) => Some(rec),
-                None => self.sessions.lock().await.get(&member.session_id).cloned(),
             };
-            if let Some(record) = record_opt {
-                let name = &member.name;
-                let cancel_reason = format!("worker '{name}' killed");
-                let (drained_inbox, drained_waiters) = {
-                    let mut dispatch = record
-                        .dispatch
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    dispatch.killed = true;
-                    dispatch.terminating = false;
-                    (
-                        std::mem::take(&mut dispatch.inbox),
-                        std::mem::take(&mut dispatch.control_waiters),
-                    )
-                };
-                for item in drained_inbox {
-                    fail_pending_work(item, CoreError::InvalidState(cancel_reason.clone()));
+
+            let target_sids: BTreeSet<&SessionId> = targets.iter().map(|(_, sid, _)| sid).collect();
+            let missing_descendant = fresh_targets
+                .iter()
+                .any(|(_, sid, _)| !target_sids.contains(sid));
+            let newly_loaded_unlocked = {
+                let sessions = self.sessions.lock().await;
+                fresh_targets.iter().any(|(_, sid, _)| {
+                    sessions.contains_key(sid) && !loaded_records.contains_key(sid)
+                })
+            };
+
+            if missing_descendant || newly_loaded_unlocked {
+                drop(swarm);
+                drop(agent_guards);
+                targets = fresh_targets;
+                continue;
+            }
+
+            let kill_result = swarm
+                .kill_worker_subtree(requester, root_member, force)
+                .await;
+            drop(swarm);
+
+            match kill_result {
+                Ok(list) => {
+                    // 5. Permanently mark all killed sessions dead and drain their inboxes/waiters
+                    //    while still holding `agent_guards`.
+                    for member in &list {
+                        self.mark_session_killed(&member.session_id);
+                        let record_opt = loaded_records
+                            .get(&member.session_id)
+                            .map(|(_, rec)| Arc::clone(rec));
+                        let record_opt = match record_opt {
+                            Some(rec) => Some(rec),
+                            None => self.sessions.lock().await.get(&member.session_id).cloned(),
+                        };
+                        if let Some(record) = record_opt {
+                            let name = &member.name;
+                            let cancel_reason = format!("worker '{name}' killed");
+                            let (drained_inbox, drained_waiters) = {
+                                let mut dispatch = record
+                                    .dispatch
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                dispatch.killed = true;
+                                dispatch.terminating = false;
+                                (
+                                    std::mem::take(&mut dispatch.inbox),
+                                    std::mem::take(&mut dispatch.control_waiters),
+                                )
+                            };
+                            for item in drained_inbox {
+                                fail_pending_work(
+                                    item,
+                                    CoreError::InvalidState(cancel_reason.clone()),
+                                );
+                            }
+                            for tx in drained_waiters {
+                                let _ =
+                                    tx.send(Err(CoreError::InvalidState(cancel_reason.clone())));
+                            }
+                        }
+                    }
+
+                    // Safety net: ensure any record paused in an earlier iteration that was not
+                    // killed by `kill_worker_subtree` does not remain stuck in `terminating`.
+                    let killed_sids: BTreeSet<&SessionId> =
+                        list.iter().map(|m| &m.session_id).collect();
+                    let leftover: BTreeMap<SessionId, (String, Arc<SessionRecord>)> =
+                        paused_records
+                            .iter()
+                            .filter(|(sid, _)| !killed_sids.contains(sid))
+                            .map(|(sid, v)| (sid.clone(), v.clone()))
+                            .collect();
+                    let leftover_to_resume = if leftover.is_empty() {
+                        Vec::new()
+                    } else {
+                        Self::prepare_rollback_paused_records(&leftover, self.is_draining())
+                    };
+                    drop(agent_guards);
+                    for record in leftover_to_resume {
+                        self.spawn_session_driver(record);
+                    }
+                    converged = Some(list);
+                    break;
                 }
-                for tx in drained_waiters {
-                    let _ = tx.send(Err(CoreError::InvalidState(cancel_reason.clone())));
+                Err(err) => {
+                    let to_resume =
+                        Self::prepare_rollback_paused_records(&paused_records, self.is_draining());
+                    drop(agent_guards);
+                    for record in to_resume {
+                        self.spawn_session_driver(record);
+                    }
+                    return Err(map_core_err(err));
                 }
             }
         }
-        drop(agent_guards);
+
+        let Some(killed_members) = converged else {
+            let to_resume =
+                Self::prepare_rollback_paused_records(&paused_records, self.is_draining());
+            for record in to_resume {
+                self.spawn_session_driver(record);
+            }
+            return Err(map_core_err(CoreError::InvalidState(format!(
+                "recursive kill of '{root_member}' failed to converge after {MAX_CONVERGENCE_ITERS} iterations due to concurrent subtree changes"
+            ))));
+        };
 
         // Cancel active schedules owned by any killed member.
         {
@@ -3095,6 +3257,11 @@ impl DaemonState {
 
     async fn rpc_user_agent_migrate(self: &Arc<Self>, params: Value) -> Result<Value, RpcError> {
         let params: UserAgentMigrateParams = parse_params(params)?;
+
+        // Hold `session_load_lock` across checking `self.sessions` and migrating `user_agent_store`
+        // so a concurrent `ensure_user_agent_session_loaded` can never load a stale pre-migration
+        // epoch system prompt. Lock hierarchy: `session_load_lock` -> `record.agent` -> `user_agent_store`.
+        let _load_guard = self.session_load_lock.lock().await;
 
         // Check if the User Agent session is currently loaded so we can serialize with any active
         // turn and refresh its system instruction atomically on migration.
@@ -3202,6 +3369,7 @@ impl DaemonState {
             PendingSessionWork::Prompt {
                 text: params.prompt,
                 mode,
+                expected_epoch: params.expected_epoch,
                 done_tx,
             },
             mode == PromptMode::Steer,
@@ -4004,7 +4172,7 @@ impl DaemonState {
     async fn ensure_user_agent_session_loaded(
         self: &Arc<Self>,
         ua_record: &UserAgentRecord,
-        session_path: &str,
+        _session_path: &str,
     ) -> CoreResult<Arc<SessionRecord>> {
         if let Some(record) = self
             .sessions
@@ -4025,7 +4193,14 @@ impl DaemonState {
         {
             return Ok(record);
         }
-        self.load_user_agent_session_unlocked(ua_record, session_path)
+        // Re-read the latest persisted `UserAgentRecord` under `session_load_lock` so a concurrent
+        // `user_agent.migrate` cannot leave us loading a stale pre-migration epoch system prompt.
+        let (fresh_ua, fresh_session_path) = {
+            let store = self.user_agent_store.lock().await;
+            let rec = store.require_record().await?;
+            (rec, store.session_path())
+        };
+        self.load_user_agent_session_unlocked(&fresh_ua, &fresh_session_path)
             .await
     }
 
@@ -4297,11 +4472,17 @@ impl DaemonState {
                 let mut work_items = Vec::new();
                 for item in &dispatch.inbox {
                     match item {
-                        PendingSessionWork::Prompt { text, mode, .. } => {
+                        PendingSessionWork::Prompt {
+                            text,
+                            mode,
+                            expected_epoch,
+                            ..
+                        } => {
                             prompts.push(text.clone());
                             work_items.push(DrainReviveWork::Prompt {
                                 text: text.clone(),
                                 mode: *mode,
+                                expected_epoch: *expected_epoch,
                             });
                         }
                         PendingSessionWork::Notice { notice, .. } => {
@@ -4541,10 +4722,15 @@ impl DaemonState {
             if !entry.pending_work.is_empty() {
                 for item in entry.pending_work {
                     let (work, urgent) = match item {
-                        DrainReviveWork::Prompt { text, mode } => (
+                        DrainReviveWork::Prompt {
+                            text,
+                            mode,
+                            expected_epoch,
+                        } => (
                             PendingSessionWork::Prompt {
                                 text,
                                 mode,
+                                expected_epoch,
                                 done_tx: None,
                             },
                             mode == PromptMode::Steer,
@@ -4596,6 +4782,7 @@ impl DaemonState {
                         PendingSessionWork::Prompt {
                             text,
                             mode: PromptMode::FollowUp,
+                            expected_epoch: None,
                             done_tx: None,
                         },
                         false,
@@ -4699,9 +4886,10 @@ impl DaemonState {
                     PendingSessionWork::Prompt {
                         text,
                         mode: PromptMode::Steer,
+                        expected_epoch,
                         done_tx,
                     } => {
-                        if !draining && dispatch.in_turn {
+                        if !draining && dispatch.in_turn && expected_epoch.is_none() {
                             record.control().enqueue_steer(text);
                             if let Some(tx) = done_tx {
                                 dispatch.control_waiters.push(tx);
@@ -4710,6 +4898,7 @@ impl DaemonState {
                             dispatch.inbox.push_front(PendingSessionWork::Prompt {
                                 text,
                                 mode: PromptMode::Steer,
+                                expected_epoch,
                                 done_tx,
                             });
                         }
@@ -4717,6 +4906,7 @@ impl DaemonState {
                     PendingSessionWork::Prompt {
                         text,
                         mode,
+                        expected_epoch,
                         done_tx,
                     } => {
                         // Queue non-urgent prompts (`Normal` / `FollowUp`) onto `dispatch.inbox` so
@@ -4725,6 +4915,7 @@ impl DaemonState {
                         dispatch.inbox.push_back(PendingSessionWork::Prompt {
                             text,
                             mode,
+                            expected_epoch,
                             done_tx,
                         });
                     }
@@ -4888,25 +5079,63 @@ impl DaemonState {
                 dispatch.in_turn = true;
             }
 
-            let budget_check = if matches!(next_work, PendingSessionWork::ConsumeCancel) {
-                Ok(None)
+            let was_run_existing_head = matches!(next_work, PendingSessionWork::RunExistingHead);
+            let preflight = if matches!(next_work, PendingSessionWork::ConsumeCancel) {
+                Ok(())
             } else {
-                self.check_session_project_budget(&record).await
+                // Re-verify monotonic User Agent epoch fence AFTER acquiring `record.agent` and
+                // BEFORE executing the prompt so a concurrent `user_agent.migrate` fails closed
+                // without mutating `session.jsonl`.
+                let epoch_res = match &next_work {
+                    PendingSessionWork::Prompt {
+                        expected_epoch: Some(expected),
+                        ..
+                    } => self
+                        .user_agent_store
+                        .lock()
+                        .await
+                        .assert_epoch(*expected)
+                        .await
+                        .map(|_| ()),
+                    _ => Ok(()),
+                };
+                match epoch_res {
+                    Ok(()) => self.check_session_project_budget(&record).await.map(|_| ()),
+                    Err(err) => Err(err),
+                }
             };
 
-            let (mut result, done_tx) = match budget_check {
-                Err(budget_err) => {
+            let mut budget_blocked_control = preflight.is_err() && was_run_existing_head;
+
+            if preflight.is_ok()
+                && !matches!(next_work, PendingSessionWork::ConsumeCancel)
+                && let (Some(swarm_id), Some(member_name)) = (&record.swarm_id, &record.agent_name)
+                && let Some(swarm_arc) = self.swarms.lock().await.get(swarm_id).cloned()
+            {
+                let mut swarm = swarm_arc.lock().await;
+                if swarm.member(member_name).is_some_and(|m| {
+                    m.state != MemberState::Working && m.state != MemberState::Killed
+                }) {
+                    let _ = swarm
+                        .set_member_state(member_name, MemberState::Working)
+                        .await;
+                }
+            }
+
+            let (mut result, done_tx) = match preflight {
+                Err(preflight_err) => {
                     let done_tx = match next_work {
                         PendingSessionWork::Prompt { done_tx, .. }
                         | PendingSessionWork::Notice { done_tx, .. } => done_tx,
                         _ => None,
                     };
-                    (Err(budget_err), done_tx)
+                    (Err(preflight_err), done_tx)
                 }
-                Ok(_) => match next_work {
+                Ok(()) => match next_work {
                     PendingSessionWork::Prompt {
                         text,
                         mode,
+                        expected_epoch: _,
                         done_tx,
                     } => (agent.submit_prompt(text, mode).await, done_tx),
                     PendingSessionWork::Notice { notice, done_tx } => {
@@ -5000,6 +5229,16 @@ impl DaemonState {
                 },
             };
 
+            // Record turn 1's token usage IMMEDIATELY before entering the steer/follow-up drain
+            // loop so subsequent `check_session_project_budget` checks observe turn 1's spend AND
+            // turn 1's usage is never lost if a follow-up hits the budget cap or errors (`[D62]`).
+            if let Ok(ref summary) = result
+                && summary.total_usage != TokenUsage::default()
+            {
+                self.record_session_project_usage(&record, summary.total_usage)
+                    .await;
+            }
+
             // Before setting `in_turn = false` and releasing `agent`, drain any steer/follow-up
             // or unconsumed cancel that arrived right as `agent` finished its turn!
             loop {
@@ -5020,6 +5259,7 @@ impl DaemonState {
                 }
                 if ctrl.has_pending_steer() || ctrl.has_pending_follow_up() {
                     if let Err(budget_err) = self.check_session_project_budget(&record).await {
+                        budget_blocked_control = true;
                         result = Err(budget_err);
                         let mut dispatch = record
                             .dispatch
@@ -5031,6 +5271,10 @@ impl DaemonState {
                     }
                     match agent.run_pending().await {
                         Ok(extra) => {
+                            if extra.total_usage != TokenUsage::default() {
+                                self.record_session_project_usage(&record, extra.total_usage)
+                                    .await;
+                            }
                             if let Ok(ref mut summary) = result {
                                 merge_turn_summaries(summary, extra);
                             } else {
@@ -5073,13 +5317,6 @@ impl DaemonState {
             // `EventHub` and `record.snapshot` reflect the finished turn immediately and cannot
             // race with another `record.agent` holder (such as `rpc_session_compact`).
             self.flush_session_events(&record).await;
-
-            if let Ok(ref summary) = result
-                && summary.total_usage != TokenUsage::default()
-            {
-                self.record_session_project_usage(&record, summary.total_usage)
-                    .await;
-            }
 
             let mut turn_err_msg: Option<String> = None;
             if let Err(ref err) = result {
@@ -5150,8 +5387,8 @@ impl DaemonState {
                 let waiters = std::mem::take(&mut dispatch.control_waiters);
                 let ctrl = record.control();
                 let has_more_work = !dispatch.inbox.is_empty()
-                    || ctrl.has_pending_steer()
-                    || ctrl.has_pending_follow_up()
+                    || (!budget_blocked_control
+                        && (ctrl.has_pending_steer() || ctrl.has_pending_follow_up()))
                     || ctrl.is_cancel_requested();
                 let exiting =
                     dispatch.terminating || dispatch.killed || self.is_draining() || !has_more_work;
@@ -6896,5 +7133,196 @@ mod tests {
         )
         .expect_err("mismatched numeric project must fail closed");
         assert_eq!(mismatched.code, RpcError::INVALID_PARAMS);
+    }
+
+    /// `[MUST-1]` Unit regression directly exercising the inner steer/follow-up drain loop:
+    /// when turn 1 exhausts the project `TokenBudget` and a follow-up arrives on `record.control()`
+    /// right before the drain loop, the drain loop MUST observe turn 1's already-recorded spend,
+    /// reject the follow-up fail-closed (`[D62]`), preserve turn 1's tokens in `project.json`,
+    /// and exit cleanly without spinning.
+    #[tokio::test]
+    async fn drain_loop_rejects_control_followup_and_preserves_turn1_budget_spend() {
+        use async_trait::async_trait;
+        use epsilon_core::{ModelEventStream, ModelRequest, ModelStreamEvent};
+        use epsilon_proto::{ProjectRecord, RpcId, RpcOutcome};
+        use futures::stream;
+        use tempfile::TempDir;
+
+        struct OneTurnModel {
+            calls: AtomicU64,
+        }
+
+        #[async_trait]
+        impl ModelClient for OneTurnModel {
+            async fn stream_turn(&self, _req: ModelRequest) -> CoreResult<ModelEventStream> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let events = vec![
+                    Ok(ModelStreamEvent::TextDelta {
+                        text: "Turn 1 exhausted budget".to_owned(),
+                        thought_signature: None,
+                    }),
+                    Ok(ModelStreamEvent::Done {
+                        finish_reason: Some("STOP".to_owned()),
+                        usage: Some(TokenUsage {
+                            prompt_tokens: 60,
+                            cached_tokens: 0,
+                            thought_tokens: 0,
+                            output_tokens: 40,
+                            total_tokens: 100,
+                        }),
+                    }),
+                ];
+                Ok(Box::pin(stream::iter(events)))
+            }
+        }
+
+        struct InjectControlOnProjectWriteFs {
+            inner: crate::os_seams::OsWorkspaceFs,
+            armed: AtomicBool,
+            injected: AtomicBool,
+            control_slot: StdMutex<Option<AgentControlHandle>>,
+        }
+
+        #[async_trait]
+        impl WorkspaceFs for InjectControlOnProjectWriteFs {
+            async fn read_bytes(&self, path: &str) -> CoreResult<Vec<u8>> {
+                self.inner.read_bytes(path).await
+            }
+            async fn read_to_string(&self, path: &str) -> CoreResult<String> {
+                self.inner.read_to_string(path).await
+            }
+            async fn write_bytes(&self, path: &str, data: &[u8]) -> CoreResult<()> {
+                self.inner.write_bytes(path, data).await?;
+                if path.ends_with("project.json")
+                    && self.armed.load(Ordering::SeqCst)
+                    && !self.injected.swap(true, Ordering::SeqCst)
+                    && let Some(ctrl) = self
+                        .control_slot
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone()
+                {
+                    ctrl.enqueue_follow_up("late control follow-up");
+                }
+                Ok(())
+            }
+            async fn append_line(&self, path: &str, line: &str) -> CoreResult<()> {
+                self.inner.append_line(path, line).await
+            }
+            async fn exists(&self, path: &str) -> CoreResult<bool> {
+                self.inner.exists(path).await
+            }
+            async fn list_dir(&self, path: &str) -> CoreResult<Vec<String>> {
+                self.inner.list_dir(path).await
+            }
+            async fn create_dir_all(&self, path: &str) -> CoreResult<()> {
+                self.inner.create_dir_all(path).await
+            }
+            async fn remove_file(&self, path: &str) -> CoreResult<()> {
+                self.inner.remove_file(path).await
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let model = Arc::new(OneTurnModel {
+            calls: AtomicU64::new(0),
+        });
+        let fs = Arc::new(InjectControlOnProjectWriteFs {
+            inner: crate::os_seams::OsWorkspaceFs::new(),
+            armed: AtomicBool::new(false),
+            injected: AtomicBool::new(false),
+            control_slot: StdMutex::new(None),
+        });
+        let cfg = DaemonConfig::for_home_dir(tmp.path())
+            .with_model(model.clone())
+            .with_fs(fs.clone());
+        let (state, _) = DaemonState::initialize(cfg).await.unwrap();
+
+        let create_proj = state
+            .handle_request(RpcRequest::new(
+                RpcId::from(1u64),
+                "project.create",
+                json!({
+                    "slug": "drain-cap",
+                    "repo_path": tmp.path().to_string_lossy(),
+                    "max_total_tokens": 100,
+                }),
+            ))
+            .await;
+        assert!(matches!(create_proj.outcome, RpcOutcome::Ok(_)));
+
+        let create_sw = state
+            .handle_request(RpcRequest::new(
+                RpcId::from(2u64),
+                "swarm.create",
+                json!({
+                    "swarm_id": "sw-drain-cap",
+                    "title": "Drain Cap Swarm",
+                    "base_repo_path": tmp.path().to_string_lossy(),
+                    "project": "drain-cap",
+                }),
+            ))
+            .await;
+        let RpcOutcome::Ok(sw_val) = create_sw.outcome else {
+            panic!("swarm.create failed");
+        };
+        let coord_sid = SessionId::from(
+            sw_val["roster"]["members"]["coordinator"]["session_id"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        );
+
+        let record = state.ensure_session_loaded(&coord_sid).await.unwrap();
+        *fs.control_slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(record.control());
+        fs.armed.store(true, Ordering::SeqCst);
+
+        // Run turn 1: spends 100/100, writes project.json -> hook enqueues control follow-up ->
+        // inner drain loop rejects follow-up fail-closed and exits cleanly.
+        let prompt_resp = state
+            .handle_request(RpcRequest::new(
+                RpcId::from(3u64),
+                "session.prompt",
+                json!({ "session_id": coord_sid, "text": "Turn 1", "wait": true }),
+            ))
+            .await;
+        match prompt_resp.outcome {
+            RpcOutcome::Err(err) => {
+                assert_eq!(err.code, error_codes::INVALID_STATE);
+                assert!(
+                    err.message.contains("total token budget exceeded"),
+                    "unexpected err: {}",
+                    err.message
+                );
+            }
+            RpcOutcome::Ok(val) => panic!("expected drain-loop budget failure, got: {val}"),
+        }
+
+        assert!(fs.injected.load(Ordering::SeqCst));
+        assert_eq!(
+            model.calls.load(Ordering::SeqCst),
+            1,
+            "control follow-up must not invoke ModelClient after turn 1 exhausted budget"
+        );
+
+        // Driver MUST have exited cleanly (not spinning on the budget-blocked control queue).
+        let dispatch = record.dispatch.lock().unwrap_or_else(|p| p.into_inner());
+        assert!(!dispatch.running);
+        assert_eq!(dispatch.active_drivers, 0);
+        drop(dispatch);
+
+        // Turn 1's spent tokens MUST remain durably recorded in `project.json` on disk.
+        let raw = std::fs::read_to_string(
+            tmp.path()
+                .join("projects")
+                .join("drain-cap")
+                .join("project.json"),
+        )
+        .expect("project.json must exist");
+        let persisted: ProjectRecord = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            persisted.token_budget.as_ref().unwrap().spent_total_tokens,
+            100
+        );
     }
 }

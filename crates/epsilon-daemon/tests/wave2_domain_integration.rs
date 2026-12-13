@@ -6,17 +6,17 @@
 //! - `StallCheck` silence when 0 non-coordinator workers exist + non-spam one-shot latch
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use epsilon_core::{
     Clock, CoreError, CoreResult, DirtyStatus, ModelClient, ModelEventStream, ModelRequest,
-    ModelStreamEvent, RngSource, SalvageReport, SchedulerTrigger, WorkspaceBackend,
+    ModelStreamEvent, RngSource, SalvageReport, SchedulerTrigger, WorkspaceBackend, WorkspaceFs,
     WorkspaceHandle,
 };
-use epsilon_daemon::{DaemonConfig, DaemonState, error_codes};
+use epsilon_daemon::{DaemonConfig, DaemonState, OsWorkspaceFs, error_codes};
 use epsilon_proto::{
     CoreTool, MemberState, ProjectRecord, RpcError, RpcId, RpcOutcome, RpcRequest, SwarmTreeNode,
     TaskState, TokenUsage, ToolCall, UserAgentPlacement, UserAgentRecord, WorkspaceMode,
@@ -24,6 +24,7 @@ use epsilon_proto::{
 use futures::stream;
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use tokio::sync::{Notify, watch};
 
 type ScriptedTurn = Vec<CoreResult<ModelStreamEvent>>;
 
@@ -394,7 +395,7 @@ async fn project_rpc_crud_swarm_inheritance_and_filter() {
     assert_eq!(swarms.len(), 1);
     assert_eq!(swarms[0]["swarm_id"], "sw-a");
 
-    // project.delete removes record.
+    // project.delete succeeds when referencing swarm has only an idle coordinator (`Waiting`) and 0 workers.
     rpc_ok(&state, "project.delete", json!({ "slug": "proj-b" })).await;
     let get_deleted = rpc_err(&state, "project.get", json!({ "slug": "proj-b" })).await;
     assert_eq!(get_deleted.code, error_codes::NOT_FOUND);
@@ -882,4 +883,730 @@ async fn stall_check_silent_without_workers_and_does_not_spam_overnight() {
         fired2[0],
         SchedulerTrigger::SwarmStallCheck { .. }
     ));
+}
+
+struct GatedModelClient {
+    turns: Mutex<VecDeque<ScriptedTurn>>,
+    requests: Mutex<Vec<ModelRequest>>,
+    gate_first_turn: AtomicBool,
+    first_turn_started: Arc<Notify>,
+    release_first_turn: Arc<Notify>,
+}
+
+impl GatedModelClient {
+    fn new(
+        turns: Vec<ScriptedTurn>,
+        first_turn_started: Arc<Notify>,
+        release_first_turn: Arc<Notify>,
+    ) -> Self {
+        Self {
+            turns: Mutex::new(turns.into()),
+            requests: Mutex::new(Vec::new()),
+            gate_first_turn: AtomicBool::new(true),
+            first_turn_started,
+            release_first_turn,
+        }
+    }
+
+    fn requests(&self) -> Vec<ModelRequest> {
+        self.requests
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+}
+
+#[async_trait]
+impl ModelClient for GatedModelClient {
+    async fn stream_turn(&self, req: ModelRequest) -> CoreResult<ModelEventStream> {
+        self.requests
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(req);
+        if self.gate_first_turn.swap(false, Ordering::SeqCst) {
+            self.first_turn_started.notify_one();
+            self.release_first_turn.notified().await;
+        }
+        let events = self
+            .turns
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pop_front()
+            .unwrap_or_else(|| text_turn("ok", 5, 5, 10));
+        Ok(Box::pin(stream::iter(events)))
+    }
+}
+
+struct CountingReadFs {
+    inner: OsWorkspaceFs,
+    suffix: String,
+    read_count: Arc<AtomicUsize>,
+    read_tx: watch::Sender<usize>,
+}
+
+impl CountingReadFs {
+    fn new(suffix: impl Into<String>) -> (Self, watch::Receiver<usize>) {
+        let (tx, rx) = watch::channel(0usize);
+        (
+            Self {
+                inner: OsWorkspaceFs::new(),
+                suffix: suffix.into(),
+                read_count: Arc::new(AtomicUsize::new(0)),
+                read_tx: tx,
+            },
+            rx,
+        )
+    }
+}
+
+#[async_trait]
+impl WorkspaceFs for CountingReadFs {
+    async fn read_bytes(&self, path: &str) -> CoreResult<Vec<u8>> {
+        self.inner.read_bytes(path).await
+    }
+
+    async fn read_to_string(&self, path: &str) -> CoreResult<String> {
+        let out = self.inner.read_to_string(path).await;
+        if path.ends_with(&self.suffix) {
+            let count = self.read_count.fetch_add(1, Ordering::SeqCst) + 1;
+            let _ = self.read_tx.send(count);
+        }
+        out
+    }
+
+    async fn write_bytes(&self, path: &str, data: &[u8]) -> CoreResult<()> {
+        self.inner.write_bytes(path, data).await
+    }
+
+    async fn append_line(&self, path: &str, line: &str) -> CoreResult<()> {
+        self.inner.append_line(path, line).await
+    }
+
+    async fn exists(&self, path: &str) -> CoreResult<bool> {
+        self.inner.exists(path).await
+    }
+
+    async fn list_dir(&self, path: &str) -> CoreResult<Vec<String>> {
+        self.inner.list_dir(path).await
+    }
+
+    async fn create_dir_all(&self, path: &str) -> CoreResult<()> {
+        self.inner.create_dir_all(path).await
+    }
+
+    async fn remove_file(&self, path: &str) -> CoreResult<()> {
+        self.inner.remove_file(path).await
+    }
+}
+
+/// `[MUST-1]` Regression: if turn 1 exhausts the project `TokenBudget`, a queued follow-up turn
+/// is rejected fail-closed (`[D62]`) AND turn 1's spent tokens remain durably recorded in `project.json`.
+#[tokio::test]
+async fn project_token_budget_records_turn1_immediately_and_rejects_queued_followup() {
+    let tmp = TempDir::new().unwrap();
+    let turn1_started = Arc::new(Notify::new());
+    let release_turn1 = Arc::new(Notify::new());
+    let model = Arc::new(GatedModelClient::new(
+        vec![
+            text_turn("Turn 1 spends full budget", 60, 40, 100),
+            text_turn("Follow-up must never invoke model", 10, 10, 20),
+        ],
+        Arc::clone(&turn1_started),
+        Arc::clone(&release_turn1),
+    ));
+    let cfg = DaemonConfig::for_home_dir(tmp.path())
+        .with_model(model.clone())
+        .with_workspace(Arc::new(RecordingWorkspace::new()));
+    let (state, _) = DaemonState::initialize(cfg).await.unwrap();
+
+    rpc_ok(
+        &state,
+        "project.create",
+        json!({
+            "slug": "budget-followup",
+            "repo_path": tmp.path().to_string_lossy(),
+            "max_total_tokens": 100,
+        }),
+    )
+    .await;
+
+    let sw = rpc_ok(
+        &state,
+        "swarm.create",
+        json!({
+            "swarm_id": "sw-budget-fu",
+            "title": "Budget FollowUp Swarm",
+            "base_repo_path": tmp.path().to_string_lossy(),
+            "project": "budget-followup",
+        }),
+    )
+    .await;
+    let coord_sid = sw["roster"]["members"]["coordinator"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Start turn 1 and pause it in-flight inside ModelClient.
+    let state_t1 = Arc::clone(&state);
+    let sid_t1 = coord_sid.clone();
+    let t1_handle = tokio::spawn(async move {
+        rpc_ok(
+            &state_t1,
+            "session.prompt",
+            json!({ "session_id": sid_t1, "text": "Turn 1", "wait": true }),
+        )
+        .await
+    });
+    turn1_started.notified().await;
+
+    // Queue a follow-up while turn 1 is still running (passes pre-enqueue budget check because 0 < 100).
+    let state_t2 = Arc::clone(&state);
+    let sid_t2 = coord_sid.clone();
+    let t2_handle = tokio::spawn(async move {
+        rpc_err(
+            &state_t2,
+            "session.prompt",
+            json!({
+                "session_id": sid_t2,
+                "text": "Queued follow-up",
+                "mode": "follow_up",
+                "wait": true,
+            }),
+        )
+        .await
+    });
+
+    // Also enqueue a non-waiting follow-up after yielding so we are certain the waiting follow-up
+    // has already been accepted into `dispatch.inbox` before turn 1 finishes.
+    tokio::task::yield_now().await;
+    let queued_ack = rpc_ok(
+        &state,
+        "session.prompt",
+        json!({
+            "session_id": coord_sid,
+            "text": "Queued follow-up 2",
+            "mode": "follow_up",
+            "wait": false,
+        }),
+    )
+    .await;
+    assert_eq!(queued_ack["was_running"], true);
+
+    // Release turn 1 -> spends 100/100 tokens.
+    release_turn1.notify_one();
+
+    let t1_res = t1_handle.await.unwrap();
+    assert_eq!(t1_res["summary"]["total_usage"]["total_tokens"], 100);
+
+    let t2_err = t2_handle.await.unwrap();
+    assert_eq!(t2_err.code, error_codes::INVALID_STATE);
+    assert!(
+        t2_err.message.contains("total token budget exceeded"),
+        "unexpected error: {}",
+        t2_err.message
+    );
+
+    // ModelClient MUST have been called only ONCE (turn 1).
+    assert_eq!(model.requests().len(), 1);
+
+    // Verify turn 1's spent tokens are durably persisted in `project.json` on disk (not lost, not double-counted).
+    let project_json_path = tmp
+        .path()
+        .join("projects")
+        .join("budget-followup")
+        .join("project.json");
+    let raw = std::fs::read_to_string(&project_json_path).expect("project.json must exist");
+    let persisted: ProjectRecord = serde_json::from_str(&raw).unwrap();
+    assert_eq!(
+        persisted.token_budget.as_ref().unwrap().spent_total_tokens,
+        100
+    );
+}
+
+/// `[MUST-2]` Regression: a queued `user_agent.prompt(expected_epoch: Some(1))` fails closed
+/// after a concurrent `user_agent.migrate(1 -> 2)` without mutating `session.jsonl`.
+#[tokio::test]
+async fn user_agent_queued_prompt_fails_closed_after_concurrent_migrate_without_mutating_jsonl() {
+    let tmp = TempDir::new().unwrap();
+    let turn1_started = Arc::new(Notify::new());
+    let release_turn1 = Arc::new(Notify::new());
+    let model = Arc::new(GatedModelClient::new(
+        vec![
+            text_turn("Epoch 1 turn 1 answer", 10, 5, 15),
+            text_turn("Stale epoch 1 prompt must never run", 10, 5, 15),
+        ],
+        Arc::clone(&turn1_started),
+        Arc::clone(&release_turn1),
+    ));
+    let (fs_raw, mut ua_reads_rx) = CountingReadFs::new("user-agent/meta.json");
+    let fs = Arc::new(fs_raw);
+    let cfg = DaemonConfig::for_home_dir(tmp.path())
+        .with_model(model.clone())
+        .with_fs(fs)
+        .with_workspace(Arc::new(RecordingWorkspace::new()));
+    let (state, _) = DaemonState::initialize(cfg).await.unwrap();
+
+    rpc_ok(
+        &state,
+        "user_agent.init",
+        json!({ "server_id": "srv-a", "model": "gemini-4-neon" }),
+    )
+    .await;
+
+    // Start turn 1 at epoch 1 and pause while holding `record.agent`.
+    let state_t1 = Arc::clone(&state);
+    let t1_handle = tokio::spawn(async move {
+        rpc_ok(
+            &state_t1,
+            "user_agent.prompt",
+            json!({
+                "prompt": "Epoch 1 legitimate turn",
+                "expected_epoch": 1,
+                "wait": true,
+            }),
+        )
+        .await
+    });
+    turn1_started.notified().await;
+
+    // 1) Synchronously queue a non-waiting epoch-1 prompt directly onto `dispatch.inbox`.
+    let queued_nowait = rpc_ok(
+        &state,
+        "user_agent.prompt",
+        json!({
+            "prompt": "STALE_QUEUED_NOWAIT_PROMPT",
+            "expected_epoch": 1,
+            "mode": "follow_up",
+            "wait": false,
+        }),
+    )
+    .await;
+    assert_eq!(queued_nowait["was_running"], true);
+
+    // 2) Queue a waiting epoch-1 prompt onto `dispatch.inbox` and wait for its two `assert_epoch`
+    //    reads of `user-agent/meta.json` to complete so it is queued before `migrate` runs.
+    let reads_before_t2 = *ua_reads_rx.borrow();
+    let state_t2 = Arc::clone(&state);
+    let t2_handle = tokio::spawn(async move {
+        rpc_err(
+            &state_t2,
+            "user_agent.prompt",
+            json!({
+                "prompt": "STALE_QUEUED_WAIT_PROMPT",
+                "expected_epoch": 1,
+                "mode": "follow_up",
+                "wait": true,
+            }),
+        )
+        .await
+    });
+    let _ = ua_reads_rx
+        .wait_for(|&c| c >= reads_before_t2 + 2)
+        .await
+        .unwrap();
+    tokio::task::yield_now().await;
+
+    // 3) Start `user_agent.migrate(1 -> 2)`. Wait for its initial `status()` read of
+    //    `user-agent/meta.json` so it is parked in the FIFO wait queue of `record.agent.lock()`.
+    let reads_before_mig = *ua_reads_rx.borrow();
+    let state_mig = Arc::clone(&state);
+    let mig_handle = tokio::spawn(async move {
+        rpc_ok(
+            &state_mig,
+            "user_agent.migrate",
+            json!({ "expected_epoch": 1, "server_id": "srv-b" }),
+        )
+        .await
+    });
+    let _ = ua_reads_rx
+        .wait_for(|&c| c > reads_before_mig)
+        .await
+        .unwrap();
+    tokio::task::yield_now().await;
+
+    // Release turn 1 -> `migrate` acquires `record.agent` next (FIFO), bumps epoch 1 -> 2,
+    // and then the queued epoch-1 prompts MUST fail closed under `record.agent` lock!
+    release_turn1.notify_one();
+
+    let t1_res = t1_handle.await.unwrap();
+    assert_eq!(t1_res["epoch"], 1);
+    assert_eq!(t1_res["reply"], "Epoch 1 turn 1 answer");
+
+    let mig_res = mig_handle.await.unwrap();
+    assert_eq!(mig_res["user_agent"]["epoch"], 2);
+
+    let t2_err = t2_handle.await.unwrap();
+    assert_eq!(t2_err.code, error_codes::INVALID_STATE);
+    assert!(
+        t2_err.message.contains("epoch"),
+        "expected epoch mismatch error, got: {}",
+        t2_err.message
+    );
+
+    // ModelClient MUST only have seen Turn 1.
+    assert_eq!(model.requests().len(), 1);
+
+    // `session.jsonl` MUST contain Turn 1 and MUST NOT contain either stale queued prompt!
+    let jsonl_path = tmp.path().join("user-agent").join("session.jsonl");
+    let jsonl = std::fs::read_to_string(&jsonl_path).expect("user-agent session.jsonl must exist");
+    assert!(jsonl.contains("Epoch 1 legitimate turn"));
+    assert!(
+        !jsonl.contains("STALE_QUEUED_NOWAIT_PROMPT"),
+        "stale epoch-1 no-wait prompt must not mutate session.jsonl"
+    );
+    assert!(
+        !jsonl.contains("STALE_QUEUED_WAIT_PROMPT"),
+        "stale epoch-1 waiting prompt must not mutate session.jsonl"
+    );
+}
+
+struct DynamicSpawnWorkspace {
+    inner: RecordingWorkspace,
+    state_slot: Mutex<Option<Arc<DaemonState>>>,
+    spawned: AtomicBool,
+    dynamic_sid: Mutex<Option<String>>,
+    dirty_checks: Mutex<Vec<String>>,
+    task_stopped_before_remove: AtomicBool,
+}
+
+impl DynamicSpawnWorkspace {
+    fn new() -> Self {
+        Self {
+            inner: RecordingWorkspace::new(),
+            state_slot: Mutex::new(None),
+            spawned: AtomicBool::new(false),
+            dynamic_sid: Mutex::new(None),
+            dirty_checks: Mutex::new(Vec::new()),
+            task_stopped_before_remove: AtomicBool::new(false),
+        }
+    }
+
+    fn attach_state(&self, state: Arc<DaemonState>) {
+        *self.state_slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(state);
+    }
+
+    fn dirty_checks(&self) -> Vec<String> {
+        self.dirty_checks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    fn removed(&self) -> Vec<String> {
+        self.inner.removed()
+    }
+
+    fn task_stopped_before_remove(&self) -> bool {
+        self.task_stopped_before_remove.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl WorkspaceBackend for DynamicSpawnWorkspace {
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+
+    async fn detect(&self, path: &str) -> CoreResult<bool> {
+        self.inner.detect(path).await
+    }
+
+    async fn create(
+        &self,
+        base_repo: &str,
+        name: &str,
+        mode: WorkspaceMode,
+    ) -> CoreResult<WorkspaceHandle> {
+        self.inner.create(base_repo, name, mode).await
+    }
+
+    async fn fork(&self, source: &WorkspaceHandle, name: &str) -> CoreResult<WorkspaceHandle> {
+        self.inner.fork(source, name).await
+    }
+
+    async fn is_dirty(&self, handle: &WorkspaceHandle) -> CoreResult<DirtyStatus> {
+        self.dirty_checks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(handle.name.clone());
+
+        // On the FIRST `is_dirty("worker-a")` check (Step 2 of iteration 1, AFTER Step 1
+        // snapshotted `targets = [worker-a]`), dynamically spawn `helper-dynamic` under `worker-a`
+        // AND start a running background task on `helper-dynamic`!
+        if handle.name == "worker-a" && !self.spawned.swap(true, Ordering::SeqCst) {
+            let state = self
+                .state_slot
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+                .expect("DaemonState attached");
+            let added = rpc_ok(
+                &state,
+                "swarm.add",
+                json!({
+                    "swarm_id": "sw-conv",
+                    "requester": "worker-a",
+                    "name": "helper-dynamic",
+                    "workspace_mode": "worktree",
+                    "start": false,
+                }),
+            )
+            .await;
+            let dyn_sid = added["members"][0]["session_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            *self.dynamic_sid.lock().unwrap_or_else(|p| p.into_inner()) = Some(dyn_sid.clone());
+            rpc_ok(
+                &state,
+                "session.prompt",
+                json!({
+                    "session_id": dyn_sid,
+                    "text": "Start background sleep",
+                    "wait": true,
+                }),
+            )
+            .await;
+        }
+
+        self.inner.is_dirty(handle).await
+    }
+
+    async fn salvage(&self, handle: &WorkspaceHandle) -> CoreResult<SalvageReport> {
+        self.inner.salvage(handle).await
+    }
+
+    async fn remove(&self, handle: &WorkspaceHandle, force: bool) -> CoreResult<()> {
+        if handle.name == "helper-dynamic" {
+            let state = self
+                .state_slot
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+                .expect("DaemonState attached");
+            let dyn_sid = self
+                .dynamic_sid
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+                .expect("dynamic_sid recorded");
+            let tasks_val = rpc_ok(&state, "task.list", json!({ "session_id": dyn_sid })).await;
+            let tasks = tasks_val["tasks"].as_array().unwrap();
+            let all_stopped = !tasks.is_empty()
+                && tasks.iter().all(|t| {
+                    serde_json::from_value::<TaskState>(t["state"].clone()).unwrap()
+                        != TaskState::Running
+                });
+            self.task_stopped_before_remove
+                .store(all_stopped, Ordering::SeqCst);
+        }
+        self.inner.remove(handle, force).await
+    }
+}
+
+/// `[MUST-3]` Regression: `swarm.kill --recursive` converges dynamically spawned descendants
+/// (stopping/locking them and killing their background tasks BEFORE removing their worktrees)
+/// and fails closed when targeting `coordinator`.
+#[tokio::test]
+async fn swarm_recursive_kill_converges_dynamic_descendant_and_rejects_coordinator() {
+    let tmp = TempDir::new().unwrap();
+    let ws = Arc::new(DynamicSpawnWorkspace::new());
+    let model = Arc::new(ScriptedModelClient::new(vec![
+        bash_call_turn("call-dyn-bg", "sleep 60", true),
+        text_turn("Dynamic descendant background task started.", 10, 5, 15),
+    ]));
+    let cfg = DaemonConfig::for_home_dir(tmp.path())
+        .with_model(model)
+        .with_workspace(ws.clone());
+    let (state, _) = DaemonState::initialize(cfg).await.unwrap();
+    ws.attach_state(Arc::clone(&state));
+
+    rpc_ok(
+        &state,
+        "swarm.create",
+        json!({
+            "swarm_id": "sw-conv",
+            "title": "Convergence Swarm",
+            "base_repo_path": tmp.path().to_string_lossy(),
+        }),
+    )
+    .await;
+
+    rpc_ok(
+        &state,
+        "swarm.add",
+        json!({
+            "swarm_id": "sw-conv",
+            "requester": "coordinator",
+            "name": "worker-a",
+            "workspace_mode": "worktree",
+            "start": false,
+        }),
+    )
+    .await;
+
+    // `swarm.kill --recursive` targeting `coordinator` MUST fail closed.
+    let coord_err = rpc_err(
+        &state,
+        "swarm.kill",
+        json!({
+            "swarm_id": "sw-conv",
+            "requester": "coordinator",
+            "member": "coordinator",
+            "recursive": true,
+            "force": true,
+        }),
+    )
+    .await;
+    assert_eq!(coord_err.code, error_codes::INVALID_STATE);
+    assert!(coord_err.message.contains("coordinator"));
+
+    // Recursive kill of `worker-a` triggers dynamic spawn of `helper-dynamic` between Step 1 and Step 4.
+    let kill_val = rpc_ok(
+        &state,
+        "swarm.kill",
+        json!({
+            "swarm_id": "sw-conv",
+            "requester": "coordinator",
+            "member": "worker-a",
+            "recursive": true,
+            "force": false,
+        }),
+    )
+    .await;
+    let killed = kill_val["killed_members"].as_array().unwrap();
+    assert_eq!(killed.len(), 2);
+    assert_eq!(killed[0]["name"], "helper-dynamic");
+    assert_eq!(killed[1]["name"], "worker-a");
+    assert_eq!(ws.removed(), vec!["helper-dynamic", "worker-a"]);
+
+    // Verify convergence re-checked `is_dirty` on `helper-dynamic` AND killed its background task
+    // BEFORE removing `helper-dynamic`'s worktree!
+    assert!(
+        ws.dirty_checks().iter().any(|n| n == "helper-dynamic"),
+        "expected convergence loop to run dirty check on helper-dynamic, got: {:?}",
+        ws.dirty_checks()
+    );
+    assert!(
+        ws.task_stopped_before_remove(),
+        "helper-dynamic's running background task must be killed BEFORE its worktree is removed"
+    );
+
+    let status = rpc_ok(&state, "swarm.status", json!({ "swarm_id": "sw-conv" })).await;
+    assert_eq!(
+        status["roster"]["members"]["helper-dynamic"]["state"],
+        "killed"
+    );
+    assert_eq!(status["roster"]["members"]["worker-a"]["state"], "killed");
+}
+
+/// `[MUST-4]` Regression: `project.delete` refuses fail-closed while any active referencing swarm
+/// exists (coordinator `Working` OR non-coordinator worker `Working`/`Waiting`) and succeeds once
+/// workers are killed and coordinator is idle (`Waiting`).
+#[tokio::test]
+async fn project_delete_refuses_while_active_swarm_references_project() {
+    let tmp = TempDir::new().unwrap();
+    let coord_started = Arc::new(Notify::new());
+    let release_coord = Arc::new(Notify::new());
+    let model = Arc::new(GatedModelClient::new(
+        vec![text_turn("Coordinator done", 10, 5, 15)],
+        Arc::clone(&coord_started),
+        Arc::clone(&release_coord),
+    ));
+    let cfg = DaemonConfig::for_home_dir(tmp.path())
+        .with_model(model)
+        .with_workspace(Arc::new(RecordingWorkspace::new()));
+    let (state, _) = DaemonState::initialize(cfg).await.unwrap();
+
+    rpc_ok(
+        &state,
+        "project.create",
+        json!({
+            "slug": "proj-guarded",
+            "repo_path": tmp.path().to_string_lossy(),
+        }),
+    )
+    .await;
+
+    let sw = rpc_ok(
+        &state,
+        "swarm.create",
+        json!({
+            "swarm_id": "sw-guarded",
+            "title": "Guarded Swarm",
+            "base_repo_path": tmp.path().to_string_lossy(),
+            "project": "proj-guarded",
+        }),
+    )
+    .await;
+    let coord_sid = sw["roster"]["members"]["coordinator"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 1) While coordinator is actively executing a turn (`MemberState::Working`), delete MUST fail closed!
+    let state_coord = Arc::clone(&state);
+    let sid_coord = coord_sid.clone();
+    let coord_turn = tokio::spawn(async move {
+        rpc_ok(
+            &state_coord,
+            "session.prompt",
+            json!({ "session_id": sid_coord, "text": "Active turn", "wait": true }),
+        )
+        .await
+    });
+    coord_started.notified().await;
+
+    let err1 = rpc_err(&state, "project.delete", json!({ "slug": "proj-guarded" })).await;
+    assert_eq!(err1.code, error_codes::INVALID_STATE);
+    assert!(err1.message.contains("sw-guarded"));
+    assert!(err1.message.contains("coordinator"));
+
+    // Release coordinator turn so it settles back to `Waiting`.
+    release_coord.notify_one();
+    coord_turn.await.unwrap();
+    for _ in 0..50 {
+        let st = rpc_ok(&state, "swarm.status", json!({ "swarm_id": "sw-guarded" })).await;
+        if st["roster"]["members"]["coordinator"]["state"] == "waiting" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // 2) Add non-coordinator worker in `Waiting` -> MUST STILL refuse!
+    rpc_ok(
+        &state,
+        "swarm.add",
+        json!({
+            "swarm_id": "sw-guarded",
+            "requester": "coordinator",
+            "name": "worker-1",
+            "workspace_mode": "inherit",
+            "start": false,
+        }),
+    )
+    .await;
+
+    let err2 = rpc_err(&state, "project.delete", json!({ "slug": "proj-guarded" })).await;
+    assert_eq!(err2.code, error_codes::INVALID_STATE);
+    assert!(err2.message.contains("worker-1"));
+
+    // 3) Kill `worker-1` -> coordinator is `Waiting` and no live non-coordinator workers remain -> succeeds!
+    rpc_ok(
+        &state,
+        "swarm.kill",
+        json!({
+            "swarm_id": "sw-guarded",
+            "requester": "coordinator",
+            "member": "worker-1",
+            "force": true,
+        }),
+    )
+    .await;
+
+    let deleted = rpc_ok(&state, "project.delete", json!({ "slug": "proj-guarded" })).await;
+    assert_eq!(deleted["project"]["slug"], "proj-guarded");
+
+    let missing = rpc_err(&state, "project.get", json!({ "slug": "proj-guarded" })).await;
+    assert_eq!(missing.code, error_codes::NOT_FOUND);
 }
