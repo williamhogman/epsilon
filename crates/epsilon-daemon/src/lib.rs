@@ -1,6 +1,6 @@
 //! Per-user persistent `epsilon` daemon hosting multi-workspace sessions, real OS process/FS
 //! seams, sequenced event replay, reactive timers, multi-agent swarms, and persistent MCP pools
-//! (ADR 0003..0009, ADR 0013, PR-03..PR-09).
+//! (ADR 0003..0009, ADR 0013, ADR 0016, PR-03..PR-09).
 
 pub mod client;
 pub mod events;
@@ -8,6 +8,7 @@ pub mod os_seams;
 pub mod provider;
 pub mod server;
 pub mod state;
+pub mod transfer;
 
 pub use client::{RpcClient, RpcClientError, RpcClientResult};
 pub use events::{DEFAULT_EVENT_RING_CAPACITY, EventHub, EventSubscription, scope_matches};
@@ -27,4 +28,9 @@ pub use state::{
     DaemonConfig, DaemonState, DrainReviveEntry, DrainReviveManifest, DrainReviveWork,
     MAX_GEMINI_FILE_UPLOAD_BYTES, SessionSummary, error_codes, map_core_err,
     project_key_for_workspace,
+};
+pub use transfer::{
+    DEFAULT_MAX_TRANSFER_BYTES, DEFAULT_TRANSFER_CHUNK_BYTES, DEFAULT_TRANSFER_IDLE_TIMEOUT_MS,
+    GIT_SYNC_STAGING_DIR, MAX_CONCURRENT_TRANSFERS, MAX_TRANSFER_CHUNK_BYTES,
+    normalize_and_validate_git_branch, validate_git_ref,
 };

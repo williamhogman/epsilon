@@ -11,13 +11,14 @@ use std::time::Duration;
 
 use epsilon_core::{
     AddWorkerRequest, AgentControlHandle, AgentLoop, AgentLoopConfig, AgentRuntimeDeps, Clock,
-    CoreError, CoreResult, CreateProjectRequest, CreateSwarmConfig, DiscoveryConfig, McpClient,
-    ModelClient, ProcessRunner, ProjectStore, QueuedSystemNotice, RngSource, Scheduler,
-    SchedulerTrigger, SessionTree, SwarmDeps, SwarmManager, SwarmPromptContext, SystemPromptInput,
-    TurnRunSummary, UpdateProjectRequest, UserAgentStore, WakeUpDelivery, WakeUpMode,
-    WorkspaceBackend, WorkspaceFs, WorkspaceHandle, build_system_prompt,
-    build_user_agent_system_prompt, discover_context, join_posix_path, normalize_posix_path,
-    validate_project_slug,
+    CoreError, CoreResult, CreateProjectRequest, CreateSwarmConfig, DiscoveryConfig,
+    FileTransferReceiver, McpClient, ModelClient, ProcessRunner, ProjectStore, QueuedSystemNotice,
+    RngSource, Scheduler, SchedulerTrigger, SessionTree, SwarmDeps, SwarmManager,
+    SwarmPromptContext, SystemPromptInput, TurnRunSummary, UpdateProjectRequest, UserAgentStore,
+    WakeUpDelivery, WakeUpMode, WorkspaceBackend, WorkspaceFs, WorkspaceHandle,
+    build_system_prompt, build_user_agent_system_prompt, discover_context, encode_base64,
+    join_posix_path, normalize_posix_path, sha256_hex, validate_project_slug,
+    validate_transfer_rel_path,
 };
 use epsilon_gemini::{
     CreateCachedContentRequest, GeminiAuth, GeminiClient, WireContent, WirePart, WireTool,
@@ -26,10 +27,10 @@ use epsilon_mcp::{McpConfig, McpPool};
 use epsilon_openai::OpenAiClient;
 use epsilon_proto::{
     AssistantPart, BoardMessage, DaemonEvent, EntryId, EntryKind, EventEnvelope, EventScope,
-    McpServerInfo, MemberState, ModelConfig, ProjectSlug, PromptMode, RpcError, RpcRequest,
-    RpcResponse, ScheduleId, SessionEntry, SessionId, SessionState, SwarmId, SwarmRoster,
-    SystemNoticeKind, TaskId, TaskInfo, TaskState, ThinkingLevel, TokenBudget, TokenUsage,
-    UserAgentRecord, WorkspaceMode,
+    FileTransferChunk, FileTransferHeader, McpServerInfo, MemberState, ModelConfig, ProjectSlug,
+    PromptMode, RpcError, RpcRequest, RpcResponse, ScheduleId, SessionEntry, SessionId,
+    SessionState, SwarmId, SwarmRoster, SystemNoticeKind, TaskId, TaskInfo, TaskState,
+    ThinkingLevel, TokenBudget, TokenUsage, UserAgentRecord, WorkspaceMode,
 };
 use epsilon_workspace::CompositeWorkspaceBackend;
 use futures::StreamExt;
@@ -43,6 +44,15 @@ use tracing::warn;
 use crate::events::{DEFAULT_EVENT_RING_CAPACITY, EventHub, EventSubscription};
 use crate::os_seams::{OsProcessRunner, OsWorkspaceFs, SystemClock, SystemRng};
 use crate::provider::MultiProviderModelClient;
+use crate::transfer::{
+    ActiveTransfer, DEFAULT_MAX_TRANSFER_BYTES, DEFAULT_TRANSFER_CHUNK_BYTES,
+    DEFAULT_TRANSFER_IDLE_TIMEOUT_MS, GIT_SYNC_STAGING_DIR, MAX_CONCURRENT_TRANSFERS,
+    MAX_TRANSFER_CHUNK_BYTES, canonicalize_existing_workspace, cleanup_staging_bundle,
+    ensure_git_repo, ensure_staging_dir, normalize_and_validate_git_branch,
+    parse_single_bundle_head, precheck_transfer_upload_path, read_workspace_transfer_file, run_git,
+    validate_git_ref, validate_git_sync_staging_rel_path, validate_transfer_id,
+    write_transfer_file_atomic,
+};
 
 /// Default Gemini model for new sessions when unspecified (`[D37]`).
 pub const DEFAULT_MODEL_NAME: &str = "gemini-4-neon";
@@ -92,6 +102,9 @@ pub struct DaemonConfig {
     pub event_ring_capacity: usize,
     pub scheduler_tick_ms: u64,
     pub max_file_upload_bytes: usize,
+    pub max_transfer_bytes: u64,
+    pub max_concurrent_transfers: usize,
+    pub transfer_idle_timeout_ms: u64,
     pub model: Option<Arc<dyn ModelClient>>,
     pub gemini_client: Option<Arc<GeminiClient>>,
     pub openai_client: Option<Arc<OpenAiClient>>,
@@ -119,6 +132,9 @@ impl fmt::Debug for DaemonConfig {
             .field("event_ring_capacity", &self.event_ring_capacity)
             .field("scheduler_tick_ms", &self.scheduler_tick_ms)
             .field("max_file_upload_bytes", &self.max_file_upload_bytes)
+            .field("max_transfer_bytes", &self.max_transfer_bytes)
+            .field("max_concurrent_transfers", &self.max_concurrent_transfers)
+            .field("transfer_idle_timeout_ms", &self.transfer_idle_timeout_ms)
             .finish_non_exhaustive()
     }
 }
@@ -156,6 +172,9 @@ impl DaemonConfig {
             event_ring_capacity: DEFAULT_EVENT_RING_CAPACITY,
             scheduler_tick_ms: DEFAULT_SCHEDULER_TICK_MS,
             max_file_upload_bytes: MAX_GEMINI_FILE_UPLOAD_BYTES,
+            max_transfer_bytes: DEFAULT_MAX_TRANSFER_BYTES,
+            max_concurrent_transfers: MAX_CONCURRENT_TRANSFERS,
+            transfer_idle_timeout_ms: DEFAULT_TRANSFER_IDLE_TIMEOUT_MS,
             model: None,
             gemini_client: None,
             openai_client: None,
@@ -216,6 +235,21 @@ impl DaemonConfig {
 
     pub fn with_max_file_upload_bytes(mut self, max_bytes: usize) -> Self {
         self.max_file_upload_bytes = max_bytes;
+        self
+    }
+
+    pub fn with_max_transfer_bytes(mut self, max_bytes: u64) -> Self {
+        self.max_transfer_bytes = max_bytes;
+        self
+    }
+
+    pub fn with_max_concurrent_transfers(mut self, max_concurrent: usize) -> Self {
+        self.max_concurrent_transfers = max_concurrent;
+        self
+    }
+
+    pub fn with_transfer_idle_timeout_ms(mut self, timeout_ms: u64) -> Self {
+        self.transfer_idle_timeout_ms = timeout_ms;
         self
     }
 
@@ -284,6 +318,21 @@ impl DaemonConfig {
         if self.max_file_upload_bytes == 0 {
             return Err(CoreError::InvalidState(
                 "daemon max_file_upload_bytes must be >= 1".to_owned(),
+            ));
+        }
+        if self.max_transfer_bytes == 0 {
+            return Err(CoreError::InvalidState(
+                "daemon max_transfer_bytes must be >= 1".to_owned(),
+            ));
+        }
+        if self.max_concurrent_transfers == 0 {
+            return Err(CoreError::InvalidState(
+                "daemon max_concurrent_transfers must be >= 1".to_owned(),
+            ));
+        }
+        if self.transfer_idle_timeout_ms == 0 {
+            return Err(CoreError::InvalidState(
+                "daemon transfer_idle_timeout_ms must be >= 1".to_owned(),
             ));
         }
         Ok(())
@@ -576,6 +625,8 @@ pub struct DaemonState {
     draining: AtomicBool,
     drain_notify: Arc<Notify>,
     revive_temp_seq: AtomicU64,
+    active_transfers: AsyncMutex<BTreeMap<String, ActiveTransfer>>,
+    transfer_temp_seq: AtomicU64,
 }
 
 impl DaemonState {
@@ -705,6 +756,8 @@ impl DaemonState {
             draining: AtomicBool::new(false),
             drain_notify: Arc::new(Notify::new()),
             revive_temp_seq: AtomicU64::new(0),
+            active_transfers: AsyncMutex::new(BTreeMap::new()),
+            transfer_temp_seq: AtomicU64::new(0),
         });
 
         state.reload_persisted_swarms().await?;
@@ -1238,6 +1291,13 @@ impl DaemonState {
             "mcp.tools" => self.rpc_mcp_tools(req.params).await,
             "mcp.call" => self.rpc_mcp_call(req.params).await,
             "mcp.restart" => self.rpc_mcp_restart(req.params).await,
+            "transfer.begin" => self.rpc_transfer_begin(req.params).await,
+            "transfer.chunk" => self.rpc_transfer_chunk(req.params).await,
+            "transfer.get" => self.rpc_transfer_get(req.params).await,
+            "transfer.abort" => self.rpc_transfer_abort(req.params).await,
+            "git.bundle_apply" => self.rpc_git_bundle_apply(req.params).await,
+            "git.bundle_create" => self.rpc_git_bundle_create(req.params).await,
+            "git.bundle_cleanup" => self.rpc_git_bundle_cleanup(req.params).await,
             "events.subscribe" => Err(RpcError::new(
                 RpcError::INVALID_REQUEST,
                 "events.subscribe must be invoked over a streaming RPC connection",
@@ -3534,6 +3594,453 @@ impl DaemonState {
             .await
             .map_err(map_core_err)?;
         Ok(json!({ "server": server }))
+    }
+
+    // -------------------------------------------------------------------------
+    // Chunked Peer File Transfer & Git-Bundle Sync RPCs (`[D61]`, ADR 0016)
+    // -------------------------------------------------------------------------
+
+    async fn rpc_transfer_begin(&self, params: Value) -> Result<Value, RpcError> {
+        let params: TransferBeginParams = parse_params(params)?;
+        let canon_workspace = canonicalize_existing_workspace(&params.workspace).await?;
+        let receiver = FileTransferReceiver::new(params.header, self.config.max_transfer_bytes)
+            .map_err(map_core_err)?;
+        let transfer_id = receiver.header().transfer_id.clone();
+        let rel_path = receiver.header().rel_path.clone();
+        let total_bytes = receiver.header().total_bytes;
+
+        precheck_transfer_upload_path(&canon_workspace, &rel_path).await?;
+
+        let now_ms = self.clock.now_ms();
+        let mut transfers = self.active_transfers.lock().await;
+        transfers.retain(|_, entry| {
+            now_ms.saturating_sub(entry.last_activity_ms) < self.config.transfer_idle_timeout_ms
+        });
+        if transfers.contains_key(&transfer_id) {
+            return Err(RpcError::new(
+                error_codes::INVALID_STATE,
+                format!("file transfer '{transfer_id}' is already active"),
+            ));
+        }
+        if transfers.len() >= self.config.max_concurrent_transfers {
+            return Err(RpcError::new(
+                error_codes::INVALID_STATE,
+                format!(
+                    "concurrent file transfer limit ({}) reached",
+                    self.config.max_concurrent_transfers
+                ),
+            ));
+        }
+        transfers.insert(
+            transfer_id.clone(),
+            ActiveTransfer {
+                canon_workspace,
+                receiver,
+                last_activity_ms: now_ms,
+            },
+        );
+        drop(transfers);
+
+        Ok(json!({
+            "transfer_id": transfer_id,
+            "rel_path": rel_path,
+            "total_bytes": total_bytes,
+            "max_bytes": self.config.max_transfer_bytes,
+        }))
+    }
+
+    async fn rpc_transfer_chunk(&self, params: Value) -> Result<Value, RpcError> {
+        let params: TransferChunkParams = parse_params(params)?;
+        validate_transfer_id(&params.transfer_id)?;
+        if params.transfer_id != params.chunk.transfer_id {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                format!(
+                    "transfer_id '{}' does not match chunk.transfer_id '{}'",
+                    params.transfer_id, params.chunk.transfer_id
+                ),
+            ));
+        }
+
+        let now_ms = self.clock.now_ms();
+        let completed_transfer = {
+            let mut transfers = self.active_transfers.lock().await;
+            let Some(active) = transfers.get_mut(&params.transfer_id) else {
+                return Err(RpcError::new(
+                    error_codes::NOT_FOUND,
+                    format!("file transfer '{}' not found", params.transfer_id),
+                ));
+            };
+            match active.receiver.push_chunk(&params.chunk) {
+                Ok(false) => {
+                    active.last_activity_ms = now_ms;
+                    let received_bytes = active.receiver.received_bytes();
+                    let total_bytes = active.receiver.header().total_bytes;
+                    return Ok(json!({
+                        "transfer_id": params.transfer_id,
+                        "received_bytes": received_bytes,
+                        "total_bytes": total_bytes,
+                        "complete": false,
+                    }));
+                }
+                Ok(true) => transfers.remove(&params.transfer_id).ok_or_else(|| {
+                    RpcError::new(
+                        error_codes::NOT_FOUND,
+                        format!("file transfer '{}' disappeared on EOF", params.transfer_id),
+                    )
+                })?,
+                Err(err) => {
+                    // Drop failed transfer immediately on any fatal push_chunk error so slots
+                    // and buffered memory never leak.
+                    transfers.remove(&params.transfer_id);
+                    return Err(map_core_err(err));
+                }
+            }
+        };
+
+        let rel_path = completed_transfer.receiver.header().rel_path.clone();
+        let sha256_hex_expected = completed_transfer.receiver.header().sha256_hex.clone();
+        let total_bytes = completed_transfer.receiver.header().total_bytes;
+        let canon_workspace = completed_transfer.canon_workspace;
+        let payload = completed_transfer.receiver.finish().map_err(map_core_err)?;
+        if payload.len() as u64 != total_bytes {
+            return Err(RpcError::new(
+                error_codes::INVALID_STATE,
+                format!(
+                    "file transfer '{}' payload length {} does not match declared total_bytes {total_bytes}",
+                    params.transfer_id,
+                    payload.len()
+                ),
+            ));
+        }
+
+        write_transfer_file_atomic(
+            &canon_workspace,
+            &rel_path,
+            &payload,
+            &self.transfer_temp_seq,
+        )
+        .await?;
+
+        Ok(json!({
+            "transfer_id": params.transfer_id,
+            "rel_path": rel_path,
+            "received_bytes": total_bytes,
+            "total_bytes": total_bytes,
+            "sha256_hex": sha256_hex_expected,
+            "complete": true,
+        }))
+    }
+
+    async fn rpc_transfer_get(&self, params: Value) -> Result<Value, RpcError> {
+        let params: TransferGetParams = parse_params(params)?;
+        let canon_workspace = canonicalize_existing_workspace(&params.workspace).await?;
+        validate_transfer_rel_path(&params.rel_path).map_err(map_core_err)?;
+
+        let chunk_size = params.chunk_size.unwrap_or(DEFAULT_TRANSFER_CHUNK_BYTES);
+        if chunk_size == 0 || chunk_size > MAX_TRANSFER_CHUNK_BYTES {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                format!(
+                    "chunk_size must be between 1 and {MAX_TRANSFER_CHUNK_BYTES} bytes, got {chunk_size}"
+                ),
+            ));
+        }
+
+        let transfer_id = match params.transfer_id {
+            Some(id) => {
+                validate_transfer_id(&id)?;
+                id
+            }
+            None => format!(
+                "get-{}-{}",
+                std::process::id(),
+                self.transfer_temp_seq.fetch_add(1, Ordering::Relaxed)
+            ),
+        };
+
+        let bytes = read_workspace_transfer_file(
+            &canon_workspace,
+            &params.rel_path,
+            self.config.max_transfer_bytes,
+        )
+        .await?;
+
+        let total_bytes = bytes.len() as u64;
+        if params.offset > total_bytes {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                format!(
+                    "transfer offset {} exceeds file size {total_bytes} for '{}'",
+                    params.offset, params.rel_path
+                ),
+            ));
+        }
+
+        let start = usize::try_from(params.offset)
+            .map_err(|_| RpcError::new(RpcError::INVALID_PARAMS, "transfer offset out of range"))?;
+        let end = start.saturating_add(chunk_size).min(bytes.len());
+        let eof = end == bytes.len();
+        let data_b64 = encode_base64(&bytes[start..end]);
+
+        let header = FileTransferHeader {
+            transfer_id: transfer_id.clone(),
+            rel_path: params.rel_path,
+            total_bytes,
+            sha256_hex: sha256_hex(&bytes),
+        };
+        let chunk = FileTransferChunk {
+            transfer_id,
+            offset: params.offset,
+            data_b64,
+            eof,
+        };
+
+        Ok(json!({
+            "header": header,
+            "chunk": chunk,
+        }))
+    }
+
+    async fn rpc_transfer_abort(&self, params: Value) -> Result<Value, RpcError> {
+        let params: TransferAbortParams = parse_params(params)?;
+        validate_transfer_id(&params.transfer_id)?;
+        let removed = self
+            .active_transfers
+            .lock()
+            .await
+            .remove(&params.transfer_id);
+        Ok(json!({
+            "transfer_id": params.transfer_id,
+            "aborted": removed.is_some(),
+        }))
+    }
+
+    async fn rpc_git_bundle_apply(&self, params: Value) -> Result<Value, RpcError> {
+        let params: GitBundleApplyParams = parse_params(params)?;
+        let canon_workspace = canonicalize_existing_workspace(&params.workspace).await?;
+        validate_git_sync_staging_rel_path(&params.bundle_rel_path)?;
+        let target_branch = normalize_and_validate_git_branch(&params.target_branch)?;
+
+        let apply_res: Result<Value, RpcError> = async {
+            ensure_git_repo(&canon_workspace).await?;
+
+            // Verify staging directory itself is a real (non-symlink) directory inside workspace.
+            let staging_dir = canon_workspace.join(GIT_SYNC_STAGING_DIR);
+            let staging_meta = tokio::fs::symlink_metadata(&staging_dir)
+                .await
+                .map_err(|err| {
+                    if err.kind() == std::io::ErrorKind::NotFound {
+                        RpcError::new(
+                            error_codes::NOT_FOUND,
+                            format!("staging bundle '{}' not found", params.bundle_rel_path),
+                        )
+                    } else {
+                        RpcError::new(
+                            error_codes::IO_ERROR,
+                            format!("failed to stat staging directory: {err}"),
+                        )
+                    }
+                })?;
+            if staging_meta.file_type().is_symlink() || !staging_meta.is_dir() {
+                return Err(RpcError::new(
+                    RpcError::INVALID_PARAMS,
+                    format!(
+                        "git-sync staging directory '{GIT_SYNC_STAGING_DIR}' must not be a symlink"
+                    ),
+                ));
+            }
+
+            // Validate bundle file containment, non-symlink, regular file (FIFO-safe).
+            let candidate = canon_workspace.join(&params.bundle_rel_path);
+            let meta = tokio::fs::symlink_metadata(&candidate)
+                .await
+                .map_err(|err| {
+                    if err.kind() == std::io::ErrorKind::NotFound {
+                        RpcError::new(
+                            error_codes::NOT_FOUND,
+                            format!("staging bundle '{}' not found", params.bundle_rel_path),
+                        )
+                    } else {
+                        RpcError::new(
+                            error_codes::IO_ERROR,
+                            format!(
+                                "failed to stat staging bundle '{}': {err}",
+                                params.bundle_rel_path
+                            ),
+                        )
+                    }
+                })?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(RpcError::new(
+                    RpcError::INVALID_PARAMS,
+                    format!(
+                        "staging bundle '{}' must be a regular non-symlink file",
+                        params.bundle_rel_path
+                    ),
+                ));
+            }
+            let canon_bundle = tokio::fs::canonicalize(&candidate).await.map_err(|err| {
+                RpcError::new(
+                    error_codes::IO_ERROR,
+                    format!("failed to canonicalize staging bundle: {err}"),
+                )
+            })?;
+            if !canon_bundle.starts_with(&canon_workspace) {
+                return Err(RpcError::new(
+                    RpcError::INVALID_PARAMS,
+                    "staging bundle escapes workspace",
+                ));
+            }
+            let bundle_str = canon_bundle.to_str().ok_or_else(|| {
+                RpcError::new(
+                    RpcError::INVALID_PARAMS,
+                    "staging bundle path is not valid UTF-8",
+                )
+            })?;
+
+            // 1. Verify bundle packfile integrity and prerequisites inside target repo.
+            let verify_out = run_git(&canon_workspace, &["bundle", "verify", bundle_str]).await?;
+            if !verify_out.status.success() {
+                let stderr = String::from_utf8_lossy(&verify_out.stderr)
+                    .trim()
+                    .to_owned();
+                return Err(RpcError::new(
+                    error_codes::PROCESS_ERROR,
+                    format!("git bundle verify failed: {stderr}"),
+                ));
+            }
+
+            // 2. Inspect bundled ref head and validate refname fail-closed before fetching.
+            let heads_out =
+                run_git(&canon_workspace, &["bundle", "list-heads", bundle_str]).await?;
+            if !heads_out.status.success() {
+                let stderr = String::from_utf8_lossy(&heads_out.stderr).trim().to_owned();
+                return Err(RpcError::new(
+                    error_codes::PROCESS_ERROR,
+                    format!("git bundle list-heads failed: {stderr}"),
+                ));
+            }
+            let (commit_oid, source_ref) = parse_single_bundle_head(&heads_out.stdout)?;
+
+            // 3. Fetch into target branch (fast-forward/create only; never corrupt checked-out branch).
+            let refspec = format!("{source_ref}:refs/heads/{target_branch}");
+            let fetch_out = run_git(
+                &canon_workspace,
+                &["fetch", "--no-tags", "--", bundle_str, &refspec],
+            )
+            .await?;
+            if !fetch_out.status.success() {
+                let stderr = String::from_utf8_lossy(&fetch_out.stderr).trim().to_owned();
+                return Err(RpcError::new(
+                    error_codes::PROCESS_ERROR,
+                    format!("git fetch from bundle failed: {stderr}"),
+                ));
+            }
+
+            Ok(json!({
+                "workspace": canon_workspace.to_string_lossy(),
+                "target_branch": target_branch,
+                "source_ref": source_ref,
+                "commit": commit_oid,
+                "cleaned_up": true,
+            }))
+        }
+        .await;
+
+        // Always remove staging bundle and empty staging dir regardless of apply outcome.
+        cleanup_staging_bundle(&canon_workspace, &params.bundle_rel_path).await;
+        apply_res
+    }
+
+    async fn rpc_git_bundle_create(&self, params: Value) -> Result<Value, RpcError> {
+        let params: GitBundleCreateParams = parse_params(params)?;
+        let canon_workspace = canonicalize_existing_workspace(&params.workspace).await?;
+        validate_git_ref(&params.git_ref)?;
+        ensure_git_repo(&canon_workspace).await?;
+
+        let canon_staging = ensure_staging_dir(&canon_workspace).await?;
+        let seq = self.transfer_temp_seq.fetch_add(1, Ordering::Relaxed);
+        let file_name = format!("pull-{}-{seq}.bundle", std::process::id());
+        let bundle_rel_path = format!("{GIT_SYNC_STAGING_DIR}/{file_name}");
+        let bundle_abs = canon_staging.join(&file_name);
+        let bundle_str = bundle_abs.to_str().ok_or_else(|| {
+            RpcError::new(
+                RpcError::INVALID_PARAMS,
+                "staging bundle path is not valid UTF-8",
+            )
+        })?;
+
+        let create_out = run_git(
+            &canon_workspace,
+            &["bundle", "create", bundle_str, &params.git_ref],
+        )
+        .await?;
+        if !create_out.status.success() {
+            cleanup_staging_bundle(&canon_workspace, &bundle_rel_path).await;
+            let stderr = String::from_utf8_lossy(&create_out.stderr)
+                .trim()
+                .to_owned();
+            return Err(RpcError::new(
+                error_codes::PROCESS_ERROR,
+                format!(
+                    "git bundle create failed for '{}': {stderr}",
+                    params.git_ref
+                ),
+            ));
+        }
+
+        let heads_out = run_git(&canon_workspace, &["bundle", "list-heads", bundle_str]).await?;
+        if !heads_out.status.success() {
+            cleanup_staging_bundle(&canon_workspace, &bundle_rel_path).await;
+            let stderr = String::from_utf8_lossy(&heads_out.stderr).trim().to_owned();
+            return Err(RpcError::new(
+                error_codes::PROCESS_ERROR,
+                format!("git bundle list-heads failed: {stderr}"),
+            ));
+        }
+        let (resolved_oid, bundled_ref) = match parse_single_bundle_head(&heads_out.stdout) {
+            Ok(pair) => pair,
+            Err(err) => {
+                cleanup_staging_bundle(&canon_workspace, &bundle_rel_path).await;
+                return Err(err);
+            }
+        };
+
+        let bytes = match read_workspace_transfer_file(
+            &canon_workspace,
+            &bundle_rel_path,
+            self.config.max_transfer_bytes,
+        )
+        .await
+        {
+            Ok(b) => b,
+            Err(err) => {
+                cleanup_staging_bundle(&canon_workspace, &bundle_rel_path).await;
+                return Err(err);
+            }
+        };
+
+        Ok(json!({
+            "workspace": canon_workspace.to_string_lossy(),
+            "bundle_rel_path": bundle_rel_path,
+            "total_bytes": bytes.len() as u64,
+            "sha256_hex": sha256_hex(&bytes),
+            "git_ref": params.git_ref,
+            "bundled_ref": bundled_ref,
+            "commit": resolved_oid,
+        }))
+    }
+
+    async fn rpc_git_bundle_cleanup(&self, params: Value) -> Result<Value, RpcError> {
+        let params: GitBundleCleanupParams = parse_params(params)?;
+        let canon_workspace = canonicalize_existing_workspace(&params.workspace).await?;
+        validate_git_sync_staging_rel_path(&params.bundle_rel_path)?;
+        cleanup_staging_bundle(&canon_workspace, &params.bundle_rel_path).await;
+        Ok(json!({
+            "bundle_rel_path": params.bundle_rel_path,
+            "cleaned_up": true,
+        }))
     }
 
     // -------------------------------------------------------------------------
@@ -6698,6 +7205,59 @@ fn resolve_updated_model_config(
     )?;
     validate_model_config_rpc(&next)?;
     Ok(next)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TransferBeginParams {
+    workspace: String,
+    header: FileTransferHeader,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TransferChunkParams {
+    transfer_id: String,
+    chunk: FileTransferChunk,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TransferGetParams {
+    workspace: String,
+    rel_path: String,
+    #[serde(default)]
+    offset: u64,
+    chunk_size: Option<usize>,
+    transfer_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TransferAbortParams {
+    transfer_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GitBundleApplyParams {
+    workspace: String,
+    bundle_rel_path: String,
+    target_branch: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GitBundleCreateParams {
+    workspace: String,
+    git_ref: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GitBundleCleanupParams {
+    workspace: String,
+    bundle_rel_path: String,
 }
 
 fn is_ascii_digits(value: &str) -> bool {
