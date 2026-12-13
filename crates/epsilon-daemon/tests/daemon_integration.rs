@@ -13,8 +13,8 @@ use epsilon_core::{
     WorkspaceHandle,
 };
 use epsilon_daemon::{
-    DEFAULT_MODEL_NAME, DaemonConfig, DaemonError, DaemonServer, OsProcessRunner, RpcClient,
-    RpcClientError, SystemClock, SystemRng, error_codes, serve_stream,
+    DEFAULT_BASH_WAIT_MS, DEFAULT_MODEL_NAME, DaemonConfig, DaemonError, DaemonServer,
+    OsProcessRunner, RpcClient, RpcClientError, SystemClock, SystemRng, error_codes, serve_stream,
 };
 use epsilon_proto::{
     CoreTool, DaemonEvent, EntryId, EntryKind, EventEnvelope, EventScope, McpCallResult,
@@ -3317,4 +3317,306 @@ async fn os_process_runner_resolves_bash_and_prepends_exe_dir_when_daemon_path_i
                 .any(|p| p == Path::new("/usr/bin") || p == Path::new("/bin")),
         "default system directories must follow exe_dir when daemon PATH is unset; got: {entries:?}"
     );
+}
+
+#[tokio::test]
+async fn default_bash_wait_is_120s_and_kill_task_suppresses_exit_wakeup() {
+    assert_eq!(DEFAULT_BASH_WAIT_MS, 120_000);
+
+    let tmp = TempDir::new().expect("tempdir");
+    let workspace_dir = tmp.path().join("workspace");
+    let logs_dir = tmp.path().join("logs");
+    std::fs::create_dir_all(&workspace_dir).expect("create workspace");
+
+    // 1. Direct OsProcessRunner check: explicit `kill_task` updates `TaskState::Killed` and
+    //    `finished_at_ms` accurately while suppressing `on_task_exit` subscriber notifications.
+    let runner = OsProcessRunner::new(&logs_dir, Arc::new(SystemClock), Arc::new(SystemRng))
+        .with_kill_grace_ms(120);
+    let mut exit_rx = runner.on_task_exit();
+
+    let killed_task = runner
+        .spawn_background(BashRunRequest {
+            session_id: SessionId::from("sess-kill-suppress"),
+            call_id: "call-kill-1".to_owned(),
+            command: "sleep 60".to_owned(),
+            cwd: workspace_dir.to_string_lossy().into_owned(),
+            env: BTreeMap::new(),
+            wait_ms: None,
+            background: true,
+        })
+        .await
+        .expect("spawn sleep task");
+
+    runner
+        .kill_task(&killed_task.id)
+        .await
+        .expect("kill_task should succeed");
+
+    let status = runner
+        .task_status(&killed_task.id)
+        .await
+        .expect("task_status after kill");
+    assert_eq!(status.state, TaskState::Killed);
+    assert!(
+        status.finished_at_ms.is_some(),
+        "killed task must record finished_at_ms"
+    );
+
+    let listed = runner.list_tasks(Some(&SessionId::from("sess-kill-suppress")));
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, killed_task.id);
+    assert_eq!(listed[0].state, TaskState::Killed);
+    assert!(listed[0].finished_at_ms.is_some());
+
+    // Explicitly killed task MUST NOT emit an exit notification on `on_task_exit`.
+    let no_wakeup = tokio::time::timeout(Duration::from_millis(250), exit_rx.recv()).await;
+    assert!(
+        no_wakeup.is_err(),
+        "explicit kill_task must suppress on_task_exit wake-up; got: {no_wakeup:?}"
+    );
+
+    // Natural exit of another background task MUST still emit `on_task_exit`.
+    let natural_task = runner
+        .spawn_background(BashRunRequest {
+            session_id: SessionId::from("sess-kill-suppress"),
+            call_id: "call-natural-1".to_owned(),
+            command: "echo done-naturally".to_owned(),
+            cwd: workspace_dir.to_string_lossy().into_owned(),
+            env: BTreeMap::new(),
+            wait_ms: None,
+            background: true,
+        })
+        .await
+        .expect("spawn natural task");
+
+    let natural_exit = tokio::time::timeout(Duration::from_secs(5), exit_rx.recv())
+        .await
+        .expect("timed out waiting for natural exit notification")
+        .expect("exit subscriber channel closed");
+    assert_eq!(natural_exit.id, natural_task.id);
+    assert_eq!(natural_exit.state, TaskState::Exited { exit_code: 0 });
+    assert!(natural_exit.finished_at_ms.is_some());
+
+    // 2. End-to-end DaemonServer check: `task.kill` marks task `killed` without firing a zombie
+    //    `DaemonEvent::TaskExited` or triggering an extra post-turn model wake-up.
+    let home_dir = tmp.path().join("daemon-home");
+    std::fs::create_dir_all(&home_dir).expect("daemon home");
+
+    let model = Arc::new(ScriptedModelClient::new(vec![
+        bash_tool_turn(
+            "call-daemon-kill",
+            json!({
+                "command": "sleep 60",
+                "background": true,
+            }),
+        ),
+        text_turn("Started background sleep"),
+    ]));
+    let cfg = DaemonConfig::for_home_dir(&home_dir).with_model(model.clone());
+    let daemon = DaemonServer::bind(cfg).await.expect("bind daemon").spawn();
+    let client = RpcClient::connect_unix(daemon.socket_path())
+        .await
+        .expect("connect daemon");
+
+    let created = client
+        .call(
+            "session.create",
+            json!({ "workspace_path": workspace_dir.to_string_lossy() }),
+        )
+        .await
+        .expect("session.create");
+    let session_id = SessionId::from(created["session_id"].as_str().unwrap());
+    let (_ack, mut events) = client
+        .subscribe(EventScope::Session(session_id.clone()), Some(0))
+        .await
+        .expect("subscribe");
+
+    client
+        .call(
+            "session.prompt",
+            json!({ "session_id": session_id, "text": "spawn sleep" }),
+        )
+        .await
+        .expect("prompt");
+
+    let evs = recv_until(&mut events, Duration::from_secs(5), |env| {
+        matches!(
+            &env.event,
+            DaemonEvent::SessionStateChanged {
+                state: SessionState::Idle,
+                ..
+            }
+        )
+    })
+    .await;
+    let task_id = evs
+        .iter()
+        .find_map(|e| match &e.event {
+            DaemonEvent::ToolCompleted { result, .. } => result.task_id.clone(),
+            _ => None,
+        })
+        .expect("background task_id");
+    let requests_before_kill = model.requests().len();
+
+    let kill_ack = client
+        .call("task.kill", json!({ "task_id": task_id }))
+        .await
+        .expect("task.kill");
+    assert_eq!(kill_ack["killed"], json!(true));
+
+    let rpc_status = client
+        .call("task.status", json!({ "task_id": task_id }))
+        .await
+        .expect("task.status");
+    assert_eq!(rpc_status["task"]["state"]["state"], json!("killed"));
+    assert!(rpc_status["task"]["finished_at_ms"].as_u64().is_some());
+
+    // Wait briefly and ensure no zombie TaskExited event or extra model turn fires.
+    let zombie_event = tokio::time::timeout(Duration::from_millis(250), events.recv()).await;
+    assert!(
+        zombie_event.is_err(),
+        "killed task must not emit zombie session event; got: {zombie_event:?}"
+    );
+    assert_eq!(
+        model.requests().len(),
+        requests_before_kill,
+        "killed task must not trigger a post-turn model wake-up"
+    );
+
+    daemon.shutdown().await.expect("shutdown daemon");
+}
+
+#[tokio::test]
+async fn os_process_runner_rapid_kill_vs_exit_race_is_strictly_monotonic() {
+    use std::collections::{BTreeMap, HashMap, HashSet};
+
+    use epsilon_core::{BashRunRequest, ProcessRunner};
+    use epsilon_daemon::{OsProcessRunner, SystemClock, SystemRng};
+    use epsilon_proto::TaskState;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let logs_dir = tmp.path().join("task-logs");
+    let workspace_dir = tmp.path().join("ws");
+    std::fs::create_dir_all(&workspace_dir).expect("workspace");
+
+    let runner = OsProcessRunner::new(&logs_dir, Arc::new(SystemClock), Arc::new(SystemRng))
+        .with_kill_grace_ms(120);
+    let mut exit_rx = runner.on_task_exit();
+
+    let mut task_ids = Vec::new();
+    for i in 0..12usize {
+        let cmd = if i % 2 == 0 {
+            "printf 'fast-exit\n'"
+        } else {
+            "printf 'short-sleep\n'; sleep 0.05"
+        };
+        let spawned = runner
+            .spawn_background(BashRunRequest {
+                session_id: SessionId::from("sess-race"),
+                call_id: format!("call-race-{i}"),
+                command: cmd.to_owned(),
+                cwd: workspace_dir.to_string_lossy().into_owned(),
+                env: BTreeMap::new(),
+                wait_ms: None,
+                background: true,
+            })
+            .await
+            .expect("spawn race task");
+        // Race `kill_task` concurrently against natural exit.
+        runner
+            .kill_task(&spawned.id)
+            .await
+            .expect("kill_task during race");
+        task_ids.push(spawned.id);
+    }
+
+    // Wait (bounded) until every task has reached a terminal state.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut terminal_states: HashMap<epsilon_proto::TaskId, TaskState> = HashMap::new();
+    for task_id in &task_ids {
+        let state = loop {
+            let info = runner.task_status(task_id).await.expect("task_status");
+            if info.state != TaskState::Running {
+                assert!(
+                    info.finished_at_ms.is_some(),
+                    "terminal task {task_id} must record finished_at_ms"
+                );
+                break info.state;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for task {task_id} to reach terminal state"
+            );
+            tokio::task::yield_now().await;
+        };
+        terminal_states.insert(task_id.clone(), state);
+    }
+
+    let expected_exits: HashSet<_> = terminal_states
+        .iter()
+        .filter(|(_, st)| !matches!(st, TaskState::Killed))
+        .map(|(id, _)| id.clone())
+        .collect();
+    let killed_ids: HashSet<_> = terminal_states
+        .iter()
+        .filter(|(_, st)| matches!(st, TaskState::Killed))
+        .map(|(id, _)| id.clone())
+        .collect();
+
+    // Collect exit notifications until all naturally exited tasks have been reported.
+    let mut seen: HashMap<epsilon_proto::TaskId, Vec<TaskState>> = HashMap::new();
+    let notify_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while expected_exits.iter().any(|id| !seen.contains_key(id)) {
+        let remaining = notify_deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for natural exit notifications; expected={expected_exits:?} seen={seen:?}"
+        );
+        let info = tokio::time::timeout(remaining, exit_rx.recv())
+            .await
+            .expect("recv exit notification before deadline")
+            .expect("exit subscriber channel open");
+        assert_ne!(
+            info.state,
+            TaskState::Killed,
+            "Killed task must never emit an exit notification: {info:?}"
+        );
+        seen.entry(info.id).or_default().push(info.state);
+    }
+    // Drain any immediately queued extra notifications.
+    while let Ok(info) = exit_rx.try_recv() {
+        assert_ne!(
+            info.state,
+            TaskState::Killed,
+            "Killed task must never emit an exit notification: {info:?}"
+        );
+        seen.entry(info.id).or_default().push(info.state);
+    }
+
+    for (task_id, states) in &seen {
+        assert_eq!(
+            states.len(),
+            1,
+            "task {task_id} emitted duplicate exit notifications: {states:?}"
+        );
+        assert!(
+            !killed_ids.contains(task_id),
+            "killed task {task_id} must not emit an exit notification"
+        );
+    }
+
+    // Re-read every task's status to verify terminal states never flip monotonically.
+    for (task_id, initial_terminal) in &terminal_states {
+        let current = runner.task_status(task_id).await.expect("re-read status");
+        assert_eq!(
+            &current.state, initial_terminal,
+            "terminal state for {task_id} mutated after finalization"
+        );
+        if let Some(notified_states) = seen.get(task_id) {
+            assert_eq!(
+                &notified_states[0], &current.state,
+                "notified state and stored state diverged for {task_id}"
+            );
+        }
+    }
 }
