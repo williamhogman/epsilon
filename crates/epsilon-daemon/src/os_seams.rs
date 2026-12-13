@@ -6,7 +6,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -354,6 +354,7 @@ pub struct OsProcessRunner {
     foreground: Arc<StdMutex<BTreeMap<SessionId, ForegroundHandle>>>,
     tasks: Arc<StdMutex<BTreeMap<TaskId, BackgroundTaskHandle>>>,
     exit_subscribers: Arc<StdMutex<Vec<mpsc::UnboundedSender<TaskInfo>>>>,
+    pending_exit_deliveries: Arc<AtomicUsize>,
 }
 
 impl OsProcessRunner {
@@ -373,6 +374,7 @@ impl OsProcessRunner {
             foreground: Arc::new(StdMutex::new(BTreeMap::new())),
             tasks: Arc::new(StdMutex::new(BTreeMap::new())),
             exit_subscribers: Arc::new(StdMutex::new(Vec::new())),
+            pending_exit_deliveries: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -411,6 +413,32 @@ impl OsProcessRunner {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         subs.push(tx);
         rx
+    }
+
+    /// Acknowledge that one natural background task exit notification has been routed by the
+    /// daemon (called after `enqueue_session_work` finishes in `DaemonState`).
+    pub fn ack_task_exit_handled(&self) {
+        decrement_pending_exit_deliveries(&self.pending_exit_deliveries);
+    }
+
+    /// Number of finalized natural background task exits still awaiting daemon routing.
+    pub fn pending_exit_deliveries(&self) -> usize {
+        self.pending_exit_deliveries.load(Ordering::SeqCst)
+    }
+
+    /// Count of background tasks currently `Running` PLUS finalized natural exits still in
+    /// flight to the daemon's task-exit router.
+    ///
+    /// Counts `Running` tasks strictly BEFORE loading `pending_exit_deliveries` (which is
+    /// incremented inside `finalize_reaped_task_state` while holding `shared_info`) so a
+    /// concurrent reaper transition can never produce a false-zero gap.
+    pub fn running_or_pending_tasks_count(&self) -> usize {
+        let running = self
+            .list_tasks(None)
+            .into_iter()
+            .filter(|t| t.state == TaskState::Running)
+            .count();
+        running.saturating_add(self.pending_exit_deliveries.load(Ordering::SeqCst))
     }
 
     /// List all tracked background tasks (optionally filtered to a single session) in deterministic
@@ -540,6 +568,7 @@ impl OsProcessRunner {
 
         let clock = Arc::clone(&self.clock);
         let subscribers = Arc::clone(&self.exit_subscribers);
+        let pending_exit_deliveries = Arc::clone(&self.pending_exit_deliveries);
         let kill_grace_ms = self.kill_grace_ms;
 
         tokio::spawn(async move {
@@ -560,12 +589,20 @@ impl OsProcessRunner {
             }
 
             let finished_at = clock.now_ms();
-            if let Some(completed_info) =
-                finalize_reaped_task_state(&shared_info, &killed, &status, finished_at)
-            {
+            if let Some(completed_info) = finalize_reaped_task_state(
+                &shared_info,
+                &killed,
+                &status,
+                finished_at,
+                &pending_exit_deliveries,
+            ) {
                 // Explicitly killed tasks suppress reactive exit wake-up notifications so
                 // intentional `task.kill` calls do not fire zombie post-turn wake-ups.
-                notify_exit_subscribers(&subscribers, completed_info);
+                if !notify_exit_subscribers(&subscribers, completed_info) {
+                    // No live exit subscriber exists to acknowledge this exit; release
+                    // the pending delivery count immediately so it can never leak.
+                    decrement_pending_exit_deliveries(&pending_exit_deliveries);
+                }
             }
         });
 
@@ -586,6 +623,7 @@ fn finalize_reaped_task_state(
     killed: &AtomicBool,
     status: &std::io::Result<ExitStatus>,
     finished_at: u64,
+    pending_exit_deliveries: &AtomicUsize,
 ) -> Option<TaskInfo> {
     let mut guard = shared_info
         .lock()
@@ -612,8 +650,17 @@ fn finalize_reaped_task_state(
     if was_killed {
         None
     } else {
+        // Increment BEFORE releasing `shared_info` lock so `running_or_pending_tasks_count`
+        // can never observe `Running == 0` AND `pending_exit_deliveries == 0` in the gap.
+        pending_exit_deliveries.fetch_add(1, Ordering::SeqCst);
         Some(guard.clone())
     }
+}
+
+fn decrement_pending_exit_deliveries(counter: &AtomicUsize) {
+    let _ = counter.try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+        Some(v.saturating_sub(1))
+    });
 }
 
 /// Atomically transitions a background task from `TaskState::Running` to
@@ -632,11 +679,20 @@ fn finalize_killed_task_state(shared_info: &StdMutex<TaskInfo>, finished_at: u64
 fn notify_exit_subscribers(
     subscribers: &Arc<StdMutex<Vec<mpsc::UnboundedSender<TaskInfo>>>>,
     info: TaskInfo,
-) {
+) -> bool {
     let mut subs = subscribers
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    subs.retain(|tx| tx.send(info.clone()).is_ok());
+    let mut delivered = false;
+    subs.retain(|tx| {
+        if tx.send(info.clone()).is_ok() {
+            delivered = true;
+            true
+        } else {
+            false
+        }
+    });
+    delivered
 }
 
 fn spawn_stream_reader<R>(
@@ -1413,9 +1469,12 @@ mod tests {
         //    and must NOT overwrite Killed or emit an exit notification.
         let info = make_running_info();
         let killed = AtomicBool::new(false);
+        let pending = AtomicUsize::new(0);
         finalize_killed_task_state(&info, 100);
-        let notify = finalize_reaped_task_state(&info, &killed, &Ok(ExitStatus::from_raw(0)), 200);
+        let notify =
+            finalize_reaped_task_state(&info, &killed, &Ok(ExitStatus::from_raw(0)), 200, &pending);
         assert!(notify.is_none(), "reaper must not notify after kill_task");
+        assert_eq!(pending.load(Ordering::SeqCst), 0);
         let guard = info.lock().unwrap();
         assert_eq!(guard.state, TaskState::Killed);
         assert_eq!(guard.finished_at_ms, Some(100));
@@ -1425,11 +1484,14 @@ mod tests {
         //    Running -> Killed without notifying, and subsequent `kill_task` preserves it.
         let info = make_running_info();
         let killed = AtomicBool::new(true);
-        let notify = finalize_reaped_task_state(&info, &killed, &Ok(ExitStatus::from_raw(0)), 150);
+        let pending = AtomicUsize::new(0);
+        let notify =
+            finalize_reaped_task_state(&info, &killed, &Ok(ExitStatus::from_raw(0)), 150, &pending);
         assert!(
             notify.is_none(),
             "killed task must suppress exit notification"
         );
+        assert_eq!(pending.load(Ordering::SeqCst), 0);
         finalize_killed_task_state(&info, 250);
         let guard = info.lock().unwrap();
         assert_eq!(guard.state, TaskState::Killed);
@@ -1440,11 +1502,18 @@ mod tests {
         //    overwrite Exited with Killed or alter finished_at_ms.
         let info = make_running_info();
         let killed = AtomicBool::new(false);
-        let notify =
-            finalize_reaped_task_state(&info, &killed, &Ok(ExitStatus::from_raw(7 << 8)), 120);
+        let pending = AtomicUsize::new(0);
+        let notify = finalize_reaped_task_state(
+            &info,
+            &killed,
+            &Ok(ExitStatus::from_raw(7 << 8)),
+            120,
+            &pending,
+        );
         let notified = notify.expect("natural exit must notify subscribers");
         assert_eq!(notified.state, TaskState::Exited { exit_code: 7 });
         assert_eq!(notified.finished_at_ms, Some(120));
+        assert_eq!(pending.load(Ordering::SeqCst), 1);
         finalize_killed_task_state(&info, 300);
         let guard = info.lock().unwrap();
         assert_eq!(guard.state, TaskState::Exited { exit_code: 7 });
@@ -1454,10 +1523,12 @@ mod tests {
         // 4. Reaper finalizes Failed state first; subsequent `kill_task` must NOT overwrite Failed.
         let info = make_running_info();
         let killed = AtomicBool::new(false);
+        let pending = AtomicUsize::new(0);
         let wait_err = Err(std::io::Error::other("wait failed"));
-        let notify = finalize_reaped_task_state(&info, &killed, &wait_err, 130);
+        let notify = finalize_reaped_task_state(&info, &killed, &wait_err, 130, &pending);
         let notified = notify.expect("failed wait must notify subscribers");
         assert!(matches!(notified.state, TaskState::Failed { .. }));
+        assert_eq!(pending.load(Ordering::SeqCst), 1);
         finalize_killed_task_state(&info, 400);
         let guard = info.lock().unwrap();
         assert!(matches!(guard.state, TaskState::Failed { .. }));

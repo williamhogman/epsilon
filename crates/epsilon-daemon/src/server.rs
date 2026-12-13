@@ -24,6 +24,10 @@ use crate::state::{DaemonConfig, DaemonState};
 /// Proposed maximum single JSON-RPC frame size (16 MiB) to fail closed against unbounded lines.
 pub(crate) const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
+/// Bounded grace window for background supervisors (including the task-exit router draining
+/// already-buffered exit notifications) to exit cleanly on shutdown before aborting.
+const SUPERVISOR_SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Errors returned while binding, validating, or running the daemon server.
 #[derive(Debug, Error)]
 pub enum DaemonError {
@@ -203,15 +207,25 @@ impl DaemonServer {
     }
 
     /// Run the multi-client Unix socket accept loop until shutdown is requested.
-    pub async fn serve(mut self) -> DaemonResult<()> {
+    pub async fn serve(self) -> DaemonResult<()> {
+        let Self {
+            config: _,
+            listener,
+            mut lock_guard,
+            state,
+            shutdown_tx,
+            mut shutdown_rx,
+            supervisors,
+        } = self;
+
         let mut client_tasks: Vec<JoinHandle<()>> = Vec::new();
 
         loop {
             tokio::select! {
-                accepted = self.listener.accept() => {
+                accepted = listener.accept() => {
                     match accepted {
                         Ok((stream, _addr)) => {
-                            let state = Arc::clone(&self.state);
+                            let state = Arc::clone(&state);
                             let handle = tokio::spawn(async move {
                                 let (reader, writer) = stream.into_split();
                                 if let Err(err) = serve_stream(state, reader, writer).await {
@@ -226,24 +240,45 @@ impl DaemonServer {
                         }
                     }
                 }
-                changed = self.shutdown_rx.changed() => {
-                    if changed.is_err() || *self.shutdown_rx.borrow() {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
                         break;
                     }
                 }
             }
         }
 
-        let _ = self.shutdown_tx.send(true);
-        for handle in self.supervisors {
-            handle.abort();
+        // Strict clean shutdown ordering ([D63]):
+        // 1. Close listener immediately so no new RPC connections are accepted.
+        drop(listener);
+        // 2. Signal supervisors to exit cleanly (draining any already-buffered task exits)
+        //    within a bounded grace window before stopping active RPC client tasks and flushing.
+        let _ = shutdown_tx.send(true);
+        let supervisor_deadline = tokio::time::Instant::now() + SUPERVISOR_SHUTDOWN_GRACE;
+        for mut handle in supervisors {
+            let remaining =
+                supervisor_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                handle.abort();
+                let _ = handle.await;
+                continue;
+            }
+            if tokio::time::timeout(remaining, &mut handle).await.is_err() {
+                warn!("daemon supervisor did not exit within shutdown grace window; aborting");
+                handle.abort();
+                let _ = handle.await;
+            }
         }
         for handle in client_tasks {
             handle.abort();
+            let _ = handle.await;
         }
-
-        self.state.shutdown().await;
-        self.lock_guard.cleanup();
+        // 3. Flush drain revive manifest (if draining) and shut down all MCP pools.
+        state.shutdown().await;
+        // 4. Remove socket & lockfile while still holding the flock, then explicitly drop the
+        //    lock guard so the flock FD is released BEFORE `serve()` returns / process exits.
+        lock_guard.cleanup();
+        drop(lock_guard);
         Ok(())
     }
 }

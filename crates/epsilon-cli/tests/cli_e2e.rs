@@ -567,9 +567,21 @@ async fn mock_ssh_e2e_swarm_board_schedule_mcp_and_host_injection_rejected() {
     assert!(tail_out.status.success());
     let tail_json: Value = serde_json::from_slice(&tail_out.stdout).expect("tail json");
     let messages = tail_json["messages"].as_array().expect("messages array");
-    assert_eq!(messages.len(), 1);
+    assert!(
+        !messages.is_empty() && messages.len() <= 2,
+        "expected coordinator post (and at most 1 P0.4 fault alert from unconfigured worker-a), got {messages:?}"
+    );
     assert_eq!(messages[0]["body"], json!("hello over ssh"));
     assert_eq!(messages[0]["from"], json!("coordinator"));
+    if let Some(alert) = messages.get(1) {
+        assert!(
+            alert["body"]
+                .as_str()
+                .unwrap_or("")
+                .contains("[daemon fault alert]"),
+            "unexpected extra board message: {alert}"
+        );
+    }
 
     // 5. `schedule once` + `schedule list` + `schedule cancel` over mock SSH
     let sched_out = run_ssh_cli(vec![
