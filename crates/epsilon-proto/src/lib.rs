@@ -31,7 +31,10 @@ pub use mesh::{
     NodeCertClaims, NodeTrustTier, PeerRecord, SignedNodeCert, StreamScope,
 };
 pub use model::{ModelConfig, PromptMode, ThinkingLevel, TokenUsage};
-pub use project::{MAX_PROJECT_SLUG_LEN, ProjectRecord, ProjectSlug, TokenBudget};
+pub use project::{
+    MAX_PROJECT_SLUG_LEN, ProjectRecord, ProjectSlug, ProjectSlugResolution, RemoteProjectSummary,
+    TokenBudget,
+};
 pub use rpc::{
     EventEnvelope, EventScope, RpcError, RpcId, RpcOutcome, RpcRequest, RpcResponse, ServerFrame,
 };
@@ -46,4 +49,6 @@ pub use task::{ScheduleId, ScheduleInfo, ScheduleKind, TaskId, TaskInfo, TaskSta
 pub use tool::{
     BashArgs, CoreTool, ImageAttachment, ToolCall, ToolDefinition, ToolResult, ViewImageArgs,
 };
-pub use user_agent::{UserAgentPlacement, UserAgentRecord};
+pub use user_agent::{
+    EpochFenceNotice, UserAgentBackupSnapshot, UserAgentPlacement, UserAgentRecord,
+};

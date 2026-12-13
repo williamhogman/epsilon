@@ -2,13 +2,14 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use epsilon_proto::{
-    BoardMessage, DaemonEvent, EntryId, EntryKind, MemberState, ModelConfig, ProjectSlug,
-    PromptMode, SessionEntry, SessionId, SessionMeta, SwarmId, SwarmMember, SwarmRoster,
-    SwarmTreeNode, WorkspaceMode,
+    BoardMessage, DaemonEvent, EntryId, EntryKind, MemberState, ModelConfig, PeerId, ProjectSlug,
+    PromptMode, SessionEntry, SessionId, SessionMeta, SignedJoinCert, SwarmId, SwarmMember,
+    SwarmRoster, SwarmTreeNode, SyncEnvelope, SyncOpKind, WorkspaceMode,
 };
 use futures::channel::mpsc::UnboundedSender;
 use serde::{Deserialize, Serialize};
 
+use crate::bus::{JoinCertAuthorizer, OfflineSwarmSync, SignatureSigner, SignatureVerifier};
 use crate::discovery::{join_posix_path, normalize_posix_path};
 use crate::error::{CoreError, CoreResult};
 use crate::seams::{Clock, RngSource, WorkspaceBackend, WorkspaceFs, WorkspaceHandle};
@@ -95,6 +96,19 @@ pub struct SwarmStallAlert {
     pub waiting_members: Vec<String>,
 }
 
+/// Deterministic outcome of applying one remote signed [`SyncEnvelope`] into [`SwarmManager`]
+/// (`[D40]`, `[D71]`, `PR-06`, `PR-08`, ADR 0016, ADR 0019).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppliedSyncOutcome {
+    /// `true` iff the envelope was newly applied; `false` iff an identical `op_id` was already seen.
+    pub applied: bool,
+    pub op_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board_message: Option<BoardMessage>,
+    #[serde(default)]
+    pub wake_ups: Vec<WakeUpDelivery>,
+}
+
 /// Pure deterministic swarm coordinator managing durable board posts, roster metadata,
 /// helper ownership checks, `@mention` wake-ups, `--fork` session cloning, and `PR-09`
 /// dirty worktree guards (ADR 0007, ADR 0008, PR-06, PR-09).
@@ -113,6 +127,9 @@ pub struct SwarmManager {
     shared_cached_content: Option<String>,
     board: Vec<BoardMessage>,
     last_seq: u64,
+    sync: OfflineSwarmSync,
+    delivered_op_ids: BTreeMap<String, BTreeSet<String>>,
+    peer_certs: BTreeMap<PeerId, SignedJoinCert>,
     workspace_handles: BTreeMap<String, WorkspaceHandle>,
     has_open_work: bool,
     all_waiting_since_ms: Option<u64>,
@@ -203,6 +220,7 @@ impl SwarmManager {
             .write_bytes(&coord_session_path, coord_tree.to_jsonl()?.as_bytes())
             .await?;
 
+        let sync = OfflineSwarmSync::new(roster.swarm_id.clone());
         let manager = Self {
             deps,
             swarm_dir,
@@ -210,6 +228,9 @@ impl SwarmManager {
             shared_cached_content,
             board: Vec::new(),
             last_seq: 0,
+            sync,
+            delivered_op_ids: BTreeMap::new(),
+            peer_certs: BTreeMap::new(),
             workspace_handles: BTreeMap::new(),
             has_open_work: true,
             all_waiting_since_ms: None,
@@ -281,6 +302,43 @@ impl SwarmManager {
             }
         }
 
+        let mut sync = OfflineSwarmSync::new(roster.swarm_id.clone());
+        let sync_log_path = join_posix_path(&swarm_dir, "sync_log.jsonl");
+        if deps.fs.exists(&sync_log_path).await? {
+            let sync_raw = deps.fs.read_to_string(&sync_log_path).await?;
+            for (idx, raw_line) in sync_raw.lines().enumerate() {
+                let line_no = idx + 1;
+                let trimmed = raw_line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let env: SyncEnvelope =
+                    serde_json::from_str(trimmed).map_err(|err| CoreError::CorruptSessionLog {
+                        line: line_no,
+                        message: format!("corrupt sync_log.jsonl entry: {err}"),
+                    })?;
+                sync.reload_persisted_envelope(env).map_err(|err| {
+                    CoreError::CorruptSessionLog {
+                        line: line_no,
+                        message: format!("invalid sync_log.jsonl entry: {err}"),
+                    }
+                })?;
+            }
+        }
+
+        let delivered_ops_path = join_posix_path(&swarm_dir, "delivered_ops.json");
+        let delivered_op_ids: BTreeMap<String, BTreeSet<String>> =
+            if deps.fs.exists(&delivered_ops_path).await? {
+                let raw = deps.fs.read_to_string(&delivered_ops_path).await?;
+                serde_json::from_str(&raw).map_err(|err| {
+                    CoreError::InvalidEntry(format!(
+                        "corrupt delivered_ops.json '{delivered_ops_path}': {err}"
+                    ))
+                })?
+            } else {
+                BTreeMap::new()
+            };
+
         let mut manager = Self {
             deps,
             swarm_dir,
@@ -288,6 +346,9 @@ impl SwarmManager {
             shared_cached_content,
             board,
             last_seq,
+            sync,
+            delivered_op_ids,
+            peer_certs: BTreeMap::new(),
             workspace_handles,
             has_open_work: true,
             all_waiting_since_ms: None,
@@ -997,6 +1058,35 @@ impl SwarmManager {
         Ok(())
     }
 
+    /// Read-only access to the integrated [`OfflineSwarmSync`] causal CRDT state.
+    pub fn sync_state(&self) -> &OfflineSwarmSync {
+        &self.sync
+    }
+
+    /// Durable per-local-member delivered `op_id` map backing zero-double-wake deduplication (`[D71]`).
+    pub fn delivered_op_ids(&self) -> &BTreeMap<String, BTreeSet<String>> {
+        &self.delivered_op_ids
+    }
+
+    /// Register a peer's [`SignedJoinCert`] for use by [`Self::apply_remote_sync_envelope`].
+    pub fn register_peer_cert(&mut self, cert: SignedJoinCert) {
+        self.peer_certs.insert(cert.claims.peer_id.clone(), cert);
+    }
+
+    /// Return all local signed [`SyncEnvelope`]s missing from `remote_seen_op_ids` in deterministic
+    /// global order `(lamport_ts, author_peer, op_id)` (`[D40]`, `[D71]`).
+    pub fn sync_diff_missing(&self, remote_seen_op_ids: &BTreeSet<String>) -> Vec<SyncEnvelope> {
+        self.sync.diff_missing_ops(remote_seen_op_ids)
+    }
+
+    /// Return all board messages sorted in deterministic canonical global order
+    /// `(lamport_ts, origin_peer, op_id, seq)` (`[D40]`, `[D71]`, `PR-01`).
+    pub fn canonical_board_messages(&self) -> Vec<BoardMessage> {
+        let mut out = self.board.clone();
+        out.sort_by(|a, b| a.canonical_sort_key().cmp(&b.canonical_sort_key()));
+        out
+    }
+
     /// Append a totally ordered message to `board.jsonl`, parse `@mention` / `@all` targets,
     /// transition sleeping/stopped targets to `Working`, and return wake-up deliveries (`PR-06`).
     pub async fn post_board(
@@ -1006,6 +1096,198 @@ impl SwarmManager {
         explicit_to: &[String],
         urgent: bool,
     ) -> CoreResult<(BoardMessage, Vec<WakeUpDelivery>)> {
+        self.validate_local_board_sender(from)?;
+        let body = body.into();
+        let mentions = parse_mentions(&body, explicit_to);
+        let ts_ms = self.deps.clock.now_ms();
+        self.append_board_message_and_wakeups(from, body, mentions, ts_ms, urgent, None, None, None)
+            .await
+    }
+
+    /// Append a local board post AND mint/persist a signed [`SyncEnvelope`] in `<swarm_dir>/sync_log.jsonl`,
+    /// recording its `op_id` in durable `<swarm_dir>/delivered_ops.json` for all woken local members
+    /// so anti-entropy or restart catch-up never double-wakes (`[D40]`, `[D71]`, `PR-06`, `PR-08`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn post_board_signed(
+        &mut self,
+        from: &str,
+        body: impl Into<String>,
+        explicit_to: &[String],
+        urgent: bool,
+        author_peer: PeerId,
+        signer: &dyn SignatureSigner,
+        verifier: &dyn SignatureVerifier,
+    ) -> CoreResult<(BoardMessage, SyncEnvelope, Vec<WakeUpDelivery>)> {
+        self.validate_local_board_sender(from)?;
+        PeerId::parse(author_peer.as_str()).map_err(CoreError::InvalidEntry)?;
+
+        let body = body.into();
+        let mentions = parse_mentions(&body, explicit_to);
+        let ts_ms = self.deps.clock.now_ms();
+        let op_id = self.deps.rng.next_id("op");
+
+        let envelope = self.sync.create_signed_envelope(
+            op_id,
+            author_peer.clone(),
+            ts_ms,
+            SyncOpKind::BoardPost {
+                from: from.to_owned(),
+                mentions: mentions.clone(),
+                body: body.clone(),
+            },
+            signer,
+        );
+        self.sync.apply_peer_signed(envelope.clone(), verifier)?;
+        self.append_sync_log(&envelope).await?;
+
+        let (msg, wake_ups) = self
+            .append_board_message_and_wakeups(
+                from,
+                body,
+                mentions,
+                ts_ms,
+                urgent,
+                Some(envelope.op_id.clone()),
+                Some(author_peer),
+                Some(envelope.lamport_ts),
+            )
+            .await?;
+        Ok((msg, envelope, wake_ups))
+    }
+
+    /// Verify, deduplicate, and apply a remote signed [`SyncEnvelope`] using any registered join
+    /// certificate for `envelope.author_peer` when `authz` is `Some` (`[D40]`, `[D71]`, `PR-08`).
+    pub async fn apply_remote_sync_envelope(
+        &mut self,
+        envelope: SyncEnvelope,
+        now_ms: u64,
+        authz: Option<&JoinCertAuthorizer>,
+        verifier: &dyn SignatureVerifier,
+    ) -> CoreResult<AppliedSyncOutcome> {
+        let registered_cert = self.peer_certs.get(&envelope.author_peer).cloned();
+        self.apply_remote_sync_envelope_with_cert(
+            envelope,
+            registered_cert.as_ref(),
+            now_ms,
+            authz,
+            verifier,
+        )
+        .await
+    }
+
+    /// Verify, deduplicate, and apply a remote signed [`SyncEnvelope`] with an optional explicit
+    /// [`SignedJoinCert`] (`[D40]`, `[D71]`, `PR-06`, `PR-08`).
+    ///
+    /// Fails closed on tampered signature, wrong swarm, forged `op_id` digest, `author_seq`
+    /// equivocation, missing cert when `authz` is `Some`, or revoked cert. Guarantees zero
+    /// double-wakes across anti-entropy, rendezvous catch-up, and daemon restarts via durable
+    /// `<swarm_dir>/delivered_ops.json`.
+    pub async fn apply_remote_sync_envelope_with_cert(
+        &mut self,
+        envelope: SyncEnvelope,
+        cert: Option<&SignedJoinCert>,
+        now_ms: u64,
+        authz: Option<&JoinCertAuthorizer>,
+        verifier: &dyn SignatureVerifier,
+    ) -> CoreResult<AppliedSyncOutcome> {
+        let applied = match (authz, cert) {
+            (Some(authorizer), Some(join_cert)) => {
+                self.sync
+                    .apply(envelope.clone(), join_cert, now_ms, authorizer, verifier)?
+            }
+            (Some(_), None) => {
+                return Err(CoreError::InvalidState(format!(
+                    "missing join cert for author peer '{}' during authorized sync",
+                    envelope.author_peer
+                )));
+            }
+            (None, Some(join_cert)) => {
+                if self
+                    .sync
+                    .revoked_certs()
+                    .contains(&join_cert.claims.cert_id)
+                {
+                    return Err(CoreError::InvalidState(format!(
+                        "join cert '{}' is revoked in swarm sync state",
+                        join_cert.claims.cert_id
+                    )));
+                }
+                if join_cert.claims.peer_id != envelope.author_peer {
+                    return Err(CoreError::InvalidState(format!(
+                        "join cert peer_id '{}' does not match envelope author '{}'",
+                        join_cert.claims.peer_id, envelope.author_peer
+                    )));
+                }
+                if join_cert.claims.swarm_id != self.roster.swarm_id {
+                    return Err(CoreError::InvalidState(format!(
+                        "join cert swarm_id '{}' does not match local swarm '{}'",
+                        join_cert.claims.swarm_id, self.roster.swarm_id
+                    )));
+                }
+                self.sync.apply_peer_signed(envelope.clone(), verifier)?
+            }
+            (None, None) => {
+                if let Some(reg) = self.peer_certs.get(&envelope.author_peer)
+                    && self.sync.revoked_certs().contains(&reg.claims.cert_id)
+                {
+                    return Err(CoreError::InvalidState(format!(
+                        "registered join cert '{}' for peer '{}' is revoked",
+                        reg.claims.cert_id, envelope.author_peer
+                    )));
+                }
+                self.sync.apply_peer_signed(envelope.clone(), verifier)?
+            }
+        };
+
+        if !applied {
+            return Ok(AppliedSyncOutcome {
+                applied: false,
+                op_id: envelope.op_id,
+                board_message: None,
+                wake_ups: Vec::new(),
+            });
+        }
+
+        self.append_sync_log(&envelope).await?;
+
+        match &envelope.kind {
+            SyncOpKind::BoardPost {
+                from,
+                mentions,
+                body,
+            } => {
+                let normalized_mentions = parse_mentions(body, mentions);
+                let (msg, wake_ups) = self
+                    .append_board_message_and_wakeups(
+                        from,
+                        body.clone(),
+                        normalized_mentions,
+                        envelope.created_at_ms,
+                        false,
+                        Some(envelope.op_id.clone()),
+                        Some(envelope.author_peer.clone()),
+                        Some(envelope.lamport_ts),
+                    )
+                    .await?;
+                Ok(AppliedSyncOutcome {
+                    applied: true,
+                    op_id: envelope.op_id,
+                    board_message: Some(msg),
+                    wake_ups,
+                })
+            }
+            SyncOpKind::MemberStateUpdate { .. } | SyncOpKind::RevokeCert { .. } => {
+                Ok(AppliedSyncOutcome {
+                    applied: true,
+                    op_id: envelope.op_id,
+                    board_message: None,
+                    wake_ups: Vec::new(),
+                })
+            }
+        }
+    }
+
+    fn validate_local_board_sender(&self, from: &str) -> CoreResult<()> {
         if from != "user" {
             let sender = self
                 .roster
@@ -1018,12 +1300,22 @@ impl SwarmManager {
                 )));
             }
         }
+        Ok(())
+    }
 
-        let body = body.into();
-        let mentions = parse_mentions(&body, explicit_to);
+    #[allow(clippy::too_many_arguments)]
+    async fn append_board_message_and_wakeups(
+        &mut self,
+        from: &str,
+        body: String,
+        mentions: Vec<String>,
+        ts_ms: u64,
+        urgent: bool,
+        op_id: Option<String>,
+        origin_peer: Option<PeerId>,
+        lamport_ts: Option<u64>,
+    ) -> CoreResult<(BoardMessage, Vec<WakeUpDelivery>)> {
         let seq = self.last_seq.saturating_add(1);
-        let ts_ms = self.deps.clock.now_ms();
-
         let msg = BoardMessage {
             seq,
             swarm_id: self.roster.swarm_id.clone(),
@@ -1031,6 +1323,9 @@ impl SwarmManager {
             mentions: mentions.clone(),
             body,
             ts_ms,
+            op_id: op_id.clone(),
+            origin_peer,
+            lamport_ts,
         };
 
         let line =
@@ -1069,7 +1364,21 @@ impl SwarmManager {
         }
 
         let mut wake_ups = Vec::with_capacity(recipients.len());
+        let mut delivered_ops_dirty = false;
+
         for target in recipients {
+            if let Some(ref oid) = op_id
+                && self
+                    .delivered_op_ids
+                    .get(&target)
+                    .is_some_and(|set| set.contains(oid))
+            {
+                // Durable zero-double-wake guard (`[D71]`): this op_id was already delivered to
+                // `target` (e.g. before restart or via another sync path).
+                continue;
+            }
+
+            let already_delivered = self.delivered_op_ids.get(&target);
             let (previous_state, new_state, delivery_mode, unread_messages, session_id) = {
                 let member = self
                     .roster
@@ -1082,7 +1391,15 @@ impl SwarmManager {
                     .board
                     .iter()
                     .filter(|entry| {
-                        entry.seq > member.last_board_seq
+                        let not_redelivered = match &entry.op_id {
+                            Some(entry_oid) => {
+                                entry.seq == seq
+                                    || !already_delivered.is_some_and(|set| set.contains(entry_oid))
+                            }
+                            None => true,
+                        };
+                        not_redelivered
+                            && entry.seq > member.last_board_seq
                             && entry.from != target
                             && (is_coordinator
                                 || entry.seq == seq
@@ -1111,6 +1428,20 @@ impl SwarmManager {
                 (prev, next_state, mode, unread, member.session_id.clone())
             };
 
+            if let Some(ref oid) = op_id {
+                let set = self.delivered_op_ids.entry(target.clone()).or_default();
+                if set.insert(oid.clone()) {
+                    delivered_ops_dirty = true;
+                }
+                for entry in &unread_messages {
+                    if let Some(ref uoid) = entry.op_id
+                        && set.insert(uoid.clone())
+                    {
+                        delivered_ops_dirty = true;
+                    }
+                }
+            }
+
             if previous_state != new_state {
                 self.emit(DaemonEvent::MemberStateChanged {
                     swarm_id: self.roster.swarm_id.clone(),
@@ -1129,10 +1460,28 @@ impl SwarmManager {
             });
         }
 
+        if delivered_ops_dirty {
+            self.persist_delivered_ops().await?;
+        }
+
         self.stall_fired = false;
         self.refresh_stall_timer();
         self.persist_roster().await?;
         Ok((msg, wake_ups))
+    }
+
+    async fn append_sync_log(&self, envelope: &SyncEnvelope) -> CoreResult<()> {
+        let line = serde_json::to_string(envelope)
+            .map_err(|err| CoreError::InvalidEntry(err.to_string()))?;
+        let sync_log_path = join_posix_path(&self.swarm_dir, "sync_log.jsonl");
+        self.deps.fs.append_line(&sync_log_path, &line).await
+    }
+
+    async fn persist_delivered_ops(&self) -> CoreResult<()> {
+        let path = join_posix_path(&self.swarm_dir, "delivered_ops.json");
+        let json = serde_json::to_string_pretty(&self.delivered_op_ids)
+            .map_err(|err| CoreError::InvalidEntry(err.to_string()))?;
+        self.deps.fs.write_bytes(&path, json.as_bytes()).await
     }
 
     /// Return all board messages strictly after `since_seq` in exact monotonic `seq` order (`PR-06`).

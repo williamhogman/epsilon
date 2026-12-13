@@ -149,6 +149,9 @@ fn sample_swarm_snapshot() -> SwarmSnapshot {
                 mentions: vec!["worker-a".to_owned()],
                 body: "@worker-a please implement the ratatui renderer".to_owned(),
                 ts_ms: 1_100,
+                op_id: None,
+                origin_peer: None,
+                lamport_ts: None,
             },
             BoardMessage {
                 seq: 2,
@@ -157,6 +160,9 @@ fn sample_swarm_snapshot() -> SwarmSnapshot {
                 mentions: vec!["coordinator".to_owned()],
                 body: "@coordinator renderer green on TestBackend".to_owned(),
                 ts_ms: 1_200,
+                op_id: None,
+                origin_peer: None,
+                lamport_ts: None,
             },
         ],
         last_seq: 10,
@@ -829,6 +835,9 @@ fn swarm_view_roster_board_worker_jump_and_return() {
                 mentions: vec!["worker-a".to_owned()],
                 body: "@worker-a integration tests ready".to_owned(),
                 ts_ms: 1_300,
+                op_id: None,
+                origin_peer: None,
+                lamport_ts: None,
             },
         },
     }));
@@ -1273,6 +1282,9 @@ fn cross_session_and_swarm_cursor_isolation_and_fail_closed_catchup() {
                 mentions: vec![],
                 body: "other swarm post".to_owned(),
                 ts_ms: 100,
+                op_id: None,
+                origin_peer: None,
+                lamport_ts: None,
             },
         },
     }));
@@ -2356,6 +2368,7 @@ fn sample_project_record(slug: &str, max_total: Option<u64>, spent_total: u64) -
         slug: ProjectSlug::from(slug),
         title: format!("Demo Project {slug}"),
         repo_path: format!("/workspace/{slug}"),
+        canonical_git_remote: None,
         default_model: Some(ModelConfig::new("gemini-4-neon")),
         token_budget: max_total.map(|max| TokenBudget {
             max_total_tokens: Some(max),

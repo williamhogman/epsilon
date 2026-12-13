@@ -43,7 +43,9 @@ pub use mesh::{
     issue_delegated_ephemeral_cert, issue_root_node_cert,
 };
 pub use project::{
-    CreateProjectRequest, ProjectStore, UpdateProjectRequest, validate_project_slug,
+    CreateProjectRequest, ProjectStore, UpdateProjectRequest, canonicalize_or_validate_git_remote,
+    normalize_git_remote, resolve_cross_node_project_slug, suggest_project_slug,
+    validate_project_slug,
 };
 pub use safety::{BoundedSlotTable, PanicRollbackGuard, SlotTableError};
 pub use scheduler::{CronExpr, Scheduler, SchedulerTrigger, StallMonitorEntry};
@@ -54,11 +56,13 @@ pub use seams::{
 };
 pub use session_tree::SessionTree;
 pub use swarm::{
-    AddWorkerRequest, COORDINATOR_NAME, CreateSwarmConfig, SwarmDeps, SwarmManager,
-    SwarmStallAlert, WakeUpDelivery, WakeUpMode, parse_mentions, validate_member_slug,
+    AddWorkerRequest, AppliedSyncOutcome, COORDINATOR_NAME, CreateSwarmConfig, SwarmDeps,
+    SwarmManager, SwarmStallAlert, WakeUpDelivery, WakeUpMode, parse_mentions,
+    validate_member_slug,
 };
 pub use tools::ToolRegistry;
 pub use user_agent::{
     MAX_SERVER_ID_LEN, UserAgentManager, UserAgentStore, build_user_agent_system_prompt,
-    validate_server_id,
+    is_ed25519_peer_id_hex, sign_backup_snapshot, sign_epoch_fence, validate_server_id,
+    verify_backup_snapshot, verify_epoch_fence,
 };

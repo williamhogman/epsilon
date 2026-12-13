@@ -41,6 +41,7 @@ use tokio::task::JoinHandle;
 use tracing::warn;
 
 use crate::events::{EventHub, EventSubscription};
+use crate::mesh_sync::SwarmSyncRuntime;
 use crate::os_seams::{OsProcessRunner, OsWorkspaceFs, SystemClock, SystemRng};
 use crate::provider::MultiProviderModelClient;
 use crate::transfer::ActiveTransfer;
@@ -49,6 +50,7 @@ pub use config::DaemonConfig;
 pub use drain::{DrainReviveEntry, DrainReviveManifest, DrainReviveWork};
 pub use params::{error_codes, map_core_err};
 pub(crate) use params::{map_serde_err, parse_optional_params, parse_params, validate_id_slug};
+pub(crate) use rpc_swarm::WakeupGuard;
 
 use rpc_session::{build_summary_from_agent, collect_tree_entries};
 
@@ -263,6 +265,7 @@ pub struct DaemonState {
     bus_key_lock: AsyncMutex<()>,
     mesh_lock: AsyncMutex<()>,
     iroh_transport: AsyncMutex<Option<Arc<IrohBusTransport>>>,
+    swarm_syncs: AsyncMutex<BTreeMap<SwarmId, SwarmSyncRuntime>>,
 }
 
 impl DaemonState {
@@ -398,6 +401,7 @@ impl DaemonState {
             bus_key_lock: AsyncMutex::new(()),
             mesh_lock: AsyncMutex::new(()),
             iroh_transport: AsyncMutex::new(None),
+            swarm_syncs: AsyncMutex::new(BTreeMap::new()),
         });
 
         state.reload_persisted_swarms().await?;
@@ -530,6 +534,18 @@ impl DaemonState {
 
     pub(crate) fn mesh_lock(&self) -> &AsyncMutex<()> {
         &self.mesh_lock
+    }
+
+    pub(crate) fn fs(&self) -> &Arc<dyn WorkspaceFs> {
+        &self.fs
+    }
+
+    pub(crate) fn project_store(&self) -> &AsyncMutex<ProjectStore<dyn WorkspaceFs>> {
+        &self.project_store
+    }
+
+    pub(crate) fn swarm_syncs_map(&self) -> &AsyncMutex<BTreeMap<SwarmId, SwarmSyncRuntime>> {
+        &self.swarm_syncs
     }
 
     pub(crate) fn iroh_transport_slot(&self) -> &AsyncMutex<Option<Arc<IrohBusTransport>>> {
@@ -942,6 +958,7 @@ impl DaemonState {
             "project.get" => self.rpc_project_get(req.params).await,
             "project.update" => self.rpc_project_update(req.params).await,
             "project.delete" => self.rpc_project_delete(req.params).await,
+            "project.resolve_slug" => self.rpc_project_resolve_slug(req.params).await,
             "swarm.create" => self.rpc_swarm_create(req.params).await,
             "swarm.list" => self.rpc_swarm_list(req.params).await,
             "swarm.status" => self.rpc_swarm_status(req.params).await,
@@ -949,10 +966,17 @@ impl DaemonState {
             "swarm.add" => self.rpc_swarm_add(req.params).await,
             "swarm.model" | "swarm.set_model" => self.rpc_swarm_model(req.params).await,
             "swarm.kill" => self.rpc_swarm_kill(req.params).await,
+            "swarm.sync.configure" => self.rpc_swarm_sync_configure(req.params).await,
+            "swarm.sync.push" => self.rpc_swarm_sync_push(req.params).await,
+            "swarm.sync.pull" => self.rpc_swarm_sync_pull(req.params).await,
+            "swarm.sync.status" => self.rpc_swarm_sync_status(req.params).await,
             "user_agent.init" => self.rpc_user_agent_init(req.params).await,
             "user_agent.status" => self.rpc_user_agent_status(req.params).await,
             "user_agent.migrate" => self.rpc_user_agent_migrate(req.params).await,
             "user_agent.prompt" => self.rpc_user_agent_prompt(req.params).await,
+            "user_agent.fence" => self.rpc_user_agent_fence(req.params).await,
+            "user_agent.backup.export" => self.rpc_user_agent_backup_export(req.params).await,
+            "user_agent.backup.apply" => self.rpc_user_agent_backup_apply(req.params).await,
             "board.post" => self.rpc_board_post(req.params).await,
             "board.tail" => self.rpc_board_tail(req.params).await,
             "mcp.servers" => self.rpc_mcp_servers(req.params).await,
@@ -1015,6 +1039,7 @@ impl DaemonState {
         for pool in pools {
             pool.shutdown().await;
         }
+        self.shutdown_sync_supervisors().await;
         let transport = self.iroh_transport.lock().await.take();
         if let Some(transport) = transport
             && let Err(err) = transport.shutdown().await
@@ -1085,7 +1110,7 @@ impl DaemonState {
         }
     }
 
-    async fn flush_swarm_events(&self, swarm_id: &SwarmId) {
+    pub(crate) async fn flush_swarm_events(&self, swarm_id: &SwarmId) {
         let flusher = {
             let guard = self
                 .swarm_event_flushers

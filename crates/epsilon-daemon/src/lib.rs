@@ -6,6 +6,7 @@ pub mod bus_rpc;
 pub mod client;
 pub mod events;
 pub mod mesh_rpc;
+pub mod mesh_sync;
 pub mod os_seams;
 pub mod provider;
 pub mod server;
@@ -16,6 +17,10 @@ pub use bus_rpc::{DEFAULT_RENDEZVOUS_ANNOUNCE_TTL_MS, MAX_JOIN_CERT_TTL_MS};
 pub use client::{RpcClient, RpcClientError, RpcClientResult};
 pub use events::{DEFAULT_EVENT_RING_CAPACITY, EventHub, EventSubscription, scope_matches};
 pub use mesh_rpc::{DEFAULT_ROOT_NODE_CERT_TTL_MS, EncryptedCaRecovery, MAX_NODE_CERT_TTL_MS};
+pub use mesh_sync::{
+    DEFAULT_SYNC_POLL_INTERVAL_MS, MAX_SYNC_POLL_INTERVAL_MS, MIN_SYNC_POLL_INTERVAL_MS,
+    MeshControlFrame, RendezvousSyncSupervisor,
+};
 pub use os_seams::{
     DEFAULT_BASH_WAIT_MS, DEFAULT_KILL_GRACE_MS, OsProcessRunner, OsWorkspaceFs, SystemClock,
     SystemRng,

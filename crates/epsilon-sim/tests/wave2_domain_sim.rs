@@ -120,6 +120,7 @@ async fn run_project_store_scenario(seed_start_ms: u64) -> (String, Vec<ProjectS
             slug: ProjectSlug::from("zeta"),
             title: "Zeta Service".to_owned(),
             repo_path: "/repos/zeta".to_owned(),
+            canonical_git_remote: None,
             default_model: Some(ModelConfig::new("gemini-4-neon")),
             token_budget: Some(TokenBudget {
                 max_total_tokens: Some(1000),
@@ -140,6 +141,7 @@ async fn run_project_store_scenario(seed_start_ms: u64) -> (String, Vec<ProjectS
             slug: ProjectSlug::from("zeta"),
             title: "Dup".to_owned(),
             repo_path: "/repos/zeta".to_owned(),
+            canonical_git_remote: None,
             default_model: None,
             token_budget: None,
             mcp_config_path: None,
@@ -154,6 +156,7 @@ async fn run_project_store_scenario(seed_start_ms: u64) -> (String, Vec<ProjectS
             slug: ProjectSlug::from("alpha"),
             title: "Alpha Core".to_owned(),
             repo_path: "/repos/alpha".to_owned(),
+            canonical_git_remote: None,
             default_model: None,
             token_budget: None,
             mcp_config_path: None,

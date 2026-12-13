@@ -3,8 +3,8 @@
 
 use epsilon_daemon::RpcClient;
 use epsilon_proto::{
-    BoardMessage, ProjectRecord, SwarmMember, SwarmRoster, SwarmTreeNode, UserAgentPlacement,
-    UserAgentRecord, WorkspaceMode,
+    BoardMessage, ProjectRecord, ProjectSlugResolution, SwarmMember, SwarmRoster, SwarmTreeNode,
+    UserAgentPlacement, UserAgentRecord, WorkspaceMode,
 };
 use serde_json::{Value, json};
 
@@ -453,6 +453,7 @@ pub(super) async fn run_project_command(
         ProjectCommands::Create {
             slug,
             repo,
+            remote,
             title,
             model,
             max_tokens,
@@ -471,6 +472,9 @@ pub(super) async fn run_project_command(
                 "repo_path": repo_path,
             });
             if let Some(obj) = params.as_object_mut() {
+                if let Some(r) = remote {
+                    obj.insert("canonical_git_remote".to_owned(), Value::String(r));
+                }
                 if let Some(t) = title {
                     obj.insert("title".to_owned(), Value::String(t));
                 }
@@ -558,6 +562,9 @@ pub(super) async fn run_project_command(
             {
                 println!("project {} ({})", proj.slug, proj.title);
                 println!("  repo:  {}", proj.repo_path);
+                if let Some(ref remote) = proj.canonical_git_remote {
+                    println!("  remote: {remote}");
+                }
                 if let Some(ref model) = proj.default_model {
                     println!("  model: {}", model.model);
                 }
@@ -593,6 +600,66 @@ pub(super) async fn run_project_command(
                 .and_then(|v| serde_json::from_value::<ProjectRecord>(v.clone()).ok())
             {
                 println!("deleted project {}", proj.slug);
+            } else {
+                print_json(&val)?;
+            }
+        }
+        ProjectCommands::ResolveSlug { repo, remote, slug } => {
+            let repo_path = if is_remote {
+                repo.to_string_lossy().into_owned()
+            } else {
+                resolve_local_workspace(Some(repo.as_path()))?
+            };
+            let mut params = json!({
+                "repo_path": repo_path,
+            });
+            if let Some(obj) = params.as_object_mut() {
+                if let Some(r) = remote {
+                    obj.insert("git_remote".to_owned(), Value::String(r));
+                }
+                if let Some(s) = slug {
+                    obj.insert("proposed_slug".to_owned(), Value::String(s));
+                }
+            }
+            let val = client.call("project.resolve_slug", params).await?;
+            if json_out {
+                print_json(&val)?;
+            } else if let Some(res) = val
+                .get("resolution")
+                .and_then(|v| serde_json::from_value::<ProjectSlugResolution>(v.clone()).ok())
+            {
+                match res {
+                    ProjectSlugResolution::AutoLinked {
+                        slug,
+                        matched_peers,
+                        canonical_remote,
+                    } => {
+                        let peers: Vec<&str> = matched_peers.iter().map(|p| p.as_str()).collect();
+                        println!(
+                            "auto_linked slug={} remote={} peers={}",
+                            slug,
+                            canonical_remote,
+                            peers.join(",")
+                        );
+                    }
+                    ProjectSlugResolution::New { slug } => {
+                        println!("new slug={slug}");
+                    }
+                    ProjectSlugResolution::Collision {
+                        slug,
+                        conflicting_peers,
+                        suggested_slug,
+                    } => {
+                        let peers: Vec<&str> =
+                            conflicting_peers.iter().map(|p| p.as_str()).collect();
+                        println!(
+                            "collision slug={} suggested={} conflicting_peers={}",
+                            slug,
+                            suggested_slug,
+                            peers.join(",")
+                        );
+                    }
+                }
             } else {
                 print_json(&val)?;
             }
@@ -816,5 +883,69 @@ fn member_state_str(state: epsilon_proto::MemberState) -> &'static str {
         epsilon_proto::MemberState::Waiting => "waiting",
         epsilon_proto::MemberState::Stopped => "stopped",
         epsilon_proto::MemberState::Killed => "killed",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use clap::Parser;
+
+    use crate::commands::{Cli, Commands, ProjectArgs, ProjectCommands};
+
+    #[test]
+    fn project_create_remote_and_resolve_slug_cli_flags_parse() {
+        let cli = Cli::try_parse_from([
+            "epsilon",
+            "project",
+            "create",
+            "app",
+            "--repo",
+            "/work/app",
+            "--remote",
+            "git@example.com:Org/App.git",
+            "--json",
+        ])
+        .expect("project create --remote parses");
+        match cli.command {
+            Some(Commands::Project(ProjectArgs {
+                json: true,
+                command:
+                    ProjectCommands::Create {
+                        slug, repo, remote, ..
+                    },
+            })) => {
+                assert_eq!(slug, "app");
+                assert_eq!(repo, PathBuf::from("/work/app"));
+                assert_eq!(remote.as_deref(), Some("git@example.com:Org/App.git"));
+            }
+            other => panic!("unexpected parse: {other:?}"),
+        }
+
+        let cli2 = Cli::try_parse_from([
+            "epsilon",
+            "project",
+            "resolve-slug",
+            "--repo",
+            "/work/app",
+            "--remote",
+            "https://example.com/org/app/",
+            "--slug",
+            "app",
+            "--json",
+        ])
+        .expect("project resolve-slug parses");
+        match cli2.command {
+            Some(Commands::Project(ProjectArgs {
+                json: true,
+                command: ProjectCommands::ResolveSlug { repo, remote, slug },
+            })) => {
+                assert_eq!(repo, PathBuf::from("/work/app"));
+                assert_eq!(remote.as_deref(), Some("https://example.com/org/app/"));
+                assert_eq!(slug.as_deref(), Some("app"));
+            }
+            other => panic!("unexpected parse: {other:?}"),
+        }
     }
 }

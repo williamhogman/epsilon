@@ -921,6 +921,9 @@ pub enum ProjectCommands {
         /// Repository root path for this project.
         #[arg(long, value_name = "PATH")]
         repo: PathBuf,
+        /// Optional git remote URL (normalized for cross-node auto-linking, `[D69]`).
+        #[arg(long, value_name = "URL")]
+        remote: Option<String>,
         /// Optional human-readable project title (defaults to `<slug>`).
         #[arg(long, value_name = "TITLE")]
         title: Option<String>,
@@ -955,6 +958,18 @@ pub enum ProjectCommands {
     Delete {
         /// Project slug.
         slug: String,
+    },
+    /// Resolve a cross-node `ProjectSlug` via normalized git remote auto-linking & collision check (`[D69]`).
+    ResolveSlug {
+        /// Local repository path.
+        #[arg(long, value_name = "PATH")]
+        repo: PathBuf,
+        /// Optional git remote URL to normalize and match across paired mesh peers.
+        #[arg(long, value_name = "URL")]
+        remote: Option<String>,
+        /// Optional proposed project slug.
+        #[arg(long, value_name = "SLUG")]
+        slug: Option<String>,
     },
 }
 
