@@ -39,9 +39,10 @@ pub use discovery::{
     normalize_posix_path,
 };
 pub use dispatch::{
-    ApprovalQueueStore, DispatchDedupLog, InboundDecision, InboundEvalContext, InboundPolicyEngine,
-    InboundRequesterInfo, compute_dispatch_payload_sha256_hex, sign_dispatch_ack,
-    sign_dispatch_request, validate_policy_config, verify_dispatch_ack, verify_dispatch_request,
+    ApprovalQueueStore, DispatchDedupEntry, DispatchDedupLog, InboundDecision, InboundEvalContext,
+    InboundPolicyEngine, InboundRequesterInfo, compute_dispatch_payload_sha256_hex,
+    sign_dispatch_ack, sign_dispatch_request, validate_policy_config, verify_dispatch_ack,
+    verify_dispatch_request,
 };
 pub use error::{CoreError, CoreResult};
 pub use mesh::{

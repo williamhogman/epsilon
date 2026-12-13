@@ -30,8 +30,8 @@ use epsilon_gemini::GeminiClient;
 use epsilon_mcp::{McpConfig, McpPool};
 use epsilon_proto::{
     BoardMessage, DaemonEvent, DispatchAck, EntryId, EventEnvelope, EventScope, MemberState,
-    ModelConfig, PromptMode, RpcError, RpcRequest, RpcResponse, SessionId, SessionState, SwarmId,
-    SwarmRoster, SystemNoticeKind, TaskId, TaskInfo,
+    ModelConfig, PeerId, PromptMode, RpcError, RpcRequest, RpcResponse, SessionId, SessionState,
+    SwarmId, SwarmRoster, SystemNoticeKind, TaskId, TaskInfo,
 };
 use epsilon_workspace::CompositeWorkspaceBackend;
 use serde::{Deserialize, Serialize};
@@ -41,6 +41,7 @@ use tokio::task::JoinHandle;
 use tracing::warn;
 
 use crate::events::{EventHub, EventSubscription};
+use crate::mesh_dispatch::OutboundDispatchTarget;
 use crate::mesh_sync::{InboundBusDemux, SwarmSyncRuntime};
 use crate::os_seams::{OsProcessRunner, OsWorkspaceFs, SystemClock, SystemRng};
 use crate::provider::MultiProviderModelClient;
@@ -268,9 +269,9 @@ pub struct DaemonState {
     iroh_transport: AsyncMutex<Option<Arc<IrohBusTransport>>>,
     swarm_syncs: AsyncMutex<BTreeMap<SwarmId, SwarmSyncRuntime>>,
     inbound_bus_demux: AsyncMutex<InboundBusDemux>,
-    received_dispatch_acks: AsyncMutex<BTreeMap<String, DispatchAck>>,
+    received_dispatch_acks: AsyncMutex<BTreeMap<(PeerId, String), DispatchAck>>,
     remote_dispatched_workers: AsyncMutex<BTreeSet<(SwarmId, String)>>,
-    outbound_dispatch_targets: AsyncMutex<BTreeMap<String, (SwarmId, String)>>,
+    outbound_dispatch_targets: AsyncMutex<BTreeMap<String, OutboundDispatchTarget>>,
 }
 
 impl DaemonState {
@@ -451,6 +452,17 @@ impl DaemonState {
                 }
             }
             let swarm_id = manager.swarm_id().clone();
+            {
+                let mut tracked = self.remote_dispatched_workers.lock().await;
+                for member_name in manager.remote_dispatched_members() {
+                    if manager
+                        .member(member_name)
+                        .is_some_and(|m| m.state != MemberState::Killed && m.host_peer.is_none())
+                    {
+                        tracked.insert((swarm_id.clone(), member_name.clone()));
+                    }
+                }
+            }
             self.register_swarm_workspace_override(swarm_id.clone(), override_slot);
             self.wire_swarm_events(&mut manager, swarm_id.clone());
             self.swarms
@@ -558,7 +570,9 @@ impl DaemonState {
         &self.transfer_temp_seq
     }
 
-    pub(crate) fn received_dispatch_acks(&self) -> &AsyncMutex<BTreeMap<String, DispatchAck>> {
+    pub(crate) fn received_dispatch_acks(
+        &self,
+    ) -> &AsyncMutex<BTreeMap<(PeerId, String), DispatchAck>> {
         &self.received_dispatch_acks
     }
 
@@ -568,7 +582,7 @@ impl DaemonState {
 
     pub(crate) fn outbound_dispatch_targets(
         &self,
-    ) -> &AsyncMutex<BTreeMap<String, (SwarmId, String)>> {
+    ) -> &AsyncMutex<BTreeMap<String, OutboundDispatchTarget>> {
         &self.outbound_dispatch_targets
     }
 

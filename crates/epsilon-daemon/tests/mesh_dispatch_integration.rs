@@ -21,7 +21,7 @@ use async_trait::async_trait;
 use epsilon_bus::Ed25519KeyPair;
 use epsilon_core::{
     BusTransport, Clock, CoreResult, ModelClient, ModelEventStream, ModelRequest, ModelStreamEvent,
-    sign_dispatch_request,
+    sign_dispatch_ack, sign_dispatch_request,
 };
 use epsilon_daemon::{DaemonConfig, DaemonServer, RpcClient, RpcClientError, error_codes};
 use epsilon_proto::{
@@ -43,6 +43,10 @@ impl ManualClock {
         Self {
             now_ms: AtomicU64::new(initial_ms),
         }
+    }
+
+    fn advance(&self, delta_ms: u64) {
+        self.now_ms.fetch_add(delta_ms, Ordering::SeqCst);
     }
 }
 
@@ -498,7 +502,7 @@ async fn live_two_daemon_dispatch_approval_dedup_pr09_policy_and_ephemeral_pivot
     // Drain async ack on `dev-server` so remote proxy reconciles its `session_id` & `Working` state.
     let dev_ack_wait = dev
         .state()
-        .wait_for_dispatch_ack(&dispatch_id, 5_000)
+        .wait_for_dispatch_ack(&peer_laptop, &dispatch_id, 5_000)
         .await
         .expect("dev wait ack");
     assert_eq!(dev_ack_wait, Some(admitted_ack.clone()));
@@ -980,7 +984,7 @@ async fn live_dispatch_poll_inbox_deny_and_git_bundle_sync_e2e() {
 
     let dev_denied_ack = dev
         .state()
-        .wait_for_dispatch_ack(&deny_dispatch_id, 5_000)
+        .wait_for_dispatch_ack(&peer_laptop, &deny_dispatch_id, 5_000)
         .await
         .expect("wait denied ack")
         .expect("denied ack received");
@@ -1047,5 +1051,572 @@ async fn live_dispatch_poll_inbox_deny_and_git_bundle_sync_e2e() {
     assert_eq!(poll_val["processed"], json!(0));
 
     dev.shutdown().await;
+    laptop.shutdown().await;
+}
+
+#[tokio::test]
+async fn live_correctness_review_must_1_2_3_4_regressions() {
+    let clock = Arc::new(ManualClock::new(1_700_001_000_000));
+    let mut laptop = TestNode::start(Arc::clone(&clock), "laptop done").await;
+    let dev_b = TestNode::start(Arc::clone(&clock), "dev-b done").await;
+    let dev_c = TestNode::start(Arc::clone(&clock), "dev-c done").await;
+
+    let rpc_laptop = laptop.client().await;
+    let rpc_b = dev_b.client().await;
+    let rpc_c = dev_c.client().await;
+
+    // Pair laptop (OwnerDevice) with dev_b (short cert TTL 100s) and dev_c (long cert TTL 1h).
+    let init_laptop = rpc_laptop
+        .call("mesh.init", json!({ "label": "laptop" }))
+        .await
+        .expect("mesh.init laptop");
+    let peer_laptop = PeerId::from(init_laptop["peer_id"].as_str().unwrap());
+    let addrs_laptop: Vec<String> =
+        serde_json::from_value(init_laptop["bound_addrs"].clone()).unwrap();
+    let laptop_cert: SignedNodeCert =
+        serde_json::from_value(init_laptop["node_cert"].clone()).unwrap();
+
+    let peer_b = PeerId::from(
+        rpc_b.call("bus.id", json!({})).await.unwrap()["peer_id"]
+            .as_str()
+            .unwrap(),
+    );
+    let peer_c = PeerId::from(
+        rpc_c.call("bus.id", json!({})).await.unwrap()["peer_id"]
+            .as_str()
+            .unwrap(),
+    );
+
+    let inv_b = rpc_laptop
+        .call(
+            "mesh.invite",
+            json!({
+                "peer_id": peer_b,
+                "label": "dev-b",
+                "trust_tier": "dev_server",
+                "ttl_ms": 100_000,
+            }),
+        )
+        .await
+        .expect("invite dev-b");
+    let joined_b = rpc_b
+        .call("mesh.join", json!({ "token": inv_b["token"] }))
+        .await
+        .expect("join dev-b");
+    let addrs_b: Vec<String> = serde_json::from_value(joined_b["bound_addrs"].clone()).unwrap();
+    let cert_b: SignedNodeCert =
+        serde_json::from_value(inv_b["token"]["issued_cert"].clone()).unwrap();
+    rpc_laptop
+        .call(
+            "mesh.pair",
+            json!({ "cert": cert_b, "direct_addrs": addrs_b }),
+        )
+        .await
+        .expect("pair b on laptop");
+    rpc_b
+        .call(
+            "mesh.pair",
+            json!({ "cert": laptop_cert, "direct_addrs": addrs_laptop }),
+        )
+        .await
+        .expect("pair laptop on b");
+
+    let inv_c = rpc_laptop
+        .call(
+            "mesh.invite",
+            json!({
+                "peer_id": peer_c,
+                "label": "dev-c",
+                "trust_tier": "dev_server",
+                "ttl_ms": 3_600_000,
+            }),
+        )
+        .await
+        .expect("invite dev-c");
+    let joined_c = rpc_c
+        .call("mesh.join", json!({ "token": inv_c["token"] }))
+        .await
+        .expect("join dev-c");
+    let addrs_c: Vec<String> = serde_json::from_value(joined_c["bound_addrs"].clone()).unwrap();
+    let cert_c: SignedNodeCert =
+        serde_json::from_value(inv_c["token"]["issued_cert"].clone()).unwrap();
+    rpc_laptop
+        .call(
+            "mesh.pair",
+            json!({ "cert": cert_c, "direct_addrs": addrs_c }),
+        )
+        .await
+        .expect("pair c on laptop");
+    rpc_c
+        .call(
+            "mesh.pair",
+            json!({ "cert": laptop_cert, "direct_addrs": addrs_laptop }),
+        )
+        .await
+        .expect("pair laptop on c");
+    // Also pair dev_c on dev_b so dev_c is an enrolled peer in dev_b's PeerStore (to test MUST #3
+    // cross-peer ack spoofing from an enrolled peer!).
+    rpc_b
+        .call(
+            "mesh.pair",
+            json!({ "cert": cert_c, "direct_addrs": addrs_c }),
+        )
+        .await
+        .expect("pair c on b");
+
+    // Register project "epsilon" on laptop and dev_b, and cap `max_concurrent_remote_workers = 1`.
+    rpc_laptop
+        .call(
+            "project.create",
+            json!({
+                "slug": "epsilon",
+                "title": "Epsilon",
+                "repo_path": laptop.repo_dir.to_string_lossy(),
+            }),
+        )
+        .await
+        .expect("project.create laptop");
+    rpc_b
+        .call(
+            "project.create",
+            json!({
+                "slug": "epsilon",
+                "title": "Epsilon",
+                "repo_path": dev_b.repo_dir.to_string_lossy(),
+            }),
+        )
+        .await
+        .expect("project.create dev_b");
+    rpc_laptop
+        .call("policy.set", json!({ "max_concurrent_remote_workers": 1 }))
+        .await
+        .expect("set max_concurrent_remote_workers=1");
+
+    rpc_b
+        .call(
+            "swarm.create",
+            json!({
+                "swarm_id": "sw-must",
+                "title": "MUST Regressions",
+                "base_repo_path": dev_b.repo_dir.to_string_lossy(),
+                "project": "epsilon",
+            }),
+        )
+        .await
+        .expect("swarm.create dev_b");
+
+    // --- MUST #2(b) + MUST #3(a): Queue 2 pending approvals on laptop (cap = 1) ---
+    // First spawn `w-1` without waiting for ack yet, and inject a SPOOFED ack from `dev_c`!
+    let add1_val = rpc_b
+        .call(
+            "swarm.add",
+            json!({
+                "swarm_id": "sw-must",
+                "name": "w-1",
+                "workspace_mode": "worktree",
+                "node": "laptop",
+                "brief": "first worker",
+                "await_ack_ms": 0,
+            }),
+        )
+        .await
+        .expect("spawn w-1");
+    let disp_1 = add1_val["dispatch_id"].as_str().unwrap().to_owned();
+    let ack_1_pending = recv_and_handle_one_dispatch(&laptop).await;
+    let appr_1 = match ack_1_pending.status {
+        DispatchAckStatus::PendingApproval { approval_id, .. } => approval_id,
+        other => panic!("expected PendingApproval for w-1, got {other:?}"),
+    };
+
+    // MUST #3(a): Enrolled peer `dev_c` attempts to spoof a `Denied` DispatchAck for `disp_1`
+    // (which `dev_b` dispatched to `laptop`)! Must be rejected WITHOUT caching or evicting target!
+    let key_c = Ed25519KeyPair::load_from_file(&dev_c.home_dir.join("bus.key")).unwrap();
+    let spoofed_ack = sign_dispatch_ack(
+        DispatchAck {
+            dispatch_id: disp_1.clone(),
+            status: DispatchAckStatus::Denied {
+                reason: "spoofed by peer c".to_owned(),
+            },
+            responder_peer: peer_c.clone(),
+            handled_at_ms: clock.now_ms(),
+            signature_hex: String::new(),
+        },
+        &key_c,
+    )
+    .unwrap();
+    let spoof_wire = serde_json::to_vec(&DispatchWireFrame::Ack(spoofed_ack)).unwrap();
+    assert!(
+        dev_b
+            .state()
+            .handle_dispatch_frame(&peer_c, &spoof_wire)
+            .await
+            .is_err(),
+        "MUST #3(a): spoofed ack from unexpected peer MUST fail closed"
+    );
+    // Proxy member w-1 must NOT have been transitioned to Stopped by dev_c's spoofed ack!
+    let b_status_after_spoof = rpc_b
+        .call("swarm.status", json!({ "swarm_id": "sw-must" }))
+        .await
+        .unwrap();
+    assert_eq!(
+        b_status_after_spoof["roster"]["members"]["w-1"]["state"],
+        json!("waiting")
+    );
+
+    // Queue a 2nd pending approval `w-2` (with long dispatch TTL 250s, past dev_b's 100s cert TTL!).
+    let (add2_res, ack_2_pending) = tokio::join!(
+        rpc_b.call(
+            "swarm.add",
+            json!({
+                "swarm_id": "sw-must",
+                "name": "w-2",
+                "workspace_mode": "worktree",
+                "node": "laptop",
+                "brief": "second worker",
+                "dispatch_ttl_ms": 250_000,
+                "await_ack_ms": 5_000,
+            }),
+        ),
+        recv_and_handle_one_dispatch(&laptop),
+    );
+    let _ = add2_res.expect("spawn w-2");
+    let appr_2 = match ack_2_pending.status {
+        DispatchAckStatus::PendingApproval { approval_id, .. } => approval_id,
+        other => panic!("expected PendingApproval for w-2, got {other:?}"),
+    };
+
+    // Approve `appr_1` -> succeeds (`active_remote_workers == 1`), and `dev_b` reconciles `w-1` to `Working`
+    // (proving MUST #3(a) that `dev_c`'s spoofed ack did NOT evict `disp_1` from `outbound_dispatch_targets`!).
+    let approve_1 = rpc_laptop
+        .call(
+            "inbox.approve",
+            json!({ "approval_id": appr_1, "mode": "once" }),
+        )
+        .await
+        .expect("approve w-1");
+    assert_eq!(approve_1["ack"]["status"]["status"], json!("admitted"));
+    let real_ack_1 = dev_b
+        .state()
+        .wait_for_dispatch_ack(&peer_laptop, &disp_1, 5_000)
+        .await
+        .expect("wait real ack 1")
+        .expect("real ack 1 received");
+    assert!(matches!(
+        real_ack_1.status,
+        DispatchAckStatus::Admitted { .. }
+    ));
+    let b_status_working = rpc_b
+        .call("swarm.status", json!({ "swarm_id": "sw-must" }))
+        .await
+        .unwrap();
+    assert_eq!(
+        b_status_working["roster"]["members"]["w-1"]["state"],
+        json!("working")
+    );
+
+    // MUST #2(b): Approving `appr_2` while `active_remote_workers == 1 >= max_concurrent_remote_workers (1)`
+    // MUST fail closed!
+    assert!(
+        rpc_laptop
+            .call(
+                "inbox.approve",
+                json!({ "approval_id": appr_2, "mode": "once" })
+            )
+            .await
+            .is_err(),
+        "MUST #2(b): inbox.approve must enforce max_concurrent_remote_workers"
+    );
+
+    // --- MUST #3(b): Denied KillMember ack MUST NOT mark running proxy `w-1` as `Stopped`! ---
+    let (kill_pending_res, kill_pending_ack) = tokio::join!(
+        rpc_b.call(
+            "swarm.kill",
+            json!({
+                "swarm_id": "sw-must",
+                "member": "w-1",
+                "force": false,
+                "await_ack_ms": 5_000,
+            }),
+        ),
+        recv_and_handle_one_dispatch(&laptop),
+    );
+    let kill_val = kill_pending_res.expect("pending kill");
+    let kill_disp_id = kill_val["dispatch_id"].as_str().unwrap().to_owned();
+    let kill_appr_id = match kill_pending_ack.status {
+        DispatchAckStatus::PendingApproval { approval_id, .. } => approval_id,
+        other => panic!("expected PendingApproval for kill, got {other:?}"),
+    };
+    rpc_laptop
+        .call(
+            "inbox.deny",
+            json!({ "approval_id": kill_appr_id, "reason": "keep running" }),
+        )
+        .await
+        .expect("deny kill");
+    let kill_denied_ack = dev_b
+        .state()
+        .wait_for_dispatch_ack(&peer_laptop, &kill_disp_id, 5_000)
+        .await
+        .expect("wait kill denied ack")
+        .expect("kill denied ack");
+    assert!(matches!(
+        kill_denied_ack.status,
+        DispatchAckStatus::Denied { .. }
+    ));
+    let b_status_still_working = rpc_b
+        .call("swarm.status", json!({ "swarm_id": "sw-must" }))
+        .await
+        .unwrap();
+    assert_eq!(
+        b_status_still_working["roster"]["members"]["w-1"]["state"],
+        json!("working"),
+        "MUST #3(b): Denied KillMember ack must leave running proxy member Working"
+    );
+
+    // --- MUST #1(b): Peer C reusing Peer B's `disp_1` & Peer B resending `disp_1` with tampered payload ---
+    let key_b = Ed25519KeyPair::load_from_file(&dev_b.home_dir.join("bus.key")).unwrap();
+    let req_b_tampered = sign_dispatch_request(
+        RemoteDispatchRequest {
+            dispatch_id: disp_1.clone(),
+            requester_peer: peer_b.clone(),
+            target_peer: peer_laptop.clone(),
+            swarm_id: SwarmId::from("sw-must"),
+            project: ProjectSlug::from("epsilon"),
+            op: RemoteDispatchOp::SpawnMember {
+                swarm_id: SwarmId::from("sw-must"),
+                project: ProjectSlug::from("epsilon"),
+                member_name: "w-1".to_owned(),
+                brief: "DIFFERENT PAYLOAD".to_owned(),
+                model: None,
+                workspace_mode: WorkspaceMode::Worktree,
+                git_bundle_b64: None,
+                git_ref: None,
+            },
+            issued_at_ms: clock.now_ms(),
+            expires_at_ms: clock.now_ms() + 60_000,
+            payload_sha256_hex: String::new(),
+            signature_hex: String::new(),
+        },
+        &key_b,
+    )
+    .unwrap();
+    let ack_b_tampered = laptop
+        .state()
+        .handle_dispatch_frame(
+            &peer_b,
+            &serde_json::to_vec(&DispatchWireFrame::Request(req_b_tampered)).unwrap(),
+        )
+        .await
+        .expect("handle tampered")
+        .expect("ack");
+    assert!(
+        matches!(ack_b_tampered.status, DispatchAckStatus::Denied { .. }),
+        "MUST #1(b): same dispatch_id with different payload must be Denied"
+    );
+
+    let req_c_same_id = sign_dispatch_request(
+        RemoteDispatchRequest {
+            dispatch_id: disp_1.clone(),
+            requester_peer: peer_c.clone(),
+            target_peer: peer_laptop.clone(),
+            swarm_id: SwarmId::from("sw-must"),
+            project: ProjectSlug::from("epsilon"),
+            op: RemoteDispatchOp::SpawnMember {
+                swarm_id: SwarmId::from("sw-must"),
+                project: ProjectSlug::from("epsilon"),
+                member_name: "w-c".to_owned(),
+                brief: "peer c collision".to_owned(),
+                model: None,
+                workspace_mode: WorkspaceMode::Worktree,
+                git_bundle_b64: None,
+                git_ref: None,
+            },
+            issued_at_ms: clock.now_ms(),
+            expires_at_ms: clock.now_ms() + 60_000,
+            payload_sha256_hex: String::new(),
+            signature_hex: String::new(),
+        },
+        &key_c,
+    )
+    .unwrap();
+    let ack_c_same_id = laptop
+        .state()
+        .handle_dispatch_frame(
+            &peer_c,
+            &serde_json::to_vec(&DispatchWireFrame::Request(req_c_same_id)).unwrap(),
+        )
+        .await
+        .expect("handle peer c")
+        .expect("ack");
+    assert!(
+        !matches!(ack_c_same_id.status, DispatchAckStatus::Admitted { .. }),
+        "MUST #1(b): Peer C must NOT leak Peer B's cached Admitted ack"
+    );
+
+    // --- MUST #4: Restart `laptop` and verify `count_active_remote_workers() == 1` persists! ---
+    laptop.restart(Arc::clone(&clock)).await;
+    let rpc_laptop = laptop.client().await;
+    assert_eq!(
+        laptop.state().count_active_remote_workers().await,
+        1,
+        "MUST #4: count_active_remote_workers must survive daemon restart"
+    );
+    // Set dev-c to auto and confirm a new SpawnMember from dev-c is STILL Denied by cap=1 after restart!
+    rpc_laptop
+        .call(
+            "policy.set",
+            json!({ "peer": { "peer_id": peer_c, "mode": "auto" } }),
+        )
+        .await
+        .expect("set peer c auto");
+    let req_c_cap = sign_dispatch_request(
+        RemoteDispatchRequest {
+            dispatch_id: "disp-c-after-restart".to_owned(),
+            requester_peer: peer_c.clone(),
+            target_peer: peer_laptop.clone(),
+            swarm_id: SwarmId::from("sw-must"),
+            project: ProjectSlug::from("epsilon"),
+            op: RemoteDispatchOp::SpawnMember {
+                swarm_id: SwarmId::from("sw-must"),
+                project: ProjectSlug::from("epsilon"),
+                member_name: "w-c-cap".to_owned(),
+                brief: "should hit cap".to_owned(),
+                model: None,
+                workspace_mode: WorkspaceMode::Worktree,
+                git_bundle_b64: None,
+                git_ref: None,
+            },
+            issued_at_ms: clock.now_ms(),
+            expires_at_ms: clock.now_ms() + 60_000,
+            payload_sha256_hex: String::new(),
+            signature_hex: String::new(),
+        },
+        &key_c,
+    )
+    .unwrap();
+    let ack_c_cap = laptop
+        .state()
+        .handle_dispatch_frame(
+            &peer_c,
+            &serde_json::to_vec(&DispatchWireFrame::Request(req_c_cap)).unwrap(),
+        )
+        .await
+        .expect("handle cap after restart")
+        .expect("ack");
+    assert!(
+        matches!(ack_c_cap.status, DispatchAckStatus::Denied { ref reason } if reason.contains("max_concurrent_remote_workers")),
+        "MUST #4: max_concurrent_remote_workers must remain enforced after restart, got {:?}",
+        ack_c_cap.status
+    );
+
+    // --- MUST #2(a) + MUST #1(a): Expire `dev_b`'s cert while `appr_2` is still within dispatch TTL ---
+    // Raise worker cap so ONLY cert expiry blocks `appr_2`!
+    rpc_laptop
+        .call("policy.set", json!({ "max_concurrent_remote_workers": 4 }))
+        .await
+        .expect("raise cap");
+    clock.advance(120_000); // now past dev_b's 100s cert TTL, still inside appr_2's 250s dispatch TTL!
+
+    // MUST #2(a): `inbox.approve` MUST reject `appr_2` because `dev_b`'s cert expired while waiting!
+    assert!(
+        rpc_laptop
+            .call(
+                "inbox.approve",
+                json!({ "approval_id": appr_2, "mode": "once" })
+            )
+            .await
+            .is_err(),
+        "MUST #2(a): inbox.approve must fail closed when requester cert expired while waiting"
+    );
+
+    // MUST #1(a): Expired/revoked `dev_b` replaying `disp_1` MUST get Denied (cannot query cached
+    // Admitted ack!) AND sending a fresh `dispatch_id` MUST NOT append to `dispatch_dedup.jsonl`!
+    let dedup_path = laptop.home_dir.join("mesh/dispatch_dedup.jsonl");
+    let dedup_lines_before = std::fs::read_to_string(&dedup_path)
+        .unwrap()
+        .lines()
+        .count();
+
+    let inbox_all = rpc_laptop
+        .call("inbox.list", json!({ "pending_only": false }))
+        .await
+        .unwrap();
+    let orig_req_1: RemoteDispatchRequest = inbox_all["approvals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["dispatch_id"] == json!(disp_1))
+        .map(|a| serde_json::from_value(a["request"].clone()).unwrap())
+        .expect("orig req 1");
+    let expired_replay_ack = laptop
+        .state()
+        .handle_dispatch_frame(
+            &peer_b,
+            &serde_json::to_vec(&DispatchWireFrame::Request(orig_req_1)).unwrap(),
+        )
+        .await
+        .expect("handle expired replay")
+        .expect("ack");
+    assert!(
+        matches!(expired_replay_ack.status, DispatchAckStatus::Denied { .. }),
+        "MUST #1(a): expired peer must NOT receive cached Admitted ack, got {:?}",
+        expired_replay_ack.status
+    );
+
+    // Also revoke `dev_c` and send a brand-new dispatch_id -> MUST return Denied WITHOUT appending
+    // to `dispatch_dedup.jsonl`!
+    rpc_laptop
+        .call("mesh.revoke", json!({ "peer_id": peer_c }))
+        .await
+        .expect("revoke peer_c");
+    let req_c_revoked = sign_dispatch_request(
+        RemoteDispatchRequest {
+            dispatch_id: "disp-revoked-poison".to_owned(),
+            requester_peer: peer_c.clone(),
+            target_peer: peer_laptop.clone(),
+            swarm_id: SwarmId::from("sw-must"),
+            project: ProjectSlug::from("epsilon"),
+            op: RemoteDispatchOp::SpawnMember {
+                swarm_id: SwarmId::from("sw-must"),
+                project: ProjectSlug::from("epsilon"),
+                member_name: "w-revoked".to_owned(),
+                brief: "revoked".to_owned(),
+                model: None,
+                workspace_mode: WorkspaceMode::Worktree,
+                git_bundle_b64: None,
+                git_ref: None,
+            },
+            issued_at_ms: clock.now_ms(),
+            expires_at_ms: clock.now_ms() + 60_000,
+            payload_sha256_hex: String::new(),
+            signature_hex: String::new(),
+        },
+        &key_c,
+    )
+    .unwrap();
+    let revoked_ack = laptop
+        .state()
+        .handle_dispatch_frame(
+            &peer_c,
+            &serde_json::to_vec(&DispatchWireFrame::Request(req_c_revoked)).unwrap(),
+        )
+        .await
+        .expect("handle revoked")
+        .expect("ack");
+    assert!(matches!(
+        revoked_ack.status,
+        DispatchAckStatus::Denied { .. }
+    ));
+    let dedup_lines_after = std::fs::read_to_string(&dedup_path)
+        .unwrap()
+        .lines()
+        .count();
+    assert_eq!(
+        dedup_lines_after, dedup_lines_before,
+        "MUST #1(a): revoked/expired peers must NOT write to dispatch_dedup.jsonl"
+    );
+
+    dev_c.shutdown().await;
+    dev_b.shutdown().await;
     laptop.shutdown().await;
 }

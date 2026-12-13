@@ -58,6 +58,25 @@ const MAX_OUTBOUND_DISPATCH_TARGETS: usize = 1024;
 /// Default wait timeout for synchronous remote `swarm.kill` acknowledgement (ms).
 pub const DEFAULT_REMOTE_KILL_ACK_TIMEOUT_MS: u64 = 2_000;
 
+/// Kind of outbound remote dispatch operation tracked for proxy-state reconciliation (`PR-08`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OutboundDispatchKind {
+    Spawn,
+    Kill,
+    #[allow(dead_code)]
+    Cancel,
+}
+
+/// Bound outbound dispatch target ensuring only the expected `target_peer` can settle a given
+/// `dispatch_id` and that proxy state transitions apply strictly to matching operation kinds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OutboundDispatchTarget {
+    pub(crate) target_peer: PeerId,
+    pub(crate) swarm_id: SwarmId,
+    pub(crate) member_name: String,
+    pub(crate) kind: OutboundDispatchKind,
+}
+
 // -----------------------------------------------------------------------------
 // Typed Fail-Closed Local RPC Parameter Structs (`#[serde(deny_unknown_fields)]`)
 // -----------------------------------------------------------------------------
@@ -471,26 +490,134 @@ impl DaemonState {
                 ));
             }
 
-            // Re-verify requester is still active and non-revoked before executing deferred work.
+            // MUST #2: Re-verify full MeshNodeAuthorizer cert validity (including expiry and
+            // delegated revocations), full policy TTL/clock window, project scope, isolated
+            // workspace guard, and `max_concurrent_remote_workers` BEFORE deciding or executing!
             let peer_store = self
                 .load_persisted_peer_store()
                 .await
-                .map_err(map_core_err)?;
-            let peer_active = peer_store
-                .as_ref()
-                .and_then(|ps| {
-                    let rec = ps.peers().get(&existing.requester_peer)?;
-                    Some(!rec.revoked && !ps.is_peer_revoked(&existing.requester_peer))
-                })
-                .unwrap_or(false);
-            if !peer_active {
+                .map_err(map_core_err)?
+                .ok_or_else(|| {
+                    RpcError::new(
+                        error_codes::INVALID_STATE,
+                        "mesh PeerStore not initialized; cannot approve remote dispatch",
+                    )
+                })?;
+            let ca_hex = self
+                .load_mesh_ca_public_key_hex()
+                .await
+                .map_err(map_core_err)?
+                .ok_or_else(|| {
+                    RpcError::new(
+                        error_codes::INVALID_STATE,
+                        "mesh CA public key missing; cannot verify requester certificate",
+                    )
+                })?;
+            let peer_rec = peer_store
+                .peers()
+                .get(&existing.requester_peer)
+                .ok_or_else(|| {
+                    RpcError::new(
+                        error_codes::INVALID_STATE,
+                        format!(
+                            "requester peer '{}' is no longer enrolled in PeerStore",
+                            existing.requester_peer
+                        ),
+                    )
+                })?;
+            if peer_rec.revoked || peer_store.is_peer_revoked(&existing.requester_peer) {
                 return Err(RpcError::new(
                     error_codes::INVALID_STATE,
                     format!(
-                        "requester peer '{}' is no longer active or has been revoked",
+                        "requester peer '{}' has been revoked",
                         existing.requester_peer
                     ),
                 ));
+            }
+            let mut authz = MeshNodeAuthorizer::new(ca_hex);
+            peer_store.sync_revocations_to(&mut authz);
+            let authorized = authz
+                .authorize(
+                    &peer_rec.cert,
+                    &existing.requester_peer,
+                    now_ms,
+                    &Ed25519Verifier,
+                )
+                .map_err(|err| {
+                    RpcError::new(
+                        error_codes::INVALID_STATE,
+                        format!(
+                            "requester peer '{}' certificate failed re-authorization at approval time: {err}",
+                            existing.requester_peer
+                        ),
+                    )
+                })?;
+
+            let policy_cfg = self
+                .load_inbound_policy_config()
+                .await
+                .map_err(map_core_err)?;
+            let req = &existing.request;
+            if req.expires_at_ms <= req.issued_at_ms
+                || now_ms < req.issued_at_ms
+                || req.expires_at_ms.saturating_sub(req.issued_at_ms)
+                    > policy_cfg.max_dispatch_ttl_ms
+            {
+                return Err(RpcError::new(
+                    error_codes::INVALID_STATE,
+                    format!(
+                        "approval '{}' dispatch window [{}, {}) violates local policy max_dispatch_ttl_ms={} at now_ms={now_ms}",
+                        params.approval_id,
+                        req.issued_at_ms,
+                        req.expires_at_ms,
+                        policy_cfg.max_dispatch_ttl_ms
+                    ),
+                ));
+            }
+            if authorized.trust_tier == NodeTrustTier::EphemeralVm
+                && !authorized
+                    .allowed_projects
+                    .iter()
+                    .any(|p| p == &req.project)
+            {
+                return Err(RpcError::new(
+                    error_codes::INVALID_STATE,
+                    format!(
+                        "ephemeral_vm peer '{}' is not authorized for project '{}'",
+                        existing.requester_peer, req.project
+                    ),
+                ));
+            }
+            let registered_projects = self
+                .registered_project_slugs()
+                .await
+                .map_err(map_core_err)?;
+            if !registered_projects.contains(&req.project) {
+                return Err(RpcError::new(
+                    error_codes::INVALID_STATE,
+                    format!("project '{}' is not registered locally", req.project),
+                ));
+            }
+            if let RemoteDispatchOp::SpawnMember { workspace_mode, .. } = &req.op {
+                if !matches!(
+                    workspace_mode,
+                    WorkspaceMode::Worktree | WorkspaceMode::Fork
+                ) {
+                    return Err(RpcError::new(
+                        error_codes::INVALID_STATE,
+                        "remote spawn_member forbids workspace_mode 'inherit' ([D68])",
+                    ));
+                }
+                let active_remote_workers = self.count_active_remote_workers().await;
+                if active_remote_workers >= policy_cfg.max_concurrent_remote_workers {
+                    return Err(RpcError::new(
+                        error_codes::INVALID_STATE,
+                        format!(
+                            "max_concurrent_remote_workers limit reached ({active_remote_workers} >= {})",
+                            policy_cfg.max_concurrent_remote_workers
+                        ),
+                    ));
+                }
             }
 
             let decided = approvals
@@ -507,7 +634,14 @@ impl DaemonState {
                 .await
                 .map_err(map_core_err)?;
 
-            let ack = if let Some(cached) = dedup.get(&decided.dispatch_id) {
+            let ack = if let Some(cached) = dedup
+                .lookup_verified(
+                    &decided.requester_peer,
+                    &decided.dispatch_id,
+                    &decided.payload_sha256_hex,
+                )
+                .map_err(map_core_err)?
+            {
                 cached.clone()
             } else {
                 let status = self.execute_admitted_dispatch(&decided.request).await;
@@ -516,7 +650,12 @@ impl DaemonState {
                     .await
                     .map_err(map_core_err)?;
                 let recorded = dedup
-                    .record(self.fs().as_ref(), signed)
+                    .record(
+                        self.fs().as_ref(),
+                        decided.requester_peer.clone(),
+                        decided.payload_sha256_hex.clone(),
+                        signed,
+                    )
                     .await
                     .map_err(map_core_err)?;
                 self.tighten_private_jsonl_mode(&self.dispatch_dedup_jsonl_path())
@@ -565,7 +704,14 @@ impl DaemonState {
                 .await
                 .map_err(map_core_err)?;
 
-            let ack = if let Some(cached) = dedup.get(&decided.dispatch_id) {
+            let ack = if let Some(cached) = dedup
+                .lookup_verified(
+                    &decided.requester_peer,
+                    &decided.dispatch_id,
+                    &decided.payload_sha256_hex,
+                )
+                .map_err(map_core_err)?
+            {
                 cached.clone()
             } else {
                 let signed = self
@@ -577,7 +723,12 @@ impl DaemonState {
                     .await
                     .map_err(map_core_err)?;
                 let recorded = dedup
-                    .record(self.fs().as_ref(), signed)
+                    .record(
+                        self.fs().as_ref(),
+                        decided.requester_peer.clone(),
+                        decided.payload_sha256_hex.clone(),
+                        signed,
+                    )
                     .await
                     .map_err(map_core_err)?;
                 self.tighten_private_jsonl_mode(&self.dispatch_dedup_jsonl_path())
@@ -685,68 +836,100 @@ impl DaemonState {
                 "revoked responder peer '{from_peer}' in dispatch ack"
             )));
         }
-        if let Some(ca_hex) = self.load_mesh_ca_public_key_hex().await? {
-            let mut authz = MeshNodeAuthorizer::new(ca_hex);
-            peer_store.sync_revocations_to(&mut authz);
-            authz.authorize(&rec.cert, from_peer, now_ms, &Ed25519Verifier)?;
-        }
+        let ca_hex = self.load_mesh_ca_public_key_hex().await?.ok_or_else(|| {
+            CoreError::InvalidState(
+                "mesh CA public key missing; refusing to trust inbound dispatch ack".to_owned(),
+            )
+        })?;
+        let mut authz = MeshNodeAuthorizer::new(ca_hex);
+        peer_store.sync_revocations_to(&mut authz);
+        authz.authorize(&rec.cert, from_peer, now_ms, &Ed25519Verifier)?;
         verify_dispatch_ack(&ack, from_peer, from_peer.as_str(), &Ed25519Verifier)?;
 
-        {
-            let mut cache = self.received_dispatch_acks().lock().await;
-            if cache.len() >= MAX_CACHED_INBOUND_ACKS
-                && !cache.contains_key(&ack.dispatch_id)
-                && let Some(oldest_key) = cache.keys().next().cloned()
-            {
-                cache.remove(&oldest_key);
-            }
-            cache.insert(ack.dispatch_id.clone(), ack.clone());
-        }
-
-        // Reconcile local proxy member state when an async ack arrives (e.g. after owner runs
-        // `inbox.approve` or `inbox.deny` on the target node).
+        // MUST #3: Verify `from_peer == expected_target_peer` BEFORE inserting into
+        // `received_dispatch_acks` or evicting/mutating `outbound_dispatch_targets`!
         let target = {
             let mut map = self.outbound_dispatch_targets().lock().await;
+            if let Some(expected) = map.get(&ack.dispatch_id)
+                && expected.target_peer != *from_peer
+            {
+                return Err(CoreError::InvalidState(format!(
+                    "rejecting dispatch ack '{}' from unexpected peer '{from_peer}' (expected '{}')",
+                    ack.dispatch_id, expected.target_peer
+                )));
+            }
             if ack.status.is_final() {
                 map.remove(&ack.dispatch_id)
             } else {
                 map.get(&ack.dispatch_id).cloned()
             }
         };
-        if let Some((swarm_id, member_name)) = target
-            && let Ok(swarm_arc) = self.get_swarm(&swarm_id).await
+
+        {
+            let mut cache = self.received_dispatch_acks().lock().await;
+            let ack_key = (from_peer.clone(), ack.dispatch_id.clone());
+            if cache.len() >= MAX_CACHED_INBOUND_ACKS
+                && !cache.contains_key(&ack_key)
+                && let Some(oldest_key) = cache.keys().next().cloned()
+            {
+                cache.remove(&oldest_key);
+            }
+            cache.insert(ack_key, ack.clone());
+        }
+
+        // Reconcile local proxy member state strictly for matching `OutboundDispatchKind` so a
+        // denied/expired `KillMember` NEVER marks a running remote worker as `Stopped`.
+        if let Some(target) = target
+            && let Ok(swarm_arc) = self.get_swarm(&target.swarm_id).await
         {
             let mut swarm = swarm_arc.lock().await;
             let is_proxy = swarm
-                .member(&member_name)
+                .member(&target.member_name)
                 .is_some_and(|m| m.host_peer.as_ref() == Some(from_peer));
             if is_proxy {
-                match &ack.status {
-                    DispatchAckStatus::Admitted { session_id, .. } => {
+                match (target.kind, &ack.status) {
+                    (
+                        OutboundDispatchKind::Spawn,
+                        DispatchAckStatus::Admitted { session_id, .. },
+                    ) => {
                         let _ = swarm
                             .update_remote_proxy_member(
-                                &member_name,
+                                &target.member_name,
                                 session_id.clone(),
                                 MemberState::Working,
                             )
                             .await;
                     }
-                    DispatchAckStatus::PendingApproval { .. } => {
+                    (OutboundDispatchKind::Spawn, DispatchAckStatus::PendingApproval { .. }) => {
                         let _ = swarm
-                            .update_remote_proxy_member(&member_name, None, MemberState::Waiting)
+                            .update_remote_proxy_member(
+                                &target.member_name,
+                                None,
+                                MemberState::Waiting,
+                            )
                             .await;
                     }
-                    DispatchAckStatus::Denied { .. } | DispatchAckStatus::Expired { .. } => {
+                    (
+                        OutboundDispatchKind::Spawn,
+                        DispatchAckStatus::Denied { .. } | DispatchAckStatus::Expired { .. },
+                    ) => {
                         let _ = swarm
-                            .update_remote_proxy_member(&member_name, None, MemberState::Stopped)
+                            .update_remote_proxy_member(
+                                &target.member_name,
+                                None,
+                                MemberState::Stopped,
+                            )
                             .await;
                     }
-                    DispatchAckStatus::Killed { .. } => {
+                    (OutboundDispatchKind::Kill, DispatchAckStatus::Killed { .. }) => {
                         let _ = swarm
-                            .mark_remote_member_killed(epsilon_core::COORDINATOR_NAME, &member_name)
+                            .mark_remote_member_killed(
+                                epsilon_core::COORDINATOR_NAME,
+                                &target.member_name,
+                            )
                             .await;
                     }
-                    DispatchAckStatus::DirtyWorktreeBlocked { .. } => {}
+                    _ => {}
                 }
             }
         }
@@ -804,18 +987,25 @@ impl DaemonState {
             },
         };
 
-        // Unknown/un-enrolled peers fail closed immediately without persisting to dedup log
-        // (prevents unauthenticated disk-fill DoS).
-        if peer_record.is_none() {
+        // MUST #1: Unknown, revoked, or cert-expired/unauthorized peers (including missing CA key)
+        // MUST fail closed immediately BEFORE reading or writing `dispatch_dedup.jsonl` or
+        // `approvals.jsonl` so revoked/expired peers cannot query cached acks or poison state!
+        if peer_record.is_none() || requester_info.as_ref().is_none_or(|info| info.revoked) {
+            let reason = if peer_record.is_none() {
+                format!(
+                    "requester peer '{}' is unknown or un-enrolled (default_unknown=off)",
+                    req.requester_peer
+                )
+            } else {
+                format!(
+                    "requester peer '{}' is revoked or its node certificate is expired/unauthorized",
+                    req.requester_peer
+                )
+            };
             let ack = sign_dispatch_ack(
                 DispatchAck {
                     dispatch_id: req.dispatch_id.clone(),
-                    status: DispatchAckStatus::Denied {
-                        reason: format!(
-                            "requester peer '{}' is unknown or un-enrolled (default_unknown=off)",
-                            req.requester_peer
-                        ),
-                    },
+                    status: DispatchAckStatus::Denied { reason },
                     responder_peer: local_peer_id,
                     handled_at_ms: now_ms,
                     signature_hex: String::new(),
@@ -833,39 +1023,88 @@ impl DaemonState {
             let policy_cfg = self.load_inbound_policy_config().await?;
             let engine = InboundPolicyEngine::new(policy_cfg, local_tier)?;
 
-            // 3. Idempotent deduplication FIRST: replay cached final outcome without re-executing!
+            // 3. Idempotent deduplication FIRST, scoped strictly to
+            //    `(requester_peer, dispatch_id, payload_sha256_hex)`.
             let mut dedup = self.load_dispatch_dedup_log().await?;
-            if let Some(cached) = dedup.get(&req.dispatch_id) {
-                let cached = cached.clone();
-                drop(_guard);
-                self.send_dispatch_ack_best_effort(from_peer, &cached).await;
-                return Ok(cached);
+            match dedup.lookup_verified(
+                &req.requester_peer,
+                &req.dispatch_id,
+                &req.payload_sha256_hex,
+            ) {
+                Ok(Some(cached)) => {
+                    let cached = cached.clone();
+                    drop(_guard);
+                    self.send_dispatch_ack_best_effort(from_peer, &cached).await;
+                    return Ok(cached);
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    let denied = sign_dispatch_ack(
+                        DispatchAck {
+                            dispatch_id: req.dispatch_id.clone(),
+                            status: DispatchAckStatus::Denied {
+                                reason: err.to_string(),
+                            },
+                            responder_peer: local_peer_id,
+                            handled_at_ms: now_ms,
+                            signature_hex: String::new(),
+                        },
+                        &local_key,
+                    )?;
+                    drop(_guard);
+                    self.send_dispatch_ack_best_effort(from_peer, &denied).await;
+                    return Ok(denied);
+                }
             }
 
-            // 4. Duplicate pending approval check: return existing approval_id without duplicating
-            //    inbox entries!
+            // 4. Duplicate pending approval check scoped strictly to
+            //    `(requester_peer, dispatch_id, payload_sha256_hex)`.
             let mut approvals = self.load_approval_store().await?;
-            if let Some(existing) = approvals.get_by_dispatch_id(&req.dispatch_id)
-                && existing.status == ApprovalStatus::Pending
-                && now_ms < existing.expires_at_ms
-            {
-                let pending_ack = sign_dispatch_ack(
-                    DispatchAck {
-                        dispatch_id: req.dispatch_id.clone(),
-                        status: DispatchAckStatus::PendingApproval {
-                            approval_id: existing.approval_id.clone(),
-                            expires_at_ms: existing.expires_at_ms,
+            match approvals.lookup_by_dispatch_verified(
+                &req.requester_peer,
+                &req.dispatch_id,
+                &req.payload_sha256_hex,
+            ) {
+                Ok(Some(existing))
+                    if existing.status == ApprovalStatus::Pending
+                        && now_ms < existing.expires_at_ms =>
+                {
+                    let pending_ack = sign_dispatch_ack(
+                        DispatchAck {
+                            dispatch_id: req.dispatch_id.clone(),
+                            status: DispatchAckStatus::PendingApproval {
+                                approval_id: existing.approval_id.clone(),
+                                expires_at_ms: existing.expires_at_ms,
+                            },
+                            responder_peer: local_peer_id,
+                            handled_at_ms: now_ms,
+                            signature_hex: String::new(),
                         },
-                        responder_peer: local_peer_id,
-                        handled_at_ms: now_ms,
-                        signature_hex: String::new(),
-                    },
-                    &local_key,
-                )?;
-                drop(_guard);
-                self.send_dispatch_ack_best_effort(from_peer, &pending_ack)
-                    .await;
-                return Ok(pending_ack);
+                        &local_key,
+                    )?;
+                    drop(_guard);
+                    self.send_dispatch_ack_best_effort(from_peer, &pending_ack)
+                        .await;
+                    return Ok(pending_ack);
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    let denied = sign_dispatch_ack(
+                        DispatchAck {
+                            dispatch_id: req.dispatch_id.clone(),
+                            status: DispatchAckStatus::Denied {
+                                reason: err.to_string(),
+                            },
+                            responder_peer: local_peer_id,
+                            handled_at_ms: now_ms,
+                            signature_hex: String::new(),
+                        },
+                        &local_key,
+                    )?;
+                    drop(_guard);
+                    self.send_dispatch_ack_best_effort(from_peer, &denied).await;
+                    return Ok(denied);
+                }
             }
 
             // 5. Evaluate receiver-side fail-closed policy engine (`[D68]`).
@@ -899,7 +1138,14 @@ impl DaemonState {
                         },
                         &local_key,
                     )?;
-                    let recorded = dedup.record(self.fs().as_ref(), signed).await?;
+                    let recorded = dedup
+                        .record(
+                            self.fs().as_ref(),
+                            req.requester_peer.clone(),
+                            req.payload_sha256_hex.clone(),
+                            signed,
+                        )
+                        .await?;
                     self.tighten_private_jsonl_mode(&self.dispatch_dedup_jsonl_path())
                         .await?;
                     recorded
@@ -915,7 +1161,14 @@ impl DaemonState {
                         },
                         &local_key,
                     )?;
-                    let recorded = dedup.record(self.fs().as_ref(), signed).await?;
+                    let recorded = dedup
+                        .record(
+                            self.fs().as_ref(),
+                            req.requester_peer.clone(),
+                            req.payload_sha256_hex.clone(),
+                            signed,
+                        )
+                        .await?;
                     self.tighten_private_jsonl_mode(&self.dispatch_dedup_jsonl_path())
                         .await?;
                     recorded
@@ -960,7 +1213,14 @@ impl DaemonState {
                         },
                         &local_key,
                     )?;
-                    let recorded = dedup.record(self.fs().as_ref(), signed).await?;
+                    let recorded = dedup
+                        .record(
+                            self.fs().as_ref(),
+                            req.requester_peer.clone(),
+                            req.payload_sha256_hex.clone(),
+                            signed,
+                        )
+                        .await?;
                     self.tighten_private_jsonl_mode(&self.dispatch_dedup_jsonl_path())
                         .await?;
                     recorded
@@ -1079,6 +1339,13 @@ impl DaemonState {
                             .and_then(|v| v.as_array())
                             .and_then(|arr| arr.first())
                             .and_then(|m| serde_json::from_value(m.clone()).ok());
+                        if let Ok(swarm_arc) = self.get_swarm(swarm_id).await {
+                            let _ = swarm_arc
+                                .lock()
+                                .await
+                                .mark_member_remote_dispatched(member_name)
+                                .await;
+                        }
                         self.remote_dispatched_workers()
                             .lock()
                             .await
@@ -1581,8 +1848,12 @@ impl DaemonState {
         };
         self.record_outbound_dispatch_target(
             dispatch_id.clone(),
-            req_params.swarm_id.clone(),
-            req_params.member_name.clone(),
+            OutboundDispatchTarget {
+                target_peer: target_peer.clone(),
+                swarm_id: req_params.swarm_id.clone(),
+                member_name: req_params.member_name.clone(),
+                kind: OutboundDispatchKind::Spawn,
+            },
         )
         .await;
 
@@ -1600,11 +1871,11 @@ impl DaemonState {
 
         let ack = match req_params.await_ack_ms {
             Some(ms) => self
-                .wait_for_dispatch_ack(&dispatch_id, ms)
+                .wait_for_dispatch_ack(&target_peer, &dispatch_id, ms)
                 .await
                 .map_err(map_core_err)?,
             None => self
-                .wait_for_dispatch_ack(&dispatch_id, 0)
+                .wait_for_dispatch_ack(&target_peer, &dispatch_id, 0)
                 .await
                 .map_err(map_core_err)?,
         };
@@ -1699,8 +1970,12 @@ impl DaemonState {
 
         self.record_outbound_dispatch_target(
             dispatch_id.clone(),
-            req_params.swarm_id.clone(),
-            req_params.member_name.clone(),
+            OutboundDispatchTarget {
+                target_peer: req_params.target_peer.clone(),
+                swarm_id: req_params.swarm_id.clone(),
+                member_name: req_params.member_name.clone(),
+                kind: OutboundDispatchKind::Kill,
+            },
         )
         .await;
 
@@ -1724,7 +1999,7 @@ impl DaemonState {
             .await_ack_ms
             .unwrap_or(DEFAULT_REMOTE_KILL_ACK_TIMEOUT_MS);
         let ack = self
-            .wait_for_dispatch_ack(&dispatch_id, wait_ms)
+            .wait_for_dispatch_ack(&req_params.target_peer, &dispatch_id, wait_ms)
             .await
             .map_err(map_core_err)?;
 
@@ -1813,18 +2088,20 @@ impl DaemonState {
     }
 
     /// Event-driven wait (zero polling sleeps!) for a verified [`DispatchAck`] matching
-    /// `dispatch_id`, buffering any unrelated ALPN frames into [`InboundBusDemux`].
+    /// `(expected_peer, dispatch_id)`, buffering any unrelated ALPN frames into [`InboundBusDemux`].
     pub async fn wait_for_dispatch_ack(
         self: &Arc<Self>,
+        expected_peer: &PeerId,
         dispatch_id: &str,
         timeout_ms: u64,
     ) -> CoreResult<Option<DispatchAck>> {
+        let ack_key = (expected_peer.clone(), dispatch_id.to_owned());
         let _ = self.poll_inbound_dispatch_frames().await?;
         if let Some(ack) = self
             .received_dispatch_acks()
             .lock()
             .await
-            .get(dispatch_id)
+            .get(&ack_key)
             .cloned()
         {
             return Ok(Some(ack));
@@ -1848,7 +2125,7 @@ impl DaemonState {
                             .received_dispatch_acks()
                             .lock()
                             .await
-                            .get(dispatch_id)
+                            .get(&ack_key)
                             .cloned()
                         {
                             return Ok(Some(ack));
@@ -1906,7 +2183,8 @@ impl DaemonState {
         Ok(list.into_iter().map(|p| p.slug).collect())
     }
 
-    async fn count_active_remote_workers(&self) -> usize {
+    /// Count active non-killed local workers originally spawned via inbound remote dispatch.
+    pub async fn count_active_remote_workers(&self) -> usize {
         let tracked: Vec<(SwarmId, String)> = self
             .remote_dispatched_workers()
             .lock()
@@ -1944,8 +2222,7 @@ impl DaemonState {
     async fn record_outbound_dispatch_target(
         &self,
         dispatch_id: String,
-        swarm_id: SwarmId,
-        member_name: String,
+        target: OutboundDispatchTarget,
     ) {
         let mut map = self.outbound_dispatch_targets().lock().await;
         if map.len() >= MAX_OUTBOUND_DISPATCH_TARGETS
@@ -1954,7 +2231,7 @@ impl DaemonState {
         {
             map.remove(&oldest);
         }
-        map.insert(dispatch_id, (swarm_id, member_name));
+        map.insert(dispatch_id, target);
     }
 }
 

@@ -752,6 +752,7 @@ async fn sim_idempotent_dedup_across_duplicate_paths_and_restart() {
     let dedup_path = "/home/mesh/dispatch_dedup.jsonl";
 
     // 1. Duplicate dispatch_id while pending returns identical approval_id and never duplicates inbox row.
+    let peer_c = FakeEd25519Signer::from_label("peer-c");
     let mut approvals = ApprovalQueueStore::load(&fs, approvals_path).await.unwrap();
     let req = build_spawn_req(
         "disp-dup-1",
@@ -781,7 +782,7 @@ async fn sim_idempotent_dedup_across_duplicate_paths_and_restart() {
             "appr-second-ignored",
             "dev-server",
             NodeTrustTier::DevServer,
-            req,
+            req.clone(),
             1_600,
         )
         .await
@@ -790,7 +791,45 @@ async fn sim_idempotent_dedup_across_duplicate_paths_and_restart() {
     assert_eq!(a2.approval_id, "appr-first");
     assert_eq!(approvals.list(false, 2_000).len(), 1);
 
-    // 2. Final DispatchAck recorded in DispatchDedupLog survives simulated restart and rejects overwrite.
+    // MUST #1: Same requester reusing `disp-dup-1` with a DIFFERENT payload MUST fail closed!
+    let mut req_diff_payload = req.clone();
+    if let RemoteDispatchOp::SpawnMember { ref mut brief, .. } = req_diff_payload.op {
+        *brief = "tampered brief".to_owned();
+    }
+    let req_diff_payload = sign_dispatch_request(req_diff_payload, &dev).unwrap();
+    assert!(
+        approvals
+            .lookup_by_dispatch_verified(
+                &dev.peer_id(),
+                "disp-dup-1",
+                &req_diff_payload.payload_sha256_hex
+            )
+            .is_err()
+    );
+    assert!(
+        approvals
+            .enqueue_pending(
+                &fs,
+                "appr-tampered",
+                "dev-server",
+                NodeTrustTier::DevServer,
+                req_diff_payload.clone(),
+                1_700,
+            )
+            .await
+            .is_err()
+    );
+
+    // MUST #1: Peer C reusing Peer B's `disp-dup-1` NEVER sees Peer B's approval!
+    assert!(
+        approvals
+            .lookup_by_dispatch_verified(&peer_c.peer_id(), "disp-dup-1", &req.payload_sha256_hex)
+            .unwrap()
+            .is_none()
+    );
+
+    // 2. Final DispatchAck recorded in DispatchDedupLog survives simulated restart, rejects
+    //    cross-peer leakage/poisoning, and rejects payload_sha256_hex mismatch!
     let mut dedup = DispatchDedupLog::load(&fs, dedup_path).await.unwrap();
     let non_final = sign_dispatch_ack(
         DispatchAck {
@@ -806,7 +845,17 @@ async fn sim_idempotent_dedup_across_duplicate_paths_and_restart() {
         &laptop,
     )
     .unwrap();
-    assert!(dedup.record(&fs, non_final).await.is_err());
+    assert!(
+        dedup
+            .record(
+                &fs,
+                dev.peer_id(),
+                req.payload_sha256_hex.clone(),
+                non_final
+            )
+            .await
+            .is_err()
+    );
 
     let admitted_ack = sign_dispatch_ack(
         DispatchAck {
@@ -830,7 +879,15 @@ async fn sim_idempotent_dedup_across_duplicate_paths_and_restart() {
     )
     .unwrap();
 
-    let first_recorded = dedup.record(&fs, admitted_ack.clone()).await.unwrap();
+    let first_recorded = dedup
+        .record(
+            &fs,
+            dev.peer_id(),
+            req.payload_sha256_hex.clone(),
+            admitted_ack.clone(),
+        )
+        .await
+        .unwrap();
     assert_eq!(first_recorded, admitted_ack);
 
     // Duplicate delivery over rendezvous after simulated daemon restart returns exact first ack!
@@ -848,9 +905,50 @@ async fn sim_idempotent_dedup_across_duplicate_paths_and_restart() {
         &laptop,
     )
     .unwrap();
-    let preserved = reloaded_dedup.record(&fs, conflicting_ack).await.unwrap();
+    let preserved = reloaded_dedup
+        .record(
+            &fs,
+            dev.peer_id(),
+            req.payload_sha256_hex.clone(),
+            conflicting_ack.clone(),
+        )
+        .await
+        .unwrap();
     assert_eq!(preserved, admitted_ack);
-    assert_eq!(reloaded_dedup.get("disp-dup-1"), Some(&admitted_ack));
+    assert_eq!(
+        reloaded_dedup
+            .lookup_verified(&dev.peer_id(), "disp-dup-1", &req.payload_sha256_hex)
+            .unwrap(),
+        Some(&admitted_ack)
+    );
+    // Same requester with DIFFERENT payload digest fails closed without mutating cached ack!
+    assert!(
+        reloaded_dedup
+            .lookup_verified(
+                &dev.peer_id(),
+                "disp-dup-1",
+                &req_diff_payload.payload_sha256_hex
+            )
+            .is_err()
+    );
+    assert!(
+        reloaded_dedup
+            .record(
+                &fs,
+                dev.peer_id(),
+                req_diff_payload.payload_sha256_hex.clone(),
+                conflicting_ack,
+            )
+            .await
+            .is_err()
+    );
+    // Peer C looking up Peer B's `disp-dup-1` gets None (never leaks Peer B's ack!).
+    assert_eq!(
+        reloaded_dedup
+            .lookup_verified(&peer_c.peer_id(), "disp-dup-1", &req.payload_sha256_hex)
+            .unwrap(),
+        None
+    );
     assert_eq!(
         fs.read_to_string(dedup_path).await.unwrap().lines().count(),
         1
@@ -900,6 +998,33 @@ async fn sim_remote_pr09_dirty_worktree_guard_and_proxy_member_invariants() {
         .expect("spawn isolated worker");
     assert_eq!(spawned.len(), 1);
     assert!(spawned[0].host_peer.is_none());
+    receiver_swarm
+        .mark_member_remote_dispatched("remote-worker")
+        .await
+        .expect("mark remote dispatched");
+    assert!(
+        receiver_swarm
+            .remote_dispatched_members()
+            .contains("remote-worker")
+    );
+
+    // MUST #4: `remote_dispatched_members` survives SwarmManager::load restart!
+    let mut receiver_swarm = SwarmManager::load(
+        SwarmDeps {
+            clock: Arc::clone(&clock) as Arc<dyn Clock>,
+            rng: Arc::clone(&rng) as Arc<dyn epsilon_core::RngSource>,
+            fs: Arc::clone(&fs) as Arc<dyn WorkspaceFs>,
+            workspace: Arc::clone(&ws) as Arc<dyn epsilon_core::WorkspaceBackend>,
+        },
+        "/receiver/swarms/sw-pr09",
+    )
+    .await
+    .expect("reload receiver swarm");
+    assert!(
+        receiver_swarm
+            .remote_dispatched_members()
+            .contains("remote-worker")
+    );
 
     // Mark worktree dirty (uncommitted changes).
     ws.set_dirty(
@@ -923,12 +1048,13 @@ async fn sim_remote_pr09_dirty_worktree_guard_and_proxy_member_invariants() {
         MemberState::Killed
     );
 
-    // Kill with force=true succeeds cleanly!
+    // Kill with force=true succeeds cleanly and frees the remote-dispatched worker slot!
     let killed = receiver_swarm
         .kill_worker("coordinator", "remote-worker", true)
         .await
         .expect("force kill succeeds");
     assert_eq!(killed.state, MemberState::Killed);
+    assert!(receiver_swarm.remote_dispatched_members().is_empty());
 
     // 2. Requester-side remote proxy member invariants (host_peer = Some(laptop), zero local worktrees!).
     let req_ws = Arc::new(FakeWorkspaceBackend::new());

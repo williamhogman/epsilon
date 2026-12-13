@@ -542,7 +542,7 @@ enum ApprovalLogEntry {
 pub struct ApprovalQueueStore {
     path: String,
     records: BTreeMap<String, ApprovalRecord>,
-    by_dispatch_id: BTreeMap<String, String>,
+    by_dispatch_key: BTreeMap<(PeerId, String), String>,
     swarm_grants: BTreeMap<(PeerId, SwarmId, ProjectSlug), u64>,
 }
 
@@ -551,7 +551,7 @@ impl ApprovalQueueStore {
         Self {
             path: path.into(),
             records: BTreeMap::new(),
-            by_dispatch_id: BTreeMap::new(),
+            by_dispatch_key: BTreeMap::new(),
             swarm_grants: BTreeMap::new(),
         }
     }
@@ -578,12 +578,11 @@ impl ApprovalQueueStore {
             match entry {
                 ApprovalLogEntry::Enqueued(rec) => {
                     let rec = *rec;
-                    if !store.by_dispatch_id.contains_key(&rec.dispatch_id)
+                    let key = (rec.requester_peer.clone(), rec.dispatch_id.clone());
+                    if !store.by_dispatch_key.contains_key(&key)
                         && !store.records.contains_key(&rec.approval_id)
                     {
-                        store
-                            .by_dispatch_id
-                            .insert(rec.dispatch_id.clone(), rec.approval_id.clone());
+                        store.by_dispatch_key.insert(key, rec.approval_id.clone());
                         if rec.status == ApprovalStatus::ApprovedForSwarm {
                             store.swarm_grants.insert(
                                 (
@@ -632,16 +631,48 @@ impl ApprovalQueueStore {
         self.records.get(approval_id)
     }
 
-    pub fn get_by_dispatch_id(&self, dispatch_id: &str) -> Option<&ApprovalRecord> {
-        self.by_dispatch_id
-            .get(dispatch_id)
+    pub fn get_by_dispatch_id(
+        &self,
+        requester_peer: &PeerId,
+        dispatch_id: &str,
+    ) -> Option<&ApprovalRecord> {
+        self.by_dispatch_key
+            .get(&(requester_peer.clone(), dispatch_id.to_owned()))
             .and_then(|id| self.records.get(id))
     }
 
-    /// Enqueue a pending approval item idempotently by `request.dispatch_id`.
+    /// Look up an existing approval entry scoped strictly to `(requester_peer, dispatch_id)` and
+    /// verify constant-time `payload_sha256_hex` equality (`PR-08`).
     ///
-    /// Duplicate `dispatch_id` deliveries return the existing [`ApprovalRecord`] without
-    /// creating a second inbox entry.
+    /// Fails closed on payload digest mismatch so a requester cannot reuse a `dispatch_id` with a
+    /// different payload.
+    pub fn lookup_by_dispatch_verified(
+        &self,
+        requester_peer: &PeerId,
+        dispatch_id: &str,
+        payload_sha256_hex: &str,
+    ) -> CoreResult<Option<&ApprovalRecord>> {
+        let Some(existing) = self.get_by_dispatch_id(requester_peer, dispatch_id) else {
+            return Ok(None);
+        };
+        if !constant_time_eq(
+            existing.payload_sha256_hex.as_bytes(),
+            payload_sha256_hex.as_bytes(),
+        ) {
+            return Err(CoreError::InvalidState(format!(
+                "dispatch '{dispatch_id}' from '{requester_peer}' payload_sha256_hex does not match existing approval '{}'",
+                existing.approval_id
+            )));
+        }
+        Ok(Some(existing))
+    }
+
+    /// Enqueue a pending approval item idempotently by `(request.requester_peer, request.dispatch_id)`
+    /// bound to `request.payload_sha256_hex`.
+    ///
+    /// Duplicate deliveries with identical `(requester_peer, dispatch_id, payload_sha256_hex)`
+    /// return the existing [`ApprovalRecord`] without creating a second inbox entry; mismatched
+    /// payload digests fail closed without mutating state.
     pub async fn enqueue_pending(
         &mut self,
         fs: &dyn WorkspaceFs,
@@ -655,9 +686,11 @@ impl ApprovalQueueStore {
         validate_dispatch_id("approval_id", &approval_id)?;
         validate_dispatch_id("dispatch_id", &request.dispatch_id)?;
 
-        if let Some(existing_id) = self.by_dispatch_id.get(&request.dispatch_id)
-            && let Some(existing) = self.records.get(existing_id)
-        {
+        if let Some(existing) = self.lookup_by_dispatch_verified(
+            &request.requester_peer,
+            &request.dispatch_id,
+            &request.payload_sha256_hex,
+        )? {
             return Ok(existing.clone());
         }
         if self.records.contains_key(&approval_id) {
@@ -689,8 +722,10 @@ impl ApprovalQueueStore {
             .map_err(|err| CoreError::InvalidEntry(err.to_string()))?;
         fs.append_line(&self.path, &line).await?;
 
-        self.by_dispatch_id
-            .insert(record.dispatch_id.clone(), record.approval_id.clone());
+        self.by_dispatch_key.insert(
+            (record.requester_peer.clone(), record.dispatch_id.clone()),
+            record.approval_id.clone(),
+        );
         self.records
             .insert(record.approval_id.clone(), record.clone());
         Ok(record)
@@ -824,19 +859,31 @@ impl ApprovalQueueStore {
 // Durable Append-Only DispatchDedupLog (`<home>/mesh/dispatch_dedup.jsonl`)
 // -----------------------------------------------------------------------------
 
+/// Scoped final dispatch deduplication entry binding `(requester_peer, dispatch_id, payload_sha256_hex)`
+/// to the first final [`DispatchAck`] (`[D68]`, `PR-08`, ADR 0019).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DispatchDedupEntry {
+    pub requester_peer: PeerId,
+    pub payload_sha256_hex: String,
+    pub ack: DispatchAck,
+}
+
 /// Pure deterministic idempotent deduplication log for final [`DispatchAck`] outcomes backed by
-/// append-only `<home>/mesh/dispatch_dedup.jsonl` (`[D68]`, ADR 0019).
+/// append-only `<home>/mesh/dispatch_dedup.jsonl` (`[D68]`, `PR-08`, ADR 0019).
+///
+/// Keyed strictly by `(requester_peer, dispatch_id)` and verified against `payload_sha256_hex`
+/// in constant time so no peer can read, collide with, or poison another peer's dispatch state.
 #[derive(Debug, Clone)]
 pub struct DispatchDedupLog {
     path: String,
-    acks: BTreeMap<String, DispatchAck>,
+    entries: BTreeMap<(PeerId, String), DispatchDedupEntry>,
 }
 
 impl DispatchDedupLog {
     pub fn new(path: impl Into<String>) -> Self {
         Self {
             path: path.into(),
-            acks: BTreeMap::new(),
+            entries: BTreeMap::new(),
         }
     }
 
@@ -853,14 +900,15 @@ impl DispatchDedupLog {
             if trimmed.is_empty() {
                 continue;
             }
-            let ack: DispatchAck = serde_json::from_str(trimmed).map_err(|err| {
+            let entry: DispatchDedupEntry = serde_json::from_str(trimmed).map_err(|err| {
                 CoreError::InvalidEntry(format!(
                     "corrupt dispatch dedup entry at line {} of '{path}': {err}",
                     line_idx + 1
                 ))
             })?;
-            if ack.status.is_final() {
-                log.acks.entry(ack.dispatch_id.clone()).or_insert(ack);
+            if entry.ack.status.is_final() {
+                let key = (entry.requester_peer.clone(), entry.ack.dispatch_id.clone());
+                log.entries.entry(key).or_insert(entry);
             }
         }
         Ok(log)
@@ -870,39 +918,84 @@ impl DispatchDedupLog {
         &self.path
     }
 
-    pub fn get(&self, dispatch_id: &str) -> Option<&DispatchAck> {
-        self.acks.get(dispatch_id)
+    pub fn get(&self, requester_peer: &PeerId, dispatch_id: &str) -> Option<&DispatchDedupEntry> {
+        self.entries
+            .get(&(requester_peer.clone(), dispatch_id.to_owned()))
+    }
+
+    /// Look up a cached final [`DispatchAck`] scoped strictly to `(requester_peer, dispatch_id)`
+    /// and verify constant-time `payload_sha256_hex` equality (`PR-08`).
+    ///
+    /// Fails closed on payload digest mismatch without leaking or mutating the cached entry.
+    pub fn lookup_verified(
+        &self,
+        requester_peer: &PeerId,
+        dispatch_id: &str,
+        payload_sha256_hex: &str,
+    ) -> CoreResult<Option<&DispatchAck>> {
+        let Some(entry) = self.get(requester_peer, dispatch_id) else {
+            return Ok(None);
+        };
+        if !constant_time_eq(
+            entry.payload_sha256_hex.as_bytes(),
+            payload_sha256_hex.as_bytes(),
+        ) {
+            return Err(CoreError::InvalidState(format!(
+                "dispatch '{dispatch_id}' from '{requester_peer}' payload_sha256_hex mismatch against cached dedup entry"
+            )));
+        }
+        Ok(Some(&entry.ack))
     }
 
     pub fn len(&self) -> usize {
-        self.acks.len()
+        self.entries.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.acks.is_empty()
+        self.entries.is_empty()
     }
 
-    /// Record a final [`DispatchAck`] idempotently. Preserves the first final outcome per
-    /// `dispatch_id` and rejects non-final `PendingApproval` acknowledgements.
+    /// Record a final [`DispatchAck`] idempotently bound to `(requester_peer, dispatch_id, payload_sha256_hex)`.
+    ///
+    /// Preserves the first final outcome per `(requester_peer, dispatch_id)`, fails closed if an
+    /// existing entry has a different `payload_sha256_hex`, and rejects non-final
+    /// `PendingApproval` acknowledgements.
     pub async fn record(
         &mut self,
         fs: &dyn WorkspaceFs,
+        requester_peer: PeerId,
+        payload_sha256_hex: impl Into<String>,
         ack: DispatchAck,
     ) -> CoreResult<DispatchAck> {
+        let payload_sha256_hex = payload_sha256_hex.into();
         validate_dispatch_id("dispatch_id", &ack.dispatch_id)?;
+        PeerId::parse(requester_peer.as_str()).map_err(CoreError::InvalidEntry)?;
+        if payload_sha256_hex.is_empty() {
+            return Err(CoreError::InvalidEntry(
+                "dispatch dedup payload_sha256_hex must not be empty".to_owned(),
+            ));
+        }
         if !ack.status.is_final() {
             return Err(CoreError::InvalidState(format!(
                 "cannot record non-final PendingApproval ack for '{}' in DispatchDedupLog",
                 ack.dispatch_id
             )));
         }
-        if let Some(existing) = self.acks.get(&ack.dispatch_id) {
+        if let Some(existing) =
+            self.lookup_verified(&requester_peer, &ack.dispatch_id, &payload_sha256_hex)?
+        {
             return Ok(existing.clone());
         }
-        let line =
-            serde_json::to_string(&ack).map_err(|err| CoreError::InvalidEntry(err.to_string()))?;
+        let entry = DispatchDedupEntry {
+            requester_peer: requester_peer.clone(),
+            payload_sha256_hex,
+            ack: ack.clone(),
+        };
+        let line = serde_json::to_string(&entry)
+            .map_err(|err| CoreError::InvalidEntry(err.to_string()))?;
         fs.append_line(&self.path, &line).await?;
-        self.acks.insert(ack.dispatch_id.clone(), ack.clone());
+        self.entries
+            .insert((requester_peer, ack.dispatch_id.clone()), entry);
         Ok(ack)
     }
 }

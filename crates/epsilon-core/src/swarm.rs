@@ -120,6 +120,8 @@ struct PersistedSwarmRoster {
     shared_cached_content: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     workspace_backends: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    remote_dispatched_members: BTreeSet<String>,
 }
 
 pub struct SwarmManager {
@@ -133,6 +135,7 @@ pub struct SwarmManager {
     delivered_op_ids: BTreeMap<String, BTreeSet<String>>,
     peer_certs: BTreeMap<PeerId, SignedJoinCert>,
     workspace_handles: BTreeMap<String, WorkspaceHandle>,
+    remote_dispatched_members: BTreeSet<String>,
     has_open_work: bool,
     all_waiting_since_ms: Option<u64>,
     stall_fired: bool,
@@ -235,6 +238,7 @@ impl SwarmManager {
             delivered_op_ids: BTreeMap::new(),
             peer_certs: BTreeMap::new(),
             workspace_handles: BTreeMap::new(),
+            remote_dispatched_members: BTreeSet::new(),
             has_open_work: true,
             all_waiting_since_ms: None,
             stall_fired: false,
@@ -355,6 +359,17 @@ impl SwarmManager {
                 BTreeMap::new()
             };
 
+        let remote_dispatched_members: BTreeSet<String> = persisted
+            .remote_dispatched_members
+            .into_iter()
+            .filter(|name| {
+                roster
+                    .members
+                    .get(name)
+                    .is_some_and(|m| m.state != MemberState::Killed && m.host_peer.is_none())
+            })
+            .collect();
+
         let mut manager = Self {
             deps,
             swarm_dir,
@@ -366,6 +381,7 @@ impl SwarmManager {
             delivered_op_ids,
             peer_certs: BTreeMap::new(),
             workspace_handles,
+            remote_dispatched_members,
             has_open_work: true,
             all_waiting_since_ms: None,
             stall_fired: false,
@@ -410,6 +426,31 @@ impl SwarmManager {
 
     pub fn workspace_handle(&self, name: &str) -> Option<&WorkspaceHandle> {
         self.workspace_handles.get(name)
+    }
+
+    /// Return all active local members that were spawned via inbound remote dispatch (`[D68]`).
+    pub fn remote_dispatched_members(&self) -> &BTreeSet<String> {
+        &self.remote_dispatched_members
+    }
+
+    /// Durably mark an active local worker as remote-dispatched so `max_concurrent_remote_workers`
+    /// remains accurately enforced across daemon restarts (`[D68]`, ADR 0019).
+    pub async fn mark_member_remote_dispatched(&mut self, name: &str) -> CoreResult<()> {
+        let member = self
+            .roster
+            .members
+            .get(name)
+            .ok_or_else(|| CoreError::NotFound(format!("swarm member '{name}'")))?;
+        if member.host_peer.is_some() {
+            return Err(CoreError::InvalidState(format!(
+                "swarm member '{name}' is a remote proxy, not a locally hosted remote-dispatched worker"
+            )));
+        }
+        if member.state != MemberState::Killed {
+            self.remote_dispatched_members.insert(name.to_owned());
+            self.persist_roster().await?;
+        }
+        Ok(())
     }
 
     pub fn set_open_work(&mut self, has_open_work: bool) {
@@ -1054,6 +1095,7 @@ impl SwarmManager {
             self.deps.workspace.remove(&handle, force).await?;
             self.workspace_handles.remove(target);
         }
+        self.remote_dispatched_members.remove(target);
 
         let killed_member = {
             let member = self
@@ -1184,6 +1226,7 @@ impl SwarmManager {
                 self.deps.workspace.remove(&handle, force).await?;
                 self.workspace_handles.remove(&target_name);
             }
+            self.remote_dispatched_members.remove(&target_name);
             let killed_member = {
                 let member =
                     self.roster.members.get_mut(&target_name).ok_or_else(|| {
@@ -1914,6 +1957,7 @@ impl SwarmManager {
             roster: self.roster.clone(),
             shared_cached_content: self.shared_cached_content.clone(),
             workspace_backends,
+            remote_dispatched_members: self.remote_dispatched_members.clone(),
         };
         let json = serde_json::to_string_pretty(&persisted)
             .map_err(|err| CoreError::InvalidEntry(err.to_string()))?;
