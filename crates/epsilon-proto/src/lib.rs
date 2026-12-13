@@ -4,6 +4,7 @@
 //! `HashMap` to guarantee deterministic serialization (`PR-01`).
 
 pub mod bus;
+pub mod compute;
 pub mod event;
 pub mod mcp;
 pub mod model;
@@ -20,6 +21,7 @@ pub use bus::{
     FileTransferHeader, JoinCertClaims, MAX_PEER_ID_LEN, PeerId, PeerRole, RendezvousEnvelope,
     SignedJoinCert, SyncEnvelope, SyncOpKind, TransportLayer,
 };
+pub use compute::{BootstrapCommandPlan, ComputeBudget, VmHandle, VmSpec, VmState};
 pub use event::{DaemonEvent, StreamChannel};
 pub use mcp::{McpCallResult, McpServerHealth, McpServerInfo, McpToolInfo, McpTransportKind};
 pub use model::{ModelConfig, PromptMode, ThinkingLevel, TokenUsage};
