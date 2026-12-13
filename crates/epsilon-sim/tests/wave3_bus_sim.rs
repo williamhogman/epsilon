@@ -889,6 +889,9 @@ async fn chunked_file_transfer_round_trip_and_fail_closed_defenses() {
         "sub/-dash",
         "",
         "bad\0nul",
+        "C:/Windows/evil",
+        "C:evil.txt",
+        "foo:bar",
     ] {
         let bad_hdr = FileTransferHeader {
             transfer_id: "xfer-bad-path".to_owned(),
@@ -1105,4 +1108,553 @@ async fn zero_knowledge_rendezvous_envelope_hides_plaintext_and_fails_closed_on_
     let mut bad_sender = received.clone();
     bad_sender.sender_peer = recipient_id;
     assert!(open_rendezvous_envelope(&bad_sender, &swarm_id, &swarm_key, &cipher).is_err());
+}
+
+fn sign_custom_envelope(
+    op_id: &str,
+    swarm_id: &SwarmId,
+    lamport_ts: u64,
+    clock: CausalClock,
+    created_at_ms: u64,
+    kind: SyncOpKind,
+    signer: &FakeEd25519Signer,
+) -> SyncEnvelope {
+    let mut env = SyncEnvelope {
+        op_id: op_id.to_owned(),
+        swarm_id: swarm_id.clone(),
+        author_peer: signer.peer_id(),
+        lamport_ts,
+        clock,
+        created_at_ms,
+        kind,
+        signature_hex: String::new(),
+    };
+    env.signature_hex = signer.sign(&env.canonical_bytes());
+    env
+}
+
+#[test]
+fn sync_rejects_same_peer_equivocation_and_cross_peer_op_id_hijacking() {
+    let verifier = FakeEd25519Verifier;
+    let ca = FakeEd25519Signer::from_label("equiv-ca");
+    let peer_a = FakeEd25519Signer::from_label("equiv-peer-a");
+    let peer_b = FakeEd25519Signer::from_label("equiv-peer-b");
+
+    let swarm_id = SwarmId::from("sw-equiv");
+    let authz = JoinCertAuthorizer::new(ca.public_key_hex(), swarm_id.clone(), None);
+    let cert_a = issue_test_cert(
+        &ca,
+        "cert-a",
+        swarm_id.as_str(),
+        None,
+        peer_a.peer_id(),
+        PeerRole::Worker,
+        (1_000, 100_000),
+    );
+    let cert_b = issue_test_cert(
+        &ca,
+        "cert-b",
+        swarm_id.as_str(),
+        None,
+        peer_b.peer_id(),
+        PeerRole::Worker,
+        (1_000, 100_000),
+    );
+
+    let mut sync = OfflineSwarmSync::new(swarm_id.clone());
+    let op_a_honest = sync.create_signed_envelope(
+        "op-shared-1",
+        peer_a.peer_id(),
+        10_000,
+        SyncOpKind::BoardPost {
+            from: "peer-a".to_owned(),
+            mentions: Vec::new(),
+            body: "honest message".to_owned(),
+        },
+        &peer_a,
+    );
+
+    assert!(
+        sync.apply(op_a_honest.clone(), &cert_a, 10_000, &authz, &verifier)
+            .expect("initial apply succeeds")
+    );
+    // Exact canonical retry is idempotent Ok(false).
+    assert!(
+        !sync
+            .apply(op_a_honest.clone(), &cert_a, 10_001, &authz, &verifier)
+            .expect("exact retry is idempotent")
+    );
+
+    // Same-peer equivocation: peer A signs conflicting payload under the same op_id -> fail closed.
+    let op_a_equiv = sign_custom_envelope(
+        "op-shared-1",
+        &swarm_id,
+        op_a_honest.lamport_ts,
+        op_a_honest.clock.clone(),
+        10_000,
+        SyncOpKind::BoardPost {
+            from: "peer-a".to_owned(),
+            mentions: Vec::new(),
+            body: "CONFLICTING equivocated message".to_owned(),
+        },
+        &peer_a,
+    );
+    let err = sync
+        .apply(op_a_equiv, &cert_a, 10_002, &authz, &verifier)
+        .expect_err("same-peer equivocation must fail closed");
+    assert!(matches!(err, CoreError::InvalidState(ref msg) if msg.contains("equivocation")));
+
+    // Cross-peer op_id hijacking: peer B signs its own op claiming peer A's op_id -> fail closed.
+    let mut clock_b = CausalClock::new();
+    clock_b.tick(&peer_b.peer_id());
+    let op_b_hijack = sign_custom_envelope(
+        "op-shared-1",
+        &swarm_id,
+        2,
+        clock_b,
+        10_003,
+        SyncOpKind::BoardPost {
+            from: "peer-b".to_owned(),
+            mentions: Vec::new(),
+            body: "hijacked op_id".to_owned(),
+        },
+        &peer_b,
+    );
+    let err = sync
+        .apply(op_b_hijack, &cert_b, 10_003, &authz, &verifier)
+        .expect_err("cross-peer op_id hijacking must fail closed");
+    assert!(matches!(err, CoreError::InvalidState(ref msg) if msg.contains("hijacking")));
+
+    // Original honest op remains intact and no corrupted state was committed.
+    let posts = sync.ordered_board_posts();
+    assert_eq!(posts.len(), 1);
+    assert_eq!(posts[0].1, &op_a_honest);
+    assert_eq!(sync.clock().get(&peer_a.peer_id()), 1);
+    assert_eq!(sync.clock().get(&peer_b.peer_id()), 0);
+}
+
+#[test]
+fn sync_causal_clock_contiguous_prefix_and_anti_poisoning() {
+    let verifier = FakeEd25519Verifier;
+    let ca = FakeEd25519Signer::from_label("clock-ca");
+    let owner = FakeEd25519Signer::from_label("clock-owner");
+    let peer_a = FakeEd25519Signer::from_label("clock-peer-a");
+    let peer_b = FakeEd25519Signer::from_label("clock-peer-b");
+    let worker = FakeEd25519Signer::from_label("clock-worker");
+
+    let swarm_id = SwarmId::from("sw-clock");
+    let authz = JoinCertAuthorizer::new(ca.public_key_hex(), swarm_id.clone(), None);
+    let owner_cert = issue_test_cert(
+        &ca,
+        "cert-owner",
+        swarm_id.as_str(),
+        None,
+        owner.peer_id(),
+        PeerRole::Owner,
+        (1_000, 100_000),
+    );
+    let cert_a = issue_test_cert(
+        &ca,
+        "cert-a",
+        swarm_id.as_str(),
+        None,
+        peer_a.peer_id(),
+        PeerRole::Worker,
+        (1_000, 100_000),
+    );
+    let cert_b = issue_test_cert(
+        &ca,
+        "cert-b",
+        swarm_id.as_str(),
+        None,
+        peer_b.peer_id(),
+        PeerRole::Coordinator,
+        (1_000, 100_000),
+    );
+    let worker_cert = issue_test_cert(
+        &ca,
+        "cert-worker",
+        swarm_id.as_str(),
+        None,
+        worker.peer_id(),
+        PeerRole::Worker,
+        (1_000, 100_000),
+    );
+
+    // (a) Out-of-order same-author delivery: {A:2} arrives before {A:1}.
+    let mut sync_a = OfflineSwarmSync::new(swarm_id.clone());
+    let op_a1 = sync_a.create_signed_envelope(
+        "op-a-1",
+        peer_a.peer_id(),
+        10_000,
+        SyncOpKind::BoardPost {
+            from: "peer-a".to_owned(),
+            mentions: Vec::new(),
+            body: "a seq 1".to_owned(),
+        },
+        &peer_a,
+    );
+    assert!(
+        sync_a
+            .apply(op_a1.clone(), &cert_a, 10_000, &authz, &verifier)
+            .expect("apply a1 on A")
+    );
+    let op_a2 = sync_a.create_signed_envelope(
+        "op-a-2",
+        peer_a.peer_id(),
+        10_010,
+        SyncOpKind::BoardPost {
+            from: "peer-a".to_owned(),
+            mentions: Vec::new(),
+            body: "a seq 2".to_owned(),
+        },
+        &peer_a,
+    );
+    assert!(
+        sync_a
+            .apply(op_a2.clone(), &cert_a, 10_010, &authz, &verifier)
+            .expect("apply a2 on A")
+    );
+
+    let mut sync_y = OfflineSwarmSync::new(swarm_id.clone());
+    assert!(
+        sync_y
+            .apply(op_a2.clone(), &cert_a, 10_020, &authz, &verifier)
+            .expect("apply out-of-order a2 on Y")
+    );
+    // Contiguous prefix for A must stay 0 until A:1 arrives!
+    assert_eq!(sync_y.clock().get(&peer_a.peer_id()), 0);
+    assert!(!sync_y.clock().entries.contains_key(&peer_a.peer_id()));
+
+    let missing_for_y = sync_a.diff_since(sync_y.clock());
+    assert!(
+        missing_for_y.iter().any(|op| op.op_id == "op-a-1"),
+        "diff_since must always send missing A:1 when A:2 arrived out of order"
+    );
+    for env in missing_for_y {
+        sync_y
+            .apply(env, &cert_a, 10_030, &authz, &verifier)
+            .expect("catch up Y");
+    }
+    assert_eq!(sync_y.clock().get(&peer_a.peer_id()), 2);
+    assert!(sync_a.diff_since(sync_y.clock()).is_empty());
+
+    // (b) Transitive delivery: B:1 citing {A:1, B:1} arrives before A:1.
+    let mut sync_b = OfflineSwarmSync::new(swarm_id.clone());
+    assert!(
+        sync_b
+            .apply(op_a1.clone(), &cert_a, 10_040, &authz, &verifier)
+            .expect("apply a1 on B")
+    );
+    let op_b1 = sync_b.create_signed_envelope(
+        "op-b-1",
+        peer_b.peer_id(),
+        10_050,
+        SyncOpKind::BoardPost {
+            from: "peer-b".to_owned(),
+            mentions: Vec::new(),
+            body: "b citing a1".to_owned(),
+        },
+        &peer_b,
+    );
+    assert_eq!(op_b1.clock.get(&peer_a.peer_id()), 1);
+    assert_eq!(op_b1.clock.get(&peer_b.peer_id()), 1);
+    assert!(
+        sync_b
+            .apply(op_b1.clone(), &cert_b, 10_050, &authz, &verifier)
+            .expect("apply b1 on B")
+    );
+
+    let mut sync_z = OfflineSwarmSync::new(swarm_id.clone());
+    assert!(
+        sync_z
+            .apply(op_b1, &cert_b, 10_060, &authz, &verifier)
+            .expect("apply transitive b1 on Z")
+    );
+    assert_eq!(sync_z.clock().get(&peer_b.peer_id()), 1);
+    assert_eq!(
+        sync_z.clock().get(&peer_a.peer_id()),
+        0,
+        "remote env.clock citing A:1 must never advance local clock[A]"
+    );
+    let missing_for_z = sync_b.diff_since(sync_z.clock());
+    assert_eq!(missing_for_z.len(), 1);
+    assert_eq!(missing_for_z[0].op_id, "op-a-1");
+    assert!(
+        sync_z
+            .apply(missing_for_z[0].clone(), &cert_a, 10_070, &authz, &verifier)
+            .expect("apply missing a1 on Z")
+    );
+    assert_eq!(sync_z.clock().get(&peer_a.peer_id()), 1);
+    assert_eq!(sync_z.clock().get(&peer_b.peer_id()), 1);
+
+    // (c) Worker clock-poisoning DoS: malicious worker signs env.clock = { worker: 1, owner: u64::MAX }.
+    let mut poisoned_clock = CausalClock::new();
+    poisoned_clock.entries.insert(worker.peer_id(), 1);
+    poisoned_clock.entries.insert(owner.peer_id(), u64::MAX);
+    let op_poison = sign_custom_envelope(
+        "op-worker-poison",
+        &swarm_id,
+        10,
+        poisoned_clock,
+        10_080,
+        SyncOpKind::BoardPost {
+            from: "worker".to_owned(),
+            mentions: Vec::new(),
+            body: "attempting owner clock poison".to_owned(),
+        },
+        &worker,
+    );
+    assert!(
+        sync_z
+            .apply(op_poison, &worker_cert, 10_080, &authz, &verifier)
+            .expect("worker op itself is valid for worker seq 1")
+    );
+    assert_eq!(sync_z.clock().get(&worker.peer_id()), 1);
+    assert_eq!(
+        sync_z.clock().get(&owner.peer_id()),
+        0,
+        "malicious worker must never poison local clock[owner]"
+    );
+
+    let mut owner_sync = OfflineSwarmSync::new(swarm_id.clone());
+    let op_owner_1 = owner_sync.create_signed_envelope(
+        "op-owner-1",
+        owner.peer_id(),
+        10_090,
+        SyncOpKind::BoardPost {
+            from: "owner".to_owned(),
+            mentions: Vec::new(),
+            body: "owner directive must still sync".to_owned(),
+        },
+        &owner,
+    );
+    assert!(
+        owner_sync
+            .apply(op_owner_1, &owner_cert, 10_090, &authz, &verifier)
+            .expect("apply owner op")
+    );
+    let owner_diff = owner_sync.diff_since(sync_z.clock());
+    assert_eq!(owner_diff.len(), 1);
+    assert_eq!(owner_diff[0].op_id, "op-owner-1");
+    assert!(
+        sync_z
+            .apply(
+                owner_diff[0].clone(),
+                &owner_cert,
+                10_100,
+                &authz,
+                &verifier
+            )
+            .expect("owner op applies cleanly after poison attempt")
+    );
+    assert_eq!(sync_z.clock().get(&owner.peer_id()), 1);
+
+    // (d) Zero author_seq and duplicate author_seq equivocation both fail closed.
+    let op_zero_seq = sign_custom_envelope(
+        "op-worker-zero",
+        &swarm_id,
+        11,
+        CausalClock::new(),
+        10_110,
+        SyncOpKind::BoardPost {
+            from: "worker".to_owned(),
+            mentions: Vec::new(),
+            body: "zero author_seq".to_owned(),
+        },
+        &worker,
+    );
+    let err = sync_z
+        .apply(op_zero_seq, &worker_cert, 10_110, &authz, &verifier)
+        .expect_err("zero author_seq must fail closed");
+    assert!(matches!(err, CoreError::InvalidState(ref msg) if msg.contains("author_seq")));
+
+    let mut dup_seq_clock = CausalClock::new();
+    dup_seq_clock.entries.insert(worker.peer_id(), 1);
+    let op_dup_seq = sign_custom_envelope(
+        "op-worker-fork-seq1",
+        &swarm_id,
+        12,
+        dup_seq_clock,
+        10_120,
+        SyncOpKind::BoardPost {
+            from: "worker".to_owned(),
+            mentions: Vec::new(),
+            body: "duplicate author_seq with different op_id".to_owned(),
+        },
+        &worker,
+    );
+    let err = sync_z
+        .apply(op_dup_seq, &worker_cert, 10_120, &authz, &verifier)
+        .expect_err("duplicate author_seq equivocation must fail closed");
+    assert!(matches!(err, CoreError::InvalidState(ref msg) if msg.contains("equivocates")));
+}
+
+#[test]
+fn out_of_order_revoke_cert_converges_byte_identically() {
+    let verifier = FakeEd25519Verifier;
+    let ca = FakeEd25519Signer::from_label("ooo-rev-ca");
+    let owner = FakeEd25519Signer::from_label("ooo-rev-owner");
+    let coord = FakeEd25519Signer::from_label("ooo-rev-coord");
+    let worker = FakeEd25519Signer::from_label("ooo-rev-worker");
+
+    let swarm_id = SwarmId::from("sw-ooo-rev");
+    let authz = JoinCertAuthorizer::new(ca.public_key_hex(), swarm_id.clone(), None);
+    let owner_cert = issue_test_cert(
+        &ca,
+        "cert-owner",
+        swarm_id.as_str(),
+        None,
+        owner.peer_id(),
+        PeerRole::Owner,
+        (1_000, 100_000),
+    );
+    let coord_cert = issue_test_cert(
+        &ca,
+        "cert-coord",
+        swarm_id.as_str(),
+        None,
+        coord.peer_id(),
+        PeerRole::Coordinator,
+        (1_000, 100_000),
+    );
+    let worker_cert = issue_test_cert(
+        &ca,
+        "cert-worker",
+        swarm_id.as_str(),
+        None,
+        worker.peer_id(),
+        PeerRole::Worker,
+        (1_000, 100_000),
+    );
+
+    // Worker authors two ops (including a high lamport_ts to verify max_lamport_ts recomputation).
+    let mut w_clock_1 = CausalClock::new();
+    w_clock_1.tick(&worker.peer_id());
+    let op_w1 = sign_custom_envelope(
+        "op-w-1",
+        &swarm_id,
+        1,
+        w_clock_1.clone(),
+        20_000,
+        SyncOpKind::BoardPost {
+            from: "worker".to_owned(),
+            mentions: Vec::new(),
+            body: "worker post 1 before revocation".to_owned(),
+        },
+        &worker,
+    );
+    let mut w_clock_2 = w_clock_1;
+    w_clock_2.tick(&worker.peer_id());
+    let op_w2 = sign_custom_envelope(
+        "op-w-2",
+        &swarm_id,
+        50,
+        w_clock_2,
+        20_010,
+        SyncOpKind::BoardPost {
+            from: "worker".to_owned(),
+            mentions: Vec::new(),
+            body: "worker post 2 before revocation".to_owned(),
+        },
+        &worker,
+    );
+
+    // Coordinator authors an unrelated valid board post.
+    let mut c_clock = CausalClock::new();
+    c_clock.tick(&coord.peer_id());
+    let op_c1 = sign_custom_envelope(
+        "op-c-1",
+        &swarm_id,
+        3,
+        c_clock,
+        20_020,
+        SyncOpKind::BoardPost {
+            from: "coord".to_owned(),
+            mentions: Vec::new(),
+            body: "coordinator post remains intact".to_owned(),
+        },
+        &coord,
+    );
+
+    // Owner revokes cert-worker.
+    let mut o_clock = CausalClock::new();
+    o_clock.tick(&owner.peer_id());
+    let op_rev = sign_custom_envelope(
+        "op-owner-rev-worker",
+        &swarm_id,
+        4,
+        o_clock,
+        20_030,
+        SyncOpKind::RevokeCert {
+            cert_id: "cert-worker".to_owned(),
+        },
+        &owner,
+    );
+
+    // Peer X receives worker ops BEFORE RevokeCert: (op_w1, op_w2, op_c1, op_rev).
+    let mut peer_x = OfflineSwarmSync::new(swarm_id.clone());
+    assert!(
+        peer_x
+            .apply(op_w1.clone(), &worker_cert, 20_040, &authz, &verifier)
+            .expect("X applies w1")
+    );
+    assert!(
+        peer_x
+            .apply(op_w2.clone(), &worker_cert, 20_040, &authz, &verifier)
+            .expect("X applies w2")
+    );
+    assert!(
+        peer_x
+            .apply(op_c1.clone(), &coord_cert, 20_040, &authz, &verifier)
+            .expect("X applies c1")
+    );
+    assert_eq!(peer_x.ordered_board_posts().len(), 3);
+    assert_eq!(peer_x.clock().get(&worker.peer_id()), 2);
+    assert_eq!(peer_x.max_lamport_ts(), 50);
+
+    assert!(
+        peer_x
+            .apply(op_rev.clone(), &owner_cert, 20_050, &authz, &verifier)
+            .expect("X applies revocation and retroactively purges worker ops")
+    );
+    assert_eq!(peer_x.ordered_board_posts().len(), 1);
+    assert_eq!(peer_x.clock().get(&worker.peer_id()), 0);
+    assert!(!peer_x.clock().entries.contains_key(&worker.peer_id()));
+    assert_eq!(peer_x.max_lamport_ts(), 4);
+
+    // Peer Y receives RevokeCert BEFORE worker ops: (op_rev, op_c1, op_w1, op_w2).
+    let mut peer_y = OfflineSwarmSync::new(swarm_id);
+    assert!(
+        peer_y
+            .apply(op_rev, &owner_cert, 20_040, &authz, &verifier)
+            .expect("Y applies revocation first")
+    );
+    assert!(
+        peer_y
+            .apply(op_c1, &coord_cert, 20_040, &authz, &verifier)
+            .expect("Y applies c1")
+    );
+    let err1 = peer_y
+        .apply(op_w1, &worker_cert, 20_050, &authz, &verifier)
+        .expect_err("Y must reject w1 under revoked cert");
+    assert!(matches!(err1, CoreError::InvalidState(ref msg) if msg.contains("revoked")));
+    let err2 = peer_y
+        .apply(op_w2, &worker_cert, 20_050, &authz, &verifier)
+        .expect_err("Y must reject w2 under revoked cert");
+    assert!(matches!(err2, CoreError::InvalidState(ref msg) if msg.contains("revoked")));
+
+    // Peer X and Peer Y MUST converge 100% byte-identically across all sync state!
+    assert_eq!(
+        serde_json::to_string(&peer_x.ordered_board_posts()).expect("serialize X posts"),
+        serde_json::to_string(&peer_y.ordered_board_posts()).expect("serialize Y posts"),
+    );
+    assert_eq!(
+        serde_json::to_string(peer_x.clock()).expect("serialize X clock"),
+        serde_json::to_string(peer_y.clock()).expect("serialize Y clock"),
+    );
+    assert_eq!(peer_x.revoked_certs(), peer_y.revoked_certs());
+    assert_eq!(peer_x.ops(), peer_y.ops());
+    assert_eq!(peer_x.max_lamport_ts(), peer_y.max_lamport_ts());
+    assert_eq!(peer_x, peer_y);
 }

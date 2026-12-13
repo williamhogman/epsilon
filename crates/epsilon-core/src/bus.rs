@@ -498,6 +498,9 @@ pub struct OfflineSwarmSync {
     swarm_id: SwarmId,
     ops: BTreeMap<(u64, PeerId, String), SyncEnvelope>,
     seen_op_ids: BTreeSet<String>,
+    op_digests: BTreeMap<String, [u8; 32]>,
+    op_certs: BTreeMap<String, String>,
+    author_seqs: BTreeMap<PeerId, BTreeMap<u64, String>>,
     clock: CausalClock,
     revoked_certs: BTreeSet<String>,
     max_lamport_ts: u64,
@@ -509,6 +512,9 @@ impl OfflineSwarmSync {
             swarm_id,
             ops: BTreeMap::new(),
             seen_op_ids: BTreeSet::new(),
+            op_digests: BTreeMap::new(),
+            op_certs: BTreeMap::new(),
+            author_seqs: BTreeMap::new(),
             clock: CausalClock::new(),
             revoked_certs: BTreeSet::new(),
             max_lamport_ts: 0,
@@ -525,6 +531,14 @@ impl OfflineSwarmSync {
 
     pub fn seen_op_ids(&self) -> &BTreeSet<String> {
         &self.seen_op_ids
+    }
+
+    pub fn op_digests(&self) -> &BTreeMap<String, [u8; 32]> {
+        &self.op_digests
+    }
+
+    pub fn op_certs(&self) -> &BTreeMap<String, String> {
+        &self.op_certs
     }
 
     pub fn revoked_certs(&self) -> &BTreeSet<String> {
@@ -605,6 +619,13 @@ impl OfflineSwarmSync {
         for peer in env.clock.entries.keys() {
             PeerId::parse(peer.as_str()).map_err(CoreError::InvalidEntry)?;
         }
+        let author_seq = env.clock.get(&env.author_peer);
+        if author_seq == 0 {
+            return Err(CoreError::InvalidState(format!(
+                "sync envelope '{}' must have author_seq > 0 for author '{}'",
+                env.op_id, env.author_peer
+            )));
+        }
         validate_sync_op_kind(&env.kind)?;
 
         // Check local propagated revocations first (fail closed even before caller syncs authz).
@@ -651,21 +672,90 @@ impl OfflineSwarmSync {
             }
         }
 
-        // Idempotent deduplication by op_id (only after full authentication and validation).
-        if self.seen_op_ids.contains(&env.op_id) {
-            return Ok(false);
+        // Idempotent deduplication by op_id with canonical digest check (rejects same-peer
+        // equivocation and cross-peer op_id hijacking fail-closed).
+        let incoming_digest = sha256(&payload);
+        if let Some(existing_digest) = self.op_digests.get(&env.op_id) {
+            if constant_time_eq(existing_digest, &incoming_digest) {
+                return Ok(false);
+            }
+            return Err(CoreError::InvalidState(format!(
+                "sync envelope '{}' conflicts with existing operation digest (equivocation or op_id hijacking)",
+                env.op_id
+            )));
+        }
+
+        // Reject duplicate author_seq equivocation (different op_id claiming the same author sequence).
+        if let Some(existing_op_id) = self
+            .author_seqs
+            .get(&env.author_peer)
+            .and_then(|seqs| seqs.get(&author_seq))
+            && existing_op_id != &env.op_id
+        {
+            return Err(CoreError::InvalidState(format!(
+                "sync envelope '{}' equivocates on author '{}' sequence {} (already bound to '{}')",
+                env.op_id, env.author_peer, author_seq, existing_op_id
+            )));
         }
 
         // Commit atomically.
-        self.seen_op_ids.insert(env.op_id.clone());
-        self.clock.merge(&env.clock);
-        self.max_lamport_ts = self.max_lamport_ts.max(env.lamport_ts);
         if let SyncOpKind::RevokeCert { ref cert_id } = env.kind {
             self.revoked_certs.insert(cert_id.clone());
+            self.purge_ops_for_cert(cert_id);
         }
+
+        self.seen_op_ids.insert(env.op_id.clone());
+        self.op_digests.insert(env.op_id.clone(), incoming_digest);
+        self.op_certs
+            .insert(env.op_id.clone(), cert.claims.cert_id.clone());
+
+        let seqs = self.author_seqs.entry(env.author_peer.clone()).or_default();
+        seqs.insert(author_seq, env.op_id.clone());
+        let prefix = contiguous_prefix(seqs);
+        if prefix > 0 {
+            self.clock.entries.insert(env.author_peer.clone(), prefix);
+        } else {
+            self.clock.entries.remove(&env.author_peer);
+        }
+
+        self.max_lamport_ts = self.max_lamport_ts.max(env.lamport_ts);
         let key = (env.lamport_ts, env.author_peer.clone(), env.op_id.clone());
         self.ops.insert(key, env);
         Ok(true)
+    }
+
+    fn purge_ops_for_cert(&mut self, revoked_cert_id: &str) {
+        let doomed_op_ids: BTreeSet<String> = self
+            .op_certs
+            .iter()
+            .filter(|&(_, cert_id)| cert_id == revoked_cert_id)
+            .map(|(op_id, _)| op_id.clone())
+            .collect();
+        if doomed_op_ids.is_empty() {
+            return;
+        }
+
+        self.ops
+            .retain(|(_ts, _author, op_id), _env| !doomed_op_ids.contains(op_id));
+        for op_id in &doomed_op_ids {
+            self.seen_op_ids.remove(op_id);
+            self.op_digests.remove(op_id);
+            self.op_certs.remove(op_id);
+        }
+
+        self.author_seqs.retain(|_author, seqs| {
+            seqs.retain(|_seq, op_id| !doomed_op_ids.contains(op_id));
+            !seqs.is_empty()
+        });
+
+        self.clock.entries.clear();
+        for (author, seqs) in &self.author_seqs {
+            let prefix = contiguous_prefix(seqs);
+            if prefix > 0 {
+                self.clock.entries.insert(author.clone(), prefix);
+            }
+        }
+        self.max_lamport_ts = self.ops.keys().next_back().map_or(0, |(ts, _, _)| *ts);
     }
 
     /// Compute the exact missing operations that `remote_clock` has not yet observed, returned
@@ -673,14 +763,7 @@ impl OfflineSwarmSync {
     pub fn diff_since(&self, remote_clock: &CausalClock) -> Vec<SyncEnvelope> {
         self.ops
             .values()
-            .filter(|env| {
-                let author_seq = env.clock.get(&env.author_peer);
-                if author_seq == 0 {
-                    true
-                } else {
-                    remote_clock.get(&env.author_peer) < author_seq
-                }
-            })
+            .filter(|env| env.clock.get(&env.author_peer) > remote_clock.get(&env.author_peer))
             .cloned()
             .collect()
     }
@@ -707,9 +790,26 @@ impl OfflineSwarmSync {
     }
 }
 
+fn contiguous_prefix(seqs: &BTreeMap<u64, String>) -> u64 {
+    let mut expected: u64 = 1;
+    for &seq in seqs.keys() {
+        if seq == expected {
+            if let Some(next) = expected.checked_add(1) {
+                expected = next;
+            } else {
+                return u64::MAX;
+            }
+        } else if seq > expected {
+            break;
+        }
+    }
+    expected - 1
+}
+
 /// Strictly validate a relative file transfer path (`[D61]`, `PR-08`).
 ///
 /// Rejects empty paths, absolute paths, `.` / `..` traversal segments, backslashes (`\`),
+/// colons (`:`, blocking Windows drive letters, NTFS ADS, and `host:path` confusion),
 /// consecutive or trailing slashes, NUL/control characters, and leading `-` (flag injection).
 pub fn validate_transfer_rel_path(rel_path: &str) -> CoreResult<()> {
     if rel_path.is_empty() {
@@ -725,6 +825,11 @@ pub fn validate_transfer_rel_path(rel_path: &str) -> CoreResult<()> {
     if rel_path.contains('\\') {
         return Err(CoreError::InvalidEntry(format!(
             "file transfer rel_path '{rel_path}' must not contain backslashes"
+        )));
+    }
+    if rel_path.contains(':') {
+        return Err(CoreError::InvalidEntry(format!(
+            "file transfer rel_path '{rel_path}' must not contain colons"
         )));
     }
     if rel_path.starts_with('/') {
@@ -1160,6 +1265,10 @@ mod tests {
             "sub/-flag",
             "bad\0nul",
             "bad\nnewline",
+            "C:/Windows/evil",
+            "C:evil.txt",
+            "foo:bar",
+            "dir/file:stream",
         ] {
             assert!(
                 validate_transfer_rel_path(bad).is_err(),
