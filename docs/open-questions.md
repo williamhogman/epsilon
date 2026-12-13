@@ -21,9 +21,9 @@ cited as `[D#]`.
 
 None currently escalated from blocked work. All Milestone 1 architectural
 design questions closed in the 2026-12-11 design interview (ADRs 0003 through
-0010). First real cloud adapter selection (`[Q-COMPUTE-PROVIDER]`, `[D53]`) and
-production rollout approval (`[Q-ROLLOUT-SCOPE]`) remain tracked under
-`## Open`.
+0010), and `[Q-COMPUTE-PROVIDER]` closed in `[D60]` `[D62]`. Production rollout
+approval (`[Q-ROLLOUT-SCOPE]`, including the `[D59]` pre-public-release scrub
+checklist) remains tracked under `## Open`.
 
 ## Open
 
@@ -56,20 +56,15 @@ production rollout approval (`[Q-ROLLOUT-SCOPE]`) remain tracked under
 ### [Q-ROLLOUT-SCOPE] Scope of owner-approved production rollout
 
 - Context: production rollout or release is reserved for the owner `[D3]` `[D8]`.
+  Per `[D59]`, public release also requires a pre-public-release repo hygiene
+  scrub checklist: audit and scrub any private paths, personal emails, or
+  company-specific names before publishing, keeping all code, defaults, and
+  generic docs 100% generic (using a hosted rendezvous service URL and
+  user-configured Nix/GCP template outside the repo).
 - Proposed default: covers first real user/live-API deployment and each public
-  release; each approval names an exact commit in an interview entry.
+  release (gated on completing the `[D59]` pre-public-release scrub checklist);
+  each approval names an exact commit in an interview entry.
 - Closes by: owner decision before first rollout.
-
-### [Q-COMPUTE-PROVIDER] First real cloud ComputeProvider adapter and remote bootstrap
-
-- Context: automatic server acquisition sits behind a budgeted `ComputeProvider`
-  seam (`[D41]`, `[D50]`, `[D8]`), but the owner deferred choosing the first
-  concrete cloud adapter and remote self-install bootstrap flow for further
-  discussion (`[D53]`).
-- Proposed default: keep `ComputeProvider` provider-agnostic and mock-only,
-  failing closed on any unapproved spend or live provisioning (`[D8]`, `[D50]`),
-  until the owner decides on a concrete adapter and bootstrap mechanism.
-- Closes by: owner design interview (`[D3]`, `[D53]`).
 
 ## Tensions
 
@@ -153,3 +148,13 @@ engineering trade-offs:
   fence, and 1-command migration; keeps the narrow `[D10]` 2-tool core (`bash`
   + `view_image`) in isolated `~/.epsilon/user-agent/` prompted to use the
   `epsilon` CLI.
+
+### [Q-COMPUTE-PROVIDER] First real cloud ComputeProvider adapter and remote bootstrap
+
+- Closed: 2026-12-12 by Owner `[D60]` `[D62]` (resolving `[D53]`). Export
+  `epsilon` from `flake.nix` (`packages.<system>.default` plus optional NixOS
+  module/app) with Nix-first bootstrapping and a GCP `ComputeProvider` adapter
+  driven by a user-configured private Nix/GCP template, paired with CLI
+  primitives and declarative `SKILL.md` (ADR 0006) for infrequent single-VM
+  provisioning. Prioritize hard, fail-closed token and API spend budgets per
+  Project/Swarm/Session (`[D8]`, `[D58]`, `[D62]`) ahead of VM autoscaling.
