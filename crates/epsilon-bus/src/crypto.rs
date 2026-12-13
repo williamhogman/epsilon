@@ -244,7 +244,8 @@ impl Ed25519KeyPair {
 
     /// Load an Ed25519 private key from `path`, failing closed on:
     /// - missing file (`CoreError::NotFound`)
-    /// - symlinks (`O_NOFOLLOW` on Unix) or non-regular files
+    /// - symlinks (`O_NOFOLLOW` on Unix) or non-regular files (opened with `O_NONBLOCK` on Unix
+    ///   so FIFOs never hang `open(2)`)
     /// - insecure Unix permissions (any group, other, execute, or special mode bits set)
     /// - oversized or malformed key content
     pub fn load_from_file(path: &Path) -> CoreResult<Self> {
@@ -253,7 +254,7 @@ impl Ed25519KeyPair {
             use std::os::unix::fs::OpenOptionsExt;
             OpenOptions::new()
                 .read(true)
-                .custom_flags(libc::O_NOFOLLOW)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
                 .open(path)
         };
         #[cfg(not(unix))]
@@ -691,5 +692,49 @@ mod tests {
         assert!(SwarmKey::from_slice(&[0u8; 31]).is_err());
         assert!(SwarmKey::from_slice(&[0u8; 33]).is_err());
         assert!(SwarmKey::from_slice(key.as_bytes()).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ed25519_load_from_file_rejects_fifo_without_blocking() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let fifo_path = tmp.path().join("key.fifo");
+        let c_path = CString::new(fifo_path.as_os_str().as_bytes()).expect("valid CString path");
+
+        // SAFETY: c_path is a valid NUL-terminated path created from CString.
+        let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+
+        let path_for_thread = fifo_path.clone();
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let load_res = Ed25519KeyPair::load_from_file(&path_for_thread);
+            let load_or_gen_res = Ed25519KeyPair::load_or_generate(&path_for_thread);
+            let _ = tx.send((load_res, load_or_gen_res));
+        });
+
+        let (load_res, load_or_gen_res) = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("load_from_file hung on FIFO instead of failing closed via O_NONBLOCK");
+        handle.join().expect("fifo loader thread panicked");
+
+        match load_res {
+            Err(CoreError::InvalidState(msg)) => {
+                assert!(
+                    msg.contains("non-regular"),
+                    "expected non-regular error message, got: {msg}"
+                );
+            }
+            other => panic!("expected InvalidState(non-regular) for FIFO, got: {other:?}"),
+        }
+        assert!(
+            matches!(load_or_gen_res, Err(CoreError::InvalidState(_))),
+            "expected load_or_generate to fail closed on FIFO without overwriting, got: {load_or_gen_res:?}"
+        );
     }
 }

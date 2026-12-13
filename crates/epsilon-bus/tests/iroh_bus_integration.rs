@@ -9,7 +9,7 @@ use epsilon_bus::{
     KeySource, MAX_FRAME_BYTES, RelayConfig, SwarmKey,
 };
 use epsilon_core::{
-    BusTransport, Clock, EnvelopeCipher, FileTransferReceiver, JoinCertAuthorizer,
+    BusTransport, Clock, CoreError, EnvelopeCipher, FileTransferReceiver, JoinCertAuthorizer,
     OfflineSwarmSync, SignatureSigner, SignatureVerifier, chunk_file_for_transfer, decode_base64,
     encode_base64, hash_swarm_id, issue_join_cert, open_rendezvous_envelope,
     seal_rendezvous_envelope,
@@ -923,5 +923,130 @@ async fn test4_server_rejects_oversized_handshake_and_oversized_frame_fail_close
     assert!(
         server.recv_frame().await.expect("server eof").is_none(),
         "no malformed or oversized frame may ever reach inbox"
+    );
+}
+
+#[tokio::test]
+async fn test5_client_without_authorizer_fails_closed_without_sending_payload() {
+    let now_ms = 1_700_000_000_000u64;
+    let clock = Arc::new(FixedClock::new(now_ms));
+
+    let ca = Ed25519KeyPair::generate();
+    let swarm_id = SwarmId::from("swarm-client-fail-closed");
+    let project = Some(ProjectSlug::from("epsilon"));
+    let authz = JoinCertAuthorizer::new(ca.public_key_hex(), swarm_id.clone(), project.clone());
+
+    let server_key = Ed25519KeyPair::generate();
+    let client_key = Ed25519KeyPair::generate();
+    let canary_key = Ed25519KeyPair::generate();
+
+    let server_cert = make_cert(
+        &ca,
+        "cert-server",
+        swarm_id.as_str(),
+        Some("epsilon"),
+        server_key.peer_id(),
+        PeerRole::Coordinator,
+        (now_ms - 1_000, now_ms + 600_000),
+    );
+    let client_cert = make_cert(
+        &ca,
+        "cert-client-no-authz",
+        swarm_id.as_str(),
+        Some("epsilon"),
+        client_key.peer_id(),
+        PeerRole::Worker,
+        (now_ms - 1_000, now_ms + 600_000),
+    );
+    let canary_cert = make_cert(
+        &ca,
+        "cert-canary",
+        swarm_id.as_str(),
+        Some("epsilon"),
+        canary_key.peer_id(),
+        PeerRole::Worker,
+        (now_ms - 1_000, now_ms + 600_000),
+    );
+
+    let server = IrohBusTransport::bind(
+        IrohBusConfig::local_only(KeySource::InMemory(server_key))
+            .with_authorizer(authz.clone())
+            .with_join_cert(server_cert)
+            .with_clock(clock.clone()),
+    )
+    .await
+    .expect("bind server");
+
+    // Client holds a valid CA-signed join cert so the server returns ServerHello::Accepted,
+    // but intentionally has authorizer: None so client-side verify_server_cert MUST fail closed
+    // before transmitting any application payload bytes.
+    let client_no_authz = IrohBusTransport::bind(
+        IrohBusConfig::local_only(KeySource::InMemory(client_key))
+            .with_join_cert(client_cert)
+            .with_clock(clock.clone()),
+    )
+    .await
+    .expect("bind client without authorizer");
+    client_no_authz
+        .register_peer_addr(server.local_endpoint_addr())
+        .expect("register server on client_no_authz");
+
+    let send_res = client_no_authz
+        .send_frame(
+            server.local_peer_id(),
+            ALPN_SWARM_SYNC,
+            b"secret-payload-must-not-be-sent".to_vec(),
+        )
+        .await;
+    match send_res {
+        Err(CoreError::InvalidState(msg)) => {
+            assert!(
+                msg.contains("peer authorizer is not configured"),
+                "expected fail-closed authorizer error, got: {msg}"
+            );
+        }
+        other => panic!("expected InvalidState(peer authorizer is not configured), got: {other:?}"),
+    }
+
+    // Send a canary from a properly configured peer and confirm it is the VERY FIRST frame
+    // delivered to the server inbox (proving zero payload was transmitted by client_no_authz).
+    let canary_peer = IrohBusTransport::bind(
+        IrohBusConfig::local_only(KeySource::InMemory(canary_key.clone()))
+            .with_authorizer(authz)
+            .with_join_cert(canary_cert)
+            .with_clock(clock),
+    )
+    .await
+    .expect("bind canary peer");
+    canary_peer
+        .register_peer_addr(server.local_endpoint_addr())
+        .expect("register server on canary peer");
+    canary_peer
+        .send_frame(
+            server.local_peer_id(),
+            ALPN_SWARM_SYNC,
+            b"authorized-canary-only".to_vec(),
+        )
+        .await
+        .expect("canary frame must succeed");
+
+    let (from_peer, alpn, payload) = server
+        .recv_frame()
+        .await
+        .expect("recv canary")
+        .expect("canary frame");
+    assert_eq!(from_peer, canary_key.peer_id());
+    assert_eq!(alpn, ALPN_SWARM_SYNC);
+    assert_eq!(payload, b"authorized-canary-only");
+
+    client_no_authz
+        .shutdown()
+        .await
+        .expect("shutdown client_no_authz");
+    canary_peer.shutdown().await.expect("shutdown canary_peer");
+    server.shutdown().await.expect("shutdown server");
+    assert!(
+        server.recv_frame().await.expect("server eof").is_none(),
+        "no payload from client with authorizer: None may ever reach server inbox"
     );
 }

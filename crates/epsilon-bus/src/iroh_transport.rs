@@ -890,7 +890,9 @@ impl IrohBusTransport {
             .read()
             .map_err(|_| CoreError::InvalidState("authorizer lock poisoned".to_owned()))?;
         let Some(ref authz) = *guard else {
-            return Ok(());
+            return Err(CoreError::InvalidState(
+                "peer authorizer is not configured (fail-closed)".to_owned(),
+            ));
         };
         let Some(cert) = server_cert else {
             return Err(CoreError::InvalidState(format!(
