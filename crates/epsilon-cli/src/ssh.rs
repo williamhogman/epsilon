@@ -1,8 +1,11 @@
 //! SSH remote VM transport, fail-closed host validation (`PR-08`), and auto-reconnecting
 //! TUI RPC transport adapter (`PR-05`, ADR 0005, ADR 0010).
 
+use std::ffi::OsString;
+use std::fs;
 use std::future::Future;
 use std::io;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -29,6 +32,9 @@ use crate::connect::{ConnectError, DaemonEndpoints, connect_local_daemon};
 /// Environment variable allowing tests or users to override the system `ssh` binary.
 pub const ENV_EPSILON_SSH_BIN: &str = "EPSILON_SSH_BIN";
 
+/// Environment variable supplying an explicit SSH private identity key path (ADR 0018, `PR-08`).
+pub const ENV_EPSILON_SSH_KEY: &str = "EPSILON_SSH_KEY";
+
 /// Proposed default initial SSH reconnect backoff (`"TBD, measure first"` in north-star docs).
 pub const DEFAULT_RECONNECT_INITIAL_BACKOFF: Duration = Duration::from_millis(250);
 
@@ -46,6 +52,9 @@ pub type ConnectFuture<'a> = Pin<Box<dyn Future<Output = SshResult<ConnectedClie
 pub enum SshError {
     #[error("invalid SSH host '{host}': {reason}")]
     InvalidHost { host: String, reason: String },
+
+    #[error("invalid SSH identity key '{}': {reason}", path.display())]
+    InvalidKey { path: PathBuf, reason: String },
 
     #[error("failed to spawn SSH binary '{binary}': {source}")]
     Spawn {
@@ -140,6 +149,129 @@ pub fn ssh_binary() -> String {
         .unwrap_or_else(|| "ssh".to_owned())
 }
 
+/// Resolve an optional SSH identity key from explicit CLI `--ssh-key` or `$EPSILON_SSH_KEY`.
+pub fn resolve_ssh_key(explicit: Option<&Path>) -> Option<PathBuf> {
+    if let Some(path) = explicit {
+        return Some(path.to_path_buf());
+    }
+    std::env::var_os(ENV_EPSILON_SSH_KEY)
+        .filter(|v| !v.is_empty() && v.to_str().is_none_or(|s| !s.trim().is_empty()))
+        .map(PathBuf::from)
+}
+
+/// Strictly validate an explicit SSH identity key file fail-closed (`PR-08`, ADR 0018).
+///
+/// Rejects empty/control/leading-`-` paths, non-existent paths, non-regular files (directories,
+/// FIFOs, sockets, devices), and on Unix any key readable/writable/executable by group or others
+/// or executable by owner (must be `0600` or `0400`).
+pub fn validate_ssh_key_path(path: &Path) -> SshResult<()> {
+    let raw_bytes = path.as_os_str().as_encoded_bytes();
+    if raw_bytes.is_empty() || path.to_str().is_some_and(|s| s.trim().is_empty()) {
+        return Err(SshError::InvalidKey {
+            path: path.to_path_buf(),
+            reason: "identity key path must not be empty".to_owned(),
+        });
+    }
+    if raw_bytes.starts_with(b"-") {
+        return Err(SshError::InvalidKey {
+            path: path.to_path_buf(),
+            reason: "identity key path must not start with '-' (option injection rejected)"
+                .to_owned(),
+        });
+    }
+    if raw_bytes.iter().any(|&b| b == 0 || b < 0x20 || b == 0x7f) {
+        return Err(SshError::InvalidKey {
+            path: path.to_path_buf(),
+            reason: "identity key path must not contain NUL or control characters".to_owned(),
+        });
+    }
+
+    let meta = fs::metadata(path).map_err(|err| SshError::InvalidKey {
+        path: path.to_path_buf(),
+        reason: format!("failed to stat identity key: {err}"),
+    })?;
+    if !meta.is_file() {
+        return Err(SshError::InvalidKey {
+            path: path.to_path_buf(),
+            reason: "identity key must be a regular file".to_owned(),
+        });
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode() & 0o777;
+        if (mode & 0o077) != 0 {
+            return Err(SshError::InvalidKey {
+                path: path.to_path_buf(),
+                reason: format!(
+                    "permissions {mode:04o} are too open; group/other access must be disabled (require 0600 or 0400)"
+                ),
+            });
+        }
+        if (mode & 0o100) != 0 {
+            return Err(SshError::InvalidKey {
+                path: path.to_path_buf(),
+                reason: format!(
+                    "permissions {mode:04o} must not be executable (require 0600 or 0400)"
+                ),
+            });
+        }
+        if (mode & 0o400) == 0 {
+            return Err(SshError::InvalidKey {
+                path: path.to_path_buf(),
+                reason: format!(
+                    "permissions {mode:04o} are not owner-readable (require 0600 or 0400)"
+                ),
+            });
+        }
+    }
+
+    Ok(())
+}
+
+/// Fail-closed SSH driver invocation options (ADR 0018, `PR-08`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SshConnectOptions {
+    pub identity_key: Option<PathBuf>,
+    pub batch_mode: bool,
+}
+
+fn is_real_ssh_binary(binary: &str) -> bool {
+    Path::new(binary)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name == "ssh" || name == "ssh.exe")
+}
+
+/// Validate host & optional identity key and build fail-closed `ssh` argv (`PR-08`, ADR 0018).
+pub fn build_ssh_args(host: &str, opts: &SshConnectOptions) -> SshResult<Vec<OsString>> {
+    validate_ssh_host(host)?;
+    if let Some(ref key) = opts.identity_key {
+        validate_ssh_key_path(key)?;
+    }
+
+    let mut args: Vec<OsString> = Vec::with_capacity(12);
+    args.push(OsString::from("-T"));
+    if opts.batch_mode || opts.identity_key.is_some() {
+        args.push(OsString::from("-o"));
+        args.push(OsString::from("BatchMode=yes"));
+    }
+    if let Some(ref key) = opts.identity_key {
+        args.push(OsString::from("-o"));
+        args.push(OsString::from("IdentitiesOnly=yes"));
+        args.push(OsString::from("-i"));
+        args.push(key.as_os_str().to_os_string());
+    }
+    args.push(OsString::from("--"));
+    args.push(OsString::from(host));
+    args.push(OsString::from("epsilon"));
+    args.push(OsString::from("attach"));
+    args.push(OsString::from("--stdio"));
+    args.push(OsString::from("--autostart"));
+    Ok(args)
+}
+
 /// Guard holding a live `ssh -T -- <host> epsilon attach --stdio --autostart` subprocess and its
 /// captured stderr buffer alongside an [`RpcClient`].
 pub struct SshProcessHandle {
@@ -227,19 +359,32 @@ impl ConnectedClient {
     }
 }
 
-/// Spawn `ssh -T -- <host> epsilon attach --stdio --autostart` and verify readiness via
-/// `daemon.ping` (ADR 0005, PR-05, PR-08).
+/// Spawn `ssh` attached to remote `epsilon attach --stdio --autostart` and verify readiness via
+/// `daemon.ping` (ADR 0005, ADR 0018, PR-05, PR-08).
 pub async fn connect_ssh_client(host: &str) -> SshResult<ConnectedClient> {
-    validate_ssh_host(host)?;
+    connect_ssh_client_with_key(host, None).await
+}
+
+/// Spawn fail-closed `ssh` with an optional explicit identity key (`--ssh-key` or
+/// `$EPSILON_SSH_KEY`), enforcing strict `0600`/`0400` permissions, `BatchMode=yes`, and
+/// `IdentitiesOnly=yes` (ADR 0005, ADR 0018, PR-08).
+pub async fn connect_ssh_client_with_key(
+    host: &str,
+    explicit_key: Option<&Path>,
+) -> SshResult<ConnectedClient> {
     let binary = ssh_binary();
+    let identity_key = resolve_ssh_key(explicit_key);
+    let batch_mode = identity_key.is_some() || is_real_ssh_binary(&binary);
+    let args = build_ssh_args(
+        host,
+        &SshConnectOptions {
+            identity_key,
+            batch_mode,
+        },
+    )?;
+
     let mut cmd = Command::new(&binary);
-    cmd.arg("-T")
-        .arg("--")
-        .arg(host)
-        .arg("epsilon")
-        .arg("attach")
-        .arg("--stdio")
-        .arg("--autostart")
+    cmd.args(&args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -347,17 +492,29 @@ impl TransportConnector for LocalConnector {
     }
 }
 
-/// Remote SSH connector invoking `ssh -T -- <host> epsilon attach --stdio --autostart`.
+/// Remote SSH connector invoking fail-closed `ssh` attached to `epsilon attach --stdio --autostart`.
 #[derive(Debug, Clone)]
 pub struct SshConnector {
     pub host: String,
+    pub identity_key: Option<PathBuf>,
 }
 
 impl SshConnector {
     pub fn new(host: impl Into<String>) -> SshResult<Self> {
+        Self::with_key(host, None)
+    }
+
+    pub fn with_key(host: impl Into<String>, identity_key: Option<PathBuf>) -> SshResult<Self> {
         let host = host.into();
         validate_ssh_host(&host)?;
-        Ok(Self { host })
+        let effective_key = resolve_ssh_key(identity_key.as_deref());
+        if let Some(ref key) = effective_key {
+            validate_ssh_key_path(key)?;
+        }
+        Ok(Self {
+            host,
+            identity_key: effective_key,
+        })
     }
 }
 
@@ -367,7 +524,9 @@ impl TransportConnector for SshConnector {
     }
 
     fn connect(&self) -> ConnectFuture<'_> {
-        Box::pin(async move { connect_ssh_client(&self.host).await })
+        Box::pin(async move {
+            connect_ssh_client_with_key(&self.host, self.identity_key.as_deref()).await
+        })
     }
 }
 
@@ -436,7 +595,15 @@ impl ReconnectingTransport {
 
     /// Connect to a remote VM over SSH and return an auto-reconnecting TUI [`ChannelTransport`].
     pub async fn connect_ssh(host: impl Into<String>) -> SshResult<(ChannelTransport, Self)> {
-        let connector = SshConnector::new(host)?;
+        Self::connect_ssh_with_key(host, None).await
+    }
+
+    /// Connect to a remote VM over SSH with an optional explicit identity key.
+    pub async fn connect_ssh_with_key(
+        host: impl Into<String>,
+        identity_key: Option<PathBuf>,
+    ) -> SshResult<(ChannelTransport, Self)> {
+        let connector = SshConnector::with_key(host, identity_key)?;
         Self::connect(connector, ReconnectPolicy::default()).await
     }
 
@@ -960,5 +1127,103 @@ mod tests {
                 "expected '{invalid}' to be rejected fail-closed"
             );
         }
+    }
+    #[cfg(unix)]
+    #[test]
+    fn validate_ssh_key_path_enforces_strict_0600_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let key_path = dir.path().join("id_ed25519");
+        fs::write(&key_path, "dummy-private-key").expect("write key");
+
+        // 0600 and 0400 are accepted.
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+        assert!(validate_ssh_key_path(&key_path).is_ok());
+
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o400)).expect("chmod 0400");
+        assert!(validate_ssh_key_path(&key_path).is_ok());
+
+        // Group/other readable/writable/executable and owner-executable keys MUST fail closed.
+        for bad_mode in [
+            0o644, 0o640, 0o604, 0o660, 0o620, 0o602, 0o700, 0o755, 0o000, 0o200,
+        ] {
+            fs::set_permissions(&key_path, fs::Permissions::from_mode(bad_mode))
+                .expect("chmod bad");
+            assert!(
+                validate_ssh_key_path(&key_path).is_err(),
+                "expected mode {bad_mode:04o} to be rejected fail-closed"
+            );
+        }
+
+        // Restore 0600 so tempdir cleanup succeeds cleanly.
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).expect("restore 0600");
+
+        // Directories, missing files, and leading-hyphen paths MUST fail closed.
+        assert!(validate_ssh_key_path(dir.path()).is_err());
+        assert!(validate_ssh_key_path(&dir.path().join("missing")).is_err());
+        assert!(validate_ssh_key_path(Path::new("-injected-key")).is_err());
+        assert!(validate_ssh_key_path(Path::new("")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn build_ssh_args_enforces_batch_mode_and_identities_only_with_key() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let key_path = dir.path().join("id_ed25519");
+        fs::write(&key_path, "dummy-private-key").expect("write key");
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+
+        let args_real = build_ssh_args(
+            "dev.example.com",
+            &SshConnectOptions {
+                identity_key: None,
+                batch_mode: true,
+            },
+        )
+        .expect("real ssh args");
+        assert_eq!(
+            args_real,
+            vec![
+                OsString::from("-T"),
+                OsString::from("-o"),
+                OsString::from("BatchMode=yes"),
+                OsString::from("--"),
+                OsString::from("dev.example.com"),
+                OsString::from("epsilon"),
+                OsString::from("attach"),
+                OsString::from("--stdio"),
+                OsString::from("--autostart"),
+            ]
+        );
+
+        let args_with_key = build_ssh_args(
+            "ubuntu@dev.example.com",
+            &SshConnectOptions {
+                identity_key: Some(key_path.clone()),
+                batch_mode: false,
+            },
+        )
+        .expect("keyed ssh args");
+        assert_eq!(
+            args_with_key,
+            vec![
+                OsString::from("-T"),
+                OsString::from("-o"),
+                OsString::from("BatchMode=yes"),
+                OsString::from("-o"),
+                OsString::from("IdentitiesOnly=yes"),
+                OsString::from("-i"),
+                key_path.as_os_str().to_os_string(),
+                OsString::from("--"),
+                OsString::from("ubuntu@dev.example.com"),
+                OsString::from("epsilon"),
+                OsString::from("attach"),
+                OsString::from("--stdio"),
+                OsString::from("--autostart"),
+            ]
+        );
     }
 }
