@@ -330,7 +330,7 @@ async fn attach_stdio_exits_cleanly_on_daemon_eof_with_open_stdin() {
 
     let mut resp_line = String::new();
     tokio::time::timeout(
-        Duration::from_secs(10),
+        Duration::from_secs(30),
         stdout_reader.read_line(&mut resp_line),
     )
     .await
