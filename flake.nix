@@ -20,6 +20,7 @@
               clippy
               rustfmt
               cargo-nextest
+              lld
               python3
               just
               git
