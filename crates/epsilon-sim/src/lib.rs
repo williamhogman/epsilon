@@ -2,6 +2,7 @@
 
 pub mod bus;
 pub mod clock;
+pub mod compute;
 pub mod fs;
 pub mod mcp;
 pub mod model;
@@ -13,6 +14,7 @@ pub use bus::{
     FakeEnvelopeCipher, FaultProfile,
 };
 pub use clock::{SeededRng, VirtualClock};
+pub use compute::FakeComputeProvider;
 pub use fs::FakeFs;
 pub use mcp::FakeMcpClient;
 pub use model::FakeModelClient;

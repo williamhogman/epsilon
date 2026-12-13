@@ -1,0 +1,674 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use epsilon_proto::{BootstrapCommandPlan, ComputeBudget, VmHandle, VmSpec};
+
+use crate::error::{CoreError, CoreResult};
+use crate::seams::Clock;
+
+const MAX_SLUG_LEN: usize = 64;
+const MAX_VM_NAME_LEN: usize = 63;
+const MAX_HOST_LEN: usize = 253;
+const MAX_PATH_LEN: usize = 512;
+
+/// Async compute infrastructure seam for infrequent single-VM lifecycle operations
+/// (`[D50]`, `[D60]`, ADR 0018).
+///
+/// Implementations live outside `epsilon-core` (simulation fakes in `epsilon-sim` and concrete
+/// cloud/CLI adapters in outer crates).
+#[async_trait]
+pub trait ComputeProvider: Send + Sync {
+    /// Stable lowercase identifier for this provider (for example `"gcp"`, `"fake"`).
+    fn provider_name(&self) -> &str;
+
+    /// Provision a new VM instance according to `spec`.
+    async fn provision(&self, spec: &VmSpec) -> CoreResult<VmHandle>;
+
+    /// Query the current lifecycle state of an existing VM instance.
+    async fn status(&self, id: &str) -> CoreResult<VmHandle>;
+
+    /// Destroy an existing VM instance.
+    async fn destroy(&self, id: &str) -> CoreResult<()>;
+
+    /// List VM instances known to this provider.
+    async fn list(&self) -> CoreResult<Vec<VmHandle>>;
+}
+
+#[derive(Debug)]
+struct BudgetState {
+    budget: ComputeBudget,
+    tracked_active_ids: BTreeSet<String>,
+    destroyed_ids: BTreeSet<String>,
+    last_updated_ms: u64,
+}
+
+/// Fail-closed budget and validation wrapper around [`ComputeProvider`]
+/// (`[D8]`, `[D50]`, `[D60]`, `PR-01`, `PR-08`, ADR 0018).
+///
+/// Enforces owner approval, instance caps, checked spend caps, and strict `VmSpec` validation
+/// before any provider call is made. Reservations are applied atomically before awaiting the
+/// provider so concurrent `provision` calls cannot race past caps, and provider failures roll
+/// back the reserved slot and spend cleanly.
+pub struct BudgetedComputeManager {
+    provider: Arc<dyn ComputeProvider>,
+    clock: Arc<dyn Clock>,
+    state: Mutex<BudgetState>,
+}
+
+impl BudgetedComputeManager {
+    /// Create a new manager wrapping `provider` with initial `budget` and deterministic `clock`.
+    pub fn new(
+        provider: Arc<dyn ComputeProvider>,
+        budget: ComputeBudget,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        let now_ms = clock.now_ms();
+        Self {
+            provider,
+            clock,
+            state: Mutex::new(BudgetState {
+                budget,
+                tracked_active_ids: BTreeSet::new(),
+                destroyed_ids: BTreeSet::new(),
+                last_updated_ms: now_ms,
+            }),
+        }
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, BudgetState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Return the underlying provider's name.
+    pub fn provider_name(&self) -> &str {
+        self.provider.provider_name()
+    }
+
+    /// Return a deterministic snapshot of the current [`ComputeBudget`].
+    pub fn budget(&self) -> ComputeBudget {
+        self.lock_state().budget.clone()
+    }
+
+    /// Explicitly toggle owner approval for external compute spend (`[D8]`).
+    pub fn set_owner_approved(&self, approved: bool) {
+        let mut guard = self.lock_state();
+        guard.budget.owner_approved = approved;
+        guard.last_updated_ms = self.clock.now_ms();
+    }
+
+    /// Return the timestamp (`Clock::now_ms`) of the last budget state mutation.
+    pub fn last_updated_ms(&self) -> u64 {
+        self.lock_state().last_updated_ms
+    }
+
+    /// Validate budget, owner approval, and `spec`, then provision a VM via the underlying provider.
+    ///
+    /// Fails closed before calling `provider.provision` if:
+    /// 1. `!budget.owner_approved` (`[D8]`),
+    /// 2. `budget.active_instances >= budget.max_instances`,
+    /// 3. `budget.spent_cents + spec.estimated_cost_cents` overflows `u64` or exceeds `max_spend_cents`,
+    /// 4. `spec` fails strict slug/path/injection validation.
+    pub async fn provision(&self, spec: &VmSpec) -> CoreResult<VmHandle> {
+        // Atomically check all invariants and reserve budget before releasing the lock.
+        {
+            let mut guard = self.lock_state();
+            if !guard.budget.owner_approved {
+                return Err(CoreError::InvalidState(
+                    "owner approval required for external compute spend ([D8])".to_owned(),
+                ));
+            }
+            if guard.budget.active_instances >= guard.budget.max_instances {
+                return Err(CoreError::InvalidState(format!(
+                    "compute instance cap reached ({} >= {})",
+                    guard.budget.active_instances, guard.budget.max_instances
+                )));
+            }
+            let next_active = guard
+                .budget
+                .active_instances
+                .checked_add(1)
+                .ok_or_else(|| {
+                    CoreError::InvalidState("active_instances counter overflow".to_owned())
+                })?;
+            let next_spent = guard
+                .budget
+                .spent_cents
+                .checked_add(spec.estimated_cost_cents)
+                .ok_or_else(|| {
+                    CoreError::InvalidState(
+                        "compute spend arithmetic overflow; failing closed ([D8])".to_owned(),
+                    )
+                })?;
+            if next_spent > guard.budget.max_spend_cents {
+                return Err(CoreError::InvalidState(format!(
+                    "compute spend cap exceeded ({next_spent} > {} cents)",
+                    guard.budget.max_spend_cents
+                )));
+            }
+
+            validate_vm_spec(spec)?;
+
+            guard.budget.active_instances = next_active;
+            guard.budget.spent_cents = next_spent;
+            guard.last_updated_ms = self.clock.now_ms();
+        }
+
+        match self.provider.provision(spec).await {
+            Ok(handle) => {
+                let mut guard = self.lock_state();
+                if !handle.id.is_empty() {
+                    guard.destroyed_ids.remove(&handle.id);
+                    guard.tracked_active_ids.insert(handle.id.clone());
+                }
+                guard.last_updated_ms = self.clock.now_ms();
+                Ok(handle)
+            }
+            Err(err) => {
+                let mut guard = self.lock_state();
+                guard.budget.active_instances = guard.budget.active_instances.saturating_sub(1);
+                guard.budget.spent_cents = guard
+                    .budget
+                    .spent_cents
+                    .saturating_sub(spec.estimated_cost_cents);
+                guard.last_updated_ms = self.clock.now_ms();
+                Err(err)
+            }
+        }
+    }
+
+    /// Query status for a validated VM identifier.
+    pub async fn status(&self, id: &str) -> CoreResult<VmHandle> {
+        validate_vm_id(id)?;
+        self.provider.status(id).await
+    }
+
+    /// Destroy a VM instance and release its instance slot without refunding `spent_cents`.
+    ///
+    /// Guards against both underflow and duplicate decrements if an idempotent provider succeeds
+    /// on repeated `destroy` calls for the same VM identifier.
+    pub async fn destroy(&self, id: &str) -> CoreResult<()> {
+        validate_vm_id(id)?;
+        self.provider.destroy(id).await?;
+
+        let mut guard = self.lock_state();
+        let was_tracked = guard.tracked_active_ids.remove(id);
+        let already_destroyed = guard.destroyed_ids.contains(id);
+        if was_tracked || !already_destroyed {
+            guard.budget.active_instances = guard.budget.active_instances.saturating_sub(1);
+            guard.destroyed_ids.insert(id.to_owned());
+        }
+        guard.last_updated_ms = self.clock.now_ms();
+        Ok(())
+    }
+
+    /// List VM instances from the underlying provider in deterministic sorted order (`PR-01`).
+    pub async fn list(&self) -> CoreResult<Vec<VmHandle>> {
+        let mut handles = self.provider.list().await?;
+        handles.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(handles)
+    }
+}
+
+/// Strictly validate a [`VmSpec`] against flag injection, control characters, path traversal,
+/// and `/nix/store` secret leakage (`PR-08`, ADR 0018).
+pub fn validate_vm_spec(spec: &VmSpec) -> CoreResult<()> {
+    validate_lowercase_slug("vm name", &spec.name, MAX_VM_NAME_LEN)?;
+    validate_lowercase_slug("vm provider", &spec.provider, MAX_SLUG_LEN)?;
+    validate_machine_type(&spec.machine_type)?;
+    validate_lowercase_slug("vm region", &spec.region, MAX_SLUG_LEN)?;
+    validate_nix_flake_ref(&spec.nix_flake_ref)?;
+    validate_ssh_user(&spec.ssh_user)?;
+    validate_secret_path("ssh_key_path", &spec.ssh_key_path, false)?;
+    validate_secret_path("join_cert_runtime_path", &spec.join_cert_runtime_path, true)?;
+    Ok(())
+}
+
+/// Build a pure, shell-free argv bootstrap plan for optional GCP OS Login VM creation and
+/// `nixos-anywhere` remote deployment (`[D60]`, `PR-08`, ADR 0018).
+///
+/// Fails closed on any invalid `VmSpec` field, leading `-` flag injection, whitespace, newline,
+/// control character, path traversal, or `/nix/store` secret path.
+pub fn build_nixos_anywhere_bootstrap_plan(
+    spec: &VmSpec,
+    target_host: &str,
+    extra_files_dir: &str,
+) -> CoreResult<BootstrapCommandPlan> {
+    validate_vm_spec(spec)?;
+    validate_target_host(target_host)?;
+    let clean_extra_files_dir = validate_extra_files_dir(extra_files_dir)?;
+
+    let mut argv = Vec::new();
+    if spec.provider == "gcp" && spec.enable_gcp_oslogin {
+        argv.push(vec![
+            "gcloud".to_owned(),
+            "compute".to_owned(),
+            "instances".to_owned(),
+            "create".to_owned(),
+            spec.name.clone(),
+            "--zone".to_owned(),
+            spec.region.clone(),
+            "--machine-type".to_owned(),
+            spec.machine_type.clone(),
+            "--metadata=enable-oslogin=TRUE".to_owned(),
+        ]);
+    }
+
+    argv.push(vec![
+        "nixos-anywhere".to_owned(),
+        "--flake".to_owned(),
+        spec.nix_flake_ref.clone(),
+        "--build-on".to_owned(),
+        "remote".to_owned(),
+        "--extra-files".to_owned(),
+        clean_extra_files_dir,
+        "--ssh-option".to_owned(),
+        "BatchMode=yes".to_owned(),
+        "--ssh-option".to_owned(),
+        "IdentitiesOnly=yes".to_owned(),
+        "-i".to_owned(),
+        spec.ssh_key_path.clone(),
+        format!("{}@{target_host}", spec.ssh_user),
+    ]);
+
+    let rel_join_cert = spec
+        .join_cert_runtime_path
+        .trim_start_matches('/')
+        .to_owned();
+    let mut extra_files_rel_paths = BTreeMap::new();
+    extra_files_rel_paths.insert("join_cert".to_owned(), rel_join_cert);
+
+    Ok(BootstrapCommandPlan {
+        argv,
+        extra_files_rel_paths,
+    })
+}
+
+fn reject_common_bad_chars(field: &str, value: &str, max_len: usize) -> CoreResult<()> {
+    if value.is_empty() || value.len() > max_len {
+        return Err(CoreError::InvalidEntry(format!(
+            "{field} must be 1..={max_len} ASCII bytes"
+        )));
+    }
+    if value.starts_with('-') {
+        return Err(CoreError::InvalidEntry(format!(
+            "{field} '{value}' must not start with '-' (flag injection)"
+        )));
+    }
+    if value.chars().any(|c| c == '\0' || c.is_control()) {
+        return Err(CoreError::InvalidEntry(format!(
+            "{field} must not contain NUL or control characters"
+        )));
+    }
+    if value.chars().any(char::is_whitespace) {
+        return Err(CoreError::InvalidEntry(format!(
+            "{field} must not contain whitespace"
+        )));
+    }
+    if !value.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(CoreError::InvalidEntry(format!(
+            "{field} must contain only printable ASCII characters"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_lowercase_slug(field: &str, value: &str, max_len: usize) -> CoreResult<()> {
+    reject_common_bad_chars(field, value, max_len)?;
+    let bytes = value.as_bytes();
+    if !(bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit()) {
+        return Err(CoreError::InvalidEntry(format!(
+            "{field} '{value}' must start with a lowercase ASCII letter or digit"
+        )));
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-' || *b == b'_')
+    {
+        return Err(CoreError::InvalidEntry(format!(
+            "{field} '{value}' must contain only lowercase ASCII letters, digits, '-', or '_'"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_machine_type(value: &str) -> CoreResult<()> {
+    reject_common_bad_chars("vm machine_type", value, MAX_SLUG_LEN)?;
+    let bytes = value.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric() {
+        return Err(CoreError::InvalidEntry(format!(
+            "vm machine_type '{value}' must start with an ASCII letter or digit"
+        )));
+    }
+    if value.contains("..") {
+        return Err(CoreError::InvalidEntry(format!(
+            "vm machine_type '{value}' must not contain '..'"
+        )));
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_' || *b == b'.')
+    {
+        return Err(CoreError::InvalidEntry(format!(
+            "vm machine_type '{value}' contains invalid characters"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_ssh_user(value: &str) -> CoreResult<()> {
+    reject_common_bad_chars("ssh_user", value, MAX_SLUG_LEN)?;
+    let bytes = value.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric() {
+        return Err(CoreError::InvalidEntry(format!(
+            "ssh_user '{value}' must start with an ASCII letter or digit"
+        )));
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
+    {
+        return Err(CoreError::InvalidEntry(format!(
+            "ssh_user '{value}' must contain only ASCII letters, digits, '-', or '_'"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_vm_id(id: &str) -> CoreResult<()> {
+    reject_common_bad_chars("vm id", id, 128)?;
+    let bytes = id.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric() {
+        return Err(CoreError::InvalidEntry(format!(
+            "vm id '{id}' must start with an ASCII letter or digit"
+        )));
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
+    {
+        return Err(CoreError::InvalidEntry(format!(
+            "vm id '{id}' contains invalid characters"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_nix_flake_ref(value: &str) -> CoreResult<()> {
+    reject_common_bad_chars("nix_flake_ref", value, MAX_PATH_LEN)?;
+    if value.contains('\\') {
+        return Err(CoreError::InvalidEntry(
+            "nix_flake_ref must not contain backslashes".to_owned(),
+        ));
+    }
+    if value
+        .bytes()
+        .any(|b| matches!(b, b';' | b'|' | b'$' | b'`' | b'\'' | b'"' | b'<' | b'>'))
+    {
+        return Err(CoreError::InvalidEntry(format!(
+            "nix_flake_ref '{value}' contains disallowed shell metacharacters"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_target_host(host: &str) -> CoreResult<()> {
+    reject_common_bad_chars("target_host", host, MAX_HOST_LEN)?;
+    let bytes = host.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric() {
+        return Err(CoreError::InvalidEntry(format!(
+            "target_host '{host}' must start with an ASCII letter or digit"
+        )));
+    }
+    if host.contains("..") {
+        return Err(CoreError::InvalidEntry(format!(
+            "target_host '{host}' must not contain '..'"
+        )));
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'.' || *b == b'-' || *b == b':')
+    {
+        return Err(CoreError::InvalidEntry(format!(
+            "target_host '{host}' contains invalid hostname or IP characters"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_path_segments_outside_nix_store(field: &str, trimmed: &str) -> CoreResult<()> {
+    let mut segments = Vec::new();
+    for segment in trimmed.split('/') {
+        if segment.is_empty() {
+            return Err(CoreError::InvalidEntry(format!(
+                "{field} contains empty path segment"
+            )));
+        }
+        if segment == "." || segment == ".." {
+            return Err(CoreError::InvalidEntry(format!(
+                "{field} must not contain '.' or '..' traversal segments"
+            )));
+        }
+        if segment.starts_with('-') {
+            return Err(CoreError::InvalidEntry(format!(
+                "{field} path segment '{segment}' must not start with '-'"
+            )));
+        }
+        segments.push(segment);
+    }
+
+    if segments.len() >= 2
+        && segments[0].eq_ignore_ascii_case("nix")
+        && segments[1].eq_ignore_ascii_case("store")
+    {
+        return Err(CoreError::InvalidEntry(format!(
+            "{field} must not point inside /nix/store (PR-08, ADR 0018)"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_secret_path(field: &str, path: &str, require_absolute: bool) -> CoreResult<()> {
+    reject_common_bad_chars(field, path, MAX_PATH_LEN)?;
+    if path.contains('\\') {
+        return Err(CoreError::InvalidEntry(format!(
+            "{field} must not contain backslashes"
+        )));
+    }
+    if require_absolute && !path.starts_with('/') {
+        return Err(CoreError::InvalidEntry(format!(
+            "{field} '{path}' must be an absolute POSIX path"
+        )));
+    }
+    if path == "/" || path.ends_with('/') {
+        return Err(CoreError::InvalidEntry(format!(
+            "{field} '{path}' must refer to a file path, not a directory"
+        )));
+    }
+    let trimmed = path.strip_prefix('/').unwrap_or(path);
+    validate_path_segments_outside_nix_store(field, trimmed)
+}
+
+fn validate_extra_files_dir(dir: &str) -> CoreResult<String> {
+    reject_common_bad_chars("extra_files_dir", dir, MAX_PATH_LEN)?;
+    if dir.contains('\\') {
+        return Err(CoreError::InvalidEntry(
+            "extra_files_dir must not contain backslashes".to_owned(),
+        ));
+    }
+    if dir == "/" {
+        return Err(CoreError::InvalidEntry(
+            "extra_files_dir must not be root '/'".to_owned(),
+        ));
+    }
+    let without_trailing = dir.strip_suffix('/').unwrap_or(dir);
+    if without_trailing.is_empty() || without_trailing.ends_with('/') {
+        return Err(CoreError::InvalidEntry(format!(
+            "extra_files_dir '{dir}' contains empty path segment"
+        )));
+    }
+    let trimmed = without_trailing
+        .strip_prefix('/')
+        .unwrap_or(without_trailing);
+    validate_path_segments_outside_nix_store("extra_files_dir", trimmed)?;
+    Ok(without_trailing.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid_spec() -> VmSpec {
+        VmSpec {
+            name: "worker-vm-01".to_owned(),
+            provider: "gcp".to_owned(),
+            machine_type: "e2-standard-4".to_owned(),
+            region: "us-central1-a".to_owned(),
+            nix_flake_ref: "/home/operator/nixos-config#worker-vm".to_owned(),
+            ssh_user: "nixos".to_owned(),
+            ssh_key_path: "/home/operator/.ssh/id_ed25519".to_owned(),
+            join_cert_runtime_path: "/var/lib/epsilon/join-cert.json".to_owned(),
+            estimated_cost_cents: 150,
+            enable_gcp_oslogin: true,
+        }
+    }
+
+    #[test]
+    fn bootstrap_plan_emits_exact_gcp_and_nixos_anywhere_argv() {
+        let spec = valid_spec();
+        let plan = build_nixos_anywhere_bootstrap_plan(&spec, "203.0.113.10", "/tmp/extra-files")
+            .expect("valid plan");
+
+        assert_eq!(plan.argv.len(), 2);
+        assert_eq!(
+            plan.argv[0],
+            vec![
+                "gcloud",
+                "compute",
+                "instances",
+                "create",
+                "worker-vm-01",
+                "--zone",
+                "us-central1-a",
+                "--machine-type",
+                "e2-standard-4",
+                "--metadata=enable-oslogin=TRUE",
+            ]
+        );
+        assert_eq!(
+            plan.argv[1],
+            vec![
+                "nixos-anywhere",
+                "--flake",
+                "/home/operator/nixos-config#worker-vm",
+                "--build-on",
+                "remote",
+                "--extra-files",
+                "/tmp/extra-files",
+                "--ssh-option",
+                "BatchMode=yes",
+                "--ssh-option",
+                "IdentitiesOnly=yes",
+                "-i",
+                "/home/operator/.ssh/id_ed25519",
+                "nixos@203.0.113.10",
+            ]
+        );
+        assert_eq!(
+            plan.extra_files_rel_paths
+                .get("join_cert")
+                .map(String::as_str),
+            Some("var/lib/epsilon/join-cert.json")
+        );
+    }
+
+    #[test]
+    fn bootstrap_plan_omits_gcloud_when_oslogin_disabled_or_non_gcp() {
+        let mut no_oslogin = valid_spec();
+        no_oslogin.enable_gcp_oslogin = false;
+        let plan =
+            build_nixos_anywhere_bootstrap_plan(&no_oslogin, "203.0.113.11", "/tmp/extra-files")
+                .expect("plan without oslogin");
+        assert_eq!(plan.argv.len(), 1);
+        assert_eq!(plan.argv[0][0], "nixos-anywhere");
+
+        let mut other_provider = valid_spec();
+        other_provider.provider = "hetzner".to_owned();
+        other_provider.enable_gcp_oslogin = true;
+        let plan = build_nixos_anywhere_bootstrap_plan(
+            &other_provider,
+            "203.0.113.12",
+            "/tmp/extra-files",
+        )
+        .expect("plan for non-gcp provider");
+        assert_eq!(plan.argv.len(), 1);
+        assert_eq!(plan.argv[0][0], "nixos-anywhere");
+    }
+
+    #[test]
+    fn validate_vm_spec_rejects_flag_injection_control_chars_and_nix_store_paths() {
+        let mut bad = valid_spec();
+        bad.name = "-evil-flag".to_owned();
+        assert!(validate_vm_spec(&bad).is_err());
+
+        let mut bad = valid_spec();
+        bad.machine_type = "--metadata=evil".to_owned();
+        assert!(validate_vm_spec(&bad).is_err());
+
+        let mut bad = valid_spec();
+        bad.region = "us-central1-a\n--evil".to_owned();
+        assert!(validate_vm_spec(&bad).is_err());
+
+        let mut bad = valid_spec();
+        bad.ssh_user = "root --evil".to_owned();
+        assert!(validate_vm_spec(&bad).is_err());
+
+        let mut bad = valid_spec();
+        bad.nix_flake_ref = "-oProxyCommand=id".to_owned();
+        assert!(validate_vm_spec(&bad).is_err());
+
+        for nix_store_path in [
+            "/nix/store/000000-secret",
+            "/NIX/STORE/000000-secret",
+            "//nix/store/000000-secret",
+            "/nix/./store/000000-secret",
+            "/tmp/../nix/store/000000-secret",
+            "/nix/store",
+            "nix/store/000000-secret",
+        ] {
+            let mut bad_key = valid_spec();
+            bad_key.ssh_key_path = nix_store_path.to_owned();
+            assert!(
+                validate_vm_spec(&bad_key).is_err(),
+                "expected ssh_key_path '{nix_store_path}' to be rejected"
+            );
+
+            let mut bad_cert = valid_spec();
+            bad_cert.join_cert_runtime_path = nix_store_path.to_owned();
+            assert!(
+                validate_vm_spec(&bad_cert).is_err(),
+                "expected join_cert_runtime_path '{nix_store_path}' to be rejected"
+            );
+        }
+
+        // Reject relative join_cert_runtime_path
+        let mut bad_rel_cert = valid_spec();
+        bad_rel_cert.join_cert_runtime_path = "var/lib/epsilon/join-cert.json".to_owned();
+        assert!(validate_vm_spec(&bad_rel_cert).is_err());
+
+        // Reject target_host and extra_files_dir injections
+        let spec = valid_spec();
+        assert!(
+            build_nixos_anywhere_bootstrap_plan(&spec, "-oProxyCommand=id", "/tmp/ef").is_err()
+        );
+        assert!(build_nixos_anywhere_bootstrap_plan(&spec, "host\nid", "/tmp/ef").is_err());
+        assert!(build_nixos_anywhere_bootstrap_plan(&spec, "user@host", "/tmp/ef").is_err());
+        assert!(
+            build_nixos_anywhere_bootstrap_plan(&spec, "203.0.113.10", "/nix/store/ef").is_err()
+        );
+        assert!(build_nixos_anywhere_bootstrap_plan(&spec, "203.0.113.10", "-evil").is_err());
+        assert!(build_nixos_anywhere_bootstrap_plan(&spec, "203.0.113.10", "/").is_err());
+    }
+}

@@ -5,6 +5,7 @@
 
 pub mod agent_loop;
 pub mod bus;
+pub mod compute;
 pub mod discovery;
 pub mod error;
 pub mod project;
@@ -25,6 +26,9 @@ pub use bus::{
     SignatureSigner, SignatureVerifier, chunk_file_for_transfer, constant_time_eq, decode_base64,
     hash_swarm_id, issue_join_cert, open_rendezvous_envelope, seal_rendezvous_envelope, sha256,
     sha256_hex, validate_transfer_rel_path,
+};
+pub use compute::{
+    BudgetedComputeManager, ComputeProvider, build_nixos_anywhere_bootstrap_plan, validate_vm_spec,
 };
 pub use discovery::{
     AgentsDoc, DiscoveryBundle, DiscoveryConfig, PromptTemplate, SkillSummary, SwarmPromptContext,
