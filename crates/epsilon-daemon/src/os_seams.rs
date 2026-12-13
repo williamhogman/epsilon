@@ -24,7 +24,7 @@ use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, watch};
 
 /// Proposed default foreground wait threshold before auto-backgrounding a `bash` command
 /// (north-star default is `"TBD, measure first"`).
-pub const DEFAULT_BASH_WAIT_MS: u64 = 30_000;
+pub const DEFAULT_BASH_WAIT_MS: u64 = 120_000;
 
 /// Proposed default grace window between `SIGTERM` and `SIGKILL` when cancelling a process group
 /// (north-star default is `"TBD, measure first"`).
@@ -401,7 +401,8 @@ impl OsProcessRunner {
     }
 
     /// Subscribe to lossless reactive notifications emitted whenever a background `bash` task
-    /// exits or is killed (`PR-03`, ADR 0007).
+    /// exits naturally or fails (explicitly killed tasks suppress wake-up notifications)
+    /// (`PR-03`, ADR 0007).
     pub fn on_task_exit(&self) -> mpsc::UnboundedReceiver<TaskInfo> {
         let (tx, rx) = mpsc::unbounded_channel();
         let mut subs = self
@@ -559,7 +560,8 @@ impl OsProcessRunner {
             }
 
             let finished_at = clock.now_ms();
-            let final_state = if killed.load(Ordering::SeqCst) {
+            let was_killed = killed.load(Ordering::SeqCst);
+            let final_state = if was_killed {
                 TaskState::Killed
             } else {
                 match status {
@@ -577,11 +579,15 @@ impl OsProcessRunner {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 guard.state = final_state;
-                guard.finished_at_ms = Some(finished_at);
+                guard.finished_at_ms.get_or_insert(finished_at);
                 guard.clone()
             };
 
-            notify_exit_subscribers(&subscribers, completed_info);
+            // Explicitly killed tasks suppress reactive exit wake-up notifications so
+            // intentional `task.kill` calls do not fire zombie post-turn wake-ups.
+            if !was_killed {
+                notify_exit_subscribers(&subscribers, completed_info);
+            }
         });
 
         info

@@ -1789,11 +1789,11 @@ async fn daemon_stop_model_configured_turn_error_and_detached_log_file_e2e() {
             assert_eq!(mode, 0o700, "logs dir must be 0700, got {:o}", mode);
         }
 
-        // Wait briefly for the daemon to flush its startup output to daemon.log.
+        // Wait briefly for the daemon to flush its startup tracing output to daemon.log.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         let log_contents = loop {
             let contents = fs::read_to_string(&log_file).unwrap_or_default();
-            if contents.contains("epsilon daemon listening")
+            if (contents.contains("INFO") && contents.contains("epsilon daemon listening"))
                 || tokio::time::Instant::now() >= deadline
             {
                 break contents;
@@ -1801,8 +1801,12 @@ async fn daemon_stop_model_configured_turn_error_and_detached_log_file_e2e() {
             tokio::time::sleep(Duration::from_millis(25)).await;
         };
         assert!(
-            log_contents.contains("epsilon daemon listening"),
-            "expected daemon.log to contain startup log output, got: {log_contents:?}"
+            log_contents.contains("INFO") && log_contents.contains("epsilon daemon listening"),
+            "expected daemon.log to contain INFO startup tracing output, got: {log_contents:?}"
+        );
+        assert!(
+            !log_contents.contains('\x1b'),
+            "non-TTY daemon.log must not contain ANSI escape codes, got: {log_contents:?}"
         );
 
         // Clean up detached daemon via `epsilon daemon stop`.
@@ -2031,4 +2035,326 @@ async fn cli_e2e_harness_strips_inherited_epsilon_env_and_preserves_explicit_ove
     );
 
     decoy.shutdown().await.expect("shutdown decoy daemon");
+}
+
+#[tokio::test]
+async fn cli_ergonomics_board_tail_aliases_hyphen_post_task_list_and_status_tail() {
+    use std::collections::BTreeMap;
+
+    use epsilon_core::{BashRunRequest, ProcessRunner};
+    use epsilon_daemon::{OsProcessRunner, SystemClock, SystemRng};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&home).expect("create home");
+    fs::create_dir_all(&repo).expect("create repo");
+    init_git_repo(&repo);
+
+    let os_runner = Arc::new(
+        OsProcessRunner::new(
+            home.join("logs"),
+            Arc::new(SystemClock),
+            Arc::new(SystemRng),
+        )
+        .with_kill_grace_ms(120),
+    );
+    let cfg = DaemonConfig::for_home_dir(&home).with_os_process(Arc::clone(&os_runner));
+    let daemon = DaemonServer::bind(cfg).await.expect("bind daemon").spawn();
+    let sock = daemon.socket_path().to_path_buf();
+
+    let run_cli_sync = |args: Vec<String>| {
+        let sock_clone = sock.clone();
+        tokio::task::spawn_blocking(move || {
+            epsilon_std_cmd()
+                .arg("--no-autostart")
+                .arg("--sock")
+                .arg(&sock_clone)
+                .args(&args)
+                .output()
+                .expect("run epsilon cli")
+        })
+    };
+
+    // 1. Create a swarm, then test `board post` with hyphen-prefixed body & `board tail`/`read`/`list` with `-n`/`--limit`.
+    let sw_out = run_cli_sync(vec![
+        "swarm".into(),
+        "create".into(),
+        "CLI Ergonomics".into(),
+        "--id".into(),
+        "cli-erg".into(),
+        "--repo".into(),
+        repo.to_string_lossy().into_owned(),
+    ])
+    .await
+    .expect("join swarm create");
+    assert!(
+        sw_out.status.success(),
+        "swarm create failed: {}",
+        String::from_utf8_lossy(&sw_out.stderr)
+    );
+
+    // Post message #1 starting with `- ` (Markdown bullet list) — must succeed!
+    let post1 = run_cli_sync(vec![
+        "board".into(),
+        "post".into(),
+        "--swarm".into(),
+        "cli-erg".into(),
+        "--from".into(),
+        "coordinator".into(),
+        "- bullet one\n- bullet two".into(),
+    ])
+    .await
+    .expect("join board post 1");
+    assert!(
+        post1.status.success(),
+        "board post starting with '- ' failed: {}",
+        String::from_utf8_lossy(&post1.stderr)
+    );
+
+    for body in ["msg-two", "msg-three", "msg-four"] {
+        let out = run_cli_sync(vec![
+            "board".into(),
+            "post".into(),
+            "--swarm".into(),
+            "cli-erg".into(),
+            "--from".into(),
+            "coordinator".into(),
+            body.into(),
+        ])
+        .await
+        .expect("join board post");
+        assert!(
+            out.status.success(),
+            "board post '{body}' failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // `board tail -n 2` returns only #3 and #4.
+    let tail_2 = run_cli_sync(vec![
+        "board".into(),
+        "tail".into(),
+        "--swarm".into(),
+        "cli-erg".into(),
+        "-n".into(),
+        "2".into(),
+    ])
+    .await
+    .expect("join board tail -n 2");
+    assert!(tail_2.status.success());
+    let tail_2_str = String::from_utf8_lossy(&tail_2.stdout);
+    let tail_2_lines: Vec<&str> = tail_2_str.lines().collect();
+    assert_eq!(tail_2_lines.len(), 2, "got: {tail_2_str:?}");
+    assert!(tail_2_lines[0].contains("msg-three"));
+    assert!(tail_2_lines[1].contains("msg-four"));
+
+    // `board read --since 1 --limit 2` returns #3 and #4 (last 2 after `--since 1`).
+    let read_out = run_cli_sync(vec![
+        "board".into(),
+        "read".into(),
+        "--swarm".into(),
+        "cli-erg".into(),
+        "--since".into(),
+        "1".into(),
+        "--limit".into(),
+        "2".into(),
+    ])
+    .await
+    .expect("join board read");
+    assert!(read_out.status.success());
+    let read_str = String::from_utf8_lossy(&read_out.stdout);
+    assert!(!read_str.contains("msg-two"), "got: {read_str:?}");
+    assert!(read_str.contains("msg-three") && read_str.contains("msg-four"));
+
+    // `board list --json -n 1` returns JSON with only message #4.
+    let list_json = run_cli_sync(vec![
+        "board".into(),
+        "list".into(),
+        "--json".into(),
+        "--swarm".into(),
+        "cli-erg".into(),
+        "-n".into(),
+        "1".into(),
+    ])
+    .await
+    .expect("join board list --json");
+    assert!(list_json.status.success());
+    let parsed_list: Value =
+        serde_json::from_slice(&list_json.stdout).expect("parse board list json");
+    let msgs = parsed_list["messages"].as_array().expect("messages array");
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0]["body"], json!("msg-four"));
+
+    // `board tail -n 0` fails closed with non-zero exit code.
+    let tail_zero = run_cli_sync(vec![
+        "board".into(),
+        "tail".into(),
+        "--swarm".into(),
+        "cli-erg".into(),
+        "-n".into(),
+        "0".into(),
+    ])
+    .await
+    .expect("join board tail -n 0");
+    assert!(
+        !tail_zero.status.success(),
+        "board tail -n 0 must fail closed"
+    );
+
+    // 2. Spawn two real background tasks: one finished multi-line >80-char script with 6 output lines,
+    //    and one still-running `sleep 60` task.
+    let mut exit_rx = os_runner.on_task_exit();
+    let long_multiline_cmd = format!(
+        "for i in 1 2 3 4 5 6; do echo \"out-row-$i\"; done\n# {}",
+        "a".repeat(120)
+    );
+    let done_task = os_runner
+        .spawn_background(BashRunRequest {
+            session_id: SessionId::from("sess-erg"),
+            call_id: "call-done".to_owned(),
+            command: long_multiline_cmd,
+            cwd: repo.to_string_lossy().into_owned(),
+            env: BTreeMap::new(),
+            wait_ms: None,
+            background: true,
+        })
+        .await
+        .expect("spawn done task");
+
+    let exited = tokio::time::timeout(Duration::from_secs(5), exit_rx.recv())
+        .await
+        .expect("timed out waiting for done task exit")
+        .expect("exit channel closed");
+    assert_eq!(exited.id, done_task.id);
+
+    let running_task = os_runner
+        .spawn_background(BashRunRequest {
+            session_id: SessionId::from("sess-erg"),
+            call_id: "call-running".to_owned(),
+            command: "sleep 60".to_owned(),
+            cwd: repo.to_string_lossy().into_owned(),
+            env: BTreeMap::new(),
+            wait_ms: None,
+            background: true,
+        })
+        .await
+        .expect("spawn running task");
+
+    // `task list` flattens multi-line command to a single line and truncates to 80 chars with `...`.
+    let list_all = run_cli_sync(vec!["task".into(), "list".into()])
+        .await
+        .expect("join task list");
+    assert!(list_all.status.success());
+    let list_all_str = String::from_utf8_lossy(&list_all.stdout);
+    let all_lines: Vec<&str> = list_all_str.lines().collect();
+    assert_eq!(
+        all_lines.len(),
+        2,
+        "multi-line task command must render as one line per task, got: {list_all_str:?}"
+    );
+    let done_line = all_lines
+        .iter()
+        .find(|line| line.starts_with(done_task.id.as_str()))
+        .expect("done task row");
+    let cmd_col = done_line.split('\t').nth(3).expect("command column");
+    assert_eq!(
+        cmd_col.chars().count(),
+        80,
+        "truncated command column must be 80 chars, got: {cmd_col:?}"
+    );
+    assert!(
+        cmd_col.ends_with("..."),
+        "truncated command column must end with '...', got: {cmd_col:?}"
+    );
+
+    // `task list --running` and `--running --json` return ONLY the running task.
+    let list_running = run_cli_sync(vec![
+        "task".into(),
+        "list".into(),
+        "--running".into(),
+        "--json".into(),
+    ])
+    .await
+    .expect("join task list --running --json");
+    assert!(list_running.status.success());
+    let running_json: Value =
+        serde_json::from_slice(&list_running.stdout).expect("parse running json");
+    let running_arr = running_json["tasks"].as_array().expect("tasks array");
+    assert_eq!(running_arr.len(), 1);
+    assert_eq!(running_arr[0]["id"], json!(running_task.id.as_str()));
+
+    // `task status <id> --tail 3` prints the last 3 lines of the task log.
+    let status_tail = run_cli_sync(vec![
+        "task".into(),
+        "status".into(),
+        done_task.id.as_str().to_owned(),
+        "--tail".into(),
+        "3".into(),
+    ])
+    .await
+    .expect("join task status --tail");
+    assert!(
+        status_tail.status.success(),
+        "task status --tail failed: {}",
+        String::from_utf8_lossy(&status_tail.stderr)
+    );
+    let tail_stdout = String::from_utf8_lossy(&status_tail.stdout);
+    let tail_section = tail_stdout
+        .split("--- log tail")
+        .nth(1)
+        .expect("expected log tail section");
+    assert!(
+        tail_section.contains("out-row-4")
+            && tail_section.contains("out-row-5")
+            && tail_section.contains("out-row-6"),
+        "expected last 3 lines in output, got: {tail_stdout:?}"
+    );
+    assert!(
+        !tail_section.contains("out-row-1") && !tail_section.contains("out-row-3"),
+        "earlier lines should not appear in --tail 3 output, got: {tail_stdout:?}"
+    );
+
+    // `task status <id> --tail 2 --json` attaches `log_tail` with last 2 lines.
+    let status_tail_json = run_cli_sync(vec![
+        "task".into(),
+        "status".into(),
+        done_task.id.as_str().to_owned(),
+        "--tail".into(),
+        "2".into(),
+        "--json".into(),
+    ])
+    .await
+    .expect("join task status --tail --json");
+    assert!(status_tail_json.status.success());
+    let parsed_status: Value =
+        serde_json::from_slice(&status_tail_json.stdout).expect("parse status json");
+    assert_eq!(parsed_status["log_tail"], json!(["out-row-5", "out-row-6"]));
+
+    // `task status <id> --tail 0` fails closed.
+    let status_tail_zero = run_cli_sync(vec![
+        "task".into(),
+        "status".into(),
+        done_task.id.as_str().to_owned(),
+        "--tail".into(),
+        "0".into(),
+    ])
+    .await
+    .expect("join task status --tail 0");
+    assert!(
+        !status_tail_zero.status.success(),
+        "task status --tail 0 must fail closed"
+    );
+
+    // Clean up running background task & daemon.
+    let kill_out = run_cli_sync(vec![
+        "task".into(),
+        "kill".into(),
+        running_task.id.as_str().to_owned(),
+    ])
+    .await
+    .expect("join task kill");
+    assert!(kill_out.status.success());
+
+    daemon.shutdown().await.expect("shutdown daemon");
 }

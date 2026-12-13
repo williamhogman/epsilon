@@ -1,7 +1,7 @@
 //! Full CLI argument parser and command dispatcher for `epsilon` (ADRs 0003..0010).
 
 use std::fs;
-use std::io::{self, IsTerminal, Read, Write};
+use std::io::{self, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -190,6 +190,9 @@ pub struct TuiArgs {
     pub model: Option<String>,
     #[command(flatten)]
     pub gemini_tools: GeminiToolFlags,
+    /// Enable persistent mode on this session.
+    #[arg(long)]
+    pub persistent: bool,
 }
 
 #[derive(Debug, Args)]
@@ -233,6 +236,9 @@ pub struct SshArgs {
     pub model: Option<String>,
     #[command(flatten)]
     pub gemini_tools: GeminiToolFlags,
+    /// Enable persistent mode on this session.
+    #[arg(long)]
+    pub persistent: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -268,6 +274,9 @@ pub struct RunArgs {
     pub model: Option<String>,
     #[command(flatten)]
     pub gemini_tools: GeminiToolFlags,
+    /// Enable persistent mode on this session.
+    #[arg(long)]
+    pub persistent: bool,
     /// Turn submission mode (`normal`, `steer`, or `follow-up`).
     #[arg(long, value_enum, default_value_t = CliPromptMode::Normal)]
     pub mode: CliPromptMode,
@@ -317,6 +326,12 @@ pub enum SessionCommands {
         /// Clear explicit `CachedContent` prefix from this session.
         #[arg(long)]
         clear_cached_content: bool,
+        /// Enable persistent mode on this session.
+        #[arg(long, conflicts_with = "no_persistent")]
+        persistent: bool,
+        /// Disable persistent mode on this session.
+        #[arg(long)]
+        no_persistent: bool,
     },
 }
 
@@ -364,6 +379,9 @@ pub enum SwarmCommands {
         model: Option<String>,
         #[command(flatten)]
         gemini_tools: GeminiToolFlags,
+        /// Enable persistent mode on the swarm coordinator session.
+        #[arg(long)]
+        persistent: bool,
         /// Optional stall monitor timeout in milliseconds.
         #[arg(long, value_name = "MS")]
         stall_timeout_ms: Option<u64>,
@@ -397,6 +415,9 @@ pub enum SwarmCommands {
         /// Explicitly opt this worker out of inheriting the swarm's shared `CachedContent` prefix.
         #[arg(long, conflicts_with = "cached_content")]
         no_cached_content: bool,
+        /// Enable persistent mode on the spawned worker session(s).
+        #[arg(long)]
+        persistent: bool,
         /// Spawn `<name>-1` .. `<name>-<n>` sharded workers.
         #[arg(long, value_name = "N")]
         shard: Option<u32>,
@@ -443,6 +464,12 @@ pub enum SwarmCommands {
         /// Clear explicit `CachedContent` prefix from this member.
         #[arg(long)]
         clear_cached_content: bool,
+        /// Enable persistent mode on this member.
+        #[arg(long, conflicts_with = "no_persistent")]
+        persistent: bool,
+        /// Disable persistent mode on this member.
+        #[arg(long)]
+        no_persistent: bool,
         /// Target swarm ID (defaults to `$EPSILON_SWARM`).
         #[arg(long, value_name = "ID")]
         swarm: Option<String>,
@@ -496,9 +523,11 @@ pub enum BoardCommands {
         #[arg(long, value_name = "PATH|-", conflicts_with = "message")]
         file: Option<String>,
         /// Inline message body.
+        #[arg(allow_hyphen_values = true)]
         message: Vec<String>,
     },
     /// Tail messages from a swarm's durable board.
+    #[command(alias = "read", alias = "list")]
     Tail {
         /// Target swarm ID (defaults to `$EPSILON_SWARM`).
         #[arg(long, value_name = "ID")]
@@ -506,6 +535,9 @@ pub enum BoardCommands {
         /// Only return messages with `seq > since`.
         #[arg(long, value_name = "SEQ")]
         since: Option<u64>,
+        /// Return only the last `N` matching messages (must be >= 1).
+        #[arg(short = 'n', long, value_name = "N")]
+        limit: Option<usize>,
     },
 }
 
@@ -526,11 +558,17 @@ pub enum TaskCommands {
         /// Filter tasks by session ID.
         #[arg(long, value_name = "ID")]
         session: Option<String>,
+        /// Only show currently running tasks.
+        #[arg(long)]
+        running: bool,
     },
     /// Show detailed status for one background bash task.
     Status {
         /// Task identifier.
         id: String,
+        /// Print the last `N` lines of the task's log file if present (must be >= 1).
+        #[arg(long, value_name = "N")]
+        tail: Option<usize>,
     },
     /// Deliver stdin text to a running background bash task.
     Input {
@@ -839,7 +877,7 @@ pub async fn run_cli(cli: Cli) -> CliResult<()> {
         }
         Some(Commands::Task(args)) => {
             let conn = connect_rpc(ssh_host, &endpoints, autostart).await?;
-            run_task_command(conn.client(), args).await
+            run_task_command(conn.client(), is_remote, args).await
         }
         Some(Commands::Schedule(args)) => {
             let conn = connect_rpc(ssh_host, &endpoints, autostart).await?;
@@ -939,11 +977,16 @@ async fn run_daemon_command(endpoints: &DaemonEndpoints, args: DaemonArgs) -> Cl
     Ok(())
 }
 
+fn daemon_tracing_use_ansi(stderr_is_terminal: bool) -> bool {
+    stderr_is_terminal
+}
+
 fn init_daemon_tracing() {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
+        .with_ansi(daemon_tracing_use_ansi(io::stderr().is_terminal()))
         .with_writer(io::stderr)
         .try_init();
 }
@@ -1147,6 +1190,7 @@ async fn run_tui_command(
             session: args.session,
             model: args.model,
             gemini_tools: args.gemini_tools,
+            persistent: args.persistent,
         };
         return run_ssh_tui_command(ssh_args).await;
     }
@@ -1161,6 +1205,7 @@ async fn run_tui_command(
         args.session.as_deref(),
         args.model.as_deref(),
         &args.gemini_tools,
+        args.persistent,
     )
     .await?;
     run_tui(transport, initial_state).await?;
@@ -1178,6 +1223,7 @@ async fn run_ssh_tui_command(args: SshArgs) -> CliResult<()> {
         args.session.as_deref(),
         args.model.as_deref(),
         &args.gemini_tools,
+        args.persistent,
     )
     .await?;
     run_tui(transport, initial_state).await?;
@@ -1191,6 +1237,7 @@ async fn hydrate_tui_state<T: TuiTransport>(
     explicit_session: Option<&str>,
     model: Option<&str>,
     gemini_tools: &GeminiToolFlags,
+    persistent: bool,
 ) -> CliResult<AppState> {
     let mut state = AppState::new(target);
 
@@ -1221,7 +1268,8 @@ async fn hydrate_tui_state<T: TuiTransport>(
         match existing {
             Some(id) => (id, false),
             None => (
-                create_session_via_transport(transport, ws, model, gemini_tools).await?,
+                create_session_via_transport(transport, ws, model, gemini_tools, persistent)
+                    .await?,
                 true,
             ),
         }
@@ -1239,15 +1287,19 @@ async fn hydrate_tui_state<T: TuiTransport>(
             .unwrap_or(".")
             .to_owned();
         (
-            create_session_via_transport(transport, &remote_ws, model, gemini_tools).await?,
+            create_session_via_transport(transport, &remote_ws, model, gemini_tools, persistent)
+                .await?,
             true,
         )
     };
 
-    if !created_fresh && gemini_tools.any_set() {
+    if !created_fresh && (gemini_tools.any_set() || persistent) {
         let mut tool_params = json!({ "session_id": chosen_session_id });
         if let Some(obj) = tool_params.as_object_mut() {
             gemini_tools.insert_enabled_into(obj, true);
+            if persistent {
+                obj.insert("persistent_mode".to_owned(), json!(true));
+            }
         }
         let _ = transport.call("session.set_tools", tool_params).await?;
     }
@@ -1305,6 +1357,7 @@ async fn create_session_via_transport<T: TuiTransport>(
     workspace_path: &str,
     model: Option<&str>,
     gemini_tools: &GeminiToolFlags,
+    persistent: bool,
 ) -> CliResult<SessionId> {
     let mut params = json!({ "workspace_path": workspace_path });
     if let Some(obj) = params.as_object_mut() {
@@ -1312,6 +1365,9 @@ async fn create_session_via_transport<T: TuiTransport>(
             obj.insert("model".to_owned(), Value::String(m.to_owned()));
         }
         gemini_tools.insert_enabled_into(obj, true);
+        if persistent {
+            obj.insert("persistent_mode".to_owned(), json!(true));
+        }
     }
     let created = transport.call("session.create", params).await?;
     let sid_str = created
@@ -1338,13 +1394,16 @@ async fn run_prompt_command(client: &RpcClient, is_remote: bool, args: RunArgs) 
     {
         Some(sid) => {
             let sid = SessionId::from(sid);
-            if args.model.is_some() || args.gemini_tools.any_set() {
+            if args.model.is_some() || args.gemini_tools.any_set() || args.persistent {
                 let mut update_params = json!({ "session_id": sid });
                 if let Some(obj) = update_params.as_object_mut() {
                     if let Some(ref model) = args.model {
                         obj.insert("model".to_owned(), Value::String(model.clone()));
                     }
                     args.gemini_tools.insert_enabled_into(obj, true);
+                    if args.persistent {
+                        obj.insert("persistent_mode".to_owned(), json!(true));
+                    }
                 }
                 client.call("session.set_model", update_params).await?;
             }
@@ -1376,6 +1435,9 @@ async fn run_prompt_command(client: &RpcClient, is_remote: bool, args: RunArgs) 
                     obj.insert("model".to_owned(), Value::String(model.to_owned()));
                 }
                 args.gemini_tools.insert_enabled_into(obj, true);
+                if args.persistent {
+                    obj.insert("persistent_mode".to_owned(), json!(true));
+                }
             }
             let created = client.call("session.create", create_params).await?;
             let sid = created
@@ -1484,6 +1546,7 @@ async fn run_swarm_command(client: &RpcClient, is_remote: bool, args: SwarmArgs)
             id,
             model,
             gemini_tools,
+            persistent,
             stall_timeout_ms,
         } => {
             let base_repo_path = if is_remote {
@@ -1514,6 +1577,9 @@ async fn run_swarm_command(client: &RpcClient, is_remote: bool, args: SwarmArgs)
                         "shared_cached_content".to_owned(),
                         Value::String(shared_cache),
                     );
+                }
+                if persistent {
+                    obj.insert("persistent_mode".to_owned(), json!(true));
                 }
                 if let Some(ms) = stall_timeout_ms {
                     obj.insert("stall_timeout_ms".to_owned(), json!(ms));
@@ -1607,6 +1673,7 @@ async fn run_swarm_command(client: &RpcClient, is_remote: bool, args: SwarmArgs)
             model,
             gemini_tools,
             no_cached_content,
+            persistent,
             shard,
             brief,
             brief_file,
@@ -1634,6 +1701,9 @@ async fn run_swarm_command(client: &RpcClient, is_remote: bool, args: SwarmArgs)
                 gemini_tools.insert_enabled_into(obj, true);
                 if no_cached_content {
                     obj.insert("cached_content".to_owned(), Value::Null);
+                }
+                if persistent {
+                    obj.insert("persistent_mode".to_owned(), json!(true));
                 }
                 if let Some(n) = shard {
                     obj.insert("shards".to_owned(), json!(n));
@@ -1673,6 +1743,8 @@ async fn run_swarm_command(client: &RpcClient, is_remote: bool, args: SwarmArgs)
             no_code_execution,
             cached_content,
             clear_cached_content,
+            persistent,
+            no_persistent,
             swarm,
             requester,
         } => {
@@ -1681,15 +1753,17 @@ async fn run_swarm_command(client: &RpcClient, is_remote: bool, args: SwarmArgs)
             let gs = bool_toggle_pair(google_search, no_google_search);
             let uc = bool_toggle_pair(url_context, no_url_context);
             let ce = bool_toggle_pair(code_execution, no_code_execution);
+            let pm = bool_toggle_pair(persistent, no_persistent);
             if model.is_none()
                 && gs.is_none()
                 && uc.is_none()
                 && ce.is_none()
+                && pm.is_none()
                 && cached_content.is_none()
                 && !clear_cached_content
             {
                 return Err(CliError::Usage(
-                    "`epsilon swarm model` requires a model identifier or at least one tool/cache flag"
+                    "`epsilon swarm model` requires a model identifier or at least one tool/cache/persistent flag"
                         .to_owned(),
                 ));
             }
@@ -1710,6 +1784,9 @@ async fn run_swarm_command(client: &RpcClient, is_remote: bool, args: SwarmArgs)
                 }
                 if let Some(v) = ce {
                     obj.insert("code_execution".to_owned(), json!(v));
+                }
+                if let Some(v) = pm {
+                    obj.insert("persistent_mode".to_owned(), json!(v));
                 }
                 if clear_cached_content {
                     obj.insert("cached_content".to_owned(), Value::Null);
@@ -1833,7 +1910,16 @@ async fn run_board_command(client: &RpcClient, args: BoardArgs) -> CliResult<()>
                 print_json(&val)?;
             }
         }
-        BoardCommands::Tail { swarm, since } => {
+        BoardCommands::Tail {
+            swarm,
+            since,
+            limit,
+        } => {
+            if limit == Some(0) {
+                return Err(CliError::Usage(
+                    "`--limit` / `-n` must be greater than 0".to_owned(),
+                ));
+            }
             let swarm_id = resolve_swarm_id(swarm)?;
             let mut params = json!({ "swarm_id": swarm_id });
             if let Some(seq) = since
@@ -1841,7 +1927,14 @@ async fn run_board_command(client: &RpcClient, args: BoardArgs) -> CliResult<()>
             {
                 obj.insert("since_seq".to_owned(), json!(seq));
             }
-            let val = client.call("board.tail", params).await?;
+            let mut val = client.call("board.tail", params).await?;
+            if let Some(n) = limit
+                && let Some(arr) = val.get_mut("messages").and_then(Value::as_array_mut)
+                && arr.len() > n
+            {
+                let drop_count = arr.len() - n;
+                arr.drain(..drop_count);
+            }
             if json_out {
                 print_json(&val)?;
             } else {
@@ -1863,15 +1956,121 @@ async fn run_board_command(client: &RpcClient, args: BoardArgs) -> CliResult<()>
 // Task commands
 // -----------------------------------------------------------------------------
 
-async fn run_task_command(client: &RpcClient, args: TaskArgs) -> CliResult<()> {
+/// Maximum visible character width for `task.command` in `epsilon task list`.
+const TASK_LIST_COMMAND_MAX_CHARS: usize = 80;
+
+/// Maximum byte window read from the end of a task log file for `epsilon task status --tail`.
+const TASK_STATUS_TAIL_MAX_BYTES: usize = 256 * 1024;
+
+fn format_task_command_preview(command: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut iter = command
+        .chars()
+        .map(|c| if c == '\r' || c == '\n' { ' ' } else { c });
+    for c in iter.by_ref().take(max_chars) {
+        out.push(c);
+    }
+    if iter.next().is_some() {
+        if max_chars <= 3 {
+            return ".".repeat(max_chars);
+        }
+        let truncated: String = out.chars().take(max_chars - 3).collect();
+        format!("{truncated}...")
+    } else {
+        out
+    }
+}
+
+fn read_bounded_tail_lines(
+    path: &Path,
+    num_lines: usize,
+    max_bytes: usize,
+) -> CliResult<Option<Vec<String>>> {
+    if num_lines == 0 || max_bytes == 0 {
+        return Ok(Some(Vec::new()));
+    }
+
+    let meta = match fs::metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(CliError::Io(err)),
+    };
+    if !meta.is_file() {
+        return Err(CliError::Usage(format!(
+            "task log '{}' must be a regular file",
+            path.display()
+        )));
+    }
+
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let mut file = match opts.open(path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(CliError::Io(err)),
+    };
+
+    let fmeta = file.metadata()?;
+    if !fmeta.is_file() {
+        return Err(CliError::Usage(format!(
+            "task log '{}' must be a regular file",
+            path.display()
+        )));
+    }
+
+    let file_len = fmeta.len();
+    let start_offset = file_len.saturating_sub(max_bytes as u64);
+    if start_offset > 0 {
+        file.seek(SeekFrom::Start(start_offset))?;
+    }
+
+    let mut buf = Vec::with_capacity(
+        usize::try_from(file_len.saturating_sub(start_offset))
+            .unwrap_or(max_bytes)
+            .min(max_bytes),
+    );
+    file.take(max_bytes as u64).read_to_end(&mut buf)?;
+
+    let text = String::from_utf8_lossy(&buf);
+    let slice = if start_offset > 0 {
+        match text.find('\n') {
+            Some(pos) => &text[pos + 1..],
+            None => text.as_ref(),
+        }
+    } else {
+        text.as_ref()
+    };
+
+    let mut lines: Vec<String> = slice.lines().map(ToOwned::to_owned).collect();
+    if lines.len() > num_lines {
+        let drop_count = lines.len() - num_lines;
+        lines.drain(..drop_count);
+    }
+    Ok(Some(lines))
+}
+
+async fn run_task_command(client: &RpcClient, is_remote: bool, args: TaskArgs) -> CliResult<()> {
     let json_out = args.json;
     match args.command {
-        TaskCommands::List { session } => {
+        TaskCommands::List { session, running } => {
             let params = match session {
                 Some(sid) => json!({ "session_id": sid }),
                 None => json!({}),
             };
-            let val = client.call("task.list", params).await?;
+            let mut val = client.call("task.list", params).await?;
+            if running && let Some(arr) = val.get_mut("tasks").and_then(Value::as_array_mut) {
+                arr.retain(|item| {
+                    item.get("state")
+                        .and_then(|s| s.get("state"))
+                        .and_then(Value::as_str)
+                        == Some("running")
+                });
+            }
             if json_out {
                 print_json(&val)?;
             } else {
@@ -1886,20 +2085,54 @@ async fn run_task_command(client: &RpcClient, args: TaskArgs) -> CliResult<()> {
                     for task in tasks {
                         println!(
                             "{}\t{:?}\tsession={}\t{}",
-                            task.id, task.state, task.session_id, task.command
+                            task.id,
+                            task.state,
+                            task.session_id,
+                            format_task_command_preview(&task.command, TASK_LIST_COMMAND_MAX_CHARS)
                         );
                     }
                 }
             }
         }
-        TaskCommands::Status { id } => {
-            let val = client.call("task.status", json!({ "task_id": id })).await?;
-            if json_out {
-                print_json(&val)?;
-            } else if let Some(task) = val
+        TaskCommands::Status { id, tail } => {
+            if tail == Some(0) {
+                return Err(CliError::Usage(
+                    "`--tail` must be greater than 0".to_owned(),
+                ));
+            }
+            if is_remote && tail.is_some() {
+                return Err(CliError::Usage(
+                    "`epsilon --ssh <host> task status --tail` is not supported for remote log paths"
+                        .to_owned(),
+                ));
+            }
+            let mut val = client.call("task.status", json!({ "task_id": id })).await?;
+            let parsed_task = val
                 .get("task")
-                .and_then(|v| serde_json::from_value::<TaskInfo>(v.clone()).ok())
-            {
+                .and_then(|v| serde_json::from_value::<TaskInfo>(v.clone()).ok());
+            let tail_lines = match (
+                tail,
+                parsed_task.as_ref().and_then(|t| t.log_path.as_deref()),
+            ) {
+                (Some(n), Some(log_path)) => {
+                    read_bounded_tail_lines(Path::new(log_path), n, TASK_STATUS_TAIL_MAX_BYTES)?
+                }
+                _ => None,
+            };
+            if json_out {
+                if tail.is_some()
+                    && let Some(obj) = val.as_object_mut()
+                {
+                    obj.insert(
+                        "log_tail".to_owned(),
+                        match tail_lines {
+                            Some(lines) => json!(lines),
+                            None => Value::Null,
+                        },
+                    );
+                }
+                print_json(&val)?;
+            } else if let Some(task) = parsed_task {
                 println!(
                     "{} state={:?} session={} cwd={} log={} cmd={}",
                     task.id,
@@ -1909,6 +2142,12 @@ async fn run_task_command(client: &RpcClient, args: TaskArgs) -> CliResult<()> {
                     task.log_path.as_deref().unwrap_or("-"),
                     task.command
                 );
+                if let Some(lines) = tail_lines {
+                    println!("--- log tail ({} lines) ---", lines.len());
+                    for line in lines {
+                        println!("{line}");
+                    }
+                }
             } else {
                 print_json(&val)?;
             }
@@ -2288,15 +2527,19 @@ async fn run_session_command(client: &RpcClient, args: SessionArgs) -> CliResult
             no_code_execution,
             cached_content,
             clear_cached_content,
+            persistent,
+            no_persistent,
         } => {
             let session_id = resolve_session_id(session)?;
             let gs = bool_toggle_pair(google_search, no_google_search);
             let uc = bool_toggle_pair(url_context, no_url_context);
             let ce = bool_toggle_pair(code_execution, no_code_execution);
+            let pm = bool_toggle_pair(persistent, no_persistent);
 
             let has_mutation = gs.is_some()
                 || uc.is_some()
                 || ce.is_some()
+                || pm.is_some()
                 || cached_content.is_some()
                 || clear_cached_content;
 
@@ -2340,6 +2583,9 @@ async fn run_session_command(client: &RpcClient, args: SessionArgs) -> CliResult
                 }
                 if let Some(v) = ce {
                     obj.insert("code_execution".to_owned(), json!(v));
+                }
+                if let Some(v) = pm {
+                    obj.insert("persistent_mode".to_owned(), json!(v));
                 }
                 if clear_cached_content {
                     obj.insert("cached_content".to_owned(), Value::Null);
@@ -3167,6 +3413,7 @@ mod tests {
                 None,
                 None,
                 &GeminiToolFlags::default(),
+                false,
             )
             .await
             .expect("hydrate_tui_state");
@@ -3463,5 +3710,395 @@ mod tests {
             load_cache_create_payloads(None, None, &[regular_link], &[], 1024, io::empty())
                 .expect("symlink to regular file should succeed");
         assert_eq!(contents, vec![json!("symlinked prefix")]);
+    }
+
+    #[test]
+    fn board_cli_ergonomics_tail_limit_aliases_and_hyphen_post() {
+        // `board tail -n 5` and `--limit 3`
+        let tail_short =
+            Cli::try_parse_from(["epsilon", "board", "tail", "-n", "5", "--since", "2"])
+                .expect("parse board tail -n");
+        match tail_short.command {
+            Some(Commands::Board(args)) => match args.command {
+                BoardCommands::Tail { since, limit, .. } => {
+                    assert_eq!(since, Some(2));
+                    assert_eq!(limit, Some(5));
+                }
+                other => panic!("expected BoardCommands::Tail, got {other:?}"),
+            },
+            other => panic!("expected Board command, got {other:?}"),
+        }
+
+        // Subcommand aliases `read` and `list`
+        for alias in ["read", "list"] {
+            let parsed = Cli::try_parse_from(["epsilon", "board", alias, "--limit", "3"])
+                .unwrap_or_else(|e| panic!("parse board {alias}: {e}"));
+            match parsed.command {
+                Some(Commands::Board(args)) => match args.command {
+                    BoardCommands::Tail { limit, .. } => assert_eq!(limit, Some(3)),
+                    other => panic!("expected Tail for alias {alias}, got {other:?}"),
+                },
+                other => panic!("expected Board command for alias {alias}, got {other:?}"),
+            }
+        }
+
+        // `board post` accepts bodies starting with `- ` (Markdown bullet lists)
+        let bullet_post = Cli::try_parse_from([
+            "epsilon",
+            "board",
+            "post",
+            "--to",
+            "@coordinator",
+            "- item 1\n- item 2",
+        ])
+        .expect("parse board post starting with '- '");
+        match bullet_post.command {
+            Some(Commands::Board(args)) => match args.command {
+                BoardCommands::Post { to, message, .. } => {
+                    assert_eq!(to, vec!["@coordinator"]);
+                    assert_eq!(message, vec!["- item 1\n- item 2"]);
+                }
+                other => panic!("expected BoardCommands::Post, got {other:?}"),
+            },
+            other => panic!("expected Board command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn task_list_preview_truncation_and_cli_flags() {
+        // Multi-line script flattens CR/LF to single line and truncates cleanly to 80 chars.
+        assert_eq!(
+            format_task_command_preview("echo a\necho b\r\necho c", 80),
+            "echo a echo b  echo c"
+        );
+        let exact_80 = "x".repeat(80);
+        assert_eq!(format_task_command_preview(&exact_80, 80), exact_80);
+
+        let over_80 = format!("line1\n{}", "y".repeat(200));
+        let preview = format_task_command_preview(&over_80, 80);
+        assert_eq!(preview.chars().count(), 80);
+        assert!(preview.ends_with("..."), "preview={preview:?}");
+        assert!(!preview.contains('\n') && !preview.contains('\r'));
+
+        // Multi-byte UTF-8 truncation is char-safe and never panics.
+        let unicode_cmd = "😀".repeat(100);
+        let unicode_preview = format_task_command_preview(&unicode_cmd, 80);
+        assert_eq!(unicode_preview.chars().count(), 80);
+        assert!(unicode_preview.ends_with("..."));
+
+        // `task list --running` and `task status <id> --tail <n>` parse cleanly.
+        let list_running = Cli::try_parse_from(["epsilon", "task", "list", "--running"])
+            .expect("parse task list --running");
+        match list_running.command {
+            Some(Commands::Task(args)) => match args.command {
+                TaskCommands::List { running, .. } => assert!(running),
+                other => panic!("expected TaskCommands::List, got {other:?}"),
+            },
+            other => panic!("expected Task command, got {other:?}"),
+        }
+
+        let status_tail =
+            Cli::try_parse_from(["epsilon", "task", "status", "task-1", "--tail", "15"])
+                .expect("parse task status --tail");
+        match status_tail.command {
+            Some(Commands::Task(args)) => match args.command {
+                TaskCommands::Status { id, tail } => {
+                    assert_eq!(id, "task-1");
+                    assert_eq!(tail, Some(15));
+                }
+                other => panic!("expected TaskCommands::Status, got {other:?}"),
+            },
+            other => panic!("expected Task command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn read_bounded_tail_lines_handles_normal_large_missing_and_non_regular_files() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+
+        // Missing file -> Ok(None)
+        let missing = tmp.path().join("does-not-exist.log");
+        assert_eq!(
+            read_bounded_tail_lines(&missing, 5, 1024).expect("missing file"),
+            None
+        );
+
+        // Normal multi-line log
+        let log = tmp.path().join("task.log");
+        let content: String = (1..=10).map(|i| format!("line-{i}\n")).collect();
+        fs::write(&log, &content).expect("write log");
+        assert_eq!(
+            read_bounded_tail_lines(&log, 3, 4096).expect("tail 3"),
+            Some(vec![
+                "line-8".to_owned(),
+                "line-9".to_owned(),
+                "line-10".to_owned(),
+            ])
+        );
+        // Requesting more lines than present returns all lines cleanly.
+        assert_eq!(
+            read_bounded_tail_lines(&log, 50, 4096)
+                .expect("tail 50")
+                .unwrap()
+                .len(),
+            10
+        );
+
+        // Large file exceeding max_bytes window reads only bounded tail without partial first line.
+        let big = tmp.path().join("big.log");
+        let big_content: String = (1..=200)
+            .map(|i| format!("entry-{i:04}-payload-0123456789\n"))
+            .collect();
+        fs::write(&big, &big_content).expect("write big log");
+        let bounded = read_bounded_tail_lines(&big, 5, 256)
+            .expect("bounded tail")
+            .expect("some lines");
+        assert_eq!(
+            bounded,
+            vec![
+                "entry-0196-payload-0123456789",
+                "entry-0197-payload-0123456789",
+                "entry-0198-payload-0123456789",
+                "entry-0199-payload-0123456789",
+                "entry-0200-payload-0123456789",
+            ]
+        );
+
+        // Directory fails closed with CliError::Usage.
+        let dir_err =
+            read_bounded_tail_lines(tmp.path(), 5, 1024).expect_err("directory must fail closed");
+        assert!(
+            matches!(dir_err, CliError::Usage(ref msg) if msg.contains("regular file")),
+            "unexpected err: {dir_err:?}"
+        );
+    }
+
+    #[test]
+    fn persistent_flag_parses_across_all_session_and_swarm_commands() {
+        let run = Cli::try_parse_from(["epsilon", "run", "--persistent", "hello"])
+            .expect("parse run --persistent");
+        match run.command {
+            Some(Commands::Run(args)) => assert!(args.persistent),
+            other => panic!("expected Run, got {other:?}"),
+        }
+
+        let tui = Cli::try_parse_from(["epsilon", "tui", "--persistent"])
+            .expect("parse tui --persistent");
+        match tui.command {
+            Some(Commands::Tui(args)) => assert!(args.persistent),
+            other => panic!("expected Tui, got {other:?}"),
+        }
+
+        let ssh = Cli::try_parse_from(["epsilon", "ssh", "devbox", "--persistent"])
+            .expect("parse ssh --persistent");
+        match ssh.command {
+            Some(Commands::Ssh(args)) => assert!(args.persistent),
+            other => panic!("expected Ssh, got {other:?}"),
+        }
+
+        let sw_create =
+            Cli::try_parse_from(["epsilon", "swarm", "create", "My Swarm", "--persistent"])
+                .expect("parse swarm create --persistent");
+        match sw_create.command {
+            Some(Commands::Swarm(args)) => match args.command {
+                SwarmCommands::Create { persistent, .. } => assert!(persistent),
+                other => panic!("expected SwarmCommands::Create, got {other:?}"),
+            },
+            other => panic!("expected Swarm, got {other:?}"),
+        }
+
+        let sw_add = Cli::try_parse_from(["epsilon", "swarm", "add", "worker-1", "--persistent"])
+            .expect("parse swarm add --persistent");
+        match sw_add.command {
+            Some(Commands::Swarm(args)) => match args.command {
+                SwarmCommands::Add { persistent, .. } => assert!(persistent),
+                other => panic!("expected SwarmCommands::Add, got {other:?}"),
+            },
+            other => panic!("expected Swarm, got {other:?}"),
+        }
+
+        let sw_model_on =
+            Cli::try_parse_from(["epsilon", "swarm", "model", "worker-1", "--persistent"])
+                .expect("parse swarm model --persistent");
+        match sw_model_on.command {
+            Some(Commands::Swarm(args)) => match args.command {
+                SwarmCommands::Model {
+                    persistent,
+                    no_persistent,
+                    ..
+                } => {
+                    assert!(persistent);
+                    assert!(!no_persistent);
+                }
+                other => panic!("expected SwarmCommands::Model, got {other:?}"),
+            },
+            other => panic!("expected Swarm, got {other:?}"),
+        }
+
+        let sw_model_off =
+            Cli::try_parse_from(["epsilon", "swarm", "model", "worker-1", "--no-persistent"])
+                .expect("parse swarm model --no-persistent");
+        match sw_model_off.command {
+            Some(Commands::Swarm(args)) => match args.command {
+                SwarmCommands::Model {
+                    persistent,
+                    no_persistent,
+                    ..
+                } => {
+                    assert!(!persistent);
+                    assert!(no_persistent);
+                }
+                other => panic!("expected SwarmCommands::Model, got {other:?}"),
+            },
+            other => panic!("expected Swarm, got {other:?}"),
+        }
+
+        // Conflicting `--persistent` and `--no-persistent` fail closed.
+        assert!(
+            Cli::try_parse_from([
+                "epsilon",
+                "swarm",
+                "model",
+                "worker-1",
+                "--persistent",
+                "--no-persistent",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "epsilon",
+                "session",
+                "tools",
+                "--session",
+                "sess-1",
+                "--persistent",
+                "--no-persistent",
+            ])
+            .is_err()
+        );
+
+        let sess_tools = Cli::try_parse_from([
+            "epsilon",
+            "session",
+            "tools",
+            "--session",
+            "sess-1",
+            "--no-persistent",
+        ])
+        .expect("parse session tools --no-persistent");
+        match sess_tools.command {
+            Some(Commands::Session(args)) => match args.command {
+                SessionCommands::Tools {
+                    persistent,
+                    no_persistent,
+                    ..
+                } => {
+                    assert!(!persistent);
+                    assert!(no_persistent);
+                }
+            },
+            other => panic!("expected Session, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn hydrate_tui_state_forwards_persistent_mode_only_when_enabled() {
+        use epsilon_tui::{ChannelTransport, ConnectionStatus, TransportError};
+
+        async fn capture_calls(
+            explicit_session: Option<&str>,
+            persistent: bool,
+        ) -> Vec<(String, Value)> {
+            let (transport, mut handle) =
+                ChannelTransport::pair(ConnectionStatus::connected(ConnectionTarget::Local));
+            let responder = tokio::spawn(async move {
+                let mut seen = Vec::new();
+                while let Some(call) = handle.rpc_rx.recv().await {
+                    seen.push((call.method.clone(), call.params.clone()));
+                    let resp = match call.method.as_str() {
+                        "daemon.info" => Ok(json!({
+                            "pid": 1234,
+                            "home_dir": "/tmp/eps",
+                            "socket_path": "/tmp/eps/daemon.sock",
+                            "model_configured": true,
+                        })),
+                        "session.list" => Ok(json!({ "sessions": [] })),
+                        "session.create" => Ok(json!({ "session_id": "sess-fresh" })),
+                        "session.set_tools" => Ok(json!({ "ok": true })),
+                        "session.open" => Ok(json!({
+                            "meta": {
+                                "session_id": "sess-fresh",
+                                "project_key": "proj",
+                                "workspace_path": "/tmp/ws",
+                                "model": { "model": "gemini-4-neon", "thinking_level": "high" },
+                                "created_at_ms": 1
+                            },
+                            "state": "idle",
+                            "entries": [],
+                            "tree_entries": [],
+                            "running_tasks": [],
+                            "last_seq": 0,
+                            "prompt_templates": []
+                        })),
+                        "events.subscribe" => Ok(json!({ "subscribed": true })),
+                        other => Err(TransportError::Rpc {
+                            code: -32601,
+                            message: format!("unexpected method {other}"),
+                            data: None,
+                        }),
+                    };
+                    let _ = call.reply.send(resp);
+                }
+                seen
+            });
+
+            let _ = hydrate_tui_state(
+                &transport,
+                ConnectionTarget::Local,
+                Some("/tmp/ws".to_owned()),
+                explicit_session,
+                None,
+                &GeminiToolFlags::default(),
+                persistent,
+            )
+            .await
+            .expect("hydrate_tui_state");
+            drop(transport);
+            responder.await.expect("responder join")
+        }
+
+        // Fresh session with persistent=true sends `"persistent_mode": true` on `session.create`.
+        let calls_create_on = capture_calls(None, true).await;
+        let create_params = calls_create_on
+            .iter()
+            .find(|(m, _)| m == "session.create")
+            .map(|(_, p)| p)
+            .expect("session.create call");
+        assert_eq!(create_params["persistent_mode"], json!(true));
+
+        // Fresh session with persistent=false omits `persistent_mode`.
+        let calls_create_off = capture_calls(None, false).await;
+        let create_params_off = calls_create_off
+            .iter()
+            .find(|(m, _)| m == "session.create")
+            .map(|(_, p)| p)
+            .expect("session.create call");
+        assert!(create_params_off.get("persistent_mode").is_none());
+
+        // Resumed session with persistent=true sends `"persistent_mode": true` on `session.set_tools`.
+        let calls_resume_on = capture_calls(Some("sess-existing"), true).await;
+        let tools_params = calls_resume_on
+            .iter()
+            .find(|(m, _)| m == "session.set_tools")
+            .map(|(_, p)| p)
+            .expect("session.set_tools call");
+        assert_eq!(tools_params["persistent_mode"], json!(true));
+    }
+
+    #[test]
+    fn daemon_tracing_disables_ansi_when_stderr_is_not_a_tty() {
+        assert!(!daemon_tracing_use_ansi(false));
+        assert!(daemon_tracing_use_ansi(true));
     }
 }

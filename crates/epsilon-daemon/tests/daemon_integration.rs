@@ -13,8 +13,8 @@ use epsilon_core::{
     WorkspaceHandle,
 };
 use epsilon_daemon::{
-    DEFAULT_MODEL_NAME, DaemonConfig, DaemonError, DaemonServer, OsProcessRunner, RpcClient,
-    RpcClientError, SystemClock, SystemRng, error_codes, serve_stream,
+    DEFAULT_BASH_WAIT_MS, DEFAULT_MODEL_NAME, DaemonConfig, DaemonError, DaemonServer,
+    OsProcessRunner, RpcClient, RpcClientError, SystemClock, SystemRng, error_codes, serve_stream,
 };
 use epsilon_proto::{
     CoreTool, DaemonEvent, EntryId, EntryKind, EventEnvelope, EventScope, McpCallResult,
@@ -3317,4 +3317,171 @@ async fn os_process_runner_resolves_bash_and_prepends_exe_dir_when_daemon_path_i
                 .any(|p| p == Path::new("/usr/bin") || p == Path::new("/bin")),
         "default system directories must follow exe_dir when daemon PATH is unset; got: {entries:?}"
     );
+}
+
+#[tokio::test]
+async fn default_bash_wait_is_120s_and_kill_task_suppresses_exit_wakeup() {
+    assert_eq!(DEFAULT_BASH_WAIT_MS, 120_000);
+
+    let tmp = TempDir::new().expect("tempdir");
+    let workspace_dir = tmp.path().join("workspace");
+    let logs_dir = tmp.path().join("logs");
+    std::fs::create_dir_all(&workspace_dir).expect("create workspace");
+
+    // 1. Direct OsProcessRunner check: explicit `kill_task` updates `TaskState::Killed` and
+    //    `finished_at_ms` accurately while suppressing `on_task_exit` subscriber notifications.
+    let runner = OsProcessRunner::new(&logs_dir, Arc::new(SystemClock), Arc::new(SystemRng))
+        .with_kill_grace_ms(120);
+    let mut exit_rx = runner.on_task_exit();
+
+    let killed_task = runner
+        .spawn_background(BashRunRequest {
+            session_id: SessionId::from("sess-kill-suppress"),
+            call_id: "call-kill-1".to_owned(),
+            command: "sleep 60".to_owned(),
+            cwd: workspace_dir.to_string_lossy().into_owned(),
+            env: BTreeMap::new(),
+            wait_ms: None,
+            background: true,
+        })
+        .await
+        .expect("spawn sleep task");
+
+    runner
+        .kill_task(&killed_task.id)
+        .await
+        .expect("kill_task should succeed");
+
+    let status = runner
+        .task_status(&killed_task.id)
+        .await
+        .expect("task_status after kill");
+    assert_eq!(status.state, TaskState::Killed);
+    assert!(
+        status.finished_at_ms.is_some(),
+        "killed task must record finished_at_ms"
+    );
+
+    let listed = runner.list_tasks(Some(&SessionId::from("sess-kill-suppress")));
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, killed_task.id);
+    assert_eq!(listed[0].state, TaskState::Killed);
+    assert!(listed[0].finished_at_ms.is_some());
+
+    // Explicitly killed task MUST NOT emit an exit notification on `on_task_exit`.
+    let no_wakeup = tokio::time::timeout(Duration::from_millis(250), exit_rx.recv()).await;
+    assert!(
+        no_wakeup.is_err(),
+        "explicit kill_task must suppress on_task_exit wake-up; got: {no_wakeup:?}"
+    );
+
+    // Natural exit of another background task MUST still emit `on_task_exit`.
+    let natural_task = runner
+        .spawn_background(BashRunRequest {
+            session_id: SessionId::from("sess-kill-suppress"),
+            call_id: "call-natural-1".to_owned(),
+            command: "echo done-naturally".to_owned(),
+            cwd: workspace_dir.to_string_lossy().into_owned(),
+            env: BTreeMap::new(),
+            wait_ms: None,
+            background: true,
+        })
+        .await
+        .expect("spawn natural task");
+
+    let natural_exit = tokio::time::timeout(Duration::from_secs(5), exit_rx.recv())
+        .await
+        .expect("timed out waiting for natural exit notification")
+        .expect("exit subscriber channel closed");
+    assert_eq!(natural_exit.id, natural_task.id);
+    assert_eq!(natural_exit.state, TaskState::Exited { exit_code: 0 });
+    assert!(natural_exit.finished_at_ms.is_some());
+
+    // 2. End-to-end DaemonServer check: `task.kill` marks task `killed` without firing a zombie
+    //    `DaemonEvent::TaskExited` or triggering an extra post-turn model wake-up.
+    let home_dir = tmp.path().join("daemon-home");
+    std::fs::create_dir_all(&home_dir).expect("daemon home");
+
+    let model = Arc::new(ScriptedModelClient::new(vec![
+        bash_tool_turn(
+            "call-daemon-kill",
+            json!({
+                "command": "sleep 60",
+                "background": true,
+            }),
+        ),
+        text_turn("Started background sleep"),
+    ]));
+    let cfg = DaemonConfig::for_home_dir(&home_dir).with_model(model.clone());
+    let daemon = DaemonServer::bind(cfg).await.expect("bind daemon").spawn();
+    let client = RpcClient::connect_unix(daemon.socket_path())
+        .await
+        .expect("connect daemon");
+
+    let created = client
+        .call(
+            "session.create",
+            json!({ "workspace_path": workspace_dir.to_string_lossy() }),
+        )
+        .await
+        .expect("session.create");
+    let session_id = SessionId::from(created["session_id"].as_str().unwrap());
+    let (_ack, mut events) = client
+        .subscribe(EventScope::Session(session_id.clone()), Some(0))
+        .await
+        .expect("subscribe");
+
+    client
+        .call(
+            "session.prompt",
+            json!({ "session_id": session_id, "text": "spawn sleep" }),
+        )
+        .await
+        .expect("prompt");
+
+    let evs = recv_until(&mut events, Duration::from_secs(5), |env| {
+        matches!(
+            &env.event,
+            DaemonEvent::SessionStateChanged {
+                state: SessionState::Idle,
+                ..
+            }
+        )
+    })
+    .await;
+    let task_id = evs
+        .iter()
+        .find_map(|e| match &e.event {
+            DaemonEvent::ToolCompleted { result, .. } => result.task_id.clone(),
+            _ => None,
+        })
+        .expect("background task_id");
+    let requests_before_kill = model.requests().len();
+
+    let kill_ack = client
+        .call("task.kill", json!({ "task_id": task_id }))
+        .await
+        .expect("task.kill");
+    assert_eq!(kill_ack["killed"], json!(true));
+
+    let rpc_status = client
+        .call("task.status", json!({ "task_id": task_id }))
+        .await
+        .expect("task.status");
+    assert_eq!(rpc_status["task"]["state"]["state"], json!("killed"));
+    assert!(rpc_status["task"]["finished_at_ms"].as_u64().is_some());
+
+    // Wait briefly and ensure no zombie TaskExited event or extra model turn fires.
+    let zombie_event = tokio::time::timeout(Duration::from_millis(250), events.recv()).await;
+    assert!(
+        zombie_event.is_err(),
+        "killed task must not emit zombie session event; got: {zombie_event:?}"
+    );
+    assert_eq!(
+        model.requests().len(),
+        requests_before_kill,
+        "killed task must not trigger a post-turn model wake-up"
+    );
+
+    daemon.shutdown().await.expect("shutdown daemon");
 }
