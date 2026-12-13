@@ -29,9 +29,9 @@ terms with their exact meanings; do not coin synonyms.
   `[D32]` (ADR 0006).
 - **Protected verification set**: Files that define or enforce correctness;
   never modified in the same commit as a change they judge.
-- **Quorum**: Three independent fresh-context reviewers (`correctness`,
-  `verifiability`, `simplicity`) trying to refute a proposal; accepts when at
-  least 2 of 3 fail to refute (ADR 0002).
+- **Quorum**: Historical three-reviewer acceptance process from superseded
+  ADR 0002, retired in favor of single-reviewer risk-tiered review `[D64]`
+  (ADR 0015).
 - **Remote VM**: An SSH-accessible machine hosting an `epsilon daemon` reached
   via `epsilon ssh <host>` `[D11]` `[D31]` (ADR 0005).
 - **RPC transport**: Sequenced newline-delimited JSON-RPC protocol over local

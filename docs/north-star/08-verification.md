@@ -1,12 +1,13 @@
 # Verification
 
-Status: Draft v1 (2026-12-11). Deterministic simulation pillar is Decided
-`[D6]`; property matrix covers `PR-01` .. `PR-10` across Accepted ADRs 0003
-through 0010.
+Status: Draft v2 (2026-12-13). Deterministic simulation pillar is Decided
+`[D6]`; lean protected-set and gate review rules are Decided `[D64]`
+(ADR 0015); property matrix covers `PR-01` .. `PR-10` across Accepted ADRs.
 Scope: verification pillars, `PR-*` verification matrix, protected verification
 set, and gate rollout rules.
 Sources: [founding interview](../interviews/2026-12-11-founding-interview.md),
 [design interview](../interviews/2026-12-11-design-interview.md),
+[post-M1 interview](../interviews/2026-12-12-post-m1-interview.md),
 [03-semantics.md](03-semantics.md), [open questions](../open-questions.md).
 
 ## Verification pillars
@@ -30,7 +31,7 @@ Supporting mechanical gates:
   starting in `observe` and flipping to `enforce` once the Cargo workspace
   lands in Phase B.
 - **Optional compile-time determinism bans**: tracked in `[Q-CLIPPY-BANS]`
-  once Milestone 1 seams stabilize.
+  (resolved by ADR 0011).
 - **Lean 4 proofs**: disabled (`lean=off` in `tools/gates.conf`) per `[D6]`.
 
 ## Property verification matrix
@@ -50,8 +51,10 @@ Supporting mechanical gates:
 
 ## Protected verification set
 
-Never modify a check in the same change it judges (ADR 0002). Protected-set
-changes land alone with a stated reason and pass 3-lens quorum:
+Never modify a check in the same change it judges (ADR 0015). Protected-set
+changes land alone with a stated reason and are reviewed by 1 fresh-context
+Reviewer (ADR 0015), or directly via Maker + Coordinator verify for Owner
+`[D#]` decisions:
 
 - `AGENTS.md`, `docs/north-star/02-values.md`, `docs/north-star/03-semantics.md`
 - Accepted ADRs, `docs/adr/README.md`, existing text in `docs/interviews/`
@@ -62,5 +65,6 @@ changes land alone with a stated reason and pass 3-lens quorum:
 ## Gate rollout
 
 Gates in `tools/gates.conf` run in `off`, `observe`, or `enforce`. New gates
-start in `observe` and flip to `enforce` via a standalone quorum-reviewed
-commit after a false-positive review on `main` `[Q-GATE-ENFORCEMENT]`.
+start in `observe` and flip to `enforce` via a standalone commit reviewed by 1
+fresh-context Reviewer (ADR 0015) after a false-positive review on `main`
+`[Q-GATE-ENFORCEMENT]`.

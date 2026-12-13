@@ -12,9 +12,9 @@ cited as `[D#]`.
 - **By owner design interview**: a new interview entry records the owner's words
   verbatim (and any resulting ADR cites `[D#]`). Move the entry under
   `## Closed` with the `[D#]` ID and date.
-- **By quorum**: for operational or non-architectural questions delegated by
-  `[D3]`, an Accepted ADR resolves the question. Move the entry under
-  `## Closed` with the ADR number and date.
+- **By operational ADR review**: for operational or non-architectural
+  questions delegated by `[D3]` `[D64]`, an Accepted ADR (ADR 0015) resolves
+  the question. Move the entry under `## Closed` with the ADR number and date.
 - Never delete an entry; closed entries preserve how questions resolved.
 
 ## Needs the owner
@@ -31,27 +31,28 @@ checklist) remains tracked under `## Open`.
 
 - Context: before CI and branch protection exist, `enforce` binds only agents
   running `tools/verify`.
-- Proposed default: `tools/verify` runs locally and a fresh checker re-runs it
-  on the exact commit before merge; add external CI once a remote exists.
-- Closes by: quorum accepting a gate-enforcement ADR once a remote exists.
+- Proposed default: `tools/verify` runs locally and the Coordinator re-runs it
+  on the exact commit before merge (ADR 0015); add external CI once a remote
+  exists.
+- Closes by: operational ADR review (ADR 0015) once a remote exists.
 
-### [Q-OWNER-DECISION-OVERRIDE] Whether quorum may override an owner decision
+### [Q-OWNER-DECISION-OVERRIDE] Whether operational ADR review may override an owner decision
 
-- Context: quorum accepts operational ADRs (ADR 0002), while interviews record
-  owner `[D#]` decisions.
-- Proposed default: quorum cannot override an owner `[D#]`. An ADR departing
-  from `[D#]` cites it, goes through quorum, and stays Proposed until the owner
-  answers in a new interview entry.
+- Context: a single fresh-context reviewer accepts operational ADRs (ADR 0015,
+  superseding ADR 0002), while interviews record owner `[D#]` decisions.
+- Proposed default: agent review cannot override an owner `[D#]`. An ADR
+  departing from `[D#]` cites it, undergoes review, and stays Proposed until
+  the owner answers in a new interview entry.
 - Closes by: owner decision if an override is ever proposed.
 
-### [Q-VERDICT-VALIDITY] What makes a quorum no-refutation verdict valid
+### [Q-VERDICT-VALIDITY] What makes a reviewer no-refutation verdict valid
 
-- Context: ADR 0002 requires each `NO REFUTATION` verdict to list concrete
-  checks tried.
-- Proposed default: the checker verifies each verdict names the commit or
+- Context: ADR 0015 (superseding ADR 0002) requires each `NO REFUTATION`
+  verdict to list concrete checks tried.
+- Proposed default: the Coordinator verifies each verdict names the commit or
   SHA-256 reviewed and lists specific failure modes attempted; a rubber-stamp
   verdict is void and rerun.
-- Closes by: quorum accepting a verdict-validity ADR.
+- Closes by: operational ADR review accepting a verdict-validity ADR (ADR 0015).
 
 ### [Q-ROLLOUT-SCOPE] Scope of owner-approved production rollout
 
@@ -77,11 +78,14 @@ engineering trade-offs:
   environment isolation on the VM or host where `epsilon daemon` runs.
   Mitigation: dedicated SSHable VMs (`[D11]`, ADR 0005) and uncommitted-work
   guards on swarm worktree teardown (`[D35]`, ADR 0008).
-- **T2. Majority quorum vs. single-objection correctness refutation** (ADR 0002):
-  2/3 majority avoids deadlock from one stubborn reviewer, but allows a real
-  correctness objection to be outvoted. Mitigation: architectural ADRs are
-  owner-approved `[D3]`, dissenting verdicts stay linked in every ADR, and
-  deterministic simulation gates enforce core invariants mechanically `[D6]`.
+- **T2. Lean throughput vs. independent correctness review** (`[D64]`, ADR 0015):
+  retiring separate Checkers and 3-lens Quorum from superseded ADR 0002 cuts
+  routine coordination overhead, trading multi-reviewer redundancy for
+  Coordinator merge verification on routine slices and 1 fresh-context
+  Correctness Reviewer on high-risk or protected-set slices. Mitigation:
+  architectural ADRs remain owner-approved `[D3]`, protected-set edits land
+  alone, and deterministic simulation gates enforce core invariants mechanically
+  `[D6]`.
 
 ## Closed
 
