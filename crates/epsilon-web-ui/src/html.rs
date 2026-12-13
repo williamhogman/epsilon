@@ -462,10 +462,18 @@ fn render_swarm_view(state: &WebUiState, out: &mut String) {
     if let Some(roster) = &state.swarm_roster {
         let _ = write!(
             out,
-            r#"<div class="eps-swarm-meta"><strong>{}</strong> <span class="eps-muted">({})</span></div>"#,
+            r#"<div class="eps-swarm-meta"><strong>{}</strong> <span class="eps-muted">({})</span>"#,
             escape_html(&roster.title),
             escape_html(roster.swarm_id.as_str())
         );
+        if let Some(project) = &roster.project {
+            let _ = write!(
+                out,
+                r#" <span class="eps-badge eps-project-badge">[proj:{}]</span>"#,
+                escape_html(project.as_str())
+            );
+        }
+        out.push_str("</div>");
     }
 
     // Hierarchical parent-child worker tree ([D45])

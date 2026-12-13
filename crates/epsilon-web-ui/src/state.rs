@@ -260,6 +260,7 @@ pub struct SwarmTreeRow {
     pub model: ModelConfig,
     pub workspace_mode: WorkspaceMode,
     pub branch: Option<String>,
+    pub parent: Option<String>,
     pub spawned_by: Option<String>,
     pub depth: usize,
     pub prefix: String,
@@ -1001,8 +1002,9 @@ impl WebUiState {
         rows
     }
 
-    /// Build deterministic hierarchical parent-child Swarm worker rows using
-    /// `SwarmMember.spawned_by` (`[D45]`). Guards against missing parents and cycles.
+    /// Build deterministic hierarchical parent-child Swarm worker rows preferring
+    /// `SwarmMember.parent` and falling back to `SwarmMember.spawned_by` (`[D45]`, ADR 0014).
+    /// Guards against missing parents and cycles.
     pub fn build_swarm_tree_rows(&self) -> Vec<SwarmTreeRow> {
         let Some(roster) = &self.swarm_roster else {
             return Vec::new();
@@ -1014,8 +1016,9 @@ impl WebUiState {
         let mut children: BTreeMap<Option<&str>, Vec<&SwarmMember>> = BTreeMap::new();
         for member in roster.members.values() {
             let parent_key = member
-                .spawned_by
+                .parent
                 .as_deref()
+                .or(member.spawned_by.as_deref())
                 .filter(|p| *p != member.name && roster.members.contains_key(*p));
             children.entry(parent_key).or_default().push(member);
         }
@@ -1907,6 +1910,7 @@ impl WebUiState {
             model: member.model.clone(),
             workspace_mode: member.workspace_mode,
             branch: member.branch.clone(),
+            parent: member.parent.clone().or_else(|| member.spawned_by.clone()),
             spawned_by: member.spawned_by.clone(),
             depth,
             prefix,
