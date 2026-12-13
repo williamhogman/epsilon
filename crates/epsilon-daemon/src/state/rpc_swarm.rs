@@ -28,6 +28,7 @@ use super::params::{
 };
 use super::rpc_session::build_summary_from_agent;
 use super::{DaemonState, PendingSessionWork, SessionRecord};
+use crate::mesh_dispatch::{RemoteKillDispatchParams, RemoteSpawnDispatchParams};
 
 /// RAII guard tracking an in-flight swarm member wake-up between `SwarmManager` transition and
 /// `enqueue_session_work` so a draining driver cannot clobber `Working` back to `Waiting`.
@@ -43,7 +44,7 @@ impl Drop for WakeupGuard {
 }
 
 impl DaemonState {
-    pub(super) async fn rpc_swarm_create(
+    pub(crate) async fn rpc_swarm_create(
         self: &Arc<Self>,
         params: Value,
     ) -> Result<Value, RpcError> {
@@ -225,7 +226,7 @@ impl DaemonState {
         }))
     }
 
-    pub(super) async fn rpc_swarm_add(self: &Arc<Self>, params: Value) -> Result<Value, RpcError> {
+    pub(crate) async fn rpc_swarm_add(self: &Arc<Self>, params: Value) -> Result<Value, RpcError> {
         let params: SwarmAddParams = parse_params(params)?;
         validate_id_slug("swarm_id", params.swarm_id.as_str())?;
         let swarm_arc = self.get_swarm(&params.swarm_id).await?;
@@ -236,6 +237,84 @@ impl DaemonState {
         let brief = params.brief.unwrap_or_default();
         let start = params.start.unwrap_or(true);
         let workspace_mode = params.workspace_mode.unwrap_or(WorkspaceMode::Inherit);
+
+        if params.node.is_some() || params.node_selector.is_some() {
+            if params.workspace_dir.is_some() {
+                return Err(RpcError::new(
+                    RpcError::INVALID_PARAMS,
+                    "workspace_dir is forbidden for remote swarm.add dispatch ([D68])",
+                ));
+            }
+            if params.fork_from_member.is_some() {
+                return Err(RpcError::new(
+                    RpcError::INVALID_PARAMS,
+                    "fork_from_member is not supported for remote swarm.add dispatch",
+                ));
+            }
+            if params.shards.is_some() {
+                return Err(RpcError::new(
+                    RpcError::INVALID_PARAMS,
+                    "shards is not supported for remote swarm.add dispatch",
+                ));
+            }
+            let has_tool_override = params.google_search.is_some()
+                || params.url_context.is_some()
+                || params.code_execution.is_some()
+                || params.persistent_mode.is_some();
+            let resolved_model = match params.model {
+                Some(model_input) => {
+                    let mut cfg = model_input.into_config();
+                    apply_model_tool_overrides(
+                        &mut cfg,
+                        params.google_search,
+                        params.url_context,
+                        params.code_execution,
+                        None,
+                        params.persistent_mode,
+                    )?;
+                    validate_model_config_rpc(&cfg)?;
+                    Some(cfg)
+                }
+                None if has_tool_override => {
+                    let swarm = swarm_arc.lock().await;
+                    if let Some(req_member) = swarm.member(&requester) {
+                        let mut cfg = req_member.model.clone();
+                        apply_model_tool_overrides(
+                            &mut cfg,
+                            params.google_search,
+                            params.url_context,
+                            params.code_execution,
+                            None,
+                            params.persistent_mode,
+                        )?;
+                        validate_model_config_rpc(&cfg)?;
+                        Some(cfg)
+                    } else {
+                        None
+                    }
+                }
+                None => None,
+            };
+            return self
+                .dispatch_remote_spawn(
+                    &swarm_arc,
+                    RemoteSpawnDispatchParams {
+                        swarm_id: params.swarm_id,
+                        requester,
+                        member_name: params.name,
+                        workspace_mode,
+                        model: resolved_model,
+                        brief,
+                        node: params.node,
+                        node_selector: params.node_selector,
+                        sync_git_bundle: params.sync_git_bundle.unwrap_or(false),
+                        git_ref: params.git_ref,
+                        dispatch_ttl_ms: params.dispatch_ttl_ms,
+                        await_ack_ms: params.await_ack_ms,
+                    },
+                )
+                .await;
+        }
 
         let validated_workspace_dir = match params.workspace_dir {
             None => None,
@@ -534,7 +613,7 @@ impl DaemonState {
         Ok(json!({ "member": updated }))
     }
 
-    pub(super) async fn rpc_swarm_kill(self: &Arc<Self>, params: Value) -> Result<Value, RpcError> {
+    pub(crate) async fn rpc_swarm_kill(self: &Arc<Self>, params: Value) -> Result<Value, RpcError> {
         let params: SwarmKillParams = parse_params(params)?;
         validate_id_slug("swarm_id", params.swarm_id.as_str())?;
         let swarm_arc = self.get_swarm(&params.swarm_id).await?;
@@ -542,7 +621,70 @@ impl DaemonState {
             .requester
             .unwrap_or_else(|| epsilon_core::COORDINATOR_NAME.to_owned());
         let force = params.force.unwrap_or(false);
-        if params.recursive.unwrap_or(false) {
+        let recursive = params.recursive.unwrap_or(false);
+
+        // Route remote proxy member kills over `ALPN_DISPATCH` before touching local workspaces.
+        let remote_host_peer = {
+            let swarm = swarm_arc.lock().await;
+            swarm
+                .member(&params.member)
+                .and_then(|m| m.host_peer.clone())
+        };
+        if let Some(target_peer) = remote_host_peer {
+            {
+                let swarm = swarm_arc.lock().await;
+                if params.member == epsilon_core::COORDINATOR_NAME {
+                    return Err(map_core_err(CoreError::InvalidState(
+                        "cannot kill the swarm coordinator".to_owned(),
+                    )));
+                }
+                let req_member = swarm.member(&requester).ok_or_else(|| {
+                    map_core_err(CoreError::NotFound(format!("swarm member '{requester}'")))
+                })?;
+                if req_member.state == MemberState::Killed {
+                    return Err(map_core_err(CoreError::InvalidState(format!(
+                        "killed member '{requester}' cannot kill other workers"
+                    ))));
+                }
+                let target_member = swarm.member(&params.member).ok_or_else(|| {
+                    map_core_err(CoreError::NotFound(format!(
+                        "swarm member '{}'",
+                        params.member
+                    )))
+                })?;
+                if target_member.state == MemberState::Killed {
+                    return Err(map_core_err(CoreError::InvalidState(format!(
+                        "swarm member '{}' is already killed",
+                        params.member
+                    ))));
+                }
+                if requester != epsilon_core::COORDINATOR_NAME
+                    && target_member.spawned_by.as_deref() != Some(requester.as_str())
+                {
+                    return Err(map_core_err(CoreError::InvalidState(format!(
+                        "worker '{requester}' may only kill helpers it added (not '{}')",
+                        params.member
+                    ))));
+                }
+            }
+            return self
+                .dispatch_remote_kill(
+                    &swarm_arc,
+                    RemoteKillDispatchParams {
+                        swarm_id: params.swarm_id,
+                        requester,
+                        member_name: params.member,
+                        target_peer,
+                        force,
+                        recursive,
+                        dispatch_ttl_ms: params.dispatch_ttl_ms,
+                        await_ack_ms: params.await_ack_ms,
+                    },
+                )
+                .await;
+        }
+
+        if recursive {
             return self
                 .rpc_swarm_kill_recursive(
                     &params.swarm_id,

@@ -198,6 +198,14 @@ pub async fn run_cli(cli: Cli) -> CliResult<()> {
         Some(Commands::Mesh(args)) => {
             crate::mesh::run_mesh(ssh_host, ssh_key, &endpoints, autostart, args).await
         }
+        Some(Commands::Policy(args)) => {
+            crate::policy_inbox::run_policy_command(ssh_host, ssh_key, &endpoints, autostart, args)
+                .await
+        }
+        Some(Commands::Inbox(args)) => {
+            crate::policy_inbox::run_inbox_command(ssh_host, ssh_key, &endpoints, autostart, args)
+                .await
+        }
     }
 }
 

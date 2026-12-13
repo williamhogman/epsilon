@@ -83,6 +83,8 @@ pub struct SwarmMember {
     pub depth: u32,
     #[serde(default)]
     pub last_board_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_peer: Option<PeerId>,
 }
 
 /// Persistent swarm roster metadata (`roster.json`, ADR 0007, ADR 0014).
@@ -182,6 +184,9 @@ mod tests {
         let coord = roster.members.get("coordinator").expect("coordinator");
         assert!(coord.parent.is_none());
         assert_eq!(coord.depth, 0);
+        assert!(coord.host_peer.is_none());
+        let wire = serde_json::to_string(coord).expect("serialize member");
+        assert!(!wire.contains("host_peer"));
     }
 
     #[test]

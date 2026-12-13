@@ -499,6 +499,18 @@ pub(super) struct SwarmAddParams {
     pub(super) brief: Option<String>,
     #[serde(default)]
     pub(super) start: Option<bool>,
+    #[serde(default)]
+    pub(super) node: Option<String>,
+    #[serde(default)]
+    pub(super) node_selector: Option<String>,
+    #[serde(default)]
+    pub(super) sync_git_bundle: Option<bool>,
+    #[serde(default)]
+    pub(super) git_ref: Option<String>,
+    #[serde(default)]
+    pub(super) dispatch_ttl_ms: Option<u64>,
+    #[serde(default)]
+    pub(super) await_ack_ms: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -533,6 +545,10 @@ pub(super) struct SwarmKillParams {
     pub(super) force: Option<bool>,
     #[serde(default)]
     pub(super) recursive: Option<bool>,
+    #[serde(default)]
+    pub(super) dispatch_ttl_ms: Option<u64>,
+    #[serde(default)]
+    pub(super) await_ack_ms: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]

@@ -7,4 +7,5 @@ pub mod commands;
 pub mod connect;
 pub mod mesh;
 pub mod patch;
+pub mod policy_inbox;
 pub mod ssh;

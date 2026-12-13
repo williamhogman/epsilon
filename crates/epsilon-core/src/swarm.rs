@@ -118,6 +118,10 @@ struct PersistedSwarmRoster {
     roster: SwarmRoster,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     shared_cached_content: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    workspace_backends: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    remote_dispatched_members: BTreeSet<String>,
 }
 
 pub struct SwarmManager {
@@ -131,6 +135,7 @@ pub struct SwarmManager {
     delivered_op_ids: BTreeMap<String, BTreeSet<String>>,
     peer_certs: BTreeMap<PeerId, SignedJoinCert>,
     workspace_handles: BTreeMap<String, WorkspaceHandle>,
+    remote_dispatched_members: BTreeSet<String>,
     has_open_work: bool,
     all_waiting_since_ms: Option<u64>,
     stall_fired: bool,
@@ -181,6 +186,7 @@ impl SwarmManager {
             parent: None,
             depth: 0,
             last_board_seq: 0,
+            host_peer: None,
         };
 
         let mut members = BTreeMap::new();
@@ -232,6 +238,7 @@ impl SwarmManager {
             delivered_op_ids: BTreeMap::new(),
             peer_certs: BTreeMap::new(),
             workspace_handles: BTreeMap::new(),
+            remote_dispatched_members: BTreeSet::new(),
             has_open_work: true,
             all_waiting_since_ms: None,
             stall_fired: false,
@@ -283,12 +290,25 @@ impl SwarmManager {
             }
         }
 
-        // Reconstruct workspace handles for active isolated members.
+        // Reconstruct workspace handles for active local isolated members.
         let mut workspace_handles = BTreeMap::new();
         for (name, member) in &roster.members {
             if member.state != MemberState::Killed
                 && member.workspace_mode != WorkspaceMode::Inherit
+                && member.host_peer.is_none()
             {
+                let backend = persisted
+                    .workspace_backends
+                    .get(name)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        let default_name = deps.workspace.name();
+                        if default_name == "composite" {
+                            "git-worktree".to_owned()
+                        } else {
+                            default_name.to_owned()
+                        }
+                    });
                 workspace_handles.insert(
                     name.clone(),
                     WorkspaceHandle {
@@ -296,7 +316,7 @@ impl SwarmManager {
                         path: member.workspace_path.clone(),
                         branch: member.branch.clone(),
                         mode: member.workspace_mode,
-                        backend: deps.workspace.name().to_owned(),
+                        backend,
                     },
                 );
             }
@@ -339,6 +359,17 @@ impl SwarmManager {
                 BTreeMap::new()
             };
 
+        let remote_dispatched_members: BTreeSet<String> = persisted
+            .remote_dispatched_members
+            .into_iter()
+            .filter(|name| {
+                roster
+                    .members
+                    .get(name)
+                    .is_some_and(|m| m.state != MemberState::Killed && m.host_peer.is_none())
+            })
+            .collect();
+
         let mut manager = Self {
             deps,
             swarm_dir,
@@ -350,6 +381,7 @@ impl SwarmManager {
             delivered_op_ids,
             peer_certs: BTreeMap::new(),
             workspace_handles,
+            remote_dispatched_members,
             has_open_work: true,
             all_waiting_since_ms: None,
             stall_fired: false,
@@ -394,6 +426,31 @@ impl SwarmManager {
 
     pub fn workspace_handle(&self, name: &str) -> Option<&WorkspaceHandle> {
         self.workspace_handles.get(name)
+    }
+
+    /// Return all active local members that were spawned via inbound remote dispatch (`[D68]`).
+    pub fn remote_dispatched_members(&self) -> &BTreeSet<String> {
+        &self.remote_dispatched_members
+    }
+
+    /// Durably mark an active local worker as remote-dispatched so `max_concurrent_remote_workers`
+    /// remains accurately enforced across daemon restarts (`[D68]`, ADR 0019).
+    pub async fn mark_member_remote_dispatched(&mut self, name: &str) -> CoreResult<()> {
+        let member = self
+            .roster
+            .members
+            .get(name)
+            .ok_or_else(|| CoreError::NotFound(format!("swarm member '{name}'")))?;
+        if member.host_peer.is_some() {
+            return Err(CoreError::InvalidState(format!(
+                "swarm member '{name}' is a remote proxy, not a locally hosted remote-dispatched worker"
+            )));
+        }
+        if member.state != MemberState::Killed {
+            self.remote_dispatched_members.insert(name.to_owned());
+            self.persist_roster().await?;
+        }
+        Ok(())
     }
 
     pub fn set_open_work(&mut self, has_open_work: bool) {
@@ -685,6 +742,7 @@ impl SwarmManager {
                 parent: Some(req.requester.clone()),
                 depth: requester_member.depth.saturating_add(1),
                 last_board_seq: self.last_seq,
+                host_peer: None,
             };
 
             if req.workspace_mode != WorkspaceMode::Inherit {
@@ -705,6 +763,187 @@ impl SwarmManager {
         self.refresh_stall_timer();
         self.persist_roster().await?;
         Ok(spawned)
+    }
+
+    /// Register a remote proxy worker hosted on `host_peer` in `roster.json` without creating a
+    /// local git worktree or local `AgentLoop` session file (`[D68]`, ADR 0019).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn register_remote_proxy_member(
+        &mut self,
+        requester: &str,
+        member_name: impl Into<String>,
+        host_peer: PeerId,
+        workspace_mode: WorkspaceMode,
+        model: Option<ModelConfig>,
+        initial_state: MemberState,
+        remote_session_id: Option<SessionId>,
+    ) -> CoreResult<SwarmMember> {
+        let member_name = member_name.into();
+        validate_member_slug(&member_name)?;
+        if member_name == COORDINATOR_NAME {
+            return Err(CoreError::InvalidEntry(
+                "remote proxy member cannot use reserved name 'coordinator'".to_owned(),
+            ));
+        }
+        PeerId::parse(host_peer.as_str()).map_err(CoreError::InvalidEntry)?;
+        if !matches!(
+            workspace_mode,
+            WorkspaceMode::Worktree | WorkspaceMode::Fork
+        ) {
+            return Err(CoreError::InvalidState(format!(
+                "remote proxy member '{member_name}' requires isolated workspace_mode (worktree or fork)"
+            )));
+        }
+        let requester_member = self
+            .roster
+            .members
+            .get(requester)
+            .ok_or_else(|| CoreError::NotFound(format!("swarm member '{requester}'")))?
+            .clone();
+        if requester_member.state == MemberState::Killed {
+            return Err(CoreError::InvalidState(format!(
+                "killed member '{requester}' cannot spawn remote workers"
+            )));
+        }
+        if self.roster.members.contains_key(&member_name) {
+            return Err(CoreError::InvalidState(format!(
+                "swarm member '{member_name}' already exists"
+            )));
+        }
+
+        let session_id = remote_session_id
+            .unwrap_or_else(|| SessionId::from(self.deps.rng.next_id("remote-sess")));
+        let resolved_model = model.unwrap_or_else(|| requester_member.model.clone());
+        let project_label = self
+            .roster
+            .project
+            .as_ref()
+            .map_or("_", ProjectSlug::as_str);
+        let member = SwarmMember {
+            name: member_name.clone(),
+            session_id,
+            state: initial_state,
+            model: resolved_model,
+            workspace_mode,
+            workspace_path: format!("remote://{host_peer}/{project_label}/{member_name}"),
+            branch: None,
+            spawned_by: Some(requester.to_owned()),
+            parent: Some(requester.to_owned()),
+            depth: requester_member.depth.saturating_add(1),
+            last_board_seq: self.last_seq,
+            host_peer: Some(host_peer),
+        };
+
+        self.roster
+            .members
+            .insert(member_name.clone(), member.clone());
+        self.emit(DaemonEvent::MemberStateChanged {
+            swarm_id: self.roster.swarm_id.clone(),
+            member: member_name,
+            state: initial_state,
+        });
+        self.stall_fired = false;
+        self.refresh_stall_timer();
+        self.persist_roster().await?;
+        Ok(member)
+    }
+
+    /// Update a remote proxy member's reconciled session ID and lifecycle state after receiving a
+    /// verified `DispatchAck` from its `host_peer`.
+    pub async fn update_remote_proxy_member(
+        &mut self,
+        member_name: &str,
+        remote_session_id: Option<SessionId>,
+        state: MemberState,
+    ) -> CoreResult<SwarmMember> {
+        let updated = {
+            let member = self
+                .roster
+                .members
+                .get_mut(member_name)
+                .ok_or_else(|| CoreError::NotFound(format!("swarm member '{member_name}'")))?;
+            if member.host_peer.is_none() {
+                return Err(CoreError::InvalidState(format!(
+                    "swarm member '{member_name}' is not a remote proxy member"
+                )));
+            }
+            if let Some(sid) = remote_session_id {
+                member.session_id = sid;
+            }
+            member.state = state;
+            member.clone()
+        };
+        self.emit(DaemonEvent::MemberStateChanged {
+            swarm_id: self.roster.swarm_id.clone(),
+            member: member_name.to_owned(),
+            state,
+        });
+        self.persist_roster().await?;
+        Ok(updated)
+    }
+
+    /// Mark an already-terminated remote proxy worker as `Killed` in `roster.json` without
+    /// touching local workspaces (`[D68]`, `PR-09`, ADR 0019).
+    pub async fn mark_remote_member_killed(
+        &mut self,
+        requester: &str,
+        target: &str,
+    ) -> CoreResult<SwarmMember> {
+        if target == COORDINATOR_NAME {
+            return Err(CoreError::InvalidState(
+                "cannot kill the swarm coordinator".to_owned(),
+            ));
+        }
+        let req_member = self
+            .roster
+            .members
+            .get(requester)
+            .ok_or_else(|| CoreError::NotFound(format!("swarm member '{requester}'")))?;
+        if req_member.state == MemberState::Killed {
+            return Err(CoreError::InvalidState(format!(
+                "killed member '{requester}' cannot kill other workers"
+            )));
+        }
+        let target_member = self
+            .roster
+            .members
+            .get(target)
+            .ok_or_else(|| CoreError::NotFound(format!("swarm member '{target}'")))?
+            .clone();
+        if target_member.host_peer.is_none() {
+            return Err(CoreError::InvalidState(format!(
+                "swarm member '{target}' is a local member, not a remote proxy member"
+            )));
+        }
+        if target_member.state == MemberState::Killed {
+            return Err(CoreError::InvalidState(format!(
+                "swarm member '{target}' is already killed"
+            )));
+        }
+        if requester != COORDINATOR_NAME && target_member.spawned_by.as_deref() != Some(requester) {
+            return Err(CoreError::InvalidState(format!(
+                "worker '{requester}' may only kill helpers it added (not '{target}')"
+            )));
+        }
+
+        let killed_member = {
+            let member = self
+                .roster
+                .members
+                .get_mut(target)
+                .ok_or_else(|| CoreError::NotFound(format!("swarm member '{target}'")))?;
+            member.state = MemberState::Killed;
+            member.clone()
+        };
+        self.emit(DaemonEvent::MemberStateChanged {
+            swarm_id: self.roster.swarm_id.clone(),
+            member: target.to_owned(),
+            state: MemberState::Killed,
+        });
+        self.stall_fired = false;
+        self.refresh_stall_timer();
+        self.persist_roster().await?;
+        Ok(killed_member)
     }
 
     /// Update a member's model configuration (coordinator may update any; workers may update
@@ -819,6 +1058,11 @@ impl SwarmManager {
                 "worker '{requester}' may only kill helpers it added (not '{target}')"
             )));
         }
+        if target_member.host_peer.is_some() {
+            return Err(CoreError::InvalidState(format!(
+                "swarm member '{target}' is a remote proxy member; kill via remote dispatch and mark_remote_member_killed"
+            )));
+        }
 
         // PR-09 uncommitted-work guard on isolated worktrees/forks before any state mutation.
         if target_member.workspace_mode != WorkspaceMode::Inherit {
@@ -851,6 +1095,7 @@ impl SwarmManager {
             self.deps.workspace.remove(&handle, force).await?;
             self.workspace_handles.remove(target);
         }
+        self.remote_dispatched_members.remove(target);
 
         let killed_member = {
             let member = self
@@ -940,6 +1185,11 @@ impl SwarmManager {
                 .members
                 .get(target_name)
                 .ok_or_else(|| CoreError::NotFound(format!("swarm member '{target_name}'")))?;
+            if member.host_peer.is_some() {
+                return Err(CoreError::InvalidState(format!(
+                    "subtree contains remote proxy member '{target_name}'; kill remote members via remote dispatch first"
+                )));
+            }
             if member.workspace_mode != WorkspaceMode::Inherit {
                 let handle = self
                     .workspace_handles
@@ -976,6 +1226,7 @@ impl SwarmManager {
                 self.deps.workspace.remove(&handle, force).await?;
                 self.workspace_handles.remove(&target_name);
             }
+            self.remote_dispatched_members.remove(&target_name);
             let killed_member = {
                 let member =
                     self.roster.members.get_mut(&target_name).ok_or_else(|| {
@@ -1697,9 +1948,16 @@ impl SwarmManager {
 
     async fn persist_roster(&self) -> CoreResult<()> {
         let roster_path = join_posix_path(&self.swarm_dir, "roster.json");
+        let workspace_backends = self
+            .workspace_handles
+            .iter()
+            .map(|(k, h)| (k.clone(), h.backend.clone()))
+            .collect();
         let persisted = PersistedSwarmRoster {
             roster: self.roster.clone(),
             shared_cached_content: self.shared_cached_content.clone(),
+            workspace_backends,
+            remote_dispatched_members: self.remote_dispatched_members.clone(),
         };
         let json = serde_json::to_string_pretty(&persisted)
             .map_err(|err| CoreError::InvalidEntry(err.to_string()))?;

@@ -1049,8 +1049,19 @@ impl DaemonState {
     // Internal Helpers
     // -------------------------------------------------------------------------
 
-    fn mesh_dir(&self) -> PathBuf {
+    pub(crate) fn mesh_dir(&self) -> PathBuf {
         self.config().home_dir.join("mesh")
+    }
+
+    pub(crate) async fn load_local_node_cert(&self) -> CoreResult<Option<SignedNodeCert>> {
+        let _guard = self.mesh_lock().lock().await;
+        let mesh_dir = self.mesh_dir();
+        let cert_path = self.mesh_node_cert_path();
+        tokio::task::spawn_blocking(move || {
+            read_private_json::<SignedNodeCert>(&mesh_dir, &cert_path, MAX_MESH_JSON_BYTES)
+        })
+        .await
+        .map_err(|err| CoreError::Io(format!("mesh node cert worker panicked: {err}")))?
     }
 
     fn mesh_ca_key_path(&self) -> PathBuf {
@@ -1262,7 +1273,7 @@ fn ensure_non_symlink_dir(path: &Path) -> CoreResult<()> {
     }
 }
 
-fn ensure_private_dir_created(dir: &Path) -> CoreResult<()> {
+pub(crate) fn ensure_private_dir_created(dir: &Path) -> CoreResult<()> {
     ensure_non_symlink_dir(dir)?;
     if dir.exists() {
         return Ok(());
@@ -1286,7 +1297,7 @@ fn ensure_private_dir_created(dir: &Path) -> CoreResult<()> {
     Ok(())
 }
 
-fn path_exists_no_symlink(path: &Path) -> CoreResult<bool> {
+pub(crate) fn path_exists_no_symlink(path: &Path) -> CoreResult<bool> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
@@ -1311,7 +1322,11 @@ fn path_exists_no_symlink(path: &Path) -> CoreResult<bool> {
     }
 }
 
-fn write_private_json_atomic<T: Serialize>(dir: &Path, path: &Path, value: &T) -> CoreResult<()> {
+pub(crate) fn write_private_json_atomic<T: Serialize>(
+    dir: &Path,
+    path: &Path,
+    value: &T,
+) -> CoreResult<()> {
     ensure_private_dir_created(dir)?;
     let _ = path_exists_no_symlink(path)?;
 
@@ -1374,7 +1389,7 @@ fn write_private_json_atomic<T: Serialize>(dir: &Path, path: &Path, value: &T) -
     Ok(())
 }
 
-fn read_private_json<T: DeserializeOwned>(
+pub(crate) fn read_private_json<T: DeserializeOwned>(
     dir: &Path,
     path: &Path,
     max_bytes: u64,
