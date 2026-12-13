@@ -1,9 +1,11 @@
 //! Real `iroh 1.7.0` QUIC [`BusTransport`](epsilon_core::BusTransport), Ed25519 swarm CA
-//! cryptography, and ChaCha20-Poly1305 AEAD zero-knowledge rendezvous cipher
-//! (`[D39]`–`[D43]`, `[D49]`–`[D52]`, ADR 0016).
+//! cryptography, ChaCha20-Poly1305 AEAD zero-knowledge rendezvous cipher, and generic
+//! open-source zero-knowledge hosted rendezvous server/client
+//! (`[D39]`–`[D43]`, `[D49]`–`[D52]`, `[D59]`, ADR 0016).
 
 pub mod crypto;
 pub mod iroh_transport;
+pub mod rendezvous;
 
 pub use crypto::{
     CHACHA20_POLY1305_KEY_LEN, CHACHA20_POLY1305_NONCE_LEN, CHACHA20_POLY1305_TAG_LEN,
@@ -14,4 +16,14 @@ pub use iroh_transport::{
     DEFAULT_FRAME_TIMEOUT, DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_MAX_CONCURRENT_STREAMS,
     DEFAULT_MAX_INBOX_FRAMES, EPSILON_BUS_ALPN, IrohBusConfig, IrohBusTransport, KeySource,
     MAX_ALPN_LEN, MAX_FRAME_BYTES, MAX_HANDSHAKE_BYTES, RelayConfig,
+};
+pub use rendezvous::{
+    DEFAULT_CLIENT_CONNECT_TIMEOUT, DEFAULT_CLIENT_MAX_RESPONSE_BYTES,
+    DEFAULT_CLIENT_REQUEST_TIMEOUT, DEFAULT_MAX_CONCURRENT_CONNECTIONS,
+    DEFAULT_MAX_ENVELOPES_PER_SWARM, DEFAULT_MAX_PEERS_PER_SWARM, DEFAULT_MAX_SWARMS,
+    DEFAULT_SERVER_REQUEST_TIMEOUT, EnvelopePollResponse, HealthResponse,
+    MAX_ENVELOPE_CIPHERTEXT_BYTES, MAX_PEER_ADDR_LEN, MAX_PEER_ANNOUNCEMENT_TTL_MS,
+    MAX_PEER_DIRECT_ADDRS, MAX_RENDEZVOUS_BODY_BYTES, PeerAnnouncement, PeerDirectoryResponse,
+    PostEnvelopeResponse, RendezvousClient, RendezvousClientConfig, RendezvousServer,
+    RendezvousServerConfig, SequencedRendezvousEnvelope, validate_swarm_id_hash,
 };

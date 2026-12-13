@@ -1,0 +1,823 @@
+//! Offline loopback integration tests for zero-knowledge hosted rendezvous server & client
+//! (`[D8]`, `[D40]`, `[D49]`, `[D52]`, `[D59]`, `PR-08`, ADR 0016).
+//!
+//! Strictly 100% loopback (`127.0.0.1:0`), zero internet traffic, deterministic clock control.
+
+use std::convert::Infallible;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use epsilon_bus::{
+    ChaCha20Poly1305Cipher, Ed25519KeyPair, EnvelopePollResponse, MAX_RENDEZVOUS_BODY_BYTES,
+    PeerAnnouncement, PeerDirectoryResponse, RendezvousClient, RendezvousClientConfig,
+    RendezvousServer, RendezvousServerConfig, SequencedRendezvousEnvelope, SwarmKey,
+};
+use epsilon_core::{Clock, decode_base64, encode_base64, hash_swarm_id, seal_rendezvous_envelope};
+use epsilon_proto::{RendezvousEnvelope, SwarmId};
+use http::{Response, StatusCode};
+use http_body_util::Full;
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+struct ManualClock(AtomicU64);
+
+impl ManualClock {
+    fn new(now_ms: u64) -> Arc<Self> {
+        Arc::new(Self(AtomicU64::new(now_ms)))
+    }
+
+    fn set(&self, now_ms: u64) {
+        self.0.store(now_ms, Ordering::SeqCst);
+    }
+}
+
+impl Clock for ManualClock {
+    fn now_ms(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+fn raw_loopback_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(5))
+        .build()
+        .expect("build raw reqwest client")
+}
+
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+async fn spawn_malicious_json_server(payload: String) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .expect("bind malicious mock server");
+    let addr = listener.local_addr().expect("local addr");
+    let body_bytes = Bytes::from(payload);
+
+    let handle = tokio::spawn(async move {
+        if let Ok((stream, _)) = listener.accept().await {
+            let io = TokioIo::new(stream);
+            let body_for_req = body_bytes.clone();
+            let service = service_fn(move |_req| {
+                let b = body_for_req.clone();
+                async move {
+                    let mut resp = Response::new(Full::new(b));
+                    *resp.status_mut() = StatusCode::OK;
+                    Ok::<_, Infallible>(resp)
+                }
+            });
+            let _ = http1::Builder::new()
+                .keep_alive(false)
+                .serve_connection(io, service)
+                .await;
+        }
+    });
+
+    (format!("http://{addr}"), handle)
+}
+
+#[tokio::test]
+async fn signed_peer_announce_discover_refresh_expiry_and_replay_rejection() {
+    let clock = ManualClock::new(10_000);
+    let server = RendezvousServer::bind(RendezvousServerConfig {
+        clock: Some(clock.clone()),
+        ..RendezvousServerConfig::default()
+    })
+    .await
+    .expect("bind rendezvous server");
+
+    let client = RendezvousClient::new(&server.base_url()).expect("client");
+    assert!(client.health().await.expect("health ok"));
+
+    let swarm_id = SwarmId::from("swarm-discovery-01");
+    let swarm_hash = hash_swarm_id(&swarm_id);
+
+    let kp_a = Ed25519KeyPair::generate();
+    let kp_b = Ed25519KeyPair::generate();
+
+    let ann_a = PeerAnnouncement::sign(
+        swarm_hash.clone(),
+        &kp_a,
+        Some("https://relay-a.example.invalid".to_owned()),
+        vec![
+            "192.0.2.10:4433".to_owned(),
+            "[2001:db8::10]:4433".to_owned(),
+        ],
+        10_000,
+        20_000,
+    )
+    .expect("sign ann_a");
+    let ann_b = PeerAnnouncement::sign(
+        swarm_hash.clone(),
+        &kp_b,
+        None,
+        vec!["192.0.2.20:4433".to_owned()],
+        10_000,
+        30_000,
+    )
+    .expect("sign ann_b");
+
+    client.announce_peer(&ann_a).await.expect("announce a");
+    client.announce_peer(&ann_b).await.expect("announce b");
+
+    let peers = client
+        .discover_peers(&swarm_hash, 10_500)
+        .await
+        .expect("discover both peers");
+    assert_eq!(peers.len(), 2);
+    assert!(peers.contains(&ann_a));
+    assert!(peers.contains(&ann_b));
+
+    // Peer A refreshes with a newer issued_at_ms and updated address.
+    clock.set(12_000);
+    let ann_a_refreshed = PeerAnnouncement::sign(
+        swarm_hash.clone(),
+        &kp_a,
+        Some("https://relay-a2.example.invalid".to_owned()),
+        vec!["192.0.2.11:4434".to_owned()],
+        12_000,
+        25_000,
+    )
+    .expect("sign refreshed ann_a");
+    client
+        .announce_peer(&ann_a_refreshed)
+        .await
+        .expect("refresh ann_a");
+
+    // Replaying older ann_a (issued_at_ms=10_000 < 12_000) must fail closed with 409 Conflict.
+    let raw = raw_loopback_http_client();
+    let replay_resp = raw
+        .post(format!("{}/v1/peers/announce", server.base_url()))
+        .json(&ann_a)
+        .send()
+        .await
+        .expect("send replay");
+    assert_eq!(replay_resp.status(), StatusCode::CONFLICT);
+
+    // Advance clock past ann_a_refreshed expiry (25_000), while ann_b (30_000) remains valid.
+    clock.set(25_000);
+    let remaining = client
+        .discover_peers(&swarm_hash, 25_000)
+        .await
+        .expect("discover remaining");
+    assert_eq!(remaining, vec![ann_b]);
+
+    // Advance past ann_b expiry -> directory becomes empty.
+    clock.set(30_000);
+    let empty = client
+        .discover_peers(&swarm_hash, 30_000)
+        .await
+        .expect("discover empty");
+    assert!(empty.is_empty());
+
+    // Graceful shutdown completes promptly even while `client` holds an idle keep-alive socket.
+    let shutdown_start = Instant::now();
+    server.shutdown().await;
+    assert!(
+        shutdown_start.elapsed() < Duration::from_secs(2),
+        "graceful shutdown took too long: {:?}",
+        shutdown_start.elapsed()
+    );
+    assert!(client.health().await.is_err(), "server should be stopped");
+}
+
+#[tokio::test]
+async fn server_rejects_forged_and_expired_peer_announcements() {
+    let clock = ManualClock::new(50_000);
+    let server = RendezvousServer::bind(RendezvousServerConfig {
+        clock: Some(clock),
+        ..RendezvousServerConfig::default()
+    })
+    .await
+    .expect("bind");
+    let raw = raw_loopback_http_client();
+    let swarm_hash = hash_swarm_id(&SwarmId::from("swarm-auth-test"));
+    let kp = Ed25519KeyPair::generate();
+
+    // 1. Forged signature (tampered direct_addr after signing) -> 401 Unauthorized.
+    let mut forged = PeerAnnouncement::sign(
+        swarm_hash.clone(),
+        &kp,
+        None,
+        vec!["192.0.2.1:4433".to_owned()],
+        50_000,
+        60_000,
+    )
+    .expect("sign");
+    forged.direct_addrs = vec!["192.0.2.99:4433".to_owned()];
+    let resp = raw
+        .post(format!("{}/v1/peers/announce", server.base_url()))
+        .json(&forged)
+        .send()
+        .await
+        .expect("send forged");
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. Signed by wrong key claiming kp's peer_id -> 401 Unauthorized.
+    let attacker = Ed25519KeyPair::generate();
+    let mut spoofed = PeerAnnouncement::sign(
+        swarm_hash.clone(),
+        &attacker,
+        None,
+        vec!["192.0.2.2:4433".to_owned()],
+        50_000,
+        60_000,
+    )
+    .expect("sign attacker");
+    spoofed.peer_id = kp.peer_id();
+    let resp = raw
+        .post(format!("{}/v1/peers/announce", server.base_url()))
+        .json(&spoofed)
+        .send()
+        .await
+        .expect("send spoofed");
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // 3. Expired announcement (expires_at_ms == 50_000 <= now_ms) -> 400 Bad Request.
+    let expired = PeerAnnouncement::sign(
+        swarm_hash.clone(),
+        &kp,
+        None,
+        vec!["192.0.2.3:4433".to_owned()],
+        40_000,
+        50_000,
+    )
+    .expect("sign expired");
+    let resp = raw
+        .post(format!("{}/v1/peers/announce", server.base_url()))
+        .json(&expired)
+        .send()
+        .await
+        .expect("send expired");
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    // 4. Not-yet-valid announcement (issued_at_ms > now_ms) -> 400 Bad Request.
+    let future = PeerAnnouncement::sign(
+        swarm_hash,
+        &kp,
+        None,
+        vec!["192.0.2.4:4433".to_owned()],
+        50_001,
+        60_000,
+    )
+    .expect("sign future");
+    let resp = raw
+        .post(format!("{}/v1/peers/announce", server.base_url()))
+        .json(&future)
+        .send()
+        .await
+        .expect("send future");
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn client_fails_closed_against_malicious_untrusted_rendezvous_server() {
+    let swarm_a = SwarmId::from("swarm-victim-a");
+    let swarm_b = SwarmId::from("swarm-other-b");
+    let hash_a = hash_swarm_id(&swarm_a);
+    let hash_b = hash_swarm_id(&swarm_b);
+    let kp = Ed25519KeyPair::generate();
+
+    // Case 1: Malicious server returns a forged PeerAnnouncement.
+    let mut forged = PeerAnnouncement::sign(
+        hash_a.clone(),
+        &kp,
+        None,
+        vec!["192.0.2.1:4433".to_owned()],
+        1_000,
+        9_000,
+    )
+    .expect("sign");
+    forged.direct_addrs = vec!["198.51.100.66:4433".to_owned()];
+    let body = serde_json::to_string(&PeerDirectoryResponse {
+        peers: vec![forged],
+    })
+    .expect("json");
+    let (url, h) = spawn_malicious_json_server(body).await;
+    let client = RendezvousClient::new(&url).expect("client");
+    assert!(client.discover_peers(&hash_a, 2_000).await.is_err());
+    let _ = h.await;
+
+    // Case 2: Malicious server returns an expired PeerAnnouncement.
+    let expired = PeerAnnouncement::sign(
+        hash_a.clone(),
+        &kp,
+        None,
+        vec!["192.0.2.1:4433".to_owned()],
+        1_000,
+        2_000,
+    )
+    .expect("sign");
+    let body = serde_json::to_string(&PeerDirectoryResponse {
+        peers: vec![expired],
+    })
+    .expect("json");
+    let (url, h) = spawn_malicious_json_server(body).await;
+    let client = RendezvousClient::new(&url).expect("client");
+    assert!(client.discover_peers(&hash_a, 2_000).await.is_err());
+    let _ = h.await;
+
+    // Case 3: Malicious server replays a valid announcement from Swarm B under Swarm A.
+    let cross_swarm = PeerAnnouncement::sign(
+        hash_b,
+        &kp,
+        None,
+        vec!["192.0.2.1:4433".to_owned()],
+        1_000,
+        9_000,
+    )
+    .expect("sign");
+    let body = serde_json::to_string(&PeerDirectoryResponse {
+        peers: vec![cross_swarm],
+    })
+    .expect("json");
+    let (url, h) = spawn_malicious_json_server(body).await;
+    let client = RendezvousClient::new(&url).expect("client");
+    assert!(client.discover_peers(&hash_a, 2_000).await.is_err());
+    let _ = h.await;
+
+    // Case 4: Malicious server returns non-ascending envelope sequence numbers.
+    let key = SwarmKey::generate();
+    let env1 = seal_rendezvous_envelope(
+        &swarm_a,
+        kp.peer_id(),
+        &[1u8; 12],
+        1_000,
+        b"msg-1",
+        key.as_bytes(),
+        &ChaCha20Poly1305Cipher,
+    )
+    .expect("seal 1");
+    let env2 = seal_rendezvous_envelope(
+        &swarm_a,
+        kp.peer_id(),
+        &[2u8; 12],
+        1_001,
+        b"msg-2",
+        key.as_bytes(),
+        &ChaCha20Poly1305Cipher,
+    )
+    .expect("seal 2");
+    let bad_seq_body = serde_json::to_string(&EnvelopePollResponse {
+        envelopes: vec![
+            SequencedRendezvousEnvelope {
+                seq: 5,
+                envelope: env1,
+            },
+            SequencedRendezvousEnvelope {
+                seq: 5,
+                envelope: env2,
+            },
+        ],
+    })
+    .expect("json");
+    let (url, h) = spawn_malicious_json_server(bad_seq_body).await;
+    let client = RendezvousClient::new(&url).expect("client");
+    assert!(client.poll_decrypted(&swarm_a, &key, 0).await.is_err());
+    let _ = h.await;
+
+    // Case 5: Oversized response body exceeds client max_response_bytes -> fails closed.
+    let huge_body = format!(r#"{{"peers":[],"pad":"{}"}}"#, "x".repeat(4096));
+    let (url, h) = spawn_malicious_json_server(huge_body).await;
+    let mut cfg = RendezvousClientConfig::new(url);
+    cfg.max_response_bytes = 512;
+    let client = RendezvousClient::with_config(cfg).expect("client");
+    assert!(client.discover_peers(&hash_a, 2_000).await.is_err());
+    let _ = h.await;
+
+    // Case 6: Malicious server responds with HTTP 302 redirect -> client MUST NOT follow redirects.
+    let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .expect("bind redirect server");
+    let addr = listener.local_addr().expect("addr");
+    let redirect_task = tokio::spawn(async move {
+        if let Ok((stream, _)) = listener.accept().await {
+            let io = TokioIo::new(stream);
+            let service = service_fn(|_req| async {
+                let mut resp = Response::new(Full::new(Bytes::new()));
+                *resp.status_mut() = StatusCode::FOUND;
+                resp.headers_mut().insert(
+                    http::header::LOCATION,
+                    http::HeaderValue::from_static("http://127.0.0.1:1/evil"),
+                );
+                Ok::<_, Infallible>(resp)
+            });
+            let _ = http1::Builder::new()
+                .keep_alive(false)
+                .serve_connection(io, service)
+                .await;
+        }
+    });
+    let client = RendezvousClient::new(&format!("http://{addr}")).expect("client");
+    assert!(client.health().await.is_err());
+    let _ = redirect_task.await;
+}
+
+#[tokio::test]
+async fn zero_knowledge_encrypted_envelopes_catchup_and_zero_plaintext_in_server_memory() {
+    let server = RendezvousServer::bind_loopback().await.expect("bind");
+    let client = RendezvousClient::new(&server.base_url()).expect("client");
+
+    let swarm_a = SwarmId::from("secret-swarm-name-alpha-771");
+    let swarm_b = SwarmId::from("secret-swarm-name-beta-882");
+    let key_a = SwarmKey::generate();
+    let key_b = SwarmKey::generate();
+    let peer_1 = Ed25519KeyPair::generate().peer_id();
+    let peer_2 = Ed25519KeyPair::generate().peer_id();
+
+    let secret_1 = b"TOP-SECRET-DEPLOY-TOKEN-9942-ALPHA";
+    let secret_2 = b"CONFIDENTIAL-OWNER-INSTRUCTION-BRAVO";
+    let secret_3 = b"PRIVATE-BOARD-POST-CHARLIE-731";
+    let secret_b = b"ISOLATED-OTHER-SWARM-DELTA-519";
+
+    let n1 = ChaCha20Poly1305Cipher::generate_nonce();
+    let n2 = ChaCha20Poly1305Cipher::generate_nonce();
+    let n3 = ChaCha20Poly1305Cipher::generate_nonce();
+    let nb = ChaCha20Poly1305Cipher::generate_nonce();
+
+    let seq1 = client
+        .post_encrypted(&swarm_a, &peer_1, &key_a, &n1, secret_1, 1001)
+        .await
+        .expect("post 1");
+    let seq2 = client
+        .post_encrypted(&swarm_a, &peer_2, &key_a, &n2, secret_2, 1002)
+        .await
+        .expect("post 2");
+    let seq_b1 = client
+        .post_encrypted(&swarm_b, &peer_1, &key_b, &nb, secret_b, 1003)
+        .await
+        .expect("post swarm b");
+    let seq3 = client
+        .post_encrypted(&swarm_a, &peer_1, &key_a, &n3, secret_3, 1004)
+        .await
+        .expect("post 3");
+
+    assert_eq!((seq1, seq2, seq3), (1, 2, 3));
+    assert_eq!(seq_b1, 1);
+
+    // Mechanical zero-knowledge proof ([D52]): inspect EVERY byte stored in server memory
+    // (serialized JSON + decoded nonce/ciphertext bytes) and assert ZERO plaintext or raw
+    // SwarmId appears anywhere!
+    let raw_storage = server.inspect_raw_storage_bytes();
+    assert!(!raw_storage.is_empty());
+    for forbidden in [
+        secret_1.as_slice(),
+        secret_2.as_slice(),
+        secret_3.as_slice(),
+        secret_b.as_slice(),
+        swarm_a.as_str().as_bytes(),
+        swarm_b.as_str().as_bytes(),
+    ] {
+        assert!(
+            !contains_subslice(&raw_storage, forbidden),
+            "ZERO-KNOWLEDGE VIOLATION: plaintext {:?} leaked into rendezvous server memory!",
+            String::from_utf8_lossy(forbidden)
+        );
+    }
+
+    // Full catch-up from after_seq=0.
+    let all = client
+        .poll_decrypted(&swarm_a, &key_a, 0)
+        .await
+        .expect("poll all");
+    assert_eq!(
+        all,
+        vec![
+            (1, peer_1.clone(), secret_1.to_vec()),
+            (2, peer_2.clone(), secret_2.to_vec()),
+            (3, peer_1.clone(), secret_3.to_vec()),
+        ]
+    );
+
+    // Incremental catch-up from after_seq=1 and after_seq=3.
+    let delta = client
+        .poll_decrypted(&swarm_a, &key_a, 1)
+        .await
+        .expect("poll after 1");
+    assert_eq!(
+        delta,
+        vec![
+            (2, peer_2.clone(), secret_2.to_vec()),
+            (3, peer_1.clone(), secret_3.to_vec()),
+        ]
+    );
+    let caught_up = client
+        .poll_decrypted(&swarm_a, &key_a, 3)
+        .await
+        .expect("poll after 3");
+    assert!(caught_up.is_empty());
+
+    // Swarm B is strictly isolated.
+    let b_msgs = client
+        .poll_decrypted(&swarm_b, &key_b, 0)
+        .await
+        .expect("poll swarm b");
+    assert_eq!(b_msgs, vec![(1, peer_1, secret_b.to_vec())]);
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn tampered_ciphertext_tampered_aad_and_wrong_swarm_key_fail_closed() {
+    let server = RendezvousServer::bind_loopback().await.expect("bind");
+    let client = RendezvousClient::new(&server.base_url()).expect("client");
+    let raw = raw_loopback_http_client();
+
+    let swarm_id = SwarmId::from("swarm-aead-tamper");
+    let right_key = SwarmKey::generate();
+    let wrong_key = SwarmKey::generate();
+    let sender = Ed25519KeyPair::generate().peer_id();
+    let nonce = ChaCha20Poly1305Cipher::generate_nonce();
+
+    client
+        .post_encrypted(&swarm_id, &sender, &right_key, &nonce, b"authentic", 5_000)
+        .await
+        .expect("post authentic");
+
+    // 1. Wrong SwarmKey must fail closed.
+    assert!(
+        client
+            .poll_decrypted(&swarm_id, &wrong_key, 0)
+            .await
+            .is_err(),
+        "wrong SwarmKey must fail decryption"
+    );
+
+    // 2. Post an envelope whose ciphertext has a flipped bit -> server relays opaque bytes,
+    //    client AEAD decryption MUST fail closed!
+    let mut tampered_ct = seal_rendezvous_envelope(
+        &swarm_id,
+        sender.clone(),
+        &ChaCha20Poly1305Cipher::generate_nonce(),
+        5_001,
+        b"payload-to-corrupt",
+        right_key.as_bytes(),
+        &ChaCha20Poly1305Cipher,
+    )
+    .expect("seal");
+    let mut ct_bytes = decode_base64(&tampered_ct.ciphertext_b64).expect("decode ct");
+    ct_bytes[0] ^= 0x01;
+    tampered_ct.ciphertext_b64 = encode_base64(&ct_bytes);
+
+    let post_resp = raw
+        .post(format!("{}/v1/envelopes", server.base_url()))
+        .json(&tampered_ct)
+        .send()
+        .await
+        .expect("post tampered ct");
+    assert_eq!(post_resp.status(), StatusCode::OK);
+
+    assert!(
+        client
+            .poll_decrypted(&swarm_id, &right_key, 1)
+            .await
+            .is_err(),
+        "tampered ciphertext must fail AEAD authentication"
+    );
+
+    // 3. Post an envelope whose AAD-bound sender_peer was modified -> client MUST fail closed!
+    let mut tampered_aad = seal_rendezvous_envelope(
+        &swarm_id,
+        sender,
+        &ChaCha20Poly1305Cipher::generate_nonce(),
+        5_002,
+        b"aad-bound",
+        right_key.as_bytes(),
+        &ChaCha20Poly1305Cipher,
+    )
+    .expect("seal");
+    tampered_aad.sender_peer = Ed25519KeyPair::generate().peer_id();
+    let post_resp = raw
+        .post(format!("{}/v1/envelopes", server.base_url()))
+        .json(&tampered_aad)
+        .send()
+        .await
+        .expect("post tampered aad");
+    assert_eq!(post_resp.status(), StatusCode::OK);
+
+    assert!(
+        client
+            .poll_decrypted(&swarm_id, &right_key, 2)
+            .await
+            .is_err(),
+        "tampered sender_peer AAD must fail AEAD authentication"
+    );
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn server_enforces_body_size_hash_validation_ring_eviction_and_capacity_caps() {
+    let clock = ManualClock::new(1_000);
+    let server = RendezvousServer::bind(RendezvousServerConfig {
+        max_swarms: 2,
+        max_peers_per_swarm: 2,
+        max_envelopes_per_swarm: 3,
+        clock: Some(clock.clone()),
+        ..RendezvousServerConfig::default()
+    })
+    .await
+    .expect("bind");
+    let raw = raw_loopback_http_client();
+    let client = RendezvousClient::new(&server.base_url()).expect("client");
+
+    // 1. Oversized body (> 256 KiB) with Content-Length -> 413 Payload Too Large.
+    let oversized = vec![b'a'; MAX_RENDEZVOUS_BODY_BYTES + 1];
+    let resp = raw
+        .post(format!("{}/v1/envelopes", server.base_url()))
+        .body(oversized)
+        .send()
+        .await
+        .expect("send oversized");
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    // 2. Oversized body streamed without Content-Length (Transfer-Encoding: chunked) -> 413.
+    {
+        let mut tcp = TcpStream::connect(server.addr())
+            .await
+            .expect("connect raw tcp");
+        let headers = format!(
+            "POST /v1/envelopes HTTP/1.1\r\nHost: {}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+            server.addr()
+        );
+        tcp.write_all(headers.as_bytes())
+            .await
+            .expect("write headers");
+        let chunk_payload = vec![b'b'; 32 * 1024];
+        let chunk_header = format!("{:x}\r\n", chunk_payload.len());
+        for _ in 0..10 {
+            if tcp.write_all(chunk_header.as_bytes()).await.is_err() {
+                break;
+            }
+            if tcp.write_all(&chunk_payload).await.is_err() {
+                break;
+            }
+            if tcp.write_all(b"\r\n").await.is_err() {
+                break;
+            }
+        }
+        let _ = tcp.write_all(b"0\r\n\r\n").await;
+        let _ = tcp.flush().await;
+        let mut response_buf = Vec::new();
+        let _ = tcp.read_to_end(&mut response_buf).await;
+        let response_text = String::from_utf8_lossy(&response_buf);
+        assert!(
+            response_text.starts_with("HTTP/1.1 413"),
+            "expected HTTP/1.1 413 for chunked oversized body, got: {response_text}"
+        );
+    }
+
+    // 3. Invalid swarm_id_hash -> 400 Bad Request on both peer and envelope endpoints.
+    for bad_hash in ["too-short", &"A".repeat(64), &"g".repeat(64)] {
+        let p_resp = raw
+            .get(format!("{}/v1/peers/{bad_hash}", server.base_url()))
+            .send()
+            .await
+            .expect("get bad peer hash");
+        assert_eq!(p_resp.status(), StatusCode::BAD_REQUEST);
+
+        let e_resp = raw
+            .get(format!("{}/v1/envelopes/{bad_hash}", server.base_url()))
+            .send()
+            .await
+            .expect("get bad envelope hash");
+        assert_eq!(e_resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    // 4. Malformed after_seq query -> 400 Bad Request.
+    let valid_hash = hash_swarm_id(&SwarmId::from("swarm-ring-1"));
+    for bad_q in ["after_seq=abc", "after_seq=-1", "after_seq=+1", "foo=bar"] {
+        let resp = raw
+            .get(format!(
+                "{}/v1/envelopes/{valid_hash}?{bad_q}",
+                server.base_url()
+            ))
+            .send()
+            .await
+            .expect("get bad query");
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    // 5. Invalid envelope fields (wrong nonce length != 12, empty ciphertext) -> 400 Bad Request.
+    let bad_nonce_env = RendezvousEnvelope {
+        swarm_id_hash: valid_hash.clone(),
+        sender_peer: Ed25519KeyPair::generate().peer_id(),
+        nonce_b64: encode_base64(&[1u8; 8]),
+        ciphertext_b64: encode_base64(&[2u8; 32]),
+        created_at_ms: 1_000,
+    };
+    let resp = raw
+        .post(format!("{}/v1/envelopes", server.base_url()))
+        .json(&bad_nonce_env)
+        .send()
+        .await
+        .expect("post bad nonce");
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    let empty_ct_env = RendezvousEnvelope {
+        swarm_id_hash: valid_hash.clone(),
+        sender_peer: Ed25519KeyPair::generate().peer_id(),
+        nonce_b64: encode_base64(&[1u8; 12]),
+        ciphertext_b64: String::new(),
+        created_at_ms: 1_000,
+    };
+    let resp = raw
+        .post(format!("{}/v1/envelopes", server.base_url()))
+        .json(&empty_ct_env)
+        .send()
+        .await
+        .expect("post empty ct");
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    // 6. Per-swarm ring eviction (max_envelopes_per_swarm = 3): post 5 -> only seq 3, 4, 5 remain.
+    let swarm1 = SwarmId::from("swarm-ring-1");
+    let key1 = SwarmKey::generate();
+    let peer = Ed25519KeyPair::generate().peer_id();
+    for i in 1u8..=5 {
+        let mut nonce = [0u8; 12];
+        nonce[0] = i;
+        let msg = format!("ring-msg-{i}");
+        let seq = client
+            .post_encrypted(
+                &swarm1,
+                &peer,
+                &key1,
+                &nonce,
+                msg.as_bytes(),
+                1_000 + u64::from(i),
+            )
+            .await
+            .expect("post ring msg");
+        assert_eq!(seq, u64::from(i));
+    }
+    let retained = client
+        .poll_decrypted(&swarm1, &key1, 0)
+        .await
+        .expect("poll ring");
+    let retained_seqs: Vec<u64> = retained.iter().map(|(s, _, _)| *s).collect();
+    assert_eq!(retained_seqs, vec![3, 4, 5]);
+    assert_eq!(retained[0].2, b"ring-msg-3");
+    assert_eq!(retained[2].2, b"ring-msg-5");
+
+    // 7. Max peers per swarm (cap = 2) and max swarms (cap = 2) fail closed with 429,
+    //    and expired peer-only swarm slots are reclaimed cleanly!
+    let swarm2_hash = hash_swarm_id(&SwarmId::from("swarm-peer-only-2"));
+    let swarm3_hash = hash_swarm_id(&SwarmId::from("swarm-peer-only-3"));
+    let kp1 = Ed25519KeyPair::generate();
+    let kp2 = Ed25519KeyPair::generate();
+    let kp3 = Ed25519KeyPair::generate();
+
+    let a1 =
+        PeerAnnouncement::sign(swarm2_hash.clone(), &kp1, None, vec![], 1_000, 2_000).expect("a1");
+    let a2 =
+        PeerAnnouncement::sign(swarm2_hash.clone(), &kp2, None, vec![], 1_000, 2_000).expect("a2");
+    let a3 =
+        PeerAnnouncement::sign(swarm2_hash.clone(), &kp3, None, vec![], 1_000, 2_000).expect("a3");
+    client.announce_peer(&a1).await.expect("announce p1");
+    client.announce_peer(&a2).await.expect("announce p2");
+
+    // 3rd distinct peer in swarm2 hits max_peers_per_swarm=2 -> 429 Too Many Requests.
+    let resp = raw
+        .post(format!("{}/v1/peers/announce", server.base_url()))
+        .json(&a3)
+        .send()
+        .await
+        .expect("3rd peer");
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // 3rd distinct swarm hits max_swarms=2 -> 429 Too Many Requests.
+    let s3_ann = PeerAnnouncement::sign(swarm3_hash.clone(), &kp3, None, vec![], 1_000, 5_000)
+        .expect("s3_ann");
+    let resp = raw
+        .post(format!("{}/v1/peers/announce", server.base_url()))
+        .json(&s3_ann)
+        .send()
+        .await
+        .expect("3rd swarm");
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // Advance clock past swarm2's peer expiry (2_000) -> swarm2 is pruned and swarm3 succeeds!
+    clock.set(2_500);
+    client
+        .announce_peer(&s3_ann)
+        .await
+        .expect("swarm3 succeeds after expired peer-only swarm2 pruned");
+    let s3_peers = client
+        .discover_peers(&swarm3_hash, 2_500)
+        .await
+        .expect("discover s3");
+    assert_eq!(s3_peers, vec![s3_ann]);
+
+    server.shutdown().await;
+}
