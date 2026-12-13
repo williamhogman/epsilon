@@ -4158,6 +4158,11 @@ async fn run_session_command(client: &RpcClient, args: SessionArgs) -> CliResult
                     "session {} compaction deferred until current turn yields",
                     session_id
                 );
+            } else if val.get("noop").and_then(Value::as_bool) == Some(true) {
+                println!(
+                    "session {} compaction skipped (no additional entries beyond keep-recent)",
+                    session_id
+                );
             } else if let Some(entry_id) = val
                 .get("compaction")
                 .or_else(|| val.get("entry"))

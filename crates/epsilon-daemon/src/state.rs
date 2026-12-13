@@ -1894,10 +1894,12 @@ impl DaemonState {
             .map(str::to_owned);
         let keep_recent_opt = params.keep_recent;
 
-        // Deadlock elimination (`#192` P0 #2): inspect `dispatch` BEFORE awaiting
-        // `record.agent.lock().await` so a self-calling agent running inside its own `bash`
-        // tool defers compaction cleanly onto `dispatch.inbox` instead of deadlocking.
-        let deferred = {
+        // Deadlock elimination (`#192` P0 #2) + TOCTOU closure (`#203` MUST #2):
+        // inspect `dispatch` BEFORE awaiting `record.agent.lock().await`. Fail closed on
+        // `killed` or `terminating`; defer onto `dispatch.inbox` when a turn/driver is
+        // active or the daemon is draining; otherwise atomically claim a panic-safe
+        // `SessionDriverGuard` via `dispatch.begin_driver()` before releasing `dispatch`.
+        let (deferred, driver_guard) = {
             let mut dispatch = record
                 .dispatch
                 .lock()
@@ -1912,15 +1914,31 @@ impl DaemonState {
                     ),
                 ));
             }
-            if dispatch.in_turn || dispatch.running || dispatch.terminating || self.is_draining() {
+            if dispatch.terminating {
+                return Err(RpcError::new(
+                    error_codes::INVALID_STATE,
+                    format!(
+                        "session '{}' is terminating and cannot compact",
+                        record.session_id
+                    ),
+                ));
+            }
+            if dispatch.in_turn || dispatch.running || self.is_draining() {
                 dispatch.inbox.push_back(PendingSessionWork::Compact {
                     summary: explicit_summary.take(),
                     keep_recent: keep_recent_opt.unwrap_or(DEFAULT_COMPACT_KEEP_RECENT),
                     focus: focus.take(),
                 });
-                true
+                (true, None)
             } else {
-                false
+                dispatch.begin_driver();
+                (
+                    false,
+                    Some(SessionDriverGuard::new(
+                        Arc::clone(self),
+                        Arc::clone(&record),
+                    )),
+                )
             }
         };
 
@@ -1931,39 +1949,102 @@ impl DaemonState {
             }));
         }
 
-        let mut agent = record.agent.lock().await;
-        let entry = if explicit_summary.is_none() && keep_recent_opt.is_none() {
-            let entry = agent
-                .compact(focus.as_deref())
-                .await
-                .map_err(map_core_err)?;
-            self.flush_session_events(&record).await;
-            entry
-        } else {
-            let keep_recent = keep_recent_opt.unwrap_or(DEFAULT_COMPACT_KEEP_RECENT);
-            self.append_lossless_compaction(
-                &record,
-                &mut agent,
-                explicit_summary.as_deref(),
-                keep_recent,
-                focus.as_deref(),
-                false,
-            )
-            .await
-            .map_err(map_core_err)?
-            .ok_or_else(|| {
-                RpcError::new(
-                    error_codes::INVALID_STATE,
-                    "cannot compact an empty session tree",
+        let mut driver_guard = driver_guard.expect("idle compact acquired driver guard");
+        let compact_result: Result<Option<SessionEntry>, RpcError> = async {
+            let mut agent = record.agent.lock().await;
+            {
+                let mut dispatch = record
+                    .dispatch
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if dispatch.killed || self.is_session_killed(&record.session_id) {
+                    dispatch.killed = true;
+                    return Err(RpcError::new(
+                        error_codes::INVALID_STATE,
+                        format!(
+                            "session '{}' is killed and cannot compact",
+                            record.session_id
+                        ),
+                    ));
+                }
+                if dispatch.terminating {
+                    return Err(RpcError::new(
+                        error_codes::INVALID_STATE,
+                        format!(
+                            "session '{}' is terminating and cannot compact",
+                            record.session_id
+                        ),
+                    ));
+                }
+            }
+
+            if explicit_summary.is_none() && keep_recent_opt.is_none() {
+                let entry = agent
+                    .compact(focus.as_deref())
+                    .await
+                    .map_err(map_core_err)?;
+                self.flush_session_events(&record).await;
+                Ok(Some(entry))
+            } else {
+                let keep_recent = keep_recent_opt.unwrap_or(DEFAULT_COMPACT_KEEP_RECENT);
+                self.append_lossless_compaction(
+                    &record,
+                    &mut agent,
+                    explicit_summary.as_deref(),
+                    keep_recent,
+                    focus.as_deref(),
+                    false,
                 )
-            })?
+                .await
+                .map_err(map_core_err)
+            }
+        }
+        .await;
+
+        // Release `dispatch.running` atomically or hand off to a driver if concurrent work
+        // was enqueued while idle compaction held the driver slot (never strand inbox work).
+        let should_spawn = {
+            let mut dispatch = record
+                .dispatch
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let ctrl = record.control();
+            let has_more_work = !dispatch.inbox.is_empty()
+                || ctrl.has_pending_steer()
+                || ctrl.has_pending_follow_up()
+                || ctrl.is_cancel_requested();
+            if !dispatch.terminating && !dispatch.killed && !self.is_draining() && has_more_work {
+                dispatch.begin_driver();
+                driver_guard.mark_loop_exited();
+                true
+            } else {
+                dispatch.running = false;
+                driver_guard.mark_loop_exited();
+                false
+            }
         };
-        Ok(json!({
-            "session_id": params.session_id,
-            "deferred": false,
-            "entry": entry,
-            "compaction": entry,
-        }))
+        if should_spawn {
+            self.spawn_session_driver(Arc::clone(&record));
+        }
+        drop(driver_guard);
+
+        match compact_result? {
+            Some(entry) => Ok(json!({
+                "session_id": params.session_id,
+                "deferred": false,
+                "compacted": true,
+                "entry": entry,
+                "compaction": entry,
+            })),
+            None => Ok(json!({
+                "session_id": params.session_id,
+                "deferred": false,
+                "compacted": false,
+                "noop": true,
+                "entry": Value::Null,
+                "compaction": Value::Null,
+            })),
+        }
     }
 
     async fn rpc_session_set_model(self: &Arc<Self>, params: Value) -> Result<Value, RpcError> {
@@ -5807,7 +5888,7 @@ impl DaemonState {
                     );
                     break;
                 }
-                if self.is_draining() {
+                if dispatch.terminating || self.is_draining() {
                     dispatch.inbox.push_front(next_work);
                     dispatch.running = false;
                     driver_guard.mark_loop_exited();
@@ -6110,6 +6191,7 @@ impl DaemonState {
             // threshold and enough entries exist beyond `auto_compact_keep_recent`.
             if let Ok(ref summary) = result
                 && !summary.cancelled
+                && summary.model_turns > 0
                 && !self.is_draining()
                 && let Some(threshold) = self.config.auto_compact_prompt_tokens
             {
@@ -6276,18 +6358,10 @@ impl DaemonState {
             return Ok(None);
         }
 
-        let last_compaction_idx = branch
-            .iter()
-            .rposition(|entry| matches!(entry.kind, EntryKind::Compaction { .. }));
-
-        let effective_keep = keep_recent.min(branch.len().saturating_sub(1));
-        let mut replaces_idx = branch
-            .len()
-            .saturating_sub(1)
-            .saturating_sub(effective_keep);
-        if let Some(prev_idx) = last_compaction_idx {
-            replaces_idx = replaces_idx.max(prev_idx);
-        }
+        let Some(replaces_idx) = select_lossless_compaction_replaces_idx(&branch, keep_recent)
+        else {
+            return Ok(None);
+        };
 
         let replaces_through_id = branch[replaces_idx].id.clone();
         let kept_ids: HashSet<&EntryId> = branch
@@ -6332,6 +6406,13 @@ impl DaemonState {
             .await?;
 
         let mut reloaded = AgentLoop::load(self.agent_deps(), agent.config().clone()).await?;
+        let post_projected = reloaded.tree().project_context()?;
+        if has_orphaned_tool_result(&post_projected) {
+            return Err(CoreError::InvalidState(
+                "lossless compaction invariant violated: orphaned ToolResult in projected context"
+                    .to_owned(),
+            ));
+        }
         reloaded.set_event_sink(Some(record.event_tx.clone()));
         {
             let _dispatch = record
@@ -8047,14 +8128,124 @@ impl WorkspaceBackend for InheritOverrideWorkspaceBackend {
     }
 }
 
+fn has_orphaned_tool_result(entries: &[&SessionEntry]) -> bool {
+    let mut seen_call_ids: HashSet<&str> = HashSet::new();
+    for entry in entries {
+        match &entry.kind {
+            EntryKind::AssistantTurn { parts, .. } => {
+                for part in parts {
+                    if let AssistantPart::ToolCall(call) = part {
+                        seen_call_ids.insert(call.id.as_str());
+                    }
+                }
+            }
+            EntryKind::ToolCall(call) => {
+                seen_call_ids.insert(call.id.as_str());
+            }
+            EntryKind::ToolResult(result) if !seen_call_ids.contains(result.call_id.as_str()) => {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn is_unsafe_compaction_cut(branch: &[&SessionEntry], replaces_idx: usize) -> bool {
+    let kept_start = replaces_idx + 1;
+    kept_start < branch.len()
+        && (matches!(branch[kept_start].kind, EntryKind::ToolResult(_))
+            || has_orphaned_tool_result(&branch[kept_start..]))
+}
+
+/// Choose a safe lossless compaction cut index `replaces_idx` on `branch` (`#203` MUST #1 & #3).
+///
+/// - Counts entries strictly after `last_compaction_idx` (`new_since_last`). When
+///   `new_since_last <= effective_keep`, returns `None` (clean no-op) so consecutive
+///   compactions never advance `replaces_through_id` past/over the previous compaction node
+///   and wipe `keep_recent` verbatim entries.
+/// - Ensures `branch[replaces_idx + 1..]` NEVER starts with or contains an orphaned
+///   `EntryKind::ToolResult` whose owning `AssistantTurn(ToolCall)` was compacted away:
+///   prefers stepping `replaces_idx` backward while staying strictly after `SessionMeta`
+///   (index `0`) and any prior compaction node (`prev_idx`), or advances forward past the
+///   orphaned `ToolResult` run (stopping strictly before `branch.len() - 1`, or returning
+///   `None` if no safe compaction boundary exists).
+fn select_lossless_compaction_replaces_idx(
+    branch: &[&SessionEntry],
+    keep_recent: usize,
+) -> Option<usize> {
+    if branch.is_empty() {
+        return None;
+    }
+
+    let last_compaction_idx = branch
+        .iter()
+        .rposition(|entry| matches!(entry.kind, EntryKind::Compaction { .. }));
+
+    let effective_keep = keep_recent.min(branch.len().saturating_sub(1));
+    let new_since_last = match last_compaction_idx {
+        Some(prev) => branch.len().saturating_sub(1).saturating_sub(prev),
+        None => branch.len().saturating_sub(1),
+    };
+    if new_since_last <= effective_keep {
+        return None;
+    }
+
+    let min_replaces_idx = last_compaction_idx.map_or(1, |prev| prev + 1);
+    let mut replaces_idx = branch
+        .len()
+        .saturating_sub(1)
+        .saturating_sub(effective_keep);
+    debug_assert!(replaces_idx >= min_replaces_idx);
+
+    if is_unsafe_compaction_cut(branch, replaces_idx) {
+        let mut back_idx = replaces_idx;
+        let mut found_back = false;
+        while back_idx > min_replaces_idx {
+            back_idx -= 1;
+            if !is_unsafe_compaction_cut(branch, back_idx) {
+                replaces_idx = back_idx;
+                found_back = true;
+                break;
+            }
+        }
+        if !found_back {
+            let mut fwd_idx = replaces_idx;
+            let last_idx = branch.len().saturating_sub(1);
+            let mut found_fwd = false;
+            while fwd_idx + 1 < last_idx {
+                fwd_idx += 1;
+                if !is_unsafe_compaction_cut(branch, fwd_idx) {
+                    replaces_idx = fwd_idx;
+                    found_fwd = true;
+                    break;
+                }
+            }
+            if !found_fwd {
+                return None;
+            }
+        }
+    }
+
+    if is_unsafe_compaction_cut(branch, replaces_idx) {
+        return None;
+    }
+
+    Some(replaces_idx)
+}
+
 fn last_assistant_prompt_tokens(agent: &AgentLoop) -> Option<u64> {
     let branch = agent.tree().active_branch().ok()?;
-    branch.iter().rev().find_map(|entry| match &entry.kind {
-        EntryKind::AssistantTurn {
-            usage: Some(usage), ..
-        } => Some(usage.prompt_tokens),
-        _ => None,
-    })
+    for entry in branch.iter().rev() {
+        match &entry.kind {
+            EntryKind::Compaction { .. } => return None,
+            EntryKind::AssistantTurn {
+                usage: Some(usage), ..
+            } => return Some(usage.prompt_tokens),
+            _ => {}
+        }
+    }
+    None
 }
 
 fn truncate_utf8_chars(text: &str, max_bytes: usize) -> String {
@@ -8505,5 +8696,379 @@ mod tests {
             persisted.token_budget.as_ref().unwrap().spent_total_tokens,
             100
         );
+    }
+
+    #[test]
+    fn select_lossless_compaction_replaces_idx_forward_advances_or_noops_when_cannot_step_back() {
+        use epsilon_proto::{CoreTool, SessionMeta, ToolCall, ToolResult};
+
+        let mk = |id: &str, parent: Option<&str>, kind: EntryKind| SessionEntry {
+            id: EntryId::from(id),
+            parent_id: parent.map(EntryId::from),
+            ts_ms: 1,
+            kind,
+        };
+        let meta = || {
+            EntryKind::SessionMeta(SessionMeta {
+                session_id: SessionId::from("sess-cut"),
+                project_key: "proj".to_owned(),
+                workspace_path: "/tmp".to_owned(),
+                title: None,
+                model: ModelConfig::new("gemini-3-flash-preview"),
+                created_at_ms: 1,
+                head_id: None,
+                swarm_id: None,
+                agent_name: None,
+            })
+        };
+        let call_part = |cid: &str| {
+            AssistantPart::ToolCall(ToolCall {
+                id: cid.to_owned(),
+                tool: CoreTool::Bash,
+                arguments: json!({ "command": "echo hi" }),
+                thought_signature: None,
+            })
+        };
+        let tr = |cid: &str| {
+            EntryKind::ToolResult(ToolResult {
+                call_id: cid.to_owned(),
+                tool: CoreTool::Bash,
+                output: "hi".to_owned(),
+                is_error: false,
+                skipped: false,
+                exit_code: Some(0),
+                spilled_log_path: None,
+                task_id: None,
+                image: None,
+            })
+        };
+        let text_asst = |t: &str| EntryKind::AssistantTurn {
+            parts: vec![AssistantPart::Text {
+                text: t.to_owned(),
+                thought_signature: None,
+            }],
+            finish_reason: Some("STOP".to_owned()),
+            usage: None,
+        };
+
+        // Case 1: [Meta, Asst(ToolCall c1), TR(c1), Asst(text)] with keep_recent = 2.
+        // Stepping backward from index 1 would cross index 0 -> advances forward to index 2,
+        // keeping only [Asst(text)] with zero orphaned ToolResults.
+        let entries_fwd = [
+            mk("e0", None, meta()),
+            mk(
+                "e1",
+                Some("e0"),
+                EntryKind::AssistantTurn {
+                    parts: vec![call_part("c1")],
+                    finish_reason: Some("TOOL_CALLS".to_owned()),
+                    usage: None,
+                },
+            ),
+            mk("e2", Some("e1"), tr("c1")),
+            mk("e3", Some("e2"), text_asst("done")),
+        ];
+        let refs_fwd: Vec<&SessionEntry> = entries_fwd.iter().collect();
+        assert_eq!(
+            select_lossless_compaction_replaces_idx(&refs_fwd, 2),
+            Some(2)
+        );
+        assert!(!has_orphaned_tool_result(&refs_fwd[3..]));
+
+        // Case 2: [Meta, Asst(ToolCall c1, c2), TR(c1), TR(c2)] with keep_recent = 2.
+        // Backward crosses 0 and forward hits branch.len() - 1 -> clean no-op (None).
+        let entries_noop = [
+            mk("e0", None, meta()),
+            mk(
+                "e1",
+                Some("e0"),
+                EntryKind::AssistantTurn {
+                    parts: vec![call_part("c1"), call_part("c2")],
+                    finish_reason: Some("TOOL_CALLS".to_owned()),
+                    usage: None,
+                },
+            ),
+            mk("e2", Some("e1"), tr("c1")),
+            mk("e3", Some("e2"), tr("c2")),
+        ];
+        let refs_noop: Vec<&SessionEntry> = entries_noop.iter().collect();
+        assert_eq!(select_lossless_compaction_replaces_idx(&refs_noop, 2), None);
+
+        // Case 3: Prior compaction node at index 3:
+        // [Meta, U1, A1, Compaction(replaces=e1), Asst(ToolCall c1), TR(c1), Asst(text)]
+        // keep_recent = 2 -> backward cannot cross prev_idx = 3 -> advances forward to index 5.
+        let entries_prior = [
+            mk("e0", None, meta()),
+            mk(
+                "e1",
+                Some("e0"),
+                EntryKind::UserMessage {
+                    text: "u1".to_owned(),
+                    mode: PromptMode::Normal,
+                },
+            ),
+            mk("e2", Some("e1"), text_asst("a1")),
+            mk(
+                "e3",
+                Some("e2"),
+                EntryKind::Compaction {
+                    summary: "prior".to_owned(),
+                    replaces_through_id: EntryId::from("e1"),
+                },
+            ),
+            mk(
+                "e4",
+                Some("e3"),
+                EntryKind::AssistantTurn {
+                    parts: vec![call_part("c1")],
+                    finish_reason: Some("TOOL_CALLS".to_owned()),
+                    usage: None,
+                },
+            ),
+            mk("e5", Some("e4"), tr("c1")),
+            mk("e6", Some("e5"), text_asst("done")),
+        ];
+        let refs_prior: Vec<&SessionEntry> = entries_prior.iter().collect();
+        assert_eq!(
+            select_lossless_compaction_replaces_idx(&refs_prior, 2),
+            Some(5)
+        );
+        assert!(!has_orphaned_tool_result(&refs_prior[6..]));
+    }
+
+    #[tokio::test]
+    async fn last_assistant_prompt_tokens_stops_scanning_at_compaction_node() {
+        use epsilon_proto::{RpcId, RpcOutcome, TokenUsage};
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().unwrap();
+        let cfg = DaemonConfig::for_home_dir(tmp.path()).with_auto_compact_prompt_tokens(None);
+        let (state, _) = DaemonState::initialize(cfg).await.unwrap();
+        let created = state
+            .handle_request(RpcRequest::new(
+                RpcId::from(1u64),
+                "session.create",
+                json!({ "workspace_path": tmp.path().to_string_lossy() }),
+            ))
+            .await;
+        let RpcOutcome::Ok(val) = created.outcome else {
+            panic!("session.create failed");
+        };
+        let sid = SessionId::from(val["session_id"].as_str().unwrap().to_owned());
+        let session_path = val["session_path"].as_str().unwrap().to_owned();
+        let record = state.ensure_session_loaded(&sid).await.unwrap();
+
+        // Append a high-token AssistantTurn followed by a Compaction node directly to JSONL.
+        let root_id = {
+            let agent = record.agent.lock().await;
+            agent.tree().head_id().unwrap().clone()
+        };
+        let u1 = SessionEntry {
+            id: EntryId::from("ent-u1"),
+            parent_id: Some(root_id),
+            ts_ms: 10,
+            kind: EntryKind::UserMessage {
+                text: "hi".to_owned(),
+                mode: PromptMode::Normal,
+            },
+        };
+        let a1 = SessionEntry {
+            id: EntryId::from("ent-a1"),
+            parent_id: Some(u1.id.clone()),
+            ts_ms: 11,
+            kind: EntryKind::AssistantTurn {
+                parts: vec![AssistantPart::Text {
+                    text: "hello".to_owned(),
+                    thought_signature: None,
+                }],
+                finish_reason: Some("STOP".to_owned()),
+                usage: Some(TokenUsage {
+                    prompt_tokens: 450_000,
+                    output_tokens: 100,
+                    total_tokens: 450_100,
+                    ..TokenUsage::default()
+                }),
+            },
+        };
+        let c1 = SessionEntry {
+            id: EntryId::from("ent-c1"),
+            parent_id: Some(a1.id.clone()),
+            ts_ms: 12,
+            kind: EntryKind::Compaction {
+                summary: "compacted".to_owned(),
+                replaces_through_id: u1.id.clone(),
+            },
+        };
+        for entry in [&u1, &a1, &c1] {
+            let line = serde_json::to_string(entry).unwrap();
+            state.fs.append_line(&session_path, &line).await.unwrap();
+        }
+        let reloaded = AgentLoop::load(
+            state.agent_deps(),
+            record.agent.lock().await.config().clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            last_assistant_prompt_tokens(&reloaded),
+            None,
+            "last_assistant_prompt_tokens must stop scanning at EntryKind::Compaction"
+        );
+
+        // After a post-compaction AssistantTurn, scanning returns its fresh prompt_tokens.
+        let a2 = SessionEntry {
+            id: EntryId::from("ent-a2"),
+            parent_id: Some(c1.id.clone()),
+            ts_ms: 13,
+            kind: EntryKind::AssistantTurn {
+                parts: vec![AssistantPart::Text {
+                    text: "fresh".to_owned(),
+                    thought_signature: None,
+                }],
+                finish_reason: Some("STOP".to_owned()),
+                usage: Some(TokenUsage {
+                    prompt_tokens: 250,
+                    output_tokens: 20,
+                    total_tokens: 270,
+                    ..TokenUsage::default()
+                }),
+            },
+        };
+        state
+            .fs
+            .append_line(&session_path, &serde_json::to_string(&a2).unwrap())
+            .await
+            .unwrap();
+        let reloaded2 = AgentLoop::load(
+            state.agent_deps(),
+            record.agent.lock().await.config().clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(last_assistant_prompt_tokens(&reloaded2), Some(250));
+    }
+
+    #[tokio::test]
+    async fn rpc_session_compact_fails_closed_when_terminating_and_closes_toctou() {
+        use epsilon_proto::{RpcId, RpcOutcome};
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().unwrap();
+        let cfg = DaemonConfig::for_home_dir(tmp.path()).with_auto_compact_prompt_tokens(None);
+        let (state, _) = DaemonState::initialize(cfg).await.unwrap();
+
+        let created = state
+            .handle_request(RpcRequest::new(
+                RpcId::from(1u64),
+                "session.create",
+                json!({ "workspace_path": tmp.path().to_string_lossy() }),
+            ))
+            .await;
+        let RpcOutcome::Ok(val) = created.outcome else {
+            panic!("session.create failed");
+        };
+        let sid = SessionId::from(val["session_id"].as_str().unwrap().to_owned());
+        let session_path = val["session_path"].as_str().unwrap().to_owned();
+        let record = state.ensure_session_loaded(&sid).await.unwrap();
+        let raw_before = std::fs::read_to_string(&session_path).unwrap();
+
+        // Part A: terminating while idle -> fail closed with INVALID_STATE, never enqueue/defer.
+        {
+            let mut dispatch = record.dispatch.lock().unwrap_or_else(|p| p.into_inner());
+            dispatch.terminating = true;
+        }
+        let err_idle = state
+            .rpc_session_compact(json!({
+                "session_id": sid,
+                "keep_recent": 2,
+                "summary": "must-fail",
+            }))
+            .await
+            .expect_err("terminating idle session must fail closed");
+        assert_eq!(err_idle.code, error_codes::INVALID_STATE);
+        {
+            let dispatch = record.dispatch.lock().unwrap_or_else(|p| p.into_inner());
+            assert!(
+                dispatch.inbox.is_empty(),
+                "terminating session must never enqueue PendingSessionWork::Compact"
+            );
+            assert_eq!(dispatch.active_drivers, 0);
+            assert!(!dispatch.running);
+        }
+
+        // Part B: terminating while in_turn -> still fail closed (never defer).
+        {
+            let mut dispatch = record.dispatch.lock().unwrap_or_else(|p| p.into_inner());
+            dispatch.in_turn = true;
+        }
+        let err_in_turn = state
+            .rpc_session_compact(json!({
+                "session_id": sid,
+                "keep_recent": 2,
+            }))
+            .await
+            .expect_err("terminating in-turn session must fail closed");
+        assert_eq!(err_in_turn.code, error_codes::INVALID_STATE);
+        {
+            let mut dispatch = record.dispatch.lock().unwrap_or_else(|p| p.into_inner());
+            assert!(dispatch.inbox.is_empty());
+            dispatch.in_turn = false;
+            dispatch.terminating = false;
+        }
+
+        // Part C: TOCTOU window closure. Hold `record.agent` lock so `rpc_session_compact`
+        // claims `begin_driver()` (`running = true, active_drivers = 1`) and blocks on
+        // `record.agent.lock().await`; flip `dispatch.terminating = true` before releasing
+        // `record.agent` and verify it fails closed without mutating JSONL and drops its guard.
+        let agent_guard = record.agent.lock().await;
+        let state_bg = Arc::clone(&state);
+        let sid_bg = sid.clone();
+        let compact_handle = tokio::spawn(async move {
+            state_bg
+                .rpc_session_compact(json!({
+                    "session_id": sid_bg,
+                    "keep_recent": 0,
+                    "summary": "toctou-must-not-write",
+                }))
+                .await
+        });
+
+        // Wait deterministically until `rpc_session_compact` has claimed `begin_driver()`.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let claimed = {
+                let dispatch = record.dispatch.lock().unwrap_or_else(|p| p.into_inner());
+                dispatch.running && dispatch.active_drivers == 1
+            };
+            if claimed {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for rpc_session_compact to call begin_driver()"
+            );
+            tokio::task::yield_now().await;
+        }
+
+        // Flip terminating while compact is blocked on `record.agent`, then release `agent_guard`.
+        {
+            let mut dispatch = record.dispatch.lock().unwrap_or_else(|p| p.into_inner());
+            dispatch.terminating = true;
+        }
+        drop(agent_guard);
+
+        let err_toctou = compact_handle
+            .await
+            .expect("join compact task")
+            .expect_err("compact must re-check terminating after acquiring agent lock");
+        assert_eq!(err_toctou.code, error_codes::INVALID_STATE);
+        assert_eq!(
+            std::fs::read_to_string(&session_path).unwrap(),
+            raw_before,
+            "failed compact must not mutate session JSONL"
+        );
+        let dispatch = record.dispatch.lock().unwrap_or_else(|p| p.into_inner());
+        assert!(!dispatch.running);
+        assert_eq!(dispatch.active_drivers, 0);
     }
 }
