@@ -1,0 +1,307 @@
+//! Transport and envelope seams for the Rust/WASM WebUI (`[D49]`, `[D52]`, `[D55]`).
+//!
+//! `epsilon-web-ui` performs zero network or DOM I/O directly. Instead, UI actions
+//! emit typed [`RpcRequest`] frames through [`WebTransport`] and incoming
+//! [`ServerFrame`] envelopes drive pure state transitions. The same client can
+//! therefore run over:
+//! - the local authenticated WebSocket bridge (`epsilon web`, `[D55]`), and
+//! - future zero-knowledge E2E encrypted rendezvous channels (`[D49]`, `[D52]`).
+
+use std::collections::VecDeque;
+use std::fmt;
+
+use epsilon_proto::{
+    EntryId, EventScope, ModelConfig, PromptMode, RpcRequest, ServerFrame, SessionId, SwarmId,
+};
+use serde::{Deserialize, Serialize};
+
+/// Underlying wire transport class backing a [`WebTransport`] implementation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransportKind {
+    /// Local fail-closed HTTP/WebSocket bridge bound to `127.0.0.1` (`[D55]`).
+    LocalWebSocket,
+    /// Future zero-knowledge E2E encrypted rendezvous relay (`[D49]`, `[D52]`).
+    EncryptedRendezvous,
+    /// Deterministic in-memory mock transport for native tests.
+    InMemory,
+}
+
+/// Live connectivity status reported by the host transport layer.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ConnectionStatus {
+    #[default]
+    Connecting,
+    Connected,
+    Reconnecting {
+        attempt: u32,
+    },
+    Disconnected {
+        reason: String,
+    },
+}
+
+/// Fail-closed transport or envelope codec error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransportError {
+    EncodeFailed(String),
+    DecodeFailed(String),
+    QueueFull,
+    ChannelClosed,
+}
+
+impl fmt::Display for TransportError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EncodeFailed(msg) => write!(f, "failed to encode RPC frame: {msg}"),
+            Self::DecodeFailed(msg) => write!(f, "failed to decode server frame: {msg}"),
+            Self::QueueFull => write!(f, "outgoing transport queue is full"),
+            Self::ChannelClosed => write!(f, "transport channel is closed"),
+        }
+    }
+}
+
+impl std::error::Error for TransportError {}
+
+/// Symmetric wire codec seam so plaintext local WebSocket JSON frames (`[D55]`)
+/// and future E2E AEAD rendezvous envelopes (`[D52]`) share the exact same
+/// `WebUiState` state machine.
+pub trait EnvelopeCodec {
+    /// Encode a typed JSON-RPC request into a wire text payload.
+    fn encode_request(&self, request: &RpcRequest) -> Result<String, TransportError>;
+
+    /// Decode a wire text payload into a typed [`ServerFrame`].
+    fn decode_server_frame(&self, wire: &str) -> Result<ServerFrame, TransportError>;
+}
+
+/// Default plaintext JSON codec used over the local authenticated WebSocket bridge.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PlaintextJsonCodec;
+
+impl EnvelopeCodec for PlaintextJsonCodec {
+    fn encode_request(&self, request: &RpcRequest) -> Result<String, TransportError> {
+        serde_json::to_string(request).map_err(|err| TransportError::EncodeFailed(err.to_string()))
+    }
+
+    fn decode_server_frame(&self, wire: &str) -> Result<ServerFrame, TransportError> {
+        serde_json::from_str(wire).map_err(|err| TransportError::DecodeFailed(err.to_string()))
+    }
+}
+
+/// Message-passing transport seam between `epsilon-web-ui` and its host environment.
+pub trait WebTransport {
+    /// Transport flavor for status display and diagnostics.
+    fn kind(&self) -> TransportKind;
+
+    /// Queue an outgoing JSON-RPC request frame for delivery to the daemon.
+    fn enqueue_request(&mut self, request: RpcRequest) -> Result<(), TransportError>;
+
+    /// Drain all queued outgoing requests as wire-encoded strings.
+    fn drain_outgoing_wire(&mut self) -> Result<Vec<String>, TransportError>;
+
+    /// Decode and queue an incoming wire frame from the host.
+    fn push_incoming_wire(&mut self, wire: &str) -> Result<(), TransportError>;
+
+    /// Pop the next decoded [`ServerFrame`] for state transition processing.
+    fn pop_incoming_frame(&mut self) -> Option<ServerFrame>;
+}
+
+/// Deterministic in-memory queue transport parameterized by [`EnvelopeCodec`].
+#[derive(Debug, Clone)]
+pub struct QueueTransport<C = PlaintextJsonCodec> {
+    kind: TransportKind,
+    codec: C,
+    outgoing: VecDeque<RpcRequest>,
+    incoming: VecDeque<ServerFrame>,
+}
+
+impl Default for QueueTransport<PlaintextJsonCodec> {
+    fn default() -> Self {
+        Self::new(TransportKind::LocalWebSocket, PlaintextJsonCodec)
+    }
+}
+
+impl<C: EnvelopeCodec> QueueTransport<C> {
+    /// Construct a new queue transport with an explicit transport kind and codec.
+    pub fn new(kind: TransportKind, codec: C) -> Self {
+        Self {
+            kind,
+            codec,
+            outgoing: VecDeque::new(),
+            incoming: VecDeque::new(),
+        }
+    }
+
+    /// Number of currently queued outgoing requests.
+    pub fn outgoing_len(&self) -> usize {
+        self.outgoing.len()
+    }
+
+    /// Drain typed outgoing requests directly (useful in native unit tests).
+    pub fn drain_outgoing_requests(&mut self) -> Vec<RpcRequest> {
+        self.outgoing.drain(..).collect()
+    }
+}
+
+impl<C: EnvelopeCodec> WebTransport for QueueTransport<C> {
+    fn kind(&self) -> TransportKind {
+        self.kind
+    }
+
+    fn enqueue_request(&mut self, request: RpcRequest) -> Result<(), TransportError> {
+        self.outgoing.push_back(request);
+        Ok(())
+    }
+
+    fn drain_outgoing_wire(&mut self) -> Result<Vec<String>, TransportError> {
+        let mut out = Vec::with_capacity(self.outgoing.len());
+        while let Some(req) = self.outgoing.pop_front() {
+            out.push(self.codec.encode_request(&req)?);
+        }
+        Ok(out)
+    }
+
+    fn push_incoming_wire(&mut self, wire: &str) -> Result<(), TransportError> {
+        let frame = self.codec.decode_server_frame(wire)?;
+        self.incoming.push_back(frame);
+        Ok(())
+    }
+
+    fn pop_incoming_frame(&mut self) -> Option<ServerFrame> {
+        self.incoming.pop_front()
+    }
+}
+
+/// Top-level UI tab rendered by the WebUI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WebView {
+    #[default]
+    Transcript,
+    Tree,
+    Swarm,
+    Sessions,
+}
+
+/// Visual color theme.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeMode {
+    #[default]
+    Dark,
+    Light,
+}
+
+/// High-level semantic action emitted by UI interactions before wire serialization.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum WebAction {
+    SendPrompt {
+        session_id: SessionId,
+        text: String,
+        #[serde(default)]
+        mode: PromptMode,
+    },
+    CancelTurn {
+        session_id: SessionId,
+    },
+    ListSessions,
+    OpenSession {
+        session_id: SessionId,
+    },
+    OpenTree {
+        session_id: SessionId,
+    },
+    SwitchBranch {
+        session_id: SessionId,
+        target_id: EntryId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+    },
+    CompactSession {
+        session_id: SessionId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        focus: Option<String>,
+    },
+    SetModel {
+        session_id: SessionId,
+        model: ModelConfig,
+    },
+    ListSwarms,
+    OpenSwarm {
+        swarm_id: SwarmId,
+    },
+    PostBoard {
+        swarm_id: SwarmId,
+        from: String,
+        body: String,
+        #[serde(default)]
+        to: Vec<String>,
+        #[serde(default)]
+        urgent: bool,
+    },
+    Subscribe {
+        scope: EventScope,
+        after_seq: u64,
+    },
+}
+
+/// DOM / host event deserialized by the WASM module via `handle_ui_event`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum UiEvent {
+    SwitchView {
+        view: WebView,
+    },
+    ToggleTheme,
+    UpdateComposer {
+        text: String,
+    },
+    SetPromptMode {
+        mode: PromptMode,
+    },
+    SubmitPrompt {
+        text: String,
+        #[serde(default)]
+        mode: PromptMode,
+    },
+    CancelTurn,
+    ToggleBashBlock {
+        call_id: String,
+    },
+    ToggleThought {
+        turn_index: usize,
+    },
+    SelectTreeNode {
+        entry_id: String,
+    },
+    SwitchBranch {
+        target_id: String,
+    },
+    RefreshTree,
+    OpenSession {
+        session_id: String,
+    },
+    RefreshSessions,
+    OpenSwarm {
+        swarm_id: String,
+    },
+    RefreshSwarm,
+    SelectSwarmMember {
+        name: String,
+    },
+    JumpToWorker {
+        name: String,
+    },
+    PostBoard {
+        #[serde(default)]
+        from: String,
+        body: String,
+        #[serde(default)]
+        urgent: bool,
+    },
+    ConnectionChanged {
+        status: ConnectionStatus,
+    },
+}
