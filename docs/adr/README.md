@@ -2,8 +2,8 @@
 
 Status: Draft v1 (2026-12-13). Keeping ADRs, owner-led design, and the lean
 risk-tiered operating model are Decided `[D3]` `[D64]` (ADR 0001) (ADR 0015).
-Architectural ADRs 0003 through 0010, 0013, and 0014 are Accepted by owner
-design decisions `[D13]` through `[D58]`.
+Architectural ADRs 0003 through 0010, 0013, 0014, and 0016 through 0018 are
+Accepted by owner design decisions `[D13]` through `[D62]`.
 Scope: what an ADR is, when one is required, lifecycle rules, verdicts, and the
 index of all ADRs.
 Sources: [founding interview](../interviews/2026-12-11-founding-interview.md),
@@ -79,3 +79,6 @@ commit or SHA-256 reviewed, concrete checks tried, and result (`REFUTED` or
 | [0013](0013-multi-provider-model-client-and-openai-responses.md) | Multi-provider ModelClient routing and native OpenAI Responses API | Accepted | Owner [D46], [D48], [D51] |
 | [0014](0014-projects-agent-tree-and-persistent-user-agent.md) | First-class Project boundary, hierarchical agent trees, and persistent User Agent | Accepted | Owner [D45], [D56], [D57], [D58] |
 | [0015](0015-lean-risk-tiered-workflow.md) | Lean risk-tiered operating model | Accepted | Owner [D64] |
+| [0016](0016-layered-iroh-bus-zero-trust-ca-and-sync.md) | Layered iroh bus, zero-trust swarm CA, and offline sync | Accepted | Owner [D39], [D40], [D42], [D43], [D49], [D50], [D52], [D61] |
+| [0017](0017-wasm-webui-thin-rpc-client.md) | Rust/WASM WebUI thin RPC client via epsilon web | Accepted | Owner [D55] |
+| [0018](0018-nix-packaging-compute-bootstrap-and-token-budgets.md) | Nix flake packaging, configurable VM bootstrap, and token-first budgets | Accepted | Owner [D59], [D60], [D62] |
