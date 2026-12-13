@@ -21,6 +21,25 @@ pub const ENV_EPSILON_HOME: &str = "EPSILON_HOME";
 /// Environment variable overriding the daemon Unix domain socket path.
 pub const ENV_EPSILON_SOCK: &str = "EPSILON_SOCK";
 
+/// Environment variable supplying the default swarm ID inside agent `bash` invocations.
+pub const ENV_EPSILON_SWARM: &str = "EPSILON_SWARM";
+
+/// Environment variable supplying the default agent name inside agent `bash` invocations.
+pub const ENV_EPSILON_AGENT: &str = "EPSILON_AGENT";
+
+/// Environment variable supplying the default session ID inside agent `bash` invocations.
+pub const ENV_EPSILON_SESSION: &str = "EPSILON_SESSION";
+
+/// Environment variables stripped from every detached child process (autostarted/upgraded daemon
+/// and detached upgrade worker) so stale caller session/swarm/socket/home bindings never leak.
+pub const DETACHED_CHILD_STRIP_ENV_VARS: &[&str] = &[
+    ENV_EPSILON_SESSION,
+    ENV_EPSILON_AGENT,
+    ENV_EPSILON_SWARM,
+    ENV_EPSILON_SOCK,
+    ENV_EPSILON_HOME,
+];
+
 /// Proposed default initial readiness poll backoff after spawning a detached local daemon.
 pub const DEFAULT_AUTOSTART_INITIAL_POLL: Duration = Duration::from_millis(15);
 
@@ -257,35 +276,108 @@ pub fn spawn_detached_daemon(exe: &Path, endpoints: &DaemonEndpoints) -> io::Res
     spawn_detached_daemon_with_model(exe, endpoints, None)
 }
 
-/// Ensure the parent directory of `log_path` exists (`0700` on Unix) and pre-create `log_path`
-/// in append mode (`0600` on Unix).
-pub fn ensure_private_log_file(log_path: &Path) -> io::Result<()> {
-    if let Some(logs_dir) = log_path.parent() {
-        std::fs::create_dir_all(logs_dir)?;
+/// Ensure the parent directory of `log_path` is a real (non-symlink) directory (`0700` on Unix)
+/// and open `log_path` in append mode (`0600` via FD-based `fchmod` on Unix), failing closed on
+/// symlinks, FIFOs, or any non-regular file.
+pub fn open_private_log_file(log_path: &Path) -> io::Result<std::fs::File> {
+    if let Some(logs_dir) = log_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            match std::fs::symlink_metadata(logs_dir) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!(
+                                "refusing to use symlink or non-directory log directory '{}'",
+                                logs_dir.display()
+                            ),
+                        ));
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    std::fs::create_dir_all(logs_dir)?;
+                    let meta = std::fs::symlink_metadata(logs_dir)?;
+                    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!(
+                                "refusing to use symlink or non-directory log directory '{}'",
+                                logs_dir.display()
+                            ),
+                        ));
+                    }
+                }
+                Err(err) => return Err(err),
+            }
             std::fs::set_permissions(logs_dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::create_dir_all(logs_dir)?;
         }
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let _ = std::fs::OpenOptions::new()
+        let file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(log_path)?;
-        std::fs::set_permissions(log_path, std::fs::Permissions::from_mode(0o600))?;
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing to use non-regular log file '{}'",
+                    log_path.display()
+                ),
+            ));
+        }
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        Ok(file)
     }
     #[cfg(not(unix))]
     {
-        let _ = std::fs::OpenOptions::new()
+        std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(log_path)?;
+            .open(log_path)
     }
-    Ok(())
+}
+
+/// Ensure the parent directory of `log_path` exists as a non-symlink directory (`0700` on Unix)
+/// and pre-create `log_path` as a regular file in append mode (`0600` via FD-based `fchmod` on
+/// Unix), failing closed on symlinks or non-regular files.
+pub fn ensure_private_log_file(log_path: &Path) -> io::Result<()> {
+    open_private_log_file(log_path).map(|_| ())
+}
+
+#[cfg(unix)]
+fn build_detached_helper_command(
+    exe: &Path,
+    args: &[OsString],
+    log_path: &Path,
+    strip_env_vars: &[&str],
+) -> std::process::Command {
+    let mut cmd = std::process::Command::new("/bin/sh");
+    // Pass `exe` as `$0`, `log_path` as `$1`, and `args` as `$2..`; `shift` pops
+    // `$1` so `"$@"` forwards only `args` with zero shell interpolation.
+    cmd.arg("-c")
+        .arg("log=$1; shift; exec \"$0\" \"$@\" </dev/null >>\"$log\" 2>&1 &")
+        .arg(exe)
+        .arg(log_path)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    for var in strip_env_vars {
+        cmd.env_remove(var);
+    }
+    cmd
 }
 
 /// Spawn a detached background helper process fully isolated in a fresh Unix session via
@@ -308,21 +400,7 @@ pub fn spawn_detached_helper(
     {
         use std::os::unix::process::CommandExt;
 
-        let mut cmd = std::process::Command::new("/bin/sh");
-        // Pass `exe` as `$0`, `log_path` as `$1`, and `args` as `$2..`; `shift` pops
-        // `$1` so `"$@"` forwards only `args` with zero shell interpolation.
-        cmd.arg("-c")
-            .arg("log=$1; shift; exec \"$0\" \"$@\" </dev/null >>\"$log\" 2>&1 &")
-            .arg(exe)
-            .arg(log_path)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-
-        for var in strip_env_vars {
-            cmd.env_remove(var);
-        }
+        let mut cmd = build_detached_helper_command(exe, args, log_path, strip_env_vars);
 
         // SAFETY: `libc::setsid()` is async-signal-safe and runs between `fork` and `exec` in the
         // intermediate `/bin/sh` child to start a fresh session with no controlling terminal.
@@ -366,6 +444,15 @@ pub fn spawn_detached_helper(
     }
 }
 
+fn detached_daemon_spawn_spec(
+    endpoints: &DaemonEndpoints,
+    model: Option<&str>,
+) -> (Vec<OsString>, PathBuf, &'static [&'static str]) {
+    let log_path = endpoints.home_dir.join("logs").join("daemon.log");
+    let daemon_args = daemon_autostart_args_with_model(endpoints, model);
+    (daemon_args, log_path, DETACHED_CHILD_STRIP_ENV_VARS)
+}
+
 /// Same as [`spawn_detached_daemon`], passing an optional `--model` override to the spawned daemon
 /// (`[D63]`).
 pub fn spawn_detached_daemon_with_model(
@@ -373,13 +460,7 @@ pub fn spawn_detached_daemon_with_model(
     endpoints: &DaemonEndpoints,
     model: Option<&str>,
 ) -> io::Result<()> {
-    let log_path = endpoints.home_dir.join("logs").join("daemon.log");
-    let daemon_args = daemon_autostart_args_with_model(endpoints, model);
-    let strip_env: &[&str] = if endpoints.explicit_home {
-        &[]
-    } else {
-        &[ENV_EPSILON_HOME]
-    };
+    let (daemon_args, log_path, strip_env) = detached_daemon_spawn_spec(endpoints, model);
     spawn_detached_helper(exe, &daemon_args, &log_path, strip_env)
 }
 
@@ -802,5 +883,160 @@ mod tests {
             .expect("daemon side should observe EOF promptly")
             .expect("read daemon side");
         assert_eq!(n, 0, "daemon_write should be shut down on client_in error");
+    }
+
+    #[test]
+    fn detached_daemon_strips_all_stale_env_vars_unconditionally() {
+        let explicit_ep =
+            DaemonEndpoints::resolve_from(Some(Path::new("/isolated/home")), None, None, None);
+        assert!(explicit_ep.explicit_home);
+
+        let default_ep =
+            DaemonEndpoints::resolve_from(None, None, Some(Path::new("/tmp/custom.sock")), None);
+        assert!(!default_ep.explicit_home);
+
+        for ep in [&explicit_ep, &default_ep] {
+            let (args, log_path, strip_env) = detached_daemon_spawn_spec(ep, Some("gpt-5.4"));
+            assert_eq!(strip_env, DETACHED_CHILD_STRIP_ENV_VARS);
+            assert_eq!(ep.explicit_home, args.contains(&OsString::from("--home")));
+            assert!(args.contains(&OsString::from("--socket")));
+
+            #[cfg(unix)]
+            {
+                let cmd = build_detached_helper_command(
+                    Path::new("/bin/true"),
+                    &args,
+                    &log_path,
+                    strip_env,
+                );
+                let removed: Vec<&std::ffi::OsStr> = cmd
+                    .get_envs()
+                    .filter_map(|(k, v)| v.is_none().then_some(k))
+                    .collect();
+                for expected in [
+                    ENV_EPSILON_SESSION,
+                    ENV_EPSILON_AGENT,
+                    ENV_EPSILON_SWARM,
+                    ENV_EPSILON_SOCK,
+                    ENV_EPSILON_HOME,
+                ] {
+                    assert!(
+                        removed.contains(&std::ffi::OsStr::new(expected)),
+                        "explicit_home={} must strip {expected}, got removed={removed:?}",
+                        ep.explicit_home
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_private_log_file_rejects_symlinks_and_fifo_without_chmodding_targets() {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
+
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let victim_dir = temp.path().join("victim-dir");
+        std::fs::create_dir(&victim_dir).expect("create victim dir");
+        std::fs::set_permissions(&victim_dir, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod victim dir 0755");
+        let victim_file = temp.path().join("victim-file.txt");
+        std::fs::write(&victim_file, b"untouched").expect("write victim file");
+        std::fs::set_permissions(&victim_file, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod victim file 0644");
+
+        // 1. Symlink at `<home>/logs` pointing to an existing directory must fail closed without chmodding target.
+        let home_dir_link = temp.path().join("home-dir-link");
+        std::fs::create_dir(&home_dir_link).expect("create home_dir_link");
+        symlink(&victim_dir, home_dir_link.join("logs")).expect("symlink logs -> victim_dir");
+        let err = ensure_private_log_file(&home_dir_link.join("logs").join("upgrade.log"))
+            .expect_err("symlinked logs dir must fail closed");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            std::fs::metadata(&victim_dir).unwrap().permissions().mode() & 0o777,
+            0o755,
+            "victim_dir permissions must remain untouched"
+        );
+        assert!(
+            !victim_dir.join("upgrade.log").exists(),
+            "must not create log file inside symlinked logs dir target"
+        );
+
+        // 2. Dangling symlink at `<home>/logs` must fail closed without creating target.
+        let home_dangling = temp.path().join("home-dangling");
+        std::fs::create_dir(&home_dangling).expect("create home_dangling");
+        let dangling_target = temp.path().join("must-not-exist-dir");
+        symlink(&dangling_target, home_dangling.join("logs")).expect("dangling logs symlink");
+        let err = ensure_private_log_file(&home_dangling.join("logs").join("upgrade.log"))
+            .expect_err("dangling symlinked logs dir must fail closed");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(!dangling_target.exists());
+
+        // 3. Symlink at `<home>/logs/upgrade.log` must fail closed without following or chmodding target.
+        let home_file_link = temp.path().join("home-file-link");
+        let logs_dir = home_file_link.join("logs");
+        std::fs::create_dir_all(&logs_dir).expect("create logs_dir");
+        symlink(&victim_file, logs_dir.join("upgrade.log"))
+            .expect("symlink upgrade.log -> victim_file");
+        assert!(
+            ensure_private_log_file(&logs_dir.join("upgrade.log")).is_err(),
+            "symlinked upgrade.log must fail closed"
+        );
+        assert_eq!(
+            std::fs::metadata(&victim_file)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644,
+            "victim_file permissions must remain untouched"
+        );
+        assert_eq!(std::fs::read(&victim_file).unwrap(), b"untouched");
+
+        // 4. FIFO at `<home>/logs/upgrade.log` must fail closed without blocking or chmodding (both without and with a reader).
+        let fifo_path = logs_dir.join("fifo.log");
+        let fifo_cstr =
+            std::ffi::CString::new(fifo_path.as_os_str().as_encoded_bytes()).expect("fifo CString");
+        // SAFETY: `fifo_cstr` is a valid NUL-terminated path for POSIX `mkfifo`.
+        assert_eq!(unsafe { libc::mkfifo(fifo_cstr.as_ptr(), 0o644) }, 0);
+        std::fs::set_permissions(&fifo_path, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod fifo 0644");
+        assert!(
+            ensure_private_log_file(&fifo_path).is_err(),
+            "FIFO without reader must fail closed without blocking"
+        );
+        let _reader = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo_path)
+            .expect("open FIFO reader non-blocking");
+        let err = ensure_private_log_file(&fifo_path)
+            .expect_err("FIFO with reader must fail closed on non-regular file check");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            std::fs::metadata(&fifo_path).unwrap().permissions().mode() & 0o777,
+            0o644,
+            "FIFO permissions must remain untouched"
+        );
+
+        // 5. Positive control: regular file in real directory tightens to 0700/0600.
+        let ok_home = temp.path().join("home-ok");
+        let ok_logs = ok_home.join("logs");
+        std::fs::create_dir_all(&ok_logs).expect("create ok_logs");
+        std::fs::set_permissions(&ok_logs, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod ok_logs 0755");
+        let ok_log = ok_logs.join("upgrade.log");
+        std::fs::write(&ok_log, b"prior\n").expect("write ok_log");
+        std::fs::set_permissions(&ok_log, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod ok_log 0644");
+        ensure_private_log_file(&ok_log).expect("regular log file must succeed");
+        assert_eq!(
+            std::fs::metadata(&ok_logs).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&ok_log).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 }

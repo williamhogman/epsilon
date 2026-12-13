@@ -978,3 +978,221 @@ async fn daemon_upgrade_detached_setsid_survives_caller_pgroup_kill_and_revives_
         "detached worker PGID should match its new setsid session ID"
     );
 }
+
+#[tokio::test]
+async fn daemon_upgrade_strips_inherited_epsilon_env_vars_for_explicit_and_default_home() {
+    let temp = TempDir::new().expect("tempdir");
+    let gcloud = TempDir::new().expect("gcloud tempdir");
+    let stale_home = temp.path().join("stale-home");
+    let stale_sock = stale_home.join("daemon.sock");
+
+    let write_probe_wrapper = |script_path: &Path, capture_path: &Path| {
+        let script = format!(
+            "#!/bin/sh\n\
+             {{\n\
+               printf 'EPSILON_SESSION=%s\\n' \"${{EPSILON_SESSION-UNSET}}\"\n\
+               printf 'EPSILON_AGENT=%s\\n' \"${{EPSILON_AGENT-UNSET}}\"\n\
+               printf 'EPSILON_SWARM=%s\\n' \"${{EPSILON_SWARM-UNSET}}\"\n\
+               printf 'EPSILON_SOCK=%s\\n' \"${{EPSILON_SOCK-UNSET}}\"\n\
+               printf 'EPSILON_HOME=%s\\n' \"${{EPSILON_HOME-UNSET}}\"\n\
+               printf 'ARGS=%s\\n' \"$*\"\n\
+             }} > '{}'\n\
+             exec '{}' \"$@\"\n",
+            capture_path.display(),
+            epsilon_bin(),
+        );
+        fs::write(script_path, script).expect("write probe wrapper");
+        fs::set_permissions(script_path, fs::Permissions::from_mode(0o755))
+            .expect("chmod probe wrapper");
+    };
+
+    // Case 1: `explicit_home == true` (`--home <B> --sock <B>/d.sock`) with ALL 5 stale env vars set.
+    let home_b = TempDir::new().expect("home_b tempdir");
+    let sock_b = home_b.path().join("d.sock");
+    let _cleanup_b = DaemonCleanupGuard {
+        home_dir: home_b.path().to_path_buf(),
+        sock_path: sock_b.clone(),
+        empty_gcloud_dir: gcloud.path().to_path_buf(),
+    };
+    let capture_b = temp.path().join("capture_explicit.txt");
+    let wrapper_b = temp.path().join("wrapper_explicit.sh");
+    write_probe_wrapper(&wrapper_b, &capture_b);
+
+    let mut cmd_b = hermetic_cmd(gcloud.path());
+    cmd_b
+        .env("EPSILON_SESSION", "sess-stale-caller")
+        .env("EPSILON_AGENT", "agent-stale-caller")
+        .env("EPSILON_SWARM", "swarm-stale-caller")
+        .env("EPSILON_SOCK", &stale_sock)
+        .env("EPSILON_HOME", &stale_home)
+        .args([
+            "--home",
+            &home_b.path().to_string_lossy(),
+            "--sock",
+            &sock_b.to_string_lossy(),
+            "daemon",
+            "upgrade",
+            "--binary",
+            &wrapper_b.to_string_lossy(),
+            "--json",
+        ]);
+    let out_b = run_cmd(cmd_b).await;
+    assert!(
+        out_b.status.success(),
+        "explicit-home upgrade failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_b.stdout),
+        String::from_utf8_lossy(&out_b.stderr),
+    );
+    let captured_b = fs::read_to_string(&capture_b).expect("read capture_b");
+    for expected in [
+        "EPSILON_SESSION=UNSET",
+        "EPSILON_AGENT=UNSET",
+        "EPSILON_SWARM=UNSET",
+        "EPSILON_SOCK=UNSET",
+        "EPSILON_HOME=UNSET",
+    ] {
+        assert!(
+            captured_b.lines().any(|l| l == expected),
+            "explicit_home replacement daemon leaked env ({expected} missing):\n{captured_b}"
+        );
+    }
+    assert!(
+        captured_b.contains(&format!("--home {}", home_b.path().display()))
+            && captured_b.contains(&format!("--socket {}", sock_b.display())),
+        "expected explicit --home and --socket args in:\n{captured_b}"
+    );
+
+    // Case 2: `explicit_home == false` (default home under fake `HOME`, explicit `--sock <C>/d.sock`)
+    // with stale session/agent/swarm/sock env vars set.
+    let fake_user_home = TempDir::new().expect("fake_user_home tempdir");
+    let sock_dir_c = TempDir::new().expect("sock_dir_c tempdir");
+    let sock_c = sock_dir_c.path().join("d.sock");
+    let _cleanup_c = DaemonCleanupGuard {
+        home_dir: fake_user_home.path().join(".epsilon"),
+        sock_path: sock_c.clone(),
+        empty_gcloud_dir: gcloud.path().to_path_buf(),
+    };
+    let capture_c = temp.path().join("capture_default.txt");
+    let wrapper_c = temp.path().join("wrapper_default.sh");
+    write_probe_wrapper(&wrapper_c, &capture_c);
+
+    let mut cmd_c = hermetic_cmd(gcloud.path());
+    cmd_c
+        .env("HOME", fake_user_home.path())
+        .env("EPSILON_SESSION", "sess-stale-caller")
+        .env("EPSILON_AGENT", "agent-stale-caller")
+        .env("EPSILON_SWARM", "swarm-stale-caller")
+        .env("EPSILON_SOCK", &stale_sock)
+        .args([
+            "--sock",
+            &sock_c.to_string_lossy(),
+            "daemon",
+            "upgrade",
+            "--binary",
+            &wrapper_c.to_string_lossy(),
+            "--json",
+        ]);
+    let out_c = run_cmd(cmd_c).await;
+    assert!(
+        out_c.status.success(),
+        "default-home upgrade failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_c.stdout),
+        String::from_utf8_lossy(&out_c.stderr),
+    );
+    let captured_c = fs::read_to_string(&capture_c).expect("read capture_c");
+    for expected in [
+        "EPSILON_SESSION=UNSET",
+        "EPSILON_AGENT=UNSET",
+        "EPSILON_SWARM=UNSET",
+        "EPSILON_SOCK=UNSET",
+        "EPSILON_HOME=UNSET",
+    ] {
+        assert!(
+            captured_c.lines().any(|l| l == expected),
+            "default-home replacement daemon leaked env ({expected} missing):\n{captured_c}"
+        );
+    }
+    assert!(
+        !captured_c.contains("--home ")
+            && captured_c.contains(&format!("--socket {}", sock_c.display())),
+        "default-home replacement daemon must omit --home and pass --socket:\n{captured_c}"
+    );
+}
+
+#[tokio::test]
+async fn daemon_upgrade_detached_fails_closed_on_symlink_logs_without_chmodding_target() {
+    use std::os::unix::fs::symlink;
+
+    let temp = TempDir::new().expect("tempdir");
+    let gcloud = TempDir::new().expect("gcloud tempdir");
+
+    // 1. Symlink at `<home>/logs` -> victim directory (0755).
+    let victim_dir = temp.path().join("victim-dir");
+    fs::create_dir(&victim_dir).expect("create victim_dir");
+    fs::set_permissions(&victim_dir, fs::Permissions::from_mode(0o755))
+        .expect("chmod victim_dir 0755");
+    let home_dir_link = temp.path().join("home-dir-link");
+    fs::create_dir(&home_dir_link).expect("create home_dir_link");
+    symlink(&victim_dir, home_dir_link.join("logs")).expect("symlink logs -> victim_dir");
+
+    let mut cmd_dir_link = hermetic_cmd(gcloud.path());
+    cmd_dir_link.args([
+        "--home",
+        &home_dir_link.to_string_lossy(),
+        "--sock",
+        &home_dir_link.join("d.sock").to_string_lossy(),
+        "daemon",
+        "upgrade",
+        "--detached",
+        "--no-revive",
+        "--binary",
+        epsilon_bin(),
+    ]);
+    let out_dir_link = run_cmd(cmd_dir_link).await;
+    assert!(
+        !out_dir_link.status.success(),
+        "detached upgrade with symlinked <home>/logs must fail closed"
+    );
+    assert_eq!(
+        fs::metadata(&victim_dir).unwrap().permissions().mode() & 0o777,
+        0o755,
+        "victim_dir permissions must remain untouched"
+    );
+    assert!(!victim_dir.join("upgrade.log").exists());
+
+    // 2. Symlink at `<home>/logs/upgrade.log` -> victim file (0644).
+    let victim_file = temp.path().join("victim-file.txt");
+    fs::write(&victim_file, b"untouched").expect("write victim_file");
+    fs::set_permissions(&victim_file, fs::Permissions::from_mode(0o644))
+        .expect("chmod victim_file 0644");
+    let home_file_link = temp.path().join("home-file-link");
+    let logs_dir = home_file_link.join("logs");
+    fs::create_dir_all(&logs_dir).expect("create logs_dir");
+    symlink(&victim_file, logs_dir.join("upgrade.log"))
+        .expect("symlink upgrade.log -> victim_file");
+
+    let mut cmd_file_link = hermetic_cmd(gcloud.path());
+    cmd_file_link.args([
+        "--home",
+        &home_file_link.to_string_lossy(),
+        "--sock",
+        &home_file_link.join("d.sock").to_string_lossy(),
+        "daemon",
+        "upgrade",
+        "--detached",
+        "--no-revive",
+        "--binary",
+        epsilon_bin(),
+    ]);
+    let out_file_link = run_cmd(cmd_file_link).await;
+    assert!(
+        !out_file_link.status.success(),
+        "detached upgrade with symlinked <home>/logs/upgrade.log must fail closed"
+    );
+    assert_eq!(
+        fs::metadata(&victim_file).unwrap().permissions().mode() & 0o777,
+        0o644,
+        "victim_file permissions must remain untouched"
+    );
+    assert_eq!(fs::read(&victim_file).unwrap(), b"untouched");
+}

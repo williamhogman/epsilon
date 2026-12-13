@@ -31,24 +31,16 @@ use serde_json::{Value, json};
 use thiserror::Error;
 
 use crate::connect::{
-    ConnectError, DaemonEndpoints, ENV_EPSILON_HOME, ENV_EPSILON_SOCK, attach_stdio,
-    connect_local_daemon, connect_local_daemon_with_options, ensure_private_log_file,
-    spawn_detached_helper,
+    ConnectError, DETACHED_CHILD_STRIP_ENV_VARS, DaemonEndpoints, ENV_EPSILON_HOME,
+    ENV_EPSILON_SOCK, attach_stdio, connect_local_daemon, connect_local_daemon_with_options,
+    open_private_log_file, spawn_detached_helper,
 };
+pub use crate::connect::{ENV_EPSILON_AGENT, ENV_EPSILON_SESSION, ENV_EPSILON_SWARM};
 use crate::patch::{FileEdit, JsonPatchSpec, PatchError, apply_edits, apply_single_edit};
 use crate::ssh::{
     ConnectedClient, ReconnectingTransport, SshError, connect_ssh_client_with_key,
     daemon_open_to_tui_snapshot, validate_ssh_host, validate_ssh_key_path,
 };
-
-/// Environment variable supplying the default swarm ID inside agent `bash` invocations.
-pub const ENV_EPSILON_SWARM: &str = "EPSILON_SWARM";
-
-/// Environment variable supplying the default agent name inside agent `bash` invocations.
-pub const ENV_EPSILON_AGENT: &str = "EPSILON_AGENT";
-
-/// Environment variable supplying the default session ID inside agent `bash` invocations.
-pub const ENV_EPSILON_SESSION: &str = "EPSILON_SESSION";
 
 /// Environment variable overriding the default Gemini model for `epsilon daemon` (`[D37]`).
 pub const ENV_EPSILON_MODEL: &str = "EPSILON_MODEL";
@@ -1723,14 +1715,6 @@ struct DrainOutcome {
 
 const SYNC_SELF_UPGRADE_ERROR: &str = "refusing synchronous 'epsilon daemon upgrade' from inside an active daemon-hosted session (would deadlock daemon.drain); re-run with '--detached' and immediately end your turn without further tool calls";
 
-const DETACHED_UPGRADE_STRIP_ENV_VARS: &[&str] = &[
-    ENV_EPSILON_SESSION,
-    ENV_EPSILON_AGENT,
-    ENV_EPSILON_SWARM,
-    ENV_EPSILON_SOCK,
-    ENV_EPSILON_HOME,
-];
-
 fn normalize_socket_path(path: &Path) -> PathBuf {
     if let Ok(canon) = fs::canonicalize(path) {
         return canon;
@@ -1914,30 +1898,14 @@ fn format_utc_timestamp(now: SystemTime) -> String {
 }
 
 fn append_upgrade_log(log_path: &Path, stage: &str, details: &str) {
-    let _ = ensure_private_log_file(log_path);
+    let Ok(mut file) = open_private_log_file(log_path) else {
+        return;
+    };
     let ts = format_utc_timestamp(SystemTime::now());
     let pid = std::process::id();
     let sanitized = details.replace('\r', "\\r").replace('\n', "\\n");
     let line = format!("{ts} [upgrade-worker pid={pid}] stage={stage} {sanitized}\n");
-
-    #[cfg(unix)]
-    let open_res = {
-        use std::os::unix::fs::OpenOptionsExt;
-        fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .open(log_path)
-    };
-    #[cfg(not(unix))]
-    let open_res = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(log_path);
-
-    if let Ok(mut file) = open_res {
-        let _ = file.write_all(line.as_bytes());
-    }
+    let _ = file.write_all(line.as_bytes());
 }
 
 fn format_revive_prompt(
@@ -2401,7 +2369,7 @@ async fn run_daemon_upgrade(endpoints: &DaemonEndpoints, args: DaemonUpgradeArgs
                 &current_exe,
                 &worker_args,
                 &log_path,
-                DETACHED_UPGRADE_STRIP_ENV_VARS,
+                DETACHED_CHILD_STRIP_ENV_VARS,
             )?;
 
             if args.json {
@@ -8197,5 +8165,71 @@ mod tests {
                 "expected crafted local bundle head '{crafted_ref}' to be rejected"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn append_upgrade_log_refuses_symlinks_and_fifo_without_touching_targets() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let victim_dir = temp.path().join("victim-dir");
+        fs::create_dir(&victim_dir).expect("create victim_dir");
+        fs::set_permissions(&victim_dir, fs::Permissions::from_mode(0o755))
+            .expect("chmod victim_dir 0755");
+        let victim_file = temp.path().join("victim.txt");
+        fs::write(&victim_file, b"untouched").expect("write victim_file");
+        fs::set_permissions(&victim_file, fs::Permissions::from_mode(0o644))
+            .expect("chmod victim_file 0644");
+
+        // Symlinked `<home>/logs` must not be followed or chmodded.
+        let home_a = temp.path().join("home-a");
+        fs::create_dir(&home_a).expect("create home_a");
+        symlink(&victim_dir, home_a.join("logs")).expect("symlink logs");
+        append_upgrade_log(&home_a.join("logs").join("upgrade.log"), "test", "payload");
+        assert_eq!(
+            fs::metadata(&victim_dir).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert!(!victim_dir.join("upgrade.log").exists());
+
+        // Symlinked `<home>/logs/upgrade.log` must not be followed, appended, or chmodded.
+        let home_b = temp.path().join("home-b");
+        let logs_b = home_b.join("logs");
+        fs::create_dir_all(&logs_b).expect("create logs_b");
+        let log_link = logs_b.join("upgrade.log");
+        symlink(&victim_file, &log_link).expect("symlink upgrade.log");
+        append_upgrade_log(&log_link, "test", "payload");
+        assert_eq!(
+            fs::metadata(&victim_file).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        assert_eq!(fs::read(&victim_file).unwrap(), b"untouched");
+
+        // FIFO must fail closed immediately without blocking.
+        let fifo_path = logs_b.join("fifo.log");
+        let fifo_cstr =
+            std::ffi::CString::new(fifo_path.as_os_str().as_encoded_bytes()).expect("fifo CString");
+        // SAFETY: `fifo_cstr` is a valid NUL-terminated path for POSIX `mkfifo`.
+        assert_eq!(unsafe { libc::mkfifo(fifo_cstr.as_ptr(), 0o644) }, 0);
+        append_upgrade_log(&fifo_path, "test", "payload");
+
+        // Positive control: normal log file is written with 0600 inside 0700 dir.
+        let normal_log = temp.path().join("home-c").join("logs").join("upgrade.log");
+        append_upgrade_log(&normal_log, "ok", "k=v");
+        let content = fs::read_to_string(&normal_log).expect("read normal_log");
+        assert!(content.contains("stage=ok k=v"));
+        assert_eq!(
+            fs::metadata(&normal_log).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(normal_log.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
     }
 }
