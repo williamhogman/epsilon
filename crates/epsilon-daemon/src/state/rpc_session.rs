@@ -4,26 +4,28 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex as StdMutex};
 
 use epsilon_core::{
-    AgentLoop, AgentLoopConfig, CoreError, CoreResult, DiscoveryConfig, SessionTree, SwarmManager,
-    SwarmPromptContext, SystemPromptInput, build_system_prompt, build_user_agent_system_prompt,
-    discover_context, join_posix_path, normalize_posix_path,
+    AgentLoop, AgentLoopConfig, COORDINATOR_NAME, CoreError, CoreResult, CreateSwarmConfig,
+    DiscoveryConfig, SessionTree, SwarmManager, SwarmPromptContext, SystemPromptInput,
+    build_system_prompt, build_user_agent_system_prompt, discover_context, join_posix_path,
+    normalize_posix_path, validate_project_slug,
 };
 use epsilon_proto::{
-    AssistantPart, DaemonEvent, EntryId, EntryKind, EventScope, McpServerInfo, PromptMode,
-    RpcError, SessionEntry, SessionId, SessionState, SwarmId, TaskId, TaskInfo, UserAgentRecord,
+    AssistantPart, DaemonEvent, EntryId, EntryKind, EventScope, McpServerInfo, MemberState,
+    PromptMode, RpcError, SessionEntry, SessionId, SessionState, SwarmId, TaskId, TaskInfo,
+    TaskState, UserAgentRecord,
 };
 use futures::StreamExt;
 use serde_json::{Value, json};
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 
-use super::driver::SessionDriverGuard;
+use super::driver::{SessionDriverGuard, fail_pending_work};
 use super::params::{
     ModelInput, OptionalSessionIdParams, ScheduleCancelParams, ScheduleCreateParams,
     SessionCancelParams, SessionCompactParams, SessionCreateParams, SessionIdParams,
-    SessionListParams, SessionPromptParams, SessionSetModelParams, SessionSetToolsParams,
-    SessionSwitchBranchParams, TaskIdParams, TaskInputParams, apply_model_tool_overrides,
-    error_codes, map_core_err, map_serde_err, parse_optional_params, parse_params,
-    resolve_updated_model_config, validate_id_slug, validate_model_config_rpc,
+    SessionListParams, SessionPromoteParams, SessionPromptParams, SessionSetModelParams,
+    SessionSetToolsParams, SessionSwitchBranchParams, TaskIdParams, TaskInputParams,
+    apply_model_tool_overrides, error_codes, map_core_err, map_serde_err, parse_optional_params,
+    parse_params, resolve_updated_model_config, validate_id_slug, validate_model_config_rpc,
 };
 use super::{
     DEFAULT_COMPACT_KEEP_RECENT, DaemonState, DispatchState, PendingSessionWork, SessionRecord,
@@ -575,6 +577,430 @@ impl DaemonState {
                 "compaction": Value::Null,
             })),
         }
+    }
+
+    /// Fail-closed lossless Solo-to-Swarm promotion (`[D71]`, `PR-02`, ADR 0019).
+    pub(super) async fn rpc_session_promote(
+        self: &Arc<Self>,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        struct PromoteTerminatingGuard {
+            record: Arc<SessionRecord>,
+            active: bool,
+        }
+        impl Drop for PromoteTerminatingGuard {
+            fn drop(&mut self) {
+                if self.active {
+                    let mut dispatch = self
+                        .record
+                        .dispatch
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    dispatch.terminating = false;
+                }
+            }
+        }
+
+        let params: SessionPromoteParams = parse_params(params)?;
+        validate_id_slug("session_id", params.session_id.as_str())?;
+        validate_id_slug("swarm_id", params.swarm_id.as_str())?;
+
+        if let Some(ref title) = params.title
+            && title.trim().is_empty()
+        {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                "swarm title must not be empty",
+            ));
+        }
+        if params.stall_timeout_ms == Some(0) {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                "stall_timeout_ms must be > 0",
+            ));
+        }
+
+        if let Some(ref slug) = params.project {
+            validate_project_slug(slug.as_str()).map_err(map_core_err)?;
+            self.project_store
+                .lock()
+                .await
+                .get(slug.as_str())
+                .await
+                .map_err(map_core_err)?;
+        }
+
+        if self.is_session_killed(&params.session_id) {
+            return Err(RpcError::new(
+                error_codes::INVALID_STATE,
+                format!(
+                    "session '{}' is killed and cannot be promoted",
+                    params.session_id
+                ),
+            ));
+        }
+
+        // Reject persistent User Agent session.
+        if let Some(ua) = self
+            .user_agent_store
+            .lock()
+            .await
+            .status()
+            .await
+            .map_err(map_core_err)?
+            && ua.session_id == params.session_id
+        {
+            return Err(RpcError::new(
+                error_codes::INVALID_STATE,
+                format!(
+                    "session '{}' is the persistent User Agent session and cannot be promoted",
+                    params.session_id
+                ),
+            ));
+        }
+
+        // Reject if `swarm_id` already exists OR if `session_id` already belongs to any swarm.
+        {
+            let swarms_guard = self.swarms.lock().await;
+            if swarms_guard.contains_key(&params.swarm_id) {
+                return Err(RpcError::new(
+                    error_codes::INVALID_STATE,
+                    format!("swarm '{}' already exists", params.swarm_id),
+                ));
+            }
+            let arcs: Vec<Arc<AsyncMutex<SwarmManager>>> = swarms_guard.values().cloned().collect();
+            drop(swarms_guard);
+            for swarm_arc in arcs {
+                let swarm = swarm_arc.lock().await;
+                if swarm
+                    .roster()
+                    .members
+                    .values()
+                    .any(|m| m.session_id == params.session_id)
+                {
+                    return Err(RpcError::new(
+                        error_codes::INVALID_STATE,
+                        format!(
+                            "session '{}' is already a member of swarm '{}'",
+                            params.session_id,
+                            swarm.swarm_id()
+                        ),
+                    ));
+                }
+            }
+        }
+
+        let swarm_dir = join_posix_path(
+            self.config.swarms_dir.to_string_lossy().as_ref(),
+            params.swarm_id.as_str(),
+        );
+        let roster_path = join_posix_path(&swarm_dir, "roster.json");
+        if self.fs.exists(&roster_path).await.map_err(map_core_err)? {
+            return Err(RpcError::new(
+                error_codes::INVALID_STATE,
+                format!("swarm '{}' already exists on disk", params.swarm_id),
+            ));
+        }
+
+        // Serialize against session loading/creation while validating and promoting.
+        let _load_guard = self.session_load_lock.lock().await;
+
+        let record =
+            if let Some(existing) = self.sessions.lock().await.get(&params.session_id).cloned() {
+                existing
+            } else {
+                // Find persisted solo session under `sessions_dir/<project_key>/<session_id>.jsonl`.
+                let sessions_root = self.config.sessions_dir.to_string_lossy().into_owned();
+                let mut found_path: Option<String> = None;
+                if self.fs.exists(&sessions_root).await.map_err(map_core_err)? {
+                    let project_dirs = self.fs.list_dir(&sessions_root).await.unwrap_or_default();
+                    for proj in project_dirs {
+                        let candidate = join_posix_path(
+                            &join_posix_path(&sessions_root, &proj),
+                            &format!(
+                                "{}.jsonl",
+                                sanitize_id_component(params.session_id.as_str())
+                            ),
+                        );
+                        if self.fs.exists(&candidate).await.map_err(map_core_err)? {
+                            found_path = Some(candidate);
+                            break;
+                        }
+                    }
+                }
+                let Some(solo_path) = found_path else {
+                    return Err(RpcError::new(
+                        error_codes::NOT_FOUND,
+                        format!("solo session '{}' not found", params.session_id),
+                    ));
+                };
+                self.load_solo_session_from_disk_unlocked(&solo_path)
+                    .await
+                    .map_err(map_core_err)?
+            };
+
+        if record.swarm_id.is_some() || record.agent_name.as_deref() == Some("user-agent") {
+            return Err(RpcError::new(
+                error_codes::INVALID_STATE,
+                format!(
+                    "session '{}' is already a swarm or User Agent session and cannot be promoted",
+                    params.session_id
+                ),
+            ));
+        }
+
+        // Atomically verify idle state and freeze new driver starts on the old solo record.
+        {
+            let mut dispatch = record
+                .dispatch
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let ctrl = record.control();
+            if dispatch.killed || self.is_session_killed(&params.session_id) {
+                return Err(RpcError::new(
+                    error_codes::INVALID_STATE,
+                    format!(
+                        "session '{}' is killed and cannot be promoted",
+                        params.session_id
+                    ),
+                ));
+            }
+            if dispatch.running
+                || dispatch.in_turn
+                || dispatch.active_drivers > 0
+                || dispatch.terminating
+                || !dispatch.inbox.is_empty()
+                || ctrl.has_pending_steer()
+                || ctrl.has_pending_follow_up()
+            {
+                return Err(RpcError::new(
+                    error_codes::INVALID_STATE,
+                    format!(
+                        "cannot promote session '{}' while a turn or queued work is active",
+                        params.session_id
+                    ),
+                ));
+            }
+            dispatch.terminating = true;
+        }
+        let mut rollback = PromoteTerminatingGuard {
+            record: Arc::clone(&record),
+            active: true,
+        };
+
+        // Reject if any background task for this session is still running.
+        if self
+            .list_all_tasks(Some(&params.session_id))
+            .await
+            .into_iter()
+            .any(|t| t.state == TaskState::Running)
+        {
+            return Err(RpcError::new(
+                error_codes::INVALID_STATE,
+                format!(
+                    "cannot promote session '{}' while background tasks are running",
+                    params.session_id
+                ),
+            ));
+        }
+
+        // Capture exact lossless `SessionTree` JSONL, `head_id`, workspace, and active model.
+        let (solo_jsonl, preserved_entries, orig_head_id, model, old_session_path, workspace_path) = {
+            let agent = record.agent.lock().await;
+            let tree = agent.tree();
+            let jsonl = tree.to_jsonl().map_err(map_core_err)?;
+            let count = tree.len();
+            let head = tree.head_id().cloned();
+            let model = agent.model_config().clone();
+            let path = agent.config().session_path.clone();
+            let ws = agent.config().workspace_path.clone();
+            (jsonl, count, head, model, path, ws)
+        };
+
+        // Re-check swarm existence after acquiring locks to eliminate TOCTOU races.
+        if self.swarms.lock().await.contains_key(&params.swarm_id)
+            || self.fs.exists(&roster_path).await.map_err(map_core_err)?
+        {
+            return Err(RpcError::new(
+                error_codes::INVALID_STATE,
+                format!("swarm '{}' already exists", params.swarm_id),
+            ));
+        }
+
+        let title = params
+            .title
+            .map(|t| t.trim().to_owned())
+            .unwrap_or_else(|| {
+                record
+                    .summary()
+                    .title
+                    .filter(|t| !t.trim().is_empty())
+                    .unwrap_or_else(|| format!("Promoted {}", params.swarm_id))
+            });
+
+        struct SwarmOverrideCleanupGuard<'a> {
+            state: &'a DaemonState,
+            swarm_id: SwarmId,
+            active: bool,
+        }
+        impl Drop for SwarmOverrideCleanupGuard<'_> {
+            fn drop(&mut self) {
+                if self.active {
+                    self.state
+                        .swarm_workspace_overrides
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .remove(&self.swarm_id);
+                }
+            }
+        }
+
+        let override_slot = Arc::new(StdMutex::new(None));
+        self.register_swarm_workspace_override(params.swarm_id.clone(), Arc::clone(&override_slot));
+        let mut override_guard = SwarmOverrideCleanupGuard {
+            state: self,
+            swarm_id: params.swarm_id.clone(),
+            active: true,
+        };
+        let mut manager = SwarmManager::promote_solo_session(
+            self.swarm_deps_with_override(override_slot),
+            CreateSwarmConfig {
+                swarm_id: Some(params.swarm_id.clone()),
+                title,
+                base_repo_path: workspace_path.clone(),
+                swarm_dir,
+                coordinator_model: model,
+                stall_timeout_ms: params.stall_timeout_ms,
+                project: params.project,
+            },
+            &solo_jsonl,
+        )
+        .await
+        .map_err(map_core_err)?;
+
+        // Newly promoted coordinator starts truthfully in `Waiting` until its next turn.
+        manager
+            .set_member_state(COORDINATOR_NAME, MemberState::Waiting)
+            .await
+            .map_err(map_core_err)?;
+
+        self.wire_swarm_events(&mut manager, params.swarm_id.clone());
+        let roster = manager.roster().clone();
+        let coord_session_path = manager.member_session_path(COORDINATOR_NAME);
+        let coord_session_id = roster
+            .members
+            .get(COORDINATOR_NAME)
+            .map(|m| m.session_id.clone())
+            .ok_or_else(|| {
+                RpcError::new(
+                    RpcError::INTERNAL_ERROR,
+                    "promoted swarm missing coordinator member",
+                )
+            })?;
+
+        if let Some(timeout_ms) = params.stall_timeout_ms {
+            let mut sched = self.scheduler.lock().await;
+            sched
+                .register_stall_monitor(
+                    params.swarm_id.clone(),
+                    coord_session_id.clone(),
+                    timeout_ms,
+                )
+                .map_err(map_core_err)?;
+            let path = self.config.scheduler_path.to_string_lossy().into_owned();
+            sched
+                .save(self.fs.as_ref(), &path)
+                .await
+                .map_err(map_core_err)?;
+        }
+
+        // Safely archive the original solo JSONL file without data loss (`*.bak` is ignored by
+        // `.jsonl` session discovery so restarts resolve strictly to `sessions/coordinator.jsonl`).
+        if self
+            .fs
+            .exists(&old_session_path)
+            .await
+            .map_err(map_core_err)?
+        {
+            let archive_path = format!(
+                "{old_session_path}.promoted-{}.bak",
+                params.swarm_id.as_str()
+            );
+            let orig_bytes = self
+                .fs
+                .read_to_string(&old_session_path)
+                .await
+                .map_err(map_core_err)?;
+            self.fs
+                .write_bytes(&archive_path, orig_bytes.as_bytes())
+                .await
+                .map_err(map_core_err)?;
+            self.fs
+                .remove_file(&old_session_path)
+                .await
+                .map_err(map_core_err)?;
+        }
+
+        override_guard.active = false;
+        self.swarms
+            .lock()
+            .await
+            .insert(params.swarm_id.clone(), Arc::new(AsyncMutex::new(manager)));
+
+        // Swap the live `SessionRecord` in `self.sessions` to the promoted coordinator record.
+        self.sessions.lock().await.remove(&coord_session_id);
+        let new_record = self
+            .load_swarm_member_session_unlocked(
+                &params.swarm_id,
+                COORDINATOR_NAME,
+                &workspace_path,
+                &coord_session_path,
+            )
+            .await
+            .map_err(map_core_err)?;
+
+        // Restore an in-memory branch-switched `head_id` if it differed from the JSONL tail.
+        if let Some(ref expected_head) = orig_head_id {
+            let mut agent = new_record.agent.lock().await;
+            if agent.tree().head_id() != Some(expected_head) {
+                let _ = agent.switch_branch(expected_head, None).await;
+                let active_model = agent.model_config().clone();
+                drop(agent);
+                let mut snap = new_record
+                    .snapshot
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                snap.summary.head_id = Some(expected_head.clone());
+                snap.summary.model = active_model;
+            }
+        }
+
+        // Promotion committed: keep the retired solo record terminated and fail any late queued work.
+        rollback.active = false;
+        let stale_work: Vec<PendingSessionWork> = {
+            let mut dispatch = record
+                .dispatch
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            dispatch.inbox.drain(..).collect()
+        };
+        for work in stale_work {
+            fail_pending_work(
+                work,
+                CoreError::InvalidState(format!(
+                    "session '{}' was promoted into swarm '{}'; retry against the promoted coordinator",
+                    params.session_id, params.swarm_id
+                )),
+            );
+        }
+
+        self.flush_swarm_events(&params.swarm_id).await;
+        Ok(json!({
+            "swarm_id": params.swarm_id,
+            "coordinator_session_id": coord_session_id,
+            "preserved_entries": preserved_entries,
+            "roster": roster,
+        }))
     }
 
     pub(super) async fn rpc_session_set_model(

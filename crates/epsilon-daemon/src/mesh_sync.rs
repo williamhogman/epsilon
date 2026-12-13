@@ -13,10 +13,11 @@ use epsilon_bus::{
 };
 use epsilon_core::{
     AppliedSyncOutcome, BusTransport, CoreError, CoreResult, WakeUpDelivery, join_posix_path,
+    validate_project_slug,
 };
 use epsilon_proto::{
-    ALPN_MESH_CTRL, ALPN_SWARM_SYNC, BoardMessage, EpochFenceNotice, NodeTrustTier, PeerId,
-    RemoteProjectSummary, RpcError, StreamScope, SwarmId, SyncEnvelope,
+    ALPN_MESH_CTRL, ALPN_RPC_PROXY, ALPN_SWARM_SYNC, BoardMessage, EpochFenceNotice, NodeTrustTier,
+    PeerId, ProjectSpendReport, RemoteProjectSummary, RpcError, StreamScope, SwarmId, SyncEnvelope,
 };
 use futures::FutureExt;
 use serde::{Deserialize, Serialize};
@@ -57,6 +58,7 @@ const MAX_DEMUX_KEYS: usize = 256;
 pub(crate) struct InboundBusDemux {
     swarm_sync: BTreeMap<SwarmId, VecDeque<(PeerId, SyncEnvelope)>>,
     mesh_ctrl: VecDeque<(PeerId, Vec<u8>)>,
+    rpc_proxy: VecDeque<(PeerId, Vec<u8>)>,
     other_alpn: BTreeMap<String, VecDeque<(PeerId, Vec<u8>)>>,
 }
 
@@ -77,6 +79,13 @@ impl InboundBusDemux {
             self.mesh_ctrl.pop_front();
         }
         self.mesh_ctrl.push_back((from, payload));
+    }
+
+    fn push_rpc_proxy(&mut self, from: PeerId, payload: Vec<u8>) {
+        if self.rpc_proxy.len() >= MAX_DEMUX_QUEUE_PER_KEY {
+            self.rpc_proxy.pop_front();
+        }
+        self.rpc_proxy.push_back((from, payload));
     }
 
     fn push_other_alpn(&mut self, alpn: String, from: PeerId, payload: Vec<u8>) {
@@ -102,6 +111,8 @@ impl InboundBusDemux {
             }
         } else if alpn == ALPN_MESH_CTRL {
             self.push_mesh_ctrl(from_peer, payload);
+        } else if alpn == ALPN_RPC_PROXY {
+            self.push_rpc_proxy(from_peer, payload);
         } else {
             self.push_other_alpn(alpn, from_peer, payload);
         }
@@ -121,6 +132,8 @@ pub enum MeshControlFrame {
     },
     /// Broadcast of a signed monotonic [`EpochFenceNotice`] after persistent User Agent migration.
     EpochFence { notice: EpochFenceNotice },
+    /// Best-effort cross-node project token spend report (`[D71]`, ADR 0019).
+    BudgetSpendReport { reports: Vec<ProjectSpendReport> },
 }
 
 /// Durable non-secret per-swarm rendezvous cursor and push-deduplication state stored in
@@ -630,11 +643,33 @@ impl DaemonState {
     /// `ALPN_DISPATCH`, `ALPN_RPC_PROXY`).
     pub async fn take_buffered_alpn_frames(&self, alpn: &str) -> Vec<(PeerId, Vec<u8>)> {
         let mut demux = self.inbound_bus_demux().lock().await;
+        if alpn == ALPN_RPC_PROXY {
+            return std::mem::take(&mut demux.rpc_proxy).into_iter().collect();
+        }
         demux
             .other_alpn
             .remove(alpn)
             .map(|q| q.into_iter().collect())
             .unwrap_or_default()
+    }
+
+    /// Take ONLY demux-buffered `MeshControlFrame::BudgetSpendReport` frames from `ALPN_MESH_CTRL`,
+    /// preserving all `ProjectCatalog*` and `EpochFence` frames in their exact FIFO order.
+    pub(crate) async fn take_buffered_budget_ctrl_frames(&self) -> Vec<(PeerId, Vec<u8>)> {
+        let mut demux = self.inbound_bus_demux().lock().await;
+        let existing = std::mem::take(&mut demux.mesh_ctrl);
+        let mut matched = Vec::new();
+        for (from_peer, payload) in existing {
+            if matches!(
+                serde_json::from_slice::<MeshControlFrame>(&payload),
+                Ok(MeshControlFrame::BudgetSpendReport { .. })
+            ) {
+                matched.push((from_peer, payload));
+            } else {
+                demux.mesh_ctrl.push_back((from_peer, payload));
+            }
+        }
+        matched
     }
 
     /// Verify that `author_peer` is permitted to contribute swarm sync operations when a Personal
@@ -996,6 +1031,54 @@ impl DaemonState {
                     .await
                     .map_err(|err| CoreError::InvalidState(err.message))?;
                 Ok(None)
+            }
+            MeshControlFrame::BudgetSpendReport { ref reports } => {
+                let auth_node = self
+                    .authorize_rpc_proxy_peer(from_peer, self.clock().now_ms())
+                    .await?;
+                if reports.len() > crate::mesh_gateway::MAX_REMOTE_BUDGET_REPORTS_PER_PEER {
+                    return Err(CoreError::InvalidState(format!(
+                        "BudgetSpendReport from '{from_peer}' exceeded max {} reports per peer (got {})",
+                        crate::mesh_gateway::MAX_REMOTE_BUDGET_REPORTS_PER_PEER,
+                        reports.len()
+                    )));
+                }
+                let allowed_scope: Option<BTreeSet<epsilon_proto::ProjectSlug>> = if auth_node
+                    .trust_tier
+                    == NodeTrustTier::EphemeralVm
+                    || !auth_node.allowed_projects.is_empty()
+                {
+                    let allowed: BTreeSet<epsilon_proto::ProjectSlug> =
+                        auth_node.allowed_projects.iter().cloned().collect();
+                    if allowed.is_empty() {
+                        return Err(CoreError::InvalidState(format!(
+                            "peer '{from_peer}' ({}) has no allowed_projects for BudgetSpendReport",
+                            auth_node.trust_tier
+                        )));
+                    }
+                    Some(allowed)
+                } else {
+                    None
+                };
+                for report in reports {
+                    if report.peer_id != *from_peer {
+                        return Err(CoreError::InvalidState(format!(
+                            "BudgetSpendReport from '{from_peer}' contains spoofed peer_id '{}'",
+                            report.peer_id
+                        )));
+                    }
+                    validate_project_slug(report.project.as_str())?;
+                    if let Some(ref allowed) = allowed_scope
+                        && !allowed.contains(&report.project)
+                    {
+                        return Err(CoreError::InvalidState(format!(
+                            "peer '{from_peer}' ({}) is not authorized to report budget spend for project '{}'",
+                            auth_node.trust_tier, report.project
+                        )));
+                    }
+                }
+                self.ingest_remote_budget_reports(from_peer, reports).await;
+                Ok(Some(frame))
             }
         }
     }

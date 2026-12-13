@@ -29,9 +29,10 @@ use epsilon_core::{
 use epsilon_gemini::GeminiClient;
 use epsilon_mcp::{McpConfig, McpPool};
 use epsilon_proto::{
-    BoardMessage, DaemonEvent, DispatchAck, EntryId, EventEnvelope, EventScope, MemberState,
-    ModelConfig, PeerId, PromptMode, RpcError, RpcRequest, RpcResponse, SessionId, SessionState,
-    SwarmId, SwarmRoster, SystemNoticeKind, TaskId, TaskInfo,
+    BoardMessage, DaemonEvent, DispatchAck, EntryId, EventEnvelope, EventScope,
+    GatewayNodeSnapshot, MemberState, ModelConfig, PeerId, ProjectRecord, ProjectSlug,
+    ProjectSpendReport, PromptMode, RpcError, RpcProxyResponse, RpcRequest, RpcResponse, SessionId,
+    SessionState, SwarmId, SwarmRoster, SystemNoticeKind, TaskId, TaskInfo,
 };
 use epsilon_workspace::CompositeWorkspaceBackend;
 use serde::{Deserialize, Serialize};
@@ -272,6 +273,11 @@ pub struct DaemonState {
     received_dispatch_acks: AsyncMutex<BTreeMap<(PeerId, String), DispatchAck>>,
     remote_dispatched_workers: AsyncMutex<BTreeSet<(SwarmId, String)>>,
     outbound_dispatch_targets: AsyncMutex<BTreeMap<String, OutboundDispatchTarget>>,
+    outbound_proxy_requests: StdMutex<BTreeMap<String, PeerId>>,
+    received_proxy_responses: AsyncMutex<BTreeMap<(PeerId, String), RpcProxyResponse>>,
+    proxy_response_notify: Arc<Notify>,
+    remote_budget_reports: AsyncMutex<BTreeMap<(PeerId, ProjectSlug), ProjectSpendReport>>,
+    remote_gateway_snapshots: AsyncMutex<BTreeMap<PeerId, GatewayNodeSnapshot>>,
 }
 
 impl DaemonState {
@@ -413,6 +419,11 @@ impl DaemonState {
             received_dispatch_acks: AsyncMutex::new(BTreeMap::new()),
             remote_dispatched_workers: AsyncMutex::new(BTreeSet::new()),
             outbound_dispatch_targets: AsyncMutex::new(BTreeMap::new()),
+            outbound_proxy_requests: StdMutex::new(BTreeMap::new()),
+            received_proxy_responses: AsyncMutex::new(BTreeMap::new()),
+            proxy_response_notify: Arc::new(Notify::new()),
+            remote_budget_reports: AsyncMutex::new(BTreeMap::new()),
+            remote_gateway_snapshots: AsyncMutex::new(BTreeMap::new()),
         });
 
         state.reload_persisted_swarms().await?;
@@ -584,6 +595,119 @@ impl DaemonState {
         &self,
     ) -> &AsyncMutex<BTreeMap<String, OutboundDispatchTarget>> {
         &self.outbound_dispatch_targets
+    }
+
+    pub(crate) fn outbound_proxy_requests(&self) -> &StdMutex<BTreeMap<String, PeerId>> {
+        &self.outbound_proxy_requests
+    }
+
+    pub(crate) fn received_proxy_responses(
+        &self,
+    ) -> &AsyncMutex<BTreeMap<(PeerId, String), RpcProxyResponse>> {
+        &self.received_proxy_responses
+    }
+
+    pub(crate) fn proxy_response_notify(&self) -> &Arc<Notify> {
+        &self.proxy_response_notify
+    }
+
+    pub(crate) fn remote_budget_reports(
+        &self,
+    ) -> &AsyncMutex<BTreeMap<(PeerId, ProjectSlug), ProjectSpendReport>> {
+        &self.remote_budget_reports
+    }
+
+    pub(crate) fn remote_gateway_snapshots(
+        &self,
+    ) -> &AsyncMutex<BTreeMap<PeerId, GatewayNodeSnapshot>> {
+        &self.remote_gateway_snapshots
+    }
+
+    /// Strict 12-method read-only dispatcher exclusively backing `ALPN_RPC_PROXY` (`[D68]`, `PR-08`).
+    pub(crate) async fn dispatch_read_only_rpc_proxy(
+        self: &Arc<Self>,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        match method {
+            "daemon.info" => self.rpc_daemon_info(params).await,
+            "project.list" => self.rpc_project_list(params).await,
+            "project.get" => self.rpc_project_get(params).await,
+            "swarm.list" => self.rpc_swarm_list(params).await,
+            "swarm.status" => self.rpc_swarm_status(params).await,
+            "swarm.tree" => self.rpc_swarm_tree(params).await,
+            "board.tail" => self.rpc_board_tail(params).await,
+            "session.list" => self.rpc_session_list(params).await,
+            "session.open" => self.rpc_session_open(params).await,
+            "session.tree" => self.rpc_session_tree(params).await,
+            "task.list" => self.rpc_task_list(params).await,
+            "task.status" => self.rpc_task_status(params).await,
+            other => Err(RpcError::new(
+                error_codes::INVALID_STATE,
+                format!("method '{other}' is blocked on epsilon/rpc-proxy/1"),
+            )),
+        }
+    }
+
+    /// Collect local projects, swarms, and serialized session summaries for `mesh.gateway.snapshot`.
+    pub(crate) async fn local_gateway_node_data(
+        &self,
+    ) -> CoreResult<(Vec<ProjectRecord>, Vec<SwarmRoster>, Vec<Value>)> {
+        let projects = self.project_store.lock().await.list().await?;
+        let swarms = {
+            let arcs: Vec<Arc<AsyncMutex<SwarmManager>>> =
+                self.swarms.lock().await.values().cloned().collect();
+            let mut out = Vec::with_capacity(arcs.len());
+            for swarm_arc in arcs {
+                out.push(swarm_arc.lock().await.roster().clone());
+            }
+            out
+        };
+        let summaries = self.collect_session_summaries(None).await?;
+        let sessions: Vec<Value> = summaries
+            .into_iter()
+            .filter_map(|s| serde_json::to_value(s).ok())
+            .collect();
+        Ok((projects, swarms, sessions))
+    }
+
+    /// Look up the registered `ProjectSlug` for a local swarm, if any.
+    pub(crate) async fn swarm_project_for(&self, swarm_id: &SwarmId) -> Option<ProjectSlug> {
+        let swarm_arc = self.swarms.lock().await.get(swarm_id).cloned()?;
+        swarm_arc.lock().await.roster().project.clone()
+    }
+
+    /// Return `true` iff `session_id` belongs strictly to a swarm whose registered `ProjectSlug` is
+    /// in `allowed` (and is NOT the persistent User Agent session).
+    pub(crate) async fn is_session_in_allowed_projects(
+        &self,
+        session_id: &SessionId,
+        allowed: &BTreeSet<ProjectSlug>,
+    ) -> bool {
+        if let Ok(Some(ua)) = self.user_agent_store.lock().await.status().await
+            && &ua.session_id == session_id
+        {
+            return false;
+        }
+        let arcs: Vec<Arc<AsyncMutex<SwarmManager>>> =
+            self.swarms.lock().await.values().cloned().collect();
+        for swarm_arc in arcs {
+            let swarm = swarm_arc.lock().await;
+            let roster = swarm.roster();
+            if let Some(ref proj) = roster.project
+                && allowed.contains(proj)
+                && roster.members.values().any(|m| &m.session_id == session_id)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Look up the owning `SessionId` of a background task for scoped `task.status` authorization.
+    pub(crate) async fn task_session_id(&self, task_id: &TaskId) -> CoreResult<SessionId> {
+        let info = self.process.task_status(task_id).await?;
+        Ok(info.session_id)
     }
 
     pub(crate) async fn cancel_session_for_dispatch(
@@ -1000,6 +1124,7 @@ impl DaemonState {
             "session.tree" => self.rpc_session_tree(req.params).await,
             "session.switch_branch" => self.rpc_session_switch_branch(req.params).await,
             "session.compact" => self.rpc_session_compact(req.params).await,
+            "session.promote" => self.rpc_session_promote(req.params).await,
             "session.set_model" => self.rpc_session_set_model(req.params).await,
             "session.set_tools" => self.rpc_session_set_tools(req.params).await,
             "models.list" => self.rpc_models_list(req.params).await,
@@ -1071,6 +1196,10 @@ impl DaemonState {
             "mesh.list" => self.rpc_mesh_list(req.params).await,
             "mesh.revoke" => self.rpc_mesh_revoke(req.params).await,
             "mesh.ca.export" => self.rpc_mesh_ca_export(req.params).await,
+            "mesh.gateway.proxy" => self.rpc_mesh_gateway_proxy(req.params).await,
+            "mesh.gateway.snapshot" => self.rpc_mesh_gateway_snapshot(req.params).await,
+            "mesh.gateway.poll" => self.rpc_mesh_gateway_poll(req.params).await,
+            "mesh.budget.summary" => self.rpc_mesh_budget_summary(req.params).await,
             "policy.get" => self.rpc_policy_get(req.params).await,
             "policy.set" => self.rpc_policy_set(req.params).await,
             "inbox.list" => self.rpc_inbox_list(req.params).await,

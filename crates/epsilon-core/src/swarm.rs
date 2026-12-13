@@ -248,6 +248,137 @@ impl SwarmManager {
         Ok(manager)
     }
 
+    /// Promote an existing solo JSONL session losslessly into a brand-new swarm's `coordinator`
+    /// (`[D71]`, `PR-02`, ADR 0019).
+    ///
+    /// Strictly validates `solo_jsonl` via [`SessionTree::from_jsonl`] and verifies a root
+    /// `EntryKind::SessionMeta` BEFORE creating directories or mutating disk (`PR-02`, `PR-08`).
+    /// Preserves every entry ID, `parent_id`, `head_id`, compaction node, branch summary, and
+    /// tool result verbatim in `<swarm_dir>/sessions/coordinator.jsonl`.
+    pub async fn promote_solo_session(
+        deps: SwarmDeps,
+        config: CreateSwarmConfig,
+        solo_jsonl: &str,
+    ) -> CoreResult<Self> {
+        Self::promote_solo_session_with_shared_cache(deps, config, solo_jsonl, None).await
+    }
+
+    /// Promote an existing solo JSONL session losslessly into a brand-new swarm's `coordinator`
+    /// with an optional shared read-only Gemini `CachedContent` prefix (`[D29]`, `[D71]`, `PR-02`).
+    pub async fn promote_solo_session_with_shared_cache(
+        deps: SwarmDeps,
+        mut config: CreateSwarmConfig,
+        solo_jsonl: &str,
+        shared_cached_content: Option<String>,
+    ) -> CoreResult<Self> {
+        // 1. Validate inputs and parse the solo `SessionTree` BEFORE any filesystem mutations!
+        if config.title.trim().is_empty() {
+            return Err(CoreError::InvalidEntry(
+                "swarm title must not be empty".to_owned(),
+            ));
+        }
+        let tree = SessionTree::from_jsonl(solo_jsonl)?;
+        let branch = tree.active_branch()?;
+        let root_meta = match branch.first().map(|e| &e.kind) {
+            Some(EntryKind::SessionMeta(meta)) => meta.clone(),
+            _ => {
+                return Err(CoreError::InvalidState(
+                    "solo session JSONL must start with a SessionMeta root entry".to_owned(),
+                ));
+            }
+        };
+        if root_meta.session_id.as_str().trim().is_empty() {
+            return Err(CoreError::InvalidEntry(
+                "solo session SessionMeta must have a non-empty session_id".to_owned(),
+            ));
+        }
+        let canonical_jsonl = tree.to_jsonl()?;
+
+        let shared_cached_content = normalize_optional_cached_content(shared_cached_content)?;
+        config.coordinator_model.cached_content =
+            normalize_optional_cached_content(config.coordinator_model.cached_content)?;
+        if config.coordinator_model.cached_content.is_none()
+            && let Some(ref shared) = shared_cached_content
+        {
+            config.coordinator_model.cached_content = Some(shared.clone());
+        }
+
+        let swarm_id = config
+            .swarm_id
+            .unwrap_or_else(|| SwarmId::from(deps.rng.next_id("swarm")));
+        let swarm_dir = normalize_posix_path(&config.swarm_dir);
+        let base_repo_path = normalize_posix_path(&config.base_repo_path);
+        let roster_path = join_posix_path(&swarm_dir, "roster.json");
+        if deps.fs.exists(&roster_path).await? {
+            return Err(CoreError::InvalidState(format!(
+                "swarm '{swarm_id}' already exists at '{roster_path}'"
+            )));
+        }
+
+        // 2. Materialize durable swarm files (`sessions/coordinator.jsonl`, `board.jsonl`, `roster.json`).
+        let sessions_dir = join_posix_path(&swarm_dir, "sessions");
+        deps.fs.create_dir_all(&sessions_dir).await?;
+
+        let coord_session_path = Self::session_path_for(&swarm_dir, COORDINATOR_NAME);
+        deps.fs
+            .write_bytes(&coord_session_path, canonical_jsonl.as_bytes())
+            .await?;
+
+        let board_path = join_posix_path(&swarm_dir, "board.jsonl");
+        deps.fs.write_bytes(&board_path, b"").await?;
+
+        let now_ms = deps.clock.now_ms();
+        let coord_session_id = root_meta.session_id;
+        let coord_member = SwarmMember {
+            name: COORDINATOR_NAME.to_owned(),
+            session_id: coord_session_id,
+            state: MemberState::Working,
+            model: config.coordinator_model,
+            workspace_mode: WorkspaceMode::Inherit,
+            workspace_path: base_repo_path.clone(),
+            branch: None,
+            spawned_by: None,
+            parent: None,
+            depth: 0,
+            last_board_seq: 0,
+            host_peer: None,
+        };
+
+        let mut members = BTreeMap::new();
+        members.insert(COORDINATOR_NAME.to_owned(), coord_member);
+
+        let roster = SwarmRoster {
+            swarm_id: swarm_id.clone(),
+            title: config.title,
+            base_repo_path,
+            project: config.project,
+            members,
+            stall_timeout_ms: config.stall_timeout_ms,
+            created_at_ms: now_ms,
+        };
+
+        let sync = OfflineSwarmSync::new(roster.swarm_id.clone());
+        let manager = Self {
+            deps,
+            swarm_dir,
+            roster,
+            shared_cached_content,
+            board: Vec::new(),
+            last_seq: 0,
+            sync,
+            delivered_op_ids: BTreeMap::new(),
+            peer_certs: BTreeMap::new(),
+            workspace_handles: BTreeMap::new(),
+            remote_dispatched_members: BTreeSet::new(),
+            has_open_work: true,
+            all_waiting_since_ms: None,
+            stall_fired: false,
+            event_tx: None,
+        };
+        manager.persist_roster().await?;
+        Ok(manager)
+    }
+
     /// Reload a durable swarm (`roster.json` + `board.jsonl`) from `WorkspaceFs` (PR-06, PR-08).
     ///
     /// Fails closed on corrupt JSON or non-monotonic board sequence numbers.

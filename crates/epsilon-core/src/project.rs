@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use epsilon_proto::{
-    MAX_PROJECT_SLUG_LEN, ModelConfig, PeerId, ProjectRecord, ProjectSlug, ProjectSlugResolution,
-    RemoteProjectSummary, TokenBudget, TokenUsage,
+    CrossNodeBudgetSummary, MAX_PROJECT_SLUG_LEN, ModelConfig, PeerId, ProjectRecord, ProjectSlug,
+    ProjectSlugResolution, ProjectSpendReport, RemoteProjectSummary, TokenBudget, TokenUsage,
 };
 use serde::{Deserialize, Serialize};
 
@@ -691,6 +691,125 @@ impl<F: WorkspaceFs + ?Sized> ProjectStore<F> {
             .map_err(|err| CoreError::InvalidEntry(err.to_string()))?;
         self.fs.write_bytes(path, json.as_bytes()).await
     }
+}
+
+/// Deterministically aggregate best-effort cross-node project `TokenBudget` spend while strictly
+/// preserving each machine's local fail-closed `local_cap_total` (`[D71]`, ADR 0019).
+///
+/// - Uses `BTreeMap` for deterministic ordering (`PR-01`) and `saturating_add` so counters never
+///   overflow.
+/// - Ignores malformed peer/project reports and strictly refuses any remote report attempting to
+///   spoof `local_peer` (protecting local spend and `local_cap_total`).
+/// - Deduplicates multiple reports for the same `(project, peer_id)` by retaining only the
+///   freshest `reported_at_ms` entry (ignoring stale out-of-order reports).
+pub fn aggregate_cross_node_budgets(
+    local_peer: &PeerId,
+    local_label: &str,
+    local_projects: &[ProjectRecord],
+    remote_reports: &[ProjectSpendReport],
+) -> Vec<CrossNodeBudgetSummary> {
+    struct ProjectAccumulator {
+        local_spent_total: u64,
+        local_cap_total: Option<u64>,
+        per_peer: BTreeMap<PeerId, ProjectSpendReport>,
+    }
+
+    let mut by_project: BTreeMap<ProjectSlug, ProjectAccumulator> = BTreeMap::new();
+
+    for project in local_projects {
+        if !ProjectSlug::is_valid(project.slug.as_str()) {
+            continue;
+        }
+        let (spent_prompt, spent_output, spent_total, local_cap) = match &project.token_budget {
+            Some(b) => {
+                let effective_total = b
+                    .spent_total_tokens
+                    .max(b.spent_prompt_tokens.saturating_add(b.spent_output_tokens));
+                (
+                    b.spent_prompt_tokens,
+                    b.spent_output_tokens,
+                    effective_total,
+                    b.max_total_tokens,
+                )
+            }
+            None => (0, 0, 0, None),
+        };
+        let acc = by_project
+            .entry(project.slug.clone())
+            .or_insert_with(|| ProjectAccumulator {
+                local_spent_total: 0,
+                local_cap_total: None,
+                per_peer: BTreeMap::new(),
+            });
+        acc.local_spent_total = spent_total;
+        acc.local_cap_total = local_cap;
+        acc.per_peer.insert(
+            local_peer.clone(),
+            ProjectSpendReport {
+                peer_id: local_peer.clone(),
+                peer_label: local_label.to_owned(),
+                project: project.slug.clone(),
+                spent_prompt_tokens: spent_prompt,
+                spent_output_tokens: spent_output,
+                spent_total_tokens: spent_total,
+                local_cap_total_tokens: local_cap,
+                reported_at_ms: project.updated_at_ms,
+            },
+        );
+    }
+
+    for report in remote_reports {
+        if !ProjectSlug::is_valid(report.project.as_str())
+            || PeerId::parse(report.peer_id.as_str()).is_err()
+        {
+            continue;
+        }
+        // Anti-spoofing: a remote report may NEVER overwrite the local node's spend or cap.
+        if report.peer_id == *local_peer {
+            continue;
+        }
+        let effective_total = report.spent_total_tokens.max(
+            report
+                .spent_prompt_tokens
+                .saturating_add(report.spent_output_tokens),
+        );
+        let mut normalized = report.clone();
+        normalized.spent_total_tokens = effective_total;
+
+        let acc = by_project
+            .entry(report.project.clone())
+            .or_insert_with(|| ProjectAccumulator {
+                local_spent_total: 0,
+                local_cap_total: None,
+                per_peer: BTreeMap::new(),
+            });
+
+        match acc.per_peer.get(&normalized.peer_id) {
+            Some(existing) if normalized.reported_at_ms < existing.reported_at_ms => {
+                // Ignore stale out-of-order report.
+            }
+            _ => {
+                acc.per_peer.insert(normalized.peer_id.clone(), normalized);
+            }
+        }
+    }
+
+    by_project
+        .into_iter()
+        .map(|(project, acc)| {
+            let per_node: Vec<ProjectSpendReport> = acc.per_peer.into_values().collect();
+            let aggregate_spent_total = per_node
+                .iter()
+                .fold(0u64, |sum, r| sum.saturating_add(r.spent_total_tokens));
+            CrossNodeBudgetSummary {
+                project,
+                local_spent_total: acc.local_spent_total,
+                local_cap_total: acc.local_cap_total,
+                aggregate_spent_total,
+                per_node,
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
