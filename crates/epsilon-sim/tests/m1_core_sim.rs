@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -6,11 +6,11 @@ use async_trait::async_trait;
 use epsilon_core::{
     AddWorkerRequest, AgentLoop, AgentLoopConfig, AgentRuntimeDeps, BashOutputEvent,
     BashRunRequest, BashRunResult, COORDINATOR_NAME, Clock, CoreError, CoreResult,
-    CreateSwarmConfig, CronExpr, DirtyStatus, DiscoveryConfig, ModelMessageRole, ModelPart,
-    ModelStreamEvent, ProcessRunner, SalvageReport, Scheduler, SchedulerTrigger, SessionTree,
-    SwarmDeps, SwarmManager, SwarmPromptContext, SystemPromptInput, ToolRegistry, WakeUpMode,
-    WorkspaceBackend, WorkspaceFs, WorkspaceHandle, build_system_prompt, detect_image_mime,
-    discover_context, encode_base64, parse_mentions,
+    CreateSwarmConfig, CronExpr, DirtyStatus, DiscoveryConfig, ModelClient, ModelEventStream,
+    ModelMessageRole, ModelPart, ModelRequest, ModelStreamEvent, ProcessRunner, SalvageReport,
+    Scheduler, SchedulerTrigger, SessionTree, SwarmDeps, SwarmManager, SwarmPromptContext,
+    SystemPromptInput, ToolRegistry, WakeUpMode, WorkspaceBackend, WorkspaceFs, WorkspaceHandle,
+    build_system_prompt, detect_image_mime, discover_context, encode_base64, parse_mentions,
 };
 use epsilon_proto::{
     CoreTool, DaemonEvent, EntryKind, McpServerHealth, McpServerInfo, McpTransportKind,
@@ -2684,5 +2684,495 @@ async fn should2_and_should4_sanitized_spilled_log_and_force_kill_skips_is_dirty
     assert!(
         !ws.is_dirty_called.load(Ordering::SeqCst),
         "SHOULD-4 replay seed={seed}: force kill must skip is_dirty"
+    );
+}
+
+#[tokio::test]
+async fn p01_auto_backgrounded_bash_includes_no_sleep_polling_guidance() {
+    let seed = 0x5EED_0201u64;
+    let SimHarness {
+        clock,
+        process,
+        model,
+        deps,
+        ..
+    } = make_deps(seed, 1_700_000_201_000);
+
+    let cfg = AgentLoopConfig::new(
+        "/state/sessions/p01-bg-guidance.jsonl",
+        "/work/repo",
+        "/state/spilled",
+        "/run/epsilon-test.sock",
+    );
+    let mut agent = AgentLoop::create(
+        deps,
+        cfg,
+        Some(SessionId::from("sess-p01")),
+        "epsilon",
+        ModelConfig::new("gemini-2.5-pro"),
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Turn 1: bash command that auto-backgrounds via wait_ms + explicit background: true command.
+    let auto_task_id = TaskId::from("task-auto-99");
+    model.push_turn(vec![
+        Ok(ModelStreamEvent::ToolCall(ToolCall {
+            id: "call-auto-bg".to_owned(),
+            tool: CoreTool::Bash,
+            arguments: json!({ "command": "cargo test --workspace", "wait_ms": 500 }),
+            thought_signature: None,
+        })),
+        Ok(ModelStreamEvent::ToolCall(ToolCall {
+            id: "call-explicit-bg".to_owned(),
+            tool: CoreTool::Bash,
+            arguments: json!({ "command": "tail -f app.log", "background": true }),
+            thought_signature: None,
+        })),
+        Ok(ModelStreamEvent::Done {
+            usage: None,
+            finish_reason: Some("STOP".to_owned()),
+        }),
+    ]);
+
+    process.push_outcome(ScriptedBashOutcome {
+        chunks: Vec::new(),
+        result: BashRunResult {
+            exit_code: None,
+            tail_output: "compiling...".to_owned(),
+            truncated: false,
+            spilled_log_path: Some("/state/spilled/task-auto-99.log".to_owned()),
+            backgrounded_task: Some(TaskInfo {
+                id: auto_task_id.clone(),
+                session_id: SessionId::from("sess-p01"),
+                command: "cargo test --workspace".to_owned(),
+                cwd: "/work/repo".to_owned(),
+                state: TaskState::Running,
+                started_at_ms: clock.now_ms(),
+                finished_at_ms: None,
+                log_path: Some("/state/spilled/task-auto-99.log".to_owned()),
+            }),
+            cancelled: false,
+        },
+    });
+
+    // Turn 2: model ends its turn without polling to await completion wake-up.
+    model.push_turn(vec![
+        Ok(ModelStreamEvent::TextDelta {
+            text: "Ending turn to wait for automatic completion wake-up.".to_owned(),
+            thought_signature: None,
+        }),
+        Ok(ModelStreamEvent::Done {
+            usage: None,
+            finish_reason: Some("STOP".to_owned()),
+        }),
+    ]);
+
+    agent
+        .submit_prompt("Run background checks", PromptMode::Normal)
+        .await
+        .unwrap();
+
+    let tool_results: Vec<_> = agent
+        .tree()
+        .active_branch()
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| match &e.kind {
+            EntryKind::ToolResult(r) => Some(r.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tool_results.len(), 2, "P0.1 replay seed={seed}");
+
+    let auto_out = &tool_results[0].output;
+    assert!(
+        auto_out.contains("task-auto-99"),
+        "expected task ID in auto-bg output: {auto_out}"
+    );
+    assert!(
+        auto_out.contains("/state/spilled/task-auto-99.log"),
+        "expected log path in auto-bg output: {auto_out}"
+    );
+    assert!(
+        auto_out.contains("Do NOT poll with `sleep`"),
+        "expected explicit no-sleep-polling guidance: {auto_out}"
+    );
+    assert!(
+        auto_out.contains("end your turn without further tool calls"),
+        "expected end-turn wake-up guidance: {auto_out}"
+    );
+    assert!(
+        auto_out.contains("wait_ms"),
+        "expected wait_ms inline-wait guidance: {auto_out}"
+    );
+
+    let explicit_out = &tool_results[1].output;
+    assert!(
+        explicit_out.contains("Do NOT poll with `sleep`"),
+        "expected explicit no-sleep-polling guidance on background=true: {explicit_out}"
+    );
+}
+
+type StreamEventStep = (
+    CoreResult<ModelStreamEvent>,
+    Option<Box<dyn FnOnce() + Send>>,
+);
+
+#[derive(Default)]
+struct HookedModelState {
+    turns: VecDeque<Vec<StreamEventStep>>,
+    requests: Vec<ModelRequest>,
+}
+
+/// Deterministic `ModelClient` that can execute a hook immediately before yielding a scripted
+/// stream event (used to deterministically inject mid-stream `QueueSteer` interrupts).
+#[derive(Default)]
+struct HookedModelClient {
+    state: Mutex<HookedModelState>,
+}
+
+impl HookedModelClient {
+    fn push_turn(&self, steps: Vec<StreamEventStep>) {
+        self.state.lock().unwrap().turns.push_back(steps);
+    }
+
+    fn requests(&self) -> Vec<ModelRequest> {
+        self.state.lock().unwrap().requests.clone()
+    }
+}
+
+#[async_trait]
+impl ModelClient for HookedModelClient {
+    async fn stream_turn(&self, req: ModelRequest) -> CoreResult<ModelEventStream> {
+        let steps = {
+            let mut guard = self.state.lock().unwrap();
+            guard.requests.push(req);
+            guard.turns.pop_front().ok_or_else(|| {
+                CoreError::Model("no scripted turn queued in HookedModelClient".to_owned())
+            })?
+        };
+        let stream = futures::stream::unfold(steps.into_iter(), |mut iter| async move {
+            let (ev, hook) = iter.next()?;
+            if let Some(f) = hook {
+                f();
+            }
+            Some((ev, iter))
+        });
+        Ok(Box::pin(stream))
+    }
+}
+
+#[tokio::test]
+async fn p04_mid_stream_steer_after_thought_only_does_not_persist_partial_assistant_turn() {
+    let seed = 0x5EED_0204u64;
+    let clock = Arc::new(VirtualClock::new(1_700_000_204_000));
+    let rng = Arc::new(SeededRng::new(seed));
+    let fs = Arc::new(FakeFs::new());
+    let process = Arc::new(FakeProcessRunner::new());
+    let model = Arc::new(HookedModelClient::default());
+    let deps = AgentRuntimeDeps {
+        clock,
+        rng,
+        fs,
+        process,
+        model: model.clone(),
+    };
+
+    let cfg = AgentLoopConfig::new(
+        "/state/sessions/p04-thought-steer.jsonl",
+        "/work/repo",
+        "/state/spilled",
+        "/run/epsilon-test.sock",
+    );
+    let mut agent = AgentLoop::create(
+        deps,
+        cfg,
+        Some(SessionId::from("sess-p04-thought")),
+        "epsilon",
+        ModelConfig::new("gemini-2.5-pro"),
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Part A: Steer arrives after ThoughtDelta ONLY (no Text or ToolCall received yet).
+    let ctrl = agent.control_handle();
+    model.push_turn(vec![
+        (
+            Ok(ModelStreamEvent::ThoughtDelta {
+                text: "Internal reasoning before any output...".to_owned(),
+                thought_signature: None,
+            }),
+            None,
+        ),
+        (
+            Ok(ModelStreamEvent::TextDelta {
+                text: "This text must never be ingested because steer aborted stream.".to_owned(),
+                thought_signature: None,
+            }),
+            Some(Box::new(move || {
+                ctrl.enqueue_steer("Pivot immediately to plan B!");
+            })),
+        ),
+        (
+            Ok(ModelStreamEvent::Done {
+                usage: None,
+                finish_reason: Some("STOP".to_owned()),
+            }),
+            None,
+        ),
+    ]);
+
+    model.push_turn(vec![
+        (
+            Ok(ModelStreamEvent::TextDelta {
+                text: "Executed plan B cleanly.".to_owned(),
+                thought_signature: None,
+            }),
+            None,
+        ),
+        (
+            Ok(ModelStreamEvent::Done {
+                usage: Some(TokenUsage {
+                    prompt_tokens: 12,
+                    output_tokens: 6,
+                    ..TokenUsage::default()
+                }),
+                finish_reason: Some("STOP".to_owned()),
+            }),
+            None,
+        ),
+    ]);
+
+    let summary = agent
+        .submit_prompt("Start plan A", PromptMode::Normal)
+        .await
+        .unwrap();
+    assert_eq!(summary.final_state, SessionState::Idle);
+
+    // Branch must contain strictly: [SessionMeta, User(Normal), User(Steer), AssistantTurn(Plan B)].
+    // No empty or thought-only partial AssistantTurn may be persisted!
+    let branch = agent.tree().active_branch().unwrap();
+    assert_eq!(branch.len(), 4, "P0.4 replay seed={seed}: {branch:?}");
+    assert!(matches!(
+        &branch[1].kind,
+        EntryKind::UserMessage {
+            mode: PromptMode::Normal,
+            ..
+        }
+    ));
+    assert!(matches!(
+        &branch[2].kind,
+        EntryKind::UserMessage {
+            mode: PromptMode::Steer,
+            text,
+        } if text == "Pivot immediately to plan B!"
+    ));
+    assert!(matches!(
+        &branch[3].kind,
+        EntryKind::AssistantTurn { parts, .. } if parts.iter().any(|p| matches!(
+            p,
+            epsilon_proto::AssistantPart::Text { text, .. } if text == "Executed plan B cleanly."
+        ))
+    ));
+
+    // Turn 2's projected ModelRequest must contain NO corrupted thought-only Model turn!
+    let reqs = model.requests();
+    assert_eq!(reqs.len(), 2);
+    assert!(
+        reqs[1]
+            .contents
+            .iter()
+            .all(|msg| msg.role == ModelMessageRole::User),
+        "P0.4 replay seed={seed}: steered request must not contain partial Model turn: {:?}",
+        reqs[1].contents
+    );
+
+    // Part B: If a ToolCall was already emitted before mid-stream steer, PR-10 persistence and
+    // skipped ToolResult semantics remain completely intact!
+    let ctrl2 = agent.control_handle();
+    model.push_turn(vec![
+        (
+            Ok(ModelStreamEvent::ThoughtDelta {
+                text: "Planning tool call".to_owned(),
+                thought_signature: Some("sig-1".to_owned()),
+            }),
+            None,
+        ),
+        (
+            Ok(ModelStreamEvent::ToolCall(ToolCall {
+                id: "call-mid-stream".to_owned(),
+                tool: CoreTool::Bash,
+                arguments: json!({ "command": "echo should-skip" }),
+                thought_signature: None,
+            })),
+            None,
+        ),
+        (
+            Ok(ModelStreamEvent::Done {
+                usage: None,
+                finish_reason: Some("STOP".to_owned()),
+            }),
+            Some(Box::new(move || {
+                ctrl2.enqueue_steer("Skip that tool and answer directly.");
+            })),
+        ),
+    ]);
+    model.push_turn(vec![
+        (
+            Ok(ModelStreamEvent::TextDelta {
+                text: "Answered directly without running skipped tool.".to_owned(),
+                thought_signature: None,
+            }),
+            None,
+        ),
+        (
+            Ok(ModelStreamEvent::Done {
+                usage: None,
+                finish_reason: Some("STOP".to_owned()),
+            }),
+            None,
+        ),
+    ]);
+
+    let summary2 = agent
+        .submit_prompt("Run a tool", PromptMode::Normal)
+        .await
+        .unwrap();
+    assert_eq!(summary2.tool_calls_executed, 0);
+    assert_eq!(summary2.tool_calls_skipped, 1);
+
+    let branch2 = agent.tree().active_branch().unwrap();
+    // Added: User(Normal), AssistantTurn(Thought+ToolCall), ToolResult(skipped), User(Steer), AssistantTurn(direct)
+    assert_eq!(branch2.len(), 9, "P0.4 PR-10 replay seed={seed}");
+    assert!(matches!(
+        &branch2[6].kind,
+        EntryKind::ToolResult(r) if r.call_id == "call-mid-stream" && r.skipped
+    ));
+}
+
+#[tokio::test]
+async fn p22_spilled_bash_output_uses_head_and_tail_truncation_within_budget() {
+    let seed = 0x5EED_0222u64;
+    let SimHarness {
+        fs,
+        process,
+        model,
+        deps,
+        ..
+    } = make_deps(seed, 1_700_000_222_000);
+
+    let mut cfg = AgentLoopConfig::new(
+        "/state/sessions/p22-head-tail.jsonl",
+        "/work/repo",
+        "/state/spilled",
+        "/run/epsilon-test.sock",
+    );
+    cfg.bash_tail_max_bytes = 256;
+
+    let mut agent = AgentLoop::create(
+        deps,
+        cfg,
+        Some(SessionId::from("sess-p22")),
+        "epsilon",
+        ModelConfig::new("gemini-2.5-pro"),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let big_output = format!(
+        "HEAD_START_🦀_{}{}_TAIL_FINISH_中",
+        "🦀中é".repeat(80),
+        "z".repeat(400)
+    );
+
+    model.push_turn(vec![
+        Ok(ModelStreamEvent::ToolCall(ToolCall {
+            id: "call-headtail".to_owned(),
+            tool: CoreTool::Bash,
+            arguments: json!({ "command": "cat huge_utf8.log" }),
+            thought_signature: None,
+        })),
+        Ok(ModelStreamEvent::Done {
+            usage: None,
+            finish_reason: Some("STOP".to_owned()),
+        }),
+    ]);
+    process.push_outcome(ScriptedBashOutcome {
+        chunks: vec![BashOutputEvent {
+            channel: StreamChannel::Stdout,
+            chunk: big_output.clone(),
+        }],
+        result: BashRunResult {
+            exit_code: Some(0),
+            tail_output: big_output.clone(),
+            truncated: false,
+            spilled_log_path: None,
+            backgrounded_task: None,
+            cancelled: false,
+        },
+    });
+    model.push_turn(vec![
+        Ok(ModelStreamEvent::TextDelta {
+            text: "Inspected head and tail.".to_owned(),
+            thought_signature: None,
+        }),
+        Ok(ModelStreamEvent::Done {
+            usage: None,
+            finish_reason: Some("STOP".to_owned()),
+        }),
+    ]);
+
+    agent
+        .submit_prompt("Read huge UTF-8 output", PromptMode::Normal)
+        .await
+        .unwrap();
+
+    let expected_spill = "/state/spilled/sess-p22-call-headtail.log";
+    assert_eq!(
+        fs.read_to_string(expected_spill).await.unwrap(),
+        big_output,
+        "P2.2 replay seed={seed}: spilled log must retain exact full output"
+    );
+
+    let tool_result = agent
+        .tree()
+        .active_branch()
+        .unwrap()
+        .into_iter()
+        .find_map(|e| match &e.kind {
+            EntryKind::ToolResult(r) => Some(r.clone()),
+            _ => None,
+        })
+        .expect("ToolResult present");
+
+    assert_eq!(
+        tool_result.spilled_log_path.as_deref(),
+        Some(expected_spill)
+    );
+    assert!(
+        tool_result.output.len() <= 256,
+        "P2.2 replay seed={seed}: output len {} exceeded max_bytes 256",
+        tool_result.output.len()
+    );
+    assert!(
+        tool_result.output.starts_with("HEAD_START_🦀"),
+        "expected head prefix preserved: {}",
+        tool_result.output
+    );
+    assert!(
+        tool_result.output.ends_with("TAIL_FINISH_中"),
+        "expected tail suffix preserved: {}",
+        tool_result.output
+    );
+    assert!(
+        tool_result
+            .output
+            .contains(&format!("bytes omitted; full log: {expected_spill}] ...")),
+        "expected inline omission marker with full log path: {}",
+        tool_result.output
     );
 }

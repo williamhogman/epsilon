@@ -649,8 +649,16 @@ impl AgentLoop {
                 })
                 .collect();
 
-            // Persist canonical AssistantTurn if non-empty or not aborted mid-stream with 0 parts.
-            if !parts.is_empty() || !steered_mid_stream {
+            let has_visible_output = parts.iter().any(|part| match part {
+                AssistantPart::Text { text, .. } => !text.is_empty(),
+                AssistantPart::ToolCall(_) => true,
+                AssistantPart::Thought { .. } => false,
+            });
+
+            // Persist canonical AssistantTurn unless a mid-stream steer aborted it before any
+            // non-empty Text or ToolCall part was received (preventing empty or thought-only
+            // partial turns from corrupting the JSONL session tree).
+            if has_visible_output || !steered_mid_stream {
                 let turn_entry = self
                     .append_entry(EntryKind::AssistantTurn {
                         parts,
@@ -952,7 +960,7 @@ impl AgentLoop {
                 Ok(task) => {
                     let log_desc = task.log_path.as_deref().unwrap_or("none");
                     let output = format!(
-                        "Started background task {} (log: {}). Completion notification will be delivered automatically.",
+                        "Started background task {} (log: {}). Do NOT poll with `sleep`; end your turn without further tool calls to receive the automatic completion wake-up.",
                         task.id, log_desc
                     );
                     Ok((
@@ -1033,7 +1041,7 @@ impl AgentLoop {
             let (bounded_tail, _) =
                 truncate_tail_utf8(&res.tail_output, self.config.bash_tail_max_bytes);
             let mut output = format!(
-                "Command exceeded wait threshold and was backgrounded as task {} (log: {}). Completion notification will be delivered automatically.",
+                "Command exceeded wait threshold and was backgrounded as task {} (log: {}). Do NOT poll with `sleep`; end your turn without further tool calls to receive the automatic completion wake-up (or pass a larger `wait_ms` if waiting inline).",
                 task.id,
                 log_path.as_deref().unwrap_or("none")
             );
@@ -1063,8 +1071,7 @@ impl AgentLoop {
             res.tail_output.clone()
         };
 
-        let (bounded_tail, exceeded_cap) =
-            truncate_tail_utf8(&full_output, self.config.bash_tail_max_bytes);
+        let exceeded_cap = full_output.len() > self.config.bash_tail_max_bytes;
         let was_truncated = res.truncated || exceeded_cap;
 
         let spilled_log_path = if was_truncated {
@@ -1088,13 +1095,21 @@ impl AgentLoop {
             res.spilled_log_path
         };
 
-        let output = if let Some(ref spill) = spilled_log_path {
+        let (bounded_output, _, used_head_tail) = truncate_head_tail_utf8_inner(
+            &full_output,
+            self.config.bash_tail_max_bytes,
+            spilled_log_path.as_deref(),
+        );
+
+        let output = if used_head_tail {
+            bounded_output
+        } else if let Some(ref spill) = spilled_log_path {
             format!(
-                "[output truncated to last {} bytes; full log: {spill}]\n{bounded_tail}",
-                bounded_tail.len()
+                "[output truncated to last {} bytes; full log: {spill}]\n{bounded_output}",
+                bounded_output.len()
             )
         } else {
-            bounded_tail.to_owned()
+            bounded_output
         };
 
         let is_error = res.cancelled || res.exit_code.is_some_and(|code| code != 0);
@@ -1414,6 +1429,76 @@ pub fn truncate_tail_utf8(text: &str, max_bytes: usize) -> (&str, bool) {
     (&text[start..], true)
 }
 
+/// Return a UTF-8-safe head+tail truncated view of `text` strictly within `max_bytes`, plus a flag
+/// indicating whether truncation occurred.
+///
+/// When `text.len() > max_bytes` and `max_bytes` can fit a non-empty head (~25%), an inline
+/// omission marker (`\n... [<N> bytes omitted; full log: <path>] ...\n` or
+/// `\n... [<N> bytes omitted] ...\n`), and a non-empty tail (~75%), returns the combined
+/// head+tail string on valid UTF-8 boundaries with `output.len() <= max_bytes`.
+/// When `max_bytes` is too small for a meaningful head+marker+tail split, falls back cleanly to
+/// [`truncate_tail_utf8`].
+pub fn truncate_head_tail_utf8(
+    text: &str,
+    max_bytes: usize,
+    spilled_log_path: Option<&str>,
+) -> (String, bool) {
+    let (out, truncated, _) = truncate_head_tail_utf8_inner(text, max_bytes, spilled_log_path);
+    (out, truncated)
+}
+
+fn truncate_head_tail_utf8_inner(
+    text: &str,
+    max_bytes: usize,
+    spilled_log_path: Option<&str>,
+) -> (String, bool, bool) {
+    if text.len() <= max_bytes {
+        return (text.to_owned(), false, false);
+    }
+
+    let format_marker = |omitted: usize| -> String {
+        match spilled_log_path {
+            Some(path) => format!("\n... [{omitted} bytes omitted; full log: {path}] ...\n"),
+            None => format!("\n... [{omitted} bytes omitted] ...\n"),
+        }
+    };
+
+    // Since `omitted < text.len()`, formatting `text.len()` gives an exact upper bound on marker length.
+    let max_marker_len = format_marker(text.len()).len();
+    if max_bytes <= max_marker_len {
+        let (tail, truncated) = truncate_tail_utf8(text, max_bytes);
+        return (tail.to_owned(), truncated, false);
+    }
+
+    let content_budget = max_bytes - max_marker_len;
+    let head_budget = content_budget / 4;
+    let tail_budget = content_budget - head_budget;
+
+    let mut head_end = head_budget.min(text.len());
+    while head_end > 0 && !text.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+
+    let mut tail_start = text.len().saturating_sub(tail_budget).max(head_end);
+    while tail_start < text.len() && !text.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+
+    if head_end == 0 || tail_start >= text.len() || tail_start <= head_end {
+        let (tail, truncated) = truncate_tail_utf8(text, max_bytes);
+        return (tail.to_owned(), truncated, false);
+    }
+
+    let omitted = tail_start - head_end;
+    let marker = format_marker(omitted);
+    let mut out = String::with_capacity(head_end + marker.len() + (text.len() - tail_start));
+    out.push_str(&text[..head_end]);
+    out.push_str(&marker);
+    out.push_str(&text[tail_start..]);
+    debug_assert!(out.len() <= max_bytes);
+    (out, true, true)
+}
+
 /// Pure-Rust standard RFC 4648 base64 encoder (zero extra dependencies).
 pub fn encode_base64(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -1444,4 +1529,128 @@ pub fn encode_base64(input: &[u8]) -> String {
         _ => {}
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_head_tail_utf8_within_budget_is_unchanged() {
+        let text = "hello world";
+        let (out, truncated) = truncate_head_tail_utf8(text, text.len(), Some("/tmp/full.log"));
+        assert!(!truncated);
+        assert_eq!(out, text);
+
+        let (out2, truncated2) = truncate_head_tail_utf8(text, 1024, None);
+        assert!(!truncated2);
+        assert_eq!(out2, text);
+    }
+
+    #[test]
+    fn truncate_head_tail_utf8_ascii_preserves_head_marker_tail_within_exact_bound() {
+        let text = format!("HEAD_START_{}_TAIL_FINISH", "m".repeat(500));
+        let log_path = "/state/logs/sess-call.log";
+        let max_bytes = 200;
+
+        let (out, truncated) = truncate_head_tail_utf8(&text, max_bytes, Some(log_path));
+        assert!(truncated);
+        assert!(
+            out.len() <= max_bytes,
+            "output length {} exceeded max_bytes {max_bytes}",
+            out.len()
+        );
+        assert!(
+            out.starts_with("HEAD_START_"),
+            "expected head prefix: {out}"
+        );
+        assert!(out.ends_with("_TAIL_FINISH"), "expected tail suffix: {out}");
+        assert!(
+            out.contains(&format!("bytes omitted; full log: {log_path}] ...")),
+            "expected inline omission marker with log path: {out}"
+        );
+
+        // Verify omitted byte count matches exact dropped bytes: head + omitted + tail == text.len().
+        let marker_start = out.find("\n... [").expect("marker start");
+        let omitted_end = out[marker_start + 6..]
+            .find(" bytes omitted")
+            .expect("omitted end");
+        let omitted: usize = out[marker_start + 6..marker_start + 6 + omitted_end]
+            .parse()
+            .expect("parse omitted count");
+        let marker_end = out.find("] ...\n").expect("marker end") + "] ...\n".len();
+        let kept_head = marker_start;
+        let kept_tail = out.len() - marker_end;
+        assert_eq!(kept_head + omitted + kept_tail, text.len());
+
+        // Without log path, marker omits full-log suffix and remains strictly bounded.
+        let (out_no_path, truncated_no_path) = truncate_head_tail_utf8(&text, 120, None);
+        assert!(truncated_no_path);
+        assert!(out_no_path.len() <= 120);
+        assert!(out_no_path.starts_with("HEAD_START_"));
+        assert!(out_no_path.ends_with("_TAIL_FINISH"));
+        assert!(out_no_path.contains("bytes omitted] ..."));
+    }
+
+    #[test]
+    fn truncate_head_tail_utf8_respects_multibyte_boundaries_across_all_budgets() {
+        // Mix 2-byte ('é'), 3-byte ('中'), and 4-byte ('🦀') UTF-8 characters across boundaries.
+        let text = format!(
+            "🦀é中{}{}{}中é🦀",
+            "🦀".repeat(25),
+            "中".repeat(40),
+            "é".repeat(50)
+        );
+        for max_bytes in 0..=text.len() + 8 {
+            let (out, truncated) = truncate_head_tail_utf8(&text, max_bytes, Some("/tmp/u.log"));
+            assert_eq!(truncated, text.len() > max_bytes, "max_bytes={max_bytes}");
+            assert!(
+                out.len() <= max_bytes,
+                "max_bytes={max_bytes}, out.len()={}",
+                out.len()
+            );
+            assert!(std::str::from_utf8(out.as_bytes()).is_ok());
+
+            let (out_plain, truncated_plain) = truncate_head_tail_utf8(&text, max_bytes, None);
+            assert_eq!(
+                truncated_plain,
+                text.len() > max_bytes,
+                "plain max_bytes={max_bytes}"
+            );
+            assert!(
+                out_plain.len() <= max_bytes,
+                "plain max_bytes={max_bytes}, out.len()={}",
+                out_plain.len()
+            );
+        }
+
+        // With sufficient budget, head starts with leading multi-byte prefix and tail ends with suffix.
+        let (out, truncated) = truncate_head_tail_utf8(&text, 140, Some("/tmp/u.log"));
+        assert!(truncated);
+        assert!(out.len() <= 140);
+        assert!(out.starts_with("🦀é中"));
+        assert!(out.ends_with("中é🦀"));
+        assert!(out.contains("bytes omitted; full log: /tmp/u.log] ..."));
+    }
+
+    #[test]
+    fn truncate_head_tail_utf8_small_budget_falls_back_to_pure_tail() {
+        let text = "HEADER-0123456789abcdefghijklmnopqrstuvwxyz-TAIL";
+        for max_bytes in [0usize, 1, 8, 16, 32] {
+            let (out, truncated) =
+                truncate_head_tail_utf8(text, max_bytes, Some("/state/spilled/long-path.log"));
+            let (expected_tail, expected_trunc) = truncate_tail_utf8(text, max_bytes);
+            assert_eq!(truncated, expected_trunc, "max_bytes={max_bytes}");
+            assert_eq!(out, expected_tail, "max_bytes={max_bytes}");
+            assert!(out.len() <= max_bytes);
+        }
+
+        // Leading 4-byte char where head_budget < 4 falls back cleanly to pure tail (no empty head).
+        let emoji_text = "🦀".repeat(30); // 120 bytes
+        let (out, truncated) = truncate_head_tail_utf8(&emoji_text, 40, None);
+        let (expected_tail, _) = truncate_tail_utf8(&emoji_text, 40);
+        assert!(truncated);
+        assert_eq!(out, expected_tail);
+        assert_eq!(out.len(), 40);
+    }
 }
