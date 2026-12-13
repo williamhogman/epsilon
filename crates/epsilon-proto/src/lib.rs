@@ -3,6 +3,7 @@
 //! This crate performs zero OS or network I/O and uses `BTreeMap` rather than
 //! `HashMap` to guarantee deterministic serialization (`PR-01`).
 
+pub mod bus;
 pub mod event;
 pub mod mcp;
 pub mod model;
@@ -14,6 +15,11 @@ pub mod task;
 pub mod tool;
 pub mod user_agent;
 
+pub use bus::{
+    ALPN_FILE_TRANSFER, ALPN_RENDEZVOUS, ALPN_SWARM_SYNC, CausalClock, FileTransferChunk,
+    FileTransferHeader, JoinCertClaims, MAX_PEER_ID_LEN, PeerId, PeerRole, RendezvousEnvelope,
+    SignedJoinCert, SyncEnvelope, SyncOpKind, TransportLayer,
+};
 pub use event::{DaemonEvent, StreamChannel};
 pub use mcp::{McpCallResult, McpServerHealth, McpServerInfo, McpToolInfo, McpTransportKind};
 pub use model::{ModelConfig, PromptMode, ThinkingLevel, TokenUsage};
