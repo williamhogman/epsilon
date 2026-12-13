@@ -1925,3 +1925,226 @@ fn turn_error_finishes_streaming_sets_idle_and_renders_red_bold_transcript_and_s
         TranscriptItem::AssistantTurn(turn) if turn.id.is_none() && turn.text == "partial reply"
     ));
 }
+
+#[test]
+fn slash_server_side_tools_toggle_preserve_model_config_and_render_status_badges() {
+    let mut state = AppState::new(ConnectionTarget::Local);
+    let mut meta = sample_meta("sess-tools", None, None);
+    meta.model.thinking_level = ThinkingLevel::XHigh;
+    meta.model.cached_content = Some("cachedContents/repo-1".to_owned());
+    state.apply_session_snapshot(SessionSnapshot {
+        meta,
+        state: SessionState::Idle,
+        entries: Vec::new(),
+        tree_entries: Vec::new(),
+        running_tasks: Vec::new(),
+        last_seq: 0,
+        prompt_templates: Vec::new(),
+    });
+
+    // Initially only [cache] badge appears (no search/url/code).
+    let base_render = render_to_string(&state, 120, 20);
+    assert!(base_render.contains("[cache]"));
+    assert!(!base_render.contains("[search]"));
+    assert!(!base_render.contains("[url]"));
+    assert!(!base_render.contains("[code]"));
+
+    // `/search` with no arg toggles google_search from false -> true while preserving thinking & cache.
+    type_text(&mut state, "/search");
+    let actions = state.handle_key(key(KeyCode::Enter));
+    assert_eq!(actions.len(), 1);
+    let updated = match &actions[0] {
+        TuiAction::SetModel { model, .. } => model.clone(),
+        other => panic!("expected SetModel, got {other:?}"),
+    };
+    assert!(updated.google_search);
+    assert!(!updated.url_context);
+    assert!(!updated.code_execution);
+    assert_eq!(updated.thinking_level, ThinkingLevel::XHigh);
+    assert_eq!(
+        updated.cached_content.as_deref(),
+        Some("cachedContents/repo-1")
+    );
+    state.model_config = updated;
+
+    // `/url-context on` enables url_context while preserving google_search.
+    type_text(&mut state, "/url-context on");
+    let actions = state.handle_key(key(KeyCode::Enter));
+    let updated = match &actions[0] {
+        TuiAction::SetModel { model, .. } => model.clone(),
+        other => panic!("expected SetModel, got {other:?}"),
+    };
+    assert!(updated.google_search);
+    assert!(updated.url_context);
+    assert!(!updated.code_execution);
+    state.model_config = updated;
+
+    // `/code-exec on` enables code_execution.
+    type_text(&mut state, "/code-exec on");
+    let actions = state.handle_key(key(KeyCode::Enter));
+    let updated = match &actions[0] {
+        TuiAction::SetModel { model, .. } => model.clone(),
+        other => panic!("expected SetModel, got {other:?}"),
+    };
+    assert!(updated.google_search);
+    assert!(updated.url_context);
+    assert!(updated.code_execution);
+    state.model_config = updated;
+
+    // Status bar now renders all active badges cleanly.
+    let all_badges_render = render_to_string(&state, 140, 20);
+    assert!(all_badges_render.contains("[search]"));
+    assert!(all_badges_render.contains("[url]"));
+    assert!(all_badges_render.contains("[code]"));
+    assert!(all_badges_render.contains("[cache]"));
+
+    // `/search off` explicitly disables google_search; invalid arg fails closed with usage.
+    type_text(&mut state, "/search off");
+    let actions = state.handle_key(key(KeyCode::Enter));
+    match &actions[0] {
+        TuiAction::SetModel { model, .. } => {
+            assert!(!model.google_search);
+            assert!(model.url_context);
+            assert!(model.code_execution);
+        }
+        other => panic!("expected SetModel, got {other:?}"),
+    }
+
+    type_text(&mut state, "/search maybe");
+    assert!(state.handle_key(key(KeyCode::Enter)).is_empty());
+    assert_eq!(
+        state.status_message.as_deref(),
+        Some("Usage: /search [on|off]")
+    );
+
+    type_text(&mut state, "/url-context bogus");
+    assert!(state.handle_key(key(KeyCode::Enter)).is_empty());
+    assert_eq!(
+        state.status_message.as_deref(),
+        Some("Usage: /url-context [on|off]")
+    );
+
+    type_text(&mut state, "/code-exec bogus");
+    assert!(state.handle_key(key(KeyCode::Enter)).is_empty());
+    assert_eq!(
+        state.status_message.as_deref(),
+        Some("Usage: /code-exec [on|off]")
+    );
+}
+
+#[tokio::test]
+async fn slash_models_and_bare_model_fetch_non_blocking_in_event_loop() {
+    let mut initial_state = AppState::new(ConnectionTarget::Local);
+    initial_state.apply_session_snapshot(SessionSnapshot {
+        meta: sample_meta("sess-models", None, None),
+        state: SessionState::Idle,
+        entries: Vec::new(),
+        tree_entries: Vec::new(),
+        running_tasks: Vec::new(),
+        last_seq: 0,
+        prompt_templates: Vec::new(),
+    });
+
+    // Bare `/model` (no args) triggers ListModels cleanly too.
+    let mut bare_state = initial_state.clone();
+    type_text(&mut bare_state, "/model");
+    assert_eq!(
+        bare_state.handle_key(key(KeyCode::Enter)),
+        vec![TuiAction::ListModels]
+    );
+    assert!(bare_state.models_loading);
+
+    // Run real `run_tui_loop` with ChannelTransport and verify `/models` does NOT block UI input!
+    let (transport, mut handle) =
+        ChannelTransport::pair(ConnectionStatus::connected(ConnectionTarget::Local));
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let backend = TestBackend::new(120, 24);
+    let mut terminal = Terminal::new(backend).expect("test terminal");
+
+    let loop_task = tokio::spawn(async move {
+        run_tui_loop(&mut terminal, transport, initial_state, input_rx)
+            .await
+            .expect("run_tui_loop")
+    });
+
+    // Send `/models` + Enter.
+    for ch in "/models".chars() {
+        input_tx.send(Event::Key(key(KeyCode::Char(ch)))).unwrap();
+    }
+    input_tx.send(Event::Key(key(KeyCode::Enter))).unwrap();
+
+    // Receive `models.list` RPC call, but DO NOT reply yet!
+    let pending_models_call = tokio::time::timeout(Duration::from_secs(2), handle.rpc_rx.recv())
+        .await
+        .expect("models.list rpc timeout")
+        .expect("models.list rpc call");
+    assert_eq!(pending_models_call.method, "models.list");
+
+    // While `models.list` is still in-flight, submit `/search on` to prove the TUI event loop is
+    // completely unblocked and immediately dispatches subsequent user commands!
+    for ch in "/search on".chars() {
+        input_tx.send(Event::Key(key(KeyCode::Char(ch)))).unwrap();
+    }
+    input_tx.send(Event::Key(key(KeyCode::Enter))).unwrap();
+
+    let search_call = tokio::time::timeout(Duration::from_secs(2), handle.rpc_rx.recv())
+        .await
+        .expect("session.set_model rpc while models.list in flight must not block")
+        .expect("session.set_model call");
+    assert_eq!(search_call.method, "session.set_model");
+    assert_eq!(search_call.params["model"]["google_search"], json!(true));
+
+    // Complete `models.list` while `run_tui_loop` is parked on `search_call`, then yield on this
+    // single-threaded test runtime so the spawned fetch delivers into `models_rx` deterministically.
+    let _ = pending_models_call.reply.send(Ok(json!({
+        "models": [
+            {
+                "name": "models/gemini-2.5-pro",
+                "displayName": "Gemini 2.5 Pro",
+                "inputTokenLimit": 2097152,
+                "outputTokenLimit": 65536,
+                "thinking": true
+            },
+            {
+                "name": "models/gemini-2.5-flash",
+                "displayName": "Gemini 2.5 Flash",
+                "inputTokenLimit": 1048576,
+                "outputTokenLimit": 65536,
+                "thinking": true
+            }
+        ]
+    })));
+    tokio::task::yield_now().await;
+
+    // Now complete `search_call` and yield so `run_tui_loop` drains `models_rx` before `/quit`.
+    let _ = search_call.reply.send(Ok(json!({
+        "session_id": "sess-models",
+        "model": search_call.params["model"],
+    })));
+    tokio::task::yield_now().await;
+    tokio::task::yield_now().await;
+    drop(input_tx);
+
+    let final_state = tokio::time::timeout(Duration::from_secs(2), loop_task)
+        .await
+        .expect("loop task timeout")
+        .expect("loop task join");
+
+    assert!(!final_state.models_loading);
+    assert_eq!(final_state.discovered_models.len(), 2);
+    assert_eq!(
+        final_state.discovered_models[0].short_id(),
+        "gemini-2.5-pro"
+    );
+    assert_eq!(
+        final_state.discovered_models[1].short_id(),
+        "gemini-2.5-flash"
+    );
+    assert!(final_state.model_config.google_search);
+    let status = final_state
+        .status_message
+        .as_deref()
+        .expect("status message with discovered models");
+    assert!(status.contains("gemini-2.5-pro"), "status={status}");
+    assert!(status.contains("gemini-2.5-flash"), "status={status}");
+}

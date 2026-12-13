@@ -40,6 +40,28 @@ pub struct PromptTemplate {
     pub body: String,
 }
 
+/// Discovered Gemini model metadata returned by daemon `models.list` RPC (`[D29]`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveredModel {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_token_limit: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_token_limit: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<bool>,
+}
+
+impl DiscoveredModel {
+    /// Short model ID with leading `models/` prefix stripped when present.
+    pub fn short_id(&self) -> &str {
+        self.name.strip_prefix("models/").unwrap_or(&self.name)
+    }
+}
+
 /// Summary row shown in the `/sessions` picker overlay (ADR 0005, ADR 0010).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionSummary {
@@ -234,6 +256,7 @@ pub enum TuiAction {
         session_id: Option<SessionId>,
         model: ModelConfig,
     },
+    ListModels,
     SwitchSession {
         session_id: SessionId,
     },
@@ -662,6 +685,8 @@ pub struct AppState {
     pub swarm_overlay: SwarmOverlayState,
     pub sessions_overlay: SessionsOverlayState,
     pub prompt_templates: Vec<PromptTemplate>,
+    pub discovered_models: Vec<DiscoveredModel>,
+    pub models_loading: bool,
     pub transcript_scroll_from_bottom: usize,
     pub default_thoughts_collapsed: bool,
     pub default_bash_collapsed: bool,
@@ -698,6 +723,8 @@ impl AppState {
             swarm_overlay: SwarmOverlayState::default(),
             sessions_overlay: SessionsOverlayState::default(),
             prompt_templates: Vec::new(),
+            discovered_models: Vec::new(),
+            models_loading: false,
             transcript_scroll_from_bottom: 0,
             default_thoughts_collapsed: true,
             default_bash_collapsed: true,
@@ -871,6 +898,44 @@ impl AppState {
     pub fn apply_sessions_list(&mut self, sessions: Vec<SessionSummary>) {
         self.sessions_overlay
             .set_sessions(sessions, self.active_session_id.as_ref());
+    }
+
+    /// Apply a completed `models.list` discovery result and format a concise status summary (`[D29]`).
+    pub fn apply_models_list(&mut self, models: Vec<DiscoveredModel>) {
+        self.models_loading = false;
+        self.discovered_models = models;
+        let current = format!(
+            "{} ({})",
+            self.model_config.model,
+            thinking_level_label(self.model_config.thinking_level)
+        );
+        if self.discovered_models.is_empty() {
+            self.set_status_message(format!("Model: {current} | no models discovered"));
+        } else {
+            let preview: Vec<&str> = self
+                .discovered_models
+                .iter()
+                .take(8)
+                .map(DiscoveredModel::short_id)
+                .collect();
+            let more = self.discovered_models.len().saturating_sub(preview.len());
+            let suffix = if more > 0 {
+                format!(" (+{more} more)")
+            } else {
+                String::new()
+            };
+            self.set_status_message(format!(
+                "Model: {current} | Available ({}): {}{suffix} (use /model <id>)",
+                self.discovered_models.len(),
+                preview.join(", ")
+            ));
+        }
+    }
+
+    /// Record a failed `models.list` discovery attempt cleanly without crashing or blocking.
+    pub fn apply_models_list_error(&mut self, error: impl Into<String>) {
+        self.models_loading = false;
+        self.set_status_message(format!("models.list failed: {}", error.into()));
     }
 
     /// Pure event reducer with per-scope `seq <= last_seq` deduplication for reconnect replay (`PR-05`).
@@ -1528,8 +1593,29 @@ impl AppState {
             }
             "model" => {
                 if arg.is_empty() {
-                    self.set_status_message("Usage: /model <model-id>");
-                    Vec::new()
+                    self.models_loading = true;
+                    let current = format!(
+                        "{} ({})",
+                        self.model_config.model,
+                        thinking_level_label(self.model_config.thinking_level)
+                    );
+                    if self.discovered_models.is_empty() {
+                        self.set_status_message(format!(
+                            "Model: {current} — fetching available models... (Usage: /model <model-id>)"
+                        ));
+                    } else {
+                        let preview: Vec<&str> = self
+                            .discovered_models
+                            .iter()
+                            .take(6)
+                            .map(DiscoveredModel::short_id)
+                            .collect();
+                        self.set_status_message(format!(
+                            "Model: {current} | Available: {} — refreshing... (Usage: /model <model-id>)",
+                            preview.join(", ")
+                        ));
+                    }
+                    vec![TuiAction::ListModels]
                 } else {
                     let mut next = self.model_config.clone();
                     next.model = arg.to_owned();
@@ -1538,6 +1624,31 @@ impl AppState {
                         model: next,
                     }]
                 }
+            }
+            "models" => {
+                self.models_loading = true;
+                let current = format!(
+                    "{} ({})",
+                    self.model_config.model,
+                    thinking_level_label(self.model_config.thinking_level)
+                );
+                if self.discovered_models.is_empty() {
+                    self.set_status_message(format!(
+                        "Model: {current} — fetching available models..."
+                    ));
+                } else {
+                    let preview: Vec<&str> = self
+                        .discovered_models
+                        .iter()
+                        .take(6)
+                        .map(DiscoveredModel::short_id)
+                        .collect();
+                    self.set_status_message(format!(
+                        "Model: {current} | Available: {} (refreshing...)",
+                        preview.join(", ")
+                    ));
+                }
+                vec![TuiAction::ListModels]
             }
             "thinking" => match parse_thinking_level(arg) {
                 Some(level) => {
@@ -1553,6 +1664,64 @@ impl AppState {
                     Vec::new()
                 }
             },
+            "search" => match parse_tool_toggle(arg, self.model_config.google_search) {
+                Some(enabled) => {
+                    let mut next = self.model_config.clone();
+                    next.google_search = enabled;
+                    self.set_status_message(format!(
+                        "Google Search grounding: {}",
+                        if enabled { "on" } else { "off" }
+                    ));
+                    vec![TuiAction::SetModel {
+                        session_id: self.active_session_id.clone(),
+                        model: next,
+                    }]
+                }
+                None => {
+                    self.set_status_message("Usage: /search [on|off]");
+                    Vec::new()
+                }
+            },
+            "url-context" | "url_context" => {
+                match parse_tool_toggle(arg, self.model_config.url_context) {
+                    Some(enabled) => {
+                        let mut next = self.model_config.clone();
+                        next.url_context = enabled;
+                        self.set_status_message(format!(
+                            "URL Context tool: {}",
+                            if enabled { "on" } else { "off" }
+                        ));
+                        vec![TuiAction::SetModel {
+                            session_id: self.active_session_id.clone(),
+                            model: next,
+                        }]
+                    }
+                    None => {
+                        self.set_status_message("Usage: /url-context [on|off]");
+                        Vec::new()
+                    }
+                }
+            }
+            "code-exec" | "code_exec" | "code-execution" => {
+                match parse_tool_toggle(arg, self.model_config.code_execution) {
+                    Some(enabled) => {
+                        let mut next = self.model_config.clone();
+                        next.code_execution = enabled;
+                        self.set_status_message(format!(
+                            "Code Execution tool: {}",
+                            if enabled { "on" } else { "off" }
+                        ));
+                        vec![TuiAction::SetModel {
+                            session_id: self.active_session_id.clone(),
+                            model: next,
+                        }]
+                    }
+                    None => {
+                        self.set_status_message("Usage: /code-exec [on|off]");
+                        Vec::new()
+                    }
+                }
+            }
             "swarm" => {
                 if self.active_view == ActiveView::SwarmOverlay {
                     self.active_view = ActiveView::Transcript;
@@ -2449,4 +2618,17 @@ fn single_line_excerpt(text: &str, max_chars: usize) -> String {
         out.push(ch);
     }
     out
+}
+
+/// Parse an optional `[on|off]` server-side tool toggle argument, flipping `current` when empty (`[D29]`).
+pub fn parse_tool_toggle(raw: &str, current: bool) -> Option<bool> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Some(!current);
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "on" | "true" | "1" | "enable" | "enabled" => Some(true),
+        "off" | "false" | "0" | "disable" | "disabled" => Some(false),
+        _ => None,
+    }
 }

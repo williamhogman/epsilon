@@ -18,6 +18,7 @@ pub use server::{
     DaemonError, DaemonResult, DaemonServer, RunningDaemon, ShutdownHandle, serve_stream,
 };
 pub use state::{
-    DEFAULT_MODEL_NAME, DEFAULT_SCHEDULER_TICK_MS, DaemonConfig, DaemonState, SessionSummary,
-    error_codes, map_core_err, project_key_for_workspace,
+    DEFAULT_MODEL_NAME, DEFAULT_SCHEDULER_TICK_MS, DaemonConfig, DaemonState,
+    MAX_GEMINI_FILE_UPLOAD_BYTES, SessionSummary, error_codes, map_core_err,
+    project_key_for_workspace,
 };

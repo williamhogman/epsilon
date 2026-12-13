@@ -299,9 +299,15 @@ fn push_transcript_item_lines(lines: &mut Vec<Line<'static>>, item: &TranscriptI
             }
         }
         TranscriptItem::ModelChange { model, .. } => {
+            let badges = format_server_tool_badges(model);
+            let badge_suffix = if badges.is_empty() {
+                String::new()
+            } else {
+                format!(" {badges}")
+            };
             lines.push(Line::from(Span::styled(
                 format!(
-                    "── model: {} ({}) ──",
+                    "── model: {} ({}){badge_suffix} ──",
                     model.model,
                     thinking_level_label(model.thinking_level)
                 ),
@@ -635,12 +641,16 @@ fn render_status_bar(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         return;
     }
 
-    let mut segments: Vec<String> = Vec::with_capacity(7);
+    let mut segments: Vec<String> = Vec::with_capacity(8);
     segments.push(state.model_config.model.clone());
     segments.push(format!(
         "think:{}",
         thinking_level_label(state.model_config.thinking_level)
     ));
+    let tool_badges = format_server_tool_badges(&state.model_config);
+    if !tool_badges.is_empty() {
+        segments.push(tool_badges);
+    }
     segments.push(format_token_usage(state));
     segments.push(state.target().label());
     segments.push(format!("bg:{}", state.running_task_count()));
@@ -1141,4 +1151,21 @@ fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
         width,
         height,
     }
+}
+
+fn format_server_tool_badges(model: &epsilon_proto::ModelConfig) -> String {
+    let mut badges: Vec<&str> = Vec::with_capacity(4);
+    if model.google_search {
+        badges.push("[search]");
+    }
+    if model.url_context {
+        badges.push("[url]");
+    }
+    if model.code_execution {
+        badges.push("[code]");
+    }
+    if model.cached_content.is_some() {
+        badges.push("[cache]");
+    }
+    badges.join(" ")
 }

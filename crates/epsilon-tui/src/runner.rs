@@ -12,7 +12,9 @@ use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
-use epsilon_proto::{BoardMessage, EventScope, ServerFrame, SessionEntry, SwarmRoster};
+use epsilon_proto::{
+    BoardMessage, EventScope, ModelConfig, ServerFrame, SessionEntry, SwarmRoster,
+};
 use ratatui::Terminal;
 use ratatui::backend::{Backend, CrosstermBackend};
 use serde_json::{Value, json};
@@ -21,8 +23,10 @@ use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
 use crate::render::render;
-use crate::state::{AppState, SessionSnapshot, SessionSummary, SwarmSnapshot, TuiAction};
-use crate::transport::{ConnectionStatus, TransportEvent, TuiTransport};
+use crate::state::{
+    AppState, DiscoveredModel, SessionSnapshot, SessionSummary, SwarmSnapshot, TuiAction,
+};
+use crate::transport::{ConnectionStatus, TransportError, TransportEvent, TuiTransport};
 
 /// Errors produced while setting up or rendering the terminal.
 #[derive(Debug, Error)]
@@ -192,13 +196,18 @@ where
     terminal.draw(|frame| render(frame, &state))?;
 
     let mut transport_closed = false;
+    let (models_tx, mut models_rx) =
+        mpsc::unbounded_channel::<(u64, Result<Value, TransportError>)>();
+    let mut models_req_gen: u64 = 0;
 
     loop {
         if transport_closed {
             let Some(ev) = input_rx.recv().await else {
                 break;
             };
-            if handle_terminal_event(&transport, &mut state, ev).await {
+            if handle_terminal_event(&transport, &mut state, ev, &models_tx, &mut models_req_gen)
+                .await
+            {
                 break;
             }
             terminal.draw(|frame| render(frame, &state))?;
@@ -210,8 +219,21 @@ where
                 let Some(ev) = maybe_input else {
                     break;
                 };
-                if handle_terminal_event(&transport, &mut state, ev).await {
+                if handle_terminal_event(
+                    &transport,
+                    &mut state,
+                    ev,
+                    &models_tx,
+                    &mut models_req_gen,
+                )
+                .await
+                {
                     break;
+                }
+            }
+            Some((req_gen, models_res)) = models_rx.recv() => {
+                if req_gen == models_req_gen {
+                    apply_models_list_result(&mut state, models_res);
                 }
             }
             maybe_transport = transport.next_event() => {
@@ -254,11 +276,25 @@ async fn handle_terminal_event<T: TuiTransport>(
     transport: &T,
     state: &mut AppState,
     ev: Event,
+    models_tx: &mpsc::UnboundedSender<(u64, Result<Value, TransportError>)>,
+    models_req_gen: &mut u64,
 ) -> bool {
     match ev {
         Event::Key(key) => {
             let actions = state.handle_key(key);
             for action in actions {
+                if matches!(action, TuiAction::ListModels)
+                    && let Some(fut) = transport.call_detached("models.list", json!({}))
+                {
+                    *models_req_gen = models_req_gen.saturating_add(1);
+                    let req_gen = *models_req_gen;
+                    let tx = models_tx.clone();
+                    tokio::spawn(async move {
+                        let res = fut.await;
+                        let _ = tx.send((req_gen, res));
+                    });
+                    continue;
+                }
                 if dispatch_action(transport, state, action).await {
                     return true;
                 }
@@ -334,14 +370,22 @@ pub async fn dispatch_action<T: TuiTransport>(
             });
             match transport.call("session.set_model", params).await {
                 Ok(val) => {
-                    if let Ok(snap) = serde_json::from_value::<SessionSnapshot>(val) {
+                    if let Ok(snap) = serde_json::from_value::<SessionSnapshot>(val.clone()) {
                         state.apply_session_snapshot(snap);
+                    } else if let Some(model_val) = val.get("model").cloned()
+                        && let Ok(updated) = serde_json::from_value::<ModelConfig>(model_val)
+                    {
+                        state.model_config = updated;
                     }
                 }
                 Err(err) => {
                     state.set_status_message(format!("session.set_model failed: {err}"));
                 }
             }
+        }
+        TuiAction::ListModels => {
+            let res = transport.call("models.list", json!({})).await;
+            apply_models_list_result(state, res);
         }
         TuiAction::SwitchSession { session_id } => {
             let open_params = json!({ "session_id": session_id });
@@ -513,5 +557,25 @@ fn apply_sessions_list_response(state: &mut AppState, val: Value) {
         });
     if let Some(sessions) = sessions {
         state.apply_sessions_list(sessions);
+    }
+}
+
+fn apply_models_list_result(state: &mut AppState, res: Result<Value, TransportError>) {
+    match res {
+        Ok(val) => {
+            let models: Option<Vec<DiscoveredModel>> =
+                serde_json::from_value(val.clone()).ok().or_else(|| {
+                    val.get("models")
+                        .cloned()
+                        .and_then(|v| serde_json::from_value(v).ok())
+                });
+            match models {
+                Some(list) => state.apply_models_list(list),
+                None => state.apply_models_list_error("malformed models.list payload"),
+            }
+        }
+        Err(err) => {
+            state.apply_models_list_error(err.to_string());
+        }
     }
 }
