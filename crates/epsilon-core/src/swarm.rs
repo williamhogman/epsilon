@@ -2,9 +2,10 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use epsilon_proto::{
-    BoardEntry, BoardMessage, DaemonEvent, EntryId, EntryKind, MemberState, ModelConfig, PeerId,
-    ProjectSlug, PromptMode, SessionEntry, SessionId, SessionMeta, SignedJoinCert, SwarmId,
-    SwarmMember, SwarmRoster, SwarmTreeNode, SyncEnvelope, SyncOpKind, WorkspaceMode,
+    BoardEntry, BoardEntryKind, BoardMessage, BoardPayload, BoardResolution, BoardThreadSummary,
+    DaemonEvent, EntryId, EntryKind, MemberState, ModelConfig, PeerId, ProjectSlug, PromptMode,
+    ResolvedBoardEntry, SessionEntry, SessionId, SessionMeta, SignedJoinCert, SwarmId, SwarmMember,
+    SwarmRoster, SwarmTreeNode, SyncEnvelope, SyncOpKind, WorkspaceMode,
 };
 use futures::channel::mpsc::UnboundedSender;
 use serde::{Deserialize, Serialize};
@@ -105,8 +106,20 @@ pub struct AppliedSyncOutcome {
     pub op_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub board_message: Option<BoardMessage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board_entry: Option<BoardEntry>,
     #[serde(default)]
     pub wake_ups: Vec<WakeUpDelivery>,
+}
+
+#[derive(Default)]
+struct BoardEntryV2Fields {
+    kind: BoardEntryKind,
+    thread_id: Option<String>,
+    reply_to: Option<String>,
+    payload: Option<BoardPayload>,
+    resolves_op_id: Option<String>,
+    resolution: Option<BoardResolution>,
 }
 
 /// Pure deterministic swarm coordinator managing durable board posts, roster metadata,
@@ -129,7 +142,7 @@ pub struct SwarmManager {
     swarm_dir: String,
     roster: SwarmRoster,
     shared_cached_content: Option<String>,
-    board: Vec<BoardMessage>,
+    board: Vec<BoardEntry>,
     last_seq: u64,
     sync: OfflineSwarmSync,
     delivered_op_ids: BTreeMap<String, BTreeSet<String>>,
@@ -405,19 +418,35 @@ impl SwarmManager {
                 if trimmed.is_empty() {
                     continue;
                 }
-                let msg: BoardMessage =
+                let entry: BoardEntry =
                     serde_json::from_str(trimmed).map_err(|err| CoreError::CorruptSessionLog {
                         line: line_no,
                         message: format!("corrupt board.jsonl entry: {err}"),
                     })?;
-                if msg.seq <= last_seq {
+                if entry.seq <= last_seq {
                     return Err(CoreError::CorruptSessionLog {
                         line: line_no,
-                        message: format!("non-monotonic board seq {} after {}", msg.seq, last_seq),
+                        message: format!(
+                            "non-monotonic board seq {} after {}",
+                            entry.seq, last_seq
+                        ),
                     });
                 }
-                last_seq = msg.seq;
-                board.push(msg);
+                if let Some(ref payload) = entry.payload
+                    && payload.kind() != entry.kind
+                {
+                    return Err(CoreError::CorruptSessionLog {
+                        line: line_no,
+                        message: format!(
+                            "board.jsonl entry seq {} payload kind '{}' does not match entry kind '{}'",
+                            entry.seq,
+                            payload.kind(),
+                            entry.kind
+                        ),
+                    });
+                }
+                last_seq = entry.seq;
+                board.push(entry);
             }
         }
 
@@ -1464,9 +1493,10 @@ impl SwarmManager {
     /// Return all board messages sorted in deterministic canonical global order
     /// `(lamport_ts, origin_peer, op_id, seq)` (`[D40]`, `[D71]`, `PR-01`).
     pub fn canonical_board_messages(&self) -> Vec<BoardMessage> {
-        let mut out = self.board.clone();
-        out.sort_by(|a, b| a.canonical_sort_key().cmp(&b.canonical_sort_key()));
-        out
+        self.canonical_board_entries()
+            .into_iter()
+            .map(|e| e.to_board_message())
+            .collect()
     }
 
     /// Append a totally ordered message to `board.jsonl`, parse `@mention` / `@all` targets,
@@ -1482,8 +1512,20 @@ impl SwarmManager {
         let body = body.into();
         let mentions = parse_mentions(&body, explicit_to);
         let ts_ms = self.deps.clock.now_ms();
-        self.append_board_message_and_wakeups(from, body, mentions, ts_ms, urgent, None, None, None)
-            .await
+        let (entry, wake_ups) = self
+            .append_board_entry_and_wakeups(
+                from,
+                body,
+                mentions,
+                ts_ms,
+                urgent,
+                None,
+                None,
+                None,
+                BoardEntryV2Fields::default(),
+            )
+            .await?;
+        Ok((entry.to_board_message(), wake_ups))
     }
 
     /// Append a local board post AND mint/persist a signed [`SyncEnvelope`] in `<swarm_dir>/sync_log.jsonl`,
@@ -1500,30 +1542,94 @@ impl SwarmManager {
         signer: &dyn SignatureSigner,
         verifier: &dyn SignatureVerifier,
     ) -> CoreResult<(BoardMessage, SyncEnvelope, Vec<WakeUpDelivery>)> {
+        let (entry, envelope, wake_ups) = self
+            .post_board_v2_signed(
+                from,
+                body,
+                explicit_to,
+                urgent,
+                BoardEntryKind::Message,
+                None,
+                None,
+                None,
+                author_peer,
+                signer,
+                verifier,
+            )
+            .await?;
+        Ok((entry.to_board_message(), envelope, wake_ups))
+    }
+
+    /// Append a structured/threaded Board v2 entry AND mint/persist a signed [`SyncEnvelope`]
+    /// (`[D75]`, `PR-02`, `PR-06`, `PR-08`, ADR 0020).
+    ///
+    /// Emits `SyncOpKind::BoardPost` for plain default v1 messages (no v2 fields) and
+    /// `SyncOpKind::BoardPostV2` whenever `kind != Message`, `thread_id`, `reply_to`, or
+    /// `payload` is present. Fails closed when `payload.kind() != kind` (`PR-08`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn post_board_v2_signed(
+        &mut self,
+        from: &str,
+        body: impl Into<String>,
+        explicit_to: &[String],
+        urgent: bool,
+        kind: BoardEntryKind,
+        thread_id: Option<String>,
+        reply_to: Option<String>,
+        payload: Option<BoardPayload>,
+        author_peer: PeerId,
+        signer: &dyn SignatureSigner,
+        verifier: &dyn SignatureVerifier,
+    ) -> CoreResult<(BoardEntry, SyncEnvelope, Vec<WakeUpDelivery>)> {
         self.validate_local_board_sender(from)?;
         PeerId::parse(author_peer.as_str()).map_err(CoreError::InvalidEntry)?;
+        let thread_id = normalize_optional_board_id("thread_id", thread_id)?;
+        let reply_to = normalize_optional_board_id("reply_to", reply_to)?;
+        if let Some(ref p) = payload
+            && p.kind() != kind
+        {
+            return Err(CoreError::InvalidEntry(format!(
+                "board entry payload kind '{}' does not match entry kind '{}'",
+                p.kind(),
+                kind
+            )));
+        }
 
         let body = body.into();
         let mentions = parse_mentions(&body, explicit_to);
         let ts_ms = self.deps.clock.now_ms();
         let op_id = self.deps.rng.next_id("op");
 
-        let envelope = self.sync.create_signed_envelope(
-            op_id,
-            author_peer.clone(),
-            ts_ms,
+        let is_plain_v1 = kind == BoardEntryKind::Message
+            && thread_id.is_none()
+            && reply_to.is_none()
+            && payload.is_none();
+        let sync_op = if is_plain_v1 {
             SyncOpKind::BoardPost {
                 from: from.to_owned(),
                 mentions: mentions.clone(),
                 body: body.clone(),
-            },
-            signer,
-        );
+            }
+        } else {
+            SyncOpKind::BoardPostV2 {
+                from: from.to_owned(),
+                mentions: mentions.clone(),
+                body: body.clone(),
+                entry_kind: kind,
+                thread_id: thread_id.clone(),
+                reply_to: reply_to.clone(),
+                payload: payload.clone(),
+            }
+        };
+
+        let envelope =
+            self.sync
+                .create_signed_envelope(op_id, author_peer.clone(), ts_ms, sync_op, signer);
         self.sync.apply_peer_signed(envelope.clone(), verifier)?;
         self.append_sync_log(&envelope).await?;
 
-        let (msg, wake_ups) = self
-            .append_board_message_and_wakeups(
+        let (entry, wake_ups) = self
+            .append_board_entry_and_wakeups(
                 from,
                 body,
                 mentions,
@@ -1532,9 +1638,81 @@ impl SwarmManager {
                 Some(envelope.op_id.clone()),
                 Some(author_peer),
                 Some(envelope.lamport_ts),
+                BoardEntryV2Fields {
+                    kind,
+                    thread_id,
+                    reply_to,
+                    payload,
+                    resolves_op_id: None,
+                    resolution: None,
+                },
             )
             .await?;
-        Ok((msg, envelope, wake_ups))
+        Ok((entry, envelope, wake_ups))
+    }
+
+    /// Append an append-only causal `Resolve` operation for a prior Board v2 entry (`[D75]`,
+    /// `PR-06`, `PR-08`, ADR 0020).
+    ///
+    /// Deterministically populates `resolved_by`, `resolved_at_ms`, and `resolver_op_id` before
+    /// signing so every syncing peer computes identical causal resolution state.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn resolve_board_entry_signed(
+        &mut self,
+        from: &str,
+        target_op_id: impl Into<String>,
+        resolution: BoardResolution,
+        body: impl Into<String>,
+        author_peer: PeerId,
+        signer: &dyn SignatureSigner,
+        verifier: &dyn SignatureVerifier,
+    ) -> CoreResult<(BoardEntry, SyncEnvelope, Vec<WakeUpDelivery>)> {
+        self.validate_local_board_sender(from)?;
+        PeerId::parse(author_peer.as_str()).map_err(CoreError::InvalidEntry)?;
+        let target_op_id = normalize_required_board_id("target_op_id", &target_op_id.into())?;
+
+        let body = body.into();
+        let mentions = parse_mentions(&body, &[]);
+        let ts_ms = self.deps.clock.now_ms();
+        let op_id = self.deps.rng.next_id("op");
+        let normalized_resolution = normalize_resolution_metadata(resolution, from, ts_ms, &op_id);
+
+        let envelope = self.sync.create_signed_envelope(
+            op_id,
+            author_peer.clone(),
+            ts_ms,
+            SyncOpKind::BoardResolve {
+                from: from.to_owned(),
+                target_op_id: target_op_id.clone(),
+                resolution: normalized_resolution.clone(),
+                body: body.clone(),
+            },
+            signer,
+        );
+        self.sync.apply_peer_signed(envelope.clone(), verifier)?;
+        self.append_sync_log(&envelope).await?;
+
+        let (entry, wake_ups) = self
+            .append_board_entry_and_wakeups(
+                from,
+                body,
+                mentions,
+                ts_ms,
+                false,
+                Some(envelope.op_id.clone()),
+                Some(author_peer),
+                Some(envelope.lamport_ts),
+                BoardEntryV2Fields {
+                    kind: BoardEntryKind::Message,
+                    thread_id: None,
+                    reply_to: None,
+                    payload: None,
+                    resolves_op_id: Some(target_op_id),
+                    resolution: Some(normalized_resolution),
+                },
+            )
+            .await?;
+        Ok((entry, envelope, wake_ups))
     }
 
     /// Verify, deduplicate, and apply a remote signed [`SyncEnvelope`] using any registered join
@@ -1626,6 +1804,7 @@ impl SwarmManager {
                 applied: false,
                 op_id: envelope.op_id,
                 board_message: None,
+                board_entry: None,
                 wake_ups: Vec::new(),
             });
         }
@@ -1637,16 +1816,10 @@ impl SwarmManager {
                 from,
                 mentions,
                 body,
-            }
-            | SyncOpKind::BoardPostV2 {
-                from,
-                mentions,
-                body,
-                ..
             } => {
                 let normalized_mentions = parse_mentions(body, mentions);
-                let (msg, wake_ups) = self
-                    .append_board_message_and_wakeups(
+                let (entry, wake_ups) = self
+                    .append_board_entry_and_wakeups(
                         from,
                         body.clone(),
                         normalized_mentions,
@@ -1655,19 +1828,29 @@ impl SwarmManager {
                         Some(envelope.op_id.clone()),
                         Some(envelope.author_peer.clone()),
                         Some(envelope.lamport_ts),
+                        BoardEntryV2Fields::default(),
                     )
                     .await?;
                 Ok(AppliedSyncOutcome {
                     applied: true,
                     op_id: envelope.op_id,
-                    board_message: Some(msg),
+                    board_message: Some(entry.to_board_message()),
+                    board_entry: Some(entry),
                     wake_ups,
                 })
             }
-            SyncOpKind::BoardResolve { from, body, .. } => {
-                let normalized_mentions = parse_mentions(body, &[]);
-                let (msg, wake_ups) = self
-                    .append_board_message_and_wakeups(
+            SyncOpKind::BoardPostV2 {
+                from,
+                mentions,
+                body,
+                entry_kind,
+                thread_id,
+                reply_to,
+                payload,
+            } => {
+                let normalized_mentions = parse_mentions(body, mentions);
+                let (entry, wake_ups) = self
+                    .append_board_entry_and_wakeups(
                         from,
                         body.clone(),
                         normalized_mentions,
@@ -1676,12 +1859,62 @@ impl SwarmManager {
                         Some(envelope.op_id.clone()),
                         Some(envelope.author_peer.clone()),
                         Some(envelope.lamport_ts),
+                        BoardEntryV2Fields {
+                            kind: *entry_kind,
+                            thread_id: thread_id.clone(),
+                            reply_to: reply_to.clone(),
+                            payload: payload.clone(),
+                            resolves_op_id: None,
+                            resolution: None,
+                        },
                     )
                     .await?;
                 Ok(AppliedSyncOutcome {
                     applied: true,
                     op_id: envelope.op_id,
-                    board_message: Some(msg),
+                    board_message: Some(entry.to_board_message()),
+                    board_entry: Some(entry),
+                    wake_ups,
+                })
+            }
+            SyncOpKind::BoardResolve {
+                from,
+                target_op_id,
+                resolution,
+                body,
+            } => {
+                let normalized_mentions = parse_mentions(body, &[]);
+                let normalized_resolution = normalize_resolution_metadata(
+                    resolution.clone(),
+                    from,
+                    envelope.created_at_ms,
+                    &envelope.op_id,
+                );
+                let (entry, wake_ups) = self
+                    .append_board_entry_and_wakeups(
+                        from,
+                        body.clone(),
+                        normalized_mentions,
+                        envelope.created_at_ms,
+                        false,
+                        Some(envelope.op_id.clone()),
+                        Some(envelope.author_peer.clone()),
+                        Some(envelope.lamport_ts),
+                        BoardEntryV2Fields {
+                            kind: BoardEntryKind::Message,
+                            thread_id: None,
+                            reply_to: None,
+                            payload: None,
+                            resolves_op_id: Some(target_op_id.clone()),
+                            resolution: Some(normalized_resolution),
+                        },
+                    )
+                    .await?;
+                Ok(AppliedSyncOutcome {
+                    applied: true,
+                    op_id: envelope.op_id,
+                    board_message: Some(entry.to_board_message()),
+                    board_entry: Some(entry),
                     wake_ups,
                 })
             }
@@ -1690,6 +1923,7 @@ impl SwarmManager {
                     applied: true,
                     op_id: envelope.op_id,
                     board_message: None,
+                    board_entry: None,
                     wake_ups: Vec::new(),
                 })
             }
@@ -1713,7 +1947,7 @@ impl SwarmManager {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn append_board_message_and_wakeups(
+    async fn append_board_entry_and_wakeups(
         &mut self,
         from: &str,
         body: String,
@@ -1723,9 +1957,10 @@ impl SwarmManager {
         op_id: Option<String>,
         origin_peer: Option<PeerId>,
         lamport_ts: Option<u64>,
-    ) -> CoreResult<(BoardMessage, Vec<WakeUpDelivery>)> {
+        v2: BoardEntryV2Fields,
+    ) -> CoreResult<(BoardEntry, Vec<WakeUpDelivery>)> {
         let seq = self.last_seq.saturating_add(1);
-        let msg = BoardMessage {
+        let entry = BoardEntry {
             seq,
             swarm_id: self.roster.swarm_id.clone(),
             from: from.to_owned(),
@@ -1735,17 +1970,23 @@ impl SwarmManager {
             op_id: op_id.clone(),
             origin_peer,
             lamport_ts,
+            kind: v2.kind,
+            thread_id: v2.thread_id,
+            reply_to: v2.reply_to,
+            payload: v2.payload,
+            resolves_op_id: v2.resolves_op_id,
+            resolution: v2.resolution,
         };
 
-        let line =
-            serde_json::to_string(&msg).map_err(|err| CoreError::InvalidEntry(err.to_string()))?;
+        let line = serde_json::to_string(&entry)
+            .map_err(|err| CoreError::InvalidEntry(err.to_string()))?;
         let board_path = join_posix_path(&self.swarm_dir, "board.jsonl");
         self.deps.fs.append_line(&board_path, &line).await?;
 
         self.last_seq = seq;
-        self.board.push(msg.clone());
+        self.board.push(entry.clone());
         self.emit(DaemonEvent::BoardPosted {
-            message: msg.clone(),
+            message: entry.to_board_message(),
         });
 
         // Do not advance the sender's `last_board_seq` on send: cursors advance strictly on
@@ -1814,7 +2055,7 @@ impl SwarmManager {
                                 || entry.seq == seq
                                 || entry.mentions.iter().any(|m| m == &target || m == "all"))
                     })
-                    .cloned()
+                    .map(BoardEntry::to_board_message)
                     .collect();
 
                 let (next_state, mode) = match prev {
@@ -1876,7 +2117,7 @@ impl SwarmManager {
         self.stall_fired = false;
         self.refresh_stall_timer();
         self.persist_roster().await?;
-        Ok((msg, wake_ups))
+        Ok((entry, wake_ups))
     }
 
     async fn append_sync_log(&self, envelope: &SyncEnvelope) -> CoreResult<()> {
@@ -1898,18 +2139,264 @@ impl SwarmManager {
         self.board
             .iter()
             .filter(|m| m.seq > since_seq)
+            .map(BoardEntry::to_board_message)
+            .collect()
+    }
+
+    /// Return all Board v2 entries strictly after `since_seq` in monotonic local `seq` order (`[D75]`).
+    pub fn board_entries(&self, since_seq: u64) -> Vec<BoardEntry> {
+        self.board
+            .iter()
+            .filter(|e| e.seq > since_seq)
             .cloned()
+            .collect()
+    }
+
+    /// Return all Board v2 entries sorted in deterministic canonical global order
+    /// `(lamport_ts, origin_peer, op_id, seq)` (`[D75]`, `PR-01`, `PR-06`).
+    pub fn canonical_board_entries(&self) -> Vec<BoardEntry> {
+        let mut out = self.board.clone();
+        out.sort_by(|a, b| a.canonical_sort_key().cmp(&b.canonical_sort_key()));
+        out
+    }
+
+    /// Look up a Board v2 entry by its global causal `op_id`.
+    pub fn board_entry_by_op_id(&self, op_id: &str) -> Option<&BoardEntry> {
+        self.board
+            .iter()
+            .find(|e| e.op_id.as_deref() == Some(op_id))
+    }
+
+    /// Compute deterministic effective causal resolutions keyed by target `op_id` (`PR-01`, `PR-06`).
+    ///
+    /// When multiple `Resolve` ops target the same `op_id`, the deterministically latest one by
+    /// `canonical_sort_key()` wins identically on every syncing peer.
+    fn effective_resolutions(&self) -> BTreeMap<String, BoardResolution> {
+        let mut sorted: Vec<&BoardEntry> = self.board.iter().collect();
+        sorted.sort_by(|a, b| a.canonical_sort_key().cmp(&b.canonical_sort_key()));
+        let mut map = BTreeMap::new();
+        for entry in sorted {
+            if let (Some(target), Some(res)) = (&entry.resolves_op_id, &entry.resolution) {
+                map.insert(target.clone(), res.clone());
+            }
+        }
+        map
+    }
+
+    /// Return Board v2 entries enriched with deterministic causal resolution state (`[D75]`, `PR-01`).
+    pub fn resolved_board_entries(&self, canonical: bool) -> Vec<ResolvedBoardEntry> {
+        let resolutions = self.effective_resolutions();
+        let entries = if canonical {
+            self.canonical_board_entries()
+        } else {
+            self.board.clone()
+        };
+        entries
+            .into_iter()
+            .map(|entry| {
+                let effective_resolution = entry
+                    .op_id
+                    .as_deref()
+                    .and_then(|oid| resolutions.get(oid))
+                    .cloned();
+                let is_resolved = effective_resolution.is_some();
+                ResolvedBoardEntry {
+                    entry,
+                    is_resolved,
+                    effective_resolution,
+                }
+            })
             .collect()
     }
 
     /// Return unresolved Board v2 `DecisionRequest` entries in deterministic causal order (`[D75]`).
     pub fn open_decisions(&self) -> Vec<BoardEntry> {
-        Vec::new()
+        self.resolved_board_entries(true)
+            .into_iter()
+            .filter(|r| {
+                !r.is_resolved
+                    && !r.entry.is_resolution_op()
+                    && r.entry.kind == BoardEntryKind::DecisionRequest
+            })
+            .map(|r| r.entry)
+            .collect()
     }
 
     /// Return unresolved Board v2 `SystemAlert` entries in deterministic causal order (`[D75]`).
     pub fn open_system_alerts(&self) -> Vec<BoardEntry> {
-        Vec::new()
+        self.resolved_board_entries(true)
+            .into_iter()
+            .filter(|r| {
+                !r.is_resolved
+                    && !r.entry.is_resolution_op()
+                    && r.entry.kind == BoardEntryKind::SystemAlert
+            })
+            .map(|r| r.entry)
+            .collect()
+    }
+
+    /// Compute deterministic `seq -> thread_id` assignments across all board entries (`PR-01`).
+    ///
+    /// Follows `reply_to` and `resolves_op_id` pointers cycle-safely up to any ancestor's explicit
+    /// `thread_id`, and includes unthreaded root entries whose `op_id` is referenced by a reply or
+    /// resolution.
+    fn compute_thread_assignments(&self) -> BTreeMap<u64, String> {
+        let op_to_entry: BTreeMap<&str, &BoardEntry> = self
+            .board
+            .iter()
+            .filter_map(|e| e.op_id.as_deref().map(|oid| (oid, e)))
+            .collect();
+
+        let mut assignments: BTreeMap<u64, String> = BTreeMap::new();
+        let mut referenced_root_ops: BTreeSet<String> = BTreeSet::new();
+
+        for entry in &self.board {
+            if let Some(ref tid) = entry.thread_id {
+                assignments.insert(entry.seq, tid.clone());
+            } else if let Some(parent_op) = entry
+                .reply_to
+                .as_deref()
+                .or(entry.resolves_op_id.as_deref())
+            {
+                let mut cur_op = parent_op;
+                let mut visited = BTreeSet::new();
+                if let Some(ref own_oid) = entry.op_id {
+                    visited.insert(own_oid.as_str());
+                }
+                let resolved_tid = loop {
+                    if !visited.insert(cur_op) {
+                        break cur_op.to_owned();
+                    }
+                    match op_to_entry.get(cur_op) {
+                        Some(ancestor) => {
+                            if let Some(ref tid) = ancestor.thread_id {
+                                break tid.clone();
+                            }
+                            if let Some(next_op) = ancestor
+                                .reply_to
+                                .as_deref()
+                                .or(ancestor.resolves_op_id.as_deref())
+                            {
+                                cur_op = next_op;
+                            } else {
+                                break cur_op.to_owned();
+                            }
+                        }
+                        None => break cur_op.to_owned(),
+                    }
+                };
+                referenced_root_ops.insert(resolved_tid.clone());
+                assignments.insert(entry.seq, resolved_tid);
+            }
+        }
+
+        for entry in &self.board {
+            if !assignments.contains_key(&entry.seq)
+                && let Some(ref oid) = entry.op_id
+                && referenced_root_ops.contains(oid)
+            {
+                assignments.insert(entry.seq, oid.clone());
+            }
+        }
+
+        assignments
+    }
+
+    /// Return the resolved thread identifier for `entry`, if it participates in a thread (`[D75]`).
+    pub fn entry_thread_id(&self, entry: &BoardEntry) -> Option<String> {
+        let assignments = self.compute_thread_assignments();
+        assignments.get(&entry.seq).cloned()
+    }
+
+    /// Group threaded Board v2 conversations deterministically (`[D75]`, `PR-01`, `PR-06`).
+    pub fn list_threads(&self, open_only: bool) -> Vec<BoardThreadSummary> {
+        let assignments = self.compute_thread_assignments();
+        let resolutions = self.effective_resolutions();
+
+        let mut grouped: BTreeMap<String, Vec<&BoardEntry>> = BTreeMap::new();
+        for entry in &self.board {
+            if let Some(tid) = assignments.get(&entry.seq) {
+                grouped.entry(tid.clone()).or_default().push(entry);
+            }
+        }
+
+        let mut summaries_with_key: Vec<((u64, String, String, String), BoardThreadSummary)> =
+            Vec::with_capacity(grouped.len());
+
+        for (thread_id, mut entries) in grouped {
+            entries.sort_by(|a, b| a.canonical_sort_key().cmp(&b.canonical_sort_key()));
+            let root = entries
+                .iter()
+                .copied()
+                .find(|e| !e.is_resolution_op())
+                .unwrap_or(entries[0]);
+
+            let mut participants_set = BTreeSet::new();
+            let mut latest_seq = 0u64;
+            let mut latest_ts_ms = 0u64;
+            let mut open_decision_count = 0u64;
+            let mut latest_thread_resolution: Option<BoardResolution> = None;
+
+            for e in &entries {
+                participants_set.insert(e.from.clone());
+                latest_seq = latest_seq.max(e.seq);
+                latest_ts_ms = latest_ts_ms.max(e.ts_ms);
+                if !e.is_resolution_op() && e.kind == BoardEntryKind::DecisionRequest {
+                    let is_res = e
+                        .op_id
+                        .as_deref()
+                        .is_some_and(|oid| resolutions.contains_key(oid));
+                    if !is_res {
+                        open_decision_count += 1;
+                    }
+                }
+                if let Some(ref res) = e.resolution {
+                    latest_thread_resolution = Some(res.clone());
+                }
+            }
+
+            let root_resolution = root
+                .op_id
+                .as_deref()
+                .and_then(|oid| resolutions.get(oid))
+                .cloned();
+            let effective_resolution = root_resolution.clone().or(latest_thread_resolution);
+            let resolved = open_decision_count == 0 && effective_resolution.is_some();
+
+            if open_only && resolved {
+                continue;
+            }
+
+            let sort_key = (
+                root.lamport_ts.unwrap_or(0),
+                root.origin_peer
+                    .as_ref()
+                    .map_or_else(String::new, |p| p.as_str().to_owned()),
+                root.op_id.clone().unwrap_or_default(),
+                thread_id.clone(),
+            );
+            summaries_with_key.push((
+                sort_key,
+                BoardThreadSummary {
+                    thread_id,
+                    root_seq: root.seq,
+                    root_op_id: root.op_id.clone(),
+                    root_kind: root.kind,
+                    root_from: root.from.clone(),
+                    root_body_preview: format_body_preview(&root.body, 120),
+                    entry_count: entries.len() as u64,
+                    latest_seq,
+                    latest_ts_ms,
+                    participants: participants_set.into_iter().collect(),
+                    open_decision_count,
+                    resolved,
+                    resolution: effective_resolution,
+                },
+            ));
+        }
+
+        summaries_with_key.sort_by(|a, b| a.0.cmp(&b.0));
+        summaries_with_key.into_iter().map(|(_, s)| s).collect()
     }
 
     /// Check whether all non-killed members have remained `Waiting` for at least `stall_timeout_ms`
@@ -2457,9 +2944,78 @@ fn normalize_optional_cached_content(raw: Option<String>) -> CoreResult<Option<S
     }
 }
 
+fn normalize_required_board_id(label: &str, raw: &str) -> CoreResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::InvalidEntry(format!(
+            "board {label} must not be empty"
+        )));
+    }
+    if trimmed.len() > 256 || trimmed.chars().any(char::is_control) {
+        return Err(CoreError::InvalidEntry(format!(
+            "invalid board {label}: must be <= 256 chars and contain no control characters"
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn normalize_optional_board_id(label: &str, raw: Option<String>) -> CoreResult<Option<String>> {
+    match raw {
+        None => Ok(None),
+        Some(value) => Ok(Some(normalize_required_board_id(label, &value)?)),
+    }
+}
+
+fn normalize_resolution_metadata(
+    res: BoardResolution,
+    from: &str,
+    ts_ms: u64,
+    resolver_op_id: &str,
+) -> BoardResolution {
+    BoardResolution {
+        status: res.status,
+        chosen_option: res
+            .chosen_option
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty()),
+        rationale: res
+            .rationale
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty()),
+        resolved_by: res
+            .resolved_by
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .or_else(|| Some(from.to_owned())),
+        resolved_at_ms: res.resolved_at_ms.or(Some(ts_ms)),
+        resolver_op_id: res
+            .resolver_op_id
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .or_else(|| Some(resolver_op_id.to_owned())),
+    }
+}
+
+fn format_body_preview(body: &str, max_chars: usize) -> String {
+    let first_line = body
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_else(|| body.trim());
+    let count = first_line.chars().count();
+    if count <= max_chars {
+        first_line.to_owned()
+    } else {
+        let take_n = max_chars.saturating_sub(3);
+        let mut preview: String = first_line.chars().take(take_n).collect();
+        preview.push_str("...");
+        preview
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::parse_mentions;
+    use super::*;
 
     #[test]
     fn parse_mentions_ignores_inline_code_and_fenced_blocks() {
@@ -2537,5 +3093,319 @@ mod tests {
         }
         adversarial.push_str("@worker-fast");
         assert_eq!(parse_mentions(&adversarial, &[]), vec!["worker-fast"]);
+    }
+
+    struct TestClock(u64);
+    impl Clock for TestClock {
+        fn now_ms(&self) -> u64 {
+            self.0
+        }
+    }
+
+    struct TestRng(std::sync::atomic::AtomicU64);
+    impl RngSource for TestRng {
+        fn next_u64(&self) -> u64 {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[derive(Default)]
+    struct TestFs(std::sync::Mutex<BTreeMap<String, Vec<u8>>>);
+
+    #[async_trait::async_trait]
+    impl WorkspaceFs for TestFs {
+        async fn read_bytes(&self, path: &str) -> CoreResult<Vec<u8>> {
+            self.0
+                .lock()
+                .unwrap()
+                .get(path)
+                .cloned()
+                .ok_or_else(|| CoreError::NotFound(path.to_owned()))
+        }
+        async fn read_to_string(&self, path: &str) -> CoreResult<String> {
+            let bytes = self.read_bytes(path).await?;
+            String::from_utf8(bytes).map_err(|e| CoreError::InvalidEntry(e.to_string()))
+        }
+        async fn write_bytes(&self, path: &str, data: &[u8]) -> CoreResult<()> {
+            self.0
+                .lock()
+                .unwrap()
+                .insert(path.to_owned(), data.to_vec());
+            Ok(())
+        }
+        async fn append_line(&self, path: &str, line: &str) -> CoreResult<()> {
+            let mut guard = self.0.lock().unwrap();
+            let entry = guard.entry(path.to_owned()).or_default();
+            entry.extend_from_slice(line.as_bytes());
+            entry.push(b'\n');
+            Ok(())
+        }
+        async fn exists(&self, path: &str) -> CoreResult<bool> {
+            Ok(self.0.lock().unwrap().contains_key(path))
+        }
+        async fn list_dir(&self, _path: &str) -> CoreResult<Vec<String>> {
+            Ok(Vec::new())
+        }
+        async fn create_dir_all(&self, _path: &str) -> CoreResult<()> {
+            Ok(())
+        }
+        async fn remove_file(&self, path: &str) -> CoreResult<()> {
+            self.0.lock().unwrap().remove(path);
+            Ok(())
+        }
+    }
+
+    struct TestWorkspace;
+
+    #[async_trait::async_trait]
+    impl WorkspaceBackend for TestWorkspace {
+        fn name(&self) -> &'static str {
+            "test"
+        }
+        async fn detect(&self, _repo_path: &str) -> CoreResult<bool> {
+            Ok(true)
+        }
+        async fn create(
+            &self,
+            repo_path: &str,
+            name: &str,
+            mode: WorkspaceMode,
+        ) -> CoreResult<WorkspaceHandle> {
+            Ok(WorkspaceHandle {
+                name: name.to_owned(),
+                path: repo_path.to_owned(),
+                branch: None,
+                mode,
+                backend: "test".to_owned(),
+            })
+        }
+        async fn fork(
+            &self,
+            source: &WorkspaceHandle,
+            new_name: &str,
+        ) -> CoreResult<WorkspaceHandle> {
+            Ok(WorkspaceHandle {
+                name: new_name.to_owned(),
+                path: source.path.clone(),
+                branch: None,
+                mode: WorkspaceMode::Fork,
+                backend: "test".to_owned(),
+            })
+        }
+        async fn is_dirty(
+            &self,
+            _handle: &WorkspaceHandle,
+        ) -> CoreResult<crate::seams::DirtyStatus> {
+            Ok(crate::seams::DirtyStatus::default())
+        }
+        async fn remove(&self, _handle: &WorkspaceHandle, _force: bool) -> CoreResult<()> {
+            Ok(())
+        }
+        async fn salvage(
+            &self,
+            _handle: &WorkspaceHandle,
+        ) -> CoreResult<crate::seams::SalvageReport> {
+            Ok(crate::seams::SalvageReport::default())
+        }
+    }
+
+    struct TestStubSigner(String);
+    impl SignatureSigner for TestStubSigner {
+        fn public_key_hex(&self) -> String {
+            self.0.clone()
+        }
+        fn sign(&self, _payload: &[u8]) -> String {
+            format!("sig-{}", self.0)
+        }
+    }
+
+    struct TestStubVerifier;
+    impl SignatureVerifier for TestStubVerifier {
+        fn verify(&self, public_key_hex: &str, _payload: &[u8], signature_hex: &str) -> bool {
+            signature_hex == format!("sig-{public_key_hex}")
+        }
+    }
+
+    #[test]
+    fn board_v2_core_kinds_open_tracking_and_fail_closed_reload() {
+        use epsilon_proto::{AlertSeverity, BoardResolutionStatus};
+
+        futures::executor::block_on(async {
+            let fs = Arc::new(TestFs::default());
+            let deps = SwarmDeps {
+                clock: Arc::new(TestClock(1_700_000_000_000)),
+                rng: Arc::new(TestRng(std::sync::atomic::AtomicU64::new(7))),
+                fs: fs.clone(),
+                workspace: Arc::new(TestWorkspace),
+            };
+            let mut sw = SwarmManager::create(
+                deps.clone(),
+                CreateSwarmConfig {
+                    swarm_id: Some(SwarmId::from("sw-core-v2")),
+                    title: "Core Board v2".to_owned(),
+                    base_repo_path: "/repo".to_owned(),
+                    swarm_dir: "/sw-core-v2".to_owned(),
+                    coordinator_model: ModelConfig::new("test-model"),
+                    stall_timeout_ms: None,
+                    project: None,
+                },
+            )
+            .await
+            .expect("create swarm");
+
+            let peer_hex = "a".repeat(64);
+            let peer_id = PeerId::parse(&peer_hex).expect("peer id");
+            let signer = TestStubSigner(peer_hex);
+            let verifier = TestStubVerifier;
+
+            // Plain default post emits v1 `SyncOpKind::BoardPost`.
+            let (_m_entry, m_env, _) = sw
+                .post_board_v2_signed(
+                    "coordinator",
+                    "plain v1",
+                    &[],
+                    false,
+                    BoardEntryKind::Message,
+                    None,
+                    None,
+                    None,
+                    peer_id.clone(),
+                    &signer,
+                    &verifier,
+                )
+                .await
+                .expect("plain v1 post");
+            assert!(matches!(m_env.kind, SyncOpKind::BoardPost { .. }));
+
+            // Mismatched kind & payload fails closed (`PR-08`).
+            let bad = sw
+                .post_board_v2_signed(
+                    "coordinator",
+                    "bad",
+                    &[],
+                    false,
+                    BoardEntryKind::Handoff,
+                    None,
+                    None,
+                    Some(BoardPayload::SystemAlert {
+                        severity: AlertSeverity::Error,
+                        code: "ERR".to_owned(),
+                        details: BTreeMap::new(),
+                    }),
+                    peer_id.clone(),
+                    &signer,
+                    &verifier,
+                )
+                .await;
+            assert!(bad.is_err());
+
+            // DecisionRequest + SystemAlert populate `open_decisions()` and `open_system_alerts()`.
+            let (dec, dec_env, _) = sw
+                .post_board_v2_signed(
+                    "coordinator",
+                    "Decide A or B",
+                    &[],
+                    false,
+                    BoardEntryKind::DecisionRequest,
+                    Some("thr-1".to_owned()),
+                    None,
+                    Some(BoardPayload::DecisionRequest {
+                        question: "Decide A or B".to_owned(),
+                        options: vec!["A".to_owned(), "B".to_owned()],
+                        recommended: Some("A".to_owned()),
+                        blocking: true,
+                    }),
+                    peer_id.clone(),
+                    &signer,
+                    &verifier,
+                )
+                .await
+                .expect("post decision");
+            assert!(matches!(dec_env.kind, SyncOpKind::BoardPostV2 { .. }));
+
+            let (alert, _, _) = sw
+                .post_board_v2_signed(
+                    "coordinator",
+                    "Disk warning",
+                    &[],
+                    false,
+                    BoardEntryKind::SystemAlert,
+                    None,
+                    None,
+                    Some(BoardPayload::SystemAlert {
+                        severity: AlertSeverity::Warning,
+                        code: "DISK_LOW".to_owned(),
+                        details: BTreeMap::new(),
+                    }),
+                    peer_id.clone(),
+                    &signer,
+                    &verifier,
+                )
+                .await
+                .expect("post alert");
+
+            assert_eq!(sw.open_decisions().len(), 1);
+            assert_eq!(sw.open_system_alerts().len(), 1);
+
+            // Resolve both and verify open projections drop to 0.
+            sw.resolve_board_entry_signed(
+                "user",
+                dec.op_id.as_deref().unwrap(),
+                BoardResolution {
+                    status: BoardResolutionStatus::Approved,
+                    chosen_option: Some("A".to_owned()),
+                    rationale: None,
+                    resolved_by: None,
+                    resolved_at_ms: None,
+                    resolver_op_id: None,
+                },
+                "Approved A",
+                peer_id.clone(),
+                &signer,
+                &verifier,
+            )
+            .await
+            .expect("resolve decision");
+            sw.resolve_board_entry_signed(
+                "user",
+                alert.op_id.as_deref().unwrap(),
+                BoardResolution {
+                    status: BoardResolutionStatus::Dismissed,
+                    chosen_option: None,
+                    rationale: Some("Disk cleaned".to_owned()),
+                    resolved_by: None,
+                    resolved_at_ms: None,
+                    resolver_op_id: None,
+                },
+                "Dismissed",
+                peer_id,
+                &signer,
+                &verifier,
+            )
+            .await
+            .expect("resolve alert");
+
+            assert!(sw.open_decisions().is_empty());
+            assert!(sw.open_system_alerts().is_empty());
+            assert_eq!(sw.board_entries(0).len(), 5);
+
+            // Reload succeeds cleanly; corrupt mismatched kind/payload line fails closed.
+            let reloaded = SwarmManager::load(deps.clone(), "/sw-core-v2")
+                .await
+                .expect("reload swarm");
+            assert!(reloaded.open_decisions().is_empty());
+            assert!(reloaded.open_system_alerts().is_empty());
+
+            let board_path = "/sw-core-v2/board.jsonl";
+            let bad_line = r#"{"seq":6,"swarm_id":"sw-core-v2","from":"user","mentions":[],"body":"bad","ts_ms":1,"kind":"handoff","payload":{"type":"system_alert","severity":"error","code":"X"}}"#;
+            fs.append_line(board_path, bad_line)
+                .await
+                .expect("append bad line");
+            let corrupt = SwarmManager::load(deps, "/sw-core-v2").await;
+            assert!(
+                corrupt.is_err(),
+                "corrupt payload/kind mismatch must fail closed on reload"
+            );
+        });
     }
 }
