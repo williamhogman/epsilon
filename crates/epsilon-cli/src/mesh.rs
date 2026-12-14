@@ -627,10 +627,19 @@ async fn run_mesh_pair_ssh(
                 .to_owned(),
         ));
     }
+    let local_ca_pub = local_node_cert
+        .root_ca_public_key_hex()
+        .map(str::to_owned)
+        .or_else(|| {
+            local_status["mesh_ca_public_key_hex"]
+                .as_str()
+                .map(str::to_owned)
+        });
     let local_bound_addrs = extract_str_array(&local_status["bound_addrs"]);
     let local_relay_url = local_status["relay_url"].as_str().map(str::to_owned);
 
-    // 3. Query remote `mesh.status` (`ensure_listener: true`) and refuse self-pairing fail-closed.
+    // 3. Query remote `mesh.status` (`ensure_listener: true`) and fail closed on self-pairing,
+    //    remote Root CA ownership, or mismatched Root CA BEFORE calling `local.mesh.invite`.
     let remote_status = remote_client
         .call("mesh.status", json!({ "ensure_listener": true }))
         .await?;
@@ -645,6 +654,22 @@ async fn run_mesh_pair_ssh(
         return Err(CliError::Usage(format!(
             "refusing to pair node with itself (local and remote both reported peer_id '{local_peer_id}')"
         )));
+    }
+    if remote_status["has_root_ca"].as_bool().unwrap_or(false) {
+        return Err(CliError::Usage(
+            "cannot pair: remote node already owns a Personal Mesh Root CA (refusing to overwrite via mesh.join)"
+                .to_owned(),
+        ));
+    }
+    if let (Some(local_ca), Some(remote_ca)) = (
+        local_ca_pub.as_deref(),
+        remote_status["mesh_ca_public_key_hex"].as_str(),
+    ) && remote_ca != local_ca
+    {
+        return Err(CliError::Usage(
+            "cannot pair: remote node is already joined to a different Personal Mesh Root CA"
+                .to_owned(),
+        ));
     }
     let initial_remote_addrs = extract_str_array(&remote_status["bound_addrs"]);
     let initial_remote_relay = remote_status["relay_url"].as_str().map(str::to_owned);
@@ -924,7 +949,7 @@ fn validate_mesh_label(label: &str) -> CliResult<()> {
             "`--label` must be non-empty and at most {MAX_NODE_LABEL_LEN} bytes"
         )));
     }
-    if label.chars().any(|c| c == ' ' || c.is_control()) {
+    if label.chars().any(|c| c == '\0' || c.is_control()) {
         return Err(CliError::Usage(
             "`--label` must not contain NUL or control characters".to_owned(),
         ));

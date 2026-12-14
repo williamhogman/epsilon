@@ -531,9 +531,7 @@ stderr: {}",
     // 7. Self-pairing (mock SSH pointing back to `laptop`'s own socket) MUST fail closed!
     let mock_ssh_self = tmp.path().join("mock-ssh-self.sh");
     let self_script = format!(
-        "#!/bin/sh
-         exec '{}' --home '{}' --sock '{}' attach --stdio
-",
+        "#!/bin/sh\nexec '{}' --home '{}' --sock '{}' attach --stdio\n",
         epsilon_bin(),
         laptop.home.display(),
         laptop.sock.display(),
@@ -568,6 +566,47 @@ stderr: {}",
             .contains("can only be used with 1-command `--ssh <host>` mutual pairing")
     );
 
+    // 9. Pairing against a remote node that already owns its own Root CA MUST fail closed BEFORE
+    //    calling local `mesh.invite` (leaving laptop's peer_count unchanged at 1)!
+    let rogue_ca_node = IsolatedNode::spawn(tmp.path(), "other-root-ca").await;
+    let _ = rogue_ca_node
+        .run_json(&["mesh", "init", "--label", "other-root-ca", "--json"])
+        .await;
+    let mock_ssh_rogue = tmp.path().join("mock-ssh-rogue.sh");
+    let rogue_script = format!(
+        "#!/bin/sh\nexec '{}' --home '{}' --sock '{}' attach --stdio\n",
+        epsilon_bin(),
+        rogue_ca_node.home.display(),
+        rogue_ca_node.sock.display(),
+    );
+    fs::write(&mock_ssh_rogue, rogue_script).expect("write mock-ssh-rogue");
+    fs::set_permissions(&mock_ssh_rogue, fs::Permissions::from_mode(0o755))
+        .expect("chmod mock-ssh-rogue");
+
+    let rogue_pair = laptop
+        .run_with_env(
+            &[("EPSILON_SSH_BIN", mock_ssh_rogue.to_str().unwrap())],
+            &["mesh", "pair", "--ssh", "other-ca-host", "--json"],
+        )
+        .await;
+    assert!(
+        !rogue_pair.status.success(),
+        "pairing against remote Root CA must fail closed"
+    );
+    assert!(
+        String::from_utf8_lossy(&rogue_pair.stderr)
+            .contains("remote node already owns a Personal Mesh Root CA"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&rogue_pair.stderr)
+    );
+    let laptop_list_after_rogue = laptop.run_json(&["mesh", "list", "--json"]).await;
+    assert_eq!(
+        laptop_list_after_rogue["peer_count"],
+        json!(1),
+        "failed pre-check must not leave an orphan peer entry on local daemon"
+    );
+
+    rogue_ca_node.stop().await;
     drop(laptop_rpc);
     drop(dev_rpc);
     dev.stop().await;

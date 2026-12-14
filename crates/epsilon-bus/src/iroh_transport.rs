@@ -896,6 +896,20 @@ impl IrohBusTransport {
             .or_else(|| self.configured_custom_relay.clone())
     }
 
+    /// Wait up to `timeout` for the `iroh` endpoint to complete home relay & address discovery
+    /// (`Endpoint::online()`).
+    ///
+    /// Returns `true` immediately with zero network I/O when `RelayConfig::DisabledLocalOnly`
+    /// is active (`[D8]`), or `true` if `online()` completes within `timeout` (`false` on timeout).
+    pub async fn wait_online(&self, timeout: Duration) -> bool {
+        if self.relay_disabled_local_only {
+            return true;
+        }
+        tokio::time::timeout(timeout, self.router.endpoint().online())
+            .await
+            .is_ok()
+    }
+
     /// Register or update a peer's [`EndpointAddr`] for direct/relay dialing.
     pub fn register_peer_addr(&self, addr: EndpointAddr) -> CoreResult<PeerId> {
         let peer_id = PeerId::parse(addr.id.to_string()).map_err(CoreError::InvalidEntry)?;
@@ -1851,8 +1865,7 @@ mod tests {
             "ws://relay.example.com",
             "https://",
             "https://relay.example.com/with space",
-            "https://relay.example.com/
-newline",
+            "https://relay.example.com/\nnewline",
             "garbage",
         ] {
             assert!(

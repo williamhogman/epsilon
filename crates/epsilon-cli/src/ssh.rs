@@ -271,7 +271,7 @@ pub fn validate_ssh_user(user: &str) -> SshResult<()> {
         });
     }
     for ch in user.chars() {
-        if ch == ' ' || ch.is_control() || ch.is_whitespace() {
+        if ch == '\0' || ch.is_control() || ch.is_whitespace() {
             return Err(SshError::InvalidUser {
                 user: user.to_owned(),
                 reason: "username must not contain whitespace or control characters".to_owned(),
@@ -1377,10 +1377,9 @@ mod tests {
             "-root",
             "user@host",
             "bad user",
-            "bad	user",
-            "bad
-user",
-            "bad user",
+            "bad\tuser",
+            "bad\nuser",
+            "bad\0user",
             "user;id",
             "user$(id)",
             "user`id`",

@@ -15,6 +15,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{Ordering, compiler_fence};
+use std::time::Duration;
 
 use epsilon_bus::{
     CHACHA20_POLY1305_KEY_LEN, ChaCha20Poly1305Cipher, Ed25519KeyPair, Ed25519Verifier,
@@ -50,6 +51,10 @@ const MAX_DIRECT_ADDRS: usize = 32;
 
 /// Encrypted CA recovery bundle schema version.
 const CA_RECOVERY_VERSION: u32 = 1;
+
+/// Bounded wait for `iroh` home relay and direct IP discovery before returning concrete
+/// endpoint metadata from mesh RPCs (0ms no-op when `RelayConfig::DisabledLocalOnly`, `[D8]`).
+const IROH_ONLINE_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 // -----------------------------------------------------------------------------
 // Typed fail-closed RPC parameter structs (`#[serde(deny_unknown_fields)]`)
@@ -280,6 +285,7 @@ impl DaemonState {
             .ensure_live_iroh_transport(Some(authz), Some(self_cert.clone()))
             .await
             .map_err(map_core_err)?;
+        let _ = transport.wait_online(IROH_ONLINE_WAIT_TIMEOUT).await;
         let bound_addrs = format_bound_addrs(&transport);
         let relay_url = transport.local_relay_url();
 
@@ -367,6 +373,16 @@ impl DaemonState {
                     .await
                     .map_err(map_core_err)?;
                 transport_opt = Some(transport);
+            }
+        }
+        if let Some(ref transport) = transport_opt {
+            let needs_relay_discovery = transport.local_relay_url().is_none()
+                && !matches!(
+                    self.config().iroh_relay_config,
+                    RelayConfig::DisabledLocalOnly
+                );
+            if params.ensure_listener || needs_relay_discovery {
+                let _ = transport.wait_online(IROH_ONLINE_WAIT_TIMEOUT).await;
             }
         }
         let (iroh_listening, bound_addrs, relay_url) = match transport_opt {
@@ -564,6 +580,7 @@ impl DaemonState {
             .ensure_live_iroh_transport(Some(authz), Some(local_cert.clone()))
             .await
             .map_err(map_core_err)?;
+        let _ = transport.wait_online(IROH_ONLINE_WAIT_TIMEOUT).await;
         let inviter_direct_addrs = format_bound_addrs(&transport);
         let inviter_relay_url = params
             .relay_url
@@ -766,6 +783,7 @@ impl DaemonState {
             .await
             .map_err(map_core_err)?;
         register_active_peers_on_transport(&transport, &peer_store);
+        let _ = transport.wait_online(IROH_ONLINE_WAIT_TIMEOUT).await;
         let bound_addrs = format_bound_addrs(&transport);
         let relay_url = transport.local_relay_url();
 
@@ -1232,13 +1250,19 @@ impl DaemonState {
 // Private File I/O & Validation Helpers (`0600`, Symlink-Guarded, Bounded)
 // -----------------------------------------------------------------------------
 
+fn collect_concrete_direct_addrs(addrs: impl IntoIterator<Item = SocketAddr>) -> Vec<String> {
+    let mut unique = std::collections::BTreeSet::new();
+    for sock in addrs {
+        if !sock.ip().is_unspecified() {
+            unique.insert(sock.to_string());
+        }
+    }
+    unique.into_iter().take(MAX_DIRECT_ADDRS).collect()
+}
+
 fn format_bound_addrs(transport: &IrohBusTransport) -> Vec<String> {
-    transport
-        .bound_sockets()
-        .into_iter()
-        .filter(|sock| !sock.ip().is_unspecified())
-        .map(|sock| sock.to_string())
-        .collect()
+    let endpoint_addr = transport.local_endpoint_addr();
+    collect_concrete_direct_addrs(endpoint_addr.ip_addrs().copied())
 }
 
 fn register_active_peers_on_transport(transport: &IrohBusTransport, store: &PeerStore) {
@@ -1605,4 +1629,42 @@ fn zeroize_string(s: &mut String) {
     // SAFETY: zeroing every byte produces valid all-NUL UTF-8 before clearing.
     unsafe { zeroize_bytes(s.as_bytes_mut()) };
     s.clear();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn collect_concrete_direct_addrs_filters_unspecified_dedups_sorts_and_caps() {
+        let mut inputs = vec![
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 4000),
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 4001),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20)), 5000),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5001),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20)), 5000),
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 5002),
+        ];
+        let basic = collect_concrete_direct_addrs(inputs.clone());
+        assert_eq!(
+            basic,
+            vec![
+                "127.0.0.1:5001".to_owned(),
+                "192.168.1.20:5000".to_owned(),
+                "[::1]:5002".to_owned(),
+            ]
+        );
+
+        // Verify strict cap at MAX_DIRECT_ADDRS (32) so validate_direct_addrs_rpc never fails.
+        for port in 6000..(6000 + MAX_DIRECT_ADDRS as u16 + 10) {
+            inputs.push(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+                port,
+            ));
+        }
+        let capped = collect_concrete_direct_addrs(inputs);
+        assert_eq!(capped.len(), MAX_DIRECT_ADDRS);
+        assert!(validate_direct_addrs_rpc(&capped).is_ok());
+    }
 }
