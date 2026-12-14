@@ -164,6 +164,10 @@ pub async fn run_cli(cli: Cli) -> CliResult<()> {
             let conn = connect_rpc(ssh_host, ssh_key, &endpoints, autostart).await?;
             run_board_v2_command(conn.client(), args).await
         }
+        Some(Commands::Card(args)) => {
+            let conn = connect_rpc(ssh_host, ssh_key, &endpoints, autostart).await?;
+            crate::card::run_card_command(conn.client(), args).await
+        }
         Some(Commands::Task(args)) => {
             let conn = connect_rpc(ssh_host, ssh_key, &endpoints, autostart).await?;
             run_task_command(conn.client(), is_remote, args).await
@@ -433,7 +437,7 @@ pub(crate) fn resolve_upgrade_iroh_relay_from(
     Ok(epsilon_bus::RelayConfig::PublicDefault)
 }
 
-fn non_empty_env_string(var: &str) -> Option<String> {
+pub(crate) fn non_empty_env_string(var: &str) -> Option<String> {
     std::env::var(var)
         .ok()
         .map(|s| s.trim().to_owned())

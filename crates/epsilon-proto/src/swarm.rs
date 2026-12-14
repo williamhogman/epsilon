@@ -5,6 +5,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 
 use crate::bus::PeerId;
+use crate::card::{CardPayload, CardResponsePayload};
 use crate::model::ModelConfig;
 use crate::project::ProjectSlug;
 use crate::session::SessionId;
@@ -171,6 +172,8 @@ pub enum BoardEntryKind {
     TaskCard,
     ReviewVerdict,
     SystemAlert,
+    Card,
+    CardResponse,
 }
 
 impl BoardEntryKind {
@@ -188,6 +191,8 @@ impl BoardEntryKind {
             Self::TaskCard => "task_card",
             Self::ReviewVerdict => "review_verdict",
             Self::SystemAlert => "system_alert",
+            Self::Card => "card",
+            Self::CardResponse => "card_response",
         }
     }
 
@@ -199,6 +204,8 @@ impl BoardEntryKind {
             Self::TaskCard => 4,
             Self::ReviewVerdict => 5,
             Self::SystemAlert => 6,
+            Self::Card => 7,
+            Self::CardResponse => 8,
         }
     }
 }
@@ -220,8 +227,10 @@ impl FromStr for BoardEntryKind {
             "task_card" | "task-card" | "task" => Ok(Self::TaskCard),
             "review_verdict" | "review-verdict" | "review" | "verdict" => Ok(Self::ReviewVerdict),
             "system_alert" | "system-alert" | "alert" => Ok(Self::SystemAlert),
+            "card" => Ok(Self::Card),
+            "card_response" | "card-response" => Ok(Self::CardResponse),
             other => Err(format!(
-                "unknown board entry kind '{other}' (expected message, decision_request, handoff, task_card, review_verdict, or system_alert)"
+                "unknown board entry kind '{other}' (expected message, decision_request, handoff, task_card, review_verdict, system_alert, card, or card_response)"
             )),
         }
     }
@@ -401,6 +410,8 @@ pub enum BoardPayload {
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         details: BTreeMap<String, String>,
     },
+    Card(Box<CardPayload>),
+    CardResponse(Box<CardResponsePayload>),
 }
 
 impl BoardPayload {
@@ -412,6 +423,8 @@ impl BoardPayload {
             Self::TaskCard { .. } => BoardEntryKind::TaskCard,
             Self::ReviewVerdict { .. } => BoardEntryKind::ReviewVerdict,
             Self::SystemAlert { .. } => BoardEntryKind::SystemAlert,
+            Self::Card(_) => BoardEntryKind::Card,
+            Self::CardResponse(_) => BoardEntryKind::CardResponse,
         }
     }
 
@@ -481,6 +494,14 @@ impl BoardPayload {
                     write_len_prefixed_str(buf, k);
                     write_len_prefixed_str(buf, v);
                 }
+            }
+            Self::Card(card) => {
+                buf.push(6);
+                card.write_canonical_into(buf);
+            }
+            Self::CardResponse(resp) => {
+                buf.push(7);
+                resp.write_canonical_into(buf);
             }
         }
     }

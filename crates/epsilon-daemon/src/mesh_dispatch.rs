@@ -25,8 +25,8 @@ use epsilon_core::{
 };
 use epsilon_proto::{
     ALPN_DISPATCH, AlertSeverity, ApprovalDecisionKind, ApprovalRecord, ApprovalStatus, BoardEntry,
-    BoardPayload, DEFAULT_MAX_DISPATCH_TTL_MS, DispatchAck, DispatchAckStatus, DispatchWireFrame,
-    InboundPolicyConfig, InboundPolicyMode, InboxItem, InboxItemKind,
+    BoardPayload, Card, CardKind, DEFAULT_MAX_DISPATCH_TTL_MS, DispatchAck, DispatchAckStatus,
+    DispatchWireFrame, InboundPolicyConfig, InboundPolicyMode, InboxItem, InboxItemKind,
     MOBILE_PAIRING_BUNDLE_VERSION, MemberState, MobilePairingBundle, MobileRendezvousMessage,
     ModelConfig, NodeTrustTier, PeerId, PeerRecord, ProjectInboundPolicy, ProjectSlug,
     RemoteDispatchOp, RemoteDispatchRequest, RpcError, SignedMobileApprovalDecision, StreamScope,
@@ -351,7 +351,7 @@ impl DaemonState {
         .map_err(|err| CoreError::Io(format!("mesh jsonl chmod panicked: {err}")))?
     }
 
-    async fn load_approval_store(&self) -> CoreResult<ApprovalQueueStore> {
+    pub(crate) async fn load_approval_store(&self) -> CoreResult<ApprovalQueueStore> {
         let path = self.approvals_jsonl_path();
         self.ensure_private_jsonl_file(&path).await?;
         let path_str = path.to_string_lossy().into_owned();
@@ -518,10 +518,12 @@ impl DaemonState {
 
         // Clone swarm handles before releasing `swarms_map` so each `SwarmManager` is locked
         // independently.
+        let now_ms = self.clock().now_ms();
         let swarm_arcs: Vec<Arc<AsyncMutex<epsilon_core::SwarmManager>>> =
             self.swarms_map().lock().await.values().cloned().collect();
         let mut open_decisions = Vec::new();
         let mut open_alerts = Vec::new();
+        let mut open_cards = Vec::new();
         let mut swarm_projects = BTreeMap::new();
         for swarm_arc in swarm_arcs {
             let swarm = swarm_arc.lock().await;
@@ -531,11 +533,31 @@ impl DaemonState {
             }
             open_decisions.extend(swarm.open_decisions());
             open_alerts.extend(swarm.open_system_alerts());
+            open_cards.extend(swarm.open_cards_for("user", now_ms));
         }
 
         let open_decisions_count = open_decisions.len();
         let open_alerts_count = open_alerts.len();
+        let open_cards_count = open_cards.len();
+        let existing_approval_ids: BTreeSet<&str> =
+            approvals.iter().map(|r| r.approval_id.as_str()).collect();
         let mut items = build_unified_inbox_items(&approvals, &open_decisions, &open_alerts);
+        for card in &open_cards {
+            if let CardKind::Approval {
+                ref approval_id, ..
+            } = card.kind
+                && existing_approval_ids.contains(approval_id.as_str())
+            {
+                continue;
+            }
+            items.push(project_open_card_inbox_item(card));
+        }
+        items.sort_by(|a, b| {
+            a.created_at_ms
+                .cmp(&b.created_at_ms)
+                .then_with(|| a.kind.cmp(&b.kind))
+                .then_with(|| a.item_id.cmp(&b.item_id))
+        });
         for item in &mut items {
             if item.project.is_none()
                 && let Some(ref swarm_id) = item.swarm_id
@@ -553,6 +575,8 @@ impl DaemonState {
             "pending_count": pending_count,
             "open_decisions_count": open_decisions_count,
             "open_alerts_count": open_alerts_count,
+            "open_cards_count": open_cards_count,
+            "open_cards": open_cards,
             "items": items,
         }))
     }
@@ -2946,12 +2970,85 @@ fn parse_inbox_item_kind_filter(raw: &str) -> Result<InboxItemKind, RpcError> {
         "approval" => Ok(InboxItemKind::Approval),
         "decision_request" => Ok(InboxItemKind::DecisionRequest),
         "alert" => Ok(InboxItemKind::Alert),
+        "card" => Ok(InboxItemKind::Card),
         other => Err(RpcError::new(
             RpcError::INVALID_PARAMS,
             format!(
-                "invalid inbox kind filter '{other}' (expected 'approval', 'decision_request', or 'alert')"
+                "invalid inbox kind filter '{other}' (expected 'approval', 'decision_request', 'alert', or 'card')"
             ),
         )),
+    }
+}
+
+/// Project one open Board [`Card`] addressed to `@user` into a Layer-5 [`InboxItem`] (`[D78]`).
+pub fn project_open_card_inbox_item(card: &Card) -> InboxItem {
+    let mut metadata = BTreeMap::new();
+    metadata.insert("card_id".to_owned(), card.card_id.clone());
+    metadata.insert("card_kind".to_owned(), card.kind.kind_name().to_owned());
+    metadata.insert("seq".to_owned(), card.seq.to_string());
+    if let Some(ref parent) = card.parent_card_id {
+        metadata.insert("parent_card_id".to_owned(), parent.clone());
+    }
+    let approval_id = match &card.kind {
+        CardKind::Question {
+            choices,
+            multi_select,
+            allow_freeform,
+            ..
+        } => {
+            metadata.insert("multi_select".to_owned(), multi_select.to_string());
+            metadata.insert("allow_freeform".to_owned(), allow_freeform.to_string());
+            if !choices.is_empty() {
+                let ids: Vec<&str> = choices.iter().map(|c| c.id.as_str()).collect();
+                metadata.insert("choices".to_owned(), ids.join(", "));
+            }
+            None
+        }
+        CardKind::Approval {
+            approval_id,
+            dispatch_id,
+            payload_sha256,
+            ..
+        } => {
+            metadata.insert("dispatch_id".to_owned(), dispatch_id.clone());
+            metadata.insert("payload_sha256".to_owned(), payload_sha256.clone());
+            Some(approval_id.clone())
+        }
+        CardKind::Custom {
+            type_tag,
+            schema_version,
+            ..
+        } => {
+            metadata.insert("type_tag".to_owned(), type_tag.clone());
+            metadata.insert("schema_version".to_owned(), schema_version.to_string());
+            None
+        }
+        _ => None,
+    };
+
+    let title = card
+        .title
+        .clone()
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or_else(|| first_non_empty_line(card.kind.summary_text(), "Open card"));
+    let summary = card.kind.summary_text().to_owned();
+
+    InboxItem {
+        item_id: format!("card:{}:{}", card.swarm_id, card.card_id),
+        kind: InboxItemKind::Card,
+        title,
+        summary,
+        swarm_id: Some(card.swarm_id.clone()),
+        project: None,
+        from: Some(card.from.clone()),
+        source_peer: None,
+        thread_id: card.thread_id.clone(),
+        target_op_id: Some(card.card_id.clone()),
+        approval_id,
+        status: card.state.as_str().to_owned(),
+        created_at_ms: card.created_at_ms,
+        expires_at_ms: card.expires_at_ms,
+        metadata,
     }
 }
 

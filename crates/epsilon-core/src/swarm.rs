@@ -2,10 +2,11 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use epsilon_proto::{
-    BoardEntry, BoardEntryKind, BoardMessage, BoardPayload, BoardResolution, BoardThreadSummary,
-    DaemonEvent, EntryId, EntryKind, MemberState, ModelConfig, PeerId, ProjectSlug, PromptMode,
-    ResolvedBoardEntry, SessionEntry, SessionId, SessionMeta, SignedJoinCert, SwarmId, SwarmMember,
-    SwarmRoster, SwarmTreeNode, SyncEnvelope, SyncOpKind, WorkspaceMode,
+    BoardEntry, BoardEntryKind, BoardMessage, BoardPayload, BoardResolution, BoardResolutionStatus,
+    BoardThreadSummary, Card, CardKind, CardLifecycleState, CardResponse, DaemonEvent, EntryId,
+    EntryKind, MemberState, ModelConfig, PeerId, ProjectSlug, PromptMode, ResolvedBoardEntry,
+    SessionEntry, SessionId, SessionMeta, SignedJoinCert, SwarmId, SwarmMember, SwarmRoster,
+    SwarmTreeNode, SyncEnvelope, SyncOpKind, WorkspaceMode,
 };
 use futures::channel::mpsc::UnboundedSender;
 use serde::{Deserialize, Serialize};
@@ -1585,14 +1586,23 @@ impl SwarmManager {
         PeerId::parse(author_peer.as_str()).map_err(CoreError::InvalidEntry)?;
         let thread_id = normalize_optional_board_id("thread_id", thread_id)?;
         let reply_to = normalize_optional_board_id("reply_to", reply_to)?;
-        if let Some(ref p) = payload
-            && p.kind() != kind
-        {
-            return Err(CoreError::InvalidEntry(format!(
-                "board entry payload kind '{}' does not match entry kind '{}'",
-                p.kind(),
-                kind
-            )));
+        if let Some(ref p) = payload {
+            if p.kind() != kind {
+                return Err(CoreError::InvalidEntry(format!(
+                    "board entry payload kind '{}' does not match entry kind '{}'",
+                    p.kind(),
+                    kind
+                )));
+            }
+            match p {
+                BoardPayload::Card(card) => {
+                    card.validate().map_err(CoreError::InvalidEntry)?;
+                }
+                BoardPayload::CardResponse(resp) => {
+                    resp.validate().map_err(CoreError::InvalidEntry)?;
+                }
+                _ => {}
+            }
         }
 
         let body = body.into();
@@ -2232,6 +2242,137 @@ impl SwarmManager {
                     && r.entry.kind == BoardEntryKind::SystemAlert
             })
             .map(|r| r.entry)
+            .collect()
+    }
+
+    /// Project all first-class Board [`Card`] entries with their deterministic causal responses
+    /// and lifecycle state (`Open -> Responded -> Resolved | Expired | Cancelled`, `[D78]`,
+    /// `PR-01`, `PR-06`).
+    pub fn project_cards(&self, now_ms: u64) -> Vec<Card> {
+        let canonical = self.canonical_board_entries();
+        let resolutions = self.effective_resolutions();
+
+        let mut cards_by_id: BTreeMap<String, Card> = BTreeMap::new();
+        let mut order: Vec<String> = Vec::new();
+        let mut pending_responses: BTreeMap<String, Vec<CardResponse>> = BTreeMap::new();
+
+        for entry in &canonical {
+            let entry_id = entry
+                .op_id
+                .clone()
+                .unwrap_or_else(|| format!("seq-{}", entry.seq));
+            match &entry.payload {
+                Some(BoardPayload::Card(payload)) => {
+                    let effective_expires = match &payload.kind {
+                        CardKind::Approval { expires_at_ms, .. } => {
+                            payload.expires_at_ms.or(Some(*expires_at_ms))
+                        }
+                        _ => payload.expires_at_ms,
+                    };
+                    let card = Card {
+                        card_id: entry_id.clone(),
+                        swarm_id: entry.swarm_id.clone(),
+                        seq: entry.seq,
+                        from: entry.from.clone(),
+                        to: payload.to.clone(),
+                        parent_card_id: payload.parent_card_id.clone(),
+                        thread_id: entry.thread_id.clone(),
+                        title: payload.title.clone(),
+                        kind: payload.kind.clone(),
+                        state: CardLifecycleState::Open,
+                        created_at_ms: entry.ts_ms,
+                        expires_at_ms: effective_expires,
+                        responses: Vec::new(),
+                    };
+                    if !cards_by_id.contains_key(&entry_id) {
+                        order.push(entry_id.clone());
+                    }
+                    cards_by_id.insert(entry_id, card);
+                }
+                Some(BoardPayload::CardResponse(resp)) => {
+                    pending_responses
+                        .entry(resp.card_id.clone())
+                        .or_default()
+                        .push(CardResponse {
+                            response_id: entry_id,
+                            card_id: resp.card_id.clone(),
+                            from: entry.from.clone(),
+                            selected_choices: resp.selected_choices.clone(),
+                            action: resp.action.clone(),
+                            text: resp.text.clone(),
+                            data_json: resp.data_json.clone(),
+                            next_state: resp.next_state,
+                            created_at_ms: entry.ts_ms,
+                        });
+                }
+                _ => {}
+            }
+        }
+
+        let mut projected = Vec::with_capacity(order.len());
+        for card_id in order {
+            let Some(mut card) = cards_by_id.remove(&card_id) else {
+                continue;
+            };
+            if let Some(resps) = pending_responses.remove(&card.card_id) {
+                for resp in resps {
+                    if !card.state.is_terminal() {
+                        if let Some(next) = resp.next_state {
+                            card.state = next;
+                        } else if card.state == CardLifecycleState::Open {
+                            card.state = CardLifecycleState::Responded;
+                        }
+                    }
+                    card.responses.push(resp);
+                }
+            }
+            if let Some(res) = resolutions.get(&card.card_id) {
+                card.state = match res.status {
+                    BoardResolutionStatus::Dismissed => CardLifecycleState::Cancelled,
+                    BoardResolutionStatus::Resolved
+                    | BoardResolutionStatus::Approved
+                    | BoardResolutionStatus::Rejected
+                    | BoardResolutionStatus::Superseded => CardLifecycleState::Resolved,
+                };
+            }
+            if card.state == CardLifecycleState::Open
+                && card.expires_at_ms.is_some_and(|exp| now_ms >= exp)
+            {
+                card.state = CardLifecycleState::Expired;
+            }
+            projected.push(card);
+        }
+        projected
+    }
+
+    /// Project a single Board [`Card`] by `card_id` (`[D78]`).
+    pub fn project_card(&self, card_id: &str, now_ms: u64) -> Option<Card> {
+        self.project_cards(now_ms)
+            .into_iter()
+            .find(|c| c.card_id == card_id)
+    }
+
+    /// Return all direct child [`Card`]s nested under `parent_card_id` in causal order (`[D78]`).
+    pub fn child_cards(&self, parent_card_id: &str, now_ms: u64) -> Vec<Card> {
+        self.project_cards(now_ms)
+            .into_iter()
+            .filter(|c| c.parent_card_id.as_deref() == Some(parent_card_id))
+            .collect()
+    }
+
+    /// Return all `Open` Board [`Card`]s addressed to `recipient` (e.g. `"user"`) for Layer-5
+    /// Attention Inbox projection (`[D78]`, ADR 0020).
+    pub fn open_cards_for(&self, recipient: &str, now_ms: u64) -> Vec<Card> {
+        let norm_target = recipient.trim().trim_start_matches('@');
+        self.project_cards(now_ms)
+            .into_iter()
+            .filter(|c| {
+                c.state == CardLifecycleState::Open
+                    && c.to.iter().any(|t| {
+                        let norm = t.trim().trim_start_matches('@');
+                        norm.eq_ignore_ascii_case(norm_target) || norm.eq_ignore_ascii_case("all")
+                    })
+            })
             .collect()
     }
 

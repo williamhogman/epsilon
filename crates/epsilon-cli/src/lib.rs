@@ -4,6 +4,7 @@
 
 pub mod agent;
 pub mod bus;
+pub mod card;
 pub mod commands;
 pub mod connect;
 pub mod mesh;

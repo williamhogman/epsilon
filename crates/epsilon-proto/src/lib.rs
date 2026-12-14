@@ -5,6 +5,7 @@
 
 pub mod agent;
 pub mod bus;
+pub mod card;
 pub mod compute;
 pub mod dispatch;
 pub mod event;
@@ -27,6 +28,11 @@ pub use bus::{
     ALPN_SWARM_SYNC, CausalClock, FileTransferChunk, FileTransferHeader, JoinCertClaims,
     MAX_PEER_ID_LEN, PeerId, PeerRole, RendezvousEnvelope, SignedJoinCert, SyncEnvelope,
     SyncOpKind, TransportLayer,
+};
+pub use card::{
+    Card, CardChoice, CardKind, CardLifecycleState, CardPayload, CardResponse, CardResponsePayload,
+    MAX_CARD_ACTIONS, MAX_CARD_BODY_BYTES, MAX_CARD_CHOICES, MAX_CARD_DATA_JSON_BYTES,
+    MAX_CARD_TYPE_TAG_LEN,
 };
 pub use compute::{BootstrapCommandPlan, ComputeBudget, VmHandle, VmSpec, VmState};
 pub use dispatch::{

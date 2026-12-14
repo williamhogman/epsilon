@@ -1,0 +1,803 @@
+//! First-class extensible `Card` and `CardResponse` primitives hosted directly on the causal
+//! Board (`[D78]`, `PR-01`, `PR-06`, `PR-08`, ADR 0020).
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::bus::PeerId;
+use crate::swarm::{AlertSeverity, ReviewOutcome, SwarmId};
+
+/// Maximum UTF-8 byte length for a `Card` prompt/summary/markdown body (`PR-08`).
+pub const MAX_CARD_BODY_BYTES: usize = 64 * 1024;
+
+/// Maximum serialized JSON byte length for `CardKind::Custom::data_json` and
+/// `CardResponse::data_json` (`PR-08`).
+pub const MAX_CARD_DATA_JSON_BYTES: usize = 32 * 1024;
+
+/// Maximum number of choices allowed on a `CardKind::Question` (`PR-08`).
+pub const MAX_CARD_CHOICES: usize = 64;
+
+/// Maximum number of actions allowed on a `CardKind::Custom` (`PR-08`).
+pub const MAX_CARD_ACTIONS: usize = 32;
+
+/// Maximum ASCII slug length for `CardKind::Custom::type_tag` (`PR-08`).
+pub const MAX_CARD_TYPE_TAG_LEN: usize = 64;
+
+/// Append-only causal lifecycle state of a Board [`Card`] (`[D78]`, ADR 0020).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum CardLifecycleState {
+    #[default]
+    Open,
+    Responded,
+    Resolved,
+    Expired,
+    Cancelled,
+}
+
+impl CardLifecycleState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Responded => "responded",
+            Self::Resolved => "resolved",
+            Self::Expired => "expired",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn tag_byte(&self) -> u8 {
+        match self {
+            Self::Open => 1,
+            Self::Responded => 2,
+            Self::Resolved => 3,
+            Self::Expired => 4,
+            Self::Cancelled => 5,
+        }
+    }
+
+    /// Returns `true` once the card has reached a terminal causal state.
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, Self::Resolved | Self::Expired | Self::Cancelled)
+    }
+}
+
+impl fmt::Display for CardLifecycleState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for CardLifecycleState {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "open" => Ok(Self::Open),
+            "responded" => Ok(Self::Responded),
+            "resolved" => Ok(Self::Resolved),
+            "expired" => Ok(Self::Expired),
+            "cancelled" | "canceled" => Ok(Self::Cancelled),
+            other => Err(format!(
+                "unknown card lifecycle state '{other}' (expected open, responded, resolved, expired, or cancelled)"
+            )),
+        }
+    }
+}
+
+/// One selectable option presented inside a [`CardKind::Question`] (`[D78]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardChoice {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+impl CardChoice {
+    pub fn write_canonical_into(&self, buf: &mut Vec<u8>) {
+        write_len_prefixed_str(buf, &self.id);
+        write_len_prefixed_str(buf, &self.label);
+        write_opt_str(buf, self.description.as_deref());
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Extensible typed hierarchy for first-class Board [`Card`] entries (`[D78]`, ADR 0020).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "card_kind", rename_all = "snake_case")]
+pub enum CardKind {
+    /// Base case: ask the user (or another agent) a structured question with optional single/multi
+    /// choices and optional freeform response.
+    Question {
+        prompt: String,
+        #[serde(default)]
+        choices: Vec<CardChoice>,
+        #[serde(default)]
+        multi_select: bool,
+        #[serde(default = "default_true")]
+        allow_freeform: bool,
+    },
+    /// Receiver-side governed approval card bound to `(dispatch_id, payload_sha256,
+    /// target_peer_id, expires_at_ms)` (`[D68]`, `[D70]`, `[D78]`).
+    Approval {
+        approval_id: String,
+        dispatch_id: String,
+        payload_sha256: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_peer_id: Option<PeerId>,
+        expires_at_ms: u64,
+        summary: String,
+    },
+    /// Structured worker handoff summary card (branch, commit, tree, verification checks).
+    Handoff {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        commit: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tree: Option<String>,
+        #[serde(default)]
+        checks: Vec<String>,
+        summary: String,
+    },
+    /// Structured review verdict targeting another card (`target_card_id`).
+    Review {
+        target_card_id: String,
+        verdict: ReviewOutcome,
+        #[serde(default)]
+        findings: Vec<String>,
+    },
+    /// Visual or textual artifact preview (screenshot, diff, brief, report).
+    Artifact {
+        title: String,
+        media_type: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preview: Option<String>,
+    },
+    /// Actionable operational alert (stall, `PR-09` dirty-worktree guard, budget cap).
+    Alert {
+        severity: AlertSeverity,
+        code: String,
+        summary: String,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        details: BTreeMap<String, String>,
+    },
+    /// Future-extensible custom card with strict `PR-08` size and slug validation.
+    Custom {
+        type_tag: String,
+        schema_version: u32,
+        body_md: String,
+        #[serde(default)]
+        actions: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data_json: Option<Value>,
+    },
+}
+
+impl CardKind {
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Self::Question { .. } => "question",
+            Self::Approval { .. } => "approval",
+            Self::Handoff { .. } => "handoff",
+            Self::Review { .. } => "review",
+            Self::Artifact { .. } => "artifact",
+            Self::Alert { .. } => "alert",
+            Self::Custom { .. } => "custom",
+        }
+    }
+
+    /// Short human summary for projection into Attention Inbox and CLI listings.
+    pub fn summary_text(&self) -> &str {
+        match self {
+            Self::Question { prompt, .. } => prompt.as_str(),
+            Self::Approval { summary, .. } => summary.as_str(),
+            Self::Handoff { summary, .. } => summary.as_str(),
+            Self::Review { target_card_id, .. } => target_card_id.as_str(),
+            Self::Artifact { title, .. } => title.as_str(),
+            Self::Alert { summary, .. } => summary.as_str(),
+            Self::Custom { body_md, .. } => body_md.as_str(),
+        }
+    }
+
+    /// Strict fail-closed validation (`PR-08`).
+    pub fn validate(&self) -> Result<(), String> {
+        match self {
+            Self::Question {
+                prompt,
+                choices,
+                allow_freeform,
+                ..
+            } => {
+                if prompt.trim().is_empty() {
+                    return Err("question card 'prompt' must not be empty".to_owned());
+                }
+                if prompt.len() > MAX_CARD_BODY_BYTES {
+                    return Err(format!(
+                        "question card 'prompt' exceeds max {MAX_CARD_BODY_BYTES} bytes"
+                    ));
+                }
+                if choices.len() > MAX_CARD_CHOICES {
+                    return Err(format!(
+                        "question card exceeds max {MAX_CARD_CHOICES} choices"
+                    ));
+                }
+                if choices.is_empty() && !allow_freeform {
+                    return Err(
+                        "question card with no choices must set allow_freeform=true".to_owned()
+                    );
+                }
+                let mut seen = std::collections::BTreeSet::new();
+                for c in choices {
+                    if c.id.trim().is_empty() || c.label.trim().is_empty() {
+                        return Err(
+                            "question card choice id and label must be non-empty".to_owned()
+                        );
+                    }
+                    if !seen.insert(c.id.as_str()) {
+                        return Err(format!("duplicate question card choice id '{}'", c.id));
+                    }
+                }
+                Ok(())
+            }
+            Self::Approval {
+                approval_id,
+                dispatch_id,
+                payload_sha256,
+                expires_at_ms,
+                summary,
+                ..
+            } => {
+                if approval_id.trim().is_empty() {
+                    return Err("approval card 'approval_id' must not be empty".to_owned());
+                }
+                if dispatch_id.trim().is_empty() {
+                    return Err("approval card 'dispatch_id' must not be empty".to_owned());
+                }
+                if payload_sha256.len() != 64
+                    || !payload_sha256.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    return Err(
+                        "approval card 'payload_sha256' must be a 64-character hex SHA-256 digest"
+                            .to_owned(),
+                    );
+                }
+                if *expires_at_ms == 0 {
+                    return Err("approval card 'expires_at_ms' must be > 0".to_owned());
+                }
+                if summary.trim().is_empty() || summary.len() > MAX_CARD_BODY_BYTES {
+                    return Err(
+                        "approval card 'summary' must be non-empty and within size bounds"
+                            .to_owned(),
+                    );
+                }
+                Ok(())
+            }
+            Self::Handoff { summary, .. } => {
+                if summary.trim().is_empty() || summary.len() > MAX_CARD_BODY_BYTES {
+                    return Err(
+                        "handoff card 'summary' must be non-empty and within size bounds"
+                            .to_owned(),
+                    );
+                }
+                Ok(())
+            }
+            Self::Review { target_card_id, .. } => {
+                if target_card_id.trim().is_empty() {
+                    return Err("review card 'target_card_id' must not be empty".to_owned());
+                }
+                Ok(())
+            }
+            Self::Artifact {
+                title,
+                media_type,
+                preview,
+                ..
+            } => {
+                if title.trim().is_empty() {
+                    return Err("artifact card 'title' must not be empty".to_owned());
+                }
+                if media_type.trim().is_empty() {
+                    return Err("artifact card 'media_type' must not be empty".to_owned());
+                }
+                if let Some(p) = preview
+                    && p.len() > MAX_CARD_BODY_BYTES
+                {
+                    return Err(format!(
+                        "artifact card 'preview' exceeds max {MAX_CARD_BODY_BYTES} bytes"
+                    ));
+                }
+                Ok(())
+            }
+            Self::Alert { code, summary, .. } => {
+                if code.trim().is_empty() {
+                    return Err("alert card 'code' must not be empty".to_owned());
+                }
+                if summary.trim().is_empty() || summary.len() > MAX_CARD_BODY_BYTES {
+                    return Err(
+                        "alert card 'summary' must be non-empty and within size bounds".to_owned(),
+                    );
+                }
+                Ok(())
+            }
+            Self::Custom {
+                type_tag,
+                schema_version,
+                body_md,
+                actions,
+                data_json,
+            } => {
+                if type_tag.is_empty()
+                    || type_tag.len() > MAX_CARD_TYPE_TAG_LEN
+                    || !type_tag.bytes().all(|b| {
+                        b.is_ascii_lowercase()
+                            || b.is_ascii_digit()
+                            || matches!(b, b'-' | b'_' | b'.')
+                    })
+                    || type_tag.starts_with('-')
+                {
+                    return Err(format!(
+                        "custom card 'type_tag' must be 1..={MAX_CARD_TYPE_TAG_LEN} lowercase ASCII [a-z0-9._-] without leading '-'"
+                    ));
+                }
+                if *schema_version == 0 {
+                    return Err("custom card 'schema_version' must be >= 1".to_owned());
+                }
+                if body_md.len() > MAX_CARD_BODY_BYTES {
+                    return Err(format!(
+                        "custom card 'body_md' exceeds max {MAX_CARD_BODY_BYTES} bytes"
+                    ));
+                }
+                if actions.len() > MAX_CARD_ACTIONS {
+                    return Err(format!(
+                        "custom card exceeds max {MAX_CARD_ACTIONS} actions"
+                    ));
+                }
+                for act in actions {
+                    if act.trim().is_empty() {
+                        return Err("custom card action must not be empty".to_owned());
+                    }
+                }
+                if let Some(val) = data_json {
+                    let encoded = canonical_json_bytes(val);
+                    if encoded.len() > MAX_CARD_DATA_JSON_BYTES {
+                        return Err(format!(
+                            "custom card 'data_json' exceeds max {MAX_CARD_DATA_JSON_BYTES} bytes"
+                        ));
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Deterministic injective canonical encoding for signed `SyncEnvelope`s (`PR-01`, `PR-08`).
+    pub fn write_canonical_into(&self, buf: &mut Vec<u8>) {
+        match self {
+            Self::Question {
+                prompt,
+                choices,
+                multi_select,
+                allow_freeform,
+            } => {
+                buf.push(1);
+                write_len_prefixed_str(buf, prompt);
+                buf.extend_from_slice(&(choices.len() as u64).to_be_bytes());
+                for c in choices {
+                    c.write_canonical_into(buf);
+                }
+                buf.push(u8::from(*multi_select));
+                buf.push(u8::from(*allow_freeform));
+            }
+            Self::Approval {
+                approval_id,
+                dispatch_id,
+                payload_sha256,
+                target_peer_id,
+                expires_at_ms,
+                summary,
+            } => {
+                buf.push(2);
+                write_len_prefixed_str(buf, approval_id);
+                write_len_prefixed_str(buf, dispatch_id);
+                write_len_prefixed_str(buf, payload_sha256);
+                write_opt_str(buf, target_peer_id.as_ref().map(PeerId::as_str));
+                buf.extend_from_slice(&expires_at_ms.to_be_bytes());
+                write_len_prefixed_str(buf, summary);
+            }
+            Self::Handoff {
+                branch,
+                commit,
+                tree,
+                checks,
+                summary,
+            } => {
+                buf.push(3);
+                write_opt_str(buf, branch.as_deref());
+                write_opt_str(buf, commit.as_deref());
+                write_opt_str(buf, tree.as_deref());
+                write_str_vec(buf, checks);
+                write_len_prefixed_str(buf, summary);
+            }
+            Self::Review {
+                target_card_id,
+                verdict,
+                findings,
+            } => {
+                buf.push(4);
+                write_len_prefixed_str(buf, target_card_id);
+                buf.push(verdict.tag_byte());
+                write_str_vec(buf, findings);
+            }
+            Self::Artifact {
+                title,
+                media_type,
+                path,
+                preview,
+            } => {
+                buf.push(5);
+                write_len_prefixed_str(buf, title);
+                write_len_prefixed_str(buf, media_type);
+                write_opt_str(buf, path.as_deref());
+                write_opt_str(buf, preview.as_deref());
+            }
+            Self::Alert {
+                severity,
+                code,
+                summary,
+                details,
+            } => {
+                buf.push(6);
+                buf.push(severity.tag_byte());
+                write_len_prefixed_str(buf, code);
+                write_len_prefixed_str(buf, summary);
+                buf.extend_from_slice(&(details.len() as u64).to_be_bytes());
+                for (k, v) in details {
+                    write_len_prefixed_str(buf, k);
+                    write_len_prefixed_str(buf, v);
+                }
+            }
+            Self::Custom {
+                type_tag,
+                schema_version,
+                body_md,
+                actions,
+                data_json,
+            } => {
+                buf.push(7);
+                write_len_prefixed_str(buf, type_tag);
+                buf.extend_from_slice(&schema_version.to_be_bytes());
+                write_len_prefixed_str(buf, body_md);
+                write_str_vec(buf, actions);
+                write_opt_json(buf, data_json.as_ref());
+            }
+        }
+    }
+}
+
+/// Structured board payload stored on `BoardEntry` for a first-class [`Card`] (`[D78]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardPayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_card_id: Option<String>,
+    #[serde(default)]
+    pub to: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<u64>,
+    pub kind: CardKind,
+}
+
+impl CardPayload {
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(title) = &self.title
+            && title.len() > 512
+        {
+            return Err("card 'title' exceeds max 512 bytes".to_owned());
+        }
+        if let Some(parent) = &self.parent_card_id
+            && parent.trim().is_empty()
+        {
+            return Err("card 'parent_card_id' must not be empty when set".to_owned());
+        }
+        self.kind.validate()
+    }
+
+    pub fn write_canonical_into(&self, buf: &mut Vec<u8>) {
+        write_opt_str(buf, self.title.as_deref());
+        write_opt_str(buf, self.parent_card_id.as_deref());
+        write_str_vec(buf, &self.to);
+        write_opt_u64(buf, self.expires_at_ms);
+        self.kind.write_canonical_into(buf);
+    }
+}
+
+/// Structured board payload stored on `BoardEntry` for an append-only [`CardResponse`] (`[D78]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardResponsePayload {
+    pub card_id: String,
+    #[serde(default)]
+    pub selected_choices: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_json: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_state: Option<CardLifecycleState>,
+}
+
+impl CardResponsePayload {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.card_id.trim().is_empty() {
+            return Err("card response 'card_id' must not be empty".to_owned());
+        }
+        if self.selected_choices.len() > MAX_CARD_CHOICES {
+            return Err(format!(
+                "card response exceeds max {MAX_CARD_CHOICES} selected_choices"
+            ));
+        }
+        if let Some(text) = &self.text
+            && text.len() > MAX_CARD_BODY_BYTES
+        {
+            return Err(format!(
+                "card response 'text' exceeds max {MAX_CARD_BODY_BYTES} bytes"
+            ));
+        }
+        if let Some(val) = &self.data_json {
+            let encoded = canonical_json_bytes(val);
+            if encoded.len() > MAX_CARD_DATA_JSON_BYTES {
+                return Err(format!(
+                    "card response 'data_json' exceeds max {MAX_CARD_DATA_JSON_BYTES} bytes"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn write_canonical_into(&self, buf: &mut Vec<u8>) {
+        write_len_prefixed_str(buf, &self.card_id);
+        write_str_vec(buf, &self.selected_choices);
+        write_opt_str(buf, self.action.as_deref());
+        write_opt_str(buf, self.text.as_deref());
+        write_opt_json(buf, self.data_json.as_ref());
+        match self.next_state {
+            Some(s) => {
+                buf.push(1);
+                buf.push(s.tag_byte());
+            }
+            None => buf.push(0),
+        }
+    }
+}
+
+/// Projected append-only response attached to a [`Card`] (`[D78]`, ADR 0020).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardResponse {
+    pub response_id: String,
+    pub card_id: String,
+    pub from: String,
+    #[serde(default)]
+    pub selected_choices: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_json: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_state: Option<CardLifecycleState>,
+    pub created_at_ms: u64,
+}
+
+/// Deterministic causal projection of a first-class Board [`Card`] and all its responses (`[D78]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Card {
+    pub card_id: String,
+    pub swarm_id: SwarmId,
+    pub seq: u64,
+    pub from: String,
+    #[serde(default)]
+    pub to: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_card_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub kind: CardKind,
+    pub state: CardLifecycleState,
+    pub created_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<u64>,
+    #[serde(default)]
+    pub responses: Vec<CardResponse>,
+}
+
+/// Deterministic sorted-key JSON serialization (`PR-01`).
+fn canonical_json_bytes(val: &Value) -> Vec<u8> {
+    let mut out = Vec::new();
+    write_canonical_json_value(val, &mut out);
+    out
+}
+
+fn write_canonical_json_value(val: &Value, out: &mut Vec<u8>) {
+    match val {
+        Value::Object(map) => {
+            out.push(b'{');
+            let sorted: BTreeMap<&str, &Value> = map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            for (idx, (k, v)) in sorted.into_iter().enumerate() {
+                if idx > 0 {
+                    out.push(b',');
+                }
+                if let Ok(ks) = serde_json::to_string(k) {
+                    out.extend_from_slice(ks.as_bytes());
+                }
+                out.push(b':');
+                write_canonical_json_value(v, out);
+            }
+            out.push(b'}');
+        }
+        Value::Array(items) => {
+            out.push(b'[');
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push(b',');
+                }
+                write_canonical_json_value(item, out);
+            }
+            out.push(b']');
+        }
+        other => {
+            if let Ok(s) = serde_json::to_string(other) {
+                out.extend_from_slice(s.as_bytes());
+            }
+        }
+    }
+}
+
+fn write_len_prefixed_str(buf: &mut Vec<u8>, s: &str) {
+    buf.extend_from_slice(&(s.len() as u64).to_be_bytes());
+    buf.extend_from_slice(s.as_bytes());
+}
+
+fn write_opt_str(buf: &mut Vec<u8>, s: Option<&str>) {
+    match s {
+        Some(v) => {
+            buf.push(1);
+            write_len_prefixed_str(buf, v);
+        }
+        None => buf.push(0),
+    }
+}
+
+fn write_opt_u64(buf: &mut Vec<u8>, val: Option<u64>) {
+    match val {
+        Some(v) => {
+            buf.push(1);
+            buf.extend_from_slice(&v.to_be_bytes());
+        }
+        None => buf.push(0),
+    }
+}
+
+fn write_str_vec(buf: &mut Vec<u8>, items: &[String]) {
+    buf.extend_from_slice(&(items.len() as u64).to_be_bytes());
+    for item in items {
+        write_len_prefixed_str(buf, item);
+    }
+}
+
+fn write_opt_json(buf: &mut Vec<u8>, val: Option<&Value>) {
+    match val {
+        Some(v) => {
+            buf.push(1);
+            let bytes = canonical_json_bytes(v);
+            buf.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+            buf.extend_from_slice(&bytes);
+        }
+        None => buf.push(0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn card_question_and_custom_validate_fail_closed() {
+        let valid_q = CardKind::Question {
+            prompt: "Choose backend?".to_owned(),
+            choices: vec![
+                CardChoice {
+                    id: "git".to_owned(),
+                    label: "Git worktree".to_owned(),
+                    description: None,
+                },
+                CardChoice {
+                    id: "hr".to_owned(),
+                    label: "Hyperrepo".to_owned(),
+                    description: Some("Fast CoW".to_owned()),
+                },
+            ],
+            multi_select: false,
+            allow_freeform: true,
+        };
+        assert!(valid_q.validate().is_ok());
+
+        let dup_choice = CardKind::Question {
+            prompt: "Dup".to_owned(),
+            choices: vec![
+                CardChoice {
+                    id: "a".to_owned(),
+                    label: "A".to_owned(),
+                    description: None,
+                },
+                CardChoice {
+                    id: "a".to_owned(),
+                    label: "A2".to_owned(),
+                    description: None,
+                },
+            ],
+            multi_select: false,
+            allow_freeform: false,
+        };
+        assert!(dup_choice.validate().is_err());
+
+        let oversized_custom = CardKind::Custom {
+            type_tag: "deploy.plan".to_owned(),
+            schema_version: 1,
+            body_md: "ok".to_owned(),
+            actions: vec!["run".to_owned()],
+            data_json: Some(json!({ "blob": "x".repeat(MAX_CARD_DATA_JSON_BYTES + 10) })),
+        };
+        assert!(oversized_custom.validate().is_err());
+
+        let bad_tag = CardKind::Custom {
+            type_tag: "-flag-injection".to_owned(),
+            schema_version: 1,
+            body_md: "ok".to_owned(),
+            actions: vec![],
+            data_json: None,
+        };
+        assert!(bad_tag.validate().is_err());
+    }
+
+    #[test]
+    fn custom_card_canonical_bytes_are_key_order_independent() {
+        let a = CardKind::Custom {
+            type_tag: "plan.v1".to_owned(),
+            schema_version: 1,
+            body_md: "body".to_owned(),
+            actions: vec!["ok".to_owned()],
+            data_json: Some(json!({"b": 2, "a": {"y": 1, "x": 0}})),
+        };
+        let b = CardKind::Custom {
+            type_tag: "plan.v1".to_owned(),
+            schema_version: 1,
+            body_md: "body".to_owned(),
+            actions: vec!["ok".to_owned()],
+            data_json: Some(json!({"a": {"x": 0, "y": 1}, "b": 2})),
+        };
+        let mut ba = Vec::new();
+        let mut bb = Vec::new();
+        a.write_canonical_into(&mut ba);
+        b.write_canonical_into(&mut bb);
+        assert_eq!(ba, bb);
+    }
+}

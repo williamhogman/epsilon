@@ -401,6 +401,8 @@ pub enum Commands {
     UserAgent(UserAgentArgs),
     /// Post to or tail a swarm's durable message board.
     Board(BoardArgs),
+    /// Submit, respond to, list, show, or await first-class causal Board Cards (`[D10]`, `[D78]`, ADR 0020).
+    Card(crate::card::CardArgs),
     /// Inspect or control daemon-supervised background bash tasks.
     Task(TaskArgs),
     /// Manage reactive one-shot and cron schedules.

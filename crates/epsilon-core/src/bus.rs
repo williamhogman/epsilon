@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use async_trait::async_trait;
 use epsilon_proto::{
-    CausalClock, FileTransferChunk, FileTransferHeader, JoinCertClaims, PeerId, PeerRole,
-    ProjectSlug, RendezvousEnvelope, SignedJoinCert, SwarmId, SyncEnvelope, SyncOpKind,
+    BoardPayload, CausalClock, FileTransferChunk, FileTransferHeader, JoinCertClaims, PeerId,
+    PeerRole, ProjectSlug, RendezvousEnvelope, SignedJoinCert, SwarmId, SyncEnvelope, SyncOpKind,
     TransportLayer,
 };
 
@@ -1280,14 +1280,23 @@ fn validate_sync_op_kind(kind: &SyncOpKind) -> CoreResult<()> {
                     "board post 'from' must not be empty".to_owned(),
                 ));
             }
-            if let Some(p) = payload
-                && p.kind() != *entry_kind
-            {
-                return Err(CoreError::InvalidEntry(format!(
-                    "board post v2 payload kind '{}' does not match entry kind '{}'",
-                    p.kind(),
-                    entry_kind
-                )));
+            if let Some(p) = payload {
+                if p.kind() != *entry_kind {
+                    return Err(CoreError::InvalidEntry(format!(
+                        "board post v2 payload kind '{}' does not match entry kind '{}'",
+                        p.kind(),
+                        entry_kind
+                    )));
+                }
+                match p {
+                    BoardPayload::Card(card) => {
+                        card.validate().map_err(CoreError::InvalidEntry)?;
+                    }
+                    BoardPayload::CardResponse(resp) => {
+                        resp.validate().map_err(CoreError::InvalidEntry)?;
+                    }
+                    _ => {}
+                }
             }
             Ok(())
         }

@@ -110,6 +110,7 @@ pub enum InboxItemKind {
     Approval,
     DecisionRequest,
     Alert,
+    Card,
 }
 
 /// Unified read-projection item returned by `inbox.list` combining Governance Approvals, open
