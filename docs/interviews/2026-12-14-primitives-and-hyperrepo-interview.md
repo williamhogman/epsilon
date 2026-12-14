@@ -1,0 +1,54 @@
+# Primitives, architecture, Board v2, and hyperrepo design interview, 2026-12-14
+
+Primary verbatim record of the owner-led design interview (`[D3]`) covering
+unification of the `Agent` primitive, strict 5-layer orthogonal architecture
+and logical namespace consolidation, structured and threaded Board v2
+coordination, and open-source `hyperrepo` integration as a Layer-2
+`WorkspaceBackend` (`[D59]` generic open-source framing).
+
+Rules for this file:
+
+- Append-only. Never rewrite or delete an answer.
+- Record every selected option by its label and description as shown to the
+  owner, and quote free-text answers verbatim, typos included.
+- Any `Reading:` note is the interviewer's, not the owner's.
+
+Owner: Project owner. Source: Primitives and hyperrepo design interview (2026-12-14).
+
+## Decisions
+
+### D73. Unified Agent primitive
+
+Owner answer (verbatim):
+
+> 1. Unifuing agent yes I like it
+
+Reading (interviewer note, non-owner text): Unify `Session`, `SwarmMember`, and `UserAgent` under one orthogonal `Agent` primitive (`(SessionTree, Model, Workspace, Node, parent?, epoch?)`) while preserving backwards-compatible JSONL/roster deserialization (`PR-02`) and CLI aliases.
+
+### D74. Strict 5-layer orthogonal architecture and logical namespace consolidation
+
+Owner answer (verbatim):
+
+> 2. I agree with your assessment about the orthangonla thing also dispatch and agent for that with the same two layer structure
+>
+> 2. Yes everything should have a logical layer
+
+Reading (interviewer note, non-owner text): Enforce strict downward-only 5-layer architecture (Layer 1: Mesh & Transport; Layer 2: Execution; Layer 3: Coordination; Layer 4: Governance; Layer 5: Stateless Views), consolidate overlapping `bus.*` into `mesh.*`, and internalize provider-specific `gemini.*` leaks behind model/session abstractions with backwards-compatible RPC shims during migration.
+
+### D75. Richer first-class structured and threaded Board primitive (Board v2)
+
+Owner answer (verbatim):
+
+> also board is a bit too simple irhgt now I think
+
+Reading (interviewer note, non-owner text): Evolve the Board into a structured, threaded, causally-synced (`OfflineSwarmSync`, `PR-06`) coordination primitive with typed entry kinds (`Message`, `DecisionRequest`, `Handoff`, `TaskCard`, `ReviewVerdict`, `SystemAlert`), threading (`thread_id` / `reply_to`), append-only causal resolution ops (`Resolve`), and backwards-compatible `board.jsonl` deserialization (`PR-02`).
+
+### D76. Open-source hyperrepo integration as Layer-2 WorkspaceBackend
+
+Owner answer (verbatim):
+
+> also now that hyperrepo is opensource we can work on it and also make sure that it is good useful (we can install it via flake and then see how we best integrate it
+>
+> 3. I mean send out a agent to improve our hyperrepo setup taking this into account
+
+Reading (interviewer note, non-owner text): Align `crates/epsilon-workspace/src/hyperrepo.rs` against the open-source `hyperrepo` `hr-cli` `--json` contract (`create`, `fork`, `status`, `salvage`, `hello`/`doctor`), preserving `PR-09` dirty-worktree guards and enabling Nix flake installation + live integration testing.
