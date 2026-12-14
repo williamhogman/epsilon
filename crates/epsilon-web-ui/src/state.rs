@@ -4,16 +4,17 @@
 //! This state machine folds typed [`ServerFrame`]s and [`UiEvent`]s deterministically
 //! and emits [`RpcRequest`] frames via [`WebTransport`].
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use epsilon_proto::{
     ApprovalRecord, ApprovalStatus, AssistantPart, BashArgs, BoardMessage, CoreTool,
     CrossNodeBudgetSummary, DaemonEvent, EntryId, EntryKind, EventEnvelope, EventScope,
-    GatewayNodeSnapshot, MemberState, MeshGatewaySnapshot, ModelConfig, PeerId, PeerRecord,
-    ProjectRecord, ProjectSlug, PromptMode, RpcId, RpcOutcome, RpcRequest, RpcResponse,
-    ServerFrame, SessionEntry, SessionId, SessionMeta, SessionState, StreamChannel, SwarmId,
-    SwarmMember, SwarmRoster, SystemNoticeKind, TaskId, TaskInfo, TaskState, ThinkingLevel,
-    TokenUsage, ToolCall, ToolResult, UserAgentRecord, ViewImageArgs, WorkspaceMode,
+    GatewayNodeSnapshot, InboundPolicyConfig, MemberState, MeshGatewaySnapshot, ModelConfig,
+    NodeTrustTier, PeerId, PeerRecord, ProjectRecord, ProjectSlug, PromptMode, RpcId, RpcOutcome,
+    RpcRequest, RpcResponse, ServerFrame, SessionEntry, SessionId, SessionMeta, SessionState,
+    SignedNodeCert, StreamChannel, SwarmId, SwarmMember, SwarmRoster, SystemNoticeKind, TaskId,
+    TaskInfo, TaskState, ThinkingLevel, TokenUsage, ToolCall, ToolResult, UserAgentRecord,
+    ViewImageArgs, WorkspaceMode,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -309,6 +310,97 @@ pub struct RemoteSessionContext {
     pub session_id: SessionId,
 }
 
+/// Maximum number of recent RPC/connection diagnostic entries retained in memory.
+pub const MAX_DIAGNOSTIC_ERRORS: usize = 50;
+
+/// On-demand daemon runtime snapshot returned by `daemon.info` (`[D72]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonInfoSnapshot {
+    #[serde(default)]
+    pub pid: u32,
+    #[serde(default)]
+    pub home_dir: String,
+    #[serde(default)]
+    pub socket_path: String,
+    #[serde(default)]
+    pub sessions_count: usize,
+    #[serde(default)]
+    pub swarms_count: usize,
+    #[serde(default)]
+    pub tasks_count: usize,
+    #[serde(default)]
+    pub schedules_count: usize,
+    #[serde(default)]
+    pub latest_seq: u64,
+    #[serde(default)]
+    pub default_model: String,
+    #[serde(default)]
+    pub model_configured: bool,
+    #[serde(default)]
+    pub model_auth_error: Option<String>,
+    #[serde(default)]
+    pub draining: bool,
+    #[serde(default)]
+    pub active_turns: usize,
+    #[serde(default)]
+    pub running_tasks: usize,
+    #[serde(default)]
+    pub iroh_relay_mode: String,
+}
+
+/// On-demand local mesh connectivity snapshot returned by `mesh.status` (`[D72]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeshStatusSnapshot {
+    pub peer_id: PeerId,
+    #[serde(default)]
+    pub initialized: bool,
+    #[serde(default)]
+    pub has_root_ca: bool,
+    #[serde(default)]
+    pub mesh_ca_public_key_hex: Option<String>,
+    #[serde(default)]
+    pub node_cert: Option<SignedNodeCert>,
+    #[serde(default)]
+    pub iroh_listening: bool,
+    #[serde(default)]
+    pub iroh_relay_mode: String,
+    #[serde(default)]
+    pub relay_url: Option<String>,
+    #[serde(default)]
+    pub bound_addrs: Vec<String>,
+    #[serde(default)]
+    pub peer_count: usize,
+    #[serde(default)]
+    pub revoked_count: usize,
+}
+
+/// On-demand receiver-side inbound dispatch policy snapshot returned by `policy.get` (`[D68]`, `[D72]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboundPolicySnapshot {
+    #[serde(default)]
+    pub policy: InboundPolicyConfig,
+    pub local_tier: NodeTrustTier,
+    #[serde(default)]
+    pub path: String,
+}
+
+/// On-demand cross-node token spend summary returned by `mesh.budget.summary` (`[D71]`, `[D72]`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct BudgetSummarySnapshot {
+    #[serde(default)]
+    pub budgets: Vec<CrossNodeBudgetSummary>,
+}
+
+/// Bounded chronological RPC or connection diagnostic event entry (`[D72]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiagnosticErrorEntry {
+    pub seq: u64,
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<i32>,
+    pub message: String,
+}
+
 /// Non-secret metadata for an active zero-knowledge mobile/browser rendezvous pairing (`[D49]`, `[D52]`).
 ///
 /// Strictly omits `SwarmKey` bytes so no secret material can ever leak into rendered DOM or logs.
@@ -380,6 +472,50 @@ enum PendingRequest {
     SetModel,
     SetTools,
     BoardPost,
+    DaemonInfo,
+    MeshStatus,
+    PolicyGet,
+    MeshBudgetSummary,
+}
+
+impl PendingRequest {
+    fn diagnostic_label(&self) -> &'static str {
+        match self {
+            Self::SessionList => "session.list",
+            Self::SessionCreate => "session.create",
+            Self::SessionOpen(_) => "session.open",
+            Self::SessionTree(_) => "session.tree",
+            Self::SwitchBranch { .. } => "session.switch_branch",
+            Self::SwarmList => "swarm.list",
+            Self::SwarmCreate => "swarm.create",
+            Self::SwarmStatus(_) => "swarm.status",
+            Self::BoardTail(_) => "board.tail",
+            Self::ProjectList => "project.list",
+            Self::UserAgentStatus => "user_agent.status",
+            Self::UserAgentInit => "user_agent.init",
+            Self::ModelsList => "models.list",
+            Self::TaskList => "task.list",
+            Self::TaskKill(_) => "task.kill",
+            Self::Subscribe(_) => "events.subscribe",
+            Self::GatewaySnapshot => "mesh.gateway.snapshot",
+            Self::MeshList => "mesh.list",
+            Self::ProxyRemoteRpc { .. } => "mesh.gateway.proxy",
+            Self::InboxList => "inbox.list",
+            Self::InboxApprove => "inbox.approve",
+            Self::InboxDeny => "inbox.deny",
+            Self::PromoteSession { .. } => "session.promote",
+            Self::Prompt => "session.prompt",
+            Self::Cancel => "session.cancel",
+            Self::Compact => "session.compact",
+            Self::SetModel => "session.set_model",
+            Self::SetTools => "session.set_tools",
+            Self::BoardPost => "board.post",
+            Self::DaemonInfo => "daemon.info",
+            Self::MeshStatus => "mesh.status",
+            Self::PolicyGet => "policy.get",
+            Self::MeshBudgetSummary => "mesh.budget.summary",
+        }
+    }
 }
 
 /// Pure, deterministic WebUI application state (`PR-01`, `PR-05`, `[D45]`, `[D55]`, `[D65]`).
@@ -432,6 +568,15 @@ pub struct WebUiState {
     pub remote_session_view: Option<RemoteSessionContext>,
     pub promote_target_session: Option<SessionId>,
     pub rendezvous_pairing: Option<RendezvousPairingView>,
+    pub diagnostics_open: bool,
+    pub diagnostics_loading: bool,
+    pub diagnostics_refresh_count: u64,
+    pub daemon_info: Option<DaemonInfoSnapshot>,
+    pub mesh_status: Option<MeshStatusSnapshot>,
+    pub inbound_policy: Option<InboundPolicySnapshot>,
+    pub budget_summary: Option<BudgetSummarySnapshot>,
+    pub recent_rpc_errors: VecDeque<DiagnosticErrorEntry>,
+    next_diag_error_seq: u64,
     last_seq_by_scope: BTreeMap<EventScope, u64>,
     next_rpc_id: u64,
     pending_requests: BTreeMap<RpcId, PendingRequest>,
@@ -497,6 +642,15 @@ impl WebUiState {
             remote_session_view: None,
             promote_target_session: None,
             rendezvous_pairing: None,
+            diagnostics_open: false,
+            diagnostics_loading: false,
+            diagnostics_refresh_count: 0,
+            daemon_info: None,
+            mesh_status: None,
+            inbound_policy: None,
+            budget_summary: None,
+            recent_rpc_errors: VecDeque::new(),
+            next_diag_error_seq: 1,
             last_seq_by_scope: BTreeMap::new(),
             next_rpc_id: 1,
             pending_requests: BTreeMap::new(),
@@ -1345,6 +1499,38 @@ impl WebUiState {
                     transport,
                 );
             }
+            UiEvent::ToggleDiagnostics => {
+                if self.diagnostics_open {
+                    self.diagnostics_open = false;
+                } else {
+                    self.diagnostics_open = true;
+                    self.diagnostics_loading = true;
+                    let _ = self.dispatch_action(WebAction::FetchDiagnostics, transport);
+                }
+            }
+            UiEvent::OpenDiagnostics => {
+                self.diagnostics_open = true;
+                self.diagnostics_loading = true;
+                self.active_modal = ActiveModal::None;
+                let _ = self.dispatch_action(WebAction::FetchDiagnostics, transport);
+            }
+            UiEvent::CloseDiagnostics => {
+                self.diagnostics_open = false;
+            }
+            UiEvent::RefreshDiagnostics => {
+                self.diagnostics_loading = true;
+                let _ = self.dispatch_action(
+                    WebAction::RefreshGateway {
+                        refresh_remote: true,
+                    },
+                    transport,
+                );
+                let _ = self.dispatch_action(WebAction::ListMeshPeers, transport);
+                let _ = self.dispatch_action(WebAction::FetchDiagnostics, transport);
+            }
+            UiEvent::CopyDiagnosticSnapshot => {
+                self.status_banner = Some("Diagnostic snapshot copied to clipboard.".to_owned());
+            }
             UiEvent::DisconnectRendezvous => {
                 self.rendezvous_pairing = None;
                 self.active_modal = ActiveModal::None;
@@ -1357,6 +1543,23 @@ impl WebUiState {
                         | ConnectionStatus::Disconnected { .. }
                         | ConnectionStatus::Connecting
                 );
+                match &status {
+                    ConnectionStatus::Reconnecting { attempt } => {
+                        self.record_diagnostic_error(
+                            "transport",
+                            None,
+                            format!("Connection lost; reconnecting (attempt {attempt})"),
+                        );
+                    }
+                    ConnectionStatus::Disconnected { reason } => {
+                        self.record_diagnostic_error(
+                            "transport",
+                            None,
+                            format!("Disconnected: {reason}"),
+                        );
+                    }
+                    ConnectionStatus::Connected | ConnectionStatus::Connecting => {}
+                }
                 self.connection = status.clone();
                 if matches!(
                     status,
@@ -1742,6 +1945,23 @@ impl WebUiState {
                     },
                 );
                 transport.enqueue_request(req)?;
+            }
+            WebAction::FetchDiagnostics => {
+                let daemon_req =
+                    self.alloc_request("daemon.info", json!({}), PendingRequest::DaemonInfo);
+                transport.enqueue_request(daemon_req)?;
+                let mesh_req =
+                    self.alloc_request("mesh.status", json!({}), PendingRequest::MeshStatus);
+                transport.enqueue_request(mesh_req)?;
+                let policy_req =
+                    self.alloc_request("policy.get", json!({}), PendingRequest::PolicyGet);
+                transport.enqueue_request(policy_req)?;
+                let budget_req = self.alloc_request(
+                    "mesh.budget.summary",
+                    json!({}),
+                    PendingRequest::MeshBudgetSummary,
+                );
+                transport.enqueue_request(budget_req)?;
             }
         }
         Ok(())
@@ -2249,6 +2469,9 @@ impl WebUiState {
             PaletteAction::OpenPromoteModal => {
                 self.handle_ui_event(UiEvent::OpenPromoteModal { session_id: None }, transport);
             }
+            PaletteAction::OpenDiagnostics => {
+                self.handle_ui_event(UiEvent::OpenDiagnostics, transport);
+            }
             PaletteAction::OpenInspector(tab) => {
                 self.handle_ui_event(UiEvent::SwitchInspectorTab { tab }, transport);
             }
@@ -2370,6 +2593,9 @@ impl WebUiState {
                     transport,
                 );
             }
+            "/diagnostics" => {
+                self.handle_ui_event(UiEvent::OpenDiagnostics, transport);
+            }
             "/promote" => {
                 if rest.is_empty() {
                     self.handle_ui_event(
@@ -2467,8 +2693,24 @@ impl WebUiState {
         let pending = self.pending_requests.remove(&resp.id);
         match resp.outcome {
             RpcOutcome::Err(err) => {
-                // `models.list` may fail offline or when no API key is configured; fall back
-                // silently to default models instead of showing an error banner on boot.
+                let source = pending
+                    .as_ref()
+                    .map(PendingRequest::diagnostic_label)
+                    .unwrap_or("rpc");
+                self.record_diagnostic_error(source, Some(err.code), err.message.clone());
+                if matches!(
+                    pending,
+                    Some(
+                        PendingRequest::DaemonInfo
+                            | PendingRequest::MeshStatus
+                            | PendingRequest::PolicyGet
+                            | PendingRequest::MeshBudgetSummary
+                    )
+                ) {
+                    self.update_diagnostics_loading_flag();
+                }
+                // Background/optional RPCs fail quietly into the diagnostics log instead of
+                // spamming the primary workspace banner.
                 if !matches!(
                     pending,
                     Some(
@@ -2476,6 +2718,10 @@ impl WebUiState {
                             | PendingRequest::GatewaySnapshot
                             | PendingRequest::MeshList
                             | PendingRequest::InboxList
+                            | PendingRequest::DaemonInfo
+                            | PendingRequest::MeshStatus
+                            | PendingRequest::PolicyGet
+                            | PendingRequest::MeshBudgetSummary
                     )
                 ) {
                     self.status_banner = Some(format!("RPC error ({}): {}", err.code, err.message));
@@ -2489,6 +2735,10 @@ impl WebUiState {
                             | PendingRequest::GatewaySnapshot
                             | PendingRequest::MeshList
                             | PendingRequest::InboxList
+                            | PendingRequest::DaemonInfo
+                            | PendingRequest::MeshStatus
+                            | PendingRequest::PolicyGet
+                            | PendingRequest::MeshBudgetSummary
                     )
                 ) {
                     self.status_banner = None;
@@ -2591,6 +2841,40 @@ impl WebUiState {
                         {
                             self.model_config = m;
                         }
+                    }
+                    Some(PendingRequest::DaemonInfo) => {
+                        if let Ok(info) = serde_json::from_value::<DaemonInfoSnapshot>(val) {
+                            self.daemon_info = Some(info);
+                            self.diagnostics_refresh_count =
+                                self.diagnostics_refresh_count.saturating_add(1);
+                        }
+                        self.update_diagnostics_loading_flag();
+                    }
+                    Some(PendingRequest::MeshStatus) => {
+                        if let Ok(status) = serde_json::from_value::<MeshStatusSnapshot>(val) {
+                            self.local_peer_id = Some(status.peer_id.clone());
+                            self.mesh_status = Some(status);
+                            self.diagnostics_refresh_count =
+                                self.diagnostics_refresh_count.saturating_add(1);
+                        }
+                        self.update_diagnostics_loading_flag();
+                    }
+                    Some(PendingRequest::PolicyGet) => {
+                        if let Ok(policy) = serde_json::from_value::<InboundPolicySnapshot>(val) {
+                            self.inbound_policy = Some(policy);
+                            self.diagnostics_refresh_count =
+                                self.diagnostics_refresh_count.saturating_add(1);
+                        }
+                        self.update_diagnostics_loading_flag();
+                    }
+                    Some(PendingRequest::MeshBudgetSummary) => {
+                        if let Ok(summary) = serde_json::from_value::<BudgetSummarySnapshot>(val) {
+                            self.cross_node_budgets = summary.budgets.clone();
+                            self.budget_summary = Some(summary);
+                            self.diagnostics_refresh_count =
+                                self.diagnostics_refresh_count.saturating_add(1);
+                        }
+                        self.update_diagnostics_loading_flag();
                     }
                     Some(
                         PendingRequest::Prompt
@@ -3817,6 +4101,125 @@ impl WebUiState {
                 );
             }
         }
+    }
+
+    /// Record a bounded RPC or connection error into `recent_rpc_errors` (`[D72]`).
+    pub fn record_diagnostic_error(
+        &mut self,
+        source: impl Into<String>,
+        code: Option<i32>,
+        message: impl Into<String>,
+    ) {
+        let seq = self.next_diag_error_seq;
+        self.next_diag_error_seq = self.next_diag_error_seq.saturating_add(1);
+        while self.recent_rpc_errors.len() >= MAX_DIAGNOSTIC_ERRORS {
+            self.recent_rpc_errors.pop_front();
+        }
+        self.recent_rpc_errors.push_back(DiagnosticErrorEntry {
+            seq,
+            source: source.into(),
+            code,
+            message: message.into(),
+        });
+    }
+
+    fn update_diagnostics_loading_flag(&mut self) {
+        let still_pending = self.pending_requests.values().any(|req| {
+            matches!(
+                req,
+                PendingRequest::DaemonInfo
+                    | PendingRequest::MeshStatus
+                    | PendingRequest::PolicyGet
+                    | PendingRequest::MeshBudgetSummary
+            )
+        });
+        self.diagnostics_loading = still_pending;
+    }
+
+    /// Build a strictly redacted, deterministic JSON diagnostic snapshot for clipboard export.
+    ///
+    /// Never includes pairing URIs, capability tokens, private keys, or `SwarmKey` bytes.
+    pub fn format_diagnostic_snapshot(&self) -> String {
+        let nodes: Vec<Value> = self
+            .mesh_nodes
+            .iter()
+            .map(|n| {
+                json!({
+                    "label": n.label,
+                    "peer_id": n.peer_id.as_str(),
+                    "trust_tier": n.trust_tier,
+                    "is_local": n.is_local,
+                    "online": n.online,
+                    "projects": n.projects.len(),
+                    "swarms": n.swarms.len(),
+                    "last_refreshed_ms": n.last_refreshed_ms,
+                })
+            })
+            .collect();
+        let peers: Vec<Value> = self
+            .mesh_peers
+            .iter()
+            .map(|p| {
+                json!({
+                    "label": p.label,
+                    "peer_id": p.peer_id.as_str(),
+                    "trust_tier": p.trust_tier,
+                    "can_enroll_ephemeral": p.can_enroll_ephemeral,
+                    "revoked": p.revoked,
+                    "relay_url": p.relay_url,
+                    "direct_addrs": p.direct_addrs,
+                })
+            })
+            .collect();
+        let budgets = self
+            .budget_summary
+            .as_ref()
+            .map(|b| &b.budgets)
+            .unwrap_or(&self.cross_node_budgets);
+        let errors: Vec<&DiagnosticErrorEntry> = self.recent_rpc_errors.iter().collect();
+        let snapshot = json!({
+            "connection": self.connection,
+            "local_peer_id": self.local_peer_id,
+            "daemon": self.daemon_info.as_ref().map(|d| json!({
+                "pid": d.pid,
+                "default_model": d.default_model,
+                "model_configured": d.model_configured,
+                "model_auth_error": d.model_auth_error,
+                "iroh_relay_mode": d.iroh_relay_mode,
+                "active_turns": d.active_turns,
+                "running_tasks": d.running_tasks,
+                "draining": d.draining,
+                "sessions_count": d.sessions_count,
+                "swarms_count": d.swarms_count,
+                "tasks_count": d.tasks_count,
+            })),
+            "mesh_status": self.mesh_status.as_ref().map(|m| json!({
+                "peer_id": m.peer_id.as_str(),
+                "initialized": m.initialized,
+                "has_root_ca": m.has_root_ca,
+                "iroh_listening": m.iroh_listening,
+                "iroh_relay_mode": m.iroh_relay_mode,
+                "relay_url": m.relay_url,
+                "bound_addrs": m.bound_addrs,
+                "peer_count": m.peer_count,
+                "revoked_count": m.revoked_count,
+            })),
+            "inbound_policy": self.inbound_policy.as_ref().map(|p| json!({
+                "local_tier": p.local_tier,
+                "default_unknown": p.policy.default_unknown,
+                "default_dev_server": p.policy.default_dev_server,
+                "default_ephemeral_vm": p.policy.default_ephemeral_vm,
+                "max_dispatch_ttl_ms": p.policy.max_dispatch_ttl_ms,
+                "max_concurrent_remote_workers": p.policy.max_concurrent_remote_workers,
+                "per_project_overrides": p.policy.per_project.len(),
+                "per_peer_overrides": p.policy.per_peer.len(),
+            })),
+            "nodes": nodes,
+            "peers": peers,
+            "budgets": budgets,
+            "recent_rpc_errors": errors,
+        });
+        serde_json::to_string_pretty(&snapshot).unwrap_or_else(|_| "{}".to_owned())
     }
 }
 

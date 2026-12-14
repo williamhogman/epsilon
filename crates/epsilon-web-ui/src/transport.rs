@@ -340,6 +340,8 @@ pub enum WebAction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project: Option<ProjectSlug>,
     },
+    /// Fetch on-demand diagnostics (`daemon.info`, `mesh.status`, `policy.get`, `mesh.budget.summary`).
+    FetchDiagnostics,
 }
 
 /// DOM / host event deserialized by the WASM module via `handle_ui_event`.
@@ -502,6 +504,11 @@ pub enum UiEvent {
         #[serde(default)]
         project: Option<ProjectSlug>,
     },
+    ToggleDiagnostics,
+    OpenDiagnostics,
+    CloseDiagnostics,
+    RefreshDiagnostics,
+    CopyDiagnosticSnapshot,
     DisconnectRendezvous,
     ConnectionChanged {
         status: ConnectionStatus,

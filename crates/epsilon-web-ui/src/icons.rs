@@ -49,3 +49,7 @@ pub const NODE: &str = r#"<svg class="eps-ico eps-ico-xs" viewBox="0 0 16 16" fi
 pub const PROMOTE: &str = r#"<svg class="eps-ico eps-ico-xs" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="8" y1="12.5" x2="8" y2="3.5"/><polyline points="4.5 7 8 3.5 11.5 7"/></svg>"#;
 
 pub const BRAND_MARK: &str = r#"<svg class="eps-brand-svg" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.2" y="2.2" width="15.6" height="15.6" rx="4.2"/><path d="M12.8 6.8H8.6a2.3 2.3 0 0 0 0 4.6h3.2M8.6 11.4a2.3 2.3 0 0 0 0 4.6h4.2"/></svg>"#;
+
+pub const COPY: &str = r#"<svg class="eps-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M10.5 5.5V4A1.5 1.5 0 0 0 9 2.5H4A1.5 1.5 0 0 0 2.5 4v5A1.5 1.5 0 0 0 4 10.5h1.5"/></svg>"#;
+
+pub const DIAGNOSTICS: &str = r#"<svg class="eps-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="1.8 8.5 4.8 8.5 6.4 4.2 9.4 11.8 11.2 8.5 14.2 8.5"/></svg>"#;

@@ -40,6 +40,12 @@
     }
   }
 
+  // Apply persisted theme immediately before WASM boot to prevent flash.
+  const initialTheme = storageGet(STORAGE_KEYS.theme);
+  if (initialTheme === "light" || initialTheme === "dark") {
+    document.documentElement.dataset.theme = initialTheme;
+  }
+
   function callWithString(fn, str) {
     const bytes = enc.encode(str);
     const ptr = wasm.wasm_alloc(bytes.length) >>> 0;
@@ -259,7 +265,9 @@
   function syncPersistedPrefsFromDom() {
     const shell = root.querySelector(".eps-shell");
     if (!shell) return;
-    storageSet(STORAGE_KEYS.theme, shell.classList.contains("theme-light") ? "light" : "dark");
+    const theme = shell.classList.contains("theme-light") ? "light" : "dark";
+    document.documentElement.dataset.theme = theme;
+    storageSet(STORAGE_KEYS.theme, theme);
     storageSet(STORAGE_KEYS.sidebar, shell.classList.contains("has-sidebar") ? "1" : "0");
     storageSet(STORAGE_KEYS.inspector, shell.classList.contains("has-inspector") ? "1" : "0");
   }
@@ -294,6 +302,9 @@
       const out = card?.querySelector(".eps-bash-out");
       const cmd = card?.querySelector(".eps-bash-cmd");
       text = out ? out.textContent || "" : cmd ? (cmd.textContent || "").replace(/^\$\s*/, "") : "";
+    } else if (target === "diagnostics") {
+      const src = root.querySelector(".eps-diag-snapshot-source");
+      if (src) text = src.textContent || "";
     }
     if (!text) return;
 
@@ -351,7 +362,13 @@
     const stopEl = ev.target.closest("[data-stop-propagation]");
     const btn = ev.target.closest("[data-action]");
     if (!btn) return;
-    if (stopEl && btn.classList.contains("eps-modal-backdrop")) return;
+    if (
+      stopEl &&
+      (btn.classList.contains("eps-modal-backdrop") ||
+        btn.classList.contains("eps-diag-backdrop"))
+    ) {
+      return;
+    }
 
     const action = btn.dataset.action;
     if (action === "copy-text") {
@@ -388,6 +405,10 @@
     else if (action === "compact-session") dispatchUiEvent({ type: "compact_session", focus: null }, true);
     else if (action === "open-modal") dispatchUiEvent({ type: "open_modal", modal: btn.dataset.modal }, true);
     else if (action === "close-modal") dispatchUiEvent({ type: "close_modal" }, true);
+    else if (action === "toggle-diagnostics") dispatchUiEvent({ type: "toggle_diagnostics" }, true);
+    else if (action === "open-diagnostics") dispatchUiEvent({ type: "open_diagnostics" }, true);
+    else if (action === "close-diagnostics") dispatchUiEvent({ type: "close_diagnostics" }, true);
+    else if (action === "refresh-diagnostics") dispatchUiEvent({ type: "refresh_diagnostics" }, true);
     else if (action === "disconnect-rendezvous") dispatchUiEvent({ type: "disconnect_rendezvous" }, true);
     else if (action === "palette-select") dispatchUiEvent({ type: "palette_select", index: Number(btn.dataset.index) });
     else if (action === "slash-select") dispatchUiEvent({ type: "slash_select", index: Number(btn.dataset.index) });
@@ -572,6 +593,12 @@
     if (ev.key === "Escape" && root.querySelector(".eps-modal")) {
       ev.preventDefault();
       dispatchUiEvent({ type: "close_modal" }, true);
+      return;
+    }
+
+    if (ev.key === "Escape" && root.querySelector(".eps-diagnostics-drawer")) {
+      ev.preventDefault();
+      dispatchUiEvent({ type: "close_diagnostics" }, true);
       return;
     }
 

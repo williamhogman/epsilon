@@ -94,6 +94,12 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         description: "Open the Attention Inbox for pending approvals",
         takes_arg: false,
     },
+    SlashCommandSpec {
+        name: "/diagnostics",
+        usage: "/diagnostics",
+        description: "Open on-demand mesh, daemon, policy, and spend diagnostics",
+        takes_arg: false,
+    },
 ];
 
 /// Return matching slash commands when `composer_text` begins with `/` and has no newline.
@@ -155,6 +161,7 @@ pub enum PaletteAction {
     CompactSession,
     RefreshMeshNodes,
     OpenPromoteModal,
+    OpenDiagnostics,
     OpenInspector(InspectorTab),
     OpenModal(ActiveModal),
 }
@@ -265,6 +272,15 @@ pub fn build_palette_items(state: &WebUiState, query: &str) -> Vec<PaletteItem> 
         subtitle: "Losslessly promote a solo session into a coordinated swarm".to_owned(),
         badge: Some("/promote".to_owned()),
         action: PaletteAction::OpenPromoteModal,
+    });
+    all.push(PaletteItem {
+        category: "Action",
+        title: "Diagnostics".to_owned(),
+        subtitle:
+            "Inspect live mesh connectivity, daemon runtime, inbound policy, spend, and RPC errors"
+                .to_owned(),
+        badge: Some("/diagnostics".to_owned()),
+        action: PaletteAction::OpenDiagnostics,
     });
 
     // 3. Projects

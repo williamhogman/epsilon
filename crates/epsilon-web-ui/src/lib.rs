@@ -3213,7 +3213,7 @@ mod tests {
         assert_eq!(paired_boot[6].params, json!({ "refresh_remote": false }));
         assert_eq!(paired_boot[8].method, "mesh.list");
 
-        let active_peer = make_peer(&"dd".repeat(32), "lovable-dev", false);
+        let active_peer = make_peer(&"dd".repeat(32), "studio-dev", false);
         paired_state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
             paired_boot[8].id.clone(),
             json!({ "peers": [active_peer.clone()] }),
