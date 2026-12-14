@@ -52,3 +52,11 @@ Owner answer (verbatim):
 > 3. I mean send out a agent to improve our hyperrepo setup taking this into account
 
 Reading (interviewer note, non-owner text): Align `crates/epsilon-workspace/src/hyperrepo.rs` against the open-source `hyperrepo` `hr-cli` `--json` contract (`create`, `fork`, `status`, `salvage`, `hello`/`doctor`), preserving `PR-09` dirty-worktree guards and enabling Nix flake installation + live integration testing.
+
+### D77. Hide raw agent execution trajectory by default in primary conversation view
+
+Owner answer (verbatim):
+
+> also tell UI director that like right now we are basically showing the trajectory and maybe that is a bit much and we should not show that
+
+Reading (interviewer note, non-owner text): Keep the default primary WebUI conversation view calm and high-signal (user messages, clean assistant outcomes/summaries/decisions, visual artifacts/diffs, and a single subtle collapsed activity pill such as `Working...` or `Completed in N steps`). Move raw bash tool calls, stdout/stderr, verbose thinking blocks, and internal system wake-up notices strictly behind an opt-in `Show trace` toggle or the on-demand Diagnostics/Inspect view.
