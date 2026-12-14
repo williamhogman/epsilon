@@ -1,8 +1,8 @@
 //! Slash-command autocomplete/execution and `Cmd/Ctrl+K` Command Palette (`[D65]`).
 
-use epsilon_proto::{SessionId, SwarmId, ThinkingLevel};
+use epsilon_proto::{SessionId, ThinkingLevel};
 
-use crate::state::WebUiState;
+use crate::state::{SwarmKey, WebUiState};
 use crate::transport::{ActiveModal, InspectorTab};
 
 /// Descriptor for one `/` composer slash command.
@@ -100,6 +100,12 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         description: "Open on-demand mesh, daemon, policy, and spend diagnostics",
         takes_arg: false,
     },
+    SlashCommandSpec {
+        name: "/trace",
+        usage: "/trace [on|off]",
+        description: "Show or hide raw execution trajectory (tool calls & thinking)",
+        takes_arg: false,
+    },
 ];
 
 /// Return matching slash commands when `composer_text` begins with `/` and has no newline.
@@ -155,9 +161,10 @@ pub fn parse_toggle_arg(raw: &str, current: bool) -> Option<bool> {
 pub enum PaletteAction {
     OpenUserAgent,
     OpenSession(SessionId),
-    OpenSwarm(SwarmId),
-    JumpToWorker { swarm_id: SwarmId, name: String },
+    OpenSwarm(SwarmKey),
+    JumpToWorker { swarm_key: SwarmKey, name: String },
     ToggleTheme,
+    ToggleTrace,
     CompactSession,
     RefreshMeshNodes,
     OpenPromoteModal,
@@ -275,6 +282,18 @@ pub fn build_palette_items(state: &WebUiState, query: &str) -> Vec<PaletteItem> 
     });
     all.push(PaletteItem {
         category: "Action",
+        title: if state.show_trace {
+            "Hide Execution Trace".to_owned()
+        } else {
+            "Show Execution Trace".to_owned()
+        },
+        subtitle: "Toggle raw bash tool calls, stdout/stderr, and thinking blocks in conversation"
+            .to_owned(),
+        badge: Some("/trace".to_owned()),
+        action: PaletteAction::ToggleTrace,
+    });
+    all.push(PaletteItem {
+        category: "Action",
         title: "Diagnostics".to_owned(),
         subtitle:
             "Inspect live mesh connectivity, daemon runtime, inbound policy, spend, and RPC errors"
@@ -295,9 +314,9 @@ pub fn build_palette_items(state: &WebUiState, query: &str) -> Vec<PaletteItem> 
         // Selecting a project focuses its first swarm if any, else opens New Swarm modal.
         let target = state
             .swarm_rosters
-            .values()
-            .find(|r| r.project.as_ref() == Some(&proj.slug))
-            .map(|r| PaletteAction::OpenSwarm(r.swarm_id.clone()))
+            .iter()
+            .find(|(_, r)| r.project.as_ref() == Some(&proj.slug))
+            .map(|(k, _)| PaletteAction::OpenSwarm(k.clone()))
             .unwrap_or(PaletteAction::OpenModal(ActiveModal::NewSwarm));
         all.push(PaletteItem {
             category: "Project",
@@ -308,8 +327,14 @@ pub fn build_palette_items(state: &WebUiState, query: &str) -> Vec<PaletteItem> 
         });
     }
 
-    // 4. Swarms & nested Workers
+    // 4. Swarms & nested Workers (node-scoped via SwarmKey, #83)
     for sw in &state.swarms {
+        let sw_key = sw.key();
+        let node_str = sw
+            .host_peer
+            .as_ref()
+            .map(|p| format!("{} · ", state.peer_display_label(p)))
+            .unwrap_or_default();
         let proj_str = sw
             .project
             .as_ref()
@@ -322,20 +347,23 @@ pub fn build_palette_items(state: &WebUiState, query: &str) -> Vec<PaletteItem> 
             } else {
                 sw.title.clone()
             },
-            subtitle: format!("{proj_str}{} ({} agents)", sw.swarm_id, sw.member_count),
+            subtitle: format!(
+                "{node_str}{proj_str}{} ({} agents)",
+                sw.swarm_id, sw.member_count
+            ),
             badge: Some(sw.swarm_id.as_str().to_owned()),
-            action: PaletteAction::OpenSwarm(sw.swarm_id.clone()),
+            action: PaletteAction::OpenSwarm(sw_key.clone()),
         });
 
-        if let Some(roster) = state.swarm_rosters.get(&sw.swarm_id) {
+        if let Some(roster) = state.swarm_rosters.get(&sw_key) {
             for member in roster.members.values() {
                 all.push(PaletteItem {
                     category: "Worker",
                     title: format!("{} / {}", sw.swarm_id, member.name),
-                    subtitle: format!("{} · {}", member.model.model, member.session_id),
+                    subtitle: format!("{node_str}{} · {}", member.model.model, member.session_id),
                     badge: Some(format!("{:?}", member.state).to_ascii_lowercase()),
                     action: PaletteAction::JumpToWorker {
-                        swarm_id: sw.swarm_id.clone(),
+                        swarm_key: sw_key.clone(),
                         name: member.name.clone(),
                     },
                 });

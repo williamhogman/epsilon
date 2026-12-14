@@ -1043,3 +1043,146 @@
     width: min(92vw, var(--inspector-width));
   }
 }
+
+/* ============================================================================
+   [D78] First-Class Calm Interactive Card Blocks (Inbox & Swarm Board)
+   ============================================================================ */
+
+.eps-card-list {
+  list-style: none;
+  margin: 0 0 12px;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.eps-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  padding: 12px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  box-shadow: var(--shadow-sm);
+  transition: border-color var(--dur-fast) var(--ease-out);
+}
+
+.eps-card.is-open {
+  border-color: var(--border-default);
+}
+
+.eps-card.eps-depth-1,
+.eps-card.eps-depth-2,
+.eps-card.eps-depth-3,
+.eps-card.eps-depth-deep {
+  margin-left: 14px;
+  border-left: 2px solid var(--border-default);
+}
+
+.eps-card-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.eps-card-author {
+  color: var(--text-primary);
+  font-weight: 600;
+  margin-right: auto;
+}
+
+.eps-card-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.eps-card-prompt,
+.eps-card-body {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+.eps-card-choices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.eps-card-choice {
+  padding: 5px 11px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-default);
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
+}
+
+.eps-card-choice:hover {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.eps-card-reply-form {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.eps-card-reply-form .eps-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.eps-card-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.eps-card-findings {
+  margin: 0;
+  padding-left: 16px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.eps-card-preview {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-code);
+  border: 1px solid var(--border-subtle);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text-primary);
+  overflow-x: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.eps-card-response {
+  font-size: 12px;
+  color: var(--text-muted);
+  padding-top: 6px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.eps-card-response span {
+  color: var(--text-primary);
+  font-weight: 500;
+}

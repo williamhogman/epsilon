@@ -853,3 +853,9 @@
     transition: none;
   }
 }
+
+.eps-diag-card-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}

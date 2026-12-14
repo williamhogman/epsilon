@@ -664,7 +664,7 @@ fn render_errors_card(state: &WebUiState, out: &mut String) {
     } else {
         let _ = write!(
             out,
-            r#"<span class="eps-diag-badge eps-diag-badge-err eps-diag-mono">{}</span>"#,
+            r#"<div class="eps-diag-card-head-actions"><span class="eps-diag-badge eps-diag-badge-err eps-diag-mono">{}</span><button type="button" class="eps-btn eps-btn-ghost eps-btn-xs" data-action="clear-diagnostic-errors">Clear</button></div>"#,
             state.recent_rpc_errors.len()
         );
     }

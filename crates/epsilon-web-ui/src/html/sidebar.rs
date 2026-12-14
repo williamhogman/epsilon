@@ -12,7 +12,7 @@ use crate::html::{
     short_path,
 };
 use crate::icons;
-use crate::state::WebUiState;
+use crate::state::{SwarmKey, WebSwarmSummary, WebUiState};
 use crate::transport::{ConnectionStatus, InspectorTab, ThemeMode};
 
 /// Minimal geometric mobile-device icon matching `icons.rs` stroke language.
@@ -50,8 +50,8 @@ pub(crate) fn render_sidebar(state: &WebUiState, out: &mut String) {
     render_inbox_shortcut(state, out);
     out.push_str("</div>");
 
-    // 2. Projects with human names, subtle presence, clean budgets, and nested swarms
-    let mut rendered_swarm_ids = BTreeSet::new();
+    // 2. Projects with human names, subtle presence, clean budgets, and nested swarms (SwarmKey, #83)
+    let mut rendered_swarm_keys: BTreeSet<SwarmKey> = BTreeSet::new();
     if !state.projects.is_empty() {
         out.push_str(r#"<section class="eps-sidebar-section eps-projects">"#);
         let _ = write!(
@@ -61,7 +61,7 @@ pub(crate) fn render_sidebar(state: &WebUiState, out: &mut String) {
             icons::PLUS
         );
         for proj in &state.projects {
-            render_project_block(state, proj, &mut rendered_swarm_ids, out);
+            render_project_block(state, proj, &mut rendered_swarm_keys, out);
         }
         out.push_str("</section>");
     }
@@ -70,7 +70,7 @@ pub(crate) fn render_sidebar(state: &WebUiState, out: &mut String) {
     let standalone_swarms: Vec<_> = state
         .swarms
         .iter()
-        .filter(|sw| !rendered_swarm_ids.contains(&sw.swarm_id))
+        .filter(|sw| !rendered_swarm_keys.contains(&sw.key()))
         .collect();
     if !standalone_swarms.is_empty() || state.projects.is_empty() {
         out.push_str(r#"<section class="eps-sidebar-section eps-swarms-nav">"#);
@@ -84,7 +84,7 @@ pub(crate) fn render_sidebar(state: &WebUiState, out: &mut String) {
             out.push_str(r#"<div class="eps-sidebar-empty">No active swarms yet.</div>"#);
         } else {
             for sw in standalone_swarms {
-                render_sidebar_swarm_group(state, &sw.swarm_id, &sw.title, sw.member_count, out);
+                render_sidebar_swarm_group(state, sw, out);
             }
         }
         out.push_str("</section>");
@@ -147,16 +147,17 @@ fn render_inbox_shortcut(state: &WebUiState, out: &mut String) {
 fn render_project_block(
     state: &WebUiState,
     proj: &ProjectRecord,
-    rendered_swarm_ids: &mut BTreeSet<epsilon_proto::SwarmId>,
+    rendered_swarm_keys: &mut BTreeSet<SwarmKey>,
     out: &mut String,
 ) {
     // Collect swarms belonging to this project first so we can derive a calm presence dot.
     let mut project_swarms = Vec::new();
     for sw in &state.swarms {
+        let sw_key = sw.key();
         let matches_proj = sw.project.as_ref() == Some(&proj.slug)
             || state
                 .swarm_rosters
-                .get(&sw.swarm_id)
+                .get(&sw_key)
                 .and_then(|r| r.project.as_ref())
                 == Some(&proj.slug);
         if matches_proj {
@@ -191,8 +192,8 @@ fn render_project_block(
     if !project_swarms.is_empty() {
         out.push_str(r#"<div class="eps-project-swarms">"#);
         for sw in project_swarms {
-            rendered_swarm_ids.insert(sw.swarm_id.clone());
-            render_sidebar_swarm_group(state, &sw.swarm_id, &sw.title, sw.member_count, out);
+            rendered_swarm_keys.insert(sw.key());
+            render_sidebar_swarm_group(state, sw, out);
         }
         out.push_str("</div>");
     }
@@ -295,29 +296,30 @@ fn render_cross_node_budget_summary(cb: &CrossNodeBudgetSummary, out: &mut Strin
     }
 }
 
-fn render_sidebar_swarm_group(
-    state: &WebUiState,
-    swarm_id: &epsilon_proto::SwarmId,
-    title: &str,
-    member_count: usize,
-    out: &mut String,
-) {
-    let sid = escape_html(swarm_id.as_str());
-    let collapsed = state.collapsed_swarms.contains(swarm_id);
-    let is_active = state.active_swarm_id.as_ref() == Some(swarm_id);
+fn render_sidebar_swarm_group(state: &WebUiState, sw: &WebSwarmSummary, out: &mut String) {
+    let sw_key = sw.key();
+    let sid = escape_html(sw.swarm_id.as_str());
+    let host_peer_attr = sw
+        .host_peer
+        .as_ref()
+        .filter(|p| state.is_remote_peer(p))
+        .map(|p| format!(r#" data-host-peer="{}""#, escape_html(p.as_str())))
+        .unwrap_or_default();
+    let collapsed = state.collapsed_swarms.contains(&sw_key);
+    let is_active = state.active_swarm_key().as_ref() == Some(&sw_key);
     let active_cls = if is_active { " is-active" } else { "" };
-    let unread = state.swarm_unread_mentions(swarm_id);
-    let display_title = if title.is_empty() {
-        swarm_id.as_str()
+    let unread = state.swarm_unread_mentions_for_key(&sw_key);
+    let display_title = if sw.title.is_empty() {
+        sw.swarm_id.as_str()
     } else {
-        title
+        sw.title.as_str()
     };
-    let swarm_dot = swarm_presence_class(state, swarm_id);
+    let swarm_dot = swarm_presence_class(state, &sw_key);
 
     out.push_str(r#"<div class="eps-swarm-group">"#);
     let _ = write!(
         out,
-        r#"<div class="eps-swarm-group-head{active_cls}"><button type="button" class="eps-icon-btn eps-icon-btn-xs eps-swarm-chevron" data-action="toggle-swarm-group" data-swarm-id="{sid}" aria-label="Toggle swarm">{}</button><button type="button" class="eps-swarm-group-btn" data-action="open-swarm" data-swarm-id="{sid}"><span class="eps-presence-dot {swarm_dot}" aria-hidden="true"></span><span class="eps-nav-title">{}</span></button>"#,
+        r#"<div class="eps-swarm-group-head{active_cls}"><button type="button" class="eps-icon-btn eps-icon-btn-xs eps-swarm-chevron" data-action="toggle-swarm-group" data-swarm-id="{sid}"{host_peer_attr} aria-label="Toggle swarm">{}</button><button type="button" class="eps-swarm-group-btn" data-action="open-swarm" data-swarm-id="{sid}"{host_peer_attr}><span class="eps-presence-dot {swarm_dot}" aria-hidden="true"></span><span class="eps-nav-title">{}</span></button>"#,
         if collapsed {
             icons::CHEVRON_RIGHT
         } else {
@@ -325,9 +327,7 @@ fn render_sidebar_swarm_group(
         },
         escape_html(display_title)
     );
-    if let Some(peer) = state.swarm_host_peers.get(swarm_id)
-        && state.is_remote_peer(peer)
-    {
+    if let Some(peer) = sw.host_peer.as_ref().filter(|p| state.is_remote_peer(p)) {
         let label = sanitize_human_label(&state.peer_label(peer), "remote");
         let esc_label = escape_html(&label);
         let _ = write!(
@@ -337,7 +337,8 @@ fn render_sidebar_swarm_group(
     }
     let _ = write!(
         out,
-        r#"<span class="eps-count-subtle eps-tabular">{member_count}</span>"#
+        r#"<span class="eps-count-subtle eps-tabular">{}</span>"#,
+        sw.member_count
     );
     if unread > 0 {
         let _ = write!(
@@ -347,7 +348,7 @@ fn render_sidebar_swarm_group(
     }
     out.push_str("</div>");
 
-    if !collapsed && let Some(roster) = state.swarm_rosters.get(swarm_id) {
+    if !collapsed && let Some(roster) = state.swarm_rosters.get(&sw_key) {
         let rows = state.build_swarm_tree_rows_for(roster);
         if !rows.is_empty() {
             out.push_str(r#"<ul class="eps-agent-tree">"#);
@@ -356,11 +357,11 @@ fn render_sidebar_swarm_group(
                 let is_live = state.active_session_id.as_ref() == Some(&row.session_id);
                 let row_active = if is_live { " is-active" } else { "" };
                 let dot_cls = member_dot_class(row.state);
-                let m_unread = state.worker_unread_mentions(swarm_id, &row.name);
+                let m_unread = state.worker_unread_mentions_for_key(&sw_key, &row.name);
                 let clamped_depth = row.depth.min(4);
                 let _ = write!(
                     out,
-                    r#"<li><button type="button" class="eps-agent-node{row_active}" data-depth="{clamped_depth}" data-action="jump-worker" data-swarm-id="{sid}" data-member="{mname}" title="{mname} ({})"><span class="eps-dot {dot_cls}" aria-hidden="true"></span><span class="eps-agent-name">{mname}</span>"#,
+                    r#"<li><button type="button" class="eps-agent-node{row_active}" data-depth="{clamped_depth}" data-action="jump-worker" data-swarm-id="{sid}"{host_peer_attr} data-member="{mname}" title="{mname} ({})"><span class="eps-dot {dot_cls}" aria-hidden="true"></span><span class="eps-agent-name">{mname}</span>"#,
                     member_state_label(row.state)
                 );
                 if let Some(peer) = &row.host_peer
@@ -538,8 +539,8 @@ fn render_sidebar_footer(state: &WebUiState, out: &mut String) {
     out.push_str("</div></footer>");
 }
 
-fn swarm_presence_class(state: &WebUiState, swarm_id: &epsilon_proto::SwarmId) -> &'static str {
-    let Some(roster) = state.swarm_rosters.get(swarm_id) else {
+fn swarm_presence_class(state: &WebUiState, sw_key: &SwarmKey) -> &'static str {
+    let Some(roster) = state.swarm_rosters.get(sw_key) else {
         return "is-offline";
     };
     let mut has_waiting = false;
@@ -553,16 +554,13 @@ fn swarm_presence_class(state: &WebUiState, swarm_id: &epsilon_proto::SwarmId) -
     if has_waiting { "is-warn" } else { "is-offline" }
 }
 
-fn project_presence_class(
-    state: &WebUiState,
-    swarms: &[&crate::state::WebSwarmSummary],
-) -> Option<&'static str> {
+fn project_presence_class(state: &WebUiState, swarms: &[&WebSwarmSummary]) -> Option<&'static str> {
     if swarms.is_empty() {
         return None;
     }
     let mut has_waiting = false;
     for sw in swarms {
-        match swarm_presence_class(state, &sw.swarm_id) {
+        match swarm_presence_class(state, &sw.key()) {
             "is-online" => return Some("is-online"),
             "is-warn" => has_waiting = true,
             _ => {}

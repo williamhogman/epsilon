@@ -178,6 +178,20 @@ fn render_header(state: &WebUiState, show_inspector: bool, out: &mut String) {
         );
     }
 
+    if has_trace_items(state) || state.show_trace {
+        let trace_active = if state.show_trace { " is-active" } else { "" };
+        let trace_label = if state.show_trace {
+            "Hide trace"
+        } else {
+            "Show trace"
+        };
+        let _ = write!(
+            out,
+            r#"<button type="button" class="eps-trace-toggle{trace_active}" data-action="toggle-trace" title="Toggle raw execution trajectory (/trace)">{}<span>{trace_label}</span></button>"#,
+            icons::TERMINAL
+        );
+    }
+
     let (theme_ico, theme_title) = match state.theme {
         ThemeMode::Dark => (icons::SUN, "Switch to Light mode"),
         ThemeMode::Light => (icons::MOON, "Switch to Dark mode"),
@@ -207,13 +221,13 @@ fn render_banners(state: &WebUiState, out: &mut String) {
         ConnectionStatus::Reconnecting { attempt } => {
             let _ = write!(
                 out,
-                r#"<div class="eps-banner eps-banner-warn" role="status">Reconnecting to daemon (attempt {attempt})... replay will resume seamlessly without duplicates.</div>"#
+                r#"<div class="eps-banner eps-banner-warn" role="status"><span>Reconnecting to daemon (attempt {attempt})... replay will resume seamlessly without duplicates.</span><button type="button" class="eps-banner-link" data-action="open-diagnostics">Inspect Diagnostics</button></div>"#
             );
         }
         ConnectionStatus::Disconnected { reason } => {
             let _ = write!(
                 out,
-                r#"<div class="eps-banner eps-banner-error" role="alert">Disconnected: {}</div>"#,
+                r#"<div class="eps-banner eps-banner-error" role="alert"><span>Disconnected: {}</span><button type="button" class="eps-banner-link" data-action="open-diagnostics">Inspect Diagnostics</button></div>"#,
                 escape_html(reason)
             );
         }
@@ -239,14 +253,136 @@ fn render_banners(state: &WebUiState, out: &mut String) {
     }
 }
 
+fn is_internal_wakeup_prompt(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    trimmed.starts_with("[System Notice (") || trimmed.starts_with("[SwarmMention]")
+}
+
+fn has_trace_items(state: &WebUiState) -> bool {
+    state.transcript.iter().any(|item| match item {
+        WebTranscriptItem::BashBlock(_)
+        | WebTranscriptItem::SystemNotice { .. }
+        | WebTranscriptItem::Compaction { .. }
+        | WebTranscriptItem::BranchSummary { .. }
+        | WebTranscriptItem::ModelChange { .. } => true,
+        WebTranscriptItem::UserMessage { text, .. } => is_internal_wakeup_prompt(text),
+        WebTranscriptItem::AssistantTurn(turn) => turn.thought.is_some() || turn.usage.is_some(),
+        WebTranscriptItem::ImageAttachment(_)
+        | WebTranscriptItem::TurnError { .. }
+        | WebTranscriptItem::Cancelled { .. } => false,
+    })
+}
+
+struct ActivitySummary {
+    steps: usize,
+    running: bool,
+    failed: usize,
+}
+
+impl ActivitySummary {
+    fn flush(&mut self, out: &mut String) {
+        if self.steps == 0 && !self.running {
+            return;
+        }
+        let (state_cls, dot_cls, label) = if self.running {
+            (" is-running", "dot-working", "Working…".to_owned())
+        } else if self.failed > 0 {
+            let step_word = if self.steps == 1 { "step" } else { "steps" };
+            (
+                " is-error",
+                "dot-waiting",
+                format!(
+                    "Completed {} {step_word} · {} failed",
+                    self.steps, self.failed
+                ),
+            )
+        } else {
+            let step_word = if self.steps == 1 { "step" } else { "steps" };
+            (
+                "",
+                "dot-ok",
+                format!("Completed in {} {step_word}", self.steps),
+            )
+        };
+        let _ = write!(
+            out,
+            r#"<div class="eps-activity-row"><button type="button" class="eps-activity-pill{state_cls}" data-action="toggle-trace" title="Click to inspect full execution trace"><span class="eps-dot {dot_cls}" aria-hidden="true"></span><span class="eps-activity-label">{}</span><span class="eps-activity-meta">Show trace</span>{}</button></div>"#,
+            escape_html(&label),
+            icons::CHEVRON_RIGHT
+        );
+        self.steps = 0;
+        self.running = false;
+        self.failed = 0;
+    }
+}
+
 fn render_transcript_stream(state: &WebUiState, out: &mut String) {
-    out.push_str(r#"<section class="eps-transcript" aria-label="Conversation transcript">"#);
+    let trace_attr = if state.show_trace { "1" } else { "0" };
+    let _ = write!(
+        out,
+        r#"<section class="eps-transcript" data-trace-visible="{trace_attr}" aria-label="Conversation transcript">"#
+    );
     if state.transcript.is_empty() {
         render_empty_transcript(out);
-    } else {
+    } else if state.show_trace {
         for (idx, item) in state.transcript.iter().enumerate() {
-            render_transcript_item(idx, item, out);
+            render_transcript_item(idx, item, true, out);
         }
+    } else {
+        // [D77] Calm human-focused primary view: fold raw trajectory items into a single
+        // quiet collapsed activity pill per run while surfacing clean user/assistant prose,
+        // visual artifacts, and actionable errors.
+        let mut activity = ActivitySummary {
+            steps: 0,
+            running: false,
+            failed: 0,
+        };
+        let last_idx = state.transcript.len().saturating_sub(1);
+        for (idx, item) in state.transcript.iter().enumerate() {
+            let is_tail = idx == last_idx;
+            match item {
+                WebTranscriptItem::BashBlock(block) => {
+                    activity.steps += 1;
+                    if block.running {
+                        activity.running = true;
+                    }
+                    if block.is_failed() {
+                        activity.failed += 1;
+                    }
+                }
+                WebTranscriptItem::SystemNotice { .. }
+                | WebTranscriptItem::Compaction { .. }
+                | WebTranscriptItem::BranchSummary { .. }
+                | WebTranscriptItem::ModelChange { .. } => {
+                    activity.steps += 1;
+                }
+                WebTranscriptItem::UserMessage { text, .. } if is_internal_wakeup_prompt(text) => {
+                    activity.steps += 1;
+                }
+                WebTranscriptItem::AssistantTurn(turn) => {
+                    if turn.thought.is_some() {
+                        activity.steps += 1;
+                        if is_tail && turn.streaming && turn.text.is_empty() {
+                            activity.running = true;
+                        }
+                    }
+                    if !turn.text.is_empty() {
+                        activity.flush(out);
+                        render_transcript_item(idx, item, false, out);
+                    } else if is_tail && turn.streaming {
+                        activity.running = true;
+                    }
+                }
+                WebTranscriptItem::UserMessage { .. }
+                | WebTranscriptItem::ImageAttachment(_)
+                | WebTranscriptItem::TurnError { .. }
+                | WebTranscriptItem::Cancelled { .. } => {
+                    activity.flush(out);
+                    render_transcript_item(idx, item, false, out);
+                }
+            }
+        }
+        activity.flush(out);
     }
     out.push_str("</section>");
 }
@@ -262,6 +398,29 @@ fn render_empty_transcript(out: &mut String) {
     out.push_str(
         r#"<p>Write a prompt below to get started, spin up a focused swarm, or jump anywhere with <kbd>⌘K</kbd>.</p>"#,
     );
+    out.push_str(r#"<div class="eps-empty-starters">"#);
+    for (label, prompt) in [
+        (
+            "Explore this repository",
+            "Explore this repository and summarize its architecture.",
+        ),
+        (
+            "Run verification checks",
+            "Run the project verification suite and summarize any findings.",
+        ),
+        (
+            "Plan a coordinated swarm",
+            "Help me design a multi-agent swarm plan for this feature.",
+        ),
+    ] {
+        let _ = write!(
+            out,
+            r#"<button type="button" class="eps-starter-chip" data-action="use-starter" data-prompt="{}">{}</button>"#,
+            escape_html(prompt),
+            escape_html(label)
+        );
+    }
+    out.push_str("</div>");
     out.push_str(r#"<div class="eps-empty-actions">"#);
     let _ = write!(
         out,
@@ -281,7 +440,12 @@ fn render_empty_transcript(out: &mut String) {
     out.push_str("</div></div>");
 }
 
-fn render_transcript_item(idx: usize, item: &WebTranscriptItem, out: &mut String) {
+fn render_transcript_item(
+    idx: usize,
+    item: &WebTranscriptItem,
+    show_trace: bool,
+    out: &mut String,
+) {
     match item {
         WebTranscriptItem::UserMessage { text, mode, .. } => {
             let mode_head = match mode {
@@ -306,8 +470,8 @@ fn render_transcript_item(idx: usize, item: &WebTranscriptItem, out: &mut String
                 r#"<article class="eps-item eps-assistant{streaming_cls}">"#
             );
 
-            // Ultra-quiet auto-collapsed reasoning / thought disclosure
-            if let Some(thought) = &turn.thought {
+            // Ultra-quiet auto-collapsed reasoning / thought disclosure (trace mode only per [D77])
+            if show_trace && let Some(thought) = &turn.thought {
                 let state_cls = if thought.collapsed {
                     " is-collapsed"
                 } else {
@@ -347,13 +511,20 @@ fn render_transcript_item(idx: usize, item: &WebTranscriptItem, out: &mut String
                 out.push_str(r#"<div class="eps-prose">"#);
                 out.push_str(&render_markdown(&turn.text));
                 out.push_str("</div>");
-            } else if turn.streaming && turn.thought.is_none() {
+                if !turn.streaming {
+                    let _ = write!(
+                        out,
+                        r#"<div class="eps-assistant-actions"><button type="button" class="eps-msg-copy-btn" data-action="copy-text" data-copy-target="assistant" title="Copy response">{}<span>Copy</span></button></div>"#,
+                        icons::COPY
+                    );
+                }
+            } else if turn.streaming && (!show_trace || turn.thought.is_none()) {
                 out.push_str(
-                    r#"<div class="eps-streaming-placeholder"><span class="eps-dot dot-pulse"></span><span>Thinking…</span></div>"#,
+                    r#"<div class="eps-streaming-placeholder"><span class="eps-dot dot-pulse"></span><span>Working…</span></div>"#,
                 );
             }
 
-            if let Some(usage) = &turn.usage {
+            if show_trace && let Some(usage) = &turn.usage {
                 let _ = write!(
                     out,
                     r#"<div class="eps-turn-usage eps-tabular">{}</div>"#,
@@ -411,7 +582,7 @@ fn render_transcript_item(idx: usize, item: &WebTranscriptItem, out: &mut String
         WebTranscriptItem::TurnError { message } => {
             let _ = write!(
                 out,
-                r#"<article class="eps-item eps-turn-error" role="alert"><span class="eps-chip eps-chip-err">Error</span><span class="eps-error-msg">{}</span></article>"#,
+                r#"<article class="eps-item eps-turn-error" role="alert"><span class="eps-chip eps-chip-err">Error</span><span class="eps-error-msg">{}</span><button type="button" class="eps-banner-link" data-action="open-diagnostics">Inspect Diagnostics</button></article>"#,
                 escape_html(message)
             );
         }

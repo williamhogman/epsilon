@@ -11,7 +11,7 @@ use crate::html::{
 };
 use crate::icons;
 use crate::markdown::push_escaped;
-use crate::state::{WebUiState, truncate_single_line};
+use crate::state::{WebCardKind, WebCardStatus, WebCardView, WebUiState, truncate_single_line};
 use crate::transport::InspectorTab;
 
 const fn depth_class(depth: usize) -> &'static str {
@@ -137,15 +137,29 @@ fn render_board_inspector(state: &WebUiState, out: &mut String) {
     if state.swarms.len() > 1 {
         out.push_str(r#"<div class="eps-swarm-picker" role="group" aria-label="Switch swarm">"#);
         for sw in &state.swarms {
+            let sw_key = sw.key();
             let sid = escape_html(sw.swarm_id.as_str());
-            let active = if state.active_swarm_id.as_ref() == Some(&sw.swarm_id) {
+            let host_attr = sw
+                .host_peer
+                .as_ref()
+                .filter(|p| state.is_remote_peer(p))
+                .map(|p| format!(r#" data-host-peer="{}""#, escape_html(p.as_str())))
+                .unwrap_or_default();
+            let active = if state.active_swarm_key().as_ref() == Some(&sw_key) {
                 " is-active"
             } else {
                 ""
             };
+            let node_badge = sw
+                .host_peer
+                .as_ref()
+                .filter(|p| state.is_remote_peer(p))
+                .and_then(|p| human_remote_node_label(state, p))
+                .map(|lbl| format!(r#"<span class="eps-node-pill">{}</span>"#, escape_html(lbl)))
+                .unwrap_or_default();
             let _ = write!(
                 out,
-                r#"<button type="button" class="eps-chip-btn{active}" data-action="open-swarm" data-swarm-id="{sid}"><span>{sid}</span><span class="eps-swarm-picker-count eps-tabular">{}</span></button>"#,
+                r#"<button type="button" class="eps-chip-btn{active}" data-action="open-swarm" data-swarm-id="{sid}"{host_attr}><span>{sid}</span>{node_badge}<span class="eps-swarm-picker-count eps-tabular">{}</span></button>"#,
                 sw.member_count
             );
         }
@@ -190,6 +204,12 @@ fn render_board_inspector(state: &WebUiState, out: &mut String) {
             );
             out.push_str(r#"<ul class="eps-worker-tree">"#);
             let roster_sid = escape_html(roster.swarm_id.as_str());
+            let active_host_attr = state
+                .active_swarm_host_peer
+                .as_ref()
+                .filter(|p| state.is_remote_peer(p))
+                .map(|p| format!(r#" data-host-peer="{}""#, escape_html(p.as_str())))
+                .unwrap_or_default();
             for row in &rows {
                 let name = escape_html(&row.name);
                 let depth_cls = depth_class(row.depth);
@@ -201,7 +221,11 @@ fn render_board_inspector(state: &WebUiState, out: &mut String) {
                 };
                 let dot_cls = member_dot_class(row.state);
                 let state_lbl = member_state_label(row.state);
-                let unread = state.worker_unread_mentions(&roster.swarm_id, &row.name);
+                let unread = if let Some(key) = state.active_swarm_key() {
+                    state.worker_unread_mentions_for_key(&key, &row.name)
+                } else {
+                    state.worker_unread_mentions(&roster.swarm_id, &row.name)
+                };
 
                 let _ = write!(
                     out,
@@ -220,7 +244,7 @@ fn render_board_inspector(state: &WebUiState, out: &mut String) {
                 }
                 let _ = write!(
                     out,
-                    r#"<button type="button" class="eps-btn eps-btn-ghost eps-btn-xs eps-worker-jump" data-action="jump-worker" data-swarm-id="{roster_sid}" data-member="{name}">Jump</button></div>"#
+                    r#"<button type="button" class="eps-btn eps-btn-ghost eps-btn-xs eps-worker-jump" data-action="jump-worker" data-swarm-id="{roster_sid}"{active_host_attr} data-member="{name}">Jump</button></div>"#
                 );
 
                 out.push_str(r#"<div class="eps-worker-meta">"#);
@@ -258,6 +282,17 @@ fn render_board_inspector(state: &WebUiState, out: &mut String) {
             }
             out.push_str("</ul></div>");
         }
+    }
+
+    if !state.board_cards.is_empty() {
+        out.push_str(r#"<div class="eps-inspector-group">"#);
+        let _ = write!(
+            out,
+            r#"<div class="eps-group-head"><span>Cards</span><span class="eps-group-count eps-tabular">{}</span></div>"#,
+            state.board_cards.len()
+        );
+        render_web_card_list(&state.board_cards, out);
+        out.push_str("</div>");
     }
 
     out.push_str(r#"<div class="eps-inspector-group">"#);
@@ -524,20 +559,277 @@ fn render_inbox_inspector(state: &WebUiState, out: &mut String) {
         icons::REFRESH
     );
 
-    if state.inbox_approvals.is_empty() {
+    if state.inbox_approvals.is_empty() && state.inbox_cards.is_empty() {
         let _ = write!(
             out,
-            r#"<div class="eps-empty eps-inbox-empty"><span class="eps-empty-ico">{}</span><p class="eps-empty-title">All clear</p><p class="eps-empty-desc">No remote dispatch approvals pending. Incoming <code>ask</code>-policy requests from paired nodes appear here.</p></div>"#,
+            r#"<div class="eps-empty eps-inbox-empty"><span class="eps-empty-ico">{}</span><p class="eps-empty-title">All clear</p><p class="eps-empty-desc">No open cards or pending approvals. Incoming questions, handoffs, and approval requests appear here.</p></div>"#,
             icons::INBOX
         );
     } else {
-        out.push_str(r#"<ul class="eps-approval-list">"#);
-        for rec in &state.inbox_approvals {
-            render_approval_card(rec, out);
+        if !state.inbox_cards.is_empty() {
+            render_web_card_list(&state.inbox_cards, out);
         }
-        out.push_str("</ul>");
+        if !state.inbox_approvals.is_empty() {
+            out.push_str(r#"<ul class="eps-approval-list">"#);
+            for rec in &state.inbox_approvals {
+                render_approval_card(rec, out);
+            }
+            out.push_str("</ul>");
+        }
     }
     out.push_str("</section>");
+}
+
+fn card_status_chip(status: WebCardStatus) -> (&'static str, &'static str) {
+    match status {
+        WebCardStatus::Open => ("eps-chip-warn", "Open"),
+        WebCardStatus::Responded => ("eps-chip-accent", "Responded"),
+        WebCardStatus::Resolved => ("eps-chip-ok", "Resolved"),
+        WebCardStatus::Expired => ("eps-chip-subtle", "Expired"),
+        WebCardStatus::Cancelled => ("eps-chip-subtle", "Cancelled"),
+    }
+}
+
+fn render_web_card_list(cards: &[WebCardView], out: &mut String) {
+    out.push_str(r#"<ul class="eps-card-list">"#);
+    // Render root cards first, followed by nested child cards via CSS depth classes (zero inline styles).
+    let mut rendered = std::collections::BTreeSet::new();
+    for card in cards {
+        if card.parent_card_id.is_none() && rendered.insert(card.card_id.as_str()) {
+            render_web_card(card, 0, out);
+            for child in cards {
+                if child.parent_card_id.as_deref() == Some(card.card_id.as_str())
+                    && rendered.insert(child.card_id.as_str())
+                {
+                    render_web_card(child, 1, out);
+                }
+            }
+        }
+    }
+    for card in cards {
+        if rendered.insert(card.card_id.as_str()) {
+            let depth = usize::from(card.parent_card_id.is_some());
+            render_web_card(card, depth, out);
+        }
+    }
+    out.push_str("</ul>");
+}
+
+fn render_web_card(card: &WebCardView, depth: usize, out: &mut String) {
+    let cid = escape_html(&card.card_id);
+    let author = escape_html(&card.author);
+    let swarm_attr = card
+        .swarm_id
+        .as_ref()
+        .map(|s| format!(r#" data-swarm-id="{}""#, escape_html(s.as_str())))
+        .unwrap_or_default();
+    let (status_cls, status_lbl) = card_status_chip(card.status);
+    let depth_cls = depth_class(depth);
+    let open_cls = if card.status == WebCardStatus::Open {
+        " is-open"
+    } else {
+        ""
+    };
+
+    let (kind_cls, kind_label) = match &card.kind {
+        WebCardKind::Question { .. } => ("eps-card-question", "Question"),
+        WebCardKind::Approval { .. } => ("eps-card-approval", "Approval"),
+        WebCardKind::Handoff { .. } => ("eps-card-handoff", "Handoff"),
+        WebCardKind::Review { .. } => ("eps-card-review", "Review"),
+        WebCardKind::Artifact { .. } => ("eps-card-artifact", "Artifact"),
+        WebCardKind::Alert { .. } => ("eps-card-alert", "Alert"),
+        WebCardKind::Custom { type_tag, .. } => ("eps-card-custom", type_tag.as_str()),
+    };
+
+    let _ = write!(
+        out,
+        r#"<li class="eps-card {kind_cls} {depth_cls}{open_cls}" data-card-id="{cid}">"#
+    );
+    let _ = write!(
+        out,
+        r#"<div class="eps-card-head"><span class="eps-card-kind eps-chip eps-chip-subtle">{}</span><strong class="eps-card-author">{author}</strong><span class="eps-chip {status_cls}">{status_lbl}</span></div>"#,
+        escape_html(kind_label)
+    );
+    if !card.title.trim().is_empty() {
+        let _ = write!(
+            out,
+            r#"<div class="eps-card-title">{}</div>"#,
+            escape_html(&card.title)
+        );
+    }
+
+    match &card.kind {
+        WebCardKind::Question {
+            prompt,
+            choices,
+            allow_freeform,
+            ..
+        } => {
+            if !prompt.trim().is_empty() {
+                let _ = write!(
+                    out,
+                    r#"<p class="eps-card-prompt">{}</p>"#,
+                    escape_html(prompt)
+                );
+            }
+            if card.status == WebCardStatus::Open {
+                if !choices.is_empty() {
+                    out.push_str(r#"<div class="eps-card-choices">"#);
+                    for choice in choices {
+                        let esc_choice = escape_html(choice);
+                        let _ = write!(
+                            out,
+                            r#"<button type="button" class="eps-card-choice" data-action="respond-card" data-card-id="{cid}"{swarm_attr} data-choice="{esc_choice}">{esc_choice}</button>"#
+                        );
+                    }
+                    out.push_str("</div>");
+                }
+                if *allow_freeform {
+                    let _ = write!(
+                        out,
+                        r#"<form class="eps-card-reply-form" data-action="respond-card-form" data-card-id="{cid}"{swarm_attr}><input type="text" class="eps-input eps-input-sm" name="card_reply" placeholder="Write a reply…" autocomplete="off" /><button type="submit" class="eps-btn eps-btn-primary eps-btn-xs">Send</button></form>"#
+                    );
+                }
+            }
+        }
+        WebCardKind::Approval {
+            approval_id,
+            requester_label,
+            project,
+            swarm_id,
+            op_summary,
+        } => {
+            let aid = escape_html(approval_id);
+            let _ = write!(
+                out,
+                r#"<div class="eps-card-body"><strong>{}</strong> requests dispatch in <code>{}</code> / <code>{}</code></div><div class="eps-approval-op"><code>{}</code></div>"#,
+                escape_html(requester_label),
+                escape_html(project),
+                escape_html(swarm_id),
+                escape_html(op_summary)
+            );
+            if card.status == WebCardStatus::Open {
+                let _ = write!(
+                    out,
+                    r#"<div class="eps-approval-actions"><button type="button" class="eps-btn eps-btn-primary eps-btn-xs" data-action="approve-inbox" data-approval-id="{aid}" data-for-swarm="false">Approve Once</button><button type="button" class="eps-btn eps-btn-xs" data-action="approve-inbox" data-approval-id="{aid}" data-for-swarm="true">Approve for Swarm</button><button type="button" class="eps-btn eps-btn-danger eps-btn-xs" data-action="deny-inbox" data-approval-id="{aid}">Deny</button></div>"#
+                );
+            }
+        }
+        WebCardKind::Handoff {
+            branch,
+            commit,
+            checks,
+            summary,
+            ..
+        } => {
+            if !summary.trim().is_empty() {
+                let _ = write!(
+                    out,
+                    r#"<p class="eps-card-body">{}</p>"#,
+                    escape_html(summary)
+                );
+            }
+            out.push_str(r#"<div class="eps-card-tags">"#);
+            if let Some(b) = branch {
+                let _ = write!(
+                    out,
+                    r#"<span class="eps-chip eps-chip-mono">branch: {}</span>"#,
+                    escape_html(b)
+                );
+            }
+            if let Some(c) = commit {
+                let _ = write!(
+                    out,
+                    r#"<span class="eps-chip eps-chip-mono">{}</span>"#,
+                    escape_html(c)
+                );
+            }
+            if let Some(chk) = checks {
+                let _ = write!(
+                    out,
+                    r#"<span class="eps-chip eps-chip-ok">{}</span>"#,
+                    escape_html(chk)
+                );
+            }
+            out.push_str("</div>");
+        }
+        WebCardKind::Review {
+            verdict, findings, ..
+        } => {
+            let verdict_cls = if verdict.to_ascii_uppercase().contains("REFUTED")
+                && !verdict.to_ascii_uppercase().contains("NO REFUTATION")
+            {
+                "eps-chip-err"
+            } else {
+                "eps-chip-ok"
+            };
+            let _ = write!(
+                out,
+                r#"<div class="eps-card-tags"><span class="eps-chip {verdict_cls}">{}</span></div>"#,
+                escape_html(verdict)
+            );
+            if !findings.is_empty() {
+                out.push_str(r#"<ul class="eps-card-findings">"#);
+                for f in findings {
+                    let _ = write!(out, "<li>{}</li>", escape_html(f));
+                }
+                out.push_str("</ul>");
+            }
+        }
+        WebCardKind::Artifact {
+            artifact_kind,
+            preview,
+        } => {
+            let _ = write!(
+                out,
+                r#"<div class="eps-card-tags"><span class="eps-chip eps-chip-subtle">{}</span></div><pre class="eps-card-preview">{}</pre>"#,
+                escape_html(artifact_kind),
+                escape_html(preview)
+            );
+        }
+        WebCardKind::Alert { severity, message } => {
+            let _ = write!(
+                out,
+                r#"<p class="eps-card-body"><strong>{}</strong>: {}</p><div class="eps-card-actions"><button type="button" class="eps-btn eps-btn-ghost eps-btn-xs" data-action="open-diagnostics">Inspect Diagnostics</button></div>"#,
+                escape_html(severity),
+                escape_html(message)
+            );
+        }
+        WebCardKind::Custom {
+            body_md, actions, ..
+        } => {
+            if !body_md.trim().is_empty() {
+                let _ = write!(
+                    out,
+                    r#"<p class="eps-card-body">{}</p>"#,
+                    escape_html(body_md)
+                );
+            }
+            if card.status == WebCardStatus::Open && !actions.is_empty() {
+                out.push_str(r#"<div class="eps-card-choices">"#);
+                for act in actions {
+                    let esc_act = escape_html(act);
+                    let _ = write!(
+                        out,
+                        r#"<button type="button" class="eps-card-choice" data-action="respond-card" data-card-id="{cid}"{swarm_attr} data-choice="{esc_act}">{esc_act}</button>"#
+                    );
+                }
+                out.push_str("</div>");
+            }
+        }
+    }
+
+    if let Some(resp) = &card.response_summary
+        && !resp.trim().is_empty()
+    {
+        let _ = write!(
+            out,
+            r#"<div class="eps-card-response">Response: <span>{}</span></div>"#,
+            escape_html(resp)
+        );
+    }
+
+    out.push_str("</li>");
 }
 
 fn render_approval_card(rec: &ApprovalRecord, out: &mut String) {
@@ -690,7 +982,7 @@ mod tests {
         );
         state
             .unread_mentions_by_swarm
-            .entry(SwarmId::from("sw-ui"))
+            .entry(crate::state::SwarmKey::local(SwarmId::from("sw-ui")))
             .or_default()
             .insert("ui-swarm-inbox".to_owned(), 3);
         state.active_view = WebView::Swarm;
