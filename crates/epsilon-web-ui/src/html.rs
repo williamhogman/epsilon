@@ -15,6 +15,7 @@ use epsilon_proto::{
 use crate::commands::{build_palette_items, filter_slash_commands};
 use crate::icons;
 use crate::markdown::{push_escaped, render_markdown};
+use crate::rendezvous_crypto::render_pairing_qr_svg;
 use crate::state::{
     ALL_THINKING_LEVELS, BashBlockView, ImageMarkerView, WebTranscriptItem, WebUiState,
     model_badges, thinking_level_label, truncate_single_line,
@@ -71,6 +72,7 @@ pub fn render_app_html(state: &WebUiState) -> String {
         ActiveModal::NewSession => render_new_session_modal(state, &mut html),
         ActiveModal::NewSwarm => render_new_swarm_modal(state, &mut html),
         ActiveModal::PromoteSession => render_promote_session_modal(state, &mut html),
+        ActiveModal::PairMobile => render_pair_mobile_modal(state, &mut html),
     }
 
     html.push_str("</div>");
@@ -696,6 +698,25 @@ fn render_header(state: &WebUiState, show_inspector: bool, out: &mut String) {
         r#"<button type="button" class="eps-icon-btn{insp_cls}" data-action="toggle-inspector" title="Toggle inspector (⌘.)" aria-label="Toggle inspector">{}</button>"#,
         icons::INSPECTOR
     );
+
+    // Pair Mobile / Zero-Knowledge Rendezvous button & status badge ([D49], [D52])
+    let pair_cls = if state.rendezvous_pairing.is_some() {
+        " is-active"
+    } else {
+        ""
+    };
+    let _ = write!(
+        out,
+        r#"<button type="button" class="eps-tool-pill eps-pair-btn{pair_cls}" data-action="open-modal" data-modal="pair_mobile" title="Pair Mobile / Zero-Knowledge Rendezvous">Pair Mobile</button>"#
+    );
+    if let Some(pair) = &state.rendezvous_pairing {
+        let _ = write!(
+            out,
+            r#"<span class="eps-zk-badge" title="Zero-Knowledge Rendezvous paired to {} (swarm {})"><span class="eps-dot"></span>Zero-Knowledge Rendezvous</span>"#,
+            escape_html(&pair.rendezvous_url),
+            escape_html(pair.swarm_id.as_str())
+        );
+    }
 
     // Calm live connection indicator
     let (conn_cls, conn_label) = connection_pill(&state.connection);
@@ -1800,6 +1821,48 @@ fn render_promote_session_modal(state: &WebUiState, out: &mut String) {
     }
     out.push_str(
         r#"<div class="eps-modal-actions"><button type="button" class="eps-btn eps-btn-ghost" data-action="close-modal">Cancel</button><button type="submit" class="eps-btn eps-btn-primary">Promote to Swarm</button></div></form></div></div>"#,
+    );
+}
+
+fn render_pair_mobile_modal(state: &WebUiState, out: &mut String) {
+    out.push_str(
+        r#"<div class="eps-modal-backdrop" data-action="close-modal"><div class="eps-modal" role="dialog" aria-modal="true" aria-label="Pair Mobile / Rendezvous" data-stop-propagation="true">"#,
+    );
+    out.push_str(
+        r#"<div class="eps-modal-head"><h3>Pair Mobile / Rendezvous</h3><button type="button" class="eps-icon-btn" data-action="close-modal" aria-label="Close">×</button></div>"#,
+    );
+    out.push_str(r#"<div class="eps-modal-body">"#);
+    if let Some(pair) = &state.rendezvous_pairing {
+        let short_hash = &pair.swarm_id_hash[..pair.swarm_id_hash.len().min(16)];
+        let qr_svg = render_pairing_qr_svg(&pair.swarm_id_hash, pair.target_peer_id.as_str());
+        let _ = write!(
+            out,
+            r#"<div class="eps-pair-status"><div class="eps-pair-status-meta"><span class="eps-zk-badge"><span class="eps-dot"></span>Zero-Knowledge Rendezvous</span><div class="eps-pair-row"><strong>URL:</strong> <span>{}</span></div><div class="eps-pair-row"><strong>Swarm:</strong> <span>{}</span></div><div class="eps-pair-row"><strong>Target Peer:</strong> <span>{}</span></div><div class="eps-pair-row"><strong>Routing Hash:</strong> <code>{}…</code></div><div class="eps-pair-row eps-muted">SwarmKey is held strictly in WASM memory (never rendered in DOM).</div><button type="button" class="eps-btn eps-btn-ghost" data-action="disconnect-rendezvous">Clear Pairing</button></div><div class="eps-pair-qr-wrap">{qr_svg}</div></div>"#,
+            escape_html(&pair.rendezvous_url),
+            escape_html(pair.swarm_id.as_str()),
+            escape_html(pair.target_peer_id.as_str()),
+            escape_html(short_hash),
+        );
+    }
+    out.push_str(r#"<form class="eps-modal-form" data-action="pair-rendezvous">"#);
+    out.push_str(
+        r#"<label class="eps-field"><span>Pairing URI <em class="eps-muted">(#fragment only: epsilon-pair://v1#...)</em></span><input type="password" name="pairing_uri" class="eps-input" autocomplete="off" spellcheck="false" placeholder="epsilon-pair://v1#url=...&amp;swarm=...&amp;target=...&amp;key=..." /></label>"#,
+    );
+    out.push_str(r#"<div class="eps-pair-divider eps-muted">Or enter manual fields</div>"#);
+    out.push_str(
+        r#"<label class="eps-field"><span>Rendezvous URL</span><input type="text" name="rendezvous_url" class="eps-input" autocomplete="off" placeholder="https://rendezvous.example.invalid" /></label>"#,
+    );
+    out.push_str(
+        r#"<label class="eps-field"><span>Swarm ID</span><input type="text" name="swarm_id" class="eps-input" autocomplete="off" placeholder="sw-alpha" /></label>"#,
+    );
+    out.push_str(
+        r#"<label class="eps-field"><span>Target Peer ID</span><input type="text" name="target_peer_id" class="eps-input" autocomplete="off" placeholder="peer-id" /></label>"#,
+    );
+    out.push_str(
+        r#"<label class="eps-field"><span>SwarmKey (64 lowercase hex)</span><input type="password" name="swarm_key_hex" class="eps-input" autocomplete="off" spellcheck="false" placeholder="64 lowercase hex characters" /></label>"#,
+    );
+    out.push_str(
+        r#"<div class="eps-modal-actions"><button type="button" class="eps-btn eps-btn-ghost" data-action="close-modal">Cancel</button><button type="submit" class="eps-btn eps-btn-primary">Pair Zero-Knowledge</button></div></form></div></div></div>"#,
     );
 }
 

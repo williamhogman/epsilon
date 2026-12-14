@@ -28,8 +28,10 @@ pub use compute::{BootstrapCommandPlan, ComputeBudget, VmHandle, VmSpec, VmState
 pub use dispatch::{
     ApprovalDecisionKind, ApprovalRecord, ApprovalStatus, DEFAULT_MAX_CONCURRENT_REMOTE_WORKERS,
     DEFAULT_MAX_DISPATCH_TTL_MS, DispatchAck, DispatchAckStatus, DispatchWireFrame,
-    InboundPolicyConfig, InboundPolicyMode, MAX_DISPATCH_ID_LEN, ProjectInboundPolicy,
-    RemoteDispatchOp, RemoteDispatchRequest,
+    InboundPolicyConfig, InboundPolicyMode, MAX_DISPATCH_ID_LEN, MAX_MOBILE_APPROVAL_TTL_MS,
+    MOBILE_PAIRING_BUNDLE_VERSION, MOBILE_PAIRING_URI_PREFIX, MobilePairingBundle,
+    MobileRendezvousMessage, ProjectInboundPolicy, RemoteDispatchOp, RemoteDispatchRequest,
+    SignedMobileApprovalDecision,
 };
 pub use event::{DaemonEvent, StreamChannel};
 pub use mcp::{McpCallResult, McpServerHealth, McpServerInfo, McpToolInfo, McpTransportKind};

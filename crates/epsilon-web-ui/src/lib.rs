@@ -12,6 +12,7 @@ pub mod commands;
 pub mod html;
 pub mod icons;
 pub mod markdown;
+pub mod rendezvous_crypto;
 pub mod state;
 pub mod transport;
 pub mod wasm_abi;
@@ -25,17 +26,25 @@ pub use markdown::{
     MAX_INLINE_IMAGE_BASE64_BYTES, allowlisted_raster_mime, build_safe_image_data_uri,
     highlight_code, is_safe_href, render_markdown, sanitize_inline_image_base64,
 };
+pub use rendezvous_crypto::{
+    AEAD_NONCE_LEN, AEAD_TAG_LEN, AeadRendezvousCodec, ED25519_KEY_LEN, ED25519_SIGNATURE_LEN,
+    MAX_NONCE_QUEUE_LEN, NonceProvider, QueuedNonceProvider, RendezvousWebTransport, SWARM_KEY_LEN,
+    WasmOwnerKeyPair, WasmSwarmKey, hash_swarm_id, new_rendezvous_web_transport, parse_pairing_uri,
+    render_pairing_qr_svg, rendezvous_aad,
+};
 pub use state::{
     ALL_THINKING_LEVELS, AssistantTurnView, BashBlockView, DEFAULT_MODEL_NAME, FALLBACK_MODELS,
-    ImageMarkerView, QueuedPromptChip, RemoteSessionContext, SwarmTreeRow, ThoughtBlockState,
-    TreeNodeRow, WebSessionSummary, WebSwarmSummary, WebTranscriptItem, WebUiState,
-    extract_mentions, model_badges, thinking_level_label,
+    ImageMarkerView, QueuedPromptChip, RemoteSessionContext, RendezvousPairingView, SwarmTreeRow,
+    ThoughtBlockState, TreeNodeRow, WebSessionSummary, WebSwarmSummary, WebTranscriptItem,
+    WebUiState, extract_mentions, model_badges, thinking_level_label,
 };
 pub use transport::{
     ActiveModal, ConnectionStatus, EnvelopeCodec, InspectorTab, PlaintextJsonCodec, QueueTransport,
     ThemeMode, TransportError, TransportKind, UiEvent, WebAction, WebTransport, WebView,
 };
-pub use wasm_abi::{ABI_ERR_JSON, ABI_ERR_UNINITIALIZED, ABI_ERR_UTF8, ABI_OK, WasmHostBridge};
+pub use wasm_abi::{
+    ABI_ERR_CRYPTO, ABI_ERR_JSON, ABI_ERR_UNINITIALIZED, ABI_ERR_UTF8, ABI_OK, WasmHostBridge,
+};
 
 #[cfg(test)]
 mod tests {
@@ -2974,5 +2983,158 @@ mod tests {
                 "title": "Delivery Swarm"
             })
         );
+    }
+
+    #[test]
+    fn wasm_host_bridge_pairs_rendezvous_without_dom_secret_echo_and_seals_signed_approval() {
+        use epsilon_proto::{
+            ApprovalDecisionKind, MobilePairingBundle, MobileRendezvousMessage, RendezvousEnvelope,
+        };
+
+        let mut bridge = WasmHostBridge::default();
+        bridge.init();
+
+        let key_hex = "0123456789abcdef".repeat(4);
+        let owner_seed_hex = "de".repeat(32);
+        let bundle = MobilePairingBundle {
+            version: 1,
+            rendezvous_url: "https://rendezvous.example.invalid".to_owned(),
+            swarm_id: SwarmId::from("sw-mobile-1"),
+            target_peer_id: PeerId::from("peer_laptop_01"),
+            swarm_key_hex: key_hex.clone(),
+        };
+        let uri = bundle.to_pairing_uri().expect("pairing uri");
+
+        // Pairing via #fragment URI succeeds and closes modal.
+        bridge
+            .configure_rendezvous_pairing_str(&uri)
+            .expect("configure pairing");
+        let html = bridge.render_html_buf().to_owned();
+        assert!(html.contains("Zero-Knowledge Rendezvous"));
+        assert!(!html.contains(&key_hex));
+        assert!(!html.contains("style="));
+
+        // Opening PairMobile modal renders offline SVG QR card with ZERO secret echo or inline styles.
+        bridge
+            .handle_ui_event_str(r#"{"type":"open_modal","modal":"pair_mobile"}"#)
+            .expect("open pair_mobile modal");
+        let modal_html = bridge.render_html_buf().to_owned();
+        assert!(modal_html.contains("Pair Mobile / Rendezvous"));
+        assert!(modal_html.contains(r#"<svg class="eps-pair-qr""#));
+        assert!(!modal_html.contains(&key_hex));
+        assert!(!modal_html.contains("style="));
+
+        // Sealing without fresh nonce fails closed.
+        let seal_req = json!({
+            "owner_secret_key_hex": owner_seed_hex,
+            "approval_id": "appr-99",
+            "dispatch_id": "disp-99",
+            "payload_sha256_hex": "aa".repeat(32),
+            "target_peer_id": "peer_laptop_01",
+            "decision": "approve_once",
+            "issued_at_ms": 10_000,
+            "expires_at_ms": 70_000,
+            "now_ms": 12_000
+        })
+        .to_string();
+        assert_eq!(
+            bridge.seal_mobile_approval_decision_str(&seal_req),
+            Err(ABI_ERR_CRYPTO)
+        );
+
+        // Push bad-length nonce fails closed; valid 12-byte nonce succeeds.
+        assert_eq!(bridge.push_entropy_nonce(&[1, 2, 3]), Err(ABI_ERR_CRYPTO));
+        bridge
+            .push_entropy_nonce(&[11, 22, 33, 44, 55, 66, 77, 88, 99, 100, 111, 122])
+            .expect("push 12-byte nonce");
+
+        let sealed = bridge
+            .seal_mobile_approval_decision_str(&seal_req)
+            .expect("seal approval")
+            .to_owned();
+        assert!(!sealed.contains("appr-99"));
+        assert!(!sealed.contains("disp-99"));
+        assert!(!sealed.contains(&owner_seed_hex));
+        assert!(!sealed.contains(&key_hex));
+
+        // Decrypting via active codec recovers the signed decision verbatim.
+        let env: RendezvousEnvelope = serde_json::from_str(&sealed).expect("parse sealed env");
+        let opened = bridge
+            .rendezvous_codec()
+            .expect("active codec")
+            .open_message(&env)
+            .expect("open sealed message");
+        match opened {
+            MobileRendezvousMessage::ApprovalDecision(dec) => {
+                assert_eq!(dec.approval_id, "appr-99");
+                assert_eq!(dec.dispatch_id, "disp-99");
+                assert_eq!(dec.decision, ApprovalDecisionKind::ApproveOnce);
+                assert!(WasmOwnerKeyPair::verify_signature(
+                    &dec.owner_public_key_hex,
+                    &dec.canonical_bytes(),
+                    &dec.signature_hex
+                ));
+            }
+            other => panic!("unexpected message: {other:?}"),
+        }
+
+        // Disconnect clears pairing and drops codec.
+        bridge
+            .handle_ui_event_str(r#"{"type":"disconnect_rendezvous"}"#)
+            .expect("disconnect");
+        assert!(bridge.rendezvous_codec().is_none());
+        assert!(bridge.state.rendezvous_pairing.is_none());
+    }
+
+    #[test]
+    fn malformed_pairing_uris_never_echo_secrets_in_errors_or_rendered_dom() {
+        use epsilon_proto::MobilePairingBundle;
+
+        let key_hex = "9a8b7c6d5e4f3021".repeat(4);
+        let malformed_inputs = [
+            // Missing `=` in fragment segment carrying secret key
+            format!("epsilon-pair://v1#url=https%3A%2F%2Frendezvous.example.invalid&{key_hex}"),
+            // Transposed key_hex=key (unknown parameter name is the secret!)
+            format!(
+                "epsilon-pair://v1#url=https%3A%2F%2Frendezvous.example.invalid&swarm=sw&target=peer&{key_hex}=key"
+            ),
+            // Bad prefix containing secret
+            format!("epsilon-pair://v2/{key_hex}#url=https%3A%2F%2Frendezvous.example.invalid"),
+            // Secret pasted into target_peer_id with invalid char
+            format!(
+                "epsilon-pair://v1#url=https%3A%2F%2Frendezvous.example.invalid&swarm=sw&target={key_hex}!&key={key_hex}"
+            ),
+        ];
+
+        let mut bridge = WasmHostBridge::default();
+        bridge.init();
+
+        for bad in &malformed_inputs {
+            let err = MobilePairingBundle::from_pairing_uri(bad)
+                .expect_err("malformed pairing URI must fail closed");
+            assert!(
+                !err.contains(&key_hex),
+                "from_pairing_uri error leaked secret key: {err}"
+            );
+
+            assert!(bridge.configure_rendezvous_pairing_str(bad).is_err());
+            let html = bridge.render_html_buf().to_owned();
+            assert!(
+                !html.contains(&key_hex),
+                "rendered DOM echoed secret key on malformed raw URI"
+            );
+
+            let wrapped_json = json!({ "pairing_uri": bad }).to_string();
+            assert!(
+                bridge
+                    .configure_rendezvous_pairing_str(&wrapped_json)
+                    .is_err()
+            );
+            let html_json = bridge.render_html_buf().to_owned();
+            assert!(
+                !html_json.contains(&key_hex),
+                "rendered DOM echoed secret key on malformed JSON pairing_uri"
+            );
+        }
     }
 }

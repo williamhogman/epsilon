@@ -6,9 +6,20 @@
 //! - `epsilon inbox approve <APPROVAL_ID> [--for-swarm] [--json]`
 //! - `epsilon inbox deny <APPROVAL_ID> [--reason <TEXT>] [--json]`
 
-use clap::{Args, Subcommand, ValueEnum};
+use std::fmt;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{Ordering, compiler_fence};
+
+use clap::{ArgGroup, Args, Subcommand, ValueEnum};
+use epsilon_bus::SwarmKey;
 use epsilon_proto::{ApprovalRecord, InboundPolicyConfig, InboundPolicyMode, PeerId, ProjectSlug};
+use rand::TryRngCore;
+use rand::rngs::OsRng;
 use serde_json::{Map, Value, json};
+
+const MAX_PAIR_KEY_FILE_BYTES: u64 = 256;
 
 use crate::commands::{CliError, CliResult, connect_rpc, parse_duration_ms, print_json};
 use crate::connect::DaemonEndpoints;
@@ -127,6 +138,52 @@ pub enum InboxCommands {
         #[arg(long, value_name = "TEXT")]
         reason: Option<String>,
     },
+    /// Generate a `#fragment`-only zero-knowledge mobile pairing URI (`inbox.pairing_uri`).
+    PairMobile(PairMobileArgs),
+}
+
+#[derive(Args)]
+#[command(group(
+    ArgGroup::new("key_source")
+        .required(true)
+        .args(["key_hex", "key_file", "key_env", "generate_key"])
+))]
+pub struct PairMobileArgs {
+    /// Zero-knowledge rendezvous service base URL (`https://...` or loopback `http://...`).
+    #[arg(long, value_name = "URL")]
+    pub url: String,
+    /// Target swarm identifier for the mobile pairing bundle.
+    #[arg(long, value_name = "SWARM_ID")]
+    pub swarm: String,
+    /// 64-character lowercase hex symmetric SwarmKey (prefer `--key-file`, `--key-env`, or `--generate-key`).
+    #[arg(long, value_name = "HEX")]
+    pub key_hex: Option<String>,
+    /// Read 64-character lowercase hex SwarmKey from a regular file path or `-` for stdin.
+    #[arg(long, value_name = "PATH|-")]
+    pub key_file: Option<String>,
+    /// Read 64-character lowercase hex SwarmKey from an environment variable.
+    #[arg(long, value_name = "VAR")]
+    pub key_env: Option<String>,
+    /// Generate a fresh 32-byte OS CSPRNG SwarmKey for pairing.
+    #[arg(long)]
+    pub generate_key: bool,
+    /// Write the `#fragment`-only pairing URI atomically to a `0600` file (never echoes secret to stdout).
+    #[arg(long, value_name = "PATH")]
+    pub out: Option<PathBuf>,
+}
+
+impl fmt::Debug for PairMobileArgs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PairMobileArgs")
+            .field("url", &self.url)
+            .field("swarm", &self.swarm)
+            .field("key_hex", &self.key_hex.as_ref().map(|_| "<redacted>"))
+            .field("key_file", &self.key_file)
+            .field("key_env", &self.key_env)
+            .field("generate_key", &self.generate_key)
+            .field("out", &self.out)
+            .finish()
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -257,6 +314,58 @@ pub async fn run_inbox_command(
                 println!("denied {}", approval_id);
             }
         }
+        InboxCommands::PairMobile(mut pair_args) => {
+            let key_secret = resolve_pair_mobile_key(&mut pair_args)?;
+            let val = client
+                .call(
+                    "inbox.pairing_uri",
+                    json!({
+                        "url": pair_args.url,
+                        "swarm_id": pair_args.swarm,
+                        "key_hex": key_secret.0.as_str(),
+                    }),
+                )
+                .await?;
+            drop(key_secret);
+
+            let pairing_uri = ZeroizingString(
+                val.get("pairing_uri")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        CliError::Usage("daemon response missing pairing_uri".to_owned())
+                    })?
+                    .to_owned(),
+            );
+
+            if let Some(out_path) = pair_args.out.as_deref() {
+                let mut file_bytes = pairing_uri.0.as_bytes().to_vec();
+                file_bytes.push(b'\n');
+                let write_res = write_private_file_atomic(out_path, &file_bytes);
+                zeroize_bytes(&mut file_bytes);
+                write_res?;
+
+                // Strictly NEVER emit `pairing_uri` or `key` to stdout when `--out` is passed!
+                let redacted = json!({
+                    "written_to": out_path.display().to_string(),
+                    "rendezvous_url": val.get("rendezvous_url").cloned().unwrap_or(Value::Null),
+                    "swarm_id": val.get("swarm_id").cloned().unwrap_or(Value::Null),
+                    "swarm_id_hash": val.get("swarm_id_hash").cloned().unwrap_or(Value::Null),
+                    "target_peer_id": val.get("target_peer_id").cloned().unwrap_or(Value::Null),
+                });
+                if json_out {
+                    print_json(&redacted)?;
+                } else {
+                    println!(
+                        "wrote zero-knowledge mobile pairing URI (mode 0600) to {}",
+                        out_path.display()
+                    );
+                }
+            } else if json_out {
+                print_json(&val)?;
+            } else {
+                println!("{}", pairing_uri.0);
+            }
+        }
     }
     Ok(())
 }
@@ -374,6 +483,190 @@ fn print_policy_human(val: &Value) {
     }
 }
 
+struct ZeroizingString(String);
+
+impl Drop for ZeroizingString {
+    fn drop(&mut self) {
+        zeroize_string(&mut self.0);
+    }
+}
+
+fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid, aligned, writable byte inside `buf`.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
+fn zeroize_string(s: &mut String) {
+    // SAFETY: writing `0u8` to every initialized byte preserves valid UTF-8.
+    let bytes = unsafe { s.as_bytes_mut() };
+    zeroize_bytes(bytes);
+    s.clear();
+}
+
+fn strip_trailing_crlf(s: &mut String) {
+    if s.ends_with('\n') {
+        s.pop();
+    }
+    if s.ends_with('\r') {
+        s.pop();
+    }
+}
+
+fn is_strict_64_lower_hex(raw: &str) -> bool {
+    raw.len() == 64 && raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn encode_lower_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn read_bounded_reader(mut reader: impl Read, max_bytes: u64, label: &str) -> CliResult<Vec<u8>> {
+    let mut buf = Vec::new();
+    reader
+        .by_ref()
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        zeroize_bytes(&mut buf);
+        return Err(CliError::Usage(format!(
+            "{label} exceeds maximum allowed size ({max_bytes} bytes)"
+        )));
+    }
+    Ok(buf)
+}
+
+fn read_regular_key_file_bounded(path: &Path) -> CliResult<Vec<u8>> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(CliError::Usage(format!(
+            "swarm key file '{}' must be a regular non-symlink file",
+            path.display()
+        )));
+    }
+    let file = fs::File::open(path)?;
+    read_bounded_reader(file, MAX_PAIR_KEY_FILE_BYTES, "swarm key file")
+}
+
+fn resolve_pair_mobile_key(args: &mut PairMobileArgs) -> CliResult<ZeroizingString> {
+    let mut secret = if args.generate_key {
+        let key = SwarmKey::try_generate()
+            .map_err(|err| CliError::Usage(format!("failed to generate SwarmKey: {err}")))?;
+        ZeroizingString(encode_lower_hex(key.as_bytes()))
+    } else if let Some(raw) = args.key_hex.take() {
+        ZeroizingString(raw)
+    } else if let Some(path) = args.key_file.take() {
+        let mut bytes = if path == "-" {
+            read_bounded_reader(io::stdin(), MAX_PAIR_KEY_FILE_BYTES, "swarm key stdin")?
+        } else {
+            read_regular_key_file_bounded(Path::new(&path))?
+        };
+        let text = match std::str::from_utf8(&bytes) {
+            Ok(s) => s.to_owned(),
+            Err(_) => {
+                zeroize_bytes(&mut bytes);
+                return Err(CliError::Usage(
+                    "swarm key file contains non-UTF-8 bytes".to_owned(),
+                ));
+            }
+        };
+        zeroize_bytes(&mut bytes);
+        let mut s = ZeroizingString(text);
+        strip_trailing_crlf(&mut s.0);
+        s
+    } else if let Some(var) = args.key_env.take() {
+        if var.trim().is_empty() {
+            return Err(CliError::Usage(
+                "`--key-env` variable name must not be empty".to_owned(),
+            ));
+        }
+        let raw = std::env::var(&var).map_err(|_| {
+            CliError::Usage(format!(
+                "environment variable `{var}` referenced by `--key-env` is unset or not valid UTF-8"
+            ))
+        })?;
+        let mut s = ZeroizingString(raw);
+        strip_trailing_crlf(&mut s.0);
+        s
+    } else {
+        return Err(CliError::Usage(
+            "specify exactly one of `--key-hex`, `--key-file`, `--key-env`, or `--generate-key`"
+                .to_owned(),
+        ));
+    };
+
+    if !is_strict_64_lower_hex(&secret.0) {
+        zeroize_string(&mut secret.0);
+        return Err(CliError::Usage(
+            "invalid swarm key: expected exactly 64 lowercase hexadecimal characters (32-byte key)"
+                .to_owned(),
+        ));
+    }
+    Ok(secret)
+}
+
+pub(crate) fn write_private_file_atomic(target: &Path, content: &[u8]) -> CliResult<()> {
+    if let Ok(meta) = fs::symlink_metadata(target)
+        && (meta.file_type().is_symlink() || !meta.file_type().is_file())
+    {
+        return Err(CliError::Usage(format!(
+            "refusing to write pairing URI to non-regular or symlink path '{}'",
+            target.display()
+        )));
+    }
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+
+    let mut rand_bytes = [0u8; 8];
+    OsRng
+        .try_fill_bytes(&mut rand_bytes)
+        .map_err(|err| CliError::Io(io::Error::other(format!("OS CSPRNG failed: {err}"))))?;
+    let suffix = encode_lower_hex(&rand_bytes);
+    let base = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty() && !n.contains('/') && !n.contains('\\'))
+        .unwrap_or("pair-mobile");
+    let tmp_path = parent.join(format!(".{base}.tmp.{}.{suffix}", std::process::id()));
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&tmp_path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    if let Err(err) = file.write_all(content).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(CliError::Io(err));
+    }
+    drop(file);
+
+    if let Err(err) = fs::rename(&tmp_path, target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(CliError::Io(err));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use clap::Parser;
@@ -481,6 +774,70 @@ mod tests {
                 other => panic!("unexpected swarm subcommand: {other:?}"),
             },
             other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_inbox_pair_mobile_and_writes_0600_atomic_file() {
+        let parsed = Cli::try_parse_from([
+            "epsilon",
+            "inbox",
+            "pair-mobile",
+            "--url",
+            "https://rendezvous.example.invalid",
+            "--swarm",
+            "sw-mobile",
+            "--generate-key",
+            "--out",
+            "/tmp/pair.uri",
+            "--json",
+        ])
+        .expect("inbox pair-mobile");
+        match parsed.command {
+            Some(Commands::Inbox(InboxArgs {
+                json: true,
+                command: InboxCommands::PairMobile(mut args),
+            })) => {
+                assert_eq!(args.url, "https://rendezvous.example.invalid");
+                assert_eq!(args.swarm, "sw-mobile");
+                assert!(args.generate_key);
+                assert_eq!(args.out, Some(PathBuf::from("/tmp/pair.uri")));
+                let key = resolve_pair_mobile_key(&mut args).expect("generate key");
+                assert!(is_strict_64_lower_hex(&key.0));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        // Multiple key sources rejected at CLI parse time.
+        assert!(
+            Cli::try_parse_from([
+                "epsilon",
+                "inbox",
+                "pair-mobile",
+                "--url",
+                "https://rendezvous.example.invalid",
+                "--swarm",
+                "sw-mobile",
+                "--generate-key",
+                "--key-hex",
+                &"ab".repeat(32),
+            ])
+            .is_err()
+        );
+
+        // Atomic 0600 write test.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let out_path = dir.path().join("pairing.uri");
+        write_private_file_atomic(
+            &out_path,
+            b"epsilon-pair://v1#url=a&swarm=b&target=c&key=d\n",
+        )
+        .expect("write 0600");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&out_path).expect("meta").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
         }
     }
 }

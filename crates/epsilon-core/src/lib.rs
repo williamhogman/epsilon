@@ -41,8 +41,9 @@ pub use discovery::{
 pub use dispatch::{
     ApprovalQueueStore, DispatchDedupEntry, DispatchDedupLog, InboundDecision, InboundEvalContext,
     InboundPolicyEngine, InboundRequesterInfo, compute_dispatch_payload_sha256_hex,
-    sign_dispatch_ack, sign_dispatch_request, validate_policy_config, verify_dispatch_ack,
-    verify_dispatch_request,
+    sign_dispatch_ack, sign_dispatch_request, sign_mobile_approval_decision,
+    validate_policy_config, verify_dispatch_ack, verify_dispatch_request,
+    verify_mobile_approval_decision,
 };
 pub use error::{CoreError, CoreResult};
 pub use mesh::{

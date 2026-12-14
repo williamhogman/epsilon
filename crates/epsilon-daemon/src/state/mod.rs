@@ -1204,6 +1204,9 @@ impl DaemonState {
             "policy.set" => self.rpc_policy_set(req.params).await,
             "inbox.list" => self.rpc_inbox_list(req.params).await,
             "inbox.approve" => self.rpc_inbox_approve(req.params).await,
+            "inbox.approve_signed" => self.rpc_inbox_approve_signed(req.params).await,
+            "inbox.poll_remote" => self.rpc_inbox_poll_remote(req.params).await,
+            "inbox.pairing_uri" => self.rpc_inbox_pairing_uri(req.params).await,
             "inbox.deny" => self.rpc_inbox_deny(req.params).await,
             "dispatch.poll" => self.rpc_dispatch_poll(req.params).await,
             "events.subscribe" => Err(RpcError::new(

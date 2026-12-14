@@ -2433,6 +2433,81 @@ kbd {
 }
 
 /* ============================================================================
+   Zero-Knowledge Mobile / Rendezvous Pairing (`[D49]`, `[D52]`)
+   ============================================================================ */
+
+.eps-zk-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--ok-soft, rgba(34, 197, 94, 0.14));
+  color: var(--ok, #22c55e);
+  border: 1px solid var(--ok, #22c55e);
+  white-space: nowrap;
+}
+
+.eps-pair-status {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 12px;
+  margin-bottom: 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated, var(--surface));
+}
+
+.eps-pair-status-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12px;
+  min-width: 0;
+  word-break: break-all;
+}
+
+.eps-pair-row {
+  line-height: 1.4;
+}
+
+.eps-pair-qr-wrap {
+  flex-shrink: 0;
+  width: 112px;
+  height: 112px;
+  padding: 6px;
+  border-radius: 8px;
+  background: #ffffff;
+  border: 1px solid var(--border);
+}
+
+.eps-pair-qr {
+  display: block;
+  width: 100%;
+  height: 100%;
+  shape-rendering: crispEdges;
+}
+
+.eps-pair-qr-bg {
+  fill: #ffffff;
+}
+
+.eps-pair-qr-cell {
+  fill: #111827;
+}
+
+.eps-pair-divider {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  margin: 4px 0;
+}
+
+/* ============================================================================
    Responsive Narrow / Mobile Viewports
    ============================================================================ */
 
