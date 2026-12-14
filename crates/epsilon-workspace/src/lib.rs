@@ -1,5 +1,5 @@
 //! Workspace backend implementations (`HyperrepoBackend`, `GitWorktreeBackend`, and
-//! `CompositeWorkspaceBackend`, ADR 0008).
+//! `CompositeWorkspaceBackend`, ADR 0008, ADR 0020 `[D76]`).
 
 pub mod git;
 pub mod hyperrepo;
@@ -13,9 +13,14 @@ use epsilon_core::{
 use epsilon_proto::WorkspaceMode;
 
 pub use git::{GitWorktreeBackend, WorktreeRoot};
-pub use hyperrepo::HyperrepoBackend;
+pub use hyperrepo::{
+    HrDoctorFinding, HrDoctorReport, HrErrorEnvelope, HrHealthReply, HrHelloReply, HrRemoveReply,
+    HrSalvageReply, HrSeverity, HrStatusReport, HrTier, HrWorktreeInfo, HyperrepoBackend,
+    HyperrepoHealth,
+};
 
 const MAX_WORKER_NAME_LEN: usize = 64;
+const MAX_BASE_REF_LEN: usize = 256;
 
 /// Strictly validate a swarm worker slug (`^[a-z0-9][a-z0-9_-]{0,63}$`, `PR-08`).
 ///
@@ -53,6 +58,52 @@ pub fn validate_worker_name(name: &str) -> CoreResult<()> {
     Ok(())
 }
 
+/// Strictly validate a git ref, branch name, or commit SHA passed to CLI tools (`PR-08`).
+///
+/// Rejects empty or oversized refs, leading `-` (flag injection), leading/trailing `/` or `.`,
+/// `..` ranges, `@{` reflog syntax, `.lock` suffixes, whitespace, ASCII control bytes, and
+/// shell/git metacharacters.
+pub fn validate_base_ref(base_ref: &str) -> CoreResult<()> {
+    if base_ref.is_empty() || base_ref.len() > MAX_BASE_REF_LEN {
+        return Err(CoreError::Workspace(format!(
+            "invalid base ref '{base_ref}': length must be between 1 and {MAX_BASE_REF_LEN} characters"
+        )));
+    }
+
+    if base_ref.starts_with('-')
+        || base_ref.starts_with('/')
+        || base_ref.ends_with('/')
+        || base_ref.starts_with('.')
+        || base_ref.ends_with('.')
+        || base_ref.ends_with(".lock")
+        || base_ref.contains("..")
+        || base_ref.contains("//")
+        || base_ref.contains("/.")
+        || base_ref.contains(".lock/")
+        || base_ref.contains("@{")
+    {
+        return Err(CoreError::Workspace(format!(
+            "invalid base ref '{base_ref}': forbidden prefix, suffix, or traversal sequence"
+        )));
+    }
+
+    for ch in base_ref.chars() {
+        if ch.is_ascii_control()
+            || ch.is_whitespace()
+            || matches!(
+                ch,
+                '\0' | '~' | '^' | ':' | '?' | '*' | '[' | '\\' | ';' | '"' | '\'' | '`' | '$'
+            )
+        {
+            return Err(CoreError::Workspace(format!(
+                "invalid base ref '{base_ref}': forbidden character '{ch}'"
+            )));
+        }
+    }
+
+    Ok(())
+}
+
 /// Validate a relative path emitted by `git` before joining it to a worktree or salvage root (`PR-08`).
 pub(crate) fn validate_relative_path(rel: &str) -> CoreResult<()> {
     if rel.is_empty() || rel.contains('\0') || !git::is_safe_relative_path(Path::new(rel)) {
@@ -61,6 +112,25 @@ pub(crate) fn validate_relative_path(rel: &str) -> CoreResult<()> {
         )));
     }
     Ok(())
+}
+
+/// Create the default auto-selecting workspace backend (`HyperrepoBackend` with
+/// `GitWorktreeBackend` fallback, ADR 0008, ADR 0020 `[D76]`).
+pub fn create_workspace_backend() -> CompositeWorkspaceBackend {
+    CompositeWorkspaceBackend::new()
+}
+
+/// Detect which concrete workspace backend (`"hyperrepo"` or `"git-worktree"`) is available
+/// and healthy for `repo_path` (ADR 0008, ADR 0020 `[D76]`).
+pub async fn detect_workspace_backend(repo_path: &str) -> CoreResult<&'static str> {
+    CompositeWorkspaceBackend::new()
+        .select_backend_name(repo_path)
+        .await
+}
+
+/// Alias for [`detect_workspace_backend`] returning the selected backend name for `repo_path`.
+pub async fn detect_available_backend(repo_path: &str) -> CoreResult<&'static str> {
+    detect_workspace_backend(repo_path).await
 }
 
 /// Auto-selecting workspace backend that prefers `HyperrepoBackend` when available and falls back
@@ -214,6 +284,60 @@ mod tests {
             assert!(
                 validate_worker_name(invalid).is_err(),
                 "expected '{invalid}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn base_ref_validation_accepts_valid_refs_and_commits() {
+        for valid in [
+            "HEAD",
+            "main",
+            "refs/heads/main",
+            "refs/heads/epsilon/worker-1",
+            "refs/tags/v0.1.0",
+            "deadbeef00000000000000000000000000000001",
+            "feature/fix_login-2",
+        ] {
+            validate_base_ref(valid)
+                .unwrap_or_else(|err| panic!("expected '{valid}' to be valid, got {err}"));
+        }
+    }
+
+    #[test]
+    fn base_ref_validation_rejects_flag_injection_and_unsafe_refs() {
+        let too_long = "a".repeat(257);
+        for invalid in [
+            "",
+            "-b",
+            "--force",
+            "--base=main",
+            "/leading",
+            "trailing/",
+            ".hidden",
+            "trailing.",
+            "branch.lock",
+            "a..b",
+            "a//b",
+            "a/.hidden",
+            "HEAD@{0}",
+            "HEAD~1",
+            "HEAD^",
+            "a:b",
+            "has space",
+            "has\nnewline",
+            "has\0null",
+            "a\\b",
+            "a*b",
+            "a?b",
+            "a[0]",
+            "$(whoami)",
+            "`id`",
+            too_long.as_str(),
+        ] {
+            assert!(
+                validate_base_ref(invalid).is_err(),
+                "expected base ref '{invalid}' to be rejected"
             );
         }
     }
