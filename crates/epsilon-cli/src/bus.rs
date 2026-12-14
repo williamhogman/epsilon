@@ -1,10 +1,11 @@
-//! Fail-closed `epsilon bus` CLI subcommands (`[D39]` `[D40]` `[D49]` `[D50]` `[D52]` `[D59]`,
-//! `PR-08`, ADR 0016):
-//! - `epsilon bus id`
-//! - `epsilon bus keygen`
-//! - `epsilon bus cert {issue,verify}`
-//! - `epsilon bus rendezvous {announce,discover,post,poll}`
-//! - `epsilon bus serve-rendezvous`
+//! Fail-closed `epsilon bus` CLI subcommands (`[D39]` `[D40]` `[D49]` `[D50]` `[D52]` `[D59]`
+//! `[D74]`, `PR-02`, `PR-08`, ADR 0016, ADR 0020):
+//! - `epsilon bus id` -> canonical Layer-1 RPC `mesh.bus.id`
+//! - `epsilon bus keygen` (local CSPRNG symmetric swarm key)
+//! - `epsilon bus cert {issue,verify}` -> canonical Layer-1 RPCs `mesh.cert.{issue,verify}`
+//! - `epsilon bus rendezvous {announce,discover,post,poll}` -> canonical Layer-1 RPCs
+//!   `mesh.rendezvous.{announce,discover,post,poll}`
+//! - `epsilon bus serve-rendezvous` (local self-hosted ZK rendezvous server)
 
 use std::fmt;
 use std::fs::{self, OpenOptions};
@@ -58,7 +59,7 @@ pub struct BusArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum BusCommands {
-    /// Show this daemon's persistent Ed25519 bus peer identity (`bus.id`).
+    /// Show this daemon's persistent Ed25519 Layer-1 mesh peer identity (`mesh.bus.id`).
     Id(BusIdArgs),
     /// Locally generate a fresh 32-byte OS CSPRNG symmetric swarm key.
     Keygen(BusKeygenArgs),
@@ -72,7 +73,7 @@ pub enum BusCommands {
 
 #[derive(Debug, Args)]
 pub struct BusIdArgs {
-    /// Emit exact JSON response from `bus.id`.
+    /// Emit exact JSON response from `mesh.bus.id`.
     #[arg(long)]
     pub json: bool,
 }
@@ -96,9 +97,9 @@ pub struct BusCertArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum BusCertCommands {
-    /// Issue a signed swarm join certificate (`bus.cert.issue`).
+    /// Issue a signed swarm join certificate (`mesh.cert.issue`).
     Issue(BusCertIssueArgs),
-    /// Verify a signed swarm join certificate fail-closed (`bus.cert.verify`).
+    /// Verify a signed swarm join certificate fail-closed (`mesh.cert.verify`).
     Verify(BusCertVerifyArgs),
 }
 
@@ -147,7 +148,7 @@ pub struct BusCertIssueArgs {
     #[arg(long, value_name = "PATH")]
     pub out: Option<PathBuf>,
 
-    /// Emit exact JSON response from `bus.cert.issue`.
+    /// Emit exact JSON response from `mesh.cert.issue`.
     #[arg(long)]
     pub json: bool,
 }
@@ -184,7 +185,7 @@ pub struct BusCertVerifyArgs {
     #[arg(long, value_name = "HEX")]
     pub ca_pubkey: Option<String>,
 
-    /// Emit exact JSON response from `bus.cert.verify`.
+    /// Emit exact JSON response from `mesh.cert.verify`.
     #[arg(long)]
     pub json: bool,
 }
@@ -197,13 +198,13 @@ pub struct BusRendezvousArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum BusRendezvousCommands {
-    /// Sign and publish this daemon's peer discovery announcement (`bus.rendezvous.announce`).
+    /// Sign and publish this daemon's peer discovery announcement (`mesh.rendezvous.announce`).
     Announce(BusRendezvousAnnounceArgs),
-    /// Discover active verified peers for a swarm (`bus.rendezvous.discover`).
+    /// Discover active verified peers for a swarm (`mesh.rendezvous.discover`).
     Discover(BusRendezvousDiscoverArgs),
-    /// Encrypt and post a zero-knowledge envelope (`bus.rendezvous.post`).
+    /// Encrypt and post a zero-knowledge envelope (`mesh.rendezvous.post`).
     Post(BusRendezvousPostArgs),
-    /// Poll and decrypt zero-knowledge envelopes (`bus.rendezvous.poll`).
+    /// Poll and decrypt zero-knowledge envelopes (`mesh.rendezvous.poll`).
     Poll(BusRendezvousPollArgs),
 }
 
@@ -229,7 +230,7 @@ pub struct BusRendezvousAnnounceArgs {
     #[arg(long, value_name = "DURATION")]
     pub ttl: Option<String>,
 
-    /// Emit exact JSON response from `bus.rendezvous.announce`.
+    /// Emit exact JSON response from `mesh.rendezvous.announce`.
     #[arg(long)]
     pub json: bool,
 }
@@ -244,7 +245,7 @@ pub struct BusRendezvousDiscoverArgs {
     #[arg(long, value_name = "ID")]
     pub swarm: Option<String>,
 
-    /// Emit exact JSON response from `bus.rendezvous.discover`.
+    /// Emit exact JSON response from `mesh.rendezvous.discover`.
     #[arg(long)]
     pub json: bool,
 }
@@ -297,7 +298,7 @@ pub struct BusRendezvousPostArgs {
     #[arg(long, value_name = "PATH")]
     pub file: Option<String>,
 
-    /// Emit exact JSON response from `bus.rendezvous.post`.
+    /// Emit exact JSON response from `mesh.rendezvous.post`.
     #[arg(long)]
     pub json: bool,
 }
@@ -371,7 +372,7 @@ pub struct BusRendezvousPollArgs {
     #[arg(long)]
     pub raw: bool,
 
-    /// Emit exact JSON response from `bus.rendezvous.poll`.
+    /// Emit exact JSON response from `mesh.rendezvous.poll`.
     #[arg(long)]
     pub json: bool,
 }
@@ -543,7 +544,7 @@ async fn run_bus_id(
     args: BusIdArgs,
 ) -> CliResult<()> {
     let conn = connect_rpc(ssh_host, ssh_key, endpoints, autostart).await?;
-    let val = conn.client().call("bus.id", json!({})).await?;
+    let val = conn.client().call("mesh.bus.id", json!({})).await?;
     if args.json {
         return print_json(&val);
     }
@@ -637,7 +638,7 @@ async fn run_bus_cert_issue(
     let conn = connect_rpc(ssh_host, ssh_key, endpoints, autostart).await?;
     let val = conn
         .client()
-        .call("bus.cert.issue", Value::Object(params))
+        .call("mesh.cert.issue", Value::Object(params))
         .await?;
     let resp: BusCertIssueResponse = serde_json::from_value(val.clone())?;
 
@@ -733,7 +734,7 @@ async fn run_bus_cert_verify(
     let conn = connect_rpc(ssh_host, ssh_key, endpoints, autostart).await?;
     let val = conn
         .client()
-        .call("bus.cert.verify", Value::Object(params))
+        .call("mesh.cert.verify", Value::Object(params))
         .await?;
     let resp: BusCertVerifyResponse = serde_json::from_value(val.clone())?;
     if !resp.valid {
@@ -794,7 +795,7 @@ async fn run_bus_rendezvous_announce(
     let conn = connect_rpc(ssh_host, ssh_key, endpoints, autostart).await?;
     let val = conn
         .client()
-        .call("bus.rendezvous.announce", Value::Object(params))
+        .call("mesh.rendezvous.announce", Value::Object(params))
         .await?;
     if args.json {
         return print_json(&val);
@@ -827,7 +828,7 @@ async fn run_bus_rendezvous_discover(
     let val = conn
         .client()
         .call(
-            "bus.rendezvous.discover",
+            "mesh.rendezvous.discover",
             json!({
                 "url": args.url,
                 "swarm_id": swarm_id,
@@ -900,7 +901,7 @@ async fn run_bus_rendezvous_post(
 
     let val = conn
         .client()
-        .call("bus.rendezvous.post", Value::Object(params))
+        .call("mesh.rendezvous.post", Value::Object(params))
         .await?;
     if json_mode {
         return print_json(&val);
@@ -943,7 +944,7 @@ async fn run_bus_rendezvous_poll(
 
     let val = ZeroizingPollValue(
         conn.client()
-            .call("bus.rendezvous.poll", Value::Object(params))
+            .call("mesh.rendezvous.poll", Value::Object(params))
             .await?,
     );
 
