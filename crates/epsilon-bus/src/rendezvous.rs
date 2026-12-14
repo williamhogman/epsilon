@@ -1562,6 +1562,46 @@ impl RendezvousClient {
         Ok(parsed.seq)
     }
 
+    /// Poll `GET /v1/envelopes/{swarm_id_hash}?after_seq={after_seq}` and return the raw
+    /// sequenced envelopes after strictly verifying `seq > after_seq` and strictly ascending `seq`.
+    ///
+    /// Callers that need per-envelope fail-closed isolation (so one poisoned or wrong-key
+    /// envelope cannot block subsequent valid envelopes) can decrypt each item individually
+    /// via [`open_rendezvous_envelope`].
+    pub async fn poll_envelopes(
+        &self,
+        swarm_id: &SwarmId,
+        after_seq: u64,
+    ) -> CoreResult<Vec<SequencedRendezvousEnvelope>> {
+        validate_swarm_id(swarm_id)?;
+        let swarm_id_hash = hash_swarm_id(swarm_id);
+        let url = format!(
+            "{}/v1/envelopes/{swarm_id_hash}?after_seq={after_seq}",
+            self.base_url
+        );
+        let resp = self.http.get(&url).send().await.map_err(|err| {
+            CoreError::Io(format!("rendezvous poll_envelopes request failed: {err}"))
+        })?;
+        let status = resp.status();
+        let bytes = read_bounded_response(resp, self.max_response_bytes).await?;
+        ensure_success_status(status, &bytes, "poll_envelopes")?;
+        let parsed: EnvelopePollResponse = serde_json::from_slice(&bytes).map_err(|err| {
+            CoreError::InvalidState(format!("invalid poll_envelopes response JSON: {err}"))
+        })?;
+
+        let mut prev_seq = after_seq;
+        for item in &parsed.envelopes {
+            if item.seq <= prev_seq {
+                return Err(CoreError::InvalidState(format!(
+                    "rendezvous server returned non-ascending envelope seq {} (previous={prev_seq})",
+                    item.seq
+                )));
+            }
+            prev_seq = item.seq;
+        }
+        Ok(parsed.envelopes)
+    }
+
     /// Poll `GET /v1/envelopes/{swarm_id_hash}?after_seq={after_seq}` and decrypt every envelope
     /// locally via [`open_rendezvous_envelope`] + [`ChaCha20Poly1305Cipher`], strictly verifying
     /// `seq > after_seq`, strictly ascending `seq`, `swarm_id_hash`, and AEAD AAD authentication.
@@ -1571,32 +1611,9 @@ impl RendezvousClient {
         swarm_key: &SwarmKey,
         after_seq: u64,
     ) -> CoreResult<Vec<(u64, PeerId, Vec<u8>)>> {
-        validate_swarm_id(swarm_id)?;
-        let swarm_id_hash = hash_swarm_id(swarm_id);
-        let url = format!(
-            "{}/v1/envelopes/{swarm_id_hash}?after_seq={after_seq}",
-            self.base_url
-        );
-        let resp = self.http.get(&url).send().await.map_err(|err| {
-            CoreError::Io(format!("rendezvous poll_decrypted request failed: {err}"))
-        })?;
-        let status = resp.status();
-        let bytes = read_bounded_response(resp, self.max_response_bytes).await?;
-        ensure_success_status(status, &bytes, "poll_decrypted")?;
-        let parsed: EnvelopePollResponse = serde_json::from_slice(&bytes).map_err(|err| {
-            CoreError::InvalidState(format!("invalid poll_decrypted response JSON: {err}"))
-        })?;
-
-        let mut prev_seq = after_seq;
-        let mut out = Vec::with_capacity(parsed.envelopes.len());
-        for item in parsed.envelopes {
-            if item.seq <= prev_seq {
-                return Err(CoreError::InvalidState(format!(
-                    "rendezvous server returned non-ascending envelope seq {} (previous={prev_seq})",
-                    item.seq
-                )));
-            }
-            prev_seq = item.seq;
+        let envelopes = self.poll_envelopes(swarm_id, after_seq).await?;
+        let mut out = Vec::with_capacity(envelopes.len());
+        for item in envelopes {
             let plaintext = open_rendezvous_envelope(
                 &item.envelope,
                 swarm_id,

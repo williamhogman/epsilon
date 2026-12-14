@@ -501,7 +501,23 @@ async fn live_zero_knowledge_mobile_approval_over_loopback_rendezvous_e2e() {
         .expect("inbox.list still pending");
     assert_eq!(still_pending["pending_count"], json!(1));
 
-    // 5. Post VALID owner-signed ApproveOnce decision with fresh CSPRNG nonce.
+    // 5. Post a POISONED wrong-key envelope (seq 5) BEFORE the VALID owner-signed ApproveOnce
+    //    decision (seq 6) to verify per-envelope AEAD isolation prevents DoS of valid approvals!
+    let wrong_key = SwarmKey::try_generate().expect("generate wrong key");
+    let poison_nonce = ChaCha20Poly1305Cipher::try_generate_nonce().expect("poison nonce");
+    let seq_poison = rv_client
+        .post_encrypted(
+            &swarm_id,
+            &PeerId::from("attacker_wrong_key"),
+            &wrong_key,
+            &poison_nonce,
+            br#"{"poison":true}"#,
+            clock.now_ms(),
+        )
+        .await
+        .expect("post poisoned wrong-key envelope");
+    assert_eq!(seq_poison, 5);
+
     clock.advance(2_000);
     let valid_decision = sign_mobile_approval_decision(
         SignedMobileApprovalDecision {
@@ -536,7 +552,7 @@ async fn live_zero_knowledge_mobile_approval_over_loopback_rendezvous_e2e() {
         )
         .await
         .expect("post valid encrypted approval");
-    assert_eq!(seq_valid, 5);
+    assert_eq!(seq_valid, 6);
 
     // 6. Zero-knowledge check ([D52]): inspect raw RendezvousServer storage bytes!
     let raw_storage = rendezvous.inspect_raw_storage_bytes();
@@ -548,8 +564,9 @@ async fn live_zero_knowledge_mobile_approval_over_loopback_rendezvous_e2e() {
     assert_bytes_not_contain(&raw_storage, swarm_id.as_str());
     assert_bytes_not_contain(&raw_storage, &swarm_key_hex);
 
-    // 7. Laptop runs `inbox.poll_remote` after_seq=4 -> verifies owner signature, spawns worker
-    //    in isolated worktree, and returns `Admitted`!
+    // 7. Laptop runs `inbox.poll_remote` after_seq=4 -> rejects poisoned seq 5 cleanly without
+    //    aborting the batch, verifies owner signature on seq 6, spawns worker in isolated
+    //    worktree, and advances last_seq=6!
     let poll_ok = rpc_laptop
         .call(
             "inbox.poll_remote",
@@ -563,9 +580,12 @@ async fn live_zero_knowledge_mobile_approval_over_loopback_rendezvous_e2e() {
         .await
         .expect("inbox.poll_remote valid");
     let applied = poll_ok["applied"].as_array().unwrap();
+    let rejected = poll_ok["rejected"].as_array().unwrap();
+    assert_eq!(rejected.len(), 1);
+    assert_eq!(rejected[0]["seq"], json!(5));
     assert_eq!(applied.len(), 1);
-    assert_eq!(poll_ok["rejected"].as_array().unwrap().len(), 0);
-    assert_eq!(poll_ok["last_seq"], json!(5));
+    assert_eq!(applied[0]["seq"], json!(6));
+    assert_eq!(poll_ok["last_seq"], json!(6));
     assert_eq!(applied[0]["approval_id"], json!(approval_id));
     assert_eq!(applied[0]["status"], json!("approved_once"));
     assert_eq!(applied[0]["ack"]["status"]["status"], json!("admitted"));

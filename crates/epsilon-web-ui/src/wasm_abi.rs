@@ -160,23 +160,30 @@ impl WasmHostBridge {
     /// stores only non-secret metadata in `self.state.rendezvous_pairing` so zero secret
     /// material can ever appear in rendered DOM.
     pub fn configure_rendezvous_pairing_str(&mut self, input: &str) -> Result<(), i32> {
+        const REJECTED_BANNER: &str =
+            "Pairing rejected: invalid zero-knowledge pairing URI or fields.";
         let trimmed = input.trim();
         let (bundle, sender_peer, now_ms) = if trimmed.starts_with("epsilon-pair://") {
-            let bundle = MobilePairingBundle::from_pairing_uri(trimmed).map_err(|err| {
-                self.state.status_banner = Some(format!("Pairing rejected: {err}"));
+            let bundle = MobilePairingBundle::from_pairing_uri(trimmed).map_err(|_| {
+                self.state.status_banner = Some(REJECTED_BANNER.to_owned());
                 ABI_ERR_CRYPTO
             })?;
             (bundle, PeerId::from("mobile_owner_browser"), 0u64)
         } else {
-            let parsed: ConfigureRendezvousInput =
-                serde_json::from_str(trimmed).map_err(|_| ABI_ERR_JSON)?;
+            let parsed: ConfigureRendezvousInput = serde_json::from_str(trimmed).map_err(|_| {
+                self.state.status_banner = Some(REJECTED_BANNER.to_owned());
+                ABI_ERR_JSON
+            })?;
             let sender = parsed
                 .sender_peer
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("mobile_owner_browser");
-            let sender_peer = PeerId::parse(sender).map_err(|_| ABI_ERR_CRYPTO)?;
+            let sender_peer = PeerId::parse(sender).map_err(|_| {
+                self.state.status_banner = Some(REJECTED_BANNER.to_owned());
+                ABI_ERR_CRYPTO
+            })?;
             let now_ms = parsed.now_ms.unwrap_or(0);
 
             let bundle = if let Some(uri) = parsed
@@ -185,8 +192,8 @@ impl WasmHostBridge {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                MobilePairingBundle::from_pairing_uri(uri).map_err(|err| {
-                    self.state.status_banner = Some(format!("Pairing rejected: {err}"));
+                MobilePairingBundle::from_pairing_uri(uri).map_err(|_| {
+                    self.state.status_banner = Some(REJECTED_BANNER.to_owned());
                     ABI_ERR_CRYPTO
                 })?
             } else {
@@ -209,8 +216,8 @@ impl WasmHostBridge {
                         .trim()
                         .to_owned(),
                 };
-                b.validate().map_err(|err| {
-                    self.state.status_banner = Some(format!("Pairing rejected: {err}"));
+                b.validate().map_err(|_| {
+                    self.state.status_banner = Some(REJECTED_BANNER.to_owned());
                     ABI_ERR_CRYPTO
                 })?;
                 b

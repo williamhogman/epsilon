@@ -539,7 +539,8 @@ impl MobilePairingBundle {
         }
         validate_pairing_rendezvous_url(&self.rendezvous_url)?;
         validate_pairing_swarm_id(self.swarm_id.as_str())?;
-        PeerId::parse(self.target_peer_id.as_str())?;
+        PeerId::parse(self.target_peer_id.as_str())
+            .map_err(|_| "invalid target_peer_id in pairing bundle".to_owned())?;
         if !is_strict_64_lower_hex(&self.swarm_key_hex) {
             return Err(
                 "invalid swarm_key_hex: must be exactly 64 lowercase hexadecimal characters"
@@ -587,9 +588,7 @@ impl MobilePairingBundle {
             );
         }
         if before_hash != "epsilon-pair://v1" {
-            return Err(format!(
-                "invalid pairing URI prefix '{before_hash}': expected 'epsilon-pair://v1'"
-            ));
+            return Err("invalid pairing URI prefix: expected 'epsilon-pair://v1'".to_owned());
         }
         if fragment.is_empty() || fragment.contains('#') || fragment.contains('?') {
             return Err(
@@ -598,14 +597,30 @@ impl MobilePairingBundle {
             );
         }
 
+        struct SecretSlot(Option<String>);
+        impl Drop for SecretSlot {
+            fn drop(&mut self) {
+                if let Some(ref mut s) = self.0 {
+                    // SAFETY: overwriting every initialized byte with 0u8 preserves valid UTF-8.
+                    let bytes = unsafe { s.as_bytes_mut() };
+                    for b in bytes.iter_mut() {
+                        // SAFETY: `b` is a valid, aligned, writable byte inside `s`.
+                        unsafe { std::ptr::write_volatile(b, 0) };
+                    }
+                    compiler_fence(Ordering::SeqCst);
+                    s.clear();
+                }
+            }
+        }
+
         let mut url_val: Option<String> = None;
         let mut swarm_val: Option<String> = None;
         let mut target_val: Option<String> = None;
-        let mut key_val: Option<String> = None;
+        let mut key_val = SecretSlot(None);
 
         for part in fragment.split('&') {
             let Some((k, v)) = part.split_once('=') else {
-                return Err(format!("malformed pairing fragment segment '{part}'"));
+                return Err("malformed pairing URI fragment segment: expected key=value".to_owned());
             };
             let decoded = percent_decode_component(v)?;
             match k {
@@ -625,12 +640,13 @@ impl MobilePairingBundle {
                     }
                 }
                 "key" => {
-                    if key_val.replace(decoded).is_some() {
+                    if let Some(mut old) = key_val.0.replace(decoded) {
+                        let _scrub = SecretSlot(Some(std::mem::take(&mut old)));
                         return Err("duplicate 'key' in pairing URI fragment".to_owned());
                     }
                 }
-                other => {
-                    return Err(format!("unknown pairing URI fragment parameter '{other}'"));
+                _ => {
+                    return Err("unknown parameter in pairing URI fragment".to_owned());
                 }
             }
         }
@@ -647,6 +663,8 @@ impl MobilePairingBundle {
                     "missing 'target' parameter in pairing URI fragment".to_owned()
                 })?),
                 swarm_key_hex: key_val
+                    .0
+                    .take()
                     .ok_or_else(|| "missing 'key' parameter in pairing URI fragment".to_owned())?,
             };
         bundle.validate()?;
@@ -753,7 +771,7 @@ fn validate_pairing_rendezvous_url(raw: &str) -> Result<(), String> {
 fn validate_url_port(port: &str) -> Result<(), String> {
     let parsed: u16 = port
         .parse()
-        .map_err(|_| format!("invalid rendezvous_url port '{port}'"))?;
+        .map_err(|_| "invalid rendezvous_url port".to_owned())?;
     if parsed == 0 {
         return Err("invalid rendezvous_url port '0'".to_owned());
     }

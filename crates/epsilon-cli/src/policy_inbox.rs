@@ -510,7 +510,7 @@ fn strip_trailing_crlf(s: &mut String) {
     if s.ends_with('\n') {
         s.pop();
     }
-    if s.ends_with('\n') {
+    if s.ends_with('\r') {
         s.pop();
     }
 }

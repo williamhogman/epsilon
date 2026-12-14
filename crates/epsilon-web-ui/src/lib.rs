@@ -3085,4 +3085,56 @@ mod tests {
         assert!(bridge.rendezvous_codec().is_none());
         assert!(bridge.state.rendezvous_pairing.is_none());
     }
+
+    #[test]
+    fn malformed_pairing_uris_never_echo_secrets_in_errors_or_rendered_dom() {
+        use epsilon_proto::MobilePairingBundle;
+
+        let key_hex = "9a8b7c6d5e4f3021".repeat(4);
+        let malformed_inputs = [
+            // Missing `=` in fragment segment carrying secret key
+            format!("epsilon-pair://v1#url=https%3A%2F%2Frendezvous.example.invalid&{key_hex}"),
+            // Transposed key_hex=key (unknown parameter name is the secret!)
+            format!(
+                "epsilon-pair://v1#url=https%3A%2F%2Frendezvous.example.invalid&swarm=sw&target=peer&{key_hex}=key"
+            ),
+            // Bad prefix containing secret
+            format!("epsilon-pair://v2/{key_hex}#url=https%3A%2F%2Frendezvous.example.invalid"),
+            // Secret pasted into target_peer_id with invalid char
+            format!(
+                "epsilon-pair://v1#url=https%3A%2F%2Frendezvous.example.invalid&swarm=sw&target={key_hex}!&key={key_hex}"
+            ),
+        ];
+
+        let mut bridge = WasmHostBridge::default();
+        bridge.init();
+
+        for bad in &malformed_inputs {
+            let err = MobilePairingBundle::from_pairing_uri(bad)
+                .expect_err("malformed pairing URI must fail closed");
+            assert!(
+                !err.contains(&key_hex),
+                "from_pairing_uri error leaked secret key: {err}"
+            );
+
+            assert!(bridge.configure_rendezvous_pairing_str(bad).is_err());
+            let html = bridge.render_html_buf().to_owned();
+            assert!(
+                !html.contains(&key_hex),
+                "rendered DOM echoed secret key on malformed raw URI"
+            );
+
+            let wrapped_json = json!({ "pairing_uri": bad }).to_string();
+            assert!(
+                bridge
+                    .configure_rendezvous_pairing_str(&wrapped_json)
+                    .is_err()
+            );
+            let html_json = bridge.render_html_buf().to_owned();
+            assert!(
+                !html_json.contains(&key_hex),
+                "rendered DOM echoed secret key on malformed JSON pairing_uri"
+            );
+        }
+    }
 }

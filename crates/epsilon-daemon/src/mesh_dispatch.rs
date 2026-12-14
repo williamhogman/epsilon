@@ -13,13 +13,14 @@ use std::sync::atomic::{Ordering, compiler_fence};
 use std::time::Duration;
 
 use epsilon_bus::{
-    CHACHA20_POLY1305_KEY_LEN, Ed25519KeyPair, Ed25519Verifier, RendezvousClient, SwarmKey,
+    CHACHA20_POLY1305_KEY_LEN, ChaCha20Poly1305Cipher, Ed25519KeyPair, Ed25519Verifier,
+    RendezvousClient, SwarmKey,
 };
 use epsilon_core::{
     ApprovalQueueStore, BusTransport, CoreError, CoreResult, DispatchDedupLog, InboundDecision,
     InboundEvalContext, InboundPolicyEngine, InboundRequesterInfo, MeshNodeAuthorizer, PeerStore,
-    decode_base64, encode_base64, hash_swarm_id, sign_dispatch_ack, sign_dispatch_request,
-    validate_policy_config, verify_dispatch_ack, verify_dispatch_request,
+    decode_base64, encode_base64, hash_swarm_id, open_rendezvous_envelope, sign_dispatch_ack,
+    sign_dispatch_request, validate_policy_config, verify_dispatch_ack, verify_dispatch_request,
     verify_mobile_approval_decision,
 };
 use epsilon_proto::{
@@ -834,8 +835,8 @@ impl DaemonState {
         // Drain live ALPN_DISPATCH frames first so pending approvals are current.
         let _ = self.poll_inbound_dispatch_frames().await;
 
-        let items = client
-            .poll_decrypted(&params.swarm_id, &swarm_key, start_seq)
+        let envelopes = client
+            .poll_envelopes(&params.swarm_id, start_seq)
             .await
             .map_err(map_core_err)?;
 
@@ -843,9 +844,27 @@ impl DaemonState {
         let mut applied = Vec::new();
         let mut rejected = Vec::new();
 
-        for (seq, _sender_peer, plaintext) in items {
+        for item in envelopes {
+            let seq = item.seq;
             last_seq = last_seq.max(seq);
-            match serde_json::from_slice::<MobileRendezvousMessage>(&plaintext) {
+            let plaintext = match open_rendezvous_envelope(
+                &item.envelope,
+                &params.swarm_id,
+                swarm_key.as_bytes(),
+                &ChaCha20Poly1305Cipher,
+            ) {
+                Ok(bytes) => ZeroizingBytes(bytes),
+                Err(_) => {
+                    rejected.push(json!({
+                        "seq": seq,
+                        "error": "rendezvous envelope AEAD authentication failed",
+                    }));
+                    continue;
+                }
+            };
+            let parsed = serde_json::from_slice::<MobileRendezvousMessage>(&plaintext.0);
+            drop(plaintext);
+            match parsed {
                 Ok(MobileRendezvousMessage::ApprovalDecision(decision)) => {
                     match self.apply_signed_mobile_approval(&decision).await {
                         Ok((approval, ack)) => {
@@ -1091,6 +1110,18 @@ impl DaemonState {
                             ),
                         )
                     })?;
+                if decision.decision == ApprovalDecisionKind::ApproveForSwarm
+                    && local_tier == NodeTrustTier::OwnerDevice
+                    && authorized.trust_tier == NodeTrustTier::EphemeralVm
+                {
+                    return Err(RpcError::new(
+                        error_codes::INVALID_STATE,
+                        format!(
+                            "ephemeral_vm peer '{}' cannot be granted ApproveForSwarm on owner_device ([D68])",
+                            existing.requester_peer
+                        ),
+                    ));
+                }
 
                 let policy_cfg = self
                     .load_inbound_policy_config()
@@ -2743,6 +2774,15 @@ fn peer_matches_selector(rec: &PeerRecord, selector: &str) -> bool {
 
 fn is_strict_64_lower_hex(raw: &str) -> bool {
     raw.len() == 64 && raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+struct ZeroizingBytes(Vec<u8>);
+
+impl Drop for ZeroizingBytes {
+    fn drop(&mut self) {
+        zeroize_bytes_in_place(&mut self.0);
+        self.0.clear();
+    }
 }
 
 fn zeroize_bytes_in_place(buf: &mut [u8]) {
