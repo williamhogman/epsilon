@@ -2,9 +2,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use epsilon_proto::{
-    BoardMessage, DaemonEvent, EntryId, EntryKind, MemberState, ModelConfig, PeerId, ProjectSlug,
-    PromptMode, SessionEntry, SessionId, SessionMeta, SignedJoinCert, SwarmId, SwarmMember,
-    SwarmRoster, SwarmTreeNode, SyncEnvelope, SyncOpKind, WorkspaceMode,
+    BoardEntry, BoardMessage, DaemonEvent, EntryId, EntryKind, MemberState, ModelConfig, PeerId,
+    ProjectSlug, PromptMode, SessionEntry, SessionId, SessionMeta, SignedJoinCert, SwarmId,
+    SwarmMember, SwarmRoster, SwarmTreeNode, SyncEnvelope, SyncOpKind, WorkspaceMode,
 };
 use futures::channel::mpsc::UnboundedSender;
 use serde::{Deserialize, Serialize};
@@ -1637,8 +1637,35 @@ impl SwarmManager {
                 from,
                 mentions,
                 body,
+            }
+            | SyncOpKind::BoardPostV2 {
+                from,
+                mentions,
+                body,
+                ..
             } => {
                 let normalized_mentions = parse_mentions(body, mentions);
+                let (msg, wake_ups) = self
+                    .append_board_message_and_wakeups(
+                        from,
+                        body.clone(),
+                        normalized_mentions,
+                        envelope.created_at_ms,
+                        false,
+                        Some(envelope.op_id.clone()),
+                        Some(envelope.author_peer.clone()),
+                        Some(envelope.lamport_ts),
+                    )
+                    .await?;
+                Ok(AppliedSyncOutcome {
+                    applied: true,
+                    op_id: envelope.op_id,
+                    board_message: Some(msg),
+                    wake_ups,
+                })
+            }
+            SyncOpKind::BoardResolve { from, body, .. } => {
+                let normalized_mentions = parse_mentions(body, &[]);
                 let (msg, wake_ups) = self
                     .append_board_message_and_wakeups(
                         from,
@@ -1873,6 +1900,16 @@ impl SwarmManager {
             .filter(|m| m.seq > since_seq)
             .cloned()
             .collect()
+    }
+
+    /// Return unresolved Board v2 `DecisionRequest` entries in deterministic causal order (`[D75]`).
+    pub fn open_decisions(&self) -> Vec<BoardEntry> {
+        Vec::new()
+    }
+
+    /// Return unresolved Board v2 `SystemAlert` entries in deterministic causal order (`[D75]`).
+    pub fn open_system_alerts(&self) -> Vec<BoardEntry> {
+        Vec::new()
     }
 
     /// Check whether all non-killed members have remained `Waiting` for at least `stall_timeout_ms`

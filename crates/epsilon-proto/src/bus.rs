@@ -4,7 +4,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::project::ProjectSlug;
-use crate::swarm::{MemberState, SwarmId};
+use crate::swarm::{BoardEntryKind, BoardPayload, BoardResolution, MemberState, SwarmId};
 
 /// Maximum length in bytes for a validated [`PeerId`].
 pub const MAX_PEER_ID_LEN: usize = 128;
@@ -306,7 +306,8 @@ impl CausalClock {
     }
 }
 
-/// Operation payload carried inside an offline multi-master [`SyncEnvelope`] (`[D40]`, ADR 0016).
+/// Operation payload carried inside an offline multi-master [`SyncEnvelope`] (`[D40]`, `[D75]`,
+/// ADR 0016, ADR 0020).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SyncOpKind {
@@ -322,6 +323,27 @@ pub enum SyncOpKind {
     },
     RevokeCert {
         cert_id: String,
+    },
+    BoardPostV2 {
+        from: String,
+        #[serde(default)]
+        mentions: Vec<String>,
+        body: String,
+        #[serde(default)]
+        entry_kind: BoardEntryKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        payload: Option<BoardPayload>,
+    },
+    BoardResolve {
+        from: String,
+        target_op_id: String,
+        resolution: BoardResolution,
+        #[serde(default)]
+        body: String,
     },
 }
 
@@ -350,7 +372,56 @@ impl SyncOpKind {
                 buf.push(3);
                 write_len_prefixed_str(buf, cert_id);
             }
+            Self::BoardPostV2 {
+                from,
+                mentions,
+                body,
+                entry_kind,
+                thread_id,
+                reply_to,
+                payload,
+            } => {
+                buf.push(4);
+                write_len_prefixed_str(buf, from);
+                buf.extend_from_slice(&(mentions.len() as u64).to_be_bytes());
+                for mention in mentions {
+                    write_len_prefixed_str(buf, mention);
+                }
+                write_len_prefixed_str(buf, body);
+                buf.push(entry_kind.tag_byte());
+                write_opt_str_bus(buf, thread_id.as_deref());
+                write_opt_str_bus(buf, reply_to.as_deref());
+                match payload {
+                    Some(p) => {
+                        buf.push(1);
+                        p.write_canonical_into(buf);
+                    }
+                    None => buf.push(0),
+                }
+            }
+            Self::BoardResolve {
+                from,
+                target_op_id,
+                resolution,
+                body,
+            } => {
+                buf.push(5);
+                write_len_prefixed_str(buf, from);
+                write_len_prefixed_str(buf, target_op_id);
+                resolution.write_canonical_into(buf);
+                write_len_prefixed_str(buf, body);
+            }
         }
+    }
+}
+
+fn write_opt_str_bus(buf: &mut Vec<u8>, s: Option<&str>) {
+    match s {
+        Some(v) => {
+            buf.push(1);
+            write_len_prefixed_str(buf, v);
+        }
+        None => buf.push(0),
     }
 }
 
@@ -561,5 +632,56 @@ mod tests {
         let mut cert_a_diff_sig = cert_a.clone();
         cert_a_diff_sig.signature_hex = "sig2".to_owned();
         assert_eq!(cert_a.canonical_bytes(), cert_a_diff_sig.canonical_bytes());
+    }
+
+    #[test]
+    fn sync_op_board_v2_and_resolve_canonical_bytes_are_domain_separated() {
+        let mut clock = CausalClock::new();
+        clock.tick(&PeerId::from("peer-a"));
+        let v1 = SyncEnvelope {
+            op_id: "op-1".to_owned(),
+            swarm_id: SwarmId::from("sw-1"),
+            author_peer: PeerId::from("peer-a"),
+            lamport_ts: 1,
+            clock: clock.clone(),
+            created_at_ms: 100,
+            kind: SyncOpKind::BoardPost {
+                from: "coord".to_owned(),
+                mentions: vec![],
+                body: "hello".to_owned(),
+            },
+            signature_hex: "sig".to_owned(),
+        };
+        let v2 = SyncEnvelope {
+            kind: SyncOpKind::BoardPostV2 {
+                from: "coord".to_owned(),
+                mentions: vec![],
+                body: "hello".to_owned(),
+                entry_kind: BoardEntryKind::DecisionRequest,
+                thread_id: Some("thr-1".to_owned()),
+                reply_to: None,
+                payload: None,
+            },
+            ..v1.clone()
+        };
+        let res = SyncEnvelope {
+            kind: SyncOpKind::BoardResolve {
+                from: "coord".to_owned(),
+                target_op_id: "op-1".to_owned(),
+                resolution: BoardResolution {
+                    status: crate::swarm::BoardResolutionStatus::Approved,
+                    chosen_option: Some("hyperrepo".to_owned()),
+                    rationale: Some("fast".to_owned()),
+                    resolved_by: Some("coord".to_owned()),
+                    resolved_at_ms: Some(200),
+                    resolver_op_id: None,
+                },
+                body: "approved".to_owned(),
+            },
+            ..v1.clone()
+        };
+        assert_ne!(v1.canonical_bytes(), v2.canonical_bytes());
+        assert_ne!(v2.canonical_bytes(), res.canonical_bytes());
+        assert_ne!(v1.canonical_bytes(), res.canonical_bytes());
     }
 }

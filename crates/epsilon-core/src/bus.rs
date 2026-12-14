@@ -656,7 +656,10 @@ impl OfflineSwarmSync {
 
         // Enforce role capabilities per operation kind.
         match &env.kind {
-            SyncOpKind::BoardPost { .. } | SyncOpKind::MemberStateUpdate { .. } => {
+            SyncOpKind::BoardPost { .. }
+            | SyncOpKind::BoardPostV2 { .. }
+            | SyncOpKind::BoardResolve { .. }
+            | SyncOpKind::MemberStateUpdate { .. } => {
                 if !role.can_post_board() {
                     return Err(CoreError::InvalidState(format!(
                         "peer role '{role:?}' is not authorized to post swarm operations"
@@ -860,7 +863,14 @@ impl OfflineSwarmSync {
     pub fn ordered_board_posts(&self) -> Vec<(u64, &SyncEnvelope)> {
         self.ops
             .values()
-            .filter(|env| matches!(env.kind, SyncOpKind::BoardPost { .. }))
+            .filter(|env| {
+                matches!(
+                    env.kind,
+                    SyncOpKind::BoardPost { .. }
+                        | SyncOpKind::BoardPostV2 { .. }
+                        | SyncOpKind::BoardResolve { .. }
+                )
+            })
             .enumerate()
             .map(|(idx, env)| ((idx as u64) + 1, env))
             .collect()
@@ -1258,6 +1268,38 @@ fn validate_sync_op_kind(kind: &SyncOpKind) -> CoreResult<()> {
                 ));
             }
             Ok(())
+        }
+        SyncOpKind::BoardPostV2 {
+            from,
+            entry_kind,
+            payload,
+            ..
+        } => {
+            if from.trim().is_empty() {
+                return Err(CoreError::InvalidEntry(
+                    "board post 'from' must not be empty".to_owned(),
+                ));
+            }
+            if let Some(p) = payload
+                && p.kind() != *entry_kind
+            {
+                return Err(CoreError::InvalidEntry(format!(
+                    "board post v2 payload kind '{}' does not match entry kind '{}'",
+                    p.kind(),
+                    entry_kind
+                )));
+            }
+            Ok(())
+        }
+        SyncOpKind::BoardResolve {
+            from, target_op_id, ..
+        } => {
+            if from.trim().is_empty() {
+                return Err(CoreError::InvalidEntry(
+                    "board resolve 'from' must not be empty".to_owned(),
+                ));
+            }
+            validate_non_empty_id("target_op_id", target_op_id)
         }
         SyncOpKind::MemberStateUpdate { member, .. } => {
             if member.trim().is_empty() {

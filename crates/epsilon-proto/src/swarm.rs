@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::fmt;
+use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
@@ -157,8 +158,498 @@ impl BoardMessage {
     }
 }
 
+/// Typed entry kind for structured Board v2 coordination (`[D75]`, ADR 0020).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum BoardEntryKind {
+    #[default]
+    Message,
+    DecisionRequest,
+    Handoff,
+    TaskCard,
+    ReviewVerdict,
+    SystemAlert,
+}
+
+impl BoardEntryKind {
+    /// Returns `true` for the legacy default `Message` kind so plain v1 entries omit `"kind"` on
+    /// serialization (`PR-02`).
+    pub fn is_default(&self) -> bool {
+        matches!(self, Self::Message)
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Message => "message",
+            Self::DecisionRequest => "decision_request",
+            Self::Handoff => "handoff",
+            Self::TaskCard => "task_card",
+            Self::ReviewVerdict => "review_verdict",
+            Self::SystemAlert => "system_alert",
+        }
+    }
+
+    pub fn tag_byte(&self) -> u8 {
+        match self {
+            Self::Message => 1,
+            Self::DecisionRequest => 2,
+            Self::Handoff => 3,
+            Self::TaskCard => 4,
+            Self::ReviewVerdict => 5,
+            Self::SystemAlert => 6,
+        }
+    }
+}
+
+impl fmt::Display for BoardEntryKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for BoardEntryKind {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "message" | "msg" => Ok(Self::Message),
+            "decision_request" | "decision-request" | "decision" => Ok(Self::DecisionRequest),
+            "handoff" => Ok(Self::Handoff),
+            "task_card" | "task-card" | "task" => Ok(Self::TaskCard),
+            "review_verdict" | "review-verdict" | "review" | "verdict" => Ok(Self::ReviewVerdict),
+            "system_alert" | "system-alert" | "alert" => Ok(Self::SystemAlert),
+            other => Err(format!(
+                "unknown board entry kind '{other}' (expected message, decision_request, handoff, task_card, review_verdict, or system_alert)"
+            )),
+        }
+    }
+}
+
+/// Resolution outcome carried by an append-only causal `Resolve` op (`[D75]`, ADR 0020).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BoardResolutionStatus {
+    Resolved,
+    Approved,
+    Rejected,
+    Superseded,
+    Dismissed,
+}
+
+impl BoardResolutionStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Resolved => "resolved",
+            Self::Approved => "approved",
+            Self::Rejected => "rejected",
+            Self::Superseded => "superseded",
+            Self::Dismissed => "dismissed",
+        }
+    }
+
+    pub fn tag_byte(&self) -> u8 {
+        match self {
+            Self::Resolved => 1,
+            Self::Approved => 2,
+            Self::Rejected => 3,
+            Self::Superseded => 4,
+            Self::Dismissed => 5,
+        }
+    }
+}
+
+impl fmt::Display for BoardResolutionStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for BoardResolutionStatus {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "resolved" => Ok(Self::Resolved),
+            "approved" => Ok(Self::Approved),
+            "rejected" => Ok(Self::Rejected),
+            "superseded" => Ok(Self::Superseded),
+            "dismissed" => Ok(Self::Dismissed),
+            other => Err(format!(
+                "unknown resolution status '{other}' (expected resolved, approved, rejected, superseded, or dismissed)"
+            )),
+        }
+    }
+}
+
+/// Causal resolution metadata applied to a prior Board v2 entry (`[D75]`, ADR 0020).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardResolution {
+    pub status: BoardResolutionStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chosen_option: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rationale: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolver_op_id: Option<String>,
+}
+
+impl BoardResolution {
+    /// Deterministic length-prefixed canonical encoding for signed `SyncEnvelope`s (`PR-01`, `PR-08`).
+    pub fn write_canonical_into(&self, buf: &mut Vec<u8>) {
+        buf.push(self.status.tag_byte());
+        write_opt_str(buf, self.chosen_option.as_deref());
+        write_opt_str(buf, self.rationale.as_deref());
+        write_opt_str(buf, self.resolved_by.as_deref());
+        write_opt_u64(buf, self.resolved_at_ms);
+        write_opt_str(buf, self.resolver_op_id.as_deref());
+    }
+}
+
+/// Verdict outcome for a `ReviewVerdict` Board v2 entry (`[D75]`, ADR 0020).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewOutcome {
+    Approve,
+    RequestChanges,
+    Refuted,
+    NoRefutation,
+}
+
+impl ReviewOutcome {
+    pub fn tag_byte(&self) -> u8 {
+        match self {
+            Self::Approve => 1,
+            Self::RequestChanges => 2,
+            Self::Refuted => 3,
+            Self::NoRefutation => 4,
+        }
+    }
+}
+
+/// Severity for a `SystemAlert` Board v2 entry (`[D75]`, ADR 0020).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlertSeverity {
+    Info,
+    Warning,
+    Error,
+    Critical,
+}
+
+impl AlertSeverity {
+    pub fn tag_byte(&self) -> u8 {
+        match self {
+            Self::Info => 1,
+            Self::Warning => 2,
+            Self::Error => 3,
+            Self::Critical => 4,
+        }
+    }
+}
+
+/// Optional structured payload attached to typed Board v2 entries (`[D75]`, ADR 0020).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum BoardPayload {
+    DecisionRequest {
+        question: String,
+        #[serde(default)]
+        options: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recommended: Option<String>,
+        #[serde(default)]
+        blocking: bool,
+    },
+    Handoff {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        commit: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tree: Option<String>,
+        #[serde(default)]
+        artifacts: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next_owner: Option<String>,
+    },
+    TaskCard {
+        task_id: String,
+        title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<String>,
+        #[serde(default)]
+        acceptance: Vec<String>,
+    },
+    ReviewVerdict {
+        outcome: ReviewOutcome,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_commit: Option<String>,
+        #[serde(default)]
+        findings: Vec<String>,
+    },
+    SystemAlert {
+        severity: AlertSeverity,
+        code: String,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        details: BTreeMap<String, String>,
+    },
+}
+
+impl BoardPayload {
+    /// Returns the [`BoardEntryKind`] matching this structured payload.
+    pub fn kind(&self) -> BoardEntryKind {
+        match self {
+            Self::DecisionRequest { .. } => BoardEntryKind::DecisionRequest,
+            Self::Handoff { .. } => BoardEntryKind::Handoff,
+            Self::TaskCard { .. } => BoardEntryKind::TaskCard,
+            Self::ReviewVerdict { .. } => BoardEntryKind::ReviewVerdict,
+            Self::SystemAlert { .. } => BoardEntryKind::SystemAlert,
+        }
+    }
+
+    /// Deterministic length-prefixed canonical encoding for signed `SyncEnvelope`s (`PR-01`, `PR-08`).
+    pub fn write_canonical_into(&self, buf: &mut Vec<u8>) {
+        match self {
+            Self::DecisionRequest {
+                question,
+                options,
+                recommended,
+                blocking,
+            } => {
+                buf.push(1);
+                write_len_prefixed_str(buf, question);
+                write_str_vec(buf, options);
+                write_opt_str(buf, recommended.as_deref());
+                buf.push(u8::from(*blocking));
+            }
+            Self::Handoff {
+                branch,
+                commit,
+                tree,
+                artifacts,
+                next_owner,
+            } => {
+                buf.push(2);
+                write_opt_str(buf, branch.as_deref());
+                write_opt_str(buf, commit.as_deref());
+                write_opt_str(buf, tree.as_deref());
+                write_str_vec(buf, artifacts);
+                write_opt_str(buf, next_owner.as_deref());
+            }
+            Self::TaskCard {
+                task_id,
+                title,
+                owner,
+                status,
+                acceptance,
+            } => {
+                buf.push(3);
+                write_len_prefixed_str(buf, task_id);
+                write_len_prefixed_str(buf, title);
+                write_opt_str(buf, owner.as_deref());
+                write_opt_str(buf, status.as_deref());
+                write_str_vec(buf, acceptance);
+            }
+            Self::ReviewVerdict {
+                outcome,
+                target_commit,
+                findings,
+            } => {
+                buf.push(4);
+                buf.push(outcome.tag_byte());
+                write_opt_str(buf, target_commit.as_deref());
+                write_str_vec(buf, findings);
+            }
+            Self::SystemAlert {
+                severity,
+                code,
+                details,
+            } => {
+                buf.push(5);
+                buf.push(severity.tag_byte());
+                write_len_prefixed_str(buf, code);
+                buf.extend_from_slice(&(details.len() as u64).to_be_bytes());
+                for (k, v) in details {
+                    write_len_prefixed_str(buf, k);
+                    write_len_prefixed_str(buf, v);
+                }
+            }
+        }
+    }
+}
+
+/// Lossless Board v2 superset of [`BoardMessage`] (`[D75]`, `PR-02`, `PR-06`, ADR 0020).
+///
+/// Shares the exact top-level JSON schema of [`BoardMessage`] with strictly additive
+/// `#[serde(default)]` Board v2 fields, so legacy v1 `board.jsonl` lines deserialize losslessly
+/// and v2 JSON lines remain readable by legacy [`BoardMessage`] clients.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardEntry {
+    pub seq: u64,
+    pub swarm_id: SwarmId,
+    pub from: String,
+    #[serde(default)]
+    pub mentions: Vec<String>,
+    pub body: String,
+    pub ts_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_peer: Option<PeerId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lamport_ts: Option<u64>,
+    #[serde(default, skip_serializing_if = "BoardEntryKind::is_default")]
+    pub kind: BoardEntryKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<BoardPayload>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolves_op_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<BoardResolution>,
+}
+
+impl BoardEntry {
+    /// Upgrade a legacy [`BoardMessage`] into a [`BoardEntry`] with default v2 fields (`PR-02`).
+    pub fn from_message(msg: BoardMessage) -> Self {
+        Self {
+            seq: msg.seq,
+            swarm_id: msg.swarm_id,
+            from: msg.from,
+            mentions: msg.mentions,
+            body: msg.body,
+            ts_ms: msg.ts_ms,
+            op_id: msg.op_id,
+            origin_peer: msg.origin_peer,
+            lamport_ts: msg.lamport_ts,
+            kind: BoardEntryKind::Message,
+            thread_id: None,
+            reply_to: None,
+            payload: None,
+            resolves_op_id: None,
+            resolution: None,
+        }
+    }
+
+    /// Project this v2 entry down to a backwards-compatible [`BoardMessage`] for legacy consumers.
+    pub fn to_board_message(&self) -> BoardMessage {
+        BoardMessage {
+            seq: self.seq,
+            swarm_id: self.swarm_id.clone(),
+            from: self.from.clone(),
+            mentions: self.mentions.clone(),
+            body: self.body.clone(),
+            ts_ms: self.ts_ms,
+            op_id: self.op_id.clone(),
+            origin_peer: self.origin_peer.clone(),
+            lamport_ts: self.lamport_ts,
+        }
+    }
+
+    /// Deterministic global causal sort key `(lamport_ts, origin_peer, op_id, seq)` (`PR-01`).
+    pub fn canonical_sort_key(&self) -> (u64, &str, &str, u64) {
+        (
+            self.lamport_ts.unwrap_or(0),
+            self.origin_peer.as_ref().map_or("", PeerId::as_str),
+            self.op_id.as_deref().unwrap_or(""),
+            self.seq,
+        )
+    }
+
+    /// Returns `true` if this entry is an append-only causal `Resolve` operation.
+    pub fn is_resolution_op(&self) -> bool {
+        self.resolves_op_id.is_some()
+    }
+
+    /// Effective thread identifier for grouping threaded board conversations.
+    pub fn effective_thread_id(&self) -> Option<&str> {
+        self.thread_id
+            .as_deref()
+            .or(self.reply_to.as_deref())
+            .or(self.resolves_op_id.as_deref())
+    }
+}
+
+/// Read-view of a [`BoardEntry`] enriched with its deterministic causal resolution state (`[D75]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedBoardEntry {
+    #[serde(flatten)]
+    pub entry: BoardEntry,
+    #[serde(default)]
+    pub is_resolved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_resolution: Option<BoardResolution>,
+}
+
+/// Summary of one threaded conversation on a swarm board (`[D75]`, ADR 0020).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardThreadSummary {
+    pub thread_id: String,
+    pub root_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_op_id: Option<String>,
+    pub root_kind: BoardEntryKind,
+    pub root_from: String,
+    pub root_body_preview: String,
+    pub entry_count: u64,
+    pub latest_seq: u64,
+    pub latest_ts_ms: u64,
+    #[serde(default)]
+    pub participants: Vec<String>,
+    #[serde(default)]
+    pub open_decision_count: u64,
+    #[serde(default)]
+    pub resolved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<BoardResolution>,
+}
+
+fn write_len_prefixed_str(buf: &mut Vec<u8>, s: &str) {
+    buf.extend_from_slice(&(s.len() as u64).to_be_bytes());
+    buf.extend_from_slice(s.as_bytes());
+}
+
+fn write_opt_str(buf: &mut Vec<u8>, s: Option<&str>) {
+    match s {
+        Some(v) => {
+            buf.push(1);
+            write_len_prefixed_str(buf, v);
+        }
+        None => buf.push(0),
+    }
+}
+
+fn write_opt_u64(buf: &mut Vec<u8>, val: Option<u64>) {
+    match val {
+        Some(v) => {
+            buf.push(1);
+            buf.extend_from_slice(&v.to_be_bytes());
+        }
+        None => buf.push(0),
+    }
+}
+
+fn write_str_vec(buf: &mut Vec<u8>, items: &[String]) {
+    buf.extend_from_slice(&(items.len() as u64).to_be_bytes());
+    for item in items {
+        write_len_prefixed_str(buf, item);
+    }
+}
+
 #[cfg(test)]
 mod tests {
+
     use super::*;
 
     #[test]
@@ -235,5 +726,58 @@ mod tests {
         assert_eq!(list[0].seq, 1);
         assert_eq!(list[1].origin_peer.as_ref().unwrap().as_str(), "peer-a");
         assert_eq!(list[2].origin_peer.as_ref().unwrap().as_str(), "peer-b");
+    }
+
+    #[test]
+    fn board_entry_v2_is_losslessly_backwards_compatible_with_v1() {
+        let legacy = r#"{
+            "seq": 1,
+            "swarm_id": "sw-1",
+            "from": "coordinator",
+            "mentions": ["worker"],
+            "body": "@worker hi",
+            "ts_ms": 100
+        }"#;
+        let entry: BoardEntry = serde_json::from_str(legacy).expect("v1 parses as BoardEntry");
+        assert_eq!(entry.kind, BoardEntryKind::Message);
+        assert!(entry.thread_id.is_none());
+        assert!(entry.reply_to.is_none());
+        assert!(entry.payload.is_none());
+        assert!(entry.resolves_op_id.is_none());
+        assert!(entry.resolution.is_none());
+        let reserialized = serde_json::to_string(&entry).expect("reserialize");
+        assert!(!reserialized.contains("\"kind\""));
+        assert!(!reserialized.contains("thread_id"));
+        assert!(!reserialized.contains("resolves_op_id"));
+
+        // Rich v2 entry deserializes cleanly into legacy BoardMessage.
+        let v2 = BoardEntry {
+            seq: 2,
+            swarm_id: SwarmId::from("sw-1"),
+            from: "coordinator".to_owned(),
+            mentions: vec!["worker".to_owned()],
+            body: "Pick backend".to_owned(),
+            ts_ms: 200,
+            op_id: Some("op-2".to_owned()),
+            origin_peer: Some(PeerId::from("peer-a")),
+            lamport_ts: Some(3),
+            kind: BoardEntryKind::DecisionRequest,
+            thread_id: Some("thr-1".to_owned()),
+            reply_to: None,
+            payload: Some(BoardPayload::DecisionRequest {
+                question: "Pick backend".to_owned(),
+                options: vec!["git".to_owned(), "hyperrepo".to_owned()],
+                recommended: Some("hyperrepo".to_owned()),
+                blocking: true,
+            }),
+            resolves_op_id: None,
+            resolution: None,
+        };
+        let v2_json = serde_json::to_string(&v2).expect("serialize v2");
+        let back_v2: BoardEntry = serde_json::from_str(&v2_json).expect("deserialize v2");
+        assert_eq!(back_v2, v2);
+        let back_legacy: BoardMessage =
+            serde_json::from_str(&v2_json).expect("v2 readable by legacy BoardMessage");
+        assert_eq!(back_legacy, v2.to_board_message());
     }
 }

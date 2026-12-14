@@ -3,6 +3,7 @@
 //! This crate performs zero OS or network I/O and uses `BTreeMap` rather than
 //! `HashMap` to guarantee deterministic serialization (`PR-01`).
 
+pub mod agent;
 pub mod bus;
 pub mod compute;
 pub mod dispatch;
@@ -18,6 +19,9 @@ pub mod task;
 pub mod tool;
 pub mod user_agent;
 
+pub use agent::{
+    AgentKind, AgentLifecycleState, AgentRecord, AgentTreeNode, InboxItem, InboxItemKind,
+};
 pub use bus::{
     ALPN_DISPATCH, ALPN_FILE_TRANSFER, ALPN_MESH_CTRL, ALPN_RENDEZVOUS, ALPN_RPC_PROXY,
     ALPN_SWARM_SYNC, CausalClock, FileTransferChunk, FileTransferHeader, JoinCertClaims,
@@ -54,7 +58,9 @@ pub use session::{
     SystemNoticeKind,
 };
 pub use swarm::{
-    BoardMessage, MemberState, SwarmId, SwarmMember, SwarmRoster, SwarmTreeNode, WorkspaceMode,
+    AlertSeverity, BoardEntry, BoardEntryKind, BoardMessage, BoardPayload, BoardResolution,
+    BoardResolutionStatus, BoardThreadSummary, MemberState, ResolvedBoardEntry, ReviewOutcome,
+    SwarmId, SwarmMember, SwarmRoster, SwarmTreeNode, WorkspaceMode,
 };
 pub use task::{ScheduleId, ScheduleInfo, ScheduleKind, TaskId, TaskInfo, TaskState};
 pub use tool::{
