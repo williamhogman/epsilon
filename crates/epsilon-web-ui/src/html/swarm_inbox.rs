@@ -1,8 +1,9 @@
-//! Right inspector drawer: Nested Swarm Tree, Swarm Board, Session Tree, Tasks, and Attention Inbox (`[D72]`).
+//! Right inspector drawer: Nested Swarm Tree, Swarm Board, Session Tree,
+//! Background Tasks, and Attention Inbox (`[D72]`).
 
 use std::fmt::Write as _;
 
-use epsilon_proto::{ApprovalRecord, ApprovalStatus, TaskState};
+use epsilon_proto::{ApprovalRecord, ApprovalStatus, MemberState, PeerId, TaskState};
 
 use crate::html::{
     approval_status_badge, escape_html, is_urgent_board_body, member_dot_class, member_state_label,
@@ -13,10 +14,45 @@ use crate::markdown::push_escaped;
 use crate::state::{WebUiState, truncate_single_line};
 use crate::transport::InspectorTab;
 
+const fn depth_class(depth: usize) -> &'static str {
+    match depth {
+        0 => "eps-depth-0",
+        1 => "eps-depth-1",
+        2 => "eps-depth-2",
+        3 => "eps-depth-3",
+        _ => "eps-depth-deep",
+    }
+}
+
+fn is_raw_hex_peer_id(s: &str) -> bool {
+    let trimmed = s.trim();
+    trimmed.len() >= 32 && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn human_remote_node_label<'a>(state: &'a WebUiState, peer: &PeerId) -> Option<&'a str> {
+    if let Some(lbl) = state.peer_labels.get(peer) {
+        let trimmed = lbl.trim();
+        if !trimmed.is_empty() && !is_raw_hex_peer_id(trimmed) {
+            return Some(trimmed);
+        }
+    }
+    if let Some(node) = state.mesh_nodes.iter().find(|n| &n.peer_id == peer) {
+        let trimmed = node.label.trim();
+        if !trimmed.is_empty() && !is_raw_hex_peer_id(trimmed) {
+            return Some(trimmed);
+        }
+    }
+    None
+}
+
 pub(crate) fn render_inspector(state: &WebUiState, active_tab: InspectorTab, out: &mut String) {
     out.push_str(r#"<aside class="eps-inspector" aria-label="Inspector drawer">"#);
 
     let board_count = state.board_messages.len();
+    let active_swarm_unread = state
+        .active_swarm_id
+        .as_ref()
+        .map_or(0, |sid| state.swarm_unread_mentions(sid));
     let tree_count = state.tree_entries.len();
     let running_tasks = state
         .tasks
@@ -24,11 +60,21 @@ pub(crate) fn render_inspector(state: &WebUiState, active_tab: InspectorTab, out
         .filter(|t| matches!(t.state, TaskState::Running))
         .count();
     let total_tasks = state.tasks.len();
+    let pending_inbox = state.inbox_pending_count;
 
     out.push_str(r#"<div class="eps-inspector-top"><div class="eps-seg-tabs" role="tablist">"#);
-    let pending_inbox = state.inbox_pending_count;
     for (tab, key, label, badge, tone_cls) in [
-        (InspectorTab::Board, "board", "Board", board_count, ""),
+        (
+            InspectorTab::Board,
+            "board",
+            "Board",
+            board_count,
+            if active_swarm_unread > 0 {
+                " is-accent"
+            } else {
+                ""
+            },
+        ),
         (InspectorTab::Tree, "tree", "Tree", tree_count, ""),
         (
             InspectorTab::Tasks,
@@ -49,10 +95,12 @@ pub(crate) fn render_inspector(state: &WebUiState, active_tab: InspectorTab, out
             if pending_inbox > 0 { " is-amber" } else { "" },
         ),
     ] {
-        let active = if active_tab == tab { " is-active" } else { "" };
+        let is_active = active_tab == tab;
+        let active_cls = if is_active { " is-active" } else { "" };
+        let aria_selected = if is_active { "true" } else { "false" };
         let _ = write!(
             out,
-            r#"<button type="button" role="tab" class="eps-seg-tab{active}" data-action="switch-inspector-tab" data-tab="{key}"><span>{label}</span><span class="eps-tab-count{tone_cls} eps-tabular">{badge}</span></button>"#
+            r#"<button type="button" role="tab" aria-selected="{aria_selected}" class="eps-seg-tab{active_cls}" data-action="switch-inspector-tab" data-tab="{key}"><span>{label}</span><span class="eps-tab-count{tone_cls} eps-tabular">{badge}</span></button>"#
         );
     }
     let _ = write!(
@@ -68,20 +116,26 @@ pub(crate) fn render_inspector(state: &WebUiState, active_tab: InspectorTab, out
         InspectorTab::Tasks => render_tasks_inspector(state, out),
         InspectorTab::Inbox => render_inbox_inspector(state, out),
     }
-    out.push_str("</div></aside>");
+    out.push_str("</div>");
+
+    if active_tab == InspectorTab::Board {
+        render_board_composer(state, out);
+    }
+
+    out.push_str("</aside>");
 }
 
 fn render_board_inspector(state: &WebUiState, out: &mut String) {
     out.push_str(r#"<section class="eps-panel eps-swarm">"#);
-    out.push_str(r#"<div class="eps-panel-header"><h3>Swarm Board</h3>"#);
+    out.push_str(r#"<div class="eps-panel-header"><div class="eps-panel-title-group"><h3>Swarm Board</h3></div><div class="eps-panel-actions">"#);
     let _ = write!(
         out,
-        r#"<button type="button" class="eps-icon-btn eps-icon-btn-xs" data-action="refresh-swarm" title="Refresh swarm & board">{}</button></div>"#,
+        r#"<button type="button" class="eps-icon-btn eps-icon-btn-xs" data-action="refresh-swarm" title="Refresh swarm and board" aria-label="Refresh swarm and board">{}</button></div></div>"#,
         icons::REFRESH
     );
 
     if state.swarms.len() > 1 {
-        out.push_str(r#"<div class="eps-swarm-picker">"#);
+        out.push_str(r#"<div class="eps-swarm-picker" role="group" aria-label="Switch swarm">"#);
         for sw in &state.swarms {
             let sid = escape_html(sw.swarm_id.as_str());
             let active = if state.active_swarm_id.as_ref() == Some(&sw.swarm_id) {
@@ -91,7 +145,7 @@ fn render_board_inspector(state: &WebUiState, out: &mut String) {
             };
             let _ = write!(
                 out,
-                r#"<button type="button" class="eps-chip-btn{active}" data-action="open-swarm" data-swarm-id="{sid}">{sid} ({})</button>"#,
+                r#"<button type="button" class="eps-chip-btn{active}" data-action="open-swarm" data-swarm-id="{sid}"><span>{sid}</span><span class="eps-swarm-picker-count eps-tabular">{}</span></button>"#,
                 sw.member_count
             );
         }
@@ -99,60 +153,124 @@ fn render_board_inspector(state: &WebUiState, out: &mut String) {
     }
 
     if let Some(roster) = &state.swarm_roster {
+        let rows = state.build_swarm_tree_rows();
+        let working_count = rows
+            .iter()
+            .filter(|r| matches!(r.state, MemberState::Working))
+            .count();
+
+        out.push_str(r#"<div class="eps-swarm-meta"><div class="eps-swarm-meta-top">"#);
         let _ = write!(
             out,
-            r#"<div class="eps-swarm-meta"><strong>{}</strong> <span class="eps-muted">({})</span>"#,
+            r#"<strong class="eps-swarm-title">{}</strong><span class="eps-swarm-slug eps-tabular">{}</span>"#,
             escape_html(&roster.title),
             escape_html(roster.swarm_id.as_str())
         );
         if let Some(project) = &roster.project {
             let _ = write!(
                 out,
-                r#" <span class="eps-chip eps-chip-accent eps-project-badge">[proj:{}]</span>"#,
+                r#"<span class="eps-chip eps-chip-accent eps-project-badge">[proj:{}]</span>"#,
                 escape_html(project.as_str())
             );
         }
         out.push_str("</div>");
+        let agent_word = if rows.len() == 1 { "agent" } else { "agents" };
+        let _ = write!(
+            out,
+            r#"<div class="eps-swarm-meta-sub"><span class="eps-tabular">{} {agent_word}</span><span class="eps-meta-sep" aria-hidden="true">·</span><span class="eps-tabular">{working_count} active</span></div></div>"#,
+            rows.len()
+        );
 
-        // Compact hierarchical roster inside Board tab for rapid inspection & Jump
-        let rows = state.build_swarm_tree_rows();
         if !rows.is_empty() {
+            out.push_str(r#"<div class="eps-inspector-group">"#);
+            let _ = write!(
+                out,
+                r#"<div class="eps-group-head"><span>Agents</span><span class="eps-group-count eps-tabular">{}</span></div>"#,
+                rows.len()
+            );
             out.push_str(r#"<ul class="eps-worker-tree">"#);
+            let roster_sid = escape_html(roster.swarm_id.as_str());
             for row in &rows {
                 let name = escape_html(&row.name);
-                let sel = if row.is_selected { " is-selected" } else { "" };
+                let depth_cls = depth_class(row.depth);
+                let sel_cls = if row.is_selected { " is-selected" } else { "" };
+                let current_cls = if state.active_session_id.as_ref() == Some(&row.session_id) {
+                    " is-current"
+                } else {
+                    ""
+                };
                 let dot_cls = member_dot_class(row.state);
+                let state_lbl = member_state_label(row.state);
+                let unread = state.worker_unread_mentions(&roster.swarm_id, &row.name);
+
                 let _ = write!(
                     out,
-                    r#"<li class="eps-worker-row{sel}" data-depth="{}" data-member="{name}"><span class="eps-tree-prefix">{}</span><span class="eps-dot {dot_cls}"></span><button type="button" class="eps-worker-name" data-action="select-swarm-member" data-member="{name}">{name}</button><span class="eps-chip eps-chip-subtle eps-member-{}">{}</span>"#,
-                    row.depth,
-                    escape_html(&row.prefix),
-                    member_state_label(row.state),
-                    member_state_label(row.state)
+                    r#"<li class="eps-worker-row {depth_cls}{sel_cls}{current_cls}" data-depth="{}" data-member="{name}">"#,
+                    row.depth
                 );
-                if let Some(peer) = &row.host_peer
-                    && state.is_remote_peer(peer)
-                {
-                    let label = state.peer_label(peer);
+                let _ = write!(
+                    out,
+                    r#"<div class="eps-worker-main"><span class="eps-dot {dot_cls}" title="{state_lbl}"></span><button type="button" class="eps-worker-name" data-action="select-swarm-member" data-member="{name}">{name}</button>"#
+                );
+                if unread > 0 {
                     let _ = write!(
                         out,
-                        r#"<span class="eps-node-pill" title="Remote node {}">{}</span>"#,
-                        escape_html(&label),
-                        escape_html(&label)
+                        r#"<span class="eps-unread-badge eps-tabular" title="{unread} unread mention(s)">@{unread}</span>"#
                     );
                 }
-                let roster_sid = escape_html(roster.swarm_id.as_str());
                 let _ = write!(
                     out,
-                    r#"<button type="button" class="eps-btn eps-btn-ghost eps-btn-xs" data-action="jump-worker" data-swarm-id="{roster_sid}" data-member="{name}">Jump</button></li>"#
+                    r#"<button type="button" class="eps-btn eps-btn-ghost eps-btn-xs eps-worker-jump" data-action="jump-worker" data-swarm-id="{roster_sid}" data-member="{name}">Jump</button></div>"#
                 );
+
+                out.push_str(r#"<div class="eps-worker-meta">"#);
+                let _ = write!(
+                    out,
+                    r#"<span class="eps-worker-state eps-member-{state_lbl}">{state_lbl}</span>"#
+                );
+                if !row.model.model.trim().is_empty() {
+                    let _ = write!(
+                        out,
+                        r#"<span class="eps-worker-tag eps-tabular" title="Model">{}</span>"#,
+                        escape_html(&row.model.model)
+                    );
+                }
+                if let Some(branch) = &row.branch
+                    && !branch.trim().is_empty()
+                {
+                    let _ = write!(
+                        out,
+                        r#"<span class="eps-worker-tag eps-worker-branch eps-tabular" title="Branch">{}</span>"#,
+                        escape_html(branch)
+                    );
+                }
+                if let Some(peer) = &row.host_peer
+                    && state.is_remote_peer(peer)
+                    && let Some(label) = human_remote_node_label(state, peer)
+                {
+                    let esc_label = escape_html(label);
+                    let _ = write!(
+                        out,
+                        r#"<span class="eps-node-pill" title="Remote node {esc_label}">{esc_label}</span>"#
+                    );
+                }
+                out.push_str("</div></li>");
             }
-            out.push_str("</ul>");
+            out.push_str("</ul></div>");
         }
     }
 
+    out.push_str(r#"<div class="eps-inspector-group">"#);
+    let _ = write!(
+        out,
+        r#"<div class="eps-group-head"><span>Messages</span><span class="eps-group-count eps-tabular">{}</span></div>"#,
+        state.board_messages.len()
+    );
+
     if state.board_messages.is_empty() {
-        out.push_str(r#"<div class="eps-empty">No board messages yet.</div>"#);
+        out.push_str(
+            r#"<div class="eps-empty">No board messages yet. Mention an agent with <code>@name</code> below.</div>"#,
+        );
     } else {
         out.push_str(r#"<ol class="eps-board-list">"#);
         for msg in &state.board_messages {
@@ -161,29 +279,40 @@ fn render_board_inspector(state: &WebUiState, out: &mut String) {
             let _ = write!(out, r#"<li class="eps-board-msg{urgent_cls}">"#);
             let _ = write!(
                 out,
-                r#"<div class="eps-board-head"><span class="eps-muted eps-tabular">#{}</span> <strong>{}</strong>"#,
-                msg.seq,
+                r#"<div class="eps-board-head"><strong class="eps-board-author">{}</strong>"#,
                 escape_html(&msg.from)
             );
             if is_urgent {
-                out.push_str(r#" <span class="eps-chip eps-chip-err">urgent</span>"#);
+                out.push_str(r#"<span class="eps-chip eps-chip-err">urgent</span>"#);
             }
-            for target in &msg.mentions {
-                let _ = write!(
-                    out,
-                    r#" <span class="eps-chip eps-chip-accent eps-mention">@{}</span>"#,
-                    escape_html(target)
-                );
+            let _ = write!(
+                out,
+                r#"<span class="eps-board-seq eps-tabular">#{}</span></div>"#,
+                msg.seq
+            );
+            if !msg.mentions.is_empty() {
+                out.push_str(r#"<div class="eps-board-mentions">"#);
+                for target in &msg.mentions {
+                    let _ = write!(
+                        out,
+                        r#"<span class="eps-chip eps-chip-accent eps-mention">@{}</span>"#,
+                        escape_html(target)
+                    );
+                }
+                out.push_str("</div>");
             }
-            out.push_str(r#"</div><div class="eps-board-body">"#);
+            out.push_str(r#"<div class="eps-board-body">"#);
             render_board_body_with_mentions(&msg.body, out);
             out.push_str("</div></li>");
         }
         out.push_str("</ol>");
     }
+    out.push_str("</div></section>");
+}
 
+fn render_board_composer(state: &WebUiState, out: &mut String) {
     out.push_str(r#"<form class="eps-board-composer" data-action="post-board">"#);
-    out.push_str(r#"<div class="eps-board-composer-row">"#);
+    out.push_str(r#"<div class="eps-board-composer-row eps-board-composer-meta">"#);
     let _ = write!(
         out,
         r#"<input type="text" name="from" class="eps-input eps-input-sm" value="{}" placeholder="from" aria-label="Board sender" />"#,
@@ -195,7 +324,6 @@ fn render_board_inspector(state: &WebUiState, out: &mut String) {
     out.push_str(
         r#"<div class="eps-board-composer-row"><input type="text" name="body" class="eps-input" placeholder="Post to board (@worker to mention)..." aria-label="Board message" /><button type="submit" class="eps-btn eps-btn-primary eps-btn-sm">Post</button></div></form>"#,
     );
-    out.push_str("</section>");
 }
 
 fn render_board_body_with_mentions(body: &str, out: &mut String) {
@@ -241,7 +369,8 @@ fn render_tree_inspector(state: &WebUiState, out: &mut String) {
     out.push_str(r#"<section class="eps-panel eps-tree">"#);
     let _ = write!(
         out,
-        r#"<div class="eps-panel-header"><h3>Session Tree (/tree)</h3><button type="button" class="eps-icon-btn eps-icon-btn-xs" data-action="refresh-tree" title="Refresh tree">{}</button></div>"#,
+        r#"<div class="eps-panel-header"><div class="eps-panel-title-group">{}<h3>Session Tree</h3></div><div class="eps-panel-actions"><button type="button" class="eps-icon-btn eps-icon-btn-xs" data-action="refresh-tree" title="Refresh session tree" aria-label="Refresh session tree">{}</button></div></div>"#,
+        icons::BRANCH,
         icons::REFRESH
     );
     let rows = state.build_tree_rows();
@@ -250,6 +379,7 @@ fn render_tree_inspector(state: &WebUiState, out: &mut String) {
     } else {
         out.push_str(r#"<ul class="eps-tree-list">"#);
         for row in &rows {
+            let depth_cls = depth_class(row.depth);
             let active_cls = if row.is_active_branch {
                 " is-active-branch"
             } else {
@@ -260,25 +390,25 @@ fn render_tree_inspector(state: &WebUiState, out: &mut String) {
             let eid = escape_html(row.entry_id.as_str());
             let _ = write!(
                 out,
-                r#"<li class="eps-tree-row{active_cls}{head_cls}{sel_cls}" data-entry-id="{eid}">"#
+                r#"<li class="eps-tree-row {depth_cls}{active_cls}{head_cls}{sel_cls}" data-depth="{}" data-entry-id="{eid}">"#,
+                row.depth
             );
             let _ = write!(
                 out,
-                r#"<button type="button" class="eps-tree-select" data-action="select-tree-node" data-entry-id="{eid}"><span class="eps-tree-prefix">{}</span><span class="eps-chip eps-chip-subtle">[{}]</span> <span class="eps-tree-label">{}</span>"#,
-                escape_html(&row.prefix),
+                r#"<button type="button" class="eps-tree-select" data-action="select-tree-node" data-entry-id="{eid}"><span class="eps-chip eps-chip-subtle eps-tree-kind">{}</span><span class="eps-tree-label">{}</span>"#,
                 escape_html(row.kind_badge),
                 escape_html(&row.label)
             );
             if row.is_head {
                 out.push_str(
-                    r#" <span class="eps-chip eps-chip-accent eps-head-badge">HEAD</span>"#,
+                    r#"<span class="eps-chip eps-chip-accent eps-head-badge">HEAD</span>"#,
                 );
             }
             out.push_str("</button>");
             if !row.is_head {
                 let _ = write!(
                     out,
-                    r#"<button type="button" class="eps-btn eps-btn-ghost eps-btn-xs" data-action="switch-branch" data-entry-id="{eid}">Switch</button>"#
+                    r#"<button type="button" class="eps-btn eps-btn-ghost eps-btn-xs eps-tree-switch" data-action="switch-branch" data-entry-id="{eid}">Switch</button>"#
                 );
             }
             out.push_str("</li>");
@@ -289,12 +419,26 @@ fn render_tree_inspector(state: &WebUiState, out: &mut String) {
 }
 
 fn render_tasks_inspector(state: &WebUiState, out: &mut String) {
+    let running_count = state
+        .tasks
+        .iter()
+        .filter(|t| matches!(t.state, TaskState::Running))
+        .count();
+
     out.push_str(r#"<section class="eps-panel eps-tasks">"#);
+    out.push_str(r#"<div class="eps-panel-header"><div class="eps-panel-title-group"><h3>Background Tasks</h3>"#);
+    if running_count > 0 {
+        let _ = write!(
+            out,
+            r#"<span class="eps-chip eps-chip-accent eps-tabular">{running_count} running</span>"#
+        );
+    }
     let _ = write!(
         out,
-        r#"<div class="eps-panel-header"><h3>Background Tasks</h3><button type="button" class="eps-icon-btn eps-icon-btn-xs" data-action="refresh-tasks" title="Refresh tasks">{}</button></div>"#,
+        r#"</div><div class="eps-panel-actions"><button type="button" class="eps-icon-btn eps-icon-btn-xs" data-action="refresh-tasks" title="Refresh background tasks" aria-label="Refresh background tasks">{}</button></div></div>"#,
         icons::REFRESH
     );
+
     if state.tasks.is_empty() {
         out.push_str(r#"<div class="eps-empty">No background bash tasks.</div>"#);
     } else {
@@ -315,9 +459,10 @@ fn render_tasks_inspector(state: &WebUiState, out: &mut String) {
                 TaskState::Killed => ("eps-chip-warn", "killed".to_owned(), false),
                 TaskState::Failed { .. } => ("eps-chip-err", "failed".to_owned(), false),
             };
+            let running_cls = if is_running { " is-running" } else { "" };
             let _ = write!(
                 out,
-                r#"<li class="eps-task-card"><div class="eps-task-head"><span class="eps-chip {pill_cls} eps-tabular">{}</span><span class="eps-muted eps-tabular">{tid}</span>"#,
+                r#"<li class="eps-task-card{running_cls}"><div class="eps-task-head"><span class="eps-chip {pill_cls} eps-tabular">{}</span><span class="eps-task-id eps-tabular">{tid}</span>"#,
                 escape_html(&pill_text)
             );
             if is_running {
@@ -354,16 +499,36 @@ fn render_tasks_inspector(state: &WebUiState, out: &mut String) {
 
 fn render_inbox_inspector(state: &WebUiState, out: &mut String) {
     out.push_str(r#"<section class="eps-panel eps-inbox">"#);
-    out.push_str(r#"<div class="eps-panel-header"><h3>Attention Inbox</h3>"#);
+    out.push_str(r#"<div class="eps-panel-header"><div class="eps-panel-title-group"><h3>Attention Inbox</h3>"#);
+    if state.inbox_pending_count > 0 {
+        let _ = write!(
+            out,
+            r#"<span class="eps-chip eps-chip-warn eps-tabular">{} pending</span>"#,
+            state.inbox_pending_count
+        );
+    }
+    out.push_str(r#"</div><div class="eps-panel-actions">"#);
+
+    let (pair_cls, pair_dot_cls) = if state.rendezvous_pairing.is_some() {
+        (" is-paired", "dot-ok")
+    } else {
+        ("", "dot-muted")
+    };
     let _ = write!(
         out,
-        r#"<button type="button" class="eps-icon-btn eps-icon-btn-xs" data-action="refresh-inbox" title="Refresh approvals">{}</button></div>"#,
+        r#"<button type="button" class="eps-btn eps-btn-ghost eps-btn-xs eps-pair-trigger{pair_cls}" data-action="open-modal" data-modal="pair_mobile" title="Pair mobile device for zero-knowledge remote approvals"><span class="eps-dot {pair_dot_cls}"></span><span>Pair Mobile</span></button>"#
+    );
+    let _ = write!(
+        out,
+        r#"<button type="button" class="eps-icon-btn eps-icon-btn-xs" data-action="refresh-inbox" title="Refresh approvals" aria-label="Refresh approvals">{}</button></div></div>"#,
         icons::REFRESH
     );
 
     if state.inbox_approvals.is_empty() {
-        out.push_str(
-            r#"<div class="eps-empty">No remote dispatch approvals yet. Incoming <code>ask</code>-policy requests from paired mesh nodes appear here.</div>"#,
+        let _ = write!(
+            out,
+            r#"<div class="eps-empty eps-inbox-empty"><span class="eps-empty-ico">{}</span><p class="eps-empty-title">All clear</p><p class="eps-empty-desc">No remote dispatch approvals pending. Incoming <code>ask</code>-policy requests from paired nodes appear here.</p></div>"#,
+            icons::INBOX
         );
     } else {
         out.push_str(r#"<ul class="eps-approval-list">"#);
@@ -403,11 +568,14 @@ fn render_approval_card(rec: &ApprovalRecord, out: &mut String) {
         out,
         r#"<div class="eps-approval-op"><code>{op}</code></div>"#
     );
-    let _ = write!(
-        out,
-        r#"<div class="eps-approval-meta eps-tabular"><span>id: {aid}</span><span>expires: {} ms</span></div>"#,
-        rec.expires_at_ms
-    );
+    out.push_str(r#"<div class="eps-approval-meta eps-tabular">"#);
+    let _ = write!(out, r#"<span>id: {aid}</span>"#);
+    if let Some(decided_by) = &rec.decided_by
+        && !decided_by.trim().is_empty()
+    {
+        let _ = write!(out, r#"<span>by {}</span>"#, escape_html(decided_by));
+    }
+    out.push_str("</div>");
 
     if rec.status == ApprovalStatus::Pending {
         let _ = write!(
@@ -418,6 +586,225 @@ fn render_approval_card(rec: &ApprovalRecord, out: &mut String) {
     out.push_str("</li>");
 }
 
-// -----------------------------------------------------------------------------
-// Modals: Command Palette, New Session, New Swarm, Promote Session
-// -----------------------------------------------------------------------------
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use epsilon_proto::{
+        ApprovalRecord, ApprovalStatus, BoardMessage, EntryId, EntryKind, MemberState, ModelConfig,
+        NodeTrustTier, PeerId, ProjectSlug, RemoteDispatchOp, RemoteDispatchRequest, SessionEntry,
+        SessionId, SwarmId, SwarmMember, SwarmRoster, WorkspaceMode,
+    };
+
+    use super::*;
+    use crate::state::RendezvousPairingView;
+    use crate::transport::WebView;
+
+    fn make_member(
+        name: &str,
+        parent: Option<&str>,
+        state: MemberState,
+        host_peer: Option<PeerId>,
+    ) -> SwarmMember {
+        SwarmMember {
+            name: name.to_owned(),
+            session_id: SessionId::from(format!("sess-{name}")),
+            state,
+            model: ModelConfig::new("gemini-4-neon"),
+            workspace_mode: WorkspaceMode::Worktree,
+            workspace_path: format!("/tmp/{name}"),
+            branch: Some(format!("epsilon/{name}")),
+            spawned_by: parent.map(str::to_owned),
+            last_board_seq: 0,
+            parent: parent.map(str::to_owned),
+            depth: 0,
+            host_peer,
+        }
+    }
+
+    #[test]
+    fn nested_swarm_tree_uses_depth_classes_hides_raw_hex_and_shows_unread_mentions() {
+        let raw_hex_peer = PeerId::from("a".repeat(64));
+        let named_peer = PeerId::from("b".repeat(64));
+
+        let mut members = BTreeMap::new();
+        for m in [
+            make_member("coordinator", None, MemberState::Working, None),
+            make_member(
+                "ui-director",
+                Some("coordinator"),
+                MemberState::Working,
+                Some(named_peer.clone()),
+            ),
+            make_member(
+                "ui-swarm-inbox",
+                Some("ui-director"),
+                MemberState::Waiting,
+                Some(raw_hex_peer.clone()),
+            ),
+            make_member(
+                "depth-3-worker",
+                Some("ui-swarm-inbox"),
+                MemberState::Stopped,
+                None,
+            ),
+            make_member(
+                "depth-4-worker",
+                Some("depth-3-worker"),
+                MemberState::Killed,
+                None,
+            ),
+        ] {
+            members.insert(m.name.clone(), m);
+        }
+
+        let roster = SwarmRoster {
+            swarm_id: SwarmId::from("sw-ui"),
+            title: "UI Overhaul".to_owned(),
+            base_repo_path: "/tmp/repo".to_owned(),
+            members,
+            stall_timeout_ms: None,
+            project: Some(ProjectSlug::from("epsilon")),
+            created_at_ms: 1,
+        };
+
+        let mut state = WebUiState::new();
+        state.local_peer_id = Some(PeerId::from("local-laptop"));
+        state
+            .peer_labels
+            .insert(named_peer, "dev-server".to_owned());
+        state.hydrate_swarm(
+            roster,
+            vec![BoardMessage {
+                seq: 1,
+                swarm_id: SwarmId::from("sw-ui"),
+                from: "ui-director".to_owned(),
+                mentions: vec!["ui-swarm-inbox".to_owned()],
+                body: "[urgent] @ui-swarm-inbox ship the inspector".to_owned(),
+                ts_ms: 10,
+                op_id: None,
+                origin_peer: None,
+                lamport_ts: None,
+            }],
+            1,
+        );
+        state
+            .unread_mentions_by_swarm
+            .entry(SwarmId::from("sw-ui"))
+            .or_default()
+            .insert("ui-swarm-inbox".to_owned(), 3);
+        state.active_view = WebView::Swarm;
+
+        let mut html = String::new();
+        render_inspector(&state, InspectorTab::Board, &mut html);
+
+        assert!(!html.contains("style=\""), "zero inline styles");
+        assert!(!html.contains("onclick="), "zero inline onclick");
+        assert!(html.contains("eps-depth-0"));
+        assert!(html.contains("eps-depth-1"));
+        assert!(html.contains("eps-depth-2"));
+        assert!(html.contains("eps-depth-3"));
+        assert!(html.contains("eps-depth-deep"));
+        assert!(html.contains("[proj:epsilon]"));
+        assert!(html.contains("dev-server"));
+        assert!(
+            !html.contains(raw_hex_peer.as_str()),
+            "raw 64-char hex PeerId must never appear in Swarm Tree"
+        );
+        assert!(html.contains("@3"));
+        assert!(html.contains("eps-board-msg is-urgent"));
+        assert!(html.contains(r#"class="eps-inline-mention">@ui-swarm-inbox</span>"#));
+        assert!(html.contains(r#"data-action="post-board""#));
+        assert!(html.contains(r#"name="from""#));
+        assert!(html.contains(r#"name="body""#));
+        assert!(html.contains(r#"name="urgent""#));
+    }
+
+    #[test]
+    fn inbox_renders_pair_mobile_without_secret_echo_and_tree_uses_depth_classes() {
+        let mut state = WebUiState::new();
+        state.rendezvous_pairing = Some(RendezvousPairingView {
+            rendezvous_url: "https://relay.example.invalid".to_owned(),
+            swarm_id: SwarmId::from("sw-secret"),
+            target_peer_id: PeerId::from("c".repeat(64)),
+            swarm_id_hash: "deadbeef1234567890".to_owned(),
+        });
+        state.inbox_pending_count = 1;
+        state.inbox_approvals = vec![ApprovalRecord {
+            approval_id: "appr-1".to_owned(),
+            dispatch_id: "disp-1".to_owned(),
+            requester_peer: PeerId::from("d".repeat(64)),
+            requester_label: "dev-server".to_owned(),
+            requester_tier: NodeTrustTier::DevServer,
+            swarm_id: SwarmId::from("sw-ui"),
+            project: ProjectSlug::from("epsilon"),
+            op_summary: "spawn_member:ui-swarm-inbox".to_owned(),
+            payload_sha256_hex: "e".repeat(64),
+            request: RemoteDispatchRequest {
+                dispatch_id: "disp-1".to_owned(),
+                requester_peer: PeerId::from("d".repeat(64)),
+                target_peer: PeerId::from("local"),
+                swarm_id: SwarmId::from("sw-ui"),
+                project: ProjectSlug::from("epsilon"),
+                op: RemoteDispatchOp::SpawnMember {
+                    swarm_id: SwarmId::from("sw-ui"),
+                    project: ProjectSlug::from("epsilon"),
+                    member_name: "ui-swarm-inbox".to_owned(),
+                    brief: "Polish inspector".to_owned(),
+                    model: Some(ModelConfig::new("gemini-4-neon")),
+                    workspace_mode: WorkspaceMode::Worktree,
+                    git_bundle_b64: None,
+                    git_ref: None,
+                },
+                issued_at_ms: 1,
+                expires_at_ms: 60_001,
+                payload_sha256_hex: "e".repeat(64),
+                signature_hex: "f".repeat(128),
+            },
+            status: ApprovalStatus::Pending,
+            created_at_ms: 1,
+            expires_at_ms: 60_001,
+            decided_at_ms: None,
+            decided_by: None,
+        }];
+
+        let mut inbox_html = String::new();
+        render_inspector(&state, InspectorTab::Inbox, &mut inbox_html);
+        assert!(!inbox_html.contains("style=\""));
+        assert!(inbox_html.contains(r#"data-action="open-modal" data-modal="pair_mobile""#));
+        assert!(inbox_html.contains("Pair Mobile"));
+        assert!(!inbox_html.contains("deadbeef1234567890"));
+        assert!(!inbox_html.contains("relay.example.invalid"));
+        assert!(!inbox_html.contains(&"c".repeat(64)));
+        assert!(!inbox_html.contains(&"d".repeat(64)));
+
+        // Session tree depth classes
+        state.tree_entries = vec![
+            SessionEntry {
+                id: EntryId::from("e0"),
+                parent_id: None,
+                ts_ms: 1,
+                kind: EntryKind::UserMessage {
+                    text: "root".to_owned(),
+                    mode: epsilon_proto::PromptMode::Normal,
+                },
+            },
+            SessionEntry {
+                id: EntryId::from("e1"),
+                parent_id: Some(EntryId::from("e0")),
+                ts_ms: 2,
+                kind: EntryKind::UserMessage {
+                    text: "child".to_owned(),
+                    mode: epsilon_proto::PromptMode::Normal,
+                },
+            },
+        ];
+        let mut tree_html = String::new();
+        render_inspector(&state, InspectorTab::Tree, &mut tree_html);
+        assert!(!tree_html.contains("style=\""));
+        assert!(tree_html.contains("eps-depth-0"));
+        assert!(tree_html.contains("eps-depth-1"));
+        assert!(tree_html.contains(r#"data-action="select-tree-node""#));
+        assert!(tree_html.contains(r#"data-action="switch-branch""#));
+    }
+}
