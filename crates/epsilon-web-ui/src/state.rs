@@ -3289,6 +3289,7 @@ impl WebUiState {
                 head_id: None,
                 swarm_id: summary.swarm_id.clone(),
                 agent_name: summary.agent_name.clone(),
+                is_reflector: false,
             };
             if !self.sessions.iter().any(|s| s.session_id == sid) {
                 self.sessions.insert(0, summary);
@@ -3369,6 +3370,7 @@ impl WebUiState {
                                 head_id: None,
                                 swarm_id: None,
                                 agent_name: None,
+                                is_reflector: false,
                             })
                         })
                 } else {
@@ -3545,6 +3547,7 @@ impl WebUiState {
                 head_id: None,
                 swarm_id: None,
                 agent_name: Some("user-agent".to_owned()),
+                is_reflector: false,
             };
             self.hydrate_session(meta, SessionState::Idle, Vec::new(), 0);
             self.pending_followups.push(WebAction::Subscribe {

@@ -373,6 +373,7 @@ fn select_lossless_compaction_replaces_idx_forward_advances_or_noops_when_cannot
             head_id: None,
             swarm_id: None,
             agent_name: None,
+            is_reflector: false,
         })
     };
     let call_part = |cid: &str| {

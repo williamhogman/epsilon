@@ -73,6 +73,9 @@ pub struct AgentLoopConfig {
     pub view_image_max_bytes: usize,
     /// Safety cap on turn iterations in a single run loop (proposed default).
     pub max_turn_iterations: usize,
+    /// Hard zero-recursion marker persisted in `SessionMeta.is_reflector` (`[D79]`, `PR-08`).
+    #[serde(default)]
+    pub is_reflector: bool,
 }
 
 impl AgentLoopConfig {
@@ -93,6 +96,7 @@ impl AgentLoopConfig {
             bash_tail_max_bytes: DEFAULT_BASH_TAIL_MAX_BYTES,
             view_image_max_bytes: DEFAULT_VIEW_IMAGE_MAX_BYTES,
             max_turn_iterations: DEFAULT_MAX_TURN_ITERATIONS,
+            is_reflector: false,
         }
     }
 }
@@ -255,6 +259,7 @@ impl AgentLoop {
             head_id: Some(root_id.clone()),
             swarm_id: config.swarm_id.clone(),
             agent_name: Some(config.agent_name.clone()),
+            is_reflector: config.is_reflector,
         };
 
         let mut agent = Self {

@@ -15,6 +15,7 @@ pub mod mesh_rpc;
 pub mod mesh_sync;
 pub mod os_seams;
 pub mod provider;
+pub mod reflection;
 pub mod server;
 pub mod state;
 pub mod transfer;

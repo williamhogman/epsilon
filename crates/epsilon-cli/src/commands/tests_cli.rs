@@ -1199,3 +1199,172 @@ fn clap_parses_iroh_relay_and_mesh_pair_ssh_and_cert_modes_without_conflict() {
         .is_err()
     );
 }
+
+#[test]
+fn telemetry_and_project_reflect_cli_subcommands_parse() {
+    let sessions_cli = parse_cli_from([
+        "epsilon",
+        "telemetry",
+        "sessions",
+        "--project",
+        "epsilon",
+        "--limit",
+        "25",
+        "--json",
+    ])
+    .expect("parse telemetry sessions");
+    match sessions_cli.command {
+        Some(Commands::Telemetry(crate::telemetry::TelemetryArgs {
+            json: true,
+            command:
+                crate::telemetry::TelemetryCommands::Sessions {
+                    project,
+                    session,
+                    limit,
+                },
+        })) => {
+            assert_eq!(project.as_deref(), Some("epsilon"));
+            assert!(session.is_none());
+            assert_eq!(limit, Some(25));
+        }
+        other => panic!("unexpected parse: {other:?}"),
+    }
+
+    let refl_cli = parse_cli_from([
+        "epsilon",
+        "telemetry",
+        "reflections",
+        "--project",
+        "epsilon",
+        "--status",
+        "nothing-notable",
+        "--limit",
+        "10",
+    ])
+    .expect("parse telemetry reflections");
+    match refl_cli.command {
+        Some(Commands::Telemetry(crate::telemetry::TelemetryArgs {
+            json: false,
+            command:
+                crate::telemetry::TelemetryCommands::Reflections {
+                    project,
+                    status,
+                    limit,
+                    ..
+                },
+        })) => {
+            assert_eq!(project.as_deref(), Some("epsilon"));
+            assert_eq!(status.as_deref(), Some("nothing-notable"));
+            assert_eq!(limit, Some(10));
+        }
+        other => panic!("unexpected parse: {other:?}"),
+    }
+
+    let rec_cli = parse_cli_from([
+        "epsilon",
+        "telemetry",
+        "record",
+        "--session",
+        "sess-1",
+        "--status",
+        "defects-found",
+        "--summary",
+        "Found issue",
+        "--finding-json",
+        r#"{"category":"harness_bug","summary":"s","evidence":"e","target":"coordinator"}"#,
+        "--swarm",
+        "sw-1",
+        "--project",
+        "epsilon",
+        "--json",
+    ])
+    .expect("parse telemetry record");
+    match rec_cli.command {
+        Some(Commands::Telemetry(crate::telemetry::TelemetryArgs {
+            json: true,
+            command:
+                crate::telemetry::TelemetryCommands::Record {
+                    session,
+                    status,
+                    summary,
+                    findings_json,
+                    swarm,
+                    project,
+                    ..
+                },
+        })) => {
+            assert_eq!(session, "sess-1");
+            assert_eq!(status, "defects-found");
+            assert_eq!(summary, "Found issue");
+            assert_eq!(findings_json.len(), 1);
+            assert_eq!(swarm.as_deref(), Some("sw-1"));
+            assert_eq!(project.as_deref(), Some("epsilon"));
+        }
+        other => panic!("unexpected parse: {other:?}"),
+    }
+
+    let synth_cli = parse_cli_from([
+        "epsilon",
+        "telemetry",
+        "synthesize",
+        "--project",
+        "epsilon",
+        "--limit",
+        "50",
+        "--json",
+    ])
+    .expect("parse telemetry synthesize");
+    match synth_cli.command {
+        Some(Commands::Telemetry(crate::telemetry::TelemetryArgs {
+            json: true,
+            command: crate::telemetry::TelemetryCommands::Synthesize { project, limit, .. },
+        })) => {
+            assert_eq!(project.as_deref(), Some("epsilon"));
+            assert_eq!(limit, Some(50));
+        }
+        other => panic!("unexpected parse: {other:?}"),
+    }
+
+    let proj_create = parse_cli_from([
+        "epsilon",
+        "project",
+        "create",
+        "epsilon",
+        "--repo",
+        "/work/epsilon",
+        "--reflect",
+        "on-anomaly",
+    ])
+    .expect("parse project create --reflect");
+    match proj_create.command {
+        Some(Commands::Project(ProjectArgs {
+            command: ProjectCommands::Create { slug, reflect, .. },
+            ..
+        })) => {
+            assert_eq!(slug, "epsilon");
+            assert_eq!(reflect.as_deref(), Some("on-anomaly"));
+        }
+        other => panic!("unexpected parse: {other:?}"),
+    }
+
+    let proj_update = parse_cli_from([
+        "epsilon",
+        "project",
+        "update",
+        "epsilon",
+        "--reflect",
+        "always",
+        "--json",
+    ])
+    .expect("parse project update --reflect");
+    match proj_update.command {
+        Some(Commands::Project(ProjectArgs {
+            json: true,
+            command: ProjectCommands::Update { slug, reflect, .. },
+        })) => {
+            assert_eq!(slug, "epsilon");
+            assert_eq!(reflect.as_deref(), Some("always"));
+        }
+        other => panic!("unexpected parse: {other:?}"),
+    }
+}

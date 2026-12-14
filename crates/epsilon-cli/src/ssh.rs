@@ -1152,6 +1152,7 @@ fn daemon_summary_to_meta(summary: &epsilon_daemon::SessionSummary) -> SessionMe
         head_id: summary.head_id.clone(),
         swarm_id: summary.swarm_id.clone(),
         agent_name: summary.agent_name.clone(),
+        is_reflector: false,
     }
 }
 

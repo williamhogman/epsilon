@@ -106,6 +106,7 @@ impl DaemonState {
         loop_cfg.agent_name = agent_name;
         loop_cfg.swarm_id = params.swarm_id;
         loop_cfg.system_instruction = Some(system_instruction);
+        loop_cfg.is_reflector = params.is_reflector.unwrap_or(false);
 
         let agent = AgentLoop::create(
             self.agent_deps(),
@@ -1606,9 +1607,28 @@ impl DaemonState {
         loop_cfg.agent_name = agent_name;
         loop_cfg.swarm_id = meta.swarm_id;
         loop_cfg.system_instruction = Some(system_instruction);
+        loop_cfg.is_reflector = meta.is_reflector;
 
         let agent = AgentLoop::load(self.agent_deps(), loop_cfg).await?;
         Ok(self.register_agent_loop(agent).await)
+    }
+
+    pub(crate) async fn build_session_system_prompt_pub(
+        &self,
+        workspace_path: &str,
+        swarm_id: Option<&SwarmId>,
+        agent_name: &str,
+        extra_instructions: Option<&str>,
+    ) -> String {
+        self.build_session_system_prompt(workspace_path, swarm_id, agent_name, extra_instructions)
+            .await
+    }
+
+    pub(crate) async fn register_agent_loop_pub(
+        self: &Arc<Self>,
+        agent: AgentLoop,
+    ) -> Arc<SessionRecord> {
+        self.register_agent_loop(agent).await
     }
 
     pub(crate) async fn collect_session_summaries(

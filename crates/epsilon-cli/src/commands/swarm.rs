@@ -2,9 +2,11 @@
 //! (ADRs 0007, 0010, 0014).
 
 use epsilon_daemon::RpcClient;
+use std::str::FromStr;
+
 use epsilon_proto::{
-    BoardMessage, ProjectRecord, ProjectSlugResolution, SwarmMember, SwarmRoster, SwarmTreeNode,
-    UserAgentPlacement, UserAgentRecord, WorkspaceMode,
+    BoardMessage, ProjectRecord, ProjectSlugResolution, ReflectionPolicy, SwarmMember, SwarmRoster,
+    SwarmTreeNode, UserAgentPlacement, UserAgentRecord, WorkspaceMode,
 };
 use serde_json::{Value, json};
 
@@ -469,7 +471,12 @@ pub(super) async fn run_project_command(
             max_output_tokens,
             mcp_config,
             skills_paths,
+            reflect,
         } => {
+            let parsed_reflect = reflect
+                .as_deref()
+                .map(|r| ReflectionPolicy::from_str(r).map_err(CliError::Usage))
+                .transpose()?;
             let repo_path = if is_remote {
                 repo.to_string_lossy().into_owned()
             } else {
@@ -504,6 +511,9 @@ pub(super) async fn run_project_command(
                 if !skills_paths.is_empty() {
                     obj.insert("skills_paths".to_owned(), json!(skills_paths));
                 }
+                if let Some(policy) = parsed_reflect {
+                    obj.insert("reflection_policy".to_owned(), json!(policy));
+                }
             }
             let val = client.call("project.create", params).await?;
             if json_out {
@@ -513,8 +523,58 @@ pub(super) async fn run_project_command(
                 .and_then(|v| serde_json::from_value::<ProjectRecord>(v.clone()).ok())
             {
                 println!(
-                    "created project {} ({}) repo={}",
-                    proj.slug, proj.title, proj.repo_path
+                    "created project {} ({}) reflect={} repo={}",
+                    proj.slug, proj.title, proj.reflection_policy, proj.repo_path
+                );
+            } else {
+                print_json(&val)?;
+            }
+        }
+        ProjectCommands::Update {
+            slug,
+            repo,
+            remote,
+            title,
+            model,
+            reflect,
+        } => {
+            let parsed_reflect = reflect
+                .as_deref()
+                .map(|r| ReflectionPolicy::from_str(r).map_err(CliError::Usage))
+                .transpose()?;
+            let mut params = json!({ "slug": slug });
+            if let Some(obj) = params.as_object_mut() {
+                if let Some(repo_p) = repo {
+                    let repo_path = if is_remote {
+                        repo_p.to_string_lossy().into_owned()
+                    } else {
+                        resolve_local_workspace(Some(repo_p.as_path()))?
+                    };
+                    obj.insert("repo_path".to_owned(), Value::String(repo_path));
+                }
+                if let Some(r) = remote {
+                    obj.insert("canonical_git_remote".to_owned(), Value::String(r));
+                }
+                if let Some(t) = title {
+                    obj.insert("title".to_owned(), Value::String(t));
+                }
+                if let Some(m) = model {
+                    obj.insert("default_model".to_owned(), Value::String(m));
+                }
+                if let Some(policy) = parsed_reflect {
+                    obj.insert("reflection_policy".to_owned(), json!(policy));
+                }
+            }
+            let val = client.call("project.update", params).await?;
+            if json_out {
+                print_json(&val)?;
+            } else if let Some(proj) = val
+                .get("project")
+                .and_then(|v| serde_json::from_value::<ProjectRecord>(v.clone()).ok())
+            {
+                println!(
+                    "updated project {} ({}) reflect={} repo={}",
+                    proj.slug, proj.title, proj.reflection_policy, proj.repo_path
                 );
             } else {
                 print_json(&val)?;
@@ -553,8 +613,13 @@ pub(super) async fn run_project_command(
                             })
                             .unwrap_or_else(|| "-".to_owned());
                         println!(
-                            "{}\t{}\tmodel={}\ttokens={}\trepo={}",
-                            proj.slug, proj.title, model, budget, proj.repo_path
+                            "{}\t{}\tmodel={}\treflect={}\ttokens={}\trepo={}",
+                            proj.slug,
+                            proj.title,
+                            model,
+                            proj.reflection_policy,
+                            budget,
+                            proj.repo_path
                         );
                     }
                 }
@@ -570,6 +635,7 @@ pub(super) async fn run_project_command(
             {
                 println!("project {} ({})", proj.slug, proj.title);
                 println!("  repo:  {}", proj.repo_path);
+                println!("  reflect: {}", proj.reflection_policy);
                 if let Some(ref remote) = proj.canonical_git_remote {
                     println!("  remote: {remote}");
                 }

@@ -83,6 +83,7 @@ impl DaemonState {
                 token_budget,
                 mcp_config_path: params.mcp_config_path,
                 skills_paths: params.skills_paths.unwrap_or_default(),
+                reflection_policy: params.reflection_policy,
             })
             .await
             .map_err(map_core_err)?;
@@ -140,6 +141,7 @@ impl DaemonState {
                     token_budget: params.token_budget,
                     mcp_config_path: params.mcp_config_path,
                     skills_paths: params.skills_paths,
+                    reflection_policy: params.reflection_policy,
                 },
             )
             .await

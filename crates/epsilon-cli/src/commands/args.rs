@@ -429,6 +429,8 @@ pub enum Commands {
     Policy(crate::policy_inbox::PolicyArgs),
     /// Inspect, approve, or deny pending remote dispatch requests in the local Attention Inbox (`[D70]`, ADR 0019).
     Inbox(crate::policy_inbox::InboxArgs),
+    /// Inspect zero-token session telemetry, record post-session reflections, and run synthesis (`[D79]`).
+    Telemetry(crate::telemetry::TelemetryArgs),
 }
 
 /// Native Gemini server-side tool and explicit prefix-cache flags (`[D29]`).
@@ -992,6 +994,29 @@ pub enum ProjectCommands {
         /// Optional project-scoped skills search path(s).
         #[arg(long = "skills-path", value_name = "PATH")]
         skills_paths: Vec<String>,
+        /// Post-session self-reflection policy (`off`, `on-anomaly`, or `always`; default `on-anomaly`, `[D79]`).
+        #[arg(long, value_name = "POLICY")]
+        reflect: Option<String>,
+    },
+    /// Update fields (including `--reflect` policy) on an existing Project record (`[D58]`, `[D79]`).
+    Update {
+        /// Lowercase ASCII project slug.
+        slug: String,
+        /// Updated repository root path.
+        #[arg(long, value_name = "PATH")]
+        repo: Option<PathBuf>,
+        /// Updated git remote URL.
+        #[arg(long, value_name = "URL")]
+        remote: Option<String>,
+        /// Updated human-readable project title.
+        #[arg(long, value_name = "TITLE")]
+        title: Option<String>,
+        /// Updated default model identifier.
+        #[arg(long, value_name = "MODEL")]
+        model: Option<String>,
+        /// Post-session self-reflection policy (`off`, `on-anomaly`, or `always`, `[D79]`).
+        #[arg(long, value_name = "POLICY")]
+        reflect: Option<String>,
     },
     /// List all persisted projects in deterministic slug order.
     List,

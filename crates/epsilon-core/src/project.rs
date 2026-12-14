@@ -3,7 +3,8 @@ use std::sync::Arc;
 
 use epsilon_proto::{
     CrossNodeBudgetSummary, MAX_PROJECT_SLUG_LEN, ModelConfig, PeerId, ProjectRecord, ProjectSlug,
-    ProjectSlugResolution, ProjectSpendReport, RemoteProjectSummary, TokenBudget, TokenUsage,
+    ProjectSlugResolution, ProjectSpendReport, ReflectionPolicy, RemoteProjectSummary, TokenBudget,
+    TokenUsage,
 };
 use serde::{Deserialize, Serialize};
 
@@ -433,6 +434,8 @@ pub struct CreateProjectRequest {
     pub mcp_config_path: Option<String>,
     #[serde(default)]
     pub skills_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reflection_policy: Option<ReflectionPolicy>,
 }
 
 /// Patch payload for updating an existing `ProjectRecord`.
@@ -449,6 +452,8 @@ pub struct UpdateProjectRequest {
     /// `Some(Some(path))` sets mcp_config_path; `Some(None)` clears it; `None` keeps existing.
     pub mcp_config_path: Option<Option<String>>,
     pub skills_paths: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reflection_policy: Option<ReflectionPolicy>,
 }
 
 /// Pure deterministic persistence store for first-class `Project` records under
@@ -539,6 +544,7 @@ impl<F: WorkspaceFs + ?Sized> ProjectStore<F> {
                 .map(|p| normalize_posix_path(p.trim()))
                 .filter(|p| !p.is_empty())
                 .collect(),
+            reflection_policy: req.reflection_policy.unwrap_or_default(),
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
         };
@@ -643,6 +649,9 @@ impl<F: WorkspaceFs + ?Sized> ProjectStore<F> {
                 .map(|p| normalize_posix_path(p.trim()))
                 .filter(|p| !p.is_empty())
                 .collect();
+        }
+        if let Some(policy) = req.reflection_policy {
+            record.reflection_policy = policy;
         }
         record.updated_at_ms = self.clock.now_ms();
         let path = self.project_file(slug)?;

@@ -441,6 +441,7 @@ impl<F: WorkspaceFs + ?Sized> UserAgentStore<F> {
                 head_id: Some(root_id),
                 swarm_id: None,
                 agent_name: Some("user-agent".to_owned()),
+                is_reflector: false,
             }),
         })?;
 

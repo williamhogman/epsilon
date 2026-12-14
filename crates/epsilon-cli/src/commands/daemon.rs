@@ -85,10 +85,20 @@ pub(super) async fn run_daemon_command(
 
     init_daemon_tracing();
 
+    let auto_reflect = non_empty_env_string("EPSILON_AUTO_REFLECT")
+        .map(|v| {
+            !matches!(
+                v.to_ascii_lowercase().as_str(),
+                "0" | "false" | "off" | "no"
+            )
+        })
+        .unwrap_or(true);
+
     let mut cfg = endpoints
         .to_daemon_config()
         .with_iroh_relay_config(relay_cfg)
-        .with_enable_iroh_listener(enable_listener);
+        .with_enable_iroh_listener(enable_listener)
+        .with_enable_auto_reflection(auto_reflect);
     if let Some(model) = resolve_daemon_model(args.model) {
         cfg = cfg.with_default_model(ModelConfig::new(model));
     }

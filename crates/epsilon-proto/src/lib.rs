@@ -13,6 +13,7 @@ pub mod mcp;
 pub mod mesh;
 pub mod model;
 pub mod project;
+pub mod reflection;
 pub mod rpc;
 pub mod session;
 pub mod swarm;
@@ -55,6 +56,13 @@ pub use model::{ModelConfig, PromptMode, ThinkingLevel, TokenUsage};
 pub use project::{
     MAX_PROJECT_SLUG_LEN, ProjectRecord, ProjectSlug, ProjectSlugResolution, RemoteProjectSummary,
     TokenBudget,
+};
+pub use reflection::{
+    DEFAULT_TELEMETRY_QUERY_LIMIT, MAX_FINDING_CATEGORY_LEN, MAX_FINDING_EVIDENCE_BYTES,
+    MAX_FINDING_FIX_BYTES, MAX_FINDING_SUMMARY_BYTES, MAX_REFLECTION_FINDINGS,
+    MAX_REFLECTION_SUMMARY_BYTES, MAX_TELEMETRY_QUERY_LIMIT, ReflectionFinding, ReflectionPolicy,
+    ReflectionRecord, ReflectionStatus, ReflectionTarget, SessionMetrics, SessionOutcome,
+    SynthesisDigest,
 };
 pub use rpc::{
     EventEnvelope, EventScope, RpcError, RpcId, RpcOutcome, RpcRequest, RpcResponse, ServerFrame,

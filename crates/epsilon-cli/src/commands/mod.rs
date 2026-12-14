@@ -216,6 +216,10 @@ pub async fn run_cli(cli: Cli) -> CliResult<()> {
             crate::policy_inbox::run_inbox_command(ssh_host, ssh_key, &endpoints, autostart, args)
                 .await
         }
+        Some(Commands::Telemetry(args)) => {
+            let conn = connect_rpc(ssh_host, ssh_key, &endpoints, autostart).await?;
+            crate::telemetry::run_telemetry_command(conn.client(), args).await
+        }
     }
 }
 

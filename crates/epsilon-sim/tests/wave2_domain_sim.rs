@@ -130,6 +130,7 @@ async fn run_project_store_scenario(seed_start_ms: u64) -> (String, Vec<ProjectS
             }),
             mcp_config_path: Some("/repos/zeta/mcp.json".to_owned()),
             skills_paths: vec!["/repos/zeta/skills".to_owned()],
+            reflection_policy: None,
         })
         .await
         .expect("create zeta");
@@ -146,6 +147,7 @@ async fn run_project_store_scenario(seed_start_ms: u64) -> (String, Vec<ProjectS
             token_budget: None,
             mcp_config_path: None,
             skills_paths: Vec::new(),
+            reflection_policy: None,
         })
         .await;
     assert!(matches!(dup, Err(CoreError::InvalidState(_))));
@@ -161,6 +163,7 @@ async fn run_project_store_scenario(seed_start_ms: u64) -> (String, Vec<ProjectS
             token_budget: None,
             mcp_config_path: None,
             skills_paths: Vec::new(),
+            reflection_policy: None,
         })
         .await
         .expect("create alpha");
