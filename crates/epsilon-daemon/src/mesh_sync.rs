@@ -16,8 +16,9 @@ use epsilon_core::{
     validate_project_slug,
 };
 use epsilon_proto::{
-    ALPN_MESH_CTRL, ALPN_RPC_PROXY, ALPN_SWARM_SYNC, BoardMessage, EpochFenceNotice, NodeTrustTier,
-    PeerId, ProjectSpendReport, RemoteProjectSummary, RpcError, StreamScope, SwarmId, SyncEnvelope,
+    ALPN_MESH_CTRL, ALPN_RPC_PROXY, ALPN_SWARM_SYNC, BoardEntry, BoardMessage, EpochFenceNotice,
+    NodeTrustTier, PeerId, ProjectSpendReport, RemoteProjectSummary, RpcError, StreamScope,
+    SwarmId, SyncEnvelope,
 };
 use futures::FutureExt;
 use serde::{Deserialize, Serialize};
@@ -287,6 +288,7 @@ struct PullSummary {
     duplicate_count: usize,
     last_poll_seq: u64,
     new_messages: Vec<BoardMessage>,
+    new_entries: Vec<BoardEntry>,
     wake_ups: Vec<WakeUpDelivery>,
 }
 
@@ -402,6 +404,7 @@ impl DaemonState {
             "duplicate_count": summary.duplicate_count,
             "last_poll_seq": summary.last_poll_seq,
             "new_messages": summary.new_messages,
+            "new_entries": summary.new_entries,
             "wake_ups": summary.wake_ups,
         }))
     }
@@ -421,6 +424,7 @@ impl DaemonState {
             canonical_board_count,
             local_board_count,
             revoked_cert_count,
+            open_decisions_count,
         ) = {
             let swarm = swarm_arc.lock().await;
             (
@@ -430,6 +434,7 @@ impl DaemonState {
                 swarm.canonical_board_messages().len(),
                 swarm.board_tail(0).len(),
                 swarm.sync_state().revoked_certs().len(),
+                swarm.open_decisions().len(),
             )
         };
 
@@ -468,6 +473,7 @@ impl DaemonState {
             "canonical_board_count": canonical_board_count,
             "local_board_count": local_board_count,
             "revoked_cert_count": revoked_cert_count,
+            "open_decisions_count": open_decisions_count,
         }))
     }
 
@@ -752,6 +758,7 @@ impl DaemonState {
         let mut applied_count = 0usize;
         let mut duplicate_count = 0usize;
         let mut new_messages: Vec<BoardMessage> = Vec::new();
+        let mut new_entries: Vec<BoardEntry> = Vec::new();
         let mut all_wake_ups: Vec<WakeUpDelivery> = Vec::new();
         let mut pending_deliveries: Vec<PendingWakeupBatch> = Vec::new();
         let mut first_error: Option<CoreError> = None;
@@ -803,6 +810,7 @@ impl DaemonState {
                             &mut applied_count,
                             &mut duplicate_count,
                             &mut new_messages,
+                            &mut new_entries,
                             &mut all_wake_ups,
                             &mut pending_deliveries,
                         );
@@ -834,6 +842,7 @@ impl DaemonState {
                             &mut applied_count,
                             &mut duplicate_count,
                             &mut new_messages,
+                            &mut new_entries,
                             &mut all_wake_ups,
                             &mut pending_deliveries,
                         );
@@ -878,6 +887,7 @@ impl DaemonState {
             duplicate_count,
             last_poll_seq: persisted.last_poll_seq,
             new_messages,
+            new_entries,
             wake_ups: all_wake_ups,
         })
     }
@@ -890,6 +900,7 @@ impl DaemonState {
         applied_count: &mut usize,
         duplicate_count: &mut usize,
         new_messages: &mut Vec<BoardMessage>,
+        new_entries: &mut Vec<BoardEntry>,
         all_wake_ups: &mut Vec<WakeUpDelivery>,
         pending_deliveries: &mut Vec<PendingWakeupBatch>,
     ) {
@@ -898,6 +909,9 @@ impl DaemonState {
             return;
         }
         *applied_count += 1;
+        if let Some(entry) = outcome.board_entry {
+            new_entries.push(entry);
+        }
         if let Some(msg) = outcome.board_message {
             if !outcome.wake_ups.is_empty() {
                 let mut meta = BTreeMap::new();
@@ -981,6 +995,7 @@ impl DaemonState {
         let mut applied_count = 0usize;
         let mut duplicate_count = 0usize;
         let mut new_messages: Vec<BoardMessage> = Vec::new();
+        let mut new_entries: Vec<BoardEntry> = Vec::new();
         let mut all_wake_ups: Vec<WakeUpDelivery> = Vec::new();
         let mut pending_deliveries: Vec<PendingWakeupBatch> = Vec::new();
 
@@ -1016,6 +1031,7 @@ impl DaemonState {
                 &mut applied_count,
                 &mut duplicate_count,
                 &mut new_messages,
+                &mut new_entries,
                 &mut all_wake_ups,
                 &mut pending_deliveries,
             );
