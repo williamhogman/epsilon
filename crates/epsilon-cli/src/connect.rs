@@ -30,6 +30,10 @@ pub const ENV_EPSILON_AGENT: &str = "EPSILON_AGENT";
 /// Environment variable supplying the default session ID inside agent `bash` invocations.
 pub const ENV_EPSILON_SESSION: &str = "EPSILON_SESSION";
 
+/// Environment variable overriding the `iroh` relay mode (`public`, `local`, or `http(s)://...`)
+/// for `epsilon daemon`, detached autostart, and `epsilon daemon upgrade` (`[D39]`, `[D8]`).
+pub const ENV_EPSILON_IROH_RELAY: &str = "EPSILON_IROH_RELAY";
+
 /// Environment variables stripped from every detached child process (autostarted/upgraded daemon
 /// and detached upgrade worker) so stale caller session/swarm/socket/home bindings never leak.
 pub const DETACHED_CHILD_STRIP_ENV_VARS: &[&str] = &[
@@ -130,6 +134,13 @@ fn non_empty_env_path(var: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+fn non_empty_env_str(var: &str) -> Option<String> {
+    std::env::var(var)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
 /// Connect to the local daemon over its Unix domain socket, auto-starting a detached daemon
 /// process (`setsid`) if the socket is absent or refused and `autostart` is enabled (ADR 0005).
 pub async fn connect_local_daemon(
@@ -151,18 +162,21 @@ pub async fn connect_local_daemon_with_exe(
         autostart,
         exe_override,
         None,
+        None,
         DEFAULT_AUTOSTART_TIMEOUT,
     )
     .await
 }
 
 /// Connect to the local daemon (or spawn a detached daemon with optional executable path,
-/// `--model` override, and custom readiness timeout; used by `epsilon daemon upgrade`, `[D63]`).
+/// `--model` override, `--iroh-relay` override, and custom readiness timeout; used by
+/// `epsilon daemon upgrade`, `[D63]`, `[D39]`).
 pub async fn connect_local_daemon_with_options(
     endpoints: &DaemonEndpoints,
     autostart: bool,
     exe_override: Option<&Path>,
     model_override: Option<&str>,
+    iroh_relay_override: Option<&str>,
     readiness_timeout: Duration,
 ) -> ConnectResult<RpcClient> {
     match try_connect_and_ping(&endpoints.socket_path).await {
@@ -184,8 +198,30 @@ pub async fn connect_local_daemon_with_options(
 
     let spawn_endpoints = endpoints.clone();
     let spawn_model = model_override.map(str::to_owned);
+    let spawn_iroh_relay = match iroh_relay_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| non_empty_env_str(ENV_EPSILON_IROH_RELAY))
+    {
+        Some(raw) => {
+            let parsed = epsilon_bus::RelayConfig::from_cli_str(&raw).map_err(|err| {
+                ConnectError::AutostartFailed {
+                    socket_path: endpoints.socket_path.clone(),
+                    reason: err.to_string(),
+                }
+            })?;
+            Some(parsed.mode_str())
+        }
+        None => None,
+    };
     tokio::task::spawn_blocking(move || {
-        spawn_detached_daemon_with_model(&exe, &spawn_endpoints, spawn_model.as_deref())
+        spawn_detached_daemon_with_options(
+            &exe,
+            &spawn_endpoints,
+            spawn_model.as_deref(),
+            spawn_iroh_relay.as_deref(),
+        )
     })
     .await
     .map_err(|err| ConnectError::AutostartFailed {
@@ -252,6 +288,16 @@ pub fn daemon_autostart_args_with_model(
     endpoints: &DaemonEndpoints,
     model: Option<&str>,
 ) -> Vec<OsString> {
+    daemon_autostart_args_with_options(endpoints, model, None)
+}
+
+/// Build the CLI arguments passed to `epsilon` when spawning a detached local daemon with optional
+/// `--model` and `--iroh-relay` overrides (`[D63]`, `[D39]`).
+pub fn daemon_autostart_args_with_options(
+    endpoints: &DaemonEndpoints,
+    model: Option<&str>,
+    iroh_relay: Option<&str>,
+) -> Vec<OsString> {
     let mut args = vec![OsString::from("daemon")];
     if endpoints.explicit_home {
         args.push(OsString::from("--home"));
@@ -262,6 +308,9 @@ pub fn daemon_autostart_args_with_model(
     if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
         args.push(OsString::from("--model"));
         args.push(OsString::from(m));
+    }
+    if let Some(r) = iroh_relay.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push(OsString::from(format!("--iroh-relay={r}")));
     }
     args
 }
@@ -447,9 +496,10 @@ pub fn spawn_detached_helper(
 fn detached_daemon_spawn_spec(
     endpoints: &DaemonEndpoints,
     model: Option<&str>,
+    iroh_relay: Option<&str>,
 ) -> (Vec<OsString>, PathBuf, &'static [&'static str]) {
     let log_path = endpoints.home_dir.join("logs").join("daemon.log");
-    let daemon_args = daemon_autostart_args_with_model(endpoints, model);
+    let daemon_args = daemon_autostart_args_with_options(endpoints, model, iroh_relay);
     (daemon_args, log_path, DETACHED_CHILD_STRIP_ENV_VARS)
 }
 
@@ -460,7 +510,19 @@ pub fn spawn_detached_daemon_with_model(
     endpoints: &DaemonEndpoints,
     model: Option<&str>,
 ) -> io::Result<()> {
-    let (daemon_args, log_path, strip_env) = detached_daemon_spawn_spec(endpoints, model);
+    spawn_detached_daemon_with_options(exe, endpoints, model, None)
+}
+
+/// Same as [`spawn_detached_daemon`], passing optional `--model` and `--iroh-relay` overrides to
+/// the spawned detached daemon (`[D63]`, `[D39]`).
+pub fn spawn_detached_daemon_with_options(
+    exe: &Path,
+    endpoints: &DaemonEndpoints,
+    model: Option<&str>,
+    iroh_relay: Option<&str>,
+) -> io::Result<()> {
+    let (daemon_args, log_path, strip_env) =
+        detached_daemon_spawn_spec(endpoints, model, iroh_relay);
     spawn_detached_helper(exe, &daemon_args, &log_path, strip_env)
 }
 
@@ -896,7 +958,8 @@ mod tests {
         assert!(!default_ep.explicit_home);
 
         for ep in [&explicit_ep, &default_ep] {
-            let (args, log_path, strip_env) = detached_daemon_spawn_spec(ep, Some("gpt-5.4"));
+            let (args, log_path, strip_env) =
+                detached_daemon_spawn_spec(ep, Some("gpt-5.4"), Some("local"));
             assert_eq!(strip_env, DETACHED_CHILD_STRIP_ENV_VARS);
             assert_eq!(ep.explicit_home, args.contains(&OsString::from("--home")));
             assert!(args.contains(&OsString::from("--socket")));

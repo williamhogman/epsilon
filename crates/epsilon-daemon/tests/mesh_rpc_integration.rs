@@ -417,3 +417,46 @@ async fn three_node_mesh_delegated_enrollment_live_quic_and_cascading_revocation
     dev_server.shutdown().await;
     laptop.shutdown().await;
 }
+
+#[tokio::test]
+async fn daemon_info_and_mesh_status_report_relay_mode_and_ensure_listener_on_demand() {
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let node = TestNode::start(clock).await;
+    let rpc = node.client().await;
+
+    // 1. Default DaemonConfig::for_home_dir stays strictly offline (`local`).
+    let info = rpc
+        .call("daemon.info", json!({}))
+        .await
+        .expect("daemon.info");
+    assert_eq!(info["iroh_relay_mode"], json!("local"));
+
+    // 2. Default `mesh.status` `{}` leaves uninitialized node not listening (backwards-compatible).
+    let status_before = rpc
+        .call("mesh.status", json!({}))
+        .await
+        .expect("mesh.status");
+    assert_eq!(status_before["initialized"], json!(false));
+    assert_eq!(status_before["iroh_listening"], json!(false));
+    assert_eq!(status_before["iroh_relay_mode"], json!("local"));
+    assert_eq!(status_before["relay_url"], Value::Null);
+    assert_eq!(status_before["bound_addrs"], json!([]));
+
+    // 3. `mesh.status` with `ensure_listener: true` binds local loopback endpoint on demand.
+    let status_ensured = rpc
+        .call("mesh.status", json!({ "ensure_listener": true }))
+        .await
+        .expect("mesh.status ensure_listener");
+    assert_eq!(status_ensured["initialized"], json!(false));
+    assert_eq!(status_ensured["iroh_listening"], json!(true));
+    assert_eq!(status_ensured["iroh_relay_mode"], json!("local"));
+    assert_eq!(status_ensured["relay_url"], Value::Null);
+    let addrs: Vec<String> = serde_json::from_value(status_ensured["bound_addrs"].clone()).unwrap();
+    assert!(
+        !addrs.is_empty(),
+        "ensure_listener=true must report concrete local bound_addrs"
+    );
+
+    drop(rpc);
+    node.shutdown().await;
+}

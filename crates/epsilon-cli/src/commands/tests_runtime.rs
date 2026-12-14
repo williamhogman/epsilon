@@ -900,3 +900,81 @@ fn append_upgrade_log_refuses_symlinks_and_fifo_without_touching_targets() {
         0o700
     );
 }
+
+#[test]
+fn resolve_iroh_relay_precedence_and_upgrade_preservation_and_validation() {
+    use crate::connect::{DaemonEndpoints, daemon_autostart_args_with_options};
+    use epsilon_bus::RelayConfig;
+
+    // 1. Live daemon resolution: explicit --iroh-relay > $EPSILON_IROH_RELAY > default `public`.
+    assert_eq!(
+        resolve_daemon_iroh_relay_from(None, None).expect("default public"),
+        RelayConfig::PublicDefault
+    );
+    assert_eq!(
+        resolve_daemon_iroh_relay_from(None, Some("local")).expect("env local"),
+        RelayConfig::DisabledLocalOnly
+    );
+    assert_eq!(
+        resolve_daemon_iroh_relay_from(Some("public"), Some("local")).expect("cli wins over env"),
+        RelayConfig::PublicDefault
+    );
+    let custom =
+        resolve_daemon_iroh_relay_from(Some("https://relay.example.com:8443"), Some("local"))
+            .expect("custom https relay");
+    assert_eq!(custom.mode_str(), "https://relay.example.com:8443/");
+
+    // 2. Fail-closed on invalid values in CLI or env.
+    for bad in [
+        "",
+        "   ",
+        "ftp://relay.example.com",
+        "invalid-mode",
+        "https://",
+    ] {
+        assert!(
+            parse_iroh_relay_arg(bad).is_err(),
+            "expected '{bad}' to fail closed"
+        );
+    }
+    assert!(resolve_daemon_iroh_relay_from(None, Some("bogus")).is_err());
+
+    // 3. Upgrade resolution: explicit --iroh-relay > $EPSILON_IROH_RELAY > running daemon mode > `public`.
+    assert_eq!(
+        resolve_upgrade_iroh_relay_from(None, None, Some("local")).expect("preserve running local"),
+        RelayConfig::DisabledLocalOnly
+    );
+    assert_eq!(
+        resolve_upgrade_iroh_relay_from(None, None, Some("https://relay.example.com/"))
+            .expect("preserve running custom")
+            .mode_str(),
+        "https://relay.example.com/"
+    );
+    assert_eq!(
+        resolve_upgrade_iroh_relay_from(None, None, None).expect("fallback to public"),
+        RelayConfig::PublicDefault
+    );
+    assert_eq!(
+        resolve_upgrade_iroh_relay_from(None, Some("local"), Some("public"))
+            .expect("env overrides running daemon"),
+        RelayConfig::DisabledLocalOnly
+    );
+    assert_eq!(
+        resolve_upgrade_iroh_relay_from(Some("public"), Some("local"), Some("local"))
+            .expect("cli overrides env and running daemon"),
+        RelayConfig::PublicDefault
+    );
+
+    // 4. Autostart args pass `--iroh-relay=<mode>` explicitly when provided.
+    let ep = DaemonEndpoints::resolve_from(
+        Some(Path::new("/tmp/eps-home")),
+        None,
+        Some(Path::new("/tmp/eps-home/daemon.sock")),
+        None,
+    );
+    let args = daemon_autostart_args_with_options(&ep, Some("gemini-4-neon"), Some("local"));
+    assert!(
+        args.contains(&std::ffi::OsString::from("--iroh-relay=local")),
+        "expected --iroh-relay=local in {args:?}"
+    );
+}

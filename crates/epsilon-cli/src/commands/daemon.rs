@@ -11,14 +11,17 @@ use epsilon_daemon::{DaemonConfig, DaemonServer, RpcClient};
 use epsilon_proto::{ModelConfig, PromptMode};
 use serde_json::{Value, json};
 
+use epsilon_bus::RelayConfig;
+
 use super::{
     CliError, CliResult, DaemonAction, DaemonArgs, DaemonStopArgs, DaemonUpgradeArgs,
-    DaemonUpgradeWorkerArgs, non_empty_env_string, parse_duration_ms, resolve_daemon_model,
+    DaemonUpgradeWorkerArgs, non_empty_env_string, parse_duration_ms, parse_iroh_relay_arg,
+    resolve_daemon_iroh_relay, resolve_daemon_model, resolve_upgrade_iroh_relay_from,
 };
 use crate::connect::{
-    DETACHED_CHILD_STRIP_ENV_VARS, DaemonEndpoints, ENV_EPSILON_HOME, ENV_EPSILON_SESSION,
-    ENV_EPSILON_SOCK, connect_local_daemon_with_options, open_private_log_file,
-    spawn_detached_helper,
+    DETACHED_CHILD_STRIP_ENV_VARS, DaemonEndpoints, ENV_EPSILON_HOME, ENV_EPSILON_IROH_RELAY,
+    ENV_EPSILON_SESSION, ENV_EPSILON_SOCK, connect_local_daemon_with_options,
+    open_private_log_file, spawn_detached_helper,
 };
 
 pub(super) async fn run_daemon_command(
@@ -32,6 +35,11 @@ pub(super) async fn run_daemon_command(
                     "`--model` cannot be combined with `epsilon daemon stop`".to_owned(),
                 ));
             }
+            if args.iroh_relay.is_some() {
+                return Err(CliError::Usage(
+                    "`--iroh-relay` cannot be combined with `epsilon daemon stop`".to_owned(),
+                ));
+            }
             return run_daemon_stop(endpoints, stop_args).await;
         }
         Some(DaemonAction::Upgrade(mut upgrade_args)) => {
@@ -43,6 +51,14 @@ pub(super) async fn run_daemon_command(
                 }
                 upgrade_args.model = Some(top_model);
             }
+            if let Some(top_relay) = args.iroh_relay {
+                if upgrade_args.iroh_relay.is_some() {
+                    return Err(CliError::Usage(
+                        "`--iroh-relay` was specified both before and after `upgrade`".to_owned(),
+                    ));
+                }
+                upgrade_args.iroh_relay = Some(top_relay);
+            }
             return run_daemon_upgrade(endpoints, upgrade_args).await;
         }
         Some(DaemonAction::UpgradeWorker(worker_args)) => {
@@ -51,14 +67,28 @@ pub(super) async fn run_daemon_command(
                     "`--model` cannot be passed before `upgrade-worker`".to_owned(),
                 ));
             }
+            if args.iroh_relay.is_some() {
+                return Err(CliError::Usage(
+                    "`--iroh-relay` cannot be passed before `upgrade-worker`".to_owned(),
+                ));
+            }
             return run_daemon_upgrade_worker(endpoints, worker_args).await;
         }
         None => {}
     }
 
+    let relay_cfg = resolve_daemon_iroh_relay(args.iroh_relay.as_deref())?;
+    let enable_listener = matches!(
+        relay_cfg,
+        RelayConfig::PublicDefault | RelayConfig::Custom(_)
+    );
+
     init_daemon_tracing();
 
-    let mut cfg = endpoints.to_daemon_config();
+    let mut cfg = endpoints
+        .to_daemon_config()
+        .with_iroh_relay_config(relay_cfg)
+        .with_enable_iroh_listener(enable_listener);
     if let Some(model) = resolve_daemon_model(args.model) {
         cfg = cfg.with_default_model(ModelConfig::new(model));
     }
@@ -336,6 +366,7 @@ pub(super) fn build_upgrade_worker_args(
     drain_timeout: &str,
     force: bool,
     model: Option<&str>,
+    iroh_relay: Option<&str>,
     revive_session: Option<&str>,
     revive_message: Option<&str>,
     log_path: &Path,
@@ -359,6 +390,9 @@ pub(super) fn build_upgrade_worker_args(
     if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
         args.push(OsString::from(format!("--model={m}")));
     }
+    if let Some(r) = iroh_relay.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push(OsString::from(format!("--iroh-relay={r}")));
+    }
     if let Some(sid) = revive_session.map(str::trim).filter(|s| !s.is_empty()) {
         args.push(OsString::from(format!("--revive-session={sid}")));
     }
@@ -377,6 +411,14 @@ fn extract_default_model_name(info: &Value) -> Option<String> {
                 .and_then(Value::as_str)
                 .or_else(|| v.as_str())
         })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn extract_iroh_relay_mode(info: &Value) -> Option<String> {
+    info.get("iroh_relay_mode")
+        .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
@@ -508,6 +550,7 @@ struct UpgradeOutcome {
     new_pid: u64,
     drain_outcome: DrainOutcome,
     new_default_model: Option<String>,
+    new_iroh_relay_mode: Option<String>,
 }
 
 #[cfg(unix)]
@@ -518,6 +561,7 @@ async fn perform_daemon_upgrade(
     drain_timeout_ms: u64,
     force: bool,
     model_override: Option<String>,
+    iroh_relay_override: Option<String>,
     revive_session: Option<&str>,
     revive_message: Option<&str>,
     log_path: Option<&Path>,
@@ -539,9 +583,19 @@ async fn perform_daemon_upgrade(
         );
     }
 
+    let env_iroh_relay = non_empty_env_string(ENV_EPSILON_IROH_RELAY);
+    // Validate explicit or env relay override fail-closed BEFORE touching any running daemon.
+    if let Some(ref raw) = iroh_relay_override {
+        let _ = parse_iroh_relay_arg(raw)?;
+    } else if let Some(ref raw) = env_iroh_relay {
+        let _ = parse_iroh_relay_arg(raw)?;
+    }
+
     // 2. Query running daemon.info (or detect cleanly that no daemon is currently running).
-    let (old_pid, target_model, drain_outcome) = match query_daemon_info(&daemon_cfg.socket_path)
-        .await
+    let (old_pid, target_model, target_iroh_relay, drain_outcome) = match query_daemon_info(
+        &daemon_cfg.socket_path,
+    )
+    .await
     {
         Ok(info) => {
             let old_pid = info.get("pid").and_then(Value::as_u64).ok_or_else(|| {
@@ -549,6 +603,13 @@ async fn perform_daemon_upgrade(
             })?;
             let preserved_model = extract_default_model_name(&info);
             let target_model = model_override.or(preserved_model);
+            let preserved_relay = extract_iroh_relay_mode(&info);
+            let target_iroh_relay = resolve_upgrade_iroh_relay_from(
+                iroh_relay_override.as_deref(),
+                env_iroh_relay.as_deref(),
+                preserved_relay.as_deref(),
+            )?
+            .mode_str();
 
             if let Some(lp) = log_path {
                 append_upgrade_log(
@@ -583,7 +644,7 @@ async fn perform_daemon_upgrade(
                 );
             }
 
-            (Some(old_pid), target_model, outcome)
+            (Some(old_pid), target_model, target_iroh_relay, outcome)
         }
         Err(err) if is_rpc_not_running(&err) => {
             // Confirm no live daemon still holds the lockfile before starting a fresh one.
@@ -601,9 +662,16 @@ async fn perform_daemon_upgrade(
             if let Some(lp) = log_path {
                 append_upgrade_log(lp, "cold_start", "no running daemon detected");
             }
+            let target_iroh_relay = resolve_upgrade_iroh_relay_from(
+                iroh_relay_override.as_deref(),
+                env_iroh_relay.as_deref(),
+                None,
+            )?
+            .mode_str();
             (
                 None,
                 model_override,
+                target_iroh_relay,
                 DrainOutcome {
                     drained: true,
                     revive_count: 0,
@@ -631,6 +699,7 @@ async fn perform_daemon_upgrade(
         true,
         Some(target_binary),
         target_model.as_deref(),
+        Some(target_iroh_relay.as_str()),
         std::time::Duration::from_secs(15),
     )
     .await?;
@@ -647,6 +716,7 @@ async fn perform_daemon_upgrade(
         )));
     }
     let new_default_model = extract_default_model_name(&new_info);
+    let new_iroh_relay_mode = extract_iroh_relay_mode(&new_info);
 
     if let Some(lp) = log_path {
         let old_label = old_pid
@@ -714,6 +784,7 @@ async fn perform_daemon_upgrade(
         new_pid,
         drain_outcome,
         new_default_model,
+        new_iroh_relay_mode,
     })
 }
 
@@ -725,6 +796,22 @@ async fn run_daemon_upgrade(endpoints: &DaemonEndpoints, args: DaemonUpgradeArgs
     }
 
     let drain_timeout_ms = parse_duration_ms(&args.drain_timeout)?;
+    let validated_cli_relay = args
+        .iroh_relay
+        .as_deref()
+        .map(parse_iroh_relay_arg)
+        .transpose()?
+        .map(|cfg| cfg.mode_str());
+    let validated_env_relay = if validated_cli_relay.is_none() {
+        non_empty_env_string(ENV_EPSILON_IROH_RELAY)
+            .as_deref()
+            .map(parse_iroh_relay_arg)
+            .transpose()?
+            .map(|cfg| cfg.mode_str())
+    } else {
+        None
+    };
+    let explicit_or_env_relay = validated_cli_relay.or(validated_env_relay);
     let revive_session = resolve_revive_session(
         args.revive_session,
         args.no_revive,
@@ -759,6 +846,7 @@ async fn run_daemon_upgrade(endpoints: &DaemonEndpoints, args: DaemonUpgradeArgs
                 &args.drain_timeout,
                 args.force,
                 args.model.as_deref(),
+                explicit_or_env_relay.as_deref(),
                 revive_session.as_deref(),
                 args.revive_message.as_deref(),
                 &log_path,
@@ -796,6 +884,7 @@ async fn run_daemon_upgrade(endpoints: &DaemonEndpoints, args: DaemonUpgradeArgs
             drain_timeout_ms,
             args.force,
             args.model,
+            explicit_or_env_relay,
             revive_session.as_deref(),
             args.revive_message.as_deref(),
             None,
@@ -810,6 +899,7 @@ async fn run_daemon_upgrade(endpoints: &DaemonEndpoints, args: DaemonUpgradeArgs
                 "revive_count": outcome.drain_outcome.revive_count,
                 "drained": outcome.drain_outcome.drained,
                 "default_model": outcome.new_default_model,
+                "iroh_relay_mode": outcome.new_iroh_relay_mode,
             });
             println!("{}", serde_json::to_string_pretty(&summary)?);
         } else if let Some(old) = outcome.old_pid {
@@ -876,6 +966,7 @@ async fn run_daemon_upgrade_worker(
                 drain_timeout_ms,
                 args.force,
                 args.model,
+                args.iroh_relay,
                 args.revive_session.as_deref(),
                 args.revive_message.as_deref(),
                 Some(&log_path),

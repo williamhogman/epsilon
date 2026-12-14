@@ -124,6 +124,7 @@ impl DaemonState {
             "draining": self.is_draining(),
             "active_turns": active_turns,
             "running_tasks": running_tasks,
+            "iroh_relay_mode": self.config.iroh_relay_config.mode_str(),
         }))
     }
 

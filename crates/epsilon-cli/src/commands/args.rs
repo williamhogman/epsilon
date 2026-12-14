@@ -506,6 +506,10 @@ pub struct DaemonArgs {
     #[arg(long, value_name = "MODEL")]
     pub model: Option<String>,
 
+    /// `iroh` relay mode for the live peer bus (`public`, `local`, or `http(s)://...`; overrides `$EPSILON_IROH_RELAY`, default: `public`, `[D39]`).
+    #[arg(long, value_name = "public|local|URL")]
+    pub iroh_relay: Option<String>,
+
     #[command(subcommand)]
     pub action: Option<DaemonAction>,
 }
@@ -548,6 +552,9 @@ pub struct DaemonUpgradeArgs {
     /// Override default model for the restarted daemon (otherwise preserves running daemon's `default_model`).
     #[arg(long, value_name = "MODEL")]
     pub model: Option<String>,
+    /// Override `iroh` relay mode (`public`, `local`, or `http(s)://...`; otherwise checks `$EPSILON_IROH_RELAY` or preserves running daemon's `iroh_relay_mode`).
+    #[arg(long, value_name = "public|local|URL")]
+    pub iroh_relay: Option<String>,
     /// Spawn a detached upgrader outside the caller's process group and return immediately.
     #[arg(long)]
     pub detached: bool,
@@ -579,6 +586,9 @@ pub struct DaemonUpgradeWorkerArgs {
     /// Optional default model override for the restarted daemon.
     #[arg(long, value_name = "MODEL")]
     pub model: Option<String>,
+    /// Optional `iroh` relay mode override for the restarted daemon (`public`, `local`, or `http(s)://...`).
+    #[arg(long, value_name = "public|local|URL")]
+    pub iroh_relay: Option<String>,
     /// Optional session ID to wake after readiness verification.
     #[arg(long, value_name = "ID")]
     pub revive_session: Option<String>,

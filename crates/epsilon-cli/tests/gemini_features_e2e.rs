@@ -51,6 +51,7 @@ fn hermetic_tokio_cmd() -> TokioCommand {
     for var in HERMETIC_STRIP_ENV_VARS {
         cmd.env_remove(var);
     }
+    cmd.env("EPSILON_IROH_RELAY", "local");
     cmd
 }
 

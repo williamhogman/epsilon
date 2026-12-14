@@ -34,6 +34,7 @@ fn strip_hermetic_env(cmd: &mut TokioCommand) {
             cmd.env_remove(&key);
         }
     }
+    cmd.env("EPSILON_IROH_RELAY", "local");
 }
 
 /// Minimal raw HTTP/1.1 GET helper returning `(status_code, headers_lower, body)`.

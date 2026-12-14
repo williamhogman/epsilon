@@ -68,6 +68,7 @@ fn strip_inherited_epsilon_tokio_env(cmd: &mut TokioCommand) {
 fn epsilon_std_cmd() -> StdCommand {
     let mut cmd = StdCommand::new(epsilon_bin());
     strip_inherited_epsilon_std_env(&mut cmd);
+    cmd.env("EPSILON_IROH_RELAY", "local");
     cmd
 }
 
@@ -76,6 +77,7 @@ fn epsilon_std_cmd() -> StdCommand {
 fn epsilon_tokio_cmd() -> TokioCommand {
     let mut cmd = TokioCommand::new(epsilon_bin());
     strip_inherited_epsilon_tokio_env(&mut cmd);
+    cmd.env("EPSILON_IROH_RELAY", "local");
     cmd
 }
 
@@ -1562,7 +1564,9 @@ async fn daemon_defaults_to_gemini_4_neon_and_honors_epsilon_model_precedence() 
 
 #[tokio::test]
 async fn daemon_stop_model_configured_turn_error_and_detached_log_file_e2e() {
-    use epsilon_cli::connect::{DaemonEndpoints, connect_local_daemon_with_exe};
+    use epsilon_cli::connect::{
+        DEFAULT_AUTOSTART_TIMEOUT, DaemonEndpoints, connect_local_daemon_with_options,
+    };
     use epsilon_proto::{EventScope, SessionId, SessionState};
     use tokio::io::{AsyncBufReadExt, BufReader};
 
@@ -1783,10 +1787,16 @@ async fn daemon_stop_model_configured_turn_error_and_detached_log_file_e2e() {
         let home = tempfile::tempdir().expect("tempdir autostart log");
         let endpoints = DaemonEndpoints::resolve_from(Some(home.path()), None, None, None);
 
-        let client =
-            connect_local_daemon_with_exe(&endpoints, true, Some(Path::new(epsilon_bin())))
-                .await
-                .expect("autostart detached daemon");
+        let client = connect_local_daemon_with_options(
+            &endpoints,
+            true,
+            Some(Path::new(epsilon_bin())),
+            None,
+            Some("local"),
+            DEFAULT_AUTOSTART_TIMEOUT,
+        )
+        .await
+        .expect("autostart detached daemon");
         let info = client
             .call("daemon.info", json!({}))
             .await
@@ -2015,6 +2025,7 @@ async fn cli_e2e_harness_strips_inherited_epsilon_env_and_preserves_explicit_ove
             .env("EPSILON_SESSION", "decoy-session")
             .env("EPSILON_MODEL", "decoy-model");
         strip_inherited_epsilon_std_env(&mut cmd);
+        cmd.env("EPSILON_IROH_RELAY", "local");
         cmd.arg("--home")
             .arg(&target_home_for_stripped)
             .args(["daemon", "stop"])

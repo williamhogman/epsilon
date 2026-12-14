@@ -18,7 +18,7 @@ use std::sync::atomic::{Ordering, compiler_fence};
 
 use epsilon_bus::{
     CHACHA20_POLY1305_KEY_LEN, ChaCha20Poly1305Cipher, Ed25519KeyPair, Ed25519Verifier,
-    IrohBusConfig, IrohBusTransport, KeySource, SwarmKey, validate_http_relay_url,
+    IrohBusConfig, IrohBusTransport, KeySource, RelayConfig, SwarmKey, validate_http_relay_url,
 };
 use epsilon_core::{
     CoreError, CoreResult, EnvelopeCipher, MeshNodeAuthorizer, MultiScopeAuthorizer, PeerStore,
@@ -65,9 +65,12 @@ struct MeshInitParams {
     capabilities: Option<NodeCapabilities>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct MeshStatusParams {}
+struct MeshStatusParams {
+    #[serde(default)]
+    ensure_listener: bool,
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -187,7 +190,14 @@ impl DaemonState {
                 .ensure_live_iroh_transport(Some(authz), Some(cert))
                 .await?;
             register_active_peers_on_transport(&transport, &peer_store);
-        } else if self.config().enable_iroh_listener {
+        } else if self.config().enable_iroh_listener
+            && matches!(
+                self.config().iroh_relay_config,
+                RelayConfig::DisabledLocalOnly
+            )
+        {
+            // Never open an unauthenticated public/custom relay listener before `mesh.init` or
+            // `mesh.join` configures a fail-closed `MultiScopeAuthorizer` (`PR-08`, ADR 0016/0019).
             let _ = self.ensure_live_iroh_transport(None, None).await?;
         }
 
@@ -271,6 +281,7 @@ impl DaemonState {
             .await
             .map_err(map_core_err)?;
         let bound_addrs = format_bound_addrs(&transport);
+        let relay_url = transport.local_relay_url();
 
         let node_cert_json = serde_json::to_value(&self_cert).map_err(map_serde_err)?;
         let caps_json = params
@@ -285,12 +296,14 @@ impl DaemonState {
             "node_cert": node_cert_json,
             "capabilities": caps_json,
             "iroh_listening": true,
+            "iroh_relay_mode": self.config().iroh_relay_config.mode_str(),
+            "relay_url": relay_url,
             "bound_addrs": bound_addrs,
         }))
     }
 
     pub(crate) async fn rpc_mesh_status(&self, params: Value) -> Result<Value, RpcError> {
-        let _: MeshStatusParams = parse_optional_params(params)?;
+        let params: MeshStatusParams = parse_optional_params(params)?;
         let _mesh_guard = self.mesh_lock().lock().await;
 
         let bus_key = self.load_or_generate_bus_identity_key().await?;
@@ -325,10 +338,44 @@ impl DaemonState {
         })?
         .map_err(map_core_err)?;
 
-        let transport_opt = self.iroh_transport_slot().lock().await.clone();
-        let (iroh_listening, bound_addrs) = match transport_opt {
-            Some(ref transport) => (true, format_bound_addrs(transport)),
-            None => (false, Vec::new()),
+        let mut transport_opt = self.iroh_transport_slot().lock().await.clone();
+        if transport_opt.is_none() && params.ensure_listener {
+            if let Some(ref cert) = node_cert {
+                let ca_pub = cert
+                    .root_ca_public_key_hex()
+                    .ok_or_else(|| {
+                        map_core_err(CoreError::InvalidState(
+                            "persisted mesh node.cert.json has malformed delegation chain"
+                                .to_owned(),
+                        ))
+                    })?
+                    .to_owned();
+                let mut authz = MeshNodeAuthorizer::new(ca_pub);
+                peer_store.sync_revocations_to(&mut authz);
+                let transport = self
+                    .ensure_live_iroh_transport(Some(authz), Some(cert.clone()))
+                    .await
+                    .map_err(map_core_err)?;
+                register_active_peers_on_transport(&transport, &peer_store);
+                transport_opt = Some(transport);
+            } else if matches!(
+                self.config().iroh_relay_config,
+                RelayConfig::DisabledLocalOnly
+            ) {
+                let transport = self
+                    .ensure_live_iroh_transport(None, None)
+                    .await
+                    .map_err(map_core_err)?;
+                transport_opt = Some(transport);
+            }
+        }
+        let (iroh_listening, bound_addrs, relay_url) = match transport_opt {
+            Some(ref transport) => (
+                true,
+                format_bound_addrs(transport),
+                transport.local_relay_url(),
+            ),
+            None => (false, Vec::new(), None),
         };
 
         let initialized = node_cert.is_some();
@@ -349,6 +396,8 @@ impl DaemonState {
             "mesh_ca_public_key_hex": mesh_ca_public_key_hex,
             "node_cert": node_cert_json,
             "iroh_listening": iroh_listening,
+            "iroh_relay_mode": self.config().iroh_relay_config.mode_str(),
+            "relay_url": relay_url,
             "bound_addrs": bound_addrs,
             "peer_count": peer_count,
             "revoked_count": revoked_count,
@@ -516,6 +565,10 @@ impl DaemonState {
             .await
             .map_err(map_core_err)?;
         let inviter_direct_addrs = format_bound_addrs(&transport);
+        let inviter_relay_url = params
+            .relay_url
+            .clone()
+            .or_else(|| transport.local_relay_url());
 
         let token = MeshInviteToken {
             version: MESH_INVITE_TOKEN_VERSION,
@@ -523,7 +576,7 @@ impl DaemonState {
             inviter_peer_id: local_peer_id.clone(),
             inviter_label: local_cert.claims.label.clone(),
             inviter_direct_addrs,
-            inviter_relay_url: params.relay_url.clone(),
+            inviter_relay_url,
             inviter_cert: local_cert,
             issued_cert: issued_cert.clone(),
             expires_at_ms: issued_cert.claims.expires_at_ms,
@@ -714,6 +767,7 @@ impl DaemonState {
             .map_err(map_core_err)?;
         register_active_peers_on_transport(&transport, &peer_store);
         let bound_addrs = format_bound_addrs(&transport);
+        let relay_url = transport.local_relay_url();
 
         let node_cert_json = serde_json::to_value(&token.issued_cert).map_err(map_serde_err)?;
         Ok(json!({
@@ -722,6 +776,8 @@ impl DaemonState {
             "node_cert": node_cert_json,
             "inviter_peer_id": token.inviter_peer_id,
             "iroh_listening": true,
+            "iroh_relay_mode": self.config().iroh_relay_config.mode_str(),
+            "relay_url": relay_url,
             "bound_addrs": bound_addrs,
         }))
     }
