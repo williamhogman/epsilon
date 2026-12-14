@@ -1,16 +1,17 @@
 # Architecture decision records
 
-Status: Draft v1 (2026-12-13). Keeping ADRs, owner-led design, and the lean
+Status: Draft v1 (2026-12-14). Keeping ADRs, owner-led design, and the lean
 risk-tiered operating model are Decided `[D3]` `[D64]` (ADR 0001) (ADR 0015).
-Architectural ADRs 0003 through 0010, 0013, 0014, and 0016 through 0019 are
-Accepted by owner design decisions `[D13]` through `[D62]` and `[D66]` through
-`[D71]`.
+Architectural ADRs 0003 through 0010, 0013, 0014, and 0016 through 0020 are
+Accepted by owner design decisions `[D13]` through `[D62]`, `[D66]` through
+`[D71]`, `[D73]` through `[D76]`, and `[D78]`.
 Scope: what an ADR is, when one is required, lifecycle rules, verdicts, and the
 index of all ADRs.
 Sources: [founding interview](../interviews/2026-12-11-founding-interview.md),
 [design interview](../interviews/2026-12-11-design-interview.md),
 [post-M1 interview](../interviews/2026-12-12-post-m1-interview.md),
 [personal mesh interview](../interviews/2026-12-13-personal-mesh-interview.md),
+[primitives and hyperrepo interview](../interviews/2026-12-14-primitives-and-hyperrepo-interview.md),
 cited as `[D#]`; [open questions](../open-questions.md), cited as `[Q-...]`.
 
 ## What an ADR is
@@ -85,3 +86,4 @@ commit or SHA-256 reviewed, concrete checks tried, and result (`REFUTED` or
 | [0017](0017-wasm-webui-thin-rpc-client.md) | Rust/WASM WebUI thin RPC client via epsilon web | Accepted | Owner [D55] |
 | [0018](0018-nix-packaging-compute-bootstrap-and-token-budgets.md) | Nix flake packaging, configurable VM bootstrap, and token-first budgets | Accepted | Owner [D59], [D60], [D62] |
 | [0019](0019-personal-multi-project-multi-node-mesh.md) | Personal multi-project, multi-node mesh | Accepted | Owner [D66], [D67], [D68], [D69], [D70], [D71] |
+| [0020](0020-five-layer-orthogonal-primitives-agent-and-board-v2.md) | Five-layer orthogonal primitives, unified Agent, Board v2 Cards, and hyperrepo adapter | Accepted | Owner [D73], [D74], [D75], [D76], [D78] |

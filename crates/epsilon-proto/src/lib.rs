@@ -3,7 +3,9 @@
 //! This crate performs zero OS or network I/O and uses `BTreeMap` rather than
 //! `HashMap` to guarantee deterministic serialization (`PR-01`).
 
+pub mod agent;
 pub mod bus;
+pub mod card;
 pub mod compute;
 pub mod dispatch;
 pub mod event;
@@ -18,11 +20,19 @@ pub mod task;
 pub mod tool;
 pub mod user_agent;
 
+pub use agent::{
+    AgentKind, AgentLifecycleState, AgentRecord, AgentTreeNode, InboxItem, InboxItemKind,
+};
 pub use bus::{
     ALPN_DISPATCH, ALPN_FILE_TRANSFER, ALPN_MESH_CTRL, ALPN_RENDEZVOUS, ALPN_RPC_PROXY,
     ALPN_SWARM_SYNC, CausalClock, FileTransferChunk, FileTransferHeader, JoinCertClaims,
     MAX_PEER_ID_LEN, PeerId, PeerRole, RendezvousEnvelope, SignedJoinCert, SyncEnvelope,
     SyncOpKind, TransportLayer,
+};
+pub use card::{
+    Card, CardChoice, CardKind, CardLifecycleState, CardPayload, CardResponse, CardResponsePayload,
+    MAX_CARD_ACTIONS, MAX_CARD_BODY_BYTES, MAX_CARD_CHOICES, MAX_CARD_DATA_JSON_BYTES,
+    MAX_CARD_TYPE_TAG_LEN,
 };
 pub use compute::{BootstrapCommandPlan, ComputeBudget, VmHandle, VmSpec, VmState};
 pub use dispatch::{
@@ -54,7 +64,9 @@ pub use session::{
     SystemNoticeKind,
 };
 pub use swarm::{
-    BoardMessage, MemberState, SwarmId, SwarmMember, SwarmRoster, SwarmTreeNode, WorkspaceMode,
+    AlertSeverity, BoardEntry, BoardEntryKind, BoardMessage, BoardPayload, BoardResolution,
+    BoardResolutionStatus, BoardThreadSummary, MemberState, ResolvedBoardEntry, ReviewOutcome,
+    SwarmId, SwarmMember, SwarmRoster, SwarmTreeNode, WorkspaceMode,
 };
 pub use task::{ScheduleId, ScheduleInfo, ScheduleKind, TaskId, TaskInfo, TaskState};
 pub use tool::{

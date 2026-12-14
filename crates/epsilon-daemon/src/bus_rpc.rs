@@ -1,8 +1,13 @@
-//! Daemon JSON-RPC handlers for the layered zero-trust `epsilon-bus` (`[D39]` `[D40]` `[D49]`
-//! `[D50]` `[D52]`, `PR-08`, ADR 0016):
-//! - `bus.id`: load or atomically create `<home_dir>/bus.key` (`0600`)
-//! - `bus.cert.issue` / `bus.cert.verify`: Ed25519 swarm CA join certificates
-//! - `bus.rendezvous.{announce,discover,post,poll}`: zero-knowledge hosted rendezvous client
+//! Layer-1 (Mesh and Transport) JSON-RPC handlers for the layered zero-trust `epsilon-bus`
+//! (`[D39]` `[D40]` `[D49]` `[D50]` `[D52]` `[D74]`, `PR-02`, `PR-08`, ADR 0016, ADR 0020):
+//! - `mesh.bus.id` (legacy shim: `bus.id`): load or atomically create `<home_dir>/bus.key` (`0600`)
+//! - `mesh.cert.{issue,verify}` (legacy shims: `bus.cert.{issue,verify}`): Ed25519 swarm CA join
+//!   certificates
+//! - `mesh.rendezvous.{announce,discover,post,poll}` (legacy shims: `bus.rendezvous.*`):
+//!   zero-knowledge hosted rendezvous transport framing
+//!
+//! All `bus.*` handlers remain wired directly alongside canonical `mesh.*` entrypoints in
+//! `layers_rpc.rs` with identical request/response schemas (`PR-02`).
 
 use std::fmt;
 use std::fs;
@@ -34,10 +39,12 @@ use crate::state::{
 /// Maximum permitted validity window for an issued swarm join certificate (7 days, `PR-08`).
 pub const MAX_JOIN_CERT_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
-/// Default validity window for `bus.rendezvous.announce` when `ttl_ms` is omitted (15 minutes).
+/// Default validity window for `mesh.rendezvous.announce` (shim: `bus.rendezvous.announce`)
+/// when `ttl_ms` is omitted (15 minutes).
 pub const DEFAULT_RENDEZVOUS_ANNOUNCE_TTL_MS: u64 = 15 * 60 * 1000;
 
-/// Maximum plaintext bytes accepted by `bus.rendezvous.post` before Poly1305 tag overhead.
+/// Maximum plaintext bytes accepted by `mesh.rendezvous.post` (shim: `bus.rendezvous.post`)
+/// before Poly1305 tag overhead.
 const MAX_ENVELOPE_PLAINTEXT_BYTES: usize =
     MAX_ENVELOPE_CIPHERTEXT_BYTES - CHACHA20_POLY1305_TAG_LEN;
 
@@ -167,6 +174,7 @@ impl Drop for ZeroizingBytes {
 // -----------------------------------------------------------------------------
 
 impl DaemonState {
+    /// Layer-1 implementation backing `mesh.bus.id` and legacy shim `bus.id` (`[D74]`, `PR-02`).
     pub(crate) async fn rpc_bus_id(&self, params: Value) -> Result<Value, RpcError> {
         let _: BusIdParams = parse_optional_params(params)?;
         let key_path = self.bus_identity_key_path();
@@ -182,6 +190,7 @@ impl DaemonState {
         }))
     }
 
+    /// Layer-1 implementation backing `mesh.cert.issue` and legacy shim `bus.cert.issue` (`[D74]`, `PR-02`).
     pub(crate) async fn rpc_bus_cert_issue(&self, params: Value) -> Result<Value, RpcError> {
         let params: BusCertIssueParams = parse_params(params)?;
         validate_id_slug("swarm_id", params.swarm_id.as_str())?;
@@ -235,6 +244,7 @@ impl DaemonState {
         }))
     }
 
+    /// Layer-1 implementation backing `mesh.cert.verify` and legacy shim `bus.cert.verify` (`[D74]`, `PR-02`).
     pub(crate) async fn rpc_bus_cert_verify(&self, params: Value) -> Result<Value, RpcError> {
         let params: BusCertVerifyParams = parse_params(params)?;
         validate_id_slug("swarm_id", params.swarm_id.as_str())?;
@@ -286,6 +296,8 @@ impl DaemonState {
         }))
     }
 
+    /// Layer-1 implementation backing `mesh.rendezvous.announce` and legacy shim
+    /// `bus.rendezvous.announce` (`[D74]`, `PR-02`).
     pub(crate) async fn rpc_bus_rendezvous_announce(
         &self,
         params: Value,
@@ -337,6 +349,8 @@ impl DaemonState {
         }))
     }
 
+    /// Layer-1 implementation backing `mesh.rendezvous.discover` and legacy shim
+    /// `bus.rendezvous.discover` (`[D74]`, `PR-02`).
     pub(crate) async fn rpc_bus_rendezvous_discover(
         &self,
         params: Value,
@@ -358,6 +372,8 @@ impl DaemonState {
         }))
     }
 
+    /// Layer-1 implementation backing `mesh.rendezvous.post` and legacy shim `bus.rendezvous.post`
+    /// (`[D74]`, `PR-02`).
     pub(crate) async fn rpc_bus_rendezvous_post(&self, params: Value) -> Result<Value, RpcError> {
         let params: BusRendezvousPostParams = parse_params(params)?;
         validate_id_slug("swarm_id", params.swarm_id.as_str())?;
@@ -416,6 +432,8 @@ impl DaemonState {
         }))
     }
 
+    /// Layer-1 implementation backing `mesh.rendezvous.poll` and legacy shim `bus.rendezvous.poll`
+    /// (`[D74]`, `PR-02`).
     pub(crate) async fn rpc_bus_rendezvous_poll(&self, params: Value) -> Result<Value, RpcError> {
         let params: BusRendezvousPollParams = parse_params(params)?;
         validate_id_slug("swarm_id", params.swarm_id.as_str())?;

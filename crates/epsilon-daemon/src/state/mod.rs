@@ -701,7 +701,14 @@ impl DaemonState {
             "swarm.list" => self.rpc_swarm_list(params).await,
             "swarm.status" => self.rpc_swarm_status(params).await,
             "swarm.tree" => self.rpc_swarm_tree(params).await,
+            "agent.list" => self.rpc_agent_list(params).await,
+            "agent.get" => self.rpc_agent_get(params).await,
+            "agent.tree" => self.rpc_agent_tree(params).await,
             "board.tail" => self.rpc_board_tail(params).await,
+            "board.list" => self.rpc_board_list(params).await,
+            "board.threads" => self.rpc_board_threads(params).await,
+            "card.list" => self.rpc_card_list(params).await,
+            "card.show" | "card.get" => self.rpc_card_show(params).await,
             "session.list" => self.rpc_session_list(params).await,
             "session.open" => self.rpc_session_open(params).await,
             "session.tree" => self.rpc_session_tree(params).await,
@@ -793,6 +800,16 @@ impl DaemonState {
 
     pub(crate) fn project_store(&self) -> &AsyncMutex<ProjectStore<dyn WorkspaceFs>> {
         &self.project_store
+    }
+
+    pub(crate) fn user_agent_store(&self) -> &AsyncMutex<UserAgentStore<dyn WorkspaceFs>> {
+        &self.user_agent_store
+    }
+
+    pub(crate) fn swarms_map(
+        &self,
+    ) -> &AsyncMutex<BTreeMap<SwarmId, Arc<AsyncMutex<SwarmManager>>>> {
+        &self.swarms
     }
 
     pub(crate) fn swarm_syncs_map(&self) -> &AsyncMutex<BTreeMap<SwarmId, SwarmSyncRuntime>> {
@@ -1174,106 +1191,50 @@ impl DaemonState {
         }
     }
 
-    /// Dispatch one validated JSON-RPC request fail-closed (`PR-05`, `PR-08`).
+    /// Dispatch one validated JSON-RPC request fail-closed across the 5 orthogonal layers
+    /// (`[D74]`, ADR 0020, `PR-05`, `PR-08`).
+    ///
+    /// Each sub-dispatcher is heap-pinned via `Box::pin` so `handle_request` maintains a small,
+    /// bounded stack frame even in unoptimized debug builds.
     pub async fn handle_request(self: &Arc<Self>, req: RpcRequest) -> RpcResponse {
         let id = req.id;
-        let outcome = match req.method.as_str() {
-            "daemon.ping" => self.rpc_daemon_ping(req.params).await,
-            "daemon.info" => self.rpc_daemon_info(req.params).await,
-            "daemon.drain" => self.rpc_daemon_drain(req.params).await,
-            "session.create" => self.rpc_session_create(req.params).await,
-            "session.list" => self.rpc_session_list(req.params).await,
-            "session.open" => self.rpc_session_open(req.params).await,
-            "session.prompt" => self.rpc_session_prompt(req.params).await,
-            "session.cancel" => self.rpc_session_cancel(req.params).await,
-            "session.tree" => self.rpc_session_tree(req.params).await,
-            "session.switch_branch" => self.rpc_session_switch_branch(req.params).await,
-            "session.compact" => self.rpc_session_compact(req.params).await,
-            "session.promote" => self.rpc_session_promote(req.params).await,
-            "session.set_model" => self.rpc_session_set_model(req.params).await,
-            "session.set_tools" => self.rpc_session_set_tools(req.params).await,
-            "models.list" => self.rpc_models_list(req.params).await,
-            "gemini.cache.create" => self.rpc_gemini_cache_create(req.params).await,
-            "gemini.cache.get" => self.rpc_gemini_cache_get(req.params).await,
-            "gemini.cache.list" => self.rpc_gemini_cache_list(req.params).await,
-            "gemini.cache.update_ttl" => self.rpc_gemini_cache_update_ttl(req.params).await,
-            "gemini.cache.delete" => self.rpc_gemini_cache_delete(req.params).await,
-            "gemini.file.upload" => self.rpc_gemini_file_upload(req.params).await,
-            "gemini.file.get" => self.rpc_gemini_file_get(req.params).await,
-            "gemini.file.list" => self.rpc_gemini_file_list(req.params).await,
-            "gemini.file.delete" => self.rpc_gemini_file_delete(req.params).await,
-            "task.list" => self.rpc_task_list(req.params).await,
-            "task.status" => self.rpc_task_status(req.params).await,
-            "task.input" => self.rpc_task_input(req.params).await,
-            "task.kill" => self.rpc_task_kill(req.params).await,
-            "schedule.create" => self.rpc_schedule_create(req.params).await,
-            "schedule.list" => self.rpc_schedule_list(req.params).await,
-            "schedule.cancel" => self.rpc_schedule_cancel(req.params).await,
-            "project.create" => self.rpc_project_create(req.params).await,
-            "project.list" => self.rpc_project_list(req.params).await,
-            "project.get" => self.rpc_project_get(req.params).await,
-            "project.update" => self.rpc_project_update(req.params).await,
-            "project.delete" => self.rpc_project_delete(req.params).await,
-            "project.resolve_slug" => self.rpc_project_resolve_slug(req.params).await,
-            "swarm.create" => self.rpc_swarm_create(req.params).await,
-            "swarm.list" => self.rpc_swarm_list(req.params).await,
-            "swarm.status" => self.rpc_swarm_status(req.params).await,
-            "swarm.tree" => self.rpc_swarm_tree(req.params).await,
-            "swarm.add" => self.rpc_swarm_add(req.params).await,
-            "swarm.model" | "swarm.set_model" => self.rpc_swarm_model(req.params).await,
-            "swarm.kill" => self.rpc_swarm_kill(req.params).await,
-            "swarm.sync.configure" => self.rpc_swarm_sync_configure(req.params).await,
-            "swarm.sync.push" => self.rpc_swarm_sync_push(req.params).await,
-            "swarm.sync.pull" => self.rpc_swarm_sync_pull(req.params).await,
-            "swarm.sync.status" => self.rpc_swarm_sync_status(req.params).await,
-            "user_agent.init" => self.rpc_user_agent_init(req.params).await,
-            "user_agent.status" => self.rpc_user_agent_status(req.params).await,
-            "user_agent.migrate" => self.rpc_user_agent_migrate(req.params).await,
-            "user_agent.prompt" => self.rpc_user_agent_prompt(req.params).await,
-            "user_agent.fence" => self.rpc_user_agent_fence(req.params).await,
-            "user_agent.backup.export" => self.rpc_user_agent_backup_export(req.params).await,
-            "user_agent.backup.apply" => self.rpc_user_agent_backup_apply(req.params).await,
-            "board.post" => self.rpc_board_post(req.params).await,
-            "board.tail" => self.rpc_board_tail(req.params).await,
-            "mcp.servers" => self.rpc_mcp_servers(req.params).await,
-            "mcp.tools" => self.rpc_mcp_tools(req.params).await,
-            "mcp.call" => self.rpc_mcp_call(req.params).await,
-            "mcp.restart" => self.rpc_mcp_restart(req.params).await,
-            "transfer.begin" => self.rpc_transfer_begin(req.params).await,
-            "transfer.chunk" => self.rpc_transfer_chunk(req.params).await,
-            "transfer.get" => self.rpc_transfer_get(req.params).await,
-            "transfer.abort" => self.rpc_transfer_abort(req.params).await,
-            "git.bundle_apply" => self.rpc_git_bundle_apply(req.params).await,
-            "git.bundle_create" => self.rpc_git_bundle_create(req.params).await,
-            "git.bundle_cleanup" => self.rpc_git_bundle_cleanup(req.params).await,
-            "bus.id" => self.rpc_bus_id(req.params).await,
-            "bus.cert.issue" => self.rpc_bus_cert_issue(req.params).await,
-            "bus.cert.verify" => self.rpc_bus_cert_verify(req.params).await,
-            "bus.rendezvous.announce" => self.rpc_bus_rendezvous_announce(req.params).await,
-            "bus.rendezvous.discover" => self.rpc_bus_rendezvous_discover(req.params).await,
-            "bus.rendezvous.post" => self.rpc_bus_rendezvous_post(req.params).await,
-            "bus.rendezvous.poll" => self.rpc_bus_rendezvous_poll(req.params).await,
-            "mesh.init" => self.rpc_mesh_init(req.params).await,
-            "mesh.status" => self.rpc_mesh_status(req.params).await,
-            "mesh.invite" => self.rpc_mesh_invite(req.params).await,
-            "mesh.join" => self.rpc_mesh_join(req.params).await,
-            "mesh.pair" => self.rpc_mesh_pair(req.params).await,
-            "mesh.list" => self.rpc_mesh_list(req.params).await,
-            "mesh.revoke" => self.rpc_mesh_revoke(req.params).await,
-            "mesh.ca.export" => self.rpc_mesh_ca_export(req.params).await,
-            "mesh.gateway.proxy" => self.rpc_mesh_gateway_proxy(req.params).await,
-            "mesh.gateway.snapshot" => self.rpc_mesh_gateway_snapshot(req.params).await,
-            "mesh.gateway.poll" => self.rpc_mesh_gateway_poll(req.params).await,
-            "mesh.budget.summary" => self.rpc_mesh_budget_summary(req.params).await,
-            "policy.get" => self.rpc_policy_get(req.params).await,
-            "policy.set" => self.rpc_policy_set(req.params).await,
-            "inbox.list" => self.rpc_inbox_list(req.params).await,
-            "inbox.approve" => self.rpc_inbox_approve(req.params).await,
-            "inbox.approve_signed" => self.rpc_inbox_approve_signed(req.params).await,
-            "inbox.poll_remote" => self.rpc_inbox_poll_remote(req.params).await,
-            "inbox.pairing_uri" => self.rpc_inbox_pairing_uri(req.params).await,
-            "inbox.deny" => self.rpc_inbox_deny(req.params).await,
-            "dispatch.poll" => self.rpc_dispatch_poll(req.params).await,
+        let method = req.method;
+        let params = req.params;
+        let outcome = match method.as_str() {
+            "daemon.ping" | "daemon.info" | "daemon.drain" => {
+                Box::pin(self.dispatch_daemon_rpc(&method, params)).await
+            }
+            m if m.starts_with("session.")
+                || m.starts_with("agent.")
+                || m.starts_with("project.")
+                || m.starts_with("user_agent.")
+                || m.starts_with("models.")
+                || m.starts_with("gemini.")
+                || m.starts_with("mcp.")
+                || m.starts_with("task.") =>
+            {
+                Box::pin(self.dispatch_execution_rpc(&method, params)).await
+            }
+            m if m.starts_with("swarm.")
+                || m.starts_with("board.")
+                || m.starts_with("card.")
+                || m.starts_with("schedule.") =>
+            {
+                Box::pin(self.dispatch_coordination_rpc(&method, params)).await
+            }
+            m if m.starts_with("mesh.")
+                || m.starts_with("bus.")
+                || m.starts_with("transfer.")
+                || m.starts_with("git.") =>
+            {
+                Box::pin(self.dispatch_transport_rpc(&method, params)).await
+            }
+            m if m.starts_with("policy.")
+                || m.starts_with("inbox.")
+                || m.starts_with("dispatch.") =>
+            {
+                Box::pin(self.dispatch_governance_view_rpc(&method, params)).await
+            }
             "events.subscribe" => Err(RpcError::new(
                 RpcError::INVALID_REQUEST,
                 "events.subscribe must be invoked over a streaming RPC connection",
@@ -1287,6 +1248,197 @@ impl DaemonState {
         match outcome {
             Ok(val) => RpcResponse::ok(id, val),
             Err(err) => RpcResponse::err(id, err),
+        }
+    }
+
+    async fn dispatch_daemon_rpc(
+        self: &Arc<Self>,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        match method {
+            "daemon.ping" => self.rpc_daemon_ping(params).await,
+            "daemon.info" => self.rpc_daemon_info(params).await,
+            "daemon.drain" => self.rpc_daemon_drain(params).await,
+            other => Err(RpcError::new(
+                RpcError::METHOD_NOT_FOUND,
+                format!("unknown RPC method '{other}'"),
+            )),
+        }
+    }
+
+    async fn dispatch_execution_rpc(
+        self: &Arc<Self>,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        match method {
+            "session.create" => Box::pin(self.rpc_session_create(params)).await,
+            "session.list" => self.rpc_session_list(params).await,
+            "session.open" => Box::pin(self.rpc_session_open(params)).await,
+            "session.prompt" => Box::pin(self.rpc_session_prompt(params)).await,
+            "session.cancel" => self.rpc_session_cancel(params).await,
+            "session.tree" => self.rpc_session_tree(params).await,
+            "session.switch_branch" => self.rpc_session_switch_branch(params).await,
+            "session.compact" => Box::pin(self.rpc_session_compact(params)).await,
+            "session.promote" => Box::pin(self.rpc_session_promote(params)).await,
+            "session.set_model" => self.rpc_session_set_model(params).await,
+            "session.set_tools" => self.rpc_session_set_tools(params).await,
+            "agent.list" => self.rpc_agent_list(params).await,
+            "agent.get" => self.rpc_agent_get(params).await,
+            "agent.tree" => self.rpc_agent_tree(params).await,
+            "agent.spawn" => Box::pin(self.rpc_agent_spawn(params)).await,
+            "models.list" => self.rpc_models_list(params).await,
+            "models.cache.create" => self.rpc_models_cache_create(params).await,
+            "models.cache.get" => self.rpc_models_cache_get(params).await,
+            "models.cache.list" => self.rpc_models_cache_list(params).await,
+            "models.cache.update_ttl" => self.rpc_models_cache_update_ttl(params).await,
+            "models.cache.delete" => self.rpc_models_cache_delete(params).await,
+            "models.files.upload" => self.rpc_models_files_upload(params).await,
+            "models.files.get" => self.rpc_models_files_get(params).await,
+            "models.files.list" => self.rpc_models_files_list(params).await,
+            "models.files.delete" => self.rpc_models_files_delete(params).await,
+            "gemini.cache.create" => self.rpc_gemini_cache_create(params).await,
+            "gemini.cache.get" => self.rpc_gemini_cache_get(params).await,
+            "gemini.cache.list" => self.rpc_gemini_cache_list(params).await,
+            "gemini.cache.update_ttl" => self.rpc_gemini_cache_update_ttl(params).await,
+            "gemini.cache.delete" => self.rpc_gemini_cache_delete(params).await,
+            "gemini.file.upload" => self.rpc_gemini_file_upload(params).await,
+            "gemini.file.get" => self.rpc_gemini_file_get(params).await,
+            "gemini.file.list" => self.rpc_gemini_file_list(params).await,
+            "gemini.file.delete" => self.rpc_gemini_file_delete(params).await,
+            "task.list" => self.rpc_task_list(params).await,
+            "task.status" => self.rpc_task_status(params).await,
+            "task.input" => self.rpc_task_input(params).await,
+            "task.kill" => self.rpc_task_kill(params).await,
+            "project.create" => self.rpc_project_create(params).await,
+            "project.list" => self.rpc_project_list(params).await,
+            "project.get" => self.rpc_project_get(params).await,
+            "project.update" => self.rpc_project_update(params).await,
+            "project.delete" => self.rpc_project_delete(params).await,
+            "project.resolve_slug" => self.rpc_project_resolve_slug(params).await,
+            "user_agent.init" => self.rpc_user_agent_init(params).await,
+            "user_agent.status" => self.rpc_user_agent_status(params).await,
+            "user_agent.migrate" => Box::pin(self.rpc_user_agent_migrate(params)).await,
+            "user_agent.prompt" => Box::pin(self.rpc_user_agent_prompt(params)).await,
+            "user_agent.fence" => self.rpc_user_agent_fence(params).await,
+            "user_agent.backup.export" => self.rpc_user_agent_backup_export(params).await,
+            "user_agent.backup.apply" => self.rpc_user_agent_backup_apply(params).await,
+            "mcp.servers" => self.rpc_mcp_servers(params).await,
+            "mcp.tools" => self.rpc_mcp_tools(params).await,
+            "mcp.call" => self.rpc_mcp_call(params).await,
+            "mcp.restart" => self.rpc_mcp_restart(params).await,
+            other => Err(RpcError::new(
+                RpcError::METHOD_NOT_FOUND,
+                format!("unknown RPC method '{other}'"),
+            )),
+        }
+    }
+
+    async fn dispatch_coordination_rpc(
+        self: &Arc<Self>,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        match method {
+            "swarm.create" => Box::pin(self.rpc_swarm_create(params)).await,
+            "swarm.list" => self.rpc_swarm_list(params).await,
+            "swarm.status" => self.rpc_swarm_status(params).await,
+            "swarm.tree" => self.rpc_swarm_tree(params).await,
+            "swarm.add" => Box::pin(self.rpc_swarm_add(params)).await,
+            "swarm.model" | "swarm.set_model" => self.rpc_swarm_model(params).await,
+            "swarm.kill" => Box::pin(self.rpc_swarm_kill(params)).await,
+            "swarm.sync.configure" => self.rpc_swarm_sync_configure(params).await,
+            "swarm.sync.push" => Box::pin(self.rpc_swarm_sync_push(params)).await,
+            "swarm.sync.pull" => Box::pin(self.rpc_swarm_sync_pull(params)).await,
+            "swarm.sync.status" => self.rpc_swarm_sync_status(params).await,
+            "board.post" => Box::pin(self.rpc_board_post_v2(params)).await,
+            "board.tail" => self.rpc_board_tail(params).await,
+            "board.list" => self.rpc_board_list(params).await,
+            "board.resolve" => Box::pin(self.rpc_board_resolve(params)).await,
+            "board.threads" => self.rpc_board_threads(params).await,
+            "card.ask" => Box::pin(self.rpc_card_ask(params)).await,
+            "card.post" => Box::pin(self.rpc_card_post(params)).await,
+            "card.respond" => Box::pin(self.rpc_card_respond(params)).await,
+            "card.resolve" => Box::pin(self.rpc_card_resolve(params)).await,
+            "card.cancel" => Box::pin(self.rpc_card_cancel(params)).await,
+            "card.list" => self.rpc_card_list(params).await,
+            "card.show" | "card.get" => self.rpc_card_show(params).await,
+            "schedule.create" => self.rpc_schedule_create(params).await,
+            "schedule.list" => self.rpc_schedule_list(params).await,
+            "schedule.cancel" => self.rpc_schedule_cancel(params).await,
+            other => Err(RpcError::new(
+                RpcError::METHOD_NOT_FOUND,
+                format!("unknown RPC method '{other}'"),
+            )),
+        }
+    }
+
+    async fn dispatch_transport_rpc(
+        self: &Arc<Self>,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        match method {
+            "transfer.begin" => self.rpc_transfer_begin(params).await,
+            "transfer.chunk" => self.rpc_transfer_chunk(params).await,
+            "transfer.get" => self.rpc_transfer_get(params).await,
+            "transfer.abort" => self.rpc_transfer_abort(params).await,
+            "git.bundle_apply" => Box::pin(self.rpc_git_bundle_apply(params)).await,
+            "git.bundle_create" => self.rpc_git_bundle_create(params).await,
+            "git.bundle_cleanup" => self.rpc_git_bundle_cleanup(params).await,
+            "bus.id" => self.rpc_bus_id(params).await,
+            "bus.cert.issue" => self.rpc_bus_cert_issue(params).await,
+            "bus.cert.verify" => self.rpc_bus_cert_verify(params).await,
+            "bus.rendezvous.announce" => self.rpc_bus_rendezvous_announce(params).await,
+            "bus.rendezvous.discover" => self.rpc_bus_rendezvous_discover(params).await,
+            "bus.rendezvous.post" => self.rpc_bus_rendezvous_post(params).await,
+            "bus.rendezvous.poll" => self.rpc_bus_rendezvous_poll(params).await,
+            "mesh.bus.id" => self.rpc_mesh_bus_id(params).await,
+            "mesh.cert.issue" => self.rpc_mesh_cert_issue(params).await,
+            "mesh.cert.verify" => self.rpc_mesh_cert_verify(params).await,
+            "mesh.rendezvous.announce" => self.rpc_mesh_rendezvous_announce(params).await,
+            "mesh.rendezvous.discover" => self.rpc_mesh_rendezvous_discover(params).await,
+            "mesh.rendezvous.post" => self.rpc_mesh_rendezvous_post(params).await,
+            "mesh.rendezvous.poll" => self.rpc_mesh_rendezvous_poll(params).await,
+            "mesh.init" => self.rpc_mesh_init(params).await,
+            "mesh.status" => self.rpc_mesh_status(params).await,
+            "mesh.invite" => self.rpc_mesh_invite(params).await,
+            "mesh.join" => self.rpc_mesh_join(params).await,
+            "mesh.pair" => Box::pin(self.rpc_mesh_pair(params)).await,
+            "mesh.list" => self.rpc_mesh_list(params).await,
+            "mesh.revoke" => self.rpc_mesh_revoke(params).await,
+            "mesh.ca.export" => self.rpc_mesh_ca_export(params).await,
+            "mesh.gateway.proxy" => Box::pin(self.rpc_mesh_gateway_proxy(params)).await,
+            "mesh.gateway.snapshot" => Box::pin(self.rpc_mesh_gateway_snapshot(params)).await,
+            "mesh.gateway.poll" => Box::pin(self.rpc_mesh_gateway_poll(params)).await,
+            "mesh.budget.summary" => self.rpc_mesh_budget_summary(params).await,
+            other => Err(RpcError::new(
+                RpcError::METHOD_NOT_FOUND,
+                format!("unknown RPC method '{other}'"),
+            )),
+        }
+    }
+
+    async fn dispatch_governance_view_rpc(
+        self: &Arc<Self>,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        match method {
+            "policy.get" => self.rpc_policy_get(params).await,
+            "policy.set" => self.rpc_policy_set(params).await,
+            "inbox.list" => Box::pin(self.rpc_inbox_list(params)).await,
+            "inbox.approve" => Box::pin(self.rpc_inbox_approve(params)).await,
+            "inbox.approve_signed" => Box::pin(self.rpc_inbox_approve_signed(params)).await,
+            "inbox.poll_remote" => Box::pin(self.rpc_inbox_poll_remote(params)).await,
+            "inbox.pairing_uri" => self.rpc_inbox_pairing_uri(params).await,
+            "inbox.deny" => Box::pin(self.rpc_inbox_deny(params)).await,
+            "dispatch.poll" => Box::pin(self.rpc_dispatch_poll(params)).await,
+            other => Err(RpcError::new(
+                RpcError::METHOD_NOT_FOUND,
+                format!("unknown RPC method '{other}'"),
+            )),
         }
     }
 

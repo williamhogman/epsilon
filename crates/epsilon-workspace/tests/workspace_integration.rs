@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use epsilon_core::{CoreError, WorkspaceBackend};
 use epsilon_proto::WorkspaceMode;
 use epsilon_workspace::{
-    CompositeWorkspaceBackend, GitWorktreeBackend, HyperrepoBackend, WorktreeRoot,
+    CompositeWorkspaceBackend, GitWorktreeBackend, HrSeverity, HrTier, HyperrepoBackend,
+    WorktreeRoot, create_workspace_backend, detect_available_backend,
 };
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -400,10 +401,17 @@ async fn pr08_rejects_invalid_worker_names_across_backends() {
 }
 
 #[cfg(unix)]
+fn write_executable_script(path: &Path, script: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(path, script).expect("write executable script");
+    let mut perms = fs::metadata(path).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(path, perms).unwrap();
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn pr06_pr09_composite_auto_selects_mock_hyperrepo_and_enforces_dirty_guard() {
-    use std::os::unix::fs::PermissionsExt;
-
     let tmp = TestTempDir::new("mock-hr");
     let hr_repo = init_test_repo(tmp.path());
     fs::create_dir_all(hr_repo.join(".hyperrepo")).unwrap();
@@ -417,7 +425,8 @@ async fn pr06_pr09_composite_auto_selects_mock_hyperrepo_and_enforces_dirty_guar
     let wt_base = tmp.path().join("hr-worktrees");
     fs::create_dir_all(&wt_base).unwrap();
 
-    // Executable mock `hr` CLI script using real git worktrees underneath so git status works too.
+    // Executable mock `hr` strictly enforcing the real open-source `hr-cli` global `--json`
+    // argv contract (`hr [--config <file>] [--json] <command> ...`) and real JSON replies.
     let mock_hr = tmp.path().join("mock-hr");
     let script = format!(
         r#"#!/usr/bin/env bash
@@ -425,29 +434,123 @@ set -euo pipefail
 LOG="{log}"
 WT_BASE="{wt_base}"
 echo "$*" >> "$LOG"
+
+json=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --json) json=1; shift ;;
+    --config) shift 2 ;;
+    *) break ;;
+  esac
+done
+
+if [ "$json" -ne 1 ]; then
+  echo "mock-hr requires --json global flag before subcommand" >&2
+  exit 2
+fi
+
 cmd="${{1:-}}"
 shift || true
+
+ulid_for() {{
+  case "$1" in
+    worker-a) echo "01ARZ3NDEKTSV4RRFFQ69G5FA1" ;;
+    worker-b) echo "01ARZ3NDEKTSV4RRFFQ69G5FA2" ;;
+    *) echo "01ARZ3NDEKTSV4RRFFQ69G5FA9" ;;
+  esac
+}}
+
 case "$cmd" in
-  status)
-    if [ ! -d ".hyperrepo" ]; then
-      exit 1
-    fi
-    echo "status=ok"
+  hello)
+    printf '{{"reply":"hello","api_version":1,"agent_version":"0.1.0","tier":"rootless","session":4,"snapfs_up":true,"server_up":true}}\n'
+    ;;
+  doctor)
+    printf '{{"reply":"doctor","tier":"rootless","kernel":"6.12.0","findings":[{{"check":"doctor.store.version","severity":"ok","message":"as designed"}}]}}\n'
     ;;
   create)
-    name="$1"
+    base=""
+    branch=""
+    name=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --base) base="$2"; shift 2 ;;
+        --branch) branch="$2"; shift 2 ;;
+        --link) shift 2 ;;
+        --*)
+          printf '{{"error":{{"kind":"invalid","code":"cli.usage","message":"unknown option %s"}}}}\n' "$1"
+          exit 2
+          ;;
+        *) name="$1"; shift ;;
+      esac
+    done
+    if [ -z "$base" ]; then
+      printf '{{"error":{{"kind":"invalid","code":"cli.usage","message":"hr create: --base is required"}}}}\n'
+      exit 2
+    fi
     dest="$WT_BASE/$name"
-    git worktree add -b "hr/$name" "$dest" HEAD >/dev/null 2>&1
-    echo "path=$dest"
-    echo "branch=hr/$name"
+    if [ -n "$branch" ]; then
+      git worktree add -b "$branch" "$dest" "$base" >/dev/null 2>&1
+    else
+      git worktree add --detach "$dest" "$base" >/dev/null 2>&1
+    fi
+    head_sha="$(git -C "$dest" rev-parse HEAD)"
+    id="$(ulid_for "$name")"
+    printf '{{"reply":"created","worktree":{{"id":"%s","name":"%s","state":"live","slot":"s001","path":"%s","base":"%s","view":"v1-1000-1000","tier":"rootless","created_unix_ms":1734000000000}},"template_hit":true,"net_requests":0,"steps":[{{"name":"mount","dur_ns":280000}}]}}\n' \
+      "$id" "$name" "$dest" "$head_sha"
     ;;
   fork)
-    src="$1"
-    dst="$2"
+    branch=""
+    src=""
+    dst=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --branch) branch="$2"; shift 2 ;;
+        --link) shift 2 ;;
+        --*)
+          printf '{{"error":{{"kind":"invalid","code":"cli.usage","message":"unknown option %s"}}}}\n' "$1"
+          exit 2
+          ;;
+        *)
+          if [ -z "$src" ]; then src="$1"; else dst="$1"; fi
+          shift
+          ;;
+      esac
+    done
     dest="$WT_BASE/$dst"
-    git worktree add -b "hr/$dst" "$dest" "hr/$src" >/dev/null 2>&1
-    echo "path=$dest"
-    echo "branch=hr/$dst"
+    src_sha="$(git -C "$WT_BASE/$src" rev-parse HEAD)"
+    if [ -n "$branch" ]; then
+      git worktree add -b "$branch" "$dest" "$src_sha" >/dev/null 2>&1
+    else
+      git worktree add --detach "$dest" "$src_sha" >/dev/null 2>&1
+    fi
+    id="$(ulid_for "$dst")"
+    printf '{{"reply":"created","worktree":{{"id":"%s","name":"%s","state":"live","slot":"s002","path":"%s","base":"%s","view":"v1-1000-1000","tier":"rootless","created_unix_ms":1734000000001}},"template_hit":true,"net_requests":0,"steps":[]}}\n' \
+      "$id" "$dst" "$dest" "$src_sha"
+    ;;
+  status)
+    target="${{1:-.}}"
+    if [ "$target" = "." ]; then
+      if [ ! -d ".hyperrepo" ]; then
+        printf '{{"error":{{"kind":"missing","code":"worktree.unknown","message":"not a hyperrepo worktree"}}}}\n'
+        exit 4
+      fi
+      printf '{{"status":{{"clean":true,"trusted":true,"doubts":[],"dir":"%s","entries":[],"stderr":"","git_code":0,"health":{{"worktree":{{"id":"01ARZ3NDEKTSV4RRFFQ69G5FA0","name":"root","state":"live","slot":"s000","path":"%s","base":"deadbeef00000000000000000000000000000000","view":"v1-1000-1000","tier":"rootless","created_unix_ms":1}},"mounted":true,"session_current":true,"snapfs_up":true}}}}}}\n' "$PWD" "$PWD"
+      exit 0
+    fi
+    dest="$WT_BASE/$target"
+    id="$(ulid_for "$target")"
+    head_sha="$(git -C "$dest" rev-parse HEAD)"
+    porcelain="$(git -C "$dest" status --porcelain=v2)"
+    if [ -z "$porcelain" ]; then
+      printf '{{"status":{{"clean":true,"trusted":true,"doubts":[],"dir":"%s","entries":[],"stderr":"","git_code":0,"health":{{"worktree":{{"id":"%s","name":"%s","state":"live","slot":"s001","path":"%s","base":"%s","view":"v1-1000-1000","tier":"rootless","created_unix_ms":1}},"mounted":true,"session_current":true,"snapfs_up":true}}}}}}\n' \
+        "$dest" "$id" "$target" "$dest" "$head_sha"
+      exit 0
+    else
+      entries_json="$(python3 -c 'import json,sys; print(json.dumps(sys.stdin.read().splitlines()))' <<< "$porcelain")"
+      printf '{{"status":{{"clean":false,"trusted":true,"doubts":[],"dir":"%s","entries":%s,"stderr":"","git_code":0,"health":{{"worktree":{{"id":"%s","name":"%s","state":"live","slot":"s001","path":"%s","base":"%s","view":"v1-1000-1000","tier":"rootless","created_unix_ms":1}},"mounted":true,"session_current":true,"snapfs_up":true}}}}}}\n' \
+        "$dest" "$entries_json" "$id" "$target" "$dest" "$head_sha"
+      exit 1
+    fi
     ;;
   remove)
     force=0
@@ -457,36 +560,51 @@ case "$cmd" in
     fi
     name="$1"
     dest="$WT_BASE/$name"
+    id="$(ulid_for "$name")"
     if [ "$force" -eq 1 ]; then
       git worktree remove --force "$dest" >/dev/null 2>&1
     else
       git worktree remove "$dest" >/dev/null 2>&1
     fi
+    printf '{{"reply":"removed","id":"%s","condemned":false,"steps":[]}}\n' "$id"
     ;;
   salvage)
-    # Simulate minimal hr without native salvage so epsilon exercises its git/file fallback.
-    exit 2
+    # Real hr-cli rejects `--` as an unknown flag and requires a 26-char ULID + dest!
+    if [ "${{1:-}}" = "--" ]; then
+      printf '{{"error":{{"kind":"invalid","code":"cli.usage","message":"hr salvage: unknown option --"}}}}\n'
+      exit 2
+    fi
+    # Simulate offline upper unavailable so epsilon verifies its git/file fallback rescues everything.
+    printf '{{"error":{{"kind":"missing","code":"worktree.unknown","message":"upper directory absent for %s"}}}}\n' "${{1:-}}"
+    exit 4
     ;;
   *)
-    echo "unexpected hr command: $cmd" >&2
-    exit 1
+    printf '{{"error":{{"kind":"invalid","code":"cli.usage","message":"unknown command %s"}}}}\n' "$cmd"
+    exit 2
     ;;
 esac
 "#,
         log = log_file.display(),
         wt_base = wt_base.display()
     );
-    fs::write(&mock_hr, script).expect("write mock hr script");
-    let mut perms = fs::metadata(&mock_hr).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&mock_hr, perms).unwrap();
+    write_executable_script(&mock_hr, &script);
 
     let hr_backend = HyperrepoBackend::new()
         .with_hr_bin(&mock_hr)
         .with_salvage_root(tmp.path().join("hr-salvage"));
     let git_backend = GitWorktreeBackend::new()
         .with_worktree_root(WorktreeRoot::Directory(tmp.path().join("plain-wt")));
-    let composite = CompositeWorkspaceBackend::with_backends(hr_backend, git_backend);
+    let composite = CompositeWorkspaceBackend::with_backends(hr_backend.clone(), git_backend);
+
+    // 0. Probe health directly via `hr --json hello` and `hr --json doctor`.
+    let health = hr_backend
+        .probe_health(&hr_repo)
+        .await
+        .expect("probe_health succeeds");
+    assert!(health.is_healthy());
+    assert_eq!(health.hello.tier, Some(HrTier::Rootless));
+    assert!(hr_backend.is_available(&hr_repo).await);
+    assert!(!hr_backend.is_available(&plain_repo).await);
 
     // 1. Auto-selection picks hyperrepo for `.hyperrepo` repo, git-worktree for plain repo.
     assert_eq!(
@@ -515,7 +633,7 @@ esac
     assert_eq!(plain_handle.backend, "git-worktree");
     composite.remove(&plain_handle, false).await.unwrap();
 
-    // 2. Create and fork through Composite -> HyperrepoBackend (`hr create` / `hr fork`).
+    // 2. Create and fork through Composite -> HyperrepoBackend (`hr --json create --base ...`).
     let worker_a = composite
         .create(
             hr_repo.to_str().unwrap(),
@@ -525,7 +643,7 @@ esac
         .await
         .expect("create hyperrepo worktree");
     assert_eq!(worker_a.backend, "hyperrepo");
-    assert_eq!(worker_a.branch.as_deref(), Some("hr/worker-a"));
+    assert_eq!(worker_a.branch.as_deref(), Some("epsilon/worker-a"));
 
     let worker_b = composite
         .fork(&worker_a, "worker-b")
@@ -533,7 +651,7 @@ esac
         .expect("fork hyperrepo worktree");
     assert_eq!(worker_b.backend, "hyperrepo");
     assert_eq!(worker_b.mode, WorkspaceMode::Fork);
-    assert_eq!(worker_b.branch.as_deref(), Some("hr/worker-b"));
+    assert_eq!(worker_b.branch.as_deref(), Some("epsilon/worker-b"));
 
     // 3. Modify a file in worker-a and verify PR-09 teardown guard blocks BEFORE calling `hr remove`!
     let wt_a = Path::new(&worker_a.path);
@@ -544,6 +662,8 @@ esac
     .unwrap();
     fs::write(wt_a.join("new_file.txt"), "unsaved hr file\n").unwrap();
 
+    // `hr --json status worker-a` exits 1 (`EXIT_NO`) with dirty porcelain v2 JSON: MUST succeed
+    // and return `DirtyStatus { is_dirty: true, ... }`, NEVER crash on exit code 1!
     let dirty = composite.is_dirty(&worker_a).await.unwrap();
     assert!(dirty.is_dirty);
     assert!(dirty.has_uncommitted_work());
@@ -558,14 +678,16 @@ esac
 
     // Prove `hr remove` was NEVER invoked when force=false!
     let log_before_force = fs::read_to_string(&log_file).unwrap();
-    assert!(log_before_force.contains("create worker-a"));
-    assert!(log_before_force.contains("fork worker-a worker-b"));
+    assert!(log_before_force.contains("--json create --base "));
+    assert!(log_before_force.contains("--branch epsilon/worker-a worker-a"));
+    assert!(log_before_force.contains("--json fork --branch epsilon/worker-b worker-a worker-b"));
     assert!(
-        !log_before_force.contains("remove"),
+        !log_before_force.contains("--json remove"),
         "PR-09 violation: hr remove was called despite dirty workspace:\n{log_before_force}"
     );
 
-    // 4. Salvage rescues files cleanly (falling back when mock `hr salvage` exits 2).
+    // 4. Salvage invokes `hr --json salvage <ULID> <dest>` (no `--` flag) and cleanly falls back
+    //    to git/file salvage when mock `hr salvage` exits 4.
     let report = composite
         .salvage(&worker_a)
         .await
@@ -573,7 +695,8 @@ esac
     assert_eq!(report.preserved_files, vec!["README.md", "new_file.txt"]);
     assert!(report.patch_path.is_some());
 
-    // 5. Force removal calls `hr remove --force worker-a`, and clean worker-b calls `hr remove worker-b`.
+    // 5. Force removal calls `hr --json remove --force worker-a`, and clean worker-b calls
+    //    `hr --json remove worker-b`.
     composite
         .remove(&worker_a, true)
         .await
@@ -584,11 +707,11 @@ esac
         .expect("remove clean hr worktree");
 
     let log_after = fs::read_to_string(&log_file).unwrap();
-    assert!(log_after.contains("remove --force worker-a"));
-    assert!(log_after.contains("remove worker-b"));
+    assert!(log_after.contains("--json remove --force worker-a"));
+    assert!(log_after.contains("--json remove worker-b"));
     assert!(
-        log_after.contains("salvage -- worker-a "),
-        "expected `--` separator before positional args in hr salvage, log:\n{log_after}"
+        log_after.contains("--json salvage 01ARZ3NDEKTSV4RRFFQ69G5FA1 "),
+        "expected real hr-cli salvage <ULID> <dest> argv, log:\n{log_after}"
     );
     assert!(!wt_a.exists());
     assert!(!Path::new(&worker_b.path).exists());
@@ -597,8 +720,6 @@ esac
 #[cfg(unix)]
 #[tokio::test]
 async fn hyperrepo_fork_inherits_base_ref_and_propagates_record_base_ref_errors() {
-    use std::os::unix::fs::PermissionsExt;
-
     let tmp = TestTempDir::new("hr-base-ref");
     let hr_repo = init_test_repo(tmp.path());
     fs::create_dir_all(hr_repo.join(".hyperrepo")).unwrap();
@@ -611,34 +732,72 @@ async fn hyperrepo_fork_inherits_base_ref_and_propagates_record_base_ref_errors(
         r#"#!/usr/bin/env bash
 set -euo pipefail
 WT_BASE="{wt_base}"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --json) shift ;;
+    --config) shift 2 ;;
+    *) break ;;
+  esac
+done
 cmd="${{1:-}}"
 shift || true
 case "$cmd" in
+  hello)
+    printf '{{"reply":"hello","api_version":1,"agent_version":"0.1.0","tier":"privileged","session":1,"snapfs_up":true,"server_up":true}}\n'
+    ;;
+  doctor)
+    printf '{{"reply":"doctor","tier":"privileged","kernel":"6.12.0","findings":[]}}\n'
+    ;;
   status)
-    echo "status=ok"
+    target="${{1:-.}}"
+    dest="$WT_BASE/$target"
+    head_sha="$(git -C "$dest" rev-parse HEAD)"
+    printf '{{"status":{{"clean":true,"trusted":true,"doubts":[],"dir":"%s","entries":[],"stderr":"","git_code":0,"health":{{"worktree":{{"id":"01ARZ3NDEKTSV4RRFFQ69G5FA1","name":"%s","state":"live","slot":"s001","path":"%s","base":"%s","view":"v1-1000-1000","tier":"privileged","created_unix_ms":1}},"mounted":true,"session_current":true,"snapfs_up":true}}}}}}\n' \
+      "$dest" "$target" "$dest" "$head_sha"
     ;;
   create)
-    name="$1"
+    base=""
+    branch=""
+    name=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --base) base="$2"; shift 2 ;;
+        --branch) branch="$2"; shift 2 ;;
+        *) name="$1"; shift ;;
+      esac
+    done
     dest="$WT_BASE/$name"
-    git worktree add -b "hr/$name" -- "$dest" HEAD >/dev/null 2>&1
+    git worktree add -b "$branch" -- "$dest" "$base" >/dev/null 2>&1
     if [ "$name" = "fail-create" ]; then
       gitdir="$(git -C "$dest" rev-parse --absolute-git-dir)"
       mkdir -p "$gitdir/epsilon-base-ref"
     fi
-    echo "path=$dest"
-    echo "branch=hr/$name"
+    head_sha="$(git -C "$dest" rev-parse HEAD)"
+    printf '{{"reply":"created","worktree":{{"id":"01ARZ3NDEKTSV4RRFFQ69G5FA1","name":"%s","state":"live","slot":"s001","path":"%s","base":"%s","view":"v1-1000-1000","tier":"privileged","created_unix_ms":1}},"template_hit":true,"net_requests":0,"steps":[]}}\n' \
+      "$name" "$dest" "$head_sha"
     ;;
   fork)
-    src="$1"
-    dst="$2"
+    branch=""
+    src=""
+    dst=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --branch) branch="$2"; shift 2 ;;
+        *)
+          if [ -z "$src" ]; then src="$1"; else dst="$1"; fi
+          shift
+          ;;
+      esac
+    done
     dest="$WT_BASE/$dst"
-    git worktree add -b "hr/$dst" -- "$dest" "hr/$src" >/dev/null 2>&1
+    src_sha="$(git -C "$WT_BASE/$src" rev-parse HEAD)"
+    git worktree add -b "$branch" -- "$dest" "$src_sha" >/dev/null 2>&1
     if [ "$dst" = "fail-fork" ]; then
       gitdir="$(git -C "$dest" rev-parse --absolute-git-dir)"
       mkdir -p "$gitdir/epsilon-base-ref"
     fi
-    echo "path=$dest"
-    echo "branch=hr/$dst"
+    printf '{{"reply":"created","worktree":{{"id":"01ARZ3NDEKTSV4RRFFQ69G5FA2","name":"%s","state":"live","slot":"s002","path":"%s","base":"%s","view":"v1-1000-1000","tier":"privileged","created_unix_ms":2}},"template_hit":true,"net_requests":0,"steps":[]}}\n' \
+      "$dst" "$dest" "$src_sha"
     ;;
   remove)
     force=0
@@ -653,19 +812,17 @@ case "$cmd" in
     else
       git worktree remove -- "$dest" >/dev/null 2>&1
     fi
+    printf '{{"reply":"removed","id":"01ARZ3NDEKTSV4RRFFQ69G5FA1","condemned":false,"steps":[]}}\n'
     ;;
   *)
-    echo "unexpected hr command: $cmd" >&2
-    exit 1
+    printf '{{"error":{{"kind":"invalid","code":"cli.usage","message":"unexpected command %s"}}}}\n' "$cmd"
+    exit 2
     ;;
 esac
 "#,
         wt_base = wt_base.display()
     );
-    fs::write(&mock_hr, script).expect("write mock hr script");
-    let mut perms = fs::metadata(&mock_hr).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&mock_hr, perms).unwrap();
+    write_executable_script(&mock_hr, &script);
 
     let backend = HyperrepoBackend::new().with_hr_bin(&mock_hr);
 
@@ -1388,4 +1545,464 @@ async fn pr09_git_worktree_ancestry_check_handles_detached_side_branches_and_non
 
     backend.remove(&handle, true).await.unwrap();
     run_git(&repo, &["branch", "-D", "side-unmerged"]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn hyperrepo_detection_falls_back_when_hello_or_doctor_unhealthy() {
+    let tmp = TestTempDir::new("hr-detect-health");
+    let repo = init_test_repo(tmp.path());
+    fs::create_dir_all(repo.join(".hyperrepo")).unwrap();
+    let repo_str = repo.to_str().unwrap();
+
+    // (a) Agent unavailable (exit 6, `control.io`) => detect returns false, fallback to git-worktree.
+    let mock_down = tmp.path().join("mock-hr-down");
+    write_executable_script(
+        &mock_down,
+        r#"#!/usr/bin/env bash
+printf '{"error":{"kind":"unavailable","code":"control.io","message":"connection refused"}}\n'
+exit 6
+"#,
+    );
+    let backend_down = HyperrepoBackend::new().with_hr_bin(&mock_down);
+    assert!(!backend_down.detect(repo_str).await.unwrap());
+    assert!(backend_down.probe_health(&repo).await.is_err());
+    let comp_down =
+        CompositeWorkspaceBackend::with_backends(backend_down, GitWorktreeBackend::new());
+    assert_eq!(
+        comp_down.select_backend_name(repo_str).await.unwrap(),
+        "git-worktree"
+    );
+
+    // (b) `hello` reports `tier: null` => not ready, detect returns false.
+    let mock_no_tier = tmp.path().join("mock-hr-notier");
+    write_executable_script(
+        &mock_no_tier,
+        r#"#!/usr/bin/env bash
+case "${2:-}" in
+  hello)
+    printf '{"reply":"hello","api_version":1,"agent_version":"0.1.0","tier":null,"session":null,"snapfs_up":true,"server_up":true}\n'
+    ;;
+  doctor)
+    printf '{"reply":"doctor","tier":null,"kernel":"6.12.0","findings":[{"check":"doctor.probe.overlay","severity":"failure","message":"no usable mount tier"}]}\n'
+    exit 1
+    ;;
+esac
+"#,
+    );
+    let backend_no_tier = HyperrepoBackend::new().with_hr_bin(&mock_no_tier);
+    assert!(!backend_no_tier.detect(repo_str).await.unwrap());
+    let health_no_tier = backend_no_tier.probe_health(&repo).await.unwrap();
+    assert!(!health_no_tier.is_healthy());
+    assert!(!health_no_tier.hello.is_ready());
+    let doc = health_no_tier.doctor.as_ref().unwrap();
+    assert!(doc.has_failures());
+    assert_eq!(doc.findings[0].severity, HrSeverity::Failure);
+
+    // (c) `hello` is ready, but `doctor` exits 1 with a failure finding => detect returns false.
+    let mock_bad_doc = tmp.path().join("mock-hr-baddoc");
+    write_executable_script(
+        &mock_bad_doc,
+        r#"#!/usr/bin/env bash
+case "${2:-}" in
+  hello)
+    printf '{"reply":"hello","api_version":1,"agent_version":"0.1.0","tier":"privileged","session":2,"snapfs_up":true,"server_up":true}\n'
+    ;;
+  doctor)
+    printf '{"reply":"doctor","tier":"privileged","kernel":"6.12.0","findings":[{"check":"doctor.snapfs.up","severity":"failure","message":"snapfs stalled"}]}\n'
+    exit 1
+    ;;
+esac
+"#,
+    );
+    let backend_bad_doc = HyperrepoBackend::new().with_hr_bin(&mock_bad_doc);
+    assert!(!backend_bad_doc.detect(repo_str).await.unwrap());
+    assert!(
+        !backend_bad_doc
+            .probe_health(&repo)
+            .await
+            .unwrap()
+            .is_healthy()
+    );
+
+    // (d) Mounted worktree without `.hyperrepo` detected via `hr --json status .` with
+    //     `mounted: true, session_current: true`.
+    let mounted_parent = tmp.path().join("mounted-slot");
+    fs::create_dir_all(&mounted_parent).unwrap();
+    let mounted_repo = init_test_repo(&mounted_parent);
+    let mock_mounted = tmp.path().join("mock-hr-mounted");
+    write_executable_script(
+        &mock_mounted,
+        r#"#!/usr/bin/env bash
+case "${2:-}" in
+  hello)
+    printf '{"reply":"hello","api_version":1,"agent_version":"0.1.0","tier":"privileged","session":7,"snapfs_up":true,"server_up":true}\n'
+    ;;
+  doctor)
+    printf '{"reply":"doctor","tier":"privileged","kernel":"6.12.0","findings":[{"check":"doctor.store.version","severity":"ok","message":"ok"}]}\n'
+    ;;
+  status)
+    printf '{"status":{"clean":true,"trusted":true,"doubts":[],"dir":"%s","entries":[],"stderr":"","git_code":0,"health":{"worktree":{"id":"01ARZ3NDEKTSV4RRFFQ69G5FA7","name":"slot7","state":"live","slot":"s007","path":"%s","base":"deadbeef00000000000000000000000000000000","view":"v1-1000-1000","tier":"privileged","created_unix_ms":1},"mounted":true,"session_current":true,"snapfs_up":true}}}\n' "$PWD" "$PWD"
+    ;;
+esac
+"#,
+    );
+    let backend_mounted = HyperrepoBackend::new().with_hr_bin(&mock_mounted);
+    assert!(backend_mounted.is_available(&mounted_repo).await);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn hyperrepo_pr09_untrusted_status_and_late_refusal_fail_closed() {
+    let tmp = TestTempDir::new("hr-untrusted");
+    let repo = init_test_repo(tmp.path());
+    fs::create_dir_all(repo.join(".hyperrepo")).unwrap();
+    let wt_dir = tmp.path().join("wt-slot");
+    fs::create_dir_all(&wt_dir).unwrap();
+    let log_file = tmp.path().join("hr-untrusted.log");
+
+    // Create a real clean linked worktree so stock git says clean, while `hr status` says
+    // `trusted: false` (stale snapfs session). PR-09 MUST still fail closed!
+    run_git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "epsilon/stale-worker",
+            wt_dir.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+
+    let mode_file = tmp.path().join("mode.txt");
+    fs::write(&mode_file, "untrusted").unwrap();
+
+    let mock_hr = tmp.path().join("mock-hr-untrusted");
+    let script = format!(
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+echo "$*" >> "{log}"
+MODE="$(cat "{mode}")"
+cmd="${{2:-}}"
+case "$cmd" in
+  status)
+    if [ "$MODE" = "untrusted" ]; then
+      printf '{{"status":{{"clean":false,"trusted":false,"doubts":["the overlay is bound to a snapshot session that is gone"],"dir":"{wt}","entries":[],"stderr":"","git_code":0,"health":{{"worktree":{{"id":"01ARZ3NDEKTSV4RRFFQ69G5FA3","name":"stale-worker","state":"live","slot":"s003","path":"{wt}","base":"deadbeef00000000000000000000000000000000","view":"v1-1000-1000","tier":"privileged","created_unix_ms":1}},"mounted":true,"session_current":false,"snapfs_up":true}}}}}}\n'
+      exit 1
+    else
+      printf '{{"status":{{"clean":true,"trusted":true,"doubts":[],"dir":"{wt}","entries":[],"stderr":"","git_code":0,"health":{{"worktree":{{"id":"01ARZ3NDEKTSV4RRFFQ69G5FA3","name":"stale-worker","state":"live","slot":"s003","path":"{wt}","base":"deadbeef00000000000000000000000000000000","view":"v1-1000-1000","tier":"privileged","created_unix_ms":1}},"mounted":true,"session_current":true,"snapfs_up":true}}}}}}\n'
+      exit 0
+    fi
+    ;;
+  remove)
+    if [ "$MODE" = "late-refusal" ] && [ "${{3:-}}" != "--force" ]; then
+      printf '{{"error":{{"kind":"refused","code":"worktree.work_exists","message":"worktree holds late uncommitted work"}}}}\n'
+      exit 3
+    fi
+    printf '{{"reply":"removed","id":"01ARZ3NDEKTSV4RRFFQ69G5FA3","condemned":true,"steps":[]}}\n'
+    ;;
+esac
+"#,
+        log = log_file.display(),
+        mode = mode_file.display(),
+        wt = wt_dir.display(),
+    );
+    write_executable_script(&mock_hr, &script);
+
+    let backend = HyperrepoBackend::new().with_hr_bin(&mock_hr);
+    let handle = epsilon_core::WorkspaceHandle {
+        name: "stale-worker".to_owned(),
+        path: wt_dir.to_str().unwrap().to_owned(),
+        branch: Some("epsilon/stale-worker".to_owned()),
+        mode: WorkspaceMode::Worktree,
+        backend: "hyperrepo".to_owned(),
+    };
+
+    // 1. Untrusted `hr status` fails closed on both `dirty_status` and non-force teardown.
+    let status_err = backend.dirty_status(&handle).await.unwrap_err();
+    assert!(
+        status_err.to_string().contains("cannot be trusted"),
+        "expected fail-closed untrusted status error, got: {status_err}"
+    );
+    let remove_err = backend.teardown_worktree(&handle, false).await.unwrap_err();
+    assert!(remove_err.to_string().contains("cannot be trusted"));
+    let log_so_far = fs::read_to_string(&log_file).unwrap();
+    assert!(
+        !log_so_far.contains("remove"),
+        "hr remove must NOT be invoked when status is untrusted: {log_so_far}"
+    );
+
+    // 2. Late `worktree.work_exists` refusal from `hr remove` maps to typed `DirtyWorkspace`.
+    fs::write(&mode_file, "late-refusal").unwrap();
+    let late_err = backend.teardown_worktree(&handle, false).await.unwrap_err();
+    assert!(
+        matches!(late_err, CoreError::DirtyWorkspace { .. }),
+        "expected CoreError::DirtyWorkspace on worktree.work_exists, got: {late_err:?}"
+    );
+
+    // 3. Operator force teardown (`force=true`) succeeds even on condemned/busy mount.
+    fs::write(&mode_file, "untrusted").unwrap();
+    backend
+        .teardown_worktree(&handle, true)
+        .await
+        .expect("force teardown succeeds");
+    assert!(
+        fs::read_to_string(&log_file)
+            .unwrap()
+            .contains("--json remove --force stale-worker")
+    );
+
+    // Clean up git worktree metadata.
+    run_git(
+        &repo,
+        &["worktree", "remove", "--force", wt_dir.to_str().unwrap()],
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn hyperrepo_native_salvage_rescues_upper_files_via_ulid_without_double_dash() {
+    let tmp = TestTempDir::new("hr-native-salvage");
+    let repo = init_test_repo(tmp.path());
+    fs::create_dir_all(repo.join(".hyperrepo")).unwrap();
+    let wt_base = tmp.path().join("hr-wt");
+    fs::create_dir_all(&wt_base).unwrap();
+    let log_file = tmp.path().join("salvage.log");
+
+    let mock_hr = tmp.path().join("mock-hr-salvage");
+    let script = format!(
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+echo "$*" >> "{log}"
+WT_BASE="{wt_base}"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --json) shift ;;
+    --config) shift 2 ;;
+    *) break ;;
+  esac
+done
+cmd="${{1:-}}"
+shift || true
+case "$cmd" in
+  create)
+    base=""
+    branch=""
+    name=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --base) base="$2"; shift 2 ;;
+        --branch) branch="$2"; shift 2 ;;
+        *) name="$1"; shift ;;
+      esac
+    done
+    dest="$WT_BASE/$name"
+    git worktree add -b "$branch" "$dest" "$base" >/dev/null 2>&1
+    head_sha="$(git -C "$dest" rev-parse HEAD)"
+    printf '{{"reply":"created","worktree":{{"id":"01ARZ3NDEKTSV4RRFFQ69G5FA5","name":"%s","state":"live","slot":"s005","path":"%s","base":"%s","view":"v1-1000-1000","tier":"rootless","created_unix_ms":1}},"template_hit":false,"net_requests":0,"steps":[]}}\n' \
+      "$name" "$dest" "$head_sha"
+    ;;
+  salvage)
+    id="$1"
+    dest="$2"
+    if [ "$id" != "01ARZ3NDEKTSV4RRFFQ69G5FA5" ]; then
+      printf '{{"error":{{"kind":"invalid","code":"cli.usage","message":"bad worktree id %s"}}}}\n' "$id"
+      exit 2
+    fi
+    mkdir -p "$dest/src"
+    cp "$WT_BASE/salvage-worker/README.md" "$dest/README.md"
+    cp "$WT_BASE/salvage-worker/src/draft.rs" "$dest/src/draft.rs"
+    printf '{{"salvaged":{{"files":2,"dest":"%s"}}}}\n' "$dest"
+    ;;
+  remove)
+    shift || true
+    git worktree remove --force "$WT_BASE/salvage-worker" >/dev/null 2>&1
+    printf '{{"reply":"removed","id":"01ARZ3NDEKTSV4RRFFQ69G5FA5","condemned":false,"steps":[]}}\n'
+    ;;
+esac
+"#,
+        log = log_file.display(),
+        wt_base = wt_base.display(),
+    );
+    write_executable_script(&mock_hr, &script);
+
+    let backend = HyperrepoBackend::new().with_hr_bin(&mock_hr);
+    let handle = backend
+        .create_worktree(
+            repo.to_str().unwrap(),
+            "salvage-worker",
+            None,
+            None,
+            WorkspaceMode::Worktree,
+        )
+        .await
+        .expect("create worktree");
+
+    let wt_path = Path::new(&handle.path);
+    fs::create_dir_all(wt_path.join("src")).unwrap();
+    fs::write(wt_path.join("README.md"), "# Edited\n").unwrap();
+    fs::write(wt_path.join("src/draft.rs"), "pub fn rescued() {}\n").unwrap();
+
+    let salvage_dest = tmp.path().join("native-salvage-out");
+    let report = backend
+        .salvage_to(&handle, &salvage_dest)
+        .await
+        .expect("native hr salvage succeeds");
+    assert_eq!(report.preserved_files, vec!["README.md", "src/draft.rs"]);
+    assert!(report.notes.contains("salvaged 2 file(s) via hr salvage"));
+    assert_eq!(
+        fs::read_to_string(salvage_dest.join("src/draft.rs")).unwrap(),
+        "pub fn rescued() {}\n"
+    );
+
+    let log = fs::read_to_string(&log_file).unwrap();
+    assert!(
+        log.contains("--json salvage 01ARZ3NDEKTSV4RRFFQ69G5FA5 "),
+        "expected ULID salvage invocation without `--`, got:\n{log}"
+    );
+    assert!(!log.contains("salvage -- "));
+
+    backend.teardown_worktree(&handle, true).await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn hyperrepo_pr08_flag_injection_rejected_before_spawning_hr() {
+    let tmp = TestTempDir::new("hr-pr08");
+    let repo = init_test_repo(tmp.path());
+    fs::create_dir_all(repo.join(".hyperrepo")).unwrap();
+    let repo_str = repo.to_str().unwrap();
+
+    let invoked_marker = tmp.path().join("hr-was-invoked");
+    let spy_hr = tmp.path().join("spy-hr");
+    write_executable_script(
+        &spy_hr,
+        &format!(
+            "#!/usr/bin/env bash\ntouch \"{}\"\nexit 99\n",
+            invoked_marker.display()
+        ),
+    );
+
+    let backend = HyperrepoBackend::new().with_hr_bin(&spy_hr);
+
+    // Malicious worker names MUST fail closed before `hr` is ever spawned.
+    for bad_name in [
+        "--force",
+        "-x",
+        "../escape",
+        "a/b",
+        "Upper",
+        "has space",
+        "",
+    ] {
+        assert!(
+            backend
+                .create_worktree(
+                    repo_str,
+                    bad_name,
+                    Some("HEAD"),
+                    None,
+                    WorkspaceMode::Worktree
+                )
+                .await
+                .is_err(),
+            "create_worktree must reject worker name '{bad_name}'"
+        );
+        let bad_handle = epsilon_core::WorkspaceHandle {
+            name: bad_name.to_owned(),
+            path: repo_str.to_owned(),
+            branch: None,
+            mode: WorkspaceMode::Worktree,
+            backend: "hyperrepo".to_owned(),
+        };
+        assert!(backend.dirty_status(&bad_handle).await.is_err());
+        assert!(backend.teardown_worktree(&bad_handle, false).await.is_err());
+        assert!(
+            backend
+                .salvage_to(&bad_handle, &tmp.path().join("salvage-bad"))
+                .await
+                .is_err()
+        );
+    }
+
+    // Malicious base refs & branch names MUST fail closed before `hr` is ever spawned.
+    for bad_ref in [
+        "--force",
+        "-b",
+        "HEAD@{0}",
+        "a..b",
+        "refs/heads/bad.lock",
+        "$(whoami)",
+        "has space",
+        "",
+    ] {
+        assert!(
+            backend
+                .create_worktree(
+                    repo_str,
+                    "good-worker",
+                    Some(bad_ref),
+                    None,
+                    WorkspaceMode::Worktree
+                )
+                .await
+                .is_err(),
+            "create_worktree must reject base_ref '{bad_ref}'"
+        );
+        assert!(
+            backend
+                .create_worktree(
+                    repo_str,
+                    "good-worker",
+                    Some("HEAD"),
+                    Some(bad_ref),
+                    WorkspaceMode::Worktree
+                )
+                .await
+                .is_err(),
+            "create_worktree must reject branch '{bad_ref}'"
+        );
+    }
+
+    assert!(
+        !invoked_marker.exists(),
+        "PR-08 violation: hr binary was spawned despite invalid worker name or ref!"
+    );
+}
+
+#[tokio::test]
+async fn hyperrepo_optional_live_hr_probe_is_deterministic_offline() {
+    let tmp = TestTempDir::new("hr-live-optional");
+    let repo = init_test_repo(tmp.path());
+    let repo_str = repo.to_str().unwrap();
+
+    // Default helper factory functions in lib.rs work cleanly offline.
+    let composite = create_workspace_backend();
+    let selected = detect_available_backend(repo_str)
+        .await
+        .expect("at least git-worktree backend is available");
+    assert!(
+        selected == "git-worktree" || selected == "hyperrepo",
+        "unexpected backend '{selected}'"
+    );
+    assert_eq!(composite.name(), "composite");
+
+    // Optional live `hr` check: cleanly no-op when `hr` is absent from PATH (`[D8]`).
+    let hr_bin = std::env::var_os("EPSILON_LIVE_HR_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("hr"));
+    let live_backend = HyperrepoBackend::new().with_hr_bin(&hr_bin);
+
+    // If `hr` is not installed or hyperrepod is not running in this test sandbox,
+    // `probe_health` returns an error and `is_available` returns `false` cleanly.
+    match live_backend.probe_health(&repo).await {
+        Ok(health) => {
+            assert!(health.hello.api_version >= 1);
+            assert!(health.doctor.is_some());
+        }
+        Err(_) => {
+            assert!(!live_backend.is_available(&repo).await);
+        }
+    }
 }

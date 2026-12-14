@@ -4,7 +4,7 @@
 //! (`epsilon/dispatch/1`) frame handler, and remote `swarm.add` / `swarm.kill` proxy routing
 //! (`[D68]`, `[D70]`, `PR-08`, `PR-09`, ADR 0019).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -24,12 +24,13 @@ use epsilon_core::{
     verify_mobile_approval_decision,
 };
 use epsilon_proto::{
-    ALPN_DISPATCH, ApprovalDecisionKind, ApprovalRecord, ApprovalStatus,
-    DEFAULT_MAX_DISPATCH_TTL_MS, DispatchAck, DispatchAckStatus, DispatchWireFrame,
-    InboundPolicyConfig, InboundPolicyMode, MOBILE_PAIRING_BUNDLE_VERSION, MemberState,
-    MobilePairingBundle, MobileRendezvousMessage, ModelConfig, NodeTrustTier, PeerId, PeerRecord,
-    ProjectInboundPolicy, ProjectSlug, RemoteDispatchOp, RemoteDispatchRequest, RpcError,
-    SignedMobileApprovalDecision, StreamScope, SwarmId, SwarmMember, WorkspaceMode,
+    ALPN_DISPATCH, AlertSeverity, ApprovalDecisionKind, ApprovalRecord, ApprovalStatus, BoardEntry,
+    BoardPayload, Card, CardKind, DEFAULT_MAX_DISPATCH_TTL_MS, DispatchAck, DispatchAckStatus,
+    DispatchWireFrame, InboundPolicyConfig, InboundPolicyMode, InboxItem, InboxItemKind,
+    MOBILE_PAIRING_BUNDLE_VERSION, MemberState, MobilePairingBundle, MobileRendezvousMessage,
+    ModelConfig, NodeTrustTier, PeerId, PeerRecord, ProjectInboundPolicy, ProjectSlug,
+    RemoteDispatchOp, RemoteDispatchRequest, RpcError, SignedMobileApprovalDecision, StreamScope,
+    SwarmId, SwarmMember, WorkspaceMode,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -135,6 +136,8 @@ struct PolicySetParams {
 struct InboxListParams {
     #[serde(default)]
     pending_only: Option<bool>,
+    #[serde(default)]
+    kind: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -348,7 +351,7 @@ impl DaemonState {
         .map_err(|err| CoreError::Io(format!("mesh jsonl chmod panicked: {err}")))?
     }
 
-    async fn load_approval_store(&self) -> CoreResult<ApprovalQueueStore> {
+    pub(crate) async fn load_approval_store(&self) -> CoreResult<ApprovalQueueStore> {
         let path = self.approvals_jsonl_path();
         self.ensure_private_jsonl_file(&path).await?;
         let path_str = path.to_string_lossy().into_owned();
@@ -483,26 +486,95 @@ impl DaemonState {
     // Local Attention Inbox RPCs (`inbox.list`, `inbox.approve`, `inbox.deny`, `[D70]`)
     // -------------------------------------------------------------------------
 
+    /// **Layer 5 (Stateless Views)** — Unified Attention Inbox projection combining Layer-4
+    /// Governance Approvals, open Layer-3 Board v2 `DecisionRequest`s, and `SystemAlert`s
+    /// (`[D70]`, `[D74]`, `[D75]`, `PR-01`, `PR-02`, `PR-08`, ADR 0020).
     pub(crate) async fn rpc_inbox_list(self: &Arc<Self>, params: Value) -> Result<Value, RpcError> {
         let params: InboxListParams = parse_optional_params(params)?;
         let pending_only = params.pending_only.unwrap_or(true);
+        let kind_filter = params
+            .kind
+            .as_deref()
+            .map(parse_inbox_item_kind_filter)
+            .transpose()?;
 
         // Drain any newly arrived `ALPN_DISPATCH` frames so the inbox reflects live dispatches.
         let _ = self.poll_inbound_dispatch_frames().await;
 
-        let _guard = self.dispatch_lock().lock().await;
-        let store = self.load_approval_store().await.map_err(map_core_err)?;
+        // Acquire `dispatch_lock` in a tight scope and release it BEFORE acquiring `swarms_map`
+        // locks to guarantee a strict lock order with zero inversion risk.
+        let (approvals, pending_count) = {
+            let _guard = self.dispatch_lock().lock().await;
+            let store = self.load_approval_store().await.map_err(map_core_err)?;
+            let now_ms = self.clock().now_ms();
+            let approvals = store.list(pending_only, now_ms);
+            let pending_count = store
+                .list(true, now_ms)
+                .into_iter()
+                .filter(|r| r.status == ApprovalStatus::Pending)
+                .count();
+            (approvals, pending_count)
+        };
+
+        // Clone swarm handles before releasing `swarms_map` so each `SwarmManager` is locked
+        // independently.
         let now_ms = self.clock().now_ms();
-        let approvals = store.list(pending_only, now_ms);
-        let pending_count = store
-            .list(true, now_ms)
-            .into_iter()
-            .filter(|r| r.status == ApprovalStatus::Pending)
-            .count();
+        let swarm_arcs: Vec<Arc<AsyncMutex<epsilon_core::SwarmManager>>> =
+            self.swarms_map().lock().await.values().cloned().collect();
+        let mut open_decisions = Vec::new();
+        let mut open_alerts = Vec::new();
+        let mut open_cards = Vec::new();
+        let mut swarm_projects = BTreeMap::new();
+        for swarm_arc in swarm_arcs {
+            let swarm = swarm_arc.lock().await;
+            let roster = swarm.roster();
+            if let Some(project) = roster.project.clone() {
+                swarm_projects.insert(roster.swarm_id.clone(), project);
+            }
+            open_decisions.extend(swarm.open_decisions());
+            open_alerts.extend(swarm.open_system_alerts());
+            open_cards.extend(swarm.open_cards_for("user", now_ms));
+        }
+
+        let open_decisions_count = open_decisions.len();
+        let open_alerts_count = open_alerts.len();
+        // Layer-4 receiver-side `ApprovalStore` is strictly authoritative for approvals ([D68],
+        // [D70]). Exclude all `CardKind::Approval` board entries from `open_cards` and `items` so
+        // already-decided records cannot re-appear and remotely synced forged Approval cards
+        // cannot spoof the Attention Inbox.
+        open_cards.retain(|card| !matches!(card.kind, CardKind::Approval { .. }));
+        let open_cards_count = open_cards.len();
+        let mut items = build_unified_inbox_items(&approvals, &open_decisions, &open_alerts);
+        for card in &open_cards {
+            items.push(project_open_card_inbox_item(card));
+        }
+
+        items.sort_by(|a, b| {
+            a.created_at_ms
+                .cmp(&b.created_at_ms)
+                .then_with(|| a.kind.cmp(&b.kind))
+                .then_with(|| a.item_id.cmp(&b.item_id))
+        });
+        for item in &mut items {
+            if item.project.is_none()
+                && let Some(ref swarm_id) = item.swarm_id
+                && let Some(project) = swarm_projects.get(swarm_id)
+            {
+                item.project = Some(project.clone());
+            }
+        }
+        if let Some(filter_kind) = kind_filter {
+            items.retain(|item| item.kind == filter_kind);
+        }
 
         Ok(json!({
             "approvals": approvals,
             "pending_count": pending_count,
+            "open_decisions_count": open_decisions_count,
+            "open_alerts_count": open_alerts_count,
+            "open_cards_count": open_cards_count,
+            "open_cards": open_cards,
+            "items": items,
         }))
     }
 
@@ -2884,4 +2956,557 @@ fn parse_strict_swarm_key_hex(key_hex: &str) -> Result<SwarmKey, RpcError> {
     let key = SwarmKey::from_bytes(raw);
     zeroize_bytes_in_place(&mut raw);
     Ok(key)
+}
+
+// -----------------------------------------------------------------------------
+// Layer-5 Unified Inbox Projection Helper (`[D74]`, `[D75]`, `PR-01`, ADR 0020)
+// -----------------------------------------------------------------------------
+
+fn parse_inbox_item_kind_filter(raw: &str) -> Result<InboxItemKind, RpcError> {
+    match raw {
+        "approval" => Ok(InboxItemKind::Approval),
+        "decision_request" => Ok(InboxItemKind::DecisionRequest),
+        "alert" => Ok(InboxItemKind::Alert),
+        "card" => Ok(InboxItemKind::Card),
+        other => Err(RpcError::new(
+            RpcError::INVALID_PARAMS,
+            format!(
+                "invalid inbox kind filter '{other}' (expected 'approval', 'decision_request', 'alert', or 'card')"
+            ),
+        )),
+    }
+}
+
+/// Project one open Board [`Card`] addressed to `@user` into a Layer-5 [`InboxItem`] (`[D78]`).
+pub fn project_open_card_inbox_item(card: &Card) -> InboxItem {
+    let mut metadata = BTreeMap::new();
+    metadata.insert("card_id".to_owned(), card.card_id.clone());
+    metadata.insert("card_kind".to_owned(), card.kind.kind_name().to_owned());
+    metadata.insert("seq".to_owned(), card.seq.to_string());
+    if let Some(ref parent) = card.parent_card_id {
+        metadata.insert("parent_card_id".to_owned(), parent.clone());
+    }
+    let approval_id = match &card.kind {
+        CardKind::Question {
+            choices,
+            multi_select,
+            allow_freeform,
+            ..
+        } => {
+            metadata.insert("multi_select".to_owned(), multi_select.to_string());
+            metadata.insert("allow_freeform".to_owned(), allow_freeform.to_string());
+            if !choices.is_empty() {
+                let ids: Vec<&str> = choices.iter().map(|c| c.id.as_str()).collect();
+                metadata.insert("choices".to_owned(), ids.join(", "));
+            }
+            None
+        }
+        CardKind::Approval {
+            approval_id,
+            dispatch_id,
+            payload_sha256,
+            ..
+        } => {
+            metadata.insert("dispatch_id".to_owned(), dispatch_id.clone());
+            metadata.insert("payload_sha256".to_owned(), payload_sha256.clone());
+            Some(approval_id.clone())
+        }
+        CardKind::Custom {
+            type_tag,
+            schema_version,
+            ..
+        } => {
+            metadata.insert("type_tag".to_owned(), type_tag.clone());
+            metadata.insert("schema_version".to_owned(), schema_version.to_string());
+            None
+        }
+        _ => None,
+    };
+
+    let title = card
+        .title
+        .clone()
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or_else(|| first_non_empty_line(card.kind.summary_text(), "Open card"));
+    let summary = card.kind.summary_text().to_owned();
+
+    InboxItem {
+        item_id: format!("card:{}:{}", card.swarm_id, card.card_id),
+        kind: InboxItemKind::Card,
+        title,
+        summary,
+        swarm_id: Some(card.swarm_id.clone()),
+        project: None,
+        from: Some(card.from.clone()),
+        source_peer: None,
+        thread_id: card.thread_id.clone(),
+        target_op_id: Some(card.card_id.clone()),
+        approval_id,
+        status: card.state.as_str().to_owned(),
+        created_at_ms: card.created_at_ms,
+        expires_at_ms: card.expires_at_ms,
+        metadata,
+    }
+}
+
+fn entry_op_id_or_seq(entry: &BoardEntry) -> String {
+    entry
+        .op_id
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| format!("seq-{}", entry.seq))
+}
+
+fn first_non_empty_line<'a>(body: &'a str, fallback: &'a str) -> String {
+    body.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or(fallback)
+        .to_owned()
+}
+
+fn alert_severity_str(severity: AlertSeverity) -> &'static str {
+    match severity {
+        AlertSeverity::Info => "info",
+        AlertSeverity::Warning => "warning",
+        AlertSeverity::Error => "error",
+        AlertSeverity::Critical => "critical",
+    }
+}
+
+/// Build the deterministic Layer-5 unified `InboxItem` projection combining Governance
+/// [`ApprovalRecord`]s, open Board v2 `DecisionRequest` entries, and open `SystemAlert` entries
+/// (`[D74]`, `[D75]`, `PR-01`, ADR 0020).
+///
+/// Output is strictly sorted by `(created_at_ms, kind, item_id)` so callers observe an identical
+/// projection regardless of input slice order.
+pub fn build_unified_inbox_items(
+    approvals: &[ApprovalRecord],
+    open_decisions: &[BoardEntry],
+    open_alerts: &[BoardEntry],
+) -> Vec<InboxItem> {
+    let mut items = Vec::with_capacity(approvals.len() + open_decisions.len() + open_alerts.len());
+
+    for record in approvals {
+        let title = if record.op_summary.trim().is_empty() {
+            format!("Approval {}", record.approval_id)
+        } else {
+            record.op_summary.clone()
+        };
+        let summary = format!(
+            "{} ({}) requested {} in swarm '{}' (project '{}')",
+            record.requester_label,
+            record.requester_tier,
+            record.op_summary,
+            record.swarm_id,
+            record.project
+        );
+        let mut metadata = BTreeMap::new();
+        metadata.insert("dispatch_id".to_owned(), record.dispatch_id.clone());
+        metadata.insert(
+            "requester_tier".to_owned(),
+            record.requester_tier.as_str().to_owned(),
+        );
+        metadata.insert(
+            "payload_sha256_hex".to_owned(),
+            record.payload_sha256_hex.clone(),
+        );
+        if let Some(ref decided_by) = record.decided_by {
+            metadata.insert("decided_by".to_owned(), decided_by.clone());
+        }
+        if let Some(decided_at_ms) = record.decided_at_ms {
+            metadata.insert("decided_at_ms".to_owned(), decided_at_ms.to_string());
+        }
+
+        items.push(InboxItem {
+            item_id: format!("approval:{}", record.approval_id),
+            kind: InboxItemKind::Approval,
+            title,
+            summary,
+            swarm_id: Some(record.swarm_id.clone()),
+            project: Some(record.project.clone()),
+            from: Some(record.requester_label.clone()),
+            source_peer: Some(record.requester_peer.clone()),
+            thread_id: None,
+            target_op_id: None,
+            approval_id: Some(record.approval_id.clone()),
+            status: record.status.as_str().to_owned(),
+            created_at_ms: record.created_at_ms,
+            expires_at_ms: Some(record.expires_at_ms),
+            metadata,
+        });
+    }
+
+    for entry in open_decisions {
+        let id_suffix = entry_op_id_or_seq(entry);
+        let mut metadata = BTreeMap::new();
+        metadata.insert("seq".to_owned(), entry.seq.to_string());
+
+        let (title, summary) = match entry.payload {
+            Some(BoardPayload::DecisionRequest {
+                ref question,
+                ref options,
+                ref recommended,
+                blocking,
+            }) => {
+                metadata.insert("blocking".to_owned(), blocking.to_string());
+                if !options.is_empty() {
+                    metadata.insert("options".to_owned(), options.join(", "));
+                    metadata.insert("options_count".to_owned(), options.len().to_string());
+                }
+                if let Some(rec) = recommended {
+                    metadata.insert("recommended".to_owned(), rec.clone());
+                }
+                let title = if question.trim().is_empty() {
+                    first_non_empty_line(&entry.body, "Decision request")
+                } else {
+                    question.clone()
+                };
+                let summary = if entry.body.trim().is_empty() {
+                    question.clone()
+                } else {
+                    entry.body.clone()
+                };
+                (title, summary)
+            }
+            _ => (
+                first_non_empty_line(&entry.body, "Decision request"),
+                entry.body.clone(),
+            ),
+        };
+
+        items.push(InboxItem {
+            item_id: format!("decision:{}:{}", entry.swarm_id, id_suffix),
+            kind: InboxItemKind::DecisionRequest,
+            title,
+            summary,
+            swarm_id: Some(entry.swarm_id.clone()),
+            project: None,
+            from: Some(entry.from.clone()),
+            source_peer: entry.origin_peer.clone(),
+            thread_id: entry.effective_thread_id().map(ToOwned::to_owned),
+            target_op_id: entry.op_id.clone(),
+            approval_id: None,
+            status: "open".to_owned(),
+            created_at_ms: entry.ts_ms,
+            expires_at_ms: None,
+            metadata,
+        });
+    }
+
+    for entry in open_alerts {
+        let id_suffix = entry_op_id_or_seq(entry);
+        let mut metadata = BTreeMap::new();
+        metadata.insert("seq".to_owned(), entry.seq.to_string());
+
+        let (title, summary) = match entry.payload {
+            Some(BoardPayload::SystemAlert {
+                severity,
+                ref code,
+                ref details,
+            }) => {
+                let sev = alert_severity_str(severity);
+                metadata.insert("severity".to_owned(), sev.to_owned());
+                metadata.insert("code".to_owned(), code.clone());
+                for (k, v) in details {
+                    metadata.insert(format!("detail.{k}"), v.clone());
+                }
+                let title = if code.trim().is_empty() {
+                    format!("[{sev}] system_alert")
+                } else {
+                    format!("[{sev}] {code}")
+                };
+                let summary = if entry.body.trim().is_empty() {
+                    title.clone()
+                } else {
+                    entry.body.clone()
+                };
+                (title, summary)
+            }
+            _ => (
+                first_non_empty_line(&entry.body, "System alert"),
+                entry.body.clone(),
+            ),
+        };
+
+        items.push(InboxItem {
+            item_id: format!("alert:{}:{}", entry.swarm_id, id_suffix),
+            kind: InboxItemKind::Alert,
+            title,
+            summary,
+            swarm_id: Some(entry.swarm_id.clone()),
+            project: None,
+            from: Some(entry.from.clone()),
+            source_peer: entry.origin_peer.clone(),
+            thread_id: entry.effective_thread_id().map(ToOwned::to_owned),
+            target_op_id: entry.op_id.clone(),
+            approval_id: None,
+            status: "open".to_owned(),
+            created_at_ms: entry.ts_ms,
+            expires_at_ms: None,
+            metadata,
+        });
+    }
+
+    items.sort_by(|a, b| {
+        (a.created_at_ms, a.kind, a.item_id.as_str()).cmp(&(
+            b.created_at_ms,
+            b.kind,
+            b.item_id.as_str(),
+        ))
+    });
+    items
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use epsilon_proto::BoardEntryKind;
+
+    fn sample_approval(id: &str, created_at_ms: u64, status: ApprovalStatus) -> ApprovalRecord {
+        let requester_peer = PeerId::from("a".repeat(64));
+        let target_peer = PeerId::from("b".repeat(64));
+        let swarm_id = SwarmId::from("sw-alpha");
+        let project = ProjectSlug::from("epsilon");
+        let op = RemoteDispatchOp::SpawnMember {
+            swarm_id: swarm_id.clone(),
+            project: project.clone(),
+            member_name: "worker-1".to_owned(),
+            brief: "run checks".to_owned(),
+            model: None,
+            workspace_mode: WorkspaceMode::Worktree,
+            git_bundle_b64: None,
+            git_ref: None,
+        };
+        let request = RemoteDispatchRequest {
+            dispatch_id: format!("disp-{id}"),
+            requester_peer: requester_peer.clone(),
+            target_peer,
+            swarm_id: swarm_id.clone(),
+            project: project.clone(),
+            op,
+            issued_at_ms: created_at_ms,
+            expires_at_ms: created_at_ms + 60_000,
+            payload_sha256_hex: "0".repeat(64),
+            signature_hex: "1".repeat(128),
+        };
+        ApprovalRecord {
+            approval_id: id.to_owned(),
+            dispatch_id: format!("disp-{id}"),
+            requester_peer,
+            requester_label: "dev-server".to_owned(),
+            requester_tier: NodeTrustTier::DevServer,
+            swarm_id,
+            project,
+            op_summary: "spawn worker-1".to_owned(),
+            payload_sha256_hex: "0".repeat(64),
+            request,
+            status,
+            created_at_ms,
+            expires_at_ms: created_at_ms + 60_000,
+            decided_at_ms: None,
+            decided_by: None,
+        }
+    }
+
+    fn sample_decision(
+        seq: u64,
+        op_id: Option<&str>,
+        ts_ms: u64,
+        thread_id: Option<&str>,
+        with_payload: bool,
+    ) -> BoardEntry {
+        BoardEntry {
+            seq,
+            swarm_id: SwarmId::from("sw-alpha"),
+            from: "coordinator".to_owned(),
+            mentions: vec!["owner".to_owned()],
+            body: "Need architectural choice before merging.".to_owned(),
+            ts_ms,
+            op_id: op_id.map(ToOwned::to_owned),
+            origin_peer: Some(PeerId::from("c".repeat(64))),
+            lamport_ts: Some(seq),
+            kind: BoardEntryKind::DecisionRequest,
+            thread_id: thread_id.map(ToOwned::to_owned),
+            reply_to: None,
+            payload: if with_payload {
+                Some(BoardPayload::DecisionRequest {
+                    question: "Enable hyperrepo backend by default?".to_owned(),
+                    options: vec!["yes".to_owned(), "no".to_owned()],
+                    recommended: Some("yes".to_owned()),
+                    blocking: true,
+                })
+            } else {
+                None
+            },
+            resolves_op_id: None,
+            resolution: None,
+        }
+    }
+
+    fn sample_alert(
+        seq: u64,
+        op_id: Option<&str>,
+        ts_ms: u64,
+        severity: AlertSeverity,
+        with_payload: bool,
+    ) -> BoardEntry {
+        let mut details = BTreeMap::new();
+        details.insert("member".to_owned(), "worker-2".to_owned());
+        details.insert("waiting_ms".to_owned(), "120000".to_owned());
+        BoardEntry {
+            seq,
+            swarm_id: SwarmId::from("sw-beta"),
+            from: "daemon".to_owned(),
+            mentions: Vec::new(),
+            body: "Swarm stalled with open tasks.".to_owned(),
+            ts_ms,
+            op_id: op_id.map(ToOwned::to_owned),
+            origin_peer: None,
+            lamport_ts: Some(seq),
+            kind: BoardEntryKind::SystemAlert,
+            thread_id: None,
+            reply_to: Some("thr-alert-1".to_owned()),
+            payload: if with_payload {
+                Some(BoardPayload::SystemAlert {
+                    severity,
+                    code: "swarm_stalled".to_owned(),
+                    details,
+                })
+            } else {
+                None
+            },
+            resolves_op_id: None,
+            resolution: None,
+        }
+    }
+
+    #[test]
+    fn build_unified_inbox_items_maps_all_three_kinds_and_sorts_deterministically() {
+        // Tie at timestamp 200 across all three kinds + extra items at 100 and 300 in scrambled order.
+        let approvals = vec![
+            sample_approval("appr-late", 300, ApprovalStatus::Pending),
+            sample_approval("appr-tie-b", 200, ApprovalStatus::Pending),
+            sample_approval("appr-tie-a", 200, ApprovalStatus::ApprovedOnce),
+        ];
+        let decisions = vec![
+            sample_decision(9, Some("op-dec-200"), 200, Some("thr-200"), true),
+            sample_decision(4, None, 100, None, false),
+        ];
+        let alerts = vec![
+            sample_alert(12, Some("op-alert-200"), 200, AlertSeverity::Critical, true),
+            sample_alert(3, None, 100, AlertSeverity::Warning, false),
+        ];
+
+        let items = build_unified_inbox_items(&approvals, &decisions, &alerts);
+        let ids: Vec<&str> = items.iter().map(|i| i.item_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                // ts = 100: DecisionRequest < Alert
+                "decision:sw-alpha:seq-4",
+                "alert:sw-beta:seq-3",
+                // ts = 200: Approval (a < b) < DecisionRequest < Alert
+                "approval:appr-tie-a",
+                "approval:appr-tie-b",
+                "decision:sw-alpha:op-dec-200",
+                "alert:sw-beta:op-alert-200",
+                // ts = 300
+                "approval:appr-late",
+            ]
+        );
+
+        // Reversed inputs must produce byte-for-byte identical output (`PR-01`).
+        let approvals_rev: Vec<_> = approvals.into_iter().rev().collect();
+        let decisions_rev: Vec<_> = decisions.into_iter().rev().collect();
+        let alerts_rev: Vec<_> = alerts.into_iter().rev().collect();
+        let items_rev = build_unified_inbox_items(&approvals_rev, &decisions_rev, &alerts_rev);
+        assert_eq!(items, items_rev);
+
+        // Verify structured DecisionRequest projection fields.
+        let dec = items
+            .iter()
+            .find(|i| i.item_id == "decision:sw-alpha:op-dec-200")
+            .expect("structured decision item");
+        assert_eq!(dec.kind, InboxItemKind::DecisionRequest);
+        assert_eq!(dec.title, "Enable hyperrepo backend by default?");
+        assert_eq!(dec.summary, "Need architectural choice before merging.");
+        assert_eq!(dec.thread_id.as_deref(), Some("thr-200"));
+        assert_eq!(dec.target_op_id.as_deref(), Some("op-dec-200"));
+        assert_eq!(dec.approval_id, None);
+        assert_eq!(dec.status, "open");
+        assert_eq!(
+            dec.metadata.get("blocking").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            dec.metadata.get("recommended").map(String::as_str),
+            Some("yes")
+        );
+        assert_eq!(
+            dec.metadata.get("options").map(String::as_str),
+            Some("yes, no")
+        );
+
+        // Verify structured SystemAlert projection fields.
+        let alert = items
+            .iter()
+            .find(|i| i.item_id == "alert:sw-beta:op-alert-200")
+            .expect("structured alert item");
+        assert_eq!(alert.kind, InboxItemKind::Alert);
+        assert_eq!(alert.title, "[critical] swarm_stalled");
+        assert_eq!(alert.summary, "Swarm stalled with open tasks.");
+        assert_eq!(alert.thread_id.as_deref(), Some("thr-alert-1"));
+        assert_eq!(alert.target_op_id.as_deref(), Some("op-alert-200"));
+        assert_eq!(
+            alert.metadata.get("severity").map(String::as_str),
+            Some("critical")
+        );
+        assert_eq!(
+            alert.metadata.get("code").map(String::as_str),
+            Some("swarm_stalled")
+        );
+        assert_eq!(
+            alert.metadata.get("detail.member").map(String::as_str),
+            Some("worker-2")
+        );
+
+        // Verify Approval projection fields.
+        let appr = items
+            .iter()
+            .find(|i| i.item_id == "approval:appr-tie-b")
+            .expect("approval item");
+        assert_eq!(appr.kind, InboxItemKind::Approval);
+        assert_eq!(appr.approval_id.as_deref(), Some("appr-tie-b"));
+        assert_eq!(appr.status, "pending");
+        assert_eq!(appr.project, Some(ProjectSlug::from("epsilon")));
+        assert_eq!(appr.expires_at_ms, Some(60_200));
+        assert_eq!(
+            appr.metadata.get("dispatch_id").map(String::as_str),
+            Some("disp-appr-tie-b")
+        );
+    }
+
+    #[test]
+    fn inbox_kind_filter_parses_strictly_and_fails_closed() {
+        assert_eq!(
+            parse_inbox_item_kind_filter("approval").unwrap(),
+            InboxItemKind::Approval
+        );
+        assert_eq!(
+            parse_inbox_item_kind_filter("decision_request").unwrap(),
+            InboxItemKind::DecisionRequest
+        );
+        assert_eq!(
+            parse_inbox_item_kind_filter("alert").unwrap(),
+            InboxItemKind::Alert
+        );
+
+        for invalid in ["", "APPROVAL", "decision", "system_alert", "unknown"] {
+            let err = parse_inbox_item_kind_filter(invalid)
+                .expect_err("unknown kind filter must fail closed");
+            assert_eq!(err.code, RpcError::INVALID_PARAMS);
+        }
+    }
 }

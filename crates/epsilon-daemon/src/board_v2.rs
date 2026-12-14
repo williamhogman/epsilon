@@ -1,0 +1,451 @@
+//! Structured threaded Board v2 RPC handlers (`[D75]`, ADR 0020).
+//!
+//! Owned by `prim-board-v2` during Phase 2.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use epsilon_bus::Ed25519Verifier;
+use epsilon_proto::{
+    BoardEntry, BoardEntryKind, BoardPayload, BoardResolution, BoardResolutionStatus,
+    ResolvedBoardEntry, RpcError, SwarmId,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::state::{DaemonState, error_codes, map_core_err, parse_params, validate_id_slug};
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BoardPostV2Params {
+    swarm_id: SwarmId,
+    from: String,
+    body: String,
+    #[serde(default)]
+    to: Option<Vec<String>>,
+    #[serde(default)]
+    urgent: Option<bool>,
+    #[serde(default)]
+    kind: Option<BoardEntryKind>,
+    #[serde(default)]
+    thread_id: Option<String>,
+    #[serde(default)]
+    reply_to: Option<String>,
+    #[serde(default)]
+    payload: Option<BoardPayload>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BoardListParams {
+    swarm_id: SwarmId,
+    #[serde(default)]
+    since_seq: Option<u64>,
+    #[serde(default)]
+    canonical: Option<bool>,
+    #[serde(default)]
+    kind: Option<BoardEntryKind>,
+    #[serde(default)]
+    thread_id: Option<String>,
+    #[serde(default)]
+    open_only: Option<bool>,
+    #[serde(default)]
+    include_resolutions: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BoardResolveParams {
+    swarm_id: SwarmId,
+    from: String,
+    target_op_id: String,
+    #[serde(default)]
+    status: Option<BoardResolutionStatus>,
+    #[serde(default)]
+    chosen_option: Option<String>,
+    #[serde(default)]
+    rationale: Option<String>,
+    #[serde(default)]
+    body: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BoardThreadsParams {
+    swarm_id: SwarmId,
+    #[serde(default)]
+    open_only: Option<bool>,
+}
+
+fn validate_board_ref_id(label: &str, raw: &str) -> Result<String, RpcError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(RpcError::new(
+            RpcError::INVALID_PARAMS,
+            format!("{label} must not be empty"),
+        ));
+    }
+    if trimmed.len() > 256 || trimmed.chars().any(char::is_control) {
+        return Err(RpcError::new(
+            RpcError::INVALID_PARAMS,
+            format!("{label} must be <= 256 chars and contain no control characters"),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn validate_optional_board_ref_id(
+    label: &str,
+    raw: Option<String>,
+) -> Result<Option<String>, RpcError> {
+    match raw {
+        None => Ok(None),
+        Some(value) => Ok(Some(validate_board_ref_id(label, &value)?)),
+    }
+}
+
+fn build_default_resolve_body(
+    target_op_id: &str,
+    status: BoardResolutionStatus,
+    chosen_option: Option<&str>,
+    rationale: Option<&str>,
+) -> String {
+    let mut parts = vec![format!("[{status}] {target_op_id}")];
+    if let Some(choice) = chosen_option.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!("choice={choice}"));
+    }
+    if let Some(note) = rationale.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(note.to_owned());
+    }
+    parts.join(" — ")
+}
+
+impl DaemonState {
+    pub(crate) async fn rpc_board_post_v2(
+        self: &Arc<Self>,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        let params: BoardPostV2Params = parse_params(params)?;
+        validate_id_slug("swarm_id", params.swarm_id.as_str())?;
+        if params.from.trim().is_empty() {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                "board.post 'from' must not be empty",
+            ));
+        }
+
+        let kind = params.kind.unwrap_or_default();
+        let thread_id = validate_optional_board_ref_id("thread_id", params.thread_id)?;
+        let reply_to = validate_optional_board_ref_id("reply_to", params.reply_to)?;
+
+        if let Some(ref payload) = params.payload {
+            if payload.kind() != kind {
+                return Err(RpcError::new(
+                    RpcError::INVALID_PARAMS,
+                    format!(
+                        "board.post payload kind '{}' does not match entry kind '{}'",
+                        payload.kind(),
+                        kind
+                    ),
+                ));
+            }
+            match payload {
+                BoardPayload::Card(card_payload) => {
+                    card_payload
+                        .validate()
+                        .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
+                    let now_ms = self.clock().now_ms();
+                    self.validate_approval_card_against_store(card_payload, now_ms)
+                        .await?;
+                }
+                BoardPayload::CardResponse(resp_payload) => {
+                    resp_payload
+                        .validate()
+                        .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
+                }
+                _ => {}
+            }
+        }
+
+        // Preserve exact v1 wire/sync behavior for plain untyped messages without v2 fields.
+        if kind == BoardEntryKind::Message
+            && thread_id.is_none()
+            && reply_to.is_none()
+            && params.payload.is_none()
+        {
+            let mut v1 = json!({
+                "swarm_id": params.swarm_id,
+                "from": params.from,
+                "body": params.body,
+            });
+            if let Some(to) = params.to
+                && let Some(obj) = v1.as_object_mut()
+            {
+                obj.insert("to".to_owned(), json!(to));
+            }
+            if let Some(urgent) = params.urgent
+                && let Some(obj) = v1.as_object_mut()
+            {
+                obj.insert("urgent".to_owned(), json!(urgent));
+            }
+            let mut response = self.rpc_board_post(v1).await?;
+            if let Some(obj) = response.as_object_mut()
+                && let Some(msg) = obj.get("message").cloned()
+            {
+                obj.insert("entry".to_owned(), msg);
+            }
+            return Ok(response);
+        }
+
+        let swarm_arc = self.get_swarm(&params.swarm_id).await?;
+        let explicit_to = params.to.unwrap_or_default();
+        let urgent = params.urgent.unwrap_or(false);
+
+        let bus_kp = self.load_or_generate_bus_identity_key().await?;
+        let author_peer = bus_kp.peer_id();
+        let (entry, wake_ups, member_meta, wakeup_guards) = {
+            let mut swarm = swarm_arc.lock().await;
+            let (entry, _env, wakes) = swarm
+                .post_board_v2_signed(
+                    &params.from,
+                    params.body,
+                    &explicit_to,
+                    urgent,
+                    kind,
+                    thread_id,
+                    reply_to,
+                    params.payload,
+                    author_peer,
+                    &bus_kp,
+                    &Ed25519Verifier,
+                )
+                .await
+                .map_err(map_core_err)?;
+            let mut meta = BTreeMap::new();
+            let mut guards = Vec::with_capacity(wakes.len());
+            for w in &wakes {
+                guards.push(self.begin_session_wakeup(&w.session_id));
+                if let Some(m) = swarm.member(&w.member) {
+                    meta.insert(
+                        w.member.clone(),
+                        (
+                            m.workspace_path.clone(),
+                            swarm.member_session_path(&w.member),
+                        ),
+                    );
+                }
+            }
+            (entry, wakes, meta, guards)
+        };
+
+        self.deliver_board_wakeups(
+            &params.swarm_id,
+            &params.from,
+            entry.seq,
+            &wake_ups,
+            &member_meta,
+        )
+        .await
+        .map_err(map_core_err)?;
+        drop(wakeup_guards);
+
+        self.flush_swarm_events(&params.swarm_id).await;
+        self.notify_swarm_activity(&params.swarm_id).await;
+        self.sync_swarm_stall_status(&params.swarm_id).await;
+        Ok(json!({
+            "message": entry,
+            "entry": entry,
+            "wake_ups": wake_ups,
+        }))
+    }
+
+    pub(crate) async fn rpc_board_list(&self, params: Value) -> Result<Value, RpcError> {
+        let params: BoardListParams = parse_params(params)?;
+        validate_id_slug("swarm_id", params.swarm_id.as_str())?;
+        let filter_thread = validate_optional_board_ref_id("thread_id", params.thread_id)?;
+
+        let swarm_arc = self.get_swarm(&params.swarm_id).await?;
+        let swarm = swarm_arc.lock().await;
+
+        let since_seq = params.since_seq.unwrap_or(0);
+        let canonical = params.canonical.unwrap_or(false);
+        let open_only = params.open_only.unwrap_or(false);
+        let include_resolutions = params.include_resolutions.unwrap_or(!open_only);
+
+        let all_resolved = swarm.resolved_board_entries(canonical);
+        let filtered_resolved: Vec<ResolvedBoardEntry> = all_resolved
+            .into_iter()
+            .filter(|resolved| {
+                let entry = &resolved.entry;
+                if entry.seq <= since_seq {
+                    return false;
+                }
+                if !include_resolutions && entry.is_resolution_op() {
+                    return false;
+                }
+                if open_only && (resolved.is_resolved || entry.is_resolution_op()) {
+                    return false;
+                }
+                if let Some(kind_filter) = params.kind {
+                    if entry.kind != kind_filter {
+                        return false;
+                    }
+                    if entry.is_resolution_op() && params.include_resolutions != Some(true) {
+                        return false;
+                    }
+                }
+                if let Some(ref tid) = filter_thread {
+                    let assigned = swarm.entry_thread_id(entry);
+                    if assigned.as_deref() != Some(tid.as_str()) {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect();
+
+        let filtered_entries: Vec<BoardEntry> =
+            filtered_resolved.iter().map(|r| r.entry.clone()).collect();
+        let open_decisions_count = swarm.open_decisions().len();
+
+        Ok(json!({
+            "swarm_id": params.swarm_id,
+            "last_seq": swarm.last_board_seq(),
+            "messages": filtered_entries,
+            "entries": filtered_resolved,
+            "open_decisions_count": open_decisions_count,
+        }))
+    }
+
+    pub(crate) async fn rpc_board_resolve(
+        self: &Arc<Self>,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        let params: BoardResolveParams = parse_params(params)?;
+        validate_id_slug("swarm_id", params.swarm_id.as_str())?;
+        if params.from.trim().is_empty() {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                "board.resolve 'from' must not be empty",
+            ));
+        }
+        let target_op_id = validate_board_ref_id("target_op_id", &params.target_op_id)?;
+        let status = params.status.unwrap_or(BoardResolutionStatus::Resolved);
+
+        let chosen_option = params
+            .chosen_option
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let rationale = params
+            .rationale
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let body = params
+            .body
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                build_default_resolve_body(
+                    &target_op_id,
+                    status,
+                    chosen_option.as_deref(),
+                    rationale.as_deref(),
+                )
+            });
+
+        let swarm_arc = self.get_swarm(&params.swarm_id).await?;
+        let bus_kp = self.load_or_generate_bus_identity_key().await?;
+        let author_peer = bus_kp.peer_id();
+
+        let (resolve_entry, wake_ups, member_meta, wakeup_guards) = {
+            let mut swarm = swarm_arc.lock().await;
+            let Some(target) = swarm.board_entry_by_op_id(&target_op_id) else {
+                return Err(RpcError::new(
+                    error_codes::NOT_FOUND,
+                    format!(
+                        "board entry with op_id '{target_op_id}' not found on swarm '{}'",
+                        params.swarm_id
+                    ),
+                ));
+            };
+            if target.is_resolution_op() {
+                return Err(RpcError::new(
+                    RpcError::INVALID_PARAMS,
+                    format!("cannot resolve causal resolution op '{target_op_id}'"),
+                ));
+            }
+
+            let resolution = BoardResolution {
+                status,
+                chosen_option,
+                rationale,
+                resolved_by: Some(params.from.clone()),
+                resolved_at_ms: None,
+                resolver_op_id: None,
+            };
+            let (entry, _env, wakes) = swarm
+                .resolve_board_entry_signed(
+                    &params.from,
+                    &target_op_id,
+                    resolution,
+                    body,
+                    author_peer,
+                    &bus_kp,
+                    &Ed25519Verifier,
+                )
+                .await
+                .map_err(map_core_err)?;
+
+            let mut meta = BTreeMap::new();
+            let mut guards = Vec::with_capacity(wakes.len());
+            for w in &wakes {
+                guards.push(self.begin_session_wakeup(&w.session_id));
+                if let Some(m) = swarm.member(&w.member) {
+                    meta.insert(
+                        w.member.clone(),
+                        (
+                            m.workspace_path.clone(),
+                            swarm.member_session_path(&w.member),
+                        ),
+                    );
+                }
+            }
+            (entry, wakes, meta, guards)
+        };
+
+        self.deliver_board_wakeups(
+            &params.swarm_id,
+            &params.from,
+            resolve_entry.seq,
+            &wake_ups,
+            &member_meta,
+        )
+        .await
+        .map_err(map_core_err)?;
+        drop(wakeup_guards);
+
+        self.flush_swarm_events(&params.swarm_id).await;
+        self.notify_swarm_activity(&params.swarm_id).await;
+        self.sync_swarm_stall_status(&params.swarm_id).await;
+
+        let resolution = resolve_entry.resolution.clone();
+        Ok(json!({
+            "entry": resolve_entry,
+            "target_op_id": target_op_id,
+            "resolution": resolution,
+            "wake_ups": wake_ups,
+        }))
+    }
+
+    pub(crate) async fn rpc_board_threads(&self, params: Value) -> Result<Value, RpcError> {
+        let params: BoardThreadsParams = parse_params(params)?;
+        validate_id_slug("swarm_id", params.swarm_id.as_str())?;
+
+        let swarm_arc = self.get_swarm(&params.swarm_id).await?;
+        let swarm = swarm_arc.lock().await;
+        let threads = swarm.list_threads(params.open_only.unwrap_or(false));
+        Ok(json!({
+            "swarm_id": params.swarm_id,
+            "threads": threads,
+        }))
+    }
+}

@@ -1,0 +1,1082 @@
+//! First-class `epsilon card` CLI for structured causal Board Cards (`[D10]`, `[D78]`, ADR 0020).
+//!
+//! Default `ask`/`post` returns `card_id` immediately (waking the author reactively with zero
+//! tokens while waiting). Explicit `epsilon card await` (or `--wait`) subscribes via daemon
+//! `events.subscribe` with zero busy-polling and returns structured response JSON or a clean
+//! bounded timeout.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use clap::{Args, Subcommand};
+use epsilon_daemon::RpcClient;
+use epsilon_proto::{
+    AlertSeverity, Card, CardChoice, CardKind, CardLifecycleState, DaemonEvent, EventScope, SwarmId,
+};
+use serde_json::{Value, json};
+use tokio::time::Instant;
+
+use crate::commands::{
+    CliError, CliResult, ENV_EPSILON_AGENT, ENV_EPSILON_SWARM, non_empty_env_string, print_json,
+    resolve_swarm_id,
+};
+
+/// Default bounded timeout for `epsilon card await` / `--wait` when `--timeout` is omitted.
+pub const DEFAULT_CARD_AWAIT_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Arguments for `epsilon card`.
+#[derive(Debug, Args)]
+pub struct CardArgs {
+    /// Emit machine-readable JSON output.
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    #[command(subcommand)]
+    pub command: CardCommands,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CardCommands {
+    /// Ask a structured question card (base case; addressed to `@user` by default).
+    Ask {
+        /// Target swarm ID (defaults to `$EPSILON_SWARM`).
+        #[arg(long, value_name = "ID")]
+        swarm: Option<String>,
+        /// Sender name (defaults to `$EPSILON_AGENT`, else `user`).
+        #[arg(long, value_name = "NAME")]
+        from: Option<String>,
+        /// Recipient(s) (defaults to `@user`); repeatable.
+        #[arg(long, value_name = "NAME")]
+        to: Vec<String>,
+        /// Selectable option (`label` or `id=label`); repeatable.
+        #[arg(long = "choice", value_name = "SPEC")]
+        choices: Vec<String>,
+        /// Allow selecting multiple choices.
+        #[arg(long)]
+        multi: bool,
+        /// Disallow freeform text replies (requires at least one `--choice`).
+        #[arg(long)]
+        no_freeform: bool,
+        /// Optional parent card ID for hierarchical nesting.
+        #[arg(long, value_name = "CARD_ID")]
+        parent: Option<String>,
+        /// Optional thread ID.
+        #[arg(long, value_name = "THREAD_ID")]
+        thread: Option<String>,
+        /// Optional short card title.
+        #[arg(long, value_name = "TEXT")]
+        title: Option<String>,
+        /// Optional expiry timestamp in epoch milliseconds.
+        #[arg(long, value_name = "MS")]
+        expires_ms: Option<u64>,
+        /// Wait for a response via `events.subscribe` (zero busy-polling).
+        #[arg(long)]
+        wait: bool,
+        /// Bounded timeout when `--wait` is set (e.g. `30s`, `5m`, `500ms`; default `5m`).
+        #[arg(long, value_name = "DUR")]
+        timeout: Option<String>,
+        /// Question prompt text.
+        #[arg(required = true)]
+        prompt: Vec<String>,
+    },
+    /// Post a typed extensible Card (`question`, `handoff`, `review`, `artifact`, `alert`, `custom`, `approval`).
+    Post {
+        /// Target swarm ID (defaults to `$EPSILON_SWARM`).
+        #[arg(long, value_name = "ID")]
+        swarm: Option<String>,
+        /// Sender name (defaults to `$EPSILON_AGENT`, else `user`).
+        #[arg(long, value_name = "NAME")]
+        from: Option<String>,
+        /// Card kind (`question`, `handoff`, `review`, `artifact`, `alert`, `custom`, `approval`).
+        #[arg(long, value_name = "KIND")]
+        kind: Option<String>,
+        /// Recipient(s); repeatable.
+        #[arg(long, value_name = "NAME")]
+        to: Vec<String>,
+        /// Optional parent card ID for hierarchical nesting.
+        #[arg(long, value_name = "CARD_ID")]
+        parent: Option<String>,
+        /// Optional thread ID.
+        #[arg(long, value_name = "THREAD_ID")]
+        thread: Option<String>,
+        /// Optional short card title.
+        #[arg(long, value_name = "TEXT")]
+        title: Option<String>,
+        /// Full `CardKind` JSON object (or custom `data_json` when `--kind custom` + `--type-tag` are used).
+        #[arg(long, value_name = "JSON")]
+        data_json: Option<String>,
+        /// Custom card `type_tag` (used with `--kind custom`).
+        #[arg(long, value_name = "TAG")]
+        type_tag: Option<String>,
+        /// Optional expiry timestamp in epoch milliseconds.
+        #[arg(long, value_name = "MS")]
+        expires_ms: Option<u64>,
+        /// Wait for a response via `events.subscribe` (zero busy-polling).
+        #[arg(long)]
+        wait: bool,
+        /// Bounded timeout when `--wait` is set (e.g. `30s`, `5m`, `500ms`; default `5m`).
+        #[arg(long, value_name = "DUR")]
+        timeout: Option<String>,
+        /// Summary or body text.
+        body: Vec<String>,
+    },
+    /// Submit an append-only `CardResponse` to an existing Card.
+    Respond {
+        /// Target card ID.
+        card_id: String,
+        /// Target swarm ID (defaults to `$EPSILON_SWARM`).
+        #[arg(long, value_name = "ID")]
+        swarm: Option<String>,
+        /// Responder name (defaults to `$EPSILON_AGENT`, else `user`).
+        #[arg(long, value_name = "NAME")]
+        from: Option<String>,
+        /// Selected choice ID(s); repeatable.
+        #[arg(long = "choice", value_name = "ID")]
+        choices: Vec<String>,
+        /// Optional structured action (e.g. `approve_once`, `approve_swarm`, `deny`, or custom action).
+        #[arg(long, value_name = "ACTION")]
+        action: Option<String>,
+        /// Optional next lifecycle state (`responded`, `resolved`, `cancelled`).
+        #[arg(long, value_name = "STATE")]
+        state: Option<String>,
+        /// Optional structured JSON response data.
+        #[arg(long, value_name = "JSON")]
+        data_json: Option<String>,
+        /// Freeform response text.
+        text: Vec<String>,
+    },
+    /// Resolve a Card causally on the Board.
+    Resolve {
+        /// Target card ID.
+        card_id: String,
+        /// Target swarm ID (defaults to `$EPSILON_SWARM`).
+        #[arg(long, value_name = "ID")]
+        swarm: Option<String>,
+        /// Resolver name (defaults to `$EPSILON_AGENT`, else `user`).
+        #[arg(long, value_name = "NAME")]
+        from: Option<String>,
+        /// Optional chosen option label.
+        #[arg(long, value_name = "OPTION")]
+        choice: Option<String>,
+        /// Optional rationale text.
+        #[arg(long, value_name = "TEXT")]
+        rationale: Option<String>,
+    },
+    /// Cancel a Card causally on the Board.
+    Cancel {
+        /// Target card ID.
+        card_id: String,
+        /// Target swarm ID (defaults to `$EPSILON_SWARM`).
+        #[arg(long, value_name = "ID")]
+        swarm: Option<String>,
+        /// Canceller name (defaults to `$EPSILON_AGENT`, else `user`).
+        #[arg(long, value_name = "NAME")]
+        from: Option<String>,
+        /// Optional cancellation rationale.
+        #[arg(long, value_name = "TEXT")]
+        rationale: Option<String>,
+    },
+    /// List Cards across a swarm or all swarms.
+    List {
+        /// Optional swarm ID filter (defaults to `$EPSILON_SWARM` if set, else all swarms).
+        #[arg(long, value_name = "ID")]
+        swarm: Option<String>,
+        /// Filter by recipient (e.g. `user`).
+        #[arg(long, value_name = "NAME")]
+        to: Option<String>,
+        /// Filter by lifecycle state (`open`, `responded`, `resolved`, `expired`, `cancelled`).
+        #[arg(long, value_name = "STATE")]
+        state: Option<String>,
+        /// Filter by card kind (`question`, `approval`, `handoff`, `review`, `artifact`, `alert`, `custom`).
+        #[arg(long, value_name = "KIND")]
+        kind: Option<String>,
+        /// Filter by parent card ID.
+        #[arg(long, value_name = "CARD_ID")]
+        parent: Option<String>,
+        /// Filter by thread ID.
+        #[arg(long, value_name = "THREAD_ID")]
+        thread: Option<String>,
+        /// Show only open cards.
+        #[arg(long)]
+        open: bool,
+    },
+    /// Show full details, responses, and child cards for one Card.
+    #[command(alias = "get")]
+    Show {
+        /// Target card ID.
+        card_id: String,
+        /// Optional swarm ID (searches all swarms if omitted).
+        #[arg(long, value_name = "ID")]
+        swarm: Option<String>,
+    },
+    /// Wait for a `CardResponse` (or terminal state) via `events.subscribe` with zero busy-polling.
+    Await {
+        /// Target card ID.
+        card_id: String,
+        /// Target swarm ID (defaults to `$EPSILON_SWARM`, or discovered via `card.show`).
+        #[arg(long, value_name = "ID")]
+        swarm: Option<String>,
+        /// Bounded timeout (e.g. `30s`, `5m`, `500ms`; default `5m`).
+        #[arg(long, value_name = "DUR")]
+        timeout: Option<String>,
+    },
+}
+
+/// Parse a bounded positive human duration (`500ms`, `30s`, `5m`, `1h`, or bare seconds) (`PR-08`).
+pub fn parse_duration_str(raw: &str) -> Result<Duration, String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err("timeout duration must not be empty".to_owned());
+    }
+    let dur = if let Some(num) = s.strip_suffix("ms") {
+        let ms: u64 = num
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid millisecond duration '{raw}'"))?;
+        Duration::from_millis(ms)
+    } else if let Some(num) = s.strip_suffix('s') {
+        let secs: u64 = num
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid second duration '{raw}'"))?;
+        Duration::from_secs(secs)
+    } else if let Some(num) = s.strip_suffix('m') {
+        let mins: u64 = num
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid minute duration '{raw}'"))?;
+        Duration::from_secs(mins.saturating_mul(60))
+    } else if let Some(num) = s.strip_suffix('h') {
+        let hrs: u64 = num
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid hour duration '{raw}'"))?;
+        Duration::from_secs(hrs.saturating_mul(3600))
+    } else {
+        let secs: u64 = s
+            .parse()
+            .map_err(|_| format!("invalid duration '{raw}' (use e.g. 500ms, 30s, 5m, 1h)"))?;
+        Duration::from_secs(secs)
+    };
+    if dur.is_zero() {
+        return Err("timeout duration must be greater than 0".to_owned());
+    }
+    Ok(dur)
+}
+
+/// Parse a CLI `--choice` spec (`"id=label"` or `"label"` with deterministic slugified ID).
+pub fn parse_choice_spec(raw: &str, idx: usize) -> Result<CardChoice, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("choice must not be empty".to_owned());
+    }
+    if let Some((id_part, label_part)) = trimmed.split_once('=') {
+        let id = id_part.trim();
+        let label = label_part.trim();
+        if id.is_empty() || label.is_empty() {
+            return Err(format!("invalid choice '{raw}' (expected 'id=label')"));
+        }
+        return Ok(CardChoice {
+            id: id.to_owned(),
+            label: label.to_owned(),
+            description: None,
+        });
+    }
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in trimmed.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !slug.is_empty() {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    let slug = slug.trim_matches('-').to_owned();
+    let id = if slug.is_empty() {
+        format!("choice-{}", idx + 1)
+    } else {
+        slug
+    };
+    Ok(CardChoice {
+        id,
+        label: trimmed.to_owned(),
+        description: None,
+    })
+}
+
+/// Outcome returned by [`await_card_response`] over daemon `events.subscribe`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CardAwaitOutcome {
+    Responded(Card),
+    TimedOut(Card),
+}
+
+/// Wait for a `Card` to receive at least one `CardResponse` or reach a terminal state using
+/// daemon `events.subscribe` with zero busy-polling (`[D78]`, `PR-05`).
+pub async fn await_card_response(
+    client: &RpcClient,
+    swarm_id: &SwarmId,
+    card_id: &str,
+    timeout: Duration,
+) -> CliResult<CardAwaitOutcome> {
+    // 1. Register atomic subscription BEFORE initial `card.show` so no response can race past.
+    let (_ack, mut rx) = client
+        .subscribe(EventScope::Swarm(swarm_id.clone()), None)
+        .await?;
+
+    let fetch_card = || async {
+        let val = client
+            .call(
+                "card.show",
+                json!({
+                    "swarm_id": swarm_id,
+                    "card_id": card_id,
+                }),
+            )
+            .await?;
+        let card: Card = serde_json::from_value(val.get("card").cloned().unwrap_or(Value::Null))
+            .map_err(|err| CliError::Usage(format!("invalid card.show response: {err}")))?;
+        Ok::<Card, CliError>(card)
+    };
+
+    let mut latest = fetch_card().await?;
+    if !latest.responses.is_empty() || latest.state.is_terminal() {
+        return Ok(CardAwaitOutcome::Responded(latest));
+    }
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(CardAwaitOutcome::TimedOut(latest));
+        }
+
+        let next_event = tokio::time::timeout(remaining, rx.recv()).await;
+        match next_event {
+            Err(_) => {
+                // Final check on deadline boundary in case response landed concurrently.
+                latest = fetch_card().await?;
+                if !latest.responses.is_empty() || latest.state.is_terminal() {
+                    return Ok(CardAwaitOutcome::Responded(latest));
+                }
+                return Ok(CardAwaitOutcome::TimedOut(latest));
+            }
+            Ok(None) => {
+                return Err(CliError::Usage(
+                    "daemon event stream closed while awaiting card response".to_owned(),
+                ));
+            }
+            Ok(Some(env)) => {
+                if matches!(env.event, DaemonEvent::BoardPosted { .. }) {
+                    latest = fetch_card().await?;
+                    if !latest.responses.is_empty() || latest.state.is_terminal() {
+                        return Ok(CardAwaitOutcome::Responded(latest));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Format a deterministic human-readable list of [`Card`]s (`PR-01`).
+pub fn format_card_list(cards: &[Card]) -> String {
+    if cards.is_empty() {
+        return "no cards".to_owned();
+    }
+    let mut lines = Vec::with_capacity(cards.len());
+    for card in cards {
+        let to_str = if card.to.is_empty() {
+            "-".to_owned()
+        } else {
+            card.to.join(",")
+        };
+        let label = card
+            .title
+            .as_deref()
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| card.kind.summary_text());
+        lines.push(format!(
+            "{} [{}|{}] {} -> {} (responses={}): {}",
+            card.card_id,
+            card.kind.kind_name(),
+            card.state,
+            card.from,
+            to_str,
+            card.responses.len(),
+            label
+        ));
+    }
+    lines.join("\n")
+}
+
+/// Format one [`Card`] with its causal responses and nested child cards.
+pub fn format_card_detail(card: &Card, children: &[Card]) -> String {
+    let mut out = Vec::new();
+    out.push(format!(
+        "card: {} (swarm={} seq={} kind={} state={})",
+        card.card_id,
+        card.swarm_id,
+        card.seq,
+        card.kind.kind_name(),
+        card.state
+    ));
+    out.push(format!(
+        "from: {}  to: {}",
+        card.from,
+        if card.to.is_empty() {
+            "-".to_owned()
+        } else {
+            card.to.join(", ")
+        }
+    ));
+    if let Some(ref title) = card.title {
+        out.push(format!("title: {title}"));
+    }
+    if let Some(ref parent) = card.parent_card_id {
+        out.push(format!("parent: {parent}"));
+    }
+    if let Some(ref thread) = card.thread_id {
+        out.push(format!("thread: {thread}"));
+    }
+    out.push(format!("summary: {}", card.kind.summary_text()));
+    if let CardKind::Question {
+        choices,
+        multi_select,
+        allow_freeform,
+        ..
+    } = &card.kind
+        && !choices.is_empty()
+    {
+        let rendered: Vec<String> = choices
+            .iter()
+            .map(|c| format!("{}={}", c.id, c.label))
+            .collect();
+        out.push(format!(
+            "choices (multi={}, freeform={}): {}",
+            multi_select,
+            allow_freeform,
+            rendered.join(", ")
+        ));
+    }
+    if !card.responses.is_empty() {
+        out.push(format!("responses ({}):", card.responses.len()));
+        for r in &card.responses {
+            let mut parts = Vec::new();
+            if let Some(ref act) = r.action {
+                parts.push(format!("action={act}"));
+            }
+            if !r.selected_choices.is_empty() {
+                parts.push(format!("choices=[{}]", r.selected_choices.join(",")));
+            }
+            if let Some(ref txt) = r.text {
+                parts.push(txt.clone());
+            }
+            out.push(format!(
+                "  - {} [{}]: {}",
+                r.response_id,
+                r.from,
+                parts.join(" | ")
+            ));
+        }
+    }
+    if !children.is_empty() {
+        out.push(format!("children ({}):", children.len()));
+        for child in children {
+            out.push(format!(
+                "  - {} [{}|{}]: {}",
+                child.card_id,
+                child.kind.kind_name(),
+                child.state,
+                child.kind.summary_text()
+            ));
+        }
+    }
+    out.join("\n")
+}
+
+pub async fn run_card_command(client: &RpcClient, args: CardArgs) -> CliResult<()> {
+    let json_out = args.json;
+    match args.command {
+        CardCommands::Ask {
+            swarm,
+            from,
+            to,
+            choices,
+            multi,
+            no_freeform,
+            parent,
+            thread,
+            title,
+            expires_ms,
+            wait,
+            timeout,
+            prompt,
+        } => {
+            let swarm_id = resolve_swarm_id(swarm)?;
+            let sender = from
+                .or_else(|| non_empty_env_string(ENV_EPSILON_AGENT))
+                .unwrap_or_else(|| "user".to_owned());
+            let prompt_text = prompt.join(" ");
+            if prompt_text.trim().is_empty() {
+                return Err(CliError::Usage(
+                    "`epsilon card ask` requires a non-empty prompt".to_owned(),
+                ));
+            }
+            let parsed_choices: Vec<CardChoice> = choices
+                .iter()
+                .enumerate()
+                .map(|(idx, raw)| parse_choice_spec(raw, idx).map_err(CliError::Usage))
+                .collect::<CliResult<Vec<_>>>()?;
+
+            let timeout_dur = match timeout.as_deref() {
+                Some(raw) => parse_duration_str(raw).map_err(CliError::Usage)?,
+                None => DEFAULT_CARD_AWAIT_TIMEOUT,
+            };
+
+            let mut params = json!({
+                "swarm_id": swarm_id,
+                "from": sender,
+                "prompt": prompt_text,
+                "choices": parsed_choices,
+                "multi_select": multi,
+                "allow_freeform": !no_freeform,
+            });
+            if let Some(obj) = params.as_object_mut() {
+                if !to.is_empty() {
+                    obj.insert("to".to_owned(), json!(to));
+                }
+                if let Some(p) = parent {
+                    obj.insert("parent_card_id".to_owned(), json!(p));
+                }
+                if let Some(t) = thread {
+                    obj.insert("thread_id".to_owned(), json!(t));
+                }
+                if let Some(ti) = title {
+                    obj.insert("title".to_owned(), json!(ti));
+                }
+                if let Some(exp) = expires_ms {
+                    obj.insert("expires_at_ms".to_owned(), json!(exp));
+                }
+            }
+
+            let val = client.call("card.ask", params).await?;
+            let card_id = val
+                .get("card_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+
+            if wait {
+                return finish_await_output(client, &swarm_id, &card_id, timeout_dur, json_out)
+                    .await;
+            }
+
+            if json_out {
+                print_json(&val)?;
+            } else {
+                println!("card {card_id} posted (question)");
+            }
+        }
+        CardCommands::Post {
+            swarm,
+            from,
+            kind,
+            to,
+            parent,
+            thread,
+            title,
+            data_json,
+            type_tag,
+            expires_ms,
+            wait,
+            timeout,
+            body,
+        } => {
+            let swarm_id = resolve_swarm_id(swarm)?;
+            let sender = from
+                .or_else(|| non_empty_env_string(ENV_EPSILON_AGENT))
+                .unwrap_or_else(|| "user".to_owned());
+            let timeout_dur = match timeout.as_deref() {
+                Some(raw) => parse_duration_str(raw).map_err(CliError::Usage)?,
+                None => DEFAULT_CARD_AWAIT_TIMEOUT,
+            };
+
+            let body_text = body.join(" ");
+            let card_kind = build_card_kind_from_cli(
+                kind.as_deref(),
+                data_json.as_deref(),
+                type_tag.as_deref(),
+                title.as_deref(),
+                &body_text,
+            )?;
+
+            let mut params = json!({
+                "swarm_id": swarm_id,
+                "from": sender,
+                "kind": card_kind,
+            });
+            if let Some(obj) = params.as_object_mut() {
+                if !to.is_empty() {
+                    obj.insert("to".to_owned(), json!(to));
+                }
+                if let Some(p) = parent {
+                    obj.insert("parent_card_id".to_owned(), json!(p));
+                }
+                if let Some(t) = thread {
+                    obj.insert("thread_id".to_owned(), json!(t));
+                }
+                if let Some(ti) = title {
+                    obj.insert("title".to_owned(), json!(ti));
+                }
+                if let Some(exp) = expires_ms {
+                    obj.insert("expires_at_ms".to_owned(), json!(exp));
+                }
+                if !body_text.trim().is_empty() {
+                    obj.insert("body".to_owned(), json!(body_text));
+                }
+            }
+
+            let val = client.call("card.post", params).await?;
+            let card_id = val
+                .get("card_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+
+            if wait {
+                return finish_await_output(client, &swarm_id, &card_id, timeout_dur, json_out)
+                    .await;
+            }
+
+            if json_out {
+                print_json(&val)?;
+            } else {
+                println!("card {card_id} posted ({})", card_kind.kind_name());
+            }
+        }
+        CardCommands::Respond {
+            card_id,
+            swarm,
+            from,
+            choices,
+            action,
+            state,
+            data_json,
+            text,
+        } => {
+            let swarm_id = resolve_swarm_id(swarm)?;
+            let sender = from
+                .or_else(|| non_empty_env_string(ENV_EPSILON_AGENT))
+                .unwrap_or_else(|| "user".to_owned());
+            let mut params = json!({
+                "swarm_id": swarm_id,
+                "card_id": card_id,
+                "from": sender,
+                "selected_choices": choices,
+            });
+            if let Some(obj) = params.as_object_mut() {
+                if let Some(act) = action {
+                    obj.insert("action".to_owned(), json!(act));
+                }
+                let joined = text.join(" ");
+                if !joined.trim().is_empty() {
+                    obj.insert("text".to_owned(), json!(joined));
+                }
+                if let Some(st) = state {
+                    let parsed: CardLifecycleState = st.parse().map_err(CliError::Usage)?;
+                    obj.insert("next_state".to_owned(), json!(parsed));
+                }
+                if let Some(raw_json) = data_json {
+                    let parsed: Value = serde_json::from_str(&raw_json)
+                        .map_err(|err| CliError::Usage(format!("invalid `--data-json`: {err}")))?;
+                    obj.insert("data_json".to_owned(), parsed);
+                }
+            }
+
+            let val = client.call("card.respond", params).await?;
+            if json_out {
+                print_json(&val)?;
+            } else {
+                let st = val
+                    .get("card")
+                    .and_then(|c| c.get("state"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("responded");
+                println!("responded to card {card_id} (state={st})");
+            }
+        }
+        CardCommands::Resolve {
+            card_id,
+            swarm,
+            from,
+            choice,
+            rationale,
+        } => {
+            let swarm_id = resolve_swarm_id(swarm)?;
+            let sender = from
+                .or_else(|| non_empty_env_string(ENV_EPSILON_AGENT))
+                .unwrap_or_else(|| "user".to_owned());
+            let mut params = json!({
+                "swarm_id": swarm_id,
+                "card_id": card_id,
+                "from": sender,
+            });
+            if let Some(obj) = params.as_object_mut() {
+                if let Some(c) = choice {
+                    obj.insert("chosen_option".to_owned(), json!(c));
+                }
+                if let Some(r) = rationale {
+                    obj.insert("rationale".to_owned(), json!(r));
+                }
+            }
+            let val = client.call("card.resolve", params).await?;
+            if json_out {
+                print_json(&val)?;
+            } else {
+                println!("resolved card {card_id}");
+            }
+        }
+        CardCommands::Cancel {
+            card_id,
+            swarm,
+            from,
+            rationale,
+        } => {
+            let swarm_id = resolve_swarm_id(swarm)?;
+            let sender = from
+                .or_else(|| non_empty_env_string(ENV_EPSILON_AGENT))
+                .unwrap_or_else(|| "user".to_owned());
+            let mut params = json!({
+                "swarm_id": swarm_id,
+                "card_id": card_id,
+                "from": sender,
+            });
+            if let Some(r) = rationale
+                && let Some(obj) = params.as_object_mut()
+            {
+                obj.insert("rationale".to_owned(), json!(r));
+            }
+            let val = client.call("card.cancel", params).await?;
+            if json_out {
+                print_json(&val)?;
+            } else {
+                println!("cancelled card {card_id}");
+            }
+        }
+        CardCommands::List {
+            swarm,
+            to,
+            state,
+            kind,
+            parent,
+            thread,
+            open,
+        } => {
+            let mut params = serde_json::Map::new();
+            if let Some(sw) = swarm.or_else(|| non_empty_env_string(ENV_EPSILON_SWARM)) {
+                params.insert("swarm_id".to_owned(), json!(sw));
+            }
+            if let Some(t) = to {
+                params.insert("to".to_owned(), json!(t));
+            }
+            if let Some(s) = state {
+                params.insert("state".to_owned(), json!(s));
+            }
+            if let Some(k) = kind {
+                params.insert("kind".to_owned(), json!(k));
+            }
+            if let Some(p) = parent {
+                params.insert("parent_card_id".to_owned(), json!(p));
+            }
+            if let Some(th) = thread {
+                params.insert("thread_id".to_owned(), json!(th));
+            }
+            if open {
+                params.insert("open_only".to_owned(), json!(true));
+            }
+            let val = client.call("card.list", Value::Object(params)).await?;
+            if json_out {
+                print_json(&val)?;
+            } else {
+                let cards: Vec<Card> = val
+                    .get("cards")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or_default();
+                println!("{}", format_card_list(&cards));
+            }
+        }
+        CardCommands::Show { card_id, swarm } => {
+            let mut params = json!({ "card_id": card_id });
+            if let Some(sw) = swarm.or_else(|| non_empty_env_string(ENV_EPSILON_SWARM))
+                && let Some(obj) = params.as_object_mut()
+            {
+                obj.insert("swarm_id".to_owned(), json!(sw));
+            }
+            let val = client.call("card.show", params).await?;
+            if json_out {
+                print_json(&val)?;
+            } else {
+                let card: Card =
+                    serde_json::from_value(val.get("card").cloned().unwrap_or(Value::Null))
+                        .map_err(|err| {
+                            CliError::Usage(format!("invalid card.show response: {err}"))
+                        })?;
+                let children: Vec<Card> = val
+                    .get("children")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or_default();
+                println!("{}", format_card_detail(&card, &children));
+            }
+        }
+        CardCommands::Await {
+            card_id,
+            swarm,
+            timeout,
+        } => {
+            let timeout_dur = match timeout.as_deref() {
+                Some(raw) => parse_duration_str(raw).map_err(CliError::Usage)?,
+                None => DEFAULT_CARD_AWAIT_TIMEOUT,
+            };
+            let swarm_id =
+                if let Some(sw) = swarm.or_else(|| non_empty_env_string(ENV_EPSILON_SWARM)) {
+                    SwarmId::from(sw)
+                } else {
+                    // Discover the owning swarm from `card.show` before subscribing.
+                    let val = client
+                        .call("card.show", json!({ "card_id": card_id }))
+                        .await?;
+                    let card: Card =
+                        serde_json::from_value(val.get("card").cloned().unwrap_or(Value::Null))
+                            .map_err(|err| {
+                                CliError::Usage(format!("invalid card.show response: {err}"))
+                            })?;
+                    card.swarm_id
+                };
+            finish_await_output(client, &swarm_id, &card_id, timeout_dur, json_out).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn finish_await_output(
+    client: &RpcClient,
+    swarm_id: &SwarmId,
+    card_id: &str,
+    timeout: Duration,
+    json_out: bool,
+) -> CliResult<()> {
+    match await_card_response(client, swarm_id, card_id, timeout).await? {
+        CardAwaitOutcome::Responded(card) => {
+            let latest_response = card.responses.last().cloned();
+            if json_out {
+                print_json(&json!({
+                    "timed_out": false,
+                    "card_id": card.card_id,
+                    "state": card.state,
+                    "response": latest_response,
+                    "card": card,
+                }))?;
+            } else {
+                println!("{}", format_card_detail(&card, &[]));
+            }
+            Ok(())
+        }
+        CardAwaitOutcome::TimedOut(card) => {
+            if json_out {
+                print_json(&json!({
+                    "timed_out": true,
+                    "card_id": card.card_id,
+                    "state": card.state,
+                    "card": card,
+                }))?;
+            }
+            Err(CliError::Usage(format!(
+                "timed out awaiting response for card '{}' after {}ms",
+                card.card_id,
+                timeout.as_millis()
+            )))
+        }
+    }
+}
+
+fn build_card_kind_from_cli(
+    kind: Option<&str>,
+    data_json: Option<&str>,
+    type_tag: Option<&str>,
+    title: Option<&str>,
+    body_text: &str,
+) -> CliResult<CardKind> {
+    if let Some(raw) = data_json {
+        let parsed_val: Value = serde_json::from_str(raw)
+            .map_err(|err| CliError::Usage(format!("invalid `--data-json`: {err}")))?;
+        if parsed_val.get("card_kind").is_some() {
+            return serde_json::from_value::<CardKind>(parsed_val)
+                .map_err(|err| CliError::Usage(format!("invalid CardKind `--data-json`: {err}")));
+        }
+        if kind.is_some_and(|k| k.eq_ignore_ascii_case("custom")) {
+            let tag = type_tag.unwrap_or("custom.card").to_owned();
+            return Ok(CardKind::Custom {
+                type_tag: tag,
+                schema_version: 1,
+                body_md: body_text.to_owned(),
+                actions: Vec::new(),
+                data_json: Some(parsed_val),
+            });
+        }
+        return Err(CliError::Usage(
+            "`--data-json` must include `\"card_kind\"` unless `--kind custom` is specified"
+                .to_owned(),
+        ));
+    }
+
+    match kind
+        .unwrap_or("question")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "question" => Ok(CardKind::Question {
+            prompt: body_text.to_owned(),
+            choices: Vec::new(),
+            multi_select: false,
+            allow_freeform: true,
+        }),
+        "handoff" => Ok(CardKind::Handoff {
+            branch: None,
+            commit: None,
+            tree: None,
+            checks: Vec::new(),
+            summary: body_text.to_owned(),
+        }),
+        "artifact" => Ok(CardKind::Artifact {
+            title: title.unwrap_or("Artifact").to_owned(),
+            media_type: "text/markdown".to_owned(),
+            path: None,
+            preview: Some(body_text.to_owned()),
+        }),
+        "alert" => Ok(CardKind::Alert {
+            severity: AlertSeverity::Warning,
+            code: "alert".to_owned(),
+            summary: body_text.to_owned(),
+            details: BTreeMap::new(),
+        }),
+        "custom" => Ok(CardKind::Custom {
+            type_tag: type_tag.unwrap_or("custom.card").to_owned(),
+            schema_version: 1,
+            body_md: body_text.to_owned(),
+            actions: Vec::new(),
+            data_json: None,
+        }),
+        other => Err(CliError::Usage(format!(
+            "`--kind {other}` requires `--data-json` with structured fields"
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::{Cli, Commands};
+    use clap::Parser;
+
+    #[test]
+    fn parse_duration_str_handles_units_and_rejects_zero() {
+        assert_eq!(
+            parse_duration_str("500ms").unwrap(),
+            Duration::from_millis(500)
+        );
+        assert_eq!(parse_duration_str("30s").unwrap(), Duration::from_secs(30));
+        assert_eq!(parse_duration_str("5m").unwrap(), Duration::from_secs(300));
+        assert_eq!(parse_duration_str("1h").unwrap(), Duration::from_secs(3600));
+        assert_eq!(parse_duration_str("45").unwrap(), Duration::from_secs(45));
+        assert!(parse_duration_str("0s").is_err());
+        assert!(parse_duration_str("").is_err());
+        assert!(parse_duration_str("abc").is_err());
+    }
+
+    #[test]
+    fn parse_choice_spec_supports_explicit_id_and_auto_slug() {
+        let explicit = parse_choice_spec("hr=Hyperrepo backend", 0).unwrap();
+        assert_eq!(explicit.id, "hr");
+        assert_eq!(explicit.label, "Hyperrepo backend");
+
+        let auto = parse_choice_spec("Git Worktree", 1).unwrap();
+        assert_eq!(auto.id, "git-worktree");
+        assert_eq!(auto.label, "Git Worktree");
+
+        assert!(parse_choice_spec("   ", 0).is_err());
+        assert!(parse_choice_spec("=Missing id", 0).is_err());
+    }
+
+    #[test]
+    fn cli_parses_card_ask_and_await_subcommands() {
+        let cli = Cli::try_parse_from([
+            "epsilon",
+            "card",
+            "ask",
+            "--swarm",
+            "sw-1",
+            "--choice",
+            "a=Option A",
+            "--choice",
+            "b=Option B",
+            "--wait",
+            "--timeout",
+            "15s",
+            "--json",
+            "Which",
+            "option?",
+        ])
+        .expect("parse card ask");
+        match cli.command {
+            Some(Commands::Card(card_args)) => {
+                assert!(card_args.json);
+                match card_args.command {
+                    CardCommands::Ask {
+                        swarm,
+                        choices,
+                        wait,
+                        timeout,
+                        prompt,
+                        ..
+                    } => {
+                        assert_eq!(swarm.as_deref(), Some("sw-1"));
+                        assert_eq!(choices, vec!["a=Option A", "b=Option B"]);
+                        assert!(wait);
+                        assert_eq!(timeout.as_deref(), Some("15s"));
+                        assert_eq!(prompt, vec!["Which", "option?"]);
+                    }
+                    other => panic!("expected Ask, got {other:?}"),
+                }
+            }
+            other => panic!("expected Card command, got {other:?}"),
+        }
+
+        let cli_await = Cli::try_parse_from([
+            "epsilon",
+            "card",
+            "await",
+            "op-card-1",
+            "--timeout",
+            "2s",
+            "--json",
+        ])
+        .expect("parse card await");
+        match cli_await.command {
+            Some(Commands::Card(card_args)) => match card_args.command {
+                CardCommands::Await {
+                    card_id, timeout, ..
+                } => {
+                    assert_eq!(card_id, "op-card-1");
+                    assert_eq!(timeout.as_deref(), Some("2s"));
+                }
+                other => panic!("expected Await, got {other:?}"),
+            },
+            other => panic!("expected Card command, got {other:?}"),
+        }
+    }
+}

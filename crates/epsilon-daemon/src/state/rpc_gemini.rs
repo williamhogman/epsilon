@@ -42,7 +42,7 @@ impl DaemonState {
         Ok(json!({ "models": models }))
     }
 
-    pub(super) async fn rpc_gemini_cache_create(&self, params: Value) -> Result<Value, RpcError> {
+    pub(crate) async fn rpc_gemini_cache_create(&self, params: Value) -> Result<Value, RpcError> {
         let params: GeminiCacheCreateParams = parse_params(params)?;
         let client = self.require_gemini_client()?;
 
@@ -79,7 +79,7 @@ impl DaemonState {
         serde_json::to_value(created).map_err(map_serde_err)
     }
 
-    pub(super) async fn rpc_gemini_cache_get(&self, params: Value) -> Result<Value, RpcError> {
+    pub(crate) async fn rpc_gemini_cache_get(&self, params: Value) -> Result<Value, RpcError> {
         let params: GeminiResourceNameParams = parse_params(params)?;
         let name = validate_non_empty_param("name", &params.name)?;
         let client = self.require_gemini_client()?;
@@ -90,7 +90,7 @@ impl DaemonState {
         serde_json::to_value(cached).map_err(map_serde_err)
     }
 
-    pub(super) async fn rpc_gemini_cache_list(&self, params: Value) -> Result<Value, RpcError> {
+    pub(crate) async fn rpc_gemini_cache_list(&self, params: Value) -> Result<Value, RpcError> {
         let params: GeminiListParams = parse_optional_params(params)?;
         let client = self.require_gemini_client()?;
         let listed = client
@@ -100,7 +100,7 @@ impl DaemonState {
         serde_json::to_value(listed).map_err(map_serde_err)
     }
 
-    pub(super) async fn rpc_gemini_cache_update_ttl(
+    pub(crate) async fn rpc_gemini_cache_update_ttl(
         &self,
         params: Value,
     ) -> Result<Value, RpcError> {
@@ -115,7 +115,7 @@ impl DaemonState {
         serde_json::to_value(updated).map_err(map_serde_err)
     }
 
-    pub(super) async fn rpc_gemini_cache_delete(&self, params: Value) -> Result<Value, RpcError> {
+    pub(crate) async fn rpc_gemini_cache_delete(&self, params: Value) -> Result<Value, RpcError> {
         let params: GeminiResourceNameParams = parse_params(params)?;
         let name = validate_non_empty_param("name", &params.name)?;
         let client = self.require_gemini_client()?;
@@ -129,7 +129,7 @@ impl DaemonState {
         }))
     }
 
-    pub(super) async fn rpc_gemini_file_upload(&self, params: Value) -> Result<Value, RpcError> {
+    pub(crate) async fn rpc_gemini_file_upload(&self, params: Value) -> Result<Value, RpcError> {
         let params: GeminiFileUploadParams = parse_params(params)?;
         let client = self.require_gemini_client()?;
         let path_str = validate_non_empty_param("path", &params.path)?;
@@ -169,7 +169,7 @@ impl DaemonState {
         serde_json::to_value(uploaded).map_err(map_serde_err)
     }
 
-    pub(super) async fn rpc_gemini_file_get(&self, params: Value) -> Result<Value, RpcError> {
+    pub(crate) async fn rpc_gemini_file_get(&self, params: Value) -> Result<Value, RpcError> {
         let params: GeminiResourceNameParams = parse_params(params)?;
         let name = validate_non_empty_param("name", &params.name)?;
         let client = self.require_gemini_client()?;
@@ -177,7 +177,7 @@ impl DaemonState {
         serde_json::to_value(file).map_err(map_serde_err)
     }
 
-    pub(super) async fn rpc_gemini_file_list(&self, params: Value) -> Result<Value, RpcError> {
+    pub(crate) async fn rpc_gemini_file_list(&self, params: Value) -> Result<Value, RpcError> {
         let params: GeminiListParams = parse_optional_params(params)?;
         let client = self.require_gemini_client()?;
         let listed = client
@@ -187,7 +187,7 @@ impl DaemonState {
         serde_json::to_value(listed).map_err(map_serde_err)
     }
 
-    pub(super) async fn rpc_gemini_file_delete(&self, params: Value) -> Result<Value, RpcError> {
+    pub(crate) async fn rpc_gemini_file_delete(&self, params: Value) -> Result<Value, RpcError> {
         let params: GeminiResourceNameParams = parse_params(params)?;
         let name = validate_non_empty_param("name", &params.name)?;
         let client = self.require_gemini_client()?;

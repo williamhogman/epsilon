@@ -1270,7 +1270,7 @@ impl DaemonState {
         }))
     }
 
-    pub(super) async fn rpc_board_post(self: &Arc<Self>, params: Value) -> Result<Value, RpcError> {
+    pub(crate) async fn rpc_board_post(self: &Arc<Self>, params: Value) -> Result<Value, RpcError> {
         let params: BoardPostParams = parse_params(params)?;
         validate_id_slug("swarm_id", params.swarm_id.as_str())?;
         if params.from.trim().is_empty() {
@@ -1336,7 +1336,7 @@ impl DaemonState {
         }))
     }
 
-    pub(super) async fn rpc_board_tail(&self, params: Value) -> Result<Value, RpcError> {
+    pub(crate) async fn rpc_board_tail(&self, params: Value) -> Result<Value, RpcError> {
         let params: BoardTailParams = parse_params(params)?;
         validate_id_slug("swarm_id", params.swarm_id.as_str())?;
         let swarm_arc = self.get_swarm(&params.swarm_id).await?;
