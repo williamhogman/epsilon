@@ -1,4 +1,5 @@
-//! Primary conversation canvas: header, banners, streaming transcript, tool cards, and floating composer (`[D72]`).
+//! Primary conversation canvas: minimalist header, banners, calm editorial
+//! transcript, quiet tool disclosures, and floating composer (`[D72]`).
 
 use std::fmt::Write as _;
 
@@ -23,7 +24,15 @@ pub(crate) fn render_workspace(state: &WebUiState, show_inspector: bool, out: &m
     render_banners(state, out);
 
     // Scrollable single-column conversation stream
-    out.push_str(r#"<div class="eps-scroll-area" data-scroll-key="transcript">"#);
+    let empty_cls = if state.transcript.is_empty() {
+        " is-empty"
+    } else {
+        ""
+    };
+    let _ = write!(
+        out,
+        r#"<div class="eps-scroll-area{empty_cls}" data-scroll-key="transcript">"#
+    );
     out.push_str(r#"<main class="eps-stream">"#);
     render_transcript_stream(state, out);
     out.push_str("</main></div>");
@@ -31,7 +40,7 @@ pub(crate) fn render_workspace(state: &WebUiState, show_inspector: bool, out: &m
     // Floating Jump to latest button (toggled by app.js when scrolled up)
     let _ = write!(
         out,
-        r#"<button type="button" class="eps-jump-latest" data-action="jump-latest" hidden>Jump to latest {}</button>"#,
+        r#"<button type="button" class="eps-jump-latest" data-action="jump-latest" hidden>{}<span>Jump to latest</span></button>"#,
         icons::ARROW_DOWN
     );
 
@@ -39,10 +48,77 @@ pub(crate) fn render_workspace(state: &WebUiState, show_inspector: bool, out: &m
     out.push_str("</div>");
 }
 
+fn is_raw_hex_id(s: &str) -> bool {
+    s.len() >= 32 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn resolve_swarm_title<'a>(state: &'a WebUiState, swarm_id: &'a str) -> &'a str {
+    if let Some(sw) = state
+        .swarms
+        .iter()
+        .find(|s| s.swarm_id.as_str() == swarm_id)
+        && !sw.title.is_empty()
+    {
+        return sw.title.as_str();
+    }
+    if is_raw_hex_id(swarm_id) {
+        "Swarm"
+    } else {
+        swarm_id
+    }
+}
+
+fn resolve_session_title(state: &WebUiState) -> (Option<&str>, &str) {
+    if let Some(meta) = &state.session_meta {
+        let swarm_crumb = meta
+            .swarm_id
+            .as_ref()
+            .map(|sw| resolve_swarm_title(state, sw.as_str()));
+        let direct = meta
+            .agent_name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| meta.title.as_deref().filter(|s| !s.is_empty()));
+        if let Some(title) = direct {
+            return (swarm_crumb, title);
+        }
+        if let Some(summary) = state
+            .sessions
+            .iter()
+            .find(|s| s.session_id == meta.session_id)
+            && let Some(title) = summary.title.as_deref().filter(|s| !s.is_empty())
+        {
+            return (swarm_crumb, title);
+        }
+        let fallback = if is_raw_hex_id(meta.session_id.as_str()) {
+            "Session"
+        } else {
+            meta.session_id.as_str()
+        };
+        return (swarm_crumb, fallback);
+    }
+
+    if let Some(sid) = &state.active_session_id {
+        if let Some(summary) = state.sessions.iter().find(|s| &s.session_id == sid)
+            && let Some(title) = summary.title.as_deref().filter(|s| !s.is_empty())
+        {
+            return (None, title);
+        }
+        let fallback = if is_raw_hex_id(sid.as_str()) {
+            "Session"
+        } else {
+            sid.as_str()
+        };
+        return (None, fallback);
+    }
+
+    (None, "epsilon")
+}
+
 fn render_header(state: &WebUiState, show_inspector: bool, out: &mut String) {
     out.push_str(r#"<header class="eps-header">"#);
 
-    // Left: sidebar toggle + breadcrumb + workspace/branch pill
+    // Left: sidebar toggle (when collapsed) + calm human breadcrumb + subtle branch pill
     out.push_str(r#"<div class="eps-header-left">"#);
     if !state.sidebar_open {
         let _ = write!(
@@ -52,163 +128,75 @@ fn render_header(state: &WebUiState, show_inspector: bool, out: &mut String) {
         );
     }
 
+    let (swarm_crumb, session_title) = resolve_session_title(state);
     out.push_str(r#"<div class="eps-breadcrumb">"#);
-    if let Some(meta) = &state.session_meta {
-        if let Some(sw) = &meta.swarm_id {
-            let _ = write!(
-                out,
-                r#"<span class="eps-crumb-muted">{}</span><span class="eps-crumb-sep">/</span>"#,
-                escape_html(sw.as_str())
-            );
-        }
-        let title = meta
-            .agent_name
-            .as_deref()
-            .or(meta.title.as_deref())
-            .unwrap_or(meta.session_id.as_str());
+    if let Some(sw_title) = swarm_crumb {
         let _ = write!(
             out,
-            r#"<span class="eps-crumb-title">{}</span>"#,
-            escape_html(title)
+            r#"<span class="eps-crumb-muted">{}</span><span class="eps-crumb-sep" aria-hidden="true">/</span>"#,
+            escape_html(sw_title)
         );
+    }
+    let _ = write!(
+        out,
+        r#"<span class="eps-crumb-title">{}</span>"#,
+        escape_html(session_title)
+    );
+    if let Some(branch) = active_member_branch(state) {
         let _ = write!(
             out,
-            r#"<span class="eps-pill eps-pill-mono eps-session-id">{}</span>"#,
-            escape_html(meta.session_id.as_str())
+            r#"<span class="eps-pill eps-pill-branch" title="Git branch">{}<span>{}</span></span>"#,
+            icons::BRANCH,
+            escape_html(branch)
         );
-        if !meta.workspace_path.is_empty() {
-            let _ = write!(
-                out,
-                r#"<span class="eps-pill eps-pill-subtle" title="{}">{}</span>"#,
-                escape_html(&meta.workspace_path),
-                escape_html(&short_path(&meta.workspace_path, ""))
-            );
-        }
-        // Active swarm member git branch if known
-        if let Some(branch) = active_member_branch(state) {
-            let _ = write!(
-                out,
-                r#"<span class="eps-pill eps-pill-branch">{}<span>{}</span></span>"#,
-                icons::BRANCH,
-                escape_html(branch)
-            );
-        }
-    } else if let Some(sid) = &state.active_session_id {
-        let _ = write!(
-            out,
-            r#"<span class="eps-crumb-title">{}</span>"#,
-            escape_html(sid.as_str())
-        );
-    } else {
-        out.push_str(r#"<span class="eps-crumb-title">epsilon</span>"#);
     }
     out.push_str("</div></div>");
 
-    // Right: Model dropdown, Thinking dropdown, Tool toggle pills, /compact, Theme, Inspector, Connection
+    // Right: quiet minimalist controls (paired badge if active, Diagnostics quick dot when
+    // sidebar is collapsed, Theme toggle, Inspector toggle)
     out.push_str(r#"<div class="eps-header-controls">"#);
 
-    // Model selector
-    out.push_str(
-        r#"<label class="eps-select-wrap" title="Model"><select class="eps-select" data-action="set-model" aria-label="Model">"#,
-    );
-    for m in state.model_selector_options() {
-        let selected = if m == state.model_config.model {
-            " selected"
-        } else {
-            ""
-        };
-        let em = escape_html(&m);
-        let _ = write!(out, r#"<option value="{em}"{selected}>{em}</option>"#);
-    }
-    out.push_str("</select></label>");
-
-    // Thinking level selector
-    out.push_str(
-        r#"<label class="eps-select-wrap" title="Thinking level"><select class="eps-select eps-select-thinking" data-action="set-thinking" aria-label="Thinking level">"#,
-    );
-    for level in ALL_THINKING_LEVELS {
-        let lbl = thinking_level_label(level);
-        let selected = if level == state.model_config.thinking_level {
-            " selected"
-        } else {
-            ""
-        };
-        let _ = write!(out, r#"<option value="{lbl}"{selected}>({lbl})</option>"#);
-    }
-    out.push_str("</select></label>");
-
-    // Tool & persistent-mode toggle pills
-    out.push_str(r#"<div class="eps-tool-pills" role="group" aria-label="Model tools">"#);
-    for (key, label, on) in [
-        ("search", "Search", state.model_config.google_search),
-        ("url", "URL", state.model_config.url_context),
-        ("code", "Code", state.model_config.code_execution),
-        (
-            "persistent",
-            "Persistent",
-            state.model_config.persistent_mode,
-        ),
-    ] {
-        let cls = if on { " is-on" } else { "" };
-        let pressed = if on { "true" } else { "false" };
+    if let Some(pair) = &state.rendezvous_pairing {
         let _ = write!(
             out,
-            r#"<button type="button" class="eps-tool-pill{cls}" data-action="toggle-tool" data-tool="{key}" aria-pressed="{pressed}">{label}</button>"#
+            r#"<span class="eps-zk-badge" title="Zero-Knowledge Rendezvous active (swarm {})"><span class="eps-dot"></span>Zero-Knowledge Rendezvous</span>"#,
+            escape_html(pair.swarm_id.as_str())
         );
     }
-    out.push_str("</div>");
 
-    // /compact button
-    let _ = write!(
-        out,
-        r#"<button type="button" class="eps-icon-btn" data-action="compact-session" title="Compact session (/compact)" aria-label="Compact session">{}</button>"#,
-        icons::COMPACT
-    );
+    if !state.sidebar_open {
+        let (conn_cls, conn_label) = connection_pill(&state.connection);
+        let diag_active = if state.diagnostics_open {
+            " is-active"
+        } else {
+            ""
+        };
+        let _ = write!(
+            out,
+            r#"<button type="button" class="eps-icon-btn eps-diag-quick-btn {conn_cls}{diag_active}" data-action="toggle-diagnostics" title="Diagnostics ({})" aria-label="System Diagnostics"><span class="eps-dot"></span></button>"#,
+            escape_html(&conn_label)
+        );
+    }
 
-    // Theme toggle
     let (theme_ico, theme_title) = match state.theme {
-        ThemeMode::Dark => (icons::SUN, "Switch to Light theme"),
-        ThemeMode::Light => (icons::MOON, "Switch to Dark theme"),
+        ThemeMode::Dark => (icons::SUN, "Switch to Light mode"),
+        ThemeMode::Light => (icons::MOON, "Switch to Dark mode"),
     };
     let _ = write!(
         out,
         r#"<button type="button" class="eps-icon-btn eps-theme-btn" data-action="toggle-theme" title="{theme_title}" aria-label="{theme_title}">{theme_ico}</button>"#
     );
 
-    // Inspector toggle
     let insp_cls = if show_inspector { " is-active" } else { "" };
-    let _ = write!(
-        out,
-        r#"<button type="button" class="eps-icon-btn{insp_cls}" data-action="toggle-inspector" title="Toggle inspector (⌘.)" aria-label="Toggle inspector">{}</button>"#,
-        icons::INSPECTOR
-    );
-
-    // Pair Mobile / Zero-Knowledge Rendezvous button & status badge ([D49], [D52])
-    let pair_cls = if state.rendezvous_pairing.is_some() {
-        " is-active"
+    let inbox_dot = if state.inbox_pending_count > 0 && !show_inspector {
+        r#"<span class="eps-icon-indicator" aria-hidden="true"></span>"#
     } else {
         ""
     };
     let _ = write!(
         out,
-        r#"<button type="button" class="eps-tool-pill eps-pair-btn{pair_cls}" data-action="open-modal" data-modal="pair_mobile" title="Pair Mobile / Zero-Knowledge Rendezvous">Pair Mobile</button>"#
-    );
-    if let Some(pair) = &state.rendezvous_pairing {
-        let _ = write!(
-            out,
-            r#"<span class="eps-zk-badge" title="Zero-Knowledge Rendezvous paired to {} (swarm {})"><span class="eps-dot"></span>Zero-Knowledge Rendezvous</span>"#,
-            escape_html(&pair.rendezvous_url),
-            escape_html(pair.swarm_id.as_str())
-        );
-    }
-
-    // Calm live connection indicator
-    let (conn_cls, conn_label) = connection_pill(&state.connection);
-    let _ = write!(
-        out,
-        r#"<span class="eps-conn {conn_cls}" title="Daemon connection: {}"><span class="eps-dot"></span><span class="eps-conn-text">{}</span></span>"#,
-        escape_html(&conn_label),
-        escape_html(&conn_label)
+        r#"<button type="button" class="eps-icon-btn eps-inspector-toggle{insp_cls}" data-action="toggle-inspector" title="Toggle inspector (⌘.)" aria-label="Toggle inspector">{}{inbox_dot}</button>"#,
+        icons::INSPECTOR
     );
 
     out.push_str("</div></header>");
@@ -254,7 +242,7 @@ fn render_banners(state: &WebUiState, out: &mut String) {
 fn render_transcript_stream(state: &WebUiState, out: &mut String) {
     out.push_str(r#"<section class="eps-transcript" aria-label="Conversation transcript">"#);
     if state.transcript.is_empty() {
-        render_empty_transcript(state, out);
+        render_empty_transcript(out);
     } else {
         for (idx, item) in state.transcript.iter().enumerate() {
             render_transcript_item(idx, item, out);
@@ -263,57 +251,51 @@ fn render_transcript_stream(state: &WebUiState, out: &mut String) {
     out.push_str("</section>");
 }
 
-fn render_empty_transcript(state: &WebUiState, out: &mut String) {
+fn render_empty_transcript(out: &mut String) {
     out.push_str(r#"<div class="eps-empty-hero">"#);
     let _ = write!(
         out,
         r#"<div class="eps-empty-mark">{}</div>"#,
         icons::BRAND_MARK
     );
-    if state.active_session_id.is_some() {
-        out.push_str("<h2>Ready for your prompt</h2>");
-        out.push_str(
-            r#"<p>Ask epsilon to inspect code, run shell commands, or coordinate a swarm. Type <code>/</code> for commands or press <kbd>⌘K</kbd> to jump anywhere.</p>"#,
-        );
-    } else {
-        out.push_str("<h2>Welcome to epsilon</h2>");
-        out.push_str(
-            r#"<p>Select a session or swarm worker from the sidebar, open your persistent User Agent, or start a new workspace session.</p>"#,
-        );
-        out.push_str(r#"<div class="eps-empty-actions">"#);
-        let _ = write!(
-            out,
-            r#"<button type="button" class="eps-btn eps-btn-primary" data-action="open-modal" data-modal="new_session">{} New Session</button>"#,
-            icons::PLUS
-        );
-        let _ = write!(
-            out,
-            r#"<button type="button" class="eps-btn" data-action="open-user-agent">{} User Agent</button>"#,
-            icons::SPARKLE
-        );
-        let _ = write!(
-            out,
-            r#"<button type="button" class="eps-btn" data-action="open-modal" data-modal="command_palette">{} Command Palette</button>"#,
-            icons::SEARCH
-        );
-        out.push_str("</div>");
-    }
-    out.push_str("</div>");
+    out.push_str("<h2>What would you like to build?</h2>");
+    out.push_str(
+        r#"<p>Write a prompt below to get started, spin up a focused swarm, or jump anywhere with <kbd>⌘K</kbd>.</p>"#,
+    );
+    out.push_str(r#"<div class="eps-empty-actions">"#);
+    let _ = write!(
+        out,
+        r#"<button type="button" class="eps-quick-pill" data-action="open-modal" data-modal="new_swarm">{}<span>New Swarm</span></button>"#,
+        icons::SWARM
+    );
+    let _ = write!(
+        out,
+        r#"<button type="button" class="eps-quick-pill" data-action="open-user-agent">{}<span>User Agent</span></button>"#,
+        icons::SPARKLE
+    );
+    let _ = write!(
+        out,
+        r#"<button type="button" class="eps-quick-pill" data-action="open-modal" data-modal="command_palette">{}<span>Command Palette</span><kbd>⌘K</kbd></button>"#,
+        icons::SEARCH
+    );
+    out.push_str("</div></div>");
 }
 
 fn render_transcript_item(idx: usize, item: &WebTranscriptItem, out: &mut String) {
     match item {
         WebTranscriptItem::UserMessage { text, mode, .. } => {
-            let mode_badge = match mode {
+            let mode_head = match mode {
                 PromptMode::Normal => "",
-                PromptMode::Steer => r#"<span class="eps-chip eps-chip-accent">Steer</span>"#,
+                PromptMode::Steer => {
+                    r#"<div class="eps-user-mode"><span class="eps-chip eps-chip-accent">Steer</span></div>"#
+                }
                 PromptMode::FollowUp => {
-                    r#"<span class="eps-chip eps-chip-subtle">Follow-up</span>"#
+                    r#"<div class="eps-user-mode"><span class="eps-chip eps-chip-subtle">Follow-up</span></div>"#
                 }
             };
             let _ = write!(
                 out,
-                r#"<article class="eps-item eps-user"><div class="eps-item-head"><span class="eps-item-role">You</span>{mode_badge}</div><div class="eps-item-body eps-user-body">{}</div></article>"#,
+                r#"<article class="eps-item eps-user">{mode_head}<div class="eps-item-body eps-user-body">{}</div></article>"#,
                 escape_html(text)
             );
         }
@@ -324,18 +306,22 @@ fn render_transcript_item(idx: usize, item: &WebTranscriptItem, out: &mut String
                 r#"<article class="eps-item eps-assistant{streaming_cls}">"#
             );
 
-            // Collapsible Reasoning (Thought) Disclosure
+            // Ultra-quiet auto-collapsed reasoning / thought disclosure
             if let Some(thought) = &turn.thought {
-                let open_cls = if thought.collapsed { "" } else { " is-open" };
+                let state_cls = if thought.collapsed {
+                    " is-collapsed"
+                } else {
+                    " is-open"
+                };
                 let pulse = if turn.streaming {
                     r#"<span class="eps-dot dot-pulse"></span>"#
                 } else {
                     ""
                 };
                 let label = if turn.streaming {
-                    "Thinking..."
+                    "Thinking…"
                 } else {
-                    "Thought"
+                    "Thinking"
                 };
                 let chev = if thought.collapsed {
                     icons::CHEVRON_RIGHT
@@ -344,7 +330,7 @@ fn render_transcript_item(idx: usize, item: &WebTranscriptItem, out: &mut String
                 };
                 let _ = write!(
                     out,
-                    r#"<div class="eps-thought{open_cls}"><button type="button" class="eps-thought-toggle" data-action="toggle-thought" data-turn-index="{idx}">{chev}{pulse}<span>{label}</span><span class="eps-thought-meta eps-tabular">{} chars</span></button>"#,
+                    r#"<div class="eps-thought{state_cls}"><button type="button" class="eps-thought-toggle" data-action="toggle-thought" data-turn-index="{idx}">{chev}{pulse}<span>{label}</span><span class="eps-thought-meta eps-tabular">{} chars</span></button>"#,
                     thought.text.chars().count()
                 );
                 if !thought.collapsed {
@@ -363,7 +349,7 @@ fn render_transcript_item(idx: usize, item: &WebTranscriptItem, out: &mut String
                 out.push_str("</div>");
             } else if turn.streaming && turn.thought.is_none() {
                 out.push_str(
-                    r#"<div class="eps-streaming-placeholder"><span class="eps-dot dot-pulse"></span><span>Generating response...</span></div>"#,
+                    r#"<div class="eps-streaming-placeholder"><span class="eps-dot dot-pulse"></span><span>Thinking…</span></div>"#,
                 );
             }
 
@@ -385,7 +371,7 @@ fn render_transcript_item(idx: usize, item: &WebTranscriptItem, out: &mut String
         WebTranscriptItem::SystemNotice { source, body, .. } => {
             let _ = write!(
                 out,
-                r#"<article class="eps-item eps-notice"><div class="eps-item-head"><span class="eps-chip eps-chip-subtle">notice</span><span class="eps-item-role">{}</span></div><div class="eps-item-body">{}</div></article>"#,
+                r#"<article class="eps-item eps-notice"><div class="eps-item-head"><span class="eps-chip eps-chip-subtle">Notice</span><span class="eps-item-role">{}</span></div><div class="eps-item-body">{}</div></article>"#,
                 escape_html(source),
                 escape_html(body)
             );
@@ -448,7 +434,15 @@ fn render_bash_block(block: &BashBlockView, out: &mut String) {
     } else {
         " is-ok"
     };
-    let collapsed_cls = if block.collapsed { " is-collapsed" } else { "" };
+    let status_dot_cls = if block.running {
+        "dot-working"
+    } else if block.is_failed() {
+        "dot-err"
+    } else if block.skipped {
+        "dot-waiting"
+    } else {
+        "dot-ok"
+    };
     let status_pill_cls = if block.running {
         "eps-chip-accent"
     } else if block.is_failed() {
@@ -470,20 +464,31 @@ fn render_bash_block(block: &BashBlockView, out: &mut String) {
         "done".to_owned()
     };
 
-    let chev = if block.collapsed {
-        icons::CHEVRON_RIGHT
-    } else {
-        icons::CHEVRON_DOWN
-    };
+    let lines = block.line_count();
+    let lines_word = if lines == 1 { "line" } else { "lines" };
 
+    // Ultra-calm single-line disclosure pill when collapsed
+    if block.collapsed {
+        let short_cmd = truncate_single_line(&block.command, 72);
+        let _ = write!(
+            out,
+            r#"<article class="eps-item eps-bash{status_cls} is-collapsed"><button type="button" class="eps-bash-pill" data-action="toggle-bash" data-call-id="{}" title="$ {}">{chev}<span class="eps-dot {status_dot_cls}"></span><code class="eps-bash-cmd">$ {}</code><span class="eps-bash-pill-sep" aria-hidden="true">·</span><span class="eps-bash-pill-meta eps-tabular">{lines} {lines_word} · {}</span></button></article>"#,
+            escape_html(&block.call_id),
+            escape_html(&block.command),
+            escape_html(&short_cmd),
+            escape_html(&status_label),
+            chev = icons::CHEVRON_RIGHT
+        );
+        return;
+    }
+
+    // Expanded (or running / failed) structured terminal card
+    let _ = write!(out, r#"<article class="eps-item eps-bash{status_cls}">"#);
     let _ = write!(
         out,
-        r#"<article class="eps-item eps-bash{status_cls}{collapsed_cls}">"#
-    );
-    let _ = write!(
-        out,
-        r#"<div class="eps-bash-header"><button type="button" class="eps-bash-toggle" data-action="toggle-bash" data-call-id="{}">{chev}{}<code class="eps-bash-cmd">$ {}</code></button><div class="eps-bash-meta">"#,
+        r#"<div class="eps-bash-header"><button type="button" class="eps-bash-toggle" data-action="toggle-bash" data-call-id="{}">{}{}<code class="eps-bash-cmd">$ {}</code></button><div class="eps-bash-meta">"#,
         escape_html(&block.call_id),
+        icons::CHEVRON_DOWN,
         icons::TERMINAL,
         escape_html(&block.command)
     );
@@ -497,31 +502,28 @@ fn render_bash_block(block: &BashBlockView, out: &mut String) {
     }
     let _ = write!(
         out,
-        r#"<span class="eps-chip {status_pill_cls} eps-tabular">{}</span><span class="eps-muted eps-tabular">{} lines</span><button type="button" class="eps-copy-btn" data-action="copy-text" data-copy-target="bash">Copy</button></div></div>"#,
-        escape_html(&status_label),
-        block.line_count()
+        r#"<span class="eps-chip {status_pill_cls} eps-tabular">{}</span><span class="eps-bash-lines eps-tabular">{lines} {lines_word}</span><button type="button" class="eps-copy-btn" data-action="copy-text" data-copy-target="bash">Copy</button></div></div>"#,
+        escape_html(&status_label)
     );
 
-    if !block.collapsed {
-        let output = block.combined_output();
-        if !output.is_empty() {
-            let _ = write!(
-                out,
-                r#"<pre class="eps-bash-out">{}</pre>"#,
-                escape_html(&output)
-            );
-        } else if block.running {
-            out.push_str(
-                r#"<div class="eps-bash-empty"><span class="eps-dot dot-pulse"></span><span>Running command...</span></div>"#,
-            );
-        }
-        if let Some(spill) = &block.spilled_log_path {
-            let _ = write!(
-                out,
-                r#"<div class="eps-bash-spill">Output truncated · full log: <code>{}</code></div>"#,
-                escape_html(spill)
-            );
-        }
+    let output = block.combined_output();
+    if !output.is_empty() {
+        let _ = write!(
+            out,
+            r#"<pre class="eps-bash-out">{}</pre>"#,
+            escape_html(&output)
+        );
+    } else if block.running {
+        out.push_str(
+            r#"<div class="eps-bash-empty"><span class="eps-dot dot-pulse"></span><span>Running command…</span></div>"#,
+        );
+    }
+    if let Some(spill) = &block.spilled_log_path {
+        let _ = write!(
+            out,
+            r#"<div class="eps-bash-spill">Output truncated · full log: <code>{}</code></div>"#,
+            escape_html(spill)
+        );
     }
     out.push_str("</article>");
 }
@@ -571,8 +573,90 @@ fn render_image_card(marker: &ImageMarkerView, out: &mut String) {
 }
 
 // -----------------------------------------------------------------------------
-// First-Class Composer + Slash Autocomplete + Queued Chips
+// Sleek Floating Minimalist Composer + Model Popover + Slash Autocomplete
 // -----------------------------------------------------------------------------
+
+fn render_model_popover(state: &WebUiState, out: &mut String) {
+    let thinking_lbl = thinking_level_label(state.model_config.thinking_level);
+    out.push_str(r#"<details class="eps-model-popover">"#);
+    let _ = write!(
+        out,
+        r#"<summary class="eps-model-trigger" title="Model, thinking &amp; capabilities"><span class="eps-model-trigger-name eps-tabular">{}</span><span class="eps-model-trigger-think">({thinking_lbl})</span>{}</summary>"#,
+        escape_html(&state.model_config.model),
+        icons::CHEVRON_DOWN
+    );
+
+    out.push_str(r#"<div class="eps-model-popover-panel">"#);
+
+    // Model selector
+    out.push_str(
+        r#"<label class="eps-popover-field"><span class="eps-popover-label">Model</span><select class="eps-select" data-action="set-model" aria-label="Model">"#,
+    );
+    for m in state.model_selector_options() {
+        let selected = if m == state.model_config.model {
+            " selected"
+        } else {
+            ""
+        };
+        let em = escape_html(&m);
+        let _ = write!(out, r#"<option value="{em}"{selected}>{em}</option>"#);
+    }
+    out.push_str("</select></label>");
+
+    // Thinking level selector
+    out.push_str(
+        r#"<label class="eps-popover-field"><span class="eps-popover-label">Thinking</span><select class="eps-select eps-select-thinking" data-action="set-thinking" aria-label="Thinking level">"#,
+    );
+    for level in ALL_THINKING_LEVELS {
+        let lbl = thinking_level_label(level);
+        let selected = if level == state.model_config.thinking_level {
+            " selected"
+        } else {
+            ""
+        };
+        let _ = write!(out, r#"<option value="{lbl}"{selected}>({lbl})</option>"#);
+    }
+    out.push_str("</select></label>");
+
+    // Capability toggles
+    out.push_str(r#"<div class="eps-popover-section"><span class="eps-popover-label">Capabilities</span><div class="eps-tool-pills" role="group" aria-label="Model capabilities">"#);
+    for (key, label, on) in [
+        ("search", "Search", state.model_config.google_search),
+        ("url", "URL", state.model_config.url_context),
+        ("code", "Code", state.model_config.code_execution),
+        (
+            "persistent",
+            "Persistent",
+            state.model_config.persistent_mode,
+        ),
+    ] {
+        let cls = if on { " is-on" } else { "" };
+        let pressed = if on { "true" } else { "false" };
+        let _ = write!(
+            out,
+            r#"<button type="button" class="eps-tool-pill{cls}" data-action="toggle-tool" data-tool="{key}" aria-pressed="{pressed}">{label}</button>"#
+        );
+    }
+    out.push_str("</div></div>");
+
+    // Quiet secondary session utilities tucked inside popover
+    let pair_cls = if state.rendezvous_pairing.is_some() {
+        " is-on"
+    } else {
+        ""
+    };
+    out.push_str(r#"<div class="eps-popover-footer">"#);
+    let _ = write!(
+        out,
+        r#"<button type="button" class="eps-popover-action" data-action="compact-session" title="Compact session (/compact)">{}<span>Compact</span></button>"#,
+        icons::COMPACT
+    );
+    let _ = write!(
+        out,
+        r#"<button type="button" class="eps-popover-action{pair_cls}" data-action="open-modal" data-modal="pair_mobile" title="Pair Mobile / Zero-Knowledge Rendezvous"><span>Pair Mobile</span></button>"#
+    );
+    out.push_str("</div></div></details>");
+}
 
 fn render_composer_dock(state: &WebUiState, out: &mut String) {
     out.push_str(r#"<div class="eps-composer-dock"><div class="eps-composer-wrap">"#);
@@ -594,7 +678,7 @@ fn render_composer_dock(state: &WebUiState, out: &mut String) {
         out.push_str("</div>");
     }
 
-    // Slash-command autocomplete menu
+    // Slash-command autocomplete popover
     let slash_matches = filter_slash_commands(&state.composer_text);
     if !slash_matches.is_empty() {
         let sel = state
@@ -617,13 +701,13 @@ fn render_composer_dock(state: &WebUiState, out: &mut String) {
     let is_remote_readonly = state.remote_session_view.is_some();
     let placeholder = if let Some(remote) = &state.remote_session_view {
         format!(
-            "Read-only remote transcript on {} (type / for commands or switch to a local session)",
+            "Read-only remote transcript on {} — type / for commands",
             remote.node_label
         )
     } else if is_busy {
-        "Queue a Follow-up, or press ⌘⏎ to Steer mid-turn...".to_owned()
+        "Queue a follow-up, or press ⌘⏎ to steer mid-turn…".to_owned()
     } else {
-        "Message epsilon... (type / for commands, ⌘K to switch)".to_owned()
+        "Ask anything… (type / for commands)".to_owned()
     };
 
     let form_cls = if is_remote_readonly {
@@ -633,25 +717,20 @@ fn render_composer_dock(state: &WebUiState, out: &mut String) {
     };
     let _ = write!(
         out,
-        r#"<form class="{form_cls}" data-action="submit-prompt"><textarea name="prompt" class="eps-composer-input" rows="2" placeholder="{}">{}</textarea>"#,
+        r#"<form class="{form_cls}" data-action="submit-prompt"><textarea name="prompt" class="eps-composer-input" rows="1" placeholder="{}">{}</textarea>"#,
         escape_html(&placeholder),
         escape_html(&state.composer_text)
     );
 
     out.push_str(r#"<div class="eps-composer-bar">"#);
 
-    // Inline footer pills (model, thinking, active capability badges, token usage)
+    // Left: subtle model popover + quiet active capability badges + token usage
     out.push_str(r#"<div class="eps-composer-pills">"#);
-    let _ = write!(
-        out,
-        r#"<span class="eps-chip eps-chip-subtle eps-tabular">{} ({})</span>"#,
-        escape_html(&state.model_config.model),
-        thinking_level_label(state.model_config.thinking_level)
-    );
+    render_model_popover(state, out);
     for badge in model_badges(&state.model_config) {
         let _ = write!(
             out,
-            r#"<span class="eps-chip eps-chip-accent">{}</span>"#,
+            r#"<span class="eps-chip eps-chip-accent eps-cap-badge">{}</span>"#,
             escape_html(badge)
         );
     }
@@ -665,7 +744,7 @@ fn render_composer_dock(state: &WebUiState, out: &mut String) {
     }
     out.push_str("</div>");
 
-    // Composer action buttons
+    // Right: Steer/Follow-up mode toggle + Stop (when busy) + circular Send button
     out.push_str(r#"<div class="eps-composer-actions">"#);
     if is_busy {
         let steer_active = if state.composer_mode == PromptMode::Steer {
@@ -684,13 +763,13 @@ fn render_composer_dock(state: &WebUiState, out: &mut String) {
         );
         let _ = write!(
             out,
-            r#"<button type="button" class="eps-btn eps-btn-danger eps-btn-sm" data-action="cancel-turn" title="Cancel active turn">{} Stop</button>"#,
+            r#"<button type="button" class="eps-stop-btn" data-action="cancel-turn" title="Stop active turn" aria-label="Stop active turn">{}</button>"#,
             icons::STOP
         );
     }
     let _ = write!(
         out,
-        r#"<button type="submit" class="eps-btn eps-btn-primary eps-send-btn" title="Send (Enter)" aria-label="Send">{}</button>"#,
+        r#"<button type="submit" class="eps-send-btn" title="Send (Enter)" aria-label="Send">{}</button>"#,
         icons::SEND
     );
     out.push_str("</div></div></form>");
@@ -700,7 +779,3 @@ fn render_composer_dock(state: &WebUiState, out: &mut String) {
     );
     out.push_str("</div></div>");
 }
-
-// -----------------------------------------------------------------------------
-// Right Inspector Drawer (Board / Tree / Tasks)
-// -----------------------------------------------------------------------------
