@@ -1368,3 +1368,93 @@ fn telemetry_and_project_reflect_cli_subcommands_parse() {
         other => panic!("unexpected parse: {other:?}"),
     }
 }
+
+#[test]
+fn parses_daemon_status_and_hidden_swarm_aliases() {
+    use clap::CommandFactory;
+    Cli::command().debug_assert();
+
+    let status_plain = parse_cli_from(["epsilon", "daemon", "status"]).expect("daemon status");
+    match status_plain.command {
+        Some(Commands::Daemon(DaemonArgs {
+            action: Some(DaemonAction::Status(DaemonStatusArgs { json })),
+            ..
+        })) => assert!(!json),
+        other => panic!("unexpected parse for daemon status: {other:?}"),
+    }
+
+    let status_json =
+        parse_cli_from(["epsilon", "daemon", "status", "--json"]).expect("daemon status --json");
+    match status_json.command {
+        Some(Commands::Daemon(DaemonArgs {
+            action: Some(DaemonAction::Status(DaemonStatusArgs { json })),
+            ..
+        })) => assert!(json),
+        other => panic!("unexpected parse for daemon status --json: {other:?}"),
+    }
+
+    for alias in ["rm", "remove", "retire"] {
+        let kill_cli = parse_cli_from(["epsilon", "swarm", alias, "worker-1"])
+            .unwrap_or_else(|e| panic!("swarm {alias} failed: {e}"));
+        match kill_cli.command {
+            Some(Commands::Swarm(SwarmArgs {
+                command: SwarmCommands::Kill { name, .. },
+                ..
+            })) => assert_eq!(name, "worker-1"),
+            other => panic!("unexpected parse for swarm {alias}: {other:?}"),
+        }
+    }
+
+    let spawn_cli = parse_cli_from([
+        "epsilon",
+        "swarm",
+        "spawn",
+        "maker-1",
+        "--workspace",
+        "worktree",
+    ])
+    .expect("swarm spawn");
+    match spawn_cli.command {
+        Some(Commands::Swarm(SwarmArgs {
+            command: SwarmCommands::Add {
+                name, workspace, ..
+            },
+            ..
+        })) => {
+            assert_eq!(name, "maker-1");
+            assert_eq!(workspace, CliWorkspaceMode::Worktree);
+        }
+        other => panic!("unexpected parse for swarm spawn: {other:?}"),
+    }
+
+    let rendered = super::daemon::format_daemon_status_human(&serde_json::json!({
+        "pid": 4242,
+        "socket_path": "/tmp/eps/daemon.sock",
+        "home_dir": "/tmp/eps",
+        "default_model": "gemini-4-neon",
+        "iroh_relay_mode": "public",
+        "draining": false,
+        "sessions_count": 3,
+        "swarms_count": 1,
+        "active_turns": 2,
+        "running_tasks": 1
+    }));
+    for expected in [
+        "pid:             4242",
+        "socket:          /tmp/eps/daemon.sock",
+        "home:            /tmp/eps",
+        "default_model:   gemini-4-neon",
+        "iroh_relay_mode: public",
+        "draining:        false",
+        "sessions:        3",
+        "swarms:          1",
+        "active_turns:    2",
+        "running_tasks:   1",
+    ] {
+        assert!(
+            rendered.contains(expected),
+            "daemon status output missing '{expected}':
+{rendered}"
+        );
+    }
+}

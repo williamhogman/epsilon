@@ -530,6 +530,8 @@ pub struct DaemonArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum DaemonAction {
+    /// Show status of the running local per-user daemon (`daemon.info`).
+    Status(DaemonStatusArgs),
     /// Stop the running local per-user daemon gracefully via SIGTERM.
     Stop(DaemonStopArgs),
     /// Gracefully drain, stop, and restart the local daemon with a replacement binary (`[D63]`).
@@ -537,6 +539,13 @@ pub enum DaemonAction {
     /// Internal detached worker spawned by `epsilon daemon upgrade --detached`.
     #[command(hide = true)]
     UpgradeWorker(DaemonUpgradeWorkerArgs),
+}
+
+#[derive(Debug, Args, Default)]
+pub struct DaemonStatusArgs {
+    /// Emit machine-readable JSON daemon status.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Args, Default)]
@@ -841,6 +850,7 @@ pub enum SwarmCommands {
         swarm: Option<String>,
     },
     /// Spawn a named worker (or sharded worker group) in a swarm.
+    #[command(alias = "spawn")]
     Add {
         /// Worker name slug (lowercase ASCII letters, digits, '-', '_').
         name: String,
@@ -933,6 +943,7 @@ pub enum SwarmCommands {
         requester: Option<String>,
     },
     /// Terminate a worker (or its full descendant subtree with `--recursive`) and clean up worktrees.
+    #[command(alias = "rm", alias = "remove", alias = "retire")]
     Kill {
         /// Target swarm worker name.
         name: String,

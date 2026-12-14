@@ -718,7 +718,11 @@ impl DaemonState {
                             Ok(_) => SessionOutcome::Completed,
                         };
                         let recorded_at_ms = self.clock.now_ms();
-                        let wall_ms = recorded_at_ms.saturating_sub(turn_started_ms);
+                        let wall_ms = if meta.created_at_ms > 0 {
+                            recorded_at_ms.saturating_sub(meta.created_at_ms)
+                        } else {
+                            recorded_at_ms.saturating_sub(turn_started_ms)
+                        };
                         Some(PostTurnTelemetrySnapshot {
                             meta,
                             entries,

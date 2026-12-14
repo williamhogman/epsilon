@@ -171,6 +171,8 @@ async fn zero_token_telemetry_and_private_permissions_recorded_on_session_comple
         bash_call_turn("c-2", "false", 10_000, 6_000),
         // Turn 3: final assistant text
         text_turn_with_usage("Finished with failures observed", 10_000, 6_000, 200),
+        // Follow-up prompt turn (multi-turn session-wide wall_ms check)
+        text_turn_with_usage("Follow-up turn complete", 5_000, 4_000, 100),
     ]));
 
     let config = DaemonConfig::for_home_dir(&home_dir)
@@ -259,6 +261,42 @@ async fn zero_token_telemetry_and_private_permissions_recorded_on_session_comple
     assert_eq!(m.cached_tokens, 18_000);
     assert!((m.cache_hit_ratio - 0.6).abs() < 1e-9);
     assert_eq!(m.outcome, SessionOutcome::Completed);
+    assert_eq!(
+        m.wall_ms, 500,
+        "wall_ms must span from SessionMeta.created_at_ms (10_000 -> 10_500)"
+    );
+
+    // Run a second user prompt later on the same session and verify wall_ms spans the whole
+    // session from meta.created_at_ms (10_000 -> 12_500 = 2_500 ms), matching cumulative counts.
+    clock.advance(2_000);
+    client
+        .call(
+            "session.prompt",
+            json!({
+                "session_id": "sess-telemetry-1",
+                "text": "follow-up turn",
+                "wait": true,
+            }),
+        )
+        .await
+        .expect("second session.prompt");
+
+    let list_res2 = client
+        .call(
+            "telemetry.sessions",
+            json!({ "project": "epsilon", "session_id": "sess-telemetry-1" }),
+        )
+        .await
+        .expect("telemetry.sessions after turn 2");
+    let rows2: Vec<SessionMetrics> =
+        serde_json::from_value(list_res2["sessions"].clone()).expect("Vec<SessionMetrics>");
+    assert_eq!(rows2.len(), 2);
+    let m2 = &rows2[1];
+    assert_eq!(m2.turns, 4);
+    assert_eq!(
+        m2.wall_ms, 2_500,
+        "multi-turn wall_ms must span from SessionMeta.created_at_ms (10_000 -> 12_500)"
+    );
 
     running.shutdown().await.expect("shutdown");
 }

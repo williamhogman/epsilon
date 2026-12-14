@@ -1,4 +1,4 @@
-//! Local daemon lifecycle subcommands (`epsilon daemon`, `stop`, `upgrade`, and detached
+//! Local daemon lifecycle subcommands (`epsilon daemon`, `status`, `stop`, `upgrade`, and detached
 //! upgrade worker, ADR 0003, ADR 0010).
 
 use std::ffi::OsString;
@@ -14,13 +14,14 @@ use serde_json::{Value, json};
 use epsilon_bus::RelayConfig;
 
 use super::{
-    CliError, CliResult, DaemonAction, DaemonArgs, DaemonStopArgs, DaemonUpgradeArgs,
-    DaemonUpgradeWorkerArgs, non_empty_env_string, parse_duration_ms, parse_iroh_relay_arg,
-    resolve_daemon_iroh_relay, resolve_daemon_model, resolve_upgrade_iroh_relay_from,
+    CliError, CliResult, DaemonAction, DaemonArgs, DaemonStatusArgs, DaemonStopArgs,
+    DaemonUpgradeArgs, DaemonUpgradeWorkerArgs, non_empty_env_string, parse_duration_ms,
+    parse_iroh_relay_arg, print_json, resolve_daemon_iroh_relay, resolve_daemon_model,
+    resolve_upgrade_iroh_relay_from,
 };
 use crate::connect::{
     DETACHED_CHILD_STRIP_ENV_VARS, DaemonEndpoints, ENV_EPSILON_HOME, ENV_EPSILON_IROH_RELAY,
-    ENV_EPSILON_SESSION, ENV_EPSILON_SOCK, connect_local_daemon_with_options,
+    ENV_EPSILON_SESSION, ENV_EPSILON_SOCK, connect_local_daemon, connect_local_daemon_with_options,
     open_private_log_file, spawn_detached_helper,
 };
 
@@ -29,6 +30,19 @@ pub(super) async fn run_daemon_command(
     args: DaemonArgs,
 ) -> CliResult<()> {
     match args.action {
+        Some(DaemonAction::Status(status_args)) => {
+            if args.model.is_some() {
+                return Err(CliError::Usage(
+                    "`--model` cannot be combined with `epsilon daemon status`".to_owned(),
+                ));
+            }
+            if args.iroh_relay.is_some() {
+                return Err(CliError::Usage(
+                    "`--iroh-relay` cannot be combined with `epsilon daemon status`".to_owned(),
+                ));
+            }
+            return run_daemon_status(endpoints, status_args).await;
+        }
         Some(DaemonAction::Stop(stop_args)) => {
             if args.model.is_some() {
                 return Err(CliError::Usage(
@@ -503,6 +517,71 @@ pub(super) async fn drain_running_daemon(
         drained,
         revive_count,
     })
+}
+
+pub(super) fn format_daemon_status_human(info: &Value) -> String {
+    let pid = info
+        .get("pid")
+        .and_then(Value::as_u64)
+        .map_or_else(|| "-".to_owned(), |v| v.to_string());
+    let socket = info
+        .get("socket_path")
+        .and_then(Value::as_str)
+        .unwrap_or("-");
+    let home = info.get("home_dir").and_then(Value::as_str).unwrap_or("-");
+    let default_model = info
+        .get("default_model")
+        .and_then(Value::as_str)
+        .unwrap_or("-");
+    let iroh_relay_mode = info
+        .get("iroh_relay_mode")
+        .and_then(Value::as_str)
+        .unwrap_or("-");
+    let draining = info
+        .get("draining")
+        .and_then(Value::as_bool)
+        .map_or("-", |v| if v { "true" } else { "false" });
+    let sessions = info
+        .get("sessions_count")
+        .and_then(Value::as_u64)
+        .map_or_else(|| "-".to_owned(), |v| v.to_string());
+    let swarms = info
+        .get("swarms_count")
+        .and_then(Value::as_u64)
+        .map_or_else(|| "-".to_owned(), |v| v.to_string());
+    let active_turns = info
+        .get("active_turns")
+        .and_then(Value::as_u64)
+        .map_or_else(|| "-".to_owned(), |v| v.to_string());
+    let running_tasks = info
+        .get("running_tasks")
+        .and_then(Value::as_u64)
+        .map_or_else(|| "-".to_owned(), |v| v.to_string());
+
+    format!(
+        "epsilon daemon running\n\
+         \x20 pid:             {pid}\n\
+         \x20 socket:          {socket}\n\
+         \x20 home:            {home}\n\
+         \x20 default_model:   {default_model}\n\
+         \x20 iroh_relay_mode: {iroh_relay_mode}\n\
+         \x20 draining:        {draining}\n\
+         \x20 sessions:        {sessions}\n\
+         \x20 swarms:          {swarms}\n\
+         \x20 active_turns:    {active_turns}\n\
+         \x20 running_tasks:   {running_tasks}"
+    )
+}
+
+async fn run_daemon_status(endpoints: &DaemonEndpoints, args: DaemonStatusArgs) -> CliResult<()> {
+    let client = connect_local_daemon(endpoints, false).await?;
+    let info = client.call("daemon.info", json!({})).await?;
+    if args.json {
+        print_json(&info)?;
+    } else {
+        println!("{}", format_daemon_status_human(&info));
+    }
+    Ok(())
 }
 
 async fn run_daemon_stop(endpoints: &DaemonEndpoints, args: DaemonStopArgs) -> CliResult<()> {
