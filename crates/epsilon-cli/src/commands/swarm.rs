@@ -788,7 +788,7 @@ pub(super) async fn run_user_agent_command(
 // Board commands
 // -----------------------------------------------------------------------------
 
-pub(super) async fn run_board_command(client: &RpcClient, args: BoardArgs) -> CliResult<()> {
+pub(super) async fn run_board_command_legacy(client: &RpcClient, args: BoardArgs) -> CliResult<()> {
     let json_out = args.json;
     match args.command {
         BoardCommands::Post {
@@ -798,6 +798,7 @@ pub(super) async fn run_board_command(client: &RpcClient, args: BoardArgs) -> Cl
             urgent,
             file,
             message,
+            ..
         } => {
             let swarm_id = resolve_swarm_id(swarm)?;
             let sender = from
@@ -847,6 +848,7 @@ pub(super) async fn run_board_command(client: &RpcClient, args: BoardArgs) -> Cl
             swarm,
             since,
             limit,
+            ..
         } => {
             if limit == Some(0) {
                 return Err(CliError::Usage(
@@ -880,6 +882,13 @@ pub(super) async fn run_board_command(client: &RpcClient, args: BoardArgs) -> Cl
                     println!("#{} [{}] {}", msg.seq, msg.from, msg.body);
                 }
             }
+        }
+        BoardCommands::Resolve { .. }
+        | BoardCommands::Threads { .. }
+        | BoardCommands::Open { .. } => {
+            return Err(CliError::Usage(
+                "board v2 subcommand pending implementation".to_owned(),
+            ));
         }
     }
     Ok(())

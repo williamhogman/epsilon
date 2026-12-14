@@ -2,9 +2,12 @@
 //! seams, sequenced event replay, reactive timers, multi-agent swarms, and persistent MCP pools
 //! (ADR 0003..0009, ADR 0013, ADR 0016, PR-03..PR-09).
 
+pub mod agent_rpc;
+pub mod board_v2;
 pub mod bus_rpc;
 pub mod client;
 pub mod events;
+pub mod layers_rpc;
 pub mod mesh_dispatch;
 pub mod mesh_gateway;
 pub mod mesh_rpc;

@@ -1,6 +1,7 @@
 //! Full CLI argument parser and command dispatcher for `epsilon` (ADRs 0003..0010, 0014, 0016, 0017).
 
 mod args;
+mod board_v2;
 mod daemon;
 mod gemini;
 mod session;
@@ -28,12 +29,11 @@ pub use crate::connect::{
     ENV_EPSILON_AGENT, ENV_EPSILON_IROH_RELAY, ENV_EPSILON_SESSION, ENV_EPSILON_SWARM,
 };
 
+use self::board_v2::run_board_v2_command;
 use self::daemon::run_daemon_command;
 use self::gemini::{run_cache_command, run_file_command, run_models_command, run_patch_command};
 use self::session::{run_mcp_command, run_schedule_command, run_session_command, run_task_command};
-use self::swarm::{
-    run_board_command, run_project_command, run_swarm_command, run_user_agent_command,
-};
+use self::swarm::{run_project_command, run_swarm_command, run_user_agent_command};
 use self::transfer::{run_cp_command, run_git_sync_command};
 use self::tui_web::{
     run_attach_command, run_prompt_command, run_ssh_tui_command, run_tui_command, run_web_command,
@@ -134,6 +134,10 @@ pub async fn run_cli(cli: Cli) -> CliResult<()> {
             let conn = connect_rpc(ssh_host, ssh_key, &endpoints, autostart).await?;
             run_prompt_command(conn.client(), is_remote, args).await
         }
+        Some(Commands::Agent(args)) => {
+            let conn = connect_rpc(ssh_host, ssh_key, &endpoints, autostart).await?;
+            crate::agent::run_agent_command(conn.client(), args).await
+        }
         Some(Commands::Session(args)) => {
             let conn = connect_rpc(ssh_host, ssh_key, &endpoints, autostart).await?;
             run_session_command(conn.client(), args).await
@@ -158,7 +162,7 @@ pub async fn run_cli(cli: Cli) -> CliResult<()> {
         }
         Some(Commands::Board(args)) => {
             let conn = connect_rpc(ssh_host, ssh_key, &endpoints, autostart).await?;
-            run_board_command(conn.client(), args).await
+            run_board_v2_command(conn.client(), args).await
         }
         Some(Commands::Task(args)) => {
             let conn = connect_rpc(ssh_host, ssh_key, &endpoints, autostart).await?;

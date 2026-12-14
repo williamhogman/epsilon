@@ -701,7 +701,12 @@ impl DaemonState {
             "swarm.list" => self.rpc_swarm_list(params).await,
             "swarm.status" => self.rpc_swarm_status(params).await,
             "swarm.tree" => self.rpc_swarm_tree(params).await,
+            "agent.list" => self.rpc_agent_list(params).await,
+            "agent.get" => self.rpc_agent_get(params).await,
+            "agent.tree" => self.rpc_agent_tree(params).await,
             "board.tail" => self.rpc_board_tail(params).await,
+            "board.list" => self.rpc_board_list(params).await,
+            "board.threads" => self.rpc_board_threads(params).await,
             "session.list" => self.rpc_session_list(params).await,
             "session.open" => self.rpc_session_open(params).await,
             "session.tree" => self.rpc_session_tree(params).await,
@@ -793,6 +798,16 @@ impl DaemonState {
 
     pub(crate) fn project_store(&self) -> &AsyncMutex<ProjectStore<dyn WorkspaceFs>> {
         &self.project_store
+    }
+
+    pub(crate) fn user_agent_store(&self) -> &AsyncMutex<UserAgentStore<dyn WorkspaceFs>> {
+        &self.user_agent_store
+    }
+
+    pub(crate) fn swarms_map(
+        &self,
+    ) -> &AsyncMutex<BTreeMap<SwarmId, Arc<AsyncMutex<SwarmManager>>>> {
+        &self.swarms
     }
 
     pub(crate) fn swarm_syncs_map(&self) -> &AsyncMutex<BTreeMap<SwarmId, SwarmSyncRuntime>> {
@@ -1192,7 +1207,20 @@ impl DaemonState {
             "session.promote" => self.rpc_session_promote(req.params).await,
             "session.set_model" => self.rpc_session_set_model(req.params).await,
             "session.set_tools" => self.rpc_session_set_tools(req.params).await,
+            "agent.list" => self.rpc_agent_list(req.params).await,
+            "agent.get" => self.rpc_agent_get(req.params).await,
+            "agent.tree" => self.rpc_agent_tree(req.params).await,
+            "agent.spawn" => self.rpc_agent_spawn(req.params).await,
             "models.list" => self.rpc_models_list(req.params).await,
+            "models.cache.create" => self.rpc_models_cache_create(req.params).await,
+            "models.cache.get" => self.rpc_models_cache_get(req.params).await,
+            "models.cache.list" => self.rpc_models_cache_list(req.params).await,
+            "models.cache.update_ttl" => self.rpc_models_cache_update_ttl(req.params).await,
+            "models.cache.delete" => self.rpc_models_cache_delete(req.params).await,
+            "models.files.upload" => self.rpc_models_files_upload(req.params).await,
+            "models.files.get" => self.rpc_models_files_get(req.params).await,
+            "models.files.list" => self.rpc_models_files_list(req.params).await,
+            "models.files.delete" => self.rpc_models_files_delete(req.params).await,
             "gemini.cache.create" => self.rpc_gemini_cache_create(req.params).await,
             "gemini.cache.get" => self.rpc_gemini_cache_get(req.params).await,
             "gemini.cache.list" => self.rpc_gemini_cache_list(req.params).await,
@@ -1233,8 +1261,11 @@ impl DaemonState {
             "user_agent.fence" => self.rpc_user_agent_fence(req.params).await,
             "user_agent.backup.export" => self.rpc_user_agent_backup_export(req.params).await,
             "user_agent.backup.apply" => self.rpc_user_agent_backup_apply(req.params).await,
-            "board.post" => self.rpc_board_post(req.params).await,
+            "board.post" => self.rpc_board_post_v2(req.params).await,
             "board.tail" => self.rpc_board_tail(req.params).await,
+            "board.list" => self.rpc_board_list(req.params).await,
+            "board.resolve" => self.rpc_board_resolve(req.params).await,
+            "board.threads" => self.rpc_board_threads(req.params).await,
             "mcp.servers" => self.rpc_mcp_servers(req.params).await,
             "mcp.tools" => self.rpc_mcp_tools(req.params).await,
             "mcp.call" => self.rpc_mcp_call(req.params).await,
@@ -1253,6 +1284,13 @@ impl DaemonState {
             "bus.rendezvous.discover" => self.rpc_bus_rendezvous_discover(req.params).await,
             "bus.rendezvous.post" => self.rpc_bus_rendezvous_post(req.params).await,
             "bus.rendezvous.poll" => self.rpc_bus_rendezvous_poll(req.params).await,
+            "mesh.bus.id" => self.rpc_mesh_bus_id(req.params).await,
+            "mesh.cert.issue" => self.rpc_mesh_cert_issue(req.params).await,
+            "mesh.cert.verify" => self.rpc_mesh_cert_verify(req.params).await,
+            "mesh.rendezvous.announce" => self.rpc_mesh_rendezvous_announce(req.params).await,
+            "mesh.rendezvous.discover" => self.rpc_mesh_rendezvous_discover(req.params).await,
+            "mesh.rendezvous.post" => self.rpc_mesh_rendezvous_post(req.params).await,
+            "mesh.rendezvous.poll" => self.rpc_mesh_rendezvous_poll(req.params).await,
             "mesh.init" => self.rpc_mesh_init(req.params).await,
             "mesh.status" => self.rpc_mesh_status(req.params).await,
             "mesh.invite" => self.rpc_mesh_invite(req.params).await,

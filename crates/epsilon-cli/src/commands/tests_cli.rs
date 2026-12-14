@@ -560,6 +560,7 @@ fn board_cli_ergonomics_tail_limit_aliases_and_hyphen_post() {
                     urgent,
                     file,
                     message,
+                    ..
                 } => {
                     assert_eq!(swarm.as_deref(), Some("other"));
                     assert_eq!(from.as_deref(), Some("w1"));

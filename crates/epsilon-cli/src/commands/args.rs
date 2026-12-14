@@ -226,6 +226,10 @@ fn is_board_post_value_flag(tok: &OsStr) -> bool {
         || os_str_eq_ascii(tok, "--from")
         || os_str_eq_ascii(tok, "--swarm")
         || os_str_eq_ascii(tok, "--file")
+        || os_str_eq_ascii(tok, "--kind")
+        || os_str_eq_ascii(tok, "--thread")
+        || os_str_eq_ascii(tok, "--reply-to")
+        || os_str_eq_ascii(tok, "--payload-json")
 }
 
 fn is_board_post_inline_value_flag(tok: &OsStr) -> bool {
@@ -238,6 +242,10 @@ fn is_board_post_inline_value_flag(tok: &OsStr) -> bool {
         || os_str_starts_with_ascii(tok, "--from=")
         || os_str_starts_with_ascii(tok, "--swarm=")
         || os_str_starts_with_ascii(tok, "--file=")
+        || os_str_starts_with_ascii(tok, "--kind=")
+        || os_str_starts_with_ascii(tok, "--thread=")
+        || os_str_starts_with_ascii(tok, "--reply-to=")
+        || os_str_starts_with_ascii(tok, "--payload-json=")
 }
 
 /// Returns `true` only for hyphen-prefixed tokens that are unambiguously Markdown/prose
@@ -381,6 +389,8 @@ pub enum Commands {
     /// Run a headless prompt against a session, streaming output to stdout.
     #[command(alias = "prompt")]
     Run(RunArgs),
+    /// Inspect unified Layer-2 agents across solo sessions, swarm members, and User Agent (`[D73]`, ADR 0020).
+    Agent(crate::agent::AgentArgs),
     /// Inspect or configure session-level Gemini tools and prefix caching.
     Session(SessionArgs),
     /// Create, inspect, and manage first-class `Project` boundaries (ADR 0014, `[D58]`).
@@ -1063,7 +1073,7 @@ pub struct BoardArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum BoardCommands {
-    /// Post a durable message to a swarm's shared board (waking `@mentioned` members).
+    /// Post a durable message (or typed Board v2 entry) to a swarm's shared board.
     Post {
         /// Target swarm ID (defaults to `$EPSILON_SWARM`).
         #[arg(long, value_name = "ID")]
@@ -1077,13 +1087,25 @@ pub enum BoardCommands {
         /// Mark wake-up as urgent (`steer` if recipient is currently working).
         #[arg(long)]
         urgent: bool,
+        /// Board v2 entry kind (`message`, `decision_request`, `handoff`, `task_card`, `review_verdict`, `system_alert`).
+        #[arg(long, value_name = "KIND")]
+        kind: Option<String>,
+        /// Optional thread identifier for threaded Board v2 conversations.
+        #[arg(long, value_name = "THREAD_ID")]
+        thread: Option<String>,
+        /// Optional parent op_id this entry replies to.
+        #[arg(long, value_name = "OP_ID")]
+        reply_to: Option<String>,
+        /// Optional structured JSON payload matching `--kind`.
+        #[arg(long, value_name = "JSON")]
+        payload_json: Option<String>,
         /// Read message body from a file path, or `-` for stdin.
         #[arg(long, value_name = "PATH|-", conflicts_with = "message")]
         file: Option<String>,
         /// Inline message body.
         message: Vec<String>,
     },
-    /// Tail messages from a swarm's durable board.
+    /// Tail or filter messages from a swarm's durable board.
     #[command(alias = "read", alias = "list")]
     Tail {
         /// Target swarm ID (defaults to `$EPSILON_SWARM`).
@@ -1095,6 +1117,50 @@ pub enum BoardCommands {
         /// Return only the last `N` matching messages (must be >= 1).
         #[arg(short = 'n', long, value_name = "N")]
         limit: Option<usize>,
+        /// Filter by Board v2 entry kind.
+        #[arg(long, value_name = "KIND")]
+        kind: Option<String>,
+        /// Filter by Board v2 thread identifier.
+        #[arg(long, value_name = "THREAD_ID")]
+        thread: Option<String>,
+        /// Only show unresolved entries.
+        #[arg(long)]
+        open_only: bool,
+    },
+    /// Append a causal `Resolve` operation for a prior Board v2 entry (`[D75]`).
+    Resolve {
+        /// Target op_id of the Board v2 entry to resolve.
+        op_id: String,
+        /// Target swarm ID (defaults to `$EPSILON_SWARM`).
+        #[arg(long, value_name = "ID")]
+        swarm: Option<String>,
+        /// Resolver name (defaults to `$EPSILON_AGENT`, else `user`).
+        #[arg(long, value_name = "NAME")]
+        from: Option<String>,
+        /// Resolution status (`resolved`, `approved`, `rejected`, `superseded`, `dismissed`).
+        #[arg(long, default_value = "resolved", value_name = "STATUS")]
+        status: String,
+        /// Optional chosen option label when resolving a `decision_request`.
+        #[arg(long, value_name = "OPTION")]
+        choice: Option<String>,
+        /// Optional rationale or summary note.
+        #[arg(long, value_name = "TEXT")]
+        rationale: Option<String>,
+    },
+    /// List threaded Board v2 conversations on a swarm board (`[D75]`).
+    Threads {
+        /// Target swarm ID (defaults to `$EPSILON_SWARM`).
+        #[arg(long, value_name = "ID")]
+        swarm: Option<String>,
+        /// Show only threads with unresolved entries/decisions.
+        #[arg(long)]
+        open_only: bool,
+    },
+    /// List unresolved Board v2 `decision_request` entries (`[D75]`).
+    Open {
+        /// Target swarm ID (defaults to `$EPSILON_SWARM`).
+        #[arg(long, value_name = "ID")]
+        swarm: Option<String>,
     },
 }
 

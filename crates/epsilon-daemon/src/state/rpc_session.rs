@@ -33,7 +33,7 @@ use super::{
 };
 
 impl DaemonState {
-    pub(super) async fn rpc_session_create(
+    pub(crate) async fn rpc_session_create(
         self: &Arc<Self>,
         params: Value,
     ) -> Result<Value, RpcError> {
@@ -1611,7 +1611,7 @@ impl DaemonState {
         Ok(self.register_agent_loop(agent).await)
     }
 
-    pub(super) async fn collect_session_summaries(
+    pub(crate) async fn collect_session_summaries(
         &self,
         workspace_filter: Option<&str>,
     ) -> CoreResult<Vec<SessionSummary>> {

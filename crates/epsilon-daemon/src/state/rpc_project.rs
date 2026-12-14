@@ -233,7 +233,7 @@ impl DaemonState {
         }))
     }
 
-    pub(super) async fn rpc_user_agent_init(&self, params: Value) -> Result<Value, RpcError> {
+    pub(crate) async fn rpc_user_agent_init(&self, params: Value) -> Result<Value, RpcError> {
         let params: UserAgentInitParams = parse_params(params)?;
         let model = params
             .model
@@ -250,7 +250,7 @@ impl DaemonState {
         Ok(json!({ "user_agent": record }))
     }
 
-    pub(super) async fn rpc_user_agent_status(&self, params: Value) -> Result<Value, RpcError> {
+    pub(crate) async fn rpc_user_agent_status(&self, params: Value) -> Result<Value, RpcError> {
         let _: EmptyParams = parse_optional_params(params)?;
         let record = self
             .user_agent_store
