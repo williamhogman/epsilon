@@ -72,3 +72,11 @@ Owner answer (verbatim):
 > I think solo will be a small usecase but I guess it is worthwhile I think a user will have only one setup
 
 Reading (interviewer note, non-owner text): Center the single personal setup and unified Mesh Gateway UX (`epsilon web` and `epsilon tui`) on multi-project swarms while keeping solo sessions supported as a lightweight secondary flow with lossless Solo-to-Swarm promotion. Enforce hard fail-closed token budgets locally per machine with best-effort cross-node spend synchronization.
+
+### D72. Nested UI agent swarm, minimalist Light/Dark consumer-grade WebUI, and on-demand diagnostics
+
+Owner answer (verbatim):
+
+> ask it to use nested agents to define more of the UI I think we should have clear diagnostic UI where needed but should focus on best in class things for the different things this needs a massive agent swarm of UI work and then sub agents to that UI agent thing to build out the UI it should be as simple as Lovable and inspired by its design and have light mode dark mode it needs to be amazing but hide complexity by default
+
+Reading (interviewer note, non-owner text): Use a nested hierarchical agent swarm (`coordinator -> ui-director -> specialist sub-agents`, ADR 0014) to overhaul `epsilon-web-ui` and `epsilon-web` into a calm, minimalist consumer-grade interface with first-class Light Mode and Dark Mode that hides technical complexity by default while surfacing a clear on-demand Diagnostics view when troubleshooting. All code, CSS, and UI copy remain 100% generic open-source with zero third-party trademarks (`[D59]`).
