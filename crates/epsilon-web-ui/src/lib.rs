@@ -3656,6 +3656,195 @@ mod tests {
         );
         assert!(!remote_reqs.iter().any(|r| r.method == "swarm.status"));
 
+        // MUST #1: Switching Inspector tab & SwitchView::Swarm preserve remote host_peer (zero local clobber!).
+        state.handle_ui_event(
+            UiEvent::SwitchInspectorTab {
+                tab: InspectorTab::Tasks,
+            },
+            &mut transport,
+        );
+        let _ = transport.drain_outgoing_requests();
+        state.handle_ui_event(
+            UiEvent::SwitchInspectorTab {
+                tab: InspectorTab::Board,
+            },
+            &mut transport,
+        );
+        let tab_reqs = transport.drain_outgoing_requests();
+        assert!(tab_reqs.iter().any(|r| r.method == "mesh.gateway.proxy"));
+        assert!(!tab_reqs.iter().any(|r| r.method == "swarm.status"));
+        assert_eq!(
+            state.active_swarm_key(),
+            Some(SwarmKey::remote(
+                remote_peer.clone(),
+                SwarmId::from("self-host")
+            ))
+        );
+
+        state.handle_ui_event(
+            UiEvent::SwitchView {
+                view: WebView::Swarm,
+            },
+            &mut transport,
+        );
+        let view_reqs = transport.drain_outgoing_requests();
+        assert!(view_reqs.iter().any(|r| r.method == "mesh.gateway.proxy"));
+        assert!(!view_reqs.iter().any(|r| r.method == "swarm.status"));
+
+        // MUST #2: PostBoard & remote board RespondCard fail closed on read-only remote swarm!
+        state.board_cards.push(WebCardView {
+            card_id: "remote-card-1".to_owned(),
+            parent_card_id: None,
+            thread_id: None,
+            swarm_id: Some(SwarmId::from("self-host")),
+            author: "ui-director".to_owned(),
+            title: "Remote question".to_owned(),
+            status: WebCardStatus::Open,
+            kind: WebCardKind::Question {
+                prompt: "Pick one".to_owned(),
+                choices: vec!["A".to_owned()],
+                multi_select: false,
+                allow_freeform: true,
+            },
+            response_summary: None,
+        });
+        let remote_board_html = state.render_app_html();
+        assert!(remote_board_html.contains("Viewing remote board on <strong>dev-server</strong>"));
+        assert!(remote_board_html.contains("read-only"));
+        assert!(!remote_board_html.contains(r#"data-action="post-board""#));
+        assert!(!remote_board_html.contains(r#"data-action="respond-card""#));
+        assert!(!remote_board_html.contains(r#"style=""#));
+
+        state.handle_ui_event(
+            UiEvent::PostBoard {
+                from: "owner".to_owned(),
+                body: "should not post locally".to_owned(),
+                urgent: false,
+            },
+            &mut transport,
+        );
+        assert!(transport.drain_outgoing_requests().is_empty());
+        assert!(
+            state
+                .status_banner
+                .as_deref()
+                .is_some_and(|b| b.contains("read-only"))
+        );
+
+        state.handle_ui_event(
+            UiEvent::RespondCard {
+                card_id: "remote-card-1".to_owned(),
+                swarm_id: Some("self-host".to_owned()),
+                choice: Some("A".to_owned()),
+                text: None,
+            },
+            &mut transport,
+        );
+        assert!(transport.drain_outgoing_requests().is_empty());
+
+        // Local inbox cards remain interactive even while viewing a remote swarm!
+        state.inbox_cards.push(WebCardView {
+            card_id: "local-inbox-card-1".to_owned(),
+            parent_card_id: None,
+            thread_id: None,
+            swarm_id: Some(SwarmId::from("self-host")),
+            author: "coordinator".to_owned(),
+            title: "Local inbox question".to_owned(),
+            status: WebCardStatus::Open,
+            kind: WebCardKind::Question {
+                prompt: "Proceed?".to_owned(),
+                choices: vec!["Yes".to_owned()],
+                multi_select: false,
+                allow_freeform: false,
+            },
+            response_summary: None,
+        });
+        state.handle_ui_event(
+            UiEvent::RespondCard {
+                card_id: "local-inbox-card-1".to_owned(),
+                swarm_id: Some("self-host".to_owned()),
+                choice: Some("Yes".to_owned()),
+                text: None,
+            },
+            &mut transport,
+        );
+        let inbox_resp_reqs = transport.drain_outgoing_requests();
+        assert_eq!(inbox_resp_reqs.len(), 1);
+        assert_eq!(inbox_resp_reqs[0].method, "card.respond");
+
+        // MUST #3a: Local BoardPosted while viewing remote self-host increments local unread mentions
+        // and does NOT append into the remote board feed!
+        state.apply_server_frame(event_frame(
+            1,
+            EventScope::Swarm(SwarmId::from("self-host")),
+            DaemonEvent::BoardPosted {
+                message: BoardMessage {
+                    seq: 1,
+                    ts_ms: 500,
+                    swarm_id: SwarmId::from("self-host"),
+                    from: "coordinator".to_owned(),
+                    mentions: vec!["owner".to_owned()],
+                    body: "@owner local ping".to_owned(),
+                    op_id: None,
+                    origin_peer: None,
+                    lamport_ts: None,
+                },
+            },
+        ));
+        assert!(
+            state.board_messages.is_empty(),
+            "local BoardPosted must not leak into remote board view"
+        );
+        assert_eq!(
+            state.swarm_unread_mentions_for_key(&SwarmKey::local(SwarmId::from("self-host"))),
+            1
+        );
+
+        // MUST #3c: resubscribe_after_reconnect while viewing remote self-host must NOT subscribe
+        // to local EventScope::Swarm("self-host")!
+        state.resubscribe_after_reconnect(&mut transport);
+        let resub_reqs = transport.drain_outgoing_requests();
+        assert!(
+            !resub_reqs
+                .iter()
+                .any(|r| r.method == "events.subscribe" && r.params["scope"]["type"] == "swarm"),
+            "must not subscribe local daemon to a remote active swarm on reconnect"
+        );
+
+        // MUST #3b: hydrate_swarm for local self-host preserves remote self-host when remote-only existed first.
+        let mut isolated = WebUiState::new();
+        isolated.local_peer_id = Some(PeerId::from("peer-laptop-local"));
+        isolated.swarms.push(WebSwarmSummary {
+            swarm_id: SwarmId::from("self-host"),
+            title: "Live Server Self-Host".to_owned(),
+            member_count: 2,
+            project: Some(ProjectSlug::from("epsilon")),
+            host_peer: Some(remote_peer.clone()),
+        });
+        isolated.hydrate_swarm(
+            SwarmRoster {
+                swarm_id: SwarmId::from("self-host"),
+                title: "Local Hydrated Self-Host".to_owned(),
+                base_repo_path: "/Users/owner/src/epsilon".to_owned(),
+                project: None,
+                created_at_ms: 1,
+                stall_timeout_ms: None,
+                members: BTreeMap::new(),
+            },
+            vec![],
+            1,
+        );
+        assert_eq!(isolated.swarms.len(), 2);
+        assert!(
+            isolated
+                .swarms
+                .iter()
+                .any(|s| s.key() == SwarmKey::local(SwarmId::from("self-host")))
+        );
+        assert!(isolated.swarms.iter().any(|s| {
+            s.key() == SwarmKey::remote(remote_peer.clone(), SwarmId::from("self-host"))
+        }));
+
         // Opening local self-host dispatches local swarm.status!
         state.handle_ui_event(
             UiEvent::OpenSwarm {

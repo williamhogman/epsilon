@@ -50,9 +50,9 @@ pub(crate) fn render_inspector(state: &WebUiState, active_tab: InspectorTab, out
 
     let board_count = state.board_messages.len();
     let active_swarm_unread = state
-        .active_swarm_id
+        .active_swarm_key()
         .as_ref()
-        .map_or(0, |sid| state.swarm_unread_mentions(sid));
+        .map_or(0, |k| state.swarm_unread_mentions_for_key(k));
     let tree_count = state.tree_entries.len();
     let running_tasks = state
         .tasks
@@ -119,7 +119,17 @@ pub(crate) fn render_inspector(state: &WebUiState, active_tab: InspectorTab, out
     out.push_str("</div>");
 
     if active_tab == InspectorTab::Board {
-        render_board_composer(state, out);
+        if let Some(remote_peer) = state.active_swarm_key().and_then(|k| k.host_peer) {
+            let label = human_remote_node_label(state, &remote_peer).unwrap_or("remote node");
+            let _ = write!(
+                out,
+                r#"<div class="eps-board-readonly-note" role="status">{}<span>Viewing remote board on <strong>{}</strong> — read-only</span></div>"#,
+                icons::NODE,
+                escape_html(label)
+            );
+        } else {
+            render_board_composer(state, out);
+        }
     }
 
     out.push_str("</aside>");
@@ -285,13 +295,16 @@ fn render_board_inspector(state: &WebUiState, out: &mut String) {
     }
 
     if !state.board_cards.is_empty() {
+        let is_remote_board = state
+            .active_swarm_key()
+            .is_some_and(|k| k.host_peer.is_some());
         out.push_str(r#"<div class="eps-inspector-group">"#);
         let _ = write!(
             out,
             r#"<div class="eps-group-head"><span>Cards</span><span class="eps-group-count eps-tabular">{}</span></div>"#,
             state.board_cards.len()
         );
-        render_web_card_list(&state.board_cards, out);
+        render_web_card_list(&state.board_cards, is_remote_board, out);
         out.push_str("</div>");
     }
 
@@ -567,7 +580,7 @@ fn render_inbox_inspector(state: &WebUiState, out: &mut String) {
         );
     } else {
         if !state.inbox_cards.is_empty() {
-            render_web_card_list(&state.inbox_cards, out);
+            render_web_card_list(&state.inbox_cards, false, out);
         }
         if !state.inbox_approvals.is_empty() {
             out.push_str(r#"<ul class="eps-approval-list">"#);
@@ -590,18 +603,18 @@ fn card_status_chip(status: WebCardStatus) -> (&'static str, &'static str) {
     }
 }
 
-fn render_web_card_list(cards: &[WebCardView], out: &mut String) {
+fn render_web_card_list(cards: &[WebCardView], read_only: bool, out: &mut String) {
     out.push_str(r#"<ul class="eps-card-list">"#);
     // Render root cards first, followed by nested child cards via CSS depth classes (zero inline styles).
     let mut rendered = std::collections::BTreeSet::new();
     for card in cards {
         if card.parent_card_id.is_none() && rendered.insert(card.card_id.as_str()) {
-            render_web_card(card, 0, out);
+            render_web_card(card, 0, read_only, out);
             for child in cards {
                 if child.parent_card_id.as_deref() == Some(card.card_id.as_str())
                     && rendered.insert(child.card_id.as_str())
                 {
-                    render_web_card(child, 1, out);
+                    render_web_card(child, 1, read_only, out);
                 }
             }
         }
@@ -609,13 +622,13 @@ fn render_web_card_list(cards: &[WebCardView], out: &mut String) {
     for card in cards {
         if rendered.insert(card.card_id.as_str()) {
             let depth = usize::from(card.parent_card_id.is_some());
-            render_web_card(card, depth, out);
+            render_web_card(card, depth, read_only, out);
         }
     }
     out.push_str("</ul>");
 }
 
-fn render_web_card(card: &WebCardView, depth: usize, out: &mut String) {
+fn render_web_card(card: &WebCardView, depth: usize, read_only: bool, out: &mut String) {
     let cid = escape_html(&card.card_id);
     let author = escape_html(&card.author);
     let swarm_attr = card
@@ -672,7 +685,7 @@ fn render_web_card(card: &WebCardView, depth: usize, out: &mut String) {
                     escape_html(prompt)
                 );
             }
-            if card.status == WebCardStatus::Open {
+            if card.status == WebCardStatus::Open && !read_only {
                 if !choices.is_empty() {
                     out.push_str(r#"<div class="eps-card-choices">"#);
                     for choice in choices {
@@ -708,7 +721,7 @@ fn render_web_card(card: &WebCardView, depth: usize, out: &mut String) {
                 escape_html(swarm_id),
                 escape_html(op_summary)
             );
-            if card.status == WebCardStatus::Open {
+            if card.status == WebCardStatus::Open && !read_only {
                 let _ = write!(
                     out,
                     r#"<div class="eps-approval-actions"><button type="button" class="eps-btn eps-btn-primary eps-btn-xs" data-action="approve-inbox" data-approval-id="{aid}" data-for-swarm="false">Approve Once</button><button type="button" class="eps-btn eps-btn-xs" data-action="approve-inbox" data-approval-id="{aid}" data-for-swarm="true">Approve for Swarm</button><button type="button" class="eps-btn eps-btn-danger eps-btn-xs" data-action="deny-inbox" data-approval-id="{aid}">Deny</button></div>"#
@@ -805,7 +818,7 @@ fn render_web_card(card: &WebCardView, depth: usize, out: &mut String) {
                     escape_html(body_md)
                 );
             }
-            if card.status == WebCardStatus::Open && !actions.is_empty() {
+            if card.status == WebCardStatus::Open && !read_only && !actions.is_empty() {
                 out.push_str(r#"<div class="eps-card-choices">"#);
                 for act in actions {
                     let esc_act = escape_html(act);

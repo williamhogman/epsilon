@@ -53,10 +53,17 @@ fn is_raw_hex_id(s: &str) -> bool {
 }
 
 fn resolve_swarm_title<'a>(state: &'a WebUiState, swarm_id: &'a str) -> &'a str {
+    let target_peer = state.remote_session_view.as_ref().map(|r| &r.peer_id);
     if let Some(sw) = state
         .swarms
         .iter()
-        .find(|s| s.swarm_id.as_str() == swarm_id)
+        .find(|s| s.swarm_id.as_str() == swarm_id && s.host_peer.as_ref() == target_peer)
+        .or_else(|| {
+            state
+                .swarms
+                .iter()
+                .find(|s| s.swarm_id.as_str() == swarm_id)
+        })
         && !sw.title.is_empty()
     {
         return sw.title.as_str();

@@ -986,15 +986,10 @@ impl WebUiState {
                     WebView::Swarm => {
                         self.inspector_open = true;
                         self.inspector_tab = InspectorTab::Board;
-                        if let Some(swarm_id) = self.active_swarm_id.clone() {
-                            if let Some(key) = self.active_swarm_key() {
-                                self.unread_mentions_by_swarm.remove(&key);
-                            }
-                            let _ =
-                                self.dispatch_action(WebAction::OpenSwarm { swarm_id }, transport);
-                        } else {
-                            let _ = self.dispatch_action(WebAction::ListSwarms, transport);
+                        if let Some(key) = self.active_swarm_key() {
+                            self.unread_mentions_by_swarm.remove(&key);
                         }
+                        self.refresh_active_swarm_key(transport);
                     }
                     WebView::Sessions => {
                         self.sidebar_open = true;
@@ -1579,7 +1574,16 @@ impl WebUiState {
                 if trimmed.is_empty() {
                     return;
                 }
-                if let Some(swarm_id) = self.active_swarm_id.clone() {
+                if let Some(key) = self.active_swarm_key() {
+                    if let Some(remote_peer) = key.host_peer {
+                        let node_label = self.peer_display_label(&remote_peer);
+                        self.status_banner = Some(format!(
+                            "Remote swarm '{}' on {} is read-only; switch to a local swarm to post.",
+                            key.swarm_id, node_label
+                        ));
+                        return;
+                    }
+                    let swarm_id = key.swarm_id;
                     let sender = if from.trim().is_empty() {
                         self.board_author.clone()
                     } else {
@@ -1774,6 +1778,18 @@ impl WebUiState {
                 choice,
                 text,
             } => {
+                let is_local_inbox_card = self.inbox_cards.iter().any(|c| c.card_id == card_id);
+                if !is_local_inbox_card
+                    && let Some(key) = self.active_swarm_key()
+                    && let Some(remote_peer) = key.host_peer
+                {
+                    let node_label = self.peer_display_label(&remote_peer);
+                    self.status_banner = Some(format!(
+                        "Remote swarm '{}' on {} is read-only; cannot respond to remote board cards locally.",
+                        key.swarm_id, node_label
+                    ));
+                    return;
+                }
                 let sw = swarm_id
                     .map(SwarmId::from)
                     .or_else(|| self.active_swarm_id.clone());
@@ -2257,8 +2273,8 @@ impl WebUiState {
         } else {
             let _ = self.dispatch_action(WebAction::ListSessions, transport);
         }
-        if let Some(swarm_id) = self.active_swarm_id.clone() {
-            let scope = EventScope::Swarm(swarm_id);
+        if let Some(key) = self.active_swarm_key().filter(|k| k.host_peer.is_none()) {
+            let scope = EventScope::Swarm(key.swarm_id);
             let after_seq = self.after_seq(&scope);
             let _ = self.dispatch_action(WebAction::Subscribe { scope, after_seq }, transport);
         }
@@ -2444,12 +2460,14 @@ impl WebUiState {
                 }
             }
             DaemonEvent::BoardPosted { message } => {
+                let local_key = SwarmKey::local(message.swarm_id.clone());
                 if self.active_swarm_id.is_none() {
                     self.active_swarm_id = Some(message.swarm_id.clone());
+                    self.active_swarm_host_peer = None;
                 }
                 let is_viewing_board = self.inspector_open
                     && self.inspector_tab == InspectorTab::Board
-                    && self.active_swarm_id.as_ref() == Some(&message.swarm_id);
+                    && self.active_swarm_key().as_ref() == Some(&local_key);
                 if !is_viewing_board {
                     let targets = if message.mentions.is_empty() {
                         extract_mentions(&message.body)
@@ -2459,14 +2477,14 @@ impl WebUiState {
                     if !targets.is_empty() {
                         let entry = self
                             .unread_mentions_by_swarm
-                            .entry(SwarmKey::local(message.swarm_id.clone()))
+                            .entry(local_key.clone())
                             .or_default();
                         for target in targets {
                             *entry.entry(target).or_insert(0) += 1;
                         }
                     }
                 }
-                if self.active_swarm_key() == Some(SwarmKey::local(message.swarm_id.clone())) {
+                if self.active_swarm_key().as_ref() == Some(&local_key) {
                     self.insert_board_message(message);
                 }
             }
@@ -2653,14 +2671,14 @@ impl WebUiState {
         latest_seq: u64,
     ) {
         let sw = roster.swarm_id.clone();
-        if self.active_swarm_id.as_ref() != Some(&sw) {
+        let local_key = SwarmKey::local(sw.clone());
+        if self.active_swarm_key().as_ref() != Some(&local_key) {
             self.selected_swarm_member = None;
         }
         self.active_swarm_id = Some(sw.clone());
         self.active_swarm_host_peer = None;
-        self.swarm_rosters
-            .insert(SwarmKey::local(sw.clone()), roster.clone());
-        if !self.swarms.iter().any(|s| s.swarm_id == sw) {
+        self.swarm_rosters.insert(local_key.clone(), roster.clone());
+        if !self.swarms.iter().any(|s| s.key() == local_key) {
             self.swarms.push(WebSwarmSummary {
                 swarm_id: sw.clone(),
                 title: roster.title.clone(),
@@ -2682,14 +2700,44 @@ impl WebUiState {
 
     // ---- Internal helpers ----
 
+    fn refresh_active_swarm_key<T: WebTransport>(&mut self, transport: &mut T) {
+        if let Some(key) = self.active_swarm_key() {
+            if let Some(remote_peer) = key.host_peer
+                && self.is_remote_peer(&remote_peer)
+            {
+                let _ = self.dispatch_action(
+                    WebAction::ProxyRemoteRpc {
+                        peer_id: remote_peer.clone(),
+                        method: "swarm.status".to_owned(),
+                        params: json!({ "swarm_id": key.swarm_id }),
+                    },
+                    transport,
+                );
+                let _ = self.dispatch_action(
+                    WebAction::ProxyRemoteRpc {
+                        peer_id: remote_peer,
+                        method: "board.tail".to_owned(),
+                        params: json!({ "swarm_id": key.swarm_id, "since_seq": 0 }),
+                    },
+                    transport,
+                );
+            } else {
+                let _ = self.dispatch_action(
+                    WebAction::OpenSwarm {
+                        swarm_id: key.swarm_id,
+                    },
+                    transport,
+                );
+            }
+        } else {
+            let _ = self.dispatch_action(WebAction::ListSwarms, transport);
+        }
+    }
+
     fn refresh_active_inspector_tab<T: WebTransport>(&mut self, transport: &mut T) {
         match self.inspector_tab {
             InspectorTab::Board => {
-                if let Some(swarm_id) = self.active_swarm_id.clone() {
-                    let _ = self.dispatch_action(WebAction::OpenSwarm { swarm_id }, transport);
-                } else {
-                    let _ = self.dispatch_action(WebAction::ListSwarms, transport);
-                }
+                self.refresh_active_swarm_key(transport);
             }
             InspectorTab::Tree => {
                 if let Some(session_id) = self.active_session_id.clone() {
