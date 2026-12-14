@@ -2,7 +2,7 @@
 
 Status: Draft v4 (2026-12-14). Founding, detailed architectural,
 post-Milestone 1, personal mesh, and primitives/hyperrepo design decisions are
-Decided `[D1]` through `[D78]` and Accepted (ADRs 0001 through 0020). Remaining
+Decided `[D1]` through `[D79]` and Accepted (ADRs 0001 through 0020). Remaining
 operational and post-Milestone 1 items are Proposed.
 
 ## Reading order
@@ -26,7 +26,7 @@ operational and post-Milestone 1 items are Proposed.
 | [docs/interviews/2026-12-11-design-interview.md](interviews/2026-12-11-design-interview.md) | Detailed design decisions `[D13]`..`[D38]`, verbatim |
 | [docs/interviews/2026-12-12-post-m1-interview.md](interviews/2026-12-12-post-m1-interview.md) | Post-Milestone 1 owner decisions `[D39]`..`[D65]`, verbatim |
 | [docs/interviews/2026-12-13-personal-mesh-interview.md](interviews/2026-12-13-personal-mesh-interview.md) | Personal multi-project mesh owner decisions `[D66]`..`[D72]`, verbatim |
-| [docs/interviews/2026-12-14-primitives-and-hyperrepo-interview.md](interviews/2026-12-14-primitives-and-hyperrepo-interview.md) | Primitives, 5-layer architecture, Board v2, `hyperrepo`, UX, and Card decisions `[D73]`..`[D78]`, verbatim |
+| [docs/interviews/2026-12-14-primitives-and-hyperrepo-interview.md](interviews/2026-12-14-primitives-and-hyperrepo-interview.md) | Primitives, 5-layer architecture, Board v2, `hyperrepo`, UX, Card, and reflection decisions `[D73]`..`[D79]`, verbatim |
 | [docs/north-star/01-vision.md](north-star/01-vision.md) | Problem, audience, goals, non-goals, Milestone 1 Done |
 | [docs/north-star/02-values.md](north-star/02-values.md) | Ranked values and tie-breaks |
 | [docs/north-star/03-semantics.md](north-star/03-semantics.md) | System contract; defines properties `PR-01` .. `PR-10` |

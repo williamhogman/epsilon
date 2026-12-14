@@ -447,19 +447,18 @@ pub fn format_card_detail(card: &Card, children: &[Card]) -> String {
         allow_freeform,
         ..
     } = &card.kind
+        && !choices.is_empty()
     {
-        if !choices.is_empty() {
-            let rendered: Vec<String> = choices
-                .iter()
-                .map(|c| format!("{}={}", c.id, c.label))
-                .collect();
-            out.push(format!(
-                "choices (multi={}, freeform={}): {}",
-                multi_select,
-                allow_freeform,
-                rendered.join(", ")
-            ));
-        }
+        let rendered: Vec<String> = choices
+            .iter()
+            .map(|c| format!("{}={}", c.id, c.label))
+            .collect();
+        out.push(format!(
+            "choices (multi={}, freeform={}): {}",
+            multi_select,
+            allow_freeform,
+            rendered.join(", ")
+        ));
     }
     if !card.responses.is_empty() {
         out.push(format!("responses ({}):", card.responses.len()));
@@ -570,14 +569,8 @@ pub async fn run_card_command(client: &RpcClient, args: CardArgs) -> CliResult<(
                 .to_owned();
 
             if wait {
-                return finish_await_output(
-                    client,
-                    &SwarmId::from(swarm_id),
-                    &card_id,
-                    timeout_dur,
-                    json_out,
-                )
-                .await;
+                return finish_await_output(client, &swarm_id, &card_id, timeout_dur, json_out)
+                    .await;
             }
 
             if json_out {
@@ -653,14 +646,8 @@ pub async fn run_card_command(client: &RpcClient, args: CardArgs) -> CliResult<(
                 .to_owned();
 
             if wait {
-                return finish_await_output(
-                    client,
-                    &SwarmId::from(swarm_id),
-                    &card_id,
-                    timeout_dur,
-                    json_out,
-                )
-                .await;
+                return finish_await_output(client, &swarm_id, &card_id, timeout_dur, json_out)
+                    .await;
             }
 
             if json_out {
