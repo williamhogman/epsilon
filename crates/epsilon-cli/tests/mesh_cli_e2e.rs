@@ -34,6 +34,7 @@ fn strip_hermetic_env(cmd: &mut TokioCommand) {
             cmd.env_remove(&key);
         }
     }
+    cmd.env("EPSILON_IROH_RELAY", "local");
 }
 
 struct ChildGuard {
@@ -84,6 +85,8 @@ impl IsolatedNode {
             .arg("--sock")
             .arg(&sock)
             .arg("daemon")
+            .arg("--iroh-relay")
+            .arg("local")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
@@ -108,8 +111,19 @@ impl IsolatedNode {
     }
 
     async fn run(&self, args: &[&str]) -> std::process::Output {
+        self.run_with_env(&[], args).await
+    }
+
+    async fn run_with_env(
+        &self,
+        extra_env: &[(&str, &str)],
+        args: &[&str],
+    ) -> std::process::Output {
         let mut cmd = TokioCommand::new(epsilon_bin());
         strip_hermetic_env(&mut cmd);
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
         cmd.arg("--home")
             .arg(&self.home)
             .arg("--sock")
@@ -313,4 +327,365 @@ async fn three_node_mesh_cli_init_delegated_invite_pair_and_cascading_revoke_e2e
     vm.stop().await;
     dev.stop().await;
     laptop.stop().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn one_command_mesh_pair_ssh_mutual_mtls_and_self_pair_rejection_e2e() {
+    use epsilon_daemon::RpcClient;
+    use serde_json::json;
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let laptop = IsolatedNode::spawn(tmp.path(), "laptop").await;
+    let dev = IsolatedNode::spawn(tmp.path(), "dev-server").await;
+
+    // 1. Verify `daemon.info` reports `iroh_relay_mode == "local"` and `mesh status` displays it.
+    let laptop_rpc = RpcClient::connect_unix(&laptop.sock)
+        .await
+        .expect("connect laptop rpc");
+    let dev_rpc = RpcClient::connect_unix(&dev.sock)
+        .await
+        .expect("connect dev rpc");
+    let laptop_info = laptop_rpc
+        .call("daemon.info", json!({}))
+        .await
+        .expect("laptop daemon.info");
+    assert_eq!(laptop_info["iroh_relay_mode"], json!("local"));
+
+    let status_human = laptop.run(&["mesh", "status"]).await;
+    assert!(status_human.status.success());
+    let status_stdout = String::from_utf8_lossy(&status_human.stdout);
+    assert!(
+        status_stdout.contains("iroh_relay_mode: local")
+            && status_stdout.contains("relay_url: none"),
+        "expected relay info in mesh status output:
+{status_stdout}"
+    );
+
+    // 2. Initialize Personal Mesh Root CA strictly on `laptop`.
+    let init = laptop
+        .run_json(&[
+            "mesh", "init", "--label", "laptop", "--ttl", "30d", "--json",
+        ])
+        .await;
+    let laptop_peer = init["peer_id"].as_str().unwrap().to_owned();
+    assert_eq!(init["iroh_relay_mode"], json!("local"));
+
+    // 3. Create mock `EPSILON_SSH_BIN` script verifying `-p 2222 -l ops -- mock-dev-server` placement
+    //    strictly before `--` and bridging stdio to `dev-server`'s local Unix socket!
+    let mock_ssh_dev = tmp.path().join("mock-ssh-dev.sh");
+    let dev_script = format!(
+        r#"#!/bin/sh
+set -eu
+if [ "$1" != "-T" ] || [ "$2" != "-p" ] || [ "$3" != "2222" ] || [ "$4" != "-l" ] || [ "$5" != "ops" ] || [ "$6" != "--" ] || [ "$7" != "mock-dev-server" ]; then
+  echo "unexpected ssh args: $*" >&2
+  exit 99
+fi
+shift 7
+if [ "$1" != "epsilon" ] || [ "$2" != "attach" ] || [ "$3" != "--stdio" ]; then
+  echo "unexpected remote cmd: $*" >&2
+  exit 98
+fi
+exec '{}' --home '{}' --sock '{}' attach --stdio
+"#,
+        epsilon_bin(),
+        dev.home.display(),
+        dev.sock.display(),
+    );
+    fs::write(&mock_ssh_dev, dev_script).expect("write mock-ssh-dev");
+    fs::set_permissions(&mock_ssh_dev, fs::Permissions::from_mode(0o755))
+        .expect("chmod mock-ssh-dev");
+
+    // 4. Run 1-command `epsilon mesh pair --ssh mock-dev-server ...`!
+    let pair_out = laptop
+        .run_with_env(
+            &[("EPSILON_SSH_BIN", mock_ssh_dev.to_str().unwrap())],
+            &[
+                "mesh",
+                "pair",
+                "--ssh",
+                "mock-dev-server",
+                "--label",
+                "dev-server",
+                "--can-enroll-ephemeral",
+                "--ssh-port",
+                "2222",
+                "--ssh-user",
+                "ops",
+                "--json",
+            ],
+        )
+        .await;
+    assert!(
+        pair_out.status.success(),
+        "1-command mesh pair --ssh failed (status {:?})
+stdout: {}
+stderr: {}",
+        pair_out.status,
+        String::from_utf8_lossy(&pair_out.stdout),
+        String::from_utf8_lossy(&pair_out.stderr),
+    );
+    let pair_json: Value = serde_json::from_slice(&pair_out.stdout).expect("parse pair JSON");
+    assert_eq!(pair_json["local_peer_id"], json!(laptop_peer));
+    let dev_peer = pair_json["remote_peer_id"].as_str().unwrap().to_owned();
+    assert_ne!(dev_peer, laptop_peer);
+    assert_eq!(pair_json["remote_label"], json!("dev-server"));
+    assert_eq!(pair_json["trust_tier"], json!("dev_server"));
+    assert_eq!(pair_json["can_enroll_ephemeral"], json!(true));
+    assert_eq!(
+        pair_json["verified"],
+        json!(true),
+        "live mutual mTLS QUIC verification must succeed: {pair_json}"
+    );
+    assert!(
+        !pair_json["local_direct_addrs"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "local_direct_addrs must be non-empty"
+    );
+    assert!(
+        !pair_json["remote_direct_addrs"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "remote_direct_addrs must be non-empty"
+    );
+
+    // 5. Verify BOTH daemons list each other with concrete `direct_addrs` AND `ca.key` stayed local!
+    let laptop_list = laptop.run_json(&["mesh", "list", "--json"]).await;
+    assert_eq!(laptop_list["peer_count"], json!(1));
+    let laptop_peer_rec = &laptop_list["peers"][0];
+    assert_eq!(laptop_peer_rec["peer_id"], json!(dev_peer));
+    assert_eq!(laptop_peer_rec["label"], json!("dev-server"));
+    assert_eq!(laptop_peer_rec["trust_tier"], json!("dev_server"));
+    assert_eq!(laptop_peer_rec["can_enroll_ephemeral"], json!(true));
+    assert!(
+        !laptop_peer_rec["direct_addrs"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "laptop must have dev-server's concrete direct_addrs"
+    );
+
+    let dev_list = dev.run_json(&["mesh", "list", "--json"]).await;
+    assert_eq!(dev_list["peer_count"], json!(1));
+    let dev_peer_rec = &dev_list["peers"][0];
+    assert_eq!(dev_peer_rec["peer_id"], json!(laptop_peer));
+    assert_eq!(dev_peer_rec["label"], json!("laptop"));
+    assert_eq!(dev_peer_rec["trust_tier"], json!("owner_device"));
+    assert!(
+        !dev_peer_rec["direct_addrs"].as_array().unwrap().is_empty(),
+        "dev-server must have laptop's concrete direct_addrs"
+    );
+
+    let dev_status = dev.run_json(&["mesh", "status", "--json"]).await;
+    assert_eq!(dev_status["initialized"], json!(true));
+    assert_eq!(
+        dev_status["has_root_ca"],
+        json!(false),
+        "ca.key must NEVER leave the local OwnerDevice!"
+    );
+    assert!(
+        !dev.home.join("mesh").join("ca.key").exists(),
+        "dev-server must NOT have mesh/ca.key on disk"
+    );
+
+    // 6. Confirm live mutual mTLS QUIC `mesh.gateway.proxy` (`daemon.info`) succeeds end-to-end!
+    let proxy_res = {
+        let proxy_fut = laptop_rpc.call(
+            "mesh.gateway.proxy",
+            json!({
+                "peer_id": dev_peer,
+                "method": "daemon.info",
+                "params": {},
+                "timeout_ms": 5000,
+            }),
+        );
+        tokio::pin!(proxy_fut);
+        let poll_fut = async {
+            let mut delay = Duration::from_millis(15);
+            loop {
+                let _ = dev_rpc.call("mesh.gateway.poll", json!({})).await;
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_millis(100));
+            }
+        };
+        tokio::pin!(poll_fut);
+        tokio::select! {
+            biased;
+            res = &mut proxy_fut => res,
+            _ = &mut poll_fut => unreachable!(),
+        }
+    }
+    .expect("live mesh.gateway.proxy daemon.info must succeed over mutual mTLS QUIC");
+    assert_eq!(proxy_res["peer_id"], json!(dev_peer));
+    assert_eq!(proxy_res["method"], json!("daemon.info"));
+    assert_eq!(
+        proxy_res["result"]["iroh_relay_mode"],
+        json!("local"),
+        "proxied daemon.info must reflect remote dev-server"
+    );
+
+    // 7. Self-pairing (mock SSH pointing back to `laptop`'s own socket) MUST fail closed!
+    let mock_ssh_self = tmp.path().join("mock-ssh-self.sh");
+    let self_script = format!(
+        "#!/bin/sh\nexec '{}' --home '{}' --sock '{}' attach --stdio\n",
+        epsilon_bin(),
+        laptop.home.display(),
+        laptop.sock.display(),
+    );
+    fs::write(&mock_ssh_self, self_script).expect("write mock-ssh-self");
+    fs::set_permissions(&mock_ssh_self, fs::Permissions::from_mode(0o755))
+        .expect("chmod mock-ssh-self");
+
+    let self_pair = laptop
+        .run_with_env(
+            &[("EPSILON_SSH_BIN", mock_ssh_self.to_str().unwrap())],
+            &["mesh", "pair", "--ssh", "self-loop", "--json"],
+        )
+        .await;
+    assert!(!self_pair.status.success(), "self-pairing MUST fail closed");
+    let self_stderr = String::from_utf8_lossy(&self_pair.stderr);
+    assert!(
+        self_stderr.contains("refusing to pair node with itself"),
+        "expected self-pair rejection message, got: {self_stderr}"
+    );
+
+    // 8. Missing both `--ssh` and `--cert/--cert-file`, or mixing `--cert` with SSH-only flags, fails closed!
+    let missing_mode = laptop.run(&["mesh", "pair"]).await;
+    assert!(!missing_mode.status.success());
+
+    let mixed_flags = laptop
+        .run(&["mesh", "pair", "--cert", "{}", "--can-enroll-ephemeral"])
+        .await;
+    assert!(!mixed_flags.status.success());
+    assert!(
+        String::from_utf8_lossy(&mixed_flags.stderr)
+            .contains("can only be used with 1-command `--ssh <host>` mutual pairing")
+    );
+
+    // 9. Pairing against a remote node that already owns its own Root CA MUST fail closed BEFORE
+    //    calling local `mesh.invite` (leaving laptop's peer_count unchanged at 1)!
+    let rogue_ca_node = IsolatedNode::spawn(tmp.path(), "other-root-ca").await;
+    let _ = rogue_ca_node
+        .run_json(&["mesh", "init", "--label", "other-root-ca", "--json"])
+        .await;
+    let mock_ssh_rogue = tmp.path().join("mock-ssh-rogue.sh");
+    let rogue_script = format!(
+        "#!/bin/sh\nexec '{}' --home '{}' --sock '{}' attach --stdio\n",
+        epsilon_bin(),
+        rogue_ca_node.home.display(),
+        rogue_ca_node.sock.display(),
+    );
+    fs::write(&mock_ssh_rogue, rogue_script).expect("write mock-ssh-rogue");
+    fs::set_permissions(&mock_ssh_rogue, fs::Permissions::from_mode(0o755))
+        .expect("chmod mock-ssh-rogue");
+
+    let rogue_pair = laptop
+        .run_with_env(
+            &[("EPSILON_SSH_BIN", mock_ssh_rogue.to_str().unwrap())],
+            &["mesh", "pair", "--ssh", "other-ca-host", "--json"],
+        )
+        .await;
+    assert!(
+        !rogue_pair.status.success(),
+        "pairing against remote Root CA must fail closed"
+    );
+    assert!(
+        String::from_utf8_lossy(&rogue_pair.stderr)
+            .contains("remote node already owns a Personal Mesh Root CA"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&rogue_pair.stderr)
+    );
+    let laptop_list_after_rogue = laptop.run_json(&["mesh", "list", "--json"]).await;
+    assert_eq!(
+        laptop_list_after_rogue["peer_count"],
+        json!(1),
+        "failed pre-check must not leave an orphan peer entry on local daemon"
+    );
+
+    rogue_ca_node.stop().await;
+    drop(laptop_rpc);
+    drop(dev_rpc);
+    dev.stop().await;
+    laptop.stop().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn daemon_upgrade_preserves_iroh_relay_mode_and_rejects_invalid_flag() {
+    use epsilon_daemon::RpcClient;
+    use serde_json::json;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let node = IsolatedNode::spawn(tmp.path(), "upgrade-relay").await;
+
+    // 1. Invalid `--iroh-relay` fails closed at preflight without touching the running daemon!
+    let bad_upgrade = node
+        .run(&[
+            "daemon",
+            "upgrade",
+            "--binary",
+            epsilon_bin(),
+            "--iroh-relay",
+            "ftp://invalid.example",
+        ])
+        .await;
+    assert!(!bad_upgrade.status.success());
+
+    // 2. Run `epsilon daemon upgrade` with NO `EPSILON_IROH_RELAY` env var and NO `--iroh-relay` flag:
+    //    must preserve the running daemon's `iroh_relay_mode == "local"` (`[D8]`)!
+    let mut upgrade_cmd = TokioCommand::new(epsilon_bin());
+    strip_hermetic_env(&mut upgrade_cmd);
+    upgrade_cmd.env_remove("EPSILON_IROH_RELAY");
+    upgrade_cmd
+        .arg("--home")
+        .arg(&node.home)
+        .arg("--sock")
+        .arg(&node.sock)
+        .args([
+            "daemon",
+            "upgrade",
+            "--binary",
+            epsilon_bin(),
+            "--drain-timeout",
+            "5s",
+            "--json",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let upgrade_out = tokio::time::timeout(CMD_TIMEOUT, upgrade_cmd.output())
+        .await
+        .expect("upgrade timeout")
+        .expect("run upgrade");
+    assert!(
+        upgrade_out.status.success(),
+        "upgrade failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&upgrade_out.stdout),
+        String::from_utf8_lossy(&upgrade_out.stderr),
+    );
+    let summary: Value = serde_json::from_slice(&upgrade_out.stdout).expect("upgrade json");
+    assert_eq!(
+        summary["iroh_relay_mode"],
+        json!("local"),
+        "upgrade must preserve running daemon's iroh_relay_mode when neither CLI nor env overrides it"
+    );
+
+    let rpc = RpcClient::connect_unix(&node.sock)
+        .await
+        .expect("connect upgraded daemon");
+    let info = rpc
+        .call("daemon.info", json!({}))
+        .await
+        .expect("daemon.info");
+    assert_eq!(info["iroh_relay_mode"], json!("local"));
+    drop(rpc);
+
+    // Stop upgraded replacement daemon cleanly.
+    let stop_out = node.run(&["daemon", "stop"]).await;
+    assert!(stop_out.status.success());
+    node.stop().await;
 }

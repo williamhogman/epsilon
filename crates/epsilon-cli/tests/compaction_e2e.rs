@@ -181,7 +181,8 @@ async fn spawn_daemon(home: &Path, sock: &Path, mock_base_url: &str) -> tokio::p
     for var in HERMETIC_STRIP_ENV_VARS {
         cmd.env_remove(var);
     }
-    cmd.env("GEMINI_API_KEY", "test-hermetic-key")
+    cmd.env("EPSILON_IROH_RELAY", "local")
+        .env("GEMINI_API_KEY", "test-hermetic-key")
         .env("GEMINI_API_BASE_URL", mock_base_url)
         .args([
             "--home",
@@ -213,6 +214,7 @@ fn run_cli(home: &Path, sock: &Path, extra_env: &[(&str, &str)], args: &[&str]) 
     for var in HERMETIC_STRIP_ENV_VARS {
         cmd.env_remove(var);
     }
+    cmd.env("EPSILON_IROH_RELAY", "local");
     for (k, v) in extra_env {
         cmd.env(k, v);
     }

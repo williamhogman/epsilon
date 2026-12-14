@@ -47,6 +47,7 @@ fn strip_hermetic_env(cmd: &mut StdCommand) {
 fn epsilon_std_cmd() -> StdCommand {
     let mut cmd = StdCommand::new(epsilon_bin());
     strip_hermetic_env(&mut cmd);
+    cmd.env("EPSILON_IROH_RELAY", "local");
     cmd
 }
 

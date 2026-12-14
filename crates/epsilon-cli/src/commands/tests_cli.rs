@@ -186,6 +186,7 @@ fn daemon_upgrade_detached_flags_worker_roundtrip_and_self_guard() {
         "30s",
         false,
         None,
+        None,
         Some("sess-abc"),
         Some("- check ~/.epsilon/logs/upgrade.log"),
         Path::new("/tmp/upgrade.log"),
@@ -232,6 +233,7 @@ fn daemon_upgrade_detached_flags_worker_roundtrip_and_self_guard() {
         "15s",
         true,
         Some("gpt-5.4"),
+        Some("https://relay.example.com/"),
         None,
         None,
         Path::new("/tmp/isolated-home/logs/upgrade.log"),
@@ -252,6 +254,7 @@ fn daemon_upgrade_detached_flags_worker_roundtrip_and_self_guard() {
             Some(DaemonAction::UpgradeWorker(w)) => {
                 assert!(w.force);
                 assert_eq!(w.model.as_deref(), Some("gpt-5.4"));
+                assert_eq!(w.iroh_relay.as_deref(), Some("https://relay.example.com/"));
                 assert!(w.revive_session.is_none());
             }
             other => panic!("expected DaemonAction::UpgradeWorker, got {other:?}"),
@@ -1057,4 +1060,141 @@ fn cli_parses_cp_and_git_sync_and_ssh_key_subcommands() {
             command: GitSyncCommands::Pull { .. }
         }))
     ));
+}
+
+#[test]
+fn clap_parses_iroh_relay_and_mesh_pair_ssh_and_cert_modes_without_conflict() {
+    // 1. `epsilon daemon --iroh-relay ...` and `epsilon daemon upgrade --iroh-relay ...`.
+    let daemon_local = parse_cli_from(["epsilon", "daemon", "--iroh-relay", "local"])
+        .expect("parse daemon --iroh-relay local");
+    match daemon_local.command {
+        Some(Commands::Daemon(args)) => {
+            assert_eq!(args.iroh_relay.as_deref(), Some("local"));
+            assert!(args.action.is_none());
+        }
+        other => panic!("expected Daemon, got {other:?}"),
+    }
+
+    let upgrade_custom = parse_cli_from([
+        "epsilon",
+        "daemon",
+        "upgrade",
+        "--iroh-relay",
+        "https://relay.example.com",
+    ])
+    .expect("parse daemon upgrade --iroh-relay");
+    match upgrade_custom.command {
+        Some(Commands::Daemon(DaemonArgs {
+            action: Some(DaemonAction::Upgrade(u)),
+            ..
+        })) => {
+            assert_eq!(u.iroh_relay.as_deref(), Some("https://relay.example.com"));
+        }
+        other => panic!("expected Daemon Upgrade, got {other:?}"),
+    }
+
+    // 2. 1-command SSH-bootstrapped mutual pairing (`--ssh` global flag after `mesh pair`).
+    let pair_ssh = parse_cli_from([
+        "epsilon",
+        "mesh",
+        "pair",
+        "--ssh",
+        "my-server",
+        "--label",
+        "dev-server",
+        "--can-enroll-ephemeral",
+        "--ssh-port",
+        "2222",
+        "--ssh-user",
+        "ops",
+        "--json",
+    ])
+    .expect("parse mesh pair --ssh");
+    assert_eq!(pair_ssh.ssh.as_deref(), Some("my-server"));
+    match pair_ssh.command {
+        Some(Commands::Mesh(crate::mesh::MeshArgs {
+            command: crate::mesh::MeshCommands::Pair(p),
+        })) => {
+            assert!(p.cert.is_none());
+            assert!(p.cert_file.is_none());
+            assert_eq!(p.label.as_deref(), Some("dev-server"));
+            assert!(p.can_enroll_ephemeral);
+            assert_eq!(p.ssh_port, Some(2222));
+            assert_eq!(p.ssh_user.as_deref(), Some("ops"));
+            assert!(!p.no_verify);
+            assert!(p.json);
+        }
+        other => panic!("expected Mesh Pair, got {other:?}"),
+    }
+
+    // 3. `--alias`, `--tier`, `--project`, `--ttl`, `--no-verify`.
+    let pair_alias = parse_cli_from([
+        "epsilon",
+        "mesh",
+        "pair",
+        "--ssh",
+        "vm.internal",
+        "--alias",
+        "ephem-1",
+        "--tier",
+        "ephemeral-vm",
+        "--project",
+        "epsilon",
+        "--ttl",
+        "12h",
+        "--no-verify",
+    ])
+    .expect("parse mesh pair --ssh ephemeral");
+    assert_eq!(pair_alias.ssh.as_deref(), Some("vm.internal"));
+    match pair_alias.command {
+        Some(Commands::Mesh(crate::mesh::MeshArgs {
+            command: crate::mesh::MeshCommands::Pair(p),
+        })) => {
+            assert_eq!(p.label.as_deref(), Some("ephem-1"));
+            assert!(matches!(
+                p.tier,
+                Some(crate::mesh::MeshTrustTierArg::EphemeralVm)
+            ));
+            assert_eq!(p.projects, vec!["epsilon".to_owned()]);
+            assert_eq!(p.ttl.as_deref(), Some("12h"));
+            assert!(p.no_verify);
+        }
+        other => panic!("expected Mesh Pair, got {other:?}"),
+    }
+
+    // 4. Existing single-sided certificate pairing over global `--ssh` still parses cleanly!
+    let pair_cert_remote = parse_cli_from([
+        "epsilon",
+        "--ssh",
+        "my-server",
+        "mesh",
+        "pair",
+        "--cert-file",
+        "foo.json",
+    ])
+    .expect("parse --ssh my-server mesh pair --cert-file foo.json");
+    assert_eq!(pair_cert_remote.ssh.as_deref(), Some("my-server"));
+    match pair_cert_remote.command {
+        Some(Commands::Mesh(crate::mesh::MeshArgs {
+            command: crate::mesh::MeshCommands::Pair(p),
+        })) => {
+            assert_eq!(p.cert_file.as_deref(), Some("foo.json"));
+            assert!(p.cert.is_none());
+        }
+        other => panic!("expected Mesh Pair, got {other:?}"),
+    }
+
+    // 5. Mutually exclusive `--cert` and `--cert-file` still fail closed.
+    assert!(
+        parse_cli_from([
+            "epsilon",
+            "mesh",
+            "pair",
+            "--cert",
+            "{}",
+            "--cert-file",
+            "foo.json",
+        ])
+        .is_err()
+    );
 }

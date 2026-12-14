@@ -92,8 +92,57 @@ pub enum RelayConfig {
     DisabledLocalOnly,
 }
 
+impl RelayConfig {
+    /// Parse a CLI or `$EPSILON_IROH_RELAY` relay mode (`"public"`, `"local"`, or an explicit
+    /// `http(s)://` relay URL) fail-closed (`[D39]`, `[D8]`, `PR-08`).
+    pub fn from_cli_str(raw: &str) -> CoreResult<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::InvalidEntry(
+                "invalid --iroh-relay value '': expected 'public', 'local', or an http(s):// URL"
+                    .to_owned(),
+            ));
+        }
+        if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err(CoreError::InvalidEntry(format!(
+                "invalid --iroh-relay value '{raw}': must not contain whitespace or control characters"
+            )));
+        }
+        match trimmed {
+            "public" => Ok(Self::PublicDefault),
+            "local" => Ok(Self::DisabledLocalOnly),
+            other => {
+                validate_http_relay_url(other).map_err(|_| {
+                    CoreError::InvalidEntry(format!(
+                        "invalid --iroh-relay value '{other}': expected 'public', 'local', or a valid http(s):// URL with host"
+                    ))
+                })?;
+                let parsed = Url::parse(other).map_err(|err| {
+                    CoreError::InvalidEntry(format!("invalid --iroh-relay URL '{other}': {err}"))
+                })?;
+                Ok(Self::Custom(parsed))
+            }
+        }
+    }
+
+    /// Format this relay configuration back into its canonical CLI/RPC mode string
+    /// (`"public"`, `"local"`, or the custom HTTP(S) relay URL).
+    pub fn mode_str(&self) -> String {
+        match self {
+            Self::PublicDefault => "public".to_owned(),
+            Self::DisabledLocalOnly => "local".to_owned(),
+            Self::Custom(url) => url.to_string(),
+        }
+    }
+}
+
 /// Validate that `raw` is a well-formed `http://` or `https://` relay URL with an explicit host.
 pub fn validate_http_relay_url(raw: &str) -> CoreResult<()> {
+    if raw.is_empty() || raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(CoreError::InvalidEntry(format!(
+            "invalid relay_url '{raw}': must be non-empty without whitespace or control characters"
+        )));
+    }
     let url = Url::parse(raw)
         .map_err(|err| CoreError::InvalidEntry(format!("invalid relay_url '{raw}': {err}")))?;
     if !matches!(url.scheme(), "https" | "http") || url.host().is_none() {
@@ -642,6 +691,7 @@ impl ProtocolHandler for BusProtocolHandler {
 pub struct IrohBusTransport {
     local_peer_id: PeerId,
     relay_disabled_local_only: bool,
+    configured_custom_relay: Option<String>,
     router: Router,
     authorizer: Arc<StdRwLock<MultiScopeAuthorizer>>,
     local_certs: Arc<StdRwLock<LocalCertStore>>,
@@ -686,6 +736,10 @@ impl IrohBusTransport {
         }
 
         let relay_disabled_local_only = matches!(config.relay, RelayConfig::DisabledLocalOnly);
+        let configured_custom_relay = match &config.relay {
+            RelayConfig::Custom(url) => Some(url.to_string()),
+            RelayConfig::PublicDefault | RelayConfig::DisabledLocalOnly => None,
+        };
         if !relay_disabled_local_only && !effective_authorizer.has_any_authorizer() {
             return Err(CoreError::InvalidState(
                 "MultiScopeAuthorizer (MeshNodeAuthorizer or JoinCertAuthorizer) is required when relay networking is enabled (ADR 0016/0019)"
@@ -790,6 +844,7 @@ impl IrohBusTransport {
         Ok(Self {
             local_peer_id,
             relay_disabled_local_only,
+            configured_custom_relay,
             router,
             authorizer,
             local_certs,
@@ -824,6 +879,35 @@ impl IrohBusTransport {
     /// Return the locally bound UDP socket addresses of the underlying `iroh` endpoint.
     pub fn bound_sockets(&self) -> Vec<SocketAddr> {
         self.router.endpoint().bound_sockets()
+    }
+
+    /// Return the active home relay URL advertised by this endpoint, if relays are enabled.
+    ///
+    /// Falls back to the configured `RelayConfig::Custom(url)` if the live endpoint has not yet
+    /// reported a relay URL, and always returns `None` for `RelayConfig::DisabledLocalOnly`.
+    pub fn local_relay_url(&self) -> Option<String> {
+        if self.relay_disabled_local_only {
+            return None;
+        }
+        self.local_endpoint_addr()
+            .relay_urls()
+            .next()
+            .map(ToString::to_string)
+            .or_else(|| self.configured_custom_relay.clone())
+    }
+
+    /// Wait up to `timeout` for the `iroh` endpoint to complete home relay & address discovery
+    /// (`Endpoint::online()`).
+    ///
+    /// Returns `true` immediately with zero network I/O when `RelayConfig::DisabledLocalOnly`
+    /// is active (`[D8]`), or `true` if `online()` completes within `timeout` (`false` on timeout).
+    pub async fn wait_online(&self, timeout: Duration) -> bool {
+        if self.relay_disabled_local_only {
+            return true;
+        }
+        tokio::time::timeout(timeout, self.router.endpoint().online())
+            .await
+            .is_ok()
     }
 
     /// Register or update a peer's [`EndpointAddr`] for direct/relay dialing.
@@ -1741,4 +1825,53 @@ async fn read_bounded_exact(recv: &mut RecvStream, len: usize) -> CoreResult<Vec
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relay_config_from_cli_str_parses_public_local_custom_and_rejects_invalid() {
+        assert_eq!(
+            RelayConfig::from_cli_str("public").unwrap(),
+            RelayConfig::PublicDefault
+        );
+        assert_eq!(RelayConfig::PublicDefault.mode_str(), "public");
+
+        assert_eq!(
+            RelayConfig::from_cli_str("local").unwrap(),
+            RelayConfig::DisabledLocalOnly
+        );
+        assert_eq!(RelayConfig::DisabledLocalOnly.mode_str(), "local");
+
+        let custom = RelayConfig::from_cli_str("https://relay.example.com:8443/").unwrap();
+        assert_eq!(
+            custom,
+            RelayConfig::Custom(Url::parse("https://relay.example.com:8443/").unwrap())
+        );
+        assert_eq!(custom.mode_str(), "https://relay.example.com:8443/");
+
+        let custom_http = RelayConfig::from_cli_str("http://127.0.0.1:3340").unwrap();
+        assert_eq!(custom_http.mode_str(), "http://127.0.0.1:3340/");
+
+        for bad in [
+            "",
+            "   ",
+            "PUBLIC",
+            "LOCAL",
+            "disabled",
+            "ftp://relay.example.com",
+            "ws://relay.example.com",
+            "https://",
+            "https://relay.example.com/with space",
+            "https://relay.example.com/\nnewline",
+            "garbage",
+        ] {
+            assert!(
+                RelayConfig::from_cli_str(bad).is_err(),
+                "expected '{bad}' to be rejected fail-closed"
+            );
+        }
+    }
 }

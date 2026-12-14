@@ -40,6 +40,7 @@ fn strip_hermetic_env(cmd: &mut TokioCommand) {
             cmd.env_remove(&key);
         }
     }
+    cmd.env("EPSILON_IROH_RELAY", "local");
 }
 
 /// Drop guard ensuring spawned background subprocesses are never leaked on panic.

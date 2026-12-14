@@ -117,6 +117,7 @@ async fn run_epsilon(home: &Path, sock: &Path, args: &[&str]) -> Output {
     for var in HERMETIC_STRIP_ENV_VARS {
         cmd.env_remove(var);
     }
+    cmd.env("EPSILON_IROH_RELAY", "local");
     cmd.arg("--home")
         .arg(home)
         .arg("--sock")
@@ -158,6 +159,7 @@ async fn wave2_cli_project_swarm_tree_recursive_kill_and_user_agent_e2e() {
     for var in HERMETIC_STRIP_ENV_VARS {
         daemon_cmd.env_remove(var);
     }
+    daemon_cmd.env("EPSILON_IROH_RELAY", "local");
     daemon_cmd
         .env("GEMINI_API_KEY", "test-fake-key-no-live-calls")
         .env("GEMINI_API_BASE_URL", &mock_url)

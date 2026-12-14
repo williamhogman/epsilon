@@ -56,6 +56,12 @@ pub enum SshError {
     #[error("invalid SSH identity key '{}': {reason}", path.display())]
     InvalidKey { path: PathBuf, reason: String },
 
+    #[error("invalid SSH port '{port}': {reason}")]
+    InvalidPort { port: u16, reason: String },
+
+    #[error("invalid SSH user '{user}': {reason}")]
+    InvalidUser { user: String, reason: String },
+
     #[error("failed to spawn SSH binary '{binary}': {source}")]
     Spawn {
         binary: String,
@@ -230,11 +236,65 @@ pub fn validate_ssh_key_path(path: &Path) -> SshResult<()> {
     Ok(())
 }
 
+/// Strictly validate an explicit SSH TCP port fail-closed (`PR-08`).
+pub fn validate_ssh_port(port: u16) -> SshResult<()> {
+    if port == 0 {
+        return Err(SshError::InvalidPort {
+            port,
+            reason: "port must be in 1..=65535".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// Strictly validate an explicit SSH username (`-l <user>`) fail-closed (`PR-08`).
+///
+/// Rejects empty strings, leading `'-'` (option injection), `@`, whitespace, control/NUL chars,
+/// excessive length, and shell metacharacters.
+pub fn validate_ssh_user(user: &str) -> SshResult<()> {
+    if user.is_empty() {
+        return Err(SshError::InvalidUser {
+            user: user.to_owned(),
+            reason: "username must not be empty".to_owned(),
+        });
+    }
+    if user.len() > 128 {
+        return Err(SshError::InvalidUser {
+            user: user.to_owned(),
+            reason: "username exceeds 128 bytes".to_owned(),
+        });
+    }
+    if user.starts_with('-') {
+        return Err(SshError::InvalidUser {
+            user: user.to_owned(),
+            reason: "username must not start with '-' (option injection rejected)".to_owned(),
+        });
+    }
+    for ch in user.chars() {
+        if ch == '\0' || ch.is_control() || ch.is_whitespace() {
+            return Err(SshError::InvalidUser {
+                user: user.to_owned(),
+                reason: "username must not contain whitespace or control characters".to_owned(),
+            });
+        }
+        let allowed = ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_');
+        if !allowed {
+            return Err(SshError::InvalidUser {
+                user: user.to_owned(),
+                reason: format!("username contains disallowed character '{ch}'"),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Fail-closed SSH driver invocation options (ADR 0018, `PR-08`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SshConnectOptions {
     pub identity_key: Option<PathBuf>,
     pub batch_mode: bool,
+    pub port: Option<u16>,
+    pub user: Option<String>,
 }
 
 fn is_real_ssh_binary(binary: &str) -> bool {
@@ -244,14 +304,27 @@ fn is_real_ssh_binary(binary: &str) -> bool {
         .is_some_and(|name| name == "ssh" || name == "ssh.exe")
 }
 
-/// Validate host & optional identity key and build fail-closed `ssh` argv (`PR-08`, ADR 0018).
+/// Validate host & optional identity key/port/user and build fail-closed `ssh` argv (`PR-08`, ADR 0018).
 pub fn build_ssh_args(host: &str, opts: &SshConnectOptions) -> SshResult<Vec<OsString>> {
     validate_ssh_host(host)?;
     if let Some(ref key) = opts.identity_key {
         validate_ssh_key_path(key)?;
     }
+    if let Some(port) = opts.port {
+        validate_ssh_port(port)?;
+    }
+    if let Some(ref user) = opts.user {
+        validate_ssh_user(user)?;
+        if host.contains('@') {
+            return Err(SshError::InvalidUser {
+                user: user.clone(),
+                reason: "cannot specify both 'user@host' in --ssh and explicit --ssh-user"
+                    .to_owned(),
+            });
+        }
+    }
 
-    let mut args: Vec<OsString> = Vec::with_capacity(12);
+    let mut args: Vec<OsString> = Vec::with_capacity(16);
     args.push(OsString::from("-T"));
     if opts.batch_mode || opts.identity_key.is_some() {
         args.push(OsString::from("-o"));
@@ -262,6 +335,14 @@ pub fn build_ssh_args(host: &str, opts: &SshConnectOptions) -> SshResult<Vec<OsS
         args.push(OsString::from("IdentitiesOnly=yes"));
         args.push(OsString::from("-i"));
         args.push(key.as_os_str().to_os_string());
+    }
+    if let Some(port) = opts.port {
+        args.push(OsString::from("-p"));
+        args.push(OsString::from(port.to_string()));
+    }
+    if let Some(ref user) = opts.user {
+        args.push(OsString::from("-l"));
+        args.push(OsString::from(user));
     }
     args.push(OsString::from("--"));
     args.push(OsString::from(host));
@@ -372,6 +453,17 @@ pub async fn connect_ssh_client_with_key(
     host: &str,
     explicit_key: Option<&Path>,
 ) -> SshResult<ConnectedClient> {
+    connect_ssh_client_with_options(host, explicit_key, None, None).await
+}
+
+/// Spawn fail-closed `ssh` with optional explicit identity key, TCP port (`-p`), and remote user
+/// (`-l`), emitting all options strictly before `-- <host>` (ADR 0005, ADR 0018, ADR 0019, PR-08).
+pub async fn connect_ssh_client_with_options(
+    host: &str,
+    explicit_key: Option<&Path>,
+    port: Option<u16>,
+    user: Option<&str>,
+) -> SshResult<ConnectedClient> {
     let binary = ssh_binary();
     let identity_key = resolve_ssh_key(explicit_key);
     let batch_mode = identity_key.is_some() || is_real_ssh_binary(&binary);
@@ -380,6 +472,8 @@ pub async fn connect_ssh_client_with_key(
         &SshConnectOptions {
             identity_key,
             batch_mode,
+            port,
+            user: user.map(str::to_owned),
         },
     )?;
 
@@ -1181,6 +1275,8 @@ mod tests {
             &SshConnectOptions {
                 identity_key: None,
                 batch_mode: true,
+                port: None,
+                user: None,
             },
         )
         .expect("real ssh args");
@@ -1204,6 +1300,8 @@ mod tests {
             &SshConnectOptions {
                 identity_key: Some(key_path.clone()),
                 batch_mode: false,
+                port: None,
+                user: None,
             },
         )
         .expect("keyed ssh args");
@@ -1224,6 +1322,97 @@ mod tests {
                 OsString::from("--stdio"),
                 OsString::from("--autostart"),
             ]
+        );
+
+        let args_port_user = build_ssh_args(
+            "dev.example.com",
+            &SshConnectOptions {
+                identity_key: Some(key_path.clone()),
+                batch_mode: true,
+                port: Some(2222),
+                user: Some("ops_user-1".to_owned()),
+            },
+        )
+        .expect("port and user ssh args");
+        assert_eq!(
+            args_port_user,
+            vec![
+                OsString::from("-T"),
+                OsString::from("-o"),
+                OsString::from("BatchMode=yes"),
+                OsString::from("-o"),
+                OsString::from("IdentitiesOnly=yes"),
+                OsString::from("-i"),
+                key_path.as_os_str().to_os_string(),
+                OsString::from("-p"),
+                OsString::from("2222"),
+                OsString::from("-l"),
+                OsString::from("ops_user-1"),
+                OsString::from("--"),
+                OsString::from("dev.example.com"),
+                OsString::from("epsilon"),
+                OsString::from("attach"),
+                OsString::from("--stdio"),
+                OsString::from("--autostart"),
+            ]
+        );
+    }
+
+    #[test]
+    fn validate_ssh_port_and_user_reject_zero_injection_and_ambiguous_user_at_host() {
+        assert!(validate_ssh_port(22).is_ok());
+        assert!(validate_ssh_port(2222).is_ok());
+        assert!(validate_ssh_port(0).is_err());
+
+        for valid in ["ops", "ubuntu", "deploy_01", "svc.user-2"] {
+            assert!(
+                validate_ssh_user(valid).is_ok(),
+                "expected ssh user '{valid}' to be valid"
+            );
+        }
+
+        for invalid in [
+            "",
+            "-oProxyCommand=id",
+            "-root",
+            "user@host",
+            "bad user",
+            "bad\tuser",
+            "bad\nuser",
+            "bad\0user",
+            "user;id",
+            "user$(id)",
+            "user`id`",
+            "user/path",
+        ] {
+            assert!(
+                validate_ssh_user(invalid).is_err(),
+                "expected ssh user '{invalid}' to be rejected fail-closed"
+            );
+        }
+
+        // Reject port=0 via build_ssh_args.
+        assert!(
+            build_ssh_args(
+                "dev.example.com",
+                &SshConnectOptions {
+                    port: Some(0),
+                    ..SshConnectOptions::default()
+                }
+            )
+            .is_err()
+        );
+
+        // Reject combining `user@host` with explicit `--ssh-user`.
+        assert!(
+            build_ssh_args(
+                "ubuntu@dev.example.com",
+                &SshConnectOptions {
+                    user: Some("ops".to_owned()),
+                    ..SshConnectOptions::default()
+                }
+            )
+            .is_err()
         );
     }
 }

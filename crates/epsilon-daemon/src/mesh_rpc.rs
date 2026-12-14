@@ -15,10 +15,11 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{Ordering, compiler_fence};
+use std::time::Duration;
 
 use epsilon_bus::{
     CHACHA20_POLY1305_KEY_LEN, ChaCha20Poly1305Cipher, Ed25519KeyPair, Ed25519Verifier,
-    IrohBusConfig, IrohBusTransport, KeySource, SwarmKey, validate_http_relay_url,
+    IrohBusConfig, IrohBusTransport, KeySource, RelayConfig, SwarmKey, validate_http_relay_url,
 };
 use epsilon_core::{
     CoreError, CoreResult, EnvelopeCipher, MeshNodeAuthorizer, MultiScopeAuthorizer, PeerStore,
@@ -51,6 +52,10 @@ const MAX_DIRECT_ADDRS: usize = 32;
 /// Encrypted CA recovery bundle schema version.
 const CA_RECOVERY_VERSION: u32 = 1;
 
+/// Bounded wait for `iroh` home relay and direct IP discovery before returning concrete
+/// endpoint metadata from mesh RPCs (0ms no-op when `RelayConfig::DisabledLocalOnly`, `[D8]`).
+const IROH_ONLINE_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+
 // -----------------------------------------------------------------------------
 // Typed fail-closed RPC parameter structs (`#[serde(deny_unknown_fields)]`)
 // -----------------------------------------------------------------------------
@@ -65,9 +70,12 @@ struct MeshInitParams {
     capabilities: Option<NodeCapabilities>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct MeshStatusParams {}
+struct MeshStatusParams {
+    #[serde(default)]
+    ensure_listener: bool,
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -187,7 +195,14 @@ impl DaemonState {
                 .ensure_live_iroh_transport(Some(authz), Some(cert))
                 .await?;
             register_active_peers_on_transport(&transport, &peer_store);
-        } else if self.config().enable_iroh_listener {
+        } else if self.config().enable_iroh_listener
+            && matches!(
+                self.config().iroh_relay_config,
+                RelayConfig::DisabledLocalOnly
+            )
+        {
+            // Never open an unauthenticated public/custom relay listener before `mesh.init` or
+            // `mesh.join` configures a fail-closed `MultiScopeAuthorizer` (`PR-08`, ADR 0016/0019).
             let _ = self.ensure_live_iroh_transport(None, None).await?;
         }
 
@@ -270,7 +285,9 @@ impl DaemonState {
             .ensure_live_iroh_transport(Some(authz), Some(self_cert.clone()))
             .await
             .map_err(map_core_err)?;
+        let _ = transport.wait_online(IROH_ONLINE_WAIT_TIMEOUT).await;
         let bound_addrs = format_bound_addrs(&transport);
+        let relay_url = transport.local_relay_url();
 
         let node_cert_json = serde_json::to_value(&self_cert).map_err(map_serde_err)?;
         let caps_json = params
@@ -285,12 +302,14 @@ impl DaemonState {
             "node_cert": node_cert_json,
             "capabilities": caps_json,
             "iroh_listening": true,
+            "iroh_relay_mode": self.config().iroh_relay_config.mode_str(),
+            "relay_url": relay_url,
             "bound_addrs": bound_addrs,
         }))
     }
 
     pub(crate) async fn rpc_mesh_status(&self, params: Value) -> Result<Value, RpcError> {
-        let _: MeshStatusParams = parse_optional_params(params)?;
+        let params: MeshStatusParams = parse_optional_params(params)?;
         let _mesh_guard = self.mesh_lock().lock().await;
 
         let bus_key = self.load_or_generate_bus_identity_key().await?;
@@ -325,10 +344,54 @@ impl DaemonState {
         })?
         .map_err(map_core_err)?;
 
-        let transport_opt = self.iroh_transport_slot().lock().await.clone();
-        let (iroh_listening, bound_addrs) = match transport_opt {
-            Some(ref transport) => (true, format_bound_addrs(transport)),
-            None => (false, Vec::new()),
+        let mut transport_opt = self.iroh_transport_slot().lock().await.clone();
+        if transport_opt.is_none() && params.ensure_listener {
+            if let Some(ref cert) = node_cert {
+                let ca_pub = cert
+                    .root_ca_public_key_hex()
+                    .ok_or_else(|| {
+                        map_core_err(CoreError::InvalidState(
+                            "persisted mesh node.cert.json has malformed delegation chain"
+                                .to_owned(),
+                        ))
+                    })?
+                    .to_owned();
+                let mut authz = MeshNodeAuthorizer::new(ca_pub);
+                peer_store.sync_revocations_to(&mut authz);
+                let transport = self
+                    .ensure_live_iroh_transport(Some(authz), Some(cert.clone()))
+                    .await
+                    .map_err(map_core_err)?;
+                register_active_peers_on_transport(&transport, &peer_store);
+                transport_opt = Some(transport);
+            } else if matches!(
+                self.config().iroh_relay_config,
+                RelayConfig::DisabledLocalOnly
+            ) {
+                let transport = self
+                    .ensure_live_iroh_transport(None, None)
+                    .await
+                    .map_err(map_core_err)?;
+                transport_opt = Some(transport);
+            }
+        }
+        if let Some(ref transport) = transport_opt {
+            let needs_relay_discovery = transport.local_relay_url().is_none()
+                && !matches!(
+                    self.config().iroh_relay_config,
+                    RelayConfig::DisabledLocalOnly
+                );
+            if params.ensure_listener || needs_relay_discovery {
+                let _ = transport.wait_online(IROH_ONLINE_WAIT_TIMEOUT).await;
+            }
+        }
+        let (iroh_listening, bound_addrs, relay_url) = match transport_opt {
+            Some(ref transport) => (
+                true,
+                format_bound_addrs(transport),
+                transport.local_relay_url(),
+            ),
+            None => (false, Vec::new(), None),
         };
 
         let initialized = node_cert.is_some();
@@ -349,6 +412,8 @@ impl DaemonState {
             "mesh_ca_public_key_hex": mesh_ca_public_key_hex,
             "node_cert": node_cert_json,
             "iroh_listening": iroh_listening,
+            "iroh_relay_mode": self.config().iroh_relay_config.mode_str(),
+            "relay_url": relay_url,
             "bound_addrs": bound_addrs,
             "peer_count": peer_count,
             "revoked_count": revoked_count,
@@ -515,7 +580,12 @@ impl DaemonState {
             .ensure_live_iroh_transport(Some(authz), Some(local_cert.clone()))
             .await
             .map_err(map_core_err)?;
+        let _ = transport.wait_online(IROH_ONLINE_WAIT_TIMEOUT).await;
         let inviter_direct_addrs = format_bound_addrs(&transport);
+        let inviter_relay_url = params
+            .relay_url
+            .clone()
+            .or_else(|| transport.local_relay_url());
 
         let token = MeshInviteToken {
             version: MESH_INVITE_TOKEN_VERSION,
@@ -523,7 +593,7 @@ impl DaemonState {
             inviter_peer_id: local_peer_id.clone(),
             inviter_label: local_cert.claims.label.clone(),
             inviter_direct_addrs,
-            inviter_relay_url: params.relay_url.clone(),
+            inviter_relay_url,
             inviter_cert: local_cert,
             issued_cert: issued_cert.clone(),
             expires_at_ms: issued_cert.claims.expires_at_ms,
@@ -713,7 +783,9 @@ impl DaemonState {
             .await
             .map_err(map_core_err)?;
         register_active_peers_on_transport(&transport, &peer_store);
+        let _ = transport.wait_online(IROH_ONLINE_WAIT_TIMEOUT).await;
         let bound_addrs = format_bound_addrs(&transport);
+        let relay_url = transport.local_relay_url();
 
         let node_cert_json = serde_json::to_value(&token.issued_cert).map_err(map_serde_err)?;
         Ok(json!({
@@ -722,6 +794,8 @@ impl DaemonState {
             "node_cert": node_cert_json,
             "inviter_peer_id": token.inviter_peer_id,
             "iroh_listening": true,
+            "iroh_relay_mode": self.config().iroh_relay_config.mode_str(),
+            "relay_url": relay_url,
             "bound_addrs": bound_addrs,
         }))
     }
@@ -1176,13 +1250,19 @@ impl DaemonState {
 // Private File I/O & Validation Helpers (`0600`, Symlink-Guarded, Bounded)
 // -----------------------------------------------------------------------------
 
+fn collect_concrete_direct_addrs(addrs: impl IntoIterator<Item = SocketAddr>) -> Vec<String> {
+    let mut unique = std::collections::BTreeSet::new();
+    for sock in addrs {
+        if !sock.ip().is_unspecified() {
+            unique.insert(sock.to_string());
+        }
+    }
+    unique.into_iter().take(MAX_DIRECT_ADDRS).collect()
+}
+
 fn format_bound_addrs(transport: &IrohBusTransport) -> Vec<String> {
-    transport
-        .bound_sockets()
-        .into_iter()
-        .filter(|sock| !sock.ip().is_unspecified())
-        .map(|sock| sock.to_string())
-        .collect()
+    let endpoint_addr = transport.local_endpoint_addr();
+    collect_concrete_direct_addrs(endpoint_addr.ip_addrs().copied())
 }
 
 fn register_active_peers_on_transport(transport: &IrohBusTransport, store: &PeerStore) {
@@ -1549,4 +1629,42 @@ fn zeroize_string(s: &mut String) {
     // SAFETY: zeroing every byte produces valid all-NUL UTF-8 before clearing.
     unsafe { zeroize_bytes(s.as_bytes_mut()) };
     s.clear();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn collect_concrete_direct_addrs_filters_unspecified_dedups_sorts_and_caps() {
+        let mut inputs = vec![
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 4000),
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 4001),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20)), 5000),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5001),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20)), 5000),
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 5002),
+        ];
+        let basic = collect_concrete_direct_addrs(inputs.clone());
+        assert_eq!(
+            basic,
+            vec![
+                "127.0.0.1:5001".to_owned(),
+                "192.168.1.20:5000".to_owned(),
+                "[::1]:5002".to_owned(),
+            ]
+        );
+
+        // Verify strict cap at MAX_DIRECT_ADDRS (32) so validate_direct_addrs_rpc never fails.
+        for port in 6000..(6000 + MAX_DIRECT_ADDRS as u16 + 10) {
+            inputs.push(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+                port,
+            ));
+        }
+        let capped = collect_concrete_direct_addrs(inputs);
+        assert_eq!(capped.len(), MAX_DIRECT_ADDRS);
+        assert!(validate_direct_addrs_rpc(&capped).is_ok());
+    }
 }

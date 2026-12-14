@@ -44,6 +44,7 @@ fn hermetic_cmd(empty_gcloud_dir: &Path) -> StdCommand {
     for var in HERMETIC_STRIP_ENV_VARS {
         cmd.env_remove(var);
     }
+    cmd.env("EPSILON_IROH_RELAY", "local");
     cmd.env("CLOUDSDK_CONFIG", empty_gcloud_dir);
     cmd
 }
@@ -779,6 +780,7 @@ async fn daemon_upgrade_detached_setsid_survives_caller_pgroup_kill_and_revives_
         wrapper.env_remove(var);
     }
     wrapper
+        .env("EPSILON_IROH_RELAY", "local")
         .env("CLOUDSDK_CONFIG", gcloud.path())
         .env("EPSILON_SESSION", &sid)
         .env("EPSILON_SOCK", &sock_path)

@@ -24,7 +24,9 @@ use thiserror::Error;
 
 pub use self::args::*;
 pub use self::swarm::format_swarm_tree;
-pub use crate::connect::{ENV_EPSILON_AGENT, ENV_EPSILON_SESSION, ENV_EPSILON_SWARM};
+pub use crate::connect::{
+    ENV_EPSILON_AGENT, ENV_EPSILON_IROH_RELAY, ENV_EPSILON_SESSION, ENV_EPSILON_SWARM,
+};
 
 use self::daemon::run_daemon_command;
 use self::gemini::{run_cache_command, run_file_command, run_models_command, run_patch_command};
@@ -381,6 +383,50 @@ fn resolve_daemon_model_from(
 
 fn resolve_daemon_model(cli_model: Option<String>) -> Option<String> {
     resolve_daemon_model_from(cli_model, non_empty_env_string(ENV_EPSILON_MODEL))
+}
+
+/// Parse an explicit `--iroh-relay` / `$EPSILON_IROH_RELAY` value fail-closed (`[D39]`, `[D8]`).
+pub fn parse_iroh_relay_arg(raw: &str) -> CliResult<epsilon_bus::RelayConfig> {
+    epsilon_bus::RelayConfig::from_cli_str(raw).map_err(|err| CliError::Usage(err.to_string()))
+}
+
+/// Pure deterministic resolution for live `epsilon daemon` relay mode:
+/// explicit `--iroh-relay` > non-empty `$EPSILON_IROH_RELAY` > `RelayConfig::PublicDefault` (`[D39]`).
+pub(crate) fn resolve_daemon_iroh_relay_from(
+    cli_relay: Option<&str>,
+    env_relay: Option<&str>,
+) -> CliResult<epsilon_bus::RelayConfig> {
+    if let Some(raw) = cli_relay {
+        return parse_iroh_relay_arg(raw);
+    }
+    if let Some(raw) = env_relay.map(str::trim).filter(|s| !s.is_empty()) {
+        return parse_iroh_relay_arg(raw);
+    }
+    Ok(epsilon_bus::RelayConfig::PublicDefault)
+}
+
+fn resolve_daemon_iroh_relay(cli_relay: Option<&str>) -> CliResult<epsilon_bus::RelayConfig> {
+    let env_relay = non_empty_env_string(ENV_EPSILON_IROH_RELAY);
+    resolve_daemon_iroh_relay_from(cli_relay, env_relay.as_deref())
+}
+
+/// Pure deterministic resolution for `epsilon daemon upgrade` relay mode:
+/// explicit `--iroh-relay` > non-empty `$EPSILON_IROH_RELAY` > running daemon `iroh_relay_mode` > `"public"`.
+pub(crate) fn resolve_upgrade_iroh_relay_from(
+    cli_relay: Option<&str>,
+    env_relay: Option<&str>,
+    running_daemon_mode: Option<&str>,
+) -> CliResult<epsilon_bus::RelayConfig> {
+    if let Some(raw) = cli_relay {
+        return parse_iroh_relay_arg(raw);
+    }
+    if let Some(raw) = env_relay.map(str::trim).filter(|s| !s.is_empty()) {
+        return parse_iroh_relay_arg(raw);
+    }
+    if let Some(raw) = running_daemon_mode.map(str::trim).filter(|s| !s.is_empty()) {
+        return parse_iroh_relay_arg(raw);
+    }
+    Ok(epsilon_bus::RelayConfig::PublicDefault)
 }
 
 fn non_empty_env_string(var: &str) -> Option<String> {
