@@ -862,3 +862,309 @@ async fn project_reflection_policy_persists_across_reload_and_loads_legacy_json(
 
     running2.shutdown().await.expect("shutdown 2");
 }
+
+#[tokio::test]
+async fn multi_turn_watermark_prevents_sticky_anomaly_flood_and_enforces_hard_cap() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home_dir = tmp.path().join("home");
+    let repo_dir = tmp.path().join("repo");
+    fs::create_dir_all(&repo_dir).expect("mkdir repo");
+    init_git_repo(&repo_dir);
+
+    let clock = Arc::new(ManualClock::new(80_000));
+    let model = Arc::new(ScriptedModelClient::new(vec![
+        // Turn 1: sticky anomaly #1 (`sleep 0`) -> triggers Reflector #1
+        bash_call_turn("sl-1", "sleep 0", 1_000, 800),
+        text_turn_with_usage("turn 1 done", 1_000, 800, 50),
+        // Reflector #1 turn
+        text_turn_with_usage("reflector 1 ok", 500, 200, 20),
+        // Turn 2: clean turn (sticky sleep_calls=1, NO new anomaly) -> ZERO reflector spawn!
+        text_turn_with_usage("turn 2 clean", 1_000, 800, 50),
+        // Turn 3: genuinely new anomaly #2 (`sleep 0`) -> triggers Reflector #2
+        bash_call_turn("sl-2", "sleep 0", 1_000, 800),
+        text_turn_with_usage("turn 3 done", 1_000, 800, 50),
+        // Reflector #2 turn
+        text_turn_with_usage("reflector 2 ok", 500, 200, 20),
+        // Turn 4: genuinely new anomaly #3 (`sleep 0`) -> triggers Reflector #3 (hits cap=3)
+        bash_call_turn("sl-3", "sleep 0", 1_000, 800),
+        text_turn_with_usage("turn 4 done", 1_000, 800, 50),
+        // Reflector #3 turn
+        text_turn_with_usage("reflector 3 ok", 500, 200, 20),
+        // Turn 5: new anomaly #4 (`sleep 0`) -> BLOCKED by hard cap (3)!
+        bash_call_turn("sl-4", "sleep 0", 1_000, 800),
+        text_turn_with_usage("turn 5 done", 1_000, 800, 50),
+    ]));
+
+    let config = DaemonConfig::for_home_dir(&home_dir)
+        .with_clock(Arc::clone(&clock) as Arc<dyn Clock>)
+        .with_model(Arc::clone(&model) as Arc<dyn ModelClient>)
+        .with_enable_auto_reflection(true)
+        .with_enable_iroh_inbound_supervisor(false);
+    let server = DaemonServer::bind(config).await.expect("bind daemon");
+    let sock = server.socket_path().to_path_buf();
+    let running = server.spawn();
+    let client = RpcClient::connect_unix(&sock).await.expect("connect");
+
+    client
+        .call(
+            "project.create",
+            json!({
+                "slug": "watermark-proj",
+                "repo_path": repo_dir.to_string_lossy(),
+                "reflection_policy": "on_anomaly",
+            }),
+        )
+        .await
+        .expect("project.create");
+
+    client
+        .call(
+            "session.create",
+            json!({
+                "workspace_path": repo_dir.to_string_lossy(),
+                "session_id": "sess-multi-wm",
+            }),
+        )
+        .await
+        .expect("session.create");
+
+    let count_reflector_sessions = |client: RpcClient| async move {
+        let all = client
+            .call("session.list", json!({}))
+            .await
+            .expect("session.list");
+        all["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| {
+                s["session_id"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("refl_sess"))
+            })
+            .count()
+    };
+
+    // Turn 1: anomaly #1 -> spawns Reflector #1
+    client
+        .call(
+            "session.prompt",
+            json!({ "session_id": "sess-multi-wm", "text": "t1", "wait": true }),
+        )
+        .await
+        .expect("turn 1");
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        running.state().wait_for_idle_reflectors(),
+    )
+    .await
+    .expect("reflector 1 finishes");
+    assert_eq!(count_reflector_sessions(client.clone()).await, 1);
+
+    // Turn 2: clean turn with sticky Turn-1 anomaly -> MUST NOT spawn duplicate reflector!
+    clock.advance(100);
+    client
+        .call(
+            "session.prompt",
+            json!({ "session_id": "sess-multi-wm", "text": "t2", "wait": true }),
+        )
+        .await
+        .expect("turn 2");
+    running.state().wait_for_idle_reflectors().await;
+    assert_eq!(
+        count_reflector_sessions(client.clone()).await,
+        1,
+        "sticky anomaly must NOT re-trigger reflector on clean subsequent turn"
+    );
+
+    // Turn 3: genuinely new anomaly #2 -> spawns Reflector #2
+    clock.advance(100);
+    client
+        .call(
+            "session.prompt",
+            json!({ "session_id": "sess-multi-wm", "text": "t3", "wait": true }),
+        )
+        .await
+        .expect("turn 3");
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        running.state().wait_for_idle_reflectors(),
+    )
+    .await
+    .expect("reflector 2 finishes");
+    assert_eq!(count_reflector_sessions(client.clone()).await, 2);
+
+    // Turn 4: genuinely new anomaly #3 -> spawns Reflector #3 (reaches hard cap = 3)
+    clock.advance(100);
+    client
+        .call(
+            "session.prompt",
+            json!({ "session_id": "sess-multi-wm", "text": "t4", "wait": true }),
+        )
+        .await
+        .expect("turn 4");
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        running.state().wait_for_idle_reflectors(),
+    )
+    .await
+    .expect("reflector 3 finishes");
+    assert_eq!(
+        count_reflector_sessions(client.clone()).await,
+        epsilon_daemon::reflection::MAX_REFLECTORS_PER_SESSION_ON_ANOMALY as usize
+    );
+
+    // Turn 5: new anomaly #4 -> strictly blocked by MAX_REFLECTORS_PER_SESSION_ON_ANOMALY!
+    clock.advance(100);
+    client
+        .call(
+            "session.prompt",
+            json!({ "session_id": "sess-multi-wm", "text": "t5", "wait": true }),
+        )
+        .await
+        .expect("turn 5");
+    client
+        .call("daemon.drain", json!({ "timeout_ms": 5000 }))
+        .await
+        .expect("daemon.drain");
+    assert_eq!(
+        count_reflector_sessions(client.clone()).await,
+        epsilon_daemon::reflection::MAX_REFLECTORS_PER_SESSION_ON_ANOMALY as usize,
+        "per-session reflector spawn cap must prevent unbounded multi-turn reflector floods"
+    );
+
+    // Also verify telemetry.synthesize deduplicates all 5 cumulative snapshots for sess-multi-wm to 1 session!
+    let synth = client
+        .call(
+            "telemetry.synthesize",
+            json!({ "project": "watermark-proj" }),
+        )
+        .await
+        .expect("telemetry.synthesize");
+    let digest: SynthesisDigest =
+        serde_json::from_value(synth["digest"].clone()).expect("SynthesisDigest");
+    assert_eq!(
+        digest.total_sessions, 1,
+        "build_synthesis_digest must deduplicate multi-turn snapshots per session_id"
+    );
+    assert_eq!(digest.total_sleep_calls, 4);
+
+    running.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn coordinator_woken_by_self_reflect_never_retriggers_auto_reflection() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home_dir = tmp.path().join("home");
+    let repo_dir = tmp.path().join("repo");
+    fs::create_dir_all(&repo_dir).expect("mkdir repo");
+    init_git_repo(&repo_dir);
+
+    let clock = Arc::new(ManualClock::new(90_000));
+    let model = Arc::new(ScriptedModelClient::new(vec![
+        // Call 1: coordinator turn woken by self-reflect Alert Card -> MUST NOT spawn a reflector!
+        text_turn_with_usage("coordinator acknowledged self-reflect alert", 500, 100, 40),
+    ]));
+    let notify = model.notify_handle();
+
+    let config = DaemonConfig::for_home_dir(&home_dir)
+        .with_clock(Arc::clone(&clock) as Arc<dyn Clock>)
+        .with_model(Arc::clone(&model) as Arc<dyn ModelClient>)
+        .with_enable_auto_reflection(true)
+        .with_enable_iroh_inbound_supervisor(false);
+    let server = DaemonServer::bind(config).await.expect("bind daemon");
+    let sock = server.socket_path().to_path_buf();
+    let running = server.spawn();
+    let client = RpcClient::connect_unix(&sock).await.expect("connect");
+
+    // Configure ReflectionPolicy::Always so ANY normal turn would auto-reflect!
+    client
+        .call(
+            "project.create",
+            json!({
+                "slug": "no-loop-proj",
+                "repo_path": repo_dir.to_string_lossy(),
+                "reflection_policy": "always",
+            }),
+        )
+        .await
+        .expect("project.create");
+
+    client
+        .call(
+            "swarm.create",
+            json!({
+                "swarm_id": "sw-no-loop",
+                "title": "No Loop Swarm",
+                "base_repo_path": repo_dir.to_string_lossy(),
+                "project": "no-loop-proj",
+            }),
+        )
+        .await
+        .expect("swarm.create");
+
+    let wait_for_coord_turn = async {
+        while model.calls() < 1 {
+            notify.notified().await;
+        }
+    };
+
+    // Emit a Coordinator finding -> posts Alert Card from `"self-reflect"` -> wakes `@coordinator`!
+    client
+        .call(
+            "telemetry.record_reflection",
+            json!({
+                "source_session_id": "sess-external-1",
+                "swarm_id": "sw-no-loop",
+                "project": "no-loop-proj",
+                "status": "defects_found",
+                "summary": "Harness bug observed in external session.",
+                "findings": [{
+                    "category": "harness_bug",
+                    "summary": "Flag parser rejected valid option",
+                    "evidence": "ent-7: exit_code=2",
+                    "target": "coordinator"
+                }]
+            }),
+        )
+        .await
+        .expect("record defects_found");
+
+    tokio::time::timeout(Duration::from_secs(5), wait_for_coord_turn)
+        .await
+        .expect("coordinator should wake and handle self-reflect alert");
+
+    // Drain cleanly to ensure no background auto-reflector is spawned or running.
+    client
+        .call("daemon.drain", json!({ "timeout_ms": 5000 }))
+        .await
+        .expect("daemon.drain");
+    running.state().wait_for_idle_reflectors().await;
+
+    assert_eq!(
+        model.calls(),
+        1,
+        "PR-08: coordinator turn woken by self-reflect MUST NOT trigger indirect auto-reflection"
+    );
+
+    let all_sessions = client
+        .call("session.list", json!({}))
+        .await
+        .expect("session.list");
+    let refl_count = all_sessions["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| {
+            s["session_id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("refl_sess"))
+        })
+        .count();
+    assert_eq!(
+        refl_count, 0,
+        "zero reflector sessions should be spawned from a self-reflect wakeup"
+    );
+
+    running.shutdown().await.expect("shutdown");
+}

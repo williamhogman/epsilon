@@ -10,8 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use epsilon_proto::{
     AssistantPart, CoreTool, EntryKind, ProjectSlug, ReflectionPolicy, ReflectionRecord,
-    ReflectionStatus, SessionEntry, SessionMeta, SessionMetrics, SessionOutcome, SynthesisDigest,
-    ToolCall,
+    ReflectionStatus, SessionEntry, SessionId, SessionMeta, SessionMetrics, SessionOutcome,
+    SynthesisDigest, ToolCall,
 };
 use serde::{Deserialize, Serialize};
 
@@ -261,6 +261,7 @@ pub fn should_reflect(
             }
             if metrics.turns >= DEFAULT_ANOMALY_MIN_TURNS_FOR_CACHE
                 && metrics.prompt_tokens >= DEFAULT_ANOMALY_MIN_PROMPT_TOKENS_FOR_CACHE
+                && metrics.cache_hit_ratio.is_finite()
                 && metrics.cache_hit_ratio < DEFAULT_ANOMALY_LOW_CACHE_HIT_RATIO
             {
                 reasons.push(format!(
@@ -278,11 +279,25 @@ pub fn should_reflect(
 
 /// Pure deterministic cross-session pattern mining over accumulated `sessions.jsonl` and
 /// `reflections.jsonl` records (`[D79]`, `PR-01`).
+///
+/// Deduplicates `sessions` by `session_id` (retaining the latest cumulative snapshot per session)
+/// so multi-turn sessions are never double-counted, and ignores non-finite `cache_hit_ratio` values
+/// so `NaN`/`inf` can never poison `avg_cache_hit_ratio`.
 pub fn build_synthesis_digest(
     sessions: &[SessionMetrics],
     reflections: &[ReflectionRecord],
 ) -> SynthesisDigest {
-    let total_sessions: u32 = sessions.len().try_into().unwrap_or(u32::MAX);
+    let mut latest_by_session: BTreeMap<&SessionId, &SessionMetrics> = BTreeMap::new();
+    for s in sessions {
+        match latest_by_session.get(&s.session_id) {
+            Some(prev) if s.recorded_at_ms < prev.recorded_at_ms => {}
+            _ => {
+                latest_by_session.insert(&s.session_id, s);
+            }
+        }
+    }
+
+    let total_sessions: u32 = latest_by_session.len().try_into().unwrap_or(u32::MAX);
     let mut anomalous_sessions: u32 = 0;
     let mut total_tool_errors: u64 = 0;
     let mut total_repeated_failed_cmds: u64 = 0;
@@ -290,7 +305,7 @@ pub fn build_synthesis_digest(
     let mut cache_ratio_sum: f64 = 0.0;
     let mut cache_ratio_samples: u64 = 0;
 
-    for s in sessions {
+    for s in latest_by_session.values() {
         if should_reflect(s, ReflectionPolicy::OnAnomaly, false).should_reflect {
             anomalous_sessions = anomalous_sessions.saturating_add(1);
         }
@@ -298,7 +313,7 @@ pub fn build_synthesis_digest(
         total_repeated_failed_cmds =
             total_repeated_failed_cmds.saturating_add(u64::from(s.repeated_failed_cmds));
         total_sleep_calls = total_sleep_calls.saturating_add(u64::from(s.sleep_calls));
-        if s.prompt_tokens > 0 {
+        if s.prompt_tokens > 0 && s.cache_hit_ratio.is_finite() {
             cache_ratio_sum += s.cache_hit_ratio.clamp(0.0, 1.0);
             cache_ratio_samples = cache_ratio_samples.saturating_add(1);
         }
@@ -844,5 +859,57 @@ mod tests {
             vec![("tool_error".to_owned(), 2), ("harness_bug".to_owned(), 1)]
         );
         assert!(!digest.suggested_focus.is_empty());
+    }
+
+    #[test]
+    fn build_synthesis_digest_deduplicates_sessions_and_guards_nan_cache_ratio() {
+        let turn1 = SessionMetrics {
+            session_id: SessionId::from("sess-multi"),
+            project: Some(ProjectSlug::from("epsilon")),
+            swarm_id: None,
+            agent_name: None,
+            recorded_at_ms: 100,
+            turns: 1,
+            tool_calls: 1,
+            tool_errors: 1,
+            repeated_failed_cmds: 0,
+            cache_hit_ratio: 0.40,
+            sleep_calls: 1,
+            compactions: 0,
+            prompt_tokens: 1_000,
+            cached_tokens: 400,
+            output_tokens: 100,
+            total_tokens: 1_100,
+            wall_ms: 100,
+            outcome: SessionOutcome::Completed,
+        };
+        // Later cumulative snapshot for the same session_id replaces turn1!
+        let turn2 = SessionMetrics {
+            recorded_at_ms: 200,
+            turns: 2,
+            tool_calls: 2,
+            tool_errors: 2,
+            sleep_calls: 1,
+            cache_hit_ratio: 0.60,
+            ..turn1.clone()
+        };
+        // Separate session with NaN cache_hit_ratio must not poison average!
+        let nan_session = SessionMetrics {
+            session_id: SessionId::from("sess-nan"),
+            recorded_at_ms: 300,
+            tool_errors: 0,
+            sleep_calls: 0,
+            cache_hit_ratio: f64::NAN,
+            prompt_tokens: 5_000,
+            ..turn1.clone()
+        };
+
+        let digest = build_synthesis_digest(&[turn1, turn2, nan_session], &[]);
+        assert_eq!(digest.total_sessions, 2);
+        assert_eq!(digest.anomalous_sessions, 1);
+        assert_eq!(digest.total_tool_errors, 2);
+        assert_eq!(digest.total_sleep_calls, 1);
+        assert!(digest.avg_cache_hit_ratio.is_finite());
+        assert!((digest.avg_cache_hit_ratio - 0.60).abs() < 1e-9);
     }
 }

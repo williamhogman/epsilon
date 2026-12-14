@@ -25,8 +25,11 @@ Review the target session's deterministic `SessionMetrics` and append-only JSONL
 transcript:
 
 ```bash
-epsilon telemetry sessions --limit 20 --json
-epsilon session open --session <session_id> --json
+epsilon telemetry sessions --session <session_id> --json
+# Read the session JSONL directly (path provided in the reflector brief or under ~/.epsilon/sessions/)
+cat <session_jsonl_path>
+# Or query the daemon `session.open` RPC over stdio:
+printf '{"id":1,"method":"session.open","params":{"session_id":"<session_id>"}}\n' | epsilon attach --stdio
 ```
 
 Look for concrete, reproducible signals:

@@ -268,7 +268,8 @@ pub struct DaemonState {
     mesh_lock: AsyncMutex<()>,
     dispatch_lock: AsyncMutex<()>,
     telemetry_lock: AsyncMutex<()>,
-    active_reflectors: StdMutex<BTreeSet<SessionId>>,
+    reflection_tracker: StdMutex<crate::reflection::ReflectionSessionTracker>,
+    reflector_done_notify: Arc<Notify>,
     iroh_transport: AsyncMutex<Option<Arc<IrohBusTransport>>>,
     iroh_inbound_supervisor: StdMutex<Option<JoinHandle<()>>>,
     iroh_inbound_supervisor_active_gen: Arc<AtomicU64>,
@@ -420,7 +421,10 @@ impl DaemonState {
             mesh_lock: AsyncMutex::new(()),
             dispatch_lock: AsyncMutex::new(()),
             telemetry_lock: AsyncMutex::new(()),
-            active_reflectors: StdMutex::new(BTreeSet::new()),
+            reflection_tracker: StdMutex::new(
+                crate::reflection::ReflectionSessionTracker::default(),
+            ),
+            reflector_done_notify: Arc::new(Notify::new()),
             iroh_transport: AsyncMutex::new(None),
             iroh_inbound_supervisor: StdMutex::new(None),
             iroh_inbound_supervisor_active_gen: Arc::new(AtomicU64::new(0)),
@@ -589,18 +593,41 @@ impl DaemonState {
         &self.telemetry_lock
     }
 
-    pub(crate) fn try_acquire_active_reflector(&self, session_id: &SessionId) -> bool {
-        self.active_reflectors
+    pub(crate) fn try_begin_session_reflection(
+        &self,
+        session_id: &SessionId,
+        policy: epsilon_proto::ReflectionPolicy,
+        metrics: &epsilon_proto::SessionMetrics,
+    ) -> bool {
+        self.reflection_tracker
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(session_id.clone())
+            .try_begin_reflection(session_id, policy, metrics)
     }
 
-    pub(crate) fn release_active_reflector(&self, session_id: &SessionId) {
-        self.active_reflectors
+    pub(crate) fn finish_session_reflection(&self, session_id: &SessionId) {
+        self.reflection_tracker
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(session_id);
+            .finish_reflection(session_id);
+        self.reflector_done_notify.notify_waiters();
+    }
+
+    /// Deterministically await completion of all currently in-flight background reflector tasks
+    /// (zero polling / zero sleeps).
+    pub async fn wait_for_idle_reflectors(&self) {
+        loop {
+            let notified = self.reflector_done_notify.notified();
+            let active = self
+                .reflection_tracker
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .in_flight_count();
+            if active == 0 {
+                return;
+            }
+            notified.await;
+        }
     }
 
     pub(crate) fn is_session_killed_pub(&self, session_id: &SessionId) -> bool {

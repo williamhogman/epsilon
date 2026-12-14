@@ -5,16 +5,17 @@
 //! - `sessions.jsonl`: append-only zero-token `SessionMetrics` records
 //! - `reflections.jsonl`: append-only `ReflectionRecord` outcomes (`nothing_notable` or `defects_found`)
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use epsilon_core::{
-    AgentLoop, AgentLoopConfig, CoreError, CoreResult, build_synthesis_digest,
-    extract_session_metrics_with_context, normalize_posix_path, should_reflect,
-    validate_project_slug,
+    AgentLoop, AgentLoopConfig, CoreError, CoreResult, DEFAULT_ANOMALY_LOW_CACHE_HIT_RATIO,
+    DEFAULT_ANOMALY_MIN_PROMPT_TOKENS_FOR_CACHE, DEFAULT_ANOMALY_MIN_TURNS_FOR_CACHE,
+    build_synthesis_digest, extract_session_metrics_with_context, normalize_posix_path,
+    should_reflect, validate_project_slug,
 };
 use epsilon_proto::{
     AlertSeverity, CardChoice, CardKind, DEFAULT_TELEMETRY_QUERY_LIMIT, MAX_TELEMETRY_QUERY_LIMIT,
@@ -41,6 +42,127 @@ const MAX_REFLECT_SKILL_BYTES: usize = 32 * 1024;
 
 /// Bounded turn iteration cap for an automated read-only reflector session (`PR-08`).
 pub const DEFAULT_REFLECTOR_MAX_TURN_ITERATIONS: usize = 16;
+
+/// Proposed maximum number of tracked sessions in the per-session reflection watermark table
+/// (`PR-08` bounded memory with deterministic FIFO eviction; TBD, measure first).
+pub const MAX_TRACKED_REFLECTED_SESSIONS: usize = 1024;
+
+/// Proposed hard cap on automatic reflector spawns per source session under `OnAnomaly`
+/// (`[D79]`, `PR-08`; TBD, measure first).
+pub const MAX_REFLECTORS_PER_SESSION_ON_ANOMALY: u32 = 3;
+
+/// Proposed hard cap on automatic reflector spawns per source session under `Always`
+/// (`[D79]`, `PR-08`; TBD, measure first).
+pub const MAX_REFLECTORS_PER_SESSION_ALWAYS: u32 = 1;
+
+#[derive(Debug, Clone, Default)]
+struct SessionReflectionWatermark {
+    in_flight: bool,
+    spawn_count: u32,
+    last_tool_errors: u32,
+    last_repeated_failed_cmds: u32,
+    last_sleep_calls: u32,
+    last_low_cache_flagged: bool,
+}
+
+/// Strictly bounded per-session watermark & spawn-cap tracker preventing multi-turn reflector
+/// floods (`[D79]`, `PR-08`).
+#[derive(Debug, Default)]
+pub(crate) struct ReflectionSessionTracker {
+    entries: BTreeMap<SessionId, SessionReflectionWatermark>,
+    fifo_order: VecDeque<SessionId>,
+}
+
+impl ReflectionSessionTracker {
+    pub(crate) fn try_begin_reflection(
+        &mut self,
+        session_id: &SessionId,
+        policy: ReflectionPolicy,
+        metrics: &SessionMetrics,
+    ) -> bool {
+        let max_spawns = match policy {
+            ReflectionPolicy::Off => return false,
+            ReflectionPolicy::Always => MAX_REFLECTORS_PER_SESSION_ALWAYS,
+            ReflectionPolicy::OnAnomaly => MAX_REFLECTORS_PER_SESSION_ON_ANOMALY,
+        };
+        let low_cache_now = is_low_cache_anomaly(metrics);
+
+        if let Some(wm) = self.entries.get_mut(session_id) {
+            if wm.in_flight || wm.spawn_count >= max_spawns {
+                return false;
+            }
+            if policy == ReflectionPolicy::OnAnomaly && wm.spawn_count > 0 {
+                let has_new_anomaly = metrics.outcome == SessionOutcome::Error
+                    || metrics.tool_errors > wm.last_tool_errors
+                    || metrics.repeated_failed_cmds > wm.last_repeated_failed_cmds
+                    || metrics.sleep_calls > wm.last_sleep_calls
+                    || (low_cache_now && !wm.last_low_cache_flagged);
+                if !has_new_anomaly {
+                    return false;
+                }
+            }
+            wm.in_flight = true;
+            wm.spawn_count = wm.spawn_count.saturating_add(1);
+            wm.last_tool_errors = wm.last_tool_errors.max(metrics.tool_errors);
+            wm.last_repeated_failed_cmds = wm
+                .last_repeated_failed_cmds
+                .max(metrics.repeated_failed_cmds);
+            wm.last_sleep_calls = wm.last_sleep_calls.max(metrics.sleep_calls);
+            wm.last_low_cache_flagged |= low_cache_now;
+            return true;
+        }
+
+        // Enforce strict PR-08 memory cap via deterministic FIFO eviction of idle entries.
+        while self.entries.len() >= MAX_TRACKED_REFLECTED_SESSIONS {
+            let evict_idx = self
+                .fifo_order
+                .iter()
+                .position(|sid| self.entries.get(sid).is_some_and(|w| !w.in_flight));
+            match evict_idx {
+                Some(idx) => {
+                    if let Some(evicted) = self.fifo_order.remove(idx) {
+                        self.entries.remove(&evicted);
+                    }
+                }
+                None => {
+                    // All MAX_TRACKED_REFLECTED_SESSIONS slots are actively in_flight; fail closed.
+                    return false;
+                }
+            }
+        }
+
+        self.entries.insert(
+            session_id.clone(),
+            SessionReflectionWatermark {
+                in_flight: true,
+                spawn_count: 1,
+                last_tool_errors: metrics.tool_errors,
+                last_repeated_failed_cmds: metrics.repeated_failed_cmds,
+                last_sleep_calls: metrics.sleep_calls,
+                last_low_cache_flagged: low_cache_now,
+            },
+        );
+        self.fifo_order.push_back(session_id.clone());
+        true
+    }
+
+    pub(crate) fn finish_reflection(&mut self, session_id: &SessionId) {
+        if let Some(wm) = self.entries.get_mut(session_id) {
+            wm.in_flight = false;
+        }
+    }
+
+    pub(crate) fn in_flight_count(&self) -> usize {
+        self.entries.values().filter(|w| w.in_flight).count()
+    }
+}
+
+fn is_low_cache_anomaly(metrics: &SessionMetrics) -> bool {
+    metrics.turns >= DEFAULT_ANOMALY_MIN_TURNS_FOR_CACHE
+        && metrics.prompt_tokens >= DEFAULT_ANOMALY_MIN_PROMPT_TOKENS_FOR_CACHE
+        && metrics.cache_hit_ratio.is_finite()
+        && metrics.cache_hit_ratio < DEFAULT_ANOMALY_LOW_CACHE_HIT_RATIO
+}
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -100,7 +222,8 @@ struct ActiveReflectorGuard {
 
 impl Drop for ActiveReflectorGuard {
     fn drop(&mut self) {
-        self.state.release_active_reflector(&self.source_session_id);
+        self.state
+            .finish_session_reflection(&self.source_session_id);
     }
 }
 
@@ -123,13 +246,16 @@ impl DaemonState {
     /// **HARD ZERO-RECURSION INVARIANT (`PR-08`)**:
     /// If `meta.is_reflector` is `true`, returns immediately without appending to `sessions.jsonl`
     /// and without spawning any reflector — even under `ReflectionPolicy::Always`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn handle_post_session_telemetry(
         self: &Arc<Self>,
         meta: SessionMeta,
         entries: Vec<SessionEntry>,
+        source_session_path: String,
         outcome: SessionOutcome,
         recorded_at_ms: u64,
         wall_ms: u64,
+        skip_auto_reflection: bool,
     ) {
         // Hard zero-recursion invariant #1 (PR-08).
         if meta.is_reflector {
@@ -154,6 +280,12 @@ impl DaemonState {
             );
         }
 
+        // Break indirect `@coordinator <-> self-reflect` recursion (`PR-08`): never auto-reflect
+        // on a turn woken by a `SwarmMention` from `"self-reflect"`.
+        if skip_auto_reflection {
+            return;
+        }
+
         let decision = should_reflect(&metrics, policy, meta.is_reflector);
         if !decision.should_reflect {
             return;
@@ -169,7 +301,8 @@ impl DaemonState {
             return;
         }
 
-        if !self.try_acquire_active_reflector(&meta.session_id) {
+        // Bounded per-session watermark & hard per-session spawn cap (`PR-08`).
+        if !self.try_begin_session_reflection(&meta.session_id, policy, &metrics) {
             return;
         }
 
@@ -181,7 +314,7 @@ impl DaemonState {
                 source_session_id: meta.session_id.clone(),
             };
             if let Err(err) = state
-                .spawn_post_session_reflector(&meta, &metrics, &reasons)
+                .spawn_post_session_reflector(&meta, &source_session_path, &metrics, &reasons)
                 .await
             {
                 warn!(
@@ -242,6 +375,7 @@ impl DaemonState {
     async fn spawn_post_session_reflector(
         self: &Arc<Self>,
         source_meta: &SessionMeta,
+        source_session_path: &str,
         metrics: &SessionMetrics,
         reasons: &[String],
     ) -> CoreResult<()> {
@@ -311,9 +445,11 @@ impl DaemonState {
 
         let prompt = format!(
             "Audit finished session `{}` (read-only; do NOT edit files or spawn another reflector).\n\
+             Source session JSONL path: `{}`\n\
              Trigger reasons: {}\n\
              Deterministic SessionMetrics:\n```json\n{}\n```\n\n\
-             1. Inspect the transcript with `epsilon session open --session {} --json`.\n\
+             1. Inspect the transcript by reading `{}` directly (or via `epsilon telemetry sessions --session {} --json` \
+             or `printf '{{\"id\":1,\"method\":\"session.open\",\"params\":{{\"session_id\":\"{}\"}}}}\\n' | epsilon attach --stdio`).\n\
              2. If no genuine harness, tool, prompt, or workflow defect occurred, record the preferred \
              quiet outcome:\n\
                 `epsilon telemetry record --session {}{}{} --status nothing_notable --summary \"<concise reason>\"`\n\
@@ -321,8 +457,11 @@ impl DaemonState {
              with `--finding-json` entries (mechanical bugs -> `\"target\":\"coordinator\"`, \
              prompt/skill/design judgments -> `\"target\":\"owner\"`).",
             source_meta.session_id,
+            source_session_path,
             reasons.join(", "),
             metrics_json,
+            source_session_path,
+            source_meta.session_id,
             source_meta.session_id,
             source_meta.session_id,
             project_flag,
@@ -1005,4 +1144,103 @@ pub(crate) fn read_private_jsonl_lines<T: DeserializeOwned>(
         out.push(parsed);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_metrics(
+        sid: &str,
+        sleep_calls: u32,
+        tool_errors: u32,
+        outcome: SessionOutcome,
+    ) -> SessionMetrics {
+        SessionMetrics {
+            session_id: SessionId::from(sid),
+            project: Some(ProjectSlug::from("epsilon")),
+            swarm_id: None,
+            agent_name: None,
+            recorded_at_ms: 1_000,
+            turns: 2,
+            tool_calls: 2,
+            tool_errors,
+            repeated_failed_cmds: 0,
+            cache_hit_ratio: 0.80,
+            sleep_calls,
+            compactions: 0,
+            prompt_tokens: 10_000,
+            cached_tokens: 8_000,
+            output_tokens: 200,
+            total_tokens: 10_200,
+            wall_ms: 100,
+            outcome,
+        }
+    }
+
+    #[test]
+    fn tracker_enforces_watermark_deltas_and_per_session_caps() {
+        let mut tracker = ReflectionSessionTracker::default();
+        let sid = SessionId::from("sess-anom");
+
+        // Turn 1: sleep_calls=1 -> allowed (#1)
+        let m1 = sample_metrics("sess-anom", 1, 0, SessionOutcome::Completed);
+        assert!(tracker.try_begin_reflection(&sid, ReflectionPolicy::OnAnomaly, &m1));
+        // While in_flight, duplicate spawn is rejected even on new anomaly.
+        let m2_new = sample_metrics("sess-anom", 2, 0, SessionOutcome::Completed);
+        assert!(!tracker.try_begin_reflection(&sid, ReflectionPolicy::OnAnomaly, &m2_new));
+        tracker.finish_reflection(&sid);
+
+        // Turn 2: sticky sleep_calls=1 (no new anomaly) -> rejected!
+        assert!(!tracker.try_begin_reflection(&sid, ReflectionPolicy::OnAnomaly, &m1));
+
+        // Turn 3: strictly new anomaly (sleep_calls=2 > 1) -> allowed (#2)
+        assert!(tracker.try_begin_reflection(&sid, ReflectionPolicy::OnAnomaly, &m2_new));
+        tracker.finish_reflection(&sid);
+
+        // Turn 4: new error outcome -> allowed (#3, hits MAX_REFLECTORS_PER_SESSION_ON_ANOMALY=3)
+        let m3_err = sample_metrics("sess-anom", 2, 0, SessionOutcome::Error);
+        assert!(tracker.try_begin_reflection(&sid, ReflectionPolicy::OnAnomaly, &m3_err));
+        tracker.finish_reflection(&sid);
+
+        // Turn 5: another new anomaly -> hard capped at 3!
+        let m4_cap = sample_metrics("sess-anom", 3, 5, SessionOutcome::Error);
+        assert!(!tracker.try_begin_reflection(&sid, ReflectionPolicy::OnAnomaly, &m4_cap));
+
+        // Policy::Always is strictly capped at 1 spawn per session.
+        let sid_always = SessionId::from("sess-always");
+        let ma = sample_metrics("sess-always", 0, 0, SessionOutcome::Completed);
+        assert!(tracker.try_begin_reflection(&sid_always, ReflectionPolicy::Always, &ma));
+        tracker.finish_reflection(&sid_always);
+        assert!(!tracker.try_begin_reflection(&sid_always, ReflectionPolicy::Always, &ma));
+    }
+
+    #[test]
+    fn tracker_evicts_oldest_idle_sessions_deterministically_at_capacity() {
+        let mut tracker = ReflectionSessionTracker::default();
+        for i in 0..MAX_TRACKED_REFLECTED_SESSIONS {
+            let sid = SessionId::from(format!("sess-{i:04}"));
+            let m = sample_metrics(sid.as_str(), 1, 0, SessionOutcome::Completed);
+            assert!(tracker.try_begin_reflection(&sid, ReflectionPolicy::OnAnomaly, &m));
+            // Keep sess-0000 in_flight to prove in-flight entries are never evicted.
+            if i != 0 {
+                tracker.finish_reflection(&sid);
+            }
+        }
+        assert_eq!(tracker.entries.len(), MAX_TRACKED_REFLECTED_SESSIONS);
+
+        let extra = SessionId::from("sess-extra");
+        let m_extra = sample_metrics("sess-extra", 1, 0, SessionOutcome::Completed);
+        assert!(tracker.try_begin_reflection(&extra, ReflectionPolicy::OnAnomaly, &m_extra));
+        assert_eq!(tracker.entries.len(), MAX_TRACKED_REFLECTED_SESSIONS);
+        assert!(
+            tracker.entries.contains_key(&SessionId::from("sess-0000")),
+            "in_flight entry must not be evicted"
+        );
+        assert!(
+            !tracker.entries.contains_key(&SessionId::from("sess-0001")),
+            "oldest idle entry must be FIFO-evicted"
+        );
+        assert!(tracker.entries.contains_key(&extra));
+    }
 }
