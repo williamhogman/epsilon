@@ -61,6 +61,7 @@ mod tests {
                 head_id: Some(root_id.clone()),
                 swarm_id: None,
                 agent_name: None,
+                is_reflector: false,
             }),
         })
         .expect("append root meta");
@@ -486,6 +487,7 @@ mod tests {
                 head_id: Some(root_id.clone()),
                 swarm_id: None,
                 agent_name: None,
+                is_reflector: false,
             }),
         })
         .expect("append root");
@@ -614,6 +616,7 @@ mod tests {
                 head_id: Some(EntryId::from(id)),
                 swarm_id: None,
                 agent_name: None,
+                is_reflector: false,
             }),
         }
     }

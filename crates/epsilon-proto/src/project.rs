@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::bus::PeerId;
 use crate::model::{ModelConfig, TokenUsage};
+use crate::reflection::ReflectionPolicy;
 
 /// Maximum length in bytes for a validated [`ProjectSlug`].
 pub const MAX_PROJECT_SLUG_LEN: usize = 64;
@@ -149,6 +150,8 @@ pub struct ProjectRecord {
     pub mcp_config_path: Option<String>,
     #[serde(default)]
     pub skills_paths: Vec<String>,
+    #[serde(default)]
+    pub reflection_policy: ReflectionPolicy,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
 }
@@ -257,5 +260,19 @@ mod tests {
         assert_eq!(budget.spent_total_tokens, u64::MAX);
         assert_eq!(budget.spent_prompt_tokens, u64::MAX);
         assert_eq!(budget.spent_output_tokens, u64::MAX);
+    }
+
+    #[test]
+    fn legacy_project_record_defaults_reflection_policy_to_on_anomaly() {
+        let legacy = r#"{
+            "slug": "epsilon",
+            "title": "Epsilon",
+            "repo_path": "/work/epsilon",
+            "created_at_ms": 100,
+            "updated_at_ms": 200
+        }"#;
+        let parsed: ProjectRecord =
+            serde_json::from_str(legacy).expect("deserialize legacy ProjectRecord");
+        assert_eq!(parsed.reflection_policy, ReflectionPolicy::OnAnomaly);
     }
 }

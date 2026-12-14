@@ -79,6 +79,7 @@ fn sample_meta(session_id: &str, head_id: Option<&str>, swarm_id: Option<&str>) 
         head_id: head_id.map(EntryId::from),
         swarm_id: swarm_id.map(SwarmId::from),
         agent_name: Some("coordinator".to_owned()),
+        is_reflector: false,
     }
 }
 
@@ -930,6 +931,7 @@ fn sessions_overlay_switching_and_render() {
                 head_id: None,
                 swarm_id: Some(SwarmId::from("sw-9")),
                 agent_name: Some("worker-1".to_owned()),
+                is_reflector: false,
             },
             state: SessionState::Streaming,
         },
@@ -2387,6 +2389,7 @@ fn sample_project_record(slug: &str, max_total: Option<u64>, spent_total: u64) -
         }),
         mcp_config_path: None,
         skills_paths: vec![],
+        reflection_policy: epsilon_proto::ReflectionPolicy::default(),
         created_at_ms: 1_000,
         updated_at_ms: 2_000,
     }

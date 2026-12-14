@@ -11,6 +11,7 @@ pub mod dispatch;
 pub mod error;
 pub mod mesh;
 pub mod project;
+pub mod reflection;
 pub mod safety;
 pub mod scheduler;
 pub mod seams;
@@ -57,6 +58,12 @@ pub use project::{
     CreateProjectRequest, ProjectStore, UpdateProjectRequest, aggregate_cross_node_budgets,
     canonicalize_or_validate_git_remote, normalize_git_remote, resolve_cross_node_project_slug,
     suggest_project_slug, validate_project_slug,
+};
+pub use reflection::{
+    DEFAULT_ANOMALY_LOW_CACHE_HIT_RATIO, DEFAULT_ANOMALY_MIN_PROMPT_TOKENS_FOR_CACHE,
+    DEFAULT_ANOMALY_MIN_TURNS_FOR_CACHE, DEFAULT_ANOMALY_TOOL_ERROR_THRESHOLD, ReflectionDecision,
+    build_synthesis_digest, extract_session_metrics, extract_session_metrics_with_context,
+    should_reflect,
 };
 pub use safety::{BoundedSlotTable, PanicRollbackGuard, SlotTableError};
 pub use scheduler::{CronExpr, Scheduler, SchedulerTrigger, StallMonitorEntry};

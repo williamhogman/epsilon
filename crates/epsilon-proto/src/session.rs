@@ -106,6 +106,10 @@ pub struct SessionMeta {
     pub swarm_id: Option<SwarmId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_name: Option<String>,
+    /// Persisted hard zero-recursion guard (`[D79]`, `PR-08`): when `true`, this session is a
+    /// post-session reflector and MUST NEVER emit telemetry recursion or spawn another reflector.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_reflector: bool,
 }
 
 /// Source category for a daemon-injected `SystemNotice` entry.
@@ -188,4 +192,31 @@ pub struct SessionEntry {
     pub parent_id: Option<EntryId>,
     pub ts_ms: u64,
     pub kind: EntryKind,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_session_meta_defaults_is_reflector_false_and_persists_true() {
+        let legacy = r#"{
+            "session_id": "sess-1",
+            "project_key": "0123456789abcdef",
+            "workspace_path": "/work/repo",
+            "model": { "model": "gemini-4-neon" },
+            "created_at_ms": 42
+        }"#;
+        let parsed: SessionMeta =
+            serde_json::from_str(legacy).expect("deserialize legacy SessionMeta");
+        assert!(!parsed.is_reflector);
+
+        let mut refl = parsed.clone();
+        refl.is_reflector = true;
+        let encoded = serde_json::to_string(&refl).expect("serialize reflector SessionMeta");
+        assert!(encoded.contains("\"is_reflector\":true"));
+        let decoded: SessionMeta =
+            serde_json::from_str(&encoded).expect("roundtrip reflector SessionMeta");
+        assert!(decoded.is_reflector);
+    }
 }

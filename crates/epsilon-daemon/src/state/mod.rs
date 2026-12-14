@@ -145,7 +145,7 @@ struct SessionSnapshot {
     summary: SessionSummary,
 }
 
-enum PendingSessionWork {
+pub(crate) enum PendingSessionWork {
     Prompt {
         text: String,
         mode: PromptMode,
@@ -195,7 +195,7 @@ impl DispatchState {
     }
 }
 
-struct SessionRecord {
+pub(crate) struct SessionRecord {
     session_id: SessionId,
     swarm_id: Option<SwarmId>,
     agent_name: Option<String>,
@@ -267,6 +267,8 @@ pub struct DaemonState {
     bus_key_lock: AsyncMutex<()>,
     mesh_lock: AsyncMutex<()>,
     dispatch_lock: AsyncMutex<()>,
+    telemetry_lock: AsyncMutex<()>,
+    active_reflectors: StdMutex<BTreeSet<SessionId>>,
     iroh_transport: AsyncMutex<Option<Arc<IrohBusTransport>>>,
     iroh_inbound_supervisor: StdMutex<Option<JoinHandle<()>>>,
     iroh_inbound_supervisor_active_gen: Arc<AtomicU64>,
@@ -417,6 +419,8 @@ impl DaemonState {
             bus_key_lock: AsyncMutex::new(()),
             mesh_lock: AsyncMutex::new(()),
             dispatch_lock: AsyncMutex::new(()),
+            telemetry_lock: AsyncMutex::new(()),
+            active_reflectors: StdMutex::new(BTreeSet::new()),
             iroh_transport: AsyncMutex::new(None),
             iroh_inbound_supervisor: StdMutex::new(None),
             iroh_inbound_supervisor_active_gen: Arc::new(AtomicU64::new(0)),
@@ -579,6 +583,36 @@ impl DaemonState {
 
     pub(crate) fn dispatch_lock(&self) -> &AsyncMutex<()> {
         &self.dispatch_lock
+    }
+
+    pub(crate) fn telemetry_lock(&self) -> &AsyncMutex<()> {
+        &self.telemetry_lock
+    }
+
+    pub(crate) fn try_acquire_active_reflector(&self, session_id: &SessionId) -> bool {
+        self.active_reflectors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(session_id.clone())
+    }
+
+    pub(crate) fn release_active_reflector(&self, session_id: &SessionId) {
+        self.active_reflectors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(session_id);
+    }
+
+    pub(crate) fn is_session_killed_pub(&self, session_id: &SessionId) -> bool {
+        self.is_session_killed(session_id)
+    }
+
+    pub(crate) fn agent_deps_pub(&self) -> AgentRuntimeDeps {
+        self.agent_deps()
+    }
+
+    pub(crate) fn session_path_for_pub(&self, project_key: &str, session_id: &SessionId) -> String {
+        self.session_path_for(project_key, session_id)
     }
 
     pub(crate) fn rng(&self) -> &Arc<dyn RngSource> {
@@ -1211,7 +1245,8 @@ impl DaemonState {
                 || m.starts_with("models.")
                 || m.starts_with("gemini.")
                 || m.starts_with("mcp.")
-                || m.starts_with("task.") =>
+                || m.starts_with("task.")
+                || m.starts_with("telemetry.") =>
             {
                 Box::pin(self.dispatch_execution_rpc(&method, params)).await
             }
@@ -1328,6 +1363,12 @@ impl DaemonState {
             "mcp.tools" => self.rpc_mcp_tools(params).await,
             "mcp.call" => self.rpc_mcp_call(params).await,
             "mcp.restart" => self.rpc_mcp_restart(params).await,
+            "telemetry.sessions" => self.rpc_telemetry_sessions(params).await,
+            "telemetry.reflections" => self.rpc_telemetry_reflections(params).await,
+            "telemetry.record_reflection" => {
+                Box::pin(self.rpc_telemetry_record_reflection(params)).await
+            }
+            "telemetry.synthesize" => self.rpc_telemetry_synthesize(params).await,
             other => Err(RpcError::new(
                 RpcError::METHOD_NOT_FOUND,
                 format!("unknown RPC method '{other}'"),

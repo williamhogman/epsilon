@@ -4,8 +4,8 @@ use epsilon_core::CoreError;
 use epsilon_gemini::{WireContent, WirePart, WireTool};
 use epsilon_proto::{
     EntryId, EpochFenceNotice, FileTransferChunk, FileTransferHeader, ModelConfig, ProjectSlug,
-    PromptMode, RemoteProjectSummary, RpcError, ScheduleId, SessionId, SwarmId, TaskId,
-    ThinkingLevel, TokenBudget, UserAgentBackupSnapshot, WorkspaceMode,
+    PromptMode, ReflectionPolicy, RemoteProjectSummary, RpcError, ScheduleId, SessionId, SwarmId,
+    TaskId, ThinkingLevel, TokenBudget, UserAgentBackupSnapshot, WorkspaceMode,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -190,6 +190,8 @@ pub(super) struct SessionCreateParams {
     pub(super) swarm_id: Option<SwarmId>,
     #[serde(default)]
     pub(super) extra_instructions: Option<String>,
+    #[serde(default)]
+    pub(super) is_reflector: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -357,6 +359,8 @@ pub(super) struct ProjectCreateParams {
     pub(super) mcp_config_path: Option<String>,
     #[serde(default)]
     pub(super) skills_paths: Option<Vec<String>>,
+    #[serde(default)]
+    pub(super) reflection_policy: Option<ReflectionPolicy>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -383,6 +387,8 @@ pub(super) struct ProjectUpdateParams {
     pub(super) mcp_config_path: Option<Option<String>>,
     #[serde(default)]
     pub(super) skills_paths: Option<Vec<String>>,
+    #[serde(default)]
+    pub(super) reflection_policy: Option<ReflectionPolicy>,
 }
 
 #[derive(Debug, Deserialize)]

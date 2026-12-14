@@ -589,6 +589,7 @@ async fn cross_node_project_slug_auto_links_normalized_remotes_and_blocks_collis
             token_budget: None,
             mcp_config_path: None,
             skills_paths: Vec::new(),
+            reflection_policy: None,
         })
         .await
         .expect("create project with ssh remote");
@@ -609,6 +610,7 @@ async fn cross_node_project_slug_auto_links_normalized_remotes_and_blocks_collis
                 token_budget: None,
                 mcp_config_path: None,
                 skills_paths: Vec::new(),
+                reflection_policy: None,
             })
             .await
             .is_err()

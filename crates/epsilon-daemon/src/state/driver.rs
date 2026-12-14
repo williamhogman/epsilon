@@ -6,13 +6,15 @@ use std::sync::Arc;
 
 use epsilon_core::{CoreError, CoreResult, QueuedSystemNotice, TurnRunSummary};
 use epsilon_proto::{
-    BoardMessage, DaemonEvent, EventScope, MemberState, PromptMode, SessionId, SessionState,
-    SwarmId, SystemNoticeKind, TaskInfo, TokenUsage,
+    BoardMessage, DaemonEvent, EntryKind, EventScope, MemberState, PromptMode, SessionEntry,
+    SessionId, SessionMeta, SessionOutcome, SessionState, SwarmId, SystemNoticeKind, TaskInfo,
+    TokenUsage,
 };
 use tokio::sync::oneshot;
 use tracing::{info, warn};
 
 use super::compaction::last_assistant_prompt_tokens;
+use super::rpc_session::collect_tree_entries;
 use super::{DaemonState, PendingSessionWork, SessionRecord, clone_core_error};
 
 /// Panic-safe RAII guard ensuring every `run_session_driver` exit path (normal return,
@@ -222,6 +224,15 @@ impl DaemonState {
         false
     }
 
+    pub(crate) fn enqueue_session_work_pub(
+        self: &Arc<Self>,
+        record: Arc<SessionRecord>,
+        work: PendingSessionWork,
+        urgent: bool,
+    ) -> bool {
+        self.enqueue_session_work(record, work, urgent)
+    }
+
     /// Spawn `run_session_driver` paired with a panic-safe `SessionDriverGuard`.
     ///
     /// Caller must have already called `dispatch.begin_driver()` under `record.dispatch` lock.
@@ -348,7 +359,9 @@ impl DaemonState {
             }
 
             let was_run_existing_head = matches!(next_work, PendingSessionWork::RunExistingHead);
-            let preflight = if matches!(next_work, PendingSessionWork::ConsumeCancel) {
+            let was_consume_cancel = matches!(next_work, PendingSessionWork::ConsumeCancel);
+            let turn_started_ms = self.clock.now_ms();
+            let preflight = if was_consume_cancel {
                 Ok(())
             } else {
                 // Re-verify monotonic User Agent epoch fence AFTER acquiring `record.agent` and
@@ -663,7 +676,45 @@ impl DaemonState {
                 }
             }
 
+            // Snapshot transcript for zero-token `[D79]` post-session telemetry while holding
+            // `agent` (hard `PR-08` zero-recursion check: immediately skip reflector sessions!).
+            let post_turn_telemetry: Option<(
+                SessionMeta,
+                Vec<SessionEntry>,
+                SessionOutcome,
+                u64,
+                u64,
+            )> = if was_consume_cancel {
+                None
+            } else {
+                let meta_opt = agent.tree().active_branch().ok().and_then(|b| {
+                    b.first().and_then(|e| match &e.kind {
+                        EntryKind::SessionMeta(m) => Some(m.clone()),
+                        _ => None,
+                    })
+                });
+                match meta_opt {
+                    Some(meta) if !meta.is_reflector => {
+                        let entries = collect_tree_entries(agent.tree());
+                        let outcome = match &result {
+                            Err(_) => SessionOutcome::Error,
+                            Ok(s) if s.cancelled => SessionOutcome::Aborted,
+                            Ok(_) => SessionOutcome::Completed,
+                        };
+                        let recorded_at_ms = self.clock.now_ms();
+                        let wall_ms = recorded_at_ms.saturating_sub(turn_started_ms);
+                        Some((meta, entries, outcome, recorded_at_ms, wall_ms))
+                    }
+                    _ => None,
+                }
+            };
+
             drop(agent);
+
+            if let Some((meta, entries, outcome, recorded_at_ms, wall_ms)) = post_turn_telemetry {
+                self.handle_post_session_telemetry(meta, entries, outcome, recorded_at_ms, wall_ms)
+                    .await;
+            }
 
             // P0.4: Surface unrecoverable non-coordinator worker turn errors to `@coordinator`
             // on the swarm's durable board so crashed workers never silently hang in `waiting`.

@@ -78,6 +78,7 @@ mod tests {
             head_id: head.map(EntryId::from),
             swarm_id: None,
             agent_name: None,
+            is_reflector: false,
         }
     }
 
@@ -1989,6 +1990,7 @@ mod tests {
                     }),
                     mcp_config_path: None,
                     skills_paths: vec![],
+                    reflection_policy: epsilon_proto::ReflectionPolicy::default(),
                     created_at_ms: 1,
                     updated_at_ms: 2,
                 }]
@@ -2578,6 +2580,7 @@ mod tests {
                         }),
                         mcp_config_path: None,
                         skills_paths: vec![],
+                        reflection_policy: epsilon_proto::ReflectionPolicy::default(),
                         created_at_ms: 1,
                         updated_at_ms: 2,
                     }],
@@ -2601,6 +2604,7 @@ mod tests {
                         token_budget: None,
                         mcp_config_path: None,
                         skills_paths: vec![],
+                        reflection_policy: epsilon_proto::ReflectionPolicy::default(),
                         created_at_ms: 1,
                         updated_at_ms: 2,
                     }],
@@ -3584,6 +3588,7 @@ mod tests {
                         token_budget: None,
                         mcp_config_path: None,
                         skills_paths: vec![],
+                        reflection_policy: epsilon_proto::ReflectionPolicy::default(),
                         created_at_ms: 10,
                         updated_at_ms: 20,
                     }],

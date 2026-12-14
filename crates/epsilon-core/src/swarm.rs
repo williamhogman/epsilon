@@ -233,6 +233,7 @@ impl SwarmManager {
                 head_id: Some(root_id),
                 swarm_id: Some(swarm_id),
                 agent_name: Some(COORDINATOR_NAME.to_owned()),
+                is_reflector: false,
             }),
         })?;
         let coord_session_path = Self::session_path_for(&swarm_dir, COORDINATOR_NAME);
@@ -1941,7 +1942,7 @@ impl SwarmManager {
     }
 
     fn validate_local_board_sender(&self, from: &str) -> CoreResult<()> {
-        if from != "user" {
+        if from != "user" && from != "self-reflect" {
             let sender = self
                 .roster
                 .members
@@ -2664,6 +2665,7 @@ impl SwarmManager {
                 head_id: Some(root_id.clone()),
                 swarm_id: Some(self.roster.swarm_id.clone()),
                 agent_name: Some(worker_name.to_owned()),
+                is_reflector: false,
             }),
         })?;
 
@@ -2889,7 +2891,7 @@ pub fn validate_member_slug(name: &str) -> CoreResult<()> {
             "swarm member name must not be empty".to_owned(),
         ));
     }
-    if matches!(name, COORDINATOR_NAME | "all" | "user") {
+    if matches!(name, COORDINATOR_NAME | "all" | "user" | "self-reflect") {
         return Err(CoreError::InvalidEntry(format!(
             "swarm member name '{name}' is reserved"
         )));
