@@ -93,8 +93,16 @@ pub(super) async fn run_daemon_command(
         cfg = cfg.with_default_model(ModelConfig::new(model));
     }
 
+    // Install OS shutdown signal handlers synchronously before binding the socket or printing
+    // readiness so SIGTERM/SIGINT arriving immediately after startup is always caught cleanly.
+    let shutdown_signals = install_shutdown_signals();
     let server = DaemonServer::bind(cfg.clone()).await?;
     let shutdown = server.shutdown_handle();
+
+    let signal_task = tokio::spawn(async move {
+        wait_for_shutdown_signal(shutdown_signals).await;
+        shutdown.shutdown();
+    });
 
     tracing::info!(
         socket = %server.socket_path().display(),
@@ -109,11 +117,6 @@ pub(super) async fn run_daemon_command(
         cfg.home_dir.display()
     );
     let _ = io::stdout().flush();
-
-    let signal_task = tokio::spawn(async move {
-        wait_for_shutdown_signal().await;
-        shutdown.shutdown();
-    });
 
     let result = server.serve().await;
     signal_task.abort();
@@ -1155,26 +1158,61 @@ fn process_is_alive(pid: u32) -> bool {
     io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
 }
 
-async fn wait_for_shutdown_signal() {
+#[cfg(unix)]
+struct ShutdownSignals {
+    sigterm: Option<tokio::signal::unix::Signal>,
+    sigint: Option<tokio::signal::unix::Signal>,
+}
+
+#[cfg(not(unix))]
+struct ShutdownSignals;
+
+fn install_shutdown_signals() -> ShutdownSignals {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
-        let mut sigterm = signal(SignalKind::terminate()).ok();
-        let ctrl_c = tokio::signal::ctrl_c();
-        match sigterm.as_mut() {
-            Some(term) => {
+        ShutdownSignals {
+            sigterm: signal(SignalKind::terminate()).ok(),
+            sigint: signal(SignalKind::interrupt()).ok(),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        ShutdownSignals
+    }
+}
+
+async fn wait_for_shutdown_signal(signals: ShutdownSignals) {
+    #[cfg(unix)]
+    {
+        let ShutdownSignals {
+            mut sigterm,
+            mut sigint,
+        } = signals;
+        match (sigterm.as_mut(), sigint.as_mut()) {
+            (Some(term), Some(int)) => {
                 tokio::select! {
-                    _ = ctrl_c => {}
                     _ = term.recv() => {}
+                    _ = int.recv() => {}
                 }
             }
-            None => {
-                let _ = ctrl_c.await;
+            (Some(term), None) => {
+                tokio::select! {
+                    _ = term.recv() => {}
+                    _ = tokio::signal::ctrl_c() => {}
+                }
+            }
+            (None, Some(int)) => {
+                let _ = int.recv().await;
+            }
+            (None, None) => {
+                let _ = tokio::signal::ctrl_c().await;
             }
         }
     }
     #[cfg(not(unix))]
     {
+        let _ = signals;
         let _ = tokio::signal::ctrl_c().await;
     }
 }
