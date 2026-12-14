@@ -1,0 +1,472 @@
+/* ============================================================================
+   epsilon WebUI — Minimalist Light & Dark Design Token System ([D72])
+   ============================================================================ */
+
+/* ----------------------------------------------------------------------------
+   Deep Refined Dark Mode (default)
+   ---------------------------------------------------------------------------- */
+
+:root,
+html[data-theme="dark"],
+.theme-dark,
+.eps-shell.theme-dark {
+  color-scheme: dark;
+
+  /* Surfaces */
+  --bg-canvas: #0E0F12;
+  --bg-sidebar: #121418;
+  --bg-surface: #15171C;
+  --bg-elevated: #1C1F26;
+  --bg-subtle: #181B22;
+  --bg-hover: rgba(255, 255, 255, 0.055);
+  --bg-active: rgba(255, 255, 255, 0.095);
+  --bg-code: #111318;
+  --bg-overlay: rgba(0, 0, 0, 0.58);
+
+  /* Hairlines & borders */
+  --border-subtle: rgba(255, 255, 255, 0.075);
+  --border-default: rgba(255, 255, 255, 0.12);
+  --border-strong: rgba(255, 255, 255, 0.20);
+
+  /* Luminous calm typography */
+  --text-primary: #ECEEF2;
+  --text-secondary: #A1A7B3;
+  --text-muted: #6E7482;
+
+  /* Calm luminous blue accent */
+  --accent: #6C9CFF;
+  --accent-soft: rgba(108, 156, 255, 0.13);
+  --accent-text: #0B1220;
+  --accent-solid: #4E7DF2;
+  --accent-ring: rgba(108, 156, 255, 0.42);
+  --accent-pulse: rgba(108, 156, 255, 0.46);
+
+  /* Semantic status */
+  --status-online: #34D399;
+  --status-online-soft: rgba(52, 211, 153, 0.14);
+  --status-warn: #FBBF24;
+  --status-warn-soft: rgba(251, 191, 36, 0.14);
+  --status-error: #F87171;
+  --status-error-soft: rgba(248, 113, 113, 0.14);
+  --status-offline: #525866;
+
+  /* Elevation shadows */
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.28), 0 0 0 1px rgba(255, 255, 255, 0.03);
+  --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.36), 0 2px 6px rgba(0, 0, 0, 0.22);
+  --shadow-lg: 0 20px 48px rgba(0, 0, 0, 0.54), 0 4px 12px rgba(0, 0, 0, 0.28);
+
+  /* Syntax highlighting (dark) */
+  --tok-kw: #8BB2FF;
+  --tok-str: #7BD8A4;
+  --tok-comment: #6E7482;
+  --tok-num: #F2BE6B;
+  --tok-type: #C4A7FF;
+  --tok-key: #7BC8F6;
+}
+
+/* ----------------------------------------------------------------------------
+   Warm Paper Light Mode
+   ---------------------------------------------------------------------------- */
+
+html[data-theme="light"],
+.theme-light,
+.eps-shell.theme-light {
+  color-scheme: light;
+
+  /* Warm paper surfaces */
+  --bg-canvas: #FAF9F7;
+  --bg-sidebar: #F4F2ED;
+  --bg-surface: #FFFFFF;
+  --bg-elevated: #FFFFFF;
+  --bg-subtle: #F3F1EC;
+  --bg-hover: rgba(28, 25, 23, 0.045);
+  --bg-active: rgba(28, 25, 23, 0.08);
+  --bg-code: #F5F3EE;
+  --bg-overlay: rgba(24, 22, 18, 0.34);
+
+  /* Delicate warm hairlines */
+  --border-subtle: rgba(28, 25, 23, 0.08);
+  --border-default: rgba(28, 25, 23, 0.13);
+  --border-strong: rgba(28, 25, 23, 0.22);
+
+  /* Warm ink typography */
+  --text-primary: #1C1917;
+  --text-secondary: #57534E;
+  --text-muted: #8A847D;
+
+  /* Restrained crisp indigo accent */
+  --accent: #3B5BDB;
+  --accent-soft: rgba(59, 91, 219, 0.10);
+  --accent-text: #FFFFFF;
+  --accent-solid: #3B5BDB;
+  --accent-ring: rgba(59, 91, 219, 0.34);
+  --accent-pulse: rgba(59, 91, 219, 0.36);
+
+  /* Semantic status */
+  --status-online: #16A34A;
+  --status-online-soft: rgba(22, 163, 74, 0.10);
+  --status-warn: #D97706;
+  --status-warn-soft: rgba(217, 119, 6, 0.11);
+  --status-error: #DC2626;
+  --status-error-soft: rgba(220, 38, 38, 0.10);
+  --status-offline: #A8A29E;
+
+  /* Soft realistic paper shadows */
+  --shadow-sm: 0 1px 2px rgba(28, 25, 23, 0.05), 0 1px 1px rgba(28, 25, 23, 0.03);
+  --shadow-md: 0 8px 24px rgba(28, 25, 23, 0.07), 0 2px 6px rgba(28, 25, 23, 0.04);
+  --shadow-lg: 0 20px 48px rgba(28, 25, 23, 0.12), 0 4px 12px rgba(28, 25, 23, 0.05);
+
+  /* Syntax highlighting (light warm paper) */
+  --tok-kw: #3B5BDB;
+  --tok-str: #1A7F4B;
+  --tok-comment: #8A847D;
+  --tok-num: #B45309;
+  --tok-type: #6D28D9;
+  --tok-key: #0369A1;
+}
+
+/* ----------------------------------------------------------------------------
+   Shared Scale, Motion, Typography & Legacy Aliases
+   (Bound on every theme root so descendant theme switches re-resolve cleanly)
+   ---------------------------------------------------------------------------- */
+
+:root,
+html[data-theme="dark"],
+.theme-dark,
+.eps-shell.theme-dark,
+html[data-theme="light"],
+.theme-light,
+.eps-shell.theme-light {
+  /* Radii */
+  --radius-xs: 6px;
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 16px;
+  --radius-pill: 9999px;
+
+  /* Motion */
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --dur-fast: 120ms;
+  --dur-base: 150ms;
+
+  /* Spatial layout */
+  --sidebar-width: 268px;
+  --inspector-width: 348px;
+  --canvas-max-width: 760px;
+
+  /* Typography stacks */
+  --font-sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", "SFMono-Regular", ui-monospace, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+
+  /* Legacy variable aliases (mapped cleanly to canonical semantic tokens) */
+  --bg: var(--bg-canvas);
+  --surface: var(--bg-surface);
+  --surface-2: var(--bg-subtle);
+  --surface-hover: var(--bg-hover);
+  --surface-active: var(--bg-active);
+  --border: var(--border-subtle);
+  --fg: var(--text-primary);
+  --fg-soft: var(--text-secondary);
+  --muted: var(--text-muted);
+  --accent-bg: var(--accent-soft);
+  --ok: var(--status-online);
+  --ok-soft: var(--status-online-soft);
+  --warn: var(--status-warn);
+  --warn-soft: var(--status-warn-soft);
+  --err: var(--status-error);
+  --err-soft: var(--status-error-soft);
+  --code-bg: var(--bg-code);
+  --backdrop: var(--bg-overlay);
+  --sans: var(--font-sans);
+  --mono: var(--font-mono);
+  --ease: var(--dur-base) var(--ease-out);
+}
+
+/* ============================================================================
+   Reset & Optical Base Typography
+   ============================================================================ */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.55;
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-default) transparent;
+  transition: background-color var(--dur-base) var(--ease-out),
+    color var(--dur-base) var(--ease-out);
+}
+
+#app {
+  height: 100%;
+}
+
+button,
+input,
+textarea,
+select {
+  font: inherit;
+  color: inherit;
+}
+
+a {
+  color: var(--accent);
+  text-underline-offset: 2px;
+}
+
+::selection {
+  background: var(--accent-soft);
+  color: var(--text-primary);
+}
+
+/* ============================================================================
+   Minimalist Boot Screen (Light & Dark aware)
+   ============================================================================ */
+
+.eps-boot {
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--bg-canvas);
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+.eps-boot-inner {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+}
+
+.eps-boot-mark {
+  width: 28px;
+  height: 28px;
+  color: var(--accent);
+  opacity: 0.92;
+}
+
+.eps-boot-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+}
+
+.eps-boot-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  box-shadow: 0 0 0 0 var(--accent-pulse);
+  animation: eps-pulse 2s var(--ease-out) infinite;
+}
+
+.eps-boot-label {
+  color: var(--text-secondary);
+  letter-spacing: -0.005em;
+}
+
+/* ============================================================================
+   Focus Rings
+   ============================================================================ */
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+button:focus-visible,
+input:focus-visible,
+textarea:focus-visible,
+select:focus-visible,
+a:focus-visible,
+[tabindex]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+  box-shadow: 0 0 0 4px var(--accent-soft);
+}
+
+/* ============================================================================
+   Subtle Refined Scrollbars
+   ============================================================================ */
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--border-default);
+  border-radius: var(--radius-pill);
+  transition: background-color var(--dur-fast) var(--ease-out);
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--border-strong);
+}
+
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+/* ============================================================================
+   Icons, Tabular Typography & Utilities
+   ============================================================================ */
+
+.eps-ico {
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+  display: inline-block;
+  vertical-align: middle;
+}
+
+.eps-ico-sm {
+  width: 14px;
+  height: 14px;
+}
+
+.eps-ico-xs {
+  width: 12px;
+  height: 12px;
+}
+
+.eps-ico-lg {
+  width: 18px;
+  height: 18px;
+}
+
+.eps-brand-svg {
+  width: 20px;
+  height: 20px;
+  color: var(--accent);
+  flex-shrink: 0;
+  display: inline-block;
+}
+
+.eps-mono,
+.eps-tabular {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.eps-secondary {
+  color: var(--text-secondary);
+}
+
+.eps-muted {
+  color: var(--text-muted);
+}
+
+.eps-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+kbd {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  line-height: 1.2;
+  padding: 2px 5px;
+  border-radius: 5px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  box-shadow: 0 1px 0 var(--border-subtle);
+}
+
+/* ============================================================================
+   Status Dots & Calm Breathing Pulse
+   ============================================================================ */
+
+.eps-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: var(--radius-pill);
+  display: inline-block;
+  flex-shrink: 0;
+  background: var(--status-offline);
+  transition: background-color var(--dur-base) var(--ease-out);
+}
+
+.dot-ok {
+  background: var(--status-online);
+}
+
+.dot-working,
+.dot-pulse {
+  background: var(--accent);
+  box-shadow: 0 0 0 0 var(--accent-pulse);
+  animation: eps-pulse 2s var(--ease-out) infinite;
+}
+
+.dot-waiting {
+  background: var(--status-warn);
+}
+
+.dot-err,
+.dot-error {
+  background: var(--status-error);
+}
+
+.dot-muted {
+  background: var(--status-offline);
+  opacity: 0.7;
+}
+
+@keyframes eps-pulse {
+  0% {
+    box-shadow: 0 0 0 0 var(--accent-pulse);
+    opacity: 1;
+  }
+  65% {
+    box-shadow: 0 0 0 5px transparent;
+    opacity: 0.78;
+  }
+  100% {
+    box-shadow: 0 0 0 0 transparent;
+    opacity: 1;
+  }
+}
+
+/* ============================================================================
+   Reduced Motion Accessibility
+   ============================================================================ */
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

@@ -40,6 +40,21 @@
     }
   }
 
+  function resolvePreferredTheme() {
+    const saved = storageGet(STORAGE_KEYS.theme);
+    if (saved === "light" || saved === "dark") return saved;
+    if (
+      window.matchMedia &&
+      window.matchMedia("(prefers-color-scheme: light)").matches
+    ) {
+      return "light";
+    }
+    return "dark";
+  }
+
+  // Apply persisted or OS-preferred theme immediately before WASM boot to prevent flash.
+  document.documentElement.dataset.theme = resolvePreferredTheme();
+
   function callWithString(fn, str) {
     const bytes = enc.encode(str);
     const ptr = wasm.wasm_alloc(bytes.length) >>> 0;
@@ -259,7 +274,9 @@
   function syncPersistedPrefsFromDom() {
     const shell = root.querySelector(".eps-shell");
     if (!shell) return;
-    storageSet(STORAGE_KEYS.theme, shell.classList.contains("theme-light") ? "light" : "dark");
+    const theme = shell.classList.contains("theme-light") ? "light" : "dark";
+    document.documentElement.dataset.theme = theme;
+    storageSet(STORAGE_KEYS.theme, theme);
     storageSet(STORAGE_KEYS.sidebar, shell.classList.contains("has-sidebar") ? "1" : "0");
     storageSet(STORAGE_KEYS.inspector, shell.classList.contains("has-inspector") ? "1" : "0");
   }
@@ -294,15 +311,22 @@
       const out = card?.querySelector(".eps-bash-out");
       const cmd = card?.querySelector(".eps-bash-cmd");
       text = out ? out.textContent || "" : cmd ? (cmd.textContent || "").replace(/^\$\s*/, "") : "";
+    } else if (target === "assistant") {
+      const prose = btn.closest(".eps-assistant")?.querySelector(".eps-prose");
+      if (prose) text = prose.textContent || "";
+    } else if (target === "diagnostics") {
+      const src = root.querySelector(".eps-diag-snapshot-source");
+      if (src) text = src.textContent || "";
     }
     if (!text) return;
 
     const showCopied = () => {
-      const orig = btn.textContent;
-      btn.textContent = "Copied";
+      const labelEl = btn.querySelector("span") || btn;
+      const orig = labelEl.textContent;
+      labelEl.textContent = "Copied";
       btn.classList.add("is-copied");
       window.setTimeout(() => {
-        btn.textContent = orig;
+        labelEl.textContent = orig;
         btn.classList.remove("is-copied");
       }, 1200);
     };
@@ -351,7 +375,13 @@
     const stopEl = ev.target.closest("[data-stop-propagation]");
     const btn = ev.target.closest("[data-action]");
     if (!btn) return;
-    if (stopEl && btn.classList.contains("eps-modal-backdrop")) return;
+    if (
+      stopEl &&
+      (btn.classList.contains("eps-modal-backdrop") ||
+        btn.classList.contains("eps-diag-backdrop"))
+    ) {
+      return;
+    }
 
     const action = btn.dataset.action;
     if (action === "copy-text") {
@@ -365,13 +395,31 @@
       updateJumpLatestButton();
       return;
     }
+    if (action === "use-starter") {
+      const ta = root.querySelector('textarea[name="prompt"]');
+      if (ta && btn.dataset.prompt) {
+        ta.value = btn.dataset.prompt;
+        autoResizeTextarea(ta);
+        ta.focus();
+      }
+      return;
+    }
 
     if (action === "switch-view") dispatchUiEvent({ type: "switch_view", view: btn.dataset.view }, true);
     else if (action === "toggle-theme") dispatchUiEvent({ type: "toggle_theme" }, true);
     else if (action === "toggle-sidebar") dispatchUiEvent({ type: "toggle_sidebar" }, true);
     else if (action === "toggle-inspector") dispatchUiEvent({ type: "toggle_inspector" }, true);
     else if (action === "switch-inspector-tab") dispatchUiEvent({ type: "switch_inspector_tab", tab: btn.dataset.tab }, true);
-    else if (action === "toggle-swarm-group") dispatchUiEvent({ type: "toggle_swarm_group", swarm_id: btn.dataset.swarmId }, true);
+    else if (action === "toggle-swarm-group") {
+      dispatchUiEvent(
+        {
+          type: "toggle_swarm_group",
+          swarm_id: btn.dataset.swarmId,
+          host_peer: btn.dataset.hostPeer || null,
+        },
+        true
+      );
+    }
     else if (action === "open-user-agent") {
       stickToBottom = true;
       dispatchUiEvent({ type: "open_user_agent" });
@@ -388,6 +436,24 @@
     else if (action === "compact-session") dispatchUiEvent({ type: "compact_session", focus: null }, true);
     else if (action === "open-modal") dispatchUiEvent({ type: "open_modal", modal: btn.dataset.modal }, true);
     else if (action === "close-modal") dispatchUiEvent({ type: "close_modal" }, true);
+    else if (action === "toggle-diagnostics") dispatchUiEvent({ type: "toggle_diagnostics" }, true);
+    else if (action === "open-diagnostics") dispatchUiEvent({ type: "open_diagnostics" }, true);
+    else if (action === "close-diagnostics") dispatchUiEvent({ type: "close_diagnostics" }, true);
+    else if (action === "refresh-diagnostics") dispatchUiEvent({ type: "refresh_diagnostics" }, true);
+    else if (action === "clear-diagnostic-errors") dispatchUiEvent({ type: "clear_diagnostic_errors" }, true);
+    else if (action === "toggle-trace") dispatchUiEvent({ type: "toggle_trace" }, true);
+    else if (action === "respond-card") {
+      dispatchUiEvent(
+        {
+          type: "respond_card",
+          card_id: btn.dataset.cardId,
+          swarm_id: btn.dataset.swarmId || null,
+          choice: btn.dataset.choice || null,
+          text: null,
+        },
+        true
+      );
+    }
     else if (action === "disconnect-rendezvous") dispatchUiEvent({ type: "disconnect_rendezvous" }, true);
     else if (action === "palette-select") dispatchUiEvent({ type: "palette_select", index: Number(btn.dataset.index) });
     else if (action === "slash-select") dispatchUiEvent({ type: "slash_select", index: Number(btn.dataset.index) });
@@ -402,7 +468,16 @@
       dispatchUiEvent({ type: "open_session", session_id: btn.dataset.sessionId });
     }
     else if (action === "refresh-sessions") dispatchUiEvent({ type: "refresh_sessions" }, true);
-    else if (action === "open-swarm") dispatchUiEvent({ type: "open_swarm", swarm_id: btn.dataset.swarmId }, true);
+    else if (action === "open-swarm") {
+      dispatchUiEvent(
+        {
+          type: "open_swarm",
+          swarm_id: btn.dataset.swarmId,
+          host_peer: btn.dataset.hostPeer || null,
+        },
+        true
+      );
+    }
     else if (action === "refresh-swarm") dispatchUiEvent({ type: "refresh_swarm" }, true);
     else if (action === "select-swarm-member") dispatchUiEvent({ type: "select_swarm_member", name: btn.dataset.member }, true);
     else if (action === "jump-worker") {
@@ -411,6 +486,7 @@
         type: "jump_to_worker",
         name: btn.dataset.member,
         swarm_id: btn.dataset.swarmId || null,
+        host_peer: btn.dataset.hostPeer || null,
       });
     }
     else if (action === "cancel-turn") dispatchUiEvent({ type: "cancel_turn" }, true);
@@ -463,6 +539,20 @@
       if (ta && ta.value.trim()) {
         stickToBottom = true;
         dispatchUiEvent({ type: "submit_prompt", text: ta.value, mode: "normal" });
+      }
+    } else if (action === "respond-card-form") {
+      const replyInput = form.querySelector('input[name="card_reply"]');
+      if (replyInput && replyInput.value.trim()) {
+        dispatchUiEvent(
+          {
+            type: "respond_card",
+            card_id: form.dataset.cardId,
+            swarm_id: form.dataset.swarmId || null,
+            choice: null,
+            text: replyInput.value.trim(),
+          },
+          true
+        );
       }
     } else if (action === "post-board") {
       const from = form.querySelector('input[name="from"]');
@@ -569,9 +659,21 @@
       return;
     }
 
+    if (mod && ev.shiftKey && ev.key.toLowerCase() === "d") {
+      ev.preventDefault();
+      dispatchUiEvent({ type: "toggle_diagnostics" }, true);
+      return;
+    }
+
     if (ev.key === "Escape" && root.querySelector(".eps-modal")) {
       ev.preventDefault();
       dispatchUiEvent({ type: "close_modal" }, true);
+      return;
+    }
+
+    if (ev.key === "Escape" && root.querySelector(".eps-diagnostics-drawer")) {
+      ev.preventDefault();
+      dispatchUiEvent({ type: "close_diagnostics" }, true);
       return;
     }
 
@@ -631,10 +733,11 @@
   });
 
   function hydratePersistedPrefs() {
-    const savedTheme = storageGet(STORAGE_KEYS.theme);
-    if (savedTheme === "light" || savedTheme === "dark") {
-      callWithString(wasm.handle_ui_event, JSON.stringify({ type: "set_theme", theme: savedTheme }));
-    }
+    const preferredTheme = resolvePreferredTheme();
+    callWithString(
+      wasm.handle_ui_event,
+      JSON.stringify({ type: "set_theme", theme: preferredTheme })
+    );
     const savedSidebar = storageGet(STORAGE_KEYS.sidebar);
     if (savedSidebar === "0" || savedSidebar === "1") {
       callWithString(

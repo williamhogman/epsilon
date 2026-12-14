@@ -33,10 +33,12 @@ pub use rendezvous_crypto::{
     render_pairing_qr_svg, rendezvous_aad,
 };
 pub use state::{
-    ALL_THINKING_LEVELS, AssistantTurnView, BashBlockView, DEFAULT_MODEL_NAME, FALLBACK_MODELS,
-    ImageMarkerView, QueuedPromptChip, RemoteSessionContext, RendezvousPairingView, SwarmTreeRow,
-    ThoughtBlockState, TreeNodeRow, WebSessionSummary, WebSwarmSummary, WebTranscriptItem,
-    WebUiState, extract_mentions, model_badges, thinking_level_label,
+    ALL_THINKING_LEVELS, AssistantTurnView, BashBlockView, BudgetSummarySnapshot,
+    DEFAULT_MODEL_NAME, DaemonInfoSnapshot, DiagnosticErrorEntry, FALLBACK_MODELS, ImageMarkerView,
+    InboundPolicySnapshot, MAX_DIAGNOSTIC_ERRORS, MeshStatusSnapshot, QueuedPromptChip,
+    RemoteSessionContext, RendezvousPairingView, SwarmKey, SwarmTreeRow, ThoughtBlockState,
+    TreeNodeRow, WebCardKind, WebCardStatus, WebCardView, WebSessionSummary, WebSwarmSummary,
+    WebTranscriptItem, WebUiState, extract_mentions, model_badges, thinking_level_label,
 };
 pub use transport::{
     ActiveModal, ConnectionStatus, EnvelopeCodec, InspectorTab, PlaintextJsonCodec, QueueTransport,
@@ -148,6 +150,17 @@ mod tests {
             },
         ));
 
+        // Default calm mode ([D77]) escapes assistant prose + errors without dumping raw bash stdout.
+        let calm_html = state.render_app_html();
+        assert!(!calm_html.contains("<script>"));
+        assert!(!calm_html.contains("<svg onload"));
+        assert!(!calm_html.contains("<iframe "));
+        assert!(!calm_html.contains("<img "));
+        assert!(calm_html.contains("&lt;script&gt;steal()&lt;/script&gt;"));
+        assert!(calm_html.contains("&lt;iframe src=evil&gt;"));
+
+        // Opt-in trace mode also strictly escapes raw bash command & stdout/stderr chunks.
+        state.show_trace = true;
         let html = state.render_app_html();
         assert!(!html.contains("<script>"));
         assert!(!html.contains("<svg onload"));
@@ -233,8 +246,9 @@ mod tests {
             other => panic!("unexpected transcript item: {other:?}"),
         }
 
-        // Toggle thought open and verify it renders.
+        // Opt into trace mode, toggle thought open, and verify thought + token usage render.
         let mut transport = QueueTransport::default();
+        state.handle_ui_event(UiEvent::SetTraceVisible { visible: true }, &mut transport);
         state.handle_ui_event(UiEvent::ToggleThought { turn_index: 0 }, &mut transport);
         let html = state.render_app_html();
         assert!(html.contains("Checking cargo tests..."));
@@ -307,7 +321,8 @@ mod tests {
             },
         ));
 
-        // Right after completion (newest item), successful bash block stays visible.
+        // In opt-in trace mode, right after completion (newest item), successful bash block stays visible.
+        state.show_trace = true;
         let fresh_html = state.render_app_html();
         assert!(fresh_html.contains("$ cargo test"));
         assert!(fresh_html.contains("exit 0"));
@@ -670,6 +685,7 @@ mod tests {
             UiEvent::JumpToWorker {
                 name: "sub-checker".to_owned(),
                 swarm_id: None,
+                host_peer: None,
             },
             &mut transport,
         );
@@ -1147,6 +1163,13 @@ mod tests {
                     "title": "Promoted",
                     "project": "epsilon"
                 }),
+                "respond_card" => json!({
+                    "type": tag,
+                    "card_id": "card-1",
+                    "swarm_id": "sw-1",
+                    "choice": "Approve",
+                    "text": null
+                }),
                 other => {
                     // Any newly added tag in app.js still gets deserialized (and fails loudly
                     // here if it has required fields or doesn't match a UiEvent variant).
@@ -1344,6 +1367,7 @@ mod tests {
         state.handle_ui_event(
             UiEvent::OpenSwarm {
                 swarm_id: "swarm-b".to_owned(),
+                host_peer: None,
             },
             &mut transport,
         );
@@ -1931,6 +1955,7 @@ mod tests {
                 delta: "Fixing the compile error now.".to_owned(),
             },
         ));
+        state.show_trace = true;
         let html = state.render_app_html();
         assert!(html.contains("exit 101"));
         assert!(html.contains("mismatched types"));
@@ -2317,6 +2342,7 @@ mod tests {
             UiEvent::JumpToWorker {
                 name: "coordinator".to_owned(),
                 swarm_id: Some("swarm-b".to_owned()),
+                host_peer: None,
             },
             &mut transport,
         );
@@ -2360,6 +2386,7 @@ mod tests {
         state.handle_ui_event(
             UiEvent::OpenSwarm {
                 swarm_id: "sw-1".to_owned(),
+                host_peer: None,
             },
             &mut transport,
         );
@@ -2637,6 +2664,7 @@ mod tests {
             UiEvent::JumpToWorker {
                 name: "gpu-worker".to_owned(),
                 swarm_id: Some("sw-hybrid".to_owned()),
+                host_peer: None,
             },
             &mut transport,
         );
@@ -3213,7 +3241,7 @@ mod tests {
         assert_eq!(paired_boot[6].params, json!({ "refresh_remote": false }));
         assert_eq!(paired_boot[8].method, "mesh.list");
 
-        let active_peer = make_peer(&"dd".repeat(32), "lovable-dev", false);
+        let active_peer = make_peer(&"dd".repeat(32), "studio-dev", false);
         paired_state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
             paired_boot[8].id.clone(),
             json!({ "peers": [active_peer.clone()] }),
@@ -3270,6 +3298,790 @@ mod tests {
         assert_eq!(
             reconnect_followups[0].params,
             json!({ "refresh_remote": true })
+        );
+    }
+
+    #[test]
+    fn d72_light_dark_theme_data_attr_and_zero_raw_hex_peer_ids_in_default_ui() {
+        let mut state = WebUiState::new();
+        let mut transport = QueueTransport::default();
+        let raw_hex_peer = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+
+        let dark_html = state.render_app_html();
+        assert!(dark_html.contains(r#"data-theme="dark""#));
+        assert!(dark_html.contains("theme-dark"));
+        assert!(dark_html.contains(r#"data-diagnostics-open="0""#));
+        assert!(!dark_html.contains("eps-diagnostics-drawer"));
+        assert!(!dark_html.contains(r#"style=""#));
+
+        state.handle_ui_event(UiEvent::ToggleTheme, &mut transport);
+        let light_html = state.render_app_html();
+        assert!(light_html.contains(r#"data-theme="light""#));
+        assert!(light_html.contains("theme-light"));
+
+        // Hydrate a gateway snapshot with a raw 64-char hex PeerId; default UI must never leak it.
+        state.local_peer_id = Some(PeerId::from("local-peer"));
+        state.mesh_nodes.push(GatewayNodeSnapshot {
+            peer_id: PeerId::from(raw_hex_peer),
+            label: "build-server".to_owned(),
+            trust_tier: NodeTrustTier::DevServer,
+            is_local: false,
+            online: true,
+            capabilities: NodeCapabilities::default(),
+            projects: vec![],
+            swarms: vec![],
+            sessions: vec![],
+            last_refreshed_ms: Some(1_000),
+        });
+        state
+            .peer_labels
+            .insert(PeerId::from(raw_hex_peer), "build-server".to_owned());
+
+        let default_html = state.render_app_html();
+        assert!(default_html.contains("build-server"));
+        assert!(
+            !default_html.contains(raw_hex_peer),
+            "default UI must never expose raw 64-char hex PeerIds"
+        );
+        assert!(!default_html.contains(r#"style=""#));
+    }
+
+    #[test]
+    fn d72_diagnostics_drawer_hidden_by_default_opens_via_ui_slash_palette_and_escapes_xss() {
+        let mut state = WebUiState::new();
+        let mut transport = QueueTransport::default();
+
+        // Boot must NOT emit diagnostics RPCs and drawer is strictly hidden.
+        state.bootstrap(&mut transport);
+        let boot_reqs = transport.drain_outgoing_requests();
+        assert!(!boot_reqs.iter().any(|r| r.method == "daemon.info"));
+        assert!(!boot_reqs.iter().any(|r| r.method == "mesh.status"));
+        assert!(!boot_reqs.iter().any(|r| r.method == "policy.get"));
+        assert!(!boot_reqs.iter().any(|r| r.method == "mesh.budget.summary"));
+        assert!(!state.diagnostics_open);
+        assert!(!state.render_app_html().contains("eps-diagnostics-drawer"));
+
+        // Open via /diagnostics slash command -> emits exact 4 diagnostics RPCs.
+        state.handle_ui_event(
+            UiEvent::SubmitPrompt {
+                text: "/diagnostics".to_owned(),
+                mode: PromptMode::Normal,
+            },
+            &mut transport,
+        );
+        assert!(state.diagnostics_open);
+        let diag_reqs = transport.drain_outgoing_requests();
+        let methods: Vec<&str> = diag_reqs.iter().map(|r| r.method.as_str()).collect();
+        assert_eq!(
+            methods,
+            vec![
+                "daemon.info",
+                "mesh.status",
+                "policy.get",
+                "mesh.budget.summary"
+            ]
+        );
+
+        // Hydrate responses with XSS payloads and verify strict escaping + zero inline styles.
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
+            diag_reqs[0].id.clone(),
+            json!({
+                "pid": 4242,
+                "home_dir": "/home/owner/.epsilon",
+                "socket_path": "/home/owner/.epsilon/daemon.sock",
+                "sessions_count": 3,
+                "swarms_count": 2,
+                "tasks_count": 1,
+                "schedules_count": 0,
+                "latest_seq": 99,
+                "default_model": "gemini-4-neon<script>bad()</script>",
+                "model_configured": true,
+                "model_auth_error": null,
+                "draining": false,
+                "active_turns": 1,
+                "running_tasks": 1,
+                "iroh_relay_mode": "default"
+            }),
+        )));
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
+            diag_reqs[1].id.clone(),
+            json!({
+                "peer_id": "abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234",
+                "initialized": true,
+                "has_root_ca": true,
+                "iroh_listening": true,
+                "iroh_relay_mode": "custom",
+                "relay_url": "https://relay.example/<img src=x onerror=alert(1)>",
+                "bound_addrs": ["127.0.0.1:4433"],
+                "peer_count": 2,
+                "revoked_count": 0
+            }),
+        )));
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
+            diag_reqs[2].id.clone(),
+            json!({
+                "policy": {
+                    "default_unknown": "off",
+                    "default_dev_server": "ask",
+                    "default_ephemeral_vm": "off",
+                    "per_project": {},
+                    "per_peer": {},
+                    "max_dispatch_ttl_ms": 600000,
+                    "max_concurrent_remote_workers": 4
+                },
+                "local_tier": "owner_device",
+                "path": "/home/owner/.epsilon/policy.json"
+            }),
+        )));
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
+            diag_reqs[3].id.clone(),
+            json!({ "budgets": [] }),
+        )));
+        state.record_diagnostic_error("mesh.status", Some(-32001), "<b>relay timeout</b>");
+
+        let html = state.render_app_html();
+        assert!(html.contains("eps-diagnostics-drawer"));
+        assert!(html.contains("4242"));
+        assert!(html.contains("abcd1234…1234"));
+        assert!(!html.contains("<script>bad()"));
+        assert!(!html.contains("<img src=x"));
+        assert!(!html.contains("<b>relay timeout</b>"));
+        assert!(html.contains("&lt;b&gt;relay timeout&lt;/b&gt;"));
+        assert!(!html.contains(r#"style=""#));
+
+        // Clear diagnostic errors works cleanly.
+        state.handle_ui_event(UiEvent::ClearDiagnosticErrors, &mut transport);
+        assert!(state.recent_rpc_errors.is_empty());
+
+        // Close & reopen via Command Palette "Diagnostics" item.
+        state.handle_ui_event(UiEvent::CloseDiagnostics, &mut transport);
+        assert!(!state.diagnostics_open);
+        let palette = build_palette_items(&state, "diagnostics");
+        assert!(
+            palette
+                .iter()
+                .any(|item| item.action == PaletteAction::OpenDiagnostics)
+        );
+    }
+
+    #[test]
+    fn bug83_node_scoped_swarm_key_keeps_duplicate_local_and_remote_self_host_swarms_independent() {
+        let mut state = WebUiState::new();
+        let mut transport = QueueTransport::default();
+        state.bootstrap(&mut transport);
+        let boot_reqs = transport.drain_outgoing_requests();
+        let gw_req = boot_reqs
+            .iter()
+            .find(|r| r.method == "mesh.gateway.snapshot")
+            .expect("bootstrap emits mesh.gateway.snapshot");
+
+        let local_peer = PeerId::from("peer-laptop-local");
+        let remote_peer = PeerId::from("peer-server-remote");
+
+        // Local node has an old paused swarm named `self-host` (unassigned project)
+        let mut local_members = BTreeMap::new();
+        local_members.insert(
+            "coordinator".to_owned(),
+            SwarmMember {
+                name: "coordinator".to_owned(),
+                session_id: SessionId::from("sess-local-old"),
+                state: MemberState::Stopped,
+                model: ModelConfig::new("gemini-4-neon"),
+                workspace_mode: WorkspaceMode::Inherit,
+                workspace_path: "/Users/owner/src/epsilon".to_owned(),
+                branch: None,
+                spawned_by: None,
+                parent: None,
+                host_peer: None,
+                depth: 0,
+                last_board_seq: 0,
+            },
+        );
+        let local_self_host = SwarmRoster {
+            swarm_id: SwarmId::from("self-host"),
+            title: "Local Old Self-Host".to_owned(),
+            base_repo_path: "/Users/owner/src/epsilon".to_owned(),
+            project: None,
+            created_at_ms: 1,
+            stall_timeout_ms: None,
+            members: local_members,
+        };
+
+        // Remote node has the LIVE running swarm ALSO named `self-host` under project `epsilon`!
+        let mut remote_members = BTreeMap::new();
+        remote_members.insert(
+            "coordinator".to_owned(),
+            SwarmMember {
+                name: "coordinator".to_owned(),
+                session_id: SessionId::from("sess-remote-live"),
+                state: MemberState::Working,
+                model: ModelConfig::new("gemini-4-neon"),
+                workspace_mode: WorkspaceMode::Inherit,
+                workspace_path: "/home/owner/src/epsilon".to_owned(),
+                branch: None,
+                spawned_by: None,
+                parent: None,
+                host_peer: Some(remote_peer.clone()),
+                depth: 0,
+                last_board_seq: 0,
+            },
+        );
+        remote_members.insert(
+            "ui-director".to_owned(),
+            SwarmMember {
+                name: "ui-director".to_owned(),
+                session_id: SessionId::from("sess-remote-ui"),
+                state: MemberState::Working,
+                model: ModelConfig::new("gemini-4-neon"),
+                workspace_mode: WorkspaceMode::Worktree,
+                workspace_path: "/home/owner/src/.epsilon-worktrees/epsilon/ui-director".to_owned(),
+                branch: Some("epsilon/ui-director".to_owned()),
+                spawned_by: Some("coordinator".to_owned()),
+                parent: Some("coordinator".to_owned()),
+                host_peer: Some(remote_peer.clone()),
+                depth: 1,
+                last_board_seq: 0,
+            },
+        );
+        let remote_self_host = SwarmRoster {
+            swarm_id: SwarmId::from("self-host"),
+            title: "Live Server Self-Host".to_owned(),
+            base_repo_path: "/home/owner/src/epsilon".to_owned(),
+            project: Some(ProjectSlug::from("epsilon")),
+            created_at_ms: 10,
+            stall_timeout_ms: None,
+            members: remote_members,
+        };
+
+        let snapshot = MeshGatewaySnapshot {
+            local_peer_id: local_peer.clone(),
+            nodes: vec![
+                GatewayNodeSnapshot {
+                    peer_id: local_peer,
+                    label: "laptop".to_owned(),
+                    trust_tier: NodeTrustTier::OwnerDevice,
+                    is_local: true,
+                    online: true,
+                    capabilities: NodeCapabilities::default(),
+                    projects: vec![],
+                    swarms: vec![local_self_host],
+                    sessions: vec![],
+                    last_refreshed_ms: Some(100),
+                },
+                GatewayNodeSnapshot {
+                    peer_id: remote_peer.clone(),
+                    label: "dev-server".to_owned(),
+                    trust_tier: NodeTrustTier::DevServer,
+                    is_local: false,
+                    online: true,
+                    capabilities: NodeCapabilities::default(),
+                    projects: vec![ProjectRecord {
+                        slug: ProjectSlug::from("epsilon"),
+                        title: "Epsilon Core".to_owned(),
+                        repo_path: "/home/owner/src/epsilon".to_owned(),
+                        canonical_git_remote: None,
+                        default_model: None,
+                        token_budget: None,
+                        mcp_config_path: None,
+                        skills_paths: vec![],
+                        created_at_ms: 10,
+                        updated_at_ms: 20,
+                    }],
+                    swarms: vec![remote_self_host],
+                    sessions: vec![],
+                    last_refreshed_ms: Some(200),
+                },
+            ],
+            budgets: vec![],
+            pending_approvals_count: 0,
+        };
+
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
+            gw_req.id.clone(),
+            serde_json::to_value(snapshot).unwrap(),
+        )));
+
+        // BOTH swarms must exist independently without shadowing!
+        assert_eq!(state.swarms.len(), 2);
+        assert!(
+            state
+                .swarm_rosters
+                .contains_key(&SwarmKey::local(SwarmId::from("self-host")))
+        );
+        assert!(state.swarm_rosters.contains_key(&SwarmKey::remote(
+            remote_peer.clone(),
+            SwarmId::from("self-host")
+        )));
+
+        let html = state.render_app_html();
+        assert!(html.contains("Local Old Self-Host"));
+        assert!(html.contains("Live Server Self-Host"));
+        assert!(html.contains("Epsilon Core"));
+        assert!(html.contains("ui-director"));
+        assert!(html.contains(r#"data-host-peer="peer-server-remote""#));
+
+        // Collapsing local self-host does NOT collapse remote self-host!
+        state.handle_ui_event(
+            UiEvent::ToggleSwarmGroup {
+                swarm_id: "self-host".to_owned(),
+                host_peer: None,
+            },
+            &mut transport,
+        );
+        assert!(
+            state
+                .collapsed_swarms
+                .contains(&SwarmKey::local(SwarmId::from("self-host")))
+        );
+        assert!(!state.collapsed_swarms.contains(&SwarmKey::remote(
+            remote_peer.clone(),
+            SwarmId::from("self-host")
+        )));
+
+        // Opening remote self-host dispatches mesh.gateway.proxy (NOT local swarm.status)!
+        state.handle_ui_event(
+            UiEvent::OpenSwarm {
+                swarm_id: "self-host".to_owned(),
+                host_peer: Some(remote_peer.clone()),
+            },
+            &mut transport,
+        );
+        let remote_reqs = transport.drain_outgoing_requests();
+        assert!(
+            remote_reqs
+                .iter()
+                .any(|r| r.method == "mesh.gateway.proxy"
+                    && r.params["peer_id"] == "peer-server-remote"),
+            "opening remote self-host must proxy to remote peer"
+        );
+        assert!(!remote_reqs.iter().any(|r| r.method == "swarm.status"));
+
+        // MUST #1: Switching Inspector tab & SwitchView::Swarm preserve remote host_peer (zero local clobber!).
+        state.handle_ui_event(
+            UiEvent::SwitchInspectorTab {
+                tab: InspectorTab::Tasks,
+            },
+            &mut transport,
+        );
+        let _ = transport.drain_outgoing_requests();
+        state.handle_ui_event(
+            UiEvent::SwitchInspectorTab {
+                tab: InspectorTab::Board,
+            },
+            &mut transport,
+        );
+        let tab_reqs = transport.drain_outgoing_requests();
+        assert!(tab_reqs.iter().any(|r| r.method == "mesh.gateway.proxy"));
+        assert!(!tab_reqs.iter().any(|r| r.method == "swarm.status"));
+        assert_eq!(
+            state.active_swarm_key(),
+            Some(SwarmKey::remote(
+                remote_peer.clone(),
+                SwarmId::from("self-host")
+            ))
+        );
+
+        state.handle_ui_event(
+            UiEvent::SwitchView {
+                view: WebView::Swarm,
+            },
+            &mut transport,
+        );
+        let view_reqs = transport.drain_outgoing_requests();
+        assert!(view_reqs.iter().any(|r| r.method == "mesh.gateway.proxy"));
+        assert!(!view_reqs.iter().any(|r| r.method == "swarm.status"));
+
+        // MUST #2: PostBoard & remote board RespondCard fail closed on read-only remote swarm!
+        state.board_cards.push(WebCardView {
+            card_id: "remote-card-1".to_owned(),
+            parent_card_id: None,
+            thread_id: None,
+            swarm_id: Some(SwarmId::from("self-host")),
+            author: "ui-director".to_owned(),
+            title: "Remote question".to_owned(),
+            status: WebCardStatus::Open,
+            kind: WebCardKind::Question {
+                prompt: "Pick one".to_owned(),
+                choices: vec!["A".to_owned()],
+                multi_select: false,
+                allow_freeform: true,
+            },
+            response_summary: None,
+        });
+        let remote_board_html = state.render_app_html();
+        assert!(remote_board_html.contains("Viewing remote board on <strong>dev-server</strong>"));
+        assert!(remote_board_html.contains("read-only"));
+        assert!(!remote_board_html.contains(r#"data-action="post-board""#));
+        assert!(!remote_board_html.contains(r#"data-action="respond-card""#));
+        assert!(!remote_board_html.contains(r#"style=""#));
+
+        state.handle_ui_event(
+            UiEvent::PostBoard {
+                from: "owner".to_owned(),
+                body: "should not post locally".to_owned(),
+                urgent: false,
+            },
+            &mut transport,
+        );
+        assert!(transport.drain_outgoing_requests().is_empty());
+        assert!(
+            state
+                .status_banner
+                .as_deref()
+                .is_some_and(|b| b.contains("read-only"))
+        );
+
+        state.handle_ui_event(
+            UiEvent::RespondCard {
+                card_id: "remote-card-1".to_owned(),
+                swarm_id: Some("self-host".to_owned()),
+                choice: Some("A".to_owned()),
+                text: None,
+            },
+            &mut transport,
+        );
+        assert!(transport.drain_outgoing_requests().is_empty());
+
+        // Local inbox cards remain interactive even while viewing a remote swarm!
+        state.inbox_cards.push(WebCardView {
+            card_id: "local-inbox-card-1".to_owned(),
+            parent_card_id: None,
+            thread_id: None,
+            swarm_id: Some(SwarmId::from("self-host")),
+            author: "coordinator".to_owned(),
+            title: "Local inbox question".to_owned(),
+            status: WebCardStatus::Open,
+            kind: WebCardKind::Question {
+                prompt: "Proceed?".to_owned(),
+                choices: vec!["Yes".to_owned()],
+                multi_select: false,
+                allow_freeform: false,
+            },
+            response_summary: None,
+        });
+        state.handle_ui_event(
+            UiEvent::RespondCard {
+                card_id: "local-inbox-card-1".to_owned(),
+                swarm_id: Some("self-host".to_owned()),
+                choice: Some("Yes".to_owned()),
+                text: None,
+            },
+            &mut transport,
+        );
+        let inbox_resp_reqs = transport.drain_outgoing_requests();
+        assert_eq!(inbox_resp_reqs.len(), 1);
+        assert_eq!(inbox_resp_reqs[0].method, "card.respond");
+
+        // MUST #3a: Local BoardPosted while viewing remote self-host increments local unread mentions
+        // and does NOT append into the remote board feed!
+        state.apply_server_frame(event_frame(
+            1,
+            EventScope::Swarm(SwarmId::from("self-host")),
+            DaemonEvent::BoardPosted {
+                message: BoardMessage {
+                    seq: 1,
+                    ts_ms: 500,
+                    swarm_id: SwarmId::from("self-host"),
+                    from: "coordinator".to_owned(),
+                    mentions: vec!["owner".to_owned()],
+                    body: "@owner local ping".to_owned(),
+                    op_id: None,
+                    origin_peer: None,
+                    lamport_ts: None,
+                },
+            },
+        ));
+        assert!(
+            state.board_messages.is_empty(),
+            "local BoardPosted must not leak into remote board view"
+        );
+        assert_eq!(
+            state.swarm_unread_mentions_for_key(&SwarmKey::local(SwarmId::from("self-host"))),
+            1
+        );
+
+        // MUST #3c: resubscribe_after_reconnect while viewing remote self-host must NOT subscribe
+        // to local EventScope::Swarm("self-host")!
+        state.resubscribe_after_reconnect(&mut transport);
+        let resub_reqs = transport.drain_outgoing_requests();
+        assert!(
+            !resub_reqs
+                .iter()
+                .any(|r| r.method == "events.subscribe" && r.params["scope"]["type"] == "swarm"),
+            "must not subscribe local daemon to a remote active swarm on reconnect"
+        );
+
+        // MUST #3b: hydrate_swarm for local self-host preserves remote self-host when remote-only existed first.
+        let mut isolated = WebUiState::new();
+        isolated.local_peer_id = Some(PeerId::from("peer-laptop-local"));
+        isolated.swarms.push(WebSwarmSummary {
+            swarm_id: SwarmId::from("self-host"),
+            title: "Live Server Self-Host".to_owned(),
+            member_count: 2,
+            project: Some(ProjectSlug::from("epsilon")),
+            host_peer: Some(remote_peer.clone()),
+        });
+        isolated.hydrate_swarm(
+            SwarmRoster {
+                swarm_id: SwarmId::from("self-host"),
+                title: "Local Hydrated Self-Host".to_owned(),
+                base_repo_path: "/Users/owner/src/epsilon".to_owned(),
+                project: None,
+                created_at_ms: 1,
+                stall_timeout_ms: None,
+                members: BTreeMap::new(),
+            },
+            vec![],
+            1,
+        );
+        assert_eq!(isolated.swarms.len(), 2);
+        assert!(
+            isolated
+                .swarms
+                .iter()
+                .any(|s| s.key() == SwarmKey::local(SwarmId::from("self-host")))
+        );
+        assert!(isolated.swarms.iter().any(|s| {
+            s.key() == SwarmKey::remote(remote_peer.clone(), SwarmId::from("self-host"))
+        }));
+
+        // Opening local self-host dispatches local swarm.status!
+        state.handle_ui_event(
+            UiEvent::OpenSwarm {
+                swarm_id: "self-host".to_owned(),
+                host_peer: None,
+            },
+            &mut transport,
+        );
+        let local_reqs = transport.drain_outgoing_requests();
+        assert!(local_reqs.iter().any(|r| r.method == "swarm.status"));
+        assert!(!local_reqs.iter().any(|r| r.method == "mesh.gateway.proxy"));
+    }
+
+    #[test]
+    fn d77_hides_raw_agent_trajectory_by_default_and_toggles_trace_on_demand() {
+        let mut state = WebUiState::new();
+        let mut transport = QueueTransport::default();
+        let sid = SessionId::from("sess-d77");
+        state.hydrate_session(
+            sample_meta("sess-d77", None),
+            SessionState::Idle,
+            vec![
+                SessionEntry {
+                    id: EntryId::from("e-1"),
+                    parent_id: None,
+                    ts_ms: 1,
+                    kind: EntryKind::UserMessage {
+                        text: "Build the minimalist UI.".to_owned(),
+                        mode: PromptMode::Normal,
+                    },
+                },
+                SessionEntry {
+                    id: EntryId::from("e-2"),
+                    parent_id: Some(EntryId::from("e-1")),
+                    ts_ms: 2,
+                    kind: EntryKind::UserMessage {
+                        text: "[System Notice (SwarmMention) from swarm:self-host/coordinator]\ninternal wakeup".to_owned(),
+                        mode: PromptMode::Normal,
+                    },
+                },
+            ],
+            2,
+        );
+        let scope = EventScope::Session(sid.clone());
+        state.apply_server_frame(event_frame(
+            3,
+            scope.clone(),
+            DaemonEvent::ThoughtDelta {
+                session_id: sid.clone(),
+                delta: "Internal secret reasoning trajectory...".to_owned(),
+            },
+        ));
+        state.apply_server_frame(event_frame(
+            4,
+            scope.clone(),
+            DaemonEvent::ToolStarted {
+                session_id: sid.clone(),
+                call: ToolCall {
+                    id: "call-d77".to_owned(),
+                    tool: CoreTool::Bash,
+                    arguments: json!({ "command": "cargo nextest run --workspace" }),
+                    thought_signature: None,
+                },
+            },
+        ));
+        state.apply_server_frame(event_frame(
+            5,
+            scope.clone(),
+            DaemonEvent::BashOutputChunk {
+                session_id: sid.clone(),
+                call_id: "call-d77".to_owned(),
+                task_id: None,
+                channel: StreamChannel::Stdout,
+                chunk: "raw stdout noise line 12345\n".to_owned(),
+            },
+        ));
+        state.apply_server_frame(event_frame(
+            6,
+            scope.clone(),
+            DaemonEvent::ToolCompleted {
+                session_id: sid.clone(),
+                result: ToolResult {
+                    call_id: "call-d77".to_owned(),
+                    tool: CoreTool::Bash,
+                    output: "ok".to_owned(),
+                    is_error: false,
+                    skipped: false,
+                    exit_code: Some(0),
+                    spilled_log_path: None,
+                    task_id: None,
+                    image: None,
+                },
+            },
+        ));
+        state.apply_server_frame(event_frame(
+            7,
+            scope,
+            DaemonEvent::TurnTextDelta {
+                session_id: sid,
+                delta: "The minimalist UI is ready and verified.".to_owned(),
+            },
+        ));
+
+        // Default view (`show_trace == false`): calm human outcomes + collapsed activity pill ONLY!
+        assert!(!state.show_trace);
+        let default_html = state.render_app_html();
+        assert!(default_html.contains("Build the minimalist UI."));
+        assert!(default_html.contains("The minimalist UI is ready and verified."));
+        assert!(default_html.contains("eps-activity-pill"));
+        assert!(default_html.contains("Completed in 3 steps"));
+        assert!(!default_html.contains("cargo nextest run --workspace"));
+        assert!(!default_html.contains("raw stdout noise line 12345"));
+        assert!(!default_html.contains("Internal secret reasoning trajectory"));
+        assert!(!default_html.contains("internal wakeup"));
+        assert!(!default_html.contains(r#"style=""#));
+
+        // Toggling trace on (via /trace on) reveals full trajectory cleanly.
+        state.handle_ui_event(
+            UiEvent::SubmitPrompt {
+                text: "/trace on".to_owned(),
+                mode: PromptMode::Normal,
+            },
+            &mut transport,
+        );
+        assert!(state.show_trace);
+        let trace_html = state.render_app_html();
+        assert!(trace_html.contains("cargo nextest run --workspace"));
+        assert!(trace_html.contains("Hide trace"));
+        assert!(!trace_html.contains(r#"style=""#));
+    }
+
+    #[test]
+    fn d78_interactive_cards_render_in_inbox_and_board_and_emit_card_respond_rpc() {
+        let mut state = WebUiState::new();
+        let mut transport = QueueTransport::default();
+        state.bootstrap(&mut transport);
+        let reqs = transport.drain_outgoing_requests();
+        let inbox_req = reqs
+            .iter()
+            .find(|r| r.method == "inbox.list")
+            .expect("bootstrap emits inbox.list");
+
+        // Hydrate additive [D78] interactive cards (Question + nested Handoff + Review with XSS attempt)
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
+            inbox_req.id.clone(),
+            json!({
+                "approvals": [],
+                "pending_count": 1,
+                "cards": [
+                    {
+                        "card_id": "card-q-1",
+                        "swarm_id": "self-host",
+                        "author": "ui-director",
+                        "title": "Theme Default <script>xss()</script>",
+                        "status": "open",
+                        "kind": {
+                            "type": "question",
+                            "prompt": "Prefer Warm Paper Light or Deep Obsidian Dark?",
+                            "choices": ["Warm Paper Light", "Deep Obsidian Dark"],
+                            "allow_freeform": true
+                        }
+                    },
+                    {
+                        "card_id": "card-h-2",
+                        "parent_card_id": "card-q-1",
+                        "author": "ui-diagnostics",
+                        "title": "Diagnostics Slice",
+                        "status": "resolved",
+                        "kind": {
+                            "type": "handoff",
+                            "branch": "epsilon/ui-diagnostics",
+                            "commit": "5b685fc",
+                            "checks": "62/62 passed",
+                            "summary": "Delivered 5 structured diagnostics cards."
+                        }
+                    },
+                    {
+                        "card_id": "card-r-3",
+                        "author": "reviewer",
+                        "title": "Security Audit",
+                        "status": "resolved",
+                        "kind": {
+                            "type": "review",
+                            "verdict": "NO REFUTATION",
+                            "findings": ["Zero inline styles verified."]
+                        }
+                    }
+                ]
+            }),
+        )));
+
+        state.handle_ui_event(
+            UiEvent::SwitchInspectorTab {
+                tab: InspectorTab::Inbox,
+            },
+            &mut transport,
+        );
+        let _ = transport.drain_outgoing_requests();
+
+        let html = state.render_app_html();
+        assert!(html.contains("eps-card-question"));
+        assert!(html.contains("Warm Paper Light"));
+        assert!(html.contains("Deep Obsidian Dark"));
+        assert!(html.contains(r#"data-action="respond-card""#));
+        assert!(html.contains(r#"data-action="respond-card-form""#));
+        assert!(html.contains("eps-card-handoff"));
+        assert!(html.contains("epsilon/ui-diagnostics"));
+        assert!(html.contains("NO REFUTATION"));
+        assert!(html.contains("eps-depth-1"));
+        assert!(!html.contains("<script>xss()</script>"));
+        assert!(html.contains("&lt;script&gt;xss()&lt;/script&gt;"));
+        assert!(!html.contains(r#"style=""#));
+
+        // Clicking a choice emits `card.respond` RPC and marks card Responded on Ok response.
+        state.handle_ui_event(
+            UiEvent::RespondCard {
+                card_id: "card-q-1".to_owned(),
+                swarm_id: Some("self-host".to_owned()),
+                choice: Some("Warm Paper Light".to_owned()),
+                text: None,
+            },
+            &mut transport,
+        );
+        let resp_reqs = transport.drain_outgoing_requests();
+        assert_eq!(resp_reqs.len(), 1);
+        assert_eq!(resp_reqs[0].method, "card.respond");
+        assert_eq!(resp_reqs[0].params["card_id"], "card-q-1");
+        assert_eq!(resp_reqs[0].params["choice"], "Warm Paper Light");
+
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
+            resp_reqs[0].id.clone(),
+            json!({ "status": "responded", "choice": "Warm Paper Light" }),
+        )));
+        assert_eq!(state.inbox_cards[0].status, WebCardStatus::Responded);
+        assert_eq!(
+            state.inbox_cards[0].response_summary.as_deref(),
+            Some("Warm Paper Light")
         );
     }
 }

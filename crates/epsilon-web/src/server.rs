@@ -29,7 +29,17 @@ use crate::config::{WASM_MAGIC, WasmAssetSource, WebServerConfig, WebServerError
 
 const INDEX_HTML: &str = include_str!("../assets/index.html");
 const APP_JS: &str = include_str!("../assets/app.js");
-const STYLE_CSS: &str = include_str!("../assets/style.css");
+const STYLE_CSS: &str = concat!(
+    include_str!("../assets/styles/tokens.css"),
+    "\n",
+    include_str!("../assets/styles/layout.css"),
+    "\n",
+    include_str!("../assets/styles/canvas.css"),
+    "\n",
+    include_str!("../assets/styles/swarm_inbox.css"),
+    "\n",
+    include_str!("../assets/styles/diagnostics.css"),
+);
 
 const WASM_MISSING_DIAGNOSTIC: &str = concat!(
     "epsilon_web_ui.wasm is not available.\n",

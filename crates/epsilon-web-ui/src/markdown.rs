@@ -490,7 +490,16 @@ fn render_table(headers: &[&str], alignments: &[Align], rows: &[Vec<&str>], out:
 
 fn render_code_block(code: &str, lang: &str, out: &mut String) {
     let display_lang = if lang.is_empty() { "text" } else { lang };
-    out.push_str(r#"<div class="eps-codeblock"><div class="eps-codeblock-head"><span class="eps-code-lang">"#);
+    let is_diff = detect_lang(lang) == CodeLang::Diff;
+    let block_cls = if is_diff {
+        "eps-codeblock is-diff"
+    } else {
+        "eps-codeblock"
+    };
+    let _ = write!(
+        out,
+        r#"<div class="{block_cls}"><div class="eps-codeblock-head"><span class="eps-code-lang">"#
+    );
     push_escaped(out, display_lang);
     out.push_str(
         r#"</span><button type="button" class="eps-copy-btn" data-action="copy-text" data-copy-target="code">Copy</button></div><pre class="eps-code-pre"><code class="eps-code">"#,
@@ -760,6 +769,7 @@ enum CodeLang {
     Bash,
     Json,
     Nix,
+    Diff,
     Plain,
 }
 
@@ -771,15 +781,49 @@ fn detect_lang(raw: &str) -> CodeLang {
         "sh" | "bash" | "zsh" | "shell" => CodeLang::Bash,
         "json" | "jsonc" => CodeLang::Json,
         "nix" => CodeLang::Nix,
+        "diff" | "patch" => CodeLang::Diff,
         _ => CodeLang::Plain,
     }
 }
 
-/// Highlight code into strictly HTML-escaped `<span class="tok-*">` markup.
+/// Highlight unified diff / patch lines with strictly HTML-escaped line spans.
+fn highlight_diff(code: &str) -> String {
+    let mut out = String::with_capacity(code.len() + code.len() / 2);
+    for (idx, line) in code.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let cls = if line.starts_with("+++")
+            || line.starts_with("---")
+            || line.starts_with("diff ")
+            || line.starts_with("index ")
+        {
+            "eps-diff-line eps-diff-meta"
+        } else if line.starts_with("@@") {
+            "eps-diff-line eps-diff-hunk"
+        } else if line.starts_with('+') {
+            "eps-diff-line eps-diff-add"
+        } else if line.starts_with('-') {
+            "eps-diff-line eps-diff-del"
+        } else {
+            "eps-diff-line"
+        };
+        let _ = write!(out, r#"<span class="{cls}">"#);
+        push_escaped(&mut out, line);
+        out.push_str("</span>");
+    }
+    out
+}
+
+/// Highlight code into strictly HTML-escaped `<span class="tok-*">` markup
+/// (or `<span class="eps-diff-line ...">` spans for `diff` / `patch` blocks).
 pub fn highlight_code(code: &str, lang: &str) -> String {
     let kind = detect_lang(lang);
     if kind == CodeLang::Plain || code.len() > MAX_HIGHLIGHT_BYTES {
         return escape_html(code);
+    }
+    if kind == CodeLang::Diff {
+        return highlight_diff(code);
     }
 
     let mut out = String::with_capacity(code.len() + code.len() / 4);
@@ -1037,7 +1081,7 @@ fn is_keyword(kind: CodeLang, ident: &str) -> bool {
             ident,
             "let" | "in" | "with" | "rec" | "inherit" | "if" | "then" | "else" | "assert" | "or"
         ),
-        CodeLang::Json | CodeLang::Plain => false,
+        CodeLang::Json | CodeLang::Diff | CodeLang::Plain => false,
     }
 }
 
@@ -1074,6 +1118,44 @@ fn is_type_or_const(kind: CodeLang, ident: &str) -> bool {
         CodeLang::Json => matches!(ident, "true" | "false" | "null"),
         CodeLang::Nix => matches!(ident, "true" | "false" | "null" | "pkgs" | "lib"),
         CodeLang::Bash => matches!(ident, "true" | "false"),
-        CodeLang::Plain => false,
+        CodeLang::Diff | CodeLang::Plain => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diff_code_block_highlights_lines_and_escapes_xss() {
+        let md = concat!(
+            "```diff\n",
+            "--- a/src/app.rs\n",
+            "+++ b/src/app.rs\n",
+            "@@ -1,3 +1,3 @@\n",
+            " fn main() {\n",
+            "-    let old = \"<script>alert(1)</script>\";\n",
+            "+    let next = \"<img src=x onerror=alert(2)>\";\n",
+            " }\n",
+            "```"
+        );
+        let html = render_markdown(md);
+        assert!(html.contains(r#"<div class="eps-codeblock is-diff">"#));
+        assert!(html.contains(r#"<span class="eps-code-lang">diff</span>"#));
+        assert!(html.contains(r#"data-action="copy-text" data-copy-target="code""#));
+        assert!(
+            html.contains(r#"<span class="eps-diff-line eps-diff-meta">--- a/src/app.rs</span>"#)
+        );
+        assert!(
+            html.contains(r#"<span class="eps-diff-line eps-diff-meta">+++ b/src/app.rs</span>"#)
+        );
+        assert!(
+            html.contains(r#"<span class="eps-diff-line eps-diff-hunk">@@ -1,3 +1,3 @@</span>"#)
+        );
+        assert!(html.contains(r#"<span class="eps-diff-line eps-diff-del">-    let old = &quot;&lt;script&gt;alert(1)&lt;/script&gt;&quot;;</span>"#));
+        assert!(html.contains(r#"<span class="eps-diff-line eps-diff-add">+    let next = &quot;&lt;img src=x onerror=alert(2)&gt;&quot;;</span>"#));
+        assert!(!html.contains("<script>"));
+        assert!(!html.contains("<img "));
+        assert!(!html.contains("style="));
     }
 }

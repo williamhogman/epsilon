@@ -340,6 +340,18 @@ pub enum WebAction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project: Option<ProjectSlug>,
     },
+    /// Fetch on-demand diagnostics (`daemon.info`, `mesh.status`, `policy.get`, `mesh.budget.summary`).
+    FetchDiagnostics,
+    /// Respond to an interactive Board/Inbox Card (`[D78]`, `card.respond`).
+    RespondCard {
+        card_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        swarm_id: Option<SwarmId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        choice: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+    },
 }
 
 /// DOM / host event deserialized by the WASM module via `handle_ui_event`.
@@ -366,6 +378,8 @@ pub enum UiEvent {
     },
     ToggleSwarmGroup {
         swarm_id: String,
+        #[serde(default)]
+        host_peer: Option<PeerId>,
     },
     OpenUserAgent,
     RefreshProjects,
@@ -452,6 +466,8 @@ pub enum UiEvent {
     RefreshSessions,
     OpenSwarm {
         swarm_id: String,
+        #[serde(default)]
+        host_peer: Option<PeerId>,
     },
     RefreshSwarm,
     SelectSwarmMember {
@@ -461,6 +477,8 @@ pub enum UiEvent {
         name: String,
         #[serde(default)]
         swarm_id: Option<String>,
+        #[serde(default)]
+        host_peer: Option<PeerId>,
     },
     PostBoard {
         #[serde(default)]
@@ -501,6 +519,25 @@ pub enum UiEvent {
         title: Option<String>,
         #[serde(default)]
         project: Option<ProjectSlug>,
+    },
+    ToggleDiagnostics,
+    OpenDiagnostics,
+    CloseDiagnostics,
+    RefreshDiagnostics,
+    CopyDiagnosticSnapshot,
+    ClearDiagnosticErrors,
+    ToggleTrace,
+    SetTraceVisible {
+        visible: bool,
+    },
+    RespondCard {
+        card_id: String,
+        #[serde(default)]
+        swarm_id: Option<String>,
+        #[serde(default)]
+        choice: Option<String>,
+        #[serde(default)]
+        text: Option<String>,
     },
     DisconnectRendezvous,
     ConnectionChanged {
