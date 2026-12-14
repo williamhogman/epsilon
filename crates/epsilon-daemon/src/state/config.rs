@@ -47,6 +47,7 @@ pub struct DaemonConfig {
     pub auto_compact_prompt_tokens: Option<u64>,
     pub auto_compact_keep_recent: usize,
     pub enable_iroh_listener: bool,
+    pub enable_iroh_inbound_supervisor: bool,
     pub iroh_relay_config: RelayConfig,
     pub model: Option<Arc<dyn ModelClient>>,
     pub gemini_client: Option<Arc<GeminiClient>>,
@@ -84,6 +85,10 @@ impl fmt::Debug for DaemonConfig {
             )
             .field("auto_compact_keep_recent", &self.auto_compact_keep_recent)
             .field("enable_iroh_listener", &self.enable_iroh_listener)
+            .field(
+                "enable_iroh_inbound_supervisor",
+                &self.enable_iroh_inbound_supervisor,
+            )
             .field("iroh_relay_config", &self.iroh_relay_config)
             .finish_non_exhaustive()
     }
@@ -128,6 +133,7 @@ impl DaemonConfig {
             auto_compact_prompt_tokens: Some(DEFAULT_AUTO_COMPACT_PROMPT_TOKENS),
             auto_compact_keep_recent: DEFAULT_AUTO_COMPACT_KEEP_RECENT,
             enable_iroh_listener: false,
+            enable_iroh_inbound_supervisor: true,
             iroh_relay_config: RelayConfig::DisabledLocalOnly,
             model: None,
             gemini_client: None,
@@ -184,6 +190,11 @@ impl DaemonConfig {
 
     pub fn with_enable_iroh_listener(mut self, enabled: bool) -> Self {
         self.enable_iroh_listener = enabled;
+        self
+    }
+
+    pub fn with_enable_iroh_inbound_supervisor(mut self, enabled: bool) -> Self {
+        self.enable_iroh_inbound_supervisor = enabled;
         self
     }
 

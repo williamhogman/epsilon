@@ -91,6 +91,23 @@ struct TestNode {
 
 impl TestNode {
     async fn start(clock: Arc<ManualClock>, model_reply: &str, total_tokens: u64) -> Self {
+        Self::start_inner(clock, model_reply, total_tokens, false).await
+    }
+
+    async fn start_with_default_supervisor(
+        clock: Arc<ManualClock>,
+        model_reply: &str,
+        total_tokens: u64,
+    ) -> Self {
+        Self::start_inner(clock, model_reply, total_tokens, true).await
+    }
+
+    async fn start_inner(
+        clock: Arc<ManualClock>,
+        model_reply: &str,
+        total_tokens: u64,
+        enable_supervisor: bool,
+    ) -> Self {
         let tmp = TempDir::new().expect("tempdir");
         let home_dir = tmp.path().join("home");
         let repo_dir = tmp.path().join("repo");
@@ -136,6 +153,9 @@ impl TestNode {
         });
 
         let mut cfg = DaemonConfig::for_home_dir(&home_dir);
+        if !enable_supervisor {
+            cfg = cfg.with_enable_iroh_inbound_supervisor(false);
+        }
         cfg.clock = Some(clock);
         cfg.model = Some(Arc::clone(&model));
 
@@ -166,7 +186,8 @@ impl TestNode {
         if let Some(running) = self.running.take() {
             running.shutdown().await.expect("shutdown before restart");
         }
-        let mut cfg = DaemonConfig::for_home_dir(&self.home_dir);
+        let mut cfg =
+            DaemonConfig::for_home_dir(&self.home_dir).with_enable_iroh_inbound_supervisor(false);
         cfg.clock = Some(clock);
         cfg.model = Some(Arc::clone(&self.model));
         let server = DaemonServer::bind(cfg).await.expect("rebind daemon");
@@ -1283,4 +1304,228 @@ async fn lossless_session_promote_e2e_preserves_tree_and_rejects_swarm_and_user_
     assert_eq!(reloaded_open["session"]["agent_name"], json!("coordinator"));
 
     laptop.shutdown().await;
+}
+
+#[tokio::test]
+async fn background_iroh_supervisor_serves_gateway_snapshot_and_proxy_without_manual_poll() {
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let daemon_a =
+        TestNode::start_with_default_supervisor(Arc::clone(&clock), "daemon-a ok", 15).await;
+    let daemon_b =
+        TestNode::start_with_default_supervisor(Arc::clone(&clock), "daemon-b ok", 30).await;
+
+    let rpc_a = daemon_a.client().await;
+    let rpc_b = daemon_b.client().await;
+
+    // 1. Initialize mesh on Daemon A, invite & join Daemon B, mutually pair.
+    let init_a = rpc_a
+        .call("mesh.init", json!({ "label": "mac-laptop" }))
+        .await
+        .expect("mesh.init A");
+    let peer_a = PeerId::from(init_a["peer_id"].as_str().unwrap());
+    let addrs_a: Vec<String> = serde_json::from_value(init_a["bound_addrs"].clone()).unwrap();
+    let cert_a: SignedNodeCert = serde_json::from_value(init_a["node_cert"].clone()).unwrap();
+
+    let peer_b = PeerId::from(
+        rpc_b.call("bus.id", json!({})).await.expect("bus.id B")["peer_id"]
+            .as_str()
+            .unwrap(),
+    );
+
+    let invite_b = rpc_a
+        .call(
+            "mesh.invite",
+            json!({
+                "peer_id": peer_b,
+                "label": "lovable-dev",
+                "trust_tier": "dev_server",
+                "can_enroll_ephemeral": true,
+                "ttl_ms": 3_600_000,
+            }),
+        )
+        .await
+        .expect("mesh.invite B");
+    let join_b = rpc_b
+        .call("mesh.join", json!({ "token": invite_b["token"] }))
+        .await
+        .expect("mesh.join B");
+    let addrs_b: Vec<String> = serde_json::from_value(join_b["bound_addrs"].clone()).unwrap();
+    let cert_b: SignedNodeCert =
+        serde_json::from_value(invite_b["token"]["issued_cert"].clone()).unwrap();
+
+    rpc_a
+        .call(
+            "mesh.pair",
+            json!({
+                "cert": cert_b,
+                "direct_addrs": addrs_b,
+            }),
+        )
+        .await
+        .expect("mesh.pair B on A");
+    rpc_b
+        .call(
+            "mesh.pair",
+            json!({
+                "cert": cert_a,
+                "direct_addrs": addrs_a,
+            }),
+        )
+        .await
+        .expect("mesh.pair A on B");
+
+    assert!(
+        daemon_a.state().is_iroh_inbound_supervisor_active(),
+        "Daemon A must automatically start the background iroh inbound supervisor"
+    );
+    assert!(
+        daemon_b.state().is_iroh_inbound_supervisor_active(),
+        "Daemon B must automatically start the background iroh inbound supervisor"
+    );
+
+    // 2. Register a project and create a swarm on Daemon B.
+    rpc_b
+        .call(
+            "project.create",
+            json!({
+                "slug": "epsilon",
+                "title": "Epsilon Mesh",
+                "repo_path": daemon_b.repo_dir.to_string_lossy(),
+            }),
+        )
+        .await
+        .expect("project.create on B");
+    rpc_b
+        .call(
+            "swarm.create",
+            json!({
+                "swarm_id": "sw-remote-auto",
+                "title": "Remote Auto Swarm",
+                "base_repo_path": daemon_b.repo_dir.to_string_lossy(),
+                "project": "epsilon",
+            }),
+        )
+        .await
+        .expect("swarm.create on B");
+
+    // 3. Call `mesh.gateway.snapshot { refresh_remote: true }` from Daemon A with ZERO manual
+    //    `mesh.gateway.poll` calls on Daemon B or Daemon A!
+    let snap_val = rpc_a
+        .call(
+            "mesh.gateway.snapshot",
+            json!({ "refresh_remote": true, "timeout_ms": 5_000 }),
+        )
+        .await
+        .expect("mesh.gateway.snapshot refresh_remote=true without manual poll");
+    let snap: MeshGatewaySnapshot = serde_json::from_value(snap_val).expect("parse snapshot");
+    assert_eq!(snap.local_peer_id, peer_a);
+    let node_b = snap
+        .nodes
+        .iter()
+        .find(|n| n.peer_id == peer_b)
+        .expect("Daemon B present in snapshot");
+    assert!(
+        node_b.online,
+        "Daemon B must report online: true automatically"
+    );
+    assert_eq!(node_b.label, "lovable-dev");
+    assert!(
+        node_b.projects.iter().any(|p| p.slug.as_str() == "epsilon"),
+        "Daemon B live project must appear in snapshot"
+    );
+    assert!(
+        node_b
+            .swarms
+            .iter()
+            .any(|s| s.swarm_id.as_str() == "sw-remote-auto"),
+        "Daemon B live swarm must appear in snapshot"
+    );
+
+    // 4. Call `mesh.gateway.proxy { method: "daemon.info" }` from Daemon A with ZERO manual poll!
+    let proxy_val = rpc_a
+        .call(
+            "mesh.gateway.proxy",
+            json!({
+                "peer_id": peer_b,
+                "method": "daemon.info",
+                "params": {},
+                "timeout_ms": 5_000,
+            }),
+        )
+        .await
+        .expect("mesh.gateway.proxy daemon.info without manual poll");
+    assert_eq!(proxy_val["peer_id"], json!(peer_b));
+    assert_eq!(proxy_val["method"], json!("daemon.info"));
+    assert_eq!(proxy_val["result"]["pid"], json!(std::process::id()));
+    assert_eq!(proxy_val["result"]["swarms_count"], json!(1));
+    assert_eq!(proxy_val["result"]["iroh_relay_mode"], json!("local"));
+
+    // 5. Saturate Daemon B beyond `MAX_INBOUND_IROH_CONCURRENCY` (16) with 20 concurrent
+    //    A -> B proxy calls while Daemon B simultaneously sends 4 B -> A proxy calls, proving
+    //    `pending_requests` queuing + inline `RpcProxyWireFrame::Response` delivery never starves
+    //    or deadlocks even under heavy parallel test-suite CPU load!
+    let mut a_to_b = Vec::with_capacity(20);
+    for _ in 0..20 {
+        let client_a = daemon_a.client().await;
+        let target_b = peer_b.clone();
+        a_to_b.push(async move {
+            client_a
+                .call(
+                    "mesh.gateway.proxy",
+                    json!({
+                        "peer_id": target_b,
+                        "method": "daemon.info",
+                        "params": {},
+                        "timeout_ms": 20_000,
+                    }),
+                )
+                .await
+        });
+    }
+    let mut b_to_a = Vec::with_capacity(4);
+    for _ in 0..4 {
+        let client_b = daemon_b.client().await;
+        let target_a = peer_a.clone();
+        b_to_a.push(async move {
+            client_b
+                .call(
+                    "mesh.gateway.proxy",
+                    json!({
+                        "peer_id": target_a,
+                        "method": "daemon.info",
+                        "params": {},
+                        "timeout_ms": 20_000,
+                    }),
+                )
+                .await
+        });
+    }
+    let (res_ab, res_ba) = tokio::join!(
+        futures::future::join_all(a_to_b),
+        futures::future::join_all(b_to_a)
+    );
+    for r in res_ab {
+        let v = r.expect("A -> B proxy under permit saturation must succeed");
+        assert_eq!(v["result"]["swarms_count"], json!(1));
+    }
+    for r in res_ba {
+        let v = r.expect("B -> A proxy under permit saturation must succeed");
+        assert_eq!(v["result"]["swarms_count"], json!(0));
+    }
+
+    // 6. Verify clean supervisor teardown on daemon shutdown.
+    let state_a = daemon_a.state();
+    let state_b = daemon_b.state();
+    drop(rpc_a);
+    drop(rpc_b);
+    daemon_a.shutdown().await;
+    daemon_b.shutdown().await;
+    assert!(
+        !state_a.is_iroh_inbound_supervisor_active(),
+        "Daemon A supervisor must stop cleanly on shutdown"
+    );
+    assert!(
+        !state_b.is_iroh_inbound_supervisor_active(),
+        "Daemon B supervisor must stop cleanly on shutdown"
+    );
 }

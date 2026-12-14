@@ -94,6 +94,18 @@ struct TestNode {
 
 impl TestNode {
     async fn start(clock: Arc<ManualClock>, model_reply: &str) -> Self {
+        Self::start_inner(clock, model_reply, false).await
+    }
+
+    async fn start_with_default_supervisor(clock: Arc<ManualClock>, model_reply: &str) -> Self {
+        Self::start_inner(clock, model_reply, true).await
+    }
+
+    async fn start_inner(
+        clock: Arc<ManualClock>,
+        model_reply: &str,
+        enable_supervisor: bool,
+    ) -> Self {
         let tmp = TempDir::new().expect("tempdir");
         let home_dir = tmp.path().join("home");
         let repo_dir = tmp.path().join("repo");
@@ -128,9 +140,12 @@ impl TestNode {
         let model: Arc<dyn ModelClient> = Arc::new(StubModelClient {
             reply: model_reply.to_owned(),
         });
-        let cfg = DaemonConfig::for_home_dir(&home_dir)
+        let mut cfg = DaemonConfig::for_home_dir(&home_dir)
             .with_clock(clock)
             .with_model(Arc::clone(&model));
+        if !enable_supervisor {
+            cfg = cfg.with_enable_iroh_inbound_supervisor(false);
+        }
         let server = DaemonServer::bind(cfg).await.expect("bind daemon");
         let running = server.spawn();
         Self {
@@ -149,7 +164,8 @@ impl TestNode {
         }
         let cfg = DaemonConfig::for_home_dir(&self.home_dir)
             .with_clock(clock)
-            .with_model(Arc::clone(&self.model));
+            .with_model(Arc::clone(&self.model))
+            .with_enable_iroh_inbound_supervisor(false);
         let server = DaemonServer::bind(cfg).await.expect("rebind daemon");
         self.running = Some(server.spawn());
     }
@@ -1619,4 +1635,187 @@ async fn live_correctness_review_must_1_2_3_4_regressions() {
     dev_c.shutdown().await;
     dev_b.shutdown().await;
     laptop.shutdown().await;
+}
+
+#[tokio::test]
+async fn background_iroh_supervisor_delivers_dispatch_and_wakes_ack_without_manual_poll() {
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let laptop = TestNode::start_with_default_supervisor(Arc::clone(&clock), "laptop done").await;
+    let dev = TestNode::start_with_default_supervisor(Arc::clone(&clock), "dev done").await;
+
+    let rpc_laptop = laptop.client().await;
+    let rpc_dev = dev.client().await;
+
+    // 1. Initialize mesh on `laptop` (OwnerDevice) and pair `dev-server` (DevServer, default `ask`).
+    let init_laptop = rpc_laptop
+        .call("mesh.init", json!({ "label": "laptop" }))
+        .await
+        .expect("mesh.init laptop");
+    let addrs_laptop: Vec<String> =
+        serde_json::from_value(init_laptop["bound_addrs"].clone()).unwrap();
+    let cert_laptop: SignedNodeCert =
+        serde_json::from_value(init_laptop["node_cert"].clone()).unwrap();
+
+    let peer_dev = PeerId::from(
+        rpc_dev.call("bus.id", json!({})).await.expect("bus.id dev")["peer_id"]
+            .as_str()
+            .unwrap(),
+    );
+    let invite_dev = rpc_laptop
+        .call(
+            "mesh.invite",
+            json!({
+                "peer_id": peer_dev,
+                "label": "dev-server",
+                "trust_tier": "dev_server",
+                "can_enroll_ephemeral": false,
+                "ttl_ms": 3_600_000,
+            }),
+        )
+        .await
+        .expect("mesh.invite dev");
+    let join_dev = rpc_dev
+        .call("mesh.join", json!({ "token": invite_dev["token"] }))
+        .await
+        .expect("mesh.join dev");
+    let addrs_dev: Vec<String> = serde_json::from_value(join_dev["bound_addrs"].clone()).unwrap();
+    let cert_dev: SignedNodeCert =
+        serde_json::from_value(invite_dev["token"]["issued_cert"].clone()).unwrap();
+
+    rpc_laptop
+        .call(
+            "mesh.pair",
+            json!({ "cert": cert_dev, "direct_addrs": addrs_dev }),
+        )
+        .await
+        .expect("pair dev on laptop");
+    rpc_dev
+        .call(
+            "mesh.pair",
+            json!({ "cert": cert_laptop, "direct_addrs": addrs_laptop }),
+        )
+        .await
+        .expect("pair laptop on dev");
+
+    assert!(laptop.state().is_iroh_inbound_supervisor_active());
+    assert!(dev.state().is_iroh_inbound_supervisor_active());
+
+    // 2. Register project `epsilon` on both nodes and create swarm on `dev`.
+    rpc_laptop
+        .call(
+            "project.create",
+            json!({
+                "slug": "epsilon",
+                "title": "Epsilon",
+                "repo_path": laptop.repo_dir.to_string_lossy(),
+            }),
+        )
+        .await
+        .expect("project.create laptop");
+    rpc_dev
+        .call(
+            "project.create",
+            json!({
+                "slug": "epsilon",
+                "title": "Epsilon",
+                "repo_path": dev.repo_dir.to_string_lossy(),
+            }),
+        )
+        .await
+        .expect("project.create dev");
+    rpc_dev
+        .call(
+            "swarm.create",
+            json!({
+                "swarm_id": "sw-auto-disp",
+                "title": "Auto Dispatch Swarm",
+                "base_repo_path": dev.repo_dir.to_string_lossy(),
+                "project": "epsilon",
+            }),
+        )
+        .await
+        .expect("swarm.create dev");
+
+    // 3. Dispatch `SpawnMember` from `dev` -> `laptop` with ZERO manual `dispatch.poll` calls!
+    let add_res = rpc_dev
+        .call(
+            "swarm.add",
+            json!({
+                "swarm_id": "sw-auto-disp",
+                "name": "auto-laptop-worker",
+                "workspace_mode": "worktree",
+                "node": "laptop",
+                "brief": "Verify automatic ALPN_DISPATCH background supervisor",
+                "await_ack_ms": 5_000,
+            }),
+        )
+        .await
+        .expect("swarm.add remote dispatch must receive ack automatically");
+    let ack: DispatchAck = serde_json::from_value(add_res["ack"].clone()).expect("ack present");
+    let approval_id = match ack.status {
+        DispatchAckStatus::PendingApproval { approval_id, .. } => approval_id,
+        other => panic!("expected PendingApproval ack under default ask policy, got {other:?}"),
+    };
+    // Verify proxy member state was reconciled BEFORE `wait_for_dispatch_ack` returned!
+    assert_eq!(add_res["members"][0]["state"], json!("waiting"));
+
+    // Verify approval landed durably in `approvals.jsonl` on `laptop` automatically!
+    let approvals_path = laptop.home_dir.join("mesh").join("approvals.jsonl");
+    assert!(
+        approvals_path.exists(),
+        "approvals.jsonl must be written automatically by background supervisor"
+    );
+    let inbox = rpc_laptop
+        .call("inbox.list", json!({ "pending_only": true }))
+        .await
+        .expect("inbox.list laptop");
+    assert_eq!(inbox["pending_count"], json!(1));
+    assert_eq!(inbox["approvals"][0]["approval_id"], json!(approval_id));
+
+    // 4. Verify `daemon.drain` fails closed on new inbound remote dispatches (and `cancel_drain`
+    //    restores acceptance cleanly!).
+    rpc_laptop
+        .call("daemon.drain", json!({ "timeout_ms": 1_000 }))
+        .await
+        .expect("daemon.drain laptop");
+    let drain_add = rpc_dev
+        .call(
+            "swarm.add",
+            json!({
+                "swarm_id": "sw-auto-disp",
+                "name": "blocked-while-draining",
+                "workspace_mode": "worktree",
+                "node": "laptop",
+                "brief": "Should be denied while draining",
+                "await_ack_ms": 5_000,
+            }),
+        )
+        .await
+        .expect("drain dispatch returns signed Denied ack");
+    let drain_ack: DispatchAck =
+        serde_json::from_value(drain_add["ack"].clone()).expect("drain ack");
+    match drain_ack.status {
+        DispatchAckStatus::Denied { ref reason } => {
+            assert!(
+                reason.contains("draining"),
+                "expected draining denial reason, got: {reason}"
+            );
+        }
+        other => panic!("expected Denied while draining, got {other:?}"),
+    }
+
+    rpc_laptop
+        .call("daemon.drain", json!({ "cancel_drain": true }))
+        .await
+        .expect("cancel_drain laptop");
+    assert!(laptop.state().is_iroh_inbound_supervisor_active());
+
+    let state_laptop = laptop.state();
+    let state_dev = dev.state();
+    drop(rpc_laptop);
+    drop(rpc_dev);
+    dev.shutdown().await;
+    laptop.shutdown().await;
+    assert!(!state_laptop.is_iroh_inbound_supervisor_active());
+    assert!(!state_dev.is_iroh_inbound_supervisor_active());
 }

@@ -39,7 +39,7 @@ pub const DEFAULT_GATEWAY_SNAPSHOT_TIMEOUT_MS: u64 = 2_000;
 pub const MAX_RPC_PROXY_TIMEOUT_MS: u64 = 60_000;
 
 /// Maximum serialized `ALPN_RPC_PROXY` wire frame size (4 MiB, aligned with `InboundBusDemux`, `PR-08`).
-const MAX_RPC_PROXY_FRAME_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_RPC_PROXY_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
 /// Maximum concurrent tracked outbound proxy requests (`PR-08`).
 const MAX_OUTBOUND_PROXY_REQUESTS: usize = 1024;
@@ -447,6 +447,15 @@ impl DaemonState {
                 return Ok(Some(resp));
             }
 
+            // When the background `iroh` inbound supervisor owns `transport.recv_frame()`,
+            // wait strictly on `proxy_response_notify` to avoid destructive recv races.
+            if self.is_iroh_inbound_supervisor_active() {
+                match tokio::time::timeout_at(deadline, notified.as_mut()).await {
+                    Err(_) => return Ok(None),
+                    Ok(()) => continue,
+                }
+            }
+
             let event = tokio::time::timeout_at(deadline, async {
                 tokio::select! {
                     _ = notified.as_mut() => Ok(None),
@@ -607,7 +616,7 @@ impl DaemonState {
         authz.authorize(&rec.cert, from_peer, now_ms, &Ed25519Verifier)
     }
 
-    async fn handle_inbound_rpc_proxy_request(
+    pub(crate) async fn handle_inbound_rpc_proxy_request(
         self: &Arc<Self>,
         from_peer: &PeerId,
         req: RpcProxyRequest,
@@ -734,7 +743,7 @@ impl DaemonState {
         Ok(resp)
     }
 
-    async fn handle_inbound_rpc_proxy_response(
+    pub(crate) async fn handle_inbound_rpc_proxy_response(
         &self,
         from_peer: &PeerId,
         resp: RpcProxyResponse,

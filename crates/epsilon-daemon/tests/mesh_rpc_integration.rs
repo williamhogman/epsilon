@@ -46,7 +46,9 @@ impl TestNode {
         let tmp = TempDir::new().expect("tempdir");
         let home_dir = tmp.path().join("home");
         let socket_path = home_dir.join("daemon.sock");
-        let cfg = DaemonConfig::for_home_dir(&home_dir).with_clock(clock);
+        let cfg = DaemonConfig::for_home_dir(&home_dir)
+            .with_clock(clock)
+            .with_enable_iroh_inbound_supervisor(false);
         let server = DaemonServer::bind(cfg).await.expect("bind daemon");
         let running = server.spawn();
         Self {
@@ -61,7 +63,9 @@ impl TestNode {
         if let Some(running) = self.running.take() {
             running.shutdown().await.expect("shutdown before restart");
         }
-        let cfg = DaemonConfig::for_home_dir(&self.home_dir).with_clock(clock);
+        let cfg = DaemonConfig::for_home_dir(&self.home_dir)
+            .with_clock(clock)
+            .with_enable_iroh_inbound_supervisor(false);
         let server = DaemonServer::bind(cfg).await.expect("rebind daemon");
         self.running = Some(server.spawn());
     }

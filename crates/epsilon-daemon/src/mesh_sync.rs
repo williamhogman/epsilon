@@ -38,7 +38,7 @@ pub const MIN_SYNC_POLL_INTERVAL_MS: u64 = 10;
 pub const MAX_SYNC_POLL_INTERVAL_MS: u64 = 3_600_000;
 
 /// Maximum accepted inbound `ALPN_MESH_CTRL` or `ALPN_SWARM_SYNC` JSON frame size (4 MiB, `PR-08`).
-const MAX_SYNC_FRAME_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_SYNC_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
 /// Maximum number of buffered `iroh` frames drained in one non-blocking `swarm.sync.pull` pass.
 const MAX_DIRECT_DRAIN_FRAMES: usize = 256;
@@ -596,6 +596,9 @@ impl DaemonState {
     /// Drain all currently buffered frames from the singleton `IrohBusTransport` inbox into the
     /// daemon-owned [`InboundBusDemux`] without dropping frames belonging to other swarms or ALPNs.
     pub async fn drain_iroh_inbox_into_demux(&self) -> CoreResult<usize> {
+        if self.is_iroh_inbound_supervisor_active() {
+            return Ok(0);
+        }
         let Some(transport) = self.iroh_transport().await else {
             return Ok(0);
         };
@@ -922,6 +925,132 @@ impl DaemonState {
             }
             new_messages.push(msg);
         }
+    }
+
+    /// Ingest one direct inbound `ALPN_SWARM_SYNC` frame fail-closed (`[D40]`, `[D71]`, `PR-08`).
+    ///
+    /// If the target `SwarmId` is currently loaded on this daemon, applies the signed causal
+    /// [`SyncEnvelope`] immediately and delivers reactive `@mention` wake-ups in real time;
+    /// otherwise buffers the verified envelope safely in [`InboundBusDemux`] for later pull.
+    pub(crate) async fn ingest_direct_swarm_sync_frame(
+        self: &Arc<Self>,
+        from_peer: &PeerId,
+        payload: &[u8],
+    ) -> CoreResult<bool> {
+        if payload.len() > MAX_SYNC_FRAME_BYTES {
+            return Err(CoreError::InvalidState(format!(
+                "inbound ALPN_SWARM_SYNC frame from '{from_peer}' exceeded {MAX_SYNC_FRAME_BYTES} bytes"
+            )));
+        }
+        let env: SyncEnvelope = serde_json::from_slice(payload).map_err(|err| {
+            CoreError::InvalidEntry(format!(
+                "malformed direct ALPN_SWARM_SYNC frame from '{from_peer}': {err}"
+            ))
+        })?;
+        validate_id_slug("swarm_id", env.swarm_id.as_str())
+            .map_err(|err| CoreError::InvalidEntry(err.message))?;
+
+        let local_peer = self
+            .load_or_generate_bus_identity_key()
+            .await
+            .map_err(|err| CoreError::InvalidState(err.message))?
+            .peer_id();
+        let peer_store_opt = self.load_persisted_peer_store().await?;
+
+        Self::check_sync_author_allowed(from_peer, &local_peer, peer_store_opt.as_ref())?;
+        Self::check_sync_author_allowed(&env.author_peer, &local_peer, peer_store_opt.as_ref())?;
+
+        let swarm_id = env.swarm_id.clone();
+        let Some(swarm_arc) = self.get_swarm(&swarm_id).await.ok() else {
+            let mut demux = self.inbound_bus_demux().lock().await;
+            demux.push_swarm_sync(from_peer.clone(), env);
+            return Ok(false);
+        };
+
+        let op_lock = {
+            let syncs = self.swarm_syncs_map().lock().await;
+            syncs.get(&swarm_id).map(|rt| Arc::clone(&rt.op_lock))
+        };
+        let _op_guard = match op_lock {
+            Some(ref lock) => Some(lock.lock().await),
+            None => None,
+        };
+
+        let now_ms = self.clock().now_ms();
+        let verifier = Ed25519Verifier;
+        let mut applied_count = 0usize;
+        let mut duplicate_count = 0usize;
+        let mut new_messages: Vec<BoardMessage> = Vec::new();
+        let mut all_wake_ups: Vec<WakeUpDelivery> = Vec::new();
+        let mut pending_deliveries: Vec<PendingWakeupBatch> = Vec::new();
+
+        let (swarm_dir, applied_op_id) = {
+            let mut swarm = swarm_arc.lock().await;
+            if let Some(ref ps) = peer_store_opt
+                && *from_peer != local_peer
+                && let Some(rec) = ps.peers().get(from_peer)
+                && (rec.trust_tier == NodeTrustTier::EphemeralVm
+                    || !rec.cert.claims.allowed_projects.is_empty())
+            {
+                let allowed = swarm
+                    .roster()
+                    .project
+                    .as_ref()
+                    .is_some_and(|slug| rec.cert.claims.allowed_projects.contains(slug));
+                if !allowed {
+                    return Err(CoreError::InvalidState(format!(
+                        "peer '{from_peer}' ({}) is not authorized to sync swarm '{swarm_id}'",
+                        rec.trust_tier
+                    )));
+                }
+            }
+
+            let dir = swarm.swarm_dir().to_owned();
+            let outcome = swarm
+                .apply_remote_sync_envelope(env, now_ms, None, &verifier)
+                .await?;
+            let op_id = outcome.op_id.clone();
+            self.collect_applied_outcome(
+                &swarm,
+                outcome,
+                &mut applied_count,
+                &mut duplicate_count,
+                &mut new_messages,
+                &mut all_wake_ups,
+                &mut pending_deliveries,
+            );
+            (dir, op_id)
+        };
+
+        if applied_count > 0 {
+            let sync_state_path = join_posix_path(&swarm_dir, "sync_state.json");
+            if self.fs().exists(&sync_state_path).await.unwrap_or(false)
+                && let Ok(mut persisted) = self.load_swarm_sync_state(&swarm_dir).await
+                && persisted.pushed_op_ids.insert(applied_op_id)
+            {
+                let _ = self.save_swarm_sync_state(&swarm_dir, &persisted).await;
+            }
+        }
+
+        for batch in pending_deliveries {
+            self.deliver_board_wakeups(
+                &swarm_id,
+                &batch.from,
+                batch.msg_seq,
+                &batch.wake_ups,
+                &batch.member_meta,
+            )
+            .await?;
+            drop(batch.guards);
+        }
+
+        if applied_count > 0 {
+            self.flush_swarm_events(&swarm_id).await;
+            self.notify_swarm_activity(&swarm_id).await;
+            self.sync_swarm_stall_status(&swarm_id).await;
+        }
+
+        Ok(applied_count > 0)
     }
 
     /// Stop all running [`RendezvousSyncSupervisor`] tasks cleanly during daemon shutdown.

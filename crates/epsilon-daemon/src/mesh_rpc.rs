@@ -8,13 +8,14 @@
 //!   - `mesh.init`, `mesh.status`, `mesh.invite`, `mesh.join`, `mesh.pair`, `mesh.list`,
 //!     `mesh.revoke`, `mesh.ca.export`
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{Ordering, compiler_fence};
+use std::sync::atomic::{AtomicU64, Ordering, compiler_fence};
 use std::time::Duration;
 
 use epsilon_bus::{
@@ -22,18 +23,24 @@ use epsilon_bus::{
     IrohBusConfig, IrohBusTransport, KeySource, RelayConfig, SwarmKey, validate_http_relay_url,
 };
 use epsilon_core::{
-    CoreError, CoreResult, EnvelopeCipher, MeshNodeAuthorizer, MultiScopeAuthorizer, PeerStore,
-    constant_time_eq, encode_base64, issue_delegated_ephemeral_cert, issue_root_node_cert,
+    BusTransport, CoreError, CoreResult, EnvelopeCipher, MeshNodeAuthorizer, MultiScopeAuthorizer,
+    PeerStore, constant_time_eq, encode_base64, issue_delegated_ephemeral_cert,
+    issue_root_node_cert,
 };
 use epsilon_proto::{
+    ALPN_DISPATCH, ALPN_MESH_CTRL, ALPN_RPC_PROXY, ALPN_SWARM_SYNC, DispatchWireFrame,
     MAX_NODE_LABEL_LEN, MESH_INVITE_TOKEN_VERSION, MeshInviteToken, NodeCapabilities,
-    NodeCertClaims, NodeTrustTier, PeerId, PeerRecord, ProjectSlug, RpcError, SignedNodeCert,
+    NodeCertClaims, NodeTrustTier, PeerId, PeerRecord, ProjectSlug, RemoteDispatchRequest,
+    RpcError, RpcProxyRequest, RpcProxyWireFrame, SignedNodeCert,
 };
 use rand::TryRngCore;
 use rand::rngs::OsRng;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::task::JoinSet;
+use tracing::warn;
 
 use crate::state::{DaemonState, map_core_err, map_serde_err, parse_optional_params, parse_params};
 
@@ -55,6 +62,117 @@ const CA_RECOVERY_VERSION: u32 = 1;
 /// Bounded wait for `iroh` home relay and direct IP discovery before returning concrete
 /// endpoint metadata from mesh RPCs (0ms no-op when `RelayConfig::DisabledLocalOnly`, `[D8]`).
 const IROH_ONLINE_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Bounded maximum concurrent in-flight inbound `iroh` handler tasks (`PR-08`).
+const MAX_INBOUND_IROH_CONCURRENCY: usize = 16;
+
+/// Bounded FIFO buffer for inbound `iroh` request frames awaiting a concurrency permit so
+/// `transport.recv_frame()` NEVER blocks on `Semaphore::acquire_owned()` and inline
+/// `RpcProxyResponse` / `DispatchAck` delivery can never be starved (`PR-08`).
+const MAX_INBOUND_IROH_QUEUE: usize = 128;
+
+enum InboundRequestJob {
+    RpcProxy {
+        from_peer: PeerId,
+        req: Box<RpcProxyRequest>,
+    },
+    Dispatch {
+        from_peer: PeerId,
+        req: Box<RemoteDispatchRequest>,
+    },
+    MeshCtrl {
+        from_peer: PeerId,
+        payload: Vec<u8>,
+    },
+    SwarmSync {
+        from_peer: PeerId,
+        payload: Vec<u8>,
+    },
+}
+
+impl InboundRequestJob {
+    fn alpn(&self) -> &'static str {
+        match self {
+            Self::RpcProxy { .. } => ALPN_RPC_PROXY,
+            Self::Dispatch { .. } => ALPN_DISPATCH,
+            Self::MeshCtrl { .. } => ALPN_MESH_CTRL,
+            Self::SwarmSync { .. } => ALPN_SWARM_SYNC,
+        }
+    }
+
+    fn sender(&self) -> &PeerId {
+        match self {
+            Self::RpcProxy { from_peer, .. }
+            | Self::Dispatch { from_peer, .. }
+            | Self::MeshCtrl { from_peer, .. }
+            | Self::SwarmSync { from_peer, .. } => from_peer,
+        }
+    }
+}
+
+fn spawn_inbound_request_job(
+    in_flight: &mut JoinSet<()>,
+    state: Arc<DaemonState>,
+    permit: OwnedSemaphorePermit,
+    job: InboundRequestJob,
+) {
+    in_flight.spawn(async move {
+        let _permit = permit;
+        match job {
+            InboundRequestJob::RpcProxy { from_peer, req } => {
+                if let Err(err) = state
+                    .handle_inbound_rpc_proxy_request(&from_peer, *req)
+                    .await
+                {
+                    warn!("rejecting inbound ALPN_RPC_PROXY request from '{from_peer}': {err}");
+                }
+            }
+            InboundRequestJob::Dispatch { from_peer, req } => {
+                if let Err(err) = state
+                    .handle_inbound_dispatch_request(&from_peer, *req)
+                    .await
+                {
+                    warn!("rejecting inbound ALPN_DISPATCH request from '{from_peer}': {err}");
+                }
+            }
+            InboundRequestJob::MeshCtrl { from_peer, payload } => {
+                if let Err(err) = state.handle_mesh_control_frame(&from_peer, &payload).await {
+                    warn!("rejecting inbound ALPN_MESH_CTRL frame from '{from_peer}': {err}");
+                }
+            }
+            InboundRequestJob::SwarmSync { from_peer, payload } => {
+                if let Err(err) = state
+                    .ingest_direct_swarm_sync_frame(&from_peer, &payload)
+                    .await
+                {
+                    warn!("rejecting inbound ALPN_SWARM_SYNC frame from '{from_peer}': {err}");
+                }
+            }
+        }
+    });
+}
+
+/// RAII guard guaranteeing `iroh_inbound_supervisor_active_gen` is cleared strictly for this
+/// spawn's generation and pending response/ack waiters are woken on exit, panic, or abort.
+struct SupervisorActiveGuard {
+    active_gen: Arc<AtomicU64>,
+    generation: u64,
+    proxy_notify: Arc<Notify>,
+    dispatch_notify: Arc<Notify>,
+}
+
+impl Drop for SupervisorActiveGuard {
+    fn drop(&mut self) {
+        let _ = self.active_gen.compare_exchange(
+            self.generation,
+            0,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
+        self.proxy_notify.notify_waiters();
+        self.dispatch_notify.notify_waiters();
+    }
+}
 
 // -----------------------------------------------------------------------------
 // Typed fail-closed RPC parameter structs (`#[serde(deny_unknown_fields)]`)
@@ -159,7 +277,7 @@ pub struct EncryptedCaRecovery {
 impl DaemonState {
     /// Reload persisted Personal Mesh state (if present) and start the live `iroh` listener when
     /// mesh state exists or `DaemonConfig::enable_iroh_listener` is enabled.
-    pub(crate) async fn reload_persisted_mesh(&self) -> CoreResult<()> {
+    pub(crate) async fn reload_persisted_mesh(self: &Arc<Self>) -> CoreResult<()> {
         let _guard = self.mesh_lock().lock().await;
         let mesh_dir = self.mesh_dir();
         let node_cert_path = self.mesh_node_cert_path();
@@ -209,7 +327,7 @@ impl DaemonState {
         Ok(())
     }
 
-    pub(crate) async fn rpc_mesh_init(&self, params: Value) -> Result<Value, RpcError> {
+    pub(crate) async fn rpc_mesh_init(self: &Arc<Self>, params: Value) -> Result<Value, RpcError> {
         let params: MeshInitParams = parse_params(params)?;
         validate_label_rpc(&params.label)?;
         let ttl_ms = params.ttl_ms.unwrap_or(DEFAULT_ROOT_NODE_CERT_TTL_MS);
@@ -308,7 +426,10 @@ impl DaemonState {
         }))
     }
 
-    pub(crate) async fn rpc_mesh_status(&self, params: Value) -> Result<Value, RpcError> {
+    pub(crate) async fn rpc_mesh_status(
+        self: &Arc<Self>,
+        params: Value,
+    ) -> Result<Value, RpcError> {
         let params: MeshStatusParams = parse_optional_params(params)?;
         let _mesh_guard = self.mesh_lock().lock().await;
 
@@ -420,7 +541,10 @@ impl DaemonState {
         }))
     }
 
-    pub(crate) async fn rpc_mesh_invite(&self, params: Value) -> Result<Value, RpcError> {
+    pub(crate) async fn rpc_mesh_invite(
+        self: &Arc<Self>,
+        params: Value,
+    ) -> Result<Value, RpcError> {
         let params: MeshInviteParams = parse_params(params)?;
         PeerId::parse(params.peer_id.as_str())
             .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
@@ -641,7 +765,7 @@ impl DaemonState {
         }))
     }
 
-    pub(crate) async fn rpc_mesh_join(&self, params: Value) -> Result<Value, RpcError> {
+    pub(crate) async fn rpc_mesh_join(self: &Arc<Self>, params: Value) -> Result<Value, RpcError> {
         let params: MeshJoinParams = parse_params(params)?;
         let token = params.token;
         if token.version != MESH_INVITE_TOKEN_VERSION {
@@ -800,7 +924,7 @@ impl DaemonState {
         }))
     }
 
-    pub(crate) async fn rpc_mesh_pair(&self, params: Value) -> Result<Value, RpcError> {
+    pub(crate) async fn rpc_mesh_pair(self: &Arc<Self>, params: Value) -> Result<Value, RpcError> {
         let params: MeshPairParams = parse_params(params)?;
         validate_direct_addrs_rpc(&params.direct_addrs)?;
         if let Some(ref relay_url) = params.relay_url {
@@ -1202,47 +1326,262 @@ impl DaemonState {
     }
 
     async fn ensure_live_iroh_transport(
-        &self,
+        self: &Arc<Self>,
         mesh_authz: Option<MeshNodeAuthorizer>,
         node_cert: Option<SignedNodeCert>,
     ) -> CoreResult<Arc<IrohBusTransport>> {
-        let mut slot = self.iroh_transport_slot().lock().await;
-        if let Some(ref existing) = *slot {
-            if let Some(authz) = mesh_authz {
-                existing.set_mesh_authorizer(Some(authz))?;
-            }
-            if let Some(cert) = node_cert {
-                existing.update_local_node_cert(Some(cert))?;
-            }
-            return Ok(Arc::clone(existing));
-        }
+        let transport = {
+            let mut slot = self.iroh_transport_slot().lock().await;
+            if let Some(ref existing) = *slot {
+                if let Some(authz) = mesh_authz {
+                    existing.set_mesh_authorizer(Some(authz))?;
+                }
+                if let Some(cert) = node_cert {
+                    existing.update_local_node_cert(Some(cert))?;
+                }
+                Arc::clone(existing)
+            } else {
+                let key_path = self.config().home_dir.join("bus.key");
+                let keypair = {
+                    let _key_guard = self.bus_key_lock().lock().await;
+                    tokio::task::spawn_blocking(move || Ed25519KeyPair::load_or_generate(&key_path))
+                        .await
+                        .map_err(|err| CoreError::Io(format!("bus key worker panicked: {err}")))??
+                };
 
-        let key_path = self.config().home_dir.join("bus.key");
-        let keypair = {
-            let _key_guard = self.bus_key_lock().lock().await;
-            tokio::task::spawn_blocking(move || Ed25519KeyPair::load_or_generate(&key_path))
-                .await
-                .map_err(|err| CoreError::Io(format!("bus key worker panicked: {err}")))??
+                let mut cfg = IrohBusConfig::new(
+                    KeySource::InMemory(keypair),
+                    self.config().iroh_relay_config.clone(),
+                )
+                .with_clock(Arc::clone(self.clock()));
+
+                if let Some(authz) = mesh_authz {
+                    cfg = cfg.with_multi_scope_authorizer(
+                        MultiScopeAuthorizer::new().with_mesh_authorizer(authz),
+                    );
+                }
+                if let Some(cert) = node_cert {
+                    cfg = cfg.with_node_cert(cert);
+                }
+
+                let bound = Arc::new(IrohBusTransport::bind(cfg).await?);
+                *slot = Some(Arc::clone(&bound));
+                bound
+            }
         };
 
-        let mut cfg = IrohBusConfig::new(
-            KeySource::InMemory(keypair),
-            self.config().iroh_relay_config.clone(),
-        )
-        .with_clock(Arc::clone(self.clock()));
-
-        if let Some(authz) = mesh_authz {
-            cfg = cfg.with_multi_scope_authorizer(
-                MultiScopeAuthorizer::new().with_mesh_authorizer(authz),
-            );
-        }
-        if let Some(cert) = node_cert {
-            cfg = cfg.with_node_cert(cert);
-        }
-
-        let transport = Arc::new(IrohBusTransport::bind(cfg).await?);
-        *slot = Some(Arc::clone(&transport));
+        self.spawn_iroh_inbound_supervisor(Arc::clone(&transport));
         Ok(transport)
+    }
+
+    /// Spawn at most one cancellable background inbound `iroh` frame supervisor task for
+    /// `transport` whenever `enable_iroh_inbound_supervisor` is enabled and the daemon is not
+    /// draining (`[D66]`, `[D71]`, `PR-08`).
+    ///
+    /// Holds only `Weak<DaemonState>` across `.await` points so dropping `DaemonState` never
+    /// leaks a reference cycle, and bounds in-flight handler concurrency via a `Semaphore` +
+    /// `JoinSet` (aborting all sub-tasks automatically on shutdown/drop).
+    pub(crate) fn spawn_iroh_inbound_supervisor(
+        self: &Arc<Self>,
+        transport: Arc<IrohBusTransport>,
+    ) {
+        if !self.config().enable_iroh_inbound_supervisor || self.is_draining() {
+            return;
+        }
+        let mut slot = self
+            .iroh_inbound_supervisor_slot()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if slot.as_ref().is_some_and(|h| !h.is_finished()) {
+            return;
+        }
+        *slot = None;
+
+        let generation = self.next_iroh_inbound_supervisor_gen();
+        let active_gen = Arc::clone(self.iroh_inbound_supervisor_active_gen());
+        active_gen.store(generation, Ordering::SeqCst);
+
+        let guard = SupervisorActiveGuard {
+            active_gen,
+            generation,
+            proxy_notify: Arc::clone(self.proxy_response_notify()),
+            dispatch_notify: Arc::clone(self.dispatch_ack_notify()),
+        };
+        let weak_state = Arc::downgrade(self);
+
+        let handle = tokio::spawn(async move {
+            let _guard = guard;
+            let permits = Arc::new(Semaphore::new(MAX_INBOUND_IROH_CONCURRENCY));
+            let mut in_flight: JoinSet<()> = JoinSet::new();
+            let mut pending_requests: VecDeque<InboundRequestJob> = VecDeque::new();
+
+            // Cancel-safe 3-branch select loop: `transport.recv_frame()` is ALWAYS polled so
+            // inline `RpcProxyResponse` and `DispatchAck` frames are NEVER starved behind
+            // saturated inbound request permits (`PR-08`).
+            loop {
+                tokio::select! {
+                    frame_res = transport.recv_frame() => {
+                        let (from_peer, alpn, payload) = match frame_res {
+                            Ok(Some(triple)) => triple,
+                            Ok(None) => break,
+                            Err(err) => {
+                                warn!("iroh inbound supervisor recv_frame error; stopping: {err}");
+                                break;
+                            }
+                        };
+
+                        if weak_state.strong_count() == 0 {
+                            break;
+                        }
+
+                        let maybe_job = match alpn.as_str() {
+                            ALPN_RPC_PROXY => {
+                                if payload.len() > crate::mesh_gateway::MAX_RPC_PROXY_FRAME_BYTES {
+                                    warn!(
+                                        "dropping oversized ALPN_RPC_PROXY frame ({} bytes) from '{from_peer}'",
+                                        payload.len()
+                                    );
+                                    None
+                                } else {
+                                    match serde_json::from_slice::<RpcProxyWireFrame>(&payload) {
+                                        Ok(RpcProxyWireFrame::Response(resp)) => {
+                                            let Some(state) = weak_state.upgrade() else {
+                                                break;
+                                            };
+                                            if let Err(err) = state
+                                                .handle_inbound_rpc_proxy_response(&from_peer, resp)
+                                                .await
+                                            {
+                                                warn!(
+                                                    "rejecting inbound ALPN_RPC_PROXY response from '{from_peer}': {err}"
+                                                );
+                                            }
+                                            None
+                                        }
+                                        Ok(RpcProxyWireFrame::Request(req)) => {
+                                            Some(InboundRequestJob::RpcProxy {
+                                                from_peer,
+                                                req: Box::new(req),
+                                            })
+                                        }
+                                        Err(err) => {
+                                            warn!(
+                                                "dropping malformed ALPN_RPC_PROXY frame from '{from_peer}': {err}"
+                                            );
+                                            None
+                                        }
+                                    }
+                                }
+                            }
+                            ALPN_DISPATCH => {
+                                if payload.len() > crate::mesh_dispatch::MAX_DISPATCH_FRAME_BYTES {
+                                    warn!(
+                                        "dropping oversized ALPN_DISPATCH frame ({} bytes) from '{from_peer}'",
+                                        payload.len()
+                                    );
+                                    None
+                                } else {
+                                    match serde_json::from_slice::<DispatchWireFrame>(&payload) {
+                                        Ok(DispatchWireFrame::Ack(ack)) => {
+                                            let Some(state) = weak_state.upgrade() else {
+                                                break;
+                                            };
+                                            if let Err(err) = state
+                                                .handle_inbound_dispatch_ack(&from_peer, ack)
+                                                .await
+                                            {
+                                                warn!(
+                                                    "rejecting inbound ALPN_DISPATCH ack from '{from_peer}': {err}"
+                                                );
+                                            }
+                                            None
+                                        }
+                                        Ok(DispatchWireFrame::Request(req)) => {
+                                            Some(InboundRequestJob::Dispatch {
+                                                from_peer,
+                                                req: Box::new(req),
+                                            })
+                                        }
+                                        Err(err) => {
+                                            warn!(
+                                                "dropping malformed ALPN_DISPATCH frame from '{from_peer}': {err}"
+                                            );
+                                            None
+                                        }
+                                    }
+                                }
+                            }
+                            ALPN_MESH_CTRL => {
+                                if payload.len() > crate::mesh_sync::MAX_SYNC_FRAME_BYTES {
+                                    warn!(
+                                        "dropping oversized ALPN_MESH_CTRL frame ({} bytes) from '{from_peer}'",
+                                        payload.len()
+                                    );
+                                    None
+                                } else {
+                                    Some(InboundRequestJob::MeshCtrl { from_peer, payload })
+                                }
+                            }
+                            ALPN_SWARM_SYNC => {
+                                if payload.len() > crate::mesh_sync::MAX_SYNC_FRAME_BYTES {
+                                    warn!(
+                                        "dropping oversized ALPN_SWARM_SYNC frame ({} bytes) from '{from_peer}'",
+                                        payload.len()
+                                    );
+                                    None
+                                } else {
+                                    Some(InboundRequestJob::SwarmSync { from_peer, payload })
+                                }
+                            }
+                            other => {
+                                warn!(
+                                    "dropping inbound iroh frame on unhandled ALPN '{other}' from '{from_peer}'"
+                                );
+                                None
+                            }
+                        };
+
+                        if let Some(job) = maybe_job {
+                            if pending_requests.is_empty()
+                                && let Ok(permit) = permits.clone().try_acquire_owned()
+                            {
+                                let Some(state) = weak_state.upgrade() else {
+                                    break;
+                                };
+                                spawn_inbound_request_job(&mut in_flight, state, permit, job);
+                            } else if pending_requests.len() < MAX_INBOUND_IROH_QUEUE {
+                                pending_requests.push_back(job);
+                            } else {
+                                warn!(
+                                    "dropping inbound iroh {} request from '{}': bounded queue saturated ({MAX_INBOUND_IROH_QUEUE})",
+                                    job.alpn(),
+                                    job.sender()
+                                );
+                            }
+                        }
+                    }
+                    permit_res = permits.clone().acquire_owned(), if !pending_requests.is_empty() => {
+                        let Ok(permit) = permit_res else {
+                            break;
+                        };
+                        let Some(state) = weak_state.upgrade() else {
+                            break;
+                        };
+                        if let Some(job) = pending_requests.pop_front() {
+                            spawn_inbound_request_job(&mut in_flight, state, permit, job);
+                        }
+                    }
+                    Some(_) = in_flight.join_next(), if !in_flight.is_empty() => {}
+                }
+            }
+        });
+
+        *slot = Some(handle);
+        drop(slot);
+        // Wake any waiters that started before the supervisor became active (e.g., before
+        // `cancel_drain`) so they re-check `is_iroh_inbound_supervisor_active()` immediately.
+        self.proxy_response_notify().notify_waiters();
+        self.dispatch_ack_notify().notify_waiters();
     }
 }
 

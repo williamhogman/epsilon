@@ -53,7 +53,7 @@ use crate::transfer::{
 const MAX_POLICY_JSON_BYTES: u64 = 1024 * 1024;
 
 /// Maximum serialized `ALPN_DISPATCH` wire frame size (16 MiB, `PR-08`).
-const MAX_DISPATCH_FRAME_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_DISPATCH_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 /// Maximum cached inbound `DispatchAck` entries held in daemon memory (`PR-08`).
 const MAX_CACHED_INBOUND_ACKS: usize = 1024;
@@ -1323,7 +1323,7 @@ impl DaemonState {
         }
     }
 
-    async fn handle_inbound_dispatch_ack(
+    pub(crate) async fn handle_inbound_dispatch_ack(
         self: &Arc<Self>,
         from_peer: &PeerId,
         ack: DispatchAck,
@@ -1373,20 +1373,9 @@ impl DaemonState {
             }
         };
 
-        {
-            let mut cache = self.received_dispatch_acks().lock().await;
-            let ack_key = (from_peer.clone(), ack.dispatch_id.clone());
-            if cache.len() >= MAX_CACHED_INBOUND_ACKS
-                && !cache.contains_key(&ack_key)
-                && let Some(oldest_key) = cache.keys().next().cloned()
-            {
-                cache.remove(&oldest_key);
-            }
-            cache.insert(ack_key, ack.clone());
-        }
-
-        // Reconcile local proxy member state strictly for matching `OutboundDispatchKind` so a
-        // denied/expired `KillMember` NEVER marks a running remote worker as `Stopped`.
+        // Reconcile local proxy member state BEFORE caching the ack and waking waiters so
+        // callers returning from `wait_for_dispatch_ack` immediately observe the updated proxy
+        // member state (strictly matched by `OutboundDispatchKind`).
         if let Some(target) = target
             && let Ok(swarm_arc) = self.get_swarm(&target.swarm_id).await
         {
@@ -1441,10 +1430,23 @@ impl DaemonState {
                 }
             }
         }
+
+        {
+            let mut cache = self.received_dispatch_acks().lock().await;
+            let ack_key = (from_peer.clone(), ack.dispatch_id.clone());
+            if cache.len() >= MAX_CACHED_INBOUND_ACKS
+                && !cache.contains_key(&ack_key)
+                && let Some(oldest_key) = cache.keys().next().cloned()
+            {
+                cache.remove(&oldest_key);
+            }
+            cache.insert(ack_key, ack);
+        }
+        self.dispatch_ack_notify().notify_waiters();
         Ok(())
     }
 
-    async fn handle_inbound_dispatch_request(
+    pub(crate) async fn handle_inbound_dispatch_request(
         self: &Arc<Self>,
         from_peer: &PeerId,
         req: RemoteDispatchRequest,
@@ -1524,6 +1526,24 @@ impl DaemonState {
             return Ok(ack);
         }
         let peer_rec = peer_record.expect("checked Some");
+
+        if self.is_draining() {
+            let ack = sign_dispatch_ack(
+                DispatchAck {
+                    dispatch_id: req.dispatch_id.clone(),
+                    status: DispatchAckStatus::Denied {
+                        reason: "daemon is draining; refusing new inbound remote dispatch"
+                            .to_owned(),
+                    },
+                    responder_peer: local_peer_id,
+                    handled_at_ms: now_ms,
+                    signature_hex: String::new(),
+                },
+                &local_key,
+            )?;
+            self.send_dispatch_ack_best_effort(from_peer, &ack).await;
+            return Ok(ack);
+        }
 
         let ack = {
             let _guard = self.dispatch_lock().lock().await;
@@ -2622,22 +2642,48 @@ impl DaemonState {
         };
         let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
         loop {
-            match tokio::time::timeout_at(deadline, transport.recv_frame()).await {
+            // Register notification waiter BEFORE checking `received_dispatch_acks` so the
+            // background `iroh` inbound supervisor (or another concurrent waiter) can NEVER
+            // cause a lost wakeup!
+            let notified = self.dispatch_ack_notify().notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            if let Some(ack) = self
+                .received_dispatch_acks()
+                .lock()
+                .await
+                .get(&ack_key)
+                .cloned()
+            {
+                return Ok(Some(ack));
+            }
+
+            // When the background `iroh` inbound supervisor owns `transport.recv_frame()`,
+            // wait strictly on `dispatch_ack_notify` to avoid destructive recv races.
+            if self.is_iroh_inbound_supervisor_active() {
+                match tokio::time::timeout_at(deadline, notified.as_mut()).await {
+                    Err(_) => return Ok(None),
+                    Ok(()) => continue,
+                }
+            }
+
+            let event = tokio::time::timeout_at(deadline, async {
+                tokio::select! {
+                    _ = notified.as_mut() => Ok(None),
+                    frame_res = transport.recv_frame() => frame_res.map(Some),
+                }
+            })
+            .await;
+
+            match event {
                 Err(_) => return Ok(None),
                 Ok(Err(err)) => return Err(err),
-                Ok(Ok(None)) => return Ok(None),
-                Ok(Ok(Some((from_peer, alpn, payload)))) => {
+                Ok(Ok(None)) => continue,
+                Ok(Ok(Some(None))) => return Ok(None),
+                Ok(Ok(Some(Some((from_peer, alpn, payload))))) => {
                     if alpn == ALPN_DISPATCH {
                         let _ = self.handle_dispatch_frame(&from_peer, &payload).await;
-                        if let Some(ack) = self
-                            .received_dispatch_acks()
-                            .lock()
-                            .await
-                            .get(&ack_key)
-                            .cloned()
-                        {
-                            return Ok(Some(ack));
-                        }
                     } else {
                         let mut demux = self.inbound_bus_demux().lock().await;
                         demux.push_raw_frame(from_peer, alpn, payload);
