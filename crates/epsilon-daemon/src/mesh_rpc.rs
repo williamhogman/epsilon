@@ -8,6 +8,7 @@
 //!   - `mesh.init`, `mesh.status`, `mesh.invite`, `mesh.join`, `mesh.pair`, `mesh.list`,
 //!     `mesh.revoke`, `mesh.ca.export`
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
@@ -29,15 +30,15 @@ use epsilon_core::{
 use epsilon_proto::{
     ALPN_DISPATCH, ALPN_MESH_CTRL, ALPN_RPC_PROXY, ALPN_SWARM_SYNC, DispatchWireFrame,
     MAX_NODE_LABEL_LEN, MESH_INVITE_TOKEN_VERSION, MeshInviteToken, NodeCapabilities,
-    NodeCertClaims, NodeTrustTier, PeerId, PeerRecord, ProjectSlug, RpcError, RpcProxyWireFrame,
-    SignedNodeCert,
+    NodeCertClaims, NodeTrustTier, PeerId, PeerRecord, ProjectSlug, RemoteDispatchRequest,
+    RpcError, RpcProxyRequest, RpcProxyWireFrame, SignedNodeCert,
 };
 use rand::TryRngCore;
 use rand::rngs::OsRng;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 use tracing::warn;
 
@@ -64,6 +65,92 @@ const IROH_ONLINE_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Bounded maximum concurrent in-flight inbound `iroh` handler tasks (`PR-08`).
 const MAX_INBOUND_IROH_CONCURRENCY: usize = 16;
+
+/// Bounded FIFO buffer for inbound `iroh` request frames awaiting a concurrency permit so
+/// `transport.recv_frame()` NEVER blocks on `Semaphore::acquire_owned()` and inline
+/// `RpcProxyResponse` / `DispatchAck` delivery can never be starved (`PR-08`).
+const MAX_INBOUND_IROH_QUEUE: usize = 128;
+
+enum InboundRequestJob {
+    RpcProxy {
+        from_peer: PeerId,
+        req: Box<RpcProxyRequest>,
+    },
+    Dispatch {
+        from_peer: PeerId,
+        req: Box<RemoteDispatchRequest>,
+    },
+    MeshCtrl {
+        from_peer: PeerId,
+        payload: Vec<u8>,
+    },
+    SwarmSync {
+        from_peer: PeerId,
+        payload: Vec<u8>,
+    },
+}
+
+impl InboundRequestJob {
+    fn alpn(&self) -> &'static str {
+        match self {
+            Self::RpcProxy { .. } => ALPN_RPC_PROXY,
+            Self::Dispatch { .. } => ALPN_DISPATCH,
+            Self::MeshCtrl { .. } => ALPN_MESH_CTRL,
+            Self::SwarmSync { .. } => ALPN_SWARM_SYNC,
+        }
+    }
+
+    fn sender(&self) -> &PeerId {
+        match self {
+            Self::RpcProxy { from_peer, .. }
+            | Self::Dispatch { from_peer, .. }
+            | Self::MeshCtrl { from_peer, .. }
+            | Self::SwarmSync { from_peer, .. } => from_peer,
+        }
+    }
+}
+
+fn spawn_inbound_request_job(
+    in_flight: &mut JoinSet<()>,
+    state: Arc<DaemonState>,
+    permit: OwnedSemaphorePermit,
+    job: InboundRequestJob,
+) {
+    in_flight.spawn(async move {
+        let _permit = permit;
+        match job {
+            InboundRequestJob::RpcProxy { from_peer, req } => {
+                if let Err(err) = state
+                    .handle_inbound_rpc_proxy_request(&from_peer, *req)
+                    .await
+                {
+                    warn!("rejecting inbound ALPN_RPC_PROXY request from '{from_peer}': {err}");
+                }
+            }
+            InboundRequestJob::Dispatch { from_peer, req } => {
+                if let Err(err) = state
+                    .handle_inbound_dispatch_request(&from_peer, *req)
+                    .await
+                {
+                    warn!("rejecting inbound ALPN_DISPATCH request from '{from_peer}': {err}");
+                }
+            }
+            InboundRequestJob::MeshCtrl { from_peer, payload } => {
+                if let Err(err) = state.handle_mesh_control_frame(&from_peer, &payload).await {
+                    warn!("rejecting inbound ALPN_MESH_CTRL frame from '{from_peer}': {err}");
+                }
+            }
+            InboundRequestJob::SwarmSync { from_peer, payload } => {
+                if let Err(err) = state
+                    .ingest_direct_swarm_sync_frame(&from_peer, &payload)
+                    .await
+                {
+                    warn!("rejecting inbound ALPN_SWARM_SYNC frame from '{from_peer}': {err}");
+                }
+            }
+        }
+    });
+}
 
 /// RAII guard guaranteeing `iroh_inbound_supervisor_active_gen` is cleared strictly for this
 /// spawn's generation and pending response/ack waiters are woken on exit, panic, or abort.
@@ -1326,167 +1413,175 @@ impl DaemonState {
             let _guard = guard;
             let permits = Arc::new(Semaphore::new(MAX_INBOUND_IROH_CONCURRENCY));
             let mut in_flight: JoinSet<()> = JoinSet::new();
+            let mut pending_requests: VecDeque<InboundRequestJob> = VecDeque::new();
 
+            // Cancel-safe 3-branch select loop: `transport.recv_frame()` is ALWAYS polled so
+            // inline `RpcProxyResponse` and `DispatchAck` frames are NEVER starved behind
+            // saturated inbound request permits (`PR-08`).
             loop {
-                let frame_res = transport.recv_frame().await;
-                while in_flight.try_join_next().is_some() {}
+                tokio::select! {
+                    frame_res = transport.recv_frame() => {
+                        let (from_peer, alpn, payload) = match frame_res {
+                            Ok(Some(triple)) => triple,
+                            Ok(None) => break,
+                            Err(err) => {
+                                warn!("iroh inbound supervisor recv_frame error; stopping: {err}");
+                                break;
+                            }
+                        };
 
-                let (from_peer, alpn, payload) = match frame_res {
-                    Ok(Some(triple)) => triple,
-                    Ok(None) => break,
-                    Err(err) => {
-                        warn!("iroh inbound supervisor recv_frame error; stopping: {err}");
-                        break;
-                    }
-                };
-
-                if weak_state.strong_count() == 0 {
-                    break;
-                }
-
-                match alpn.as_str() {
-                    ALPN_RPC_PROXY => {
-                        if payload.len() > crate::mesh_gateway::MAX_RPC_PROXY_FRAME_BYTES {
-                            warn!(
-                                "dropping oversized ALPN_RPC_PROXY frame ({} bytes) from '{from_peer}'",
-                                payload.len()
-                            );
-                            continue;
+                        if weak_state.strong_count() == 0 {
+                            break;
                         }
-                        match serde_json::from_slice::<RpcProxyWireFrame>(&payload) {
-                            Ok(RpcProxyWireFrame::Response(resp)) => {
-                                let Some(state) = weak_state.upgrade() else {
-                                    break;
-                                };
-                                if let Err(err) = state
-                                    .handle_inbound_rpc_proxy_response(&from_peer, resp)
-                                    .await
-                                {
+
+                        let maybe_job = match alpn.as_str() {
+                            ALPN_RPC_PROXY => {
+                                if payload.len() > crate::mesh_gateway::MAX_RPC_PROXY_FRAME_BYTES {
                                     warn!(
-                                        "rejecting inbound ALPN_RPC_PROXY response from '{from_peer}': {err}"
+                                        "dropping oversized ALPN_RPC_PROXY frame ({} bytes) from '{from_peer}'",
+                                        payload.len()
                                     );
+                                    None
+                                } else {
+                                    match serde_json::from_slice::<RpcProxyWireFrame>(&payload) {
+                                        Ok(RpcProxyWireFrame::Response(resp)) => {
+                                            let Some(state) = weak_state.upgrade() else {
+                                                break;
+                                            };
+                                            if let Err(err) = state
+                                                .handle_inbound_rpc_proxy_response(&from_peer, resp)
+                                                .await
+                                            {
+                                                warn!(
+                                                    "rejecting inbound ALPN_RPC_PROXY response from '{from_peer}': {err}"
+                                                );
+                                            }
+                                            None
+                                        }
+                                        Ok(RpcProxyWireFrame::Request(req)) => {
+                                            Some(InboundRequestJob::RpcProxy {
+                                                from_peer,
+                                                req: Box::new(req),
+                                            })
+                                        }
+                                        Err(err) => {
+                                            warn!(
+                                                "dropping malformed ALPN_RPC_PROXY frame from '{from_peer}': {err}"
+                                            );
+                                            None
+                                        }
+                                    }
                                 }
                             }
-                            Ok(RpcProxyWireFrame::Request(req)) => {
-                                let Ok(permit) = permits.clone().acquire_owned().await else {
-                                    break;
-                                };
+                            ALPN_DISPATCH => {
+                                if payload.len() > crate::mesh_dispatch::MAX_DISPATCH_FRAME_BYTES {
+                                    warn!(
+                                        "dropping oversized ALPN_DISPATCH frame ({} bytes) from '{from_peer}'",
+                                        payload.len()
+                                    );
+                                    None
+                                } else {
+                                    match serde_json::from_slice::<DispatchWireFrame>(&payload) {
+                                        Ok(DispatchWireFrame::Ack(ack)) => {
+                                            let Some(state) = weak_state.upgrade() else {
+                                                break;
+                                            };
+                                            if let Err(err) = state
+                                                .handle_inbound_dispatch_ack(&from_peer, ack)
+                                                .await
+                                            {
+                                                warn!(
+                                                    "rejecting inbound ALPN_DISPATCH ack from '{from_peer}': {err}"
+                                                );
+                                            }
+                                            None
+                                        }
+                                        Ok(DispatchWireFrame::Request(req)) => {
+                                            Some(InboundRequestJob::Dispatch {
+                                                from_peer,
+                                                req: Box::new(req),
+                                            })
+                                        }
+                                        Err(err) => {
+                                            warn!(
+                                                "dropping malformed ALPN_DISPATCH frame from '{from_peer}': {err}"
+                                            );
+                                            None
+                                        }
+                                    }
+                                }
+                            }
+                            ALPN_MESH_CTRL => {
+                                if payload.len() > crate::mesh_sync::MAX_SYNC_FRAME_BYTES {
+                                    warn!(
+                                        "dropping oversized ALPN_MESH_CTRL frame ({} bytes) from '{from_peer}'",
+                                        payload.len()
+                                    );
+                                    None
+                                } else {
+                                    Some(InboundRequestJob::MeshCtrl { from_peer, payload })
+                                }
+                            }
+                            ALPN_SWARM_SYNC => {
+                                if payload.len() > crate::mesh_sync::MAX_SYNC_FRAME_BYTES {
+                                    warn!(
+                                        "dropping oversized ALPN_SWARM_SYNC frame ({} bytes) from '{from_peer}'",
+                                        payload.len()
+                                    );
+                                    None
+                                } else {
+                                    Some(InboundRequestJob::SwarmSync { from_peer, payload })
+                                }
+                            }
+                            other => {
+                                warn!(
+                                    "dropping inbound iroh frame on unhandled ALPN '{other}' from '{from_peer}'"
+                                );
+                                None
+                            }
+                        };
+
+                        if let Some(job) = maybe_job {
+                            if pending_requests.is_empty()
+                                && let Ok(permit) = permits.clone().try_acquire_owned()
+                            {
                                 let Some(state) = weak_state.upgrade() else {
                                     break;
                                 };
-                                in_flight.spawn(async move {
-                                    let _permit = permit;
-                                    if let Err(err) = state
-                                        .handle_inbound_rpc_proxy_request(&from_peer, req)
-                                        .await
-                                    {
-                                        warn!(
-                                            "rejecting inbound ALPN_RPC_PROXY request from '{from_peer}': {err}"
-                                        );
-                                    }
-                                });
-                            }
-                            Err(err) => {
+                                spawn_inbound_request_job(&mut in_flight, state, permit, job);
+                            } else if pending_requests.len() < MAX_INBOUND_IROH_QUEUE {
+                                pending_requests.push_back(job);
+                            } else {
                                 warn!(
-                                    "dropping malformed ALPN_RPC_PROXY frame from '{from_peer}': {err}"
+                                    "dropping inbound iroh {} request from '{}': bounded queue saturated ({MAX_INBOUND_IROH_QUEUE})",
+                                    job.alpn(),
+                                    job.sender()
                                 );
                             }
                         }
                     }
-                    ALPN_DISPATCH => {
-                        if payload.len() > crate::mesh_dispatch::MAX_DISPATCH_FRAME_BYTES {
-                            warn!(
-                                "dropping oversized ALPN_DISPATCH frame ({} bytes) from '{from_peer}'",
-                                payload.len()
-                            );
-                            continue;
-                        }
-                        match serde_json::from_slice::<DispatchWireFrame>(&payload) {
-                            Ok(DispatchWireFrame::Ack(ack)) => {
-                                let Some(state) = weak_state.upgrade() else {
-                                    break;
-                                };
-                                if let Err(err) =
-                                    state.handle_inbound_dispatch_ack(&from_peer, ack).await
-                                {
-                                    warn!(
-                                        "rejecting inbound ALPN_DISPATCH ack from '{from_peer}': {err}"
-                                    );
-                                }
-                            }
-                            Ok(DispatchWireFrame::Request(req)) => {
-                                let Ok(permit) = permits.clone().acquire_owned().await else {
-                                    break;
-                                };
-                                let Some(state) = weak_state.upgrade() else {
-                                    break;
-                                };
-                                in_flight.spawn(async move {
-                                    let _permit = permit;
-                                    if let Err(err) = state
-                                        .handle_inbound_dispatch_request(&from_peer, req)
-                                        .await
-                                    {
-                                        warn!(
-                                            "rejecting inbound ALPN_DISPATCH request from '{from_peer}': {err}"
-                                        );
-                                    }
-                                });
-                            }
-                            Err(err) => {
-                                warn!(
-                                    "dropping malformed ALPN_DISPATCH frame from '{from_peer}': {err}"
-                                );
-                            }
-                        }
-                    }
-                    ALPN_MESH_CTRL => {
-                        let Ok(permit) = permits.clone().acquire_owned().await else {
+                    permit_res = permits.clone().acquire_owned(), if !pending_requests.is_empty() => {
+                        let Ok(permit) = permit_res else {
                             break;
                         };
                         let Some(state) = weak_state.upgrade() else {
                             break;
                         };
-                        in_flight.spawn(async move {
-                            let _permit = permit;
-                            if let Err(err) =
-                                state.handle_mesh_control_frame(&from_peer, &payload).await
-                            {
-                                warn!(
-                                    "rejecting inbound ALPN_MESH_CTRL frame from '{from_peer}': {err}"
-                                );
-                            }
-                        });
+                        if let Some(job) = pending_requests.pop_front() {
+                            spawn_inbound_request_job(&mut in_flight, state, permit, job);
+                        }
                     }
-                    ALPN_SWARM_SYNC => {
-                        let Ok(permit) = permits.clone().acquire_owned().await else {
-                            break;
-                        };
-                        let Some(state) = weak_state.upgrade() else {
-                            break;
-                        };
-                        in_flight.spawn(async move {
-                            let _permit = permit;
-                            if let Err(err) = state
-                                .ingest_direct_swarm_sync_frame(&from_peer, &payload)
-                                .await
-                            {
-                                warn!(
-                                    "rejecting inbound ALPN_SWARM_SYNC frame from '{from_peer}': {err}"
-                                );
-                            }
-                        });
-                    }
-                    other => {
-                        warn!(
-                            "dropping inbound iroh frame on unhandled ALPN '{other}' from '{from_peer}'"
-                        );
-                    }
+                    Some(_) = in_flight.join_next(), if !in_flight.is_empty() => {}
                 }
             }
         });
 
         *slot = Some(handle);
+        drop(slot);
+        // Wake any waiters that started before the supervisor became active (e.g., before
+        // `cancel_drain`) so they re-check `is_iroh_inbound_supervisor_active()` immediately.
+        self.proxy_response_notify().notify_waiters();
+        self.dispatch_ack_notify().notify_waiters();
     }
 }
 

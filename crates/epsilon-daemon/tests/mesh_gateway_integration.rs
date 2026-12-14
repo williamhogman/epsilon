@@ -1460,7 +1460,60 @@ async fn background_iroh_supervisor_serves_gateway_snapshot_and_proxy_without_ma
     assert_eq!(proxy_val["result"]["swarms_count"], json!(1));
     assert_eq!(proxy_val["result"]["iroh_relay_mode"], json!("local"));
 
-    // 5. Verify clean supervisor teardown on daemon shutdown.
+    // 5. Saturate Daemon B beyond `MAX_INBOUND_IROH_CONCURRENCY` (16) with 20 concurrent
+    //    A -> B proxy calls while Daemon B simultaneously sends 4 B -> A proxy calls, proving
+    //    `pending_requests` queuing + inline `RpcProxyWireFrame::Response` delivery never starves
+    //    or deadlocks even under heavy parallel test-suite CPU load!
+    let mut a_to_b = Vec::with_capacity(20);
+    for _ in 0..20 {
+        let client_a = daemon_a.client().await;
+        let target_b = peer_b.clone();
+        a_to_b.push(async move {
+            client_a
+                .call(
+                    "mesh.gateway.proxy",
+                    json!({
+                        "peer_id": target_b,
+                        "method": "daemon.info",
+                        "params": {},
+                        "timeout_ms": 20_000,
+                    }),
+                )
+                .await
+        });
+    }
+    let mut b_to_a = Vec::with_capacity(4);
+    for _ in 0..4 {
+        let client_b = daemon_b.client().await;
+        let target_a = peer_a.clone();
+        b_to_a.push(async move {
+            client_b
+                .call(
+                    "mesh.gateway.proxy",
+                    json!({
+                        "peer_id": target_a,
+                        "method": "daemon.info",
+                        "params": {},
+                        "timeout_ms": 20_000,
+                    }),
+                )
+                .await
+        });
+    }
+    let (res_ab, res_ba) = tokio::join!(
+        futures::future::join_all(a_to_b),
+        futures::future::join_all(b_to_a)
+    );
+    for r in res_ab {
+        let v = r.expect("A -> B proxy under permit saturation must succeed");
+        assert_eq!(v["result"]["swarms_count"], json!(1));
+    }
+    for r in res_ba {
+        let v = r.expect("B -> A proxy under permit saturation must succeed");
+        assert_eq!(v["result"]["swarms_count"], json!(0));
+    }
+
+    // 6. Verify clean supervisor teardown on daemon shutdown.
     let state_a = daemon_a.state();
     let state_b = daemon_b.state();
     drop(rpc_a);

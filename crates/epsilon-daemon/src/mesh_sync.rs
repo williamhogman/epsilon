@@ -38,7 +38,7 @@ pub const MIN_SYNC_POLL_INTERVAL_MS: u64 = 10;
 pub const MAX_SYNC_POLL_INTERVAL_MS: u64 = 3_600_000;
 
 /// Maximum accepted inbound `ALPN_MESH_CTRL` or `ALPN_SWARM_SYNC` JSON frame size (4 MiB, `PR-08`).
-const MAX_SYNC_FRAME_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_SYNC_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
 /// Maximum number of buffered `iroh` frames drained in one non-blocking `swarm.sync.pull` pass.
 const MAX_DIRECT_DRAIN_FRAMES: usize = 256;
