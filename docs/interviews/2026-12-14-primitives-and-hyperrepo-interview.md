@@ -52,3 +52,23 @@ Owner answer (verbatim):
 > 3. I mean send out a agent to improve our hyperrepo setup taking this into account
 
 Reading (interviewer note, non-owner text): Align `crates/epsilon-workspace/src/hyperrepo.rs` against the open-source `hyperrepo` `hr-cli` `--json` contract (`create`, `fork`, `status`, `salvage`, `hello`/`doctor`), preserving `PR-09` dirty-worktree guards and enabling Nix flake installation + live integration testing.
+
+### D77. Hide raw agent execution trajectory by default in primary conversation view
+
+Owner answer (verbatim):
+
+> also tell UI director that like right now we are basically showing the trajectory and maybe that is a bit much and we should not show that
+
+Reading (interviewer note, non-owner text): Keep the default primary WebUI conversation view calm and high-signal (user messages, clean assistant outcomes/summaries/decisions, visual artifacts/diffs, and a single subtle collapsed activity pill such as `Working...` or `Completed in N steps`). Move raw bash tool calls, stdout/stderr, verbose thinking blocks, and internal system wake-up notices strictly behind an opt-in `Show trace` toggle or the on-demand Diagnostics/Inspect view.
+
+### D78. First-class extensible Card primitive on the causal Board and epsilon card CLI
+
+Owner answer (verbatim):
+
+> also we should look at how we can do asking questions maybe a cli in the harness but essentially I think there is this notion of cards which can be quite extensible but the base case of them is that they can ask the user somehting but then there is this hierarchy of things maybe this is something called a Card which represents any
+>
+> basically cards are these things that are submitted and then they might be responded to but maybe they can be part of the board or something I dunno
+>
+> right and it should be able to await cards if it really wants to
+
+Reading (interviewer note, non-owner text): Make `Card` and `CardResponse` first-class structured entries on the causal Board (`OfflineSwarmSync`, `PR-06`, append-only lifecycle `Open -> Responded -> Resolved | Expired | Cancelled`, with optional `parent_card_id` / `thread_id` hierarchy). Support an extensible `CardKind` hierarchy (`Question` base case plus `Approval` enforcing `InboundPolicyEngine` signature/digest/TTL, `Handoff`, `Review`, `Artifact`, `Alert`, and bounded `Custom`). Expose `epsilon card {ask, post, respond, list, show, await}` inside the strict 2-tool core (`[D10]`) with reactive wakeups by default (zero tokens while waiting) and event-driven `events.subscribe` `await` with bounded timeout and zero busy-polling. Project all Open Cards addressed to `@user` across Projects and Nodes into the Attention Inbox and render them as calm interactive UI blocks.
