@@ -1,11 +1,11 @@
 //! Unified Layer-2 `epsilon agent {list,get,tree}` CLI subcommand (`[D73]`, ADR 0020).
-//!
-//! Owned by `prim-agent-unify` during Phase 2.
 
 use clap::{Args, Subcommand};
-use epsilon_daemon::RpcClient;
+use epsilon_daemon::{RpcClient, RpcClientError, error_codes};
+use epsilon_proto::{AgentKind, AgentLifecycleState, AgentRecord, AgentTreeNode, WorkspaceMode};
+use serde_json::{Map, Value, json};
 
-use crate::commands::{CliError, CliResult};
+use crate::commands::{CliError, CliResult, print_json};
 
 /// Arguments for `epsilon agent`.
 #[derive(Debug, Args)]
@@ -45,8 +45,484 @@ pub enum AgentCommands {
     },
 }
 
-pub async fn run_agent_command(_client: &RpcClient, _args: AgentArgs) -> CliResult<()> {
-    Err(CliError::Usage(
-        "epsilon agent pending implementation".to_owned(),
-    ))
+/// Execute `epsilon agent {list,get,tree}` against the connected daemon RPC client (`[D73]`, ADR 0020).
+pub async fn run_agent_command(client: &RpcClient, args: AgentArgs) -> CliResult<()> {
+    let json_out = args.json;
+    match args.command {
+        AgentCommands::List {
+            kind,
+            swarm,
+            project,
+        } => {
+            let mut params = Map::new();
+            if let Some(kind) = kind {
+                params.insert("kind".to_owned(), Value::String(kind));
+            }
+            if let Some(swarm_id) = swarm {
+                params.insert("swarm_id".to_owned(), Value::String(swarm_id));
+            }
+            if let Some(project) = project {
+                params.insert("project".to_owned(), Value::String(project));
+            }
+            let val = client.call("agent.list", Value::Object(params)).await?;
+            if json_out {
+                print_json(&val)?;
+            } else {
+                let agents: Vec<AgentRecord> = serde_json::from_value(
+                    val.get("agents").cloned().unwrap_or_else(|| json!([])),
+                )?;
+                print!("{}", format_agent_list(&agents));
+            }
+        }
+        AgentCommands::Get { agent_id } => {
+            if agent_id.trim().is_empty() {
+                return Err(CliError::Usage("agent_id must not be empty".to_owned()));
+            }
+            let val = match client
+                .call("agent.get", json!({ "agent_id": agent_id }))
+                .await
+            {
+                Ok(val) => val,
+                Err(RpcClientError::Rpc {
+                    code: error_codes::NOT_FOUND,
+                    ..
+                }) => {
+                    client
+                        .call("agent.get", json!({ "session_id": agent_id }))
+                        .await?
+                }
+                Err(err) => return Err(err.into()),
+            };
+            if json_out {
+                print_json(&val)?;
+            } else {
+                let agent_val = val.get("agent").cloned().ok_or_else(|| {
+                    CliError::Usage("daemon returned agent.get response without 'agent'".to_owned())
+                })?;
+                let agent: AgentRecord = serde_json::from_value(agent_val)?;
+                print!("{}", format_agent_detail(&agent));
+            }
+        }
+        AgentCommands::Tree { swarm } => {
+            let mut params = Map::new();
+            if let Some(swarm_id) = swarm {
+                params.insert("swarm_id".to_owned(), Value::String(swarm_id));
+            }
+            let val = client.call("agent.tree", Value::Object(params)).await?;
+            if json_out {
+                print_json(&val)?;
+            } else {
+                let roots: Vec<AgentTreeNode> =
+                    serde_json::from_value(val.get("roots").cloned().unwrap_or_else(|| json!([])))?;
+                if roots.is_empty() {
+                    println!("no agents");
+                } else {
+                    print!("{}", format_agent_tree(&roots));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Format a flat slice of [`AgentRecord`]s deterministically for human-readable CLI output (`PR-01`).
+pub fn format_agent_list(agents: &[AgentRecord]) -> String {
+    if agents.is_empty() {
+        return "no agents\n".to_owned();
+    }
+    let mut out = String::new();
+    for agent in agents {
+        out.push_str(&format!(
+            "{} [{}/{}] model={} session={}",
+            agent.agent_id,
+            agent_kind_str(agent.kind),
+            agent_state_str(agent.state),
+            agent.model.model,
+            agent.session_id
+        ));
+        if let Some(ref project) = agent.project {
+            out.push_str(&format!(" project={project}"));
+        }
+        if let Some(ref host_peer) = agent.host_peer {
+            out.push_str(&format!(" peer={host_peer}"));
+        }
+        if let Some(epoch) = agent.epoch {
+            out.push_str(&format!(" epoch={epoch}"));
+        }
+        out.push_str(&format!(" workspace={}\n", agent.workspace_path));
+    }
+    out
+}
+
+/// Format a single [`AgentRecord`] as deterministic multi-line key-value detail (`PR-01`).
+pub fn format_agent_detail(agent: &AgentRecord) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("agent_id: {}\n", agent.agent_id));
+    out.push_str(&format!("session_id: {}\n", agent.session_id));
+    out.push_str(&format!("kind: {}\n", agent_kind_str(agent.kind)));
+    out.push_str(&format!("name: {}\n", agent.name));
+    out.push_str(&format!("state: {}\n", agent_state_str(agent.state)));
+    out.push_str(&format!("model: {}\n", agent.model.model));
+    out.push_str(&format!("workspace: {}\n", agent.workspace_path));
+    if let Some(mode) = agent.workspace_mode {
+        out.push_str(&format!("workspace_mode: {}\n", workspace_mode_str(mode)));
+    }
+    if let Some(ref branch) = agent.branch {
+        out.push_str(&format!("branch: {branch}\n"));
+    }
+    if let Some(ref project) = agent.project {
+        out.push_str(&format!("project: {project}\n"));
+    }
+    if let Some(ref swarm_id) = agent.swarm_id {
+        out.push_str(&format!("swarm_id: {swarm_id}\n"));
+    }
+    if let Some(ref host_peer) = agent.host_peer {
+        out.push_str(&format!("host_peer: {host_peer}\n"));
+    }
+    if let Some(ref parent) = agent.parent {
+        out.push_str(&format!("parent: {parent}\n"));
+    }
+    out.push_str(&format!("depth: {}\n", agent.depth));
+    if let Some(epoch) = agent.epoch {
+        out.push_str(&format!("epoch: {epoch}\n"));
+    }
+    out.push_str(&format!("created_at_ms: {}\n", agent.created_at_ms));
+    out
+}
+
+/// Format unified [`AgentTreeNode`] roots as a deterministic ASCII hierarchy across User Agent,
+/// nested Swarms, and Solo sessions (`[D73]`, `PR-01`, ADR 0020).
+pub fn format_agent_tree(roots: &[AgentTreeNode]) -> String {
+    fn render_node(
+        node: &AgentTreeNode,
+        prefix: &str,
+        is_root: bool,
+        is_last: bool,
+        out: &mut String,
+    ) {
+        let connector = if is_root {
+            ""
+        } else if is_last {
+            "`-- "
+        } else {
+            "|-- "
+        };
+        let agent = &node.agent;
+        out.push_str(&format!(
+            "{prefix}{connector}{} [{}/{}] depth={} model={} session={}",
+            agent.agent_id,
+            agent_kind_str(agent.kind),
+            agent_state_str(agent.state),
+            agent.depth,
+            agent.model.model,
+            agent.session_id
+        ));
+        if let Some(mode) = agent.workspace_mode {
+            out.push_str(&format!(" mode={}", workspace_mode_str(mode)));
+        }
+        if let Some(ref branch) = agent.branch {
+            out.push_str(&format!(" branch={branch}"));
+        }
+        if let Some(ref project) = agent.project {
+            out.push_str(&format!(" project={project}"));
+        }
+        if let Some(ref host_peer) = agent.host_peer {
+            out.push_str(&format!(" peer={host_peer}"));
+        }
+        if let Some(epoch) = agent.epoch {
+            out.push_str(&format!(" epoch={epoch}"));
+        }
+        out.push('\n');
+
+        let child_prefix = if is_root {
+            String::new()
+        } else if is_last {
+            format!("{prefix}    ")
+        } else {
+            format!("{prefix}|   ")
+        };
+        let len = node.children.len();
+        for (idx, child) in node.children.iter().enumerate() {
+            render_node(child, &child_prefix, false, idx + 1 == len, out);
+        }
+    }
+
+    let mut out = String::new();
+    for root in roots {
+        render_node(root, "", true, true, &mut out);
+    }
+    out
+}
+
+fn agent_kind_str(kind: AgentKind) -> &'static str {
+    match kind {
+        AgentKind::Solo => "solo",
+        AgentKind::SwarmMember => "swarm_member",
+        AgentKind::UserAgent => "user_agent",
+    }
+}
+
+fn agent_state_str(state: AgentLifecycleState) -> &'static str {
+    match state {
+        AgentLifecycleState::Idle => "idle",
+        AgentLifecycleState::Working => "working",
+        AgentLifecycleState::Waiting => "waiting",
+        AgentLifecycleState::Streaming => "streaming",
+        AgentLifecycleState::RunningTool => "running_tool",
+        AgentLifecycleState::Compacting => "compacting",
+        AgentLifecycleState::Stopped => "stopped",
+        AgentLifecycleState::Killed => "killed",
+    }
+}
+
+fn workspace_mode_str(mode: WorkspaceMode) -> &'static str {
+    match mode {
+        WorkspaceMode::Inherit => "inherit",
+        WorkspaceMode::Worktree => "worktree",
+        WorkspaceMode::Fork => "fork",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use epsilon_proto::{ModelConfig, PeerId, ProjectSlug, SessionId, SwarmId};
+
+    use super::*;
+    use crate::commands::{Commands, parse_cli_from};
+
+    fn sample_agent(
+        agent_id: &str,
+        session_id: &str,
+        kind: AgentKind,
+        name: &str,
+        state: AgentLifecycleState,
+    ) -> AgentRecord {
+        AgentRecord {
+            agent_id: agent_id.to_owned(),
+            session_id: SessionId::from(session_id),
+            kind,
+            name: name.to_owned(),
+            state,
+            model: ModelConfig::new("gemini-4-neon"),
+            workspace_path: "/repo".to_owned(),
+            workspace_mode: None,
+            branch: None,
+            project: None,
+            swarm_id: None,
+            host_peer: None,
+            parent: None,
+            depth: 0,
+            epoch: None,
+            created_at_ms: 100,
+        }
+    }
+
+    #[test]
+    fn format_agent_tree_empty_returns_empty_string() {
+        assert_eq!(format_agent_tree(&[]), "");
+    }
+
+    #[test]
+    fn format_agent_tree_renders_deterministic_ascii_across_all_agent_kinds() {
+        let mut ua = sample_agent(
+            "user-agent",
+            "ua-sess-1",
+            AgentKind::UserAgent,
+            "user-agent",
+            AgentLifecycleState::Idle,
+        );
+        ua.host_peer = Some(PeerId::from("home-box-1"));
+        ua.epoch = Some(2);
+
+        let mut coord = sample_agent(
+            "sw-1/coordinator",
+            "sess-coord",
+            AgentKind::SwarmMember,
+            "coordinator",
+            AgentLifecycleState::Waiting,
+        );
+        coord.workspace_mode = Some(WorkspaceMode::Inherit);
+        coord.project = Some(ProjectSlug::from("epsilon"));
+        coord.swarm_id = Some(SwarmId::from("sw-1"));
+
+        let mut director = sample_agent(
+            "sw-1/director",
+            "sess-dir",
+            AgentKind::SwarmMember,
+            "director",
+            AgentLifecycleState::Working,
+        );
+        director.workspace_mode = Some(WorkspaceMode::Worktree);
+        director.branch = Some("epsilon/director".to_owned());
+        director.project = Some(ProjectSlug::from("epsilon"));
+        director.swarm_id = Some(SwarmId::from("sw-1"));
+        director.parent = Some("coordinator".to_owned());
+        director.depth = 1;
+
+        let mut remote_leaf = sample_agent(
+            "sw-1/remote-leaf",
+            "sess-leaf",
+            AgentKind::SwarmMember,
+            "remote-leaf",
+            AgentLifecycleState::Working,
+        );
+        remote_leaf.workspace_mode = Some(WorkspaceMode::Worktree);
+        remote_leaf.project = Some(ProjectSlug::from("epsilon"));
+        remote_leaf.swarm_id = Some(SwarmId::from("sw-1"));
+        remote_leaf.host_peer = Some(PeerId::from("peer-remote-01"));
+        remote_leaf.parent = Some("director".to_owned());
+        remote_leaf.depth = 2;
+
+        let mut sibling = sample_agent(
+            "sw-1/reviewer",
+            "sess-rev",
+            AgentKind::SwarmMember,
+            "reviewer",
+            AgentLifecycleState::Waiting,
+        );
+        sibling.workspace_mode = Some(WorkspaceMode::Inherit);
+        sibling.project = Some(ProjectSlug::from("epsilon"));
+        sibling.swarm_id = Some(SwarmId::from("sw-1"));
+        sibling.parent = Some("coordinator".to_owned());
+        sibling.depth = 1;
+
+        let solo = sample_agent(
+            "sess-solo-1",
+            "sess-solo-1",
+            AgentKind::Solo,
+            "Quick fix",
+            AgentLifecycleState::Idle,
+        );
+
+        let roots = vec![
+            AgentTreeNode {
+                agent: ua,
+                children: Vec::new(),
+            },
+            AgentTreeNode {
+                agent: coord,
+                children: vec![
+                    AgentTreeNode {
+                        agent: director,
+                        children: vec![AgentTreeNode {
+                            agent: remote_leaf,
+                            children: Vec::new(),
+                        }],
+                    },
+                    AgentTreeNode {
+                        agent: sibling,
+                        children: Vec::new(),
+                    },
+                ],
+            },
+            AgentTreeNode {
+                agent: solo,
+                children: Vec::new(),
+            },
+        ];
+
+        let rendered = format_agent_tree(&roots);
+        let expected = concat!(
+            "user-agent [user_agent/idle] depth=0 model=gemini-4-neon session=ua-sess-1 peer=home-box-1 epoch=2\n",
+            "sw-1/coordinator [swarm_member/waiting] depth=0 model=gemini-4-neon session=sess-coord mode=inherit project=epsilon\n",
+            "|-- sw-1/director [swarm_member/working] depth=1 model=gemini-4-neon session=sess-dir mode=worktree branch=epsilon/director project=epsilon\n",
+            "|   `-- sw-1/remote-leaf [swarm_member/working] depth=2 model=gemini-4-neon session=sess-leaf mode=worktree project=epsilon peer=peer-remote-01\n",
+            "`-- sw-1/reviewer [swarm_member/waiting] depth=1 model=gemini-4-neon session=sess-rev mode=inherit project=epsilon\n",
+            "sess-solo-1 [solo/idle] depth=0 model=gemini-4-neon session=sess-solo-1\n",
+        );
+        assert_eq!(rendered, expected);
+    }
+
+    #[test]
+    fn format_agent_list_and_detail_are_deterministic() {
+        assert_eq!(format_agent_list(&[]), "no agents\n");
+
+        let mut rec = sample_agent(
+            "sw-1/worker",
+            "sess-w1",
+            AgentKind::SwarmMember,
+            "worker",
+            AgentLifecycleState::Working,
+        );
+        rec.workspace_mode = Some(WorkspaceMode::Worktree);
+        rec.branch = Some("epsilon/worker".to_owned());
+        rec.project = Some(ProjectSlug::from("epsilon"));
+        rec.swarm_id = Some(SwarmId::from("sw-1"));
+        rec.parent = Some("coordinator".to_owned());
+        rec.depth = 1;
+
+        let list = format_agent_list(std::slice::from_ref(&rec));
+        assert_eq!(
+            list,
+            "sw-1/worker [swarm_member/working] model=gemini-4-neon session=sess-w1 project=epsilon workspace=/repo\n"
+        );
+
+        let detail = format_agent_detail(&rec);
+        assert!(detail.contains("agent_id: sw-1/worker\n"));
+        assert!(detail.contains("session_id: sess-w1\n"));
+        assert!(detail.contains("workspace_mode: worktree\n"));
+        assert!(detail.contains("parent: coordinator\n"));
+        assert!(detail.contains("depth: 1\n"));
+    }
+
+    #[test]
+    fn cli_parses_agent_list_get_and_tree_subcommands() {
+        let cli_list = parse_cli_from([
+            "epsilon",
+            "agent",
+            "list",
+            "--kind",
+            "swarm_member",
+            "--swarm",
+            "sw-1",
+            "--project",
+            "epsilon",
+            "--json",
+        ])
+        .expect("agent list parses");
+        match cli_list.command {
+            Some(Commands::Agent(args)) => {
+                assert!(args.json);
+                match args.command {
+                    AgentCommands::List {
+                        kind,
+                        swarm,
+                        project,
+                    } => {
+                        assert_eq!(kind.as_deref(), Some("swarm_member"));
+                        assert_eq!(swarm.as_deref(), Some("sw-1"));
+                        assert_eq!(project.as_deref(), Some("epsilon"));
+                    }
+                    other => panic!("expected List, got {other:?}"),
+                }
+            }
+            other => panic!("expected Agent, got {other:?}"),
+        }
+
+        let cli_get = parse_cli_from(["epsilon", "agent", "get", "user-agent", "--json"])
+            .expect("agent get parses");
+        match cli_get.command {
+            Some(Commands::Agent(args)) => {
+                assert!(args.json);
+                match args.command {
+                    AgentCommands::Get { agent_id } => assert_eq!(agent_id, "user-agent"),
+                    other => panic!("expected Get, got {other:?}"),
+                }
+            }
+            other => panic!("expected Agent, got {other:?}"),
+        }
+
+        let cli_tree = parse_cli_from(["epsilon", "agent", "tree", "--swarm", "sw-1"])
+            .expect("agent tree parses");
+        match cli_tree.command {
+            Some(Commands::Agent(args)) => {
+                assert!(!args.json);
+                match args.command {
+                    AgentCommands::Tree { swarm } => assert_eq!(swarm.as_deref(), Some("sw-1")),
+                    other => panic!("expected Tree, got {other:?}"),
+                }
+            }
+            other => panic!("expected Agent, got {other:?}"),
+        }
+    }
 }
