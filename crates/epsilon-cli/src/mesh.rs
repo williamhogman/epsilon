@@ -833,12 +833,16 @@ async fn verify_mutual_mtls_connectivity(
     );
     tokio::pin!(proxy_fut);
 
+    // Modern daemons serve `ALPN_RPC_PROXY` automatically via the background `iroh` inbound
+    // supervisor, so yield a brief grace window before falling back to `mesh.gateway.poll` for
+    // backwards compatibility with older remote daemons.
     let poll_fut = async {
-        let mut delay = Duration::from_millis(15);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let mut delay = Duration::from_millis(50);
         loop {
             let _ = remote_client.call("mesh.gateway.poll", json!({})).await;
             tokio::time::sleep(delay).await;
-            delay = (delay * 2).min(Duration::from_millis(150));
+            delay = (delay * 2).min(Duration::from_millis(250));
         }
     };
     tokio::pin!(poll_fut);

@@ -93,6 +93,18 @@ struct TestNode {
 
 impl TestNode {
     async fn start(clock: Arc<ManualClock>, model_reply: &str) -> Self {
+        Self::start_inner(clock, model_reply, false).await
+    }
+
+    async fn start_with_default_supervisor(clock: Arc<ManualClock>, model_reply: &str) -> Self {
+        Self::start_inner(clock, model_reply, true).await
+    }
+
+    async fn start_inner(
+        clock: Arc<ManualClock>,
+        model_reply: &str,
+        enable_supervisor: bool,
+    ) -> Self {
         let tmp = TempDir::new().expect("tempdir");
         let home_dir = tmp.path().join("home");
         let repo_dir = tmp.path().join("repo");
@@ -107,9 +119,12 @@ impl TestNode {
         let model: Arc<dyn ModelClient> = Arc::new(StubModelClient {
             reply: model_reply.to_owned(),
         });
-        let cfg = DaemonConfig::for_home_dir(&home_dir)
+        let mut cfg = DaemonConfig::for_home_dir(&home_dir)
             .with_clock(clock)
             .with_model(Arc::clone(&model));
+        if !enable_supervisor {
+            cfg = cfg.with_enable_iroh_inbound_supervisor(false);
+        }
         let server = DaemonServer::bind(cfg).await.expect("bind daemon");
         let running = server.spawn();
         Self {
@@ -128,7 +143,8 @@ impl TestNode {
         }
         let cfg = DaemonConfig::for_home_dir(&self.home_dir)
             .with_clock(clock)
-            .with_model(Arc::clone(&self.model));
+            .with_model(Arc::clone(&self.model))
+            .with_enable_iroh_inbound_supervisor(false);
         let server = DaemonServer::bind(cfg).await.expect("rebind daemon");
         self.running = Some(server.spawn());
     }
@@ -1477,4 +1493,284 @@ async fn must3_and_must4_revoked_peer_rejected_multi_swarm_demux_and_partial_bat
     node_a.shutdown().await;
     node_b.shutdown().await;
     rendezvous.shutdown().await;
+}
+
+#[tokio::test]
+async fn background_iroh_supervisor_ingests_swarm_sync_and_budget_ctrl_without_manual_poll() {
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let node_a = TestNode::start_with_default_supervisor(Arc::clone(&clock), "node-a reply").await;
+    let node_b =
+        TestNode::start_with_default_supervisor(Arc::clone(&clock), "maker woke up cleanly").await;
+
+    let rpc_a = node_a.client().await;
+    let rpc_b = node_b.client().await;
+
+    // 1. Initialize mesh on A, invite/join B, mutually pair.
+    let init_a = rpc_a
+        .call("mesh.init", json!({ "label": "node-a" }))
+        .await
+        .expect("mesh.init A");
+    let peer_a = PeerId::from(init_a["peer_id"].as_str().unwrap());
+    let addrs_a: Vec<String> = serde_json::from_value(init_a["bound_addrs"].clone()).unwrap();
+    let cert_a: SignedNodeCert = serde_json::from_value(init_a["node_cert"].clone()).unwrap();
+
+    let peer_b = PeerId::from(
+        rpc_b.call("bus.id", json!({})).await.expect("bus.id B")["peer_id"]
+            .as_str()
+            .unwrap(),
+    );
+    let invite_b = rpc_a
+        .call(
+            "mesh.invite",
+            json!({
+                "peer_id": peer_b,
+                "label": "node-b",
+                "trust_tier": "dev_server",
+                "can_enroll_ephemeral": false,
+                "ttl_ms": 3_600_000,
+            }),
+        )
+        .await
+        .expect("invite B");
+    let join_b = rpc_b
+        .call("mesh.join", json!({ "token": invite_b["token"] }))
+        .await
+        .expect("join B");
+    let addrs_b: Vec<String> = serde_json::from_value(join_b["bound_addrs"].clone()).unwrap();
+    let cert_b: SignedNodeCert =
+        serde_json::from_value(invite_b["token"]["issued_cert"].clone()).unwrap();
+
+    rpc_a
+        .call(
+            "mesh.pair",
+            json!({ "cert": cert_b, "direct_addrs": addrs_b }),
+        )
+        .await
+        .expect("pair B on A");
+    rpc_b
+        .call(
+            "mesh.pair",
+            json!({ "cert": cert_a, "direct_addrs": addrs_a }),
+        )
+        .await
+        .expect("pair A on B");
+
+    // 2. Register project `epsilon` on both nodes (with a TokenBudget cap on A) and create
+    //    matching swarm `sw-bg-sync` on both nodes + worker `maker` on B.
+    rpc_a
+        .call(
+            "project.create",
+            json!({
+                "slug": "epsilon",
+                "title": "Epsilon",
+                "repo_path": node_a.repo_dir.to_string_lossy(),
+                "token_budget": { "max_total_tokens": 250000 },
+            }),
+        )
+        .await
+        .expect("project.create A");
+    rpc_b
+        .call(
+            "project.create",
+            json!({
+                "slug": "epsilon",
+                "title": "Epsilon",
+                "repo_path": node_b.repo_dir.to_string_lossy(),
+            }),
+        )
+        .await
+        .expect("project.create B");
+
+    let swarm_id = SwarmId::from("sw-bg-sync");
+    rpc_a
+        .call(
+            "swarm.create",
+            json!({
+                "swarm_id": swarm_id,
+                "title": "Background Sync Swarm",
+                "base_repo_path": node_a.repo_dir.to_string_lossy(),
+                "project": "epsilon",
+            }),
+        )
+        .await
+        .expect("swarm.create A");
+    rpc_b
+        .call(
+            "swarm.create",
+            json!({
+                "swarm_id": swarm_id,
+                "title": "Background Sync Swarm",
+                "base_repo_path": node_b.repo_dir.to_string_lossy(),
+                "project": "epsilon",
+            }),
+        )
+        .await
+        .expect("swarm.create B");
+    let add_maker = rpc_b
+        .call(
+            "swarm.add",
+            json!({
+                "swarm_id": swarm_id,
+                "name": "maker",
+                "workspace_mode": "inherit",
+            }),
+        )
+        .await
+        .expect("add maker on B");
+    let maker_sid = add_maker["members"][0]["session_id"]
+        .as_str()
+        .expect("maker session_id")
+        .to_owned();
+
+    // 3. Subscribe to swarm events & maker session events on B BEFORE A sends over ALPN_SWARM_SYNC.
+    let rpc_b_swarm_sub = node_b.client().await;
+    let (_sub_swarm_ack, mut sub_swarm) = rpc_b_swarm_sub
+        .subscribe(EventScope::Swarm(swarm_id.clone()), Some(0))
+        .await
+        .expect("subscribe swarm B");
+    let rpc_b_maker_sub = node_b.client().await;
+    let (_sub_maker_ack, mut sub_maker) = rpc_b_maker_sub
+        .subscribe(EventScope::Session(maker_sid.clone().into()), Some(0))
+        .await
+        .expect("subscribe maker B");
+
+    // Register swarm join certs + authorizers on both transports for `StreamScope::Swarm`.
+    let swarm_ca = Ed25519KeyPair::generate();
+    let tx_a = node_a.state().iroh_transport().await.expect("tx A");
+    let tx_b = node_b.state().iroh_transport().await.expect("tx B");
+    let jc_a = issue_join_cert(
+        JoinCertClaims {
+            cert_id: "jc-a-bg-sync".to_owned(),
+            swarm_id: swarm_id.clone(),
+            project: Some("epsilon".into()),
+            peer_id: peer_a.clone(),
+            role: PeerRole::Owner,
+            issued_at_ms: clock.now_ms() - 1_000,
+            expires_at_ms: clock.now_ms() + 3_600_000,
+        },
+        &swarm_ca,
+    )
+    .expect("issue jc A");
+    let jc_b = issue_join_cert(
+        JoinCertClaims {
+            cert_id: "jc-b-bg-sync".to_owned(),
+            swarm_id: swarm_id.clone(),
+            project: Some("epsilon".into()),
+            peer_id: peer_b.clone(),
+            role: PeerRole::Worker,
+            issued_at_ms: clock.now_ms() - 1_000,
+            expires_at_ms: clock.now_ms() + 3_600_000,
+        },
+        &swarm_ca,
+    )
+    .expect("issue jc B");
+    tx_a.register_local_swarm_cert(swarm_id.clone(), jc_a)
+        .expect("reg jc A");
+    tx_b.register_local_swarm_cert(swarm_id.clone(), jc_b)
+        .expect("reg jc B");
+    tx_a.register_swarm_authorizer(JoinCertAuthorizer::new(
+        swarm_ca.public_key_hex(),
+        swarm_id.clone(),
+        Some("epsilon".into()),
+    ))
+    .expect("reg swarm authz A");
+    tx_b.register_swarm_authorizer(JoinCertAuthorizer::new(
+        swarm_ca.public_key_hex(),
+        swarm_id.clone(),
+        Some("epsilon".into()),
+    ))
+    .expect("reg swarm authz B");
+
+    // Create a signed `SyncEnvelope` from Node A mentioning `@maker` and send directly over
+    // `ALPN_SWARM_SYNC` — ZERO manual `swarm.sync.pull` calls on B!
+    let key_a =
+        Ed25519KeyPair::load_from_file(&node_a.home_dir.join("bus.key")).expect("load A bus key");
+    let env = OfflineSwarmSync::new(swarm_id.clone()).create_signed_envelope(
+        "op-bg-sync-1",
+        peer_a.clone(),
+        clock.now_ms(),
+        SyncOpKind::BoardPost {
+            from: "coordinator".to_owned(),
+            mentions: vec!["maker".to_owned()],
+            body: "hello @maker over background ALPN_SWARM_SYNC".to_owned(),
+        },
+        &key_a,
+    );
+    let env_wire = serde_json::to_vec(&env).expect("serialize SyncEnvelope");
+
+    tx_a.send_scoped_frame(
+        &peer_b,
+        ALPN_SWARM_SYNC,
+        StreamScope::Swarm {
+            swarm_id: swarm_id.clone(),
+            project: Some("epsilon".into()),
+        },
+        &env_wire,
+    )
+    .await
+    .expect("send ALPN_SWARM_SYNC frame");
+
+    // Event-driven proof: B automatically ingests the board post AND wakes `@maker`!
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let ev = sub_swarm.recv().await.expect("swarm event stream open");
+            if let DaemonEvent::BoardPosted { message } = ev.event
+                && message.body == "hello @maker over background ALPN_SWARM_SYNC"
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("background supervisor must ingest ALPN_SWARM_SYNC board post in real time");
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let ev = sub_maker.recv().await.expect("maker event stream open");
+            if matches!(ev.event, DaemonEvent::TurnCompleted { .. }) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("background supervisor must automatically wake @maker on synced board mention");
+    drop(tx_b);
+
+    // 4. Broadcast `BudgetSpendReport` over `ALPN_MESH_CTRL` from A -> B and verify B ingests it
+    //    automatically with ZERO manual poll or `refresh_remote: true`!
+    let delivered = node_a.state().broadcast_budget_spend_report().await;
+    assert!(
+        delivered.contains(&peer_b),
+        "broadcast_budget_spend_report must deliver to peer B"
+    );
+
+    let remote_report = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let summary = rpc_b
+                .call("mesh.budget.summary", json!({ "project": "epsilon" }))
+                .await
+                .expect("mesh.budget.summary B");
+            if let Some(budgets) = summary["budgets"].as_array()
+                && let Some(first) = budgets.first()
+                && let Some(nodes) = first["per_node"].as_array()
+                && let Some(found) = nodes.iter().find(|n| n["peer_id"] == json!(peer_a))
+            {
+                break found.clone();
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("background supervisor must automatically ingest ALPN_MESH_CTRL BudgetSpendReport");
+    assert_eq!(remote_report["local_cap_total_tokens"], json!(250000));
+
+    drop(sub_swarm);
+    drop(sub_maker);
+    drop(rpc_b_swarm_sub);
+    drop(rpc_b_maker_sub);
+    drop(tx_a);
+    drop(rpc_a);
+    drop(rpc_b);
+    node_a.shutdown().await;
+    node_b.shutdown().await;
 }

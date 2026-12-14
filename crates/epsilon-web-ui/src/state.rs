@@ -437,6 +437,7 @@ pub struct WebUiState {
     pending_requests: BTreeMap<RpcId, PendingRequest>,
     pending_followups: Vec<WebAction>,
     rendered_entry_ids: BTreeSet<EntryId>,
+    initial_remote_gateway_refreshed: bool,
 }
 
 impl Default for WebUiState {
@@ -501,6 +502,7 @@ impl WebUiState {
             pending_requests: BTreeMap::new(),
             pending_followups: Vec::new(),
             rendered_entry_ids: BTreeSet::new(),
+            initial_remote_gateway_refreshed: false,
         }
     }
 
@@ -610,6 +612,7 @@ impl WebUiState {
     /// `project.list`, `user_agent.status`, `models.list`, `task.list`,
     /// `mesh.gateway.snapshot`, `inbox.list`, `mesh.list`).
     pub fn bootstrap<T: WebTransport>(&mut self, transport: &mut T) {
+        self.initial_remote_gateway_refreshed = false;
         let _ = self.dispatch_action(WebAction::ListSessions, transport);
         let _ = self.dispatch_action(WebAction::ListSwarms, transport);
         let _ = self.dispatch_action(WebAction::ListProjects, transport);
@@ -1355,7 +1358,14 @@ impl WebUiState {
                         | ConnectionStatus::Connecting
                 );
                 self.connection = status.clone();
+                if matches!(
+                    status,
+                    ConnectionStatus::Disconnected { .. } | ConnectionStatus::Reconnecting { .. }
+                ) {
+                    self.initial_remote_gateway_refreshed = false;
+                }
                 if matches!(status, ConnectionStatus::Connected) && was_reconnecting {
+                    self.initial_remote_gateway_refreshed = false;
                     self.resubscribe_after_reconnect(transport);
                 }
             }
@@ -3029,7 +3039,16 @@ impl WebUiState {
                 parsed.push(rec);
             }
         }
+        let has_active_remote_peer = parsed
+            .iter()
+            .any(|rec| !rec.revoked && self.local_peer_id.as_ref() != Some(&rec.peer_id));
         self.mesh_peers = parsed;
+        if has_active_remote_peer && !self.initial_remote_gateway_refreshed {
+            self.initial_remote_gateway_refreshed = true;
+            self.pending_followups.push(WebAction::RefreshGateway {
+                refresh_remote: true,
+            });
+        }
     }
 
     fn apply_proxy_remote_rpc_payload(

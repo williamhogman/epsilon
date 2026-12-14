@@ -492,9 +492,11 @@ stderr: {}",
         "dev-server must NOT have mesh/ca.key on disk"
     );
 
-    // 6. Confirm live mutual mTLS QUIC `mesh.gateway.proxy` (`daemon.info`) succeeds end-to-end!
-    let proxy_res = {
-        let proxy_fut = laptop_rpc.call(
+    // 6. Confirm live mutual mTLS QUIC `mesh.gateway.proxy` (`daemon.info`) succeeds end-to-end
+    //    with ZERO manual `mesh.gateway.poll` calls (served automatically by the background
+    //    `iroh` inbound supervisor)!
+    let proxy_res = laptop_rpc
+        .call(
             "mesh.gateway.proxy",
             json!({
                 "peer_id": dev_peer,
@@ -502,24 +504,9 @@ stderr: {}",
                 "params": {},
                 "timeout_ms": 5000,
             }),
-        );
-        tokio::pin!(proxy_fut);
-        let poll_fut = async {
-            let mut delay = Duration::from_millis(15);
-            loop {
-                let _ = dev_rpc.call("mesh.gateway.poll", json!({})).await;
-                tokio::time::sleep(delay).await;
-                delay = (delay * 2).min(Duration::from_millis(100));
-            }
-        };
-        tokio::pin!(poll_fut);
-        tokio::select! {
-            biased;
-            res = &mut proxy_fut => res,
-            _ = &mut poll_fut => unreachable!(),
-        }
-    }
-    .expect("live mesh.gateway.proxy daemon.info must succeed over mutual mTLS QUIC");
+        )
+        .await
+        .expect("live mesh.gateway.proxy daemon.info must succeed over mutual mTLS QUIC");
     assert_eq!(proxy_res["peer_id"], json!(dev_peer));
     assert_eq!(proxy_res["method"], json!("daemon.info"));
     assert_eq!(

@@ -268,9 +268,13 @@ pub struct DaemonState {
     mesh_lock: AsyncMutex<()>,
     dispatch_lock: AsyncMutex<()>,
     iroh_transport: AsyncMutex<Option<Arc<IrohBusTransport>>>,
+    iroh_inbound_supervisor: StdMutex<Option<JoinHandle<()>>>,
+    iroh_inbound_supervisor_active_gen: Arc<AtomicU64>,
+    iroh_inbound_supervisor_next_gen: AtomicU64,
     swarm_syncs: AsyncMutex<BTreeMap<SwarmId, SwarmSyncRuntime>>,
     inbound_bus_demux: AsyncMutex<InboundBusDemux>,
     received_dispatch_acks: AsyncMutex<BTreeMap<(PeerId, String), DispatchAck>>,
+    dispatch_ack_notify: Arc<Notify>,
     remote_dispatched_workers: AsyncMutex<BTreeSet<(SwarmId, String)>>,
     outbound_dispatch_targets: AsyncMutex<BTreeMap<String, OutboundDispatchTarget>>,
     outbound_proxy_requests: StdMutex<BTreeMap<String, PeerId>>,
@@ -414,9 +418,13 @@ impl DaemonState {
             mesh_lock: AsyncMutex::new(()),
             dispatch_lock: AsyncMutex::new(()),
             iroh_transport: AsyncMutex::new(None),
+            iroh_inbound_supervisor: StdMutex::new(None),
+            iroh_inbound_supervisor_active_gen: Arc::new(AtomicU64::new(0)),
+            iroh_inbound_supervisor_next_gen: AtomicU64::new(1),
             swarm_syncs: AsyncMutex::new(BTreeMap::new()),
             inbound_bus_demux: AsyncMutex::new(InboundBusDemux::default()),
             received_dispatch_acks: AsyncMutex::new(BTreeMap::new()),
+            dispatch_ack_notify: Arc::new(Notify::new()),
             remote_dispatched_workers: AsyncMutex::new(BTreeSet::new()),
             outbound_dispatch_targets: AsyncMutex::new(BTreeMap::new()),
             outbound_proxy_requests: StdMutex::new(BTreeMap::new()),
@@ -585,6 +593,63 @@ impl DaemonState {
         &self,
     ) -> &AsyncMutex<BTreeMap<(PeerId, String), DispatchAck>> {
         &self.received_dispatch_acks
+    }
+
+    pub(crate) fn dispatch_ack_notify(&self) -> &Arc<Notify> {
+        &self.dispatch_ack_notify
+    }
+
+    pub(crate) fn iroh_inbound_supervisor_slot(&self) -> &StdMutex<Option<JoinHandle<()>>> {
+        &self.iroh_inbound_supervisor
+    }
+
+    pub(crate) fn iroh_inbound_supervisor_active_gen(&self) -> &Arc<AtomicU64> {
+        &self.iroh_inbound_supervisor_active_gen
+    }
+
+    pub(crate) fn next_iroh_inbound_supervisor_gen(&self) -> u64 {
+        loop {
+            let gen_id = self
+                .iroh_inbound_supervisor_next_gen
+                .fetch_add(1, Ordering::SeqCst);
+            if gen_id != 0 {
+                return gen_id;
+            }
+        }
+    }
+
+    /// Return `true` while the background `iroh` inbound frame dispatcher task is active.
+    pub fn is_iroh_inbound_supervisor_active(&self) -> bool {
+        self.iroh_inbound_supervisor_active_gen
+            .load(Ordering::SeqCst)
+            != 0
+    }
+
+    /// Abort and clear the background `iroh` inbound supervisor task (if running) and wake any
+    /// pending response/ack waiters.
+    pub fn stop_iroh_inbound_supervisor(&self) -> Option<JoinHandle<()>> {
+        let handle = {
+            let mut slot = self
+                .iroh_inbound_supervisor
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.iroh_inbound_supervisor_active_gen
+                .store(0, Ordering::SeqCst);
+            slot.take()
+        };
+        if let Some(ref h) = handle {
+            h.abort();
+        }
+        self.proxy_response_notify.notify_waiters();
+        self.dispatch_ack_notify.notify_waiters();
+        handle
+    }
+
+    /// Abort the background `iroh` inbound supervisor task and await clean termination.
+    pub async fn shutdown_iroh_inbound_supervisor(&self) {
+        if let Some(handle) = self.stop_iroh_inbound_supervisor() {
+            let _ = handle.await;
+        }
     }
 
     pub(crate) fn remote_dispatched_workers(&self) -> &AsyncMutex<BTreeSet<(SwarmId, String)>> {
@@ -1243,6 +1308,7 @@ impl DaemonState {
         for pool in pools {
             pool.shutdown().await;
         }
+        self.shutdown_iroh_inbound_supervisor().await;
         self.shutdown_sync_supervisors().await;
         let transport = self.iroh_transport.lock().await.take();
         if let Some(transport) = transport
@@ -1416,6 +1482,12 @@ fn clone_core_error(err: &CoreError) -> CoreError {
         CoreError::Mcp(s) => CoreError::Mcp(s.clone()),
         CoreError::InvalidState(s) => CoreError::InvalidState(s.clone()),
         CoreError::Cancelled => CoreError::Cancelled,
+    }
+}
+
+impl Drop for DaemonState {
+    fn drop(&mut self) {
+        let _ = self.stop_iroh_inbound_supervisor();
     }
 }
 

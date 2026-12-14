@@ -145,6 +145,9 @@ impl DaemonState {
                 );
             }
             self.resume_paused_sessions().await;
+            if let Some(transport) = self.iroh_transport().await {
+                self.spawn_iroh_inbound_supervisor(transport);
+            }
             self.drain_notify.notify_waiters();
             let active_turns = self.active_drivers_count().await;
             let running_tasks = self.running_tasks_count().await;

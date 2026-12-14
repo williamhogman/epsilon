@@ -131,7 +131,8 @@ impl TestNode {
         });
         let cfg = DaemonConfig::for_home_dir(&home_dir)
             .with_clock(clock)
-            .with_model(model);
+            .with_model(model)
+            .with_enable_iroh_inbound_supervisor(false);
         let server = DaemonServer::bind(cfg).await.expect("bind daemon");
         let running = server.spawn();
         Self {

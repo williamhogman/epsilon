@@ -54,11 +54,12 @@ mod tests {
         ApprovalRecord, ApprovalStatus, AssistantPart, BoardMessage, CoreTool,
         CrossNodeBudgetSummary, DaemonEvent, EntryId, EntryKind, EventEnvelope, EventScope,
         GatewayNodeSnapshot, ImageAttachment, MemberState, MeshGatewaySnapshot, ModelConfig,
-        NodeCapabilities, NodeTrustTier, PeerId, ProjectRecord, ProjectSlug, ProjectSpendReport,
-        PromptMode, RemoteDispatchOp, RemoteDispatchRequest, RpcError, RpcRequest, RpcResponse,
-        ServerFrame, SessionEntry, SessionId, SessionMeta, SessionState, StreamChannel, SwarmId,
-        SwarmMember, SwarmRoster, TaskId, TaskInfo, TaskState, ThinkingLevel, TokenBudget,
-        TokenUsage, ToolCall, ToolResult, UserAgentPlacement, UserAgentRecord, WorkspaceMode,
+        NodeCapabilities, NodeCertClaims, NodeTrustTier, PeerId, PeerRecord, ProjectRecord,
+        ProjectSlug, ProjectSpendReport, PromptMode, RemoteDispatchOp, RemoteDispatchRequest,
+        RpcError, RpcRequest, RpcResponse, ServerFrame, SessionEntry, SessionId, SessionMeta,
+        SessionState, SignedNodeCert, StreamChannel, SwarmId, SwarmMember, SwarmRoster, TaskId,
+        TaskInfo, TaskState, ThinkingLevel, TokenBudget, TokenUsage, ToolCall, ToolResult,
+        UserAgentPlacement, UserAgentRecord, WorkspaceMode,
     };
     use serde_json::json;
 
@@ -3136,5 +3137,139 @@ mod tests {
                 "rendered DOM echoed secret key on malformed JSON pairing_uri"
             );
         }
+    }
+
+    #[test]
+    fn mesh_list_triggers_initial_remote_gateway_refresh_only_when_active_peers_exist() {
+        let make_peer = |peer_id: &str, label: &str, revoked: bool| PeerRecord {
+            peer_id: PeerId::from(peer_id),
+            label: label.to_owned(),
+            trust_tier: NodeTrustTier::DevServer,
+            can_enroll_ephemeral: false,
+            cert: SignedNodeCert {
+                claims: NodeCertClaims {
+                    cert_id: format!("cert-{label}"),
+                    peer_id: PeerId::from(peer_id),
+                    label: label.to_owned(),
+                    trust_tier: NodeTrustTier::DevServer,
+                    can_enroll_ephemeral: false,
+                    allowed_projects: Vec::new(),
+                    issued_at_ms: 1_000,
+                    expires_at_ms: 9_000_000,
+                    delegation_depth: 0,
+                    issuer_cert_id: None,
+                },
+                issuer_public_key_hex: "aa".repeat(32),
+                signature_hex: "bb".repeat(64),
+                delegation_chain: None,
+            },
+            direct_addrs: Vec::new(),
+            relay_url: None,
+            capabilities: NodeCapabilities::default(),
+            revoked,
+            enrolled_by_cert_id: None,
+            paired_at_ms: 1_000,
+            last_seen_ms: Some(2_000),
+        };
+
+        // 1. Solo node (`mesh.list` returns 0 active peers) must NOT enqueue `refresh_remote: true`.
+        let mut solo_state = WebUiState::new();
+        let mut solo_tx = QueueTransport::default();
+        solo_state.bootstrap(&mut solo_tx);
+        let solo_boot = solo_tx.drain_outgoing_requests();
+        assert_eq!(solo_boot[8].method, "mesh.list");
+        solo_state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
+            solo_boot[8].id.clone(),
+            json!({ "peers": [] }),
+        )));
+        solo_state.flush_followups(&mut solo_tx);
+        assert!(
+            solo_tx.drain_outgoing_requests().is_empty(),
+            "solo node must not enqueue refresh_remote: true"
+        );
+
+        // 2. Revoked-only peer must also NOT enqueue `refresh_remote: true`.
+        let mut revoked_state = WebUiState::new();
+        let mut revoked_tx = QueueTransport::default();
+        revoked_state.bootstrap(&mut revoked_tx);
+        let revoked_boot = revoked_tx.drain_outgoing_requests();
+        revoked_state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
+            revoked_boot[8].id.clone(),
+            json!({ "peers": [make_peer(&"cc".repeat(32), "revoked-dev", true)] }),
+        )));
+        revoked_state.flush_followups(&mut revoked_tx);
+        assert!(
+            revoked_tx.drain_outgoing_requests().is_empty(),
+            "revoked peers must not trigger remote gateway refresh"
+        );
+
+        // 3. Paired node (`mesh.list` returns 1 active remote peer) MUST enqueue
+        //    `mesh.gateway.snapshot { refresh_remote: true }` ONCE automatically on connect.
+        let mut paired_state = WebUiState::new();
+        let mut paired_tx = QueueTransport::default();
+        paired_state.bootstrap(&mut paired_tx);
+        let paired_boot = paired_tx.drain_outgoing_requests();
+        assert_eq!(paired_boot[6].method, "mesh.gateway.snapshot");
+        assert_eq!(paired_boot[6].params, json!({ "refresh_remote": false }));
+        assert_eq!(paired_boot[8].method, "mesh.list");
+
+        let active_peer = make_peer(&"dd".repeat(32), "lovable-dev", false);
+        paired_state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
+            paired_boot[8].id.clone(),
+            json!({ "peers": [active_peer.clone()] }),
+        )));
+        paired_state.flush_followups(&mut paired_tx);
+        let followups = paired_tx.drain_outgoing_requests();
+        assert_eq!(followups.len(), 1);
+        assert_eq!(followups[0].method, "mesh.gateway.snapshot");
+        assert_eq!(followups[0].params, json!({ "refresh_remote": true }));
+
+        // 4. Subsequent `mesh.list` on the SAME connection must NOT duplicate the auto-refresh.
+        paired_state
+            .dispatch_action(WebAction::ListMeshPeers, &mut paired_tx)
+            .expect("list mesh peers");
+        let second_list = paired_tx.drain_outgoing_requests();
+        paired_state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
+            second_list[0].id.clone(),
+            json!({ "peers": [active_peer.clone()] }),
+        )));
+        paired_state.flush_followups(&mut paired_tx);
+        assert!(
+            paired_tx.drain_outgoing_requests().is_empty(),
+            "subsequent mesh.list on same connection must not re-trigger initial auto-refresh"
+        );
+
+        // 5. After disconnect + reconnect, the guard resets so the next `mesh.list` refreshes once.
+        paired_state.handle_ui_event(
+            UiEvent::ConnectionChanged {
+                status: ConnectionStatus::Disconnected {
+                    reason: "network drop".to_owned(),
+                },
+            },
+            &mut paired_tx,
+        );
+        paired_state.handle_ui_event(
+            UiEvent::ConnectionChanged {
+                status: ConnectionStatus::Connected,
+            },
+            &mut paired_tx,
+        );
+        let _ = paired_tx.drain_outgoing_requests();
+        paired_state
+            .dispatch_action(WebAction::ListMeshPeers, &mut paired_tx)
+            .expect("list mesh peers after reconnect");
+        let after_reconnect = paired_tx.drain_outgoing_requests();
+        paired_state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
+            after_reconnect[0].id.clone(),
+            json!({ "peers": [active_peer] }),
+        )));
+        paired_state.flush_followups(&mut paired_tx);
+        let reconnect_followups = paired_tx.drain_outgoing_requests();
+        assert_eq!(reconnect_followups.len(), 1);
+        assert_eq!(reconnect_followups[0].method, "mesh.gateway.snapshot");
+        assert_eq!(
+            reconnect_followups[0].params,
+            json!({ "refresh_remote": true })
+        );
     }
 }
