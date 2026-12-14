@@ -1,84 +1,190 @@
-/* epsilon WebUI — Minimalist Light/Dark design tokens & reset ([D72]) */
+/* ============================================================================
+   epsilon WebUI — Minimalist Light & Dark Design Token System ([D72])
+   ============================================================================ */
+
+/* ----------------------------------------------------------------------------
+   Deep Refined Dark Mode (default)
+   ---------------------------------------------------------------------------- */
 
 :root,
-.theme-dark {
-  --bg: #0d0f12;
-  --bg-subtle: #111318;
-  --surface: #161920;
-  --surface-2: #1c2029;
-  --surface-hover: #212632;
-  --surface-active: rgba(91, 140, 255, 0.14);
-  --border: rgba(255, 255, 255, 0.08);
-  --border-strong: rgba(255, 255, 255, 0.14);
-  --fg: #eceef2;
-  --fg-soft: #c5cbd8;
-  --muted: #8b93a5;
-  --accent: #6ea1ff;
-  --accent-solid: #5b8cff;
-  --accent-soft: rgba(91, 140, 255, 0.15);
-  --ok: #59c98c;
-  --ok-soft: rgba(89, 201, 140, 0.14);
-  --warn: #e5b567;
-  --warn-soft: rgba(229, 181, 103, 0.14);
-  --err: #f07178;
-  --err-soft: rgba(240, 113, 120, 0.14);
-  --code-bg: #101319;
-  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.28);
-  --shadow-md: 0 8px 28px rgba(0, 0, 0, 0.42);
-  --shadow-lg: 0 20px 56px rgba(0, 0, 0, 0.56);
-  --backdrop: rgba(6, 8, 12, 0.62);
+html[data-theme="dark"],
+.theme-dark,
+.eps-shell.theme-dark {
+  color-scheme: dark;
 
-  /* Syntax tokens (dark) */
-  --tok-kw: #8fb4ff;
-  --tok-str: #8bd5a4;
-  --tok-comment: #6c7486;
-  --tok-num: #e5b567;
-  --tok-type: #c2a5ff;
-  --tok-key: #7cc6fe;
+  /* Surfaces */
+  --bg-canvas: #0E0F12;
+  --bg-sidebar: #121418;
+  --bg-surface: #15171C;
+  --bg-elevated: #1C1F26;
+  --bg-subtle: #181B22;
+  --bg-hover: rgba(255, 255, 255, 0.055);
+  --bg-active: rgba(255, 255, 255, 0.095);
+  --bg-code: #111318;
+  --bg-overlay: rgba(0, 0, 0, 0.58);
 
-  --sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", system-ui, sans-serif;
-  --mono: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, "Liberation Mono", monospace;
-  --radius-sm: 6px;
-  --radius-md: 10px;
-  --radius-lg: 14px;
-  --ease: 140ms cubic-bezier(0.2, 0, 0, 1);
+  /* Hairlines & borders */
+  --border-subtle: rgba(255, 255, 255, 0.075);
+  --border-default: rgba(255, 255, 255, 0.12);
+  --border-strong: rgba(255, 255, 255, 0.20);
+
+  /* Luminous calm typography */
+  --text-primary: #ECEEF2;
+  --text-secondary: #A1A7B3;
+  --text-muted: #6E7482;
+
+  /* Calm luminous blue accent */
+  --accent: #6C9CFF;
+  --accent-soft: rgba(108, 156, 255, 0.13);
+  --accent-text: #0B1220;
+  --accent-solid: #4E7DF2;
+  --accent-ring: rgba(108, 156, 255, 0.42);
+  --accent-pulse: rgba(108, 156, 255, 0.46);
+
+  /* Semantic status */
+  --status-online: #34D399;
+  --status-online-soft: rgba(52, 211, 153, 0.14);
+  --status-warn: #FBBF24;
+  --status-warn-soft: rgba(251, 191, 36, 0.14);
+  --status-error: #F87171;
+  --status-error-soft: rgba(248, 113, 113, 0.14);
+  --status-offline: #525866;
+
+  /* Elevation shadows */
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.28), 0 0 0 1px rgba(255, 255, 255, 0.03);
+  --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.36), 0 2px 6px rgba(0, 0, 0, 0.22);
+  --shadow-lg: 0 20px 48px rgba(0, 0, 0, 0.54), 0 4px 12px rgba(0, 0, 0, 0.28);
+
+  /* Syntax highlighting (dark) */
+  --tok-kw: #8BB2FF;
+  --tok-str: #7BD8A4;
+  --tok-comment: #6E7482;
+  --tok-num: #F2BE6B;
+  --tok-type: #C4A7FF;
+  --tok-key: #7BC8F6;
 }
 
-.theme-light {
-  --bg: #f7f8fa;
-  --bg-subtle: #f1f3f7;
-  --surface: #ffffff;
-  --surface-2: #f4f6fa;
-  --surface-hover: #eceff5;
-  --surface-active: rgba(45, 99, 235, 0.10);
-  --border: rgba(15, 23, 42, 0.09);
-  --border-strong: rgba(15, 23, 42, 0.16);
-  --fg: #111827;
-  --fg-soft: #374151;
-  --muted: #647084;
-  --accent: #2d63eb;
-  --accent-solid: #2557d6;
-  --accent-soft: rgba(45, 99, 235, 0.10);
-  --ok: #1f8a52;
-  --ok-soft: rgba(31, 138, 82, 0.11);
-  --warn: #b4690e;
-  --warn-soft: rgba(180, 105, 14, 0.12);
-  --err: #c9373f;
-  --err-soft: rgba(201, 55, 63, 0.11);
-  --code-bg: #f3f5f9;
-  --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.06);
-  --shadow-md: 0 8px 24px rgba(15, 23, 42, 0.10);
-  --shadow-lg: 0 20px 48px rgba(15, 23, 42, 0.16);
-  --backdrop: rgba(15, 23, 42, 0.34);
+/* ----------------------------------------------------------------------------
+   Warm Paper Light Mode
+   ---------------------------------------------------------------------------- */
 
-  /* Syntax tokens (light) */
-  --tok-kw: #2557d6;
-  --tok-str: #1f7a4c;
-  --tok-comment: #7c8597;
-  --tok-num: #b45309;
-  --tok-type: #7c3aed;
-  --tok-key: #0369a1;
+html[data-theme="light"],
+.theme-light,
+.eps-shell.theme-light {
+  color-scheme: light;
+
+  /* Warm paper surfaces */
+  --bg-canvas: #FAF9F7;
+  --bg-sidebar: #F4F2ED;
+  --bg-surface: #FFFFFF;
+  --bg-elevated: #FFFFFF;
+  --bg-subtle: #F3F1EC;
+  --bg-hover: rgba(28, 25, 23, 0.045);
+  --bg-active: rgba(28, 25, 23, 0.08);
+  --bg-code: #F5F3EE;
+  --bg-overlay: rgba(24, 22, 18, 0.34);
+
+  /* Delicate warm hairlines */
+  --border-subtle: rgba(28, 25, 23, 0.08);
+  --border-default: rgba(28, 25, 23, 0.13);
+  --border-strong: rgba(28, 25, 23, 0.22);
+
+  /* Warm ink typography */
+  --text-primary: #1C1917;
+  --text-secondary: #57534E;
+  --text-muted: #8A847D;
+
+  /* Restrained crisp indigo accent */
+  --accent: #3B5BDB;
+  --accent-soft: rgba(59, 91, 219, 0.10);
+  --accent-text: #FFFFFF;
+  --accent-solid: #3B5BDB;
+  --accent-ring: rgba(59, 91, 219, 0.34);
+  --accent-pulse: rgba(59, 91, 219, 0.36);
+
+  /* Semantic status */
+  --status-online: #16A34A;
+  --status-online-soft: rgba(22, 163, 74, 0.10);
+  --status-warn: #D97706;
+  --status-warn-soft: rgba(217, 119, 6, 0.11);
+  --status-error: #DC2626;
+  --status-error-soft: rgba(220, 38, 38, 0.10);
+  --status-offline: #A8A29E;
+
+  /* Soft realistic paper shadows */
+  --shadow-sm: 0 1px 2px rgba(28, 25, 23, 0.05), 0 1px 1px rgba(28, 25, 23, 0.03);
+  --shadow-md: 0 8px 24px rgba(28, 25, 23, 0.07), 0 2px 6px rgba(28, 25, 23, 0.04);
+  --shadow-lg: 0 20px 48px rgba(28, 25, 23, 0.12), 0 4px 12px rgba(28, 25, 23, 0.05);
+
+  /* Syntax highlighting (light warm paper) */
+  --tok-kw: #3B5BDB;
+  --tok-str: #1A7F4B;
+  --tok-comment: #8A847D;
+  --tok-num: #B45309;
+  --tok-type: #6D28D9;
+  --tok-key: #0369A1;
 }
+
+/* ----------------------------------------------------------------------------
+   Shared Scale, Motion, Typography & Legacy Aliases
+   (Bound on every theme root so descendant theme switches re-resolve cleanly)
+   ---------------------------------------------------------------------------- */
+
+:root,
+html[data-theme="dark"],
+.theme-dark,
+.eps-shell.theme-dark,
+html[data-theme="light"],
+.theme-light,
+.eps-shell.theme-light {
+  /* Radii */
+  --radius-xs: 6px;
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 16px;
+  --radius-pill: 9999px;
+
+  /* Motion */
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --dur-fast: 120ms;
+  --dur-base: 150ms;
+
+  /* Spatial layout */
+  --sidebar-width: 268px;
+  --inspector-width: 348px;
+  --canvas-max-width: 760px;
+
+  /* Typography stacks */
+  --font-sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", "SFMono-Regular", ui-monospace, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+
+  /* Legacy variable aliases (mapped cleanly to canonical semantic tokens) */
+  --bg: var(--bg-canvas);
+  --surface: var(--bg-surface);
+  --surface-2: var(--bg-subtle);
+  --surface-hover: var(--bg-hover);
+  --surface-active: var(--bg-active);
+  --border: var(--border-subtle);
+  --fg: var(--text-primary);
+  --fg-soft: var(--text-secondary);
+  --muted: var(--text-muted);
+  --accent-bg: var(--accent-soft);
+  --ok: var(--status-online);
+  --ok-soft: var(--status-online-soft);
+  --warn: var(--status-warn);
+  --warn-soft: var(--status-warn-soft);
+  --err: var(--status-error);
+  --err-soft: var(--status-error-soft);
+  --code-bg: var(--bg-code);
+  --backdrop: var(--bg-overlay);
+  --sans: var(--font-sans);
+  --mono: var(--font-mono);
+  --ease: var(--dur-base) var(--ease-out);
+}
+
+/* ============================================================================
+   Reset & Optical Base Typography
+   ============================================================================ */
 
 *,
 *::before,
@@ -91,52 +197,118 @@ body {
   margin: 0;
   padding: 0;
   height: 100%;
-  background: var(--bg);
-  color: var(--fg);
-  font-family: var(--sans);
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
   font-size: 14px;
   line-height: 1.55;
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
   -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
   text-rendering: optimizeLegibility;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-default) transparent;
+  transition: background-color var(--dur-base) var(--ease-out),
+    color var(--dur-base) var(--ease-out);
 }
 
 #app {
   height: 100%;
 }
 
+button,
+input,
+textarea,
+select {
+  font: inherit;
+  color: inherit;
+}
+
+a {
+  color: var(--accent);
+  text-underline-offset: 2px;
+}
+
+::selection {
+  background: var(--accent-soft);
+  color: var(--text-primary);
+}
+
+/* ============================================================================
+   Minimalist Boot Screen (Light & Dark aware)
+   ============================================================================ */
+
 .eps-boot {
   height: 100%;
   display: flex;
   align-items: center;
   justify-content: center;
-  color: var(--muted);
+  background: var(--bg-canvas);
+  color: var(--text-muted);
   font-size: 13px;
 }
 
 .eps-boot-inner {
   display: flex;
+  flex-direction: column;
   align-items: center;
-  gap: 10px;
+  gap: 14px;
+}
+
+.eps-boot-mark {
+  width: 28px;
+  height: 28px;
+  color: var(--accent);
+  opacity: 0.92;
+}
+
+.eps-boot-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
 }
 
 .eps-boot-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--accent);
-  animation: eps-pulse 1.4s ease-in-out infinite;
-}
-
-/* Focus rings */
-:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 1px;
-}
-
-/* Polished scrollbars */
-::-webkit-scrollbar {
   width: 7px;
   height: 7px;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  box-shadow: 0 0 0 0 var(--accent-pulse);
+  animation: eps-pulse 2s var(--ease-out) infinite;
+}
+
+.eps-boot-label {
+  color: var(--text-secondary);
+  letter-spacing: -0.005em;
+}
+
+/* ============================================================================
+   Focus Rings
+   ============================================================================ */
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+button:focus-visible,
+input:focus-visible,
+textarea:focus-visible,
+select:focus-visible,
+a:focus-visible,
+[tabindex]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+  box-shadow: 0 0 0 4px var(--accent-soft);
+}
+
+/* ============================================================================
+   Subtle Refined Scrollbars
+   ============================================================================ */
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
 }
 
 ::-webkit-scrollbar-track {
@@ -144,20 +316,34 @@ body {
 }
 
 ::-webkit-scrollbar-thumb {
-  background: var(--border-strong);
-  border-radius: 999px;
+  background: var(--border-default);
+  border-radius: var(--radius-pill);
+  transition: background-color var(--dur-fast) var(--ease-out);
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: var(--muted);
+  background: var(--border-strong);
 }
 
-/* Icons & Tabular Numbers */
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+/* ============================================================================
+   Icons, Tabular Typography & Utilities
+   ============================================================================ */
+
 .eps-ico {
   width: 15px;
   height: 15px;
   flex-shrink: 0;
   display: inline-block;
+  vertical-align: middle;
+}
+
+.eps-ico-sm {
+  width: 14px;
+  height: 14px;
 }
 
 .eps-ico-xs {
@@ -165,164 +351,122 @@ body {
   height: 12px;
 }
 
+.eps-ico-lg {
+  width: 18px;
+  height: 18px;
+}
+
 .eps-brand-svg {
   width: 20px;
   height: 20px;
   color: var(--accent);
   flex-shrink: 0;
+  display: inline-block;
 }
 
+.eps-mono,
 .eps-tabular {
-  font-family: var(--mono);
+  font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
 }
 
+.eps-secondary {
+  color: var(--text-secondary);
+}
+
 .eps-muted {
-  color: var(--muted);
+  color: var(--text-muted);
+}
+
+.eps-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
 }
 
 kbd {
-  font-family: var(--mono);
+  font-family: var(--font-mono);
   font-size: 10.5px;
-  padding: 1px 5px;
-  border-radius: 4px;
-  border: 1px solid var(--border-strong);
-  background: var(--surface-2);
-  color: var(--muted);
+  line-height: 1.2;
+  padding: 2px 5px;
+  border-radius: 5px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  box-shadow: 0 1px 0 var(--border-subtle);
 }
 
-/* Status dots */
+/* ============================================================================
+   Status Dots & Calm Breathing Pulse
+   ============================================================================ */
+
 .eps-dot {
   width: 7px;
   height: 7px;
-  border-radius: 50%;
+  border-radius: var(--radius-pill);
   display: inline-block;
   flex-shrink: 0;
-  background: var(--muted);
+  background: var(--status-offline);
+  transition: background-color var(--dur-base) var(--ease-out);
 }
 
 .dot-ok {
-  background: var(--ok);
+  background: var(--status-online);
 }
 
 .dot-working,
 .dot-pulse {
   background: var(--accent);
-  box-shadow: 0 0 0 0 rgba(91, 140, 255, 0.55);
-  animation: eps-pulse 1.8s ease-out infinite;
+  box-shadow: 0 0 0 0 var(--accent-pulse);
+  animation: eps-pulse 2s var(--ease-out) infinite;
 }
 
 .dot-waiting {
-  background: var(--warn);
+  background: var(--status-warn);
+}
+
+.dot-err,
+.dot-error {
+  background: var(--status-error);
 }
 
 .dot-muted {
-  background: var(--muted);
-  opacity: 0.55;
+  background: var(--status-offline);
+  opacity: 0.7;
 }
 
 @keyframes eps-pulse {
   0% {
-    box-shadow: 0 0 0 0 rgba(91, 140, 255, 0.5);
+    box-shadow: 0 0 0 0 var(--accent-pulse);
     opacity: 1;
   }
-  70% {
-    box-shadow: 0 0 0 6px rgba(91, 140, 255, 0);
-    opacity: 0.85;
+  65% {
+    box-shadow: 0 0 0 5px transparent;
+    opacity: 0.78;
   }
   100% {
-    box-shadow: 0 0 0 0 rgba(91, 140, 255, 0);
+    box-shadow: 0 0 0 0 transparent;
     opacity: 1;
   }
 }
 
-
 /* ============================================================================
-   Unified Minimalist Light & Dark Semantic Design Tokens ([D72])
+   Reduced Motion Accessibility
    ============================================================================ */
 
-:root,
-html[data-theme="dark"],
-.eps-shell.theme-dark {
-  --bg-canvas: #0E0F12;
-  --bg-sidebar: #121418;
-  --bg-surface: #15171C;
-  --bg-elevated: #1C1F26;
-  --bg-subtle: #181B22;
-  --bg-hover: rgba(255, 255, 255, 0.055);
-  --bg-active: rgba(255, 255, 255, 0.095);
-  --bg-code: #111318;
-  --bg-overlay: rgba(0, 0, 0, 0.58);
-
-  --border-subtle: rgba(255, 255, 255, 0.075);
-  --border-default: rgba(255, 255, 255, 0.12);
-  --border-strong: rgba(255, 255, 255, 0.20);
-
-  --text-primary: #ECEEF2;
-  --text-secondary: #A1A7B3;
-  --text-muted: #6E7482;
-
-  --accent: #6C9CFF;
-  --accent-soft: rgba(108, 156, 255, 0.13);
-  --accent-text: #0B1220;
-
-  --status-online: #34D399;
-  --status-warn: #FBBF24;
-  --status-error: #F87171;
-  --status-offline: #525866;
-
-  --radius-xs: 6px;
-  --radius-sm: 8px;
-  --radius-md: 12px;
-  --radius-lg: 16px;
-  --radius-pill: 9999px;
-
-  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.28);
-  --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.36);
-  --shadow-lg: 0 20px 48px rgba(0, 0, 0, 0.52);
-
-  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
-  --dur-fast: 120ms;
-  --dur-base: 160ms;
-
-  --sidebar-width: 268px;
-  --inspector-width: 348px;
-  --canvas-max-width: 760px;
-
-  --font-sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", system-ui, sans-serif;
-  --font-mono: "JetBrains Mono", "SFMono-Regular", ui-monospace, Menlo, Consolas, monospace;
-}
-
-html[data-theme="light"],
-.eps-shell.theme-light {
-  --bg-canvas: #FAF9F7;
-  --bg-sidebar: #F4F2ED;
-  --bg-surface: #FFFFFF;
-  --bg-elevated: #FFFFFF;
-  --bg-subtle: #F3F1EC;
-  --bg-hover: rgba(28, 25, 23, 0.045);
-  --bg-active: rgba(28, 25, 23, 0.08);
-  --bg-code: #F5F3EE;
-  --bg-overlay: rgba(24, 22, 18, 0.34);
-
-  --border-subtle: rgba(28, 25, 23, 0.08);
-  --border-default: rgba(28, 25, 23, 0.13);
-  --border-strong: rgba(28, 25, 23, 0.22);
-
-  --text-primary: #1C1917;
-  --text-secondary: #57534E;
-  --text-muted: #8A847D;
-
-  --accent: #3B5BDB;
-  --accent-soft: rgba(59, 91, 219, 0.10);
-  --accent-text: #FFFFFF;
-
-  --status-online: #16A34A;
-  --status-warn: #D97706;
-  --status-error: #DC2626;
-  --status-offline: #A8A29E;
-
-  --shadow-sm: 0 1px 2px rgba(28, 25, 23, 0.05);
-  --shadow-md: 0 8px 24px rgba(28, 25, 23, 0.08);
-  --shadow-lg: 0 20px 48px rgba(28, 25, 23, 0.14);
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }
