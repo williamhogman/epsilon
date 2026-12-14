@@ -566,6 +566,15 @@ impl CardResponsePayload {
                 ));
             }
         }
+        if matches!(
+            self.next_state,
+            Some(CardLifecycleState::Open | CardLifecycleState::Expired)
+        ) {
+            return Err(
+                "card response 'next_state' cannot set 'open' or 'expired' (monotonic lifecycle: open -> responded -> resolved | cancelled)"
+                    .to_owned(),
+            );
+        }
         Ok(())
     }
 
@@ -799,5 +808,42 @@ mod tests {
         a.write_canonical_into(&mut ba);
         b.write_canonical_into(&mut bb);
         assert_eq!(ba, bb);
+    }
+
+    #[test]
+    fn card_response_payload_rejects_non_monotonic_open_and_expired_states() {
+        for forbidden in [CardLifecycleState::Open, CardLifecycleState::Expired] {
+            let resp = CardResponsePayload {
+                card_id: "card-1".to_owned(),
+                selected_choices: vec![],
+                action: None,
+                text: Some("try regress".to_owned()),
+                data_json: None,
+                next_state: Some(forbidden),
+            };
+            assert!(
+                resp.validate().is_err(),
+                "next_state={forbidden:?} must fail closed"
+            );
+        }
+        for allowed in [
+            None,
+            Some(CardLifecycleState::Responded),
+            Some(CardLifecycleState::Resolved),
+            Some(CardLifecycleState::Cancelled),
+        ] {
+            let resp = CardResponsePayload {
+                card_id: "card-1".to_owned(),
+                selected_choices: vec![],
+                action: None,
+                text: Some("ok".to_owned()),
+                data_json: None,
+                next_state: allowed,
+            };
+            assert!(
+                resp.validate().is_ok(),
+                "next_state={allowed:?} must be accepted"
+            );
+        }
     }
 }

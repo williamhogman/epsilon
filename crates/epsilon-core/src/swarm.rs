@@ -2264,9 +2264,11 @@ impl SwarmManager {
             match &entry.payload {
                 Some(BoardPayload::Card(payload)) => {
                     let effective_expires = match &payload.kind {
-                        CardKind::Approval { expires_at_ms, .. } => {
-                            payload.expires_at_ms.or(Some(*expires_at_ms))
-                        }
+                        CardKind::Approval { expires_at_ms, .. } => Some(
+                            payload
+                                .expires_at_ms
+                                .map_or(*expires_at_ms, |outer| outer.min(*expires_at_ms)),
+                        ),
                         _ => payload.expires_at_ms,
                     };
                     let card = Card {
@@ -2317,10 +2319,23 @@ impl SwarmManager {
             if let Some(resps) = pending_responses.remove(&card.card_id) {
                 for resp in resps {
                     if !card.state.is_terminal() {
-                        if let Some(next) = resp.next_state {
-                            card.state = next;
-                        } else if card.state == CardLifecycleState::Open {
-                            card.state = CardLifecycleState::Responded;
+                        match resp.next_state {
+                            Some(CardLifecycleState::Resolved) => {
+                                card.state = CardLifecycleState::Resolved;
+                            }
+                            Some(CardLifecycleState::Cancelled) => {
+                                card.state = CardLifecycleState::Cancelled;
+                            }
+                            Some(CardLifecycleState::Responded)
+                            | Some(CardLifecycleState::Open)
+                            | Some(CardLifecycleState::Expired)
+                            | None => {
+                                // Enforce strict monotonic progression: Open -> Responded, never
+                                // regressing Responded -> Open or faking Expired from a response.
+                                if card.state == CardLifecycleState::Open {
+                                    card.state = CardLifecycleState::Responded;
+                                }
+                            }
                         }
                     }
                     card.responses.push(resp);
@@ -3546,6 +3561,177 @@ mod tests {
             assert!(
                 corrupt.is_err(),
                 "corrupt payload/kind mismatch must fail closed on reload"
+            );
+        });
+    }
+
+    #[test]
+    fn card_projection_clamps_approval_ttl_to_min_and_enforces_monotonic_lifecycle() {
+        futures::executor::block_on(async {
+            let fs = Arc::new(TestFs::default());
+            let deps = SwarmDeps {
+                clock: Arc::new(TestClock(1_000)),
+                rng: Arc::new(TestRng(std::sync::atomic::AtomicU64::new(9))),
+                fs: fs.clone(),
+                workspace: Arc::new(TestWorkspace),
+            };
+            let _sw = SwarmManager::create(
+                deps.clone(),
+                CreateSwarmConfig {
+                    swarm_id: Some(SwarmId::from("sw-card-guard")),
+                    title: "Card Guard".to_owned(),
+                    base_repo_path: "/repo".to_owned(),
+                    swarm_dir: "/sw-card-guard".to_owned(),
+                    coordinator_model: ModelConfig::new("test-model"),
+                    stall_timeout_ms: None,
+                    project: None,
+                },
+            )
+            .await
+            .expect("create swarm");
+
+            let board_path = "/sw-card-guard/board.jsonl";
+            // 1. Approval card with outer expires_at_ms (99_000) > inner expires_at_ms (5_000).
+            let appr_line = serde_json::to_string(&BoardEntry {
+                seq: 1,
+                swarm_id: SwarmId::from("sw-card-guard"),
+                from: "coordinator".to_owned(),
+                mentions: vec![],
+                body: "approval".to_owned(),
+                ts_ms: 1_000,
+                op_id: Some("op-appr".to_owned()),
+                origin_peer: Some(PeerId::from("peer-a")),
+                lamport_ts: Some(1),
+                kind: BoardEntryKind::Card,
+                thread_id: None,
+                reply_to: None,
+                payload: Some(BoardPayload::Card(Box::new(epsilon_proto::CardPayload {
+                    title: Some("Appr".to_owned()),
+                    parent_card_id: None,
+                    to: vec!["user".to_owned()],
+                    expires_at_ms: Some(99_000),
+                    kind: CardKind::Approval {
+                        approval_id: "a1".to_owned(),
+                        dispatch_id: "d1".to_owned(),
+                        payload_sha256: "aa".repeat(32),
+                        target_peer_id: None,
+                        expires_at_ms: 5_000,
+                        summary: "Approve?".to_owned(),
+                    },
+                }))),
+                resolves_op_id: None,
+                resolution: None,
+            })
+            .expect("serialize appr");
+            fs.append_line(board_path, &appr_line)
+                .await
+                .expect("append");
+
+            // 2. Question card + valid response + legacy/replayed response trying to regress to Open.
+            let q_line = serde_json::to_string(&BoardEntry {
+                seq: 2,
+                swarm_id: SwarmId::from("sw-card-guard"),
+                from: "coordinator".to_owned(),
+                mentions: vec![],
+                body: "q".to_owned(),
+                ts_ms: 1_100,
+                op_id: Some("op-q".to_owned()),
+                origin_peer: Some(PeerId::from("peer-a")),
+                lamport_ts: Some(2),
+                kind: BoardEntryKind::Card,
+                thread_id: None,
+                reply_to: None,
+                payload: Some(BoardPayload::Card(Box::new(epsilon_proto::CardPayload {
+                    title: None,
+                    parent_card_id: None,
+                    to: vec!["user".to_owned()],
+                    expires_at_ms: None,
+                    kind: CardKind::Question {
+                        prompt: "Q?".to_owned(),
+                        choices: vec![],
+                        multi_select: false,
+                        allow_freeform: true,
+                    },
+                }))),
+                resolves_op_id: None,
+                resolution: None,
+            })
+            .expect("serialize q");
+            fs.append_line(board_path, &q_line).await.expect("append");
+
+            let resp_ok = serde_json::to_string(&BoardEntry {
+                seq: 3,
+                swarm_id: SwarmId::from("sw-card-guard"),
+                from: "user".to_owned(),
+                mentions: vec![],
+                body: "ans".to_owned(),
+                ts_ms: 1_200,
+                op_id: Some("op-r1".to_owned()),
+                origin_peer: Some(PeerId::from("peer-a")),
+                lamport_ts: Some(3),
+                kind: BoardEntryKind::CardResponse,
+                thread_id: None,
+                reply_to: Some("op-q".to_owned()),
+                payload: Some(BoardPayload::CardResponse(Box::new(
+                    epsilon_proto::CardResponsePayload {
+                        card_id: "op-q".to_owned(),
+                        selected_choices: vec![],
+                        action: None,
+                        text: Some("yes".to_owned()),
+                        data_json: None,
+                        next_state: Some(CardLifecycleState::Responded),
+                    },
+                ))),
+                resolves_op_id: None,
+                resolution: None,
+            })
+            .expect("serialize r1");
+            fs.append_line(board_path, &resp_ok).await.expect("append");
+
+            let resp_regress = serde_json::to_string(&BoardEntry {
+                seq: 4,
+                swarm_id: SwarmId::from("sw-card-guard"),
+                from: "user".to_owned(),
+                mentions: vec![],
+                body: "regress".to_owned(),
+                ts_ms: 1_300,
+                op_id: Some("op-r2".to_owned()),
+                origin_peer: Some(PeerId::from("peer-a")),
+                lamport_ts: Some(4),
+                kind: BoardEntryKind::CardResponse,
+                thread_id: None,
+                reply_to: Some("op-q".to_owned()),
+                payload: Some(BoardPayload::CardResponse(Box::new(
+                    epsilon_proto::CardResponsePayload {
+                        card_id: "op-q".to_owned(),
+                        selected_choices: vec![],
+                        action: None,
+                        text: Some("reopen".to_owned()),
+                        data_json: None,
+                        next_state: Some(CardLifecycleState::Open),
+                    },
+                ))),
+                resolves_op_id: None,
+                resolution: None,
+            })
+            .expect("serialize r2");
+            fs.append_line(board_path, &resp_regress)
+                .await
+                .expect("append");
+
+            let reloaded = SwarmManager::load(deps, "/sw-card-guard")
+                .await
+                .expect("reload");
+
+            let appr = reloaded.project_card("op-appr", 5_000).expect("appr card");
+            assert_eq!(appr.expires_at_ms, Some(5_000));
+            assert_eq!(appr.state, CardLifecycleState::Expired);
+
+            let q = reloaded.project_card("op-q", 5_000).expect("q card");
+            assert_eq!(
+                q.state,
+                CardLifecycleState::Responded,
+                "Responded must never regress back to Open"
             );
         });
     }

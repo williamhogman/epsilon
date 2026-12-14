@@ -130,6 +130,90 @@ struct CardShowParams {
 }
 
 impl DaemonState {
+    /// Shared fail-closed validator for `CardKind::Approval` invoked by BOTH `card.post` and
+    /// `board.post` (`[D68]`, `[D70]`, `PR-08`).
+    pub(crate) async fn validate_approval_card_against_store(
+        &self,
+        payload: &CardPayload,
+        now_ms: u64,
+    ) -> Result<(), RpcError> {
+        let CardKind::Approval {
+            ref approval_id,
+            ref dispatch_id,
+            ref payload_sha256,
+            expires_at_ms,
+            ..
+        } = payload.kind
+        else {
+            return Ok(());
+        };
+
+        if expires_at_ms <= now_ms {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                "approval card 'expires_at_ms' must be in the future",
+            ));
+        }
+        if let Some(outer) = payload.expires_at_ms
+            && outer > expires_at_ms
+        {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                "approval card outer 'expires_at_ms' must not exceed approval 'expires_at_ms'",
+            ));
+        }
+
+        let _guard = self.dispatch_lock().lock().await;
+        let store = self.load_approval_store().await.map_err(map_core_err)?;
+        let existing = store.get(approval_id).ok_or_else(|| {
+            RpcError::new(
+                error_codes::NOT_FOUND,
+                format!(
+                    "approval card '{}' must reference an existing pending receiver ApprovalStore record",
+                    approval_id
+                ),
+            )
+        })?;
+        if existing.status != ApprovalStatus::Pending {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                format!(
+                    "approval record '{}' is not pending (status='{}')",
+                    approval_id, existing.status
+                ),
+            ));
+        }
+        if now_ms >= existing.expires_at_ms {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                format!("approval record '{}' has expired", approval_id),
+            ));
+        }
+        if existing.dispatch_id != *dispatch_id
+            || !existing
+                .payload_sha256_hex
+                .eq_ignore_ascii_case(payload_sha256)
+        {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                format!(
+                    "approval card '{}' does not match receiver ApprovalStore dispatch_id/payload_sha256",
+                    approval_id
+                ),
+            ));
+        }
+        if expires_at_ms > existing.expires_at_ms {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                format!(
+                    "approval card '{}' extends receiver ApprovalStore TTL",
+                    approval_id
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) async fn rpc_card_ask(self: &Arc<Self>, params: Value) -> Result<Value, RpcError> {
         let params: CardAskParams = parse_params(params)?;
         let post = CardPostParams {
@@ -189,39 +273,6 @@ impl DaemonState {
 
         let now_ms = self.clock().now_ms();
 
-        // Enforce receiver-side Approval card invariants fail-closed ([D68], [D70], PR-08).
-        if let CardKind::Approval {
-            ref approval_id,
-            ref dispatch_id,
-            ref payload_sha256,
-            expires_at_ms,
-            ..
-        } = params.kind
-        {
-            if expires_at_ms <= now_ms {
-                return Err(RpcError::new(
-                    RpcError::INVALID_PARAMS,
-                    "approval card 'expires_at_ms' must be in the future",
-                ));
-            }
-            let _guard = self.dispatch_lock().lock().await;
-            let store = self.load_approval_store().await.map_err(map_core_err)?;
-            if let Some(existing) = store.get(approval_id)
-                && (existing.dispatch_id != *dispatch_id
-                    || !existing
-                        .payload_sha256_hex
-                        .eq_ignore_ascii_case(payload_sha256))
-            {
-                return Err(RpcError::new(
-                    RpcError::INVALID_PARAMS,
-                    format!(
-                        "approval card '{}' does not match receiver ApprovalStore dispatch_id/payload_sha256",
-                        approval_id
-                    ),
-                ));
-            }
-        }
-
         let payload = CardPayload {
             title: params.title,
             parent_card_id: params.parent_card_id.clone(),
@@ -232,6 +283,10 @@ impl DaemonState {
         payload
             .validate()
             .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
+
+        // Enforce receiver-side Approval card invariants fail-closed ([D68], [D70], PR-08).
+        self.validate_approval_card_against_store(&payload, now_ms)
+            .await?;
 
         let summary_body = params.body.unwrap_or_else(|| {
             if let Some(ref t) = payload.title
@@ -440,9 +495,21 @@ impl DaemonState {
             }
             CardKind::Approval {
                 approval_id,
+                dispatch_id,
+                payload_sha256,
                 expires_at_ms,
                 ..
             } => {
+                // Only the local owner ("user") may decide receiver-side Approval cards ([D68]/[D70]).
+                if params.from != "user" {
+                    return Err(RpcError::new(
+                        RpcError::INVALID_PARAMS,
+                        format!(
+                            "approval card '{}' can only be decided by 'user', not '{}'",
+                            target_card.card_id, params.from
+                        ),
+                    ));
+                }
                 if now_ms >= *expires_at_ms {
                     return Err(RpcError::new(
                         RpcError::INVALID_PARAMS,
@@ -464,43 +531,91 @@ impl DaemonState {
                     ));
                 }
 
-                // If backed by a pending receiver-side ApprovalRecord, route through the real
-                // InboundPolicyEngine approval/denial path so [D68]/[D70] enforcement stays atomic.
-                let pending_in_store = {
+                // Strictly verify against authoritative Layer-4 ApprovalStore fail-closed:
+                // unbacked, already-decided, expired, mismatched, or TTL-extended Approval cards
+                // MUST NEVER succeed ([D68], [D70], PR-08).
+                {
                     let _guard = self.dispatch_lock().lock().await;
                     let store = self.load_approval_store().await.map_err(map_core_err)?;
-                    store
-                        .get(approval_id)
-                        .is_some_and(|r| r.status == ApprovalStatus::Pending)
-                };
-                if pending_in_store {
-                    match action {
-                        "approve_once" => {
-                            self.rpc_inbox_approve(json!({
-                                "approval_id": approval_id,
-                                "mode": "once",
-                            }))
-                            .await?;
-                        }
-                        "approve_swarm" => {
-                            self.rpc_inbox_approve(json!({
-                                "approval_id": approval_id,
-                                "mode": "swarm",
-                            }))
-                            .await?;
-                        }
-                        "deny" => {
-                            self.rpc_inbox_deny(json!({
-                                "approval_id": approval_id,
-                                "reason": params.text.clone().unwrap_or_else(|| "denied via card".to_owned()),
-                            }))
-                            .await?;
-                        }
-                        _ => unreachable!(),
+                    let existing = store.get(approval_id).ok_or_else(|| {
+                        RpcError::new(
+                            error_codes::NOT_FOUND,
+                            format!(
+                                "approval card '{}' is not backed by any receiver ApprovalStore record '{}'",
+                                target_card.card_id, approval_id
+                            ),
+                        )
+                    })?;
+                    if existing.status != ApprovalStatus::Pending {
+                        return Err(RpcError::new(
+                            RpcError::INVALID_PARAMS,
+                            format!(
+                                "approval record '{}' is no longer pending (status='{}')",
+                                approval_id, existing.status
+                            ),
+                        ));
                     }
+                    if now_ms >= existing.expires_at_ms {
+                        return Err(RpcError::new(
+                            RpcError::INVALID_PARAMS,
+                            format!("approval record '{}' has expired", approval_id),
+                        ));
+                    }
+                    if existing.dispatch_id != *dispatch_id
+                        || !existing
+                            .payload_sha256_hex
+                            .eq_ignore_ascii_case(payload_sha256)
+                    {
+                        return Err(RpcError::new(
+                            RpcError::INVALID_PARAMS,
+                            format!(
+                                "approval card '{}' does not match receiver ApprovalStore dispatch_id/payload_sha256",
+                                approval_id
+                            ),
+                        ));
+                    }
+                    if *expires_at_ms > existing.expires_at_ms
+                        || target_card
+                            .expires_at_ms
+                            .is_some_and(|eff| eff > existing.expires_at_ms)
+                    {
+                        return Err(RpcError::new(
+                            RpcError::INVALID_PARAMS,
+                            format!(
+                                "approval card '{}' extends receiver ApprovalStore TTL",
+                                approval_id
+                            ),
+                        ));
+                    }
+                }
+
+                match action {
+                    "approve_once" => {
+                        self.rpc_inbox_approve(json!({
+                            "approval_id": approval_id,
+                            "mode": "once",
+                        }))
+                        .await?;
+                    }
+                    "approve_swarm" => {
+                        self.rpc_inbox_approve(json!({
+                            "approval_id": approval_id,
+                            "mode": "swarm",
+                        }))
+                        .await?;
+                    }
+                    "deny" => {
+                        self.rpc_inbox_deny(json!({
+                            "approval_id": approval_id,
+                            "reason": params.text.clone().unwrap_or_else(|| "denied via card".to_owned()),
+                        }))
+                        .await?;
+                    }
+                    _ => unreachable!(),
                 }
                 effective_next_state = Some(CardLifecycleState::Resolved);
             }
+
             CardKind::Custom { actions, .. } => {
                 if let Some(ref action) = params.action
                     && !actions.is_empty()

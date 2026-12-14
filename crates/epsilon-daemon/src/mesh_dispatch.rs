@@ -538,20 +538,17 @@ impl DaemonState {
 
         let open_decisions_count = open_decisions.len();
         let open_alerts_count = open_alerts.len();
+        // Layer-4 receiver-side `ApprovalStore` is strictly authoritative for approvals ([D68],
+        // [D70]). Exclude all `CardKind::Approval` board entries from `open_cards` and `items` so
+        // already-decided records cannot re-appear and remotely synced forged Approval cards
+        // cannot spoof the Attention Inbox.
+        open_cards.retain(|card| !matches!(card.kind, CardKind::Approval { .. }));
         let open_cards_count = open_cards.len();
-        let existing_approval_ids: BTreeSet<&str> =
-            approvals.iter().map(|r| r.approval_id.as_str()).collect();
         let mut items = build_unified_inbox_items(&approvals, &open_decisions, &open_alerts);
         for card in &open_cards {
-            if let CardKind::Approval {
-                ref approval_id, ..
-            } = card.kind
-                && existing_approval_ids.contains(approval_id.as_str())
-            {
-                continue;
-            }
             items.push(project_open_card_inbox_item(card));
         }
+
         items.sort_by(|a, b| {
             a.created_at_ms
                 .cmp(&b.created_at_ms)

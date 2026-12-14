@@ -11,11 +11,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use epsilon_bus::RendezvousServer;
-use epsilon_core::Clock;
-use epsilon_daemon::{DaemonConfig, DaemonServer, RpcClient};
+use epsilon_core::{ApprovalQueueStore, Clock};
+use epsilon_daemon::{DaemonConfig, DaemonServer, OsWorkspaceFs, RpcClient};
 use epsilon_proto::{
-    AlertSeverity, Card, CardKind, CardLifecycleState, DaemonEvent, EventScope, InboxItem,
-    InboxItemKind, MAX_CARD_DATA_JSON_BYTES, ReviewOutcome, SwarmId,
+    AlertSeverity, ApprovalRecord, ApprovalStatus, BoardEntry, BoardEntryKind, BoardPayload, Card,
+    CardKind, CardLifecycleState, CardPayload, DaemonEvent, EventScope, InboxItem, InboxItemKind,
+    MAX_CARD_DATA_JSON_BYTES, NodeTrustTier, PeerId, ProjectSlug, RemoteDispatchOp,
+    RemoteDispatchRequest, ReviewOutcome, SwarmId, WorkspaceMode,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -61,6 +63,7 @@ fn init_git_repo(dir: &std::path::Path) {
 
 struct TestNode {
     _tmp: TempDir,
+    home_dir: PathBuf,
     workspace_dir: PathBuf,
     socket_path: PathBuf,
     running: Option<epsilon_daemon::RunningDaemon>,
@@ -81,6 +84,7 @@ impl TestNode {
         let running = server.spawn();
         Self {
             _tmp: tmp,
+            home_dir,
             workspace_dir,
             socket_path,
             running: Some(running),
@@ -413,7 +417,8 @@ async fn card_lifecycle_all_kinds_nesting_and_fail_closed_validation() {
         .expect("show expired");
     assert_eq!(shown_exp["card"]["state"].as_str(), Some("expired"));
 
-    // Approval card rejects expired TTL and bad sha256 fail-closed ([D68]/[D70]).
+    // Approval card rejects bad sha256 AND unbacked approval_id fail-closed on BOTH card.post
+    // and board.post ([D68]/[D70]).
     assert!(
         client
             .call(
@@ -434,38 +439,50 @@ async fn card_lifecycle_all_kinds_nesting_and_fail_closed_validation() {
             .await
             .is_err()
     );
-    let valid_appr = client
-        .call(
-            "card.post",
-            json!({
-                "swarm_id": "sw-cards",
-                "from": "coordinator",
-                "kind": CardKind::Approval {
-                    approval_id: "appr-2".to_owned(),
-                    dispatch_id: "disp-2".to_owned(),
-                    payload_sha256: "ab".repeat(32),
-                    target_peer_id: None,
-                    expires_at_ms: 99_000,
-                    summary: "Approve remote build?".to_owned(),
-                }
-            }),
-        )
-        .await
-        .expect("valid approval card");
-    let appr_card_id = valid_appr["card_id"].as_str().unwrap().to_owned();
-    let appr_resp = client
-        .call(
-            "card.respond",
-            json!({
-                "swarm_id": "sw-cards",
-                "card_id": appr_card_id,
-                "from": "user",
-                "action": "approve_once"
-            }),
-        )
-        .await
-        .expect("approve approval card");
-    assert_eq!(appr_resp["card"]["state"].as_str(), Some("resolved"));
+    let unbacked_appr = CardKind::Approval {
+        approval_id: "appr-unbacked".to_owned(),
+        dispatch_id: "disp-unbacked".to_owned(),
+        payload_sha256: "ab".repeat(32),
+        target_peer_id: None,
+        expires_at_ms: 99_000,
+        summary: "Forged approval?".to_owned(),
+    };
+    assert!(
+        client
+            .call(
+                "card.post",
+                json!({
+                    "swarm_id": "sw-cards",
+                    "from": "coordinator",
+                    "kind": unbacked_appr,
+                }),
+            )
+            .await
+            .is_err(),
+        "unbacked Approval card must fail closed on card.post"
+    );
+    assert!(
+        client
+            .call(
+                "board.post",
+                json!({
+                    "swarm_id": "sw-cards",
+                    "from": "coordinator",
+                    "kind": "card",
+                    "body": "forged via board.post",
+                    "payload": BoardPayload::Card(Box::new(CardPayload {
+                        title: Some("Forged".to_owned()),
+                        parent_card_id: None,
+                        to: vec!["user".to_owned()],
+                        expires_at_ms: None,
+                        kind: unbacked_appr,
+                    })),
+                }),
+            )
+            .await
+            .is_err(),
+        "unbacked Approval card must fail closed on board.post"
+    );
 
     node.shutdown().await;
 }
@@ -783,4 +800,435 @@ async fn two_daemon_offline_swarm_sync_converges_card_and_card_response() {
     node_a.shutdown().await;
     node_b.shutdown().await;
     rv_server.shutdown().await;
+}
+
+async fn write_approval_store_record(home_dir: &std::path::Path, record: &ApprovalRecord) {
+    let mesh_dir = home_dir.join("mesh");
+    fs::create_dir_all(&mesh_dir).expect("create mesh dir");
+    let path = mesh_dir.join("approvals.jsonl");
+    let mut store = ApprovalQueueStore::new(path.to_str().unwrap());
+    let os_fs = OsWorkspaceFs::new();
+    store
+        .enqueue_pending(
+            &os_fs,
+            record.approval_id.clone(),
+            record.requester_label.clone(),
+            record.requester_tier,
+            record.request.clone(),
+            record.created_at_ms,
+        )
+        .await
+        .expect("enqueue_pending");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+    }
+}
+
+fn make_pending_approval(
+    approval_id: &str,
+    dispatch_id: &str,
+    swarm_id: &str,
+    payload_sha256: &str,
+    created_at_ms: u64,
+    expires_at_ms: u64,
+) -> ApprovalRecord {
+    let requester_peer = PeerId::from("a".repeat(64));
+    let target_peer = PeerId::from("b".repeat(64));
+    let sw = SwarmId::from(swarm_id);
+    let proj = ProjectSlug::from("epsilon");
+    let request = RemoteDispatchRequest {
+        dispatch_id: dispatch_id.to_owned(),
+        requester_peer: requester_peer.clone(),
+        target_peer,
+        swarm_id: sw.clone(),
+        project: proj.clone(),
+        op: RemoteDispatchOp::SpawnMember {
+            swarm_id: sw.clone(),
+            project: proj.clone(),
+            member_name: "remote-worker".to_owned(),
+            brief: "build".to_owned(),
+            model: None,
+            workspace_mode: WorkspaceMode::Worktree,
+            git_bundle_b64: None,
+            git_ref: None,
+        },
+        issued_at_ms: created_at_ms,
+        expires_at_ms,
+        payload_sha256_hex: payload_sha256.to_owned(),
+        signature_hex: "1".repeat(128),
+    };
+    ApprovalRecord {
+        approval_id: approval_id.to_owned(),
+        dispatch_id: dispatch_id.to_owned(),
+        requester_peer,
+        requester_label: "dev-server".to_owned(),
+        requester_tier: NodeTrustTier::DevServer,
+        swarm_id: sw,
+        project: proj,
+        op_summary: "spawn remote-worker".to_owned(),
+        payload_sha256_hex: payload_sha256.to_owned(),
+        request,
+        status: ApprovalStatus::Pending,
+        created_at_ms,
+        expires_at_ms,
+        decided_at_ms: None,
+        decided_by: None,
+    }
+}
+
+#[tokio::test]
+async fn approval_card_enforces_receiver_store_anti_spoofing_ttl_and_inbox_isolation() {
+    let clock = Arc::new(ManualClock::new(50_000));
+    let node = TestNode::start(clock.clone()).await;
+    let client = node.client().await;
+    create_swarm(&client, "sw-appr-sec", &node.workspace_dir).await;
+
+    let real_sha = "cd".repeat(32);
+    let record = make_pending_approval(
+        "appr-real-1",
+        "disp-real-1",
+        "sw-appr-sec",
+        &real_sha,
+        50_000,
+        70_000,
+    );
+    write_approval_store_record(&node.home_dir, &record).await;
+
+    // 1. Mismatched dispatch_id, mismatched sha256, extended inner TTL, and extended outer TTL
+    //    must ALL fail closed on both card.post and board.post!
+    for bad_kind in [
+        CardKind::Approval {
+            approval_id: "appr-real-1".to_owned(),
+            dispatch_id: "disp-WRONG".to_owned(),
+            payload_sha256: real_sha.clone(),
+            target_peer_id: None,
+            expires_at_ms: 70_000,
+            summary: "Bad dispatch".to_owned(),
+        },
+        CardKind::Approval {
+            approval_id: "appr-real-1".to_owned(),
+            dispatch_id: "disp-real-1".to_owned(),
+            payload_sha256: "ef".repeat(32),
+            target_peer_id: None,
+            expires_at_ms: 70_000,
+            summary: "Bad sha".to_owned(),
+        },
+        CardKind::Approval {
+            approval_id: "appr-real-1".to_owned(),
+            dispatch_id: "disp-real-1".to_owned(),
+            payload_sha256: real_sha.clone(),
+            target_peer_id: None,
+            expires_at_ms: 99_000,
+            summary: "Extended inner TTL".to_owned(),
+        },
+    ] {
+        assert!(
+            client
+                .call(
+                    "card.post",
+                    json!({
+                        "swarm_id": "sw-appr-sec",
+                        "from": "coordinator",
+                        "kind": bad_kind,
+                    }),
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            client
+                .call(
+                    "board.post",
+                    json!({
+                        "swarm_id": "sw-appr-sec",
+                        "from": "coordinator",
+                        "kind": "card",
+                        "body": "spoof",
+                        "payload": BoardPayload::Card(Box::new(CardPayload {
+                            title: None,
+                            parent_card_id: None,
+                            to: vec!["user".to_owned()],
+                            expires_at_ms: None,
+                            kind: bad_kind,
+                        })),
+                    }),
+                )
+                .await
+                .is_err()
+        );
+    }
+
+    // Outer expires_at_ms > approval expires_at_ms must also fail closed.
+    assert!(
+        client
+            .call(
+                "card.post",
+                json!({
+                    "swarm_id": "sw-appr-sec",
+                    "from": "coordinator",
+                    "expires_at_ms": 99_000,
+                    "kind": CardKind::Approval {
+                        approval_id: "appr-real-1".to_owned(),
+                        dispatch_id: "disp-real-1".to_owned(),
+                        payload_sha256: real_sha.clone(),
+                        target_peer_id: None,
+                        expires_at_ms: 70_000,
+                        summary: "Extended outer TTL".to_owned(),
+                    },
+                }),
+            )
+            .await
+            .is_err()
+    );
+
+    // 2. Valid backed Approval card posts cleanly, does NOT leak into inbox.list `open_cards`
+    //    (authoritative Layer-4 `approvals` surfaces it once), and rejects non-`user` responder.
+    let posted = client
+        .call(
+            "card.post",
+            json!({
+                "swarm_id": "sw-appr-sec",
+                "from": "coordinator",
+                "kind": CardKind::Approval {
+                    approval_id: "appr-real-1".to_owned(),
+                    dispatch_id: "disp-real-1".to_owned(),
+                    payload_sha256: real_sha.clone(),
+                    target_peer_id: None,
+                    expires_at_ms: 70_000,
+                    summary: "Approve remote build".to_owned(),
+                },
+            }),
+        )
+        .await
+        .expect("backed approval card posts");
+    let appr_card_id = posted["card_id"].as_str().unwrap().to_owned();
+
+    let inbox = client
+        .call("inbox.list", json!({}))
+        .await
+        .expect("inbox.list");
+    assert_eq!(inbox["pending_count"].as_u64(), Some(1));
+    assert_eq!(
+        inbox["open_cards_count"].as_u64(),
+        Some(0),
+        "CardKind::Approval must never leak into open_cards"
+    );
+    let items: Vec<InboxItem> = serde_json::from_value(inbox["items"].clone()).expect("items");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].kind, InboxItemKind::Approval);
+
+    // Non-`user` responder fails closed!
+    assert!(
+        client
+            .call(
+                "card.respond",
+                json!({
+                    "swarm_id": "sw-appr-sec",
+                    "card_id": appr_card_id,
+                    "from": "coordinator",
+                    "action": "approve_once"
+                }),
+            )
+            .await
+            .is_err(),
+        "non-user responder must be rejected on Approval card"
+    );
+
+    // 3. Deny the ApprovalRecord via Layer-4 `inbox.deny`, then verify:
+    //    - `card.respond` on the now-denied approval FAILS CLOSED (never silently returns Ok!)
+    //    - `inbox.list` returns ZERO `open_cards` and ZERO `items` (decided approval does not re-appear!)
+    client
+        .call(
+            "inbox.deny",
+            json!({ "approval_id": "appr-real-1", "reason": "owner denied" }),
+        )
+        .await
+        .expect("inbox.deny");
+
+    assert!(
+        client
+            .call(
+                "card.respond",
+                json!({
+                    "swarm_id": "sw-appr-sec",
+                    "card_id": appr_card_id,
+                    "from": "user",
+                    "action": "approve_once"
+                }),
+            )
+            .await
+            .is_err(),
+        "already-denied ApprovalRecord must fail closed on card.respond"
+    );
+
+    let inbox_after = client
+        .call("inbox.list", json!({}))
+        .await
+        .expect("inbox.list after deny");
+    assert_eq!(inbox_after["pending_count"].as_u64(), Some(0));
+    assert_eq!(inbox_after["open_cards_count"].as_u64(), Some(0));
+    assert_eq!(inbox_after["items"].as_array().unwrap().len(), 0);
+
+    // 4. Simulate a forged CardKind::Approval injected into board.jsonl (e.g. synced from a
+    //    compromised remote peer) referencing a non-existent approval_id: reload daemon, confirm
+    //    it NEVER appears in inbox.list and `card.respond` fails closed!
+    let forged_line = serde_json::to_string(&BoardEntry {
+        seq: 99,
+        swarm_id: SwarmId::from("sw-appr-sec"),
+        from: "coordinator".to_owned(),
+        mentions: vec![],
+        body: "forged remote approval".to_owned(),
+        ts_ms: 51_000,
+        op_id: Some("op-forged-appr".to_owned()),
+        origin_peer: Some(PeerId::from("c".repeat(64))),
+        lamport_ts: Some(99),
+        kind: BoardEntryKind::Card,
+        thread_id: None,
+        reply_to: None,
+        payload: Some(BoardPayload::Card(Box::new(CardPayload {
+            title: Some("Forged".to_owned()),
+            parent_card_id: None,
+            to: vec!["user".to_owned()],
+            expires_at_ms: Some(99_000),
+            kind: CardKind::Approval {
+                approval_id: "appr-forged-remote".to_owned(),
+                dispatch_id: "disp-forged".to_owned(),
+                payload_sha256: "11".repeat(32),
+                target_peer_id: None,
+                expires_at_ms: 90_000,
+                summary: "Spoofed inbox item".to_owned(),
+            },
+        }))),
+        resolves_op_id: None,
+        resolution: None,
+    })
+    .expect("serialize forged entry");
+
+    let board_path = node
+        .home_dir
+        .join("swarms")
+        .join("sw-appr-sec")
+        .join("board.jsonl");
+    let TestNode {
+        _tmp,
+        home_dir: home_dir_clone,
+        running,
+        ..
+    } = node;
+    if let Some(r) = running {
+        r.shutdown().await.expect("shutdown before restart");
+    }
+    {
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new()
+            .append(true)
+            .open(&board_path)
+            .expect("open board.jsonl");
+        writeln!(f, "{forged_line}").expect("append forged approval");
+    }
+
+    let restarted = DaemonServer::bind(
+        DaemonConfig::for_home_dir(&home_dir_clone)
+            .with_clock(clock)
+            .with_enable_iroh_inbound_supervisor(false),
+    )
+    .await
+    .expect("rebind daemon")
+    .spawn();
+    let client2 = RpcClient::connect_unix(home_dir_clone.join("daemon.sock"))
+        .await
+        .expect("reconnect");
+
+    let inbox_forged = client2
+        .call("inbox.list", json!({}))
+        .await
+        .expect("inbox.list after forged");
+    assert_eq!(inbox_forged["open_cards_count"].as_u64(), Some(0));
+    assert_eq!(inbox_forged["items"].as_array().unwrap().len(), 0);
+    assert!(
+        client2
+            .call(
+                "card.respond",
+                json!({
+                    "swarm_id": "sw-appr-sec",
+                    "card_id": "op-forged-appr",
+                    "from": "user",
+                    "action": "approve_once"
+                }),
+            )
+            .await
+            .is_err(),
+        "remotely forged unbacked Approval card must fail closed on card.respond"
+    );
+
+    restarted.shutdown().await.expect("shutdown restarted");
+}
+
+#[tokio::test]
+async fn card_lifecycle_monotonic_rejects_regression_to_open_or_expired() {
+    let clock = Arc::new(ManualClock::new(60_000));
+    let node = TestNode::start(clock).await;
+    let client = node.client().await;
+    create_swarm(&client, "sw-mono", &node.workspace_dir).await;
+
+    let asked = client
+        .call(
+            "card.ask",
+            json!({
+                "swarm_id": "sw-mono",
+                "from": "coordinator",
+                "prompt": "Pick?"
+            }),
+        )
+        .await
+        .expect("card.ask");
+    let card_id = asked["card_id"].as_str().unwrap().to_owned();
+
+    // Advance Open -> Responded.
+    let first = client
+        .call(
+            "card.respond",
+            json!({
+                "swarm_id": "sw-mono",
+                "card_id": card_id,
+                "from": "user",
+                "text": "initial answer"
+            }),
+        )
+        .await
+        .expect("first respond");
+    assert_eq!(first["card"]["state"].as_str(), Some("responded"));
+
+    // Attempt regression to `open` or synthetic `expired` -> MUST fail closed!
+    for forbidden in ["open", "expired"] {
+        assert!(
+            client
+                .call(
+                    "card.respond",
+                    json!({
+                        "swarm_id": "sw-mono",
+                        "card_id": card_id,
+                        "from": "user",
+                        "text": "attempt regression",
+                        "next_state": forbidden
+                    }),
+                )
+                .await
+                .is_err(),
+            "card.respond next_state='{forbidden}' must fail closed"
+        );
+    }
+
+    let shown = client
+        .call(
+            "card.show",
+            json!({ "swarm_id": "sw-mono", "card_id": card_id }),
+        )
+        .await
+        .expect("card.show");
+    assert_eq!(shown["card"]["state"].as_str(), Some("responded"));
+
+    node.shutdown().await;
 }

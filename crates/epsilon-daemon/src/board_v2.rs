@@ -138,17 +138,33 @@ impl DaemonState {
         let thread_id = validate_optional_board_ref_id("thread_id", params.thread_id)?;
         let reply_to = validate_optional_board_ref_id("reply_to", params.reply_to)?;
 
-        if let Some(ref payload) = params.payload
-            && payload.kind() != kind
-        {
-            return Err(RpcError::new(
-                RpcError::INVALID_PARAMS,
-                format!(
-                    "board.post payload kind '{}' does not match entry kind '{}'",
-                    payload.kind(),
-                    kind
-                ),
-            ));
+        if let Some(ref payload) = params.payload {
+            if payload.kind() != kind {
+                return Err(RpcError::new(
+                    RpcError::INVALID_PARAMS,
+                    format!(
+                        "board.post payload kind '{}' does not match entry kind '{}'",
+                        payload.kind(),
+                        kind
+                    ),
+                ));
+            }
+            match payload {
+                BoardPayload::Card(card_payload) => {
+                    card_payload
+                        .validate()
+                        .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
+                    let now_ms = self.clock().now_ms();
+                    self.validate_approval_card_against_store(card_payload, now_ms)
+                        .await?;
+                }
+                BoardPayload::CardResponse(resp_payload) => {
+                    resp_payload
+                        .validate()
+                        .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
+                }
+                _ => {}
+            }
         }
 
         // Preserve exact v1 wire/sync behavior for plain untyped messages without v2 fields.
