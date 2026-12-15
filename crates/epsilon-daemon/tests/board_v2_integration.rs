@@ -7,12 +7,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
-use epsilon_bus::{Ed25519KeyPair, Ed25519Verifier, RendezvousServer};
+use epsilon_bus::{Ed25519KeyPair, RendezvousServer};
 use epsilon_core::{
     Clock, CoreError, CoreResult, CreateSwarmConfig, DirtyStatus, ModelClient, ModelEventStream,
     ModelRequest, ModelStreamEvent, RngSource, SalvageReport, SwarmDeps, SwarmManager,
     WorkspaceBackend, WorkspaceFs, WorkspaceHandle,
 };
+use epsilon_daemon::bus_bridge::{CoreEd25519Signer, CoreEd25519Verifier};
 use epsilon_daemon::{DaemonConfig, DaemonServer, RpcClient, RpcClientError, error_codes};
 use epsilon_proto::{
     AlertSeverity, BoardEntry, BoardEntryKind, BoardPayload, BoardResolution,
@@ -870,7 +871,7 @@ async fn out_of_order_and_concurrent_causal_resolutions_converge_deterministical
     let kp_a = Ed25519KeyPair::generate();
     let kp_b = Ed25519KeyPair::generate();
     let kp_c = Ed25519KeyPair::generate();
-    let verifier = Ed25519Verifier;
+    let verifier = CoreEd25519Verifier;
 
     struct MemRng(AtomicU64);
     impl RngSource for MemRng {
@@ -1015,7 +1016,7 @@ async fn out_of_order_and_concurrent_causal_resolutions_converge_deterministical
                 blocking: true,
             }),
             kp_a.peer_id(),
-            &kp_a,
+            &CoreEd25519Signer(&kp_a),
             &verifier,
         )
         .await
@@ -1038,7 +1039,7 @@ async fn out_of_order_and_concurrent_causal_resolutions_converge_deterministical
             },
             "Hold release",
             kp_b.peer_id(),
-            &kp_b,
+            &CoreEd25519Signer(&kp_b),
             &verifier,
         )
         .await
@@ -1064,7 +1065,7 @@ async fn out_of_order_and_concurrent_causal_resolutions_converge_deterministical
             },
             "Ship release",
             kp_c.peer_id(),
-            &kp_c,
+            &CoreEd25519Signer(&kp_c),
             &verifier,
         )
         .await

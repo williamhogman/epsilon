@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use epsilon_bus::Ed25519Verifier;
+use crate::bus_bridge::{CoreEd25519Signer, CoreEd25519Verifier};
 use epsilon_proto::{
     BoardEntry, BoardEntryKind, BoardPayload, BoardResolution, BoardResolutionStatus,
     ResolvedBoardEntry, RpcError, SwarmId,
@@ -225,8 +225,8 @@ impl DaemonState {
                     params.payload,
                     delegated_by,
                     author_peer,
-                    &bus_kp,
-                    &Ed25519Verifier,
+                    &CoreEd25519Signer(&bus_kp),
+                    &CoreEd25519Verifier,
                 )
                 .await
                 .map_err(map_core_err)?;
@@ -398,8 +398,8 @@ impl DaemonState {
                     resolution,
                     body,
                     author_peer,
-                    &bus_kp,
-                    &Ed25519Verifier,
+                    &CoreEd25519Signer(&bus_kp),
+                    &CoreEd25519Verifier,
                 )
                 .await
                 .map_err(map_core_err)?;

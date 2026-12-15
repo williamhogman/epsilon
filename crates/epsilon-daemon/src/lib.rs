@@ -4,6 +4,7 @@
 
 pub mod agent_rpc;
 pub mod board_v2;
+pub mod bus_bridge;
 pub mod bus_rpc;
 pub mod card_rpc;
 pub mod client;

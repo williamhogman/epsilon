@@ -18,11 +18,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
-use epsilon_bus::Ed25519KeyPair;
+use epsilon_bus::{BusTransport, Ed25519KeyPair};
 use epsilon_core::{
-    BusTransport, Clock, CoreResult, ModelClient, ModelEventStream, ModelRequest, ModelStreamEvent,
+    Clock, CoreResult, ModelClient, ModelEventStream, ModelRequest, ModelStreamEvent,
     sign_dispatch_ack, sign_dispatch_request,
 };
+use epsilon_daemon::bus_bridge::CoreEd25519Signer;
 use epsilon_daemon::{DaemonConfig, DaemonServer, RpcClient, RpcClientError, error_codes};
 use epsilon_proto::{
     ALPN_DISPATCH, DispatchAck, DispatchAckStatus, DispatchWireFrame, MemberState,
@@ -811,7 +812,7 @@ async fn live_two_daemon_dispatch_approval_dedup_pr09_policy_and_ephemeral_pivot
             payload_sha256_hex: String::new(),
             signature_hex: String::new(),
         },
-        &vm_key,
+        &CoreEd25519Signer(&vm_key),
     )
     .expect("sign vm pivot request");
     let vm_transport = vm.state().iroh_transport().await.expect("vm transport");
@@ -1257,7 +1258,7 @@ async fn live_correctness_review_must_1_2_3_4_regressions() {
             handled_at_ms: clock.now_ms(),
             signature_hex: String::new(),
         },
-        &key_c,
+        &CoreEd25519Signer(&key_c),
     )
     .unwrap();
     let spoof_wire = serde_json::to_vec(&DispatchWireFrame::Ack(spoofed_ack)).unwrap();
@@ -1413,7 +1414,7 @@ async fn live_correctness_review_must_1_2_3_4_regressions() {
             payload_sha256_hex: String::new(),
             signature_hex: String::new(),
         },
-        &key_b,
+        &CoreEd25519Signer(&key_b),
     )
     .unwrap();
     let ack_b_tampered = laptop
@@ -1452,7 +1453,7 @@ async fn live_correctness_review_must_1_2_3_4_regressions() {
             payload_sha256_hex: String::new(),
             signature_hex: String::new(),
         },
-        &key_c,
+        &CoreEd25519Signer(&key_c),
     )
     .unwrap();
     let ack_c_same_id = laptop
@@ -1507,7 +1508,7 @@ async fn live_correctness_review_must_1_2_3_4_regressions() {
             payload_sha256_hex: String::new(),
             signature_hex: String::new(),
         },
-        &key_c,
+        &CoreEd25519Signer(&key_c),
     )
     .unwrap();
     let ack_c_cap = laptop
@@ -1607,7 +1608,7 @@ async fn live_correctness_review_must_1_2_3_4_regressions() {
             payload_sha256_hex: String::new(),
             signature_hex: String::new(),
         },
-        &key_c,
+        &CoreEd25519Signer(&key_c),
     )
     .unwrap();
     let revoked_ack = laptop

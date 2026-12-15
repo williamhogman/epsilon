@@ -7,9 +7,9 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use epsilon_bus::{Ed25519KeyPair, Ed25519Verifier, IrohBusConfig, IrohBusTransport, KeySource};
-use epsilon_core::{
-    BusTransport, Clock, JoinCertAuthorizer, MeshNodeAuthorizer, MultiScopeAuthorizer,
+use epsilon_bus::{
+    BusTransport, Clock, Ed25519KeyPair, Ed25519Verifier, IrohBusConfig, IrohBusTransport,
+    JoinCertAuthorizer, KeySource, MeshNodeAuthorizer, MultiScopeAuthorizer,
     issue_delegated_ephemeral_cert, issue_join_cert, issue_root_node_cert,
 };
 use epsilon_proto::{

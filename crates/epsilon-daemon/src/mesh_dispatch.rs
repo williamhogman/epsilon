@@ -13,11 +13,10 @@ use std::sync::atomic::{Ordering, compiler_fence};
 use std::time::Duration;
 
 use epsilon_bus::{
-    CHACHA20_POLY1305_KEY_LEN, ChaCha20Poly1305Cipher, Ed25519KeyPair, Ed25519Verifier,
-    RendezvousClient, SwarmKey,
+    BusTransport, CHACHA20_POLY1305_KEY_LEN, Ed25519KeyPair, RendezvousClient, SwarmKey,
 };
 use epsilon_core::{
-    ApprovalQueueStore, BusTransport, CoreError, CoreResult, DispatchDedupLog, InboundDecision,
+    ApprovalQueueStore, CoreError, CoreResult, DispatchDedupLog, InboundDecision,
     InboundEvalContext, InboundPolicyEngine, InboundRequesterInfo, MeshNodeAuthorizer, PeerStore,
     decode_base64, encode_base64, hash_swarm_id, open_rendezvous_envelope, sign_dispatch_ack,
     sign_dispatch_request, validate_policy_config, verify_dispatch_ack, verify_dispatch_request,
@@ -37,6 +36,9 @@ use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex as AsyncMutex;
 
+use crate::bus_bridge::{
+    CoreChaCha20Cipher, CoreEd25519Signer, CoreEd25519Verifier, bus_err_to_core, map_bus_err,
+};
 use crate::mesh_rpc::{
     ensure_private_dir_created, path_exists_no_symlink, read_private_json,
     write_private_json_atomic,
@@ -676,7 +678,7 @@ impl DaemonState {
                     &peer_rec.cert,
                     &existing.requester_peer,
                     now_ms,
-                    &Ed25519Verifier,
+                    &CoreEd25519Verifier,
                 )
                 .map_err(|err| {
                     RpcError::new(
@@ -901,7 +903,7 @@ impl DaemonState {
     ) -> Result<Value, RpcError> {
         let params: InboxPollRemoteParams = parse_params(params)?;
         let swarm_key = parse_strict_swarm_key_hex(&params.key_hex)?;
-        let client = RendezvousClient::new(&params.url).map_err(map_core_err)?;
+        let client = RendezvousClient::new(&params.url).map_err(map_bus_err)?;
         let start_seq = params.after_seq.unwrap_or(0);
 
         // Drain live ALPN_DISPATCH frames first so pending approvals are current.
@@ -910,7 +912,7 @@ impl DaemonState {
         let envelopes = client
             .poll_envelopes(&params.swarm_id, start_seq)
             .await
-            .map_err(map_core_err)?;
+            .map_err(map_bus_err)?;
 
         let mut last_seq = start_seq;
         let mut applied = Vec::new();
@@ -923,7 +925,7 @@ impl DaemonState {
                 &item.envelope,
                 &params.swarm_id,
                 swarm_key.as_bytes(),
-                &ChaCha20Poly1305Cipher,
+                &CoreChaCha20Cipher,
             ) {
                 Ok(bytes) => ZeroizingBytes(bytes),
                 Err(_) => {
@@ -982,7 +984,7 @@ impl DaemonState {
         params: Value,
     ) -> Result<Value, RpcError> {
         let params: InboxPairingUriParams = parse_params(params)?;
-        let _ = RendezvousClient::new(&params.url).map_err(map_core_err)?;
+        let _ = RendezvousClient::new(&params.url).map_err(map_bus_err)?;
         let _ = parse_strict_swarm_key_hex(&params.key_hex)?;
 
         let local_key = self.load_or_generate_bus_identity_key().await?;
@@ -1038,7 +1040,7 @@ impl DaemonState {
                 continue;
             }
             if let Ok(authorized) =
-                authz.authorize(&rec.cert, &rec.peer_id, now_ms, &Ed25519Verifier)
+                authz.authorize(&rec.cert, &rec.peer_id, now_ms, &CoreEd25519Verifier)
                 && authorized.trust_tier == NodeTrustTier::OwnerDevice
                 && is_strict_64_lower_hex(rec.peer_id.as_str())
             {
@@ -1049,7 +1051,7 @@ impl DaemonState {
         if let Some(local_cert) = self.load_local_node_cert().await.map_err(map_core_err)?
             && !peer_store.is_peer_revoked(local_peer_id)
             && let Ok(authorized) =
-                authz.authorize(&local_cert, local_peer_id, now_ms, &Ed25519Verifier)
+                authz.authorize(&local_cert, local_peer_id, now_ms, &CoreEd25519Verifier)
             && authorized.trust_tier == NodeTrustTier::OwnerDevice
             && is_strict_64_lower_hex(local_peer_id.as_str())
         {
@@ -1121,7 +1123,7 @@ impl DaemonState {
                 &local_peer_id,
                 &authorized_owner_pubkeys,
                 now_ms,
-                &Ed25519Verifier,
+                &CoreEd25519Verifier,
             )
             .map_err(map_core_err)?;
 
@@ -1171,7 +1173,7 @@ impl DaemonState {
                         &peer_rec.cert,
                         &existing.requester_peer,
                         now_ms,
-                        &Ed25519Verifier,
+                        &CoreEd25519Verifier,
                     )
                     .map_err(|err| {
                         RpcError::new(
@@ -1423,8 +1425,8 @@ impl DaemonState {
         })?;
         let mut authz = MeshNodeAuthorizer::new(ca_hex);
         peer_store.sync_revocations_to(&mut authz);
-        authz.authorize(&rec.cert, from_peer, now_ms, &Ed25519Verifier)?;
-        verify_dispatch_ack(&ack, from_peer, from_peer.as_str(), &Ed25519Verifier)?;
+        authz.authorize(&rec.cert, from_peer, now_ms, &CoreEd25519Verifier)?;
+        verify_dispatch_ack(&ack, from_peer, from_peer.as_str(), &CoreEd25519Verifier)?;
 
         // MUST #3: Verify `from_peer == expected_target_peer` BEFORE inserting into
         // `received_dispatch_acks` or evicting/mutating `outbound_dispatch_targets`!
@@ -1537,7 +1539,7 @@ impl DaemonState {
             from_peer,
             &local_peer_id,
             from_peer.as_str(),
-            &Ed25519Verifier,
+            &CoreEd25519Verifier,
         )?;
 
         // 2. Authenticate peer against PeerStore + MeshNodeAuthorizer (`[D67]`, `PR-08`).
@@ -1555,7 +1557,7 @@ impl DaemonState {
                         let mut authz = MeshNodeAuthorizer::new(ca.clone());
                         store.sync_revocations_to(&mut authz);
                         authz
-                            .authorize(&rec.cert, from_peer, now_ms, &Ed25519Verifier)
+                            .authorize(&rec.cert, from_peer, now_ms, &CoreEd25519Verifier)
                             .is_ok()
                     } else {
                         false
@@ -1592,7 +1594,7 @@ impl DaemonState {
                     handled_at_ms: now_ms,
                     signature_hex: String::new(),
                 },
-                &local_key,
+                &CoreEd25519Signer(&local_key),
             )?;
             self.send_dispatch_ack_best_effort(from_peer, &ack).await;
             return Ok(ack);
@@ -1611,7 +1613,7 @@ impl DaemonState {
                     handled_at_ms: now_ms,
                     signature_hex: String::new(),
                 },
-                &local_key,
+                &CoreEd25519Signer(&local_key),
             )?;
             self.send_dispatch_ack_best_effort(from_peer, &ack).await;
             return Ok(ack);
@@ -1649,7 +1651,7 @@ impl DaemonState {
                             handled_at_ms: now_ms,
                             signature_hex: String::new(),
                         },
-                        &local_key,
+                        &CoreEd25519Signer(&local_key),
                     )?;
                     drop(_guard);
                     self.send_dispatch_ack_best_effort(from_peer, &denied).await;
@@ -1680,7 +1682,7 @@ impl DaemonState {
                             handled_at_ms: now_ms,
                             signature_hex: String::new(),
                         },
-                        &local_key,
+                        &CoreEd25519Signer(&local_key),
                     )?;
                     drop(_guard);
                     self.send_dispatch_ack_best_effort(from_peer, &pending_ack)
@@ -1699,7 +1701,7 @@ impl DaemonState {
                             handled_at_ms: now_ms,
                             signature_hex: String::new(),
                         },
-                        &local_key,
+                        &CoreEd25519Signer(&local_key),
                     )?;
                     drop(_guard);
                     self.send_dispatch_ack_best_effort(from_peer, &denied).await;
@@ -1736,7 +1738,7 @@ impl DaemonState {
                             handled_at_ms: now_ms,
                             signature_hex: String::new(),
                         },
-                        &local_key,
+                        &CoreEd25519Signer(&local_key),
                     )?;
                     let recorded = dedup
                         .record(
@@ -1759,7 +1761,7 @@ impl DaemonState {
                             handled_at_ms: now_ms,
                             signature_hex: String::new(),
                         },
-                        &local_key,
+                        &CoreEd25519Signer(&local_key),
                     )?;
                     let recorded = dedup
                         .record(
@@ -1798,7 +1800,7 @@ impl DaemonState {
                             handled_at_ms: now_ms,
                             signature_hex: String::new(),
                         },
-                        &local_key,
+                        &CoreEd25519Signer(&local_key),
                     )?
                 }
                 InboundDecision::Admit => {
@@ -1811,7 +1813,7 @@ impl DaemonState {
                             handled_at_ms: now_ms,
                             signature_hex: String::new(),
                         },
-                        &local_key,
+                        &CoreEd25519Signer(&local_key),
                     )?;
                     let recorded = dedup
                         .record(
@@ -2420,7 +2422,7 @@ impl DaemonState {
                 payload_sha256_hex: String::new(),
                 signature_hex: String::new(),
             },
-            &local_key,
+            &CoreEd25519Signer(&local_key),
         )
         .map_err(map_core_err)?;
 
@@ -2467,7 +2469,7 @@ impl DaemonState {
         transport
             .send_scoped_frame(&target_peer, ALPN_DISPATCH, StreamScope::MeshControl, &wire)
             .await
-            .map_err(map_core_err)?;
+            .map_err(map_bus_err)?;
 
         let ack = match req_params.await_ack_ms {
             Some(ms) => self
@@ -2557,7 +2559,7 @@ impl DaemonState {
                 payload_sha256_hex: String::new(),
                 signature_hex: String::new(),
             },
-            &local_key,
+            &CoreEd25519Signer(&local_key),
         )
         .map_err(map_core_err)?;
 
@@ -2593,7 +2595,7 @@ impl DaemonState {
                 &wire,
             )
             .await
-            .map_err(map_core_err)?;
+            .map_err(map_bus_err)?;
 
         let wait_ms = req_params
             .await_ack_ms
@@ -2743,7 +2745,7 @@ impl DaemonState {
             let event = tokio::time::timeout_at(deadline, async {
                 tokio::select! {
                     _ = notified.as_mut() => Ok(None),
-                    frame_res = transport.recv_frame() => frame_res.map(Some),
+                    frame_res = transport.recv_frame() => frame_res.map(Some).map_err(bus_err_to_core),
                 }
             })
             .await;
@@ -2788,7 +2790,7 @@ impl DaemonState {
                 handled_at_ms,
                 signature_hex: String::new(),
             },
-            &local_key,
+            &CoreEd25519Signer(&local_key),
         )
     }
 

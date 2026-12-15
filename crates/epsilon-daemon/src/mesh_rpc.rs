@@ -19,13 +19,14 @@ use std::sync::atomic::{AtomicU64, Ordering, compiler_fence};
 use std::time::Duration;
 
 use epsilon_bus::{
-    CHACHA20_POLY1305_KEY_LEN, ChaCha20Poly1305Cipher, Ed25519KeyPair, Ed25519Verifier,
-    IrohBusConfig, IrohBusTransport, KeySource, RelayConfig, SwarmKey, validate_http_relay_url,
+    BusTransport, CHACHA20_POLY1305_KEY_LEN, ChaCha20Poly1305Cipher, Ed25519KeyPair,
+    EnvelopeCipher as BusEnvelopeCipher, IrohBusConfig, IrohBusTransport, KeySource,
+    MultiScopeAuthorizer as BusMultiScopeAuthorizer, RelayConfig, SwarmKey,
+    validate_http_relay_url,
 };
 use epsilon_core::{
-    BusTransport, CoreError, CoreResult, EnvelopeCipher, MeshNodeAuthorizer, MultiScopeAuthorizer,
-    PeerStore, constant_time_eq, encode_base64, issue_delegated_ephemeral_cert,
-    issue_root_node_cert,
+    CoreError, CoreResult, MeshNodeAuthorizer, PeerStore, constant_time_eq, encode_base64,
+    issue_delegated_ephemeral_cert, issue_root_node_cert,
 };
 use epsilon_proto::{
     ALPN_DISPATCH, ALPN_MESH_CTRL, ALPN_RPC_PROXY, ALPN_SWARM_SYNC, DispatchWireFrame,
@@ -42,6 +43,10 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 use tracing::warn;
 
+use crate::bus_bridge::{
+    BusClockAdapter, CoreEd25519Signer, CoreEd25519Verifier, bus_err_to_core,
+    core_to_bus_mesh_authorizer, map_bus_err,
+};
 use crate::state::{DaemonState, map_core_err, map_serde_err, parse_optional_params, parse_params};
 
 /// Default validity window for a root-issued node certificate when `ttl_ms` is omitted (365 days).
@@ -363,7 +368,7 @@ impl DaemonState {
                     ));
                 }
 
-                let ca_keypair = Ed25519KeyPair::try_generate()?;
+                let ca_keypair = Ed25519KeyPair::try_generate().map_err(bus_err_to_core)?;
                 let ca_pub_hex = ca_keypair.public_key_hex();
                 let claims = NodeCertClaims {
                     cert_id,
@@ -377,9 +382,11 @@ impl DaemonState {
                     delegation_depth: 0,
                     issuer_cert_id: None,
                 };
-                let self_cert = issue_root_node_cert(claims, &ca_keypair)?;
+                let self_cert = issue_root_node_cert(claims, &CoreEd25519Signer(&ca_keypair))?;
 
-                ca_keypair.save_to_file(&ca_key_path)?;
+                ca_keypair
+                    .save_to_file(&ca_key_path)
+                    .map_err(bus_err_to_core)?;
                 drop(ca_keypair);
 
                 let peer_store = PeerStore::new();
@@ -647,7 +654,8 @@ impl DaemonState {
                 issuer_cert_id: None,
             };
             tokio::task::spawn_blocking(move || -> CoreResult<SignedNodeCert> {
-                let ca_keypair = Ed25519KeyPair::load_from_file(&ca_path)?;
+                let ca_keypair =
+                    Ed25519KeyPair::load_from_file(&ca_path).map_err(bus_err_to_core)?;
                 let loaded_pub = ca_keypair.public_key_hex();
                 if !constant_time_eq(loaded_pub.as_bytes(), expected_ca_pub.as_bytes()) {
                     return Err(CoreError::InvalidState(
@@ -655,7 +663,7 @@ impl DaemonState {
                             .to_owned(),
                     ));
                 }
-                let cert = issue_root_node_cert(claims, &ca_keypair)?;
+                let cert = issue_root_node_cert(claims, &CoreEd25519Signer(&ca_keypair))?;
                 drop(ca_keypair);
                 Ok(cert)
             })
@@ -688,10 +696,10 @@ impl DaemonState {
             issue_delegated_ephemeral_cert(
                 claims,
                 &local_cert,
-                &bus_key,
+                &CoreEd25519Signer(&bus_key),
                 &mesh_ca_public_key_hex,
                 now_ms,
-                &Ed25519Verifier,
+                &CoreEd25519Verifier,
             )
             .map_err(map_core_err)?
         };
@@ -852,14 +860,19 @@ impl DaemonState {
         peer_store.sync_revocations_to(&mut authz);
 
         authz
-            .authorize(&token.issued_cert, &local_peer_id, now_ms, &Ed25519Verifier)
+            .authorize(
+                &token.issued_cert,
+                &local_peer_id,
+                now_ms,
+                &CoreEd25519Verifier,
+            )
             .map_err(map_core_err)?;
         authz
             .authorize(
                 &token.inviter_cert,
                 &token.inviter_peer_id,
                 now_ms,
-                &Ed25519Verifier,
+                &CoreEd25519Verifier,
             )
             .map_err(map_core_err)?;
 
@@ -987,7 +1000,7 @@ impl DaemonState {
         let now_ms = self.clock().now_ms();
         let peer_id = params.cert.claims.peer_id.clone();
         authz
-            .authorize(&params.cert, &peer_id, now_ms, &Ed25519Verifier)
+            .authorize(&params.cert, &peer_id, now_ms, &CoreEd25519Verifier)
             .map_err(map_core_err)?;
 
         let prev_paired_at = peer_store
@@ -1039,7 +1052,7 @@ impl DaemonState {
                     &record.direct_addrs,
                     record.relay_url.as_deref(),
                 )
-                .map_err(map_core_err)?;
+                .map_err(map_bus_err)?;
         }
 
         let peer_json = serde_json::to_value(&record).map_err(map_serde_err)?;
@@ -1172,8 +1185,11 @@ impl DaemonState {
         let transport_opt = self.iroh_transport_slot().lock().await.clone();
         if let Some(transport) = transport_opt {
             transport
-                .sync_mesh_revocations_from(&peer_store)
-                .map_err(map_core_err)?;
+                .sync_mesh_revocations(
+                    peer_store.revoked_cert_ids().iter().cloned(),
+                    peer_store.revoked_peers().iter().cloned(),
+                )
+                .map_err(map_bus_err)?;
         }
 
         let affected_peers: Vec<PeerId> = affected_set.into_iter().collect();
@@ -1203,12 +1219,13 @@ impl DaemonState {
 
         tokio::task::spawn_blocking(move || -> CoreResult<EncryptedCaRecovery> {
             ensure_non_symlink_dir(&mesh_dir)?;
-            let ca_keypair = Ed25519KeyPair::load_from_file(&ca_key_path)?;
+            let ca_keypair =
+                Ed25519KeyPair::load_from_file(&ca_key_path).map_err(bus_err_to_core)?;
             let ca_pub_hex = ca_keypair.public_key_hex();
             let mut secret = ca_keypair.secret_bytes();
             drop(ca_keypair);
 
-            let nonce = ChaCha20Poly1305Cipher::try_generate_nonce()?;
+            let nonce = ChaCha20Poly1305Cipher::try_generate_nonce().map_err(bus_err_to_core)?;
             let mut aad = Vec::with_capacity(32 + ca_pub_hex.len());
             aad.extend_from_slice(b"epsilon.mesh.ca_recovery.v1\0");
             aad.extend_from_slice(ca_pub_hex.as_bytes());
@@ -1216,7 +1233,7 @@ impl DaemonState {
             let cipher = ChaCha20Poly1305Cipher;
             let encrypt_res = cipher.encrypt(key.as_bytes(), &nonce, &aad, &secret);
             zeroize_bytes(&mut secret);
-            let ciphertext = encrypt_res?;
+            let ciphertext = encrypt_res.map_err(bus_err_to_core)?;
 
             Ok(EncryptedCaRecovery {
                 version: CA_RECOVERY_VERSION,
@@ -1300,7 +1317,8 @@ impl DaemonState {
                 return Ok(Some(root_ca.to_owned()));
             }
             if path_exists_no_symlink(&ca_key_path)? {
-                let ca_kp = Ed25519KeyPair::load_from_file(&ca_key_path)?;
+                let ca_kp =
+                    Ed25519KeyPair::load_from_file(&ca_key_path).map_err(bus_err_to_core)?;
                 return Ok(Some(ca_kp.public_key_hex()));
             }
             Ok(None)
@@ -1322,7 +1340,7 @@ impl DaemonState {
                     format!("bus key worker panicked: {err}"),
                 )
             })?
-            .map_err(map_core_err)
+            .map_err(map_bus_err)
     }
 
     async fn ensure_live_iroh_transport(
@@ -1334,10 +1352,14 @@ impl DaemonState {
             let mut slot = self.iroh_transport_slot().lock().await;
             if let Some(ref existing) = *slot {
                 if let Some(authz) = mesh_authz {
-                    existing.set_mesh_authorizer(Some(authz))?;
+                    existing
+                        .set_mesh_authorizer(Some(core_to_bus_mesh_authorizer(&authz)))
+                        .map_err(bus_err_to_core)?;
                 }
                 if let Some(cert) = node_cert {
-                    existing.update_local_node_cert(Some(cert))?;
+                    existing
+                        .update_local_node_cert(Some(cert))
+                        .map_err(bus_err_to_core)?;
                 }
                 Arc::clone(existing)
             } else {
@@ -1346,25 +1368,27 @@ impl DaemonState {
                     let _key_guard = self.bus_key_lock().lock().await;
                     tokio::task::spawn_blocking(move || Ed25519KeyPair::load_or_generate(&key_path))
                         .await
-                        .map_err(|err| CoreError::Io(format!("bus key worker panicked: {err}")))??
+                        .map_err(|err| CoreError::Io(format!("bus key worker panicked: {err}")))?
+                        .map_err(bus_err_to_core)?
                 };
 
                 let mut cfg = IrohBusConfig::new(
                     KeySource::InMemory(keypair),
                     self.config().iroh_relay_config.clone(),
                 )
-                .with_clock(Arc::clone(self.clock()));
+                .with_clock(Arc::new(BusClockAdapter(Arc::clone(self.clock()))));
 
                 if let Some(authz) = mesh_authz {
                     cfg = cfg.with_multi_scope_authorizer(
-                        MultiScopeAuthorizer::new().with_mesh_authorizer(authz),
+                        BusMultiScopeAuthorizer::new()
+                            .with_mesh_authorizer(core_to_bus_mesh_authorizer(&authz)),
                     );
                 }
                 if let Some(cert) = node_cert {
                     cfg = cfg.with_node_cert(cert);
                 }
 
-                let bound = Arc::new(IrohBusTransport::bind(cfg).await?);
+                let bound = Arc::new(IrohBusTransport::bind(cfg).await.map_err(bus_err_to_core)?);
                 *slot = Some(Arc::clone(&bound));
                 bound
             }

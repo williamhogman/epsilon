@@ -11,11 +11,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::authz::{JoinCertAuthorizer, MeshNodeAuthorizer, MultiScopeAuthorizer};
+use crate::error::{BusError, BusResult};
+use crate::traits::{BusClock as Clock, BusTransport};
 use async_trait::async_trait;
-use epsilon_core::{
-    BusTransport, Clock, CoreError, CoreResult, JoinCertAuthorizer, MeshNodeAuthorizer,
-    MultiScopeAuthorizer, OfflineSwarmSync, PeerStore,
-};
 use epsilon_proto::{
     ALPN_DISPATCH, ALPN_FILE_TRANSFER, ALPN_MESH_CTRL, ALPN_RENDEZVOUS, ALPN_RPC_PROXY,
     ALPN_SWARM_SYNC, PeerId, SignedJoinCert, SignedNodeCert, StreamScope, SwarmId, TransportLayer,
@@ -95,16 +94,16 @@ pub enum RelayConfig {
 impl RelayConfig {
     /// Parse a CLI or `$EPSILON_IROH_RELAY` relay mode (`"public"`, `"local"`, or an explicit
     /// `http(s)://` relay URL) fail-closed (`[D39]`, `[D8]`, `PR-08`).
-    pub fn from_cli_str(raw: &str) -> CoreResult<Self> {
+    pub fn from_cli_str(raw: &str) -> BusResult<Self> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
-            return Err(CoreError::InvalidEntry(
+            return Err(BusError::InvalidEntry(
                 "invalid --iroh-relay value '': expected 'public', 'local', or an http(s):// URL"
                     .to_owned(),
             ));
         }
         if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
-            return Err(CoreError::InvalidEntry(format!(
+            return Err(BusError::InvalidEntry(format!(
                 "invalid --iroh-relay value '{raw}': must not contain whitespace or control characters"
             )));
         }
@@ -113,12 +112,12 @@ impl RelayConfig {
             "local" => Ok(Self::DisabledLocalOnly),
             other => {
                 validate_http_relay_url(other).map_err(|_| {
-                    CoreError::InvalidEntry(format!(
+                    BusError::InvalidEntry(format!(
                         "invalid --iroh-relay value '{other}': expected 'public', 'local', or a valid http(s):// URL with host"
                     ))
                 })?;
                 let parsed = Url::parse(other).map_err(|err| {
-                    CoreError::InvalidEntry(format!("invalid --iroh-relay URL '{other}': {err}"))
+                    BusError::InvalidEntry(format!("invalid --iroh-relay URL '{other}': {err}"))
                 })?;
                 Ok(Self::Custom(parsed))
             }
@@ -137,16 +136,16 @@ impl RelayConfig {
 }
 
 /// Validate that `raw` is a well-formed `http://` or `https://` relay URL with an explicit host.
-pub fn validate_http_relay_url(raw: &str) -> CoreResult<()> {
+pub fn validate_http_relay_url(raw: &str) -> BusResult<()> {
     if raw.is_empty() || raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return Err(CoreError::InvalidEntry(format!(
+        return Err(BusError::InvalidEntry(format!(
             "invalid relay_url '{raw}': must be non-empty without whitespace or control characters"
         )));
     }
     let url = Url::parse(raw)
-        .map_err(|err| CoreError::InvalidEntry(format!("invalid relay_url '{raw}': {err}")))?;
+        .map_err(|err| BusError::InvalidEntry(format!("invalid relay_url '{raw}': {err}")))?;
     if !matches!(url.scheme(), "https" | "http") || url.host().is_none() {
-        return Err(CoreError::InvalidEntry(format!(
+        return Err(BusError::InvalidEntry(format!(
             "invalid relay_url '{raw}': expected http(s) URL with host"
         )));
     }
@@ -718,14 +717,14 @@ impl fmt::Debug for IrohBusTransport {
 
 impl IrohBusTransport {
     /// Bind a real `iroh` QUIC endpoint and spawn the `Router` accept loop for [`EPSILON_BUS_ALPN`].
-    pub async fn bind(config: IrohBusConfig) -> CoreResult<Self> {
+    pub async fn bind(config: IrohBusConfig) -> BusResult<Self> {
         if config.max_inbox_frames == 0 {
-            return Err(CoreError::InvalidEntry(
+            return Err(BusError::InvalidEntry(
                 "max_inbox_frames must be greater than 0".to_owned(),
             ));
         }
         if config.max_concurrent_streams == 0 {
-            return Err(CoreError::InvalidEntry(
+            return Err(BusError::InvalidEntry(
                 "max_concurrent_streams must be greater than 0".to_owned(),
             ));
         }
@@ -741,7 +740,7 @@ impl IrohBusTransport {
             RelayConfig::PublicDefault | RelayConfig::DisabledLocalOnly => None,
         };
         if !relay_disabled_local_only && !effective_authorizer.has_any_authorizer() {
-            return Err(CoreError::InvalidState(
+            return Err(BusError::InvalidState(
                 "MultiScopeAuthorizer (MeshNodeAuthorizer or JoinCertAuthorizer) is required when relay networking is enabled (ADR 0016/0019)"
                     .to_owned(),
             ));
@@ -750,7 +749,7 @@ impl IrohBusTransport {
         if let RelayConfig::Custom(ref url) = config.relay
             && (!matches!(url.scheme(), "https" | "http") || url.host().is_none())
         {
-            return Err(CoreError::InvalidEntry(format!(
+            return Err(BusError::InvalidEntry(format!(
                 "invalid custom relay URL '{url}': expected http(s) URL with host"
             )));
         }
@@ -763,7 +762,7 @@ impl IrohBusTransport {
         let local_peer_id = keypair.peer_id();
         let iroh_secret = keypair.to_iroh_secret_key();
         if iroh_secret.public().to_string() != local_peer_id.as_str() {
-            return Err(CoreError::InvalidState(
+            return Err(BusError::InvalidState(
                 "Ed25519 public key mismatch with iroh EndpointId".to_owned(),
             ));
         }
@@ -774,16 +773,14 @@ impl IrohBusTransport {
                 .alpns(vec![EPSILON_BUS_ALPN.to_vec()])
                 .clear_ip_transports()
                 .bind_addr((Ipv4Addr::LOCALHOST, 0))
-                .map_err(|err| {
-                    CoreError::Io(format!("failed to configure local bind addr: {err}"))
-                })?
+                .map_err(|err| BusError::Io(format!("failed to configure local bind addr: {err}")))?
                 .relay_mode(RelayMode::Disabled)
                 .portmapper_config(PortmapperConfig::Disabled)
                 .net_report_config(NetReportConfig::minimal())
                 .bind()
                 .await
                 .map_err(|err| {
-                    CoreError::Io(format!("failed to bind local iroh endpoint: {err}"))
+                    BusError::Io(format!("failed to bind local iroh endpoint: {err}"))
                 })?,
             RelayConfig::Custom(url) => {
                 let relay_url = RelayUrl::from(url);
@@ -794,7 +791,7 @@ impl IrohBusTransport {
                     .bind()
                     .await
                     .map_err(|err| {
-                        CoreError::Io(format!("failed to bind custom-relay iroh endpoint: {err}"))
+                        BusError::Io(format!("failed to bind custom-relay iroh endpoint: {err}"))
                     })?
             }
             RelayConfig::PublicDefault => Endpoint::builder(presets::N0)
@@ -804,7 +801,7 @@ impl IrohBusTransport {
                 .bind()
                 .await
                 .map_err(|err| {
-                    CoreError::Io(format!("failed to bind public-relay iroh endpoint: {err}"))
+                    BusError::Io(format!("failed to bind public-relay iroh endpoint: {err}"))
                 })?,
         };
 
@@ -911,12 +908,12 @@ impl IrohBusTransport {
     }
 
     /// Register or update a peer's [`EndpointAddr`] for direct/relay dialing.
-    pub fn register_peer_addr(&self, addr: EndpointAddr) -> CoreResult<PeerId> {
-        let peer_id = PeerId::parse(addr.id.to_string()).map_err(CoreError::InvalidEntry)?;
+    pub fn register_peer_addr(&self, addr: EndpointAddr) -> BusResult<PeerId> {
+        let peer_id = PeerId::parse(addr.id.to_string()).map_err(BusError::InvalidEntry)?;
         let mut guard = self
             .peer_addrs
             .write()
-            .map_err(|_| CoreError::InvalidState("peer_addrs lock poisoned".to_owned()))?;
+            .map_err(|_| BusError::InvalidState("peer_addrs lock poisoned".to_owned()))?;
         guard.insert(peer_id.clone(), addr);
         Ok(peer_id)
     }
@@ -928,22 +925,22 @@ impl IrohBusTransport {
         peer_id: &PeerId,
         direct_addrs: &[String],
         relay_url: Option<&str>,
-    ) -> CoreResult<()> {
-        PeerId::parse(peer_id.as_str()).map_err(CoreError::InvalidEntry)?;
+    ) -> BusResult<()> {
+        PeerId::parse(peer_id.as_str()).map_err(BusError::InvalidEntry)?;
         let endpoint_id = EndpointId::from_str(peer_id.as_str()).map_err(|err| {
-            CoreError::InvalidEntry(format!("invalid iroh EndpointId peer '{peer_id}': {err}"))
+            BusError::InvalidEntry(format!("invalid iroh EndpointId peer '{peer_id}': {err}"))
         })?;
         let mut addr = EndpointAddr::new(endpoint_id);
         for raw_sock in direct_addrs {
             let sock: SocketAddr = raw_sock.parse().map_err(|err| {
-                CoreError::InvalidEntry(format!("invalid direct_addr '{raw_sock}': {err}"))
+                BusError::InvalidEntry(format!("invalid direct_addr '{raw_sock}': {err}"))
             })?;
             addr = addr.with_ip_addr(sock);
         }
         if let Some(raw_relay) = relay_url {
             validate_http_relay_url(raw_relay)?;
             let parsed = Url::parse(raw_relay).map_err(|err| {
-                CoreError::InvalidEntry(format!("invalid relay_url '{raw_relay}': {err}"))
+                BusError::InvalidEntry(format!("invalid relay_url '{raw_relay}': {err}"))
             })?;
             addr = addr.with_relay_url(RelayUrl::from(parsed));
         }
@@ -960,11 +957,11 @@ impl IrohBusTransport {
     }
 
     /// Set or replace the live [`MeshNodeAuthorizer`] used for `StreamScope::MeshControl` streams.
-    pub fn set_mesh_authorizer(&self, authz: Option<MeshNodeAuthorizer>) -> CoreResult<()> {
+    pub fn set_mesh_authorizer(&self, authz: Option<MeshNodeAuthorizer>) -> BusResult<()> {
         let mut guard = self
             .authorizer
             .write()
-            .map_err(|_| CoreError::InvalidState("authorizer lock poisoned".to_owned()))?;
+            .map_err(|_| BusError::InvalidState("authorizer lock poisoned".to_owned()))?;
         let changed = guard.mesh_authorizer() != authz.as_ref();
         guard.set_mesh_authorizer(authz);
         drop(guard);
@@ -975,11 +972,11 @@ impl IrohBusTransport {
     }
 
     /// Register or replace a per-swarm [`JoinCertAuthorizer`] on this live transport.
-    pub fn register_swarm_authorizer(&self, authz: JoinCertAuthorizer) -> CoreResult<()> {
+    pub fn register_swarm_authorizer(&self, authz: JoinCertAuthorizer) -> BusResult<()> {
         let mut guard = self
             .authorizer
             .write()
-            .map_err(|_| CoreError::InvalidState("authorizer lock poisoned".to_owned()))?;
+            .map_err(|_| BusError::InvalidState("authorizer lock poisoned".to_owned()))?;
         guard.register_swarm_authorizer(authz);
         Ok(())
     }
@@ -988,11 +985,11 @@ impl IrohBusTransport {
     pub fn remove_swarm_authorizer(
         &self,
         swarm_id: &SwarmId,
-    ) -> CoreResult<Option<JoinCertAuthorizer>> {
+    ) -> BusResult<Option<JoinCertAuthorizer>> {
         let mut guard = self
             .authorizer
             .write()
-            .map_err(|_| CoreError::InvalidState("authorizer lock poisoned".to_owned()))?;
+            .map_err(|_| BusError::InvalidState("authorizer lock poisoned".to_owned()))?;
         let removed = guard.remove_swarm_authorizer(swarm_id);
         drop(guard);
         if removed.is_some() {
@@ -1002,11 +999,11 @@ impl IrohBusTransport {
     }
 
     /// Replace the local peer's presented Personal Mesh [`SignedNodeCert`].
-    pub fn update_local_node_cert(&self, cert: Option<SignedNodeCert>) -> CoreResult<()> {
+    pub fn update_local_node_cert(&self, cert: Option<SignedNodeCert>) -> BusResult<()> {
         let mut guard = self
             .local_certs
             .write()
-            .map_err(|_| CoreError::InvalidState("local_certs lock poisoned".to_owned()))?;
+            .map_err(|_| BusError::InvalidState("local_certs lock poisoned".to_owned()))?;
         guard.node_cert = cert;
         Ok(())
     }
@@ -1016,21 +1013,21 @@ impl IrohBusTransport {
         &self,
         swarm_id: SwarmId,
         cert: SignedJoinCert,
-    ) -> CoreResult<()> {
+    ) -> BusResult<()> {
         let mut guard = self
             .local_certs
             .write()
-            .map_err(|_| CoreError::InvalidState("local_certs lock poisoned".to_owned()))?;
+            .map_err(|_| BusError::InvalidState("local_certs lock poisoned".to_owned()))?;
         guard.swarm_certs.insert(swarm_id, cert);
         Ok(())
     }
 
     /// Replace the local peer's default [`SignedJoinCert`] (backwards-compatible ADR 0016 API).
-    pub fn update_local_join_cert(&self, cert: Option<SignedJoinCert>) -> CoreResult<()> {
+    pub fn update_local_join_cert(&self, cert: Option<SignedJoinCert>) -> BusResult<()> {
         let mut guard = self
             .local_certs
             .write()
-            .map_err(|_| CoreError::InvalidState("local_certs lock poisoned".to_owned()))?;
+            .map_err(|_| BusError::InvalidState("local_certs lock poisoned".to_owned()))?;
         if let Some(prev_swarm_id) = guard
             .default_join_cert
             .as_ref()
@@ -1049,11 +1046,11 @@ impl IrohBusTransport {
 
     /// Revoke a Personal Mesh certificate ID on this transport's live [`MeshNodeAuthorizer`] and
     /// close cached outbound connections so future streams re-authenticate immediately.
-    pub fn revoke_mesh_cert(&self, cert_id: impl Into<String>) -> CoreResult<()> {
+    pub fn revoke_mesh_cert(&self, cert_id: impl Into<String>) -> BusResult<()> {
         let mut guard = self
             .authorizer
             .write()
-            .map_err(|_| CoreError::InvalidState("authorizer lock poisoned".to_owned()))?;
+            .map_err(|_| BusError::InvalidState("authorizer lock poisoned".to_owned()))?;
         guard.revoke_mesh_cert(cert_id)?;
         drop(guard);
         self.close_all_outbound_conns(ERR_UNAUTHORIZED, b"mesh cert revoked");
@@ -1063,11 +1060,11 @@ impl IrohBusTransport {
     /// Revoke a Personal Mesh peer ID on this transport's live [`MeshNodeAuthorizer`], evict its
     /// peer address, and close cached outbound connections (immediately cascading to delegated
     /// `EphemeralVm` children!).
-    pub fn revoke_mesh_peer(&self, peer_id: PeerId) -> CoreResult<()> {
+    pub fn revoke_mesh_peer(&self, peer_id: PeerId) -> BusResult<()> {
         let mut guard = self
             .authorizer
             .write()
-            .map_err(|_| CoreError::InvalidState("authorizer lock poisoned".to_owned()))?;
+            .map_err(|_| BusError::InvalidState("authorizer lock poisoned".to_owned()))?;
         guard.revoke_mesh_peer(peer_id.clone())?;
         drop(guard);
         self.remove_peer_addr(&peer_id);
@@ -1075,26 +1072,31 @@ impl IrohBusTransport {
         Ok(())
     }
 
-    /// Sync all peer and certificate revocations from `store` onto this transport's live
-    /// [`MeshNodeAuthorizer`].
-    pub fn sync_mesh_revocations_from(&self, store: &PeerStore) -> CoreResult<()> {
+    /// Sync peer and certificate revocations onto this transport's live [`MeshNodeAuthorizer`].
+    pub fn sync_mesh_revocations(
+        &self,
+        revoked_cert_ids: impl IntoIterator<Item = String>,
+        revoked_peers: impl IntoIterator<Item = PeerId>,
+    ) -> BusResult<()> {
+        let peers_vec: Vec<PeerId> = revoked_peers.into_iter().collect();
         let mut guard = self
             .authorizer
             .write()
-            .map_err(|_| CoreError::InvalidState("authorizer lock poisoned".to_owned()))?;
+            .map_err(|_| BusError::InvalidState("authorizer lock poisoned".to_owned()))?;
         let Some(mesh_authz) = guard.mesh_authorizer_mut() else {
-            return Err(CoreError::InvalidState(
+            return Err(BusError::InvalidState(
                 "cannot sync mesh revocations: no MeshNodeAuthorizer configured".to_owned(),
             ));
         };
         let before_certs = mesh_authz.revoked_cert_ids().len();
         let before_peers = mesh_authz.revoked_peers().len();
-        store.sync_revocations_to(mesh_authz);
+        mesh_authz.revoke_certs(revoked_cert_ids);
+        mesh_authz.revoke_peers(peers_vec.iter().cloned());
         let changed = mesh_authz.revoked_cert_ids().len() != before_certs
             || mesh_authz.revoked_peers().len() != before_peers;
         drop(guard);
         if changed {
-            for peer_id in store.revoked_peers() {
+            for peer_id in &peers_vec {
                 self.remove_peer_addr(peer_id);
             }
             self.close_all_outbound_conns(ERR_UNAUTHORIZED, b"mesh revoked");
@@ -1104,15 +1106,15 @@ impl IrohBusTransport {
 
     /// Revoke a `cert_id` on this transport's registered swarm [`JoinCertAuthorizer`]s and close
     /// cached outbound connections so future streams re-authenticate immediately (ADR 0016 API).
-    pub fn revoke_cert(&self, cert_id: impl Into<String>) -> CoreResult<()> {
+    pub fn revoke_cert(&self, cert_id: impl Into<String>) -> BusResult<()> {
         let cert_id = cert_id.into();
         let mut guard = self
             .authorizer
             .write()
-            .map_err(|_| CoreError::InvalidState("authorizer lock poisoned".to_owned()))?;
+            .map_err(|_| BusError::InvalidState("authorizer lock poisoned".to_owned()))?;
         let swarm_ids: Vec<SwarmId> = guard.swarm_authorizers().keys().cloned().collect();
         if swarm_ids.is_empty() {
-            return Err(CoreError::InvalidState(
+            return Err(BusError::InvalidState(
                 "cannot revoke cert: no JoinCertAuthorizer configured".to_owned(),
             ));
         }
@@ -1124,21 +1126,24 @@ impl IrohBusTransport {
         Ok(())
     }
 
-    /// Propagate all certificate revocations recorded in `sync` into this transport's matching
+    /// Propagate certificate revocations for `swarm_id` into this transport's matching
     /// swarm authorizer.
-    pub fn sync_revocations_from(&self, sync: &OfflineSwarmSync) -> CoreResult<()> {
+    pub fn sync_swarm_revocations(
+        &self,
+        swarm_id: &SwarmId,
+        revoked_cert_ids: impl IntoIterator<Item = String>,
+    ) -> BusResult<()> {
         let mut guard = self
             .authorizer
             .write()
-            .map_err(|_| CoreError::InvalidState("authorizer lock poisoned".to_owned()))?;
-        let Some(authz) = guard.swarm_authorizer_mut(sync.swarm_id()) else {
-            return Err(CoreError::InvalidState(format!(
-                "cannot sync revocations: no JoinCertAuthorizer configured for swarm '{}'",
-                sync.swarm_id()
+            .map_err(|_| BusError::InvalidState("authorizer lock poisoned".to_owned()))?;
+        let Some(authz) = guard.swarm_authorizer_mut(swarm_id) else {
+            return Err(BusError::InvalidState(format!(
+                "cannot sync revocations: no JoinCertAuthorizer configured for swarm '{swarm_id}'"
             )));
         };
         let before = authz.revoked_cert_ids().len();
-        sync.sync_revocations_to(authz);
+        authz.revoke_certs(revoked_cert_ids);
         let changed = authz.revoked_cert_ids().len() != before;
         drop(guard);
         if changed {
@@ -1155,7 +1160,7 @@ impl IrohBusTransport {
         alpn: &str,
         scope: StreamScope,
         payload: &[u8],
-    ) -> CoreResult<()> {
+    ) -> BusResult<()> {
         validate_scope_alpn_binding(&scope, alpn)?;
         self.send_frame_inner(peer, alpn, Some(scope), payload)
             .await
@@ -1163,7 +1168,7 @@ impl IrohBusTransport {
 
     /// Gracefully shut down the `iroh` router, close all active connections, and signal EOF to
     /// any pending [`BusTransport::recv_frame`] callers. Idempotent.
-    pub async fn shutdown(&self) -> CoreResult<()> {
+    pub async fn shutdown(&self) -> BusResult<()> {
         self.is_shutdown.store(true, Ordering::SeqCst);
         let _ = self.shutdown_tx.send(true);
         if let Ok(mut guard) = self.inbox_tx.lock() {
@@ -1173,7 +1178,7 @@ impl IrohBusTransport {
         self.router
             .shutdown()
             .await
-            .map_err(|err| CoreError::Io(format!("iroh router shutdown failed: {err}")))
+            .map_err(|err| BusError::Io(format!("iroh router shutdown failed: {err}")))
     }
 
     async fn send_frame_inner(
@@ -1182,19 +1187,19 @@ impl IrohBusTransport {
         alpn: &str,
         scope: Option<StreamScope>,
         payload: &[u8],
-    ) -> CoreResult<()> {
+    ) -> BusResult<()> {
         if self.is_shutdown.load(Ordering::SeqCst) {
-            return Err(CoreError::InvalidState(
+            return Err(BusError::InvalidState(
                 "iroh bus transport is shut down".to_owned(),
             ));
         }
-        PeerId::parse(peer.as_str()).map_err(CoreError::InvalidEntry)?;
+        PeerId::parse(peer.as_str()).map_err(BusError::InvalidEntry)?;
         let expected_id = EndpointId::from_str(peer.as_str()).map_err(|err| {
-            CoreError::InvalidEntry(format!("invalid iroh EndpointId peer '{peer}': {err}"))
+            BusError::InvalidEntry(format!("invalid iroh EndpointId peer '{peer}': {err}"))
         })?;
         validate_app_alpn(alpn)?;
         if payload.len() > MAX_FRAME_BYTES {
-            return Err(CoreError::InvalidEntry(format!(
+            return Err(BusError::InvalidEntry(format!(
                 "frame payload size {} exceeds MAX_FRAME_BYTES ({MAX_FRAME_BYTES})",
                 payload.len()
             )));
@@ -1210,7 +1215,7 @@ impl IrohBusTransport {
             let guard = self
                 .local_certs
                 .read()
-                .map_err(|_| CoreError::InvalidState("local_certs lock poisoned".to_owned()))?;
+                .map_err(|_| BusError::InvalidState("local_certs lock poisoned".to_owned()))?;
             match &scope {
                 Some(StreamScope::MeshControl) => ClientHello {
                     scope: Some(StreamScope::MeshControl),
@@ -1238,7 +1243,7 @@ impl IrohBusTransport {
             write_handshake_msg(&mut send, &client_hello),
         )
         .await
-        .map_err(|_| CoreError::Io(format!("handshake write timed out to '{peer}'")))
+        .map_err(|_| BusError::Io(format!("handshake write timed out to '{peer}'")))
         .and_then(|r| r)
         {
             self.evict_outbound_conn_if_same(peer, &conn, ERR_PROTOCOL, b"handshake write failed");
@@ -1257,7 +1262,7 @@ impl IrohBusTransport {
                         ERR_UNAUTHORIZED,
                         b"handshake failed",
                     );
-                    return Err(CoreError::InvalidState(format!(
+                    return Err(BusError::InvalidState(format!(
                         "peer '{peer}' rejected or closed handshake: {err}"
                     )));
                 }
@@ -1268,7 +1273,7 @@ impl IrohBusTransport {
                         ERR_PROTOCOL,
                         b"handshake timeout",
                     );
-                    return Err(CoreError::Io(format!(
+                    return Err(BusError::Io(format!(
                         "handshake response timed out from '{peer}'"
                     )));
                 }
@@ -1277,7 +1282,7 @@ impl IrohBusTransport {
         match server_hello {
             ServerHello::Rejected { reason } => {
                 self.evict_outbound_conn_if_same(peer, &conn, ERR_UNAUTHORIZED, b"rejected");
-                return Err(CoreError::InvalidState(format!(
+                return Err(BusError::InvalidState(format!(
                     "peer '{peer}' rejected certificate: {reason}"
                 )));
             }
@@ -1308,7 +1313,7 @@ impl IrohBusTransport {
             write_application_frame(&mut send, alpn, payload),
         )
         .await
-        .map_err(|_| CoreError::Io(format!("frame write timed out to '{peer}'")))
+        .map_err(|_| BusError::Io(format!("frame write timed out to '{peer}'")))
         .and_then(|r| r);
         if let Err(err) = write_frame_res {
             self.evict_outbound_conn_if_same(peer, &conn, ERR_PROTOCOL, b"frame write failed");
@@ -1322,33 +1327,33 @@ impl IrohBusTransport {
             Ok(Ok(())) if ack[0] == FRAME_ACK_OK => Ok(()),
             Ok(Ok(())) => {
                 self.evict_outbound_conn_if_same(peer, &conn, ERR_PROTOCOL, b"frame rejected");
-                Err(CoreError::InvalidState(format!(
+                Err(BusError::InvalidState(format!(
                     "peer '{peer}' rejected application frame"
                 )))
             }
             Ok(Err(err)) => {
                 self.evict_outbound_conn_if_same(peer, &conn, ERR_PROTOCOL, b"ack read failed");
-                Err(CoreError::Io(format!(
+                Err(BusError::Io(format!(
                     "failed to read frame ack from '{peer}': {err}"
                 )))
             }
             Err(_) => {
                 self.evict_outbound_conn_if_same(peer, &conn, ERR_PROTOCOL, b"ack timeout");
-                Err(CoreError::Io(format!(
+                Err(BusError::Io(format!(
                     "timed out waiting for frame ack from '{peer}'"
                 )))
             }
         }
     }
 
-    fn infer_default_scope(&self, alpn: &str) -> CoreResult<Option<StreamScope>> {
+    fn infer_default_scope(&self, alpn: &str) -> BusResult<Option<StreamScope>> {
         if matches!(alpn, ALPN_MESH_CTRL | ALPN_DISPATCH | ALPN_RPC_PROXY) {
             return Ok(Some(StreamScope::MeshControl));
         }
         let certs = self
             .local_certs
             .read()
-            .map_err(|_| CoreError::InvalidState("local_certs lock poisoned".to_owned()))?;
+            .map_err(|_| BusError::InvalidState("local_certs lock poisoned".to_owned()))?;
         if let Some(ref cert) = certs.default_join_cert {
             return Ok(Some(StreamScope::Swarm {
                 swarm_id: cert.claims.swarm_id.clone(),
@@ -1373,7 +1378,7 @@ impl IrohBusTransport {
         let authz = self
             .authorizer
             .read()
-            .map_err(|_| CoreError::InvalidState("authorizer lock poisoned".to_owned()))?;
+            .map_err(|_| BusError::InvalidState("authorizer lock poisoned".to_owned()))?;
         if authz.swarm_authorizers().len() == 1
             && let Some(swarm_authz) = authz.swarm_authorizers().values().next()
         {
@@ -1390,18 +1395,14 @@ impl IrohBusTransport {
         Ok(None)
     }
 
-    fn resolve_peer_addr(
-        &self,
-        peer: &PeerId,
-        expected_id: EndpointId,
-    ) -> CoreResult<EndpointAddr> {
+    fn resolve_peer_addr(&self, peer: &PeerId, expected_id: EndpointId) -> BusResult<EndpointAddr> {
         let guard = self
             .peer_addrs
             .read()
-            .map_err(|_| CoreError::InvalidState("peer_addrs lock poisoned".to_owned()))?;
+            .map_err(|_| BusError::InvalidState("peer_addrs lock poisoned".to_owned()))?;
         if let Some(addr) = guard.get(peer) {
             if addr.id != expected_id {
-                return Err(CoreError::InvalidState(format!(
+                return Err(BusError::InvalidState(format!(
                     "registered EndpointAddr id '{}' does not match target peer '{peer}'",
                     addr.id
                 )));
@@ -1409,7 +1410,7 @@ impl IrohBusTransport {
             return Ok(addr.clone());
         }
         if self.relay_disabled_local_only {
-            return Err(CoreError::NotFound(format!(
+            return Err(BusError::NotFound(format!(
                 "no registered EndpointAddr for local-only peer '{peer}'"
             )));
         }
@@ -1482,7 +1483,7 @@ impl IrohBusTransport {
         peer: &PeerId,
         expected_id: EndpointId,
         target_addr: EndpointAddr,
-    ) -> CoreResult<Connection> {
+    ) -> BusResult<Connection> {
         let conn = tokio::time::timeout(
             self.handshake_timeout,
             self.router
@@ -1490,12 +1491,12 @@ impl IrohBusTransport {
                 .connect(target_addr, EPSILON_BUS_ALPN),
         )
         .await
-        .map_err(|_| CoreError::Io(format!("timed out connecting to iroh peer '{peer}'")))?
-        .map_err(|err| CoreError::Io(format!("failed to connect to iroh peer '{peer}': {err}")))?;
+        .map_err(|_| BusError::Io(format!("timed out connecting to iroh peer '{peer}'")))?
+        .map_err(|err| BusError::Io(format!("failed to connect to iroh peer '{peer}': {err}")))?;
 
         if conn.remote_id() != expected_id {
             conn.close(ERR_UNAUTHORIZED, b"peer id mismatch");
-            return Err(CoreError::InvalidState(format!(
+            return Err(BusError::InvalidState(format!(
                 "TLS authenticated remote id '{}' does not match target peer '{peer}'",
                 conn.remote_id()
             )));
@@ -1510,7 +1511,7 @@ impl IrohBusTransport {
         peer: &PeerId,
         expected_id: EndpointId,
         target_addr: EndpointAddr,
-    ) -> CoreResult<(Connection, SendStream, RecvStream)> {
+    ) -> BusResult<(Connection, SendStream, RecvStream)> {
         if let Some(cached) = self.cached_outbound_conn(peer) {
             if let Ok(Ok((send, recv))) =
                 tokio::time::timeout(self.handshake_timeout, cached.open_bi()).await
@@ -1524,13 +1525,13 @@ impl IrohBusTransport {
         let (send, recv) = tokio::time::timeout(self.handshake_timeout, conn.open_bi())
             .await
             .map_err(|_| {
-                CoreError::Io(format!(
+                BusError::Io(format!(
                     "timed out opening bidirectional stream to '{peer}'"
                 ))
             })?
             .map_err(|err| {
                 self.evict_outbound_conn_if_same(peer, &conn, ERR_PROTOCOL, b"open_bi failed");
-                CoreError::Io(format!(
+                BusError::Io(format!(
                     "failed to open bidirectional stream to '{peer}': {err}"
                 ))
             })?;
@@ -1543,13 +1544,13 @@ impl IrohBusTransport {
         scope: Option<&StreamScope>,
         server_join_cert: Option<&SignedJoinCert>,
         server_node_cert: Option<&SignedNodeCert>,
-    ) -> CoreResult<()> {
+    ) -> BusResult<()> {
         let guard = self
             .authorizer
             .read()
-            .map_err(|_| CoreError::InvalidState("authorizer lock poisoned".to_owned()))?;
+            .map_err(|_| BusError::InvalidState("authorizer lock poisoned".to_owned()))?;
         if !guard.has_any_authorizer() {
-            return Err(CoreError::InvalidState(
+            return Err(BusError::InvalidState(
                 "peer authorizer is not configured (fail-closed)".to_owned(),
             ));
         }
@@ -1557,12 +1558,12 @@ impl IrohBusTransport {
         match scope {
             Some(StreamScope::MeshControl) => {
                 if server_join_cert.is_some() {
-                    return Err(CoreError::InvalidState(format!(
+                    return Err(BusError::InvalidState(format!(
                         "peer '{peer}' sent unexpected join_cert during mesh_control mutual handshake"
                     )));
                 }
                 let Some(cert) = server_node_cert else {
-                    return Err(CoreError::InvalidState(format!(
+                    return Err(BusError::InvalidState(format!(
                         "peer '{peer}' omitted node certificate during mesh_control mutual handshake"
                     )));
                 };
@@ -1572,12 +1573,12 @@ impl IrohBusTransport {
             }
             Some(StreamScope::Swarm { swarm_id, project }) => {
                 if server_node_cert.is_some() {
-                    return Err(CoreError::InvalidState(format!(
+                    return Err(BusError::InvalidState(format!(
                         "peer '{peer}' sent unexpected node_cert during swarm mutual handshake"
                     )));
                 }
                 let Some(cert) = server_join_cert else {
-                    return Err(CoreError::InvalidState(format!(
+                    return Err(BusError::InvalidState(format!(
                         "peer '{peer}' omitted join certificate during swarm mutual handshake"
                     )));
                 };
@@ -1592,7 +1593,7 @@ impl IrohBusTransport {
                     )
                     .map(|_| ())
             }
-            None => Err(CoreError::InvalidState(format!(
+            None => Err(BusError::InvalidState(format!(
                 "cannot mutually authenticate peer '{peer}' without an explicit stream scope"
             ))),
         }
@@ -1620,7 +1621,7 @@ impl BusTransport for IrohBusTransport {
         &self.local_peer_id
     }
 
-    async fn send_frame(&self, peer: &PeerId, alpn: &str, payload: Vec<u8>) -> CoreResult<()> {
+    async fn send_frame(&self, peer: &PeerId, alpn: &str, payload: Vec<u8>) -> BusResult<()> {
         let scope = self.infer_default_scope(alpn)?;
         if let Some(ref s) = scope {
             validate_scope_alpn_binding(s, alpn)?;
@@ -1628,26 +1629,26 @@ impl BusTransport for IrohBusTransport {
         self.send_frame_inner(peer, alpn, scope, &payload).await
     }
 
-    async fn recv_frame(&self) -> CoreResult<Option<(PeerId, String, Vec<u8>)>> {
+    async fn recv_frame(&self) -> BusResult<Option<(PeerId, String, Vec<u8>)>> {
         let mut rx = self.inbox_rx.lock().await;
         Ok(rx.recv().await)
     }
 }
 
-fn validate_scope_alpn_binding(scope: &StreamScope, alpn: &str) -> CoreResult<()> {
+fn validate_scope_alpn_binding(scope: &StreamScope, alpn: &str) -> BusResult<()> {
     let is_mesh_alpn = matches!(alpn, ALPN_MESH_CTRL | ALPN_DISPATCH | ALPN_RPC_PROXY);
     let is_swarm_alpn = matches!(alpn, ALPN_SWARM_SYNC | ALPN_FILE_TRANSFER | ALPN_RENDEZVOUS);
     match scope {
         StreamScope::MeshControl => {
             if is_swarm_alpn {
-                return Err(CoreError::InvalidState(format!(
+                return Err(BusError::InvalidState(format!(
                     "ALPN '{alpn}' requires a swarm stream scope, not mesh_control"
                 )));
             }
         }
         StreamScope::Swarm { .. } => {
             if is_mesh_alpn {
-                return Err(CoreError::InvalidState(format!(
+                return Err(BusError::InvalidState(format!(
                     "ALPN '{alpn}' requires mesh_control stream scope, not swarm"
                 )));
             }
@@ -1666,26 +1667,26 @@ fn current_time_ms(clock: Option<&dyn Clock>) -> u64 {
         .unwrap_or(0)
 }
 
-fn validate_app_alpn(alpn: &str) -> CoreResult<()> {
+fn validate_app_alpn(alpn: &str) -> BusResult<()> {
     if alpn.is_empty() || alpn.len() > MAX_ALPN_LEN {
-        return Err(CoreError::InvalidEntry(format!(
+        return Err(BusError::InvalidEntry(format!(
             "invalid bus frame ALPN length {}: must be 1..={MAX_ALPN_LEN} bytes",
             alpn.len()
         )));
     }
     if alpn.chars().any(|c| c == '\0' || c.is_control()) {
-        return Err(CoreError::InvalidEntry(
+        return Err(BusError::InvalidEntry(
             "invalid bus frame ALPN: contains NUL or control characters".to_owned(),
         ));
     }
     Ok(())
 }
 
-async fn write_handshake_msg<T: Serialize>(send: &mut SendStream, msg: &T) -> CoreResult<()> {
+async fn write_handshake_msg<T: Serialize>(send: &mut SendStream, msg: &T) -> BusResult<()> {
     let body = serde_json::to_vec(msg)
-        .map_err(|err| CoreError::InvalidEntry(format!("serialize handshake failed: {err}")))?;
+        .map_err(|err| BusError::InvalidEntry(format!("serialize handshake failed: {err}")))?;
     if body.is_empty() || body.len() > MAX_HANDSHAKE_BYTES {
-        return Err(CoreError::InvalidEntry(format!(
+        return Err(BusError::InvalidEntry(format!(
             "handshake size {} out of bounds (1..={MAX_HANDSHAKE_BYTES})",
             body.len()
         )));
@@ -1695,92 +1696,92 @@ async fn write_handshake_msg<T: Serialize>(send: &mut SendStream, msg: &T) -> Co
     header[1..5].copy_from_slice(&(body.len() as u32).to_be_bytes());
     send.write_all(&header)
         .await
-        .map_err(|err| CoreError::Io(format!("write handshake header failed: {err}")))?;
+        .map_err(|err| BusError::Io(format!("write handshake header failed: {err}")))?;
     send.write_all(&body)
         .await
-        .map_err(|err| CoreError::Io(format!("write handshake body failed: {err}")))?;
+        .map_err(|err| BusError::Io(format!("write handshake body failed: {err}")))?;
     Ok(())
 }
 
-async fn read_handshake_msg<T: DeserializeOwned>(recv: &mut RecvStream) -> CoreResult<T> {
+async fn read_handshake_msg<T: DeserializeOwned>(recv: &mut RecvStream) -> BusResult<T> {
     let mut header = [0u8; 5];
     recv.read_exact(&mut header)
         .await
-        .map_err(|err| CoreError::Io(format!("read handshake header failed: {err}")))?;
+        .map_err(|err| BusError::Io(format!("read handshake header failed: {err}")))?;
     if header[0] != WIRE_VERSION {
-        return Err(CoreError::InvalidEntry(format!(
+        return Err(BusError::InvalidEntry(format!(
             "unsupported handshake wire version {}",
             header[0]
         )));
     }
     let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
     if len == 0 || len > MAX_HANDSHAKE_BYTES {
-        return Err(CoreError::InvalidEntry(format!(
+        return Err(BusError::InvalidEntry(format!(
             "handshake length {len} exceeds allowed bounds (1..={MAX_HANDSHAKE_BYTES})"
         )));
     }
     let body = read_bounded_exact(recv, len).await?;
     serde_json::from_slice(&body)
-        .map_err(|err| CoreError::InvalidEntry(format!("invalid handshake JSON: {err}")))
+        .map_err(|err| BusError::InvalidEntry(format!("invalid handshake JSON: {err}")))
 }
 
 async fn write_application_frame(
     send: &mut SendStream,
     alpn: &str,
     payload: &[u8],
-) -> CoreResult<()> {
+) -> BusResult<()> {
     validate_app_alpn(alpn)?;
     if payload.len() > MAX_FRAME_BYTES {
-        return Err(CoreError::InvalidEntry(format!(
+        return Err(BusError::InvalidEntry(format!(
             "frame payload size {} exceeds MAX_FRAME_BYTES ({MAX_FRAME_BYTES})",
             payload.len()
         )));
     }
     let alpn_len = u16::try_from(alpn.len())
-        .map_err(|_| CoreError::InvalidEntry("ALPN length overflow".to_owned()))?;
+        .map_err(|_| BusError::InvalidEntry("ALPN length overflow".to_owned()))?;
     let payload_len = u32::try_from(payload.len())
-        .map_err(|_| CoreError::InvalidEntry("payload length overflow".to_owned()))?;
+        .map_err(|_| BusError::InvalidEntry("payload length overflow".to_owned()))?;
 
     send.write_all(&alpn_len.to_be_bytes())
         .await
-        .map_err(|err| CoreError::Io(format!("write frame alpn_len failed: {err}")))?;
+        .map_err(|err| BusError::Io(format!("write frame alpn_len failed: {err}")))?;
     send.write_all(alpn.as_bytes())
         .await
-        .map_err(|err| CoreError::Io(format!("write frame alpn failed: {err}")))?;
+        .map_err(|err| BusError::Io(format!("write frame alpn failed: {err}")))?;
     send.write_all(&payload_len.to_be_bytes())
         .await
-        .map_err(|err| CoreError::Io(format!("write frame payload_len failed: {err}")))?;
+        .map_err(|err| BusError::Io(format!("write frame payload_len failed: {err}")))?;
     send.write_all(payload)
         .await
-        .map_err(|err| CoreError::Io(format!("write frame payload failed: {err}")))?;
+        .map_err(|err| BusError::Io(format!("write frame payload failed: {err}")))?;
     send.finish()
-        .map_err(|err| CoreError::Io(format!("finish frame send stream failed: {err}")))?;
+        .map_err(|err| BusError::Io(format!("finish frame send stream failed: {err}")))?;
     Ok(())
 }
 
-async fn read_application_frame(recv: &mut RecvStream) -> CoreResult<(String, Vec<u8>)> {
+async fn read_application_frame(recv: &mut RecvStream) -> BusResult<(String, Vec<u8>)> {
     let mut alpn_len_buf = [0u8; 2];
     recv.read_exact(&mut alpn_len_buf)
         .await
-        .map_err(|err| CoreError::Io(format!("read frame alpn_len failed: {err}")))?;
+        .map_err(|err| BusError::Io(format!("read frame alpn_len failed: {err}")))?;
     let alpn_len = u16::from_be_bytes(alpn_len_buf) as usize;
     if alpn_len == 0 || alpn_len > MAX_ALPN_LEN {
-        return Err(CoreError::InvalidEntry(format!(
+        return Err(BusError::InvalidEntry(format!(
             "frame ALPN length {alpn_len} out of bounds (1..={MAX_ALPN_LEN})"
         )));
     }
     let alpn_bytes = read_bounded_exact(recv, alpn_len).await?;
     let alpn = String::from_utf8(alpn_bytes)
-        .map_err(|_| CoreError::InvalidEntry("frame ALPN is not valid UTF-8".to_owned()))?;
+        .map_err(|_| BusError::InvalidEntry("frame ALPN is not valid UTF-8".to_owned()))?;
     validate_app_alpn(&alpn)?;
 
     let mut payload_len_buf = [0u8; 4];
     recv.read_exact(&mut payload_len_buf)
         .await
-        .map_err(|err| CoreError::Io(format!("read frame payload_len failed: {err}")))?;
+        .map_err(|err| BusError::Io(format!("read frame payload_len failed: {err}")))?;
     let payload_len = u32::from_be_bytes(payload_len_buf) as usize;
     if payload_len > MAX_FRAME_BYTES {
-        return Err(CoreError::InvalidEntry(format!(
+        return Err(BusError::InvalidEntry(format!(
             "frame payload length {payload_len} exceeds MAX_FRAME_BYTES ({MAX_FRAME_BYTES})"
         )));
     }
@@ -1790,17 +1791,17 @@ async fn read_application_frame(recv: &mut RecvStream) -> CoreResult<(String, Ve
     let mut extra = [0u8; 1];
     match recv.read(&mut extra).await {
         Ok(None) | Ok(Some(0)) => Ok((alpn, payload)),
-        Ok(Some(_)) => Err(CoreError::InvalidEntry(
+        Ok(Some(_)) => Err(BusError::InvalidEntry(
             "unexpected trailing bytes after framed payload".to_owned(),
         )),
-        Err(err) => Err(CoreError::Io(format!(
+        Err(err) => Err(BusError::Io(format!(
             "error verifying stream EOF after frame: {err}"
         ))),
     }
 }
 
 /// Read exactly `len` bytes incrementally without allocating `len` bytes upfront (`PR-08` OOM defense).
-async fn read_bounded_exact(recv: &mut RecvStream, len: usize) -> CoreResult<Vec<u8>> {
+async fn read_bounded_exact(recv: &mut RecvStream, len: usize) -> BusResult<Vec<u8>> {
     if len == 0 {
         return Ok(Vec::new());
     }
@@ -1810,14 +1811,14 @@ async fn read_bounded_exact(recv: &mut RecvStream, len: usize) -> CoreResult<Vec
         let want = (len - out.len()).min(chunk.len());
         match recv.read(&mut chunk[..want]).await {
             Ok(Some(0)) | Ok(None) => {
-                return Err(CoreError::Io(format!(
+                return Err(BusError::Io(format!(
                     "unexpected EOF after {}/{len} bytes",
                     out.len()
                 )));
             }
             Ok(Some(n)) => out.extend_from_slice(&chunk[..n]),
             Err(err) => {
-                return Err(CoreError::Io(format!(
+                return Err(BusError::Io(format!(
                     "stream read error after {}/{len} bytes: {err}",
                     out.len()
                 )));

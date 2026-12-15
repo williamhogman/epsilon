@@ -22,11 +22,13 @@ use std::sync::{Arc, RwLock as StdRwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use bytes::Bytes;
-use epsilon_core::{
-    Clock, CoreError, CoreResult, SignatureSigner, SignatureVerifier, constant_time_eq,
-    decode_base64, hash_swarm_id, open_rendezvous_envelope, seal_rendezvous_envelope,
+use crate::error::{BusError, BusResult};
+use crate::primitives::{
+    constant_time_eq, decode_base64, hash_swarm_id, open_rendezvous_envelope,
+    seal_rendezvous_envelope,
 };
+use crate::traits::{BusClock as Clock, SignatureSigner, SignatureVerifier};
+use bytes::Bytes;
 use epsilon_proto::{PeerId, RendezvousEnvelope, SwarmId};
 use http::header::{
     CACHE_CONTROL, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS,
@@ -97,9 +99,9 @@ const SHUTDOWN_CONN_GRACE: Duration = Duration::from_secs(2);
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Validate that `swarm_id_hash` is strictly 64 lowercase hexadecimal characters (SHA-256 hex).
-pub fn validate_swarm_id_hash(swarm_id_hash: &str) -> CoreResult<()> {
+pub fn validate_swarm_id_hash(swarm_id_hash: &str) -> BusResult<()> {
     if !is_strict_64_lower_hex(swarm_id_hash) {
-        return Err(CoreError::InvalidEntry(
+        return Err(BusError::InvalidEntry(
             "invalid swarm_id_hash: must be exactly 64 lowercase hex characters".to_owned(),
         ));
     }
@@ -113,76 +115,76 @@ fn is_strict_64_lower_hex(value: &str) -> bool {
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn validate_swarm_id(swarm_id: &SwarmId) -> CoreResult<()> {
+fn validate_swarm_id(swarm_id: &SwarmId) -> BusResult<()> {
     let raw = swarm_id.as_str();
     if raw.is_empty() || raw.len() > MAX_SWARM_ID_LEN {
-        return Err(CoreError::InvalidEntry(format!(
+        return Err(BusError::InvalidEntry(format!(
             "invalid swarm_id: must be 1..={MAX_SWARM_ID_LEN} bytes"
         )));
     }
     if raw.chars().any(|c| c == '\0' || c.is_control()) {
-        return Err(CoreError::InvalidEntry(
+        return Err(BusError::InvalidEntry(
             "invalid swarm_id: contains NUL or control characters".to_owned(),
         ));
     }
     Ok(())
 }
 
-fn validate_relay_url(raw: &str) -> CoreResult<()> {
+fn validate_relay_url(raw: &str) -> BusResult<()> {
     if raw.is_empty() || raw.len() > MAX_PEER_ADDR_LEN {
-        return Err(CoreError::InvalidEntry(format!(
+        return Err(BusError::InvalidEntry(format!(
             "invalid relay_url: must be 1..={MAX_PEER_ADDR_LEN} bytes"
         )));
     }
     if raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return Err(CoreError::InvalidEntry(
+        return Err(BusError::InvalidEntry(
             "invalid relay_url: contains whitespace or control characters".to_owned(),
         ));
     }
     let parsed = Url::parse(raw)
-        .map_err(|err| CoreError::InvalidEntry(format!("invalid relay_url '{raw}': {err}")))?;
+        .map_err(|err| BusError::InvalidEntry(format!("invalid relay_url '{raw}': {err}")))?;
     if !matches!(parsed.scheme(), "http" | "https") {
-        return Err(CoreError::InvalidEntry(format!(
+        return Err(BusError::InvalidEntry(format!(
             "invalid relay_url scheme '{}': expected http or https",
             parsed.scheme()
         )));
     }
     if parsed.host().is_none() {
-        return Err(CoreError::InvalidEntry(
+        return Err(BusError::InvalidEntry(
             "invalid relay_url: missing host".to_owned(),
         ));
     }
     if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(CoreError::InvalidEntry(
+        return Err(BusError::InvalidEntry(
             "invalid relay_url: embedded credentials are forbidden".to_owned(),
         ));
     }
     if parsed.fragment().is_some() {
-        return Err(CoreError::InvalidEntry(
+        return Err(BusError::InvalidEntry(
             "invalid relay_url: URL fragments are forbidden".to_owned(),
         ));
     }
     Ok(())
 }
 
-fn validate_direct_addr(raw: &str) -> CoreResult<()> {
+fn validate_direct_addr(raw: &str) -> BusResult<()> {
     if raw.is_empty() || raw.len() > MAX_PEER_ADDR_LEN {
-        return Err(CoreError::InvalidEntry(format!(
+        return Err(BusError::InvalidEntry(format!(
             "invalid direct_addr: must be 1..={MAX_PEER_ADDR_LEN} bytes"
         )));
     }
     if raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return Err(CoreError::InvalidEntry(
+        return Err(BusError::InvalidEntry(
             "invalid direct_addr: contains whitespace or control characters".to_owned(),
         ));
     }
     let parsed: SocketAddr = raw.parse().map_err(|err| {
-        CoreError::InvalidEntry(format!(
+        BusError::InvalidEntry(format!(
             "invalid direct_addr '{raw}': expected valid IP:port socket address ({err})"
         ))
     })?;
     if parsed.port() == 0 {
-        return Err(CoreError::InvalidEntry(format!(
+        return Err(BusError::InvalidEntry(format!(
             "invalid direct_addr '{raw}': port must be non-zero"
         )));
     }
@@ -219,7 +221,7 @@ impl PeerAnnouncement {
         direct_addrs: Vec<String>,
         issued_at_ms: u64,
         expires_at_ms: u64,
-    ) -> CoreResult<Self> {
+    ) -> BusResult<Self> {
         let mut announcement = Self {
             swarm_id_hash: swarm_id_hash.into(),
             peer_id: keypair.peer_id(),
@@ -260,11 +262,11 @@ impl PeerAnnouncement {
     }
 
     /// Validate structural invariants fail-closed (without checking clock or signature).
-    pub fn validate_structure(&self) -> CoreResult<()> {
+    pub fn validate_structure(&self) -> BusResult<()> {
         validate_swarm_id_hash(&self.swarm_id_hash)?;
-        PeerId::parse(self.peer_id.as_str()).map_err(CoreError::InvalidEntry)?;
+        PeerId::parse(self.peer_id.as_str()).map_err(BusError::InvalidEntry)?;
         if !is_strict_64_lower_hex(self.peer_id.as_str()) {
-            return Err(CoreError::InvalidEntry(
+            return Err(BusError::InvalidEntry(
                 "invalid peer_id: expected 64-character lowercase hex Ed25519 public key"
                     .to_owned(),
             ));
@@ -273,7 +275,7 @@ impl PeerAnnouncement {
             validate_relay_url(relay_url)?;
         }
         if self.direct_addrs.len() > MAX_PEER_DIRECT_ADDRS {
-            return Err(CoreError::InvalidEntry(format!(
+            return Err(BusError::InvalidEntry(format!(
                 "too many direct_addrs: got {}, maximum allowed is {MAX_PEER_DIRECT_ADDRS}",
                 self.direct_addrs.len()
             )));
@@ -282,14 +284,14 @@ impl PeerAnnouncement {
             validate_direct_addr(addr)?;
         }
         if self.expires_at_ms <= self.issued_at_ms {
-            return Err(CoreError::InvalidEntry(format!(
+            return Err(BusError::InvalidEntry(format!(
                 "invalid peer announcement validity window: expires_at_ms ({}) must be greater than issued_at_ms ({})",
                 self.expires_at_ms, self.issued_at_ms
             )));
         }
         let ttl_ms = self.expires_at_ms - self.issued_at_ms;
         if ttl_ms > MAX_PEER_ANNOUNCEMENT_TTL_MS {
-            return Err(CoreError::InvalidEntry(format!(
+            return Err(BusError::InvalidEntry(format!(
                 "peer announcement TTL {ttl_ms}ms exceeds maximum {MAX_PEER_ANNOUNCEMENT_TTL_MS}ms"
             )));
         }
@@ -298,23 +300,23 @@ impl PeerAnnouncement {
 
     /// Strictly verify structure, validity window (`issued_at_ms <= now_ms < expires_at_ms`),
     /// and Ed25519 signature (`verify_strict`) against `self.peer_id`.
-    pub fn verify(&self, now_ms: u64) -> CoreResult<()> {
+    pub fn verify(&self, now_ms: u64) -> BusResult<()> {
         self.validate_structure()?;
         if now_ms < self.issued_at_ms {
-            return Err(CoreError::InvalidEntry(format!(
+            return Err(BusError::InvalidEntry(format!(
                 "peer announcement for '{}' is not yet valid at {}ms (issued_at_ms={}ms)",
                 self.peer_id, now_ms, self.issued_at_ms
             )));
         }
         if now_ms >= self.expires_at_ms {
-            return Err(CoreError::InvalidEntry(format!(
+            return Err(BusError::InvalidEntry(format!(
                 "peer announcement for '{}' expired at {}ms (now={}ms)",
                 self.peer_id, self.expires_at_ms, now_ms
             )));
         }
         let payload = self.canonical_bytes();
         if !Ed25519Verifier.verify(self.peer_id.as_str(), &payload, &self.signature_hex) {
-            return Err(CoreError::InvalidState(format!(
+            return Err(BusError::InvalidState(format!(
                 "peer announcement for '{}' failed strict Ed25519 signature verification",
                 self.peer_id
             )));
@@ -417,9 +419,9 @@ impl Default for RendezvousServerConfig {
 
 impl RendezvousServerConfig {
     /// Validate server configuration fail-closed before binding.
-    pub fn validate(&self) -> CoreResult<()> {
+    pub fn validate(&self) -> BusResult<()> {
         if self.max_body_bytes == 0 || self.max_body_bytes > MAX_RENDEZVOUS_BODY_BYTES {
-            return Err(CoreError::InvalidEntry(format!(
+            return Err(BusError::InvalidEntry(format!(
                 "invalid max_body_bytes {}: must be 1..={MAX_RENDEZVOUS_BODY_BYTES}",
                 self.max_body_bytes
             )));
@@ -427,38 +429,38 @@ impl RendezvousServerConfig {
         if self.max_envelope_ciphertext_bytes == 0
             || self.max_envelope_ciphertext_bytes > MAX_ENVELOPE_CIPHERTEXT_BYTES
         {
-            return Err(CoreError::InvalidEntry(format!(
+            return Err(BusError::InvalidEntry(format!(
                 "invalid max_envelope_ciphertext_bytes {}: must be 1..={MAX_ENVELOPE_CIPHERTEXT_BYTES}",
                 self.max_envelope_ciphertext_bytes
             )));
         }
         if self.max_poll_response_bytes == 0 {
-            return Err(CoreError::InvalidEntry(
+            return Err(BusError::InvalidEntry(
                 "invalid max_poll_response_bytes: must be at least 1".to_owned(),
             ));
         }
         if self.max_swarms == 0 {
-            return Err(CoreError::InvalidEntry(
+            return Err(BusError::InvalidEntry(
                 "invalid max_swarms: must be at least 1".to_owned(),
             ));
         }
         if self.max_peers_per_swarm == 0 {
-            return Err(CoreError::InvalidEntry(
+            return Err(BusError::InvalidEntry(
                 "invalid max_peers_per_swarm: must be at least 1".to_owned(),
             ));
         }
         if self.max_envelopes_per_swarm == 0 {
-            return Err(CoreError::InvalidEntry(
+            return Err(BusError::InvalidEntry(
                 "invalid max_envelopes_per_swarm: must be at least 1".to_owned(),
             ));
         }
         if self.max_concurrent_connections == 0 {
-            return Err(CoreError::InvalidEntry(
+            return Err(BusError::InvalidEntry(
                 "invalid max_concurrent_connections: must be at least 1".to_owned(),
             ));
         }
         if self.request_timeout.is_zero() {
-            return Err(CoreError::InvalidEntry(
+            return Err(BusError::InvalidEntry(
                 "invalid request_timeout: must be non-zero".to_owned(),
             ));
         }
@@ -534,16 +536,16 @@ impl fmt::Debug for RendezvousServer {
 
 impl RendezvousServer {
     /// Validate `config`, bind the TCP listener, and start serving rendezvous requests.
-    pub async fn bind(config: RendezvousServerConfig) -> CoreResult<Self> {
+    pub async fn bind(config: RendezvousServerConfig) -> BusResult<Self> {
         config.validate()?;
         let listener = TcpListener::bind(config.bind_addr).await.map_err(|err| {
-            CoreError::Io(format!(
+            BusError::Io(format!(
                 "failed to bind rendezvous server on '{}': {err}",
                 config.bind_addr
             ))
         })?;
         let bound_addr = listener.local_addr().map_err(|err| {
-            CoreError::Io(format!(
+            BusError::Io(format!(
                 "failed to read bound rendezvous socket address: {err}"
             ))
         })?;
@@ -650,7 +652,7 @@ impl RendezvousServer {
     }
 
     /// Convenience helper binding a loopback rendezvous server on `127.0.0.1:0` with default limits.
-    pub async fn bind_loopback() -> CoreResult<Self> {
+    pub async fn bind_loopback() -> BusResult<Self> {
         Self::bind(RendezvousServerConfig::default()).await
     }
 
@@ -985,7 +987,7 @@ async fn handle_post_peer_announce(
     let now_ms = shared.now_ms();
     match announcement.verify(now_ms) {
         Ok(()) => {}
-        Err(CoreError::InvalidState(msg)) => return Err(HttpApiError::unauthorized(msg)),
+        Err(BusError::InvalidState(msg)) => return Err(HttpApiError::unauthorized(msg)),
         Err(err) => return Err(HttpApiError::bad_request(err.to_string())),
     }
 
@@ -1299,44 +1301,44 @@ fn is_loopback_url(url: &Url) -> bool {
 fn validate_and_normalize_base_url(
     raw: &str,
     allow_insecure_http: bool,
-) -> CoreResult<(String, bool)> {
+) -> BusResult<(String, bool)> {
     if raw.is_empty() || raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return Err(CoreError::InvalidEntry(
+        return Err(BusError::InvalidEntry(
             "invalid rendezvous base_url: must be non-empty without whitespace or control characters"
                 .to_owned(),
         ));
     }
     let parsed = Url::parse(raw).map_err(|err| {
-        CoreError::InvalidEntry(format!("invalid rendezvous base_url '{raw}': {err}"))
+        BusError::InvalidEntry(format!("invalid rendezvous base_url '{raw}': {err}"))
     })?;
     let is_loopback = is_loopback_url(&parsed);
     match parsed.scheme() {
         "https" => {}
         "http" if is_loopback || allow_insecure_http => {}
         "http" => {
-            return Err(CoreError::InvalidEntry(
+            return Err(BusError::InvalidEntry(
                 "refusing plaintext http:// rendezvous URL for non-loopback host; use https://"
                     .to_owned(),
             ));
         }
         other => {
-            return Err(CoreError::InvalidEntry(format!(
+            return Err(BusError::InvalidEntry(format!(
                 "invalid rendezvous base_url scheme '{other}': expected https (or loopback http)"
             )));
         }
     }
     if parsed.host().is_none() {
-        return Err(CoreError::InvalidEntry(
+        return Err(BusError::InvalidEntry(
             "invalid rendezvous base_url: missing host".to_owned(),
         ));
     }
     if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(CoreError::InvalidEntry(
+        return Err(BusError::InvalidEntry(
             "invalid rendezvous base_url: embedded credentials are forbidden".to_owned(),
         ));
     }
     if parsed.query().is_some() || parsed.fragment().is_some() {
-        return Err(CoreError::InvalidEntry(
+        return Err(BusError::InvalidEntry(
             "invalid rendezvous base_url: query strings and fragments are forbidden".to_owned(),
         ));
     }
@@ -1363,24 +1365,24 @@ pub struct RendezvousClient {
 impl RendezvousClient {
     /// Create a [`RendezvousClient`] for `base_url` with fail-closed default timeouts,
     /// `rustls` TLS, redirects disabled, and bounded response reads.
-    pub fn new(base_url: &str) -> CoreResult<Self> {
+    pub fn new(base_url: &str) -> BusResult<Self> {
         Self::with_config(RendezvousClientConfig::new(base_url))
     }
 
     /// Create a [`RendezvousClient`] from an explicit [`RendezvousClientConfig`].
-    pub fn with_config(config: RendezvousClientConfig) -> CoreResult<Self> {
+    pub fn with_config(config: RendezvousClientConfig) -> BusResult<Self> {
         if config.connect_timeout.is_zero() {
-            return Err(CoreError::InvalidEntry(
+            return Err(BusError::InvalidEntry(
                 "invalid connect_timeout: must be non-zero".to_owned(),
             ));
         }
         if config.request_timeout.is_zero() {
-            return Err(CoreError::InvalidEntry(
+            return Err(BusError::InvalidEntry(
                 "invalid request_timeout: must be non-zero".to_owned(),
             ));
         }
         if config.max_response_bytes == 0 {
-            return Err(CoreError::InvalidEntry(
+            return Err(BusError::InvalidEntry(
                 "invalid max_response_bytes: must be at least 1".to_owned(),
             ));
         }
@@ -1396,7 +1398,7 @@ impl RendezvousClient {
             builder = builder.no_proxy();
         }
         let http = builder.build().map_err(|err| {
-            CoreError::Io(format!("failed to build rendezvous HTTP client: {err}"))
+            BusError::Io(format!("failed to build rendezvous HTTP client: {err}"))
         })?;
 
         Ok(Self {
@@ -1412,31 +1414,31 @@ impl RendezvousClient {
     }
 
     /// Query `GET /v1/health` on the rendezvous server.
-    pub async fn health(&self) -> CoreResult<bool> {
+    pub async fn health(&self) -> BusResult<bool> {
         let url = format!("{}/v1/health", self.base_url);
         let resp = self
             .http
             .get(&url)
             .send()
             .await
-            .map_err(|err| CoreError::Io(format!("rendezvous health request failed: {err}")))?;
+            .map_err(|err| BusError::Io(format!("rendezvous health request failed: {err}")))?;
         let status = resp.status();
         let bytes = read_bounded_response(resp, self.max_response_bytes).await?;
         ensure_success_status(status, &bytes, "health")?;
         let parsed: HealthResponse = serde_json::from_slice(&bytes).map_err(|err| {
-            CoreError::InvalidState(format!("invalid rendezvous health JSON: {err}"))
+            BusError::InvalidState(format!("invalid rendezvous health JSON: {err}"))
         })?;
         Ok(parsed.ok)
     }
 
     /// Publish a signed [`PeerAnnouncement`] to `POST /v1/peers/announce`.
-    pub async fn announce_peer(&self, announcement: &PeerAnnouncement) -> CoreResult<()> {
+    pub async fn announce_peer(&self, announcement: &PeerAnnouncement) -> BusResult<()> {
         announcement.validate_structure()?;
         let body = serde_json::to_vec(announcement).map_err(|err| {
-            CoreError::InvalidEntry(format!("failed to serialize PeerAnnouncement: {err}"))
+            BusError::InvalidEntry(format!("failed to serialize PeerAnnouncement: {err}"))
         })?;
         if body.len() > MAX_RENDEZVOUS_BODY_BYTES {
-            return Err(CoreError::InvalidEntry(format!(
+            return Err(BusError::InvalidEntry(format!(
                 "serialized PeerAnnouncement ({} bytes) exceeds maximum {MAX_RENDEZVOUS_BODY_BYTES} bytes",
                 body.len()
             )));
@@ -1450,16 +1452,16 @@ impl RendezvousClient {
             .send()
             .await
             .map_err(|err| {
-                CoreError::Io(format!("rendezvous announce_peer request failed: {err}"))
+                BusError::Io(format!("rendezvous announce_peer request failed: {err}"))
             })?;
         let status = resp.status();
         let bytes = read_bounded_response(resp, self.max_response_bytes).await?;
         ensure_success_status(status, &bytes, "announce_peer")?;
         let parsed: HealthResponse = serde_json::from_slice(&bytes).map_err(|err| {
-            CoreError::InvalidState(format!("invalid announce_peer response JSON: {err}"))
+            BusError::InvalidState(format!("invalid announce_peer response JSON: {err}"))
         })?;
         if !parsed.ok {
-            return Err(CoreError::InvalidState(
+            return Err(BusError::InvalidState(
                 "rendezvous server returned ok=false for announce_peer".to_owned(),
             ));
         }
@@ -1473,30 +1475,30 @@ impl RendezvousClient {
         &self,
         swarm_id_hash: &str,
         now_ms: u64,
-    ) -> CoreResult<Vec<PeerAnnouncement>> {
+    ) -> BusResult<Vec<PeerAnnouncement>> {
         validate_swarm_id_hash(swarm_id_hash)?;
         let url = format!("{}/v1/peers/{swarm_id_hash}", self.base_url);
         let resp = self.http.get(&url).send().await.map_err(|err| {
-            CoreError::Io(format!("rendezvous discover_peers request failed: {err}"))
+            BusError::Io(format!("rendezvous discover_peers request failed: {err}"))
         })?;
         let status = resp.status();
         let bytes = read_bounded_response(resp, self.max_response_bytes).await?;
         ensure_success_status(status, &bytes, "discover_peers")?;
         let parsed: PeerDirectoryResponse = serde_json::from_slice(&bytes).map_err(|err| {
-            CoreError::InvalidState(format!("invalid discover_peers response JSON: {err}"))
+            BusError::InvalidState(format!("invalid discover_peers response JSON: {err}"))
         })?;
 
         let mut seen_peers = BTreeSet::new();
         for ann in &parsed.peers {
             if !constant_time_eq(ann.swarm_id_hash.as_bytes(), swarm_id_hash.as_bytes()) {
-                return Err(CoreError::InvalidState(
+                return Err(BusError::InvalidState(
                     "rendezvous server returned PeerAnnouncement for mismatched swarm_id_hash"
                         .to_owned(),
                 ));
             }
             ann.verify(now_ms)?;
             if !seen_peers.insert(ann.peer_id.clone()) {
-                return Err(CoreError::InvalidState(format!(
+                return Err(BusError::InvalidState(format!(
                     "rendezvous server returned duplicate peer announcement for '{}'",
                     ann.peer_id
                 )));
@@ -1517,7 +1519,7 @@ impl RendezvousClient {
         nonce: &[u8; CHACHA20_POLY1305_NONCE_LEN],
         plaintext: &[u8],
         now_ms: u64,
-    ) -> CoreResult<u64> {
+    ) -> BusResult<u64> {
         let envelope = seal_rendezvous_envelope(
             swarm_id,
             sender_peer.clone(),
@@ -1528,10 +1530,10 @@ impl RendezvousClient {
             &ChaCha20Poly1305Cipher,
         )?;
         let body = serde_json::to_vec(&envelope).map_err(|err| {
-            CoreError::InvalidEntry(format!("failed to serialize RendezvousEnvelope: {err}"))
+            BusError::InvalidEntry(format!("failed to serialize RendezvousEnvelope: {err}"))
         })?;
         if body.len() > MAX_RENDEZVOUS_BODY_BYTES {
-            return Err(CoreError::InvalidEntry(format!(
+            return Err(BusError::InvalidEntry(format!(
                 "serialized RendezvousEnvelope ({} bytes) exceeds maximum {MAX_RENDEZVOUS_BODY_BYTES} bytes",
                 body.len()
             )));
@@ -1546,16 +1548,16 @@ impl RendezvousClient {
             .send()
             .await
             .map_err(|err| {
-                CoreError::Io(format!("rendezvous post_encrypted request failed: {err}"))
+                BusError::Io(format!("rendezvous post_encrypted request failed: {err}"))
             })?;
         let status = resp.status();
         let bytes = read_bounded_response(resp, self.max_response_bytes).await?;
         ensure_success_status(status, &bytes, "post_encrypted")?;
         let parsed: PostEnvelopeResponse = serde_json::from_slice(&bytes).map_err(|err| {
-            CoreError::InvalidState(format!("invalid post_encrypted response JSON: {err}"))
+            BusError::InvalidState(format!("invalid post_encrypted response JSON: {err}"))
         })?;
         if parsed.seq == 0 {
-            return Err(CoreError::InvalidState(
+            return Err(BusError::InvalidState(
                 "rendezvous server returned invalid sequence number 0".to_owned(),
             ));
         }
@@ -1572,7 +1574,7 @@ impl RendezvousClient {
         &self,
         swarm_id: &SwarmId,
         after_seq: u64,
-    ) -> CoreResult<Vec<SequencedRendezvousEnvelope>> {
+    ) -> BusResult<Vec<SequencedRendezvousEnvelope>> {
         validate_swarm_id(swarm_id)?;
         let swarm_id_hash = hash_swarm_id(swarm_id);
         let url = format!(
@@ -1580,19 +1582,19 @@ impl RendezvousClient {
             self.base_url
         );
         let resp = self.http.get(&url).send().await.map_err(|err| {
-            CoreError::Io(format!("rendezvous poll_envelopes request failed: {err}"))
+            BusError::Io(format!("rendezvous poll_envelopes request failed: {err}"))
         })?;
         let status = resp.status();
         let bytes = read_bounded_response(resp, self.max_response_bytes).await?;
         ensure_success_status(status, &bytes, "poll_envelopes")?;
         let parsed: EnvelopePollResponse = serde_json::from_slice(&bytes).map_err(|err| {
-            CoreError::InvalidState(format!("invalid poll_envelopes response JSON: {err}"))
+            BusError::InvalidState(format!("invalid poll_envelopes response JSON: {err}"))
         })?;
 
         let mut prev_seq = after_seq;
         for item in &parsed.envelopes {
             if item.seq <= prev_seq {
-                return Err(CoreError::InvalidState(format!(
+                return Err(BusError::InvalidState(format!(
                     "rendezvous server returned non-ascending envelope seq {} (previous={prev_seq})",
                     item.seq
                 )));
@@ -1610,7 +1612,7 @@ impl RendezvousClient {
         swarm_id: &SwarmId,
         swarm_key: &SwarmKey,
         after_seq: u64,
-    ) -> CoreResult<Vec<(u64, PeerId, Vec<u8>)>> {
+    ) -> BusResult<Vec<(u64, PeerId, Vec<u8>)>> {
         let envelopes = self.poll_envelopes(swarm_id, after_seq).await?;
         let mut out = Vec::with_capacity(envelopes.len());
         for item in envelopes {
@@ -1629,11 +1631,11 @@ impl RendezvousClient {
 async fn read_bounded_response(
     mut resp: reqwest::Response,
     max_bytes: usize,
-) -> CoreResult<Vec<u8>> {
+) -> BusResult<Vec<u8>> {
     if let Some(len) = resp.content_length()
         && len > max_bytes as u64
     {
-        return Err(CoreError::InvalidState(format!(
+        return Err(BusError::InvalidState(format!(
             "rendezvous response content-length {len} exceeds maximum {max_bytes} bytes"
         )));
     }
@@ -1645,11 +1647,11 @@ async fn read_bounded_response(
     while let Some(chunk) = resp
         .chunk()
         .await
-        .map_err(|err| CoreError::Io(format!("failed to read rendezvous response body: {err}")))?
+        .map_err(|err| BusError::Io(format!("failed to read rendezvous response body: {err}")))?
     {
         let next_len = buf.len().saturating_add(chunk.len());
         if next_len > max_bytes {
-            return Err(CoreError::InvalidState(format!(
+            return Err(BusError::InvalidState(format!(
                 "rendezvous response body exceeded maximum {max_bytes} bytes"
             )));
         }
@@ -1658,14 +1660,14 @@ async fn read_bounded_response(
     Ok(buf)
 }
 
-fn ensure_success_status(status: StatusCode, body: &[u8], op: &str) -> CoreResult<()> {
+fn ensure_success_status(status: StatusCode, body: &[u8], op: &str) -> BusResult<()> {
     if status.is_success() {
         return Ok(());
     }
     let detail = serde_json::from_slice::<ErrorResponse>(body)
         .map(|e| e.error)
         .unwrap_or_else(|_| String::from_utf8_lossy(body).into_owned());
-    Err(CoreError::InvalidState(format!(
+    Err(BusError::InvalidState(format!(
         "rendezvous {op} rejected with HTTP {}: {detail}",
         status.as_u16()
     )))
