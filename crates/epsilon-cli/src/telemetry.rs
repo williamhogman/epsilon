@@ -5,8 +5,10 @@ use std::str::FromStr;
 
 use clap::{Args, Subcommand};
 use epsilon_daemon::RpcClient;
+use epsilon_proto::reflection::{FlywheelHealthStatus, OutcomeVerificationReport};
 use epsilon_proto::{
-    ReflectionFinding, ReflectionRecord, ReflectionStatus, SessionMetrics, SynthesisDigest,
+    ReflectionFinding, ReflectionRecord, ReflectionStatus, ScheduleInfo, SessionMetrics,
+    SynthesisDigest,
 };
 use serde_json::{Value, json};
 
@@ -87,6 +89,54 @@ pub enum TelemetryCommands {
         /// Maximum number of recent sessions and reflections analyzed (1..=1000; default 100).
         #[arg(long, value_name = "N")]
         limit: Option<usize>,
+    },
+    /// Show `[D82]` self-reflection improvement flywheel health summary.
+    Status {
+        /// Filter metrics and policies by registered project slug.
+        #[arg(long, value_name = "SLUG")]
+        project: Option<String>,
+    },
+    /// Mark matching reflection finding(s) resolved by a fix commit for post-fix verification (`[D82]`).
+    MarkResolved {
+        /// Match findings belonging to this reflection ID.
+        #[arg(long, value_name = "ID")]
+        reflection_id: Option<String>,
+        /// Match findings with this normalized defect key.
+        #[arg(long, value_name = "KEY")]
+        defect_key: Option<String>,
+        /// Commit SHA or reference that resolved the defect.
+        #[arg(long, value_name = "REF")]
+        commit: String,
+        /// Optional resolution timestamp in epoch milliseconds (defaults to daemon clock).
+        #[arg(long, value_name = "MS")]
+        resolved_at_ms: Option<u64>,
+    },
+    /// Verify post-fix non-recurrence or recurrence outcomes across resolved reflection defects (`[D82]`).
+    VerifyOutcomes {
+        /// Filter by registered project slug.
+        #[arg(long, value_name = "SLUG")]
+        project: Option<String>,
+        /// Compute report without persisting updated `recurrence_count` values to `reflections.jsonl`.
+        #[arg(long)]
+        no_persist: bool,
+    },
+    /// Configure or disable recurring zero-token-gated scheduled cross-session synthesis (`[D82]`).
+    ScheduleSynthesis {
+        /// 5-field UTC cron expression (default `0 */6 * * *`, TBD, measure first).
+        #[arg(long, value_name = "CRON")]
+        expression: Option<String>,
+        /// Scope scheduled synthesis to one registered project slug.
+        #[arg(long, value_name = "SLUG")]
+        project: Option<String>,
+        /// Optional target swarm ID for batched synthesis Cards.
+        #[arg(long, value_name = "ID")]
+        swarm: Option<String>,
+        /// Optional maximum run cap (`>= 1`).
+        #[arg(long, value_name = "N")]
+        max_runs: Option<u32>,
+        /// Disable and cancel any active scheduled synthesis cron job.
+        #[arg(long)]
+        disable: bool,
     },
 }
 
@@ -302,6 +352,190 @@ pub(crate) async fn run_telemetry_command(
                         println!("  - {item}");
                     }
                 }
+            } else {
+                print_json(&val)?;
+            }
+        }
+        TelemetryCommands::Status { project } => {
+            let mut params = json!({});
+            if let Some(obj) = params.as_object_mut()
+                && let Some(p) = project
+            {
+                obj.insert("project".to_owned(), Value::String(p));
+            }
+            let val = client.call("telemetry.status", params).await?;
+            if json_out {
+                print_json(&val)?;
+            } else if let Some(st) = val
+                .get("status")
+                .cloned()
+                .and_then(|v| serde_json::from_value::<FlywheelHealthStatus>(v).ok())
+            {
+                println!(
+                    "sessions={} anomalous={} reflections={} nothing_notable={} ({:.1}%) defects_found={}",
+                    st.total_unique_sessions_audited,
+                    st.anomalous_sessions,
+                    st.total_reflections,
+                    st.nothing_notable_count,
+                    st.nothing_notable_rate * 100.0,
+                    st.defects_found_count,
+                );
+                println!(
+                    "cards_emitted={} dedup_suppressed={} resolved={} verified_non_recurring={} recurred={} awaiting_verification={}",
+                    st.defects_emitted,
+                    st.defects_suppressed_dedup,
+                    st.defects_resolved,
+                    st.defects_verified_non_recurring,
+                    st.defects_recurred,
+                    st.defects_awaiting_verification,
+                );
+                println!(
+                    "auto_reflection={} in_flight_reflectors={} synthesis_cron={} next_synthesis_at_ms={} last_synthesis_watermark_ms={} last_synthesis_outcome={}",
+                    st.auto_reflection_enabled,
+                    st.in_flight_reflectors,
+                    st.synthesis_cron_expression.as_deref().unwrap_or("-"),
+                    st.next_synthesis_at_ms
+                        .map(|ms| ms.to_string())
+                        .unwrap_or_else(|| "-".to_owned()),
+                    st.last_synthesis_watermark_ms,
+                    st.last_synthesis_outcome
+                        .map(|o| o.to_string())
+                        .unwrap_or_else(|| "-".to_owned()),
+                );
+                if !st.project_policies.is_empty() {
+                    println!("project_policies:");
+                    for (slug, policy) in &st.project_policies {
+                        println!("  {slug}: {policy}");
+                    }
+                }
+            } else {
+                print_json(&val)?;
+            }
+        }
+        TelemetryCommands::MarkResolved {
+            reflection_id,
+            defect_key,
+            commit,
+            resolved_at_ms,
+        } => {
+            if reflection_id.is_none() && defect_key.is_none() {
+                return Err(CliError::Usage(
+                    "mark-resolved requires --reflection-id and/or --defect-key".to_owned(),
+                ));
+            }
+            let mut params = json!({
+                "resolved_by_commit": commit,
+            });
+            if let Some(obj) = params.as_object_mut() {
+                if let Some(rid) = reflection_id {
+                    obj.insert("reflection_id".to_owned(), Value::String(rid));
+                }
+                if let Some(dk) = defect_key {
+                    obj.insert("defect_key".to_owned(), Value::String(dk));
+                }
+                if let Some(ts) = resolved_at_ms {
+                    obj.insert("resolved_at_ms".to_owned(), json!(ts));
+                }
+            }
+            let val = client.call("telemetry.mark_resolved", params).await?;
+            if json_out {
+                print_json(&val)?;
+            } else {
+                println!(
+                    "marked resolved: records={} findings={} resolved_at_ms={}",
+                    val.get("updated_records")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                    val.get("updated_findings")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                    val.get("resolved_at_ms")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                );
+            }
+        }
+        TelemetryCommands::VerifyOutcomes {
+            project,
+            no_persist,
+        } => {
+            let mut params = json!({ "persist": !no_persist });
+            if let Some(obj) = params.as_object_mut()
+                && let Some(p) = project
+            {
+                obj.insert("project".to_owned(), Value::String(p));
+            }
+            let val = client.call("telemetry.verify_outcomes", params).await?;
+            if json_out {
+                print_json(&val)?;
+            } else if let Some(report) = val
+                .get("report")
+                .cloned()
+                .and_then(|v| serde_json::from_value::<OutcomeVerificationReport>(v).ok())
+            {
+                println!(
+                    "total_defects={} unresolved={} resolved={} verified_non_recurring={} recurred={} awaiting={}",
+                    report.total_defects,
+                    report.unresolved_defects,
+                    report.resolved_defects,
+                    report.verified_non_recurring,
+                    report.recurred_defects,
+                    report.awaiting_verification,
+                );
+                for o in &report.outcomes {
+                    println!(
+                        "  {}	status={}	commit={}	post_fix_sessions={}	recurrences={}",
+                        o.defect_key,
+                        o.status,
+                        o.resolved_by_commit.as_deref().unwrap_or("-"),
+                        o.post_fix_sessions,
+                        o.recurrence_count,
+                    );
+                }
+            } else {
+                print_json(&val)?;
+            }
+        }
+        TelemetryCommands::ScheduleSynthesis {
+            expression,
+            project,
+            swarm,
+            max_runs,
+            disable,
+        } => {
+            let mut params = json!({ "enabled": !disable });
+            if let Some(obj) = params.as_object_mut() {
+                if let Some(expr) = expression {
+                    obj.insert("expression".to_owned(), Value::String(expr));
+                }
+                if let Some(p) = project {
+                    obj.insert("project".to_owned(), Value::String(p));
+                }
+                if let Some(sw) = swarm {
+                    obj.insert("swarm_id".to_owned(), Value::String(sw));
+                }
+                if let Some(n) = max_runs {
+                    obj.insert("max_runs".to_owned(), json!(n));
+                }
+            }
+            let val = client.call("telemetry.schedule_synthesis", params).await?;
+            if json_out {
+                print_json(&val)?;
+            } else if disable {
+                println!("scheduled synthesis disabled");
+            } else if let Some(sched) = val
+                .get("schedule")
+                .cloned()
+                .and_then(|v| serde_json::from_value::<ScheduleInfo>(v).ok())
+            {
+                println!(
+                    "scheduled synthesis id={} next_fire_at_ms={}",
+                    sched.id,
+                    sched
+                        .next_fire_at_ms
+                        .map(|ms| ms.to_string())
+                        .unwrap_or_else(|| "-".to_owned()),
+                );
             } else {
                 print_json(&val)?;
             }

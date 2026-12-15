@@ -269,6 +269,7 @@ pub struct DaemonState {
     dispatch_lock: AsyncMutex<()>,
     telemetry_lock: AsyncMutex<()>,
     reflection_tracker: StdMutex<crate::reflection::ReflectionSessionTracker>,
+    synthesis_in_flight: AtomicBool,
     reflector_done_notify: Arc<Notify>,
     iroh_transport: AsyncMutex<Option<Arc<IrohBusTransport>>>,
     iroh_inbound_supervisor: StdMutex<Option<JoinHandle<()>>>,
@@ -424,6 +425,7 @@ impl DaemonState {
             reflection_tracker: StdMutex::new(
                 crate::reflection::ReflectionSessionTracker::default(),
             ),
+            synthesis_in_flight: AtomicBool::new(false),
             reflector_done_notify: Arc::new(Notify::new()),
             iroh_transport: AsyncMutex::new(None),
             iroh_inbound_supervisor: StdMutex::new(None),
@@ -594,6 +596,10 @@ impl DaemonState {
         &self.telemetry_lock
     }
 
+    pub(crate) fn scheduler_lock(&self) -> &AsyncMutex<Scheduler> {
+        &self.scheduler
+    }
+
     pub(crate) fn hydrate_reflection_tracker_entries(
         &self,
         reflections: &[epsilon_proto::ReflectionRecord],
@@ -625,16 +631,34 @@ impl DaemonState {
         self.reflector_done_notify.notify_waiters();
     }
 
+    pub(crate) fn try_begin_synthesis_reflection(&self) -> bool {
+        self.synthesis_in_flight
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+
+    pub(crate) fn finish_synthesis_reflection(&self) {
+        self.synthesis_in_flight.store(false, Ordering::SeqCst);
+        self.reflector_done_notify.notify_waiters();
+    }
+
+    pub(crate) fn in_flight_reflectors_count(&self) -> usize {
+        let session_active = self
+            .reflection_tracker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .in_flight_count();
+        session_active + usize::from(self.synthesis_in_flight.load(Ordering::SeqCst))
+    }
+
     /// Deterministically await completion of all currently in-flight background reflector tasks
     /// (zero polling / zero sleeps).
     pub async fn wait_for_idle_reflectors(&self) {
         loop {
             let notified = self.reflector_done_notify.notified();
-            let active = self
-                .reflection_tracker
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .in_flight_count();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let active = self.in_flight_reflectors_count();
             if active == 0 {
                 return;
             }
@@ -952,6 +976,13 @@ impl DaemonState {
                             prompt: prompt.clone(),
                         },
                     );
+                    if session_id.as_str()
+                        == epsilon_core::reflection::SYNTHESIS_SCHEDULE_SESSION_ID
+                    {
+                        self.handle_scheduled_synthesis_trigger(schedule_id, prompt, *fired_at_ms)
+                            .await;
+                        continue;
+                    }
                     if self.is_session_killed(session_id) {
                         continue;
                     }
@@ -1408,6 +1439,10 @@ impl DaemonState {
                 Box::pin(self.rpc_telemetry_record_reflection(params)).await
             }
             "telemetry.synthesize" => self.rpc_telemetry_synthesize(params).await,
+            "telemetry.mark_resolved" => self.rpc_telemetry_mark_resolved(params).await,
+            "telemetry.verify_outcomes" => self.rpc_telemetry_verify_outcomes(params).await,
+            "telemetry.schedule_synthesis" => self.rpc_telemetry_schedule_synthesis(params).await,
+            "telemetry.status" => self.rpc_telemetry_status(params).await,
             other => Err(RpcError::new(
                 RpcError::METHOD_NOT_FOUND,
                 format!("unknown RPC method '{other}'"),

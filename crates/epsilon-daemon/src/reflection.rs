@@ -5,23 +5,31 @@
 //! - `sessions.jsonl`: append-only zero-token `SessionMetrics` records
 //! - `reflections.jsonl`: append-only `ReflectionRecord` outcomes (`nothing_notable` or `defects_found`)
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
+use epsilon_core::reflection::{
+    DEFAULT_DEFECT_COOLDOWN_MS, DEFAULT_SYNTHESIS_CRON_EXPR, DefectSuppressionReason,
+    SYNTHESIS_SCHEDULE_SESSION_ID, SynthesisGateDecision, check_defect_suppression,
+    deduplicate_sessions_latest, evaluate_synthesis_gate, normalize_defect_key,
+    verify_reflection_outcomes,
+};
 use epsilon_core::{
     AgentLoop, AgentLoopConfig, CoreError, CoreResult, DEFAULT_ANOMALY_LOW_CACHE_HIT_RATIO,
     DEFAULT_ANOMALY_MIN_PROMPT_TOKENS_FOR_CACHE, DEFAULT_ANOMALY_MIN_TURNS_FOR_CACHE,
     build_synthesis_digest, extract_session_metrics_with_context, normalize_posix_path,
     should_reflect, validate_project_slug,
 };
+use epsilon_proto::reflection::{FlywheelHealthStatus, is_valid_commit_ref, is_valid_defect_key};
 use epsilon_proto::{
-    AlertSeverity, CardChoice, CardKind, DEFAULT_TELEMETRY_QUERY_LIMIT, MAX_TELEMETRY_QUERY_LIMIT,
-    ProjectSlug, ReflectionFinding, ReflectionPolicy, ReflectionRecord, ReflectionStatus,
-    ReflectionTarget, RpcError, SessionEntry, SessionId, SessionMeta, SessionMetrics,
-    SessionOutcome, SwarmId,
+    AlertSeverity, CardChoice, CardKind, CardLifecycleState, DEFAULT_TELEMETRY_QUERY_LIMIT,
+    MAX_TELEMETRY_QUERY_LIMIT, ProjectSlug, ReflectionFinding, ReflectionPolicy, ReflectionRecord,
+    ReflectionStatus, ReflectionTarget, RpcError, ScheduleId, ScheduleKind, SessionEntry,
+    SessionId, SessionMeta, SessionMetrics, SessionOutcome, SwarmId,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -36,6 +44,11 @@ use crate::state::{
 
 /// Maximum file size read from `sessions.jsonl` or `reflections.jsonl` (`PR-08`, 16 MiB).
 pub const MAX_TELEMETRY_FILE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum file size read from `synthesis_state.json` (`PR-08`, 64 KiB).
+const MAX_SYNTHESIS_STATE_BYTES: usize = 64 * 1024;
+
+static TELEMETRY_ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Maximum bytes read from `skills/self-reflect/SKILL.md` when briefing a reflector (`PR-08`).
 const MAX_REFLECT_SKILL_BYTES: usize = 32 * 1024;
@@ -315,6 +328,8 @@ struct TelemetryRecordReflectionParams {
     summary: String,
     #[serde(default)]
     findings: Vec<ReflectionFinding>,
+    #[serde(default)]
+    cooldown_ms: Option<u64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -326,6 +341,75 @@ struct TelemetrySynthesizeParams {
     since_ms: Option<u64>,
     #[serde(default)]
     limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TelemetryMarkResolvedParams {
+    #[serde(default)]
+    reflection_id: Option<String>,
+    #[serde(default)]
+    defect_key: Option<String>,
+    resolved_by_commit: String,
+    #[serde(default)]
+    resolved_at_ms: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TelemetryVerifyOutcomesParams {
+    #[serde(default)]
+    project: Option<ProjectSlug>,
+    #[serde(default)]
+    persist: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TelemetryScheduleSynthesisParams {
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    expression: Option<String>,
+    #[serde(default)]
+    project: Option<ProjectSlug>,
+    #[serde(default)]
+    swarm_id: Option<SwarmId>,
+    #[serde(default)]
+    max_runs: Option<u32>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TelemetryStatusParams {
+    #[serde(default)]
+    project: Option<ProjectSlug>,
+}
+
+/// Durable watermark state for recurring zero-token-gated scheduled cross-session synthesis
+/// persisted in `<home>/telemetry/synthesis_state.json` (`[D82]`, `PR-08`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SynthesisWatermarkState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_synthesis_at_ms: Option<u64>,
+    #[serde(default)]
+    pub last_watermark_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_outcome: Option<ReflectionStatus>,
+    #[serde(default)]
+    pub total_runs: u64,
+    #[serde(default)]
+    pub nothing_notable_runs: u64,
+    #[serde(default)]
+    pub triggered_reflector_runs: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct ScheduledSynthesisPayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    project: Option<ProjectSlug>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    swarm_id: Option<SwarmId>,
 }
 
 struct ActiveReflectorGuard {
@@ -340,6 +424,16 @@ impl Drop for ActiveReflectorGuard {
     }
 }
 
+struct ActiveSynthesisReflectorGuard {
+    state: Arc<DaemonState>,
+}
+
+impl Drop for ActiveSynthesisReflectorGuard {
+    fn drop(&mut self) {
+        self.state.finish_synthesis_reflection();
+    }
+}
+
 impl DaemonState {
     pub(crate) fn telemetry_dir(&self) -> PathBuf {
         self.config().home_dir.join("telemetry")
@@ -351,6 +445,10 @@ impl DaemonState {
 
     pub(crate) fn telemetry_reflections_path(&self) -> PathBuf {
         self.telemetry_dir().join("reflections.jsonl")
+    }
+
+    pub(crate) fn telemetry_synthesis_state_path(&self) -> PathBuf {
+        self.telemetry_dir().join("synthesis_state.json")
     }
 
     /// Hydrate the in-memory `ReflectionSessionTracker` from persisted `<home>/telemetry/*.jsonl`
@@ -532,6 +630,41 @@ impl DaemonState {
         }
     }
 
+    /// Resolve a durable workspace directory for a read-only reflector (`op-ea8b47855239569e`, `#176`).
+    ///
+    /// Guarantees read-only reflectors never inherit ephemeral worker worktree paths that may be
+    /// removed by `swarm kill`:
+    /// 1. If `is_swarm_worker` OR `source_workspace` is absent/non-directory, prefer registered
+    ///    `project.repo_path` when it exists as a directory.
+    /// 2. Otherwise if `source_workspace` exists as a directory, use it.
+    /// 3. Final fallback: `self.config().home_dir` (guaranteed existing durable directory).
+    pub(crate) async fn resolve_reflector_workspace_path(
+        &self,
+        source_workspace: Option<&str>,
+        project: Option<&ProjectSlug>,
+        is_swarm_worker: bool,
+    ) -> String {
+        let source_dir_valid = source_workspace
+            .map(normalize_posix_path)
+            .filter(|ws| !ws.is_empty() && Path::new(ws).is_dir());
+
+        if (is_swarm_worker || source_dir_valid.is_none())
+            && let Some(slug) = project
+            && let Ok(proj) = self.project_store().lock().await.get(slug.as_str()).await
+        {
+            let repo = normalize_posix_path(&proj.repo_path);
+            if !repo.is_empty() && Path::new(&repo).is_dir() {
+                return repo;
+            }
+        }
+
+        if let Some(ws) = source_dir_valid {
+            return ws;
+        }
+
+        normalize_posix_path(self.config().home_dir.to_string_lossy().as_ref())
+    }
+
     async fn spawn_post_session_reflector(
         self: &Arc<Self>,
         source_meta: &SessionMeta,
@@ -544,7 +677,13 @@ impl DaemonState {
             return Ok(());
         }
 
-        let norm_ws = normalize_posix_path(&source_meta.workspace_path);
+        let norm_ws = self
+            .resolve_reflector_workspace_path(
+                Some(&source_meta.workspace_path),
+                metrics.project.as_ref(),
+                source_meta.swarm_id.is_some(),
+            )
+            .await;
         let project_key = project_key_for_workspace(&norm_ws);
         let reflector_session_id = SessionId::from(self.rng().next_id("refl_sess"));
         let session_path = self.session_path_for_pub(&project_key, &reflector_session_id);
@@ -649,6 +788,283 @@ impl DaemonState {
 
         let _ = done_rx.await;
         Ok(())
+    }
+
+    /// Zero-token-gated handler invoked by `DaemonState::tick_scheduler` when the recurring
+    /// cross-session synthesis schedule fires (`[D82]`, `PR-01`, `PR-08`).
+    pub(crate) async fn handle_scheduled_synthesis_trigger(
+        self: &Arc<Self>,
+        schedule_id: &ScheduleId,
+        prompt: &str,
+        fired_at_ms: u64,
+    ) {
+        let payload: ScheduledSynthesisPayload = if prompt.trim().is_empty() {
+            ScheduledSynthesisPayload::default()
+        } else {
+            match serde_json::from_str(prompt) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    warn!(
+                        "scheduled synthesis '{schedule_id}' had malformed payload JSON (falling back to global scope): {err}"
+                    );
+                    ScheduledSynthesisPayload::default()
+                }
+            }
+        };
+
+        let (sessions, reflections, mut wm_state) = {
+            let _guard = self.telemetry_lock().lock().await;
+            let dir = self.telemetry_dir();
+            let sessions_path = self.telemetry_sessions_path();
+            let reflections_path = self.telemetry_reflections_path();
+            let state_path = self.telemetry_synthesis_state_path();
+            let read_res = tokio::task::spawn_blocking(move || {
+                let sessions = read_private_jsonl_lines::<SessionMetrics>(&dir, &sessions_path)?;
+                let reflections =
+                    read_private_jsonl_lines::<ReflectionRecord>(&dir, &reflections_path)?;
+                let state = read_private_json_or_default::<SynthesisWatermarkState>(
+                    &dir,
+                    &state_path,
+                    MAX_SYNTHESIS_STATE_BYTES,
+                )?;
+                Ok::<_, CoreError>((sessions, reflections, state))
+            })
+            .await;
+            match read_res {
+                Ok(Ok(data)) => data,
+                Ok(Err(err)) => {
+                    warn!("scheduled synthesis '{schedule_id}' failed to read telemetry: {err}");
+                    return;
+                }
+                Err(err) => {
+                    warn!("scheduled synthesis '{schedule_id}' read task failed: {err}");
+                    return;
+                }
+            }
+        };
+
+        let filtered_sessions: Vec<SessionMetrics> = sessions
+            .into_iter()
+            .filter(|s| {
+                payload
+                    .project
+                    .as_ref()
+                    .is_none_or(|p| s.project.as_ref() == Some(p))
+            })
+            .collect();
+        let filtered_reflections: Vec<ReflectionRecord> = reflections
+            .into_iter()
+            .filter(|r| {
+                payload
+                    .project
+                    .as_ref()
+                    .is_none_or(|p| r.project.as_ref() == Some(p))
+            })
+            .collect();
+
+        let decision = evaluate_synthesis_gate(
+            &filtered_sessions,
+            &filtered_reflections,
+            wm_state.last_watermark_ms,
+        );
+
+        // Exclude synthesis-authored reflections (`SYNTHESIS_SCHEDULE_SESSION_ID`) from
+        // watermark advancement so scheduled synthesis never self-triggers across ticks (`PR-08`).
+        let max_record_ts = filtered_sessions
+            .iter()
+            .map(|s| s.recorded_at_ms)
+            .chain(
+                filtered_reflections
+                    .iter()
+                    .filter(|r| r.source_session_id.as_str() != SYNTHESIS_SCHEDULE_SESSION_ID)
+                    .map(|r| r.recorded_at_ms),
+            )
+            .max()
+            .unwrap_or(0);
+        let next_watermark_ms = wm_state.last_watermark_ms.max(max_record_ts);
+
+        if !decision.should_synthesize {
+            // Strictly ZERO LLM tokens, ZERO reflector sessions, ZERO Cards (`[D82]`).
+            wm_state.last_synthesis_at_ms = Some(fired_at_ms);
+            wm_state.last_watermark_ms = next_watermark_ms;
+            wm_state.last_outcome = Some(ReflectionStatus::NothingNotable);
+            wm_state.total_runs = wm_state.total_runs.saturating_add(1);
+            wm_state.nothing_notable_runs = wm_state.nothing_notable_runs.saturating_add(1);
+            if let Err(err) = self.write_synthesis_watermark_state(&wm_state).await {
+                warn!("failed to persist synthesis_state.json after NothingNotable gate: {err}");
+            }
+            return;
+        }
+
+        // Offline / auth / drain / single-flight safety gates (`[D8]`, `PR-08`).
+        if !self.config().enable_auto_reflection
+            || self.model_auth_error().is_some()
+            || self.is_draining()
+        {
+            return;
+        }
+        if !self.try_begin_synthesis_reflection() {
+            return;
+        }
+        // Arm RAII guard immediately before any `.await` so async cancellation can never leak
+        // `synthesis_in_flight = true` (`PR-08`).
+        let guard = ActiveSynthesisReflectorGuard {
+            state: Arc::clone(self),
+        };
+
+        wm_state.last_synthesis_at_ms = Some(fired_at_ms);
+        wm_state.last_watermark_ms = next_watermark_ms;
+        wm_state.last_outcome = Some(ReflectionStatus::DefectsFound);
+        wm_state.total_runs = wm_state.total_runs.saturating_add(1);
+        wm_state.triggered_reflector_runs = wm_state.triggered_reflector_runs.saturating_add(1);
+        if let Err(err) = self.write_synthesis_watermark_state(&wm_state).await {
+            warn!("failed to persist synthesis_state.json before synthesis spawn: {err}");
+        }
+
+        let state = Arc::clone(self);
+        let sched_id = schedule_id.clone();
+        tokio::spawn(async move {
+            let _guard = guard;
+            if let Err(err) = state
+                .spawn_scheduled_synthesis_reflector(&sched_id, &payload, &decision, fired_at_ms)
+                .await
+            {
+                warn!("scheduled synthesis reflector '{sched_id}' failed: {err}");
+            }
+        });
+    }
+
+    async fn spawn_scheduled_synthesis_reflector(
+        self: &Arc<Self>,
+        schedule_id: &ScheduleId,
+        payload: &ScheduledSynthesisPayload,
+        decision: &SynthesisGateDecision,
+        fired_at_ms: u64,
+    ) -> CoreResult<()> {
+        let norm_ws = self
+            .resolve_reflector_workspace_path(None, payload.project.as_ref(), false)
+            .await;
+        let project_key = project_key_for_workspace(&norm_ws);
+        let reflector_session_id = SessionId::from(self.rng().next_id("refl_sess"));
+        let session_path = self.session_path_for_pub(&project_key, &reflector_session_id);
+
+        let skill_instructions = self.load_self_reflect_skill_text(&norm_ws).await;
+        let extra = match skill_instructions {
+            Some(skill) => format!(
+                "You are a strictly read-only scheduled cross-session synthesis reflector                  (is_reflector=true, PR-08). Never modify files, commit, or trigger another reflector.
+
+{skill}"
+            ),
+            None => "You are a strictly read-only scheduled cross-session synthesis reflector                  (is_reflector=true, PR-08). Never modify files, commit, or trigger another reflector.                  Prefer `nothing_notable` whenever no systemic defect warrants action."
+                .to_owned(),
+        };
+
+        let system_instruction = self
+            .build_session_system_prompt_pub(&norm_ws, None, "self-reflect", Some(&extra))
+            .await;
+
+        let mut loop_cfg = AgentLoopConfig::new(
+            &session_path,
+            &norm_ws,
+            self.config().logs_dir.to_string_lossy().as_ref(),
+            self.config().socket_path.to_string_lossy().as_ref(),
+        );
+        loop_cfg.agent_name = "self-reflect".to_owned();
+        loop_cfg.swarm_id = None;
+        loop_cfg.system_instruction = Some(system_instruction);
+        loop_cfg.max_turn_iterations = DEFAULT_REFLECTOR_MAX_TURN_ITERATIONS;
+        // CRITICAL PR-08 INVARIANT: persisted on disk inside root SessionMeta BEFORE any turn runs!
+        loop_cfg.is_reflector = true;
+
+        let title = Some(format!("self-reflect-synthesis: {schedule_id}"));
+        let agent = AgentLoop::create(
+            self.agent_deps_pub(),
+            loop_cfg,
+            Some(reflector_session_id.clone()),
+            project_key,
+            self.config().default_model.clone(),
+            title,
+        )
+        .await?;
+
+        let record = self.register_agent_loop_pub(agent).await;
+        let digest_json =
+            serde_json::to_string_pretty(&decision.digest).unwrap_or_else(|_| "{}".to_owned());
+        let project_flag = payload
+            .project
+            .as_ref()
+            .map(|p| format!(" --project {}", p.as_str()))
+            .unwrap_or_default();
+        let swarm_flag = payload
+            .swarm_id
+            .as_ref()
+            .map(|s| format!(" --swarm {}", s.as_str()))
+            .unwrap_or_default();
+
+        let prompt = format!(
+            "Scheduled cross-session synthesis triggered by schedule `{schedule_id}` at {fired_at_ms}ms              (strictly read-only; do NOT edit files or spawn another reflector).
+             Trigger reasons: {}
+             Deterministic SynthesisDigest:
+```json
+{digest_json}
+```
+
+             1. Review `epsilon telemetry status{project_flag} --json` and `epsilon telemetry reflections{project_flag} --json`.
+             2. Check for systemic cross-session patterns and avoid duplicating open Cards (`defect_key` deduplication is active).
+             3. If no systemic defect warrants action, finish cleanly without emitting Cards.
+             4. If a genuine recurring cross-session defect warrants action, record a single batched reflection via              `epsilon telemetry record --session {SYNTHESIS_SCHEDULE_SESSION_ID}{project_flag}{swarm_flag} --status defects_found ...`.",
+            decision.reasons.join(", "),
+        );
+
+        let (done_tx, done_rx) = oneshot::channel();
+        self.enqueue_session_work_pub(
+            record,
+            PendingSessionWork::Prompt {
+                text: prompt,
+                mode: epsilon_proto::PromptMode::Normal,
+                expected_epoch: None,
+                done_tx: Some(done_tx),
+            },
+            false,
+        );
+
+        info!(
+            "spawned read-only scheduled synthesis reflector '{}' for schedule '{}' (reasons: {})",
+            reflector_session_id,
+            schedule_id,
+            decision.reasons.join(", ")
+        );
+
+        let _ = done_rx.await;
+        Ok(())
+    }
+
+    async fn read_synthesis_watermark_state(&self) -> CoreResult<SynthesisWatermarkState> {
+        let _guard = self.telemetry_lock().lock().await;
+        let dir = self.telemetry_dir();
+        let path = self.telemetry_synthesis_state_path();
+        tokio::task::spawn_blocking(move || {
+            read_private_json_or_default::<SynthesisWatermarkState>(
+                &dir,
+                &path,
+                MAX_SYNTHESIS_STATE_BYTES,
+            )
+        })
+        .await
+        .map_err(|err| CoreError::Io(format!("synthesis_state read task failed: {err}")))?
+    }
+
+    async fn write_synthesis_watermark_state(
+        &self,
+        state: &SynthesisWatermarkState,
+    ) -> CoreResult<()> {
+        let _guard = self.telemetry_lock().lock().await;
+        let dir = self.telemetry_dir();
+        let path = self.telemetry_synthesis_state_path();
+        let cloned = state.clone();
+        tokio::task::spawn_blocking(move || write_private_json_atomic(&dir, &path, &cloned))
+            .await
+            .map_err(|err| CoreError::Io(format!("synthesis_state write task failed: {err}")))?
     }
 
     async fn load_self_reflect_skill_text(&self, workspace_path: &str) -> Option<String> {
@@ -830,9 +1246,13 @@ impl DaemonState {
             summary: params.summary,
             findings: params.findings,
             emitted_card_ids: Vec::new(),
+            suppressed_defect_keys: Vec::new(),
+            resolved_by_commit: None,
+            resolved_at_ms: None,
+            recurrence_count: 0,
         };
 
-        // Fail-closed validation BEFORE emitting any Cards or persisting to disk (`PR-08`).
+        // Fail-closed validation BEFORE normalizing/emitting any Cards or persisting (`PR-08`).
         record
             .validate()
             .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
@@ -847,39 +1267,150 @@ impl DaemonState {
                 Ok(json!({
                     "reflection": record,
                     "emitted_card_ids": [],
+                    "suppressed_findings": [],
                 }))
             }
             ReflectionStatus::DefectsFound => {
-                if let Some(ref swarm_id) = resolved_swarm {
-                    let swarm_exists = self.get_swarm(swarm_id).await.is_ok();
-                    if explicit_swarm && !swarm_exists {
-                        return Err(RpcError::new(
-                            error_codes::NOT_FOUND,
-                            format!("swarm '{swarm_id}' not found"),
-                        ));
-                    }
-                    if swarm_exists {
-                        let mut emitted_ids = Vec::with_capacity(record.findings.len());
-                        for finding in &record.findings {
-                            let card_id = self
-                                .emit_reflection_finding_card(swarm_id, &record, finding)
-                                .await?;
-                            emitted_ids.push(card_id);
+                // Normalize and populate deterministic `defect_key` on every finding (`[D82]`).
+                for finding in &mut record.findings {
+                    finding.defect_key = Some(normalize_defect_key(finding));
+                }
+
+                let cooldown_ms = params.cooldown_ms.unwrap_or(DEFAULT_DEFECT_COOLDOWN_MS);
+
+                let target_swarm = if let Some(ref swarm_id) = resolved_swarm {
+                    match self.get_swarm(swarm_id).await {
+                        Ok(arc) => Some((swarm_id.clone(), arc)),
+                        Err(_) if explicit_swarm => {
+                            return Err(RpcError::new(
+                                error_codes::NOT_FOUND,
+                                format!("swarm '{swarm_id}' not found"),
+                            ));
                         }
-                        record.emitted_card_ids = emitted_ids;
+                        Err(_) => None,
+                    }
+                } else {
+                    None
+                };
+
+                // Hold `telemetry_lock` across read -> cross-swarm open-card scan -> emit -> append
+                // to eliminate TOCTOU duplicate Card races between concurrent reflectors (`PR-08`).
+                // Uses inner `read_private_jsonl_lines`/`append_private_jsonl_line` directly to
+                // avoid self-deadlock.
+                let _telemetry_guard = self.telemetry_lock().lock().await;
+                let dir = self.telemetry_dir();
+                let path = self.telemetry_reflections_path();
+                let existing_reflections = {
+                    let dir = dir.clone();
+                    let path = path.clone();
+                    tokio::task::spawn_blocking(move || {
+                        read_private_jsonl_lines::<ReflectionRecord>(&dir, &path)
+                    })
+                    .await
+                    .map_err(|err| {
+                        map_core_err(CoreError::Io(format!("reflection read task failed: {err}")))
+                    })?
+                    .map_err(map_core_err)?
+                };
+
+                // Scan Open/Responded Cards across ALL loaded swarms (matching `card.list` in
+                // `card_rpc.rs`) so an identical open Card in another swarm still suppresses
+                // duplicate Card emission (`[D82]`, `PR-08`).
+                let all_swarm_arcs: Vec<_> =
+                    self.swarms_map().lock().await.values().cloned().collect();
+                let mut open_card_ids: BTreeSet<String> = BTreeSet::new();
+                for swarm_arc in all_swarm_arcs {
+                    let cards = swarm_arc.lock().await.project_cards(recorded_at_ms);
+                    for card in cards {
+                        if matches!(
+                            card.state,
+                            CardLifecycleState::Open | CardLifecycleState::Responded
+                        ) {
+                            open_card_ids.insert(card.card_id);
+                        }
                     }
                 }
+
+                let mut findings = std::mem::take(&mut record.findings);
+                let mut emitted_ids = Vec::with_capacity(findings.len());
+                let mut suppressed_keys = Vec::new();
+                let mut suppressed_findings: Vec<Value> = Vec::new();
+                let mut batch_seen_keys: BTreeMap<String, Option<String>> = BTreeMap::new();
+
+                for finding in &mut findings {
+                    let key = finding
+                        .defect_key
+                        .clone()
+                        .unwrap_or_else(|| normalize_defect_key(finding));
+
+                    let suppression_opt = if let Some(prev_card_opt) = batch_seen_keys.get(&key) {
+                        if let Some(cid) = prev_card_opt {
+                            Some(DefectSuppressionReason::OpenCard {
+                                card_id: cid.clone(),
+                            })
+                        } else {
+                            Some(DefectSuppressionReason::CooldownActive {
+                                resolved_at_ms: recorded_at_ms,
+                                cooldown_until_ms: recorded_at_ms.saturating_add(cooldown_ms),
+                            })
+                        }
+                    } else {
+                        check_defect_suppression(
+                            &key,
+                            &existing_reflections,
+                            &open_card_ids,
+                            recorded_at_ms,
+                            cooldown_ms,
+                        )
+                    };
+
+                    if let Some(reason) = suppression_opt {
+                        suppressed_keys.push(key.clone());
+                        suppressed_findings.push(json!({
+                            "defect_key": key,
+                            "reason": reason,
+                        }));
+                        continue;
+                    }
+
+                    if let Some((ref swarm_id, _)) = target_swarm {
+                        let card_id = self
+                            .emit_reflection_finding_card(swarm_id, &record, finding)
+                            .await?;
+                        finding.card_id = Some(card_id.clone());
+                        open_card_ids.insert(card_id.clone());
+                        emitted_ids.push(card_id.clone());
+                        batch_seen_keys.insert(key, Some(card_id));
+                    } else {
+                        batch_seen_keys.insert(key, None);
+                    }
+                }
+
+                record.findings = findings;
+                record.emitted_card_ids = emitted_ids;
+                record.suppressed_defect_keys = suppressed_keys;
 
                 record
                     .validate()
                     .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
-                self.append_reflection_record(&record)
-                    .await
-                    .map_err(map_core_err)?;
+                // Always append record to `reflections.jsonl` so post-fix recurrence verification
+                // observes every recorded occurrence (`[D82]`, `[D4]`).
+                let cloned = record.clone();
+                tokio::task::spawn_blocking(move || {
+                    append_private_jsonl_line(&dir, &path, &cloned)
+                })
+                .await
+                .map_err(|err| {
+                    map_core_err(CoreError::Io(format!(
+                        "reflection append task failed: {err}"
+                    )))
+                })?
+                .map_err(map_core_err)?;
 
                 Ok(json!({
                     "reflection": record,
                     "emitted_card_ids": record.emitted_card_ids,
+                    "suppressed_findings": suppressed_findings,
                 }))
             }
         }
@@ -928,7 +1459,9 @@ impl DaemonState {
             true
         });
 
-        let sessions = keep_tail(sessions, limit);
+        // Deduplicate cumulative per-turn snapshots by `session_id` BEFORE tail slicing
+        // so one busy multi-turn session never evicts older distinct sessions (`PR-01`).
+        let sessions = keep_tail(deduplicate_sessions_latest(&sessions), limit);
         let reflections = keep_tail(reflections, limit);
         let digest = build_synthesis_digest(&sessions, &reflections);
 
@@ -939,6 +1472,447 @@ impl DaemonState {
             "sessions_analyzed": sessions.len(),
             "reflections_analyzed": reflections.len(),
         }))
+    }
+
+    pub(crate) async fn rpc_telemetry_mark_resolved(
+        &self,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        let params: TelemetryMarkResolvedParams = parse_params(params)?;
+        if params.reflection_id.is_none() && params.defect_key.is_none() {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                "telemetry.mark_resolved requires at least one of 'reflection_id' or 'defect_key'",
+            ));
+        }
+        if let Some(ref rid) = params.reflection_id {
+            let trimmed = rid.trim();
+            if trimmed.is_empty()
+                || trimmed != rid
+                || rid.len() > 128
+                || !rid
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+            {
+                return Err(RpcError::new(
+                    RpcError::INVALID_PARAMS,
+                    format!("invalid 'reflection_id' '{rid}'"),
+                ));
+            }
+        }
+        let target_defect_key = match params.defect_key {
+            Some(ref raw) => {
+                let norm = raw.trim().to_ascii_lowercase();
+                if !is_valid_defect_key(&norm) {
+                    return Err(RpcError::new(
+                        RpcError::INVALID_PARAMS,
+                        format!("invalid 'defect_key' '{raw}'"),
+                    ));
+                }
+                Some(norm)
+            }
+            None => None,
+        };
+        if !is_valid_commit_ref(&params.resolved_by_commit) {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                format!(
+                    "invalid 'resolved_by_commit' '{}': must be 1..=64 non-whitespace printable ASCII chars",
+                    params.resolved_by_commit
+                ),
+            ));
+        }
+
+        let resolved_at_ms = params
+            .resolved_at_ms
+            .unwrap_or_else(|| self.clock().now_ms());
+        let commit = params.resolved_by_commit;
+        let target_rid = params.reflection_id;
+
+        let _guard = self.telemetry_lock().lock().await;
+        let dir = self.telemetry_dir();
+        let path = self.telemetry_reflections_path();
+        let (updated_records, updated_findings, matched_keys) = tokio::task::spawn_blocking(
+            move || -> Result<(usize, usize, Vec<String>), RpcError> {
+                let mut reflections = read_private_jsonl_lines::<ReflectionRecord>(&dir, &path)
+                    .map_err(map_core_err)?;
+                let mut updated_records = 0usize;
+                let mut updated_findings = 0usize;
+                let mut matched_keys: BTreeSet<String> = BTreeSet::new();
+
+                for rec in &mut reflections {
+                    if rec.status != ReflectionStatus::DefectsFound {
+                        continue;
+                    }
+                    if let Some(ref rid) = target_rid
+                        && &rec.reflection_id != rid
+                    {
+                        continue;
+                    }
+
+                    let mut rec_changed = false;
+                    for finding in &mut rec.findings {
+                        let key = normalize_defect_key(finding);
+                        if let Some(ref dk) = target_defect_key
+                            && &key != dk
+                        {
+                            continue;
+                        }
+                        finding.defect_key = Some(key.clone());
+                        finding.resolved_by_commit = Some(commit.clone());
+                        finding.resolved_at_ms = Some(resolved_at_ms);
+                        finding.recurrence_count = 0;
+                        updated_findings += 1;
+                        matched_keys.insert(key);
+                        rec_changed = true;
+                    }
+
+                    if rec_changed {
+                        updated_records += 1;
+                        rec.recurrence_count = rec
+                            .findings
+                            .iter()
+                            .map(|f| f.recurrence_count)
+                            .max()
+                            .unwrap_or(0);
+                        if rec.findings.iter().all(|f| f.resolved_at_ms.is_some()) {
+                            rec.resolved_by_commit = Some(commit.clone());
+                            rec.resolved_at_ms = Some(resolved_at_ms);
+                        }
+                        rec.validate()
+                            .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
+                    }
+                }
+
+                if updated_findings == 0 {
+                    return Err(RpcError::new(
+                        error_codes::NOT_FOUND,
+                        "no matching reflection findings found to mark resolved",
+                    ));
+                }
+
+                write_private_jsonl_atomic(&dir, &path, &reflections).map_err(map_core_err)?;
+                Ok((
+                    updated_records,
+                    updated_findings,
+                    matched_keys.into_iter().collect(),
+                ))
+            },
+        )
+        .await
+        .map_err(|err| {
+            RpcError::new(
+                RpcError::INTERNAL_ERROR,
+                format!("mark_resolved task failed: {err}"),
+            )
+        })??;
+
+        Ok(json!({
+            "updated_records": updated_records,
+            "updated_findings": updated_findings,
+            "resolved_defect_keys": matched_keys,
+            "resolved_at_ms": resolved_at_ms,
+        }))
+    }
+
+    pub(crate) async fn rpc_telemetry_verify_outcomes(
+        &self,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        let params: TelemetryVerifyOutcomesParams = parse_optional_params(params)?;
+        if let Some(ref proj) = params.project {
+            validate_project_slug(proj.as_str()).map_err(map_core_err)?;
+        }
+        let persist = params.persist.unwrap_or(true);
+        let project_filter = params.project;
+
+        let _guard = self.telemetry_lock().lock().await;
+        let dir = self.telemetry_dir();
+        let sessions_path = self.telemetry_sessions_path();
+        let reflections_path = self.telemetry_reflections_path();
+
+        let report = tokio::task::spawn_blocking(move || -> CoreResult<_> {
+            let all_sessions = read_private_jsonl_lines::<SessionMetrics>(&dir, &sessions_path)?;
+            let mut all_reflections =
+                read_private_jsonl_lines::<ReflectionRecord>(&dir, &reflections_path)?;
+
+            let filtered_sessions: Vec<SessionMetrics> = all_sessions
+                .into_iter()
+                .filter(|s| {
+                    project_filter
+                        .as_ref()
+                        .is_none_or(|p| s.project.as_ref() == Some(p))
+                })
+                .collect();
+            let filtered_reflections: Vec<ReflectionRecord> = all_reflections
+                .iter()
+                .filter(|r| {
+                    project_filter
+                        .as_ref()
+                        .is_none_or(|p| r.project.as_ref() == Some(p))
+                })
+                .cloned()
+                .collect();
+
+            let report = verify_reflection_outcomes(&filtered_reflections, &filtered_sessions);
+
+            if persist && !report.outcomes.is_empty() {
+                let mut expected_by_source: BTreeMap<(&str, &str), u32> = BTreeMap::new();
+                for o in &report.outcomes {
+                    expected_by_source.insert(
+                        (o.source_reflection_id.as_str(), o.defect_key.as_str()),
+                        o.recurrence_count,
+                    );
+                }
+
+                let mut changed = false;
+                for rec in &mut all_reflections {
+                    if rec.status != ReflectionStatus::DefectsFound {
+                        continue;
+                    }
+                    for finding in &mut rec.findings {
+                        let key = normalize_defect_key(finding);
+                        if let Some(&new_count) =
+                            expected_by_source.get(&(rec.reflection_id.as_str(), key.as_str()))
+                            && finding.recurrence_count != new_count
+                        {
+                            finding.recurrence_count = new_count;
+                            changed = true;
+                        }
+                    }
+                    let max_rec_count = rec
+                        .findings
+                        .iter()
+                        .map(|f| f.recurrence_count)
+                        .max()
+                        .unwrap_or(0);
+                    if rec.recurrence_count != max_rec_count {
+                        rec.recurrence_count = max_rec_count;
+                        changed = true;
+                    }
+                }
+
+                if changed {
+                    write_private_jsonl_atomic(&dir, &reflections_path, &all_reflections)?;
+                }
+            }
+
+            Ok(report)
+        })
+        .await
+        .map_err(|err| {
+            RpcError::new(
+                RpcError::INTERNAL_ERROR,
+                format!("verify_outcomes task failed: {err}"),
+            )
+        })?
+        .map_err(map_core_err)?;
+
+        Ok(json!({ "report": report }))
+    }
+
+    pub(crate) async fn rpc_telemetry_schedule_synthesis(
+        &self,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        let params: TelemetryScheduleSynthesisParams = parse_optional_params(params)?;
+        if let Some(ref proj) = params.project {
+            validate_project_slug(proj.as_str()).map_err(map_core_err)?;
+        }
+        if let Some(ref swid) = params.swarm_id {
+            validate_id_slug("swarm_id", swid.as_str())?;
+        }
+        let enabled = params.enabled.unwrap_or(true);
+        let synth_sid = SessionId::from(SYNTHESIS_SCHEDULE_SESSION_ID);
+
+        let mut sched = self.scheduler_lock().lock().await;
+        let prior_active_ids: Vec<ScheduleId> = sched
+            .list(Some(&synth_sid))
+            .into_iter()
+            .filter(|s| s.active)
+            .map(|s| s.id)
+            .collect();
+
+        let new_info = if enabled {
+            let expression = params
+                .expression
+                .unwrap_or_else(|| DEFAULT_SYNTHESIS_CRON_EXPR.to_owned());
+            let payload_json = serde_json::to_string(&ScheduledSynthesisPayload {
+                project: params.project,
+                swarm_id: params.swarm_id,
+            })
+            .map_err(|err| {
+                RpcError::new(
+                    RpcError::INTERNAL_ERROR,
+                    format!("serialize scheduled synthesis payload failed: {err}"),
+                )
+            })?;
+            let info = sched
+                .schedule_cron(
+                    synth_sid,
+                    expression,
+                    payload_json,
+                    params.max_runs.map(u64::from),
+                )
+                .map_err(map_core_err)?;
+            for old_id in prior_active_ids {
+                if old_id != info.id {
+                    let _ = sched.cancel(&old_id);
+                }
+            }
+            Some(info)
+        } else {
+            for old_id in prior_active_ids {
+                let _ = sched.cancel(&old_id);
+            }
+            None
+        };
+
+        let path = self.config().scheduler_path.to_string_lossy().into_owned();
+        sched
+            .save(self.fs().as_ref(), &path)
+            .await
+            .map_err(map_core_err)?;
+
+        Ok(json!({
+            "enabled": enabled,
+            "schedule": new_info,
+        }))
+    }
+
+    pub(crate) async fn rpc_telemetry_status(&self, params: Value) -> Result<Value, RpcError> {
+        let params: TelemetryStatusParams = parse_optional_params(params)?;
+        if let Some(ref proj) = params.project {
+            validate_project_slug(proj.as_str()).map_err(map_core_err)?;
+        }
+
+        let mut sessions = self
+            .read_session_metrics_all()
+            .await
+            .map_err(map_core_err)?;
+        let mut reflections = self
+            .read_reflection_records_all()
+            .await
+            .map_err(map_core_err)?;
+        let synthesis_state = self
+            .read_synthesis_watermark_state()
+            .await
+            .map_err(map_core_err)?;
+
+        sessions.retain(|m| {
+            params
+                .project
+                .as_ref()
+                .is_none_or(|p| m.project.as_ref() == Some(p))
+        });
+        reflections.retain(|r| {
+            params
+                .project
+                .as_ref()
+                .is_none_or(|p| r.project.as_ref() == Some(p))
+        });
+
+        let dedup_sessions = deduplicate_sessions_latest(&sessions);
+        let total_unique_sessions_audited: u32 =
+            dedup_sessions.len().try_into().unwrap_or(u32::MAX);
+        let anomalous_sessions: u32 = dedup_sessions
+            .iter()
+            .filter(|s| should_reflect(s, ReflectionPolicy::OnAnomaly, false).should_reflect)
+            .count()
+            .try_into()
+            .unwrap_or(u32::MAX);
+
+        let total_reflections: u32 = reflections.len().try_into().unwrap_or(u32::MAX);
+        let mut nothing_notable_count: u32 = 0;
+        let mut defects_found_count: u32 = 0;
+        let mut defects_emitted: u32 = 0;
+        let mut defects_suppressed_dedup: u32 = 0;
+        for r in &reflections {
+            match r.status {
+                ReflectionStatus::NothingNotable => {
+                    nothing_notable_count = nothing_notable_count.saturating_add(1);
+                }
+                ReflectionStatus::DefectsFound => {
+                    defects_found_count = defects_found_count.saturating_add(1);
+                    defects_emitted = defects_emitted
+                        .saturating_add(r.emitted_card_ids.len().try_into().unwrap_or(u32::MAX));
+                    defects_suppressed_dedup = defects_suppressed_dedup.saturating_add(
+                        r.suppressed_defect_keys
+                            .len()
+                            .try_into()
+                            .unwrap_or(u32::MAX),
+                    );
+                }
+            }
+        }
+        let nothing_notable_rate = if total_reflections > 0 {
+            (f64::from(nothing_notable_count) / f64::from(total_reflections)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+
+        let outcome_report = verify_reflection_outcomes(&reflections, &sessions);
+
+        let mut project_policies: BTreeMap<String, ReflectionPolicy> = BTreeMap::new();
+        let projects = self
+            .project_store()
+            .lock()
+            .await
+            .list()
+            .await
+            .unwrap_or_default();
+        for proj in projects {
+            if params
+                .project
+                .as_ref()
+                .is_none_or(|filter| &proj.slug == filter)
+            {
+                project_policies.insert(proj.slug.as_str().to_owned(), proj.reflection_policy);
+            }
+        }
+
+        let synth_sid = SessionId::from(SYNTHESIS_SCHEDULE_SESSION_ID);
+        let active_synth_sched = self
+            .scheduler_lock()
+            .lock()
+            .await
+            .list(Some(&synth_sid))
+            .into_iter()
+            .filter(|s| s.active)
+            .min_by_key(|s| (s.next_fire_at_ms.unwrap_or(u64::MAX), s.created_at_ms));
+        let next_synthesis_at_ms = active_synth_sched.as_ref().and_then(|s| s.next_fire_at_ms);
+        let synthesis_cron_expression = active_synth_sched.as_ref().and_then(|s| match &s.kind {
+            ScheduleKind::Cron { expression, .. } => Some(expression.clone()),
+            ScheduleKind::Once { .. } => None,
+        });
+
+        let status = FlywheelHealthStatus {
+            total_unique_sessions_audited,
+            anomalous_sessions,
+            total_reflections,
+            nothing_notable_count,
+            nothing_notable_rate,
+            defects_found_count,
+            defects_emitted,
+            defects_suppressed_dedup,
+            defects_resolved: outcome_report.resolved_defects,
+            defects_verified_non_recurring: outcome_report.verified_non_recurring,
+            defects_recurred: outcome_report.recurred_defects,
+            defects_awaiting_verification: outcome_report.awaiting_verification,
+            project_policies,
+            auto_reflection_enabled: self.config().enable_auto_reflection,
+            in_flight_reflectors: self
+                .in_flight_reflectors_count()
+                .try_into()
+                .unwrap_or(u32::MAX),
+            last_synthesis_at_ms: synthesis_state.last_synthesis_at_ms,
+            last_synthesis_watermark_ms: synthesis_state.last_watermark_ms,
+            last_synthesis_outcome: synthesis_state.last_outcome,
+            next_synthesis_at_ms,
+            synthesis_cron_expression,
+        };
+
+        Ok(json!({ "status": status }))
     }
 
     async fn resolve_reflection_context(
@@ -1007,11 +1981,20 @@ impl DaemonState {
             truncate_chars(&finding.summary, 96)
         );
 
+        let defect_key = finding
+            .defect_key
+            .clone()
+            .unwrap_or_else(|| normalize_defect_key(finding));
+
         let (to, kind) = match finding.target {
             ReflectionTarget::Owner => {
                 let mut prompt = format!(
-                    "Self-reflection finding on session `{}` (category: `{}`):\n\n{}\n\nEvidence:\n{}",
-                    record.source_session_id, finding.category, finding.summary, finding.evidence
+                    "Self-reflection finding on session `{}` (category: `{}`, defect_key: `{}`):\n\n{}\n\nEvidence:\n{}",
+                    record.source_session_id,
+                    finding.category,
+                    defect_key,
+                    finding.summary,
+                    finding.evidence
                 );
                 if let Some(ref fix) = finding.proposed_fix {
                     prompt.push_str(&format!("\n\nProposed fix:\n{fix}"));
@@ -1048,6 +2031,7 @@ impl DaemonState {
                 );
                 details.insert("reflection_id".to_owned(), record.reflection_id.clone());
                 details.insert("category".to_owned(), finding.category.clone());
+                details.insert("defect_key".to_owned(), defect_key);
                 details.insert("evidence".to_owned(), finding.evidence.clone());
                 if let Some(ref fix) = finding.proposed_fix {
                     details.insert("proposed_fix".to_owned(), fix.clone());
@@ -1306,6 +2290,144 @@ pub(crate) fn read_private_jsonl_lines<T: DeserializeOwned>(
     Ok(out)
 }
 
+/// Atomically persist `bytes` to a private `0600` non-symlink file via temp file + `sync_all` +
+/// `rename` inside a `0700` directory (`PR-08`).
+fn write_private_bytes_atomic(dir: &Path, path: &Path, bytes: &[u8]) -> CoreResult<()> {
+    ensure_private_dir_created(dir)?;
+    let _ = ensure_non_symlink_regular_or_missing(path)?;
+
+    let base = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty() && !n.contains('/') && !n.contains('\\'))
+        .unwrap_or("telemetry");
+    let seq = TELEMETRY_ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = dir.join(format!(".{base}.tmp.{}.{seq}", std::process::id()));
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+
+    let mut file = opts.open(&tmp_path).map_err(|err| {
+        CoreError::Io(format!(
+            "failed to create temp telemetry file '{}': {err}",
+            tmp_path.display()
+        ))
+    })?;
+    if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(CoreError::Io(format!(
+            "failed to write temp telemetry file '{}': {err}",
+            tmp_path.display()
+        )));
+    }
+    drop(file);
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(CoreError::Io(format!(
+            "failed to commit telemetry file '{}': {err}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Crash-safe atomic rewrite of a private `0600` JSONL file (`PR-08`).
+pub(crate) fn write_private_jsonl_atomic<T: Serialize>(
+    dir: &Path,
+    path: &Path,
+    rows: &[T],
+) -> CoreResult<()> {
+    let mut buf = Vec::new();
+    for row in rows {
+        let line = serde_json::to_string(row).map_err(|err| {
+            CoreError::InvalidEntry(format!("serialize telemetry JSONL failed: {err}"))
+        })?;
+        buf.extend_from_slice(line.as_bytes());
+        buf.push(b'\n');
+    }
+    write_private_bytes_atomic(dir, path, &buf)
+}
+
+/// Read a private non-symlink JSON file (bounded by `max_bytes`, fail-closed on symlink or corrupt
+/// JSON) returning `T::default()` when missing (`PR-08`).
+pub(crate) fn read_private_json_or_default<T: DeserializeOwned + Default>(
+    dir: &Path,
+    path: &Path,
+    max_bytes: usize,
+) -> CoreResult<T> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(CoreError::InvalidState(format!(
+                    "refusing to traverse symlink telemetry directory '{}'",
+                    dir.display()
+                )));
+            }
+            if !meta.is_dir() {
+                return Err(CoreError::InvalidState(format!(
+                    "expected telemetry directory at '{}'",
+                    dir.display()
+                )));
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(T::default()),
+        Err(err) => {
+            return Err(CoreError::Io(format!(
+                "failed to inspect telemetry directory '{}': {err}",
+                dir.display()
+            )));
+        }
+    }
+
+    if !ensure_non_symlink_regular_or_missing(path)? {
+        return Ok(T::default());
+    }
+
+    let file = open_readonly_no_follow(path)?;
+    let mut raw = Vec::new();
+    file.take((max_bytes + 1) as u64)
+        .read_to_end(&mut raw)
+        .map_err(|err| {
+            CoreError::Io(format!(
+                "failed to read telemetry JSON '{}': {err}",
+                path.display()
+            ))
+        })?;
+    if raw.len() > max_bytes {
+        return Err(CoreError::InvalidState(format!(
+            "telemetry JSON '{}' exceeds max {max_bytes} bytes",
+            path.display()
+        )));
+    }
+    serde_json::from_slice(&raw).map_err(|err| {
+        CoreError::InvalidState(format!(
+            "corrupt telemetry JSON in '{}': {err}",
+            path.display()
+        ))
+    })
+}
+
+/// Crash-safe atomic write of a private `0600` JSON file (`PR-08`).
+pub(crate) fn write_private_json_atomic<T: Serialize>(
+    dir: &Path,
+    path: &Path,
+    value: &T,
+) -> CoreResult<()> {
+    let mut bytes = serde_json::to_vec_pretty(value).map_err(|err| {
+        CoreError::InvalidEntry(format!("serialize telemetry JSON failed: {err}"))
+    })?;
+    bytes.push(b'\n');
+    write_private_bytes_atomic(dir, path, &bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1416,6 +2538,10 @@ mod tests {
             summary: "audited".to_owned(),
             findings: Vec::new(),
             emitted_card_ids: Vec::new(),
+            suppressed_defect_keys: Vec::new(),
+            resolved_by_commit: None,
+            resolved_at_ms: None,
+            recurrence_count: 0,
         }
     }
 
@@ -1565,5 +2691,142 @@ mod tests {
                 .expect("symlink reflections.jsonl must fail soft on daemon startup");
             state_sym.wait_for_idle_reflectors().await;
         }
+    }
+
+    #[test]
+    fn synthesis_state_atomic_io_and_fail_closed_symlink_rejection() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let dir = tmp.path().join("telemetry");
+        let path = dir.join("synthesis_state.json");
+
+        // Missing file returns default cleanly.
+        let initial: SynthesisWatermarkState =
+            read_private_json_or_default(&dir, &path, MAX_SYNTHESIS_STATE_BYTES)
+                .expect("missing file -> default");
+        assert_eq!(initial, SynthesisWatermarkState::default());
+
+        let state = SynthesisWatermarkState {
+            last_synthesis_at_ms: Some(10_000),
+            last_watermark_ms: 9_500,
+            last_outcome: Some(ReflectionStatus::NothingNotable),
+            total_runs: 3,
+            nothing_notable_runs: 2,
+            triggered_reflector_runs: 1,
+        };
+        write_private_json_atomic(&dir, &path, &state).expect("atomic write");
+        let loaded: SynthesisWatermarkState =
+            read_private_json_or_default(&dir, &path, MAX_SYNTHESIS_STATE_BYTES)
+                .expect("read back");
+        assert_eq!(loaded, state);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+
+            let sym_path = dir.join("sym_state.json");
+            std::os::unix::fs::symlink(&path, &sym_path).expect("symlink");
+            assert!(
+                read_private_json_or_default::<SynthesisWatermarkState>(
+                    &dir,
+                    &sym_path,
+                    MAX_SYNTHESIS_STATE_BYTES
+                )
+                .is_err(),
+                "PR-08: symlink synthesis_state.json must fail closed"
+            );
+            assert!(
+                write_private_json_atomic(&dir, &sym_path, &state).is_err(),
+                "PR-08: atomic write to symlink must fail closed"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_reflector_workspace_path_prefers_durable_project_or_home_dir() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let home_dir = tmp.path().join("home");
+        let repo_dir = tmp.path().join("repo");
+        let standalone_dir = tmp.path().join("standalone");
+        let deleted_dir = tmp.path().join("deleted-worktree");
+        fs::create_dir_all(&repo_dir).expect("mkdir repo");
+        fs::create_dir_all(&standalone_dir).expect("mkdir standalone");
+
+        let cfg =
+            crate::DaemonConfig::for_home_dir(&home_dir).with_enable_iroh_inbound_supervisor(false);
+        let (state, _) = DaemonState::initialize(cfg).await.expect("init daemon");
+
+        // Register a project pointing to `repo_dir`.
+        let proj_slug = ProjectSlug::from("durable-unit");
+        state
+            .project_store()
+            .lock()
+            .await
+            .create(epsilon_core::CreateProjectRequest {
+                slug: proj_slug.clone(),
+                title: "Durable Unit".to_owned(),
+                repo_path: repo_dir.to_string_lossy().into_owned(),
+                canonical_git_remote: None,
+                default_model: None,
+                token_budget: None,
+                mcp_config_path: None,
+                skills_paths: Vec::new(),
+                reflection_policy: Some(ReflectionPolicy::OnAnomaly),
+            })
+            .await
+            .expect("create project");
+
+        // 1. Swarm worker even with an existing worktree prefers durable `project.repo_path`.
+        let got_worker = state
+            .resolve_reflector_workspace_path(
+                Some(standalone_dir.to_string_lossy().as_ref()),
+                Some(&proj_slug),
+                true,
+            )
+            .await;
+        assert_eq!(
+            got_worker,
+            normalize_posix_path(repo_dir.to_string_lossy().as_ref())
+        );
+
+        // 2. Deleted workspace with registered project prefers durable `project.repo_path`.
+        let got_deleted_proj = state
+            .resolve_reflector_workspace_path(
+                Some(deleted_dir.to_string_lossy().as_ref()),
+                Some(&proj_slug),
+                false,
+            )
+            .await;
+        assert_eq!(
+            got_deleted_proj,
+            normalize_posix_path(repo_dir.to_string_lossy().as_ref())
+        );
+
+        // 3. Existing standalone non-worker directory is preserved.
+        let got_standalone = state
+            .resolve_reflector_workspace_path(
+                Some(standalone_dir.to_string_lossy().as_ref()),
+                Some(&proj_slug),
+                false,
+            )
+            .await;
+        assert_eq!(
+            got_standalone,
+            normalize_posix_path(standalone_dir.to_string_lossy().as_ref())
+        );
+
+        // 4. Deleted workspace without a project falls back to durable `home_dir`.
+        let got_fallback = state
+            .resolve_reflector_workspace_path(
+                Some(deleted_dir.to_string_lossy().as_ref()),
+                None,
+                false,
+            )
+            .await;
+        assert_eq!(
+            got_fallback,
+            normalize_posix_path(home_dir.to_string_lossy().as_ref())
+        );
     }
 }
