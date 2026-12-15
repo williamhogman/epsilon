@@ -1,8 +1,8 @@
 # ADR 0023: Define mechanical verdict validity and freshness rules
 
 - Date: 2026-12-15
-- Status: Proposed
-- Decided by: Awaiting ADR 0015 reviewer
+- Status: Accepted
+- Decided by: ADR 0015 fresh-context review (`reviewer-adr0023-final`, NO REFUTATION on `f005a7d1`)
 - Related: [ADR 0012](0012-gate-and-stamp-enforcement.md), [ADR 0015](0015-lean-risk-tiered-workflow.md), [ADR 0022, Proposed](0022-external-ci-gate-enforcement.md), [docs/north-star/08-verification.md](../north-star/08-verification.md), [docs/north-star/09-agent-workflow.md](../north-star/09-agent-workflow.md), [docs/open-questions.md](../open-questions.md)
 
 ## Context

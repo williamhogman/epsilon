@@ -34,10 +34,10 @@ checklist) remains tracked under `## Open`.
 - Proposed default: `tools/verify` runs locally and the Coordinator re-runs it
   on the exact commit before merge (ADR 0015); add external CI once a remote
   exists.
-- Status: addressed by Proposed [ADR 0022](adr/0022-external-ci-gate-enforcement.md)
-  and `.github/workflows/ci.yml`, pending ADR 0015 fresh-context reviewer
-  acceptance; enabling GitHub branch protection on the remote remains
-  owner-only `[D3]`.
+- Status: closed by Accepted [ADR 0022](adr/0022-external-ci-gate-enforcement.md)
+  (ADR 0015 fresh-context NO REFUTATION on `f005a7d1`) + standalone
+  `.github/workflows/ci.yml`; enabling GitHub branch protection on the remote
+  remains owner-only `[D3]`.
 - Closes by: operational ADR review (ADR 0015) accepting ADR 0022.
 
 ### [Q-OWNER-DECISION-OVERRIDE] Whether operational ADR review may override an owner decision
@@ -56,8 +56,8 @@ checklist) remains tracked under `## Open`.
 - Proposed default: the Coordinator verifies each verdict names the commit or
   SHA-256 reviewed and lists specific failure modes attempted; a rubber-stamp
   verdict is void and rerun.
-- Status: addressed by Proposed [ADR 0023](adr/0023-verdict-validity-and-freshness.md),
-  pending ADR 0015 fresh-context reviewer acceptance.
+- Status: closed by Accepted [ADR 0023](adr/0023-verdict-validity-and-freshness.md)
+  (ADR 0015 fresh-context NO REFUTATION on `f005a7d1`).
 - Closes by: operational ADR review (ADR 0015) accepting ADR 0023.
 
 ### [Q-ROLLOUT-SCOPE] Scope of owner-approved production rollout

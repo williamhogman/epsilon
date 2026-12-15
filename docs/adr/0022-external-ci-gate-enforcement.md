@@ -1,8 +1,8 @@
 # ADR 0022: Enforce mechanical gates externally via GitHub Actions CI
 
 - Date: 2026-12-15
-- Status: Proposed
-- Decided by: Awaiting ADR 0015 reviewer
+- Status: Accepted
+- Decided by: ADR 0015 fresh-context review (`reviewer-adr0023-final`, NO REFUTATION on `f005a7d1`)
 - Related: [ADR 0012](0012-gate-and-stamp-enforcement.md), [ADR 0015](0015-lean-risk-tiered-workflow.md), [ADR 0017](0017-wasm-webui-thin-rpc-client.md), [ADR 0018](0018-nix-packaging-compute-bootstrap-and-token-budgets.md), [ADR 0023, Proposed](0023-verdict-validity-and-freshness.md), [docs/north-star/08-verification.md](../north-star/08-verification.md), [docs/north-star/09-agent-workflow.md](../north-star/09-agent-workflow.md), [docs/open-questions.md](../open-questions.md)
 
 ## Context
