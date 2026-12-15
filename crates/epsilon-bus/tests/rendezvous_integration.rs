@@ -11,12 +11,12 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use epsilon_bus::{
-    ChaCha20Poly1305Cipher, DEFAULT_CLIENT_MAX_RESPONSE_BYTES, DEFAULT_MAX_POLL_RESPONSE_BYTES,
-    Ed25519KeyPair, EnvelopePollResponse, MAX_RENDEZVOUS_BODY_BYTES, PeerAnnouncement,
-    PeerDirectoryResponse, RendezvousClient, RendezvousClientConfig, RendezvousServer,
-    RendezvousServerConfig, SequencedRendezvousEnvelope, SwarmKey,
+    ChaCha20Poly1305Cipher, Clock, DEFAULT_CLIENT_MAX_RESPONSE_BYTES,
+    DEFAULT_MAX_POLL_RESPONSE_BYTES, Ed25519KeyPair, EnvelopePollResponse,
+    MAX_RENDEZVOUS_BODY_BYTES, PeerAnnouncement, PeerDirectoryResponse, RendezvousClient,
+    RendezvousClientConfig, RendezvousServer, RendezvousServerConfig, SequencedRendezvousEnvelope,
+    SwarmKey, decode_base64, encode_base64, hash_swarm_id, seal_rendezvous_envelope,
 };
-use epsilon_core::{Clock, decode_base64, encode_base64, hash_swarm_id, seal_rendezvous_envelope};
 use epsilon_proto::{RendezvousEnvelope, SwarmId};
 use http::{Response, StatusCode};
 use http_body_util::Full;

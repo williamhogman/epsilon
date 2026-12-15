@@ -15,13 +15,14 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use epsilon_bus::{
-    ChaCha20Poly1305Cipher, Ed25519KeyPair, RendezvousClient, RendezvousServer, SwarmKey,
+    BusTransport, ChaCha20Poly1305Cipher, Ed25519KeyPair, JoinCertAuthorizer, RendezvousClient,
+    RendezvousServer, SwarmKey, issue_join_cert,
 };
 use epsilon_core::{
-    BusTransport, Clock, CoreResult, JoinCertAuthorizer, ModelClient, ModelEventStream,
-    ModelRequest, ModelStreamEvent, OfflineSwarmSync, issue_join_cert, sign_backup_snapshot,
-    sign_epoch_fence,
+    Clock, CoreResult, ModelClient, ModelEventStream, ModelRequest, ModelStreamEvent,
+    OfflineSwarmSync, sign_backup_snapshot, sign_epoch_fence,
 };
+use epsilon_daemon::bus_bridge::CoreEd25519Signer;
 use epsilon_daemon::{DaemonConfig, DaemonServer, MeshControlFrame, RpcClient};
 use epsilon_proto::{
     ALPN_DISPATCH, ALPN_MESH_CTRL, ALPN_SWARM_SYNC, BoardMessage, DaemonEvent, EpochFenceNotice,
@@ -951,7 +952,7 @@ async fn must1_unenrolled_keypair_and_ephemeral_vm_rejected_for_fence_and_backup
         1,
         valid_snap.entries.clone(),
         clock.now_ms(),
-        &evil_kp,
+        &CoreEd25519Signer(&evil_kp),
     )
     .expect("evil self-signs backup");
     assert!(
@@ -970,7 +971,7 @@ async fn must1_unenrolled_keypair_and_ephemeral_vm_rejected_for_fence_and_backup
         1,
         valid_snap.entries.clone(),
         clock.now_ms(),
-        &vm_kp,
+        &CoreEd25519Signer(&vm_kp),
     )
     .expect("vm self-signs backup");
     assert!(
@@ -994,7 +995,7 @@ async fn must1_unenrolled_keypair_and_ephemeral_vm_rejected_for_fence_and_backup
         u64::MAX,
         1,
         clock.now_ms() + 10,
-        &evil_kp,
+        &CoreEd25519Signer(&evil_kp),
     )
     .expect("evil signs fence");
     assert!(
@@ -1023,7 +1024,7 @@ async fn must1_unenrolled_keypair_and_ephemeral_vm_rejected_for_fence_and_backup
         2,
         1,
         clock.now_ms() + 20,
-        &vm_kp,
+        &CoreEd25519Signer(&vm_kp),
     )
     .expect("vm signs fence");
     assert!(
@@ -1221,7 +1222,7 @@ async fn must3_and_must4_revoked_peer_rejected_multi_swarm_demux_and_partial_bat
             mentions: vec![],
             body: "direct-frame-for-swarm-a".to_owned(),
         },
-        &kp_a,
+        &CoreEd25519Signer(&kp_a),
     );
     let env_sw_b = OfflineSwarmSync::new(SwarmId::from(swarm_b)).create_signed_envelope(
         "op-direct-b1",
@@ -1232,7 +1233,7 @@ async fn must3_and_must4_revoked_peer_rejected_multi_swarm_demux_and_partial_bat
             mentions: vec![],
             body: "direct-frame-for-swarm-b".to_owned(),
         },
-        &kp_a,
+        &CoreEd25519Signer(&kp_a),
     );
 
     tx_a.send_scoped_frame(
@@ -1340,7 +1341,7 @@ async fn must3_and_must4_revoked_peer_rejected_multi_swarm_demux_and_partial_bat
             mentions: vec!["worker-b".to_owned()],
             body: "@worker-b valid before bad".to_owned(),
         },
-        &kp_a,
+        &CoreEd25519Signer(&kp_a),
     );
     let n1 = ChaCha20Poly1305Cipher::try_generate_nonce().unwrap();
     rdv_client
@@ -1365,7 +1366,7 @@ async fn must3_and_must4_revoked_peer_rejected_multi_swarm_demux_and_partial_bat
             mentions: vec![],
             body: "tampered".to_owned(),
         },
-        &kp_a,
+        &CoreEd25519Signer(&kp_a),
     );
     bad_env.signature_hex = "00".repeat(64);
     let n2 = ChaCha20Poly1305Cipher::try_generate_nonce().unwrap();
@@ -1694,7 +1695,7 @@ async fn background_iroh_supervisor_ingests_swarm_sync_and_budget_ctrl_without_m
             mentions: vec!["maker".to_owned()],
             body: "hello @maker over background ALPN_SWARM_SYNC".to_owned(),
         },
-        &key_a,
+        &CoreEd25519Signer(&key_a),
     );
     let env_wire = serde_json::to_vec(&env).expect("serialize SyncEnvelope");
 

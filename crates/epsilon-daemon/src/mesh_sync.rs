@@ -9,10 +9,10 @@ use std::sync::atomic::{Ordering, compiler_fence};
 use std::time::Duration;
 
 use epsilon_bus::{
-    CHACHA20_POLY1305_KEY_LEN, ChaCha20Poly1305Cipher, Ed25519Verifier, RendezvousClient, SwarmKey,
+    BusTransport, CHACHA20_POLY1305_KEY_LEN, ChaCha20Poly1305Cipher, RendezvousClient, SwarmKey,
 };
 use epsilon_core::{
-    AppliedSyncOutcome, BusTransport, CoreError, CoreResult, WakeUpDelivery, join_posix_path,
+    AppliedSyncOutcome, CoreError, CoreResult, WakeUpDelivery, join_posix_path,
     validate_project_slug,
 };
 use epsilon_proto::{
@@ -27,6 +27,7 @@ use tokio::sync::{Mutex as AsyncMutex, watch};
 use tokio::task::JoinHandle;
 use tracing::warn;
 
+use crate::bus_bridge::{CoreEd25519Verifier, bus_err_to_core, map_bus_err};
 use crate::state::{DaemonState, map_core_err, parse_params, validate_id_slug};
 
 /// Proposed default polling interval for an opt-in [`RendezvousSyncSupervisor`] (5 seconds).
@@ -318,7 +319,7 @@ impl DaemonState {
         }
 
         let swarm_key = Arc::new(parse_swarm_key_hex(&params.key_hex)?);
-        let client = RendezvousClient::new(&params.rendezvous_url).map_err(map_core_err)?;
+        let client = RendezvousClient::new(&params.rendezvous_url).map_err(map_bus_err)?;
         let canonical_url = client.base_url().to_owned();
         let start_supervisor = params.start_supervisor.unwrap_or(false);
 
@@ -543,7 +544,7 @@ impl DaemonState {
             let plaintext = serde_json::to_vec(&env).map_err(|err| {
                 CoreError::InvalidEntry(format!("serialize SyncEnvelope failed: {err}"))
             })?;
-            let nonce = ChaCha20Poly1305Cipher::try_generate_nonce()?;
+            let nonce = ChaCha20Poly1305Cipher::try_generate_nonce().map_err(bus_err_to_core)?;
             let now_ms = self.clock().now_ms();
             let seq = client
                 .post_encrypted(
@@ -554,7 +555,8 @@ impl DaemonState {
                     &plaintext,
                     now_ms,
                 )
-                .await?;
+                .await
+                .map_err(bus_err_to_core)?;
 
             // Best-effort direct `ALPN_SWARM_SYNC` push to paired peers when a live iroh
             // transport is running and authorized for this swarm.
@@ -614,7 +616,7 @@ impl DaemonState {
             let Some(frame_res) = maybe_ready else {
                 break;
             };
-            let Some((from_peer, alpn, payload)) = frame_res? else {
+            let Some((from_peer, alpn, payload)) = frame_res.map_err(bus_err_to_core)? else {
                 break;
             };
             if payload.len() > MAX_SYNC_FRAME_BYTES {
@@ -745,7 +747,8 @@ impl DaemonState {
         // 1. Poll & decrypt envelopes from rendezvous server (outside `swarm_arc` lock!).
         let polled = client
             .poll_decrypted(swarm_id, &swarm_key, persisted.last_poll_seq)
-            .await?;
+            .await
+            .map_err(bus_err_to_core)?;
 
         // 2. Non-blocking demux drain of any buffered incoming `iroh` frames (preserving frames
         //    for all other swarms and ALPNs in `InboundBusDemux`!).
@@ -764,7 +767,7 @@ impl DaemonState {
         let mut first_error: Option<CoreError> = None;
 
         let now_ms = self.clock().now_ms();
-        let verifier = Ed25519Verifier;
+        let verifier = CoreEd25519Verifier;
 
         {
             let mut swarm = swarm_arc.lock().await;
@@ -991,7 +994,7 @@ impl DaemonState {
         };
 
         let now_ms = self.clock().now_ms();
-        let verifier = Ed25519Verifier;
+        let verifier = CoreEd25519Verifier;
         let mut applied_count = 0usize;
         let mut duplicate_count = 0usize;
         let mut new_messages: Vec<BoardMessage> = Vec::new();

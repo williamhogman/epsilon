@@ -10,6 +10,7 @@ use futures::StreamExt;
 use futures::channel::mpsc::UnboundedSender;
 use serde::{Deserialize, Serialize};
 
+pub use crate::base64::encode_base64;
 use crate::discovery::{join_posix_path, normalize_posix_path};
 use crate::error::{CoreError, CoreResult};
 use crate::seams::{
@@ -1448,38 +1449,6 @@ fn truncate_head_tail_utf8_inner(
     out.push_str(&text[tail_start..]);
     debug_assert!(out.len() <= max_bytes);
     (out, true, true)
-}
-
-/// Pure-Rust standard RFC 4648 base64 encoder (zero extra dependencies).
-pub fn encode_base64(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    let (chunks, rem) = input.as_chunks::<3>();
-    for chunk in chunks {
-        let n = ((chunk[0] as u32) << 16) | ((chunk[1] as u32) << 8) | (chunk[2] as u32);
-        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
-        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
-        out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
-        out.push(TABLE[(n & 0x3F) as usize] as char);
-    }
-    match rem.len() {
-        1 => {
-            let n = (rem[0] as u32) << 16;
-            out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
-            out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
-            out.push('=');
-            out.push('=');
-        }
-        2 => {
-            let n = ((rem[0] as u32) << 16) | ((rem[1] as u32) << 8);
-            out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
-            out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
-            out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
-            out.push('=');
-        }
-        _ => {}
-    }
-    out
 }
 
 const INTERRUPTED_TOOL_OUTPUT: &str =

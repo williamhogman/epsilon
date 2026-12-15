@@ -81,6 +81,9 @@ pub enum CliError {
     #[error("{0}")]
     Core(#[from] epsilon_core::CoreError),
 
+    #[error("{0}")]
+    Bus(#[from] epsilon_bus::BusError),
+
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
 

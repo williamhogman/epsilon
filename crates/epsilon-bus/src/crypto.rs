@@ -5,10 +5,12 @@ use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 
+use crate::error::{BusError, BusResult};
+use crate::primitives::constant_time_eq;
+use crate::traits::{EnvelopeCipher, SignatureSigner, SignatureVerifier};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
-use epsilon_core::{CoreError, CoreResult, EnvelopeCipher, SignatureSigner, SignatureVerifier};
 use epsilon_proto::PeerId;
 use rand::TryRngCore;
 use rand::rngs::OsRng;
@@ -53,7 +55,7 @@ impl fmt::Debug for Ed25519KeyPair {
 
 impl PartialEq for Ed25519KeyPair {
     fn eq(&self, other: &Self) -> bool {
-        epsilon_core::constant_time_eq(&self.signing_key.to_bytes(), &other.signing_key.to_bytes())
+        constant_time_eq(&self.signing_key.to_bytes(), &other.signing_key.to_bytes())
     }
 }
 
@@ -61,11 +63,11 @@ impl Eq for Ed25519KeyPair {}
 
 impl Ed25519KeyPair {
     /// Generate a fresh Ed25519 keypair from the operating system CSPRNG.
-    pub fn try_generate() -> CoreResult<Self> {
+    pub fn try_generate() -> BusResult<Self> {
         let mut seed = [0u8; ED25519_KEY_LEN];
         OsRng
             .try_fill_bytes(&mut seed)
-            .map_err(|err| CoreError::Io(format!("OS CSPRNG failed: {err}")))?;
+            .map_err(|err| BusError::Io(format!("OS CSPRNG failed: {err}")))?;
         let signing_key = SigningKey::from_bytes(&seed);
         seed.zeroize();
         Ok(Self { signing_key })
@@ -86,10 +88,10 @@ impl Ed25519KeyPair {
     }
 
     /// Construct an [`Ed25519KeyPair`] from a byte slice, failing closed if length != 32.
-    pub fn from_secret_slice(bytes: &[u8]) -> CoreResult<Self> {
+    pub fn from_secret_slice(bytes: &[u8]) -> BusResult<Self> {
         let mut arr = [0u8; ED25519_KEY_LEN];
         if bytes.len() != ED25519_KEY_LEN {
-            return Err(CoreError::InvalidEntry(format!(
+            return Err(BusError::InvalidEntry(format!(
                 "invalid Ed25519 secret key length: expected {ED25519_KEY_LEN} bytes, got {}",
                 bytes.len()
             )));
@@ -140,9 +142,9 @@ impl Ed25519KeyPair {
     /// (temp file in the same directory + `sync_all` + `rename`).
     ///
     /// Fails closed if `path` is a symlink or directory.
-    pub fn save_to_file(&self, path: &Path) -> CoreResult<()> {
+    pub fn save_to_file(&self, path: &Path) -> BusResult<()> {
         let parent = path.parent().ok_or_else(|| {
-            CoreError::InvalidEntry(format!(
+            BusError::InvalidEntry(format!(
                 "key path '{}' has no parent directory",
                 path.display()
             ))
@@ -156,13 +158,13 @@ impl Ed25519KeyPair {
 
         if let Ok(meta) = fs::symlink_metadata(path) {
             if meta.file_type().is_symlink() {
-                return Err(CoreError::InvalidState(format!(
+                return Err(BusError::InvalidState(format!(
                     "refusing to write key through symlink '{}'",
                     path.display()
                 )));
             }
             if meta.is_dir() {
-                return Err(CoreError::InvalidState(format!(
+                return Err(BusError::InvalidState(format!(
                     "refusing to write key to directory '{}'",
                     path.display()
                 )));
@@ -175,7 +177,7 @@ impl Ed25519KeyPair {
         secret.zeroize();
         encoded.push('\n');
 
-        let write_result = (|| -> CoreResult<()> {
+        let write_result = (|| -> BusResult<()> {
             #[cfg(unix)]
             let mut file = {
                 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -185,14 +187,14 @@ impl Ed25519KeyPair {
                     .mode(0o600)
                     .open(&tmp_path)
                     .map_err(|err| {
-                        CoreError::Io(format!(
+                        BusError::Io(format!(
                             "failed to create temp key file '{}': {err}",
                             tmp_path.display()
                         ))
                     })?;
                 f.set_permissions(fs::Permissions::from_mode(0o600))
                     .map_err(|err| {
-                        CoreError::Io(format!(
+                        BusError::Io(format!(
                             "failed to set 0600 permissions on '{}': {err}",
                             tmp_path.display()
                         ))
@@ -205,20 +207,20 @@ impl Ed25519KeyPair {
                 .create_new(true)
                 .open(&tmp_path)
                 .map_err(|err| {
-                    CoreError::Io(format!(
+                    BusError::Io(format!(
                         "failed to create temp key file '{}': {err}",
                         tmp_path.display()
                     ))
                 })?;
 
             file.write_all(encoded.as_bytes()).map_err(|err| {
-                CoreError::Io(format!(
+                BusError::Io(format!(
                     "failed to write temp key file '{}': {err}",
                     tmp_path.display()
                 ))
             })?;
             file.sync_all().map_err(|err| {
-                CoreError::Io(format!(
+                BusError::Io(format!(
                     "failed to sync temp key file '{}': {err}",
                     tmp_path.display()
                 ))
@@ -226,7 +228,7 @@ impl Ed25519KeyPair {
             drop(file);
 
             fs::rename(&tmp_path, path).map_err(|err| {
-                CoreError::Io(format!(
+                BusError::Io(format!(
                     "failed to atomically rename temp key '{}' to '{}': {err}",
                     tmp_path.display(),
                     path.display()
@@ -243,12 +245,12 @@ impl Ed25519KeyPair {
     }
 
     /// Load an Ed25519 private key from `path`, failing closed on:
-    /// - missing file (`CoreError::NotFound`)
+    /// - missing file (`BusError::NotFound`)
     /// - symlinks (`O_NOFOLLOW` on Unix) or non-regular files (opened with `O_NONBLOCK` on Unix
     ///   so FIFOs never hang `open(2)`)
     /// - insecure Unix permissions (any group, other, execute, or special mode bits set)
     /// - oversized or malformed key content
-    pub fn load_from_file(path: &Path) -> CoreResult<Self> {
+    pub fn load_from_file(path: &Path) -> BusResult<Self> {
         #[cfg(unix)]
         let file = {
             use std::os::unix::fs::OpenOptionsExt;
@@ -263,13 +265,13 @@ impl Ed25519KeyPair {
         let file = match file {
             Ok(f) => f,
             Err(err) if err.kind() == ErrorKind::NotFound => {
-                return Err(CoreError::NotFound(format!(
+                return Err(BusError::NotFound(format!(
                     "key file '{}' not found",
                     path.display()
                 )));
             }
             Err(err) => {
-                return Err(CoreError::Io(format!(
+                return Err(BusError::Io(format!(
                     "failed to open key file '{}': {err}",
                     path.display()
                 )));
@@ -277,13 +279,13 @@ impl Ed25519KeyPair {
         };
 
         let meta = file.metadata().map_err(|err| {
-            CoreError::Io(format!(
+            BusError::Io(format!(
                 "failed to stat key file '{}': {err}",
                 path.display()
             ))
         })?;
         if !meta.is_file() {
-            return Err(CoreError::InvalidState(format!(
+            return Err(BusError::InvalidState(format!(
                 "refusing to load non-regular key path '{}'",
                 path.display()
             )));
@@ -295,7 +297,7 @@ impl Ed25519KeyPair {
             let mode = meta.permissions().mode();
             // Reject any group/other bits (0o077), execute bit (0o100), or special bits (0o7000).
             if (mode & 0o7177) != 0 {
-                return Err(CoreError::InvalidState(format!(
+                return Err(BusError::InvalidState(format!(
                     "refusing to load key file '{}' with insecure permissions {:04o}; expected 0600",
                     path.display(),
                     mode & 0o7777
@@ -307,14 +309,14 @@ impl Ed25519KeyPair {
         file.take(MAX_KEY_FILE_BYTES + 1)
             .read_to_end(&mut raw)
             .map_err(|err| {
-                CoreError::Io(format!(
+                BusError::Io(format!(
                     "failed to read key file '{}': {err}",
                     path.display()
                 ))
             })?;
         if (raw.len() as u64) > MAX_KEY_FILE_BYTES {
             raw.zeroize();
-            return Err(CoreError::InvalidEntry(format!(
+            return Err(BusError::InvalidEntry(format!(
                 "key file '{}' exceeds maximum allowed size ({MAX_KEY_FILE_BYTES} bytes)",
                 path.display()
             )));
@@ -330,10 +332,10 @@ impl Ed25519KeyPair {
     ///
     /// Fails closed (without overwriting) if `path` exists with insecure permissions or
     /// malformed contents.
-    pub fn load_or_generate(path: &Path) -> CoreResult<Self> {
+    pub fn load_or_generate(path: &Path) -> BusResult<Self> {
         match Self::load_from_file(path) {
             Ok(kp) => Ok(kp),
-            Err(CoreError::NotFound(_)) => {
+            Err(BusError::NotFound(_)) => {
                 let kp = Self::try_generate()?;
                 kp.save_to_file(path)?;
                 Ok(kp)
@@ -401,7 +403,7 @@ impl Drop for SwarmKey {
 
 impl PartialEq for SwarmKey {
     fn eq(&self, other: &Self) -> bool {
-        epsilon_core::constant_time_eq(&self.bytes, &other.bytes)
+        constant_time_eq(&self.bytes, &other.bytes)
     }
 }
 
@@ -409,11 +411,11 @@ impl Eq for SwarmKey {}
 
 impl SwarmKey {
     /// Generate a fresh 32-byte swarm key using the OS CSPRNG.
-    pub fn try_generate() -> CoreResult<Self> {
+    pub fn try_generate() -> BusResult<Self> {
         let mut bytes = [0u8; CHACHA20_POLY1305_KEY_LEN];
         OsRng
             .try_fill_bytes(&mut bytes)
-            .map_err(|err| CoreError::Io(format!("OS CSPRNG failed: {err}")))?;
+            .map_err(|err| BusError::Io(format!("OS CSPRNG failed: {err}")))?;
         Ok(Self { bytes })
     }
 
@@ -428,9 +430,9 @@ impl SwarmKey {
     }
 
     /// Construct a [`SwarmKey`] from a byte slice, failing closed if `slice.len() != 32`.
-    pub fn from_slice(slice: &[u8]) -> CoreResult<Self> {
+    pub fn from_slice(slice: &[u8]) -> BusResult<Self> {
         if slice.len() != CHACHA20_POLY1305_KEY_LEN {
-            return Err(CoreError::InvalidEntry(format!(
+            return Err(BusError::InvalidEntry(format!(
                 "invalid ChaCha20-Poly1305 key length: expected {CHACHA20_POLY1305_KEY_LEN} bytes, got {}",
                 slice.len()
             )));
@@ -457,11 +459,11 @@ pub struct ChaCha20Poly1305Cipher;
 
 impl ChaCha20Poly1305Cipher {
     /// Generate a fresh 12-byte random nonce using the OS CSPRNG.
-    pub fn try_generate_nonce() -> CoreResult<[u8; CHACHA20_POLY1305_NONCE_LEN]> {
+    pub fn try_generate_nonce() -> BusResult<[u8; CHACHA20_POLY1305_NONCE_LEN]> {
         let mut nonce = [0u8; CHACHA20_POLY1305_NONCE_LEN];
         OsRng
             .try_fill_bytes(&mut nonce)
-            .map_err(|err| CoreError::Io(format!("OS CSPRNG failed: {err}")))?;
+            .map_err(|err| BusError::Io(format!("OS CSPRNG failed: {err}")))?;
         Ok(nonce)
     }
 
@@ -478,7 +480,7 @@ impl ChaCha20Poly1305Cipher {
         nonce: &[u8],
         aad: &[u8],
         plaintext: &[u8],
-    ) -> CoreResult<Vec<u8>> {
+    ) -> BusResult<Vec<u8>> {
         let swarm_key = SwarmKey::from_slice(key)?;
         self.encrypt(swarm_key.as_bytes(), nonce, aad, plaintext)
     }
@@ -491,7 +493,7 @@ impl ChaCha20Poly1305Cipher {
         nonce: &[u8],
         aad: &[u8],
         ciphertext: &[u8],
-    ) -> CoreResult<Vec<u8>> {
+    ) -> BusResult<Vec<u8>> {
         let swarm_key = SwarmKey::from_slice(key)?;
         self.decrypt(swarm_key.as_bytes(), nonce, aad, ciphertext)
     }
@@ -504,9 +506,9 @@ impl EnvelopeCipher for ChaCha20Poly1305Cipher {
         nonce: &[u8],
         aad: &[u8],
         plaintext: &[u8],
-    ) -> CoreResult<Vec<u8>> {
+    ) -> BusResult<Vec<u8>> {
         if nonce.len() != CHACHA20_POLY1305_NONCE_LEN {
-            return Err(CoreError::InvalidEntry(format!(
+            return Err(BusError::InvalidEntry(format!(
                 "invalid ChaCha20-Poly1305 nonce length: expected {CHACHA20_POLY1305_NONCE_LEN} bytes, got {}",
                 nonce.len()
             )));
@@ -522,7 +524,7 @@ impl EnvelopeCipher for ChaCha20Poly1305Cipher {
                 },
             )
             .map_err(|_| {
-                CoreError::InvalidState("ChaCha20-Poly1305 AEAD encryption failed".to_owned())
+                BusError::InvalidState("ChaCha20-Poly1305 AEAD encryption failed".to_owned())
             })
     }
 
@@ -532,15 +534,15 @@ impl EnvelopeCipher for ChaCha20Poly1305Cipher {
         nonce: &[u8],
         aad: &[u8],
         ciphertext: &[u8],
-    ) -> CoreResult<Vec<u8>> {
+    ) -> BusResult<Vec<u8>> {
         if nonce.len() != CHACHA20_POLY1305_NONCE_LEN {
-            return Err(CoreError::InvalidEntry(format!(
+            return Err(BusError::InvalidEntry(format!(
                 "invalid ChaCha20-Poly1305 nonce length: expected {CHACHA20_POLY1305_NONCE_LEN} bytes, got {}",
                 nonce.len()
             )));
         }
         if ciphertext.len() < CHACHA20_POLY1305_TAG_LEN {
-            return Err(CoreError::InvalidState(format!(
+            return Err(BusError::InvalidState(format!(
                 "invalid ChaCha20-Poly1305 ciphertext: length {} is shorter than {CHACHA20_POLY1305_TAG_LEN}-byte tag",
                 ciphertext.len()
             )));
@@ -556,20 +558,20 @@ impl EnvelopeCipher for ChaCha20Poly1305Cipher {
                 },
             )
             .map_err(|_| {
-                CoreError::InvalidState(
+                BusError::InvalidState(
                     "ChaCha20-Poly1305 AEAD authentication failed (wrong key, wrong nonce, tampered ciphertext, or tampered AAD)".to_owned(),
                 )
             })
     }
 }
 
-fn parse_key_file_bytes(raw: &[u8]) -> CoreResult<Ed25519KeyPair> {
+fn parse_key_file_bytes(raw: &[u8]) -> BusResult<Ed25519KeyPair> {
     let text = std::str::from_utf8(raw)
-        .map_err(|_| CoreError::InvalidEntry("key file contains non-UTF-8 bytes".to_owned()))?;
+        .map_err(|_| BusError::InvalidEntry("key file contains non-UTF-8 bytes".to_owned()))?;
     let trimmed = text.strip_suffix('\n').unwrap_or(text);
     let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
     let mut seed = decode_strict_lowercase_hex::<ED25519_KEY_LEN>(trimmed).ok_or_else(|| {
-        CoreError::InvalidEntry(
+        BusError::InvalidEntry(
             "invalid Ed25519 key file: expected exactly 64 lowercase hex characters".to_owned(),
         )
     })?;
@@ -593,10 +595,10 @@ fn decode_strict_lowercase_hex<const N: usize>(input: &str) -> Option<[u8; N]> {
     Some(out)
 }
 
-fn ensure_private_parent_dir(dir: &Path) -> CoreResult<()> {
+fn ensure_private_parent_dir(dir: &Path) -> BusResult<()> {
     if dir.exists() {
         if !dir.is_dir() {
-            return Err(CoreError::InvalidState(format!(
+            return Err(BusError::InvalidState(format!(
                 "key parent path '{}' is not a directory",
                 dir.display()
             )));
@@ -604,7 +606,7 @@ fn ensure_private_parent_dir(dir: &Path) -> CoreResult<()> {
         return Ok(());
     }
     fs::create_dir_all(dir).map_err(|err| {
-        CoreError::Io(format!(
+        BusError::Io(format!(
             "failed to create key directory '{}': {err}",
             dir.display()
         ))
@@ -613,7 +615,7 @@ fn ensure_private_parent_dir(dir: &Path) -> CoreResult<()> {
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|err| {
-            CoreError::Io(format!(
+            BusError::Io(format!(
                 "failed to set 0700 permissions on '{}': {err}",
                 dir.display()
             ))
@@ -622,11 +624,11 @@ fn ensure_private_parent_dir(dir: &Path) -> CoreResult<()> {
     Ok(())
 }
 
-fn unique_temp_path(dir: &Path, target: &Path) -> CoreResult<PathBuf> {
+fn unique_temp_path(dir: &Path, target: &Path) -> BusResult<PathBuf> {
     let mut rand_bytes = [0u8; 8];
     OsRng
         .try_fill_bytes(&mut rand_bytes)
-        .map_err(|err| CoreError::Io(format!("OS CSPRNG failed: {err}")))?;
+        .map_err(|err| BusError::Io(format!("OS CSPRNG failed: {err}")))?;
     let base = target
         .file_name()
         .and_then(|n| n.to_str())
@@ -724,7 +726,7 @@ mod tests {
         handle.join().expect("fifo loader thread panicked");
 
         match load_res {
-            Err(CoreError::InvalidState(msg)) => {
+            Err(BusError::InvalidState(msg)) => {
                 assert!(
                     msg.contains("non-regular"),
                     "expected non-regular error message, got: {msg}"
@@ -733,7 +735,7 @@ mod tests {
             other => panic!("expected InvalidState(non-regular) for FIFO, got: {other:?}"),
         }
         assert!(
-            matches!(load_or_gen_res, Err(CoreError::InvalidState(_))),
+            matches!(load_or_gen_res, Err(BusError::InvalidState(_))),
             "expected load_or_generate to fail closed on FIFO without overwriting, got: {load_or_gen_res:?}"
         );
     }
