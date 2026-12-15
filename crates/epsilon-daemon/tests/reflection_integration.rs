@@ -1206,3 +1206,243 @@ async fn coordinator_woken_by_self_reflect_never_retriggers_auto_reflection() {
 
     running.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn reflection_watermark_persists_across_daemon_restart_without_duplicate_spawn() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home_dir = tmp.path().join("home");
+    let repo_dir = tmp.path().join("repo");
+    fs::create_dir_all(&repo_dir).expect("mkdir repo");
+    init_git_repo(&repo_dir);
+
+    let clock = Arc::new(ManualClock::new(110_000));
+
+    let count_reflector_sessions = |client: RpcClient| async move {
+        let all = client
+            .call("session.list", json!({}))
+            .await
+            .expect("session.list");
+        all["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|s| {
+                let sid = s["session_id"].as_str()?;
+                sid.starts_with("refl_sess").then(|| sid.to_owned())
+            })
+            .collect::<Vec<_>>()
+    };
+
+    // --- Daemon #1: Turn 1 has a sleep_calls=1 anomaly -> spawns Reflector #1 -> records to reflections.jsonl ---
+    let model1 = Arc::new(ScriptedModelClient::new(vec![
+        // Turn 1: anomaly #1 (`sleep 0`) -> triggers Reflector #1
+        bash_call_turn("sl-1", "sleep 0", 1_000, 800),
+        text_turn_with_usage("turn 1 done", 1_000, 800, 50),
+        // Reflector #1 turn
+        text_turn_with_usage("reflector 1 audited turn 1", 500, 200, 20),
+    ]));
+
+    let config1 = DaemonConfig::for_home_dir(&home_dir)
+        .with_clock(Arc::clone(&clock) as Arc<dyn Clock>)
+        .with_model(Arc::clone(&model1) as Arc<dyn ModelClient>)
+        .with_enable_auto_reflection(true)
+        .with_enable_iroh_inbound_supervisor(false);
+    let server1 = DaemonServer::bind(config1).await.expect("bind daemon 1");
+    let sock1 = server1.socket_path().to_path_buf();
+    let running1 = server1.spawn();
+    let client1 = RpcClient::connect_unix(&sock1)
+        .await
+        .expect("connect daemon 1");
+
+    client1
+        .call(
+            "project.create",
+            json!({
+                "slug": "restart-wm-proj",
+                "repo_path": repo_dir.to_string_lossy(),
+                "reflection_policy": "on_anomaly",
+            }),
+        )
+        .await
+        .expect("project.create");
+
+    client1
+        .call(
+            "session.create",
+            json!({
+                "workspace_path": repo_dir.to_string_lossy(),
+                "session_id": "sess-restart-wm",
+            }),
+        )
+        .await
+        .expect("session.create");
+
+    client1
+        .call(
+            "session.prompt",
+            json!({ "session_id": "sess-restart-wm", "text": "turn 1 anomaly", "wait": true }),
+        )
+        .await
+        .expect("turn 1");
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        running1.state().wait_for_idle_reflectors(),
+    )
+    .await
+    .expect("reflector 1 finishes");
+
+    let refl_ids_d1 = count_reflector_sessions(client1.clone()).await;
+    assert_eq!(refl_ids_d1.len(), 1, "Daemon #1 must spawn Reflector #1");
+    assert_eq!(
+        model1.calls(),
+        3,
+        "Turn 1 (2 calls) + Reflector #1 (1 call)"
+    );
+
+    // Record Reflector #1's outcome into `<home>/telemetry/reflections.jsonl`.
+    clock.advance(50);
+    client1
+        .call(
+            "telemetry.record_reflection",
+            json!({
+                "source_session_id": "sess-restart-wm",
+                "reflector_session_id": refl_ids_d1[0],
+                "project": "restart-wm-proj",
+                "status": "nothing_notable",
+                "summary": "Turn-1 sleep anomaly audited cleanly."
+            }),
+        )
+        .await
+        .expect("record reflection 1");
+
+    let reflections_d1 = client1
+        .call(
+            "telemetry.reflections",
+            json!({ "session_id": "sess-restart-wm" }),
+        )
+        .await
+        .expect("telemetry.reflections on daemon 1");
+    assert_eq!(reflections_d1["count"], 1);
+
+    // Shut down Daemon #1 cleanly (simulating `epsilon daemon upgrade` / restart).
+    running1.shutdown().await.expect("shutdown daemon 1");
+
+    // --- Daemon #2: boot fresh daemon against the SAME `<home>` directory ---
+    let model2 = Arc::new(ScriptedModelClient::new(vec![
+        // Turn 2: clean post-restart turn (sticky sleep_calls=1) -> MUST NOT spawn duplicate reflector!
+        text_turn_with_usage("turn 2 clean after restart", 1_000, 800, 50),
+        // Turn 3: genuinely new anomaly delta (`sleep 0` -> sleep_calls=2 > hydrated watermark 1) -> triggers Reflector #2!
+        bash_call_turn("sl-2", "sleep 0", 1_000, 800),
+        text_turn_with_usage("turn 3 new anomaly", 1_000, 800, 50),
+        // Reflector #2 turn
+        text_turn_with_usage("reflector 2 audited turn 3", 500, 200, 20),
+    ]));
+
+    let config2 = DaemonConfig::for_home_dir(&home_dir)
+        .with_clock(Arc::clone(&clock) as Arc<dyn Clock>)
+        .with_model(Arc::clone(&model2) as Arc<dyn ModelClient>)
+        .with_enable_auto_reflection(true)
+        .with_enable_iroh_inbound_supervisor(false);
+    let server2 = DaemonServer::bind(config2).await.expect("bind daemon 2");
+    let sock2 = server2.socket_path().to_path_buf();
+    let running2 = server2.spawn();
+    let client2 = RpcClient::connect_unix(&sock2)
+        .await
+        .expect("connect daemon 2");
+
+    // Revive the persisted session on Daemon #2 and run clean Turn 2.
+    client2
+        .call("session.open", json!({ "session_id": "sess-restart-wm" }))
+        .await
+        .expect("reopen persisted session on daemon 2");
+
+    clock.advance(100);
+    client2
+        .call(
+            "session.prompt",
+            json!({ "session_id": "sess-restart-wm", "text": "turn 2 clean", "wait": true }),
+        )
+        .await
+        .expect("turn 2 on daemon 2");
+    running2.state().wait_for_idle_reflectors().await;
+
+    assert_eq!(
+        model2.calls(),
+        1,
+        "clean post-restart turn with sticky historical anomaly must NOT spawn a duplicate reflector"
+    );
+    assert_eq!(
+        count_reflector_sessions(client2.clone()).await.len(),
+        1,
+        "zero new reflector sessions may be created for already-audited historical anomalies"
+    );
+    let reflections_after_t2 = client2
+        .call(
+            "telemetry.reflections",
+            json!({ "session_id": "sess-restart-wm" }),
+        )
+        .await
+        .expect("telemetry.reflections after turn 2");
+    assert_eq!(
+        reflections_after_t2["count"], 1,
+        "reflections.jsonl must stay at count 1 after clean post-restart turn"
+    );
+
+    // Turn 3: genuinely new anomaly delta (`sleep_calls` 1 -> 2) MUST spawn Reflector #2 on Daemon #2!
+    clock.advance(100);
+    client2
+        .call(
+            "session.prompt",
+            json!({ "session_id": "sess-restart-wm", "text": "turn 3 new anomaly", "wait": true }),
+        )
+        .await
+        .expect("turn 3 on daemon 2");
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        running2.state().wait_for_idle_reflectors(),
+    )
+    .await
+    .expect("reflector 2 finishes on daemon 2");
+
+    let refl_ids_d2 = count_reflector_sessions(client2.clone()).await;
+    assert_eq!(
+        refl_ids_d2.len(),
+        2,
+        "genuinely new anomaly delta past hydrated watermark MUST spawn Reflector #2"
+    );
+    assert_eq!(
+        model2.calls(),
+        4,
+        "Daemon #2 must execute Turn 2 (1) + Turn 3 (2) + Reflector #2 (1)"
+    );
+
+    let refl_2_id = refl_ids_d2
+        .iter()
+        .find(|id| *id != &refl_ids_d1[0])
+        .expect("second reflector session id");
+    clock.advance(50);
+    client2
+        .call(
+            "telemetry.record_reflection",
+            json!({
+                "source_session_id": "sess-restart-wm",
+                "reflector_session_id": refl_2_id,
+                "project": "restart-wm-proj",
+                "status": "nothing_notable",
+                "summary": "Turn-3 new sleep anomaly audited cleanly."
+            }),
+        )
+        .await
+        .expect("record reflection 2");
+
+    let reflections_after_t3 = client2
+        .call(
+            "telemetry.reflections",
+            json!({ "session_id": "sess-restart-wm" }),
+        )
+        .await
+        .expect("telemetry.reflections after turn 3");
+    assert_eq!(reflections_after_t3["count"], 2);
+
+    running2.shutdown().await.expect("shutdown daemon 2");
+}

@@ -795,6 +795,8 @@ impl DaemonState {
                 break;
             }
             if let Some(snap) = post_turn_telemetry {
+                let skip_auto_reflection = snap.skip_auto_reflection
+                    || self.has_running_tasks_for_session(&record.session_id);
                 self.handle_post_session_telemetry(
                     snap.meta,
                     snap.entries,
@@ -802,7 +804,7 @@ impl DaemonState {
                     snap.outcome,
                     snap.recorded_at_ms,
                     snap.wall_ms,
-                    snap.skip_auto_reflection,
+                    skip_auto_reflection,
                 )
                 .await;
             }
@@ -814,6 +816,8 @@ impl DaemonState {
         // `final_waiters` (so `session.prompt(wait: true)` observes `sessions.jsonl` written),
         // without delaying `dispatch.running = false` for `TurnCompleted` subscribers.
         if let Some(snap) = final_telemetry {
+            let skip_auto_reflection =
+                snap.skip_auto_reflection || self.has_running_tasks_for_session(&record.session_id);
             self.handle_post_session_telemetry(
                 snap.meta,
                 snap.entries,
@@ -821,7 +825,7 @@ impl DaemonState {
                 snap.outcome,
                 snap.recorded_at_ms,
                 snap.wall_ms,
-                snap.skip_auto_reflection,
+                skip_auto_reflection,
             )
             .await;
         }

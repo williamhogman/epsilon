@@ -1464,7 +1464,30 @@ pub struct ModelsArgs {
     pub json: bool,
 }
 
+const PATCH_AFTER_HELP: &str = "\
+Examples:
+  Flag mode (single exact edit):
+    epsilon patch --file src/lib.rs --old 'old text' --new 'new text'
+    epsilon patch --file src/lib.rs --old-file old.txt --new-file new.txt --replace-all
+
+  JSON stdin mode (`--stdin`, strict schema; `replace_all` optional, default false):
+    Single edit:
+      epsilon patch --stdin <<'JSON'
+      {\"file\":\"src/lib.rs\",\"old\":\"a\",\"new\":\"b\",\"replace_all\":false}
+      JSON
+
+    Single-file batch:
+      epsilon patch --stdin <<'JSON'
+      {\"file\":\"src/lib.rs\",\"edits\":[{\"old\":\"a\",\"new\":\"b\"},{\"old\":\"c\",\"new\":\"d\"}]}
+      JSON
+
+    Multi-file array:
+      epsilon patch --stdin <<'JSON'
+      [{\"file\":\"src/a.rs\",\"old\":\"x\",\"new\":\"y\"},{\"file\":\"src/b.rs\",\"old\":\"m\",\"new\":\"n\"}]
+      JSON";
+
 #[derive(Debug, Args)]
+#[command(after_help = PATCH_AFTER_HELP)]
 pub struct PatchArgs {
     /// Target file path (omit or pass `--stdin` to read a JSON patch spec from stdin).
     #[arg(long, value_name = "PATH")]
