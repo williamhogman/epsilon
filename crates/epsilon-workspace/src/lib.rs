@@ -216,9 +216,25 @@ impl WorkspaceBackend for CompositeWorkspaceBackend {
     }
 
     async fn is_dirty(&self, handle: &WorkspaceHandle) -> CoreResult<DirtyStatus> {
+        self.is_dirty_with_merged_refs(handle, &[]).await
+    }
+
+    async fn is_dirty_with_merged_refs(
+        &self,
+        handle: &WorkspaceHandle,
+        extra_merged_refs: &[String],
+    ) -> CoreResult<DirtyStatus> {
         match handle.backend.as_str() {
-            "hyperrepo" => self.hyperrepo.is_dirty(handle).await,
-            "git-worktree" => self.git.is_dirty(handle).await,
+            "hyperrepo" => {
+                self.hyperrepo
+                    .is_dirty_with_merged_refs(handle, extra_merged_refs)
+                    .await
+            }
+            "git-worktree" => {
+                self.git
+                    .is_dirty_with_merged_refs(handle, extra_merged_refs)
+                    .await
+            }
             other => Err(CoreError::Workspace(format!(
                 "unknown workspace backend '{other}' on handle '{}'",
                 handle.name
@@ -227,9 +243,26 @@ impl WorkspaceBackend for CompositeWorkspaceBackend {
     }
 
     async fn remove(&self, handle: &WorkspaceHandle, force: bool) -> CoreResult<()> {
+        self.remove_with_merged_refs(handle, force, &[]).await
+    }
+
+    async fn remove_with_merged_refs(
+        &self,
+        handle: &WorkspaceHandle,
+        force: bool,
+        extra_merged_refs: &[String],
+    ) -> CoreResult<()> {
         match handle.backend.as_str() {
-            "hyperrepo" => self.hyperrepo.remove(handle, force).await,
-            "git-worktree" => self.git.remove(handle, force).await,
+            "hyperrepo" => {
+                self.hyperrepo
+                    .remove_with_merged_refs(handle, force, extra_merged_refs)
+                    .await
+            }
+            "git-worktree" => {
+                self.git
+                    .remove_with_merged_refs(handle, force, extra_merged_refs)
+                    .await
+            }
             other => Err(CoreError::Workspace(format!(
                 "unknown workspace backend '{other}' on handle '{}'",
                 handle.name

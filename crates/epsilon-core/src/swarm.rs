@@ -592,6 +592,44 @@ impl SwarmManager {
         self.workspace_handles.get(name)
     }
 
+    /// Resolve the spawning parent member's current git branch ref (if any) so `PR-09`
+    /// dirty-worktree checks treat commits merged into a live parent Director branch as merged
+    /// in addition to `main` (Card #166).
+    pub fn parent_merged_refs(&self, target: &str) -> Vec<String> {
+        let Some(target_member) = self.roster.members.get(target) else {
+            return Vec::new();
+        };
+        let Some(parent_name) = target_member.spawned_by.as_deref() else {
+            return Vec::new();
+        };
+        if parent_name == target {
+            return Vec::new();
+        }
+        let Some(parent_member) = self.roster.members.get(parent_name) else {
+            return Vec::new();
+        };
+        if parent_member.state == MemberState::Killed {
+            return Vec::new();
+        }
+        let parent_branch = self
+            .workspace_handles
+            .get(parent_name)
+            .and_then(|h| h.branch.as_deref())
+            .or(parent_member.branch.as_deref());
+        let Some(branch) = parent_branch else {
+            return Vec::new();
+        };
+        let target_branch = self
+            .workspace_handles
+            .get(target)
+            .and_then(|h| h.branch.as_deref())
+            .or(target_member.branch.as_deref());
+        if branch.is_empty() || target_branch == Some(branch) {
+            return Vec::new();
+        }
+        vec![branch.to_owned()]
+    }
+
     /// Return all active local members that were spawned via inbound remote dispatch (`[D68]`).
     pub fn remote_dispatched_members(&self) -> &BTreeSet<String> {
         &self.remote_dispatched_members
@@ -1248,8 +1286,13 @@ impl SwarmManager {
                     backend: self.deps.workspace.name().to_owned(),
                 });
 
+            let extra_merged_refs = self.parent_merged_refs(target);
             if !force {
-                let dirty = self.deps.workspace.is_dirty(&handle).await?;
+                let dirty = self
+                    .deps
+                    .workspace
+                    .is_dirty_with_merged_refs(&handle, &extra_merged_refs)
+                    .await?;
                 if dirty.has_uncommitted_work() {
                     return Err(CoreError::DirtyWorkspace {
                         path: handle.path,
@@ -1262,7 +1305,10 @@ impl SwarmManager {
                 }
             }
 
-            self.deps.workspace.remove(&handle, force).await?;
+            self.deps
+                .workspace
+                .remove_with_merged_refs(&handle, force, &extra_merged_refs)
+                .await?;
             self.workspace_handles.remove(target);
         }
         self.remote_dispatched_members.remove(target);
@@ -1348,7 +1394,8 @@ impl SwarmManager {
 
         // Phase 1 (Atomic PR-09 check): verify EVERY isolated workspace in the subtree is clean
         // before mutating state or removing ANY worktree.
-        let mut handles_to_remove: BTreeMap<String, WorkspaceHandle> = BTreeMap::new();
+        let mut handles_to_remove: BTreeMap<String, (WorkspaceHandle, Vec<String>)> =
+            BTreeMap::new();
         for target_name in &live_targets {
             let member = self
                 .roster
@@ -1372,8 +1419,13 @@ impl SwarmManager {
                         mode: member.workspace_mode,
                         backend: self.deps.workspace.name().to_owned(),
                     });
+                let extra_merged_refs = self.parent_merged_refs(target_name);
                 if !force {
-                    let dirty = self.deps.workspace.is_dirty(&handle).await?;
+                    let dirty = self
+                        .deps
+                        .workspace
+                        .is_dirty_with_merged_refs(&handle, &extra_merged_refs)
+                        .await?;
                     if dirty.has_uncommitted_work() {
                         return Err(CoreError::DirtyWorkspace {
                             path: handle.path,
@@ -1385,15 +1437,18 @@ impl SwarmManager {
                         });
                     }
                 }
-                handles_to_remove.insert(target_name.clone(), handle);
+                handles_to_remove.insert(target_name.clone(), (handle, extra_merged_refs));
             }
         }
 
         // Phase 2: remove worktrees and mark Killed strictly in post-order (children before parents).
         let mut killed = Vec::with_capacity(live_targets.len());
         for target_name in live_targets {
-            if let Some(handle) = handles_to_remove.remove(&target_name) {
-                self.deps.workspace.remove(&handle, force).await?;
+            if let Some((handle, extra_merged_refs)) = handles_to_remove.remove(&target_name) {
+                self.deps
+                    .workspace
+                    .remove_with_merged_refs(&handle, force, &extra_merged_refs)
+                    .await?;
                 self.workspace_handles.remove(&target_name);
             }
             self.remote_dispatched_members.remove(&target_name);
@@ -1652,9 +1707,10 @@ impl SwarmManager {
         }
 
         let body = body.into();
-        // `BoardEntryKind::Card` wake-ups are routed strictly by explicit recipients (`to`),
-        // never by scanning Card prose for `@all` or `@member` substrings (`op-930ea2d023c75b4c`).
-        let mentions = if kind == BoardEntryKind::Card {
+        // `BoardEntryKind::Card` and `BoardEntryKind::CardResponse` wake-ups are routed strictly
+        // by explicit recipients (`to`), never by scanning rendered prose for `@all` or `@member`
+        // substrings (`op-930ea2d023c75b4c`, Card #245).
+        let mentions = if matches!(kind, BoardEntryKind::Card | BoardEntryKind::CardResponse) {
             parse_mentions("", explicit_to)
         } else {
             parse_mentions(&body, explicit_to)
@@ -1915,7 +1971,10 @@ impl SwarmManager {
                 payload,
                 delegated_by,
             } => {
-                let normalized_mentions = if *entry_kind == BoardEntryKind::Card {
+                let normalized_mentions = if matches!(
+                    *entry_kind,
+                    BoardEntryKind::Card | BoardEntryKind::CardResponse
+                ) {
                     parse_mentions("", mentions)
                 } else {
                     parse_mentions(body, mentions)
@@ -2125,9 +2184,9 @@ impl SwarmManager {
                         not_redelivered
                             && entry.seq > member.last_board_seq
                             && entry.from != target
-                            && (is_coordinator
-                                || entry.seq == seq
-                                || entry.mentions.iter().any(|m| m == &target || m == "all"))
+                            && (entry.seq == seq
+                                || entry.mentions.iter().any(|m| m == &target || m == "all")
+                                || (is_coordinator && entry.mentions.is_empty()))
                     })
                     .map(BoardEntry::to_board_message)
                     .collect();
@@ -3957,5 +4016,404 @@ mod tests {
         }
         assert!(validate_member_slug("worker-1").is_ok());
         assert!(validate_member_slug("cos-helper").is_ok());
+    }
+
+    #[test]
+    fn coordinator_board_catchup_scopes_to_coordinator_all_and_unmentioned_only() {
+        futures::executor::block_on(async {
+            let deps = SwarmDeps {
+                clock: Arc::new(TestClock(1_700_000_000_000)),
+                rng: Arc::new(TestRng(std::sync::atomic::AtomicU64::new(31))),
+                fs: Arc::new(TestFs::default()),
+                workspace: Arc::new(TestWorkspace),
+            };
+            let mut sw = SwarmManager::create(
+                deps,
+                CreateSwarmConfig {
+                    swarm_id: Some(SwarmId::from("sw-coord-catchup")),
+                    title: "Card #167 Option A".to_owned(),
+                    base_repo_path: "/repo".to_owned(),
+                    swarm_dir: "/sw-coord-catchup".to_owned(),
+                    coordinator_model: ModelConfig::new("gemini-2.5-flash"),
+                    stall_timeout_ms: None,
+                    project: None,
+                },
+            )
+            .await
+            .expect("create swarm");
+
+            sw.add_worker(AddWorkerRequest {
+                requester: COORDINATOR_NAME.to_owned(),
+                name: "ui-director".to_owned(),
+                workspace_mode: WorkspaceMode::Worktree,
+                fork_from_member: None,
+                model: None,
+                shards: None,
+                brief: "direct ui".to_owned(),
+            })
+            .await
+            .expect("add ui-director");
+            sw.add_worker(AddWorkerRequest {
+                requester: "ui-director".to_owned(),
+                name: "ui-maker".to_owned(),
+                workspace_mode: WorkspaceMode::Worktree,
+                fork_from_member: None,
+                model: None,
+                shards: None,
+                brief: "build ui".to_owned(),
+            })
+            .await
+            .expect("add ui-maker");
+
+            // Seq 1: specialist post mentioning ONLY @ui-director -> must NOT be bundled into
+            // @coordinator's unread catch-up.
+            let (m1, w1) = sw
+                .post_board("ui-maker", "@ui-director depth-2 slice ready", &[], false)
+                .await
+                .expect("seq 1");
+            assert_eq!(m1.seq, 1);
+            assert_eq!(w1.len(), 1);
+            assert_eq!(w1[0].member, "ui-director");
+
+            // Seq 2: unmentioned status post -> MUST be delivered to @coordinator on catch-up.
+            let (m2, w2) = sw
+                .post_board("ui-maker", "background asset compile finished", &[], false)
+                .await
+                .expect("seq 2");
+            assert_eq!(m2.seq, 2);
+            assert!(w2.is_empty());
+
+            // Seq 3: @coordinator mention wakes coordinator with [2, 3] (excluding seq 1!).
+            let (m3, w3) = sw
+                .post_board("ui-director", "@coordinator wave summary ready", &[], false)
+                .await
+                .expect("seq 3");
+            assert_eq!(m3.seq, 3);
+            assert_eq!(w3.len(), 1);
+            assert_eq!(w3[0].member, COORDINATOR_NAME);
+            let coord_seqs_3: Vec<u64> = w3[0].unread_messages.iter().map(|m| m.seq).collect();
+            assert_eq!(
+                coord_seqs_3,
+                vec![2, 3],
+                "@coordinator catch-up must include unmentioned + @coordinator and exclude @ui-director-only seq 1"
+            );
+
+            // @coordinator can still inspect full board on demand via board_tail.
+            let tail_seqs: Vec<u64> = sw.board_tail(0).into_iter().map(|m| m.seq).collect();
+            assert_eq!(tail_seqs, vec![1, 2, 3]);
+
+            // Seq 4: another @ui-director-only post.
+            let (m4, _) = sw
+                .post_board("ui-maker", "@ui-director follow-up diff", &[], false)
+                .await
+                .expect("seq 4");
+            assert_eq!(m4.seq, 4);
+
+            // Seq 5: @all broadcast wakes @coordinator with ONLY [5] (excluding seq 4!).
+            let (m5, w5) = sw
+                .post_board("ui-director", "@all merge freeze", &[], false)
+                .await
+                .expect("seq 5");
+            assert_eq!(m5.seq, 5);
+            let coord_w5 = w5
+                .iter()
+                .find(|w| w.member == COORDINATOR_NAME)
+                .expect("coordinator wakes on @all");
+            let coord_seqs_5: Vec<u64> = coord_w5.unread_messages.iter().map(|m| m.seq).collect();
+            assert_eq!(
+                coord_seqs_5,
+                vec![5],
+                "@coordinator @all wake-up must deliver seq 5 without bundling @ui-director-only seq 4"
+            );
+        });
+    }
+
+    #[test]
+    fn card_response_prose_mentions_do_not_trigger_worker_wakeups_locally_or_via_sync() {
+        futures::executor::block_on(async {
+            let deps_a = SwarmDeps {
+                clock: Arc::new(TestClock(1_700_000_000_000)),
+                rng: Arc::new(TestRng(std::sync::atomic::AtomicU64::new(41))),
+                fs: Arc::new(TestFs::default()),
+                workspace: Arc::new(TestWorkspace),
+            };
+            let mut sw_a = SwarmManager::create(
+                deps_a,
+                CreateSwarmConfig {
+                    swarm_id: Some(SwarmId::from("sw-card-resp-mentions")),
+                    title: "Card #245".to_owned(),
+                    base_repo_path: "/repo".to_owned(),
+                    swarm_dir: "/sw-a".to_owned(),
+                    coordinator_model: ModelConfig::new("gemini-2.5-flash"),
+                    stall_timeout_ms: None,
+                    project: None,
+                },
+            )
+            .await
+            .expect("create swarm a");
+            sw_a.add_worker(AddWorkerRequest {
+                requester: COORDINATOR_NAME.to_owned(),
+                name: "worker-1".to_owned(),
+                workspace_mode: WorkspaceMode::Inherit,
+                fork_from_member: None,
+                model: None,
+                shards: None,
+                brief: "stand by".to_owned(),
+            })
+            .await
+            .expect("add worker-1 a");
+            sw_a.set_member_state("worker-1", MemberState::Waiting)
+                .await
+                .expect("waiting a");
+
+            let deps_b = SwarmDeps {
+                clock: Arc::new(TestClock(1_700_000_000_000)),
+                rng: Arc::new(TestRng(std::sync::atomic::AtomicU64::new(51))),
+                fs: Arc::new(TestFs::default()),
+                workspace: Arc::new(TestWorkspace),
+            };
+            let mut sw_b = SwarmManager::create(
+                deps_b,
+                CreateSwarmConfig {
+                    swarm_id: Some(SwarmId::from("sw-card-resp-mentions")),
+                    title: "Card #245".to_owned(),
+                    base_repo_path: "/repo".to_owned(),
+                    swarm_dir: "/sw-b".to_owned(),
+                    coordinator_model: ModelConfig::new("gemini-2.5-flash"),
+                    stall_timeout_ms: None,
+                    project: None,
+                },
+            )
+            .await
+            .expect("create swarm b");
+            sw_b.add_worker(AddWorkerRequest {
+                requester: COORDINATOR_NAME.to_owned(),
+                name: "worker-1".to_owned(),
+                workspace_mode: WorkspaceMode::Inherit,
+                fork_from_member: None,
+                model: None,
+                shards: None,
+                brief: "stand by".to_owned(),
+            })
+            .await
+            .expect("add worker-1 b");
+            sw_b.set_member_state("worker-1", MemberState::Waiting)
+                .await
+                .expect("waiting b");
+
+            let peer_hex = "b".repeat(64);
+            let peer_id = PeerId::parse(&peer_hex).expect("peer id");
+            let signer = TestStubSigner(peer_hex);
+            let verifier = TestStubVerifier;
+
+            // Case 1: CardResponse addressed to to=["coordinator"] whose text contains @all and @worker-1.
+            let resp_to_coord = epsilon_proto::CardResponsePayload {
+                card_id: "op-167".to_owned(),
+                selected_choices: vec!["option-a".to_owned()],
+                action: None,
+                text: Some(
+                    "Pick Option (A): scope catch-up instead of waking @all or @worker-1"
+                        .to_owned(),
+                ),
+                data_json: None,
+                next_state: Some(CardLifecycleState::Responded),
+            };
+            let (entry_c, env_c, wakes_c) = sw_a
+                .post_board_v2_signed(
+                    "user",
+                    "[card_response:op-167] Option (A): do not wake @all or @worker-1",
+                    &[COORDINATOR_NAME.to_owned()],
+                    false,
+                    BoardEntryKind::CardResponse,
+                    Some("op-167".to_owned()),
+                    Some("op-167".to_owned()),
+                    Some(BoardPayload::CardResponse(Box::new(resp_to_coord))),
+                    peer_id.clone(),
+                    &signer,
+                    &verifier,
+                )
+                .await
+                .expect("post card response to coordinator");
+
+            assert_eq!(entry_c.mentions, vec![COORDINATOR_NAME.to_owned()]);
+            assert_eq!(
+                wakes_c.len(),
+                1,
+                "only coordinator should wake: {wakes_c:?}"
+            );
+            assert_eq!(wakes_c[0].member, COORDINATOR_NAME);
+            assert_eq!(sw_a.member("worker-1").unwrap().state, MemberState::Waiting);
+
+            let synced_c = sw_b
+                .apply_remote_sync_envelope(env_c, 1_700_000_000_000, None, &verifier)
+                .await
+                .expect("sync card response to coordinator");
+            assert_eq!(
+                synced_c.board_entry.expect("entry").mentions,
+                vec![COORDINATOR_NAME.to_owned()]
+            );
+            assert_eq!(synced_c.wake_ups.len(), 1);
+            assert_eq!(synced_c.wake_ups[0].member, COORDINATOR_NAME);
+            assert_eq!(sw_b.member("worker-1").unwrap().state, MemberState::Waiting);
+
+            // Case 2: CardResponse addressed to to=["user"] whose text contains @all and @worker-1.
+            let resp_to_user = epsilon_proto::CardResponsePayload {
+                card_id: "op-245".to_owned(),
+                selected_choices: vec![],
+                action: Some("ack".to_owned()),
+                text: Some("Acknowledged @all and @worker-1 prose mention leak".to_owned()),
+                data_json: None,
+                next_state: Some(CardLifecycleState::Resolved),
+            };
+            let (entry_u, env_u, wakes_u) = sw_a
+                .post_board_v2_signed(
+                    COORDINATOR_NAME,
+                    "[card_response:op-245] Acknowledged @all and @worker-1 prose mention leak",
+                    &["user".to_owned()],
+                    false,
+                    BoardEntryKind::CardResponse,
+                    Some("op-245".to_owned()),
+                    Some("op-245".to_owned()),
+                    Some(BoardPayload::CardResponse(Box::new(resp_to_user))),
+                    peer_id,
+                    &signer,
+                    &verifier,
+                )
+                .await
+                .expect("post card response to user");
+
+            assert_eq!(entry_u.mentions, vec!["user".to_owned()]);
+            assert!(
+                wakes_u.is_empty(),
+                "CardResponse to user mentioning @all/@worker-1 must emit zero worker wake-ups: {wakes_u:?}"
+            );
+
+            let synced_u = sw_b
+                .apply_remote_sync_envelope(env_u, 1_700_000_000_000, None, &verifier)
+                .await
+                .expect("sync card response to user");
+            assert_eq!(
+                synced_u.board_entry.expect("entry").mentions,
+                vec!["user".to_owned()]
+            );
+            assert!(
+                synced_u.wake_ups.is_empty(),
+                "Synced CardResponse to user mentioning @all/@worker-1 must emit zero worker wake-ups: {:?}",
+                synced_u.wake_ups
+            );
+        });
+    }
+
+    #[test]
+    fn parent_merged_refs_resolves_live_spawning_parent_branch_only() {
+        struct BranchedTestWorkspace;
+
+        #[async_trait::async_trait]
+        impl WorkspaceBackend for BranchedTestWorkspace {
+            fn name(&self) -> &'static str {
+                "test"
+            }
+            async fn detect(&self, _repo_path: &str) -> CoreResult<bool> {
+                Ok(true)
+            }
+            async fn create(
+                &self,
+                repo_path: &str,
+                name: &str,
+                mode: WorkspaceMode,
+            ) -> CoreResult<WorkspaceHandle> {
+                Ok(WorkspaceHandle {
+                    name: name.to_owned(),
+                    path: format!("{repo_path}/{name}"),
+                    branch: (mode != WorkspaceMode::Inherit).then(|| format!("epsilon/{name}")),
+                    mode,
+                    backend: "test".to_owned(),
+                })
+            }
+            async fn fork(
+                &self,
+                source: &WorkspaceHandle,
+                new_name: &str,
+            ) -> CoreResult<WorkspaceHandle> {
+                Ok(WorkspaceHandle {
+                    name: new_name.to_owned(),
+                    path: format!("{}/{new_name}", source.path),
+                    branch: Some(format!("epsilon/{new_name}")),
+                    mode: WorkspaceMode::Fork,
+                    backend: "test".to_owned(),
+                })
+            }
+            async fn is_dirty(&self, _handle: &WorkspaceHandle) -> CoreResult<crate::DirtyStatus> {
+                Ok(crate::DirtyStatus::default())
+            }
+            async fn remove(&self, _handle: &WorkspaceHandle, _force: bool) -> CoreResult<()> {
+                Ok(())
+            }
+            async fn salvage(&self, _handle: &WorkspaceHandle) -> CoreResult<crate::SalvageReport> {
+                Ok(crate::SalvageReport::default())
+            }
+        }
+
+        futures::executor::block_on(async {
+            let deps = SwarmDeps {
+                clock: Arc::new(TestClock(1_700_000_000_000)),
+                rng: Arc::new(TestRng(std::sync::atomic::AtomicU64::new(61))),
+                fs: Arc::new(TestFs::default()),
+                workspace: Arc::new(BranchedTestWorkspace),
+            };
+            let mut sw = SwarmManager::create(
+                deps,
+                CreateSwarmConfig {
+                    swarm_id: Some(SwarmId::from("sw-parent-refs")),
+                    title: "Card #166".to_owned(),
+                    base_repo_path: "/repo".to_owned(),
+                    swarm_dir: "/sw-parent-refs".to_owned(),
+                    coordinator_model: ModelConfig::new("gemini-2.5-flash"),
+                    stall_timeout_ms: None,
+                    project: None,
+                },
+            )
+            .await
+            .expect("create swarm");
+
+            sw.add_worker(AddWorkerRequest {
+                requester: COORDINATOR_NAME.to_owned(),
+                name: "ui-director".to_owned(),
+                workspace_mode: WorkspaceMode::Worktree,
+                fork_from_member: None,
+                model: None,
+                shards: None,
+                brief: "direct ui".to_owned(),
+            })
+            .await
+            .expect("add ui-director");
+            sw.add_worker(AddWorkerRequest {
+                requester: "ui-director".to_owned(),
+                name: "ui-maker".to_owned(),
+                workspace_mode: WorkspaceMode::Worktree,
+                fork_from_member: None,
+                model: None,
+                shards: None,
+                brief: "build ui".to_owned(),
+            })
+            .await
+            .expect("add ui-maker");
+
+            // Depth-1 director was spawned by coordinator (Inherit, no branch) -> empty extra refs.
+            assert!(sw.parent_merged_refs("ui-director").is_empty());
+            // Depth-2 child was spawned by ui-director -> resolves ui-director's branch.
+            assert_eq!(
+                sw.parent_merged_refs("ui-maker"),
+                vec!["epsilon/ui-director".to_owned()]
+            );
+            // Unknown member -> empty.
+            assert!(sw.parent_merged_refs("nonexistent").is_empty());
+
+            // Once parent is killed, parent_merged_refs fails closed (returns empty).
+            sw.kill_worker(COORDINATOR_NAME, "ui-director", true)
+                .await
+                .expect("kill ui-director");
+            assert!(sw.parent_merged_refs("ui-maker").is_empty());
+        });
     }
 }

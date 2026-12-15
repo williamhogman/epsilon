@@ -298,15 +298,34 @@ impl WorkspaceBackend for GitWorktreeBackend {
     }
 
     async fn is_dirty(&self, handle: &WorkspaceHandle) -> CoreResult<DirtyStatus> {
-        git_dirty_status(
+        self.is_dirty_with_merged_refs(handle, &[]).await
+    }
+
+    async fn is_dirty_with_merged_refs(
+        &self,
+        handle: &WorkspaceHandle,
+        extra_merged_refs: &[String],
+    ) -> CoreResult<DirtyStatus> {
+        git_dirty_status_with_extra_refs(
             &self.git_bin,
             Path::new(&handle.path),
             self.base_ref.as_deref(),
+            handle.branch.as_deref(),
+            extra_merged_refs,
         )
         .await
     }
 
     async fn remove(&self, handle: &WorkspaceHandle, force: bool) -> CoreResult<()> {
+        self.remove_with_merged_refs(handle, force, &[]).await
+    }
+
+    async fn remove_with_merged_refs(
+        &self,
+        handle: &WorkspaceHandle,
+        force: bool,
+        extra_merged_refs: &[String],
+    ) -> CoreResult<()> {
         match handle.mode {
             WorkspaceMode::Inherit => return Ok(()),
             WorkspaceMode::Worktree | WorkspaceMode::Fork => {}
@@ -319,7 +338,9 @@ impl WorkspaceBackend for GitWorktreeBackend {
         }
 
         // PR-09: ALWAYS inspect dirty status before removing anything.
-        let status = self.is_dirty(handle).await?;
+        let status = self
+            .is_dirty_with_merged_refs(handle, extra_merged_refs)
+            .await?;
         if status.has_uncommitted_work() && !force {
             return Err(CoreError::DirtyWorkspace {
                 path: handle.path.clone(),
@@ -363,11 +384,59 @@ impl WorkspaceBackend for GitWorktreeBackend {
             )
             .await
             {
-                warn!(
-                    branch = branch,
-                    error = %err,
-                    "failed to delete worker branch after worktree removal"
-                );
+                // `git branch -d` checks ancestry only against `main_repo_root`'s HEAD.
+                // When commits were verified merged into a spawning parent branch in
+                // `extra_merged_refs`, re-verify branch tip ancestry against those refs
+                // before deleting with `-D` so nested worktree cleanup leaves no stale branch.
+                let mut deleted_via_parent_merge = false;
+                if !force
+                    && !extra_merged_refs.is_empty()
+                    && let Ok(Some(branch_sha)) =
+                        try_resolve_commit_sha(&self.git_bin, &main_repo_root, branch).await
+                {
+                    for extra_ref in extra_merged_refs {
+                        if is_own_branch_ref(extra_ref, Some(branch)) {
+                            continue;
+                        }
+                        if let Ok(Some(extra_sha)) =
+                            try_resolve_commit_sha(&self.git_bin, &main_repo_root, extra_ref).await
+                            && matches!(
+                                is_commit_ancestor(
+                                    &self.git_bin,
+                                    &main_repo_root,
+                                    &branch_sha,
+                                    &extra_sha,
+                                )
+                                .await,
+                                Ok(true)
+                            )
+                        {
+                            if let Err(del_err) = run_git_write(
+                                &self.git_bin,
+                                &main_repo_root,
+                                &["branch", "-D", "--", branch],
+                            )
+                            .await
+                            {
+                                warn!(
+                                    branch = branch,
+                                    parent_ref = extra_ref.as_str(),
+                                    error = %del_err,
+                                    "failed to delete parent-merged worker branch after worktree removal"
+                                );
+                            }
+                            deleted_via_parent_merge = true;
+                            break;
+                        }
+                    }
+                }
+                if !deleted_via_parent_merge {
+                    warn!(
+                        branch = branch,
+                        error = %err,
+                        "failed to delete worker branch after worktree removal"
+                    );
+                }
             }
         }
 
@@ -745,17 +814,106 @@ async fn is_commit_ancestor(
     }
 }
 
+fn is_own_branch_ref(extra_ref: &str, own_branch: Option<&str>) -> bool {
+    let Some(branch) = own_branch else {
+        return false;
+    };
+    extra_ref == branch || extra_ref.strip_prefix("refs/heads/") == Some(branch)
+}
+
+/// Resolve a git ref to its full commit SHA, returning `Ok(None)` if the ref does not exist
+/// (exit 1) and failing closed (`Err`) on invalid syntax or git errors (`PR-08`, `PR-09`).
+async fn try_resolve_commit_sha(
+    git_bin: &Path,
+    repo_root: &Path,
+    rev: &str,
+) -> CoreResult<Option<String>> {
+    validate_git_ref(rev)?;
+    if rev == "HEAD" {
+        return Err(CoreError::Workspace(
+            "extra_merged_refs must name an explicit branch or commit ref, not 'HEAD'".to_owned(),
+        ));
+    }
+    let spec = format!("{rev}^{{commit}}");
+    let output = Command::new(git_bin)
+        .arg("-C")
+        .arg(repo_root)
+        .args(["rev-parse", "--verify", "--quiet", &spec])
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .map_err(|err| {
+            CoreError::Workspace(format!(
+                "failed to spawn '{}' rev-parse for ref '{}' in '{}': {err}",
+                git_bin.display(),
+                rev,
+                repo_root.display()
+            ))
+        })?;
+
+    match output.status.code() {
+        Some(0) => {
+            let sha = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            if sha.is_empty() {
+                return Err(CoreError::Workspace(format!(
+                    "empty commit SHA resolved for ref '{rev}'"
+                )));
+            }
+            validate_git_ref(&sha)?;
+            Ok(Some(sha))
+        }
+        Some(1) => Ok(None),
+        _ => {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            Err(CoreError::Workspace(format!(
+                "git rev-parse --verify '{}' failed in '{}' (status {}): {}",
+                spec,
+                repo_root.display(),
+                output.status,
+                stderr
+            )))
+        }
+    }
+}
+
 /// Inspect a git worktree for uncommitted files and unmerged commits (`PR-09`).
 pub(crate) async fn git_dirty_status(
     git_bin: &Path,
     wt_path: &Path,
     fallback_base_ref: Option<&str>,
 ) -> CoreResult<DirtyStatus> {
+    git_dirty_status_with_extra_refs(git_bin, wt_path, fallback_base_ref, None, &[]).await
+}
+
+/// Inspect a git worktree for uncommitted files and unmerged commits (`PR-09`), treating commits
+/// reachable from either the main repository's HEAD or any valid ref in `extra_merged_refs` (such
+/// as a spawning parent Director's branch HEAD) as merged (Card #166).
+pub(crate) async fn git_dirty_status_with_extra_refs(
+    git_bin: &Path,
+    wt_path: &Path,
+    fallback_base_ref: Option<&str>,
+    own_branch: Option<&str>,
+    extra_merged_refs: &[String],
+) -> CoreResult<DirtyStatus> {
     if !wt_path.is_dir() {
         return Err(CoreError::NotFound(format!(
             "workspace path '{}' does not exist",
             wt_path.display()
         )));
+    }
+
+    // Fail closed immediately on any malformed extra merged ref (`PR-08`).
+    for extra_ref in extra_merged_refs {
+        validate_git_ref(extra_ref)?;
+        if extra_ref == "HEAD" {
+            return Err(CoreError::Workspace(
+                "extra_merged_refs must name an explicit branch or commit ref, not 'HEAD'"
+                    .to_owned(),
+            ));
+        }
     }
 
     let status_bytes = run_git_readonly(
@@ -792,24 +950,55 @@ pub(crate) async fn git_dirty_status(
         let wt_head = resolve_commit_sha(git_bin, wt_path, "HEAD").await?;
         let base_unmerged = count_commits_in_range(git_bin, wt_path, base, &wt_head).await?;
 
-        if base_unmerged > 0 && linked && !base_is_main_head {
+        if base_unmerged > 0 && linked {
             // A linked worktree whose commits were subsequently merged into the main repository's
-            // HEAD still has `recorded_base..HEAD > 0`. Verify commit ancestry against the main
-            // repository's current HEAD so already-merged branches allow clean removal without
-            // `--force`, while genuinely unmerged commits remain fail-closed (PR-09).
-            let main_head = resolve_main_repo_head(git_bin, wt_path).await?;
-            if is_commit_ancestor(git_bin, wt_path, &wt_head, &main_head).await? {
-                0
-            } else {
-                let main_unmerged =
-                    count_commits_in_range(git_bin, wt_path, &main_head, &wt_head).await?;
-                if main_unmerged == 0 {
-                    return Err(CoreError::Workspace(format!(
-                        "inconsistent git ancestry state: '{wt_head}' is not an ancestor of '{main_head}' yet rev-list count was 0"
-                    )));
+            // HEAD (or its spawning parent branch in `extra_merged_refs`) still has
+            // `recorded_base..HEAD > 0`. Verify commit ancestry against `main_head` and any
+            // `extra_merged_refs` so already-merged branches allow clean removal without
+            // `--force`, while genuinely unmerged commits remain fail-closed (PR-09, Card #166).
+            let mut min_unmerged = if !base_is_main_head {
+                let main_head = resolve_main_repo_head(git_bin, wt_path).await?;
+                if is_commit_ancestor(git_bin, wt_path, &wt_head, &main_head).await? {
+                    0
+                } else {
+                    let main_unmerged =
+                        count_commits_in_range(git_bin, wt_path, &main_head, &wt_head).await?;
+                    if main_unmerged == 0 {
+                        return Err(CoreError::Workspace(format!(
+                            "inconsistent git ancestry state: '{wt_head}' is not an ancestor of '{main_head}' yet rev-list count was 0"
+                        )));
+                    }
+                    main_unmerged
                 }
-                main_unmerged
+            } else {
+                base_unmerged
+            };
+
+            if min_unmerged > 0 && !extra_merged_refs.is_empty() {
+                for extra_ref in extra_merged_refs {
+                    if is_own_branch_ref(extra_ref, own_branch) {
+                        continue;
+                    }
+                    if let Some(extra_sha) =
+                        try_resolve_commit_sha(git_bin, wt_path, extra_ref).await?
+                    {
+                        if is_commit_ancestor(git_bin, wt_path, &wt_head, &extra_sha).await? {
+                            min_unmerged = 0;
+                            break;
+                        }
+                        let extra_unmerged =
+                            count_commits_in_range(git_bin, wt_path, &extra_sha, &wt_head).await?;
+                        if extra_unmerged == 0 {
+                            return Err(CoreError::Workspace(format!(
+                                "inconsistent git ancestry state: '{wt_head}' is not an ancestor of '{extra_sha}' yet rev-list count was 0"
+                            )));
+                        }
+                        min_unmerged = min_unmerged.min(extra_unmerged);
+                    }
+                }
             }
+
+            min_unmerged
         } else {
             base_unmerged
         }

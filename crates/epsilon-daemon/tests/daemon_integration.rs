@@ -3620,3 +3620,197 @@ async fn os_process_runner_rapid_kill_vs_exit_race_is_strictly_monotonic() {
         }
     }
 }
+
+#[tokio::test]
+async fn pr09_depth1_director_kills_merged_depth2_child_without_force_via_rpc() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home_dir = tmp.path().join("home");
+    let repo_dir = tmp.path().join("repo");
+    let wt_root = tmp.path().join("wt");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+
+    let run_git = |cwd: &Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(cwd)
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed in {}: {}",
+            cwd.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&repo_dir, &["init", "-b", "main"]);
+    run_git(&repo_dir, &["config", "user.email", "test@example.com"]);
+    run_git(&repo_dir, &["config", "user.name", "Test User"]);
+    std::fs::write(repo_dir.join("README.md"), "# Repo\n").unwrap();
+    run_git(&repo_dir, &["add", "README.md"]);
+    run_git(&repo_dir, &["commit", "-m", "initial"]);
+
+    let git_ws = Arc::new(
+        epsilon_workspace::GitWorktreeBackend::new()
+            .with_worktree_root(epsilon_workspace::WorktreeRoot::Directory(wt_root)),
+    );
+    let config = DaemonConfig::for_home_dir(&home_dir)
+        .with_model(Arc::new(ScriptedModelClient::new(vec![])))
+        .with_workspace(git_ws)
+        .with_enable_iroh_inbound_supervisor(false);
+    let server = DaemonServer::bind(config).await.expect("bind daemon");
+    let socket_path = home_dir.join("daemon.sock");
+    let running = server.spawn();
+    let client = RpcClient::connect_unix(&socket_path)
+        .await
+        .expect("connect client");
+
+    let swarm_resp = client
+        .call(
+            "swarm.create",
+            json!({
+                "swarm_id": "sw-pr09-nested",
+                "title": "PR-09 Nested Director",
+                "base_repo_path": repo_dir.to_string_lossy(),
+            }),
+        )
+        .await
+        .expect("swarm.create");
+    let swarm_id = SwarmId::from(swarm_resp["roster"]["swarm_id"].as_str().unwrap());
+    let (_ack, mut swarm_events) = client
+        .subscribe(EventScope::Swarm(swarm_id.clone()), Some(0))
+        .await
+        .expect("sub swarm");
+
+    // 1. Coordinator spawns depth-1 Director (`ui-director`).
+    let dir_resp = client
+        .call(
+            "swarm.add",
+            json!({
+                "swarm_id": swarm_id,
+                "requester": "coordinator",
+                "name": "ui-director",
+                "workspace_mode": "worktree",
+                "brief": "Direct UI slice"
+            }),
+        )
+        .await
+        .expect("add ui-director");
+    let director_wt =
+        std::path::PathBuf::from(dir_resp["members"][0]["workspace_path"].as_str().unwrap());
+    let _ = recv_until(&mut swarm_events, Duration::from_secs(5), |env| {
+        matches!(
+            &env.event,
+            DaemonEvent::MemberStateChanged { member, state: MemberState::Waiting, .. }
+            if member == "ui-director"
+        )
+    })
+    .await;
+
+    // 2. Depth-1 Director spawns depth-2 child (`ui-maker`).
+    let child_resp = client
+        .call(
+            "swarm.add",
+            json!({
+                "swarm_id": swarm_id,
+                "requester": "ui-director",
+                "name": "ui-maker",
+                "workspace_mode": "worktree",
+                "brief": "Implement UI widget"
+            }),
+        )
+        .await
+        .expect("add ui-maker");
+    let child_wt =
+        std::path::PathBuf::from(child_resp["members"][0]["workspace_path"].as_str().unwrap());
+    let child_branch = child_resp["members"][0]["branch"]
+        .as_str()
+        .expect("child branch")
+        .to_owned();
+    let _ = recv_until(&mut swarm_events, Duration::from_secs(5), |env| {
+        matches!(
+            &env.event,
+            DaemonEvent::MemberStateChanged { member, state: MemberState::Waiting, .. }
+            if member == "ui-maker"
+        )
+    })
+    .await;
+
+    // 3. Depth-2 child commits work not yet merged anywhere -> kill without --force fails closed.
+    std::fs::write(child_wt.join("widget.rs"), "pub fn hi() {}\n").unwrap();
+    run_git(&child_wt, &["add", "widget.rs"]);
+    run_git(&child_wt, &["commit", "-m", "depth-2 widget"]);
+
+    let unmerged_err = client
+        .call(
+            "swarm.kill",
+            json!({
+                "swarm_id": swarm_id,
+                "requester": "ui-director",
+                "member": "ui-maker",
+                "force": false
+            }),
+        )
+        .await
+        .expect_err("unmerged depth-2 child must fail closed");
+    assert!(matches!(
+        unmerged_err,
+        RpcClientError::Rpc { code, .. } if code == error_codes::DIRTY_WORKSPACE
+    ));
+    assert!(child_wt.exists());
+
+    // 4. Depth-1 Director merges depth-2 child into `epsilon/ui-director` (NOT `main`!).
+    run_git(
+        &director_wt,
+        &[
+            "merge",
+            "--no-ff",
+            "-m",
+            "merge ui-maker into ui-director",
+            &child_branch,
+        ],
+    );
+
+    // 5. Dirty untracked file in child STILL fails closed even after parent merge (`PR-09`).
+    let stray = child_wt.join("stray.txt");
+    std::fs::write(&stray, "uncommitted\n").unwrap();
+    let dirty_file_err = client
+        .call(
+            "swarm.kill",
+            json!({
+                "swarm_id": swarm_id,
+                "requester": "ui-director",
+                "member": "ui-maker",
+                "force": false
+            }),
+        )
+        .await
+        .expect_err("untracked file must still fail closed after parent merge");
+    assert!(matches!(
+        dirty_file_err,
+        RpcClientError::Rpc { code, .. } if code == error_codes::DIRTY_WORKSPACE
+    ));
+    assert!(child_wt.exists());
+    std::fs::remove_file(&stray).unwrap();
+
+    // 6. Clean depth-2 child merged into depth-1 Director kills cleanly WITHOUT --force!
+    let kill_resp = client
+        .call(
+            "swarm.kill",
+            json!({
+                "swarm_id": swarm_id,
+                "requester": "ui-director",
+                "member": "ui-maker",
+                "force": false
+            }),
+        )
+        .await
+        .expect("merged depth-2 child must kill cleanly without --force");
+    assert_eq!(kill_resp["member"]["state"], json!("killed"));
+    assert!(
+        !child_wt.exists(),
+        "depth-2 child worktree directory must be removed"
+    );
+
+    drop(client);
+    running.shutdown().await.expect("shutdown daemon");
+}

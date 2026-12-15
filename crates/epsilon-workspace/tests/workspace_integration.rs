@@ -2006,3 +2006,138 @@ async fn hyperrepo_optional_live_hr_probe_is_deterministic_offline() {
         }
     }
 }
+
+#[tokio::test]
+async fn pr09_depth1_director_merging_depth2_child_removes_cleanly_without_force_and_fails_closed_otherwise()
+ {
+    let tmp = TestTempDir::new("pr09-parent-branch");
+    let repo = init_test_repo(tmp.path());
+
+    let git_backend = GitWorktreeBackend::new()
+        .with_worktree_root(WorktreeRoot::Directory(tmp.path().join("wt")));
+    let composite = CompositeWorkspaceBackend::with_backends(
+        HyperrepoBackend::new().with_hr_bin(tmp.path().join("missing-hr-bin")),
+        git_backend.clone(),
+    );
+
+    // Depth-1 Director worktree (`epsilon/ui-director`) and depth-2 child worktree (`epsilon/ui-maker`).
+    let director = composite
+        .create(
+            repo.to_str().unwrap(),
+            "ui-director",
+            WorkspaceMode::Worktree,
+        )
+        .await
+        .expect("create director worktree");
+    let child = composite
+        .create(repo.to_str().unwrap(), "ui-maker", WorkspaceMode::Worktree)
+        .await
+        .expect("create child worktree");
+
+    let director_path = Path::new(&director.path);
+    let child_path = Path::new(&child.path);
+    let parent_refs = vec![director.branch.clone().expect("director branch")];
+
+    // Depth-2 child commits work not yet in `main` OR `epsilon/ui-director`.
+    fs::write(
+        child_path.join("depth2.rs"),
+        "pub fn widget() -> u32 { 42 }\n",
+    )
+    .unwrap();
+    run_git(child_path, &["add", "depth2.rs"]);
+    run_git(child_path, &["commit", "-m", "depth-2 specialist commit"]);
+
+    // 1. Before merging into director: fails closed even with parent_refs.
+    let before_merge = composite
+        .is_dirty_with_merged_refs(&child, &parent_refs)
+        .await
+        .expect("dirty check before merge");
+    assert!(before_merge.is_dirty);
+    assert_eq!(before_merge.unmerged_commits, 1);
+    let err_before = composite
+        .remove_with_merged_refs(&child, false, &parent_refs)
+        .await
+        .expect_err("unmerged child must fail closed");
+    assert!(matches!(err_before, CoreError::DirtyWorkspace { .. }));
+
+    // Passing child's own branch must never self-waive unmerged commits.
+    let own_ref = vec![child.branch.clone().expect("child branch")];
+    let own_status = composite
+        .is_dirty_with_merged_refs(&child, &own_ref)
+        .await
+        .expect("own branch check");
+    assert!(own_status.is_dirty);
+    assert_eq!(own_status.unmerged_commits, 1);
+
+    // Passing literal "HEAD" in extra_merged_refs must fail closed (`Err`).
+    assert!(
+        composite
+            .is_dirty_with_merged_refs(&child, &["HEAD".to_owned()])
+            .await
+            .is_err(),
+        "literal HEAD in extra_merged_refs must be rejected"
+    );
+
+    // 2. Depth-1 Director merges child branch into `epsilon/ui-director` (NOT `main`!).
+    run_git(
+        director_path,
+        &[
+            "merge",
+            "--no-ff",
+            "-m",
+            "merge ui-maker into ui-director",
+            child.branch.as_deref().unwrap(),
+        ],
+    );
+
+    // Without parent_refs, main-only check STILL reports 1 unmerged commit.
+    let main_only = composite.is_dirty(&child).await.expect("main-only check");
+    assert!(main_only.is_dirty);
+    assert_eq!(main_only.unmerged_commits, 1);
+
+    // 3. Even when commits are merged into parent branch, any uncommitted/untracked file MUST
+    //    still fail closed (`PR-09`).
+    let dirty_file = child_path.join("untracked.tmp");
+    fs::write(&dirty_file, "unsaved draft\n").unwrap();
+    let dirty_with_file = composite
+        .is_dirty_with_merged_refs(&child, &parent_refs)
+        .await
+        .expect("dirty file check");
+    assert!(dirty_with_file.is_dirty);
+    assert_eq!(dirty_with_file.unmerged_commits, 0);
+    assert_eq!(dirty_with_file.uncommitted_files, vec!["untracked.tmp"]);
+    let err_file = composite
+        .remove_with_merged_refs(&child, false, &parent_refs)
+        .await
+        .expect_err("untracked file must fail closed even after parent merge");
+    assert!(matches!(err_file, CoreError::DirtyWorkspace { .. }));
+    fs::remove_file(&dirty_file).unwrap();
+
+    // 4. Clean child merged into parent Director branch reports clean and removes WITHOUT --force.
+    let clean_status = composite
+        .is_dirty_with_merged_refs(&child, &parent_refs)
+        .await
+        .expect("clean check after parent merge");
+    assert!(!clean_status.is_dirty);
+    assert_eq!(clean_status.unmerged_commits, 0);
+    assert!(clean_status.uncommitted_files.is_empty());
+
+    composite
+        .remove_with_merged_refs(&child, false, &parent_refs)
+        .await
+        .expect("merged depth-2 child worktree must remove cleanly without --force");
+    assert!(
+        !child_path.exists(),
+        "child worktree directory must be removed"
+    );
+
+    // Verify the merged `epsilon/ui-maker` branch was also cleaned up (no stale branch leak).
+    let branches = run_git(&repo, &["branch", "--list", "epsilon/ui-maker"]);
+    assert!(
+        branches.trim().is_empty(),
+        "merged child branch should be deleted cleanly, got: {branches}"
+    );
+
+    // Cleanup director worktree.
+    composite.remove(&director, true).await.unwrap();
+}

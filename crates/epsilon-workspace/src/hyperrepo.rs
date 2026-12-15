@@ -26,9 +26,10 @@ use tokio::process::Command;
 use tracing::{debug, warn};
 
 use crate::git::{
-    default_salvage_dir, format_dirty_reason, git_dirty_status, is_inside_work_tree,
-    path_to_string, read_base_ref, record_base_ref, resolve_commit_sha, resolve_git_dir,
-    resolve_main_repo_root, run_git_readonly, salvage_worktree_to, validate_and_absolutize_dir,
+    default_salvage_dir, format_dirty_reason, git_dirty_status, git_dirty_status_with_extra_refs,
+    is_inside_work_tree, path_to_string, read_base_ref, record_base_ref, resolve_commit_sha,
+    resolve_git_dir, resolve_main_repo_root, run_git_readonly, salvage_worktree_to,
+    validate_and_absolutize_dir,
 };
 use crate::{validate_base_ref, validate_relative_path, validate_worker_name};
 
@@ -553,6 +554,16 @@ impl HyperrepoBackend {
     /// Inspect uncommitted work and unmerged commits by combining stock git status with
     /// `hr --json status <worktree>` (`PR-09`, fail-closed on untrusted or errored `hr status`).
     pub async fn dirty_status(&self, handle: &WorkspaceHandle) -> CoreResult<DirtyStatus> {
+        self.dirty_status_with_merged_refs(handle, &[]).await
+    }
+
+    /// Inspect dirty status while treating commits reachable from `extra_merged_refs` (in
+    /// addition to the main repository HEAD) as merged (`PR-09`, Card #166).
+    pub async fn dirty_status_with_merged_refs(
+        &self,
+        handle: &WorkspaceHandle,
+        extra_merged_refs: &[String],
+    ) -> CoreResult<DirtyStatus> {
         validate_worker_name(&handle.name)?;
         let wt_path = Path::new(&handle.path);
         if !wt_path.is_dir() {
@@ -562,7 +573,14 @@ impl HyperrepoBackend {
             )));
         }
 
-        let mut status = git_dirty_status(&self.git_bin, wt_path, None).await?;
+        let mut status = git_dirty_status_with_extra_refs(
+            &self.git_bin,
+            wt_path,
+            None,
+            handle.branch.as_deref(),
+            extra_merged_refs,
+        )
+        .await?;
 
         let hr_cwd = resolve_hr_command_cwd(&self.git_bin, wt_path).await;
         let cfg = self.effective_config_path(&hr_cwd);
@@ -651,6 +669,18 @@ impl HyperrepoBackend {
     /// Teardown a hyperrepo worktree via `hr --json remove [--force] <worktree>`, strictly
     /// enforcing the `PR-09` dirty-worktree guard when `force == false`.
     pub async fn teardown_worktree(&self, handle: &WorkspaceHandle, force: bool) -> CoreResult<()> {
+        self.teardown_worktree_with_merged_refs(handle, force, &[])
+            .await
+    }
+
+    /// Teardown a hyperrepo worktree while treating commits reachable from `extra_merged_refs`
+    /// (in addition to the main repository HEAD) as merged (`PR-09`, Card #166).
+    pub async fn teardown_worktree_with_merged_refs(
+        &self,
+        handle: &WorkspaceHandle,
+        force: bool,
+        extra_merged_refs: &[String],
+    ) -> CoreResult<()> {
         match handle.mode {
             WorkspaceMode::Inherit => return Ok(()),
             WorkspaceMode::Worktree | WorkspaceMode::Fork => {}
@@ -666,7 +696,9 @@ impl HyperrepoBackend {
 
         // PR-09: ALWAYS enforce dirty teardown guard before invoking `hr remove` when `!force`.
         if !force {
-            let status = self.dirty_status(handle).await?;
+            let status = self
+                .dirty_status_with_merged_refs(handle, extra_merged_refs)
+                .await?;
             if status.has_uncommitted_work() {
                 return Err(CoreError::DirtyWorkspace {
                     path: handle.path.clone(),
@@ -989,8 +1021,27 @@ impl WorkspaceBackend for HyperrepoBackend {
         self.dirty_status(handle).await
     }
 
+    async fn is_dirty_with_merged_refs(
+        &self,
+        handle: &WorkspaceHandle,
+        extra_merged_refs: &[String],
+    ) -> CoreResult<DirtyStatus> {
+        self.dirty_status_with_merged_refs(handle, extra_merged_refs)
+            .await
+    }
+
     async fn remove(&self, handle: &WorkspaceHandle, force: bool) -> CoreResult<()> {
         self.teardown_worktree(handle, force).await
+    }
+
+    async fn remove_with_merged_refs(
+        &self,
+        handle: &WorkspaceHandle,
+        force: bool,
+        extra_merged_refs: &[String],
+    ) -> CoreResult<()> {
+        self.teardown_worktree_with_merged_refs(handle, force, extra_merged_refs)
+            .await
     }
 
     async fn salvage(&self, handle: &WorkspaceHandle) -> CoreResult<SalvageReport> {

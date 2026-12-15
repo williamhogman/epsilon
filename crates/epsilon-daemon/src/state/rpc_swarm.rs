@@ -698,7 +698,7 @@ impl DaemonState {
 
         // 1. Validate member existence, non-coordinator, non-killed, and helper ownership BEFORE
         //    disturbing any running turn or workspace.
-        let (target_session_id, isolated_handle) = {
+        let (target_session_id, isolated_handle, extra_merged_refs) = {
             let swarm = swarm_arc.lock().await;
             if params.member == epsilon_core::COORDINATOR_NAME {
                 return Err(map_core_err(CoreError::InvalidState(
@@ -749,7 +749,8 @@ impl DaemonState {
             } else {
                 None
             };
-            (target_member.session_id.clone(), handle)
+            let extra_refs = swarm.parent_merged_refs(&params.member);
+            (target_member.session_id.clone(), handle, extra_refs)
         };
 
         // 2. Fast-fail on an already-dirty worktree when `!force` so uncommitted changes and any
@@ -757,7 +758,7 @@ impl DaemonState {
         if !force && let Some(ref handle) = isolated_handle {
             let dirty = self
                 .workspace
-                .is_dirty(handle)
+                .is_dirty_with_merged_refs(handle, &extra_merged_refs)
                 .await
                 .map_err(map_core_err)?;
             if dirty.has_uncommitted_work() {
@@ -897,11 +898,12 @@ impl DaemonState {
         Ok(json!({ "member": killed }))
     }
 
+    #[allow(clippy::type_complexity)]
     pub(super) fn collect_live_subtree_targets(
         swarm: &SwarmManager,
         root_member: &str,
         backend_name: &str,
-    ) -> Result<Vec<(String, SessionId, Option<WorkspaceHandle>)>, RpcError> {
+    ) -> Result<Vec<(String, SessionId, Option<(WorkspaceHandle, Vec<String>)>)>, RpcError> {
         let postorder = swarm.subtree_postorder(root_member).map_err(map_core_err)?;
         let mut out = Vec::with_capacity(postorder.len());
         for name in postorder {
@@ -913,20 +915,23 @@ impl DaemonState {
             if let Some(m) = swarm.member(&name)
                 && m.state != MemberState::Killed
             {
-                let handle = if m.workspace_mode != WorkspaceMode::Inherit {
-                    Some(swarm.workspace_handle(&name).cloned().unwrap_or_else(|| {
-                        WorkspaceHandle {
-                            name: name.clone(),
-                            path: m.workspace_path.clone(),
-                            branch: m.branch.clone(),
-                            mode: m.workspace_mode,
-                            backend: backend_name.to_owned(),
-                        }
-                    }))
-                } else {
-                    None
-                };
-                out.push((name, m.session_id.clone(), handle));
+                let handle_and_refs =
+                    if m.workspace_mode != WorkspaceMode::Inherit {
+                        let handle = swarm.workspace_handle(&name).cloned().unwrap_or_else(|| {
+                            WorkspaceHandle {
+                                name: name.clone(),
+                                path: m.workspace_path.clone(),
+                                branch: m.branch.clone(),
+                                mode: m.workspace_mode,
+                                backend: backend_name.to_owned(),
+                            }
+                        });
+                        let extra_refs = swarm.parent_merged_refs(&name);
+                        Some((handle, extra_refs))
+                    } else {
+                        None
+                    };
+                out.push((name, m.session_id.clone(), handle_and_refs));
             }
         }
         Ok(out)
@@ -963,7 +968,8 @@ impl DaemonState {
 
         // 1. Validate requester, root target, ownership, and resolve live post-order targets
         //    BEFORE pausing or cancelling any running turns or touching any worktree.
-        let mut targets: Vec<(String, SessionId, Option<WorkspaceHandle>)> = {
+        #[allow(clippy::type_complexity)]
+        let mut targets: Vec<(String, SessionId, Option<(WorkspaceHandle, Vec<String>)>)> = {
             let swarm = swarm_arc.lock().await;
             if root_member == epsilon_core::COORDINATOR_NAME {
                 return Err(map_core_err(CoreError::InvalidState(
@@ -1010,8 +1016,12 @@ impl DaemonState {
             // 2. Fast-fail atomic PR-09 dirty check across EVERY target before cancelling new turns.
             if !force {
                 for (name, _sid, handle_opt) in &targets {
-                    if let Some(handle) = handle_opt {
-                        let dirty = match self.workspace.is_dirty(handle).await {
+                    if let Some((handle, extra_refs)) = handle_opt {
+                        let dirty = match self
+                            .workspace
+                            .is_dirty_with_merged_refs(handle, extra_refs)
+                            .await
+                        {
                             Ok(d) => d,
                             Err(err) => {
                                 let to_resume = Self::prepare_rollback_paused_records(
@@ -1643,8 +1653,29 @@ impl WorkspaceBackend for InheritOverrideWorkspaceBackend {
         self.inner.is_dirty(handle).await
     }
 
+    async fn is_dirty_with_merged_refs(
+        &self,
+        handle: &WorkspaceHandle,
+        extra_merged_refs: &[String],
+    ) -> CoreResult<DirtyStatus> {
+        self.inner
+            .is_dirty_with_merged_refs(handle, extra_merged_refs)
+            .await
+    }
+
     async fn remove(&self, handle: &WorkspaceHandle, force: bool) -> CoreResult<()> {
         self.inner.remove(handle, force).await
+    }
+
+    async fn remove_with_merged_refs(
+        &self,
+        handle: &WorkspaceHandle,
+        force: bool,
+        extra_merged_refs: &[String],
+    ) -> CoreResult<()> {
+        self.inner
+            .remove_with_merged_refs(handle, force, extra_merged_refs)
+            .await
     }
 
     async fn salvage(&self, handle: &WorkspaceHandle) -> CoreResult<SalvageReport> {
