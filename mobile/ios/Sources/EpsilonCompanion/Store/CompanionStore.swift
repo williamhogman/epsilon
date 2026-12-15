@@ -356,7 +356,16 @@ final class CompanionStore {
         defer { isSubmittingAction = false }
 
         let nowMs = Self.nowEpochMs()
-        let expiresAtMs = max(item.expiresAtMs ?? (nowMs + 300_000), nowMs + 60_000)
+        let expiresAtMs: UInt64
+        if let itemExpiresAtMs = item.expiresAtMs {
+            guard itemExpiresAtMs > nowMs else {
+                recordSafeError("This approval request has expired.")
+                return false
+            }
+            expiresAtMs = itemExpiresAtMs
+        } else {
+            expiresAtMs = nowMs + 300_000
+        }
         let targetPeer = approval.targetPeerId ?? info.targetPeerId
 
         let request = SignApprovalRequest(
