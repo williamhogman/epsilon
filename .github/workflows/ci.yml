@@ -1,0 +1,380 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  docs-gate:
+    name: Docs gate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Run docs gate self-test
+        run: python3 tools/check_docs.py --selftest
+
+      - name: Run docs gate
+        run: python3 tools/check_docs.py .
+
+  verify-full:
+    name: Verify full (Nix, sim, WASM, C11 FFI)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+
+      - name: Enable Magic Nix Cache
+        uses: DeterminateSystems/magic-nix-cache-action@84c0677f58dcedf3b91f8223ce36a9ea5b3c84b7 # v15
+
+      - name: Run tools/verify full
+        run: tools/verify full
+
+      - name: Build WASM WebUI release artifact
+        run: tools/dev cargo build -p epsilon-web-ui --target wasm32-unknown-unknown --release
+
+      - name: Check C11 mobile FFI header
+        run: tools/dev cc -std=c11 -Wall -Wextra -Werror -pedantic -fsyntax-only -x c crates/epsilon-mobile-ffi/include/epsilon_mobile_ffi.h
+
+      - name: Build default Nix flake package
+        run: nix build .#default --no-link
+
+  trailer-check:
+    name: Verify commit trailers and tree integrity
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout judged commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event_name == 'pull_request' && format('refs/pull/{0}/head', github.event.pull_request.number) || github.sha }}
+
+      - name: Validate commit trailers, Tree == HEAD^{tree}, tier, and protected-set isolation
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+          import sys
+
+          REQUIRED_TRAILERS = ("Verified", "Done-when", "Evidence", "Tree", "Maker")
+          REQUIRED_LOWER = {k.lower(): k for k in REQUIRED_TRAILERS}
+          ALLOWED_VERIFIED = ("full", "docs")
+          DOC_ROOT_FILES = {"README.md", "AGENTS.md", "CLAUDE.md"}
+          TOOL_POLICY_PROTECTED = {
+              "AGENTS.md",
+              "docs/north-star/02-values.md",
+              "docs/north-star/03-semantics.md",
+              "tools/verify",
+              "tools/gates.conf",
+              "tools/check_docs.py",
+              "flake.nix",
+              "flake.lock",
+              ".github/workflows/ci.yml",
+          }
+          HARD_PROTECTED_SET = TOOL_POLICY_PROTECTED | {"docs/adr/README.md"}
+          ADR_BOOKKEEPING_DOCS = {
+              "docs/README.md",
+              "docs/open-questions.md",
+              "docs/glossary.md",
+          }
+          ADR_FILE_RE = re.compile(r"^docs/adr/\d{4}-[a-z0-9-]+\.md$")
+          STATUS_LINE_RE = re.compile(r"^- Status:\s*(.+?)\s*$")
+          SUPERSEDED_LINE_RE = re.compile(r"^- Status:\s*Superseded by \d{4}\s*$")
+          ZERO_SHA = "0" * 40
+
+
+          def run_git(*args: str) -> str:
+              return subprocess.check_output(
+                  ["git", "-c", "core.quotePath=false", *args], text=True
+              ).strip()
+
+
+          def run_git_bytes(*args: str) -> bytes:
+              return subprocess.check_output(["git", "-c", "core.quotePath=false", *args])
+
+
+          def blob_exists(rev: str, path: str) -> bool:
+              proc = subprocess.run(
+                  ["git", "cat-file", "-t", f"{rev}:{path}"],
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.DEVNULL,
+                  text=True,
+              )
+              return proc.returncode == 0 and proc.stdout.strip() == "blob"
+
+
+          def read_blob(rev: str, path: str) -> str:
+              return subprocess.check_output(
+                  ["git", "cat-file", "-p", f"{rev}:{path}"], text=True, errors="surrogateescape"
+              )
+
+
+          def parse_adr_status(text: str) -> str:
+              for line in text.splitlines()[:12]:
+                  m = STATUS_LINE_RE.match(line)
+                  if m:
+                      return m.group(1).strip()
+              return ""
+
+
+          def is_doc_path(path: str) -> bool:
+              return path in DOC_ROOT_FILES or path.startswith("docs/")
+
+
+          def main() -> int:
+              event_name = os.environ.get("EVENT_NAME", "").strip()
+              head_sha = os.environ.get("HEAD_SHA", "").strip()
+              base_sha = os.environ.get("BASE_SHA", "").strip()
+              if not head_sha:
+                  print("ERROR: HEAD_SHA is empty", file=sys.stderr)
+                  return 1
+
+              try:
+                  resolved_head = run_git("rev-parse", "--verify", f"{head_sha}^{{commit}}")
+                  actual_tree = run_git("rev-parse", "--verify", f"{resolved_head}^{{tree}}")
+              except subprocess.CalledProcessError as exc:
+                  print(f"ERROR: failed to resolve HEAD_SHA {head_sha}: {exc}", file=sys.stderr)
+                  return 1
+
+              raw = subprocess.check_output(
+                  ["git", "show", "-s", "--format=%(trailers:unfold,separator=%x1e)", resolved_head],
+                  text=True,
+              )
+              trailers: dict[str, str] = {}
+              errors: list[str] = []
+              for item in raw.split("\x1e"):
+                  item = item.strip()
+                  if not item or ":" not in item:
+                      continue
+                  key, value = item.split(":", 1)
+                  canon = REQUIRED_LOWER.get(key.strip().lower())
+                  value = value.strip()
+                  if canon is not None:
+                      if canon in trailers:
+                          errors.append(f"duplicate required trailer '{canon}'")
+                      trailers[canon] = value
+
+              for key in REQUIRED_TRAILERS:
+                  if key not in trailers or not trailers[key]:
+                      errors.append(f"missing or empty required trailer '{key}'")
+
+              stamped_tree = trailers.get("Tree", "")
+              if stamped_tree:
+                  if not re.fullmatch(r"[0-9a-f]{40}", stamped_tree):
+                      errors.append(f"invalid Tree trailer SHA '{stamped_tree}'")
+                  elif stamped_tree != actual_tree:
+                      errors.append(
+                          f"Tree trailer mismatch: stamped '{stamped_tree}' != HEAD^{{tree}} '{actual_tree}'"
+                      )
+
+              verified = trailers.get("Verified", "")
+              if verified and verified not in ALLOWED_VERIFIED:
+                  errors.append(
+                      f"Verified trailer '{verified}' not in {ALLOWED_VERIFIED} (fail closed)"
+                  )
+
+              changed_files: list[str] = []
+              effective_base = ""
+              if base_sha and base_sha != ZERO_SHA:
+                  has_base = (
+                      subprocess.run(
+                          ["git", "cat-file", "-e", f"{base_sha}^{{commit}}"],
+                          stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL,
+                      ).returncode
+                      == 0
+                  )
+                  if not has_base:
+                      fetch = subprocess.run(
+                          ["git", "fetch", "--no-tags", "origin", base_sha],
+                          stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE,
+                          text=True,
+                      )
+                      if fetch.returncode != 0:
+                          errors.append(
+                              f"failed to fetch base commit {base_sha}: {fetch.stderr.strip()}"
+                          )
+                  if not errors:
+                      try:
+                          if event_name == "pull_request":
+                              effective_base = run_git("merge-base", base_sha, resolved_head)
+                              diff_range = f"{base_sha}...{resolved_head}"
+                          else:
+                              effective_base = run_git(
+                                  "rev-parse", "--verify", f"{base_sha}^{{commit}}"
+                              )
+                              diff_range = f"{base_sha}..{resolved_head}"
+                          raw_paths = run_git_bytes(
+                              "diff", "--name-only", "--no-renames", "-z", diff_range
+                          )
+                          changed_files = [
+                              p.decode("utf-8", "surrogateescape")
+                              for p in raw_paths.split(b"\0")
+                              if p
+                          ]
+                      except subprocess.CalledProcessError as exc:
+                          errors.append(
+                              f"failed to compute diff range for {base_sha} -> {resolved_head}: {exc}"
+                          )
+              else:
+                  try:
+                      raw_paths = run_git_bytes(
+                          "diff-tree",
+                          "-m",
+                          "--first-parent",
+                          "--no-commit-id",
+                          "--name-only",
+                          "--no-renames",
+                          "-r",
+                          "--root",
+                          "-z",
+                          resolved_head,
+                      )
+                      changed_files = [
+                          p.decode("utf-8", "surrogateescape")
+                          for p in raw_paths.split(b"\0")
+                          if p
+                      ]
+                  except subprocess.CalledProcessError as exc:
+                      errors.append(f"failed to inspect commit {resolved_head}: {exc}")
+                  parent_proc = subprocess.run(
+                      ["git", "rev-parse", "--verify", "--quiet", f"{resolved_head}^1"],
+                      stdout=subprocess.PIPE,
+                      stderr=subprocess.DEVNULL,
+                      text=True,
+                  )
+                  if parent_proc.returncode == 0:
+                      effective_base = parent_proc.stdout.strip()
+
+              non_doc_files = [p for p in changed_files if not is_doc_path(p)]
+              if non_doc_files and verified == "docs":
+                  errors.append(
+                      f"Verified: docs is invalid when non-doc paths changed: {non_doc_files[:5]}"
+                  )
+
+              touched_tool_policy: list[str] = []
+              touched_doc_protected: list[str] = []
+              for path in changed_files:
+                  if path in TOOL_POLICY_PROTECTED:
+                      touched_tool_policy.append(path)
+                  elif path == "docs/adr/README.md":
+                      touched_doc_protected.append(path)
+
+                  if effective_base and ADR_FILE_RE.match(path) and blob_exists(effective_base, path):
+                      base_text = read_blob(effective_base, path)
+                      base_status = parse_adr_status(base_text)
+                      if base_status == "Accepted" or base_status.startswith("Superseded by "):
+                          touched_doc_protected.append(path)
+                          if not blob_exists(resolved_head, path):
+                              errors.append(f"base-Accepted ADR '{path}' cannot be deleted")
+                          else:
+                              head_text = read_blob(resolved_head, path)
+                              base_lines = base_text.splitlines()
+                              head_lines = head_text.splitlines()
+                              if base_status != "Accepted":
+                                  if head_lines != base_lines:
+                                      errors.append(
+                                          f"Superseded ADR '{path}' is immutable and cannot be edited"
+                                      )
+                              else:
+                                  if len(head_lines) != len(base_lines):
+                                      errors.append(
+                                          f"base-Accepted ADR '{path}' is immutable except Status: Superseded by NNNN"
+                                      )
+                                  else:
+                                      diffs = [
+                                          i
+                                          for i, (b, h) in enumerate(zip(base_lines, head_lines))
+                                          if b != h
+                                      ]
+                                      valid_supersede = bool(diffs) and all(
+                                          i < 12
+                                          and STATUS_LINE_RE.match(base_lines[i])
+                                          and SUPERSEDED_LINE_RE.match(head_lines[i])
+                                          for i in diffs
+                                      )
+                                      if diffs and not valid_supersede:
+                                          errors.append(
+                                              f"base-Accepted ADR '{path}' is immutable except Status: Superseded by NNNN"
+                                          )
+
+                  if (
+                      effective_base
+                      and path.startswith("docs/interviews/")
+                      and blob_exists(effective_base, path)
+                  ):
+                      touched_doc_protected.append(path)
+                      if not blob_exists(resolved_head, path):
+                          errors.append(
+                              f"interview file '{path}' cannot be deleted (append-only)"
+                          )
+                      else:
+                          base_lines = read_blob(effective_base, path).splitlines()
+                          head_lines = read_blob(resolved_head, path).splitlines()
+                          if len(head_lines) < len(base_lines) or head_lines[: len(base_lines)] != base_lines:
+                              errors.append(
+                                  f"existing text in interview '{path}' was modified or deleted (append-only)"
+                              )
+
+              all_protected = set(touched_tool_policy) | set(touched_doc_protected)
+              if touched_tool_policy:
+                  disallowed = [
+                      p
+                      for p in changed_files
+                      if p not in HARD_PROTECTED_SET
+                      and p not in all_protected
+                      and not p.startswith("docs/adr/")
+                  ]
+                  if disallowed:
+                      errors.append(
+                          f"protected-set paths {touched_tool_policy} mixed with non-protected paths {disallowed[:5]}"
+                      )
+              elif touched_doc_protected:
+                  disallowed = [
+                      p
+                      for p in changed_files
+                      if p not in HARD_PROTECTED_SET
+                      and p not in all_protected
+                      and not p.startswith("docs/adr/")
+                      and p not in ADR_BOOKKEEPING_DOCS
+                      and not p.startswith("docs/interviews/")
+                  ]
+                  if disallowed:
+                      errors.append(
+                          f"protected-set paths {touched_doc_protected} mixed with non-protected paths {disallowed[:5]}"
+                      )
+
+              if errors:
+                  for err in errors:
+                      print(f"ERROR trailer-check: {err}", file=sys.stderr)
+                  print(f"trailer-check: FAIL ({len(errors)} error(s))")
+                  return 1
+
+              print(
+                  f"trailer-check: PASS (commit={resolved_head[:12]} tree={actual_tree[:12]} "
+                  f"verified={verified} files={len(changed_files)})"
+              )
+              return 0
+
+
+          sys.exit(main())
+          PY
