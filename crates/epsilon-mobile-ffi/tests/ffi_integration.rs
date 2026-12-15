@@ -14,27 +14,30 @@ use epsilon_crypto::{
 use epsilon_mobile_ffi::ffi_util::{
     MAX_HEX_INPUT_BYTES, MAX_JSON_INPUT_BYTES, MAX_PAIRING_URI_BYTES,
 };
+use epsilon_mobile_ffi::projections::{MAX_INBOX_CARDS, MAX_INBOX_RAW_INPUT_ITEMS};
 use epsilon_mobile_ffi::{
     EpsilonMobileClient, epsilon_mobile_build_card_response_payload,
-    epsilon_mobile_build_cos_card_handoff_request, epsilon_mobile_client_clear_pairing,
-    epsilon_mobile_client_configure_pairing, epsilon_mobile_client_create_from_seed_hex,
-    epsilon_mobile_client_create_generated, epsilon_mobile_client_export_seed_hex,
-    epsilon_mobile_client_open_envelope, epsilon_mobile_client_owner_identity,
-    epsilon_mobile_client_pairing_info, epsilon_mobile_client_seal_envelope,
-    epsilon_mobile_client_sign_approval, epsilon_mobile_handle_free,
-    epsilon_mobile_parse_cos_messages, epsilon_mobile_parse_inbox_snapshot,
-    epsilon_mobile_parse_pairing_uri, epsilon_mobile_parse_swarm_pulse_snapshot,
-    epsilon_mobile_secret_string_free, epsilon_mobile_string_free, epsilon_mobile_verify_approval,
+    epsilon_mobile_build_cos_card_handoff_request, epsilon_mobile_build_inbox_triage_request,
+    epsilon_mobile_client_clear_pairing, epsilon_mobile_client_configure_pairing,
+    epsilon_mobile_client_create_from_seed_hex, epsilon_mobile_client_create_generated,
+    epsilon_mobile_client_export_seed_hex, epsilon_mobile_client_open_envelope,
+    epsilon_mobile_client_owner_identity, epsilon_mobile_client_pairing_info,
+    epsilon_mobile_client_seal_envelope, epsilon_mobile_client_sign_approval,
+    epsilon_mobile_handle_free, epsilon_mobile_parse_cos_messages,
+    epsilon_mobile_parse_inbox_snapshot, epsilon_mobile_parse_pairing_uri,
+    epsilon_mobile_parse_swarm_pulse_snapshot, epsilon_mobile_secret_string_free,
+    epsilon_mobile_string_free, epsilon_mobile_verify_approval,
 };
 use epsilon_proto::{
     ApprovalRecord, ApprovalStatus, AssistantPart, Card, CardChoice, CardKind, CardLifecycleState,
-    CoreTool, CrossNodeBudgetSummary, EntryId, EntryKind, GatewayNodeSnapshot, MAX_CARD_BODY_BYTES,
-    MAX_MOBILE_APPROVAL_TTL_MS, MOBILE_PAIRING_BUNDLE_VERSION, MemberState, MeshGatewaySnapshot,
-    MobilePairingBundle, MobileRendezvousMessage, ModelConfig, NodeCapabilities, NodeTrustTier,
-    PeerId, ProjectRecord, ProjectSlug, PromptMode, ReflectionPolicy, RemoteDispatchOp,
-    RemoteDispatchRequest, RendezvousEnvelope, RpcRequest, SessionEntry, SessionId,
-    SignedMobileApprovalDecision, SwarmId, SwarmMember, SwarmRoster, SystemNoticeKind, ToolCall,
-    ToolResult, WorkspaceMode,
+    CardResponse, CardTriageOp, CoreTool, CrossNodeBudgetSummary, EntryId, EntryKind,
+    GatewayNodeSnapshot, InboxItem, InboxItemKind, InboxProjectionItem, InboxProjectionSnapshot,
+    InboxTier, MAX_CARD_BODY_BYTES, MAX_MOBILE_APPROVAL_TTL_MS, MOBILE_PAIRING_BUNDLE_VERSION,
+    MemberState, MeshGatewaySnapshot, MobilePairingBundle, MobileRendezvousMessage, ModelConfig,
+    NodeCapabilities, NodeTrustTier, PeerId, ProjectRecord, ProjectSlug, PromptMode,
+    ReflectionPolicy, RemoteDispatchOp, RemoteDispatchRequest, RendezvousEnvelope, RpcRequest,
+    SessionEntry, SessionId, SignedMobileApprovalDecision, SwarmId, SwarmMember, SwarmRoster,
+    SystemNoticeKind, ToolCall, ToolResult, WorkspaceMode,
 };
 use serde_json::{Value, json};
 
@@ -181,6 +184,7 @@ fn null_pointers_invalid_utf8_and_oversized_inputs_fail_closed_without_panics() 
         unsafe { epsilon_mobile_verify_approval(ptr::null(), ptr::null(), 1) },
         unsafe { epsilon_mobile_parse_inbox_snapshot(ptr::null(), 1) },
         unsafe { epsilon_mobile_build_card_response_payload(ptr::null()) },
+        unsafe { epsilon_mobile_build_inbox_triage_request(ptr::null()) },
         unsafe { epsilon_mobile_parse_swarm_pulse_snapshot(ptr::null()) },
         unsafe { epsilon_mobile_parse_cos_messages(ptr::null(), false) },
         unsafe { epsilon_mobile_build_cos_card_handoff_request(ptr::null()) },
@@ -818,60 +822,161 @@ fn inbox_snapshot_sorts_by_urgency_projects_expiry_and_hides_raw_hex_titles() {
     assert_eq!(res["data"]["approval_count"], 1);
     assert_eq!(res["data"]["question_count"], 1);
 
+    assert_eq!(res["data"]["tier_counts"]["needs_approval"], 1);
+    assert_eq!(res["data"]["tier_counts"]["questions"], 1);
+    assert_eq!(res["data"]["tier_counts"]["alerts_and_updates"], 0);
+    assert_eq!(res["data"]["tier_counts"]["snoozed"], 0);
+    assert_eq!(res["data"]["tier_counts"]["resolved"], 2);
+
     let items = res["data"]["items"].as_array().expect("items array");
     assert_eq!(items.len(), 4);
     assert_eq!(items[0]["id"], "appr-open");
-    assert_eq!(items[0]["urgency_rank"], 0);
+    assert_eq!(items[0]["tier"], 0);
+    assert_eq!(items[0]["tier_name"], "needs_approval");
     assert_eq!(items[0]["approval"]["short_target_fingerprint"], "a1b2c3d4");
     assert_eq!(items[0]["approval"]["short_digest_fingerprint"], "f0e1d2c3");
     assert_eq!(items[0]["approval"]["payload_sha256_hex"], hex_digest);
 
     assert_eq!(items[1]["id"], "card-q1");
-    assert_eq!(items[1]["urgency_rank"], 1);
+    assert_eq!(items[1]["tier"], 1);
+    assert_eq!(items[1]["tier_name"], "questions");
     // Display title must NOT be the raw 64-char hex PeerId!
     let q_title = items[1]["title"].as_str().expect("title");
     assert!(!q_title.contains(&hex_peer));
     assert!(q_title.contains("Peer a1b2c3d4"));
 
-    // Both `card-done` (resolved) and `appr-expired` (now_ms >= 5_000) are urgency_rank 3.
-    assert_eq!(items[2]["urgency_rank"], 3);
-    assert_eq!(items[3]["urgency_rank"], 3);
-    let exp_item = items
-        .iter()
-        .find(|i| i["id"] == "appr-expired")
-        .expect("expired approval");
-    assert_eq!(exp_item["state"], "expired");
-    assert_eq!(exp_item["is_expired"], true);
+    // Both `card-done` (resolved, updated 3_000) and `appr-expired` (expired, updated 1_000)
+    // land in Tier 4 (`resolved`) sorted newest `updated_at_ms` DESC.
+    assert_eq!(items[2]["id"], "card-done");
+    assert_eq!(items[2]["tier"], 4);
+    assert_eq!(items[2]["tier_name"], "resolved");
+    assert_eq!(items[3]["id"], "appr-expired");
+    assert_eq!(items[3]["tier"], 4);
+    assert_eq!(items[3]["tier_name"], "resolved");
+    assert_eq!(items[3]["state"], "expired");
+    assert_eq!(items[3]["is_expired"], true);
 
-    // Bounded >256 cards fails closed.
-    let too_many_cards: Vec<Card> = (0..257)
-        .map(|i| Card {
-            card_id: format!("c-{i}"),
+    // Bounded pruning past 256 cards: 300 cards (10 open + 5 snoozed + 285 resolved) NEVER freeze
+    // or fail silently; instead the 44 oldest resolved cards are deterministically evicted while
+    // every active open and snoozed item survives!
+    let mut mixed_cards: Vec<Card> = Vec::with_capacity(300);
+    let mut triage_ops: Vec<CardTriageOp> = Vec::new();
+    for i in 0..10u64 {
+        mixed_cards.push(Card {
+            card_id: format!("open-{i:02}"),
             swarm_id: SwarmId::from("sw-1"),
-            seq: i as u64,
+            seq: i,
             from: "coord".to_owned(),
             delegated_by: None,
             to: vec![],
             parent_card_id: None,
             thread_id: None,
-            title: Some("t".to_owned()),
+            title: Some(format!("Open {i}")),
+            kind: CardKind::Question {
+                prompt: "p".to_owned(),
+                choices: vec![],
+                multi_select: false,
+                allow_freeform: true,
+            },
+            state: CardLifecycleState::Open,
+            created_at_ms: 1_000 + i,
+            expires_at_ms: None,
+            responses: vec![],
+        });
+    }
+    for i in 0..5u64 {
+        let cid = format!("snoozed-{i:02}");
+        mixed_cards.push(Card {
+            card_id: cid.clone(),
+            swarm_id: SwarmId::from("sw-1"),
+            seq: 100 + i,
+            from: "coord".to_owned(),
+            delegated_by: None,
+            to: vec![],
+            parent_card_id: None,
+            thread_id: None,
+            title: Some(format!("Snoozed {i}")),
             kind: CardKind::Handoff {
                 branch: None,
                 commit: None,
                 tree: None,
                 checks: vec![],
-                summary: "ok".to_owned(),
+                summary: "s".to_owned(),
             },
             state: CardLifecycleState::Open,
-            created_at_ms: i as u64,
+            created_at_ms: 2_000 + i,
             expires_at_ms: None,
             responses: vec![],
+        });
+        triage_ops.push(CardTriageOp {
+            card_id: cid,
+            actor: "user".to_owned(),
+            snoozed_until_ms: Some(90_000 + i * 1_000),
+            wake_on_activity: true,
+            updated_at_ms: 5_000,
+        });
+    }
+    for i in 0..285u64 {
+        mixed_cards.push(Card {
+            card_id: format!("resolved-{i:03}"),
+            swarm_id: SwarmId::from("sw-1"),
+            seq: 200 + i,
+            from: "coord".to_owned(),
+            delegated_by: None,
+            to: vec![],
+            parent_card_id: None,
+            thread_id: None,
+            title: Some(format!("Resolved {i}")),
+            kind: CardKind::Handoff {
+                branch: None,
+                commit: None,
+                tree: None,
+                checks: vec![],
+                summary: "done".to_owned(),
+            },
+            state: CardLifecycleState::Resolved,
+            created_at_ms: 100 + i,
+            expires_at_ms: None,
+            responses: vec![],
+        });
+    }
+    let c_many = cstr(&json!({"cards": mixed_cards, "triage_ops": triage_ops}).to_string());
+    // SAFETY: valid C string.
+    let pruned_res =
+        take_json(unsafe { epsilon_mobile_parse_inbox_snapshot(c_many.as_ptr(), 10_000) });
+    assert_eq!(pruned_res["ok"], true);
+    assert_eq!(pruned_res["data"]["pruned_count"], 44);
+    assert_eq!(pruned_res["data"]["tier_counts"]["questions"], 10);
+    assert_eq!(pruned_res["data"]["tier_counts"]["snoozed"], 5);
+    assert_eq!(pruned_res["data"]["tier_counts"]["resolved"], 241);
+    let pruned_items = pruned_res["data"]["items"].as_array().expect("items");
+    assert_eq!(pruned_items.len(), MAX_INBOX_CARDS);
+    // All 10 open items and all 5 snoozed items survive at the front.
+    assert_eq!(pruned_items[0]["id"], "open-00");
+    assert_eq!(pruned_items[9]["id"], "open-09");
+    assert_eq!(pruned_items[10]["id"], "snoozed-00");
+    assert_eq!(pruned_items[14]["id"], "snoozed-04");
+    // Newest resolved card (`resolved-284`) is retained, oldest 44 (`resolved-000`..`resolved-043`) evicted.
+    assert_eq!(pruned_items[15]["id"], "resolved-284");
+    assert_eq!(pruned_items[255]["id"], "resolved-044");
+    assert!(
+        !pruned_items.iter().any(|it| it["id"] == "resolved-043"),
+        "oldest resolved items must be evicted deterministically"
+    );
+
+    // Hard DoS cap > MAX_INBOX_RAW_INPUT_ITEMS still fails closed with `input_too_large`.
+    let dos_ops: Vec<CardTriageOp> = (0..=MAX_INBOX_RAW_INPUT_ITEMS)
+        .map(|i| CardTriageOp {
+            card_id: format!("c-{i}"),
+            actor: "user".to_owned(),
+            snoozed_until_ms: Some(99_000),
+            wake_on_activity: true,
+            updated_at_ms: 1,
         })
         .collect();
-    let c_too_many = cstr(&json!({"cards": too_many_cards}).to_string());
+    let c_dos = cstr(&json!({"triage_ops": dos_ops}).to_string());
     // SAFETY: valid C string.
-    let cap_res =
-        take_json(unsafe { epsilon_mobile_parse_inbox_snapshot(c_too_many.as_ptr(), 10_000) });
+    let cap_res = take_json(unsafe { epsilon_mobile_parse_inbox_snapshot(c_dos.as_ptr(), 10_000) });
     assert_eq!(cap_res["ok"], false);
     assert_eq!(cap_res["error"]["code"], "input_too_large");
 }
@@ -1547,4 +1652,709 @@ fn swarm_pulse_roundtrips_real_mesh_gateway_snapshot_with_nested_projects_and_sw
     assert_eq!(flat_res["data"]["summary"]["open_cards"], 4);
     assert_eq!(flat_res["data"]["projects"][0]["label"], "Flat Project");
     assert_eq!(flat_res["data"]["swarms"][0]["swarm_id"], "flat-sw");
+}
+
+#[test]
+fn canonical_inbox_projection_passthrough_and_fallback_parity_5_tiers() {
+    let hex_peer = "ab".repeat(32);
+    let hex_digest = "cd".repeat(32);
+    let now_ms = 50_000u64;
+
+    // 1. PR-02 fallback input exercising ALL 5 canonical tiers, unblock-oldest-first ordering,
+    //    `delegated_by` provenance, `node_label` / `peer_id`, durable `CardTriageOp` snooze,
+    //    automatic wake-on-activity, `ApprovalRecord` vs `CardKind::Approval` dedup, and legacy
+    //    `DecisionRequest` / `SystemAlert` entries!
+    let appr_later_expiry = sample_approval_record(
+        "appr-later-exp",
+        "disp-later",
+        &hex_digest,
+        &hex_peer,
+        ApprovalStatus::Pending,
+        1_000,
+        90_000,
+    );
+    let appr_earlier_expiry = sample_approval_record(
+        "appr-earlier-exp",
+        "disp-earlier",
+        &hex_digest,
+        &hex_peer,
+        ApprovalStatus::Pending,
+        2_000,
+        60_000,
+    );
+    let dup_approval_card = Card {
+        card_id: "card-appr-dup".to_owned(),
+        swarm_id: SwarmId::from("sw-1"),
+        seq: 1,
+        from: "chief-of-staff".to_owned(),
+        delegated_by: Some("user".to_owned()),
+        to: vec![],
+        parent_card_id: None,
+        thread_id: None,
+        title: None,
+        kind: CardKind::Approval {
+            approval_id: "appr-earlier-exp".to_owned(),
+            dispatch_id: "disp-earlier".to_owned(),
+            payload_sha256: hex_digest.clone(),
+            target_peer_id: Some(PeerId::from(hex_peer.clone())),
+            expires_at_ms: 60_000,
+            summary: "duplicate".to_owned(),
+        },
+        state: CardLifecycleState::Open,
+        created_at_ms: 2_000,
+        expires_at_ms: Some(60_000),
+        responses: vec![],
+    };
+
+    let q_older = Card {
+        card_id: "card-q-older".to_owned(),
+        swarm_id: SwarmId::from("sw-1"),
+        seq: 2,
+        from: "chief-of-staff".to_owned(),
+        delegated_by: Some("user".to_owned()),
+        to: vec!["user".to_owned()],
+        parent_card_id: None,
+        thread_id: None,
+        title: Some("Older Question".to_owned()),
+        kind: CardKind::Question {
+            prompt: "Unblock me first".to_owned(),
+            choices: vec![CardChoice {
+                id: "opt-a".to_owned(),
+                label: "Option A".to_owned(),
+                description: None,
+            }],
+            multi_select: false,
+            allow_freeform: true,
+        },
+        state: CardLifecycleState::Open,
+        created_at_ms: 1_500,
+        expires_at_ms: None,
+        responses: vec![],
+    };
+    let q_newer_woken = Card {
+        card_id: "card-q-woken".to_owned(),
+        swarm_id: SwarmId::from("sw-1"),
+        seq: 3,
+        from: "director".to_owned(),
+        delegated_by: None,
+        to: vec!["user".to_owned()],
+        parent_card_id: None,
+        thread_id: None,
+        title: Some("Woken Question".to_owned()),
+        kind: CardKind::Question {
+            prompt: "Snoozed at 10k, new response at 12k wakes me!".to_owned(),
+            choices: vec![],
+            multi_select: false,
+            allow_freeform: true,
+        },
+        state: CardLifecycleState::Open,
+        created_at_ms: 2_500,
+        expires_at_ms: None,
+        responses: vec![CardResponse {
+            response_id: "resp-wake".to_owned(),
+            card_id: "card-q-woken".to_owned(),
+            from: "worker-1".to_owned(),
+            delegated_by: None,
+            selected_choices: vec![],
+            action: None,
+            text: Some("Added new diagnostic evidence".to_owned()),
+            data_json: None,
+            next_state: None,
+            created_at_ms: 12_000, // > triage.updated_at_ms (10_000) -> WAKE ON ACTIVITY!
+        }],
+    };
+    let alert_card = Card {
+        card_id: "card-alert-1".to_owned(),
+        swarm_id: SwarmId::from("sw-1"),
+        seq: 4,
+        from: "self-reflect".to_owned(),
+        delegated_by: None,
+        to: vec![],
+        parent_card_id: None,
+        thread_id: None,
+        title: Some("Cache Pressure".to_owned()),
+        kind: CardKind::Alert {
+            severity: epsilon_proto::AlertSeverity::Warning,
+            code: "cache-pressure".to_owned(),
+            summary: "Target dir > 85%".to_owned(),
+            details: BTreeMap::new(),
+        },
+        state: CardLifecycleState::Open,
+        created_at_ms: 1_800,
+        expires_at_ms: None,
+        responses: vec![],
+    };
+    let snoozed_soon = Card {
+        card_id: "card-snooze-soon".to_owned(),
+        swarm_id: SwarmId::from("sw-1"),
+        seq: 5,
+        from: "director".to_owned(),
+        delegated_by: None,
+        to: vec![],
+        parent_card_id: None,
+        thread_id: None,
+        title: Some("Snoozed Soon".to_owned()),
+        kind: CardKind::Question {
+            prompt: "Later".to_owned(),
+            choices: vec![],
+            multi_select: false,
+            allow_freeform: true,
+        },
+        state: CardLifecycleState::Open,
+        created_at_ms: 3_000,
+        expires_at_ms: None,
+        responses: vec![],
+    };
+    let snoozed_later = Card {
+        card_id: "card-snooze-later".to_owned(),
+        swarm_id: SwarmId::from("sw-1"),
+        seq: 6,
+        from: "director".to_owned(),
+        delegated_by: None,
+        to: vec![],
+        parent_card_id: None,
+        thread_id: None,
+        title: Some("Snoozed Later".to_owned()),
+        kind: CardKind::Handoff {
+            branch: None,
+            commit: None,
+            tree: None,
+            checks: vec![],
+            summary: "Later".to_owned(),
+        },
+        state: CardLifecycleState::Open,
+        created_at_ms: 1_000,
+        expires_at_ms: None,
+        responses: vec![],
+    };
+    let resolved_older = Card {
+        card_id: "card-res-older".to_owned(),
+        swarm_id: SwarmId::from("sw-1"),
+        seq: 7,
+        from: "coord".to_owned(),
+        delegated_by: None,
+        to: vec![],
+        parent_card_id: None,
+        thread_id: None,
+        title: Some("Resolved Older".to_owned()),
+        kind: CardKind::Handoff {
+            branch: None,
+            commit: None,
+            tree: None,
+            checks: vec![],
+            summary: "old".to_owned(),
+        },
+        state: CardLifecycleState::Resolved,
+        created_at_ms: 1_000,
+        expires_at_ms: None,
+        responses: vec![],
+    };
+    let resolved_newer = Card {
+        card_id: "card-res-newer".to_owned(),
+        swarm_id: SwarmId::from("sw-1"),
+        seq: 8,
+        from: "coord".to_owned(),
+        delegated_by: None,
+        to: vec![],
+        parent_card_id: None,
+        thread_id: None,
+        title: Some("Resolved Newer".to_owned()),
+        kind: CardKind::Handoff {
+            branch: None,
+            commit: None,
+            tree: None,
+            checks: vec![],
+            summary: "new".to_owned(),
+        },
+        state: CardLifecycleState::Responded,
+        created_at_ms: 4_000,
+        expires_at_ms: None,
+        responses: vec![],
+    };
+
+    let legacy_decision = InboxItem {
+        item_id: "dec-legacy-1".to_owned(),
+        kind: InboxItemKind::DecisionRequest,
+        title: "Legacy Decision".to_owned(),
+        summary: "Pick rollout window".to_owned(),
+        swarm_id: Some(SwarmId::from("sw-1")),
+        project: Some(ProjectSlug::from("epsilon")),
+        from: Some("coordinator".to_owned()),
+        source_peer: Some(PeerId::from(hex_peer.clone())),
+        thread_id: None,
+        target_op_id: None,
+        approval_id: None,
+        status: "open".to_owned(),
+        created_at_ms: 2_200,
+        expires_at_ms: None,
+        metadata: BTreeMap::from([
+            ("node_label".to_owned(), "dev-server".to_owned()),
+            ("delegated_by".to_owned(), "user".to_owned()),
+        ]),
+    };
+
+    let triage_ops = vec![
+        CardTriageOp {
+            card_id: "card-q-woken".to_owned(),
+            actor: "user".to_owned(),
+            snoozed_until_ms: Some(90_000),
+            wake_on_activity: true,
+            updated_at_ms: 10_000, // card has response at 12_000 -> wakes!
+        },
+        CardTriageOp {
+            card_id: "card-snooze-soon".to_owned(),
+            actor: "user".to_owned(),
+            snoozed_until_ms: Some(70_000),
+            wake_on_activity: true,
+            updated_at_ms: 10_000,
+        },
+        CardTriageOp {
+            card_id: "card-snooze-later".to_owned(),
+            actor: "user".to_owned(),
+            snoozed_until_ms: Some(95_000),
+            wake_on_activity: false,
+            updated_at_ms: 10_000,
+        },
+    ];
+
+    let fallback_payload = json!({
+        "node_label": "laptop",
+        "peer_id": hex_peer,
+        "approvals": [appr_later_expiry, appr_earlier_expiry],
+        "cards": [
+            dup_approval_card,
+            q_newer_woken,
+            q_older,
+            alert_card,
+            snoozed_later,
+            snoozed_soon,
+            resolved_older,
+            resolved_newer
+        ],
+        "triage_ops": triage_ops,
+        "items": [legacy_decision]
+    });
+    let c_fb = cstr(&fallback_payload.to_string());
+    // SAFETY: valid C string.
+    let fb_res = take_json(unsafe { epsilon_mobile_parse_inbox_snapshot(c_fb.as_ptr(), now_ms) });
+    assert_eq!(fb_res["ok"], true);
+    let fb_data = &fb_res["data"];
+    assert_eq!(fb_data["open_count"], 6);
+    assert_eq!(fb_data["approval_count"], 2);
+    assert_eq!(fb_data["question_count"], 2);
+    assert_eq!(fb_data["tier_counts"]["needs_approval"], 2);
+    assert_eq!(fb_data["tier_counts"]["questions"], 2);
+    assert_eq!(fb_data["tier_counts"]["alerts_and_updates"], 2);
+    assert_eq!(fb_data["tier_counts"]["snoozed"], 2);
+    assert_eq!(fb_data["tier_counts"]["resolved"], 2);
+
+    let fb_ids: Vec<&str> = fb_data["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .map(|it| it["id"].as_str().expect("id"))
+        .collect();
+    // Strict 5-tier unblock-oldest-first order!
+    assert_eq!(
+        fb_ids,
+        vec![
+            "appr-earlier-exp",  // Tier 0: expires 60k < 90k
+            "appr-later-exp",    // Tier 0: expires 90k
+            "card-q-older",      // Tier 1: created 1.5k < 2.5k
+            "card-q-woken", // Tier 1: woke automatically from snooze due to response at 12k > 10k!
+            "card-alert-1", // Tier 2: created 1.8k < 2.2k
+            "dec-legacy-1", // Tier 2: legacy DecisionRequest, created 2.2k
+            "card-snooze-soon", // Tier 3: snoozed_until 70k < 95k
+            "card-snooze-later", // Tier 3: snoozed_until 95k
+            "card-res-newer", // Tier 4: newest updated_at_ms DESC (4k > 1k)
+            "card-res-older", // Tier 4: older resolved
+        ]
+    );
+    // Verify provenance & node_label surfaced cleanly.
+    let q_older_item = &fb_data["items"][2];
+    assert_eq!(q_older_item["from"], "chief-of-staff");
+    assert_eq!(q_older_item["delegated_by"], "user");
+    assert_eq!(q_older_item["node_label"], "laptop");
+    assert_eq!(q_older_item["peer_id"], hex_peer);
+    let legacy_dec_item = &fb_data["items"][5];
+    assert_eq!(legacy_dec_item["node_label"], "dev-server");
+    assert_eq!(legacy_dec_item["delegated_by"], "user");
+    let snoozed_soon_item = &fb_data["items"][6];
+    assert_eq!(snoozed_soon_item["tier"], 3);
+    assert_eq!(snoozed_soon_item["is_snoozed"], true);
+    assert_eq!(snoozed_soon_item["is_open"], false);
+    assert_eq!(snoozed_soon_item["snoozed_until_ms"], 70_000);
+    assert_eq!(snoozed_soon_item["wake_on_activity"], true);
+
+    // 2. Direct canonical `InboxProjectionSnapshot` pass-through (daemon `inbox.list` `"projection"`
+    //    field + optional enrichment) produces exact 5-tier parity!
+    let canonical_snap = InboxProjectionSnapshot::from_items(
+        vec![
+            InboxProjectionItem {
+                id: "card-res-older".to_owned(),
+                card_id: Some("card-res-older".to_owned()),
+                tier: InboxTier::Resolved,
+                item_kind: Some(InboxItemKind::Card),
+                card_kind: Some("handoff".to_owned()),
+                swarm_id: Some(SwarmId::from("sw-1")),
+                node_label: Some("laptop".to_owned()),
+                title: "Resolved Older".to_owned(),
+                summary: "old".to_owned(),
+                status: "resolved".to_owned(),
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+                ..InboxProjectionItem::default()
+            },
+            InboxProjectionItem {
+                id: "card-q-older".to_owned(),
+                card_id: Some("card-q-older".to_owned()),
+                tier: InboxTier::Questions,
+                item_kind: Some(InboxItemKind::Card),
+                card_kind: Some("question".to_owned()),
+                swarm_id: Some(SwarmId::from("sw-1")),
+                project_slug: Some(ProjectSlug::from("epsilon")),
+                peer_id: Some(PeerId::from(hex_peer.clone())),
+                node_label: Some("dev-server".to_owned()),
+                title: "Older Question".to_owned(),
+                summary: "Unblock me first".to_owned(),
+                from: Some("chief-of-staff".to_owned()),
+                delegated_by: Some("user".to_owned()),
+                status: "open".to_owned(),
+                created_at_ms: 1_500,
+                updated_at_ms: 1_500,
+                ..InboxProjectionItem::default()
+            },
+            InboxProjectionItem {
+                id: "appr-earlier-exp".to_owned(),
+                approval_id: Some("appr-earlier-exp".to_owned()),
+                tier: InboxTier::NeedsApproval,
+                item_kind: Some(InboxItemKind::Approval),
+                card_kind: Some("approval".to_owned()),
+                swarm_id: Some(SwarmId::from("sw-1")),
+                project_slug: Some(ProjectSlug::from("epsilon")),
+                peer_id: Some(PeerId::from(hex_peer.clone())),
+                node_label: Some("Dev Server".to_owned()),
+                title: "spawn_member worker-1".to_owned(),
+                summary: "spawn_member worker-1".to_owned(),
+                from: Some("Dev Server".to_owned()),
+                delegated_by: Some("user".to_owned()),
+                status: "pending".to_owned(),
+                created_at_ms: 2_000,
+                updated_at_ms: 2_000,
+                expires_at_ms: Some(60_000),
+                ..InboxProjectionItem::default()
+            },
+            InboxProjectionItem {
+                id: "card-snooze-soon".to_owned(),
+                card_id: Some("card-snooze-soon".to_owned()),
+                tier: InboxTier::Snoozed,
+                item_kind: Some(InboxItemKind::Card),
+                card_kind: Some("question".to_owned()),
+                swarm_id: Some(SwarmId::from("sw-1")),
+                node_label: Some("home-server".to_owned()),
+                title: "Snoozed Soon".to_owned(),
+                summary: "Later".to_owned(),
+                status: "open".to_owned(),
+                snoozed_until_ms: Some(70_000),
+                wake_on_activity: true,
+                created_at_ms: 3_000,
+                updated_at_ms: 3_000,
+                ..InboxProjectionItem::default()
+            },
+        ],
+        now_ms,
+        42,
+        Some("cur-42".to_owned()),
+    );
+
+    let wrapped = json!({
+        "projection": canonical_snap,
+        "remote_nodes": [{"label": "dev-server", "online": true}],
+        "cards": [q_older],
+        "approvals": [appr_earlier_expiry]
+    });
+    let c_wrapped = cstr(&wrapped.to_string());
+    // SAFETY: valid C string.
+    let canon_res =
+        take_json(unsafe { epsilon_mobile_parse_inbox_snapshot(c_wrapped.as_ptr(), now_ms) });
+    assert_eq!(canon_res["ok"], true);
+    let cd = &canon_res["data"];
+    assert_eq!(cd["revision"], 42);
+    assert_eq!(cd["cursor"], "cur-42");
+    assert_eq!(cd["tier_counts"]["needs_approval"], 1);
+    assert_eq!(cd["tier_counts"]["questions"], 1);
+    assert_eq!(cd["tier_counts"]["snoozed"], 1);
+    assert_eq!(cd["tier_counts"]["resolved"], 1);
+    let c_items = cd["items"].as_array().expect("items");
+    assert_eq!(c_items[0]["id"], "appr-earlier-exp");
+    assert_eq!(c_items[0]["tier"], 0);
+    // Enriched approval signing metadata attached seamlessly!
+    assert_eq!(c_items[0]["approval"]["dispatch_id"], "disp-earlier");
+    assert_eq!(c_items[0]["approval"]["payload_sha256_hex"], hex_digest);
+    assert_eq!(c_items[1]["id"], "card-q-older");
+    assert_eq!(c_items[1]["tier"], 1);
+    assert_eq!(c_items[1]["delegated_by"], "user");
+    assert_eq!(c_items[1]["node_label"], "dev-server");
+    // Enriched card choices attached seamlessly!
+    assert_eq!(c_items[1]["card"]["choices"][0]["id"], "opt-a");
+    assert_eq!(c_items[2]["id"], "card-snooze-soon");
+    assert_eq!(c_items[2]["tier"], 3);
+    assert_eq!(c_items[2]["is_snoozed"], true);
+    assert_eq!(c_items[3]["id"], "card-res-older");
+    assert_eq!(c_items[3]["tier"], 4);
+
+    // 3. Bare top-level `InboxProjectionSnapshot` JSON also works directly, and snooze timer
+    //    expiration (`now_ms >= 70_000`) automatically wakes `card-snooze-soon` into Tier 1!
+    let c_bare = cstr(&serde_json::to_string(&canonical_snap).expect("json"));
+    // SAFETY: valid C string.
+    let woken_res =
+        take_json(unsafe { epsilon_mobile_parse_inbox_snapshot(c_bare.as_ptr(), 75_000) });
+    assert_eq!(woken_res["ok"], true);
+    // At now_ms = 75_000: `appr-earlier-exp` expired (60k -> Tier 4), `card-snooze-soon` woke up (70k -> Tier 1)!
+    assert_eq!(woken_res["data"]["tier_counts"]["needs_approval"], 0);
+    assert_eq!(woken_res["data"]["tier_counts"]["questions"], 2);
+    assert_eq!(woken_res["data"]["tier_counts"]["snoozed"], 0);
+    assert_eq!(woken_res["data"]["tier_counts"]["resolved"], 2);
+}
+
+#[test]
+fn inbox_triage_and_cross_node_respond_builders_validate_and_match_wire_contract() {
+    let remote_peer = "3b1e".repeat(16);
+
+    // Snooze request -> `inbox.triage` with wake_on_activity defaulting to true and actor to "user".
+    let snooze_req = json!({
+        "request_id": "triage-1",
+        "card_id": "card-q-42",
+        "snoozed_until_ms": 1_700_003_600_000u64,
+        "peer_id": remote_peer,
+        "updated_at_ms": 1_700_000_000_000u64
+    });
+    let c_snooze = cstr(&snooze_req.to_string());
+    // SAFETY: valid C string.
+    let res = take_json(unsafe { epsilon_mobile_build_inbox_triage_request(c_snooze.as_ptr()) });
+    assert_eq!(res["ok"], true);
+    assert_eq!(res["data"]["op"]["card_id"], "card-q-42");
+    assert_eq!(res["data"]["op"]["actor"], "user");
+    assert_eq!(res["data"]["op"]["snoozed_until_ms"], 1_700_003_600_000u64);
+    assert_eq!(res["data"]["op"]["wake_on_activity"], true);
+    assert_eq!(res["data"]["rpc_request"]["method"], "inbox.triage");
+    assert_eq!(res["data"]["rpc_request"]["params"]["card_id"], "card-q-42");
+    assert_eq!(res["data"]["rpc_request"]["params"]["actor"], "user");
+    assert_eq!(
+        res["data"]["rpc_request"]["params"]["wake_on_activity"],
+        true
+    );
+    assert_eq!(res["data"]["rpc_request"]["params"]["peer_id"], remote_peer);
+    assert_eq!(res["data"]["message"]["kind"], "rpc_request");
+
+    // Unsnooze request (`snoozed_until_ms: null`).
+    let unsnooze_req = json!({
+        "card_id": "card-q-42",
+        "snoozed_until_ms": null,
+        "wake_on_activity": true
+    });
+    let c_unsnooze = cstr(&unsnooze_req.to_string());
+    // SAFETY: valid C string.
+    let u_res =
+        take_json(unsafe { epsilon_mobile_build_inbox_triage_request(c_unsnooze.as_ptr()) });
+    assert_eq!(u_res["ok"], true);
+    assert!(u_res["data"]["rpc_request"]["params"]["snoozed_until_ms"].is_null());
+    assert!(u_res["data"]["op"].get("snoozed_until_ms").is_none());
+
+    // Invalid triage inputs fail closed.
+    for bad in [
+        json!({"card_id": "", "snoozed_until_ms": 1000}),
+        json!({"card_id": "card-1", "snoozed_until_ms": 0}),
+        json!({"card_id": "card-1", "peer_id": "../bad"}),
+        json!({"card_id": "card-1", "actor": "   "}),
+    ] {
+        let c_bad = cstr(&bad.to_string());
+        // SAFETY: valid C string.
+        let r = take_json(unsafe { epsilon_mobile_build_inbox_triage_request(c_bad.as_ptr()) });
+        assert_eq!(r["ok"], false, "bad triage request must fail closed");
+    }
+
+    // Cross-node `inbox.respond` when `peer_id` is supplied preserves `delegated_by` and wire fields.
+    let cross_node_resp = json!({
+        "card_id": "card-remote-9",
+        "swarm_id": "sw-remote",
+        "peer_id": remote_peer,
+        "actor": "chief-of-staff",
+        "delegated_by": "user",
+        "choice_ids": ["canary"],
+        "text": "Proceed with canary"
+    });
+    let c_resp = cstr(&cross_node_resp.to_string());
+    // SAFETY: valid C string.
+    let r_resp = take_json(unsafe { epsilon_mobile_build_card_response_payload(c_resp.as_ptr()) });
+    assert_eq!(r_resp["ok"], true);
+    assert_eq!(r_resp["data"]["rpc_request"]["method"], "inbox.respond");
+    assert_eq!(
+        r_resp["data"]["rpc_request"]["params"]["peer_id"],
+        remote_peer
+    );
+    assert_eq!(
+        r_resp["data"]["rpc_request"]["params"]["selected_choice"],
+        "canary"
+    );
+    assert_eq!(
+        r_resp["data"]["rpc_request"]["params"]["answer"],
+        "Proceed with canary"
+    );
+    assert_eq!(
+        r_resp["data"]["rpc_request"]["params"]["from"],
+        "chief-of-staff"
+    );
+    assert_eq!(
+        r_resp["data"]["rpc_request"]["params"]["delegated_by"],
+        "user"
+    );
+}
+
+#[test]
+fn swarm_pulse_handles_node_label_on_nested_mesh_gateway_snapshot() {
+    let raw = json!({
+        "local_peer_id": "11".repeat(32),
+        "nodes": [{
+            "peer_id": "22".repeat(32),
+            "node_label": "gpu-box",
+            "online": true,
+            "projects": [{"slug": "epsilon", "title": "Epsilon"}],
+            "swarms": [{"swarm_id": "sw-gpu", "project_slug": "epsilon", "status": "active", "active_workers": 2}]
+        }]
+    })
+    .to_string();
+    let c_raw = cstr(&raw);
+    // SAFETY: valid C string.
+    let res = take_json(unsafe { epsilon_mobile_parse_swarm_pulse_snapshot(c_raw.as_ptr()) });
+    assert_eq!(res["ok"], true);
+    assert_eq!(res["data"]["nodes"][0]["label"], "gpu-box");
+    assert_eq!(res["data"]["summary"]["total_projects"], 1);
+    assert_eq!(res["data"]["summary"]["active_swarms"], 1);
+}
+
+#[test]
+fn c_abi_symbol_parity_and_ios_invariants_hold_mechanically() {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = manifest_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("workspace root");
+
+    let header = std::fs::read_to_string(manifest_dir.join("include/epsilon_mobile_ffi.h"))
+        .expect("read C header");
+    let lib_rs = std::fs::read_to_string(manifest_dir.join("src/lib.rs")).expect("read lib.rs");
+    let swift_ffi = std::fs::read_to_string(
+        repo_root.join("mobile/ios/Sources/EpsilonCompanion/FFI/EpsilonFFI.swift"),
+    )
+    .expect("read EpsilonFFI.swift");
+
+    let extract_symbols = |text: &str, filter_fn: &dyn Fn(&str) -> bool| -> BTreeSet<String> {
+        let mut syms = BTreeSet::new();
+        for line in text.lines() {
+            if !filter_fn(line) {
+                continue;
+            }
+            let mut rest = line;
+            while let Some(idx) = rest.find("epsilon_mobile_") {
+                let tail = &rest[idx..];
+                let end = tail
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .unwrap_or(tail.len());
+                syms.insert(tail[..end].to_owned());
+                rest = &tail[end..];
+            }
+        }
+        syms
+    };
+
+    let header_syms = extract_symbols(&header, &|line| {
+        let t = line.trim_start();
+        (t.starts_with("char *epsilon_mobile_") || t.starts_with("void epsilon_mobile_"))
+            && t.contains('(')
+    });
+    let rust_syms = extract_symbols(&lib_rs, &|line| {
+        line.contains("pub unsafe extern \"C\" fn epsilon_mobile_")
+    });
+    let swift_syms = extract_symbols(&swift_ffi, &|line| {
+        let t = line.trim_start();
+        !t.starts_with("//")
+            && !t.starts_with("///")
+            && t.contains("epsilon_mobile_")
+            && t.contains('(')
+    });
+
+    assert_eq!(header_syms.len(), 21, "expected 21 C-ABI symbols in header");
+    assert_eq!(
+        header_syms, rust_syms,
+        "C header and Rust lib.rs C-ABI symbols must have 100% parity"
+    );
+    assert_eq!(
+        header_syms, swift_syms,
+        "C header and Swift EpsilonFFI.swift C-ABI symbols must have 100% parity"
+    );
+
+    // Mechanically verify ZERO Swift urgencyRank drift & ZERO native Swift crypto across mobile/ios/**.
+    let ios_sources = repo_root.join("mobile/ios/Sources/EpsilonCompanion");
+    let mut stack = vec![ios_sources];
+    let mut checked_swift_files = 0usize;
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).expect("read iOS dir") {
+            let path = entry.expect("dir entry").path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("swift") {
+                checked_swift_files += 1;
+                let content = std::fs::read_to_string(&path).expect("read swift file");
+                assert!(
+                    !content.contains("urgencyRank") && !content.contains("urgency_rank"),
+                    "Swift file {} must NOT contain forked urgencyRank drift",
+                    path.display()
+                );
+                assert!(
+                    !content.contains("import CryptoKit")
+                        && !content.contains("import CommonCrypto"),
+                    "Swift file {} must NOT import native Swift crypto frameworks",
+                    path.display()
+                );
+            }
+        }
+    }
+    assert!(
+        checked_swift_files >= 10,
+        "expected to audit all iOS Swift source files"
+    );
+
+    // Mechanically verify that every instance method inside `final class EpsilonFFI` qualifies
+    // calls to `private static` helpers with `Self.` (real Xcode 26.6 compile requirement).
+    let ffi_class = swift_ffi
+        .split("final class EpsilonFFI")
+        .nth(1)
+        .expect("final class EpsilonFFI block");
+    let mut in_instance_method = false;
+    for (idx, line) in ffi_class.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("static func ") || trimmed.starts_with("private static func ") {
+            in_instance_method = false;
+        } else if trimmed.starts_with("func ") {
+            in_instance_method = true;
+        }
+        if in_instance_method {
+            for helper in [
+                "consumeJSON(",
+                "consumeOptionalJSON(",
+                "consumeSecretJSON(",
+                "encodeJSONString(",
+            ] {
+                if let Some(pos) = trimmed.find(helper) {
+                    let prefix = &trimmed[..pos];
+                    assert!(
+                        prefix.ends_with("Self."),
+                        "EpsilonFFI.swift instance method line {} must prefix `{helper}` with `Self.` (got: `{trimmed}`)",
+                        idx + 1
+                    );
+                }
+            }
+        }
+    }
 }

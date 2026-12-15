@@ -1,6 +1,6 @@
 //! Hand-crafted C-ABI FFI crate for the `[D81]` iOS Companion App.
 //!
-//! Exposes zero-knowledge ChaCha20-Poly1305 AEAD rendezvous crypto (`epsilon-bus` + `epsilon-core`),
+//! Exposes zero-knowledge ChaCha20-Poly1305 AEAD rendezvous crypto (`epsilon-crypto` + `epsilon-proto`),
 //! Ed25519 owner-signed mobile approvals (`[D70]`), strict `#fragment`-only pairing validation
 //! (`ADR 0017`, `PR-08`), and pure deterministic mobile UI projections (`[D77]`, `[D78]`, `[D81]`).
 //!
@@ -369,7 +369,9 @@ pub unsafe extern "C" fn epsilon_mobile_verify_approval(
 // Pure Deterministic Mobile Projections
 // -----------------------------------------------------------------------------
 
-/// Project raw Attention Inbox JSON `{cards?, approvals?}` into a calm, urgency-sorted mobile view.
+/// Project Attention Inbox JSON (canonical `InboxProjectionSnapshot` or PR-02 fallback
+/// `{cards?, open_cards?, approvals?, triage_ops?, items?, decisions?, alerts?}`) into the
+/// canonical 5-tier unblock-oldest-first mobile view (`OPP-07`, `[D83]`, ADR 0021).
 ///
 /// # Safety
 /// If `raw_json` is non-NULL, it must point to readable NUL-terminated bytes (scanned at most
@@ -386,8 +388,8 @@ pub unsafe extern "C" fn epsilon_mobile_parse_inbox_snapshot(
     })
 }
 
-/// Construct and validate a `CardResponsePayload`, daemon-compatible `card.respond` `RpcRequest`,
-/// and `MobileRendezvousMessage::RpcRequest`.
+/// Construct and validate a `CardResponsePayload`, daemon-compatible `card.respond` (or cross-node
+/// `inbox.respond` when `peer_id` is present) `RpcRequest`, and `MobileRendezvousMessage::RpcRequest`.
 ///
 /// # Safety
 /// If `request_json` is non-NULL, it must point to readable NUL-terminated bytes (scanned at most
@@ -401,6 +403,25 @@ pub unsafe extern "C" fn epsilon_mobile_build_card_response_payload(
         let req_str =
             unsafe { read_c_str_bounded(request_json, MAX_JSON_INPUT_BYTES, "request_json") }?;
         projections::build_card_response_payload(req_str)
+    })
+}
+
+/// Construct and validate a durable snooze/unsnooze `CardTriageOp`, daemon-compatible
+/// `inbox.triage` `RpcRequest`, and `MobileRendezvousMessage::RpcRequest` (`OPP-06`, `[D83]`,
+/// ADR 0021).
+///
+/// # Safety
+/// If `request_json` is non-NULL, it must point to readable NUL-terminated bytes (scanned at most
+/// `MAX_JSON_INPUT_BYTES + 1` bytes).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn epsilon_mobile_build_inbox_triage_request(
+    request_json: *const c_char,
+) -> *mut c_char {
+    catch_ffi(|| {
+        // SAFETY: `read_c_str_bounded` checks NULL and scans at most `MAX_JSON_INPUT_BYTES + 1` bytes.
+        let req_str =
+            unsafe { read_c_str_bounded(request_json, MAX_JSON_INPUT_BYTES, "request_json") }?;
+        projections::build_inbox_triage_request(req_str)
     })
 }
 

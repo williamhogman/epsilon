@@ -2,24 +2,32 @@ import SwiftUI
 
 private enum InboxFilter: String, CaseIterable, Identifiable {
     case needsYou = "Needs You"
-    case recent = "Recent"
+    case snoozed = "Snoozed"
+    case resolved = "Resolved"
 
     var id: String { rawValue }
 }
 
-/// Tab 1: Calm Attention Inbox for `[D78]` cards and `[D70]` owner-signed approvals.
+/// Tab 1: Calm 5-tier Attention Inbox for `[D78]` cards, `[D70]` owner-signed approvals,
+/// durable `CardTriageOp` snooze (`OPP-06`), and non-impersonating `delegated_by` provenance
+/// (`[D83]`, ADR 0021).
 struct InboxView: View {
     @Bindable var store: CompanionStore
 
     @State private var filter: InboxFilter = .needsYou
     @State private var pendingDenyItem: MobileInboxItem?
 
-    private var displayedItems: [MobileInboxItem] {
+    /// Proposed quick-snooze duration for swipe action ("TBD, measure first" per AGENTS.md).
+    private static let quickSnoozeDurationMs: UInt64 = 3_600_000
+
+    private var hasItemsInCurrentFilter: Bool {
         switch filter {
         case .needsYou:
-            return store.needsYouItems
-        case .recent:
-            return store.recentItems
+            return !store.activeInboxItems.isEmpty
+        case .snoozed:
+            return !store.snoozedItems.isEmpty
+        case .resolved:
+            return !store.resolvedItems.isEmpty
         }
     }
 
@@ -35,7 +43,7 @@ struct InboxView: View {
                         errorStrip(error)
                     }
 
-                    if displayedItems.isEmpty {
+                    if !hasItemsInCurrentFilter {
                         emptyStateView
                     } else {
                         inboxList
@@ -86,9 +94,9 @@ struct InboxView: View {
 
     private var filterBar: some View {
         Picker("Inbox Filter", selection: $filter) {
-            ForEach(InboxFilter.allCases) { segment in
-                Text(segment.rawValue).tag(segment)
-            }
+            Text(segmentTitle(for: .needsYou)).tag(InboxFilter.needsYou)
+            Text(segmentTitle(for: .snoozed)).tag(InboxFilter.snoozed)
+            Text(segmentTitle(for: .resolved)).tag(InboxFilter.resolved)
         }
         .pickerStyle(.segmented)
         .padding(.horizontal, Theme.Spacing.lg)
@@ -96,6 +104,18 @@ struct InboxView: View {
         .padding(.bottom, Theme.Spacing.md)
         .onChange(of: filter) { _, _ in
             store.triggerSelectionHaptic()
+        }
+    }
+
+    private func segmentTitle(for segment: InboxFilter) -> String {
+        let counts = store.inbox.tierCounts
+        switch segment {
+        case .needsYou:
+            return counts.allOpen > 0 ? "Needs You (\(counts.allOpen))" : "Needs You"
+        case .snoozed:
+            return counts.snoozed > 0 ? "Snoozed (\(counts.snoozed))" : "Snoozed"
+        case .resolved:
+            return "Resolved"
         }
     }
 
@@ -133,47 +153,35 @@ struct InboxView: View {
 
     private var inboxList: some View {
         List {
-            ForEach(displayedItems) { item in
-                NavigationLink(value: item) {
-                    InboxItemRow(item: item)
-                }
-                .buttonStyle(.plain)
-                .listRowInsets(
-                    EdgeInsets(
-                        top: Theme.Spacing.xs,
-                        leading: Theme.Spacing.lg,
-                        bottom: Theme.Spacing.xs,
-                        trailing: Theme.Spacing.lg
-                    )
+            switch filter {
+            case .needsYou:
+                tierSection(
+                    title: "Needs Approval",
+                    count: store.inbox.tierCounts.needsApproval,
+                    items: store.needsApprovalItems
                 )
-                .listRowSeparator(.hidden)
-                .listRowBackground(Color.clear)
-                .swipeActions(edge: .leading, allowsFullSwipe: true) {
-                    if canSwipeApprove(item) {
-                        Button {
-                            Task {
-                                _ = await store.signAndSendApproval(
-                                    item: item,
-                                    decision: .approveOnce,
-                                    reason: nil
-                                )
-                            }
-                        } label: {
-                            Label("Approve Once", systemImage: "checkmark.shield")
-                        }
-                        .tint(Theme.statusOnline)
-                    }
-                }
-                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                    if canSwipeApprove(item) {
-                        Button(role: .destructive) {
-                            pendingDenyItem = item
-                        } label: {
-                            Label("Deny", systemImage: "xmark.shield")
-                        }
-                        .tint(Theme.statusError)
-                    }
-                }
+                tierSection(
+                    title: "Questions",
+                    count: store.inbox.tierCounts.questions,
+                    items: store.questionItems
+                )
+                tierSection(
+                    title: "Alerts & Updates",
+                    count: store.inbox.tierCounts.alertsAndUpdates,
+                    items: store.alertAndUpdateItems
+                )
+            case .snoozed:
+                tierSection(
+                    title: "Snoozed",
+                    count: store.inbox.tierCounts.snoozed,
+                    items: store.snoozedItems
+                )
+            case .resolved:
+                tierSection(
+                    title: "Resolved",
+                    count: store.inbox.tierCounts.resolved,
+                    items: store.resolvedItems
+                )
             }
         }
         .listStyle(.plain)
@@ -187,27 +195,145 @@ struct InboxView: View {
         }
     }
 
+    @ViewBuilder
+    private func tierSection(
+        title: String,
+        count: Int,
+        items: [MobileInboxItem]
+    ) -> some View {
+        if !items.isEmpty {
+            Section {
+                ForEach(items) { item in
+                    inboxRowLink(item)
+                }
+            } header: {
+                HStack(spacing: Theme.Spacing.xs) {
+                    Text(title)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Theme.textSecondary)
+                        .textCase(.uppercase)
+                    Text("\(count)")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(Theme.textMuted)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1)
+                        .companionCapsule(fill: Theme.bgSubtle, borderColor: Theme.borderSubtle)
+                    Spacer()
+                }
+                .padding(.top, Theme.Spacing.xs)
+                .padding(.bottom, Theme.Spacing.xs)
+            }
+            .listSectionSeparator(.hidden)
+        }
+    }
+
+    private func inboxRowLink(_ item: MobileInboxItem) -> some View {
+        NavigationLink(value: item) {
+            InboxItemRow(
+                item: item,
+                isPendingAction: store.pendingActionItemIds.contains(item.id)
+            )
+        }
+        .buttonStyle(.plain)
+        .listRowInsets(
+            EdgeInsets(
+                top: Theme.Spacing.xs,
+                leading: Theme.Spacing.lg,
+                bottom: Theme.Spacing.xs,
+                trailing: Theme.Spacing.lg
+            )
+        )
+        .listRowSeparator(.hidden)
+        .listRowBackground(Color.clear)
+        .swipeActions(edge: .leading, allowsFullSwipe: true) {
+            if canSwipeApprove(item) {
+                Button {
+                    Task {
+                        _ = await store.signAndSendApproval(
+                            item: item,
+                            decision: .approveOnce,
+                            reason: nil
+                        )
+                    }
+                } label: {
+                    Label("Approve Once", systemImage: "checkmark.shield")
+                }
+                .tint(Theme.statusOnline)
+            } else if item.isSnoozed {
+                Button {
+                    Task {
+                        _ = await store.triageInboxItem(
+                            item: item,
+                            snoozedUntilMs: nil,
+                            wakeOnActivity: true
+                        )
+                    }
+                } label: {
+                    Label("Unsnooze", systemImage: "bell")
+                }
+                .tint(Theme.accent)
+            }
+        }
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            if canSwipeApprove(item) {
+                Button(role: .destructive) {
+                    pendingDenyItem = item
+                } label: {
+                    Label("Deny", systemImage: "xmark.shield")
+                }
+                .tint(Theme.statusError)
+            }
+            if item.isOpen {
+                Button {
+                    let untilMs = UInt64(max(0, Date().timeIntervalSince1970 * 1000.0))
+                        + Self.quickSnoozeDurationMs
+                    Task {
+                        _ = await store.triageInboxItem(
+                            item: item,
+                            snoozedUntilMs: untilMs,
+                            wakeOnActivity: true
+                        )
+                    }
+                } label: {
+                    Label("Snooze 1h", systemImage: "clock")
+                }
+                .tint(Theme.accent)
+            }
+        }
+    }
+
     private var emptyStateView: some View {
         ScrollView {
             VStack(spacing: Theme.Spacing.md) {
-                Image(systemName: "checkmark.circle")
+                Image(systemName: emptyStateSymbol)
                     .font(.largeTitle)
-                    .foregroundStyle(Theme.statusOnline)
+                    .foregroundStyle(emptyStateTint)
                     .accessibilityHidden(true)
 
-                Text(filter == .needsYou ? "All clear" : "No recent items")
+                Text(emptyStateTitle)
                     .font(.title2.weight(.semibold))
                     .foregroundStyle(Theme.textPrimary)
 
-                Text(
-                    filter == .needsYou
-                        ? "No cards need your attention right now."
-                        : "Resolved approvals and answered cards will appear here."
-                )
-                .font(.subheadline)
-                .foregroundStyle(Theme.textSecondary)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, Theme.Spacing.xl)
+                Text(emptyStateSubtitle)
+                    .font(.subheadline)
+                    .foregroundStyle(Theme.textSecondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, Theme.Spacing.xl)
+
+                if filter == .needsYou && store.inbox.tierCounts.snoozed > 0 {
+                    Button {
+                        store.triggerSelectionHaptic()
+                        filter = .snoozed
+                    } label: {
+                        Text("\(store.inbox.tierCounts.snoozed) snoozed")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(Theme.textSecondary)
+                            .padding(.horizontal, Theme.Spacing.md)
+                            .padding(.vertical, Theme.Spacing.xs)
+                            .companionCapsule(fill: Theme.bgSubtle, borderColor: Theme.borderSubtle)
+                    }
+                    .buttonStyle(.plain)
+                }
 
                 if !store.isPaired {
                     Button {
@@ -225,28 +351,68 @@ struct InboxView: View {
                             )
                     }
                     .buttonStyle(.plain)
-                    .padding(.top, Theme.Spacing.sm)
-                    .accessibilityHint("Opens QR and URI pairing for your Epsilon swarm.")
+                    .padding(.top, Theme.Spacing.xs)
                 }
             }
             .frame(maxWidth: .infinity)
-            .padding(.top, 72)
-            .padding(.horizontal, Theme.Spacing.lg)
+            .padding(.top, 96)
         }
         .refreshable {
             await store.requestRefresh()
         }
     }
 
+    private var emptyStateSymbol: String {
+        switch filter {
+        case .needsYou: return "checkmark.circle"
+        case .snoozed: return "clock.badge.checkmark"
+        case .resolved: return "tray"
+        }
+    }
+
+    private var emptyStateTint: Color {
+        switch filter {
+        case .needsYou: return Theme.statusOnline
+        case .snoozed, .resolved: return Theme.textMuted
+        }
+    }
+
+    private var emptyStateTitle: String {
+        switch filter {
+        case .needsYou:
+            let n = store.activeAgentsCount
+            let noun = n == 1 ? "agent" : "agents"
+            return "All clear — \(n) \(noun) active"
+        case .snoozed:
+            return "Nothing snoozed"
+        case .resolved:
+            return "No resolved items"
+        }
+    }
+
+    private var emptyStateSubtitle: String {
+        switch filter {
+        case .needsYou:
+            return store.isPaired
+                ? "No open approvals, questions, or alerts right now."
+                : "Pair your iPhone with your daemon to triage approvals and cards."
+        case .snoozed:
+            return "Snoozed items return automatically when their timer expires or new activity arrives."
+        case .resolved:
+            return "Decided approvals and answered cards appear here."
+        }
+    }
+
     private func canSwipeApprove(_ item: MobileInboxItem) -> Bool {
-        filter == .needsYou && item.isOpen && item.itemKind == "approval" && item.approval != nil
+        item.isOpen && item.itemKind == "approval" && item.approval != nil
     }
 }
 
-// MARK: - Inbox Row
+// MARK: - Calm Inbox Row (Origin Pill, Delegation Provenance, Tier Status)
 
 private struct InboxItemRow: View {
     let item: MobileInboxItem
+    let isPendingAction: Bool
 
     private var visuals: (symbol: String, foreground: Color, background: Color) {
         CalmFormat.cardVisuals(for: item.itemKind)
@@ -257,19 +423,33 @@ private struct InboxItemRow: View {
         return CalmFormat.expiryCountdown(expiresAtMs: item.expiresAtMs)
     }
 
+    private var snoozeChipText: String? {
+        guard item.isSnoozed else { return nil }
+        return CalmFormat.snoozeCountdown(untilMs: item.snoozedUntilMs) ?? "Snoozed"
+    }
+
     private var relativeAge: String {
         CalmFormat.relativeTime(fromMs: item.createdAtMs)
     }
 
     private var combinedAccessibilityLabel: String {
         var parts = [
+            CalmFormat.displayTierLabel(item.tier),
             CalmFormat.displayKindLabel(item.itemKind),
             item.title,
-            item.contextPillLabel,
-            relativeAge
+            item.contextPillLabel
         ]
+        if let nodeLabel = item.nodeLabel, !nodeLabel.isEmpty {
+            parts.append("from node \(nodeLabel)")
+        }
+        if let delegation = item.delegationBadgeLabel {
+            parts.append(delegation)
+        }
+        parts.append(relativeAge)
         if let expiryChipText {
             parts.append(expiryChipText)
+        } else if let snoozeChipText {
+            parts.append(snoozeChipText)
         } else if !item.isOpen {
             parts.append(CalmFormat.displayStateLabel(item.state))
         }
@@ -282,9 +462,14 @@ private struct InboxItemRow: View {
                 Circle()
                     .fill(visuals.background)
                     .frame(width: 28, height: 28)
-                Image(systemName: visuals.symbol)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(visuals.foreground)
+                if isPendingAction {
+                    ProgressView()
+                        .controlSize(.mini)
+                } else {
+                    Image(systemName: visuals.symbol)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(visuals.foreground)
+                }
             }
             .accessibilityHidden(true)
 
@@ -297,6 +482,10 @@ private struct InboxItemRow: View {
                 ViewThatFits(in: .horizontal) {
                     metadataInline
                     metadataStacked
+                }
+
+                if let delegation = item.delegationBadgeLabel {
+                    delegationBadge(delegation)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -313,6 +502,7 @@ private struct InboxItemRow: View {
             cornerRadius: Theme.Radius.row,
             borderColor: Theme.borderSubtle
         )
+        .opacity(isPendingAction ? 0.72 : 1.0)
         .accessibilityElement(children: .combine)
         .accessibilityLabel(combinedAccessibilityLabel)
         .accessibilityHint("Opens card details and actions.")
@@ -321,6 +511,9 @@ private struct InboxItemRow: View {
     private var metadataInline: some View {
         HStack(spacing: Theme.Spacing.sm) {
             contextPill
+            if let nodeLabel = item.nodeLabel, !nodeLabel.isEmpty {
+                nodeOriginPill(nodeLabel)
+            }
             timestampText
             trailingStatusChip
         }
@@ -328,7 +521,12 @@ private struct InboxItemRow: View {
 
     private var metadataStacked: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
-            contextPill
+            HStack(spacing: Theme.Spacing.xs) {
+                contextPill
+                if let nodeLabel = item.nodeLabel, !nodeLabel.isEmpty {
+                    nodeOriginPill(nodeLabel)
+                }
+            }
             HStack(spacing: Theme.Spacing.sm) {
                 timestampText
                 trailingStatusChip
@@ -346,33 +544,76 @@ private struct InboxItemRow: View {
             .companionCapsule(fill: Theme.bgSubtle, borderColor: Theme.borderSubtle)
     }
 
+    private func nodeOriginPill(_ label: String) -> some View {
+        HStack(spacing: 3) {
+            Image(systemName: "desktopcomputer")
+                .font(.caption2)
+                .accessibilityHidden(true)
+            Text(label)
+                .font(.caption)
+                .lineLimit(1)
+        }
+        .foregroundStyle(Theme.textSecondary)
+        .padding(.horizontal, Theme.Spacing.sm)
+        .padding(.vertical, 2)
+        .companionCapsule(fill: Theme.bgSubtle, borderColor: Theme.borderSubtle)
+    }
+
+    private func delegationBadge(_ label: String) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: "person.badge.shield.checkmark")
+                .font(.caption2)
+                .accessibilityHidden(true)
+            Text(label)
+                .font(.caption2.weight(.medium))
+                .lineLimit(1)
+        }
+        .foregroundStyle(Theme.accent)
+        .padding(.horizontal, Theme.Spacing.sm)
+        .padding(.vertical, 2)
+        .companionCapsule(fill: Theme.accentSoft, borderColor: Theme.borderSubtle)
+    }
+
     private var timestampText: some View {
         Text(relativeAge)
             .font(.caption)
             .foregroundStyle(Theme.textMuted)
+            .lineLimit(1)
     }
 
     @ViewBuilder
     private var trailingStatusChip: some View {
-        if let expiry = expiryChipText {
-            Text(expiry)
+        if let expiryChipText {
+            Text(expiryChipText)
                 .font(.caption.weight(.medium))
                 .foregroundStyle(Theme.statusWarn)
-                .padding(.horizontal, Theme.Spacing.sm)
-                .padding(.vertical, 2)
-                .companionCapsule(fill: Theme.statusWarnSoft, borderColor: Theme.borderSubtle)
+                .lineLimit(1)
+        } else if let snoozeChipText {
+            HStack(spacing: 3) {
+                Image(systemName: item.wakeOnActivity ? "clock.arrow.circlepath" : "clock")
+                    .font(.caption2)
+                    .accessibilityHidden(true)
+                Text(snoozeChipText)
+                    .font(.caption.weight(.medium))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(Theme.accent)
         } else if !item.isOpen {
             Text(CalmFormat.displayStateLabel(item.state))
-                .font(.caption)
-                .foregroundStyle(Theme.textSecondary)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(item.isExpired ? Theme.statusError : Theme.textSecondary)
+                .lineLimit(1)
         }
     }
 }
 
-#Preview("Inbox") {
+#Preview("Inbox (Paired Demo)") {
     InboxView(store: .previewDemo(paired: true))
 }
 
-#Preview("Inbox Empty Unpaired") {
-    InboxView(store: CompanionStore(previewMode: true))
+#Preview("Inbox (Calm Empty)") {
+    let store = CompanionStore.previewDemo(paired: true)
+    let emptyStore = CompanionStore(previewMode: true)
+    let _ = store
+    InboxView(store: emptyStore)
 }

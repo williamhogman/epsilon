@@ -15,7 +15,7 @@ struct EpsilonCompanionApp: App {
                     switch phase {
                     case .active:
                         if store.isPaired {
-                            store.startPolling()
+                            store.startEventStream()
                         }
                     case .background:
                         store.stop()

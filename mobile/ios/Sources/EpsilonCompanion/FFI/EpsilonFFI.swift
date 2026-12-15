@@ -345,6 +345,41 @@ struct MobileCardMeta: Codable, Sendable, Equatable, Hashable {
     }
 }
 
+/// Canonical five-tier Attention Inbox counts mirroring `epsilon_proto::InboxTierCounts`
+/// (`OPP-07`, `[D83]`, ADR 0021).
+struct InboxTierCounts: Codable, Sendable, Equatable {
+    let needsApproval: Int
+    let questions: Int
+    let alertsAndUpdates: Int
+    let snoozed: Int
+    let resolved: Int
+
+    enum CodingKeys: String, CodingKey {
+        case needsApproval = "needs_approval"
+        case questions
+        case alertsAndUpdates = "alerts_and_updates"
+        case snoozed
+        case resolved
+    }
+
+    var allOpen: Int {
+        needsApproval + questions + alertsAndUpdates
+    }
+
+    var total: Int {
+        allOpen + snoozed + resolved
+    }
+
+    static let empty = InboxTierCounts(
+        needsApproval: 0,
+        questions: 0,
+        alertsAndUpdates: 0,
+        snoozed: 0,
+        resolved: 0
+    )
+}
+
+/// Canonical 5-tier Attention Inbox item projected strictly by Rust FFI (`OPP-07`, `[D83]`, ADR 0021).
 struct MobileInboxItem: Codable, Sendable, Equatable, Identifiable, Hashable {
     let id: String
     let itemKind: String
@@ -353,12 +388,26 @@ struct MobileInboxItem: Codable, Sendable, Equatable, Identifiable, Hashable {
     let summary: String
     let swarmId: String
     let projectSlug: String?
+    let nodeLabel: String?
+    let peerId: String?
+    let from: String?
+    /// Non-impersonating delegation principal (`--from <acting_agent> --delegated-by <principal>`).
+    let delegatedBy: String?
     let state: String
     let isOpen: Bool
     let isExpired: Bool
-    let urgencyRank: UInt8
+    let isSnoozed: Bool
+    /// Canonical 5-tier priority rank (`0..=4`, matching `epsilon_proto::InboxTier::rank()`):
+    /// `0` = `needs_approval`, `1` = `questions`, `2` = `alerts_and_updates`,
+    /// `3` = `snoozed`, `4` = `resolved`.
+    let tier: UInt8
+    let tierName: String
+    let snoozedUntilMs: UInt64?
+    let wakeOnActivity: Bool
     let createdAtMs: UInt64
+    let updatedAtMs: UInt64
     let expiresAtMs: UInt64?
+    let metadata: [String: String]
     let approval: MobileApprovalMeta?
     let card: MobileCardMeta?
 
@@ -370,21 +419,123 @@ struct MobileInboxItem: Codable, Sendable, Equatable, Identifiable, Hashable {
         case summary
         case swarmId = "swarm_id"
         case projectSlug = "project_slug"
+        case nodeLabel = "node_label"
+        case peerId = "peer_id"
+        case from
+        case delegatedBy = "delegated_by"
         case state
         case isOpen = "is_open"
         case isExpired = "is_expired"
-        case urgencyRank = "urgency_rank"
+        case isSnoozed = "is_snoozed"
+        case tier
+        case tierName = "tier_name"
+        case snoozedUntilMs = "snoozed_until_ms"
+        case wakeOnActivity = "wake_on_activity"
         case createdAtMs = "created_at_ms"
+        case updatedAtMs = "updated_at_ms"
         case expiresAtMs = "expires_at_ms"
+        case metadata
         case approval
         case card
     }
 
+    init(
+        id: String,
+        itemKind: String,
+        title: String,
+        subtitle: String,
+        summary: String,
+        swarmId: String,
+        projectSlug: String? = nil,
+        nodeLabel: String? = nil,
+        peerId: String? = nil,
+        from: String? = nil,
+        delegatedBy: String? = nil,
+        state: String,
+        isOpen: Bool,
+        isExpired: Bool,
+        isSnoozed: Bool = false,
+        tier: UInt8,
+        tierName: String,
+        snoozedUntilMs: UInt64? = nil,
+        wakeOnActivity: Bool = false,
+        createdAtMs: UInt64,
+        updatedAtMs: UInt64? = nil,
+        expiresAtMs: UInt64? = nil,
+        metadata: [String: String] = [:],
+        approval: MobileApprovalMeta? = nil,
+        card: MobileCardMeta? = nil
+    ) {
+        self.id = id
+        self.itemKind = itemKind
+        self.title = title
+        self.subtitle = subtitle
+        self.summary = summary
+        self.swarmId = swarmId
+        self.projectSlug = projectSlug
+        self.nodeLabel = nodeLabel
+        self.peerId = peerId
+        self.from = from
+        self.delegatedBy = delegatedBy
+        self.state = state
+        self.isOpen = isOpen
+        self.isExpired = isExpired
+        self.isSnoozed = isSnoozed
+        self.tier = tier
+        self.tierName = tierName
+        self.snoozedUntilMs = snoozedUntilMs
+        self.wakeOnActivity = wakeOnActivity
+        self.createdAtMs = createdAtMs
+        self.updatedAtMs = updatedAtMs ?? createdAtMs
+        self.expiresAtMs = expiresAtMs
+        self.metadata = metadata
+        self.approval = approval
+        self.card = card
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        itemKind = try container.decode(String.self, forKey: .itemKind)
+        title = try container.decode(String.self, forKey: .title)
+        subtitle = try container.decode(String.self, forKey: .subtitle)
+        summary = try container.decode(String.self, forKey: .summary)
+        swarmId = try container.decode(String.self, forKey: .swarmId)
+        projectSlug = try container.decodeIfPresent(String.self, forKey: .projectSlug)
+        nodeLabel = try container.decodeIfPresent(String.self, forKey: .nodeLabel)
+        peerId = try container.decodeIfPresent(String.self, forKey: .peerId)
+        from = try container.decodeIfPresent(String.self, forKey: .from)
+        delegatedBy = try container.decodeIfPresent(String.self, forKey: .delegatedBy)
+        state = try container.decode(String.self, forKey: .state)
+        isOpen = try container.decode(Bool.self, forKey: .isOpen)
+        isExpired = try container.decode(Bool.self, forKey: .isExpired)
+        isSnoozed = try container.decodeIfPresent(Bool.self, forKey: .isSnoozed) ?? false
+        tier = try container.decode(UInt8.self, forKey: .tier)
+        tierName = try container.decodeIfPresent(String.self, forKey: .tierName) ?? "alerts_and_updates"
+        snoozedUntilMs = try container.decodeIfPresent(UInt64.self, forKey: .snoozedUntilMs)
+        wakeOnActivity = try container.decodeIfPresent(Bool.self, forKey: .wakeOnActivity) ?? false
+        createdAtMs = try container.decode(UInt64.self, forKey: .createdAtMs)
+        updatedAtMs = try container.decodeIfPresent(UInt64.self, forKey: .updatedAtMs) ?? createdAtMs
+        expiresAtMs = try container.decodeIfPresent(UInt64.self, forKey: .expiresAtMs)
+        metadata = try container.decodeIfPresent([String: String].self, forKey: .metadata) ?? [:]
+        approval = try container.decodeIfPresent(MobileApprovalMeta.self, forKey: .approval)
+        card = try container.decodeIfPresent(MobileCardMeta.self, forKey: .card)
+    }
+
     var contextPillLabel: String {
         if let projectSlug, !projectSlug.isEmpty {
-            return "\(projectSlug) / \(swarmId)"
+            return swarmId.isEmpty ? projectSlug : "\(projectSlug) / \(swarmId)"
         }
-        return swarmId
+        return swarmId.isEmpty ? "inbox" : swarmId
+    }
+
+    /// Non-impersonating delegation badge (`--from <acting_agent> --delegated-by <principal>`).
+    var delegationBadgeLabel: String? {
+        guard let delegatedBy, !delegatedBy.isEmpty else { return nil }
+        if let from, !from.isEmpty {
+            return "\(from) · delegated by \(delegatedBy)"
+        }
+        return "delegated by \(delegatedBy)"
     }
 }
 
@@ -392,28 +543,80 @@ struct MobileInboxProjection: Codable, Sendable, Equatable {
     let openCount: Int
     let approvalCount: Int
     let questionCount: Int
+    let tierCounts: InboxTierCounts
+    let prunedCount: Int
+    let generatedAtMs: UInt64
+    let revision: UInt64
+    let cursor: String?
     let items: [MobileInboxItem]
 
     enum CodingKeys: String, CodingKey {
         case openCount = "open_count"
         case approvalCount = "approval_count"
         case questionCount = "question_count"
+        case tierCounts = "tier_counts"
+        case prunedCount = "pruned_count"
+        case generatedAtMs = "generated_at_ms"
+        case revision
+        case cursor
         case items
+    }
+
+    init(
+        openCount: Int,
+        approvalCount: Int,
+        questionCount: Int,
+        tierCounts: InboxTierCounts = .empty,
+        prunedCount: Int = 0,
+        generatedAtMs: UInt64 = 0,
+        revision: UInt64 = 0,
+        cursor: String? = nil,
+        items: [MobileInboxItem]
+    ) {
+        self.openCount = openCount
+        self.approvalCount = approvalCount
+        self.questionCount = questionCount
+        self.tierCounts = tierCounts
+        self.prunedCount = prunedCount
+        self.generatedAtMs = generatedAtMs
+        self.revision = revision
+        self.cursor = cursor
+        self.items = items
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        openCount = try container.decode(Int.self, forKey: .openCount)
+        approvalCount = try container.decode(Int.self, forKey: .approvalCount)
+        questionCount = try container.decode(Int.self, forKey: .questionCount)
+        tierCounts = try container.decodeIfPresent(InboxTierCounts.self, forKey: .tierCounts) ?? .empty
+        prunedCount = try container.decodeIfPresent(Int.self, forKey: .prunedCount) ?? 0
+        generatedAtMs = try container.decodeIfPresent(UInt64.self, forKey: .generatedAtMs) ?? 0
+        revision = try container.decodeIfPresent(UInt64.self, forKey: .revision) ?? 0
+        cursor = try container.decodeIfPresent(String.self, forKey: .cursor)
+        items = try container.decode([MobileInboxItem].self, forKey: .items)
     }
 
     static let empty = MobileInboxProjection(
         openCount: 0,
         approvalCount: 0,
         questionCount: 0,
+        tierCounts: .empty,
+        prunedCount: 0,
+        generatedAtMs: 0,
+        revision: 0,
+        cursor: nil,
         items: []
     )
 }
 
 struct BuildCardResponseRequest: Encodable, Sendable, Equatable {
     let requestId: String?
-    let swarmId: String
+    let swarmId: String?
+    let peerId: String?
     let cardId: String
     let actor: String?
+    let delegatedBy: String?
     let choiceIds: [String]?
     let text: String?
     let action: String?
@@ -423,8 +626,10 @@ struct BuildCardResponseRequest: Encodable, Sendable, Equatable {
     enum CodingKeys: String, CodingKey {
         case requestId = "request_id"
         case swarmId = "swarm_id"
+        case peerId = "peer_id"
         case cardId = "card_id"
         case actor
+        case delegatedBy = "delegated_by"
         case choiceIds = "choice_ids"
         case text
         case action
@@ -435,9 +640,11 @@ struct BuildCardResponseRequest: Encodable, Sendable, Equatable {
     func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         if let requestId { try container.encode(requestId, forKey: .requestId) }
-        try container.encode(swarmId, forKey: .swarmId)
+        if let swarmId, !swarmId.isEmpty { try container.encode(swarmId, forKey: .swarmId) }
+        if let peerId, !peerId.isEmpty { try container.encode(peerId, forKey: .peerId) }
         try container.encode(cardId, forKey: .cardId)
         if let actor { try container.encode(actor, forKey: .actor) }
+        if let delegatedBy, !delegatedBy.isEmpty { try container.encode(delegatedBy, forKey: .delegatedBy) }
         if let choiceIds, !choiceIds.isEmpty {
             try container.encode(choiceIds, forKey: .choiceIds)
         }
@@ -457,6 +664,50 @@ struct BuiltCardResponse: Codable, Sendable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case payload
+        case rpcRequest = "rpc_request"
+        case message
+    }
+}
+
+/// Request payload for `epsilon_mobile_build_inbox_triage_request` (`inbox.triage`, `OPP-06`).
+struct BuildInboxTriageRequest: Encodable, Sendable, Equatable {
+    let requestId: String?
+    let cardId: String
+    let snoozedUntilMs: UInt64?
+    let wakeOnActivity: Bool
+    let actor: String?
+    let peerId: String?
+    let updatedAtMs: UInt64?
+
+    enum CodingKeys: String, CodingKey {
+        case requestId = "request_id"
+        case cardId = "card_id"
+        case snoozedUntilMs = "snoozed_until_ms"
+        case wakeOnActivity = "wake_on_activity"
+        case actor
+        case peerId = "peer_id"
+        case updatedAtMs = "updated_at_ms"
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        if let requestId { try container.encode(requestId, forKey: .requestId) }
+        try container.encode(cardId, forKey: .cardId)
+        try container.encode(snoozedUntilMs, forKey: .snoozedUntilMs)
+        try container.encode(wakeOnActivity, forKey: .wakeOnActivity)
+        if let actor { try container.encode(actor, forKey: .actor) }
+        if let peerId, !peerId.isEmpty { try container.encode(peerId, forKey: .peerId) }
+        if let updatedAtMs { try container.encode(updatedAtMs, forKey: .updatedAtMs) }
+    }
+}
+
+struct BuiltInboxTriageRequest: Codable, Sendable, Equatable {
+    let op: JSONValue
+    let rpcRequest: JSONValue
+    let message: JSONValue
+
+    enum CodingKeys: String, CodingKey {
+        case op
         case rpcRequest = "rpc_request"
         case message
     }
@@ -748,7 +999,7 @@ struct BuiltCosCardHandoff: Codable, Sendable, Equatable {
     }
 }
 
-// MARK: - Safe Swift Bridge over All 20 `EpsilonMobileFFI` C-ABI Symbols
+// MARK: - Safe Swift Bridge over All 21 `EpsilonMobileFFI` C-ABI Symbols
 
 /// Safe, thread-safe Swift wrapper around the Rust `EpsilonMobileClient` opaque handle
 /// and pure projection functions in `crates/epsilon-mobile-ffi`.
@@ -821,7 +1072,7 @@ final class EpsilonFFI: @unchecked Sendable {
     /// Frees the underlying C string strictly via `epsilon_mobile_secret_string_free`.
     func exportSeedHex() throws -> String {
         let ptr = epsilon_mobile_client_export_seed_hex(handle)
-        let response: ExportSeedResponse = try consumeSecretJSON(
+        let response: ExportSeedResponse = try Self.consumeSecretJSON(
             ptr,
             function: "epsilon_mobile_client_export_seed_hex"
         )
@@ -830,7 +1081,7 @@ final class EpsilonFFI: @unchecked Sendable {
 
     func ownerIdentity() throws -> OwnerIdentity {
         let ptr = epsilon_mobile_client_owner_identity(handle)
-        return try consumeJSON(ptr, function: "epsilon_mobile_client_owner_identity")
+        return try Self.consumeJSON(ptr, function: "epsilon_mobile_client_owner_identity")
     }
 
     // MARK: - #fragment-Only Zero-Knowledge Pairing
@@ -846,18 +1097,18 @@ final class EpsilonFFI: @unchecked Sendable {
         let ptr = uri.withCString { cURI in
             epsilon_mobile_client_configure_pairing(handle, cURI)
         }
-        return try consumeJSON(ptr, function: "epsilon_mobile_client_configure_pairing")
+        return try Self.consumeJSON(ptr, function: "epsilon_mobile_client_configure_pairing")
     }
 
     func pairingInfo() throws -> PairingInfo? {
         let ptr = epsilon_mobile_client_pairing_info(handle)
-        return try consumeOptionalJSON(ptr, function: "epsilon_mobile_client_pairing_info")
+        return try Self.consumeOptionalJSON(ptr, function: "epsilon_mobile_client_pairing_info")
     }
 
     @discardableResult
     func clearPairing() throws -> ClearPairingResponse {
         let ptr = epsilon_mobile_client_clear_pairing(handle)
-        return try consumeJSON(ptr, function: "epsilon_mobile_client_clear_pairing")
+        return try Self.consumeJSON(ptr, function: "epsilon_mobile_client_clear_pairing")
     }
 
     // MARK: - Zero-Knowledge ChaCha20-Poly1305 AEAD Rendezvous Codec
@@ -866,14 +1117,14 @@ final class EpsilonFFI: @unchecked Sendable {
         let ptr = messageJSON.withCString { cMessage in
             epsilon_mobile_client_seal_envelope(handle, cMessage, createdAtMs)
         }
-        return try consumeJSON(ptr, function: "epsilon_mobile_client_seal_envelope")
+        return try Self.consumeJSON(ptr, function: "epsilon_mobile_client_seal_envelope")
     }
 
     func openEnvelope(envelopeJSON: String) throws -> JSONValue {
         let ptr = envelopeJSON.withCString { cEnvelope in
             epsilon_mobile_client_open_envelope(handle, cEnvelope)
         }
-        return try consumeJSON(ptr, function: "epsilon_mobile_client_open_envelope")
+        return try Self.consumeJSON(ptr, function: "epsilon_mobile_client_open_envelope")
     }
 
     func openEnvelope(_ envelope: RendezvousEnvelope) throws -> JSONValue {
@@ -888,7 +1139,7 @@ final class EpsilonFFI: @unchecked Sendable {
         let ptr = requestJSON.withCString { cRequest in
             epsilon_mobile_client_sign_approval(handle, cRequest)
         }
-        return try consumeJSON(ptr, function: "epsilon_mobile_client_sign_approval")
+        return try Self.consumeJSON(ptr, function: "epsilon_mobile_client_sign_approval")
     }
 
     static func verifyApproval(
@@ -921,6 +1172,16 @@ final class EpsilonFFI: @unchecked Sendable {
             epsilon_mobile_build_card_response_payload(cRequest)
         }
         return try consumeJSON(ptr, function: "epsilon_mobile_build_card_response_payload")
+    }
+
+    static func buildInboxTriageRequest(
+        _ request: BuildInboxTriageRequest
+    ) throws -> BuiltInboxTriageRequest {
+        let requestJSON = try encodeJSONString(request, context: "inbox triage request")
+        let ptr = requestJSON.withCString { cRequest in
+            epsilon_mobile_build_inbox_triage_request(cRequest)
+        }
+        return try consumeJSON(ptr, function: "epsilon_mobile_build_inbox_triage_request")
     }
 
     static func parseSwarmPulseSnapshot(rawJSON: String) throws -> SwarmPulseProjection {
