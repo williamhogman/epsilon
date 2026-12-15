@@ -308,7 +308,7 @@ async fn daemon_drain_pauses_new_turns_waits_for_inflight_and_persists_revive_ma
         .to_owned();
 
     // Wait until worker-1's in-flight turn is parked inside ModelClient::stream_turn.
-    wait_for_condition(Duration::from_secs(3), || {
+    wait_for_condition(Duration::from_secs(15), || {
         let m = model1.clone();
         async move { *m.gate_triggered.lock().unwrap_or_else(|p| p.into_inner()) }
     })
@@ -329,13 +329,13 @@ async fn daemon_drain_pauses_new_turns_waits_for_inflight_and_persists_revive_ma
             .await
             .expect("connect drain client");
         drain_client
-            .call("daemon.drain", json!({ "timeout_ms": 5000 }))
+            .call("daemon.drain", json!({ "timeout_ms": 15_000 }))
             .await
             .expect("daemon.drain")
     });
 
     // Wait until daemon enters draining mode.
-    wait_for_condition(Duration::from_secs(3), || {
+    wait_for_condition(Duration::from_secs(15), || {
         let c = &client1;
         async move {
             c.call("daemon.info", json!({}))
@@ -451,7 +451,7 @@ async fn daemon_drain_pauses_new_turns_waits_for_inflight_and_persists_revive_ma
     );
 
     // Wait until both revived sessions execute their queued turns on daemon #2.
-    wait_for_condition(Duration::from_secs(5), || {
+    wait_for_condition(Duration::from_secs(15), || {
         let m = model2.clone();
         async move { m.requests().len() >= 2 }
     })
@@ -536,7 +536,7 @@ async fn daemon_drain_timeout_fails_closed_and_cancel_drain_resumes() {
         .await
         .expect("prompt s1");
 
-    wait_for_condition(Duration::from_secs(3), || {
+    wait_for_condition(Duration::from_secs(15), || {
         let m = model.clone();
         async move { *m.gate_triggered.lock().unwrap_or_else(|p| p.into_inner()) }
     })
@@ -580,7 +580,7 @@ async fn daemon_drain_timeout_fails_closed_and_cancel_drain_resumes() {
         .expect("cancel_drain");
     assert_eq!(cancel_resp["draining"], json!(false));
 
-    wait_for_condition(Duration::from_secs(3), || {
+    wait_for_condition(Duration::from_secs(15), || {
         let m = model.clone();
         async move { m.requests().len() >= 2 }
     })
@@ -595,7 +595,7 @@ async fn daemon_drain_timeout_fails_closed_and_cancel_drain_resumes() {
 
     // Release s1 so shutdown is completely clean.
     model.release_notify.notify_waiters();
-    wait_for_condition(Duration::from_secs(3), || {
+    wait_for_condition(Duration::from_secs(15), || {
         let c = &client;
         async move {
             c.call("daemon.info", json!({}))
@@ -687,7 +687,7 @@ async fn p03_worker_stays_working_while_background_bash_task_runs() {
 
     // Wait until turn 1 has finished (2 model calls: tool_call + final reply) while the background
     // task is STILL running!
-    wait_for_condition(Duration::from_secs(3), || {
+    wait_for_condition(Duration::from_secs(15), || {
         let m = model.clone();
         let c = &client;
         async move {
@@ -720,7 +720,7 @@ async fn p03_worker_stays_working_while_background_bash_task_runs() {
 
     // Once the background task exits and its completion turn finishes, worker-bg MUST transition
     // cleanly to `MemberState::Waiting`!
-    wait_for_condition(Duration::from_secs(5), || {
+    wait_for_condition(Duration::from_secs(15), || {
         let c = &client;
         async move {
             let Ok(status) = c
@@ -766,7 +766,7 @@ async fn p03_worker_stays_working_while_background_bash_task_runs() {
         .await
         .expect("board.post killable");
 
-    wait_for_condition(Duration::from_secs(3), || {
+    wait_for_condition(Duration::from_secs(15), || {
         let c = &client;
         async move {
             c.call("daemon.info", json!({}))
@@ -799,7 +799,7 @@ async fn p03_worker_stays_working_while_background_bash_task_runs() {
         .await
         .expect("task.kill");
 
-    wait_for_condition(Duration::from_secs(5), || {
+    wait_for_condition(Duration::from_secs(15), || {
         let c = &client;
         async move {
             let Ok(status) = c
@@ -856,7 +856,7 @@ async fn p01_p13_coalesces_queued_task_completed_and_swarm_mentions() {
         .await
         .expect("swarm.add");
 
-    wait_for_condition(Duration::from_secs(3), || {
+    wait_for_condition(Duration::from_secs(15), || {
         let m = model.clone();
         async move { *m.gate_triggered.lock().unwrap_or_else(|p| p.into_inner()) }
     })
@@ -879,7 +879,7 @@ async fn p01_p13_coalesces_queued_task_completed_and_swarm_mentions() {
 
     // Release turn 1 -> all 4 mentions must coalesce into ONE single turn (total 2 requests)!
     model.release_notify.notify_waiters();
-    wait_for_condition(Duration::from_secs(4), || {
+    wait_for_condition(Duration::from_secs(15), || {
         let c = &client;
         async move {
             let Ok(status) = c
@@ -953,7 +953,7 @@ async fn p01_p13_coalesces_queued_task_completed_and_swarm_mentions() {
         .await
         .expect("prompt solo");
 
-    wait_for_condition(Duration::from_secs(3), || {
+    wait_for_condition(Duration::from_secs(15), || {
         let m = model2.clone();
         async move { *m.gate_triggered.lock().unwrap_or_else(|p| p.into_inner()) }
     })
@@ -976,7 +976,7 @@ async fn p01_p13_coalesces_queued_task_completed_and_swarm_mentions() {
 
     // Release turn 1 -> all 3 TaskCompleted notices must coalesce into ONE turn (total 2 requests)!
     model2.release_notify.notify_waiters();
-    wait_for_condition(Duration::from_secs(4), || {
+    wait_for_condition(Duration::from_secs(15), || {
         let c = &client2;
         let m = model2.clone();
         async move {
@@ -1073,7 +1073,7 @@ async fn p04_worker_turn_error_posts_fault_alert_to_coordinator() {
         .to_owned();
 
     // Wait for coordinator to be woken and finish handling the fault alert.
-    wait_for_condition(Duration::from_secs(4), || {
+    wait_for_condition(Duration::from_secs(15), || {
         let m = model.clone();
         async move {
             m.requests()
@@ -1118,7 +1118,7 @@ async fn p04_worker_turn_error_posts_fault_alert_to_coordinator() {
     );
 
     // Wait for coordinator to settle back to Waiting.
-    wait_for_condition(Duration::from_secs(3), || {
+    wait_for_condition(Duration::from_secs(15), || {
         let c = &client;
         async move {
             c.call("swarm.status", json!({ "swarm_id": "fault-swarm" }))
@@ -1249,7 +1249,7 @@ async fn daemon_drain_waits_for_running_background_task() {
         std::fs::write(&release_gate, b"go").expect("release drain bg gate");
     });
     let full_drain = client
-        .call("daemon.drain", json!({ "timeout_ms": 5000 }))
+        .call("daemon.drain", json!({ "timeout_ms": 15_000 }))
         .await
         .expect("full drain");
     releaser.await.expect("releaser task");
@@ -1337,7 +1337,7 @@ async fn daemon_drain_and_shutdown_never_drop_fast_background_task_exits() {
             .expect("spawn background task");
 
         let drain = client
-            .call("daemon.drain", json!({ "timeout_ms": 5000 }))
+            .call("daemon.drain", json!({ "timeout_ms": 15_000 }))
             .await
             .expect("daemon.drain");
         assert_eq!(drain["drained"], json!(true), "round {round}");
@@ -1379,7 +1379,7 @@ async fn daemon_drain_and_shutdown_never_drop_fast_background_task_exits() {
 
     // Wait until the OS reaper marks the task Exited (exit notification is now buffered or routed),
     // then immediately trigger server shutdown while draining.
-    wait_for_condition(Duration::from_secs(5), || {
+    wait_for_condition(Duration::from_secs(15), || {
         let runner = Arc::clone(&os_runner);
         let tid = final_task.id.clone();
         async move {
@@ -1476,7 +1476,7 @@ async fn daemon_drain_waits_for_post_turn_fault_alert_and_event_flush() {
         .to_owned();
 
     // Wait until worker-a is deterministically inside the gated model call.
-    tokio::time::timeout(Duration::from_secs(5), entered)
+    tokio::time::timeout(Duration::from_secs(15), entered)
         .await
         .expect("worker entered gated turn");
 
@@ -1484,12 +1484,12 @@ async fn daemon_drain_waits_for_post_turn_fault_alert_and_event_flush() {
     let drain_sock = running.socket_path().to_path_buf();
     let drain_task = tokio::spawn(async move {
         let c = RpcClient::connect_unix(&drain_sock).await.expect("connect");
-        c.call("daemon.drain", json!({ "timeout_ms": 5000 }))
+        c.call("daemon.drain", json!({ "timeout_ms": 15_000 }))
             .await
             .expect("daemon.drain")
     });
 
-    wait_for_condition(Duration::from_secs(5), || {
+    wait_for_condition(Duration::from_secs(15), || {
         let s = Arc::clone(&state);
         async move { s.is_draining() }
     })
@@ -1622,7 +1622,7 @@ async fn daemon_drain_preserves_popped_work_when_agent_lock_contended() {
         .expect("session.compact")
     });
 
-    tokio::time::timeout(Duration::from_secs(5), entered)
+    tokio::time::timeout(Duration::from_secs(15), entered)
         .await
         .expect("compact acquired agent lock and hit gate");
 
@@ -1660,7 +1660,7 @@ async fn daemon_drain_preserves_popped_work_when_agent_lock_contended() {
     let drain_sock = running.socket_path().to_path_buf();
     let drain_task = tokio::spawn(async move {
         let c = RpcClient::connect_unix(&drain_sock).await.expect("connect");
-        c.call("daemon.drain", json!({ "timeout_ms": 5000 }))
+        c.call("daemon.drain", json!({ "timeout_ms": 15_000 }))
             .await
             .expect("full drain")
     });

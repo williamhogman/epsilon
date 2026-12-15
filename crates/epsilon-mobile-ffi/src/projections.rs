@@ -784,16 +784,8 @@ fn merge_swarm_view(by_id: &mut BTreeMap<String, PulseSwarmView>, incoming: Puls
             by_id.insert(incoming.swarm_id.clone(), incoming);
         }
         Some(existing) => {
-            if existing.project_slug.is_none() {
-                existing.project_slug = incoming.project_slug;
-            }
-            if existing.label == existing.swarm_id && incoming.label != incoming.swarm_id {
-                existing.label = incoming.label;
-            }
-            existing.member_count = existing.member_count.max(incoming.member_count);
-            existing.active_workers = existing.active_workers.max(incoming.active_workers);
-            existing.open_cards = existing.open_cards.max(incoming.open_cards);
-            existing.stalled_count = existing.stalled_count.max(incoming.stalled_count);
+            // Compute ranks strictly BEFORE mutating `active_workers` / `stalled_count`
+            // so status promotion is deterministic and independent of node order.
             let existing_rank = swarm_status_rank(
                 &existing.status,
                 existing.active_workers,
@@ -804,6 +796,16 @@ fn merge_swarm_view(by_id: &mut BTreeMap<String, PulseSwarmView>, incoming: Puls
                 incoming.active_workers,
                 incoming.stalled_count,
             );
+            if existing.project_slug.is_none() {
+                existing.project_slug = incoming.project_slug;
+            }
+            if existing.label == existing.swarm_id && incoming.label != incoming.swarm_id {
+                existing.label = incoming.label;
+            }
+            existing.member_count = existing.member_count.max(incoming.member_count);
+            existing.active_workers = existing.active_workers.max(incoming.active_workers);
+            existing.open_cards = existing.open_cards.max(incoming.open_cards);
+            existing.stalled_count = existing.stalled_count.max(incoming.stalled_count);
             if incoming_rank < existing_rank {
                 existing.status = incoming.status;
             }
@@ -1780,5 +1782,58 @@ mod tests {
         let projected =
             parse_swarm_pulse_snapshot(&raw).expect("overflowing open_cards must saturate cleanly");
         assert_eq!(projected.summary.open_cards, usize::MAX);
+    }
+
+    #[test]
+    fn merge_swarm_view_promotes_status_deterministically_regardless_of_node_order() {
+        let make_snapshot = |first_active: bool| {
+            let idle_node = serde_json::json!({
+                "peer_id": "node-idle",
+                "label": "Node Idle",
+                "swarms": [{
+                    "swarm_id": "sw-shared",
+                    "label": "Shared Swarm",
+                    "status": "idle",
+                    "member_count": 2,
+                    "active_workers": 0,
+                    "open_cards": 0,
+                    "stalled_count": 0
+                }]
+            });
+            let active_node = serde_json::json!({
+                "peer_id": "node-active",
+                "label": "Node Active",
+                "swarms": [{
+                    "swarm_id": "sw-shared",
+                    "label": "Shared Swarm",
+                    "status": "active",
+                    "member_count": 3,
+                    "active_workers": 2,
+                    "open_cards": 1,
+                    "stalled_count": 0
+                }]
+            });
+            let nodes = if first_active {
+                vec![active_node, idle_node]
+            } else {
+                vec![idle_node, active_node]
+            };
+            serde_json::json!({ "nodes": nodes }).to_string()
+        };
+
+        let idle_then_active =
+            parse_swarm_pulse_snapshot(&make_snapshot(false)).expect("parse [idle/0, active/2]");
+        let active_then_idle =
+            parse_swarm_pulse_snapshot(&make_snapshot(true)).expect("parse [active/2, idle/0]");
+
+        for projected in [&idle_then_active, &active_then_idle] {
+            assert_eq!(projected.swarms.len(), 1);
+            assert_eq!(projected.swarms[0].swarm_id, "sw-shared");
+            assert_eq!(projected.swarms[0].status, "active");
+            assert_eq!(projected.swarms[0].active_workers, 2);
+            assert_eq!(projected.swarms[0].member_count, 3);
+            assert_eq!(projected.swarms[0].open_cards, 1);
+        }
+        assert_eq!(idle_then_active.swarms, active_then_idle.swarms);
     }
 }

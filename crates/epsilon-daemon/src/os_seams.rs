@@ -389,9 +389,14 @@ impl WorkspaceFs for OsWorkspaceFs {
     }
 
     async fn remove_file(&self, path: &str) -> CoreResult<()> {
-        fs::remove_file(path)
+        let lock = self.lock_for_path(path);
+        let _guard = lock.lock().await;
+        let target = Path::new(path);
+        fs::remove_file(target)
             .await
-            .map_err(|err| map_fs_err(path, err))
+            .map_err(|err| map_fs_err(path, err))?;
+        sync_parent_dir(target).await?;
+        Ok(())
     }
 }
 
@@ -1868,5 +1873,31 @@ mod tests {
             .await
             .expect_err("append_line must reject dangling symlink");
         assert!(!missing_log.exists());
+    }
+
+    #[tokio::test]
+    async fn remove_file_durably_unlinks_and_maps_missing_to_not_found() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fs_seam = OsWorkspaceFs::new();
+        let path = dir.path().join("fence-pending.json");
+        let path_str = path.to_str().unwrap();
+
+        fs_seam
+            .write_bytes(path_str, b"{\"epoch\":2}")
+            .await
+            .expect("write file");
+        assert!(path.exists());
+
+        fs_seam
+            .remove_file(path_str)
+            .await
+            .expect("durable remove_file");
+        assert!(!path.exists());
+
+        let err = fs_seam
+            .remove_file(path_str)
+            .await
+            .expect_err("second remove_file must report NotFound");
+        assert!(matches!(err, CoreError::NotFound(_)), "err={err}");
     }
 }

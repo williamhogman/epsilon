@@ -442,17 +442,40 @@ impl<F: WorkspaceFs + ?Sized> UserAgentStore<F> {
         });
 
         if committed {
-            if let Some(ref promoted_raw) = pending.promoted_session_jsonl {
-                let _ = SessionTree::from_jsonl(promoted_raw)?;
+            // `session.jsonl` is durably written strictly BEFORE `fence.json` (and `remove_file`
+            // fsyncs the parent directory). As defense-in-depth against power-loss resurrection
+            // of `fence-pending.json`, if `fence.json` already exists with matching `session_id`
+            // and `new_epoch >= pending.epoch`, `session.jsonl` was already materialized and may
+            // contain newer post-migration turns — NEVER overwrite `session.jsonl`, only remove
+            // `fence-pending.json`.
+            let fence_path = self.fence_path();
+            let already_finalized = if self.fs.exists(&fence_path).await? {
+                let raw = self.fs.read_to_string(&fence_path).await?;
+                let existing_fence: EpochFenceNotice =
+                    serde_json::from_str(&raw).map_err(|err| {
+                        CoreError::InvalidEntry(format!(
+                            "corrupt epoch fence '{fence_path}': {err}"
+                        ))
+                    })?;
+                existing_fence.session_id == pending.session_id
+                    && existing_fence.new_epoch >= pending.epoch
+            } else {
+                false
+            };
+
+            if !already_finalized {
+                if let Some(ref promoted_raw) = pending.promoted_session_jsonl {
+                    let _ = SessionTree::from_jsonl(promoted_raw)?;
+                    self.fs
+                        .write_bytes(&self.session_path(), promoted_raw.as_bytes())
+                        .await?;
+                }
+                let fence_json = serde_json::to_string_pretty(&pending.notice)
+                    .map_err(|err| CoreError::InvalidEntry(err.to_string()))?;
                 self.fs
-                    .write_bytes(&self.session_path(), promoted_raw.as_bytes())
+                    .write_bytes(&fence_path, fence_json.as_bytes())
                     .await?;
             }
-            let fence_json = serde_json::to_string_pretty(&pending.notice)
-                .map_err(|err| CoreError::InvalidEntry(err.to_string()))?;
-            self.fs
-                .write_bytes(&self.fence_path(), fence_json.as_bytes())
-                .await?;
         }
 
         match self.fs.remove_file(&pending_path).await {
@@ -1289,7 +1312,46 @@ mod tests {
             assert!(fs.exists(&store.fence_path()).await.unwrap());
             assert!(!fs.exists(&store.pending_fence_path()).await.unwrap());
 
-            // 4. Corrupt `fence-pending.json` fails closed.
+            // 4. Power-loss resurrection of `fence-pending.json` AFTER `fence.json` is already
+            //    persisted and newer post-migration entries have been appended to `session.jsonl`
+            //    MUST NOT overwrite `session.jsonl` (only remove `fence-pending.json`).
+            let post_migration_entry = SessionEntry {
+                id: EntryId::from("ent-post-migration"),
+                parent_id: Some(EntryId::from("ent-promoted")),
+                ts_ms: 4_500,
+                kind: EntryKind::UserMessage {
+                    text: "brand new post-migration turn".to_owned(),
+                    mode: epsilon_proto::PromptMode::Normal,
+                },
+            };
+            let post_line = serde_json::to_string(&post_migration_entry).unwrap();
+            fs.append_line(&store.session_path(), &post_line)
+                .await
+                .unwrap();
+            let resurrected = PendingEpochFenceCommit {
+                session_id: rec.session_id.clone(),
+                epoch: 2,
+                notice: fence_2.clone(),
+                promoted_session_jsonl: Some(backup_jsonl.clone()),
+            };
+            fs.write_bytes(
+                &store.pending_fence_path(),
+                serde_json::to_string(&resurrected).unwrap().as_bytes(),
+            )
+            .await
+            .unwrap();
+            let post_tree = store
+                .load_session_tree()
+                .await
+                .expect("reconcile must preserve post-migration entries");
+            assert_eq!(
+                post_tree.head_id(),
+                Some(&EntryId::from("ent-post-migration")),
+                "resurrected fence-pending.json must NEVER wipe post-migration session.jsonl"
+            );
+            assert!(!fs.exists(&store.pending_fence_path()).await.unwrap());
+
+            // 5. Corrupt `fence-pending.json` fails closed.
             fs.write_bytes(&store.pending_fence_path(), b"{not-valid-json")
                 .await
                 .unwrap();
