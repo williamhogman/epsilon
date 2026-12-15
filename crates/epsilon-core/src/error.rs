@@ -52,3 +52,20 @@ pub enum CoreError {
 
 /// Convenience result alias used across `epsilon-core` and seam implementations.
 pub type CoreResult<T> = Result<T, CoreError>;
+
+impl From<epsilon_crypto::CryptoError> for CoreError {
+    fn from(err: epsilon_crypto::CryptoError) -> Self {
+        match err {
+            epsilon_crypto::CryptoError::Crypto(msg)
+            | epsilon_crypto::CryptoError::InvalidInput(msg)
+            | epsilon_crypto::CryptoError::InvalidEntry(msg)
+            | epsilon_crypto::CryptoError::Unauthorized(msg) => CoreError::InvalidEntry(msg),
+            epsilon_crypto::CryptoError::InvalidState(msg)
+            | epsilon_crypto::CryptoError::LimitExceeded(msg) => CoreError::InvalidState(msg),
+            epsilon_crypto::CryptoError::NotFound(msg) => CoreError::NotFound(msg),
+            epsilon_crypto::CryptoError::Io(msg) | epsilon_crypto::CryptoError::Transport(msg) => {
+                CoreError::Io(msg)
+            }
+        }
+    }
+}

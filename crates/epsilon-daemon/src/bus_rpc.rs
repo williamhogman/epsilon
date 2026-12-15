@@ -17,8 +17,9 @@ use std::sync::atomic::{Ordering, compiler_fence};
 
 use epsilon_bus::{
     CHACHA20_POLY1305_KEY_LEN, CHACHA20_POLY1305_TAG_LEN, ChaCha20Poly1305Cipher, Ed25519KeyPair,
-    Ed25519Verifier, MAX_ENVELOPE_CIPHERTEXT_BYTES, MAX_PEER_ANNOUNCEMENT_TTL_MS,
-    MAX_RENDEZVOUS_BODY_BYTES, PeerAnnouncement, RendezvousClient, SwarmKey,
+    Ed25519KeyPairExt, Ed25519Verifier, MAX_ENVELOPE_CIPHERTEXT_BYTES,
+    MAX_PEER_ANNOUNCEMENT_TTL_MS, MAX_RENDEZVOUS_BODY_BYTES, PeerAnnouncement, RendezvousClient,
+    SwarmKey,
 };
 use epsilon_core::{
     CoreError, CoreResult, JoinCertAuthorizer, decode_base64, encode_base64, hash_swarm_id,
@@ -501,10 +502,10 @@ impl DaemonState {
         ca_key_path: PathBuf,
     ) -> Result<Ed25519KeyPair, RpcError> {
         let _guard = self.bus_key_lock().lock().await;
-        tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || -> CoreResult<Ed25519KeyPair> {
             ensure_non_symlink_dir(&swarms_dir)?;
             ensure_non_symlink_dir(&swarm_dir)?;
-            Ed25519KeyPair::load_or_generate(&ca_key_path)
+            Ok(Ed25519KeyPair::load_or_generate(&ca_key_path)?)
         })
         .await
         .map_err(|err| {
@@ -523,10 +524,10 @@ impl DaemonState {
         ca_key_path: PathBuf,
     ) -> Result<Ed25519KeyPair, RpcError> {
         let _guard = self.bus_key_lock().lock().await;
-        tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || -> CoreResult<Ed25519KeyPair> {
             ensure_non_symlink_dir(&swarms_dir)?;
             ensure_non_symlink_dir(&swarm_dir)?;
-            Ed25519KeyPair::load_from_file(&ca_key_path)
+            Ok(Ed25519KeyPair::load_from_file(&ca_key_path)?)
         })
         .await
         .map_err(|err| {

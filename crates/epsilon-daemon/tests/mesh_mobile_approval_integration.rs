@@ -19,7 +19,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use epsilon_bus::{
-    ChaCha20Poly1305Cipher, Ed25519KeyPair, RendezvousClient, RendezvousServer, SwarmKey,
+    ChaCha20Poly1305Cipher, Ed25519KeyPair, Ed25519KeyPairExt, RendezvousClient, RendezvousServer,
+    SwarmKey,
 };
 use epsilon_core::{
     BusTransport, Clock, CoreResult, ModelClient, ModelEventStream, ModelRequest, ModelStreamEvent,

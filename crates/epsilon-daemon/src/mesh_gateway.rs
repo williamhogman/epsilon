@@ -466,7 +466,7 @@ impl DaemonState {
 
             match event {
                 Err(_) => return Ok(None),
-                Ok(Err(err)) => return Err(err),
+                Ok(Err(err)) => return Err(err.into()),
                 Ok(Ok(None)) => continue,
                 Ok(Ok(Some(None))) => return Ok(None),
                 Ok(Ok(Some(Some((from_peer, alpn, payload))))) => {
@@ -613,7 +613,7 @@ impl DaemonState {
         })?;
         let mut authz = MeshNodeAuthorizer::new(ca_hex);
         peer_store.sync_revocations_to(&mut authz);
-        authz.authorize(&rec.cert, from_peer, now_ms, &Ed25519Verifier)
+        Ok(authz.authorize(&rec.cert, from_peer, now_ms, &Ed25519Verifier)?)
     }
 
     pub(crate) async fn handle_inbound_rpc_proxy_request(

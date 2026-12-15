@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -285,6 +286,182 @@ impl RpcProxyResponse {
     }
 }
 
+/// Exhaustive compile-time allowlist of read-only RPC methods permitted over `ALPN_RPC_PROXY`
+/// (`epsilon/rpc-proxy/1`, `OPP-12`, `[D68]`, `[D85]`, `PR-08`, ADR 0021).
+///
+/// Replaces manually synchronized string tables across core, daemon, gateway, and CLI so every
+/// read-only proxy handler is checked exhaustively at compile time. All mutating, executing,
+/// policy, approval, mesh, transfer, git, MCP, or session-write RPCs are structurally excluded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum ReadOnlyProxyMethod {
+    #[serde(rename = "daemon.info")]
+    DaemonInfo,
+    #[serde(rename = "project.list")]
+    ProjectList,
+    #[serde(rename = "project.get")]
+    ProjectGet,
+    #[serde(rename = "swarm.list")]
+    SwarmList,
+    #[serde(rename = "swarm.status")]
+    SwarmStatus,
+    #[serde(rename = "swarm.tree")]
+    SwarmTree,
+    #[serde(rename = "agent.list")]
+    AgentList,
+    #[serde(rename = "agent.get")]
+    AgentGet,
+    #[serde(rename = "agent.tree")]
+    AgentTree,
+    #[serde(rename = "board.tail")]
+    BoardTail,
+    #[serde(rename = "board.list")]
+    BoardList,
+    #[serde(rename = "board.threads")]
+    BoardThreads,
+    #[serde(rename = "card.list")]
+    CardList,
+    #[serde(rename = "card.show")]
+    CardShow,
+    #[serde(rename = "session.list")]
+    SessionList,
+    #[serde(rename = "session.open")]
+    SessionOpen,
+    #[serde(rename = "session.tree")]
+    SessionTree,
+    #[serde(rename = "task.list")]
+    TaskList,
+    #[serde(rename = "task.status")]
+    TaskStatus,
+    #[serde(rename = "inbox.list")]
+    InboxList,
+    #[serde(rename = "telemetry.status")]
+    TelemetryStatus,
+}
+
+impl ReadOnlyProxyMethod {
+    /// All 21 permitted read-only RPC proxy methods in canonical order.
+    pub const ALL: &'static [Self] = &[
+        Self::DaemonInfo,
+        Self::ProjectList,
+        Self::ProjectGet,
+        Self::SwarmList,
+        Self::SwarmStatus,
+        Self::SwarmTree,
+        Self::AgentList,
+        Self::AgentGet,
+        Self::AgentTree,
+        Self::BoardTail,
+        Self::BoardList,
+        Self::BoardThreads,
+        Self::CardList,
+        Self::CardShow,
+        Self::SessionList,
+        Self::SessionOpen,
+        Self::SessionTree,
+        Self::TaskList,
+        Self::TaskStatus,
+        Self::InboxList,
+        Self::TelemetryStatus,
+    ];
+
+    /// Exact wire RPC method names matching [`Self::ALL`].
+    pub const ALL_NAMES: &'static [&'static str] = &[
+        "daemon.info",
+        "project.list",
+        "project.get",
+        "swarm.list",
+        "swarm.status",
+        "swarm.tree",
+        "agent.list",
+        "agent.get",
+        "agent.tree",
+        "board.tail",
+        "board.list",
+        "board.threads",
+        "card.list",
+        "card.show",
+        "session.list",
+        "session.open",
+        "session.tree",
+        "task.list",
+        "task.status",
+        "inbox.list",
+        "telemetry.status",
+    ];
+
+    /// Exact wire RPC method name for this read-only proxy method.
+    pub const fn as_method_name(self) -> &'static str {
+        match self {
+            Self::DaemonInfo => "daemon.info",
+            Self::ProjectList => "project.list",
+            Self::ProjectGet => "project.get",
+            Self::SwarmList => "swarm.list",
+            Self::SwarmStatus => "swarm.status",
+            Self::SwarmTree => "swarm.tree",
+            Self::AgentList => "agent.list",
+            Self::AgentGet => "agent.get",
+            Self::AgentTree => "agent.tree",
+            Self::BoardTail => "board.tail",
+            Self::BoardList => "board.list",
+            Self::BoardThreads => "board.threads",
+            Self::CardList => "card.list",
+            Self::CardShow => "card.show",
+            Self::SessionList => "session.list",
+            Self::SessionOpen => "session.open",
+            Self::SessionTree => "session.tree",
+            Self::TaskList => "task.list",
+            Self::TaskStatus => "task.status",
+            Self::InboxList => "inbox.list",
+            Self::TelemetryStatus => "telemetry.status",
+        }
+    }
+
+    /// Parse an exact wire RPC method name into a [`ReadOnlyProxyMethod`], failing closed on any
+    /// mutating or unknown method.
+    pub fn from_method_name(name: &str) -> Option<Self> {
+        match name {
+            "daemon.info" => Some(Self::DaemonInfo),
+            "project.list" => Some(Self::ProjectList),
+            "project.get" => Some(Self::ProjectGet),
+            "swarm.list" => Some(Self::SwarmList),
+            "swarm.status" => Some(Self::SwarmStatus),
+            "swarm.tree" => Some(Self::SwarmTree),
+            "agent.list" => Some(Self::AgentList),
+            "agent.get" => Some(Self::AgentGet),
+            "agent.tree" => Some(Self::AgentTree),
+            "board.tail" => Some(Self::BoardTail),
+            "board.list" => Some(Self::BoardList),
+            "board.threads" => Some(Self::BoardThreads),
+            "card.list" => Some(Self::CardList),
+            "card.show" => Some(Self::CardShow),
+            "session.list" => Some(Self::SessionList),
+            "session.open" => Some(Self::SessionOpen),
+            "session.tree" => Some(Self::SessionTree),
+            "task.list" => Some(Self::TaskList),
+            "task.status" => Some(Self::TaskStatus),
+            "inbox.list" => Some(Self::InboxList),
+            "telemetry.status" => Some(Self::TelemetryStatus),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for ReadOnlyProxyMethod {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_method_name())
+    }
+}
+
+impl FromStr for ReadOnlyProxyMethod {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::from_method_name(s).ok_or_else(|| {
+            format!("rpc proxy method '{s}' is blocked (not in strict read-only allowlist)")
+        })
+    }
+}
+
 /// Wire frame multiplexed on `ALPN_RPC_PROXY` (`epsilon/rpc-proxy/1`, `[D68]`, `[D71]`, ADR 0019).
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -527,5 +704,64 @@ mod tests {
         let wire = serde_json::to_string(&frame).expect("serialize wire frame");
         let parsed: RpcProxyWireFrame = serde_json::from_str(&wire).expect("parse wire frame");
         assert_eq!(parsed, frame);
+    }
+
+    #[test]
+    fn read_only_proxy_method_bijection_serde_and_mutating_rejection() {
+        assert_eq!(ReadOnlyProxyMethod::ALL.len(), 21);
+        assert_eq!(ReadOnlyProxyMethod::ALL_NAMES.len(), 21);
+
+        let mut seen = std::collections::BTreeSet::new();
+        for (idx, &method) in ReadOnlyProxyMethod::ALL.iter().enumerate() {
+            let name = method.as_method_name();
+            assert_eq!(ReadOnlyProxyMethod::ALL_NAMES[idx], name);
+            assert!(seen.insert(name), "duplicate proxy method name '{name}'");
+            assert_eq!(ReadOnlyProxyMethod::from_method_name(name), Some(method));
+            assert_eq!(method.to_string(), name);
+            assert_eq!(name.parse::<ReadOnlyProxyMethod>().unwrap(), method);
+
+            let json = serde_json::to_string(&method).expect("serialize method");
+            assert_eq!(json, format!("\"{name}\""));
+            let back: ReadOnlyProxyMethod =
+                serde_json::from_str(&json).expect("deserialize method");
+            assert_eq!(back, method);
+        }
+
+        // Verify ADR 0021 additions are present.
+        assert_eq!(
+            ReadOnlyProxyMethod::from_method_name("inbox.list"),
+            Some(ReadOnlyProxyMethod::InboxList)
+        );
+        assert_eq!(
+            ReadOnlyProxyMethod::from_method_name("telemetry.status"),
+            Some(ReadOnlyProxyMethod::TelemetryStatus)
+        );
+
+        // Mutating, executing, policy, and unknown RPCs must fail closed.
+        for blocked in [
+            "",
+            "session.send",
+            "card.respond",
+            "card.post",
+            "swarm.add",
+            "swarm.kill",
+            "board.post",
+            "inbox.approve",
+            "inbox.deny",
+            "policy.set",
+            "mesh.revoke",
+            "telemetry.synthesize",
+            "DAEMON.INFO",
+            " inbox.list",
+        ] {
+            assert_eq!(
+                ReadOnlyProxyMethod::from_method_name(blocked),
+                None,
+                "expected '{blocked}' to be rejected"
+            );
+            assert!(blocked.parse::<ReadOnlyProxyMethod>().is_err());
+            let quoted = serde_json::to_string(blocked).unwrap();
+            assert!(serde_json::from_str::<ReadOnlyProxyMethod>(&quoted).is_err());
+        }
     }
 }

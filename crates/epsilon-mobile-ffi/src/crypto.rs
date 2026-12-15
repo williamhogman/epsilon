@@ -2,17 +2,17 @@
 //! ChaCha20-Poly1305 AEAD rendezvous codec, and owner-signed mobile approvals
 //! (`[D52]`, `[D70]`, `[D81]`, ADR 0016, ADR 0017, ADR 0019).
 //!
-//! Reuses `epsilon-bus` and `epsilon-core` cryptographic primitives directly with zero
-//! duplicated cryptographic code.
+//! Reuses `epsilon-crypto` primitives directly with zero duplicated cryptographic code
+//! and zero async/network runtime dependencies (`OPP-01`, ADR 0021).
 
 use std::collections::BTreeSet;
 use std::ffi::{CString, c_char};
 use std::fmt;
 use std::sync::Mutex;
 
-use epsilon_bus::{ChaCha20Poly1305Cipher, Ed25519KeyPair, Ed25519Verifier, SwarmKey};
-use epsilon_core::{
-    constant_time_eq, hash_swarm_id, open_rendezvous_envelope, seal_rendezvous_envelope,
+use epsilon_crypto::{
+    ChaCha20Poly1305Cipher, Ed25519KeyPair, Ed25519Verifier, SwarmKey, constant_time_eq,
+    hash_swarm_id, open_rendezvous_envelope, seal_rendezvous_envelope,
     sign_mobile_approval_decision, verify_mobile_approval_decision,
 };
 use epsilon_proto::{

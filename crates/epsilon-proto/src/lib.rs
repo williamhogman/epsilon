@@ -9,13 +9,16 @@ pub mod card;
 pub mod compute;
 pub mod dispatch;
 pub mod event;
+pub mod inbox;
 pub mod mcp;
 pub mod mesh;
 pub mod model;
 pub mod project;
 pub mod reflection;
 pub mod rpc;
+pub mod scope;
 pub mod session;
+pub mod skill;
 pub mod swarm;
 pub mod task;
 pub mod tool;
@@ -32,8 +35,8 @@ pub use bus::{
 };
 pub use card::{
     Card, CardChoice, CardKind, CardLifecycleState, CardPayload, CardResponse, CardResponsePayload,
-    MAX_CARD_ACTIONS, MAX_CARD_BODY_BYTES, MAX_CARD_CHOICES, MAX_CARD_DATA_JSON_BYTES,
-    MAX_CARD_TYPE_TAG_LEN,
+    CardTransitionParams, CardTriageOp, MAX_CARD_ACTIONS, MAX_CARD_BODY_BYTES, MAX_CARD_CHOICES,
+    MAX_CARD_DATA_JSON_BYTES, MAX_CARD_TYPE_TAG_LEN,
 };
 pub use compute::{BootstrapCommandPlan, ComputeBudget, VmHandle, VmSpec, VmState};
 pub use dispatch::{
@@ -45,12 +48,13 @@ pub use dispatch::{
     SignedMobileApprovalDecision,
 };
 pub use event::{DaemonEvent, StreamChannel};
+pub use inbox::{InboxProjectionItem, InboxProjectionSnapshot, InboxTier, InboxTierCounts};
 pub use mcp::{McpCallResult, McpServerHealth, McpServerInfo, McpToolInfo, McpTransportKind};
 pub use mesh::{
     CrossNodeBudgetSummary, GatewayNodeSnapshot, MAX_NODE_LABEL_LEN, MESH_INVITE_TOKEN_VERSION,
     MeshGatewaySnapshot, MeshInviteToken, NodeCapabilities, NodeCertClaims, NodeTrustTier,
-    PeerRecord, ProjectSpendReport, RpcProxyRequest, RpcProxyResponse, RpcProxyWireFrame,
-    SignedNodeCert, StreamScope,
+    PeerRecord, ProjectSpendReport, ReadOnlyProxyMethod, RpcProxyRequest, RpcProxyResponse,
+    RpcProxyWireFrame, SignedNodeCert, StreamScope,
 };
 pub use model::{ModelConfig, PromptMode, ThinkingLevel, TokenUsage};
 pub use project::{
@@ -67,14 +71,18 @@ pub use reflection::{
 pub use rpc::{
     EventEnvelope, EventScope, RpcError, RpcId, RpcOutcome, RpcRequest, RpcResponse, ServerFrame,
 };
+pub use scope::{MAX_SCOPE_ID_LEN, ScopeId, ScopeKind, ScopeNode, ScopePolicy};
 pub use session::{
     AssistantPart, EntryId, EntryKind, SessionEntry, SessionId, SessionMeta, SessionState,
     SystemNoticeKind,
 };
+pub use skill::{
+    BootSkillSnapshot, CausalProvenance, MAX_SKILL_NAME_LEN, SkillNamespace, SkillRef,
+};
 pub use swarm::{
-    AlertSeverity, BoardEntry, BoardEntryKind, BoardMessage, BoardPayload, BoardResolution,
-    BoardResolutionStatus, BoardThreadSummary, MemberState, ResolvedBoardEntry, ReviewOutcome,
-    SwarmId, SwarmMember, SwarmRoster, SwarmTreeNode, WorkspaceMode,
+    AlertSeverity, BoardEntry, BoardEntryKind, BoardEventKind, BoardMessage, BoardPayload,
+    BoardResolution, BoardResolutionStatus, BoardThreadSummary, MemberState, ResolvedBoardEntry,
+    ReviewOutcome, SwarmId, SwarmMember, SwarmRoster, SwarmTreeNode, WorkspaceMode,
 };
 pub use task::{ScheduleId, ScheduleInfo, ScheduleKind, TaskId, TaskInfo, TaskState};
 pub use tool::{

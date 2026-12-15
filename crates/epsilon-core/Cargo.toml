@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 async-trait = { workspace = true }
+epsilon-crypto = { workspace = true, features = ["transport"] }
 epsilon-proto = { workspace = true }
 futures = { workspace = true }
 serde = { workspace = true }

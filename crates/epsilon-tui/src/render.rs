@@ -909,6 +909,8 @@ fn render_swarm_roster(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
                 WorkspaceMode::Inherit => "inherit",
                 WorkspaceMode::Worktree => "worktree",
                 WorkspaceMode::Fork => "fork",
+                WorkspaceMode::None => "none",
+                WorkspaceMode::Isolated => "isolated",
             };
             let ws_label = match &member.branch {
                 Some(branch) => format!("{ws_mode}:{branch}"),

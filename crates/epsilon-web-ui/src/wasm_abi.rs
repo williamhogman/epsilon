@@ -10,12 +10,12 @@
 
 use std::sync::Arc;
 
+use epsilon_crypto::Zeroize;
 use epsilon_proto::{
     ApprovalDecisionKind, MOBILE_PAIRING_BUNDLE_VERSION, MobilePairingBundle,
     MobileRendezvousMessage, PeerId, SwarmId,
 };
 use serde::Deserialize;
-use zeroize::Zeroize;
 
 use crate::rendezvous_crypto::{
     AEAD_NONCE_LEN, AeadRendezvousCodec, QueuedNonceProvider, WasmOwnerKeyPair, hash_swarm_id,

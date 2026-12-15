@@ -1,23 +1,21 @@
 //! Offline local-loopback integration tests for `epsilon-bus`
 //! (`[D8]` zero internet/relay calls, `[D39]`–`[D43]`, `[D49]`–`[D52]`, `PR-08`, ADR 0016).
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use epsilon_bus::{
-    ChaCha20Poly1305Cipher, Ed25519KeyPair, Ed25519Verifier, IrohBusConfig, IrohBusTransport,
-    KeySource, MAX_FRAME_BYTES, RelayConfig, SwarmKey,
-};
-use epsilon_core::{
-    BusTransport, Clock, CoreError, EnvelopeCipher, FileTransferReceiver, JoinCertAuthorizer,
-    OfflineSwarmSync, SignatureSigner, SignatureVerifier, chunk_file_for_transfer, decode_base64,
-    encode_base64, hash_swarm_id, issue_join_cert, open_rendezvous_envelope,
-    seal_rendezvous_envelope,
+    BusError, BusTransport, ChaCha20Poly1305Cipher, Clock, Ed25519KeyPair, Ed25519KeyPairExt,
+    Ed25519Verifier, EnvelopeCipher, IrohBusConfig, IrohBusTransport, JoinCertAuthorizer,
+    KeySource, MAX_FRAME_BYTES, RelayConfig, SignatureSigner, SignatureVerifier, SwarmKey,
+    decode_base64, encode_base64, hash_swarm_id, issue_join_cert, open_rendezvous_envelope,
+    seal_rendezvous_envelope, sha256_hex,
 };
 use epsilon_proto::{
-    ALPN_FILE_TRANSFER, ALPN_SWARM_SYNC, FileTransferChunk, FileTransferHeader, JoinCertClaims,
-    MemberState, PeerId, PeerRole, ProjectSlug, SignedJoinCert, SwarmId, SyncEnvelope, SyncOpKind,
-    TransportLayer,
+    ALPN_FILE_TRANSFER, ALPN_SWARM_SYNC, CausalClock, FileTransferChunk, FileTransferHeader,
+    JoinCertClaims, MemberState, PeerId, PeerRole, ProjectSlug, SignedJoinCert, SwarmId,
+    SyncEnvelope, SyncOpKind, TransportLayer,
 };
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
@@ -53,6 +51,101 @@ struct SyncWireFrame {
 enum FileWireFrame {
     Header(FileTransferHeader),
     Chunk(FileTransferChunk),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TestSyncLog {
+    swarm_id: SwarmId,
+    clock: CausalClock,
+    ops: BTreeMap<String, SyncEnvelope>,
+}
+
+impl TestSyncLog {
+    fn new(swarm_id: SwarmId) -> Self {
+        Self {
+            swarm_id,
+            clock: CausalClock::new(),
+            ops: BTreeMap::new(),
+        }
+    }
+
+    fn create_signed_envelope(
+        &self,
+        op_id: &str,
+        author_peer: PeerId,
+        created_at_ms: u64,
+        kind: SyncOpKind,
+        signer: &dyn SignatureSigner,
+    ) -> SyncEnvelope {
+        let mut next_clock = self.clock.clone();
+        let lamport_ts = next_clock.tick(&author_peer);
+        let mut env = SyncEnvelope {
+            op_id: op_id.to_owned(),
+            swarm_id: self.swarm_id.clone(),
+            author_peer,
+            lamport_ts,
+            clock: next_clock,
+            created_at_ms,
+            kind,
+            signature_hex: String::new(),
+        };
+        env.signature_hex = signer.sign(&env.canonical_bytes());
+        env
+    }
+
+    fn apply(
+        &mut self,
+        envelope: SyncEnvelope,
+        cert: &SignedJoinCert,
+        now_ms: u64,
+        authz: &JoinCertAuthorizer,
+        verifier: &dyn SignatureVerifier,
+    ) -> bool {
+        authz
+            .authorize(cert, &envelope.author_peer, now_ms, verifier)
+            .expect("cert authorized");
+        assert!(
+            verifier.verify(
+                envelope.author_peer.as_str(),
+                &envelope.canonical_bytes(),
+                &envelope.signature_hex,
+            ),
+            "invalid envelope signature"
+        );
+        if self.ops.contains_key(&envelope.op_id) {
+            return false;
+        }
+        self.clock.merge(&envelope.clock);
+        self.ops.insert(envelope.op_id.clone(), envelope);
+        true
+    }
+}
+
+fn test_chunk_file(
+    transfer_id: &str,
+    rel_path: &str,
+    data: &[u8],
+    chunk_size: usize,
+) -> (FileTransferHeader, Vec<FileTransferChunk>) {
+    let header = FileTransferHeader {
+        transfer_id: transfer_id.to_owned(),
+        rel_path: rel_path.to_owned(),
+        total_bytes: data.len() as u64,
+        sha256_hex: sha256_hex(data),
+    };
+    let mut chunks = Vec::new();
+    let mut offset = 0usize;
+    while offset < data.len() {
+        let end = (offset + chunk_size).min(data.len());
+        chunks.push(FileTransferChunk {
+            transfer_id: transfer_id.to_owned(),
+            offset: offset as u64,
+            data_b64: encode_base64(&data[offset..end]),
+            eof: end == data.len(),
+        });
+        offset = end;
+    }
+    (header, chunks)
 }
 
 fn make_cert(
@@ -344,9 +437,9 @@ async fn test2_iroh_quic_offline_sync_convergence_and_chunked_file_transfer() {
         .register_peer_addr(peer_a.local_endpoint_addr())
         .expect("register peer A on B");
 
-    // --- Part A: Offline multi-master OfflineSwarmSync convergence over real QUIC ---
-    let mut sync_a = OfflineSwarmSync::new(swarm_id.clone());
-    let mut sync_b = OfflineSwarmSync::new(swarm_id.clone());
+    // --- Part A: Offline multi-master signed sync convergence over real QUIC ---
+    let mut sync_a = TestSyncLog::new(swarm_id.clone());
+    let mut sync_b = TestSyncLog::new(swarm_id.clone());
     let verifier = Ed25519Verifier;
 
     // Both peers produce concurrent offline ops independently.
@@ -361,11 +454,7 @@ async fn test2_iroh_quic_offline_sync_convergence_and_chunked_file_transfer() {
         },
         &peer_a_key,
     );
-    assert!(
-        sync_a
-            .apply(op_a1.clone(), &cert_a, now_ms, &authz, &verifier)
-            .expect("apply a1 locally")
-    );
+    assert!(sync_a.apply(op_a1.clone(), &cert_a, now_ms, &authz, &verifier));
 
     let op_a2 = sync_a.create_signed_envelope(
         "op-a-2",
@@ -377,11 +466,7 @@ async fn test2_iroh_quic_offline_sync_convergence_and_chunked_file_transfer() {
         },
         &peer_a_key,
     );
-    assert!(
-        sync_a
-            .apply(op_a2.clone(), &cert_a, now_ms, &authz, &verifier)
-            .expect("apply a2 locally")
-    );
+    assert!(sync_a.apply(op_a2.clone(), &cert_a, now_ms, &authz, &verifier));
 
     let op_b1 = sync_b.create_signed_envelope(
         "op-b-1",
@@ -394,11 +479,7 @@ async fn test2_iroh_quic_offline_sync_convergence_and_chunked_file_transfer() {
         },
         &peer_b_key,
     );
-    assert!(
-        sync_b
-            .apply(op_b1.clone(), &cert_b, now_ms, &authz, &verifier)
-            .expect("apply b1 locally")
-    );
+    assert!(sync_b.apply(op_b1.clone(), &cert_b, now_ms, &authz, &verifier));
 
     // Exchange ops over real local QUIC (including a duplicate retry of op_a1 for idempotence).
     for op in [&op_a1, &op_a2, &op_a1] {
@@ -434,10 +515,7 @@ async fn test2_iroh_quic_offline_sync_convergence_and_chunked_file_transfer() {
         assert_eq!(from_peer, peer_a_key.peer_id());
         assert_eq!(alpn, ALPN_SWARM_SYNC);
         let frame: SyncWireFrame = serde_json::from_slice(&payload).expect("decode sync frame");
-        if sync_b
-            .apply(frame.envelope, &frame.cert, now_ms, &authz, &verifier)
-            .expect("apply synced op on B")
-        {
+        if sync_b.apply(frame.envelope, &frame.cert, now_ms, &authz, &verifier) {
             applied_on_b += 1;
         }
     }
@@ -455,25 +533,20 @@ async fn test2_iroh_quic_offline_sync_convergence_and_chunked_file_transfer() {
     assert_eq!(from_peer, peer_b_key.peer_id());
     assert_eq!(alpn, ALPN_SWARM_SYNC);
     let frame: SyncWireFrame = serde_json::from_slice(&payload).expect("decode sync frame");
-    assert!(
-        sync_a
-            .apply(frame.envelope, &frame.cert, now_ms, &authz, &verifier)
-            .expect("apply synced op on A")
-    );
+    assert!(sync_a.apply(frame.envelope, &frame.cert, now_ms, &authz, &verifier));
 
     // Byte-identical multi-master convergence!
     assert_eq!(sync_a, sync_b);
-    assert_eq!(sync_a.ops().len(), 3);
-    assert_eq!(sync_a.clock().get(&peer_a_key.peer_id()), 2);
-    assert_eq!(sync_a.clock().get(&peer_b_key.peer_id()), 1);
+    assert_eq!(sync_a.ops.len(), 3);
+    assert_eq!(sync_a.clock.get(&peer_a_key.peer_id()), 2);
+    assert_eq!(sync_a.clock.get(&peer_b_key.peer_id()), 1);
 
-    // --- Part B: Chunked FileTransferReceiver round-trip over real QUIC ---
+    // --- Part B: Chunked file transfer round-trip with SHA-256 verification over real QUIC ---
     let file_data: Vec<u8> = (0..200_000usize)
         .map(|i| ((i.wrapping_mul(31) ^ (i >> 3)) & 0xff) as u8)
         .collect();
     let (header, chunks) =
-        chunk_file_for_transfer("xfer-quic-1", "artifacts/wave3b.bin", &file_data, 16 * 1024)
-            .expect("chunk file");
+        test_chunk_file("xfer-quic-1", "artifacts/wave3b.bin", &file_data, 16 * 1024);
     assert!(chunks.len() > 1, "expected multi-chunk transfer");
 
     let header_bytes = serde_json::to_vec(&FileWireFrame::Header(header.clone())).expect("header");
@@ -501,9 +574,8 @@ async fn test2_iroh_quic_offline_sync_convergence_and_chunked_file_transfer() {
     else {
         panic!("expected FileTransferHeader");
     };
-    let mut receiver =
-        FileTransferReceiver::new(recv_header, 1024 * 1024).expect("init file receiver");
 
+    let mut recovered = Vec::with_capacity(recv_header.total_bytes as usize);
     let mut completed = false;
     for _ in 0..chunks.len() {
         let (from_peer, alpn, chunk_payload) = peer_b
@@ -518,10 +590,14 @@ async fn test2_iroh_quic_offline_sync_convergence_and_chunked_file_transfer() {
         else {
             panic!("expected FileTransferChunk");
         };
-        completed = receiver.push_chunk(&chunk).expect("push chunk");
+        assert_eq!(chunk.transfer_id, recv_header.transfer_id);
+        assert_eq!(chunk.offset, recovered.len() as u64);
+        recovered.extend_from_slice(&decode_base64(&chunk.data_b64).expect("decode chunk b64"));
+        completed = chunk.eof;
     }
     assert!(completed);
-    let recovered = receiver.finish().expect("verified SHA-256 EOF");
+    assert_eq!(recovered.len() as u64, recv_header.total_bytes);
+    assert_eq!(sha256_hex(&recovered), recv_header.sha256_hex);
     assert_eq!(recovered, file_data);
 
     // --- Part C: Clean shutdown semantics ---
@@ -999,7 +1075,7 @@ async fn test5_client_without_authorizer_fails_closed_without_sending_payload() 
         )
         .await;
     match send_res {
-        Err(CoreError::InvalidState(msg)) => {
+        Err(BusError::InvalidState(msg)) => {
             assert!(
                 msg.contains("peer authorizer is not configured"),
                 "expected fail-closed authorizer error, got: {msg}"

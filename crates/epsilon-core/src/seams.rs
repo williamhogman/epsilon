@@ -14,11 +14,7 @@ use serde_json::Value;
 
 use crate::error::CoreResult;
 
-/// Deterministic or wall-clock time source (`PR-01`).
-pub trait Clock: Send + Sync {
-    /// Current timestamp in milliseconds since Unix epoch (or virtual epoch in simulation).
-    fn now_ms(&self) -> u64;
-}
+pub use epsilon_crypto::Clock;
 
 /// Deterministic or OS-backed randomness source for IDs and backoff jitter (`PR-01`).
 pub trait RngSource: Send + Sync {

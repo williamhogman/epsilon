@@ -118,17 +118,26 @@ impl GitWorktreeBackend {
     ) -> CoreResult<WorkspaceHandle> {
         validate_worker_name(worker_name)?;
 
-        let repo_root = resolve_repo_toplevel(&self.git_bin, Path::new(repo_path)).await?;
-
-        if mode == WorkspaceMode::Inherit {
-            return Ok(WorkspaceHandle {
-                name: worker_name.to_owned(),
-                path: path_to_string(&repo_root)?,
-                branch: None,
-                mode: WorkspaceMode::Inherit,
-                backend: self.name().to_owned(),
-            });
+        match mode {
+            WorkspaceMode::Inherit => {
+                let repo_root = resolve_repo_toplevel(&self.git_bin, Path::new(repo_path)).await?;
+                return Ok(WorkspaceHandle {
+                    name: worker_name.to_owned(),
+                    path: path_to_string(&repo_root)?,
+                    branch: None,
+                    mode: WorkspaceMode::Inherit,
+                    backend: self.name().to_owned(),
+                });
+            }
+            WorkspaceMode::Worktree | WorkspaceMode::Fork => {}
+            WorkspaceMode::None | WorkspaceMode::Isolated => {
+                return Err(CoreError::InvalidState(format!(
+                    "workspace mode '{mode:?}' is not provisioned by GitWorktreeBackend (planned for ADR 0021 Wave 2)"
+                )));
+            }
         }
+
+        let repo_root = resolve_repo_toplevel(&self.git_bin, Path::new(repo_path)).await?;
 
         let effective_base = base_ref.or(self.base_ref.as_deref()).unwrap_or("HEAD");
         validate_git_ref(effective_base)?;
@@ -298,8 +307,15 @@ impl WorkspaceBackend for GitWorktreeBackend {
     }
 
     async fn remove(&self, handle: &WorkspaceHandle, force: bool) -> CoreResult<()> {
-        if handle.mode == WorkspaceMode::Inherit {
-            return Ok(());
+        match handle.mode {
+            WorkspaceMode::Inherit => return Ok(()),
+            WorkspaceMode::Worktree | WorkspaceMode::Fork => {}
+            WorkspaceMode::None | WorkspaceMode::Isolated => {
+                return Err(CoreError::InvalidState(format!(
+                    "workspace mode '{:?}' is not managed by GitWorktreeBackend (planned for ADR 0021 Wave 2)",
+                    handle.mode
+                )));
+            }
         }
 
         // PR-09: ALWAYS inspect dirty status before removing anything.
@@ -1579,6 +1595,61 @@ mod tests {
             err.to_string().contains("fatal: bad object"),
             "expected stderr preserved in error, got: {err}"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn git_backend_fails_closed_on_none_and_isolated_without_mutating_repo() {
+        let seq = SALVAGE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "epsilon-git-mode-fail-closed-{}-{seq}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let marker = dir.join("keep.txt");
+        std::fs::write(&marker, b"untouched").expect("write marker");
+
+        // Non-existent git binary proves neither create nor remove even spawns git.
+        let backend = GitWorktreeBackend::new().with_git_bin(dir.join("nonexistent-git-bin"));
+        let repo_str = dir.to_str().expect("utf8 temp path");
+
+        for mode in [WorkspaceMode::None, WorkspaceMode::Isolated] {
+            let create_err = backend
+                .create(repo_str, "worker-a", mode)
+                .await
+                .expect_err("create must fail closed for unimplemented Wave 2 workspace mode");
+            assert!(
+                matches!(create_err, CoreError::InvalidState(_)),
+                "expected InvalidState on create({mode:?}), got: {create_err:?}"
+            );
+
+            let fake_handle = WorkspaceHandle {
+                name: "worker-a".to_owned(),
+                path: repo_str.to_owned(),
+                branch: None,
+                mode,
+                backend: backend.name().to_owned(),
+            };
+            for force in [false, true] {
+                let remove_err = backend
+                    .remove(&fake_handle, force)
+                    .await
+                    .expect_err("remove must fail closed for unimplemented Wave 2 workspace mode");
+                assert!(
+                    matches!(remove_err, CoreError::InvalidState(_)),
+                    "expected InvalidState on remove({mode:?}, force={force}), got: {remove_err:?}"
+                );
+            }
+        }
+
+        // Directory and marker file remain completely untouched.
+        assert_eq!(std::fs::read(&marker).expect("marker intact"), b"untouched");
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .expect("read temp dir")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("entries");
+        assert_eq!(entries.len(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

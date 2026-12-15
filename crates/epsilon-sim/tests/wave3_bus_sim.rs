@@ -11,8 +11,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use epsilon_core::{
-    BusTransport, Clock, CoreError, FileTransferReceiver, JoinCertAuthorizer, OfflineSwarmSync,
-    SignatureSigner, chunk_file_for_transfer, encode_base64, issue_join_cert,
+    BusTransport, Clock, CoreError, CryptoError, FileTransferReceiver, JoinCertAuthorizer,
+    OfflineSwarmSync, SignatureSigner, chunk_file_for_transfer, encode_base64, issue_join_cert,
     open_rendezvous_envelope, seal_rendezvous_envelope, sha256_hex,
 };
 use epsilon_proto::{
@@ -101,14 +101,14 @@ fn zero_trust_join_cert_authorizer_fails_closed_on_every_violation() {
         .authorize(&rogue_cert, &peer_a.peer_id(), 1_500, &verifier)
         .expect_err("wrong CA must be rejected");
     assert!(
-        matches!(err, CoreError::InvalidState(ref msg) if msg.contains("untrusted") || msg.contains("CA"))
+        matches!(err, CryptoError::Unauthorized(ref msg) if msg.contains("untrusted") || msg.contains("CA"))
     );
 
     // (2) Stolen cert replayed by another TLS transport peer -> fail closed.
     let err = authz
         .authorize(&valid_cert, &peer_b.peer_id(), 1_500, &verifier)
         .expect_err("mismatched transport_peer_id must be rejected");
-    assert!(matches!(err, CoreError::InvalidState(ref msg) if msg.contains("transport peer")));
+    assert!(matches!(err, CryptoError::Unauthorized(ref msg) if msg.contains("transport peer")));
 
     // (3) Wrong swarm_id -> fail closed.
     let wrong_swarm_cert = issue_test_cert(
@@ -123,7 +123,7 @@ fn zero_trust_join_cert_authorizer_fails_closed_on_every_violation() {
     let err = authz
         .authorize(&wrong_swarm_cert, &peer_a.peer_id(), 1_500, &verifier)
         .expect_err("wrong swarm_id must be rejected");
-    assert!(matches!(err, CoreError::InvalidState(ref msg) if msg.contains("swarm_id")));
+    assert!(matches!(err, CryptoError::Unauthorized(ref msg) if msg.contains("swarm_id")));
 
     // (4) Wrong project:<slug> or missing project claim -> fail closed ([D58]).
     let wrong_project_cert = issue_test_cert(
@@ -166,12 +166,12 @@ fn zero_trust_join_cert_authorizer_fails_closed_on_every_violation() {
     let err = authz
         .authorize(&valid_cert, &peer_a.peer_id(), 999, &verifier)
         .expect_err("not-yet-valid cert must be rejected");
-    assert!(matches!(err, CoreError::InvalidState(ref msg) if msg.contains("not yet valid")));
+    assert!(matches!(err, CryptoError::InvalidState(ref msg) if msg.contains("not yet valid")));
 
     let err = authz
         .authorize(&valid_cert, &peer_a.peer_id(), 2_000, &verifier)
         .expect_err("cert at exact expires_at_ms must be rejected");
-    assert!(matches!(err, CoreError::InvalidState(ref msg) if msg.contains("expired")));
+    assert!(matches!(err, CryptoError::InvalidState(ref msg) if msg.contains("expired")));
 
     assert!(
         authz
@@ -186,7 +186,7 @@ fn zero_trust_join_cert_authorizer_fails_closed_on_every_violation() {
     let err = authz
         .authorize(&inverted_cert, &peer_a.peer_id(), 1_500, &verifier)
         .expect_err("inverted validity window must be rejected");
-    assert!(matches!(err, CoreError::InvalidState(ref msg) if msg.contains("inverted")));
+    assert!(matches!(err, CryptoError::InvalidState(ref msg) if msg.contains("inverted")));
 
     // (6) Tampered signature and tampered role claim -> fail closed.
     let mut tampered_sig = valid_cert.clone();
@@ -194,7 +194,7 @@ fn zero_trust_join_cert_authorizer_fails_closed_on_every_violation() {
     let err = authz
         .authorize(&tampered_sig, &peer_a.peer_id(), 1_500, &verifier)
         .expect_err("tampered signature must be rejected");
-    assert!(matches!(err, CoreError::InvalidState(ref msg) if msg.contains("signature")));
+    assert!(matches!(err, CryptoError::Unauthorized(ref msg) if msg.contains("signature")));
 
     let mut escalated_role = valid_cert.clone();
     escalated_role.claims.role = PeerRole::Owner;
@@ -209,7 +209,7 @@ fn zero_trust_join_cert_authorizer_fails_closed_on_every_violation() {
     let err = authz
         .authorize(&valid_cert, &peer_a.peer_id(), 1_500, &verifier)
         .expect_err("revoked cert must be rejected");
-    assert!(matches!(err, CoreError::InvalidState(ref msg) if msg.contains("revoked")));
+    assert!(matches!(err, CryptoError::Unauthorized(ref msg) if msg.contains("revoked")));
 }
 
 struct PeerNode {
@@ -280,7 +280,7 @@ async fn run_partition_convergence_sim(seed: u64) -> (Vec<String>, CausalClock, 
         .send_frame(&id_c, ALPN_SWARM_SYNC, b"blocked".to_vec())
         .await
         .expect_err("partitioned send must fail closed");
-    assert!(matches!(blocked, CoreError::Io(_)));
+    assert!(matches!(blocked, CryptoError::Io(_)));
     assert_eq!(network.stats().partition_blocked_frames, 1);
 
     // Concurrent offline posts inside Partition 1 ({A, B}) and Partition 2 ({C}).

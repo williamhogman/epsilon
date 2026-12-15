@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
-use epsilon_bus::Ed25519KeyPair;
+use epsilon_bus::{Ed25519KeyPair, Ed25519KeyPairExt};
 use epsilon_core::{
     BusTransport, Clock, CoreResult, ModelClient, ModelEventStream, ModelRequest, ModelStreamEvent,
     SignatureSigner, sign_rpc_proxy_response,

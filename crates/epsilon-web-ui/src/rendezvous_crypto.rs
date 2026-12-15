@@ -1,46 +1,31 @@
-//! Client-side WASM zero-knowledge ChaCha20-Poly1305 AEAD [`EnvelopeCodec`],
-//! Ed25519 owner mobile approval signing, `#fragment` QR pairing, and offline SVG
-//! pairing card renderer (`[D49]`, `[D52]`, `[D70]`, `PR-08`, ADR 0016, ADR 0017, ADR 0019).
+//! Thin WASM WebUI adapter over [`epsilon_crypto`] for zero-knowledge ChaCha20-Poly1305 AEAD
+//! [`EnvelopeCodec`], Ed25519 owner mobile approval signing, `#fragment` QR pairing, and offline
+//! SVG pairing card rendering (`[D49]`, `[D52]`, `[D70]`, `PR-08`, ADR 0016, ADR 0017, ADR 0021).
 //!
-//! 100% `wasm32-unknown-unknown` and ADR 0011 clean (zero `HashMap`/`HashSet`,
-//! zero ambient wall-clock or OS RNG calls; all entropy is injected explicitly
-//! via [`NonceProvider`] / [`QueuedNonceProvider`]).
+//! 100% `wasm32-unknown-unknown` and ADR 0011 clean: zero direct crypto crates, zero
+//! `HashMap`/`HashSet`, zero ambient wall-clock or OS RNG calls; all entropy is injected
+//! explicitly via [`NonceProvider`] / [`QueuedNonceProvider`].
 
 use std::collections::{BTreeSet, VecDeque};
 use std::fmt::{self, Write as _};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use chacha20poly1305::aead::{Aead, KeyInit, Payload};
-use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
-use epsilon_proto::{
-    ApprovalDecisionKind, MAX_DISPATCH_ID_LEN, MAX_MOBILE_APPROVAL_TTL_MS, MobilePairingBundle,
-    MobileRendezvousMessage, PeerId, RendezvousEnvelope, RpcRequest, ServerFrame,
-    SignedMobileApprovalDecision, SwarmId,
+pub use epsilon_crypto::{
+    CHACHA20_POLY1305_KEY_LEN as SWARM_KEY_LEN, CHACHA20_POLY1305_NONCE_LEN as AEAD_NONCE_LEN,
+    CHACHA20_POLY1305_TAG_LEN as AEAD_TAG_LEN, ED25519_KEY_LEN, ED25519_SIGNATURE_LEN,
+    hash_swarm_id, rendezvous_aad,
 };
-use sha2::{Digest, Sha256};
-use subtle::ConstantTimeEq;
-use zeroize::Zeroize;
+use epsilon_crypto::{
+    ChaCha20Poly1305Cipher, Ed25519KeyPair, Ed25519Verifier, SwarmKey, Zeroize, constant_time_eq,
+    open_rendezvous_envelope, seal_rendezvous_envelope, sha256, sign_mobile_approval_decision,
+};
+use epsilon_proto::{
+    ApprovalDecisionKind, MAX_DISPATCH_ID_LEN, MobilePairingBundle, MobileRendezvousMessage,
+    PeerId, RendezvousEnvelope, RpcRequest, ServerFrame, SignedMobileApprovalDecision, SwarmId,
+};
 
 use crate::transport::{EnvelopeCodec, QueueTransport, TransportError, TransportKind};
-
-/// Byte length of a ChaCha20-Poly1305 symmetric `SwarmKey`.
-pub const SWARM_KEY_LEN: usize = 32;
-
-/// Byte length of a ChaCha20-Poly1305 AEAD nonce.
-pub const AEAD_NONCE_LEN: usize = 12;
-
-/// Byte length of a Poly1305 authentication tag.
-pub const AEAD_TAG_LEN: usize = 16;
-
-/// Byte length of an Ed25519 private seed or public key.
-pub const ED25519_KEY_LEN: usize = 32;
-
-/// Byte length of an Ed25519 signature.
-pub const ED25519_SIGNATURE_LEN: usize = 64;
 
 /// Maximum buffered CSPRNG nonces held in [`QueuedNonceProvider`] (`PR-08`).
 pub const MAX_NONCE_QUEUE_LEN: usize = 256;
@@ -48,37 +33,12 @@ pub const MAX_NONCE_QUEUE_LEN: usize = 256;
 /// Maximum recently-consumed nonces tracked to guarantee zero accidental reuse (`PR-08`).
 const MAX_USED_NONCE_HISTORY: usize = 1024;
 
-/// Compute the deterministic domain-separated SHA-256 routing tag for a swarm (`[D52]`).
+/// 32-byte symmetric `SwarmKey` wrapper for client-side WASM ChaCha20-Poly1305 AEAD (`[D52]`).
 ///
-/// Byte-for-byte identical to `epsilon_core::hash_swarm_id`.
-pub fn hash_swarm_id(swarm_id: &SwarmId) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(b"epsilon.bus.rendezvous.swarm_id.v1\0");
-    hasher.update(swarm_id.as_str().as_bytes());
-    hex::encode(hasher.finalize())
-}
-
-/// Compute the authenticated metadata AAD for a zero-knowledge [`RendezvousEnvelope`] (`[D52]`).
-///
-/// Byte-for-byte identical to `epsilon_core::bus::rendezvous_aad`.
-pub fn rendezvous_aad(swarm_id_hash: &str, sender_peer: &PeerId, created_at_ms: u64) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(128);
-    aad.extend_from_slice(b"epsilon.bus.rendezvous.aad.v1\0");
-    aad.extend_from_slice(&(swarm_id_hash.len() as u64).to_be_bytes());
-    aad.extend_from_slice(swarm_id_hash.as_bytes());
-    aad.extend_from_slice(&(sender_peer.as_str().len() as u64).to_be_bytes());
-    aad.extend_from_slice(sender_peer.as_str().as_bytes());
-    aad.extend_from_slice(&created_at_ms.to_be_bytes());
-    aad
-}
-
-/// 32-byte symmetric `SwarmKey` for client-side WASM ChaCha20-Poly1305 AEAD (`[D52]`).
-///
-/// Redacts key material in [`fmt::Debug`] and zeroizes bytes on [`Drop`].
-#[derive(Clone)]
-pub struct WasmSwarmKey {
-    bytes: [u8; SWARM_KEY_LEN],
-}
+/// Delegates storage, constant-time equality, redaction, and `ZeroizeOnDrop` to
+/// [`epsilon_crypto::SwarmKey`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct WasmSwarmKey(SwarmKey);
 
 impl fmt::Debug for WasmSwarmKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -86,63 +46,29 @@ impl fmt::Debug for WasmSwarmKey {
     }
 }
 
-impl Drop for WasmSwarmKey {
-    fn drop(&mut self) {
-        self.bytes.zeroize();
-    }
-}
-
-impl PartialEq for WasmSwarmKey {
-    fn eq(&self, other: &Self) -> bool {
-        bool::from(self.bytes.ct_eq(&other.bytes))
-    }
-}
-
-impl Eq for WasmSwarmKey {}
-
 impl WasmSwarmKey {
     /// Construct a [`WasmSwarmKey`] from a raw 32-byte array.
     pub fn from_bytes(bytes: [u8; SWARM_KEY_LEN]) -> Self {
-        Self { bytes }
+        Self(SwarmKey::from_bytes(bytes))
     }
 
     /// Parse a strict 64-character lowercase hexadecimal `SwarmKey`, failing closed otherwise.
     pub fn from_hex(raw: &str) -> Result<Self, TransportError> {
-        if !is_strict_64_lower_hex(raw) {
-            return Err(TransportError::EncodeFailed(
-                "invalid swarm key hex: expected exactly 64 lowercase hex characters".to_owned(),
-            ));
-        }
-        let mut decoded = hex::decode(raw).map_err(|_| {
-            TransportError::EncodeFailed("invalid swarm key hex encoding".to_owned())
-        })?;
-        if decoded.len() != SWARM_KEY_LEN {
-            decoded.zeroize();
-            return Err(TransportError::EncodeFailed(
-                "invalid swarm key length: expected 32 bytes".to_owned(),
-            ));
-        }
-        let mut bytes = [0u8; SWARM_KEY_LEN];
-        bytes.copy_from_slice(&decoded);
-        decoded.zeroize();
-        Ok(Self { bytes })
+        SwarmKey::from_hex(raw)
+            .map(Self)
+            .map_err(|err| TransportError::EncodeFailed(err.to_string()))
     }
 
     /// Borrow the raw 32-byte symmetric key.
     pub fn as_bytes(&self) -> &[u8; SWARM_KEY_LEN] {
-        &self.bytes
+        self.0.as_bytes()
     }
 }
 
-/// Client-side WASM Ed25519 owner keypair for signing [`SignedMobileApprovalDecision`]s
-/// (`[D70]`, `PR-08`, ADR 0019).
-///
-/// The inner `ed25519_dalek::SigningKey` zeroizes secret key material on drop via
-/// `ed25519-dalek`'s `zeroize` feature, and [`fmt::Debug`] redacts all private material.
-#[derive(Clone)]
-pub struct WasmOwnerKeyPair {
-    signing_key: SigningKey,
-}
+/// Client-side WASM Ed25519 owner keypair wrapper over [`epsilon_crypto::Ed25519KeyPair`]
+/// (`[D70]`, `PR-08`, ADR 0019, ADR 0021).
+#[derive(Clone, PartialEq, Eq)]
+pub struct WasmOwnerKeyPair(Ed25519KeyPair);
 
 impl fmt::Debug for WasmOwnerKeyPair {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -156,44 +82,24 @@ impl fmt::Debug for WasmOwnerKeyPair {
 impl WasmOwnerKeyPair {
     /// Construct from a raw 32-byte Ed25519 secret seed.
     pub fn from_secret_bytes(seed: &[u8; ED25519_KEY_LEN]) -> Self {
-        Self {
-            signing_key: SigningKey::from_bytes(seed),
-        }
+        Self(Ed25519KeyPair::from_secret_bytes(seed))
     }
 
     /// Parse from a strict 64-character lowercase hex Ed25519 secret seed.
     pub fn from_secret_hex(raw: &str) -> Result<Self, TransportError> {
-        if !is_strict_64_lower_hex(raw) {
-            return Err(TransportError::EncodeFailed(
-                "invalid owner secret key hex: expected 64 lowercase hex characters".to_owned(),
-            ));
-        }
-        let mut decoded = hex::decode(raw).map_err(|_| {
-            TransportError::EncodeFailed("invalid owner secret key hex encoding".to_owned())
-        })?;
-        if decoded.len() != ED25519_KEY_LEN {
-            decoded.zeroize();
-            return Err(TransportError::EncodeFailed(
-                "invalid owner secret key length: expected 32 bytes".to_owned(),
-            ));
-        }
-        let mut seed = [0u8; ED25519_KEY_LEN];
-        seed.copy_from_slice(&decoded);
-        decoded.zeroize();
-        let kp = Self::from_secret_bytes(&seed);
-        seed.zeroize();
-        Ok(kp)
+        Ed25519KeyPair::from_secret_hex(raw)
+            .map(Self)
+            .map_err(|err| TransportError::EncodeFailed(err.to_string()))
     }
 
     /// Return the 64-character lowercase hex compressed Ed25519 public key.
     pub fn public_key_hex(&self) -> String {
-        hex::encode(self.signing_key.verifying_key().to_bytes())
+        self.0.public_key_hex()
     }
 
     /// Sign arbitrary bytes and return the 128-character lowercase hex Ed25519 signature.
     pub fn sign_bytes(&self, payload: &[u8]) -> String {
-        let sig = self.signing_key.sign(payload);
-        hex::encode(sig.to_bytes())
+        self.0.sign_bytes(payload)
     }
 
     /// Validate structural invariants and Ed25519-sign a [`SignedMobileApprovalDecision`].
@@ -209,45 +115,10 @@ impl WasmOwnerKeyPair {
         issued_at_ms: u64,
         expires_at_ms: u64,
     ) -> Result<SignedMobileApprovalDecision, TransportError> {
-        let approval_id = approval_id.into();
-        let dispatch_id = dispatch_id.into();
-        let payload_sha256_hex = payload_sha256_hex.into();
-
-        if approval_id.is_empty() || approval_id.len() > MAX_DISPATCH_ID_LEN {
-            return Err(TransportError::EncodeFailed(
-                "invalid approval_id length".to_owned(),
-            ));
-        }
-        if dispatch_id.is_empty() || dispatch_id.len() > MAX_DISPATCH_ID_LEN {
-            return Err(TransportError::EncodeFailed(
-                "invalid dispatch_id length".to_owned(),
-            ));
-        }
-        if !is_strict_64_lower_hex(&payload_sha256_hex) {
-            return Err(TransportError::EncodeFailed(
-                "invalid payload_sha256_hex: expected 64 lowercase hex characters".to_owned(),
-            ));
-        }
-        PeerId::parse(target_peer_id.as_str()).map_err(TransportError::EncodeFailed)?;
-        if let Some(ref r) = reason
-            && (r.len() > 512 || r.chars().any(|c| c == '\0' || c.is_control()))
-        {
-            return Err(TransportError::EncodeFailed(
-                "invalid mobile approval reason".to_owned(),
-            ));
-        }
-        if expires_at_ms <= issued_at_ms
-            || expires_at_ms.saturating_sub(issued_at_ms) > MAX_MOBILE_APPROVAL_TTL_MS
-        {
-            return Err(TransportError::EncodeFailed(
-                "invalid mobile approval validity window or TTL".to_owned(),
-            ));
-        }
-
-        let mut signed = SignedMobileApprovalDecision {
-            approval_id,
-            dispatch_id,
-            payload_sha256_hex,
+        let unsigned = SignedMobileApprovalDecision {
+            approval_id: approval_id.into(),
+            dispatch_id: dispatch_id.into(),
+            payload_sha256_hex: payload_sha256_hex.into(),
             target_peer_id,
             decision,
             reason,
@@ -256,41 +127,17 @@ impl WasmOwnerKeyPair {
             owner_public_key_hex: self.public_key_hex(),
             signature_hex: String::new(),
         };
-        signed.signature_hex = self.sign_bytes(&signed.canonical_bytes());
-        Ok(signed)
+        sign_mobile_approval_decision(unsigned, &self.0)
+            .map_err(|err| TransportError::EncodeFailed(err.to_string()))
     }
 
     /// Strict Ed25519 signature verification helper (rejects malleable signatures).
     pub fn verify_signature(public_key_hex: &str, payload: &[u8], signature_hex: &str) -> bool {
-        if !is_strict_64_lower_hex(public_key_hex) || !is_strict_128_lower_hex(signature_hex) {
-            return false;
-        }
-        let Ok(pk_bytes) = hex::decode(public_key_hex) else {
-            return false;
-        };
-        let Ok(pk_arr): Result<[u8; ED25519_KEY_LEN], _> = pk_bytes.try_into() else {
-            return false;
-        };
-        let Ok(verifying_key) = VerifyingKey::from_bytes(&pk_arr) else {
-            return false;
-        };
-        let Ok(sig_bytes) = hex::decode(signature_hex) else {
-            return false;
-        };
-        let Ok(sig_arr): Result<[u8; ED25519_SIGNATURE_LEN], _> = sig_bytes.try_into() else {
-            return false;
-        };
-        let signature = Signature::from_bytes(&sig_arr);
-        verifying_key.verify_strict(payload, &signature).is_ok()
+        Ed25519Verifier::verify_strict_hex(public_key_hex, payload, signature_hex)
     }
 }
 
 /// Deterministic caller-injected fresh 12-byte CSPRNG nonce source (`PR-08`, ADR 0011).
-///
-/// In browser WASM, the host JS loader populates fresh nonces from
-/// `crypto.getRandomValues(new Uint8Array(12))` via `push_entropy_nonce`.
-/// Implementations MUST fail closed when no fresh nonce is available and NEVER
-/// fall back to a static or zero nonce.
 pub trait NonceProvider {
     fn next_nonce(&self) -> Result<[u8; AEAD_NONCE_LEN], TransportError>;
 }
@@ -365,7 +212,7 @@ impl QueuedNonceProvider {
         if inner
             .queue
             .iter()
-            .any(|existing| bool::from(existing.ct_eq(&nonce)))
+            .any(|existing| constant_time_eq(existing, &nonce))
             || inner.used_history.contains(&nonce)
         {
             return Err(TransportError::EncodeFailed(
@@ -415,7 +262,7 @@ impl NonceProvider for QueuedNonceProvider {
 }
 
 /// Real ChaCha20-Poly1305 AEAD [`EnvelopeCodec`] over zero-knowledge [`RendezvousEnvelope`]
-/// JSON frames (`[D49]`, `[D52]`, `PR-08`, ADR 0016, ADR 0017).
+/// JSON frames delegating all AEAD cryptography to [`epsilon_crypto`] (`[D49]`, `[D52]`, `PR-08`).
 pub struct AeadRendezvousCodec<P: NonceProvider = Arc<QueuedNonceProvider>> {
     swarm_id: SwarmId,
     swarm_id_hash: String,
@@ -512,78 +359,30 @@ impl<P: NonceProvider> AeadRendezvousCodec<P> {
         created_at_ms: u64,
     ) -> Result<RendezvousEnvelope, TransportError> {
         let mut nonce_bytes = self.nonces.next_nonce()?;
-        let aad = rendezvous_aad(&self.swarm_id_hash, &self.sender_peer, created_at_ms);
-        let cipher = ChaCha20Poly1305::new(Key::from_slice(self.swarm_key.as_bytes()));
-        let encrypted = cipher.encrypt(
-            Nonce::from_slice(&nonce_bytes),
-            Payload {
-                msg: plaintext,
-                aad: &aad,
-            },
-        );
-        let nonce_b64 = BASE64_STANDARD.encode(nonce_bytes);
-        nonce_bytes.zeroize();
-
-        let ciphertext = encrypted.map_err(|_| {
-            TransportError::EncodeFailed("ChaCha20-Poly1305 AEAD encryption failed".to_owned())
-        })?;
-        let env = RendezvousEnvelope {
-            swarm_id_hash: self.swarm_id_hash.clone(),
-            sender_peer: self.sender_peer.clone(),
-            nonce_b64,
-            ciphertext_b64: BASE64_STANDARD.encode(&ciphertext),
+        let res = seal_rendezvous_envelope(
+            &self.swarm_id,
+            self.sender_peer.clone(),
+            &nonce_bytes,
             created_at_ms,
-        };
-        env.validate().map_err(TransportError::EncodeFailed)?;
-        Ok(env)
+            plaintext,
+            self.swarm_key.as_bytes(),
+            &ChaCha20Poly1305Cipher,
+        )
+        .map_err(|err| TransportError::EncodeFailed(err.to_string()));
+        nonce_bytes.zeroize();
+        res
     }
 
     /// Verify `swarm_id_hash`, AAD, nonce length, and Poly1305 tag, and decrypt a
     /// [`RendezvousEnvelope`] into plaintext bytes fail-closed.
     pub fn open_bytes(&self, env: &RendezvousEnvelope) -> Result<Vec<u8>, TransportError> {
-        env.validate().map_err(TransportError::DecodeFailed)?;
-        if !bool::from(
-            env.swarm_id_hash
-                .as_bytes()
-                .ct_eq(self.swarm_id_hash.as_bytes()),
-        ) {
-            return Err(TransportError::DecodeFailed(
-                "rendezvous envelope swarm_id_hash mismatch".to_owned(),
-            ));
-        }
-        let nonce_bytes = BASE64_STANDARD
-            .decode(&env.nonce_b64)
-            .map_err(|_| TransportError::DecodeFailed("invalid base64 nonce".to_owned()))?;
-        if nonce_bytes.len() != AEAD_NONCE_LEN {
-            return Err(TransportError::DecodeFailed(format!(
-                "invalid AEAD nonce length: expected {AEAD_NONCE_LEN} bytes, got {}",
-                nonce_bytes.len()
-            )));
-        }
-        let ciphertext = BASE64_STANDARD
-            .decode(&env.ciphertext_b64)
-            .map_err(|_| TransportError::DecodeFailed("invalid base64 ciphertext".to_owned()))?;
-        if ciphertext.len() < AEAD_TAG_LEN {
-            return Err(TransportError::DecodeFailed(
-                "ciphertext truncated below Poly1305 tag length".to_owned(),
-            ));
-        }
-        let aad = rendezvous_aad(&env.swarm_id_hash, &env.sender_peer, env.created_at_ms);
-        let cipher = ChaCha20Poly1305::new(Key::from_slice(self.swarm_key.as_bytes()));
-        cipher
-            .decrypt(
-                Nonce::from_slice(&nonce_bytes),
-                Payload {
-                    msg: &ciphertext,
-                    aad: &aad,
-                },
-            )
-            .map_err(|_| {
-                TransportError::DecodeFailed(
-                    "ChaCha20-Poly1305 AEAD authentication failed (wrong key, tampered ciphertext, or tampered AAD)"
-                        .to_owned(),
-                )
-            })
+        open_rendezvous_envelope(
+            env,
+            &self.swarm_id,
+            self.swarm_key.as_bytes(),
+            &ChaCha20Poly1305Cipher,
+        )
+        .map_err(|err| TransportError::DecodeFailed(err.to_string()))
     }
 
     /// Encrypt a typed [`MobileRendezvousMessage`] into a [`RendezvousEnvelope`].
@@ -659,7 +458,8 @@ pub fn new_rendezvous_web_transport<P: NonceProvider>(
 
 /// Parse a strict `#fragment`-only `epsilon-pair://v1#...` pairing URI in pure Rust.
 pub fn parse_pairing_uri(raw: &str) -> Result<MobilePairingBundle, TransportError> {
-    MobilePairingBundle::from_pairing_uri(raw).map_err(TransportError::DecodeFailed)
+    epsilon_crypto::parse_pairing_uri(raw)
+        .map_err(|err| TransportError::DecodeFailed(err.to_string()))
 }
 
 /// Render a deterministic, 100% offline SVG pairing visual matrix card (`21x21`)
@@ -693,13 +493,13 @@ pub fn render_pairing_qr_svg(swarm_id_hash: &str, target_peer_id: &str) -> Strin
     // Derive deterministic visual fingerprint bits from non-secret pairing identifiers.
     let mut digest_pool = Vec::with_capacity(64);
     for round in 0u8..2 {
-        let mut hasher = Sha256::new();
-        hasher.update(b"epsilon.mobile.pairing_matrix.v1\0");
-        hasher.update([round]);
-        hasher.update(swarm_id_hash.as_bytes());
-        hasher.update(b"\0");
-        hasher.update(target_peer_id.as_bytes());
-        digest_pool.extend_from_slice(&hasher.finalize());
+        let mut input = Vec::with_capacity(64 + swarm_id_hash.len() + target_peer_id.len());
+        input.extend_from_slice(b"epsilon.mobile.pairing_matrix.v1\0");
+        input.push(round);
+        input.extend_from_slice(swarm_id_hash.as_bytes());
+        input.push(0);
+        input.extend_from_slice(target_peer_id.as_bytes());
+        digest_pool.extend_from_slice(&sha256(&input));
     }
 
     let mut bit_idx = 0usize;
@@ -738,22 +538,17 @@ pub fn render_pairing_qr_svg(swarm_id_hash: &str, target_peer_id: &str) -> Strin
     svg
 }
 
-fn is_strict_64_lower_hex(raw: &str) -> bool {
-    raw.len() == 64 && raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-fn is_strict_128_lower_hex(raw: &str) -> bool {
-    raw.len() == 128 && raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use std::collections::BTreeSet;
 
-    use epsilon_bus::{ChaCha20Poly1305Cipher, Ed25519Verifier};
+    use epsilon_bus::{ChaCha20Poly1305Cipher as BusCipher, Ed25519Verifier as BusEd25519Verifier};
     use epsilon_core::{
-        open_rendezvous_envelope, seal_rendezvous_envelope, verify_mobile_approval_decision,
+        open_rendezvous_envelope as core_open_rendezvous_envelope,
+        seal_rendezvous_envelope as core_seal_rendezvous_envelope,
+        verify_mobile_approval_decision as core_verify_mobile_approval_decision,
     };
+    use epsilon_crypto::{decode_base64, encode_base64};
     use epsilon_proto::{
         ApprovalRecord, ApprovalStatus, NodeTrustTier, ProjectSlug, RemoteDispatchOp,
         RemoteDispatchRequest, RpcResponse, WorkspaceMode,
@@ -802,9 +597,8 @@ mod tests {
         assert!(!wire.contains(swarm_id.as_str()));
 
         let env: RendezvousEnvelope = serde_json::from_str(&wire).expect("parse envelope");
-        let opened_by_core =
-            open_rendezvous_envelope(&env, &swarm_id, &key_bytes, &ChaCha20Poly1305Cipher)
-                .expect("epsilon_core must decrypt WASM-sealed envelope");
+        let opened_by_core = core_open_rendezvous_envelope(&env, &swarm_id, &key_bytes, &BusCipher)
+            .expect("epsilon_core must decrypt WASM-sealed envelope");
         let decoded_msg: MobileRendezvousMessage =
             serde_json::from_slice(&opened_by_core).expect("parse decrypted message");
         assert_eq!(decoded_msg, MobileRendezvousMessage::RpcRequest(req));
@@ -813,14 +607,14 @@ mod tests {
         let frame = ServerFrame::Response(RpcResponse::ok(9u64, json!({ "pending_count": 1 })));
         let server_msg = MobileRendezvousMessage::ServerFrame(frame.clone());
         let server_plain = serde_json::to_vec(&server_msg).expect("serialize server msg");
-        let core_env = seal_rendezvous_envelope(
+        let core_env = core_seal_rendezvous_envelope(
             &swarm_id,
             PeerId::from("peer_laptop"),
             &[9u8; AEAD_NONCE_LEN],
             55_000,
             &server_plain,
             &key_bytes,
-            &ChaCha20Poly1305Cipher,
+            &BusCipher,
         )
         .expect("core seal");
         let core_wire = serde_json::to_string(&core_env).expect("serialize core envelope");
@@ -880,11 +674,9 @@ mod tests {
 
         // Tampered ciphertext fails closed
         let mut tampered_ct = env.clone();
-        let mut raw_ct = BASE64_STANDARD
-            .decode(&tampered_ct.ciphertext_b64)
-            .expect("ct");
+        let mut raw_ct = decode_base64(&tampered_ct.ciphertext_b64).expect("ct");
         raw_ct[0] ^= 0x01;
-        tampered_ct.ciphertext_b64 = BASE64_STANDARD.encode(&raw_ct);
+        tampered_ct.ciphertext_b64 = encode_base64(&raw_ct);
         assert!(codec.open_message(&tampered_ct).is_err());
 
         // Tampered AAD (created_at_ms or sender_peer) fails closed
@@ -995,13 +787,13 @@ mod tests {
         let mut authorized = BTreeSet::new();
         authorized.insert(owner.public_key_hex());
 
-        verify_mobile_approval_decision(
+        core_verify_mobile_approval_decision(
             &signed,
             &pending,
             &target,
             &authorized,
             15_000,
-            &Ed25519Verifier,
+            &BusEd25519Verifier,
         )
         .expect("epsilon_core + Ed25519Verifier must verify WASM owner signature");
     }

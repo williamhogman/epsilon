@@ -19,8 +19,9 @@ use std::sync::atomic::{AtomicU64, Ordering, compiler_fence};
 use std::time::Duration;
 
 use epsilon_bus::{
-    CHACHA20_POLY1305_KEY_LEN, ChaCha20Poly1305Cipher, Ed25519KeyPair, Ed25519Verifier,
-    IrohBusConfig, IrohBusTransport, KeySource, RelayConfig, SwarmKey, validate_http_relay_url,
+    CHACHA20_POLY1305_KEY_LEN, ChaCha20Poly1305Cipher, Ed25519KeyPair, Ed25519KeyPairExt,
+    Ed25519Verifier, IrohBusConfig, IrohBusTransport, KeySource, RelayConfig, SwarmKey,
+    validate_http_relay_url,
 };
 use epsilon_core::{
     BusTransport, CoreError, CoreResult, EnvelopeCipher, MeshNodeAuthorizer, MultiScopeAuthorizer,
@@ -1172,7 +1173,10 @@ impl DaemonState {
         let transport_opt = self.iroh_transport_slot().lock().await.clone();
         if let Some(transport) = transport_opt {
             transport
-                .sync_mesh_revocations_from(&peer_store)
+                .sync_mesh_revocations(
+                    peer_store.revoked_cert_ids().iter().cloned(),
+                    peer_store.revoked_peers().iter().cloned(),
+                )
                 .map_err(map_core_err)?;
         }
 

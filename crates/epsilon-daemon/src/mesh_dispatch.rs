@@ -2750,7 +2750,7 @@ impl DaemonState {
 
             match event {
                 Err(_) => return Ok(None),
-                Ok(Err(err)) => return Err(err),
+                Ok(Err(err)) => return Err(err.into()),
                 Ok(Ok(None)) => continue,
                 Ok(Ok(Some(None))) => return Ok(None),
                 Ok(Ok(Some(Some((from_peer, alpn, payload))))) => {
