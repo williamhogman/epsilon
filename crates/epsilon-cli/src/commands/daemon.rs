@@ -1154,7 +1154,7 @@ async fn stop_running_daemon_pid(
     // timeout so a wedged daemon can still be stopped, while a PID mismatch fails closed.
     if expected_pid.is_none()
         && let Ok(Ok(info_pid)) = tokio::time::timeout(
-            std::time::Duration::from_millis(250),
+            std::time::Duration::from_millis(2000),
             query_daemon_info_pid(&daemon_cfg.socket_path),
         )
         .await
