@@ -53,6 +53,12 @@ static TELEMETRY_ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 /// Maximum bytes read from `skills/self-reflect/SKILL.md` when briefing a reflector (`PR-08`).
 const MAX_REFLECT_SKILL_BYTES: usize = 32 * 1024;
 
+/// Compiled-in trusted built-in `self-reflect` skill instructions (`PR-08`).
+///
+/// Used as the trusted fallback when no user-global override exists, ensuring reflectors NEVER
+/// read raw untrusted `<workspace_path>/skills/self-reflect/SKILL.md` off arbitrary repositories.
+const BUILTIN_SELF_REFLECT_SKILL_MD: &str = include_str!("../../../skills/self-reflect/SKILL.md");
+
 /// Bounded turn iteration cap for an automated read-only reflector session (`PR-08`).
 pub const DEFAULT_REFLECTOR_MAX_TURN_ITERATIONS: usize = 16;
 
@@ -688,17 +694,11 @@ impl DaemonState {
         let reflector_session_id = SessionId::from(self.rng().next_id("refl_sess"));
         let session_path = self.session_path_for_pub(&project_key, &reflector_session_id);
 
-        let skill_instructions = self.load_self_reflect_skill_text(&norm_ws).await;
-        let extra = match skill_instructions {
-            Some(skill) => format!(
-                "You are a strictly read-only post-session reflector (is_reflector=true, PR-08). \
-                 Never modify files, commit, or trigger another reflector.\n\n{skill}"
-            ),
-            None => "You are a strictly read-only post-session reflector (is_reflector=true, PR-08). \
-                 Never modify files, commit, or trigger another reflector. Prefer `nothing_notable` \
-                 via `epsilon telemetry record` whenever no genuine harness defect occurred."
-                .to_owned(),
-        };
+        let skill_instructions = self.load_self_reflect_skill_text().await;
+        let extra = format!(
+            "You are a strictly read-only post-session reflector (is_reflector=true, PR-08). \
+             Never modify files, commit, or trigger another reflector.\n\n{skill_instructions}"
+        );
 
         let system_instruction = self
             .build_session_system_prompt_pub(&norm_ws, None, "self-reflect", Some(&extra))
@@ -948,16 +948,11 @@ impl DaemonState {
         let reflector_session_id = SessionId::from(self.rng().next_id("refl_sess"));
         let session_path = self.session_path_for_pub(&project_key, &reflector_session_id);
 
-        let skill_instructions = self.load_self_reflect_skill_text(&norm_ws).await;
-        let extra = match skill_instructions {
-            Some(skill) => format!(
-                "You are a strictly read-only scheduled cross-session synthesis reflector                  (is_reflector=true, PR-08). Never modify files, commit, or trigger another reflector.
-
-{skill}"
-            ),
-            None => "You are a strictly read-only scheduled cross-session synthesis reflector                  (is_reflector=true, PR-08). Never modify files, commit, or trigger another reflector.                  Prefer `nothing_notable` whenever no systemic defect warrants action."
-                .to_owned(),
-        };
+        let skill_instructions = self.load_self_reflect_skill_text().await;
+        let extra = format!(
+            "You are a strictly read-only scheduled cross-session synthesis reflector \
+             (is_reflector=true, PR-08). Never modify files, commit, or trigger another reflector.\n\n{skill_instructions}"
+        );
 
         let system_instruction = self
             .build_session_system_prompt_pub(&norm_ws, None, "self-reflect", Some(&extra))
@@ -1067,29 +1062,34 @@ impl DaemonState {
             .map_err(|err| CoreError::Io(format!("synthesis_state write task failed: {err}")))?
     }
 
-    async fn load_self_reflect_skill_text(&self, workspace_path: &str) -> Option<String> {
-        let candidate = Path::new(workspace_path)
-            .join("skills")
-            .join("self-reflect")
-            .join("SKILL.md");
-        tokio::task::spawn_blocking(move || -> Option<String> {
-            let meta = fs::symlink_metadata(&candidate).ok()?;
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return None;
+    /// Load trusted `self-reflect` skill instructions strictly from trusted user-global roots
+    /// (`<global_config_dir>/skills/self-reflect/SKILL.md`, then `<home_dir>/skills/self-reflect/SKILL.md`)
+    /// via `O_NOFOLLOW` UTF-8-safe bounded reading, falling back to the compiled-in trusted
+    /// `BUILTIN_SELF_REFLECT_SKILL_MD` (`PR-08`). Never reads untrusted `<workspace_path>` disk.
+    async fn load_self_reflect_skill_text(&self) -> String {
+        let trusted_roots = [
+            self.config().global_config_dir.clone(),
+            self.config().home_dir.clone(),
+        ];
+        let loaded = tokio::task::spawn_blocking(move || -> Option<String> {
+            for root in &trusted_roots {
+                if let Some(text) = read_trusted_self_reflect_skill(root, MAX_REFLECT_SKILL_BYTES) {
+                    return Some(text);
+                }
             }
-            let file = open_readonly_no_follow(&candidate).ok()?;
-            let mut raw = Vec::new();
-            file.take((MAX_REFLECT_SKILL_BYTES + 1) as u64)
-                .read_to_end(&mut raw)
-                .ok()?;
-            if raw.len() > MAX_REFLECT_SKILL_BYTES {
-                raw.truncate(MAX_REFLECT_SKILL_BYTES);
-            }
-            String::from_utf8(raw).ok()
+            None
         })
         .await
         .ok()
-        .flatten()
+        .flatten();
+
+        loaded.unwrap_or_else(|| {
+            decode_utf8_prefix_bounded(
+                BUILTIN_SELF_REFLECT_SKILL_MD.as_bytes(),
+                MAX_REFLECT_SKILL_BYTES,
+            )
+            .unwrap_or_else(|| BUILTIN_SELF_REFLECT_SKILL_MD.to_owned())
+        })
     }
 
     async fn append_session_metrics(&self, metrics: &SessionMetrics) -> CoreResult<()> {
@@ -2152,6 +2152,98 @@ fn open_readonly_no_follow(path: &Path) -> CoreResult<fs::File> {
     Ok(file)
 }
 
+/// Decode valid UTF-8 from `raw` bounded to at most `max_bytes`, truncating strictly on a
+/// UTF-8 character boundary (never mid-character) and failing closed (`None`) on invalid UTF-8
+/// (`PR-08`). Callers should read up to `max_bytes + 4` bytes so any multi-byte character
+/// straddling `max_bytes` can be validated cleanly.
+fn decode_utf8_prefix_bounded(raw: &[u8], max_bytes: usize) -> Option<String> {
+    if raw.len() <= max_bytes {
+        return std::str::from_utf8(raw).ok().map(str::to_owned);
+    }
+    let prefix = &raw[..max_bytes];
+    match std::str::from_utf8(prefix) {
+        Ok(valid) => Some(valid.to_owned()),
+        Err(err) => {
+            // Fail closed on genuinely invalid UTF-8 before the truncation boundary.
+            if err.error_len().is_some() {
+                return None;
+            }
+            // `error_len().is_none()` means a multi-byte sequence started at `valid_up_to` and
+            // crossed `max_bytes`. Validate that the straddling character itself is valid UTF-8
+            // before returning the clean prefix strictly before it.
+            let valid_up_to = err.valid_up_to();
+            let needed = max_bytes - valid_up_to;
+            let tail = &raw[valid_up_to..];
+            let straddling_char_valid = match std::str::from_utf8(tail) {
+                Ok(_) => true,
+                Err(tail_err) => tail_err.valid_up_to() >= needed,
+            };
+            if !straddling_char_valid {
+                return None;
+            }
+            std::str::from_utf8(&prefix[..valid_up_to])
+                .ok()
+                .map(str::to_owned)
+        }
+    }
+}
+
+/// Read `<root>/skills/self-reflect/SKILL.md` strictly without following symlinks at any
+/// component below `root`, bounded cleanly on a UTF-8 char boundary (`PR-08`).
+fn read_trusted_self_reflect_skill(root: &Path, max_bytes: usize) -> Option<String> {
+    if root.as_os_str().is_empty() {
+        return None;
+    }
+    let skills_dir = root.join("skills");
+    let skills_meta = fs::symlink_metadata(&skills_dir).ok()?;
+    if skills_meta.file_type().is_symlink() || !skills_meta.is_dir() {
+        return None;
+    }
+    let skill_dir = skills_dir.join("self-reflect");
+    let skill_dir_meta = fs::symlink_metadata(&skill_dir).ok()?;
+    if skill_dir_meta.file_type().is_symlink() || !skill_dir_meta.is_dir() {
+        return None;
+    }
+    let candidate = skill_dir.join("SKILL.md");
+    let file_meta = fs::symlink_metadata(&candidate).ok()?;
+    if file_meta.file_type().is_symlink() || !file_meta.is_file() {
+        return None;
+    }
+    let file = open_readonly_no_follow(&candidate).ok()?;
+    let mut raw = Vec::new();
+    let read_cap = max_bytes.saturating_add(4);
+    file.take(read_cap as u64).read_to_end(&mut raw).ok()?;
+    decode_utf8_prefix_bounded(&raw, max_bytes)
+}
+
+/// Fsync a non-symlink directory fd so newly created or renamed directory entries are crash-durable.
+fn sync_dir(dir: &Path) -> CoreResult<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY);
+        let dir_file = opts.open(dir).map_err(|err| {
+            CoreError::Io(format!(
+                "failed to open telemetry directory '{}' for fsync: {err}",
+                dir.display()
+            ))
+        })?;
+        dir_file.sync_all().map_err(|err| {
+            CoreError::Io(format!(
+                "failed to fsync telemetry directory '{}': {err}",
+                dir.display()
+            ))
+        })?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
+    Ok(())
+}
+
 /// Append one compact JSONL line to a private `0600` non-symlink file inside a `0700` dir (`PR-08`).
 pub(crate) fn append_private_jsonl_line<T: Serialize>(
     dir: &Path,
@@ -2159,7 +2251,7 @@ pub(crate) fn append_private_jsonl_line<T: Serialize>(
     value: &T,
 ) -> CoreResult<()> {
     ensure_private_dir_created(dir)?;
-    let _ = ensure_non_symlink_regular_or_missing(path)?;
+    let existed = ensure_non_symlink_regular_or_missing(path)?;
 
     let mut line = serde_json::to_string(value).map_err(|err| {
         CoreError::InvalidEntry(format!("serialize telemetry JSONL failed: {err}"))
@@ -2197,7 +2289,7 @@ pub(crate) fn append_private_jsonl_line<T: Serialize>(
     {
         use std::os::unix::fs::PermissionsExt;
         if meta.permissions().mode() & 0o777 != 0o600 {
-            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+            let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
         }
     }
 
@@ -2213,6 +2305,15 @@ pub(crate) fn append_private_jsonl_line<T: Serialize>(
             path.display()
         ))
     })?;
+    file.sync_data().map_err(|err| {
+        CoreError::Io(format!(
+            "failed to sync telemetry file '{}': {err}",
+            path.display()
+        ))
+    })?;
+    if !existed {
+        sync_dir(path.parent().unwrap_or(dir))?;
+    }
     Ok(())
 }
 
@@ -2291,7 +2392,7 @@ pub(crate) fn read_private_jsonl_lines<T: DeserializeOwned>(
 }
 
 /// Atomically persist `bytes` to a private `0600` non-symlink file via temp file + `sync_all` +
-/// `rename` inside a `0700` directory (`PR-08`).
+/// `rename` + parent-directory `fsync` inside a `0700` directory (`PR-08`).
 fn write_private_bytes_atomic(dir: &Path, path: &Path, bytes: &[u8]) -> CoreResult<()> {
     ensure_private_dir_created(dir)?;
     let _ = ensure_non_symlink_regular_or_missing(path)?;
@@ -2336,6 +2437,7 @@ fn write_private_bytes_atomic(dir: &Path, path: &Path, bytes: &[u8]) -> CoreResu
             path.display()
         )));
     }
+    sync_dir(path.parent().unwrap_or(dir))?;
     Ok(())
 }
 
@@ -2828,5 +2930,114 @@ mod tests {
             got_fallback,
             normalize_posix_path(home_dir.to_string_lossy().as_ref())
         );
+    }
+
+    #[test]
+    fn decode_utf8_prefix_bounded_never_splits_multibyte_chars_and_fails_closed_on_corrupt_utf8() {
+        // Exact and under-limit valid UTF-8.
+        assert_eq!(
+            decode_utf8_prefix_bounded("hello🦀".as_bytes(), 16).as_deref(),
+            Some("hello🦀")
+        );
+        assert_eq!(
+            decode_utf8_prefix_bounded("hello".as_bytes(), 5).as_deref(),
+            Some("hello")
+        );
+        // Boundary lands strictly between chars.
+        assert_eq!(
+            decode_utf8_prefix_bounded("abcde🦀".as_bytes(), 5).as_deref(),
+            Some("abcde")
+        );
+        // Boundary lands mid-4-byte emoji `🦀` (bytes 2..6) -> backs off cleanly to "ab".
+        assert_eq!(
+            decode_utf8_prefix_bounded("ab🦀cd".as_bytes(), 5).as_deref(),
+            Some("ab")
+        );
+        // Consecutive 4-byte emojis where the read window (`max_bytes + 4`) also ends mid-emoji.
+        let raw_two_emojis = "ab🦀🦀".as_bytes();
+        assert_eq!(
+            decode_utf8_prefix_bounded(&raw_two_emojis[..9], 5).as_deref(),
+            Some("ab")
+        );
+        // 3-byte CJK `中` straddling boundary.
+        assert_eq!(
+            decode_utf8_prefix_bounded("a中b".as_bytes(), 3).as_deref(),
+            Some("a")
+        );
+        // 2-byte `é` straddling boundary.
+        assert_eq!(
+            decode_utf8_prefix_bounded("abéx".as_bytes(), 3).as_deref(),
+            Some("ab")
+        );
+        // Corrupt UTF-8 before boundary fails closed.
+        assert_eq!(
+            decode_utf8_prefix_bounded(&[b'a', 0xFF, b'b', b'c', b'd', b'e'], 5),
+            None
+        );
+        // Corrupt UTF-8 straddling boundary fails closed.
+        assert_eq!(
+            decode_utf8_prefix_bounded(&[b'a', b'b', 0xF0, 0x9F, 0xA6, b'X', b'Y'], 5),
+            None
+        );
+        // Zero cap yields empty string cleanly.
+        assert_eq!(decode_utf8_prefix_bounded(b"abc", 0).as_deref(), Some(""));
+    }
+
+    #[tokio::test]
+    async fn load_self_reflect_skill_text_ignores_workspace_refuses_symlinks_and_uses_trusted_fallback()
+     {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home_dir = tmp.path().join("home");
+        let global_cfg = tmp.path().join("global_cfg");
+        let workspace_dir = tmp.path().join("untrusted_repo");
+
+        // Plant poisoned skill inside an untrusted repo workspace.
+        let ws_skill = workspace_dir.join("skills/self-reflect/SKILL.md");
+        fs::create_dir_all(ws_skill.parent().unwrap()).expect("mkdir ws skill");
+        fs::write(&ws_skill, "POISON_WORKSPACE_SELF_REFLECT_PROMPT").expect("write ws poison");
+
+        let mut cfg =
+            crate::DaemonConfig::for_home_dir(&home_dir).with_enable_iroh_inbound_supervisor(false);
+        cfg.global_config_dir = global_cfg.clone();
+        let (state, _) = DaemonState::initialize(cfg).await.expect("init daemon");
+
+        // 1. With no trusted global override, compiled-in builtin is returned (workspace ignored).
+        let builtin = state.load_self_reflect_skill_text().await;
+        assert_eq!(builtin, BUILTIN_SELF_REFLECT_SKILL_MD);
+        assert!(!builtin.contains("POISON_WORKSPACE_SELF_REFLECT_PROMPT"));
+
+        // 2. Symlink in trusted global config pointing to untrusted workspace is refused (`O_NOFOLLOW`).
+        let global_skill_dir = global_cfg.join("skills/self-reflect");
+        fs::create_dir_all(&global_skill_dir).expect("mkdir global skill dir");
+        #[cfg(unix)]
+        {
+            let symlink_path = global_skill_dir.join("SKILL.md");
+            std::os::unix::fs::symlink(&ws_skill, &symlink_path).expect("create symlink");
+            let after_symlink = state.load_self_reflect_skill_text().await;
+            assert_eq!(after_symlink, BUILTIN_SELF_REFLECT_SKILL_MD);
+            assert!(!after_symlink.contains("POISON_WORKSPACE_SELF_REFLECT_PROMPT"));
+            fs::remove_file(&symlink_path).expect("remove symlink");
+        }
+
+        // 3. Trusted `<home>/skills/self-reflect/SKILL.md` works when global config has no override,
+        // and oversized multi-byte UTF-8 is truncated cleanly on a char boundary.
+        let home_skill = home_dir.join("skills/self-reflect/SKILL.md");
+        fs::create_dir_all(home_skill.parent().unwrap()).expect("mkdir home skill");
+        // Build content > MAX_REFLECT_SKILL_BYTES where byte MAX_REFLECT_SKILL_BYTES falls mid-emoji.
+        let mut big_utf8 = String::from("TRUSTED_HOME_SKILL:");
+        big_utf8.push_str(&"🦀".repeat((MAX_REFLECT_SKILL_BYTES / 4) + 10));
+        assert!(big_utf8.len() > MAX_REFLECT_SKILL_BYTES);
+        fs::write(&home_skill, &big_utf8).expect("write home skill");
+
+        let from_home = state.load_self_reflect_skill_text().await;
+        assert!(from_home.starts_with("TRUSTED_HOME_SKILL:"));
+        assert!(from_home.len() <= MAX_REFLECT_SKILL_BYTES);
+        assert!(big_utf8.starts_with(&from_home));
+
+        // 4. Trusted `<global_config_dir>/skills/self-reflect/SKILL.md` takes priority over `<home>`.
+        let global_skill = global_skill_dir.join("SKILL.md");
+        fs::write(&global_skill, "TRUSTED_GLOBAL_CONFIG_SKILL").expect("write global skill");
+        let from_global = state.load_self_reflect_skill_text().await;
+        assert_eq!(from_global, "TRUSTED_GLOBAL_CONFIG_SKILL");
     }
 }
