@@ -19,14 +19,14 @@ use async_trait::async_trait;
 use epsilon_core::{
     Clock, CoreResult, ModelClient, ModelEventStream, ModelRequest, ModelStreamEvent,
 };
-use epsilon_daemon::{DaemonConfig, DaemonServer, RpcClient};
+use epsilon_daemon::{DaemonConfig, DaemonServer, OsProcessRunner, RpcClient, SystemRng};
 use epsilon_proto::reflection::{
     FlywheelHealthStatus, OutcomeVerificationReport, OutcomeVerificationStatus,
 };
 use epsilon_proto::{
     Card, CardKind, CoreTool, EntryKind, InboxItem, InboxItemKind, ProjectRecord, ReflectionPolicy,
     ReflectionRecord, ReflectionStatus, SessionEntry, SessionMeta, SessionMetrics, SessionOutcome,
-    SynthesisDigest, TokenUsage, ToolCall,
+    SynthesisDigest, SystemNoticeKind, TaskState, TokenUsage, ToolCall,
 };
 use futures::stream;
 use serde_json::{Value, json};
@@ -2931,6 +2931,317 @@ async fn reflector_ignores_untrusted_workspace_self_reflect_skill_and_uses_built
         reflector_sys.contains("Two-Speed Self-Reflection"),
         "reflector must fall back to compiled-in trusted builtin self-reflect SKILL.md"
     );
+
+    running.shutdown().await.expect("shutdown");
+}
+
+/// Regression test for Alert Card #227 (`op-a08db2b0a0876b83`): when a background `bash` task
+/// exits and enqueues `PendingSessionWork::TaskCompleted` into `dispatch.inbox` BEFORE the active
+/// turn finishes (`has_running_tasks_for_session == false` while `!dispatch.inbox.is_empty()`),
+/// the `!exiting` continuation branch must still record zero-token `sessions.jsonl` telemetry
+/// while NEVER spawning a mid-session auto-reflector. Auto-reflection must fire normally once
+/// the session genuinely finishes with no remaining inbox or running-task work.
+#[tokio::test]
+async fn auto_reflection_never_fires_mid_session_on_queued_task_completed_continuation() {
+    struct GatedBgModelClient {
+        user_turns: Mutex<VecDeque<ScriptedTurn>>,
+        reflector_turns: Mutex<VecDeque<ScriptedTurn>>,
+        user_calls: AtomicUsize,
+        reflector_calls: AtomicUsize,
+        call2_entered: Arc<Notify>,
+        call2_release: Arc<Notify>,
+        call3_entered: Arc<Notify>,
+        call3_release: Arc<Notify>,
+        reflector_notify: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl ModelClient for GatedBgModelClient {
+        async fn stream_turn(&self, req: ModelRequest) -> CoreResult<ModelEventStream> {
+            let is_reflector = req
+                .system_instruction
+                .as_deref()
+                .is_some_and(|s| s.contains("Two-Speed Self-Reflection"));
+            if is_reflector {
+                self.reflector_calls.fetch_add(1, Ordering::SeqCst);
+                let events = self
+                    .reflector_turns
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .pop_front()
+                    .unwrap_or_else(|| text_turn_with_usage("nothing notable", 150, 50, 20));
+                self.reflector_notify.notify_waiters();
+                return Ok(Box::pin(stream::iter(events)));
+            }
+
+            let call_num = self.user_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if call_num == 2 {
+                self.call2_entered.notify_one();
+                self.call2_release.notified().await;
+            } else if call_num == 3 {
+                self.call3_entered.notify_one();
+                self.call3_release.notified().await;
+            }
+            let events = self
+                .user_turns
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .pop_front()
+                .unwrap_or_else(|| text_turn_with_usage("ok", 200, 100, 20));
+            Ok(Box::pin(stream::iter(events)))
+        }
+    }
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home_dir = tmp.path().join("home");
+    let empty_global_cfg = tmp.path().join("global_cfg");
+    let repo_dir = tmp.path().join("repo");
+    fs::create_dir_all(&repo_dir).expect("mkdir repo");
+    fs::create_dir_all(&empty_global_cfg).expect("mkdir global cfg");
+    init_git_repo(&repo_dir);
+
+    let clock = Arc::new(ManualClock::new(60_000));
+    let os_runner = Arc::new(OsProcessRunner::new(
+        home_dir.join("logs"),
+        Arc::clone(&clock) as Arc<dyn Clock>,
+        Arc::new(SystemRng),
+    ));
+    let mut task_exit_rx = os_runner.on_task_exit();
+
+    let call2_entered = Arc::new(Notify::new());
+    let call2_release = Arc::new(Notify::new());
+    let call3_entered = Arc::new(Notify::new());
+    let call3_release = Arc::new(Notify::new());
+    let reflector_notify = Arc::new(Notify::new());
+
+    let bg_bash_turn: ScriptedTurn = vec![
+        Ok(ModelStreamEvent::ToolCall(ToolCall {
+            id: "call-bg-1".to_owned(),
+            tool: CoreTool::Bash,
+            arguments: json!({ "command": "echo bg_done", "background": true }),
+            thought_signature: None,
+        })),
+        Ok(ModelStreamEvent::Done {
+            usage: Some(TokenUsage {
+                prompt_tokens: 200,
+                cached_tokens: 100,
+                thought_tokens: 0,
+                output_tokens: 30,
+                total_tokens: 230,
+            }),
+            finish_reason: Some("STOP".to_owned()),
+        }),
+    ];
+
+    let model = Arc::new(GatedBgModelClient {
+        user_turns: Mutex::new(VecDeque::from(vec![
+            // Call 1 (Turn 1 step 1): launch background bash task.
+            bg_bash_turn,
+            // Call 2 (Turn 1 step 2, gated): completes Turn 1 AFTER bg task exits + enqueues.
+            text_turn_with_usage("turn 1 done", 200, 100, 20),
+            // Call 3 (Turn 2 continuation for TaskCompleted, gated): settles session cleanly.
+            text_turn_with_usage("observed bg_done", 240, 120, 25),
+        ])),
+        reflector_turns: Mutex::new(VecDeque::from(vec![text_turn_with_usage(
+            "nothing notable",
+            150,
+            50,
+            20,
+        )])),
+        user_calls: AtomicUsize::new(0),
+        reflector_calls: AtomicUsize::new(0),
+        call2_entered: Arc::clone(&call2_entered),
+        call2_release: Arc::clone(&call2_release),
+        call3_entered: Arc::clone(&call3_entered),
+        call3_release: Arc::clone(&call3_release),
+        reflector_notify: Arc::clone(&reflector_notify),
+    });
+
+    let mut config = DaemonConfig::for_home_dir(&home_dir)
+        .with_clock(Arc::clone(&clock) as Arc<dyn Clock>)
+        .with_os_process(Arc::clone(&os_runner))
+        .with_model(Arc::clone(&model) as Arc<dyn ModelClient>)
+        .with_enable_auto_reflection(true)
+        .with_enable_iroh_inbound_supervisor(false);
+    config.global_config_dir = empty_global_cfg;
+    let server = DaemonServer::bind(config).await.expect("bind daemon");
+    let sock = server.socket_path().to_path_buf();
+    let running = server.spawn();
+    let client = RpcClient::connect_unix(&sock).await.expect("connect");
+
+    client
+        .call(
+            "project.create",
+            json!({
+                "slug": "bg-reflect-proj",
+                "repo_path": repo_dir.to_string_lossy(),
+                "reflection_policy": "always",
+            }),
+        )
+        .await
+        .expect("project.create");
+
+    client
+        .call(
+            "session.create",
+            json!({
+                "workspace_path": repo_dir.to_string_lossy(),
+                "session_id": "sess-bg-midturn-1",
+            }),
+        )
+        .await
+        .expect("session.create");
+
+    let sock_for_prompt = sock.clone();
+    let prompt_handle = tokio::spawn(async move {
+        let prompt_client = RpcClient::connect_unix(&sock_for_prompt)
+            .await
+            .expect("connect prompt client");
+        prompt_client
+            .call(
+                "session.prompt",
+                json!({
+                    "session_id": "sess-bg-midturn-1",
+                    "text": "start background job",
+                    "wait": true,
+                }),
+            )
+            .await
+            .expect("session.prompt")
+    });
+
+    // Wait for Turn 1 step 2 (Call 2) to pause right before Turn 1 finishes.
+    tokio::time::timeout(Duration::from_secs(5), call2_entered.notified())
+        .await
+        .expect("timed out waiting for Call 2 to enter");
+
+    // Wait deterministically for the background task to exit AND for the daemon's task-exit
+    // router to finish `enqueue_session_work(PendingSessionWork::TaskCompleted)` into
+    // `dispatch.inbox` (`running_or_pending_tasks_count() == 0`).
+    let exited_task = tokio::time::timeout(Duration::from_secs(5), task_exit_rx.recv())
+        .await
+        .expect("timed out waiting for background task exit")
+        .expect("task exit channel closed");
+    assert_eq!(exited_task.state, TaskState::Exited { exit_code: 0 });
+
+    let enqueue_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while os_runner.running_or_pending_tasks_count() > 0 {
+        assert!(
+            tokio::time::Instant::now() < enqueue_deadline,
+            "timed out waiting for handle_os_task_exited to enqueue TaskCompleted"
+        );
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(os_runner.list_tasks(None).len(), 1);
+
+    // Release Call 2 so Turn 1 finishes with `has_running_tasks == false` and `TaskCompleted`
+    // already sitting in `dispatch.inbox` (`!exiting` continuation branch).
+    clock.advance(500);
+    call2_release.notify_one();
+
+    let _prompt_res = tokio::time::timeout(Duration::from_secs(5), prompt_handle)
+        .await
+        .expect("timed out waiting for Turn 1 session.prompt")
+        .expect("prompt task join");
+
+    // Confirm the driver immediately continued into Turn 2 (`TaskCompleted` notice).
+    tokio::time::timeout(Duration::from_secs(5), call3_entered.notified())
+        .await
+        .expect("timed out waiting for TaskCompleted continuation turn (Call 3)");
+
+    // While Turn 2 is STILL active, any mid-session reflector spawned at Turn 1's `!exiting`
+    // boundary would already be registered in `reflection_tracker` and run to completion here.
+    running.state().wait_for_idle_reflectors().await;
+    assert_eq!(
+        model.reflector_calls.load(Ordering::SeqCst),
+        0,
+        "auto-reflection must NEVER fire mid-session on the !exiting continuation turn"
+    );
+
+    let mid_sessions = client
+        .call("session.list", json!({}))
+        .await
+        .expect("session.list mid-session");
+    let mid_refl_count = mid_sessions["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| {
+            s["session_id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("refl_sess"))
+        })
+        .count();
+    assert_eq!(
+        mid_refl_count, 0,
+        "zero reflector sessions may exist while TaskCompleted continuation turn is active"
+    );
+
+    // Zero-token telemetry must still have been logged for Turn 1 on the continuation branch.
+    let mid_telemetry = client
+        .call(
+            "telemetry.sessions",
+            json!({ "project": "bg-reflect-proj", "session_id": "sess-bg-midturn-1" }),
+        )
+        .await
+        .expect("telemetry.sessions mid-session");
+    assert_eq!(
+        mid_telemetry["count"],
+        json!(1),
+        "zero-token metrics must still log on !exiting continuation turns"
+    );
+
+    // Now release Turn 2 so the session genuinely finishes with empty inbox and no running tasks.
+    clock.advance(500);
+    call3_release.notify_one();
+
+    let refl_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let notified = reflector_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if model.reflector_calls.load(Ordering::SeqCst) >= 1 {
+            break;
+        }
+        let remaining = refl_deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for post-session reflector after session genuinely finished"
+        );
+        let _ = tokio::time::timeout(remaining, notified).await;
+    }
+    running.state().wait_for_idle_reflectors().await;
+
+    assert_eq!(model.user_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        model.reflector_calls.load(Ordering::SeqCst),
+        1,
+        "post-session auto-reflection must fire exactly once after session genuinely finishes"
+    );
+
+    let tree_res = client
+        .call("session.tree", json!({ "session_id": "sess-bg-midturn-1" }))
+        .await
+        .expect("session.tree");
+    let entries: Vec<SessionEntry> =
+        serde_json::from_value(tree_res["entries"].clone()).expect("Vec<SessionEntry>");
+    assert!(
+        entries.iter().any(|e| matches!(
+            &e.kind,
+            EntryKind::SystemNotice { kind: SystemNoticeKind::TaskCompleted, body, .. }
+                if body.contains("bg_done")
+        )),
+        "continuation turn must have processed the TaskCompleted notice containing bg_done"
+    );
+
+    let final_telemetry = client
+        .call(
+            "telemetry.sessions",
+            json!({ "project": "bg-reflect-proj", "session_id": "sess-bg-midturn-1" }),
+        )
+        .await
+        .expect("telemetry.sessions final");
+    assert_eq!(final_telemetry["count"], json!(2));
 
     running.shutdown().await.expect("shutdown");
 }

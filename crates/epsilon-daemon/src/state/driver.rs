@@ -795,8 +795,9 @@ impl DaemonState {
                 break;
             }
             if let Some(snap) = post_turn_telemetry {
-                let skip_auto_reflection = snap.skip_auto_reflection
-                    || self.has_running_tasks_for_session(&record.session_id);
+                // Continuation turn (`!exiting` because queued inbox / steer / follow-up work is
+                // immediately continuing): still log zero-token `[D79]` metrics, but NEVER fire
+                // post-session auto-reflection mid-session (Alert Card #227).
                 self.handle_post_session_telemetry(
                     snap.meta,
                     snap.entries,
@@ -804,7 +805,7 @@ impl DaemonState {
                     snap.outcome,
                     snap.recorded_at_ms,
                     snap.wall_ms,
-                    skip_auto_reflection,
+                    true,
                 )
                 .await;
             }
@@ -816,8 +817,20 @@ impl DaemonState {
         // `final_waiters` (so `session.prompt(wait: true)` observes `sessions.jsonl` written),
         // without delaying `dispatch.running = false` for `TurnCompleted` subscribers.
         if let Some(snap) = final_telemetry {
-            let skip_auto_reflection =
-                snap.skip_auto_reflection || self.has_running_tasks_for_session(&record.session_id);
+            let has_concurrent_work = {
+                let dispatch = record
+                    .dispatch
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let ctrl = record.control();
+                dispatch.running
+                    || !dispatch.inbox.is_empty()
+                    || ctrl.has_pending_steer()
+                    || ctrl.has_pending_follow_up()
+            };
+            let skip_auto_reflection = snap.skip_auto_reflection
+                || has_concurrent_work
+                || self.has_running_tasks_for_session(&record.session_id);
             self.handle_post_session_telemetry(
                 snap.meta,
                 snap.entries,
