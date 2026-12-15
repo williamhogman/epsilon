@@ -1,9 +1,9 @@
 # epsilon documentation
 
-Status: Draft v5 (2026-12-15). Founding, detailed architectural,
+Status: Draft v6 (2026-12-15). Founding, detailed architectural,
 post-Milestone 1, personal mesh, primitives/hyperrepo, and megacooking
 primitives/mobile/flywheel/inbox design decisions are Decided `[D1]` through
-`[D84]` and Accepted (ADRs 0001 through 0020). Remaining operational and
+`[D85]` and Accepted (ADRs 0001 through 0021). Remaining operational and
 post-Milestone 1 items are Proposed.
 
 ## Reading order
@@ -28,7 +28,7 @@ post-Milestone 1 items are Proposed.
 | [docs/interviews/2026-12-12-post-m1-interview.md](interviews/2026-12-12-post-m1-interview.md) | Post-Milestone 1 owner decisions `[D39]`..`[D65]`, verbatim |
 | [docs/interviews/2026-12-13-personal-mesh-interview.md](interviews/2026-12-13-personal-mesh-interview.md) | Personal multi-project mesh owner decisions `[D66]`..`[D72]`, verbatim |
 | [docs/interviews/2026-12-14-primitives-and-hyperrepo-interview.md](interviews/2026-12-14-primitives-and-hyperrepo-interview.md) | Primitives, 5-layer architecture, Board v2, `hyperrepo`, UX, Card, and reflection decisions `[D73]`..`[D79]`, verbatim |
-| [docs/interviews/2026-12-15-megacooking-primitives-mobile-flywheel-inbox-interview.md](interviews/2026-12-15-megacooking-primitives-mobile-flywheel-inbox-interview.md) | First-principles primitives, mobile app, reflection flywheel, attention inbox, and design-thinking audit decisions `[D80]`..`[D84]`, verbatim |
+| [docs/interviews/2026-12-15-megacooking-primitives-mobile-flywheel-inbox-interview.md](interviews/2026-12-15-megacooking-primitives-mobile-flywheel-inbox-interview.md) | First-principles primitives, mobile app, reflection flywheel, attention inbox, and ADR 0021 approval `[D80]`..`[D85]`, verbatim |
 | [docs/north-star/01-vision.md](north-star/01-vision.md) | Problem, audience, goals, non-goals, Milestone 1 Done |
 | [docs/north-star/02-values.md](north-star/02-values.md) | Ranked values and tie-breaks |
 | [docs/north-star/03-semantics.md](north-star/03-semantics.md) | System contract; defines properties `PR-01` .. `PR-10` |
@@ -39,7 +39,7 @@ post-Milestone 1 items are Proposed.
 | [docs/north-star/08-verification.md](north-star/08-verification.md) | Verification pillars, `PR-*` matrix, protected set |
 | [docs/north-star/09-agent-workflow.md](north-star/09-agent-workflow.md) | Roles, owner-led design, risk-tiered review, gates, escalation |
 | [docs/north-star/10-roadmap.md](north-star/10-roadmap.md) | Milestones and checkable exit criteria (no dates) |
-| [docs/adr/README.md](adr/README.md) | ADR rules, statuses, index (ADRs 0001..0020) |
+| [docs/adr/README.md](adr/README.md) | ADR rules, statuses, index (ADRs 0001..0021) |
 | [docs/adr/template.md](adr/template.md) | ADR template |
 | [docs/research/2026-12-11-hyperrepo-worktrees.md](research/2026-12-11-hyperrepo-worktrees.md) | Read-only digest of `hyperrepo` mounted worktrees |
 | `docs/adr/verdicts/` | Historical quorum verdicts and operational ADR reviews (ADR 0015) |
