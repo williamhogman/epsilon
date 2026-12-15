@@ -55,8 +55,11 @@ impl RngSource for SystemRng {
 
 /// Real filesystem `WorkspaceFs` implementation using `tokio::fs`.
 ///
-/// Ensures parent directories exist before writes, writes whole files atomically via
-/// temp-file + rename, and strictly flushes every `append_line` call.
+/// Used strictly for epsilon private state files (sessions, boards, rosters, schedules, logs,
+/// sync/user-agent state). Ensures parent directories exist before writes, writes whole files
+/// atomically with `0600` mode, `O_NOFOLLOW`, `sync_all`, rename, and parent-directory fsync,
+/// and appends lines with `0600` mode, `O_NOFOLLOW`, flush, `sync_data`, and parent-directory
+/// fsync on new file creation while failing closed on symlinks.
 #[derive(Debug, Default)]
 pub struct OsWorkspaceFs {
     tmp_counter: AtomicU64,
@@ -88,6 +91,12 @@ fn map_fs_err(path: &str, err: std::io::Error) -> CoreError {
     }
 }
 
+fn non_empty_parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
 async fn ensure_parent_dir(path: &Path) -> CoreResult<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -97,6 +106,170 @@ async fn ensure_parent_dir(path: &Path) -> CoreResult<()> {
         })?;
     }
     Ok(())
+}
+
+/// Reject any symlink (live or dangling) or non-regular file at `path`.
+/// Returns `Ok(true)` if an existing regular file is present, `Ok(false)` if missing.
+async fn reject_symlink_or_non_regular(path: &Path) -> CoreResult<bool> {
+    match fs::symlink_metadata(path).await {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(CoreError::Io(format!(
+                    "{}: refusing to follow symlink",
+                    path.display()
+                )));
+            }
+            if !meta.file_type().is_file() {
+                return Err(CoreError::Io(format!(
+                    "{}: target is not a regular file",
+                    path.display()
+                )));
+            }
+            Ok(true)
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(CoreError::Io(format!(
+            "symlink_metadata '{}': {err}",
+            path.display()
+        ))),
+    }
+}
+
+async fn sync_parent_dir(target: &Path) -> CoreResult<()> {
+    let parent = non_empty_parent(target);
+    #[cfg(unix)]
+    {
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        opts.custom_flags(libc::O_DIRECTORY);
+        let dir = opts.open(parent).await.map_err(|err| {
+            CoreError::Io(format!(
+                "open parent dir '{}' for fsync: {err}",
+                parent.display()
+            ))
+        })?;
+        dir.sync_all().await.map_err(|err| {
+            CoreError::Io(format!("fsync parent dir '{}': {err}", parent.display()))
+        })?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = parent;
+    }
+    Ok(())
+}
+
+async fn write_bytes_via_tmp(target: &Path, tmp_path: &Path, data: &[u8]) -> CoreResult<()> {
+    reject_symlink_or_non_regular(target).await?;
+
+    // Fail closed if `tmp_path` already exists (including a pre-planted symlink).
+    // Because `create_new(true)` + `O_NOFOLLOW` fails atomically without opening an existing
+    // entry, we return immediately without unlinking a path we did not create.
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        opts.mode(0o600);
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = opts
+        .open(tmp_path)
+        .await
+        .map_err(|err| CoreError::Io(format!("open temp file '{}': {err}", tmp_path.display())))?;
+
+    let write_and_rename = async {
+        let meta = file.metadata().await.map_err(|err| {
+            CoreError::Io(format!("stat temp file '{}': {err}", tmp_path.display()))
+        })?;
+        if !meta.is_file() {
+            return Err(CoreError::Io(format!(
+                "temp file '{}' is not a regular file",
+                tmp_path.display()
+            )));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o777 != 0o600 {
+                file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                    .await
+                    .map_err(|err| {
+                        CoreError::Io(format!(
+                            "chmod 0600 temp file '{}': {err}",
+                            tmp_path.display()
+                        ))
+                    })?;
+            }
+        }
+        file.write_all(data).await.map_err(|err| {
+            CoreError::Io(format!("write temp file '{}': {err}", tmp_path.display()))
+        })?;
+        file.flush().await.map_err(|err| {
+            CoreError::Io(format!("flush temp file '{}': {err}", tmp_path.display()))
+        })?;
+        file.sync_all().await.map_err(|err| {
+            CoreError::Io(format!(
+                "sync_all temp file '{}': {err}",
+                tmp_path.display()
+            ))
+        })?;
+        drop(file);
+
+        // Re-verify target is not a symlink immediately prior to rename.
+        reject_symlink_or_non_regular(target).await?;
+
+        fs::rename(tmp_path, target).await.map_err(|err| {
+            CoreError::Io(format!(
+                "rename '{}' -> '{}': {err}",
+                tmp_path.display(),
+                target.display()
+            ))
+        })?;
+        Ok(())
+    }
+    .await;
+
+    if let Err(err) = write_and_rename {
+        let _ = fs::remove_file(tmp_path).await;
+        return Err(err);
+    }
+
+    sync_parent_dir(target).await
+}
+
+/// Open `target` for private `0600` append without following symlinks, returning `(file, created_new)`.
+async fn open_append_no_follow(target: &Path, path: &str) -> CoreResult<(File, bool)> {
+    let mut existing_opts = OpenOptions::new();
+    existing_opts.write(true).append(true);
+    #[cfg(unix)]
+    {
+        existing_opts.custom_flags(libc::O_NOFOLLOW);
+    }
+
+    match existing_opts.open(target).await {
+        Ok(file) => Ok((file, false)),
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            let mut create_opts = OpenOptions::new();
+            create_opts.write(true).append(true).create_new(true);
+            #[cfg(unix)]
+            {
+                create_opts.mode(0o600);
+                create_opts.custom_flags(libc::O_NOFOLLOW);
+            }
+            match create_opts.open(target).await {
+                Ok(file) => Ok((file, true)),
+                Err(create_err) if create_err.kind() == ErrorKind::AlreadyExists => {
+                    let file = existing_opts
+                        .open(target)
+                        .await
+                        .map_err(|e| map_fs_err(path, e))?;
+                    Ok((file, false))
+                }
+                Err(create_err) => Err(map_fs_err(path, create_err)),
+            }
+        }
+        Err(err) => Err(map_fs_err(path, err)),
+    }
 }
 
 #[async_trait]
@@ -113,47 +286,25 @@ impl WorkspaceFs for OsWorkspaceFs {
 
     async fn write_bytes(&self, path: &str, data: &[u8]) -> CoreResult<()> {
         let target = Path::new(path);
-        ensure_parent_dir(target).await?;
-
-        let parent = target.parent().unwrap_or_else(|| Path::new("."));
         let file_name = target
             .file_name()
             .and_then(|n| n.to_str())
-            .unwrap_or("file");
+            .filter(|n| !n.is_empty() && !n.contains('/') && !n.contains('\\'))
+            .ok_or_else(|| CoreError::Io(format!("{path}: invalid target file name")))?;
+        ensure_parent_dir(target).await?;
+
+        let path_lock = self.lock_for_path(path);
+        let _guard = path_lock.lock().await;
+
+        let parent = non_empty_parent(target);
         let seq = self.tmp_counter.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = parent.join(format!(".{file_name}.tmp-{}-{seq}", std::process::id()));
+        let nonce = rand::random::<u64>();
+        let tmp_path = parent.join(format!(
+            ".{file_name}.tmp-{}-{seq}-{nonce:016x}",
+            std::process::id()
+        ));
 
-        let write_result = async {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp_path)
-                .await
-                .map_err(|err| {
-                    CoreError::Io(format!("open temp file '{}': {err}", tmp_path.display()))
-                })?;
-            file.write_all(data).await.map_err(|err| {
-                CoreError::Io(format!("write temp file '{}': {err}", tmp_path.display()))
-            })?;
-            file.flush().await.map_err(|err| {
-                CoreError::Io(format!("flush temp file '{}': {err}", tmp_path.display()))
-            })?;
-            drop(file);
-            fs::rename(&tmp_path, target).await.map_err(|err| {
-                CoreError::Io(format!(
-                    "rename '{}' -> '{}': {err}",
-                    tmp_path.display(),
-                    target.display()
-                ))
-            })?;
-            Ok(())
-        }
-        .await;
-
-        if write_result.is_err() {
-            let _ = fs::remove_file(&tmp_path).await;
-        }
-        write_result
+        write_bytes_via_tmp(target, &tmp_path, data).await
     }
 
     async fn append_line(&self, path: &str, line: &str) -> CoreResult<()> {
@@ -169,12 +320,24 @@ impl WorkspaceFs for OsWorkspaceFs {
         let path_lock = self.lock_for_path(path);
         let _guard = path_lock.lock().await;
 
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(target)
-            .await
-            .map_err(|err| map_fs_err(path, err))?;
+        reject_symlink_or_non_regular(target).await?;
+        let (mut file, created_new) = open_append_no_follow(target, path).await?;
+
+        let meta = file.metadata().await.map_err(|err| map_fs_err(path, err))?;
+        if !meta.is_file() {
+            return Err(CoreError::Io(format!(
+                "{path}: target is not a regular file"
+            )));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o777 != 0o600 {
+                file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                    .await
+                    .map_err(|err| map_fs_err(path, err))?;
+            }
+        }
 
         let mut buf = Vec::with_capacity(line.len() + 1);
         buf.extend_from_slice(line.as_bytes());
@@ -184,6 +347,14 @@ impl WorkspaceFs for OsWorkspaceFs {
             .await
             .map_err(|err| map_fs_err(path, err))?;
         file.flush().await.map_err(|err| map_fs_err(path, err))?;
+        file.sync_data()
+            .await
+            .map_err(|err| map_fs_err(path, err))?;
+        drop(file);
+
+        if created_new {
+            sync_parent_dir(target).await?;
+        }
         Ok(())
     }
 
@@ -1533,5 +1704,169 @@ mod tests {
         let guard = info.lock().unwrap();
         assert!(matches!(guard.state, TaskState::Failed { .. }));
         assert_eq!(guard.finished_at_ms, Some(130));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn write_bytes_enforces_0600_mode_and_atomic_persistence() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fs_seam = OsWorkspaceFs::new();
+        let target = dir.path().join("nested/state.json");
+        let target_str = target.to_str().expect("utf8 path");
+
+        fs_seam
+            .write_bytes(target_str, br#"{"v":1}"#)
+            .await
+            .expect("initial write_bytes");
+        let meta = std::fs::symlink_metadata(&target).expect("stat target");
+        assert!(meta.is_file());
+        assert_eq!(
+            meta.permissions().mode() & 0o777,
+            0o600,
+            "write_bytes must create files with mode 0600"
+        );
+        assert_eq!(std::fs::read(&target).expect("read"), br#"{"v":1}"#);
+
+        // Overwriting an existing looser-mode file atomically replaces it with 0600.
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644))
+            .expect("loosen perms");
+        fs_seam
+            .write_bytes(target_str, br#"{"v":2}"#)
+            .await
+            .expect("overwrite write_bytes");
+        let meta2 = std::fs::symlink_metadata(&target).expect("stat target 2");
+        assert_eq!(meta2.permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read(&target).expect("read 2"), br#"{"v":2}"#);
+
+        // No stray temp files remain in the parent directory.
+        let entries: Vec<_> = std::fs::read_dir(target.parent().unwrap())
+            .expect("read_dir")
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["state.json".to_owned()]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn write_bytes_fails_closed_on_target_and_temp_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fs_seam = OsWorkspaceFs::new();
+
+        // 1. Live target symlink: must fail closed and leave both symlink and real target untouched.
+        let real_file = dir.path().join("real.txt");
+        std::fs::write(&real_file, b"original").expect("write real");
+        let live_link = dir.path().join("live-link.txt");
+        symlink(&real_file, &live_link).expect("create live symlink");
+        let err = fs_seam
+            .write_bytes(live_link.to_str().unwrap(), b"hijacked")
+            .await
+            .expect_err("live target symlink must fail closed");
+        assert!(err.to_string().contains("symlink"), "unexpected err: {err}");
+        assert!(
+            std::fs::symlink_metadata(&live_link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read(&real_file).unwrap(), b"original");
+
+        // 2. Dangling target symlink: must fail closed and must NOT create target.
+        let missing_target = dir.path().join("missing.txt");
+        let dangling_link = dir.path().join("dangling-link.txt");
+        symlink(&missing_target, &dangling_link).expect("create dangling symlink");
+        let err = fs_seam
+            .write_bytes(dangling_link.to_str().unwrap(), b"hijacked")
+            .await
+            .expect_err("dangling target symlink must fail closed");
+        assert!(err.to_string().contains("symlink"), "unexpected err: {err}");
+        assert!(!missing_target.exists());
+        assert!(
+            std::fs::symlink_metadata(&dangling_link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        // 3. Symlinked temp path (both live and dangling): must fail closed via O_CREAT|O_EXCL|O_NOFOLLOW
+        //    without writing through or deleting the pre-existing symlink.
+        let victim = dir.path().join("victim.txt");
+        std::fs::write(&victim, b"untouched").expect("write victim");
+        let good_target = dir.path().join("good.txt");
+        let tmp_link = dir.path().join(".good.txt.tmp-planted");
+        symlink(&victim, &tmp_link).expect("plant tmp symlink");
+        write_bytes_via_tmp(&good_target, &tmp_link, b"payload")
+            .await
+            .expect_err("symlinked temp path must fail closed");
+        assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
+        assert!(!good_target.exists());
+        assert!(
+            std::fs::symlink_metadata(&tmp_link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "pre-existing temp symlink must not be unlinked on create_new failure"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn append_line_enforces_0600_mode_durability_and_rejects_symlinks() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fs_seam = OsWorkspaceFs::new();
+
+        // New file creation -> 0600 mode + durable append + parent dir fsync.
+        let log_path = dir.path().join("sessions/s1.jsonl");
+        let log_str = log_path.to_str().unwrap();
+        fs_seam
+            .append_line(log_str, r#"{"seq":1}"#)
+            .await
+            .expect("append first line");
+        let meta = std::fs::symlink_metadata(&log_path).expect("stat log");
+        assert_eq!(
+            meta.permissions().mode() & 0o777,
+            0o600,
+            "append_line must create files with mode 0600"
+        );
+
+        // Existing looser-mode file is tightened to 0600 via fchmod on append.
+        std::fs::set_permissions(&log_path, std::fs::Permissions::from_mode(0o644))
+            .expect("loosen log perms");
+        fs_seam
+            .append_line(log_str, r#"{"seq":2}"#)
+            .await
+            .expect("append second line");
+        let meta2 = std::fs::symlink_metadata(&log_path).expect("stat log 2");
+        assert_eq!(meta2.permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            std::fs::read_to_string(&log_path).unwrap(),
+            "{\"seq\":1}\n{\"seq\":2}\n"
+        );
+
+        // Live target symlink fails closed without modifying symlink target.
+        let real_log = dir.path().join("real.jsonl");
+        std::fs::write(&real_log, "existing\n").expect("write real log");
+        let live_link = dir.path().join("live-log.jsonl");
+        symlink(&real_log, &live_link).expect("create live log symlink");
+        fs_seam
+            .append_line(live_link.to_str().unwrap(), "injected")
+            .await
+            .expect_err("append_line must reject live symlink");
+        assert_eq!(std::fs::read_to_string(&real_log).unwrap(), "existing\n");
+
+        // Dangling target symlink fails closed without creating target.
+        let missing_log = dir.path().join("missing.jsonl");
+        let dangling_link = dir.path().join("dangling-log.jsonl");
+        symlink(&missing_log, &dangling_link).expect("create dangling log symlink");
+        fs_seam
+            .append_line(dangling_link.to_str().unwrap(), "injected")
+            .await
+            .expect_err("append_line must reject dangling symlink");
+        assert!(!missing_log.exists());
     }
 }

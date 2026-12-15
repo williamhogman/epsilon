@@ -811,104 +811,16 @@ impl AgentLoop {
         }
     }
 
-    /// Project the active session context into a canonical Gemini `ModelRequest` (`PR-02`, `PR-07`).
+    /// Project the active session context into a canonical `ModelRequest` (`PR-02`, `PR-07`).
     ///
     /// Preserves verbatim per-part `thought_signature` and part ordering from `AssistantTurn`,
-    /// exposes strictly the two core tools from `ToolRegistry`, and attaches `ModelPart::InlineImage`
-    /// for `view_image` results.
+    /// exposes strictly the two core tools from `ToolRegistry`, attaches `ModelPart::InlineImage`
+    /// for `view_image` results, and synthesizes deterministic interrupted `FunctionResponse`
+    /// entries for any unmatched `ToolCall` left behind by a mid-turn crash so reloaded sessions
+    /// never violate provider tool-pairing invariants.
     pub fn project_model_request(&self) -> CoreResult<ModelRequest> {
         let projected = self.tree.project_context()?;
-        let mut contents: Vec<ModelMessage> = Vec::new();
-        let mut pending_tool_parts: Vec<ModelPart> = Vec::new();
-
-        let flush_tool_parts = |pending: &mut Vec<ModelPart>, contents: &mut Vec<ModelMessage>| {
-            if !pending.is_empty() {
-                contents.push(ModelMessage {
-                    role: ModelMessageRole::Tool,
-                    parts: std::mem::take(pending),
-                });
-            }
-        };
-
-        for entry in projected {
-            match &entry.kind {
-                EntryKind::SessionMeta(_) | EntryKind::ModelChange { .. } => {}
-                EntryKind::ToolResult(result) => {
-                    pending_tool_parts.push(ModelPart::FunctionResponse(result.clone()));
-                    if let Some(image) = &result.image {
-                        pending_tool_parts.push(ModelPart::InlineImage(image.clone()));
-                    }
-                }
-                EntryKind::Compaction { summary, .. } => {
-                    flush_tool_parts(&mut pending_tool_parts, &mut contents);
-                    contents.push(ModelMessage {
-                        role: ModelMessageRole::User,
-                        parts: vec![ModelPart::Text {
-                            text: format!("[Compaction Summary]\n{summary}"),
-                            thought_signature: None,
-                        }],
-                    });
-                }
-                EntryKind::BranchSummary { summary, .. } => {
-                    flush_tool_parts(&mut pending_tool_parts, &mut contents);
-                    contents.push(ModelMessage {
-                        role: ModelMessageRole::User,
-                        parts: vec![ModelPart::Text {
-                            text: format!("[Branch Summary]\n{summary}"),
-                            thought_signature: None,
-                        }],
-                    });
-                }
-                EntryKind::UserMessage { text, .. } => {
-                    flush_tool_parts(&mut pending_tool_parts, &mut contents);
-                    contents.push(ModelMessage {
-                        role: ModelMessageRole::User,
-                        parts: vec![ModelPart::Text {
-                            text: text.clone(),
-                            thought_signature: None,
-                        }],
-                    });
-                }
-                EntryKind::SystemNotice {
-                    kind, source, body, ..
-                } => {
-                    flush_tool_parts(&mut pending_tool_parts, &mut contents);
-                    contents.push(ModelMessage {
-                        role: ModelMessageRole::User,
-                        parts: vec![ModelPart::Text {
-                            text: format!("[System Notice ({kind:?}) from {source}]\n{body}"),
-                            thought_signature: None,
-                        }],
-                    });
-                }
-                EntryKind::AssistantTurn { parts, .. } => {
-                    flush_tool_parts(&mut pending_tool_parts, &mut contents);
-                    contents.push(ModelMessage {
-                        role: ModelMessageRole::Model,
-                        parts: parts.iter().map(ModelPart::from).collect(),
-                    });
-                }
-                EntryKind::ToolCall(call) => {
-                    flush_tool_parts(&mut pending_tool_parts, &mut contents);
-                    contents.push(ModelMessage {
-                        role: ModelMessageRole::Model,
-                        parts: vec![ModelPart::FunctionCall(call.clone())],
-                    });
-                }
-                EntryKind::Cancelled { reason } => {
-                    flush_tool_parts(&mut pending_tool_parts, &mut contents);
-                    let detail = reason.as_deref().unwrap_or("cancelled by user");
-                    contents.push(ModelMessage {
-                        role: ModelMessageRole::User,
-                        parts: vec![ModelPart::Text {
-                            text: format!("[Cancelled: {detail}]"),
-                            thought_signature: None,
-                        }],
-                    });
-                }
-            }
-        }
-        flush_tool_parts(&mut pending_tool_parts, &mut contents);
+        let contents = project_session_entries(&projected);
 
         Ok(ModelRequest {
             model: self.model_config.clone(),
@@ -1570,6 +1482,138 @@ pub fn encode_base64(input: &[u8]) -> String {
     out
 }
 
+const INTERRUPTED_TOOL_OUTPUT: &str =
+    "Tool execution interrupted before a result was recorded (session crashed or restarted).";
+
+fn synthetic_interrupted_tool_result(call: &ToolCall) -> ToolResult {
+    ToolResult {
+        call_id: call.id.clone(),
+        tool: call.tool,
+        output: INTERRUPTED_TOOL_OUTPUT.to_owned(),
+        is_error: true,
+        skipped: false,
+        exit_code: None,
+        spilled_log_path: None,
+        task_id: None,
+        image: None,
+    }
+}
+
+fn project_session_entries(projected: &[&SessionEntry]) -> Vec<ModelMessage> {
+    let mut contents: Vec<ModelMessage> = Vec::new();
+    let mut pending_calls: Vec<ToolCall> = Vec::new();
+    let mut pending_tool_parts: Vec<ModelPart> = Vec::new();
+
+    let flush_tool_parts = |pending_calls: &mut Vec<ToolCall>,
+                            pending_parts: &mut Vec<ModelPart>,
+                            contents: &mut Vec<ModelMessage>| {
+        for call in pending_calls.drain(..) {
+            pending_parts.push(ModelPart::FunctionResponse(
+                synthetic_interrupted_tool_result(&call),
+            ));
+        }
+        if !pending_parts.is_empty() {
+            contents.push(ModelMessage {
+                role: ModelMessageRole::Tool,
+                parts: std::mem::take(pending_parts),
+            });
+        }
+    };
+
+    for entry in projected {
+        match &entry.kind {
+            EntryKind::SessionMeta(_) | EntryKind::ModelChange { .. } => {}
+            EntryKind::ToolResult(result) => {
+                if let Some(pos) = pending_calls.iter().position(|c| c.id == result.call_id) {
+                    pending_calls.remove(pos);
+                }
+                pending_tool_parts.push(ModelPart::FunctionResponse(result.clone()));
+                if let Some(image) = &result.image {
+                    pending_tool_parts.push(ModelPart::InlineImage(image.clone()));
+                }
+            }
+            EntryKind::Compaction { summary, .. } => {
+                flush_tool_parts(&mut pending_calls, &mut pending_tool_parts, &mut contents);
+                contents.push(ModelMessage {
+                    role: ModelMessageRole::User,
+                    parts: vec![ModelPart::Text {
+                        text: format!("[Compaction Summary]\n{summary}"),
+                        thought_signature: None,
+                    }],
+                });
+            }
+            EntryKind::BranchSummary { summary, .. } => {
+                flush_tool_parts(&mut pending_calls, &mut pending_tool_parts, &mut contents);
+                contents.push(ModelMessage {
+                    role: ModelMessageRole::User,
+                    parts: vec![ModelPart::Text {
+                        text: format!("[Branch Summary]\n{summary}"),
+                        thought_signature: None,
+                    }],
+                });
+            }
+            EntryKind::UserMessage { text, .. } => {
+                flush_tool_parts(&mut pending_calls, &mut pending_tool_parts, &mut contents);
+                contents.push(ModelMessage {
+                    role: ModelMessageRole::User,
+                    parts: vec![ModelPart::Text {
+                        text: text.clone(),
+                        thought_signature: None,
+                    }],
+                });
+            }
+            EntryKind::SystemNotice {
+                kind, source, body, ..
+            } => {
+                flush_tool_parts(&mut pending_calls, &mut pending_tool_parts, &mut contents);
+                contents.push(ModelMessage {
+                    role: ModelMessageRole::User,
+                    parts: vec![ModelPart::Text {
+                        text: format!("[System Notice ({kind:?}) from {source}]\n{body}"),
+                        thought_signature: None,
+                    }],
+                });
+            }
+            EntryKind::AssistantTurn { parts, .. } => {
+                flush_tool_parts(&mut pending_calls, &mut pending_tool_parts, &mut contents);
+                for part in parts {
+                    if let AssistantPart::ToolCall(call) = part {
+                        pending_calls.push(call.clone());
+                    }
+                }
+                contents.push(ModelMessage {
+                    role: ModelMessageRole::Model,
+                    parts: parts.iter().map(ModelPart::from).collect(),
+                });
+            }
+            EntryKind::ToolCall(call) => {
+                if !pending_tool_parts.is_empty() {
+                    flush_tool_parts(&mut pending_calls, &mut pending_tool_parts, &mut contents);
+                }
+                pending_calls.push(call.clone());
+                contents.push(ModelMessage {
+                    role: ModelMessageRole::Model,
+                    parts: vec![ModelPart::FunctionCall(call.clone())],
+                });
+            }
+            EntryKind::Cancelled { reason } => {
+                flush_tool_parts(&mut pending_calls, &mut pending_tool_parts, &mut contents);
+                let detail = reason.as_deref().unwrap_or("cancelled by user");
+                contents.push(ModelMessage {
+                    role: ModelMessageRole::User,
+                    parts: vec![ModelPart::Text {
+                        text: format!("[Cancelled: {detail}]"),
+                        thought_signature: None,
+                    }],
+                });
+            }
+        }
+    }
+    flush_tool_parts(&mut pending_calls, &mut pending_tool_parts, &mut contents);
+
+    contents
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1708,5 +1752,403 @@ mod tests {
         // Overflow-safe even at `usize::MAX`.
         let max_threshold = soft_budget_warning_threshold(usize::MAX).expect("threshold");
         assert!(max_threshold < usize::MAX);
+    }
+
+    struct StubClock;
+    impl Clock for StubClock {
+        fn now_ms(&self) -> u64 {
+            1_000
+        }
+    }
+
+    struct StubRng(std::sync::atomic::AtomicU64);
+    impl RngSource for StubRng {
+        fn next_u64(&self) -> u64 {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[derive(Default)]
+    struct StubFs(std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>);
+
+    #[async_trait::async_trait]
+    impl WorkspaceFs for StubFs {
+        async fn read_bytes(&self, path: &str) -> CoreResult<Vec<u8>> {
+            self.0
+                .lock()
+                .unwrap()
+                .get(path)
+                .cloned()
+                .ok_or_else(|| CoreError::NotFound(path.to_owned()))
+        }
+        async fn read_to_string(&self, path: &str) -> CoreResult<String> {
+            let bytes = self.read_bytes(path).await?;
+            String::from_utf8(bytes).map_err(|e| CoreError::InvalidEntry(e.to_string()))
+        }
+        async fn write_bytes(&self, path: &str, data: &[u8]) -> CoreResult<()> {
+            self.0
+                .lock()
+                .unwrap()
+                .insert(path.to_owned(), data.to_vec());
+            Ok(())
+        }
+        async fn append_line(&self, path: &str, line: &str) -> CoreResult<()> {
+            let mut guard = self.0.lock().unwrap();
+            let entry = guard.entry(path.to_owned()).or_default();
+            entry.extend_from_slice(line.as_bytes());
+            entry.push(b'\n');
+            Ok(())
+        }
+        async fn exists(&self, path: &str) -> CoreResult<bool> {
+            Ok(self.0.lock().unwrap().contains_key(path))
+        }
+        async fn list_dir(&self, _path: &str) -> CoreResult<Vec<String>> {
+            Ok(Vec::new())
+        }
+        async fn create_dir_all(&self, _path: &str) -> CoreResult<()> {
+            Ok(())
+        }
+        async fn remove_file(&self, path: &str) -> CoreResult<()> {
+            self.0.lock().unwrap().remove(path);
+            Ok(())
+        }
+    }
+
+    struct StubProcess;
+    #[async_trait::async_trait]
+    impl ProcessRunner for StubProcess {
+        async fn run_bash(
+            &self,
+            _req: crate::seams::BashRunRequest,
+            _events: Option<futures::channel::mpsc::UnboundedSender<crate::seams::BashOutputEvent>>,
+        ) -> CoreResult<crate::seams::BashRunResult> {
+            Err(CoreError::Io("stub process".to_owned()))
+        }
+        async fn spawn_background(
+            &self,
+            _req: crate::seams::BashRunRequest,
+        ) -> CoreResult<epsilon_proto::TaskInfo> {
+            Err(CoreError::Io("stub process".to_owned()))
+        }
+        async fn task_status(
+            &self,
+            _task_id: &epsilon_proto::TaskId,
+        ) -> CoreResult<epsilon_proto::TaskInfo> {
+            Err(CoreError::Io("stub process".to_owned()))
+        }
+        async fn send_input(
+            &self,
+            _task_id: &epsilon_proto::TaskId,
+            _input: &str,
+        ) -> CoreResult<()> {
+            Err(CoreError::Io("stub process".to_owned()))
+        }
+        async fn kill_task(&self, _task_id: &epsilon_proto::TaskId) -> CoreResult<()> {
+            Err(CoreError::Io("stub process".to_owned()))
+        }
+        async fn cancel_foreground(&self, _session_id: &SessionId) -> CoreResult<bool> {
+            Ok(false)
+        }
+    }
+
+    struct StubModel;
+    #[async_trait::async_trait]
+    impl ModelClient for StubModel {
+        async fn stream_turn(
+            &self,
+            _req: ModelRequest,
+        ) -> CoreResult<crate::seams::ModelEventStream> {
+            Err(CoreError::Model("stub model".to_owned()))
+        }
+    }
+
+    fn make_session_meta_entry(id: &str) -> SessionEntry {
+        SessionEntry {
+            id: EntryId::from(id),
+            parent_id: None,
+            ts_ms: 1,
+            kind: EntryKind::SessionMeta(SessionMeta {
+                session_id: SessionId::from("sess-crash-test"),
+                project_key: "proj".to_owned(),
+                workspace_path: "/work".to_owned(),
+                title: None,
+                model: ModelConfig::new("gemini-3.1-pro-preview"),
+                created_at_ms: 1,
+                head_id: None,
+                swarm_id: None,
+                agent_name: None,
+                is_reflector: false,
+            }),
+        }
+    }
+
+    fn make_bash_call(id: &str, cmd: &str) -> ToolCall {
+        ToolCall {
+            id: id.to_owned(),
+            tool: CoreTool::Bash,
+            arguments: serde_json::json!({ "command": cmd }),
+            thought_signature: None,
+        }
+    }
+
+    fn make_bash_result(id: &str, output: &str) -> ToolResult {
+        ToolResult {
+            call_id: id.to_owned(),
+            tool: CoreTool::Bash,
+            output: output.to_owned(),
+            is_error: false,
+            skipped: false,
+            exit_code: Some(0),
+            spilled_log_path: None,
+            task_id: None,
+            image: None,
+        }
+    }
+
+    fn load_loop_from_entries(entries: Vec<SessionEntry>) -> AgentLoop {
+        let mut tree = SessionTree::new();
+        for e in entries {
+            tree.append(e).expect("append test entry");
+        }
+        let jsonl = tree.to_jsonl().expect("serialize jsonl");
+        let fs = Arc::new(StubFs::default());
+        let session_path = "/state/sessions/crash.jsonl";
+        futures::executor::block_on(fs.write_bytes(session_path, jsonl.as_bytes()))
+            .expect("seed jsonl");
+        let deps = AgentRuntimeDeps {
+            clock: Arc::new(StubClock),
+            rng: Arc::new(StubRng(std::sync::atomic::AtomicU64::new(1))),
+            fs,
+            process: Arc::new(StubProcess),
+            model: Arc::new(StubModel),
+        };
+        let config =
+            AgentLoopConfig::new(session_path, "/work", "/state/logs", "/state/daemon.sock");
+        futures::executor::block_on(AgentLoop::load(deps, config)).expect("load crashed session")
+    }
+
+    #[test]
+    fn project_model_request_synthesizes_interrupted_tool_results_for_trailing_crash() {
+        let c1 = make_bash_call("call_1", "cargo test");
+        let c2 = make_bash_call("call_2", "git status");
+        let agent = load_loop_from_entries(vec![
+            make_session_meta_entry("e0"),
+            SessionEntry {
+                id: EntryId::from("e1"),
+                parent_id: Some(EntryId::from("e0")),
+                ts_ms: 2,
+                kind: EntryKind::UserMessage {
+                    text: "run checks".to_owned(),
+                    mode: PromptMode::Normal,
+                },
+            },
+            SessionEntry {
+                id: EntryId::from("e2"),
+                parent_id: Some(EntryId::from("e1")),
+                ts_ms: 3,
+                kind: EntryKind::AssistantTurn {
+                    parts: vec![
+                        AssistantPart::Text {
+                            text: "Running commands".to_owned(),
+                            thought_signature: None,
+                        },
+                        AssistantPart::ToolCall(c1.clone()),
+                        AssistantPart::ToolCall(c2.clone()),
+                    ],
+                    usage: None,
+                    finish_reason: None,
+                },
+            },
+        ]);
+
+        let req = agent.project_model_request().expect("project");
+        assert_eq!(req.contents.len(), 3);
+        assert_eq!(req.contents[0].role, ModelMessageRole::User);
+        assert_eq!(req.contents[1].role, ModelMessageRole::Model);
+        assert_eq!(req.contents[2].role, ModelMessageRole::Tool);
+        assert_eq!(req.contents[2].parts.len(), 2);
+
+        match &req.contents[2].parts[0] {
+            ModelPart::FunctionResponse(res) => {
+                assert_eq!(res.call_id, "call_1");
+                assert_eq!(res.tool, CoreTool::Bash);
+                assert!(res.is_error);
+                assert!(!res.skipped);
+                assert_eq!(res.output, INTERRUPTED_TOOL_OUTPUT);
+            }
+            other => panic!("expected synthetic FunctionResponse, got {other:?}"),
+        }
+        match &req.contents[2].parts[1] {
+            ModelPart::FunctionResponse(res) => {
+                assert_eq!(res.call_id, "call_2");
+                assert_eq!(res.tool, CoreTool::Bash);
+                assert!(res.is_error);
+                assert!(!res.skipped);
+                assert_eq!(res.output, INTERRUPTED_TOOL_OUTPUT);
+            }
+            other => panic!("expected synthetic FunctionResponse, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn project_model_request_fills_partial_mid_history_crash_before_next_user_turn() {
+        let c1 = make_bash_call("call_1", "echo ok");
+        let c2 = make_bash_call("call_2", "sleep 999");
+        let r1 = make_bash_result("call_1", "ok\n");
+        let agent = load_loop_from_entries(vec![
+            make_session_meta_entry("e0"),
+            SessionEntry {
+                id: EntryId::from("e1"),
+                parent_id: Some(EntryId::from("e0")),
+                ts_ms: 2,
+                kind: EntryKind::UserMessage {
+                    text: "first".to_owned(),
+                    mode: PromptMode::Normal,
+                },
+            },
+            SessionEntry {
+                id: EntryId::from("e2"),
+                parent_id: Some(EntryId::from("e1")),
+                ts_ms: 3,
+                kind: EntryKind::AssistantTurn {
+                    parts: vec![AssistantPart::ToolCall(c1), AssistantPart::ToolCall(c2)],
+                    usage: None,
+                    finish_reason: None,
+                },
+            },
+            // c1 finished and persisted, then process crashed before c2 wrote a result.
+            SessionEntry {
+                id: EntryId::from("e3"),
+                parent_id: Some(EntryId::from("e2")),
+                ts_ms: 4,
+                kind: EntryKind::ToolResult(r1.clone()),
+            },
+            // After reload, user sends a follow-up message.
+            SessionEntry {
+                id: EntryId::from("e4"),
+                parent_id: Some(EntryId::from("e3")),
+                ts_ms: 5,
+                kind: EntryKind::UserMessage {
+                    text: "continue".to_owned(),
+                    mode: PromptMode::Normal,
+                },
+            },
+        ]);
+
+        let req = agent.project_model_request().expect("project");
+        assert_eq!(req.contents.len(), 4);
+        assert_eq!(req.contents[0].role, ModelMessageRole::User);
+        assert_eq!(req.contents[1].role, ModelMessageRole::Model);
+        assert_eq!(req.contents[2].role, ModelMessageRole::Tool);
+        assert_eq!(req.contents[3].role, ModelMessageRole::User);
+
+        // Real result for call_1 is preserved verbatim; synthetic interrupted result closes call_2.
+        assert_eq!(req.contents[2].parts.len(), 2);
+        assert_eq!(req.contents[2].parts[0], ModelPart::FunctionResponse(r1));
+        match &req.contents[2].parts[1] {
+            ModelPart::FunctionResponse(res) => {
+                assert_eq!(res.call_id, "call_2");
+                assert!(res.is_error);
+                assert!(!res.skipped);
+                assert_eq!(res.output, INTERRUPTED_TOOL_OUTPUT);
+            }
+            other => panic!("expected synthetic FunctionResponse, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn project_model_request_leaves_normal_matched_histories_and_legacy_tool_calls_untouched() {
+        let c1 = make_bash_call("call_a", "echo a");
+        let c2 = make_bash_call("call_b", "echo b");
+        let r1 = make_bash_result("call_a", "a\n");
+        let r2 = make_bash_result("call_b", "b\n");
+
+        // 1. Standard matched AssistantTurn history must remain byte-for-byte unchanged.
+        let matched = load_loop_from_entries(vec![
+            make_session_meta_entry("e0"),
+            SessionEntry {
+                id: EntryId::from("e1"),
+                parent_id: Some(EntryId::from("e0")),
+                ts_ms: 2,
+                kind: EntryKind::UserMessage {
+                    text: "hi".to_owned(),
+                    mode: PromptMode::Normal,
+                },
+            },
+            SessionEntry {
+                id: EntryId::from("e2"),
+                parent_id: Some(EntryId::from("e1")),
+                ts_ms: 3,
+                kind: EntryKind::AssistantTurn {
+                    parts: vec![
+                        AssistantPart::ToolCall(c1.clone()),
+                        AssistantPart::ToolCall(c2.clone()),
+                    ],
+                    usage: None,
+                    finish_reason: None,
+                },
+            },
+            SessionEntry {
+                id: EntryId::from("e3"),
+                parent_id: Some(EntryId::from("e2")),
+                ts_ms: 4,
+                kind: EntryKind::ToolResult(r1.clone()),
+            },
+            SessionEntry {
+                id: EntryId::from("e4"),
+                parent_id: Some(EntryId::from("e3")),
+                ts_ms: 5,
+                kind: EntryKind::ToolResult(r2.clone()),
+            },
+            SessionEntry {
+                id: EntryId::from("e5"),
+                parent_id: Some(EntryId::from("e4")),
+                ts_ms: 6,
+                kind: EntryKind::AssistantTurn {
+                    parts: vec![AssistantPart::Text {
+                        text: "done".to_owned(),
+                        thought_signature: None,
+                    }],
+                    usage: None,
+                    finish_reason: None,
+                },
+            },
+        ]);
+        let req = matched.project_model_request().expect("project matched");
+        assert_eq!(req.contents.len(), 4);
+        assert_eq!(req.contents[2].role, ModelMessageRole::Tool);
+        assert_eq!(
+            req.contents[2].parts,
+            vec![
+                ModelPart::FunctionResponse(r1),
+                ModelPart::FunctionResponse(r2),
+            ]
+        );
+
+        // 2. Standalone trailing EntryKind::ToolCall also receives a synthetic interrupted response.
+        let standalone = load_loop_from_entries(vec![
+            make_session_meta_entry("e0"),
+            SessionEntry {
+                id: EntryId::from("e1"),
+                parent_id: Some(EntryId::from("e0")),
+                ts_ms: 2,
+                kind: EntryKind::ToolCall(c1),
+            },
+        ]);
+        let standalone_req = standalone
+            .project_model_request()
+            .expect("project standalone");
+        assert_eq!(standalone_req.contents.len(), 2);
+        assert_eq!(standalone_req.contents[0].role, ModelMessageRole::Model);
+        assert_eq!(standalone_req.contents[1].role, ModelMessageRole::Tool);
+        assert_eq!(standalone_req.contents[1].parts.len(), 1);
+        match &standalone_req.contents[1].parts[0] {
+            ModelPart::FunctionResponse(res) => {
+                assert_eq!(res.call_id, "call_a");
+                assert!(res.is_error);
+                assert_eq!(res.output, INTERRUPTED_TOOL_OUTPUT);
+            }
+            other => panic!("expected synthetic FunctionResponse, got {other:?}"),
+        }
     }
 }
