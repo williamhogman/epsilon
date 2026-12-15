@@ -3,24 +3,31 @@
 //!
 //! Strictly uses `BTreeSet` / `BTreeMap` (zero `HashMap`) and performs zero OS or network I/O.
 
-use std::cmp::Reverse;
+use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BTreeSet};
 
 use epsilon_proto::{
     ApprovalRecord, ApprovalStatus, AssistantPart, Card, CardChoice, CardKind, CardLifecycleState,
-    CardResponsePayload, EntryKind, MAX_DISPATCH_ID_LEN, MobileRendezvousMessage, RpcId,
-    RpcRequest, SessionEntry,
+    CardResponsePayload, CardTriageOp, EntryKind, InboxItem, InboxItemKind, InboxProjectionItem,
+    InboxProjectionSnapshot, InboxTier, InboxTierCounts, MAX_DISPATCH_ID_LEN,
+    MobileRendezvousMessage, RpcId, RpcRequest, SessionEntry,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::ffi_util::{FfiError, is_raw_hex_wall, short_fingerprint};
 
-/// Maximum number of cards accepted in one Attention Inbox snapshot (`PR-08`).
+/// Maximum number of projected Attention Inbox items retained after deterministic pruning (`PR-08`).
 pub const MAX_INBOX_CARDS: usize = 256;
 
-/// Maximum number of approval records accepted in one Attention Inbox snapshot (`PR-08`).
+/// Maximum number of approval records retained after deterministic pruning (`PR-08`).
 pub const MAX_INBOX_APPROVALS: usize = 256;
+
+/// Hard fail-closed DoS cap on raw input entries accepted in a single inbox snapshot (`PR-08`).
+///
+/// Inputs above `MAX_INBOX_CARDS` (256) and up to `MAX_INBOX_RAW_INPUT_ITEMS` are deterministically
+/// pruned (evicting oldest resolved/expired items first) instead of freezing the mobile inbox.
+pub const MAX_INBOX_RAW_INPUT_ITEMS: usize = 4096;
 
 /// Maximum number of entries per section in one Swarm Pulse snapshot (`PR-08`).
 pub const MAX_PULSE_SECTION_ITEMS: usize = 256;
@@ -42,13 +49,142 @@ const MAX_USER_NOTE_BYTES: usize = 2048;
 // 1. Attention Inbox Projection (`epsilon_mobile_parse_inbox_snapshot`)
 // -----------------------------------------------------------------------------
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+struct RawInboxCardInput {
+    #[serde(flatten)]
+    card: Card,
+    #[serde(default)]
+    updated_at_ms: Option<u64>,
+    #[serde(default)]
+    node_label: Option<String>,
+    #[serde(default)]
+    peer_id: Option<String>,
+    #[serde(default)]
+    project_slug: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawInboxApprovalInput {
+    #[serde(flatten)]
+    record: ApprovalRecord,
+    #[serde(default)]
+    node_label: Option<String>,
+    #[serde(default)]
+    peer_id: Option<String>,
+    #[serde(default)]
+    delegated_by: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LegacyDecisionInput {
+    id: String,
+    #[serde(default)]
+    swarm_id: Option<String>,
+    #[serde(default)]
+    project_slug: Option<String>,
+    #[serde(default)]
+    from: Option<String>,
+    #[serde(default)]
+    delegated_by: Option<String>,
+    #[serde(default)]
+    node_label: Option<String>,
+    #[serde(default)]
+    peer_id: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    question: Option<String>,
+    #[serde(default)]
+    summary: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    created_at_ms: u64,
+    #[serde(default)]
+    updated_at_ms: Option<u64>,
+    #[serde(default)]
+    expires_at_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LegacyAlertInput {
+    id: String,
+    #[serde(default)]
+    swarm_id: Option<String>,
+    #[serde(default)]
+    project_slug: Option<String>,
+    #[serde(default)]
+    from: Option<String>,
+    #[serde(default)]
+    delegated_by: Option<String>,
+    #[serde(default)]
+    node_label: Option<String>,
+    #[serde(default)]
+    peer_id: Option<String>,
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default)]
+    summary: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    created_at_ms: u64,
+    #[serde(default)]
+    updated_at_ms: Option<u64>,
+    #[serde(default)]
+    expires_at_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
 struct InboxSnapshotInput {
+    /// Canonical 5-tier snapshot emitted by daemon `inbox.list` (`OPP-07`, ADR 0021).
     #[serde(default)]
-    cards: Vec<Card>,
+    projection: Option<InboxProjectionSnapshot>,
+    /// Raw cards (also used for UI enrichment when paired with `projection`).
     #[serde(default)]
-    approvals: Vec<ApprovalRecord>,
+    cards: Vec<RawInboxCardInput>,
+    /// Legacy daemon `inbox.list` field alias for `cards` (`PR-02`).
+    #[serde(default)]
+    open_cards: Vec<RawInboxCardInput>,
+    /// Raw governance approval records (also used for Ed25519 signing enrichment).
+    #[serde(default)]
+    approvals: Vec<RawInboxApprovalInput>,
+    /// Durable snooze / unsnooze triage operations (`OPP-06`, ADR 0021).
+    #[serde(default)]
+    triage_ops: Vec<CardTriageOp>,
+    /// Either top-level canonical `InboxProjectionItem` entries (when caller passes a bare
+    /// `InboxProjectionSnapshot` JSON) or PR-02 legacy `InboxItem` entries.
+    #[serde(default)]
+    items: Vec<Value>,
+    /// PR-02 legacy `DecisionRequest` entries.
+    #[serde(default)]
+    decisions: Vec<LegacyDecisionInput>,
+    /// PR-02 legacy `SystemAlert` entries.
+    #[serde(default)]
+    alerts: Vec<LegacyAlertInput>,
+    /// Optional snapshot-level canonical metadata (when caller passes a bare
+    /// `InboxProjectionSnapshot` JSON).
+    #[serde(default)]
+    generated_at_ms: Option<u64>,
+    #[serde(default)]
+    counts: Option<InboxTierCounts>,
+    #[serde(default)]
+    cursor: Option<String>,
+    #[serde(default)]
+    revision: Option<u64>,
+    /// Optional snapshot-level node origin fallback.
+    #[serde(default)]
+    node_label: Option<String>,
+    #[serde(default)]
+    peer_id: Option<String>,
 }
 
 /// Canonical approval fields (for signing) paired with calm UI fingerprints.
@@ -82,7 +218,8 @@ pub struct MobileCardMeta {
     pub response_count: usize,
 }
 
-/// One calm, urgency-ranked Attention Inbox item projected for mobile display.
+/// One calm, canonical 5-tier Attention Inbox item projected for mobile display (`OPP-07`,
+/// `[D83]`, `[D85]`, ADR 0021).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MobileInboxItem {
     pub id: String,
@@ -93,29 +230,658 @@ pub struct MobileInboxItem {
     pub swarm_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_slug: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    /// Non-impersonating delegation principal (`--from <acting_agent> --delegated-by <principal>`,
+    /// `[D83]`, `PR-08`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegated_by: Option<String>,
     pub state: String,
     pub is_open: bool,
     pub is_expired: bool,
-    pub urgency_rank: u8,
+    pub is_snoozed: bool,
+    /// Canonical 5-tier priority rank (`0..=4`, matching `epsilon_proto::InboxTier::rank()`):
+    /// `0` = `needs_approval`, `1` = `questions`, `2` = `alerts_and_updates`,
+    /// `3` = `snoozed`, `4` = `resolved`.
+    pub tier: u8,
+    pub tier_name: InboxTier,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snoozed_until_ms: Option<u64>,
+    #[serde(default)]
+    pub wake_on_activity: bool,
     pub created_at_ms: u64,
+    pub updated_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub metadata: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval: Option<MobileApprovalMeta>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub card: Option<MobileCardMeta>,
 }
 
-/// Root projection returned by `epsilon_mobile_parse_inbox_snapshot`.
+/// Root canonical 5-tier projection returned by `epsilon_mobile_parse_inbox_snapshot` (`OPP-07`,
+/// `[D83]`, `[D85]`, ADR 0021).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MobileInboxProjection {
     pub open_count: usize,
     pub approval_count: usize,
     pub question_count: usize,
+    pub tier_counts: InboxTierCounts,
+    #[serde(default)]
+    pub pruned_count: usize,
+    #[serde(default)]
+    pub generated_at_ms: u64,
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
     pub items: Vec<MobileInboxItem>,
 }
 
-/// Parse and project raw Attention Inbox JSON into a calm, urgency-sorted mobile list.
+/// Build a deterministic lookup map of the latest [`CardTriageOp`] per `card_id` (`PR-01`).
+fn index_latest_triage_ops(
+    ops: Vec<CardTriageOp>,
+) -> Result<BTreeMap<String, CardTriageOp>, FfiError> {
+    let mut by_card: BTreeMap<String, CardTriageOp> = BTreeMap::new();
+    for op in ops {
+        op.validate()
+            .map_err(|err| FfiError::InvalidInput(format!("invalid card triage op: {err}")))?;
+        match by_card.get(&op.card_id) {
+            Some(existing)
+                if existing.updated_at_ms > op.updated_at_ms
+                    || (existing.updated_at_ms == op.updated_at_ms
+                        && existing.snoozed_until_ms.is_none()
+                        && op.snoozed_until_ms.is_some()) => {}
+            _ => {
+                by_card.insert(op.card_id.clone(), op);
+            }
+        }
+    }
+    Ok(by_card)
+}
+
+/// Evaluate whether a durable [`CardTriageOp`] keeps an open item snoozed at `now_ms`, honoring
+/// explicit unsnooze (`snoozed_until_ms == None`), snooze expiry (`now_ms >= until`), and
+/// automatic wake-on-activity (`wake_on_activity && item_updated_at_ms > triage.updated_at_ms`).
+fn evaluate_triage_snooze(
+    triage: Option<&CardTriageOp>,
+    item_updated_at_ms: u64,
+    now_ms: u64,
+) -> (Option<u64>, bool) {
+    let Some(op) = triage else {
+        return (None, false);
+    };
+    let Some(until_ms) = op.snoozed_until_ms else {
+        return (None, op.wake_on_activity);
+    };
+    if now_ms >= until_ms {
+        return (None, op.wake_on_activity);
+    }
+    if op.wake_on_activity && item_updated_at_ms > op.updated_at_ms {
+        return (None, true);
+    }
+    (Some(until_ms), op.wake_on_activity)
+}
+
+/// Canonical 5-tier unblock-oldest-first ordering matching `epsilon-core` (`OPP-07`, `[D83]`,
+/// ADR 0021):
+/// - Tier 0 (`needs_approval`): earliest `expires_at_ms` first, then oldest `created_at_ms`, then `id`.
+/// - Tier 1 (`questions`): oldest `created_at_ms`, then `id`.
+/// - Tier 2 (`alerts_and_updates`): oldest `created_at_ms`, then `id`.
+/// - Tier 3 (`snoozed`): earliest `snoozed_until_ms` first, then oldest `created_at_ms`, then `id`.
+/// - Tier 4 (`resolved`): newest `updated_at_ms` DESC, then newest `created_at_ms` DESC, then `id`.
+fn cmp_canonical_inbox_item(a: &MobileInboxItem, b: &MobileInboxItem) -> Ordering {
+    a.tier_name
+        .cmp(&b.tier_name)
+        .then_with(|| match a.tier_name {
+            InboxTier::NeedsApproval => (
+                a.expires_at_ms.unwrap_or(u64::MAX),
+                a.created_at_ms,
+                a.id.as_str(),
+            )
+                .cmp(&(
+                    b.expires_at_ms.unwrap_or(u64::MAX),
+                    b.created_at_ms,
+                    b.id.as_str(),
+                )),
+            InboxTier::Questions | InboxTier::AlertsAndUpdates => {
+                (a.created_at_ms, a.id.as_str()).cmp(&(b.created_at_ms, b.id.as_str()))
+            }
+            InboxTier::Snoozed => (
+                a.snoozed_until_ms.unwrap_or(u64::MAX),
+                a.created_at_ms,
+                a.id.as_str(),
+            )
+                .cmp(&(
+                    b.snoozed_until_ms.unwrap_or(u64::MAX),
+                    b.created_at_ms,
+                    b.id.as_str(),
+                )),
+            InboxTier::Resolved => (
+                Reverse(a.updated_at_ms),
+                Reverse(a.created_at_ms),
+                a.id.as_str(),
+            )
+                .cmp(&(
+                    Reverse(b.updated_at_ms),
+                    Reverse(b.created_at_ms),
+                    b.id.as_str(),
+                )),
+        })
+}
+
+fn active_tier_for_kind(item_kind: Option<InboxItemKind>, card_kind: Option<&str>) -> InboxTier {
+    if item_kind == Some(InboxItemKind::Approval)
+        || card_kind.is_some_and(|k| k.eq_ignore_ascii_case("approval"))
+    {
+        InboxTier::NeedsApproval
+    } else if card_kind.is_some_and(|k| k.eq_ignore_ascii_case("question")) {
+        InboxTier::Questions
+    } else {
+        InboxTier::AlertsAndUpdates
+    }
+}
+
+fn calm_optional_label(
+    preferred: Option<&str>,
+    fallback_peer: Option<&str>,
+    prefix: &str,
+) -> Option<String> {
+    let pref = preferred.map(str::trim).filter(|s| !s.is_empty());
+    let peer = fallback_peer.map(str::trim).filter(|s| !s.is_empty());
+    match (pref, peer) {
+        (Some(p), Some(id)) => Some(calm_label(Some(p), id, prefix)),
+        (Some(p), None) => Some(calm_label(Some(p), p, prefix)),
+        (None, Some(id)) => Some(calm_label(None, id, prefix)),
+        (None, None) => None,
+    }
+}
+
+fn calm_optional_actor(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(calm_label(Some(trimmed), trimmed, "Agent"))
+}
+
+fn card_updated_at_ms(raw: &RawInboxCardInput) -> u64 {
+    let from_responses = raw
+        .card
+        .responses
+        .iter()
+        .map(|r| r.created_at_ms)
+        .fold(raw.card.created_at_ms, u64::max);
+    raw.updated_at_ms
+        .unwrap_or(from_responses)
+        .max(from_responses)
+}
+
+fn approval_meta_from_record(rec: &ApprovalRecord) -> MobileApprovalMeta {
+    let calm_requester = calm_label(
+        Some(rec.requester_label.as_str()),
+        rec.requester_peer.as_str(),
+        "Peer",
+    );
+    let target_peer = rec.request.target_peer.as_str().to_owned();
+    MobileApprovalMeta {
+        approval_id: rec.approval_id.clone(),
+        dispatch_id: rec.dispatch_id.clone(),
+        payload_sha256_hex: rec.payload_sha256_hex.clone(),
+        target_peer_id: Some(target_peer.clone()),
+        short_target_fingerprint: short_fingerprint(&target_peer),
+        short_digest_fingerprint: short_fingerprint(&rec.payload_sha256_hex),
+        requester_label: Some(calm_requester),
+        requester_tier: Some(format_trust_tier(&rec.requester_tier)),
+    }
+}
+
+fn card_meta_from_card(card: &Card) -> (MobileCardMeta, Option<MobileApprovalMeta>) {
+    let calm_from = calm_label(Some(card.from.as_str()), card.from.as_str(), "Peer");
+    let (choices, multi_select, allow_freeform, actions, approval_meta) = match &card.kind {
+        CardKind::Question {
+            choices,
+            multi_select,
+            allow_freeform,
+            ..
+        } => (
+            choices.clone(),
+            *multi_select,
+            *allow_freeform,
+            Vec::new(),
+            None,
+        ),
+        CardKind::Custom { actions, .. } => (Vec::new(), false, false, actions.clone(), None),
+        CardKind::Approval {
+            approval_id,
+            dispatch_id,
+            payload_sha256,
+            target_peer_id,
+            ..
+        } => {
+            let target_str = target_peer_id.as_ref().map(|p| p.as_str().to_owned());
+            let target_fp = target_str
+                .as_deref()
+                .map(short_fingerprint)
+                .unwrap_or_default();
+            let meta = MobileApprovalMeta {
+                approval_id: approval_id.clone(),
+                dispatch_id: dispatch_id.clone(),
+                payload_sha256_hex: payload_sha256.clone(),
+                target_peer_id: target_str,
+                short_target_fingerprint: target_fp,
+                short_digest_fingerprint: short_fingerprint(payload_sha256),
+                requester_label: Some(calm_from.clone()),
+                requester_tier: None,
+            };
+            (Vec::new(), false, false, Vec::new(), Some(meta))
+        }
+        _ => (Vec::new(), false, false, Vec::new(), None),
+    };
+    let card_meta = MobileCardMeta {
+        card_id: card.card_id.clone(),
+        card_kind: card.kind.kind_name().to_owned(),
+        from: calm_from,
+        choices,
+        multi_select,
+        allow_freeform,
+        actions,
+        response_count: card.responses.len(),
+    };
+    (card_meta, approval_meta)
+}
+
+fn approval_meta_from_projection_item(item: &InboxProjectionItem) -> Option<MobileApprovalMeta> {
+    let approval_id = item.approval_id.clone().or_else(|| {
+        if item.item_kind == Some(InboxItemKind::Approval)
+            || item
+                .card_kind
+                .as_deref()
+                .is_some_and(|k| k.eq_ignore_ascii_case("approval"))
+        {
+            Some(item.id.clone())
+        } else {
+            None
+        }
+    })?;
+    let dispatch_id = item
+        .metadata
+        .get("dispatch_id")
+        .cloned()
+        .unwrap_or_default();
+    let payload_sha256_hex = item
+        .metadata
+        .get("payload_sha256_hex")
+        .or_else(|| item.metadata.get("payload_sha256"))
+        .cloned()
+        .unwrap_or_default();
+    if dispatch_id.is_empty() && payload_sha256_hex.is_empty() {
+        return None;
+    }
+    let target_peer = item
+        .metadata
+        .get("target_peer_id")
+        .cloned()
+        .or_else(|| item.peer_id.as_ref().map(|p| p.as_str().to_owned()));
+    let short_target_fingerprint = target_peer
+        .as_deref()
+        .map(short_fingerprint)
+        .unwrap_or_default();
+    let short_digest_fingerprint = short_fingerprint(&payload_sha256_hex);
+    let requester_label = calm_optional_label(
+        item.metadata
+            .get("requester_label")
+            .map(String::as_str)
+            .or(item.node_label.as_deref())
+            .or(item.from.as_deref()),
+        item.peer_id.as_ref().map(|p| p.as_str()),
+        "Peer",
+    );
+    let requester_tier = item.metadata.get("requester_tier").cloned();
+    Some(MobileApprovalMeta {
+        approval_id,
+        dispatch_id,
+        payload_sha256_hex,
+        target_peer_id: target_peer,
+        short_target_fingerprint,
+        short_digest_fingerprint,
+        requester_label,
+        requester_tier,
+    })
+}
+
+fn is_canonical_projection_item_value(val: &Value) -> bool {
+    val.as_object()
+        .is_some_and(|obj| obj.contains_key("id") && obj.contains_key("tier"))
+}
+
+fn project_canonical_snapshot(
+    snapshot: InboxProjectionSnapshot,
+    cards_by_id: &BTreeMap<String, RawInboxCardInput>,
+    approvals_by_id: &BTreeMap<String, RawInboxApprovalInput>,
+    triage_by_card: &BTreeMap<String, CardTriageOp>,
+    default_node_label: Option<&str>,
+    default_peer_id: Option<&str>,
+    now_ms: u64,
+) -> MobileInboxProjection {
+    let mut items = Vec::with_capacity(snapshot.items.len());
+    for item in snapshot.items {
+        let matched_approval = item
+            .approval_id
+            .as_deref()
+            .and_then(|id| approvals_by_id.get(id))
+            .or_else(|| approvals_by_id.get(item.id.as_str()));
+        let matched_card = item
+            .card_id
+            .as_deref()
+            .and_then(|id| cards_by_id.get(id))
+            .or_else(|| cards_by_id.get(item.id.as_str()));
+
+        let effective_updated_at = item.updated_at_ms.max(item.created_at_ms);
+        let triage = item
+            .card_id
+            .as_deref()
+            .and_then(|id| triage_by_card.get(id))
+            .or_else(|| triage_by_card.get(item.id.as_str()))
+            .or_else(|| {
+                item.approval_id
+                    .as_deref()
+                    .and_then(|id| triage_by_card.get(id))
+            });
+
+        let raw_expired = item.status.eq_ignore_ascii_case("expired")
+            || (item.tier != InboxTier::Resolved
+                && item.expires_at_ms.is_some_and(|exp| now_ms >= exp));
+
+        let (effective_tier, effective_state, snoozed_until_ms, wake_on_activity) = if raw_expired {
+            (InboxTier::Resolved, "expired".to_owned(), None, false)
+        } else if item.tier == InboxTier::Resolved {
+            let state = if item.status.trim().is_empty() {
+                "resolved".to_owned()
+            } else {
+                item.status.trim().to_ascii_lowercase()
+            };
+            (InboxTier::Resolved, state, None, false)
+        } else if let Some(op) = triage {
+            let (active_until, wake) =
+                evaluate_triage_snooze(Some(op), effective_updated_at, now_ms);
+            if let Some(until) = active_until {
+                let state = if item.status.trim().is_empty() {
+                    "open".to_owned()
+                } else {
+                    item.status.trim().to_ascii_lowercase()
+                };
+                (InboxTier::Snoozed, state, Some(until), wake)
+            } else {
+                let active_tier = if item.tier == InboxTier::Snoozed {
+                    active_tier_for_kind(item.item_kind, item.card_kind.as_deref())
+                } else {
+                    item.tier
+                };
+                let state = if item.status.trim().is_empty() {
+                    "open".to_owned()
+                } else {
+                    item.status.trim().to_ascii_lowercase()
+                };
+                (active_tier, state, None, wake)
+            }
+        } else if item.tier == InboxTier::Snoozed {
+            if item.snoozed_until_ms.is_some_and(|until| now_ms >= until) {
+                let active_tier = active_tier_for_kind(item.item_kind, item.card_kind.as_deref());
+                let state = if item.status.trim().is_empty() {
+                    "open".to_owned()
+                } else {
+                    item.status.trim().to_ascii_lowercase()
+                };
+                (active_tier, state, None, item.wake_on_activity)
+            } else {
+                let state = if item.status.trim().is_empty() {
+                    "open".to_owned()
+                } else {
+                    item.status.trim().to_ascii_lowercase()
+                };
+                (
+                    InboxTier::Snoozed,
+                    state,
+                    item.snoozed_until_ms,
+                    item.wake_on_activity,
+                )
+            }
+        } else {
+            let state = if item.status.trim().is_empty() {
+                if item.tier == InboxTier::NeedsApproval {
+                    "pending".to_owned()
+                } else {
+                    "open".to_owned()
+                }
+            } else {
+                item.status.trim().to_ascii_lowercase()
+            };
+            (item.tier, state, None, item.wake_on_activity)
+        };
+
+        let is_open = effective_tier.is_active();
+        let is_snoozed = effective_tier == InboxTier::Snoozed;
+        let is_expired = effective_state == "expired";
+
+        let item_kind = item
+            .card_kind
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_else(|| match item.item_kind {
+                Some(InboxItemKind::Approval) => "approval".to_owned(),
+                Some(InboxItemKind::DecisionRequest) => "decision".to_owned(),
+                Some(InboxItemKind::Alert) => "alert".to_owned(),
+                Some(InboxItemKind::Card) | None => {
+                    if effective_tier == InboxTier::NeedsApproval {
+                        "approval".to_owned()
+                    } else if effective_tier == InboxTier::Questions {
+                        "question".to_owned()
+                    } else {
+                        "card".to_owned()
+                    }
+                }
+            });
+
+        let peer_id = item
+            .peer_id
+            .as_ref()
+            .map(|p| p.as_str().to_owned())
+            .or_else(|| matched_card.and_then(|c| c.peer_id.clone()))
+            .or_else(|| {
+                matched_approval.map(|a| {
+                    a.peer_id
+                        .clone()
+                        .unwrap_or_else(|| a.record.requester_peer.as_str().to_owned())
+                })
+            })
+            .or_else(|| default_peer_id.map(ToOwned::to_owned));
+
+        let node_label = calm_optional_label(
+            item.node_label
+                .as_deref()
+                .or_else(|| matched_card.and_then(|c| c.node_label.as_deref()))
+                .or_else(|| {
+                    matched_approval.map(|a| {
+                        a.node_label
+                            .as_deref()
+                            .unwrap_or(a.record.requester_label.as_str())
+                    })
+                })
+                .or(default_node_label),
+            peer_id.as_deref(),
+            "Node",
+        );
+
+        let from = calm_optional_actor(
+            item.from
+                .as_deref()
+                .or_else(|| matched_card.map(|c| c.card.from.as_str()))
+                .or_else(|| matched_approval.map(|a| a.record.requester_label.as_str())),
+        );
+        let delegated_by = calm_optional_actor(
+            item.delegated_by
+                .as_deref()
+                .or_else(|| matched_card.and_then(|c| c.card.delegated_by.as_deref()))
+                .or_else(|| matched_approval.and_then(|a| a.delegated_by.as_deref())),
+        );
+
+        let swarm_id = item
+            .swarm_id
+            .as_ref()
+            .map(|s| s.as_str().to_owned())
+            .or_else(|| matched_card.map(|c| c.card.swarm_id.as_str().to_owned()))
+            .or_else(|| matched_approval.map(|a| a.record.swarm_id.as_str().to_owned()))
+            .unwrap_or_default();
+
+        let project_slug = item
+            .project_slug
+            .as_ref()
+            .map(|p| p.as_str().to_owned())
+            .or_else(|| matched_card.and_then(|c| c.project_slug.clone()))
+            .or_else(|| matched_approval.map(|a| a.record.project.as_str().to_owned()));
+
+        let title_fallback = if item_kind == "approval" {
+            format!(
+                "Approval for {}",
+                project_slug.as_deref().unwrap_or(if swarm_id.is_empty() {
+                    "mesh"
+                } else {
+                    swarm_id.as_str()
+                })
+            )
+        } else {
+            format!("{} from {}", item_kind, from.as_deref().unwrap_or("Peer"))
+        };
+        let title = calm_title(Some(item.title.as_str()), &title_fallback);
+        let summary = sanitize_hex_tokens_for_display(&item.summary);
+        let subtitle_origin = from.as_deref().or(node_label.as_deref()).unwrap_or("Peer");
+        let subtitle_scope = project_slug
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| (!swarm_id.is_empty()).then_some(swarm_id.as_str()))
+            .unwrap_or("inbox");
+        let subtitle = format!("{subtitle_origin} • {subtitle_scope}");
+
+        let (card_meta, card_approval_meta) = if let Some(raw_card) = matched_card {
+            let (cm, am) = card_meta_from_card(&raw_card.card);
+            (Some(cm), am)
+        } else if let Some(card_id) = item.card_id.clone() {
+            (
+                Some(MobileCardMeta {
+                    card_id,
+                    card_kind: item_kind.clone(),
+                    from: from.clone().unwrap_or_else(|| "Peer".to_owned()),
+                    choices: Vec::new(),
+                    multi_select: false,
+                    allow_freeform: item_kind == "question",
+                    actions: Vec::new(),
+                    response_count: 0,
+                }),
+                None,
+            )
+        } else {
+            (None, None)
+        };
+
+        let approval_meta = matched_approval
+            .map(|a| approval_meta_from_record(&a.record))
+            .or(card_approval_meta)
+            .or_else(|| approval_meta_from_projection_item(&item));
+
+        items.push(MobileInboxItem {
+            id: item.id,
+            item_kind,
+            title,
+            subtitle,
+            summary,
+            swarm_id,
+            project_slug,
+            node_label,
+            peer_id,
+            from,
+            delegated_by,
+            state: effective_state,
+            is_open,
+            is_expired,
+            is_snoozed,
+            tier: effective_tier.rank(),
+            tier_name: effective_tier,
+            snoozed_until_ms,
+            wake_on_activity,
+            created_at_ms: item.created_at_ms,
+            updated_at_ms: effective_updated_at,
+            expires_at_ms: item.expires_at_ms,
+            metadata: item.metadata,
+            approval: approval_meta,
+            card: card_meta,
+        });
+    }
+
+    finalize_mobile_inbox_projection(
+        items,
+        if snapshot.generated_at_ms > 0 {
+            snapshot.generated_at_ms
+        } else {
+            now_ms
+        },
+        snapshot.revision,
+        snapshot.cursor,
+    )
+}
+
+fn finalize_mobile_inbox_projection(
+    mut items: Vec<MobileInboxItem>,
+    generated_at_ms: u64,
+    revision: u64,
+    cursor: Option<String>,
+) -> MobileInboxProjection {
+    items.sort_by(cmp_canonical_inbox_item);
+
+    // Deterministic bounded pruning past `MAX_INBOX_CARDS`: because canonical 5-tier ordering
+    // places active open items (Tiers 0..=2) first, snoozed items (Tier 3) next, and resolved /
+    // expired items (Tier 4) last ordered newest-first, truncating to `MAX_INBOX_CARDS` always
+    // evicts the oldest resolved/expired items deterministically without silently freezing.
+    let pruned_count = items.len().saturating_sub(MAX_INBOX_CARDS);
+    if pruned_count > 0 {
+        items.truncate(MAX_INBOX_CARDS);
+    }
+
+    let mut tier_counts = InboxTierCounts::default();
+    for item in &items {
+        tier_counts.increment(item.tier_name);
+    }
+
+    MobileInboxProjection {
+        open_count: tier_counts.all_open(),
+        approval_count: tier_counts.needs_approval,
+        question_count: tier_counts.questions,
+        tier_counts,
+        pruned_count,
+        generated_at_ms,
+        revision,
+        cursor,
+        items,
+    }
+}
+
+/// Parse and project Attention Inbox JSON into the canonical 5-tier unblock-oldest-first mobile
+/// view (`OPP-07`, `[D83]`, `[D85]`, `PR-01`, `PR-02`, ADR 0021).
+///
+/// Accepts:
+/// 1. Direct canonical `epsilon_proto::InboxProjectionSnapshot` (either wrapped under
+///    `"projection"` as returned by daemon `inbox.list`, or at the top level), optionally
+///    enriched with `cards`/`open_cards`, `approvals`, and `triage_ops`.
+/// 2. PR-02 fallback input (`cards`/`open_cards`, `approvals`, `triage_ops`, plus legacy
+///    `items`/`decisions`/`alerts`), projected into the exact same 5-tier schema.
 pub fn parse_inbox_snapshot(
     raw_json: &str,
     now_ms: u64,
@@ -123,81 +889,209 @@ pub fn parse_inbox_snapshot(
     let input: InboxSnapshotInput = serde_json::from_str(raw_json)
         .map_err(|err| FfiError::InvalidJson(format!("invalid inbox snapshot JSON: {err}")))?;
 
-    if input.cards.len() > MAX_INBOX_CARDS {
+    let projection_len = input.projection.as_ref().map_or(0, |p| p.items.len());
+    let total_raw = projection_len
+        .saturating_add(input.cards.len())
+        .saturating_add(input.open_cards.len())
+        .saturating_add(input.approvals.len())
+        .saturating_add(input.triage_ops.len())
+        .saturating_add(input.items.len())
+        .saturating_add(input.decisions.len())
+        .saturating_add(input.alerts.len());
+    if total_raw > MAX_INBOX_RAW_INPUT_ITEMS {
         return Err(FfiError::InputTooLarge(format!(
-            "inbox snapshot contains {} cards (max {MAX_INBOX_CARDS})",
-            input.cards.len()
-        )));
-    }
-    if input.approvals.len() > MAX_INBOX_APPROVALS {
-        return Err(FfiError::InputTooLarge(format!(
-            "inbox snapshot contains {} approvals (max {MAX_INBOX_APPROVALS})",
-            input.approvals.len()
+            "inbox snapshot contains {total_raw} raw entries (max {MAX_INBOX_RAW_INPUT_ITEMS})"
         )));
     }
 
-    let mut items = Vec::with_capacity(input.approvals.len() + input.cards.len());
+    let triage_by_card = index_latest_triage_ops(input.triage_ops)?;
+
+    // Collect cards (supporting both `cards` and legacy daemon `open_cards` key).
+    let mut all_cards: Vec<RawInboxCardInput> =
+        Vec::with_capacity(input.cards.len() + input.open_cards.len());
+    all_cards.extend(input.cards);
+    all_cards.extend(input.open_cards);
+
+    // Detect either wrapped `"projection"` OR bare top-level `InboxProjectionSnapshot` JSON.
+    let direct_projection = if let Some(proj) = input.projection {
+        Some(proj)
+    } else if !input.items.is_empty() && input.items.iter().all(is_canonical_projection_item_value)
+    {
+        let mut parsed_items = Vec::with_capacity(input.items.len());
+        for (idx, val) in input.items.iter().enumerate() {
+            let item: InboxProjectionItem = serde_json::from_value(val.clone()).map_err(|err| {
+                FfiError::InvalidJson(format!(
+                    "invalid canonical InboxProjectionItem at index {idx}: {err}"
+                ))
+            })?;
+            parsed_items.push(item);
+        }
+        let counts = input
+            .counts
+            .unwrap_or_else(|| InboxTierCounts::from_items(&parsed_items));
+        Some(InboxProjectionSnapshot {
+            items: parsed_items,
+            generated_at_ms: input.generated_at_ms.unwrap_or(now_ms),
+            counts,
+            cursor: input.cursor.clone(),
+            revision: input.revision.unwrap_or(0),
+        })
+    } else if input.counts.is_some()
+        && input.items.is_empty()
+        && all_cards.is_empty()
+        && input.approvals.is_empty()
+        && input.decisions.is_empty()
+        && input.alerts.is_empty()
+    {
+        Some(InboxProjectionSnapshot {
+            items: Vec::new(),
+            generated_at_ms: input.generated_at_ms.unwrap_or(now_ms),
+            counts: input.counts.unwrap_or_default(),
+            cursor: input.cursor.clone(),
+            revision: input.revision.unwrap_or(0),
+        })
+    } else {
+        None
+    };
+
+    if let Some(snapshot) = direct_projection {
+        let mut cards_by_id: BTreeMap<String, RawInboxCardInput> = BTreeMap::new();
+        for raw_card in all_cards {
+            cards_by_id
+                .entry(raw_card.card.card_id.clone())
+                .or_insert(raw_card);
+        }
+        let mut approvals_by_id: BTreeMap<String, RawInboxApprovalInput> = BTreeMap::new();
+        for raw_appr in input.approvals {
+            approvals_by_id
+                .entry(raw_appr.record.approval_id.clone())
+                .or_insert(raw_appr);
+        }
+        return Ok(project_canonical_snapshot(
+            snapshot,
+            &cards_by_id,
+            &approvals_by_id,
+            &triage_by_card,
+            input.node_label.as_deref(),
+            input.peer_id.as_deref(),
+            now_ms,
+        ));
+    }
+
+    // PR-02 Fallback Projection: project raw `approvals`, `cards`, `triage_ops`, and legacy
+    // `DecisionRequest` / `SystemAlert` entries into the exact same canonical 5-tier schema.
+    let mut items = Vec::with_capacity(
+        input.approvals.len()
+            + all_cards.len()
+            + input.items.len()
+            + input.decisions.len()
+            + input.alerts.len(),
+    );
     let mut seen_approval_ids: BTreeSet<String> = BTreeSet::new();
+    let mut seen_card_ids: BTreeSet<String> = BTreeSet::new();
+    let mut seen_item_ids: BTreeSet<String> = BTreeSet::new();
 
-    for rec in input.approvals {
-        seen_approval_ids.insert(rec.approval_id.clone());
+    for raw_appr in input.approvals {
+        let rec = raw_appr.record;
+        if !seen_approval_ids.insert(rec.approval_id.clone()) {
+            continue;
+        }
+        seen_item_ids.insert(rec.approval_id.clone());
+
         let effective_status =
             if rec.status == ApprovalStatus::Pending && now_ms >= rec.expires_at_ms {
                 ApprovalStatus::Expired
             } else {
                 rec.status
             };
-        let is_open = effective_status == ApprovalStatus::Pending;
+        let is_pending = effective_status == ApprovalStatus::Pending;
         let is_expired = effective_status == ApprovalStatus::Expired;
-        let urgency_rank = if is_open { 0 } else { 3 };
+        let updated_at_ms = rec
+            .decided_at_ms
+            .unwrap_or(rec.created_at_ms)
+            .max(rec.created_at_ms);
+
+        let (tier_name, snoozed_until_ms, wake_on_activity) = if !is_pending {
+            (InboxTier::Resolved, None, false)
+        } else {
+            let triage = triage_by_card.get(&rec.approval_id);
+            let (until, wake) = evaluate_triage_snooze(triage, updated_at_ms, now_ms);
+            if let Some(u) = until {
+                (InboxTier::Snoozed, Some(u), wake)
+            } else {
+                (InboxTier::NeedsApproval, None, wake)
+            }
+        };
 
         let calm_requester = calm_label(
             Some(rec.requester_label.as_str()),
             rec.requester_peer.as_str(),
             "Peer",
         );
+        let peer_id = raw_appr
+            .peer_id
+            .or_else(|| input.peer_id.clone())
+            .or_else(|| Some(rec.requester_peer.as_str().to_owned()));
+        let node_label = calm_optional_label(
+            raw_appr
+                .node_label
+                .as_deref()
+                .or(input.node_label.as_deref())
+                .or(Some(rec.requester_label.as_str())),
+            peer_id.as_deref(),
+            "Node",
+        );
+        let delegated_by = calm_optional_actor(raw_appr.delegated_by.as_deref());
         let title = calm_title(
             Some(rec.op_summary.as_str()),
             &format!("Approval for {}", rec.project.as_str()),
         );
         let subtitle = format!("{calm_requester} • {}", rec.project.as_str());
-        let target_peer = rec.request.target_peer.as_str().to_owned();
+        let approval_meta = approval_meta_from_record(&rec);
 
         items.push(MobileInboxItem {
-            id: rec.approval_id.clone(),
+            id: rec.approval_id,
             item_kind: "approval".to_owned(),
             title,
             subtitle,
             summary: sanitize_hex_tokens_for_display(&rec.op_summary),
             swarm_id: rec.swarm_id.as_str().to_owned(),
             project_slug: Some(rec.project.as_str().to_owned()),
+            node_label,
+            peer_id,
+            from: Some(calm_requester),
+            delegated_by,
             state: effective_status.as_str().to_owned(),
-            is_open,
+            is_open: tier_name.is_active(),
             is_expired,
-            urgency_rank,
+            is_snoozed: tier_name == InboxTier::Snoozed,
+            tier: tier_name.rank(),
+            tier_name,
+            snoozed_until_ms,
+            wake_on_activity,
             created_at_ms: rec.created_at_ms,
+            updated_at_ms,
             expires_at_ms: Some(rec.expires_at_ms),
-            approval: Some(MobileApprovalMeta {
-                approval_id: rec.approval_id,
-                dispatch_id: rec.dispatch_id,
-                payload_sha256_hex: rec.payload_sha256_hex.clone(),
-                target_peer_id: Some(target_peer.clone()),
-                short_target_fingerprint: short_fingerprint(&target_peer),
-                short_digest_fingerprint: short_fingerprint(&rec.payload_sha256_hex),
-                requester_label: Some(calm_requester),
-                requester_tier: Some(format_trust_tier(&rec.requester_tier)),
-            }),
+            metadata: BTreeMap::new(),
+            approval: Some(approval_meta),
             card: None,
         });
     }
 
-    for card in input.cards {
+    for raw_card in all_cards {
         // Avoid duplicating an approval already projected from the richer `ApprovalRecord`.
-        if let CardKind::Approval { approval_id, .. } = &card.kind
+        if let CardKind::Approval { approval_id, .. } = &raw_card.card.kind
             && seen_approval_ids.contains(approval_id)
         {
             continue;
         }
+        if !seen_card_ids.insert(raw_card.card.card_id.clone()) {
+            continue;
+        }
+        seen_item_ids.insert(raw_card.card.card_id.clone());
+
+        let updated_at_ms = card_updated_at_ms(&raw_card);
+        let card = raw_card.card;
 
         let effective_expires = match (&card.kind, card.expires_at_ms) {
             (CardKind::Approval { expires_at_ms, .. }, _) => Some(*expires_at_ms),
@@ -210,137 +1104,390 @@ pub fn parse_inbox_snapshot(
         } else {
             card.state
         };
-        let is_open = effective_state == CardLifecycleState::Open;
+        let is_card_open = effective_state == CardLifecycleState::Open;
         let is_expired = effective_state == CardLifecycleState::Expired;
-        let is_approval_card = matches!(card.kind, CardKind::Approval { .. });
-        let urgency_rank = if is_open && is_approval_card {
-            0
-        } else if is_open {
-            1
-        } else if effective_state == CardLifecycleState::Responded {
-            2
+
+        let base_tier = match &card.kind {
+            CardKind::Approval { .. } => InboxTier::NeedsApproval,
+            CardKind::Question { .. } => InboxTier::Questions,
+            _ => InboxTier::AlertsAndUpdates,
+        };
+
+        let (tier_name, snoozed_until_ms, wake_on_activity) = if !is_card_open {
+            (InboxTier::Resolved, None, false)
         } else {
-            3
+            let triage = triage_by_card.get(&card.card_id);
+            let (until, wake) = evaluate_triage_snooze(triage, updated_at_ms, now_ms);
+            if let Some(u) = until {
+                (InboxTier::Snoozed, Some(u), wake)
+            } else {
+                (base_tier, None, wake)
+            }
         };
 
         let calm_from = calm_label(Some(card.from.as_str()), card.from.as_str(), "Peer");
+        let delegated_by = calm_optional_actor(card.delegated_by.as_deref());
+        let peer_id = raw_card.peer_id.or_else(|| input.peer_id.clone());
+        let node_label = calm_optional_label(
+            raw_card
+                .node_label
+                .as_deref()
+                .or(input.node_label.as_deref()),
+            peer_id.as_deref(),
+            "Node",
+        );
         let default_title = default_card_title(&card.kind, &calm_from);
         let title = calm_title(card.title.as_deref(), &default_title);
         let subtitle = format!("{calm_from} • {}", card.swarm_id.as_str());
         let summary = sanitize_hex_tokens_for_display(card.kind.summary_text());
-
-        let (choices, multi_select, allow_freeform, actions, approval_meta) = match &card.kind {
-            CardKind::Question {
-                choices,
-                multi_select,
-                allow_freeform,
-                ..
-            } => (
-                choices.clone(),
-                *multi_select,
-                *allow_freeform,
-                Vec::new(),
-                None,
-            ),
-            CardKind::Custom { actions, .. } => (Vec::new(), false, false, actions.clone(), None),
-            CardKind::Approval {
-                approval_id,
-                dispatch_id,
-                payload_sha256,
-                target_peer_id,
-                ..
-            } => {
-                let target_str = target_peer_id.as_ref().map(|p| p.as_str().to_owned());
-                let target_fp = target_str
-                    .as_deref()
-                    .map(short_fingerprint)
-                    .unwrap_or_default();
-                let meta = MobileApprovalMeta {
-                    approval_id: approval_id.clone(),
-                    dispatch_id: dispatch_id.clone(),
-                    payload_sha256_hex: payload_sha256.clone(),
-                    target_peer_id: target_str,
-                    short_target_fingerprint: target_fp,
-                    short_digest_fingerprint: short_fingerprint(payload_sha256),
-                    requester_label: Some(calm_from.clone()),
-                    requester_tier: None,
-                };
-                (Vec::new(), false, false, Vec::new(), Some(meta))
-            }
-            _ => (Vec::new(), false, false, Vec::new(), None),
-        };
+        let (card_meta, approval_meta) = card_meta_from_card(&card);
 
         items.push(MobileInboxItem {
-            id: card.card_id.clone(),
+            id: card.card_id,
             item_kind: card.kind.kind_name().to_owned(),
             title,
             subtitle,
             summary,
             swarm_id: card.swarm_id.as_str().to_owned(),
-            project_slug: None,
+            project_slug: raw_card.project_slug,
+            node_label,
+            peer_id,
+            from: Some(calm_from),
+            delegated_by,
             state: effective_state.as_str().to_owned(),
-            is_open,
+            is_open: tier_name.is_active(),
             is_expired,
-            urgency_rank,
+            is_snoozed: tier_name == InboxTier::Snoozed,
+            tier: tier_name.rank(),
+            tier_name,
+            snoozed_until_ms,
+            wake_on_activity,
             created_at_ms: card.created_at_ms,
+            updated_at_ms,
             expires_at_ms: effective_expires,
+            metadata: BTreeMap::new(),
             approval: approval_meta,
-            card: Some(MobileCardMeta {
-                card_id: card.card_id,
-                card_kind: card.kind.kind_name().to_owned(),
-                from: calm_from,
-                choices,
-                multi_select,
-                allow_freeform,
-                actions,
-                response_count: card.responses.len(),
-            }),
+            card: Some(card_meta),
         });
     }
 
-    items.sort_by(|a, b| {
-        let a_deadline = if a.is_open {
-            a.expires_at_ms.unwrap_or(u64::MAX)
-        } else {
-            u64::MAX
-        };
-        let b_deadline = if b.is_open {
-            b.expires_at_ms.unwrap_or(u64::MAX)
-        } else {
-            u64::MAX
-        };
-        (
-            a.urgency_rank,
-            a.is_expired,
-            a_deadline,
-            Reverse(a.created_at_ms),
-            a.id.as_str(),
-        )
-            .cmp(&(
-                b.urgency_rank,
-                b.is_expired,
-                b_deadline,
-                Reverse(b.created_at_ms),
-                b.id.as_str(),
-            ))
-    });
+    // Project PR-02 legacy `InboxItem` entries (e.g. `DecisionRequest` / `SystemAlert` from
+    // pre-Wave-2 `inbox.list` `"items"` arrays) without duplicating already-projected approvals/cards.
+    for (idx, raw_val) in input.items.into_iter().enumerate() {
+        let legacy: InboxItem = serde_json::from_value(raw_val).map_err(|err| {
+            FfiError::InvalidJson(format!("invalid legacy InboxItem at index {idx}: {err}"))
+        })?;
+        if legacy.kind == InboxItemKind::Approval
+            && (seen_approval_ids.contains(&legacy.item_id)
+                || legacy
+                    .approval_id
+                    .as_deref()
+                    .is_some_and(|id| seen_approval_ids.contains(id)))
+        {
+            continue;
+        }
+        if legacy.kind == InboxItemKind::Card && seen_card_ids.contains(&legacy.item_id) {
+            continue;
+        }
+        if !seen_item_ids.insert(legacy.item_id.clone()) {
+            continue;
+        }
 
-    let open_count = items.iter().filter(|item| item.is_open).count();
-    let approval_count = items
-        .iter()
-        .filter(|item| item.is_open && item.item_kind == "approval")
-        .count();
-    let question_count = items
-        .iter()
-        .filter(|item| item.is_open && item.item_kind == "question")
-        .count();
+        let status_lc = legacy.status.trim().to_ascii_lowercase();
+        let raw_open = matches!(status_lc.as_str(), "" | "open" | "pending");
+        let is_expired = status_lc == "expired"
+            || (raw_open && legacy.expires_at_ms.is_some_and(|exp| now_ms >= exp));
+        let effective_state = if is_expired {
+            "expired".to_owned()
+        } else if status_lc.is_empty() {
+            "open".to_owned()
+        } else {
+            status_lc
+        };
+        let updated_at_ms = legacy.created_at_ms;
+        let base_tier = match legacy.kind {
+            InboxItemKind::Approval => InboxTier::NeedsApproval,
+            InboxItemKind::DecisionRequest | InboxItemKind::Alert | InboxItemKind::Card => {
+                InboxTier::AlertsAndUpdates
+            }
+        };
+        let (tier_name, snoozed_until_ms, wake_on_activity) = if !raw_open || is_expired {
+            (InboxTier::Resolved, None, false)
+        } else {
+            let triage = triage_by_card.get(&legacy.item_id);
+            let (until, wake) = evaluate_triage_snooze(triage, updated_at_ms, now_ms);
+            if let Some(u) = until {
+                (InboxTier::Snoozed, Some(u), wake)
+            } else {
+                (base_tier, None, wake)
+            }
+        };
 
-    Ok(MobileInboxProjection {
-        open_count,
-        approval_count,
-        question_count,
+        let item_kind = match legacy.kind {
+            InboxItemKind::Approval => "approval",
+            InboxItemKind::DecisionRequest => "decision",
+            InboxItemKind::Alert => "alert",
+            InboxItemKind::Card => "card",
+        }
+        .to_owned();
+        let peer_id = legacy
+            .source_peer
+            .as_ref()
+            .map(|p| p.as_str().to_owned())
+            .or_else(|| input.peer_id.clone());
+        let node_label = calm_optional_label(
+            legacy
+                .metadata
+                .get("node_label")
+                .map(String::as_str)
+                .or(input.node_label.as_deref()),
+            peer_id.as_deref(),
+            "Node",
+        );
+        let from = calm_optional_actor(legacy.from.as_deref());
+        let delegated_by =
+            calm_optional_actor(legacy.metadata.get("delegated_by").map(String::as_str));
+        let swarm_id = legacy
+            .swarm_id
+            .as_ref()
+            .map(|s| s.as_str().to_owned())
+            .unwrap_or_default();
+        let project_slug = legacy.project.as_ref().map(|p| p.as_str().to_owned());
+        let title = calm_title(Some(legacy.title.as_str()), "Operational Update");
+        let subtitle = format!(
+            "{} • {}",
+            from.as_deref().unwrap_or("Peer"),
+            project_slug
+                .as_deref()
+                .or_else(|| (!swarm_id.is_empty()).then_some(swarm_id.as_str()))
+                .unwrap_or("inbox")
+        );
+
+        items.push(MobileInboxItem {
+            id: legacy.item_id,
+            item_kind,
+            title,
+            subtitle,
+            summary: sanitize_hex_tokens_for_display(&legacy.summary),
+            swarm_id,
+            project_slug,
+            node_label,
+            peer_id,
+            from,
+            delegated_by,
+            state: effective_state,
+            is_open: tier_name.is_active(),
+            is_expired,
+            is_snoozed: tier_name == InboxTier::Snoozed,
+            tier: tier_name.rank(),
+            tier_name,
+            snoozed_until_ms,
+            wake_on_activity,
+            created_at_ms: legacy.created_at_ms,
+            updated_at_ms,
+            expires_at_ms: legacy.expires_at_ms,
+            metadata: legacy.metadata,
+            approval: None,
+            card: None,
+        });
+    }
+
+    // Project explicit PR-02 legacy `decisions` (DecisionRequest) array.
+    for dec in input.decisions {
+        if !seen_item_ids.insert(dec.id.clone()) {
+            continue;
+        }
+        let status_lc = dec
+            .status
+            .as_deref()
+            .unwrap_or("open")
+            .trim()
+            .to_ascii_lowercase();
+        let raw_open = matches!(status_lc.as_str(), "" | "open" | "pending");
+        let is_expired =
+            status_lc == "expired" || (raw_open && dec.expires_at_ms.is_some_and(|e| now_ms >= e));
+        let effective_state = if is_expired {
+            "expired".to_owned()
+        } else if status_lc.is_empty() {
+            "open".to_owned()
+        } else {
+            status_lc
+        };
+        let updated_at_ms = dec
+            .updated_at_ms
+            .unwrap_or(dec.created_at_ms)
+            .max(dec.created_at_ms);
+        let (tier_name, snoozed_until_ms, wake_on_activity) = if !raw_open || is_expired {
+            (InboxTier::Resolved, None, false)
+        } else {
+            let triage = triage_by_card.get(&dec.id);
+            let (until, wake) = evaluate_triage_snooze(triage, updated_at_ms, now_ms);
+            if let Some(u) = until {
+                (InboxTier::Snoozed, Some(u), wake)
+            } else {
+                (InboxTier::AlertsAndUpdates, None, wake)
+            }
+        };
+        let from = calm_optional_actor(dec.from.as_deref());
+        let delegated_by = calm_optional_actor(dec.delegated_by.as_deref());
+        let peer_id = dec.peer_id.or_else(|| input.peer_id.clone());
+        let node_label = calm_optional_label(
+            dec.node_label.as_deref().or(input.node_label.as_deref()),
+            peer_id.as_deref(),
+            "Node",
+        );
+        let swarm_id = dec.swarm_id.unwrap_or_default();
+        let title = calm_title(
+            dec.title.as_deref().or(dec.question.as_deref()),
+            "Decision Request",
+        );
+        let summary = sanitize_hex_tokens_for_display(
+            dec.summary
+                .as_deref()
+                .or(dec.question.as_deref())
+                .unwrap_or(&title),
+        );
+        let subtitle = format!(
+            "{} • {}",
+            from.as_deref().unwrap_or("Peer"),
+            dec.project_slug
+                .as_deref()
+                .or_else(|| (!swarm_id.is_empty()).then_some(swarm_id.as_str()))
+                .unwrap_or("inbox")
+        );
+        items.push(MobileInboxItem {
+            id: dec.id,
+            item_kind: "decision".to_owned(),
+            title,
+            subtitle,
+            summary,
+            swarm_id,
+            project_slug: dec.project_slug,
+            node_label,
+            peer_id,
+            from,
+            delegated_by,
+            state: effective_state,
+            is_open: tier_name.is_active(),
+            is_expired,
+            is_snoozed: tier_name == InboxTier::Snoozed,
+            tier: tier_name.rank(),
+            tier_name,
+            snoozed_until_ms,
+            wake_on_activity,
+            created_at_ms: dec.created_at_ms,
+            updated_at_ms,
+            expires_at_ms: dec.expires_at_ms,
+            metadata: BTreeMap::new(),
+            approval: None,
+            card: None,
+        });
+    }
+
+    // Project explicit PR-02 legacy `alerts` (SystemAlert) array.
+    for alert in input.alerts {
+        if !seen_item_ids.insert(alert.id.clone()) {
+            continue;
+        }
+        let status_lc = alert
+            .status
+            .as_deref()
+            .unwrap_or("open")
+            .trim()
+            .to_ascii_lowercase();
+        let raw_open = matches!(status_lc.as_str(), "" | "open" | "pending");
+        let is_expired = status_lc == "expired"
+            || (raw_open && alert.expires_at_ms.is_some_and(|e| now_ms >= e));
+        let effective_state = if is_expired {
+            "expired".to_owned()
+        } else if status_lc.is_empty() {
+            "open".to_owned()
+        } else {
+            status_lc
+        };
+        let updated_at_ms = alert
+            .updated_at_ms
+            .unwrap_or(alert.created_at_ms)
+            .max(alert.created_at_ms);
+        let (tier_name, snoozed_until_ms, wake_on_activity) = if !raw_open || is_expired {
+            (InboxTier::Resolved, None, false)
+        } else {
+            let triage = triage_by_card.get(&alert.id);
+            let (until, wake) = evaluate_triage_snooze(triage, updated_at_ms, now_ms);
+            if let Some(u) = until {
+                (InboxTier::Snoozed, Some(u), wake)
+            } else {
+                (InboxTier::AlertsAndUpdates, None, wake)
+            }
+        };
+        let from = calm_optional_actor(alert.from.as_deref());
+        let delegated_by = calm_optional_actor(alert.delegated_by.as_deref());
+        let peer_id = alert.peer_id.or_else(|| input.peer_id.clone());
+        let node_label = calm_optional_label(
+            alert.node_label.as_deref().or(input.node_label.as_deref()),
+            peer_id.as_deref(),
+            "Node",
+        );
+        let swarm_id = alert.swarm_id.unwrap_or_default();
+        let fallback_title = alert
+            .code
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty() && !is_raw_hex_wall(c))
+            .map(|c| format!("Alert: {c}"))
+            .unwrap_or_else(|| "Operational Alert".to_owned());
+        let title = calm_title(alert.title.as_deref(), &fallback_title);
+        let summary = sanitize_hex_tokens_for_display(
+            alert
+                .summary
+                .as_deref()
+                .or(alert.message.as_deref())
+                .unwrap_or(&title),
+        );
+        let subtitle = format!(
+            "{} • {}",
+            from.as_deref().unwrap_or("System"),
+            alert
+                .project_slug
+                .as_deref()
+                .or_else(|| (!swarm_id.is_empty()).then_some(swarm_id.as_str()))
+                .unwrap_or("inbox")
+        );
+        items.push(MobileInboxItem {
+            id: alert.id,
+            item_kind: "alert".to_owned(),
+            title,
+            subtitle,
+            summary,
+            swarm_id,
+            project_slug: alert.project_slug,
+            node_label,
+            peer_id,
+            from,
+            delegated_by,
+            state: effective_state,
+            is_open: tier_name.is_active(),
+            is_expired,
+            is_snoozed: tier_name == InboxTier::Snoozed,
+            tier: tier_name.rank(),
+            tier_name,
+            snoozed_until_ms,
+            wake_on_activity,
+            created_at_ms: alert.created_at_ms,
+            updated_at_ms,
+            expires_at_ms: alert.expires_at_ms,
+            metadata: BTreeMap::new(),
+            approval: None,
+            card: None,
+        });
+    }
+
+    Ok(finalize_mobile_inbox_projection(
         items,
-    })
+        input.generated_at_ms.unwrap_or(now_ms),
+        input.revision.unwrap_or(0),
+        input.cursor,
+    ))
 }
 
 fn default_card_title(kind: &CardKind, calm_from: &str) -> String {
@@ -383,7 +1530,7 @@ fn format_trust_tier(tier: &epsilon_proto::NodeTrustTier) -> String {
 }
 
 // -----------------------------------------------------------------------------
-// 2. Card Response Payload Builder (`epsilon_mobile_build_card_response_payload`)
+// 2. Card Response & Durable Triage Builders (`card.respond` / `inbox.respond` / `inbox.triage`)
 // -----------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
@@ -391,10 +1538,15 @@ fn format_trust_tier(tier: &epsilon_proto::NodeTrustTier) -> String {
 struct BuildCardResponseRequest {
     #[serde(default)]
     request_id: Option<RpcId>,
-    swarm_id: String,
+    #[serde(default)]
+    swarm_id: Option<String>,
+    #[serde(default)]
+    peer_id: Option<String>,
     card_id: String,
     #[serde(default)]
     actor: Option<String>,
+    #[serde(default)]
+    delegated_by: Option<String>,
     #[serde(default)]
     choice_ids: Vec<String>,
     #[serde(default)]
@@ -418,13 +1570,24 @@ pub struct BuiltCardResponse {
 }
 
 /// Construct and fail-closed validate a [`CardResponsePayload`], daemon-compatible
-/// `card.respond` [`RpcRequest`], and [`MobileRendezvousMessage::RpcRequest`].
+/// `card.respond` (or cross-node `inbox.respond` when `peer_id` is supplied) [`RpcRequest`],
+/// and [`MobileRendezvousMessage::RpcRequest`].
 pub fn build_card_response_payload(request_json: &str) -> Result<BuiltCardResponse, FfiError> {
     let req: BuildCardResponseRequest = serde_json::from_str(request_json).map_err(|err| {
         FfiError::InvalidJson(format!("invalid card response request JSON: {err}"))
     })?;
 
-    validate_slug_id("swarm_id", &req.swarm_id)?;
+    if let Some(swarm_id) = &req.swarm_id {
+        validate_slug_id("swarm_id", swarm_id)?;
+    }
+    if let Some(peer_id) = &req.peer_id {
+        validate_slug_id("peer_id", peer_id)?;
+    }
+    if req.swarm_id.is_none() && req.peer_id.is_none() {
+        return Err(FfiError::InvalidInput(
+            "card response must include swarm_id or peer_id".to_owned(),
+        ));
+    }
     validate_clean_id("card_id", &req.card_id)?;
 
     let actor = match req.actor {
@@ -433,6 +1596,13 @@ pub fn build_card_response_payload(request_json: &str) -> Result<BuiltCardRespon
             raw.trim().to_owned()
         }
         None => "owner".to_owned(),
+    };
+    let delegated_by = match req.delegated_by {
+        Some(raw) => {
+            validate_clean_id("delegated_by", &raw)?;
+            Some(raw.trim().to_owned())
+        }
+        None => None,
     };
 
     for choice in &req.choice_ids {
@@ -499,21 +1669,45 @@ pub fn build_card_response_payload(request_json: &str) -> Result<BuiltCardRespon
         .validate()
         .map_err(|err| FfiError::InvalidInput(format!("invalid card response payload: {err}")))?;
 
+    let use_inbox_respond = req.peer_id.is_some() || req.swarm_id.is_none();
+    let method = if use_inbox_respond {
+        "inbox.respond"
+    } else {
+        "card.respond"
+    };
+
     let mut params = Map::new();
-    params.insert("swarm_id".to_owned(), Value::String(req.swarm_id));
+    if let Some(swarm_id) = req.swarm_id {
+        params.insert("swarm_id".to_owned(), Value::String(swarm_id));
+    }
+    if let Some(peer_id) = req.peer_id {
+        params.insert("peer_id".to_owned(), Value::String(peer_id));
+    }
     params.insert("card_id".to_owned(), Value::String(payload.card_id.clone()));
     params.insert("from".to_owned(), Value::String(actor));
+    if let Some(delegated_by) = delegated_by {
+        params.insert("delegated_by".to_owned(), Value::String(delegated_by));
+    }
     params.insert(
         "selected_choices".to_owned(),
         serde_json::to_value(&payload.selected_choices).map_err(|err| {
             FfiError::InvalidJson(format!("failed to encode selected_choices: {err}"))
         })?,
     );
+    if use_inbox_respond && let Some(first_choice) = payload.selected_choices.first() {
+        params.insert(
+            "selected_choice".to_owned(),
+            Value::String(first_choice.clone()),
+        );
+    }
     if let Some(act) = &payload.action {
         params.insert("action".to_owned(), Value::String(act.clone()));
     }
     if let Some(text) = &payload.text {
         params.insert("text".to_owned(), Value::String(text.clone()));
+        if use_inbox_respond {
+            params.insert("answer".to_owned(), Value::String(text.clone()));
+        }
     }
     if let Some(data_json) = &payload.data_json {
         params.insert("data_json".to_owned(), data_json.clone());
@@ -528,11 +1722,108 @@ pub fn build_card_response_payload(request_json: &str) -> Result<BuiltCardRespon
     let rpc_id = req
         .request_id
         .unwrap_or_else(|| RpcId::String(format!("mobile-card-resp-{}", payload.card_id)));
-    let rpc_request = RpcRequest::new(rpc_id, "card.respond", Value::Object(params));
+    let rpc_request = RpcRequest::new(rpc_id, method, Value::Object(params));
     let message = MobileRendezvousMessage::RpcRequest(rpc_request.clone());
 
     Ok(BuiltCardResponse {
         payload,
+        rpc_request,
+        message,
+    })
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BuildInboxTriageInput {
+    #[serde(default)]
+    request_id: Option<RpcId>,
+    card_id: String,
+    #[serde(default)]
+    snoozed_until_ms: Option<u64>,
+    #[serde(default = "default_true")]
+    wake_on_activity: bool,
+    #[serde(default)]
+    actor: Option<String>,
+    #[serde(default)]
+    peer_id: Option<String>,
+    #[serde(default)]
+    updated_at_ms: Option<u64>,
+}
+
+/// Output returned by `epsilon_mobile_build_inbox_triage_request` (`OPP-06`, `[D83]`, ADR 0021).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BuiltInboxTriageRequest {
+    pub op: CardTriageOp,
+    pub rpc_request: RpcRequest,
+    pub message: MobileRendezvousMessage,
+}
+
+/// Construct and fail-closed validate a durable snooze / unsnooze [`CardTriageOp`],
+/// daemon-compatible `inbox.triage` [`RpcRequest`], and [`MobileRendezvousMessage::RpcRequest`].
+pub fn build_inbox_triage_request(request_json: &str) -> Result<BuiltInboxTriageRequest, FfiError> {
+    let req: BuildInboxTriageInput = serde_json::from_str(request_json).map_err(|err| {
+        FfiError::InvalidJson(format!("invalid inbox triage request JSON: {err}"))
+    })?;
+
+    validate_clean_id("card_id", &req.card_id)?;
+    let card_id = req.card_id.trim().to_owned();
+
+    let actor = match req.actor {
+        Some(raw) => {
+            validate_clean_id("actor", &raw)?;
+            raw.trim().to_owned()
+        }
+        None => "user".to_owned(),
+    };
+
+    if let Some(peer_id) = &req.peer_id {
+        validate_slug_id("peer_id", peer_id)?;
+    }
+
+    if let Some(until_ms) = req.snoozed_until_ms
+        && until_ms == 0
+    {
+        return Err(FfiError::InvalidInput(
+            "snoozed_until_ms must be > 0 when snoozing (omit or pass null to unsnooze)".to_owned(),
+        ));
+    }
+
+    let op = CardTriageOp {
+        card_id: card_id.clone(),
+        actor: actor.clone(),
+        snoozed_until_ms: req.snoozed_until_ms,
+        wake_on_activity: req.wake_on_activity,
+        updated_at_ms: req.updated_at_ms.unwrap_or(0),
+    };
+    op.validate()
+        .map_err(|err| FfiError::InvalidInput(format!("invalid card triage op: {err}")))?;
+
+    let mut params = Map::new();
+    params.insert("card_id".to_owned(), Value::String(card_id.clone()));
+    params.insert(
+        "snoozed_until_ms".to_owned(),
+        match req.snoozed_until_ms {
+            Some(ts) => Value::Number(ts.into()),
+            None => Value::Null,
+        },
+    );
+    params.insert(
+        "wake_on_activity".to_owned(),
+        Value::Bool(req.wake_on_activity),
+    );
+    params.insert("actor".to_owned(), Value::String(actor));
+    if let Some(peer_id) = req.peer_id {
+        params.insert("peer_id".to_owned(), Value::String(peer_id));
+    }
+
+    let rpc_id = req
+        .request_id
+        .unwrap_or_else(|| RpcId::String(format!("mobile-inbox-triage-{card_id}")));
+    let rpc_request = RpcRequest::new(rpc_id, "inbox.triage", Value::Object(params));
+    let message = MobileRendezvousMessage::RpcRequest(rpc_request.clone());
+
+    Ok(BuiltInboxTriageRequest {
+        op,
         rpc_request,
         message,
     })
@@ -560,6 +1851,8 @@ struct RawPulseNode {
     peer_id: String,
     #[serde(default)]
     label: Option<String>,
+    #[serde(default)]
+    node_label: Option<String>,
     #[serde(default)]
     role: Option<String>,
     #[serde(default)]
@@ -948,7 +2241,9 @@ pub fn parse_swarm_pulse_snapshot(raw_json: &str) -> Result<SwarmPulseProjection
             (_, Some(false)) => "offline".to_owned(),
             _ => "unknown".to_owned(),
         };
-        let label = calm_label(node.label.as_deref(), &node.peer_id, "Node");
+        let preferred_node_label =
+            first_non_empty([node.node_label.as_deref(), node.label.as_deref()]);
+        let label = calm_label(preferred_node_label, &node.peer_id, "Node");
         let fp = short_fingerprint(&node.peer_id);
         nodes.push(PulseNodeView {
             label,

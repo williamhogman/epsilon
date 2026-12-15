@@ -278,4 +278,33 @@ enum CalmFormat {
         default: return state.capitalized
         }
     }
+
+    static func displayTierLabel(_ tier: UInt8) -> String {
+        switch tier {
+        case 0: return "Needs Approval"
+        case 1: return "Questions"
+        case 2: return "Alerts & Updates"
+        case 3: return "Snoozed"
+        case 4: return "Resolved"
+        default: return "Inbox"
+        }
+    }
+
+    /// Formats a future snooze wakeup timestamp (`"wakes in 45m"`, `"wakes in 2h"`).
+    static func snoozeCountdown(untilMs: UInt64?, now: Date = Date()) -> String? {
+        guard let untilMs else { return nil }
+        let wake = Date(timeIntervalSince1970: TimeInterval(untilMs) / 1000.0)
+        let remaining = Int(wake.timeIntervalSince(now))
+        if remaining <= 0 {
+            return "waking soon"
+        } else if remaining < 60 {
+            return "wakes in \(remaining)s"
+        } else if remaining < 3600 {
+            return "wakes in \(remaining / 60)m"
+        } else if remaining < 86_400 {
+            return "wakes in \(remaining / 3600)h"
+        } else {
+            return "wakes in \(remaining / 86_400)d"
+        }
+    }
 }
