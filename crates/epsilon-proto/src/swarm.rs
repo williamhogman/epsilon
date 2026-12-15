@@ -55,15 +55,61 @@ pub enum MemberState {
     Killed,
 }
 
-/// Workspace isolation mode assigned to a swarm worker (ADR 0008).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+/// Workspace isolation mode assigned to an agent or scope (`OPP-03`, `[D80]`, `[D85]`, ADR 0008, ADR 0021).
+///
+/// Five orthogonal modes:
+/// - `None`: no repository checkout; clean read-only or scratch `cwd`.
+/// - `Isolated`: private `0700` non-git state directory (`<home>/scopes/<scope_id>/workspace/`)
+///   holding durable `memory/MEMORY.md` and notes without touching any project repository.
+/// - `Inherit` (default for `PR-02` backwards compatibility): share parent/base checkout.
+/// - `Worktree`: isolated git worktree / `hyperrepo` workspace on its own branch.
+/// - `Fork`: isolated workspace cloned/forked from a sibling agent's workspace.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
-#[derive(Default)]
 pub enum WorkspaceMode {
+    None,
+    Isolated,
     #[default]
     Inherit,
     Worktree,
     Fork,
+}
+
+impl WorkspaceMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Isolated => "isolated",
+            Self::Inherit => "inherit",
+            Self::Worktree => "worktree",
+            Self::Fork => "fork",
+        }
+    }
+}
+
+impl fmt::Display for WorkspaceMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for WorkspaceMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "none" => Ok(Self::None),
+            "isolated" => Ok(Self::Isolated),
+            "inherit" => Ok(Self::Inherit),
+            "worktree" => Ok(Self::Worktree),
+            "fork" => Ok(Self::Fork),
+            other => Err(format!(
+                "unknown workspace mode '{other}' (expected none, isolated, inherit, worktree, or fork)"
+            )),
+        }
+    }
 }
 
 /// Roster record for one swarm member (`coordinator` or named worker).
@@ -130,6 +176,8 @@ pub struct BoardMessage {
     pub seq: u64,
     pub swarm_id: SwarmId,
     pub from: String,
+    /// Non-impersonating delegation principal (`--from <acting_agent> --delegated-by <principal>`,
+    /// `[D83]`, `PR-08`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegated_by: Option<String>,
     #[serde(default)]
@@ -233,6 +281,76 @@ impl FromStr for BoardEntryKind {
             "card_response" | "card-response" => Ok(Self::CardResponse),
             other => Err(format!(
                 "unknown board entry kind '{other}' (expected message, decision_request, handoff, task_card, review_verdict, system_alert, card, or card_response)"
+            )),
+        }
+    }
+}
+
+/// Canonical typed system event emitted on a Scope's unified causal Board (`OPP-05`, `OPP-09`,
+/// `[D80]`, `[D85]`, ADR 0021).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BoardEventKind {
+    SessionCompleted,
+    AnomalyDetected,
+    ScheduleFired,
+    StallDetected,
+    MemberStateChanged,
+    LeaseGranted,
+}
+
+impl BoardEventKind {
+    pub const ALL: &'static [Self] = &[
+        Self::SessionCompleted,
+        Self::AnomalyDetected,
+        Self::ScheduleFired,
+        Self::StallDetected,
+        Self::MemberStateChanged,
+        Self::LeaseGranted,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SessionCompleted => "session_completed",
+            Self::AnomalyDetected => "anomaly_detected",
+            Self::ScheduleFired => "schedule_fired",
+            Self::StallDetected => "stall_detected",
+            Self::MemberStateChanged => "member_state_changed",
+            Self::LeaseGranted => "lease_granted",
+        }
+    }
+
+    pub const fn tag_byte(self) -> u8 {
+        match self {
+            Self::SessionCompleted => 1,
+            Self::AnomalyDetected => 2,
+            Self::ScheduleFired => 3,
+            Self::StallDetected => 4,
+            Self::MemberStateChanged => 5,
+            Self::LeaseGranted => 6,
+        }
+    }
+}
+
+impl fmt::Display for BoardEventKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for BoardEventKind {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "session_completed" => Ok(Self::SessionCompleted),
+            "anomaly_detected" => Ok(Self::AnomalyDetected),
+            "schedule_fired" => Ok(Self::ScheduleFired),
+            "stall_detected" => Ok(Self::StallDetected),
+            "member_state_changed" => Ok(Self::MemberStateChanged),
+            "lease_granted" => Ok(Self::LeaseGranted),
+            other => Err(format!(
+                "unknown board event kind '{other}' (expected session_completed, anomaly_detected, schedule_fired, stall_detected, member_state_changed, or lease_granted)"
             )),
         }
     }
@@ -519,6 +637,8 @@ pub struct BoardEntry {
     pub seq: u64,
     pub swarm_id: SwarmId,
     pub from: String,
+    /// Non-impersonating delegation principal (`--from <acting_agent> --delegated-by <principal>`,
+    /// `[D83]`, `PR-08`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegated_by: Option<String>,
     #[serde(default)]
@@ -816,5 +936,52 @@ mod tests {
         assert_eq!(back_legacy.delegated_by.as_deref(), Some("user"));
         let upgraded = BoardEntry::from_message(back_legacy);
         assert_eq!(upgraded.delegated_by.as_deref(), Some("user"));
+    }
+
+    #[test]
+    fn workspace_mode_five_variants_roundtrip_and_default_is_inherit() {
+        assert_eq!(WorkspaceMode::default(), WorkspaceMode::Inherit);
+        for (mode, wire) in [
+            (WorkspaceMode::None, "none"),
+            (WorkspaceMode::Isolated, "isolated"),
+            (WorkspaceMode::Inherit, "inherit"),
+            (WorkspaceMode::Worktree, "worktree"),
+            (WorkspaceMode::Fork, "fork"),
+        ] {
+            assert_eq!(mode.as_str(), wire);
+            assert_eq!(mode.to_string(), wire);
+            assert_eq!(wire.parse::<WorkspaceMode>().unwrap(), mode);
+            let json = serde_json::to_string(&mode).expect("serialize WorkspaceMode");
+            assert_eq!(json, format!("\"{wire}\""));
+            let back: WorkspaceMode = serde_json::from_str(&json).expect("deserialize");
+            assert_eq!(back, mode);
+        }
+        assert!("unknown".parse::<WorkspaceMode>().is_err());
+    }
+
+    #[test]
+    fn board_event_kind_all_six_variants_roundtrip_with_distinct_tags() {
+        let expected = [
+            (BoardEventKind::SessionCompleted, "session_completed"),
+            (BoardEventKind::AnomalyDetected, "anomaly_detected"),
+            (BoardEventKind::ScheduleFired, "schedule_fired"),
+            (BoardEventKind::StallDetected, "stall_detected"),
+            (BoardEventKind::MemberStateChanged, "member_state_changed"),
+            (BoardEventKind::LeaseGranted, "lease_granted"),
+        ];
+        assert_eq!(BoardEventKind::ALL.len(), 6);
+        let mut tags = std::collections::BTreeSet::new();
+        for (idx, (kind, wire)) in expected.into_iter().enumerate() {
+            assert_eq!(BoardEventKind::ALL[idx], kind);
+            assert_eq!(kind.as_str(), wire);
+            assert_eq!(kind.to_string(), wire);
+            assert_eq!(wire.parse::<BoardEventKind>().unwrap(), kind);
+            assert!(tags.insert(kind.tag_byte()), "duplicate tag_byte");
+            let json = serde_json::to_string(&kind).expect("serialize BoardEventKind");
+            assert_eq!(json, format!("\"{wire}\""));
+            let back: BoardEventKind = serde_json::from_str(&json).expect("deserialize");
+            assert_eq!(back, kind);
+        }
+        assert!("other".parse::<BoardEventKind>().is_err());
     }
 }
