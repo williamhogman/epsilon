@@ -114,20 +114,9 @@ impl ReflectionSessionTracker {
 
         // Enforce strict PR-08 memory cap via deterministic FIFO eviction of idle entries.
         while self.entries.len() >= MAX_TRACKED_REFLECTED_SESSIONS {
-            let evict_idx = self
-                .fifo_order
-                .iter()
-                .position(|sid| self.entries.get(sid).is_some_and(|w| !w.in_flight));
-            match evict_idx {
-                Some(idx) => {
-                    if let Some(evicted) = self.fifo_order.remove(idx) {
-                        self.entries.remove(&evicted);
-                    }
-                }
-                None => {
-                    // All MAX_TRACKED_REFLECTED_SESSIONS slots are actively in_flight; fail closed.
-                    return false;
-                }
+            if !self.evict_one_idle_fifo() {
+                // All MAX_TRACKED_REFLECTED_SESSIONS slots are actively in_flight; fail closed.
+                return false;
             }
         }
 
@@ -154,6 +143,130 @@ impl ReflectionSessionTracker {
 
     pub(crate) fn in_flight_count(&self) -> usize {
         self.entries.values().filter(|w| w.in_flight).count()
+    }
+
+    fn evict_one_idle_fifo(&mut self) -> bool {
+        let evict_idx = self
+            .fifo_order
+            .iter()
+            .position(|sid| self.entries.get(sid).is_some_and(|w| !w.in_flight));
+        match evict_idx {
+            Some(idx) => {
+                if let Some(evicted) = self.fifo_order.remove(idx) {
+                    self.entries.remove(&evicted);
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Deterministically hydrate per-session reflection watermarks and spawn counts from
+    /// persisted `reflections.jsonl` and `sessions.jsonl` records on daemon startup (`PR-08`).
+    ///
+    /// Strictly bounded by `MAX_TRACKED_REFLECTED_SESSIONS` with deterministic FIFO eviction of
+    /// the oldest reflected sessions; all hydrated entries start idle (`in_flight = false`).
+    pub(crate) fn hydrate_from_telemetry(
+        &mut self,
+        reflections: &[ReflectionRecord],
+        sessions: &[SessionMetrics],
+    ) -> usize {
+        if reflections.is_empty() {
+            return 0;
+        }
+
+        // Aggregate completed reflection counts and latest timestamp per source session.
+        // Value: (spawn_count, latest_reflection_ts_ms, last_record_idx).
+        let mut refl_summary: BTreeMap<SessionId, (u32, u64, usize)> = BTreeMap::new();
+        for (idx, rec) in reflections.iter().enumerate() {
+            let entry = refl_summary
+                .entry(rec.source_session_id.clone())
+                .or_insert((0, 0, idx));
+            entry.0 = entry.0.saturating_add(1);
+            entry.1 = entry.1.max(rec.recorded_at_ms);
+            entry.2 = idx;
+        }
+
+        // Group session metrics snapshots only for sessions that have at least one reflection.
+        let mut metrics_by_session: BTreeMap<&SessionId, Vec<(usize, &SessionMetrics)>> =
+            BTreeMap::new();
+        for (idx, metrics) in sessions.iter().enumerate() {
+            if refl_summary.contains_key(&metrics.session_id) {
+                metrics_by_session
+                    .entry(&metrics.session_id)
+                    .or_default()
+                    .push((idx, metrics));
+            }
+        }
+
+        // Insert oldest-reflected sessions first so FIFO eviction deterministically retains
+        // the most recently reflected `MAX_TRACKED_REFLECTED_SESSIONS` sessions.
+        let mut ordered: Vec<(u64, usize, SessionId, u32)> = refl_summary
+            .into_iter()
+            .map(|(sid, (count, latest_ts, last_idx))| (latest_ts, last_idx, sid, count))
+            .collect();
+        ordered.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
+
+        let mut hydrated_count = 0usize;
+        for (latest_reflection_ts_ms, _last_idx, sid, spawn_count) in ordered {
+            let mut wm = SessionReflectionWatermark {
+                in_flight: false,
+                spawn_count,
+                last_tool_errors: 0,
+                last_repeated_failed_cmds: 0,
+                last_sleep_calls: 0,
+                last_low_cache_flagged: false,
+            };
+
+            if let Some(snapshots) = metrics_by_session.get(&sid) {
+                let mut matched_at_or_before = false;
+                for &(_idx, m) in snapshots {
+                    if m.recorded_at_ms <= latest_reflection_ts_ms {
+                        matched_at_or_before = true;
+                        wm.last_tool_errors = wm.last_tool_errors.max(m.tool_errors);
+                        wm.last_repeated_failed_cmds =
+                            wm.last_repeated_failed_cmds.max(m.repeated_failed_cmds);
+                        wm.last_sleep_calls = wm.last_sleep_calls.max(m.sleep_calls);
+                        wm.last_low_cache_flagged |= is_low_cache_anomaly(m);
+                    }
+                }
+                // Clock-skew fallback: if all snapshots have recorded_at_ms > latest_reflection_ts_ms,
+                // reconstruct from the latest matching snapshot so already-audited turns don't re-fire.
+                if !matched_at_or_before
+                    && let Some(&(_idx, latest_m)) = snapshots
+                        .iter()
+                        .max_by_key(|&&(idx, m)| (m.recorded_at_ms, idx))
+                {
+                    wm.last_tool_errors = latest_m.tool_errors;
+                    wm.last_repeated_failed_cmds = latest_m.repeated_failed_cmds;
+                    wm.last_sleep_calls = latest_m.sleep_calls;
+                    wm.last_low_cache_flagged = is_low_cache_anomaly(latest_m);
+                }
+            }
+
+            if let Some(existing) = self.entries.get_mut(&sid) {
+                existing.spawn_count = existing.spawn_count.max(wm.spawn_count);
+                existing.last_tool_errors = existing.last_tool_errors.max(wm.last_tool_errors);
+                existing.last_repeated_failed_cmds = existing
+                    .last_repeated_failed_cmds
+                    .max(wm.last_repeated_failed_cmds);
+                existing.last_sleep_calls = existing.last_sleep_calls.max(wm.last_sleep_calls);
+                existing.last_low_cache_flagged |= wm.last_low_cache_flagged;
+                hydrated_count += 1;
+                continue;
+            }
+
+            while self.entries.len() >= MAX_TRACKED_REFLECTED_SESSIONS {
+                if !self.evict_one_idle_fifo() {
+                    return self.entries.len().min(hydrated_count);
+                }
+            }
+            self.entries.insert(sid.clone(), wm);
+            self.fifo_order.push_back(sid);
+            hydrated_count += 1;
+        }
+
+        self.entries.len().min(hydrated_count)
     }
 }
 
@@ -238,6 +351,53 @@ impl DaemonState {
 
     pub(crate) fn telemetry_reflections_path(&self) -> PathBuf {
         self.telemetry_dir().join("reflections.jsonl")
+    }
+
+    /// Hydrate the in-memory `ReflectionSessionTracker` from persisted `<home>/telemetry/*.jsonl`
+    /// on daemon startup so revived sessions never re-trigger duplicate reflectors for historical
+    /// already-audited anomalies (`[D79]`, `PR-08`).
+    ///
+    /// Fail-soft with `warn!` on read errors so corrupt or missing telemetry never blocks daemon
+    /// startup; strictly reuses the `O_NOFOLLOW` bounded JSONL reader.
+    pub(crate) fn hydrate_reflection_tracker_from_telemetry(&self) {
+        let dir = self.telemetry_dir();
+        let reflections_path = self.telemetry_reflections_path();
+        let reflections = match read_private_jsonl_lines::<ReflectionRecord>(
+            &dir,
+            &reflections_path,
+        ) {
+            Ok(rows) => rows,
+            Err(err) => {
+                warn!(
+                    "failed to hydrate reflection tracker from '{}' (continuing with empty watermarks): {err}",
+                    reflections_path.display()
+                );
+                return;
+            }
+        };
+        if reflections.is_empty() {
+            return;
+        }
+
+        let sessions_path = self.telemetry_sessions_path();
+        let sessions = match read_private_jsonl_lines::<SessionMetrics>(&dir, &sessions_path) {
+            Ok(rows) => rows,
+            Err(err) => {
+                warn!(
+                    "failed to read session telemetry '{}' during reflection hydration (hydrating spawn counts only): {err}",
+                    sessions_path.display()
+                );
+                Vec::new()
+            }
+        };
+
+        let hydrated = self.hydrate_reflection_tracker_entries(&reflections, &sessions);
+        if hydrated > 0 {
+            info!(
+                "hydrated {hydrated} reflection watermark(s) from {}",
+                reflections_path.display()
+            );
+        }
     }
 
     /// Zero-token post-session telemetry hook invoked by `run_session_driver` after a turn finishes
@@ -1242,5 +1402,168 @@ mod tests {
             "oldest idle entry must be FIFO-evicted"
         );
         assert!(tracker.entries.contains_key(&extra));
+    }
+
+    fn sample_reflection(refl_id: &str, source_sid: &str, recorded_at_ms: u64) -> ReflectionRecord {
+        ReflectionRecord {
+            reflection_id: refl_id.to_owned(),
+            source_session_id: SessionId::from(source_sid),
+            reflector_session_id: Some(SessionId::from(format!("refl_{refl_id}"))),
+            project: Some(ProjectSlug::from("epsilon")),
+            swarm_id: None,
+            recorded_at_ms,
+            status: ReflectionStatus::NothingNotable,
+            summary: "audited".to_owned(),
+            findings: Vec::new(),
+            emitted_card_ids: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn tracker_hydrates_watermarks_spawn_counts_and_excludes_unaudited_snapshots() {
+        let mut tracker = ReflectionSessionTracker::default();
+        let sid = SessionId::from("sess-hyd");
+
+        // Snapshot 1 (t=1000): sleep_calls=1, tool_errors=2, repeated_failed_cmds=1, low cache.
+        let mut m1 = sample_metrics("sess-hyd", 1, 2, SessionOutcome::Completed);
+        m1.recorded_at_ms = 1_000;
+        m1.repeated_failed_cmds = 1;
+        m1.turns = DEFAULT_ANOMALY_MIN_TURNS_FOR_CACHE;
+        m1.prompt_tokens = DEFAULT_ANOMALY_MIN_PROMPT_TOKENS_FOR_CACHE;
+        m1.cache_hit_ratio = 0.10;
+
+        // Snapshot 2 (t=2000): unaudited post-reflection turn with sleep_calls=2 (recorded AFTER reflection at t=1500).
+        let mut m2_unaudited = sample_metrics("sess-hyd", 2, 2, SessionOutcome::Completed);
+        m2_unaudited.recorded_at_ms = 2_000;
+        m2_unaudited.repeated_failed_cmds = 1;
+
+        let reflections = vec![sample_reflection("r-1", "sess-hyd", 1_500)];
+        let hydrated =
+            tracker.hydrate_from_telemetry(&reflections, &[m1.clone(), m2_unaudited.clone()]);
+        assert_eq!(hydrated, 1);
+        assert_eq!(tracker.in_flight_count(), 0);
+
+        let wm = tracker.entries.get(&sid).expect("hydrated entry");
+        assert!(!wm.in_flight);
+        assert_eq!(wm.spawn_count, 1);
+        assert_eq!(wm.last_sleep_calls, 1);
+        assert_eq!(wm.last_tool_errors, 2);
+        assert_eq!(wm.last_repeated_failed_cmds, 1);
+        assert!(wm.last_low_cache_flagged);
+
+        // Clean turn carrying sticky Turn-1 anomalies -> rejected!
+        assert!(!tracker.try_begin_reflection(&sid, ReflectionPolicy::OnAnomaly, &m1));
+        // ReflectionPolicy::Always is also already capped at 1!
+        assert!(!tracker.try_begin_reflection(&sid, ReflectionPolicy::Always, &m1));
+        // Unaudited post-reflection anomaly delta (sleep_calls=2 > hydrated 1) -> allowed!
+        assert!(tracker.try_begin_reflection(&sid, ReflectionPolicy::OnAnomaly, &m2_unaudited));
+        tracker.finish_reflection(&sid);
+        assert_eq!(tracker.entries.get(&sid).unwrap().spawn_count, 2);
+    }
+
+    #[test]
+    fn tracker_hydration_clock_skew_fallback_and_bounded_fifo_cap() {
+        // 1. Clock skew: reflection recorded_at_ms (500) < metrics recorded_at_ms (600, 700).
+        let mut skew_tracker = ReflectionSessionTracker::default();
+        let mut m_early = sample_metrics("sess-skew", 1, 0, SessionOutcome::Completed);
+        m_early.recorded_at_ms = 600;
+        let mut m_late = sample_metrics("sess-skew", 3, 4, SessionOutcome::Completed);
+        m_late.recorded_at_ms = 700;
+        let r_skew = vec![
+            sample_reflection("r-s1", "sess-skew", 400),
+            sample_reflection("r-s2", "sess-skew", 500),
+            sample_reflection("r-s3", "sess-skew", 500),
+        ];
+        assert_eq!(
+            skew_tracker.hydrate_from_telemetry(&r_skew, &[m_early, m_late.clone()]),
+            1
+        );
+        let skew_sid = SessionId::from("sess-skew");
+        let wm = skew_tracker.entries.get(&skew_sid).unwrap();
+        assert_eq!(wm.spawn_count, 3);
+        assert_eq!(wm.last_sleep_calls, 3);
+        assert_eq!(wm.last_tool_errors, 4);
+        assert!(!wm.in_flight);
+        // Hard cap (3) already reached via hydrated reflections -> even a new anomaly is blocked.
+        let m_more = sample_metrics("sess-skew", 4, 5, SessionOutcome::Error);
+        assert!(!skew_tracker.try_begin_reflection(
+            &skew_sid,
+            ReflectionPolicy::OnAnomaly,
+            &m_more
+        ));
+
+        // 2. Strictly bounded capacity (MAX_TRACKED_REFLECTED_SESSIONS) with deterministic FIFO eviction.
+        let total = MAX_TRACKED_REFLECTED_SESSIONS + 5;
+        let mut reflections = Vec::with_capacity(total);
+        let mut sessions = Vec::with_capacity(total);
+        for i in 0..total {
+            let sid = format!("sess-cap-{i:04}");
+            let ts = 1_000 + i as u64;
+            let mut m = sample_metrics(&sid, 1, 0, SessionOutcome::Completed);
+            m.recorded_at_ms = ts;
+            sessions.push(m);
+            reflections.push(sample_reflection(&format!("r-{i:04}"), &sid, ts + 1));
+        }
+        let mut cap_tracker = ReflectionSessionTracker::default();
+        let kept = cap_tracker.hydrate_from_telemetry(&reflections, &sessions);
+        assert_eq!(kept, MAX_TRACKED_REFLECTED_SESSIONS);
+        assert_eq!(cap_tracker.entries.len(), MAX_TRACKED_REFLECTED_SESSIONS);
+        assert_eq!(cap_tracker.in_flight_count(), 0);
+        // Oldest 5 sessions were FIFO-evicted; newest 1024 are retained.
+        for i in 0..5 {
+            assert!(
+                !cap_tracker
+                    .entries
+                    .contains_key(&SessionId::from(format!("sess-cap-{i:04}"))),
+                "oldest session sess-cap-{i:04} should be FIFO-evicted"
+            );
+        }
+        for i in 5..total {
+            assert!(
+                cap_tracker
+                    .entries
+                    .contains_key(&SessionId::from(format!("sess-cap-{i:04}"))),
+                "recent session sess-cap-{i:04} should be retained"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn daemon_initialize_fails_soft_on_corrupt_or_symlink_telemetry() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let home_corrupt = tmp.path().join("home-corrupt");
+        let telemetry_dir = home_corrupt.join("telemetry");
+        fs::create_dir_all(&telemetry_dir).expect("mkdir telemetry");
+        fs::write(
+            telemetry_dir.join("reflections.jsonl"),
+            "{not valid json
+",
+        )
+        .expect("write corrupt reflections");
+
+        let cfg_corrupt = crate::DaemonConfig::for_home_dir(&home_corrupt)
+            .with_enable_iroh_inbound_supervisor(false);
+        let (state_corrupt, _) = DaemonState::initialize(cfg_corrupt)
+            .await
+            .expect("corrupt reflections.jsonl must fail soft on daemon startup");
+        state_corrupt.wait_for_idle_reflectors().await;
+
+        #[cfg(unix)]
+        {
+            let home_sym = tmp.path().join("home-sym");
+            let sym_dir = home_sym.join("telemetry");
+            fs::create_dir_all(&sym_dir).expect("mkdir sym telemetry");
+            let target = tmp.path().join("outside.jsonl");
+            fs::write(&target, "").expect("write outside target");
+            std::os::unix::fs::symlink(&target, sym_dir.join("reflections.jsonl"))
+                .expect("create symlink");
+
+            let cfg_sym = crate::DaemonConfig::for_home_dir(&home_sym)
+                .with_enable_iroh_inbound_supervisor(false);
+            let (state_sym, _) = DaemonState::initialize(cfg_sym)
+                .await
+                .expect("symlink reflections.jsonl must fail soft on daemon startup");
+            state_sym.wait_for_idle_reflectors().await;
+        }
     }
 }
