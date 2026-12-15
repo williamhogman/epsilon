@@ -1,6 +1,8 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+
 use epsilon_proto::{
     EntryId, EntryKind, EpochFenceNotice, ModelConfig, PeerId, SessionEntry, SessionId,
     SessionMeta, UserAgentBackupSnapshot, UserAgentPlacement, UserAgentRecord,
@@ -312,6 +314,17 @@ pub fn build_user_agent_system_prompt(record: &UserAgentRecord) -> String {
 /// under `<home>/user-agent/meta.json` and `<home>/user-agent/session.jsonl`
 /// (`PR-01`, `PR-02`, `PR-08`, `[D56]`, `[D57]`, ADR 0014).
 ///
+/// Crash-recoverable staging record persisted before `meta.json` during an epoch fence
+/// transition (`PR-02`, `PR-08`). `meta.json` serves as the single atomic commit point.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PendingEpochFenceCommit {
+    session_id: SessionId,
+    epoch: u64,
+    notice: EpochFenceNotice,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    promoted_session_jsonl: Option<String>,
+}
+
 /// Enforces monotonic `epoch` fencing on every write and migration so split-brain stale writers
 /// fail closed.
 pub struct UserAgentStore<F: WorkspaceFs + ?Sized> {
@@ -370,9 +383,11 @@ impl<F: WorkspaceFs + ?Sized> UserAgentStore<F> {
         join_posix_path(&self.user_agent_dir(), "fence.json")
     }
 
-    /// Return the persisted [`UserAgentRecord`] if initialized, or `None` if not yet initialized.
-    /// Fails closed on corrupt JSON or invalid epoch (`epoch == 0`).
-    pub async fn status(&self) -> CoreResult<Option<UserAgentRecord>> {
+    pub fn pending_fence_path(&self) -> String {
+        join_posix_path(&self.user_agent_dir(), "fence-pending.json")
+    }
+
+    async fn read_meta_raw(&self) -> CoreResult<Option<UserAgentRecord>> {
         let meta_path = self.meta_path();
         if !self.fs.exists(&meta_path).await? {
             return Ok(None);
@@ -390,6 +405,69 @@ impl<F: WorkspaceFs + ?Sized> UserAgentStore<F> {
             UserAgentPlacement::Pinned { server_id } => validate_server_id(server_id)?,
         }
         Ok(Some(record))
+    }
+
+    /// Reconcile any staged `fence-pending.json` left behind by a mid-commit crash (`PR-02`, `PR-08`).
+    ///
+    /// `meta.json` is the single atomic commit point:
+    /// - If `meta.json` matches `(pending.session_id, pending.epoch)`, the fence committed and we
+    ///   finish materializing `session.jsonl` (if promoted) and `fence.json` idempotently.
+    /// - Otherwise (`meta.json` missing or still at an older/different epoch), the staged fence
+    ///   never committed and we remove `fence-pending.json` without touching `session.jsonl`.
+    async fn reconcile_pending_fence(&self) -> CoreResult<Option<UserAgentRecord>> {
+        let pending_path = self.pending_fence_path();
+        if !self.fs.exists(&pending_path).await? {
+            return self.read_meta_raw().await;
+        }
+
+        let pending_raw = self.fs.read_to_string(&pending_path).await?;
+        let pending: PendingEpochFenceCommit =
+            serde_json::from_str(&pending_raw).map_err(|err| {
+                CoreError::InvalidEntry(format!(
+                    "corrupt pending epoch fence '{pending_path}': {err}"
+                ))
+            })?;
+        if pending.epoch == 0
+            || pending.notice.new_epoch != pending.epoch
+            || pending.notice.session_id != pending.session_id
+        {
+            return Err(CoreError::InvalidEntry(format!(
+                "corrupt pending epoch fence '{pending_path}': inconsistent epoch/session metadata"
+            )));
+        }
+
+        let current_meta = self.read_meta_raw().await?;
+        let committed = current_meta.as_ref().is_some_and(|meta| {
+            meta.session_id == pending.session_id && meta.epoch == pending.epoch
+        });
+
+        if committed {
+            if let Some(ref promoted_raw) = pending.promoted_session_jsonl {
+                let _ = SessionTree::from_jsonl(promoted_raw)?;
+                self.fs
+                    .write_bytes(&self.session_path(), promoted_raw.as_bytes())
+                    .await?;
+            }
+            let fence_json = serde_json::to_string_pretty(&pending.notice)
+                .map_err(|err| CoreError::InvalidEntry(err.to_string()))?;
+            self.fs
+                .write_bytes(&self.fence_path(), fence_json.as_bytes())
+                .await?;
+        }
+
+        match self.fs.remove_file(&pending_path).await {
+            Ok(()) | Err(CoreError::NotFound(_)) => {}
+            Err(err) => return Err(err),
+        }
+
+        Ok(current_meta)
+    }
+
+    /// Return the persisted [`UserAgentRecord`] if initialized, or `None` if not yet initialized.
+    /// Reconciles any incomplete crash-staged epoch fence and fails closed on corrupt JSON or
+    /// invalid epoch (`epoch == 0`).
+    pub async fn status(&self) -> CoreResult<Option<UserAgentRecord>> {
+        self.reconcile_pending_fence().await
     }
 
     /// Load the initialized [`UserAgentRecord`] or fail closed with `NotFound`.
@@ -412,8 +490,7 @@ impl<F: WorkspaceFs + ?Sized> UserAgentStore<F> {
         let server_id = server_id.into();
         validate_server_id(&server_id)?;
 
-        let meta_path = self.meta_path();
-        if self.fs.exists(&meta_path).await? {
+        if self.status().await?.is_some() {
             return Err(CoreError::InvalidState(
                 "user agent is already initialized; use migrate to change home server".to_owned(),
             ));
@@ -613,20 +690,24 @@ impl<F: WorkspaceFs + ?Sized> UserAgentStore<F> {
                 }
             }
             None => {
-                if is_ed25519_peer_id_hex(&previous_home) {
-                    let is_current_home = constant_time_eq(
-                        previous_home.as_bytes(),
-                        notice.issuer_public_key_hex.as_bytes(),
-                    );
-                    let is_local = local_peer.is_some_and(|lp| {
-                        constant_time_eq(lp.as_bytes(), notice.issuer_public_key_hex.as_bytes())
-                    });
-                    if !is_current_home && !is_local {
-                        return Err(CoreError::InvalidState(format!(
-                            "epoch fence issuer '{}' is not the current pinned home '{}' or local peer",
-                            notice.issuer_public_key_hex, previous_home
-                        )));
-                    }
+                if !is_ed25519_peer_id_hex(&previous_home) {
+                    return Err(CoreError::InvalidState(format!(
+                        "epoch fence rejected without explicit allowlist: pinned home '{previous_home}' is not a 64-hex Ed25519 peer ID"
+                    )));
+                }
+                let is_current_home = constant_time_eq(
+                    previous_home.as_bytes(),
+                    notice.issuer_public_key_hex.as_bytes(),
+                );
+                let is_local = local_peer.is_some_and(|lp| {
+                    is_ed25519_peer_id_hex(lp)
+                        && constant_time_eq(lp.as_bytes(), notice.issuer_public_key_hex.as_bytes())
+                });
+                if !is_current_home && !is_local {
+                    return Err(CoreError::InvalidState(format!(
+                        "epoch fence issuer '{}' is not the current pinned home '{}' or local peer",
+                        notice.issuer_public_key_hex, previous_home
+                    )));
                 }
             }
         }
@@ -634,8 +715,8 @@ impl<F: WorkspaceFs + ?Sized> UserAgentStore<F> {
         let is_new_home = local_peer.is_some_and(|lp| lp == notice.new_home_peer.as_str());
         let was_already_home = local_peer.is_some_and(|lp| lp == previous_home.as_str());
 
-        // Validate backup BEFORE mutating `meta.json` if this node is becoming the new home so a
-        // corrupt backup fails closed atomically without leaving a partial transition (`PR-02`).
+        // Validate backup BEFORE mutating any persisted file if this node is becoming the new home
+        // so a corrupt backup fails closed atomically without leaving a partial transition (`PR-02`).
         let promoted_backup_raw = if is_new_home && !was_already_home {
             let backup_path = self.backup_session_path();
             if self.fs.exists(&backup_path).await? {
@@ -658,20 +739,56 @@ impl<F: WorkspaceFs + ?Sized> UserAgentStore<F> {
             ..current
         };
 
+        // Pre-serialize all outputs before touching disk so serialization errors never tear state.
+        let pending = PendingEpochFenceCommit {
+            session_id: next.session_id.clone(),
+            epoch: next.epoch,
+            notice: notice.clone(),
+            promoted_session_jsonl: promoted_backup_raw,
+        };
+        let pending_json = serde_json::to_string_pretty(&pending)
+            .map_err(|err| CoreError::InvalidEntry(err.to_string()))?;
+        let meta_json = serde_json::to_string_pretty(&next)
+            .map_err(|err| CoreError::InvalidEntry(err.to_string()))?;
+        let fence_json = serde_json::to_string_pretty(notice)
+            .map_err(|err| CoreError::InvalidEntry(err.to_string()))?;
+
         let dir = self.user_agent_dir();
         self.fs.create_dir_all(&dir).await?;
-        if let Some(backup_raw) = promoted_backup_raw {
+
+        // Ordered atomic commit (`PR-02`, `PR-08`):
+        // 1. Persist single staging record (`fence-pending.json`) WITHOUT touching `session.jsonl`.
+        // 2. Atomically commit `meta.json` (single commit point). If this fails, remove the
+        //    staging file so `session.jsonl` and `meta.json` remain untouched at the old epoch.
+        // 3. Materialize `session.jsonl` (if promoted) and `fence.json`, then remove
+        //    `fence-pending.json`. Any crash between steps 2 and 3 is idempotently completed by
+        //    `reconcile_pending_fence` on the very next read or write.
+        let pending_path = self.pending_fence_path();
+        self.fs
+            .write_bytes(&pending_path, pending_json.as_bytes())
+            .await?;
+
+        if let Err(err) = self
+            .fs
+            .write_bytes(&self.meta_path(), meta_json.as_bytes())
+            .await
+        {
+            let _ = self.fs.remove_file(&pending_path).await;
+            return Err(err);
+        }
+
+        if let Some(ref backup_raw) = pending.promoted_session_jsonl {
             self.fs
                 .write_bytes(&self.session_path(), backup_raw.as_bytes())
                 .await?;
         }
-        self.write_meta(&next).await?;
-
-        let fence_json = serde_json::to_string_pretty(notice)
-            .map_err(|err| CoreError::InvalidEntry(err.to_string()))?;
         self.fs
             .write_bytes(&self.fence_path(), fence_json.as_bytes())
             .await?;
+        match self.fs.remove_file(&pending_path).await {
+            Ok(()) | Err(CoreError::NotFound(_)) => {}
+            Err(err) => return Err(err),
+        }
 
         Ok(next)
     }
@@ -793,5 +910,397 @@ mod tests {
         let prompt = build_user_agent_system_prompt(&record);
         assert!(prompt.contains("--from chief-of-staff --delegated-by user"));
         assert!(!prompt.contains("--from user"));
+    }
+
+    struct TestClock(std::sync::atomic::AtomicU64);
+    impl Clock for TestClock {
+        fn now_ms(&self) -> u64 {
+            self.0.fetch_add(10, std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    struct TestRng(std::sync::atomic::AtomicU64);
+    impl RngSource for TestRng {
+        fn next_u64(&self) -> u64 {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    struct TestSigner(String);
+    impl SignatureSigner for TestSigner {
+        fn public_key_hex(&self) -> String {
+            self.0.clone()
+        }
+        fn sign(&self, payload: &[u8]) -> String {
+            format!("sig-{}-{}", self.0, sha256_hex(payload))
+        }
+    }
+
+    struct TestVerifier;
+    impl SignatureVerifier for TestVerifier {
+        fn verify(&self, public_key_hex: &str, payload: &[u8], signature_hex: &str) -> bool {
+            signature_hex == format!("sig-{public_key_hex}-{}", sha256_hex(payload))
+        }
+    }
+
+    #[derive(Default)]
+    struct FaultInjectingFs {
+        files: std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>,
+        fail_next_write_suffix: std::sync::Mutex<Option<String>>,
+    }
+
+    impl FaultInjectingFs {
+        fn fail_next_write_ending_with(&self, suffix: &str) {
+            *self.fail_next_write_suffix.lock().unwrap() = Some(suffix.to_owned());
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl WorkspaceFs for FaultInjectingFs {
+        async fn read_bytes(&self, path: &str) -> CoreResult<Vec<u8>> {
+            self.files
+                .lock()
+                .unwrap()
+                .get(path)
+                .cloned()
+                .ok_or_else(|| CoreError::NotFound(path.to_owned()))
+        }
+        async fn read_to_string(&self, path: &str) -> CoreResult<String> {
+            let bytes = self.read_bytes(path).await?;
+            String::from_utf8(bytes).map_err(|e| CoreError::InvalidEntry(e.to_string()))
+        }
+        async fn write_bytes(&self, path: &str, data: &[u8]) -> CoreResult<()> {
+            let should_fail = {
+                let mut slot = self.fail_next_write_suffix.lock().unwrap();
+                if slot.as_deref().is_some_and(|suffix| path.ends_with(suffix)) {
+                    *slot = None;
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_fail {
+                return Err(CoreError::Io(format!("injected write failure on '{path}'")));
+            }
+            self.files
+                .lock()
+                .unwrap()
+                .insert(path.to_owned(), data.to_vec());
+            Ok(())
+        }
+        async fn append_line(&self, path: &str, line: &str) -> CoreResult<()> {
+            let mut guard = self.files.lock().unwrap();
+            let entry = guard.entry(path.to_owned()).or_default();
+            entry.extend_from_slice(line.as_bytes());
+            entry.push(b'\n');
+            Ok(())
+        }
+        async fn exists(&self, path: &str) -> CoreResult<bool> {
+            Ok(self.files.lock().unwrap().contains_key(path))
+        }
+        async fn list_dir(&self, _path: &str) -> CoreResult<Vec<String>> {
+            Ok(Vec::new())
+        }
+        async fn create_dir_all(&self, _path: &str) -> CoreResult<()> {
+            Ok(())
+        }
+        async fn remove_file(&self, path: &str) -> CoreResult<()> {
+            self.files
+                .lock()
+                .unwrap()
+                .remove(path)
+                .map(|_| ())
+                .ok_or_else(|| CoreError::NotFound(path.to_owned()))
+        }
+    }
+
+    fn hex_peer(byte_char: char) -> String {
+        std::iter::repeat_n(byte_char, 64).collect()
+    }
+
+    fn make_store(fs: Arc<FaultInjectingFs>) -> UserAgentStore<FaultInjectingFs> {
+        UserAgentStore::new(
+            "/home/test/.epsilon",
+            fs,
+            Arc::new(TestClock(std::sync::atomic::AtomicU64::new(1_000))),
+            Arc::new(TestRng(std::sync::atomic::AtomicU64::new(1))),
+        )
+    }
+
+    #[test]
+    fn epoch_fence_fails_closed_for_non_64_hex_server_id_when_allowlist_is_none() {
+        futures::executor::block_on(async {
+            let fs = Arc::new(FaultInjectingFs::default());
+            let mut store = make_store(Arc::clone(&fs));
+            let rec = store
+                .init_pinned("home-label-1", ModelConfig::new("gemini-3.1-pro-preview"))
+                .await
+                .expect("init with label server_id");
+
+            let peer_b = hex_peer('b');
+            let rogue_key = hex_peer('f');
+            let rogue_signer = TestSigner(rogue_key);
+            let rogue_notice = sign_epoch_fence(
+                rec.session_id.clone(),
+                PeerId::from(peer_b.as_str()),
+                2,
+                1,
+                2_000,
+                &rogue_signer,
+            )
+            .expect("sign rogue notice");
+
+            // allowed_issuers == None with non-64-hex pinned home MUST fail closed for rogue key.
+            let err = store
+                .apply_epoch_fence_with_allowlist(&rogue_notice, Some(&peer_b), None, &TestVerifier)
+                .await
+                .expect_err("rogue issuer must be rejected when server_id is non-64-hex");
+            assert!(err.to_string().contains("explicit allowlist"), "err={err}");
+            assert_eq!(store.status().await.unwrap().unwrap().epoch, 1);
+
+            // Even when issuer matches local_peer, non-64-hex server_id without allowlist fails closed.
+            let local_signer = TestSigner(peer_b.clone());
+            let local_notice = sign_epoch_fence(
+                rec.session_id.clone(),
+                PeerId::from(peer_b.as_str()),
+                2,
+                1,
+                2_100,
+                &local_signer,
+            )
+            .expect("sign local notice");
+            store
+                .apply_epoch_fence_with_allowlist(&local_notice, Some(&peer_b), None, &TestVerifier)
+                .await
+                .expect_err("non-64-hex server_id requires explicit allowlist");
+            assert_eq!(store.status().await.unwrap().unwrap().epoch, 1);
+
+            // Empty explicit allowlist also fails closed.
+            let empty = BTreeSet::new();
+            store
+                .apply_epoch_fence_with_allowlist(
+                    &local_notice,
+                    Some(&peer_b),
+                    Some(&empty),
+                    &TestVerifier,
+                )
+                .await
+                .expect_err("empty allowlist must fail closed");
+
+            // Explicit allowlist containing unauthorized key fails closed.
+            let mut other_allowlist = BTreeSet::new();
+            other_allowlist.insert(hex_peer('c'));
+            store
+                .apply_epoch_fence_with_allowlist(
+                    &local_notice,
+                    Some(&peer_b),
+                    Some(&other_allowlist),
+                    &TestVerifier,
+                )
+                .await
+                .expect_err("issuer outside allowlist must fail closed");
+
+            // Explicit allowlist containing issuer key succeeds even when previous home was a label.
+            let mut allowlist = BTreeSet::new();
+            allowlist.insert(peer_b.clone());
+            let updated = store
+                .apply_epoch_fence_with_allowlist(
+                    &local_notice,
+                    Some(&peer_b),
+                    Some(&allowlist),
+                    &TestVerifier,
+                )
+                .await
+                .expect("explicit allowlist authorizes migration from label server_id");
+            assert_eq!(updated.epoch, 2);
+            assert_eq!(
+                updated.placement,
+                UserAgentPlacement::Pinned { server_id: peer_b }
+            );
+        });
+    }
+
+    #[test]
+    fn epoch_fence_with_none_allowlist_enforces_64_hex_home_or_local_key() {
+        futures::executor::block_on(async {
+            let fs = Arc::new(FaultInjectingFs::default());
+            let mut store = make_store(Arc::clone(&fs));
+            let peer_a = hex_peer('a');
+            let peer_b = hex_peer('b');
+            let peer_c = hex_peer('c');
+            let rogue = hex_peer('e');
+
+            let rec = store
+                .init_pinned(peer_a.clone(), ModelConfig::new("gemini-3.1-pro-preview"))
+                .await
+                .expect("init with 64-hex peer_a");
+
+            // Unrelated 64-hex rogue key fails closed.
+            let rogue_notice = sign_epoch_fence(
+                rec.session_id.clone(),
+                PeerId::from(peer_b.as_str()),
+                2,
+                1,
+                2_000,
+                &TestSigner(rogue),
+            )
+            .expect("sign rogue");
+            store
+                .apply_epoch_fence(&rogue_notice, Some(&peer_b), &TestVerifier)
+                .await
+                .expect_err("rogue key must be rejected");
+
+            // Current pinned 64-hex home key succeeds with allowlist == None.
+            let home_notice = sign_epoch_fence(
+                rec.session_id.clone(),
+                PeerId::from(peer_b.as_str()),
+                2,
+                1,
+                2_100,
+                &TestSigner(peer_a),
+            )
+            .expect("sign from pinned home");
+            let rec2 = store
+                .apply_epoch_fence(&home_notice, Some(&peer_b), &TestVerifier)
+                .await
+                .expect("pinned home key authorized");
+            assert_eq!(rec2.epoch, 2);
+
+            // Local 64-hex peer key succeeds with allowlist == None.
+            let local_notice = sign_epoch_fence(
+                rec.session_id.clone(),
+                PeerId::from(peer_c.as_str()),
+                3,
+                2,
+                2_200,
+                &TestSigner(peer_c.clone()),
+            )
+            .expect("sign from local peer");
+            let rec3 = store
+                .apply_epoch_fence(&local_notice, Some(&peer_c), &TestVerifier)
+                .await
+                .expect("local peer key authorized");
+            assert_eq!(rec3.epoch, 3);
+        });
+    }
+
+    #[test]
+    fn epoch_fence_persistence_is_atomic_and_crash_recoverable_across_all_failure_points() {
+        futures::executor::block_on(async {
+            let fs = Arc::new(FaultInjectingFs::default());
+            let mut store = make_store(Arc::clone(&fs));
+            let peer_a = hex_peer('a');
+            let peer_b = hex_peer('b');
+            let signer_a = TestSigner(peer_a.clone());
+
+            let rec = store
+                .init_pinned(peer_a.clone(), ModelConfig::new("gemini-3.1-pro-preview"))
+                .await
+                .expect("init pinned");
+            let orig_session = fs
+                .read_to_string(&store.session_path())
+                .await
+                .expect("read orig session");
+            let orig_tree = SessionTree::from_jsonl(&orig_session).expect("parse orig");
+            let root_id = orig_tree.head_id().cloned().expect("root id");
+
+            // Seed a valid backup.jsonl with an extra UserMessage entry to be promoted on B.
+            let mut backup_tree = orig_tree.clone();
+            backup_tree
+                .append(SessionEntry {
+                    id: EntryId::from("ent-promoted"),
+                    parent_id: Some(root_id),
+                    ts_ms: 1_500,
+                    kind: EntryKind::UserMessage {
+                        text: "promoted history".to_owned(),
+                        mode: epsilon_proto::PromptMode::Normal,
+                    },
+                })
+                .expect("append backup entry");
+            let backup_jsonl = backup_tree.to_jsonl().expect("serialize backup");
+            fs.write_bytes(&store.backup_session_path(), backup_jsonl.as_bytes())
+                .await
+                .expect("seed backup.jsonl");
+
+            let fence_2 = sign_epoch_fence(
+                rec.session_id.clone(),
+                PeerId::from(peer_b.as_str()),
+                2,
+                1,
+                2_000,
+                &signer_a,
+            )
+            .expect("sign fence 2");
+
+            // 1. Failure on `meta.json` commit: `session.jsonl` MUST NOT be overwritten, `meta.json`
+            //    remains at epoch 1, and `fence-pending.json` is cleaned up.
+            fs.fail_next_write_ending_with("meta.json");
+            store
+                .apply_epoch_fence(&fence_2, Some(&peer_b), &TestVerifier)
+                .await
+                .expect_err("injected meta.json failure");
+            assert_eq!(
+                fs.read_to_string(&store.session_path()).await.unwrap(),
+                orig_session,
+                "session.jsonl must remain untouched when meta.json write fails"
+            );
+            assert!(!fs.exists(&store.pending_fence_path()).await.unwrap());
+            assert_eq!(store.status().await.unwrap().unwrap().epoch, 1);
+
+            // 2. Simulated crash AFTER staging `fence-pending.json` BEFORE `meta.json` commit:
+            //    next `status()` cleans up uncommitted staging record without mutating session.jsonl.
+            let uncommitted = PendingEpochFenceCommit {
+                session_id: rec.session_id.clone(),
+                epoch: 2,
+                notice: fence_2.clone(),
+                promoted_session_jsonl: Some(backup_jsonl.clone()),
+            };
+            fs.write_bytes(
+                &store.pending_fence_path(),
+                serde_json::to_string(&uncommitted).unwrap().as_bytes(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(store.status().await.unwrap().unwrap().epoch, 1);
+            assert!(!fs.exists(&store.pending_fence_path()).await.unwrap());
+            assert_eq!(
+                fs.read_to_string(&store.session_path()).await.unwrap(),
+                orig_session
+            );
+
+            // 3. Failure / simulated crash AFTER `meta.json` commit BEFORE `session.jsonl` write:
+            //    `meta.json` is at epoch 2, `fence-pending.json` remains, and the very next
+            //    `load_session_tree()` reconciles and promotes `session.jsonl` + writes `fence.json`!
+            fs.fail_next_write_ending_with("session.jsonl");
+            store
+                .apply_epoch_fence(&fence_2, Some(&peer_b), &TestVerifier)
+                .await
+                .expect_err("injected post-commit session.jsonl failure");
+            assert!(fs.exists(&store.pending_fence_path()).await.unwrap());
+            let reconciled_tree = store
+                .load_session_tree()
+                .await
+                .expect("load_session_tree reconciles pending fence");
+            assert_eq!(
+                reconciled_tree.head_id(),
+                Some(&EntryId::from("ent-promoted"))
+            );
+            assert_eq!(store.status().await.unwrap().unwrap().epoch, 2);
+            assert!(fs.exists(&store.fence_path()).await.unwrap());
+            assert!(!fs.exists(&store.pending_fence_path()).await.unwrap());
+
+            // 4. Corrupt `fence-pending.json` fails closed.
+            fs.write_bytes(&store.pending_fence_path(), b"{not-valid-json")
+                .await
+                .unwrap();
+            let err = store
+                .status()
+                .await
+                .expect_err("corrupt fence-pending.json must fail closed");
+            assert!(
+                err.to_string().contains("corrupt pending epoch fence"),
+                "err={err}"
+            );
+        });
     }
 }
