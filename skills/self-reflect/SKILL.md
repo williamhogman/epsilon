@@ -81,6 +81,7 @@ epsilon telemetry record \
   --summary "Repeated CLI flag error during patch invocation." \
   --finding-json '{
     "category": "tool_error",
+    "defect_key": "tool_error:patch-positional-file-flag",
     "summary": "Agent passed positional path to epsilon patch instead of --file",
     "evidence": "ent-12: `epsilon patch foo.rs` exited 2 twice before `--help`",
     "target": "coordinator",
@@ -89,23 +90,38 @@ epsilon telemetry record \
 ```
 
 Recommended lowercase category slugs: `harness_bug`, `tool_error`, `flaky_test`,
-`prompt_gap`, `workflow_friction`.
+`prompt_gap`, `workflow_friction`. Supply a stable lowercase `defect_key`
+(`^[a-z0-9][a-z0-9_.:-]*$`) when known (otherwise normalized deterministically
+from `category` + `summary`): duplicate Cards are suppressed automatically while
+an identical Card remains open or during the post-fix cooldown (proposed default
+24h, `"TBD, measure first"`).
 
-## 4. Scheduled Cross-Session Synthesis
+## 4. Flywheel Health, Post-Fix Outcome Verification, and Scheduled Synthesis
 
-For periodic or post-milestone synthesis across many sessions, compute the
-deterministic aggregate digest first (zero LLM tokens):
+Inspect overall `[D82]` flywheel health and track whether landed fixes actually
+eliminated recurrence (`[D4]` Verifiability):
 
 ```bash
+epsilon telemetry status --project <project_slug> --json
+epsilon telemetry mark-resolved --defect-key <key> --commit <commit_sha>
+epsilon telemetry verify-outcomes --project <project_slug> --json
+```
+
+Configure or inspect recurring zero-token-gated cross-session synthesis
+(proposed default cron `"0 */6 * * *"`, `"TBD, measure first"`):
+
+```bash
+epsilon telemetry schedule-synthesis --project <project_slug> --expression "0 */6 * * *"
 epsilon telemetry synthesize --project <project_slug> --limit 200 --json
 epsilon telemetry reflections --project <project_slug> --limit 100 --json
 ```
 
-Review `recurring_categories`, `anomalous_sessions`, `total_repeated_failed_cmds`,
-`total_sleep_calls`, and `avg_cache_hit_ratio`:
+When scheduled synthesis fires, the daemon evaluates the zero-token gate first
+over records strictly newer than the persisted synthesis watermark:
 
-- If no systemic pattern warrants action, finish cleanly without emitting Cards
-  (or record `nothing_notable` if auditing a specific milestone session).
-- If a recurring cross-session pattern exists, emit a single batched,
-  high-signal set of `[D78]` Cards (mechanical fixes to `@coordinator`, design
-  or prompt trade-offs to `@user`) rather than duplicating per-session alerts.
+- If no new anomalous sessions or unresolved defects occurred, it logs
+  `nothing_notable` quietly with **zero LLM tokens** and **zero Cards**.
+- When a synthesis reflector does run, review `recurring_categories`,
+  `anomalous_sessions`, `total_repeated_failed_cmds`, `total_sleep_calls`, and
+  `avg_cache_hit_ratio`, and emit a single batched, non-duplicate set of `[D78]`
+  Cards only for genuine systemic patterns.

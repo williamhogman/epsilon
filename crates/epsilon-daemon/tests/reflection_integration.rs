@@ -20,9 +20,12 @@ use epsilon_core::{
     Clock, CoreResult, ModelClient, ModelEventStream, ModelRequest, ModelStreamEvent,
 };
 use epsilon_daemon::{DaemonConfig, DaemonServer, RpcClient};
+use epsilon_proto::reflection::{
+    FlywheelHealthStatus, OutcomeVerificationReport, OutcomeVerificationStatus,
+};
 use epsilon_proto::{
-    Card, CardKind, CoreTool, InboxItem, InboxItemKind, ProjectRecord, ReflectionPolicy,
-    ReflectionRecord, ReflectionStatus, SessionMeta, SessionMetrics, SessionOutcome,
+    Card, CardKind, CoreTool, EntryKind, InboxItem, InboxItemKind, ProjectRecord, ReflectionPolicy,
+    ReflectionRecord, ReflectionStatus, SessionEntry, SessionMeta, SessionMetrics, SessionOutcome,
     SynthesisDigest, TokenUsage, ToolCall,
 };
 use futures::stream;
@@ -1445,4 +1448,991 @@ async fn reflection_watermark_persists_across_daemon_restart_without_duplicate_s
     assert_eq!(reflections_after_t3["count"], 2);
 
     running2.shutdown().await.expect("shutdown daemon 2");
+}
+
+#[tokio::test]
+async fn per_defect_deduplication_and_cooldown_lifecycle() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home_dir = tmp.path().join("home");
+    let repo_dir = tmp.path().join("repo");
+    fs::create_dir_all(&repo_dir).expect("mkdir repo");
+    init_git_repo(&repo_dir);
+
+    let clock = Arc::new(ManualClock::new(100_000));
+    let model = Arc::new(ScriptedModelClient::new(vec![
+        text_turn_with_usage("coord ack 1", 200, 100, 20),
+        text_turn_with_usage("coord ack 2", 200, 100, 20),
+    ]));
+
+    let config = DaemonConfig::for_home_dir(&home_dir)
+        .with_clock(Arc::clone(&clock) as Arc<dyn Clock>)
+        .with_model(Arc::clone(&model) as Arc<dyn ModelClient>)
+        .with_enable_auto_reflection(false)
+        .with_enable_iroh_inbound_supervisor(false);
+    let server = DaemonServer::bind(config).await.expect("bind daemon");
+    let sock = server.socket_path().to_path_buf();
+    let running = server.spawn();
+    let client = RpcClient::connect_unix(&sock).await.expect("connect");
+
+    client
+        .call(
+            "project.create",
+            json!({
+                "slug": "dedup-proj",
+                "repo_path": repo_dir.to_string_lossy(),
+                "reflection_policy": "on_anomaly",
+            }),
+        )
+        .await
+        .expect("project.create");
+    client
+        .call(
+            "swarm.create",
+            json!({
+                "swarm_id": "sw-dedup",
+                "title": "Dedup Swarm",
+                "base_repo_path": repo_dir.to_string_lossy(),
+                "project": "dedup-proj",
+            }),
+        )
+        .await
+        .expect("swarm.create");
+
+    let finding = json!({
+        "category": "harness_bug",
+        "defect_key": "harness_bug:stale-worktree-cwd",
+        "summary": "Reflector inherited deleted worker worktree",
+        "evidence": "ent-4: exit_code=126 No such file or directory",
+        "target": "coordinator",
+    });
+
+    // 1. First reflection with TWO identical findings in the same batch -> emits strictly 1 Card,
+    //    suppresses the intra-batch duplicate!
+    let res1 = client
+        .call(
+            "telemetry.record_reflection",
+            json!({
+                "source_session_id": "sess-dedup-1",
+                "swarm_id": "sw-dedup",
+                "project": "dedup-proj",
+                "status": "defects_found",
+                "summary": "Initial defect occurrence",
+                "findings": [finding.clone(), finding.clone()],
+                "cooldown_ms": 10_000,
+            }),
+        )
+        .await
+        .expect("record 1");
+    let rec1: ReflectionRecord =
+        serde_json::from_value(res1["reflection"].clone()).expect("ReflectionRecord 1");
+    assert_eq!(rec1.emitted_card_ids.len(), 1);
+    assert_eq!(
+        rec1.suppressed_defect_keys,
+        vec!["harness_bug:stale-worktree-cwd".to_owned()]
+    );
+    assert_eq!(res1["suppressed_findings"].as_array().unwrap().len(), 1);
+    let card_1_id = rec1.emitted_card_ids[0].clone();
+    assert_eq!(
+        rec1.findings[0].card_id.as_deref(),
+        Some(card_1_id.as_str())
+    );
+
+    // Verify Alert Card details include `defect_key`.
+    let card_show = client
+        .call(
+            "card.show",
+            json!({ "swarm_id": "sw-dedup", "card_id": card_1_id }),
+        )
+        .await
+        .expect("card.show");
+    let card_obj: Card = serde_json::from_value(card_show["card"].clone()).expect("Card");
+    match card_obj.kind {
+        CardKind::Alert { details, .. } => {
+            assert_eq!(
+                details.get("defect_key").map(String::as_str),
+                Some("harness_bug:stale-worktree-cwd")
+            );
+        }
+        other => panic!("expected Alert card, got {other:?}"),
+    }
+
+    // 2. Second reflection while Card 1 is still OPEN -> suppressed (`open_card`), 0 new Cards!
+    clock.advance(500);
+    let res2 = client
+        .call(
+            "telemetry.record_reflection",
+            json!({
+                "source_session_id": "sess-dedup-2",
+                "swarm_id": "sw-dedup",
+                "project": "dedup-proj",
+                "status": "defects_found",
+                "summary": "Duplicate while card open",
+                "findings": [finding.clone()],
+                "cooldown_ms": 10_000,
+            }),
+        )
+        .await
+        .expect("record 2");
+    assert!(res2["emitted_card_ids"].as_array().unwrap().is_empty());
+    assert_eq!(res2["suppressed_findings"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        res2["suppressed_findings"][0]["reason"]["reason"],
+        "open_card"
+    );
+
+    // 3. Resolve Card 1 on the board AND mark the defect resolved at t=101_000 (cooldown 10_000 -> until 111_000).
+    clock.advance(500);
+    client
+        .call(
+            "card.resolve",
+            json!({
+                "swarm_id": "sw-dedup",
+                "card_id": card_1_id,
+                "from": "coordinator",
+                "rationale": "Landed durable workspace fallback",
+            }),
+        )
+        .await
+        .expect("card.resolve");
+
+    let mark_res = client
+        .call(
+            "telemetry.mark_resolved",
+            json!({
+                "defect_key": "harness_bug:stale-worktree-cwd",
+                "resolved_by_commit": "abc1234",
+            }),
+        )
+        .await
+        .expect("telemetry.mark_resolved");
+    assert!(mark_res["updated_findings"].as_u64().unwrap() >= 1);
+
+    // 4. Report again WITHIN cooldown (t=105_000 < 111_000) -> suppressed (`cooldown_active`), 0 new Cards,
+    //    but record is STILL appended to reflections.jsonl for recurrence verification!
+    clock.advance(4_000);
+    let res3 = client
+        .call(
+            "telemetry.record_reflection",
+            json!({
+                "source_session_id": "sess-dedup-3",
+                "swarm_id": "sw-dedup",
+                "project": "dedup-proj",
+                "status": "defects_found",
+                "summary": "Suppressed during cooldown",
+                "findings": [finding.clone()],
+                "cooldown_ms": 10_000,
+            }),
+        )
+        .await
+        .expect("record 3");
+    assert!(res3["emitted_card_ids"].as_array().unwrap().is_empty());
+    assert_eq!(
+        res3["suppressed_findings"][0]["reason"]["reason"],
+        "cooldown_active"
+    );
+
+    // 5. Advance clock PAST cooldown (t=112_000 >= 111_000) -> re-filing is ALLOWED and emits Card #2!
+    clock.advance(7_000);
+    let res4 = client
+        .call(
+            "telemetry.record_reflection",
+            json!({
+                "source_session_id": "sess-dedup-4",
+                "swarm_id": "sw-dedup",
+                "project": "dedup-proj",
+                "status": "defects_found",
+                "summary": "Re-filed after cooldown expiry",
+                "findings": [finding],
+                "cooldown_ms": 10_000,
+            }),
+        )
+        .await
+        .expect("record 4");
+    let emitted4 = res4["emitted_card_ids"].as_array().unwrap();
+    assert_eq!(
+        emitted4.len(),
+        1,
+        "post-cooldown defect must emit a new Card"
+    );
+    assert_ne!(emitted4[0].as_str().unwrap(), card_1_id);
+    assert!(res4["suppressed_findings"].as_array().unwrap().is_empty());
+
+    // All 4 reflection records were durably persisted to reflections.jsonl.
+    let all_refls = client
+        .call("telemetry.reflections", json!({ "project": "dedup-proj" }))
+        .await
+        .expect("telemetry.reflections");
+    assert_eq!(all_refls["count"], 4);
+
+    running.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn post_fix_outcome_verification_tracks_verified_and_persists_recurrence() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home_dir = tmp.path().join("home");
+    let repo_dir = tmp.path().join("repo");
+    fs::create_dir_all(&repo_dir).expect("mkdir repo");
+    init_git_repo(&repo_dir);
+
+    let clock = Arc::new(ManualClock::new(200_000));
+    let model = Arc::new(ScriptedModelClient::new(vec![text_turn_with_usage(
+        "clean post-fix session 1",
+        1_000,
+        800,
+        50,
+    )]));
+
+    let config = DaemonConfig::for_home_dir(&home_dir)
+        .with_clock(Arc::clone(&clock) as Arc<dyn Clock>)
+        .with_model(Arc::clone(&model) as Arc<dyn ModelClient>)
+        .with_enable_auto_reflection(false)
+        .with_enable_iroh_inbound_supervisor(false);
+    let server = DaemonServer::bind(config).await.expect("bind daemon");
+    let sock = server.socket_path().to_path_buf();
+    let running = server.spawn();
+    let client = RpcClient::connect_unix(&sock).await.expect("connect");
+
+    client
+        .call(
+            "project.create",
+            json!({
+                "slug": "verify-proj",
+                "repo_path": repo_dir.to_string_lossy(),
+                "reflection_policy": "on_anomaly",
+            }),
+        )
+        .await
+        .expect("project.create");
+
+    // 1. Record an initial defect at t=200_000 and mark it resolved at t=201_000.
+    let rec_res = client
+        .call(
+            "telemetry.record_reflection",
+            json!({
+                "source_session_id": "sess-bug-1",
+                "project": "verify-proj",
+                "status": "defects_found",
+                "summary": "Patch CLI flag bug",
+                "findings": [{
+                    "category": "tool_error",
+                    "defect_key": "tool_error:patch-flag",
+                    "summary": "Ambiguous patch flag",
+                    "evidence": "ent-3: exit_code=2",
+                    "target": "coordinator"
+                }]
+            }),
+        )
+        .await
+        .expect("record initial defect");
+    let initial_refl_id = rec_res["reflection"]["reflection_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    clock.advance(1_000);
+    client
+        .call(
+            "telemetry.mark_resolved",
+            json!({
+                "reflection_id": initial_refl_id,
+                "resolved_by_commit": "deadbeef",
+            }),
+        )
+        .await
+        .expect("mark_resolved");
+
+    // Before any post-fix sessions -> AwaitingPostFixSessions.
+    let v0 = client
+        .call(
+            "telemetry.verify_outcomes",
+            json!({ "project": "verify-proj" }),
+        )
+        .await
+        .expect("verify_outcomes 0");
+    let rep0: OutcomeVerificationReport =
+        serde_json::from_value(v0["report"].clone()).expect("report 0");
+    assert_eq!(rep0.resolved_defects, 1);
+    assert_eq!(rep0.awaiting_verification, 1);
+    assert_eq!(
+        rep0.outcomes[0].status,
+        OutcomeVerificationStatus::AwaitingPostFixSessions
+    );
+
+    // 2. Run a clean post-fix session at t=202_000 -> VerifiedNonRecurring with recurrence_count == 0!
+    clock.advance(1_000);
+    client
+        .call(
+            "session.create",
+            json!({
+                "workspace_path": repo_dir.to_string_lossy(),
+                "session_id": "sess-postfix-clean",
+            }),
+        )
+        .await
+        .expect("session.create");
+    client
+        .call(
+            "session.prompt",
+            json!({ "session_id": "sess-postfix-clean", "text": "clean turn", "wait": true }),
+        )
+        .await
+        .expect("clean turn");
+
+    let v1 = client
+        .call(
+            "telemetry.verify_outcomes",
+            json!({ "project": "verify-proj" }),
+        )
+        .await
+        .expect("verify_outcomes 1");
+    let rep1: OutcomeVerificationReport =
+        serde_json::from_value(v1["report"].clone()).expect("report 1");
+    assert_eq!(rep1.verified_non_recurring, 1);
+    assert_eq!(rep1.recurred_defects, 0);
+    assert_eq!(rep1.outcomes[0].post_fix_sessions, 1);
+    assert_eq!(rep1.outcomes[0].recurrence_count, 0);
+    assert_eq!(
+        rep1.outcomes[0].status,
+        OutcomeVerificationStatus::VerifiedNonRecurring
+    );
+
+    // 3. Record a matching recurrence strictly AFTER resolved_at_ms -> Recurred & persisted to reflections.jsonl!
+    clock.advance(1_000);
+    client
+        .call(
+            "telemetry.record_reflection",
+            json!({
+                "source_session_id": "sess-bug-2",
+                "project": "verify-proj",
+                "status": "defects_found",
+                "summary": "Patch CLI flag bug recurred",
+                "findings": [{
+                    "category": "tool_error",
+                    "defect_key": "tool_error:patch-flag",
+                    "summary": "Ambiguous patch flag again",
+                    "evidence": "ent-9: exit_code=2",
+                    "target": "coordinator"
+                }]
+            }),
+        )
+        .await
+        .expect("record recurrence");
+
+    let v2 = client
+        .call(
+            "telemetry.verify_outcomes",
+            json!({ "project": "verify-proj", "persist": true }),
+        )
+        .await
+        .expect("verify_outcomes 2");
+    let rep2: OutcomeVerificationReport =
+        serde_json::from_value(v2["report"].clone()).expect("report 2");
+    assert_eq!(rep2.recurred_defects, 1);
+    assert_eq!(rep2.verified_non_recurring, 0);
+    assert_eq!(rep2.outcomes[0].recurrence_count, 1);
+    assert_eq!(rep2.outcomes[0].status, OutcomeVerificationStatus::Recurred);
+
+    // Verify `recurrence_count == 1` was durably persisted back into reflections.jsonl.
+    let refls_val = client
+        .call("telemetry.reflections", json!({ "project": "verify-proj" }))
+        .await
+        .expect("telemetry.reflections");
+    let refls: Vec<ReflectionRecord> =
+        serde_json::from_value(refls_val["reflections"].clone()).expect("reflections vec");
+    let orig = refls
+        .iter()
+        .find(|r| r.reflection_id == initial_refl_id)
+        .expect("original reflection");
+    assert_eq!(orig.recurrence_count, 1);
+    assert_eq!(orig.findings[0].recurrence_count, 1);
+
+    running.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn zero_token_scheduled_synthesis_gate_silent_when_clean_and_spawns_once_on_anomaly() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home_dir = tmp.path().join("home");
+    let repo_dir = tmp.path().join("repo");
+    fs::create_dir_all(&repo_dir).expect("mkdir repo");
+    init_git_repo(&repo_dir);
+
+    // Start at exact minute boundary: 600_000 ms (10 minutes past epoch).
+    let clock = Arc::new(ManualClock::new(600_000));
+    let model = Arc::new(ScriptedModelClient::new(vec![
+        // Call 1: clean session #1 turn
+        text_turn_with_usage("clean session 1 finished", 1_000, 800, 40),
+        // Calls 2-3: anomalous session #2 (`sleep 0`)
+        bash_call_turn("syn-sl-1", "sleep 0", 1_000, 800),
+        text_turn_with_usage("anomalous session 2 finished", 1_000, 800, 40),
+        // Call 4: scheduled synthesis reflector turn (strictly 1!)
+        text_turn_with_usage("synthesis reflector audited anomaly cleanly", 500, 200, 30),
+    ]));
+
+    let config = DaemonConfig::for_home_dir(&home_dir)
+        .with_clock(Arc::clone(&clock) as Arc<dyn Clock>)
+        .with_model(Arc::clone(&model) as Arc<dyn ModelClient>)
+        .with_enable_auto_reflection(true)
+        .with_enable_iroh_inbound_supervisor(false);
+    let server = DaemonServer::bind(config).await.expect("bind daemon");
+    let sock = server.socket_path().to_path_buf();
+    let running = server.spawn();
+    let client = RpcClient::connect_unix(&sock).await.expect("connect");
+
+    // Set project reflection_policy = "off" so post-session auto-reflect does NOT fire;
+    // ONLY the scheduled synthesis gate triggers a reflector!
+    client
+        .call(
+            "project.create",
+            json!({
+                "slug": "synth-proj",
+                "repo_path": repo_dir.to_string_lossy(),
+                "reflection_policy": "off",
+            }),
+        )
+        .await
+        .expect("project.create");
+
+    // Register every-minute cron synthesis schedule for deterministic ManualClock stepping.
+    let sched_res = client
+        .call(
+            "telemetry.schedule_synthesis",
+            json!({
+                "enabled": true,
+                "expression": "* * * * *",
+                "project": "synth-proj",
+            }),
+        )
+        .await
+        .expect("telemetry.schedule_synthesis");
+    assert_eq!(sched_res["enabled"], true);
+    let first_fire = sched_res["schedule"]["next_fire_at_ms"].as_u64().unwrap();
+
+    // 1. Run a completely CLEAN session before first cron fire.
+    clock.advance(1_000);
+    client
+        .call(
+            "session.create",
+            json!({
+                "workspace_path": repo_dir.to_string_lossy(),
+                "session_id": "sess-synth-clean",
+            }),
+        )
+        .await
+        .expect("session.create clean");
+    client
+        .call(
+            "session.prompt",
+            json!({ "session_id": "sess-synth-clean", "text": "clean work", "wait": true }),
+        )
+        .await
+        .expect("prompt clean");
+    assert_eq!(model.calls(), 1);
+
+    // Advance clock to first cron tick and evaluate scheduler -> MUST stay silent (0 LLM calls, NothingNotable)!
+    clock.advance(first_fire.saturating_sub(clock.now_ms()) + 1);
+    let triggers1 = running.state().tick_scheduler().await;
+    assert_eq!(triggers1.len(), 1);
+    running.state().wait_for_idle_reflectors().await;
+
+    assert_eq!(
+        model.calls(),
+        1,
+        "clean synthesis tick MUST consume strictly ZERO LLM tokens"
+    );
+    let st1_val = client
+        .call("telemetry.status", json!({ "project": "synth-proj" }))
+        .await
+        .expect("telemetry.status 1");
+    let st1: FlywheelHealthStatus =
+        serde_json::from_value(st1_val["status"].clone()).expect("FlywheelHealthStatus 1");
+    assert_eq!(
+        st1.last_synthesis_outcome,
+        Some(ReflectionStatus::NothingNotable)
+    );
+    assert!(st1.last_synthesis_watermark_ms > 0);
+    assert!(st1.next_synthesis_at_ms.is_some());
+
+    // 2. Run a new ANOMALOUS session strictly after the watermark -> next cron tick spawns strictly 1 reflector!
+    clock.advance(1_000);
+    client
+        .call(
+            "session.create",
+            json!({
+                "workspace_path": repo_dir.to_string_lossy(),
+                "session_id": "sess-synth-anom",
+            }),
+        )
+        .await
+        .expect("session.create anom");
+    client
+        .call(
+            "session.prompt",
+            json!({ "session_id": "sess-synth-anom", "text": "anomalous work", "wait": true }),
+        )
+        .await
+        .expect("prompt anom");
+    assert_eq!(model.calls(), 3);
+
+    // Advance clock past next minute boundary and tick scheduler.
+    let next_fire = st1.next_synthesis_at_ms.unwrap();
+    clock.advance(next_fire.saturating_sub(clock.now_ms()) + 1);
+    let triggers2 = running.state().tick_scheduler().await;
+    assert_eq!(triggers2.len(), 1);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        running.state().wait_for_idle_reflectors(),
+    )
+    .await
+    .expect("scheduled synthesis reflector completes");
+
+    assert_eq!(
+        model.calls(),
+        4,
+        "anomalous synthesis tick MUST spawn strictly 1 synthesis reflector (1 LLM call)"
+    );
+
+    // Verify the spawned synthesis reflector persisted `is_reflector: true` on disk (`PR-08`).
+    let all_sessions = client
+        .call("session.list", json!({}))
+        .await
+        .expect("session.list");
+    let synth_sessions: Vec<Value> = all_sessions["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| {
+            s["session_id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("refl_sess"))
+        })
+        .cloned()
+        .collect();
+    assert_eq!(synth_sessions.len(), 1);
+    let synth_id = synth_sessions[0]["session_id"].as_str().unwrap().to_owned();
+    let opened = client
+        .call("session.open", json!({ "session_id": synth_id }))
+        .await
+        .expect("session.open synthesis reflector");
+    let meta: SessionMeta = serde_json::from_value(opened["meta"].clone()).expect("SessionMeta");
+    assert!(
+        meta.is_reflector,
+        "PR-08: synthesis reflector MUST persist is_reflector=true"
+    );
+
+    // 3. Subsequent tick with NO new sessions -> silent NothingNotable again (still 4 model calls!).
+    clock.advance(61_000);
+    let triggers3 = running.state().tick_scheduler().await;
+    assert_eq!(triggers3.len(), 1);
+    running.state().wait_for_idle_reflectors().await;
+    assert_eq!(model.calls(), 4, "no new sessions -> silent NothingNotable");
+
+    running.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn telemetry_status_reports_exact_flywheel_metrics_and_synthesize_dedups_before_tail() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home_dir = tmp.path().join("home");
+    let repo_dir = tmp.path().join("repo");
+    fs::create_dir_all(&repo_dir).expect("mkdir repo");
+    init_git_repo(&repo_dir);
+
+    let clock = Arc::new(ManualClock::new(300_000));
+    let model = Arc::new(ScriptedModelClient::new(vec![
+        // Session 1: 1 clean turn
+        text_turn_with_usage("s1 clean", 1_000, 800, 40),
+        // Session 2: 3 turns (multi-turn cumulative snapshots!) with 1 anomaly
+        bash_call_turn("st-sl-1", "sleep 0", 1_000, 800),
+        text_turn_with_usage("s2 turn 1", 1_000, 800, 40),
+        text_turn_with_usage("s2 turn 2", 1_000, 800, 40),
+        text_turn_with_usage("s2 turn 3", 1_000, 800, 40),
+        // Coordinator wakeups for 2 cards emitted below
+        text_turn_with_usage("coord 1", 200, 100, 20),
+        text_turn_with_usage("coord 2", 200, 100, 20),
+    ]));
+
+    let config = DaemonConfig::for_home_dir(&home_dir)
+        .with_clock(Arc::clone(&clock) as Arc<dyn Clock>)
+        .with_model(Arc::clone(&model) as Arc<dyn ModelClient>)
+        .with_enable_auto_reflection(false)
+        .with_enable_iroh_inbound_supervisor(false);
+    let server = DaemonServer::bind(config).await.expect("bind daemon");
+    let sock = server.socket_path().to_path_buf();
+    let running = server.spawn();
+    let client = RpcClient::connect_unix(&sock).await.expect("connect");
+
+    client
+        .call(
+            "project.create",
+            json!({
+                "slug": "status-proj",
+                "repo_path": repo_dir.to_string_lossy(),
+                "reflection_policy": "on_anomaly",
+            }),
+        )
+        .await
+        .expect("project.create");
+    client
+        .call(
+            "swarm.create",
+            json!({
+                "swarm_id": "sw-status",
+                "title": "Status Swarm",
+                "base_repo_path": repo_dir.to_string_lossy(),
+                "project": "status-proj",
+            }),
+        )
+        .await
+        .expect("swarm.create");
+
+    // Record Session 1 (t=300_100) and Session 2 across 3 turns (t=300_200, 300_300, 300_400).
+    clock.advance(100);
+    client
+        .call(
+            "session.create",
+            json!({ "workspace_path": repo_dir.to_string_lossy(), "session_id": "sess-st-1" }),
+        )
+        .await
+        .expect("create s1");
+    client
+        .call(
+            "session.prompt",
+            json!({ "session_id": "sess-st-1", "text": "t1", "wait": true }),
+        )
+        .await
+        .expect("prompt s1");
+
+    client
+        .call(
+            "session.create",
+            json!({ "workspace_path": repo_dir.to_string_lossy(), "session_id": "sess-st-2" }),
+        )
+        .await
+        .expect("create s2");
+    for i in 1..=3 {
+        clock.advance(100);
+        client
+            .call(
+                "session.prompt",
+                json!({ "session_id": "sess-st-2", "text": format!("s2 turn {i}"), "wait": true }),
+            )
+            .await
+            .expect("prompt s2");
+    }
+
+    // Historian #5.3 check: `telemetry.synthesize` with `limit: 2` MUST retain BOTH distinct sessions
+    // even though `sess-st-2` appended 3 cumulative JSONL rows!
+    let syn_val = client
+        .call(
+            "telemetry.synthesize",
+            json!({ "project": "status-proj", "limit": 2 }),
+        )
+        .await
+        .expect("telemetry.synthesize");
+    let syn_digest: SynthesisDigest =
+        serde_json::from_value(syn_val["digest"].clone()).expect("SynthesisDigest");
+    assert_eq!(syn_val["sessions_analyzed"], 2);
+    assert_eq!(syn_digest.total_sessions, 2);
+    assert_eq!(syn_digest.anomalous_sessions, 1);
+
+    // Record 1 NothingNotable + 2 DefectsFound (1 emitted, 1 dedup-suppressed) + 1 resolved & verified + 1 recurred.
+    clock.advance(100);
+    client
+        .call(
+            "telemetry.record_reflection",
+            json!({
+                "source_session_id": "sess-st-1",
+                "project": "status-proj",
+                "status": "nothing_notable",
+                "summary": "Clean session"
+            }),
+        )
+        .await
+        .expect("record quiet");
+
+    let r_a = client
+        .call(
+            "telemetry.record_reflection",
+            json!({
+                "source_session_id": "sess-st-2",
+                "swarm_id": "sw-status",
+                "project": "status-proj",
+                "status": "defects_found",
+                "summary": "Defect A + B",
+                "findings": [
+                    {
+                        "category": "harness_bug",
+                        "defect_key": "harness_bug:a",
+                        "summary": "Bug A",
+                        "evidence": "ent-1",
+                        "target": "coordinator"
+                    },
+                    {
+                        "category": "tool_error",
+                        "defect_key": "tool_error:b",
+                        "summary": "Bug B",
+                        "evidence": "ent-2",
+                        "target": "coordinator"
+                    }
+                ]
+            }),
+        )
+        .await
+        .expect("record defects A+B");
+    assert_eq!(r_a["emitted_card_ids"].as_array().unwrap().len(), 2);
+
+    // Mark Bug A resolved at t=300_150 (BEFORE sess-st-2's final turn at 300_400 -> VerifiedNonRecurring!)
+    // and Bug B resolved at t=300_550, then record a recurrence of Bug B at t=300_600 (also dedup-suppressed by open card!).
+    client
+        .call(
+            "telemetry.mark_resolved",
+            json!({
+                "defect_key": "harness_bug:a",
+                "resolved_by_commit": "111aaaa",
+                "resolved_at_ms": 300_150,
+            }),
+        )
+        .await
+        .expect("mark A resolved");
+    client
+        .call(
+            "telemetry.mark_resolved",
+            json!({
+                "defect_key": "tool_error:b",
+                "resolved_by_commit": "222bbbb",
+                "resolved_at_ms": 300_550,
+            }),
+        )
+        .await
+        .expect("mark B resolved");
+
+    clock.advance(100);
+    client
+        .call(
+            "telemetry.record_reflection",
+            json!({
+                "source_session_id": "sess-st-2",
+                "swarm_id": "sw-status",
+                "project": "status-proj",
+                "status": "defects_found",
+                "summary": "Bug B recurred while card open",
+                "findings": [{
+                    "category": "tool_error",
+                    "defect_key": "tool_error:b",
+                    "summary": "Bug B recurred",
+                    "evidence": "ent-9",
+                    "target": "coordinator"
+                }]
+            }),
+        )
+        .await
+        .expect("record B recurrence");
+
+    // Register synthesis schedule so next_synthesis_at_ms & cron expression are populated.
+    client
+        .call(
+            "telemetry.schedule_synthesis",
+            json!({ "enabled": true, "expression": "0 */6 * * *", "project": "status-proj" }),
+        )
+        .await
+        .expect("schedule_synthesis");
+
+    let status_val = client
+        .call("telemetry.status", json!({ "project": "status-proj" }))
+        .await
+        .expect("telemetry.status");
+    let st: FlywheelHealthStatus =
+        serde_json::from_value(status_val["status"].clone()).expect("FlywheelHealthStatus");
+
+    // Note: coordinator session also ran when woken by Alert Cards, so unique sessions >= 2.
+    assert!(st.total_unique_sessions_audited >= 2);
+    assert_eq!(st.anomalous_sessions, 1);
+    assert_eq!(st.total_reflections, 3);
+    assert_eq!(st.nothing_notable_count, 1);
+    assert!((st.nothing_notable_rate - (1.0 / 3.0)).abs() < 1e-6);
+    assert_eq!(st.defects_found_count, 2);
+    assert_eq!(st.defects_emitted, 2);
+    assert_eq!(st.defects_suppressed_dedup, 1);
+    assert_eq!(st.defects_resolved, 2);
+    assert_eq!(st.defects_verified_non_recurring, 1);
+    assert_eq!(st.defects_recurred, 1);
+    assert_eq!(st.defects_awaiting_verification, 0);
+    assert_eq!(
+        st.project_policies.get("status-proj"),
+        Some(&ReflectionPolicy::OnAnomaly)
+    );
+    assert!(!st.auto_reflection_enabled);
+    assert_eq!(st.last_synthesis_watermark_ms, 0);
+    assert!(st.next_synthesis_at_ms.is_some());
+    assert_eq!(st.synthesis_cron_expression.as_deref(), Some("0 */6 * * *"));
+
+    running.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn reflector_resolves_durable_workspace_when_worker_worktree_deleted() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home_dir = tmp.path().join("home");
+    let repo_dir = tmp.path().join("repo");
+    fs::create_dir_all(&repo_dir).expect("mkdir repo");
+    init_git_repo(&repo_dir);
+
+    let clock = Arc::new(ManualClock::new(400_000));
+    let model = Arc::new(ScriptedModelClient::new(vec![
+        // Worker turn 1: triggers sleep anomaly so post-session reflector spawns!
+        bash_call_turn("w-sl-1", "sleep 0", 500, 100),
+        // Worker turn 2: completes worker turn
+        text_turn_with_usage("worker finished", 500, 100, 30),
+        // Reflector turn 1: execute `bash` tool (`pwd && echo reflector_ok`) in resolved durable workspace!
+        bash_call_turn("refl-pwd-1", "pwd && echo reflector_ok", 500, 100),
+        // Reflector turn 2: final summary
+        text_turn_with_usage("reflector bash succeeded", 500, 100, 30),
+    ]));
+
+    let config = DaemonConfig::for_home_dir(&home_dir)
+        .with_clock(Arc::clone(&clock) as Arc<dyn Clock>)
+        .with_model(Arc::clone(&model) as Arc<dyn ModelClient>)
+        .with_enable_auto_reflection(true)
+        .with_enable_iroh_inbound_supervisor(false);
+    let server = DaemonServer::bind(config).await.expect("bind daemon");
+    let sock = server.socket_path().to_path_buf();
+    let running = server.spawn();
+    let client = RpcClient::connect_unix(&sock).await.expect("connect");
+
+    client
+        .call(
+            "project.create",
+            json!({
+                "slug": "durable-ws-proj",
+                "repo_path": repo_dir.to_string_lossy(),
+                "reflection_policy": "on_anomaly",
+            }),
+        )
+        .await
+        .expect("project.create");
+    client
+        .call(
+            "swarm.create",
+            json!({
+                "swarm_id": "sw-durable",
+                "title": "Durable WS Swarm",
+                "base_repo_path": repo_dir.to_string_lossy(),
+                "project": "durable-ws-proj",
+            }),
+        )
+        .await
+        .expect("swarm.create");
+
+    let add_res = client
+        .call(
+            "swarm.add",
+            json!({
+                "swarm_id": "sw-durable",
+                "name": "worker-1",
+                "workspace_mode": "worktree",
+            }),
+        )
+        .await
+        .expect("swarm.add");
+    let worker_sid = add_res["members"][0]["session_id"]
+        .as_str()
+        .expect("worker session_id")
+        .to_owned();
+    let worker_wt = add_res["members"][0]["workspace_path"]
+        .as_str()
+        .expect("worker workspace_path")
+        .to_owned();
+    let canonical_repo = fs::canonicalize(&repo_dir).expect("canonical repo");
+    assert_ne!(
+        fs::canonicalize(&worker_wt).expect("canonical wt"),
+        canonical_repo,
+        "worker must run in a distinct ephemeral worktree"
+    );
+
+    // Run worker turn -> spawns post-session reflector; immediately remove ephemeral worktree on
+    // completion to prove the reflector never depends on the worker's worktree!
+    client
+        .call(
+            "session.prompt",
+            json!({ "session_id": worker_sid, "text": "run task", "wait": true }),
+        )
+        .await
+        .expect("worker prompt");
+
+    // Delete the ephemeral worktree directory right away (simulating `swarm kill` teardown).
+    let _ = fs::remove_dir_all(&worker_wt);
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        running.state().wait_for_idle_reflectors(),
+    )
+    .await
+    .expect("reflector completes cleanly");
+
+    assert_eq!(
+        model.calls(),
+        4,
+        "worker (2 calls) + reflector bash & completion (2 calls)"
+    );
+
+    // Inspect the spawned reflector's persisted JSONL transcript to prove:
+    // 1) its workspace_path resolved to durable `repo_dir` (NOT the ephemeral worker worktree), AND
+    // 2) its `bash` tool call exited with code 0 and output `reflector_ok`!
+    let all_sessions = client
+        .call("session.list", json!({}))
+        .await
+        .expect("session.list");
+    let refl_sess = all_sessions["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| {
+            s["session_id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("refl_sess"))
+        })
+        .expect("spawned reflector session");
+
+    let refl_id = refl_sess["session_id"].as_str().unwrap().to_owned();
+    let opened = client
+        .call("session.open", json!({ "session_id": refl_id }))
+        .await
+        .expect("session.open reflector");
+    let meta: SessionMeta = serde_json::from_value(opened["meta"].clone()).expect("SessionMeta");
+    assert!(meta.is_reflector);
+    assert_eq!(
+        fs::canonicalize(&meta.workspace_path).expect("canonical ws"),
+        canonical_repo,
+        "op-ea8b47855239569e: reflector MUST resolve durable project.repo_path, never worker worktree"
+    );
+
+    let parsed_entries: Vec<SessionEntry> =
+        serde_json::from_value(opened["entries"].clone()).expect("entries vec");
+    let mut found_bash_ok = false;
+    for ent in &parsed_entries {
+        if let EntryKind::ToolResult(res) = &ent.kind
+            && res.call_id == "refl-pwd-1"
+        {
+            assert_eq!(
+                res.exit_code,
+                Some(0),
+                "reflector bash call must exit 0 (output: {})",
+                res.output
+            );
+            assert!(
+                res.output.contains("reflector_ok"),
+                "expected reflector_ok in output: {}",
+                res.output
+            );
+            found_bash_ok = true;
+        }
+    }
+    assert!(
+        found_bash_ok,
+        "expected successful reflector bash ToolResult"
+    );
+
+    running.shutdown().await.expect("shutdown");
 }
