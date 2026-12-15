@@ -442,6 +442,7 @@ impl DaemonState {
             remote_gateway_snapshots: AsyncMutex::new(BTreeMap::new()),
         });
 
+        state.hydrate_reflection_tracker_from_telemetry();
         state.reload_persisted_swarms().await?;
         state.reload_persisted_mesh().await?;
         state.revive_from_drain_manifest().await;
@@ -591,6 +592,17 @@ impl DaemonState {
 
     pub(crate) fn telemetry_lock(&self) -> &AsyncMutex<()> {
         &self.telemetry_lock
+    }
+
+    pub(crate) fn hydrate_reflection_tracker_entries(
+        &self,
+        reflections: &[epsilon_proto::ReflectionRecord],
+        sessions: &[epsilon_proto::SessionMetrics],
+    ) -> usize {
+        self.reflection_tracker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .hydrate_from_telemetry(reflections, sessions)
     }
 
     pub(crate) fn try_begin_session_reflection(

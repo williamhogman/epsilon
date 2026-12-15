@@ -1458,3 +1458,28 @@ fn parses_daemon_status_and_hidden_swarm_aliases() {
         );
     }
 }
+
+#[test]
+fn patch_help_renders_flag_syntax_and_stdin_json_schema() {
+    let mut root = Cli::command();
+    let patch_cmd = root
+        .find_subcommand_mut("patch")
+        .expect("patch subcommand must exist");
+    let short_help = patch_cmd.render_help().to_string();
+    let long_help = patch_cmd.render_long_help().to_string();
+
+    for help in [&short_help, &long_help] {
+        for expected in [
+            "epsilon patch --file src/lib.rs --old 'old text' --new 'new text'",
+            "epsilon patch --stdin",
+            "{\"file\":\"src/lib.rs\",\"old\":\"a\",\"new\":\"b\",\"replace_all\":false}",
+            "{\"file\":\"src/lib.rs\",\"edits\":[{\"old\":\"a\",\"new\":\"b\"},{\"old\":\"c\",\"new\":\"d\"}]}",
+            "[{\"file\":\"src/a.rs\",\"old\":\"x\",\"new\":\"y\"},{\"file\":\"src/b.rs\",\"old\":\"m\",\"new\":\"n\"}]",
+        ] {
+            assert!(
+                help.contains(expected),
+                "epsilon patch help missing '{expected}':\n{help}"
+            );
+        }
+    }
+}
