@@ -1,10 +1,12 @@
 # Architecture decision records
 
-Status: Draft v1 (2026-12-14). Keeping ADRs, owner-led design, and the lean
+Status: Draft v1 (2026-12-15). Keeping ADRs, owner-led design, and the lean
 risk-tiered operating model are Decided `[D3]` `[D64]` (ADR 0001) (ADR 0015).
-Architectural ADRs 0003 through 0010, 0013, 0014, and 0016 through 0020 are
+Architectural ADRs 0003 through 0010, 0013, 0014, and 0016 through 0021 are
 Accepted by owner design decisions `[D13]` through `[D62]`, `[D66]` through
-`[D71]`, `[D73]` through `[D76]`, and `[D78]`.
+`[D71]`, `[D73]` through `[D76]`, `[D78]`, `[D80]`, `[D84]`, and `[D85]` (ADR
+0021 supersedes ADR 0014's bespoke `UserAgentStore` while keeping Project and
+tree semantics and `PR-02` shims).
 Scope: what an ADR is, when one is required, lifecycle rules, verdicts, and the
 index of all ADRs.
 Sources: [founding interview](../interviews/2026-12-11-founding-interview.md),
@@ -12,6 +14,7 @@ Sources: [founding interview](../interviews/2026-12-11-founding-interview.md),
 [post-M1 interview](../interviews/2026-12-12-post-m1-interview.md),
 [personal mesh interview](../interviews/2026-12-13-personal-mesh-interview.md),
 [primitives and hyperrepo interview](../interviews/2026-12-14-primitives-and-hyperrepo-interview.md),
+[megacooking primitives interview](../interviews/2026-12-15-megacooking-primitives-mobile-flywheel-inbox-interview.md),
 cited as `[D#]`; [open questions](../open-questions.md), cited as `[Q-...]`.
 
 ## What an ADR is
@@ -80,10 +83,11 @@ commit or SHA-256 reviewed, concrete checks tried, and result (`REFUTED` or
 | [0011](0011-compile-time-determinism-lints.md) | Enforce compile-time determinism Clippy bans in pure core crates | Accepted | Quorum 2/3 ([correctness](verdicts/0011-r1-correctness.md), [simplicity](verdicts/0011-r1-simplicity.md); dissent: [verifiability](verdicts/0011-r1-verifiability.md)) |
 | [0012](0012-gate-and-stamp-enforcement.md) | Enforce gates, stamps, and protected-set isolation in two tiers | Accepted | Quorum 3/3 ([correctness](verdicts/0012-r2-correctness.md), [verifiability](verdicts/0012-r2-verifiability.md), [simplicity](verdicts/0012-r2-simplicity.md)) |
 | [0013](0013-multi-provider-model-client-and-openai-responses.md) | Multi-provider ModelClient routing and native OpenAI Responses API | Accepted | Owner [D46], [D48], [D51] |
-| [0014](0014-projects-agent-tree-and-persistent-user-agent.md) | First-class Project boundary, hierarchical agent trees, and persistent User Agent | Accepted | Owner [D45], [D56], [D57], [D58] |
+| [0014](0014-projects-agent-tree-and-persistent-user-agent.md) | First-class Project boundary, hierarchical agent trees, and persistent User Agent (`UserAgentStore` superseded by ADR 0021) | Accepted | Owner [D45], [D56], [D57], [D58] |
 | [0015](0015-lean-risk-tiered-workflow.md) | Lean risk-tiered operating model | Accepted | Owner [D64] |
 | [0016](0016-layered-iroh-bus-zero-trust-ca-and-sync.md) | Layered iroh bus, zero-trust swarm CA, and offline sync | Accepted | Owner [D39], [D40], [D42], [D43], [D49], [D50], [D52], [D61] |
 | [0017](0017-wasm-webui-thin-rpc-client.md) | Rust/WASM WebUI thin RPC client via epsilon web | Accepted | Owner [D55] |
 | [0018](0018-nix-packaging-compute-bootstrap-and-token-budgets.md) | Nix flake packaging, configurable VM bootstrap, and token-first budgets | Accepted | Owner [D59], [D60], [D62] |
 | [0019](0019-personal-multi-project-multi-node-mesh.md) | Personal multi-project, multi-node mesh | Accepted | Owner [D66], [D67], [D68], [D69], [D70], [D71] |
 | [0020](0020-five-layer-orthogonal-primitives-agent-and-board-v2.md) | Five-layer orthogonal primitives, unified Agent, Board v2 Cards, and hyperrepo adapter | Accepted | Owner [D73], [D74], [D75], [D76], [D78] |
+| [0021](0021-five-primitive-consolidation-scopesynclog-and-layer-dag.md) | Five-primitive consolidation, ScopeSyncLog persistence, and downward-only layer DAG | Accepted | Owner [D80], [D84], [D85] |

@@ -76,3 +76,11 @@ Owner answer (verbatim):
 > also dispatch a design thinking subagent which will dispatch an ideator which  then triggers checks on those agents basically allowing us look at how we keep the design layered an orthagonal looking for deviations from it and ways to make the design simpler and mroe complete at the same time
 
 Reading (interviewer note, non-owner text): Dispatch a design-thinking subagent that orchestrates an ideator and subsequent checking agents to audit adherence to the layered, orthogonal architecture (`[D74]`), surface deviations, and identify opportunities to make the design simultaneously simpler and more complete under `Correctness > Verifiability > Simplicity` (`[D4]`).
+
+### D85. Approve pre-ADR 0021 hotfixes, Hardened Option 3, five-primitive unification, and OPP-01..OPP-13 via two-layer swarm
+
+Owner answer (verbatim):
+
+> Yup like all of it let's dispatch a two layer swarm for these things ensuring paralleism within each area
+
+Reading (interviewer note, non-owner text): Approves the pre-ADR 0021 correctness hotfixes, Hardened Option 3 (`ScopeSyncLog`, monotonic active-writer lease, optional `--pin <node>` placement affinity) paired with the five-primitive unification, and the `OPP-01`..`OPP-13` layered orthogonality simplifications, executed via a two-layer nested swarm ensuring parallelism within each area.
