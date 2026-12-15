@@ -617,15 +617,19 @@ async fn p03_worker_stays_working_while_background_bash_task_runs() {
     let repo = TempDir::new().expect("repo tempdir");
     init_git_repo(repo.path());
 
+    let bg_gate = home.path().join("bg-release.gate");
     let model = Arc::new(GatedModelClient::new(None));
-    // Turn 1: launch a background bash task that runs long enough to observe Running state,
-    // then yield an assistant text reply so the turn finishes while the task is still Running.
+    // Turn 1: launch a background bash task held open by a deterministic gate file until we
+    // have observed Running state after turn 1 completes (avoids wall-clock sleep races under fsync).
     model.push_script(
         "start-bg-job",
         Ok(tool_call_events(
             "call_bg_1",
             json!({
-                "command": "sleep 0.45 && echo bg-task-finished",
+                "command": format!(
+                    "while [ ! -f '{}' ]; do sleep 0.02; done && echo bg-task-finished",
+                    bg_gate.display()
+                ),
                 "background": true,
             }),
         )),
@@ -710,6 +714,9 @@ async fn p03_worker_stays_working_while_background_bash_task_runs() {
         MemberState::Working,
         "worker with running background bash task must stay Working (P0.3)"
     );
+
+    // Release the deterministic gate so the background task finishes cleanly.
+    std::fs::write(&bg_gate, b"go").expect("release bg gate");
 
     // Once the background task exits and its completion turn finishes, worker-bg MUST transition
     // cleanly to `MemberState::Waiting`!
@@ -1162,13 +1169,19 @@ async fn daemon_drain_waits_for_running_background_task() {
     let repo = TempDir::new().expect("repo tempdir");
     init_git_repo(repo.path());
 
+    let drain_gate = home.path().join("drain-bg-release.gate");
     let model = Arc::new(GatedModelClient::new(None));
+    // Hold the background task open on a deterministic gate file until after short_drain
+    // observes timed_out=true and running_tasks=1 (avoids wall-clock sleep races under fsync).
     model.push_script(
         "launch-drain-bg",
         Ok(tool_call_events(
             "call_drain_bg",
             json!({
-                "command": "sleep 0.35 && echo drain-bg-ok",
+                "command": format!(
+                    "while [ ! -f '{}' ]; do sleep 0.02; done && echo drain-bg-ok",
+                    drain_gate.display()
+                ),
                 "background": true,
             }),
         )),
@@ -1227,12 +1240,19 @@ async fn daemon_drain_waits_for_running_background_task() {
     assert_eq!(short_drain["timed_out"], json!(true));
     assert_eq!(short_drain["running_tasks"], json!(1));
 
-    // Longer drain must wait for the background task to finish, NOT start the completion turn
-    // during drain, and record the TaskCompleted notice in drain_revive.json!
+    // Release the gate while longer drain waits (daemon is already in draining mode after
+    // short_drain timed out); full_drain must wait for the background task to finish, NOT start
+    // the completion turn during drain, and record TaskCompleted in drain_revive.json!
+    let release_gate = drain_gate.clone();
+    let releaser = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        std::fs::write(&release_gate, b"go").expect("release drain bg gate");
+    });
     let full_drain = client
         .call("daemon.drain", json!({ "timeout_ms": 5000 }))
         .await
         .expect("full drain");
+    releaser.await.expect("releaser task");
     assert_eq!(full_drain["drained"], json!(true));
     assert_eq!(full_drain["timed_out"], json!(false));
     assert_eq!(full_drain["active_turns"], json!(0));
