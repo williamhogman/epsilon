@@ -1202,3 +1202,194 @@
   color: var(--text-primary);
   font-weight: 600;
 }
+
+/* ----------------------------------------------------------------------------
+   Calm Attention Inbox Upgrades ([D83]): Filter Pills, Priority Tiers,
+   Keyboard Triage Focus, Snoozed Bucket, CoS Handoff, Retired Workers
+   ---------------------------------------------------------------------------- */
+
+.eps-board-composer-author {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  margin-right: auto;
+}
+
+.eps-board-composer-author strong {
+  color: var(--text-secondary);
+  font-weight: 600;
+}
+
+.eps-inbox-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding: 2px 0 6px;
+}
+
+.eps-inbox-filter-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 9px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
+}
+
+.eps-inbox-filter-pill:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-default);
+  color: var(--text-primary);
+}
+
+.eps-inbox-filter-pill.is-active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.eps-filter-count {
+  font-size: 10.5px;
+  opacity: 0.82;
+}
+
+.eps-inbox-tier {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.eps-inbox-tier + .eps-inbox-tier {
+  margin-top: 8px;
+}
+
+.eps-inbox-tier-head {
+  padding-top: 2px;
+}
+
+.eps-inbox-tier-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.eps-card.eps-triage-focused,
+.eps-approval-card.eps-triage-focused {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-ring);
+}
+
+.eps-card.is-expanded,
+.eps-approval-card.is-expanded {
+  background: var(--bg-elevated);
+}
+
+.eps-card.is-snoozed,
+.eps-approval-card.is-snoozed {
+  opacity: 0.78;
+  border-style: dashed;
+}
+
+.eps-card-expand-btn {
+  margin-left: 2px;
+}
+
+.eps-card-footer-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.eps-cos-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--text-secondary);
+}
+
+.eps-cos-btn:hover {
+  color: var(--accent);
+}
+
+.eps-snooze-btn {
+  color: var(--text-muted);
+}
+
+.eps-snooze-btn:hover {
+  color: var(--text-primary);
+}
+
+.eps-inbox-snoozed {
+  margin-top: 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  padding: 6px 8px;
+}
+
+.eps-inbox-snoozed-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  cursor: pointer;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  list-style: none;
+  padding: 2px 2px;
+}
+
+.eps-inbox-snoozed[open] .eps-inbox-snoozed-summary {
+  margin-bottom: 8px;
+}
+
+.eps-inbox-shortcuts {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+  font-size: 11px;
+  color: var(--text-muted);
+  text-align: center;
+  letter-spacing: 0.01em;
+}
+
+.eps-worker-row.is-retired {
+  opacity: 0.62;
+}
+
+.eps-retired-toggle-wrap {
+  padding: 4px 2px 2px;
+}
+
+.eps-retired-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-subtle);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out);
+}
+
+.eps-retired-toggle:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-default);
+  color: var(--text-primary);
+}

@@ -25,8 +25,8 @@ use crate::commands::{
 };
 use crate::markdown::build_safe_image_data_uri;
 use crate::transport::{
-    ActiveModal, ConnectionStatus, InspectorTab, ThemeMode, UiEvent, WebAction, WebTransport,
-    WebView,
+    ActiveModal, ConnectionStatus, InboxFilter, InspectorTab, ThemeMode, UiEvent, WebAction,
+    WebTransport, WebView,
 };
 
 /// Default model identifier displayed before a session snapshot arrives (`[D37]`, `[D51]`).
@@ -197,12 +197,59 @@ pub enum WebCardStatus {
     Cancelled,
 }
 
+/// Selectable option inside a [`WebCardKind::Question`], preserving canonical wire `id`
+/// for `card.respond` submission while rendering human `label` (`[D78]`, `[D83]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebCardChoice {
+    pub id: String,
+    pub label: String,
+    pub description: Option<String>,
+}
+
+impl WebCardChoice {
+    pub fn new(id: impl Into<String>, label: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            description: None,
+        }
+    }
+}
+
+/// Distinguishes receiver-side Layer-4 Approvals from Layer-3 Board Cards in the unified Inbox (`[D83]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InboxItemKind {
+    Approval,
+    Card,
+}
+
+/// One deterministic row in the Attention Inbox priority triage queue (`[D83]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InboxTriageRow {
+    pub id: String,
+    pub tier: u8,
+    pub kind: InboxItemKind,
+    pub is_snoozed: bool,
+    pub is_resolved: bool,
+}
+
+/// Tabular counts for the calm Attention Inbox filter pills (`[D83]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct InboxFilterCounts {
+    pub all_open: usize,
+    pub approvals: usize,
+    pub questions: usize,
+    pub snoozed: usize,
+    pub resolved: usize,
+}
+
 /// Additive, forward-compatible Card specialization parsed from JSON (`[D78]`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WebCardKind {
     Question {
         prompt: String,
-        choices: Vec<String>,
+        choices: Vec<WebCardChoice>,
         multi_select: bool,
         allow_freeform: bool,
     },
@@ -675,6 +722,11 @@ pub struct WebUiState {
     pub cross_node_budgets: Vec<CrossNodeBudgetSummary>,
     pub inbox_approvals: Vec<ApprovalRecord>,
     pub inbox_pending_count: usize,
+    pub inbox_filter: InboxFilter,
+    pub inbox_selected_index: usize,
+    pub inbox_expanded_ids: BTreeSet<String>,
+    pub snoozed_card_ids: BTreeSet<String>,
+    pub show_retired_workers: BTreeSet<SwarmKey>,
     pub remote_session_view: Option<RemoteSessionContext>,
     pub promote_target_session: Option<SessionId>,
     pub rendezvous_pairing: Option<RendezvousPairingView>,
@@ -744,7 +796,7 @@ impl WebUiState {
             queued_prompts: Vec::new(),
             composer_text: String::new(),
             composer_mode: PromptMode::Normal,
-            board_author: "owner".to_owned(),
+            board_author: "user".to_owned(),
             local_peer_id: None,
             mesh_nodes: Vec::new(),
             mesh_peers: Vec::new(),
@@ -753,6 +805,11 @@ impl WebUiState {
             cross_node_budgets: Vec::new(),
             inbox_approvals: Vec::new(),
             inbox_pending_count: 0,
+            inbox_filter: InboxFilter::AllOpen,
+            inbox_selected_index: 0,
+            inbox_expanded_ids: BTreeSet::new(),
+            snoozed_card_ids: BTreeSet::new(),
+            show_retired_workers: BTreeSet::new(),
             remote_session_view: None,
             promote_target_session: None,
             rendezvous_pairing: None,
@@ -1791,7 +1848,15 @@ impl WebUiState {
                     return;
                 }
                 let sw = swarm_id
+                    .filter(|s| !s.trim().is_empty())
                     .map(SwarmId::from)
+                    .or_else(|| {
+                        self.inbox_cards
+                            .iter()
+                            .chain(self.board_cards.iter())
+                            .find(|c| c.card_id == card_id)
+                            .and_then(|c| c.swarm_id.clone())
+                    })
                     .or_else(|| self.active_swarm_id.clone());
                 let _ = self.dispatch_action(
                     WebAction::RespondCard {
@@ -1802,6 +1867,147 @@ impl WebUiState {
                     },
                     transport,
                 );
+            }
+            UiEvent::SetInboxFilter { filter } => {
+                self.inbox_filter = filter;
+                self.inbox_selected_index = 0;
+                self.clamp_inbox_selection();
+            }
+            UiEvent::InboxMove { delta } => {
+                let rows = self.build_inbox_triage_rows();
+                if rows.is_empty() {
+                    self.inbox_selected_index = 0;
+                } else {
+                    let max_idx = (rows.len() - 1) as isize;
+                    let next = (self.inbox_selected_index as isize + delta as isize)
+                        .clamp(0, max_idx) as usize;
+                    self.inbox_selected_index = next;
+                }
+            }
+            UiEvent::InboxToggleExpand { item_id } => {
+                let rows = self.build_inbox_triage_rows();
+                let explicit = item_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let target_id = if let Some(id) = explicit {
+                    if let Some(pos) = rows.iter().position(|r| r.id == id) {
+                        self.inbox_selected_index = pos;
+                    }
+                    Some(id)
+                } else {
+                    self.clamp_inbox_selection();
+                    rows.get(self.inbox_selected_index).map(|r| r.id.clone())
+                };
+                if let Some(id) = target_id
+                    && !self.inbox_expanded_ids.remove(&id)
+                {
+                    self.inbox_expanded_ids.insert(id);
+                }
+            }
+            UiEvent::InboxQuickApprove => {
+                self.clamp_inbox_selection();
+                let rows = self.build_inbox_triage_rows();
+                let Some(row) = rows.get(self.inbox_selected_index) else {
+                    return;
+                };
+                if let Some(approval_id) = self.pending_approval_id_for_row(row) {
+                    let _ = self.dispatch_action(
+                        WebAction::ApproveInbox {
+                            approval_id,
+                            for_swarm: false,
+                        },
+                        transport,
+                    );
+                } else {
+                    self.status_banner =
+                        Some("Quick approve (a) applies only to pending approvals.".to_owned());
+                }
+            }
+            UiEvent::InboxQuickDeny => {
+                self.clamp_inbox_selection();
+                let rows = self.build_inbox_triage_rows();
+                let Some(row) = rows.get(self.inbox_selected_index) else {
+                    return;
+                };
+                if let Some(approval_id) = self.pending_approval_id_for_row(row) {
+                    let _ = self.dispatch_action(
+                        WebAction::DenyInbox {
+                            approval_id,
+                            reason: None,
+                        },
+                        transport,
+                    );
+                }
+            }
+            UiEvent::SnoozeCard { card_id } => {
+                let trimmed = card_id.trim();
+                if !trimmed.is_empty() && self.is_inbox_item_active(trimmed) {
+                    self.snoozed_card_ids.insert(trimmed.to_owned());
+                    self.recompute_inbox_pending_count();
+                    self.clamp_inbox_selection();
+                }
+            }
+            UiEvent::UnsnoozeCard { card_id } => {
+                let trimmed = card_id.trim();
+                if !trimmed.is_empty() {
+                    self.snoozed_card_ids.remove(trimmed);
+                    self.recompute_inbox_pending_count();
+                    self.clamp_inbox_selection();
+                }
+            }
+            UiEvent::InboxQuickSnooze => {
+                self.clamp_inbox_selection();
+                let rows = self.build_inbox_triage_rows();
+                let Some(row) = rows.get(self.inbox_selected_index) else {
+                    return;
+                };
+                if row.is_resolved {
+                    return;
+                }
+                if !self.snoozed_card_ids.remove(&row.id) && self.is_inbox_item_active(&row.id) {
+                    self.snoozed_card_ids.insert(row.id.clone());
+                }
+                self.recompute_inbox_pending_count();
+                self.clamp_inbox_selection();
+            }
+            UiEvent::DiscussCardWithCos {
+                card_id,
+                is_approval,
+            } => {
+                let Some(brief) = self.format_cos_handoff_brief(&card_id, is_approval) else {
+                    self.status_banner = Some(format!("Inbox item '{card_id}' not found."));
+                    return;
+                };
+                self.composer_text = brief;
+                self.remote_session_view = None;
+                self.active_view = WebView::Transcript;
+                if let Some(ua) = self.user_agent.clone() {
+                    let _ = self.dispatch_action(
+                        WebAction::OpenSession {
+                            session_id: ua.session_id,
+                        },
+                        transport,
+                    );
+                } else {
+                    let _ = self.dispatch_action(
+                        WebAction::UserAgentInit {
+                            server_id: "local".to_owned(),
+                            model: Some(self.model_config.clone()),
+                        },
+                        transport,
+                    );
+                }
+            }
+            UiEvent::ToggleRetiredWorkers {
+                swarm_id,
+                host_peer,
+            } => {
+                let key = self.resolve_swarm_key(&SwarmId::from(swarm_id), host_peer);
+                if !self.show_retired_workers.remove(&key) {
+                    self.show_retired_workers.insert(key);
+                }
             }
             UiEvent::DisconnectRendezvous => {
                 self.rendezvous_pairing = None;
@@ -2241,13 +2447,16 @@ impl WebUiState {
                 choice,
                 text,
             } => {
-                let mut params = json!({ "card_id": card_id });
+                let mut params = json!({
+                    "card_id": card_id,
+                    "from": "user",
+                });
                 if let Some(obj) = params.as_object_mut() {
                     if let Some(sw) = swarm_id {
                         obj.insert("swarm_id".to_owned(), json!(sw));
                     }
                     if let Some(c) = choice {
-                        obj.insert("choice".to_owned(), Value::String(c));
+                        obj.insert("selected_choices".to_owned(), json!([c]));
                     }
                     if let Some(t) = text {
                         obj.insert("text".to_owned(), Value::String(t));
@@ -2593,6 +2802,382 @@ impl WebUiState {
             return Vec::new();
         };
         self.build_swarm_tree_rows_for(roster)
+    }
+
+    /// Centralized Attention Inbox badge count: non-snoozed Pending approvals + non-snoozed Open cards (`[D83]`).
+    pub fn recompute_inbox_pending_count(&mut self) {
+        let pending_approvals = self
+            .inbox_approvals
+            .iter()
+            .filter(|a| {
+                a.status == ApprovalStatus::Pending
+                    && !self.snoozed_card_ids.contains(&a.approval_id)
+            })
+            .count();
+        let open_cards = self
+            .inbox_cards
+            .iter()
+            .filter(|c| {
+                c.status == WebCardStatus::Open && !self.snoozed_card_ids.contains(&c.card_id)
+            })
+            .count();
+        self.inbox_pending_count = pending_approvals + open_cards;
+    }
+
+    /// Prune any snoozed IDs that are no longer an Open card or Pending approval (`[D83]`).
+    fn prune_snoozed_ids(&mut self) {
+        self.snoozed_card_ids.retain(|id| {
+            self.inbox_cards
+                .iter()
+                .any(|c| c.card_id == *id && c.status == WebCardStatus::Open)
+                || self
+                    .inbox_approvals
+                    .iter()
+                    .any(|a| a.approval_id == *id && a.status == ApprovalStatus::Pending)
+        });
+    }
+
+    fn is_inbox_item_active(&self, id: &str) -> bool {
+        self.inbox_cards
+            .iter()
+            .any(|c| c.card_id == id && c.status == WebCardStatus::Open)
+            || self
+                .inbox_approvals
+                .iter()
+                .any(|a| a.approval_id == id && a.status == ApprovalStatus::Pending)
+    }
+
+    fn pending_approval_id_for_row(&self, row: &InboxTriageRow) -> Option<String> {
+        match row.kind {
+            InboxItemKind::Approval => self
+                .inbox_approvals
+                .iter()
+                .find(|a| a.approval_id == row.id && a.status == ApprovalStatus::Pending)
+                .map(|a| a.approval_id.clone()),
+            InboxItemKind::Card => self.inbox_cards.iter().find_map(|c| {
+                if c.card_id == row.id
+                    && c.status == WebCardStatus::Open
+                    && let WebCardKind::Approval { approval_id, .. } = &c.kind
+                {
+                    Some(approval_id.clone())
+                } else {
+                    None
+                }
+            }),
+        }
+    }
+
+    /// Build all Attention Inbox triage rows across Tiers 0..=4 in deterministic priority order (`[D83]`).
+    ///
+    /// - Tier 0: Needs Approval (non-snoozed Pending approvals)
+    /// - Tier 1: Questions (non-snoozed Open Question cards)
+    /// - Tier 2: Alerts & Updates (non-snoozed Open Alert / Handoff / Review / Artifact / Custom cards)
+    /// - Tier 3: Snoozed (snoozed Open cards & Pending approvals)
+    /// - Tier 4: Resolved (Responded/Resolved/Expired/Cancelled cards & decided approvals)
+    pub fn build_all_inbox_triage_rows(&self) -> Vec<InboxTriageRow> {
+        let mut rows = Vec::with_capacity(self.inbox_approvals.len() + self.inbox_cards.len());
+
+        for rec in &self.inbox_approvals {
+            let is_pending = rec.status == ApprovalStatus::Pending;
+            let is_resolved = !is_pending;
+            let is_snoozed = is_pending && self.snoozed_card_ids.contains(&rec.approval_id);
+            let tier = if is_resolved {
+                4
+            } else if is_snoozed {
+                3
+            } else {
+                0
+            };
+            rows.push(InboxTriageRow {
+                id: rec.approval_id.clone(),
+                tier,
+                kind: InboxItemKind::Approval,
+                is_snoozed,
+                is_resolved,
+            });
+        }
+
+        for card in &self.inbox_cards {
+            let is_open = card.status == WebCardStatus::Open;
+            let is_resolved = !is_open;
+            let is_snoozed = is_open && self.snoozed_card_ids.contains(&card.card_id);
+            let tier = if is_resolved {
+                4
+            } else if is_snoozed {
+                3
+            } else if matches!(card.kind, WebCardKind::Approval { .. }) {
+                0
+            } else if matches!(card.kind, WebCardKind::Question { .. }) {
+                1
+            } else {
+                2
+            };
+            rows.push(InboxTriageRow {
+                id: card.card_id.clone(),
+                tier,
+                kind: InboxItemKind::Card,
+                is_snoozed,
+                is_resolved,
+            });
+        }
+
+        rows.sort_by_key(|r| (r.tier, r.kind));
+        rows
+    }
+
+    /// Build deterministic priority-grouped triage rows visible under the active [`InboxFilter`] (`[D83]`).
+    pub fn build_inbox_triage_rows(&self) -> Vec<InboxTriageRow> {
+        self.build_all_inbox_triage_rows()
+            .into_iter()
+            .filter(|row| match self.inbox_filter {
+                InboxFilter::AllOpen => row.tier <= 2,
+                InboxFilter::Approvals => row.tier == 0,
+                InboxFilter::Questions => row.tier == 1,
+                InboxFilter::Snoozed => row.tier == 3,
+                InboxFilter::Resolved => row.tier == 4,
+            })
+            .collect()
+    }
+
+    /// Snoozed (Tier 3) triage rows rendered inside the collapsible bucket at the bottom of `All Open`.
+    pub fn inbox_snoozed_rows(&self) -> Vec<InboxTriageRow> {
+        self.build_all_inbox_triage_rows()
+            .into_iter()
+            .filter(|r| r.tier == 3)
+            .collect()
+    }
+
+    /// Tabular counts for the 5 Attention Inbox filter pills (`[D83]`).
+    pub fn inbox_filter_counts(&self) -> InboxFilterCounts {
+        let mut counts = InboxFilterCounts::default();
+        for row in self.build_all_inbox_triage_rows() {
+            match row.tier {
+                0 => {
+                    counts.all_open += 1;
+                    counts.approvals += 1;
+                }
+                1 => {
+                    counts.all_open += 1;
+                    counts.questions += 1;
+                }
+                2 => {
+                    counts.all_open += 1;
+                }
+                3 => {
+                    counts.snoozed += 1;
+                }
+                _ => {
+                    counts.resolved += 1;
+                }
+            }
+        }
+        counts
+    }
+
+    /// Deterministically clamp `inbox_selected_index` to visible triage rows.
+    pub fn clamp_inbox_selection(&mut self) {
+        let len = self.build_inbox_triage_rows().len();
+        if len == 0 {
+            self.inbox_selected_index = 0;
+        } else if self.inbox_selected_index >= len {
+            self.inbox_selected_index = len - 1;
+        }
+    }
+
+    /// Count active (`Working | Waiting`) swarm members across local + remote `swarm_rosters`
+    /// plus active solo `sessions`, deduplicated by [`SessionId`] (`[D83]`).
+    pub fn total_active_agents_count(&self) -> usize {
+        let mut active: BTreeSet<&SessionId> = BTreeSet::new();
+        for roster in self.swarm_rosters.values().chain(self.swarm_roster.iter()) {
+            for member in roster.members.values() {
+                if matches!(member.state, MemberState::Working | MemberState::Waiting) {
+                    active.insert(&member.session_id);
+                }
+            }
+        }
+        for sess in &self.sessions {
+            if sess.swarm_id.is_none() && !matches!(sess.state, SessionState::Idle) {
+                active.insert(&sess.session_id);
+            }
+        }
+        active.len()
+    }
+
+    /// Partition swarm tree rows into `(active_rows, retired_rows)` (`[D83]`).
+    ///
+    /// Keeps any `Working | Waiting` row, any retired row currently focused via
+    /// `active_session_id`, and any retired ancestor of a kept row.
+    pub fn partition_swarm_tree_rows<'a>(
+        &self,
+        rows: &'a [SwarmTreeRow],
+    ) -> (Vec<&'a SwarmTreeRow>, Vec<&'a SwarmTreeRow>) {
+        if rows.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let mut keep = vec![false; rows.len()];
+        for (i, row) in rows.iter().enumerate() {
+            if matches!(row.state, MemberState::Working | MemberState::Waiting)
+                || self.active_session_id.as_ref() == Some(&row.session_id)
+            {
+                keep[i] = true;
+            }
+        }
+        let mut ancestors: Vec<(usize, usize)> = Vec::new();
+        for (i, row) in rows.iter().enumerate() {
+            while ancestors.last().is_some_and(|&(_, d)| d >= row.depth) {
+                ancestors.pop();
+            }
+            if keep[i] {
+                for &(anc_idx, _) in &ancestors {
+                    keep[anc_idx] = true;
+                }
+            }
+            ancestors.push((i, row.depth));
+        }
+
+        let mut active_rows = Vec::new();
+        let mut retired_rows = Vec::new();
+        for (i, row) in rows.iter().enumerate() {
+            if keep[i] {
+                active_rows.push(row);
+            } else {
+                retired_rows.push(row);
+            }
+        }
+        (active_rows, retired_rows)
+    }
+
+    /// True if `session_id` belongs to the singleton Chief of Staff / User Agent.
+    pub fn is_user_agent_session(&self, session_id: &SessionId) -> bool {
+        self.user_agent
+            .as_ref()
+            .is_some_and(|ua| &ua.session_id == session_id)
+    }
+
+    /// Format a crisp, bounded plain-text structured brief for 1-click Chief of Staff handoff (`[D83]`).
+    pub fn format_cos_handoff_brief(&self, card_id: &str, is_approval: bool) -> Option<String> {
+        let trimmed = card_id.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let format_approval = |rec: &ApprovalRecord| -> String {
+            let mut lines = vec![
+                "[Card Context]".to_owned(),
+                format!("ID: {}", truncate_single_line(&rec.approval_id, 120)),
+                "Kind: Approval".to_owned(),
+                format!("From: {}", truncate_single_line(&rec.requester_label, 120)),
+                format!(
+                    "Swarm / Project: {} / {}",
+                    truncate_single_line(rec.swarm_id.as_str(), 80),
+                    truncate_single_line(rec.project.as_str(), 80)
+                ),
+                "Title: Dispatch approval request".to_owned(),
+                format!("Summary: {}", truncate_single_line(&rec.op_summary, 480)),
+            ];
+            lines.push(String::new());
+            lines.push(
+                "Please review this item, inspect relevant context, and recommend how to respond before taking action."
+                    .to_owned(),
+            );
+            lines.join("\n")
+        };
+
+        let format_card = |card: &WebCardView| -> String {
+            let (kind_lbl, body, choices_line) = match &card.kind {
+                WebCardKind::Question {
+                    prompt, choices, ..
+                } => {
+                    let choices_str = if choices.is_empty() {
+                        None
+                    } else {
+                        Some(
+                            choices
+                                .iter()
+                                .map(|c| {
+                                    if c.id == c.label {
+                                        truncate_single_line(&c.label, 80)
+                                    } else {
+                                        format!(
+                                            "{} ({})",
+                                            truncate_single_line(&c.label, 64),
+                                            truncate_single_line(&c.id, 32)
+                                        )
+                                    }
+                                })
+                                .collect::<Vec<_>>()
+                                .join(", "),
+                        )
+                    };
+                    ("Question", prompt.as_str(), choices_str)
+                }
+                WebCardKind::Approval { op_summary, .. } => ("Approval", op_summary.as_str(), None),
+                WebCardKind::Handoff { summary, .. } => ("Handoff", summary.as_str(), None),
+                WebCardKind::Review { verdict, .. } => ("Review", verdict.as_str(), None),
+                WebCardKind::Artifact { preview, .. } => ("Artifact", preview.as_str(), None),
+                WebCardKind::Alert { message, .. } => ("Alert", message.as_str(), None),
+                WebCardKind::Custom {
+                    type_tag, body_md, ..
+                } => (type_tag.as_str(), body_md.as_str(), None),
+            };
+            let swarm_lbl = card.swarm_id.as_ref().map(|s| s.as_str()).unwrap_or("none");
+            let mut lines = vec![
+                "[Card Context]".to_owned(),
+                format!("ID: {}", truncate_single_line(&card.card_id, 120)),
+                format!("Kind: {}", truncate_single_line(kind_lbl, 64)),
+                format!("From: {}", truncate_single_line(&card.author, 120)),
+                format!("Swarm: {}", truncate_single_line(swarm_lbl, 80)),
+            ];
+            if !card.title.trim().is_empty() {
+                lines.push(format!("Title: {}", truncate_single_line(&card.title, 180)));
+            }
+            if !body.trim().is_empty() {
+                lines.push(format!("Prompt: {}", truncate_single_line(body, 480)));
+            }
+            if let Some(ch) = choices_line {
+                lines.push(format!("Choices: {}", truncate_single_line(&ch, 360)));
+            }
+            lines.push(String::new());
+            lines.push(
+                "Please review this item, inspect relevant context, and recommend how to respond before taking action."
+                    .to_owned(),
+            );
+            lines.join("\n")
+        };
+
+        if is_approval {
+            if let Some(rec) = self
+                .inbox_approvals
+                .iter()
+                .find(|a| a.approval_id == trimmed)
+            {
+                return Some(format_approval(rec));
+            }
+            if let Some(card) = self
+                .inbox_cards
+                .iter()
+                .chain(self.board_cards.iter())
+                .find(|c| c.card_id == trimmed)
+            {
+                return Some(format_card(card));
+            }
+        } else {
+            if let Some(card) = self
+                .inbox_cards
+                .iter()
+                .chain(self.board_cards.iter())
+                .find(|c| c.card_id == trimmed)
+            {
+                return Some(format_card(card));
+            }
+            if let Some(rec) = self
+                .inbox_approvals
+                .iter()
+                .find(|a| a.approval_id == trimmed)
+            {
+                return Some(format_approval(rec));
+            }
+        }
+        None
     }
 
     /// Build deterministic hierarchical parent-child Swarm worker rows for any [`SwarmRoster`].
@@ -3601,7 +4186,10 @@ impl WebUiState {
         };
         self.local_peer_id = Some(snap.local_peer_id.clone());
         self.cross_node_budgets = snap.budgets;
-        self.inbox_pending_count = snap.pending_approvals_count;
+        self.recompute_inbox_pending_count();
+        if self.inbox_approvals.is_empty() && snap.pending_approvals_count > 0 {
+            self.inbox_pending_count += snap.pending_approvals_count;
+        }
 
         let mut known_project_slugs: BTreeSet<ProjectSlug> =
             self.projects.iter().map(|p| p.slug.clone()).collect();
@@ -3745,40 +4333,35 @@ impl WebUiState {
     }
 
     fn apply_inbox_list_payload(&mut self, val: &Value) {
-        // Additive [D78] interactive Card projection from `inbox.list` (`cards` or `items`).
+        // Live daemon `inbox.list` returns `"open_cards"`, while legacy fixtures may use `"cards"` or `"items"`.
         if let Some(raw_cards) = val
-            .get("cards")
+            .get("open_cards")
             .and_then(Value::as_array)
+            .or_else(|| val.get("cards").and_then(Value::as_array))
             .or_else(|| val.get("items").and_then(Value::as_array))
         {
             self.inbox_cards = raw_cards.iter().filter_map(parse_web_card_value).collect();
         }
-        let open_cards = self
-            .inbox_cards
-            .iter()
-            .filter(|c| c.status == WebCardStatus::Open)
-            .count();
 
+        let mut had_approvals = false;
         if let Some(approvals) = val
             .get("approvals")
             .and_then(|v| serde_json::from_value::<Vec<ApprovalRecord>>(v.clone()).ok())
             .or_else(|| serde_json::from_value::<Vec<ApprovalRecord>>(val.clone()).ok())
         {
-            let derived_pending = approvals
-                .iter()
-                .filter(|r| r.status == ApprovalStatus::Pending)
-                .count()
-                + open_cards;
             self.inbox_approvals = approvals;
-            self.inbox_pending_count = val
-                .get("pending_count")
-                .and_then(Value::as_u64)
-                .map_or(derived_pending, |n| (n as usize).max(open_cards));
-        } else if let Some(count) = val.get("pending_count").and_then(Value::as_u64) {
-            self.inbox_pending_count = (count as usize).max(open_cards);
-        } else if open_cards > 0 {
-            self.inbox_pending_count = open_cards;
+            had_approvals = true;
         }
+
+        self.prune_snoozed_ids();
+        self.recompute_inbox_pending_count();
+        if !had_approvals
+            && self.inbox_approvals.is_empty()
+            && let Some(count) = val.get("pending_count").and_then(Value::as_u64)
+        {
+            self.inbox_pending_count += count as usize;
+        }
+        self.clamp_inbox_selection();
     }
 
     fn apply_card_response_payload(&mut self, card_id: &str, val: &Value) {
@@ -3787,16 +4370,43 @@ impl WebUiState {
             .and_then(|r| {
                 r.get("choice")
                     .or_else(|| r.get("text"))
+                    .or_else(|| r.get("action"))
                     .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        r.get("selected_choices")
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(Value::as_str)
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            })
+                            .filter(|s| !s.is_empty())
+                    })
             })
             .or_else(|| {
                 val.get("choice")
                     .or_else(|| val.get("text"))
                     .and_then(Value::as_str)
+                    .map(str::to_owned)
             })
-            .map(str::to_owned);
+            .or_else(|| {
+                val.get("selected_choices")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .filter(|s| !s.is_empty())
+            });
         let next_status = val
-            .get("status")
+            .get("card")
+            .and_then(|c| c.get("state").or_else(|| c.get("status")))
+            .or_else(|| val.get("state"))
+            .or_else(|| val.get("status"))
             .and_then(Value::as_str)
             .map(parse_card_status)
             .unwrap_or(WebCardStatus::Responded);
@@ -3813,17 +4423,9 @@ impl WebUiState {
                 }
             }
         }
-        let pending_approvals = self
-            .inbox_approvals
-            .iter()
-            .filter(|a| a.status == ApprovalStatus::Pending)
-            .count();
-        let open_cards = self
-            .inbox_cards
-            .iter()
-            .filter(|c| c.status == WebCardStatus::Open)
-            .count();
-        self.inbox_pending_count = pending_approvals + open_cards;
+        self.prune_snoozed_ids();
+        self.recompute_inbox_pending_count();
+        self.clamp_inbox_selection();
         self.status_banner = Some(format!("Response sent for card '{card_id}'."));
     }
 
@@ -3843,11 +4445,6 @@ impl WebUiState {
             } else {
                 self.inbox_approvals.insert(0, rec);
             }
-            self.inbox_pending_count = self
-                .inbox_approvals
-                .iter()
-                .filter(|a| a.status == ApprovalStatus::Pending)
-                .count();
             self.status_banner = Some(format!("Approval '{id}' {status_str}."));
         } else {
             self.status_banner = Some(if approved {
@@ -3856,6 +4453,9 @@ impl WebUiState {
                 "Approval denied.".to_owned()
             });
         }
+        self.prune_snoozed_ids();
+        self.recompute_inbox_pending_count();
+        self.clamp_inbox_selection();
         self.pending_followups.push(WebAction::RefreshInbox);
         self.pending_followups.push(WebAction::ListSwarms);
         self.pending_followups.push(WebAction::RefreshGateway {
@@ -4788,7 +5388,8 @@ pub(crate) fn parse_web_card_value(val: &Value) -> Option<WebCardView> {
         .unwrap_or("")
         .to_owned();
     let status = obj
-        .get("status")
+        .get("state")
+        .or_else(|| obj.get("status"))
         .and_then(Value::as_str)
         .map(parse_card_status)
         .unwrap_or(WebCardStatus::Open);
@@ -4796,11 +5397,34 @@ pub(crate) fn parse_web_card_value(val: &Value) -> Option<WebCardView> {
         .get("response_summary")
         .or_else(|| obj.get("resolution"))
         .and_then(Value::as_str)
-        .map(str::to_owned);
+        .map(str::to_owned)
+        .or_else(|| {
+            obj.get("responses")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.last())
+                .and_then(|r| {
+                    r.get("text")
+                        .or_else(|| r.get("action"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            r.get("selected_choices")
+                                .and_then(Value::as_array)
+                                .map(|cs| {
+                                    cs.iter()
+                                        .filter_map(Value::as_str)
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                })
+                                .filter(|s| !s.is_empty())
+                        })
+                })
+        });
 
     let kind_obj = obj.get("kind").and_then(Value::as_object).unwrap_or(obj);
     let kind_tag = kind_obj
-        .get("type")
+        .get("card_kind")
+        .or_else(|| kind_obj.get("type"))
         .or_else(|| kind_obj.get("kind"))
         .or_else(|| obj.get("card_kind"))
         .and_then(Value::as_str)
@@ -4823,9 +5447,42 @@ pub(crate) fn parse_web_card_value(val: &Value) -> Option<WebCardView> {
                 .map(|arr| {
                     arr.iter()
                         .filter_map(|v| {
-                            v.as_str()
-                                .or_else(|| v.get("label").and_then(Value::as_str))
-                                .map(str::to_owned)
+                            if let Some(s) = v.as_str() {
+                                let trimmed = s.trim();
+                                if trimmed.is_empty() {
+                                    None
+                                } else {
+                                    Some(WebCardChoice::new(trimmed, trimmed))
+                                }
+                            } else {
+                                let id_opt = v
+                                    .get("id")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty());
+                                let label_opt = v
+                                    .get("label")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty());
+                                let (id, label) = match (id_opt, label_opt) {
+                                    (Some(id), Some(lbl)) => (id, lbl),
+                                    (Some(id), None) => (id, id),
+                                    (None, Some(lbl)) => (lbl, lbl),
+                                    (None, None) => return None,
+                                };
+                                let description = v
+                                    .get("description")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_owned);
+                                Some(WebCardChoice {
+                                    id: id.to_owned(),
+                                    label: label.to_owned(),
+                                    description,
+                                })
+                            }
                         })
                         .collect()
                 })
@@ -4874,30 +5531,41 @@ pub(crate) fn parse_web_card_value(val: &Value) -> Option<WebCardView> {
                 .unwrap_or(&title)
                 .to_owned(),
         },
-        "handoff" => WebCardKind::Handoff {
-            branch: kind_obj
-                .get("branch")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            commit: kind_obj
-                .get("commit")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            tree: kind_obj
-                .get("tree")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            checks: kind_obj
-                .get("checks")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            summary: kind_obj
-                .get("summary")
-                .or_else(|| obj.get("summary"))
-                .and_then(Value::as_str)
-                .unwrap_or(&title)
-                .to_owned(),
-        },
+        "handoff" => {
+            let checks = kind_obj.get("checks").and_then(|v| {
+                v.as_str().map(str::to_owned).or_else(|| {
+                    v.as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        })
+                        .filter(|s| !s.is_empty())
+                })
+            });
+            WebCardKind::Handoff {
+                branch: kind_obj
+                    .get("branch")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                commit: kind_obj
+                    .get("commit")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                tree: kind_obj
+                    .get("tree")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                checks,
+                summary: kind_obj
+                    .get("summary")
+                    .or_else(|| obj.get("summary"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(&title)
+                    .to_owned(),
+            }
+        }
         "review" => {
             let findings = kind_obj
                 .get("findings")
@@ -4925,6 +5593,7 @@ pub(crate) fn parse_web_card_value(val: &Value) -> Option<WebCardView> {
         "artifact" => WebCardKind::Artifact {
             artifact_kind: kind_obj
                 .get("artifact_kind")
+                .or_else(|| kind_obj.get("media_type"))
                 .or_else(|| kind_obj.get("format"))
                 .and_then(Value::as_str)
                 .unwrap_or("preview")
@@ -4932,6 +5601,8 @@ pub(crate) fn parse_web_card_value(val: &Value) -> Option<WebCardView> {
             preview: kind_obj
                 .get("preview")
                 .or_else(|| kind_obj.get("body"))
+                .or_else(|| kind_obj.get("path"))
+                .or_else(|| kind_obj.get("title"))
                 .and_then(Value::as_str)
                 .unwrap_or(&title)
                 .to_owned(),
@@ -4943,7 +5614,8 @@ pub(crate) fn parse_web_card_value(val: &Value) -> Option<WebCardView> {
                 .unwrap_or("warning")
                 .to_owned(),
             message: kind_obj
-                .get("message")
+                .get("summary")
+                .or_else(|| kind_obj.get("message"))
                 .or_else(|| kind_obj.get("body"))
                 .and_then(Value::as_str)
                 .unwrap_or(&title)
