@@ -250,6 +250,7 @@ impl DaemonState {
         mut driver_guard: SessionDriverGuard,
     ) {
         let mut final_waiters: Option<FinalTurnWaiters> = None;
+        let mut final_telemetry: Option<PostTurnTelemetrySnapshot> = None;
 
         loop {
             let next_work = {
@@ -718,7 +719,11 @@ impl DaemonState {
                             Ok(_) => SessionOutcome::Completed,
                         };
                         let recorded_at_ms = self.clock.now_ms();
-                        let wall_ms = recorded_at_ms.saturating_sub(turn_started_ms);
+                        let wall_ms = if meta.created_at_ms > 0 {
+                            recorded_at_ms.saturating_sub(meta.created_at_ms)
+                        } else {
+                            recorded_at_ms.saturating_sub(turn_started_ms)
+                        };
                         Some(PostTurnTelemetrySnapshot {
                             meta,
                             entries,
@@ -734,19 +739,6 @@ impl DaemonState {
             };
 
             drop(agent);
-
-            if let Some(snap) = post_turn_telemetry {
-                self.handle_post_session_telemetry(
-                    snap.meta,
-                    snap.entries,
-                    snap.source_session_path,
-                    snap.outcome,
-                    snap.recorded_at_ms,
-                    snap.wall_ms,
-                    snap.skip_auto_reflection,
-                )
-                .await;
-            }
 
             // P0.4: Surface unrecoverable non-coordinator worker turn errors to `@coordinator`
             // on the swarm's durable board so crashed workers never silently hang in `waiting`.
@@ -794,6 +786,7 @@ impl DaemonState {
                 (waiters, exiting)
             };
             if exiting {
+                final_telemetry = post_turn_telemetry;
                 final_waiters = Some(FinalTurnWaiters {
                     control_waiters,
                     done_tx,
@@ -801,7 +794,36 @@ impl DaemonState {
                 });
                 break;
             }
+            if let Some(snap) = post_turn_telemetry {
+                self.handle_post_session_telemetry(
+                    snap.meta,
+                    snap.entries,
+                    snap.source_session_path,
+                    snap.outcome,
+                    snap.recorded_at_ms,
+                    snap.wall_ms,
+                    snap.skip_auto_reflection,
+                )
+                .await;
+            }
             resolve_turn_waiters(control_waiters, done_tx, result);
+        }
+
+        // Driver exited (`dispatch.running == false`): persist `[D79]` post-session telemetry
+        // BEFORE dropping `driver_guard` (so `daemon.drain` waits cleanly) and BEFORE resolving
+        // `final_waiters` (so `session.prompt(wait: true)` observes `sessions.jsonl` written),
+        // without delaying `dispatch.running = false` for `TurnCompleted` subscribers.
+        if let Some(snap) = final_telemetry {
+            self.handle_post_session_telemetry(
+                snap.meta,
+                snap.entries,
+                snap.source_session_path,
+                snap.outcome,
+                snap.recorded_at_ms,
+                snap.wall_ms,
+                snap.skip_auto_reflection,
+            )
+            .await;
         }
 
         // Driver exited (`dispatch.running == false`). Transition non-killed swarm member from

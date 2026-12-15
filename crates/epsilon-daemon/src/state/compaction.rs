@@ -5,11 +5,15 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use epsilon_core::{AgentLoop, CoreError, CoreResult};
-use epsilon_proto::{AssistantPart, DaemonEvent, EntryId, EntryKind, SessionEntry};
+use epsilon_proto::{
+    AssistantPart, CoreTool, DaemonEvent, EntryId, EntryKind, SessionEntry, ToolCall,
+};
 
 use super::{DaemonState, SessionRecord};
 
 const MAX_LOSSLESS_COMPACTION_SUMMARY_BYTES: usize = 6_000;
+const MAX_BASH_PREVIEW_BYTES: usize = 60;
+const MAX_TOOL_SUMMARY_BYTES: usize = 320;
 
 impl DaemonState {
     pub(super) async fn append_lossless_compaction(
@@ -284,7 +288,7 @@ pub(super) fn synthesize_lossless_compaction_summary(
                             text_buf.push_str(text);
                         }
                         AssistantPart::ToolCall(call) => {
-                            tools.push(format!("{:?}", call.tool));
+                            tools.push(format_tool_call_preview(call));
                         }
                         AssistantPart::Thought { .. } => {}
                     }
@@ -292,7 +296,10 @@ pub(super) fn synthesize_lossless_compaction_summary(
                 let excerpt = if !text_buf.trim().is_empty() {
                     truncate_utf8_chars(&text_buf, 240)
                 } else if !tools.is_empty() {
-                    format!("invoked tools: {}", tools.join(", "))
+                    truncate_utf8_chars(
+                        &format!("invoked tools: {}", tools.join(", ")),
+                        MAX_TOOL_SUMMARY_BYTES,
+                    )
                 } else {
                     "assistant turn".to_owned()
                 };
@@ -330,15 +337,259 @@ pub(super) fn synthesize_lossless_compaction_summary(
 
     if !lines.is_empty() {
         out.push_str("\nSummary:\n");
-        for line in lines {
-            if out.len() + line.len() + 1 > MAX_LOSSLESS_COMPACTION_SUMMARY_BYTES {
-                out.push_str("- [truncated additional compacted entries; full raw history preserved in JSONL]\n");
-                break;
+        let all_lines_bytes: usize = lines
+            .iter()
+            .map(|l| l.len() + 1)
+            .sum::<usize>()
+            .saturating_sub(1);
+        if out.len().saturating_add(all_lines_bytes) <= MAX_LOSSLESS_COMPACTION_SUMMARY_BYTES {
+            for line in &lines {
+                out.push_str(line);
+                out.push('\n');
             }
-            out.push_str(&line);
-            out.push('\n');
+        } else {
+            let remaining_budget = MAX_LOSSLESS_COMPACTION_SUMMARY_BYTES.saturating_sub(out.len());
+            let max_marker_len = format!(
+                "- [omitted {} earlier compacted entries; full raw history preserved in JSONL]\n",
+                lines.len()
+            )
+            .len();
+            let content_budget = remaining_budget.saturating_sub(max_marker_len);
+            let head_budget = content_budget / 4;
+
+            let mut head_count = 0usize;
+            let mut head_used = 0usize;
+            for line in &lines {
+                let cost = line.len() + 1;
+                if head_used.saturating_add(cost) > head_budget {
+                    break;
+                }
+                head_used += cost;
+                head_count += 1;
+            }
+
+            let tail_budget = content_budget.saturating_sub(head_used);
+            let mut tail_rev: Vec<&str> = Vec::new();
+            let mut tail_used = 0usize;
+            for line in lines[head_count..].iter().rev() {
+                let cost = line.len() + 1;
+                if tail_used.saturating_add(cost) > tail_budget {
+                    break;
+                }
+                tail_used += cost;
+                tail_rev.push(line.as_str());
+            }
+            tail_rev.reverse();
+
+            for line in &lines[..head_count] {
+                out.push_str(line);
+                out.push('\n');
+            }
+            let omitted = lines.len().saturating_sub(head_count + tail_rev.len());
+            if omitted > 0 {
+                let marker = format!(
+                    "- [omitted {omitted} earlier compacted entries; full raw history preserved in JSONL]"
+                );
+                if out.len().saturating_add(marker.len()) <= MAX_LOSSLESS_COMPACTION_SUMMARY_BYTES {
+                    out.push_str(&marker);
+                    out.push('\n');
+                }
+            }
+            for line in tail_rev {
+                out.push_str(line);
+                out.push('\n');
+            }
         }
     }
 
     out.trim_end().to_owned()
+}
+
+fn format_tool_call_preview(call: &ToolCall) -> String {
+    if call.tool == CoreTool::Bash
+        && let Some(cmd) = call
+            .arguments
+            .get("command")
+            .and_then(serde_json::Value::as_str)
+    {
+        let preview = truncate_utf8_chars(cmd, MAX_BASH_PREVIEW_BYTES);
+        if !preview.is_empty() {
+            return format!("Bash(`{preview}`)");
+        }
+    }
+    format!("{:?}", call.tool)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use epsilon_proto::{ModelConfig, PromptMode, SessionId, SessionMeta, ToolResult};
+    use serde_json::json;
+
+    fn make_entry(id: &str, kind: EntryKind) -> SessionEntry {
+        SessionEntry {
+            id: EntryId::from(id),
+            parent_id: None,
+            ts_ms: 1_000,
+            kind,
+        }
+    }
+
+    #[test]
+    fn synthesize_summary_preserves_head_tail_and_bash_previews_within_budget() {
+        let mut entries = Vec::new();
+        entries.push(make_entry(
+            "ent-0",
+            EntryKind::SessionMeta(SessionMeta {
+                session_id: SessionId::from("sess-comp"),
+                project_key: "epsilon".to_owned(),
+                workspace_path: "/work/epsilon".to_owned(),
+                title: None,
+                model: ModelConfig::new("gemini-4-neon"),
+                created_at_ms: 1_000,
+                head_id: None,
+                swarm_id: None,
+                agent_name: None,
+                is_reflector: false,
+            }),
+        ));
+        entries.push(make_entry(
+            "ent-1",
+            EntryKind::UserMessage {
+                text: "Initial assignment brief: close all three reflection defects".to_owned(),
+                mode: PromptMode::default(),
+            },
+        ));
+
+        for idx in 0..60usize {
+            let cmd = if idx == 58 {
+                "echo step_058_utf8_boundary_test_padding_0123456789abcdef_✓_tail_after_check"
+                    .to_owned()
+            } else if idx == 59 {
+                "cargo nextest run -p epsilon-daemon --test reflection_integration\n&& echo 'done final_recent_step_059'"
+                    .to_owned()
+            } else {
+                format!(
+                    "echo step_{idx:03} && cargo test -p epsilon-daemon test_case_{idx:03}_long_suffix"
+                )
+            };
+            entries.push(make_entry(
+                &format!("ent-call-{idx:03}"),
+                EntryKind::AssistantTurn {
+                    parts: vec![AssistantPart::ToolCall(ToolCall {
+                        id: format!("c-{idx:03}"),
+                        tool: CoreTool::Bash,
+                        arguments: json!({ "command": cmd }),
+                        thought_signature: None,
+                    })],
+                    usage: None,
+                    finish_reason: Some("STOP".to_owned()),
+                },
+            ));
+            entries.push(make_entry(
+                &format!("ent-res-{idx:03}"),
+                EntryKind::ToolResult(ToolResult {
+                    call_id: format!("c-{idx:03}"),
+                    tool: CoreTool::Bash,
+                    output: format!(
+                        "output for step_{idx:03}: passed all checks for iteration {idx:03}"
+                    ),
+                    is_error: false,
+                    skipped: false,
+                    exit_code: Some(0),
+                    spilled_log_path: None,
+                    task_id: None,
+                    image: None,
+                }),
+            ));
+        }
+        assert!(entries.len() > 100);
+
+        let refs: Vec<&SessionEntry> = entries.iter().collect();
+        let last_id = entries.last().unwrap().id.clone();
+        let summary = synthesize_lossless_compaction_summary(&refs, &last_id, Some("keep tail"));
+
+        assert!(
+            summary.len() <= MAX_LOSSLESS_COMPACTION_SUMMARY_BYTES,
+            "summary exceeded budget: {} > {}",
+            summary.len(),
+            MAX_LOSSLESS_COMPACTION_SUMMARY_BYTES
+        );
+        let head_meta_pos = summary
+            .find("- [meta] workspace=/work/epsilon model=gemini-4-neon")
+            .expect("head must preserve [meta]");
+        let head_brief_pos = summary
+            .find("Initial assignment brief: close all three reflection defects")
+            .expect("head must preserve initial brief");
+        let omit_pos = summary
+            .find("- [omitted ")
+            .expect("omission marker must appear when middle entries are omitted");
+        assert!(
+            summary.contains(" earlier compacted entries; full raw history preserved in JSONL]"),
+            "omission marker must match expected phrasing: {summary}"
+        );
+        let tail_prev_pos = summary
+            .find("step_058")
+            .expect("tail must preserve penultimate entries");
+        let tail_last_cmd_pos = summary
+            .find("Bash(`cargo nextest run -p epsilon-daemon --test reflection_integr...")
+            .expect("tail must include truncated single-line Bash preview for newest turn");
+        let tail_last_res_pos = summary
+            .find("output for step_059")
+            .expect("tail must preserve newest tool result");
+
+        assert!(head_meta_pos < head_brief_pos);
+        assert!(head_brief_pos < omit_pos);
+        assert!(omit_pos < tail_prev_pos);
+        assert!(tail_prev_pos < tail_last_cmd_pos);
+        assert!(tail_last_cmd_pos < tail_last_res_pos);
+    }
+
+    #[test]
+    fn synthesize_summary_emits_all_lines_verbatim_when_within_budget() {
+        let entries = [
+            make_entry(
+                "ent-0",
+                EntryKind::SessionMeta(SessionMeta {
+                    session_id: SessionId::from("sess-small"),
+                    project_key: "epsilon".to_owned(),
+                    workspace_path: "/work/small".to_owned(),
+                    title: None,
+                    model: ModelConfig::new("gemini-4-neon"),
+                    created_at_ms: 1_000,
+                    head_id: None,
+                    swarm_id: None,
+                    agent_name: None,
+                    is_reflector: false,
+                }),
+            ),
+            make_entry(
+                "ent-1",
+                EntryKind::UserMessage {
+                    text: "check git status".to_owned(),
+                    mode: PromptMode::default(),
+                },
+            ),
+            make_entry(
+                "ent-2",
+                EntryKind::AssistantTurn {
+                    parts: vec![AssistantPart::ToolCall(ToolCall {
+                        id: "c-1".to_owned(),
+                        tool: CoreTool::Bash,
+                        arguments: json!({ "command": "git status\n  -sb" }),
+                        thought_signature: None,
+                    })],
+                    usage: None,
+                    finish_reason: Some("STOP".to_owned()),
+                },
+            ),
+        ];
+        let refs: Vec<&SessionEntry> = entries.iter().collect();
+        let summary = synthesize_lossless_compaction_summary(&refs, &EntryId::from("ent-2"), None);
+
+        assert!(!summary.contains("omitted"));
+        assert!(summary.contains("- [meta] workspace=/work/small model=gemini-4-neon"));
+        assert!(summary.contains("- [user] check git status"));
+        assert!(summary.contains("- [assistant] invoked tools: Bash(`git status -sb`)"));
+    }
 }
