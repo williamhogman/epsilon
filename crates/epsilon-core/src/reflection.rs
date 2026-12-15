@@ -743,7 +743,10 @@ pub fn evaluate_synthesis_gate(
         .collect();
     let new_reflections: Vec<ReflectionRecord> = reflections
         .iter()
-        .filter(|r| r.recorded_at_ms > since_ms)
+        .filter(|r| {
+            r.recorded_at_ms > since_ms
+                && r.source_session_id.as_str() != SYNTHESIS_SCHEDULE_SESSION_ID
+        })
         .cloned()
         .collect();
 
@@ -1988,5 +1991,23 @@ mod tests {
                 .iter()
                 .any(|r| r == "recurring_category=tool_error:2")
         );
+
+        // Synthesis-authored findings (`source_session_id == SYNTHESIS_SCHEDULE_SESSION_ID`) MUST
+        // NOT self-trigger another synthesis run on the next cron tick (`PR-08`).
+        let mut synth_self = make_defect_record(
+            "r-synth-self",
+            4_000,
+            Some("epsilon"),
+            vec![make_finding("harness_bug", "Cross-session pattern", None)],
+            vec![],
+        );
+        synth_self.source_session_id = SessionId::from(SYNTHESIS_SCHEDULE_SESSION_ID);
+        let no_loop = evaluate_synthesis_gate(&[], &[synth_self], 3_500);
+        assert!(
+            !no_loop.should_synthesize,
+            "synthesis-authored reflection must never re-trigger scheduled synthesis"
+        );
+        assert_eq!(no_loop.status, ReflectionStatus::NothingNotable);
+        assert!(no_loop.reasons.is_empty());
     }
 }

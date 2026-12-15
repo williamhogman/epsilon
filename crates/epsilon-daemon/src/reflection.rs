@@ -868,10 +868,17 @@ impl DaemonState {
             wm_state.last_watermark_ms,
         );
 
+        // Exclude synthesis-authored reflections (`SYNTHESIS_SCHEDULE_SESSION_ID`) from
+        // watermark advancement so scheduled synthesis never self-triggers across ticks (`PR-08`).
         let max_record_ts = filtered_sessions
             .iter()
             .map(|s| s.recorded_at_ms)
-            .chain(filtered_reflections.iter().map(|r| r.recorded_at_ms))
+            .chain(
+                filtered_reflections
+                    .iter()
+                    .filter(|r| r.source_session_id.as_str() != SYNTHESIS_SCHEDULE_SESSION_ID)
+                    .map(|r| r.recorded_at_ms),
+            )
             .max()
             .unwrap_or(0);
         let next_watermark_ms = wm_state.last_watermark_ms.max(max_record_ts);
@@ -899,6 +906,11 @@ impl DaemonState {
         if !self.try_begin_synthesis_reflection() {
             return;
         }
+        // Arm RAII guard immediately before any `.await` so async cancellation can never leak
+        // `synthesis_in_flight = true` (`PR-08`).
+        let guard = ActiveSynthesisReflectorGuard {
+            state: Arc::clone(self),
+        };
 
         wm_state.last_synthesis_at_ms = Some(fired_at_ms);
         wm_state.last_watermark_ms = next_watermark_ms;
@@ -912,9 +924,7 @@ impl DaemonState {
         let state = Arc::clone(self);
         let sched_id = schedule_id.clone();
         tokio::spawn(async move {
-            let _guard = ActiveSynthesisReflectorGuard {
-                state: Arc::clone(&state),
-            };
+            let _guard = guard;
             if let Err(err) = state
                 .spawn_scheduled_synthesis_reflector(&sched_id, &payload, &decision, fired_at_ms)
                 .await
@@ -1266,10 +1276,6 @@ impl DaemonState {
                     finding.defect_key = Some(normalize_defect_key(finding));
                 }
 
-                let existing_reflections = self
-                    .read_reflection_records_all()
-                    .await
-                    .map_err(map_core_err)?;
                 let cooldown_ms = params.cooldown_ms.unwrap_or(DEFAULT_DEFECT_COOLDOWN_MS);
 
                 let target_swarm = if let Some(ref swarm_id) = resolved_swarm {
@@ -1287,8 +1293,33 @@ impl DaemonState {
                     None
                 };
 
+                // Hold `telemetry_lock` across read -> cross-swarm open-card scan -> emit -> append
+                // to eliminate TOCTOU duplicate Card races between concurrent reflectors (`PR-08`).
+                // Uses inner `read_private_jsonl_lines`/`append_private_jsonl_line` directly to
+                // avoid self-deadlock.
+                let _telemetry_guard = self.telemetry_lock().lock().await;
+                let dir = self.telemetry_dir();
+                let path = self.telemetry_reflections_path();
+                let existing_reflections = {
+                    let dir = dir.clone();
+                    let path = path.clone();
+                    tokio::task::spawn_blocking(move || {
+                        read_private_jsonl_lines::<ReflectionRecord>(&dir, &path)
+                    })
+                    .await
+                    .map_err(|err| {
+                        map_core_err(CoreError::Io(format!("reflection read task failed: {err}")))
+                    })?
+                    .map_err(map_core_err)?
+                };
+
+                // Scan Open/Responded Cards across ALL loaded swarms (matching `card.list` in
+                // `card_rpc.rs`) so an identical open Card in another swarm still suppresses
+                // duplicate Card emission (`[D82]`, `PR-08`).
+                let all_swarm_arcs: Vec<_> =
+                    self.swarms_map().lock().await.values().cloned().collect();
                 let mut open_card_ids: BTreeSet<String> = BTreeSet::new();
-                if let Some((_, ref swarm_arc)) = target_swarm {
+                for swarm_arc in all_swarm_arcs {
                     let cards = swarm_arc.lock().await.project_cards(recorded_at_ms);
                     for card in cards {
                         if matches!(
@@ -1364,9 +1395,17 @@ impl DaemonState {
                     .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
                 // Always append record to `reflections.jsonl` so post-fix recurrence verification
                 // observes every recorded occurrence (`[D82]`, `[D4]`).
-                self.append_reflection_record(&record)
-                    .await
-                    .map_err(map_core_err)?;
+                let cloned = record.clone();
+                tokio::task::spawn_blocking(move || {
+                    append_private_jsonl_line(&dir, &path, &cloned)
+                })
+                .await
+                .map_err(|err| {
+                    map_core_err(CoreError::Io(format!(
+                        "reflection append task failed: {err}"
+                    )))
+                })?
+                .map_err(map_core_err)?;
 
                 Ok(json!({
                     "reflection": record,
@@ -1522,6 +1561,7 @@ impl DaemonState {
                         finding.defect_key = Some(key.clone());
                         finding.resolved_by_commit = Some(commit.clone());
                         finding.resolved_at_ms = Some(resolved_at_ms);
+                        finding.recurrence_count = 0;
                         updated_findings += 1;
                         matched_keys.insert(key);
                         rec_changed = true;
@@ -1529,6 +1569,12 @@ impl DaemonState {
 
                     if rec_changed {
                         updated_records += 1;
+                        rec.recurrence_count = rec
+                            .findings
+                            .iter()
+                            .map(|f| f.recurrence_count)
+                            .max()
+                            .unwrap_or(0);
                         if rec.findings.iter().all(|f| f.resolved_at_ms.is_some()) {
                             rec.resolved_by_commit = Some(commit.clone());
                             rec.resolved_at_ms = Some(resolved_at_ms);
@@ -1624,19 +1670,22 @@ impl DaemonState {
                     if rec.status != ReflectionStatus::DefectsFound {
                         continue;
                     }
-                    let mut max_rec_count = rec.recurrence_count;
                     for finding in &mut rec.findings {
                         let key = normalize_defect_key(finding);
                         if let Some(&new_count) =
                             expected_by_source.get(&(rec.reflection_id.as_str(), key.as_str()))
+                            && finding.recurrence_count != new_count
                         {
-                            if finding.recurrence_count != new_count {
-                                finding.recurrence_count = new_count;
-                                changed = true;
-                            }
-                            max_rec_count = max_rec_count.max(new_count);
+                            finding.recurrence_count = new_count;
+                            changed = true;
                         }
                     }
+                    let max_rec_count = rec
+                        .findings
+                        .iter()
+                        .map(|f| f.recurrence_count)
+                        .max()
+                        .unwrap_or(0);
                     if rec.recurrence_count != max_rec_count {
                         rec.recurrence_count = max_rec_count;
                         changed = true;

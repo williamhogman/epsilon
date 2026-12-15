@@ -656,6 +656,8 @@ impl DaemonState {
     pub async fn wait_for_idle_reflectors(&self) {
         loop {
             let notified = self.reflector_done_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             let active = self.in_flight_reflectors_count();
             if active == 0 {
                 return;

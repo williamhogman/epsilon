@@ -2436,3 +2436,371 @@ async fn reflector_resolves_durable_workspace_when_worker_worktree_deleted() {
 
     running.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn scheduled_synthesis_finding_never_self_triggers_next_cron_tick() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home_dir = tmp.path().join("home");
+    let repo_dir = tmp.path().join("repo");
+    fs::create_dir_all(&repo_dir).expect("mkdir repo");
+    init_git_repo(&repo_dir);
+
+    let clock = Arc::new(ManualClock::new(3_600_000));
+    let model = Arc::new(ScriptedModelClient::new(vec![
+        // Anomalous session turn -> triggers 1 post-session reflector (off here) or synthesis #1
+        bash_call_turn("sl-synth-self", "sleep 0", 1_000, 800),
+        text_turn_with_usage("anomalous turn finished", 1_000, 800, 30),
+        // Scheduled synthesis #1 reflector turn
+        text_turn_with_usage("synthesis #1 recorded cross-session finding", 500, 200, 30),
+    ]));
+
+    let config = DaemonConfig::for_home_dir(&home_dir)
+        .with_clock(Arc::clone(&clock) as Arc<dyn Clock>)
+        .with_model(Arc::clone(&model) as Arc<dyn ModelClient>)
+        .with_enable_auto_reflection(true)
+        .with_enable_iroh_inbound_supervisor(false);
+    let server = DaemonServer::bind(config).await.expect("bind daemon");
+    let sock = server.socket_path().to_path_buf();
+    let running = server.spawn();
+    let client = RpcClient::connect_unix(&sock).await.expect("connect");
+
+    client
+        .call(
+            "project.create",
+            json!({
+                "slug": "synth-noloop",
+                "repo_path": repo_dir.to_string_lossy(),
+                "reflection_policy": "off",
+            }),
+        )
+        .await
+        .expect("project.create");
+
+    client
+        .call(
+            "swarm.create",
+            json!({
+                "swarm_id": "sw-synth-noloop",
+                "title": "Synthesis No-Loop Swarm",
+                "base_repo_path": repo_dir.to_string_lossy(),
+                "project": "synth-noloop",
+            }),
+        )
+        .await
+        .expect("swarm.create");
+
+    client
+        .call(
+            "telemetry.schedule_synthesis",
+            json!({
+                "expression": "0 * * * *",
+                "project": "synth-noloop",
+                "swarm_id": "sw-synth-noloop",
+            }),
+        )
+        .await
+        .expect("schedule_synthesis");
+
+    // Create an anomalous session so Tick #1 legitimately triggers synthesis.
+    client
+        .call(
+            "session.create",
+            json!({
+                "workspace_path": repo_dir.to_string_lossy(),
+                "session_id": "sess-synth-seed",
+            }),
+        )
+        .await
+        .expect("session.create");
+    clock.advance(10_000);
+    client
+        .call(
+            "session.prompt",
+            json!({ "session_id": "sess-synth-seed", "text": "trigger anomaly", "wait": true }),
+        )
+        .await
+        .expect("anomalous prompt");
+
+    // Tick #1: fires synthesis reflector (#1).
+    clock.advance(3_600_000);
+    running.state().tick_scheduler().await;
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        running.state().wait_for_idle_reflectors(),
+    )
+    .await
+    .expect("synthesis #1 completes");
+    assert_eq!(
+        model.calls(),
+        3,
+        "2 worker calls + 1 synthesis reflector call"
+    );
+
+    // Simulate synthesis reflector emitting a `defects_found` reflection attributed to
+    // `sys-reflection-synthesis` AFTER the synthesis watermark.
+    clock.advance(5_000);
+    client
+        .call(
+            "telemetry.record_reflection",
+            json!({
+                "source_session_id": epsilon_core::reflection::SYNTHESIS_SCHEDULE_SESSION_ID,
+                "swarm_id": "sw-synth-noloop",
+                "project": "synth-noloop",
+                "status": "defects_found",
+                "summary": "Cross-session sleep polling pattern.",
+                "findings": [{
+                    "category": "workflow_friction",
+                    "defect_key": "workflow_friction:synth-self-loop-test",
+                    "summary": "Agents use sleep polling",
+                    "evidence": "sess-synth-seed: sleep_calls=1",
+                    "target": "owner"
+                }]
+            }),
+        )
+        .await
+        .expect("record synthesis finding");
+
+    let calls_before_tick2 = model.calls();
+    assert_eq!(calls_before_tick2, 3);
+
+    // Tick #2 with ZERO new anomalous sessions -> MUST stay strictly NothingNotable (0 new LLM calls)!
+    clock.advance(3_600_000);
+    running.state().tick_scheduler().await;
+    running.state().wait_for_idle_reflectors().await;
+
+    assert_eq!(
+        model.calls(),
+        calls_before_tick2,
+        "PR-08: synthesis-authored finding must NEVER self-trigger synthesis on next cron tick"
+    );
+    let all_sessions = client
+        .call("session.list", json!({}))
+        .await
+        .expect("session.list");
+    let refl_count = all_sessions["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| {
+            s["session_id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("refl_sess"))
+        })
+        .count();
+    assert_eq!(
+        refl_count, 1,
+        "exactly 1 synthesis reflector should exist across both cron ticks"
+    );
+    let status_res = client
+        .call("telemetry.status", json!({ "project": "synth-noloop" }))
+        .await
+        .expect("telemetry.status");
+    assert_eq!(
+        status_res["status"]["last_synthesis_outcome"],
+        json!("nothing_notable")
+    );
+
+    running.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn cross_swarm_open_card_dedup_and_reresolve_resets_recurrence_count() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home_dir = tmp.path().join("home");
+    let repo_dir = tmp.path().join("repo");
+    fs::create_dir_all(&repo_dir).expect("mkdir repo");
+    init_git_repo(&repo_dir);
+
+    let clock = Arc::new(ManualClock::new(500_000));
+    let config = DaemonConfig::for_home_dir(&home_dir)
+        .with_clock(Arc::clone(&clock) as Arc<dyn Clock>)
+        .with_enable_iroh_inbound_supervisor(false);
+    let server = DaemonServer::bind(config).await.expect("bind daemon");
+    let sock = server.socket_path().to_path_buf();
+    let running = server.spawn();
+    let client = RpcClient::connect_unix(&sock).await.expect("connect");
+
+    client
+        .call(
+            "project.create",
+            json!({
+                "slug": "xswarm-proj",
+                "repo_path": repo_dir.to_string_lossy(),
+                "reflection_policy": "on_anomaly",
+            }),
+        )
+        .await
+        .expect("project.create");
+
+    for (sw_id, title) in [("sw-x-a", "Swarm A"), ("sw-x-b", "Swarm B")] {
+        client
+            .call(
+                "swarm.create",
+                json!({
+                    "swarm_id": sw_id,
+                    "title": title,
+                    "base_repo_path": repo_dir.to_string_lossy(),
+                    "project": "xswarm-proj",
+                }),
+            )
+            .await
+            .expect("swarm.create");
+    }
+
+    let finding = json!({
+        "category": "harness_bug",
+        "defect_key": "harness_bug:cross-swarm-dedup",
+        "summary": "Shared harness bug observed across swarms",
+        "evidence": "ent-1: exit_code=2",
+        "target": "coordinator"
+    });
+
+    // 1) Record defect on sw-x-a -> emits Card #1.
+    let r1 = client
+        .call(
+            "telemetry.record_reflection",
+            json!({
+                "source_session_id": "sess-xa-1",
+                "swarm_id": "sw-x-a",
+                "project": "xswarm-proj",
+                "status": "defects_found",
+                "summary": "Observed on swarm A",
+                "findings": [finding.clone()],
+                "cooldown_ms": 1_000
+            }),
+        )
+        .await
+        .expect("record on sw-x-a");
+    let card_a = r1["emitted_card_ids"][0]
+        .as_str()
+        .expect("card on sw-x-a")
+        .to_owned();
+
+    // 2) Record identical defect on sw-x-b while Card #1 is still OPEN on sw-x-a -> MUST suppress!
+    clock.advance(50);
+    let r2 = client
+        .call(
+            "telemetry.record_reflection",
+            json!({
+                "source_session_id": "sess-xb-1",
+                "swarm_id": "sw-x-b",
+                "project": "xswarm-proj",
+                "status": "defects_found",
+                "summary": "Same defect observed on swarm B",
+                "findings": [finding.clone()],
+                "cooldown_ms": 1_000
+            }),
+        )
+        .await
+        .expect("record on sw-x-b");
+    assert_eq!(
+        r2["emitted_card_ids"].as_array().unwrap().len(),
+        0,
+        "cross-swarm open Card on sw-x-a must suppress duplicate Card emission on sw-x-b"
+    );
+    assert_eq!(
+        r2["suppressed_findings"][0]["reason"]["reason"],
+        json!("open_card")
+    );
+    assert_eq!(
+        r2["suppressed_findings"][0]["reason"]["card_id"],
+        json!(card_a)
+    );
+
+    // 3) Resolve Card #1 & mark resolved with commit #1, record a recurrence after resolved_at_ms,
+    // verify recurrence_count == 1, then RE-RESOLVE with commit #2 and assert both finding & record
+    // recurrence_count reset cleanly to 0 (no stale-high retention!).
+    client
+        .call(
+            "card.respond",
+            json!({
+                "swarm_id": "sw-x-a",
+                "card_id": card_a,
+                "from": "coordinator",
+                "text": "fixed in commit 1",
+                "next_state": "resolved",
+            }),
+        )
+        .await
+        .expect("resolve card_a");
+    clock.advance(100);
+    client
+        .call(
+            "telemetry.mark_resolved",
+            json!({
+                "defect_key": "harness_bug:cross-swarm-dedup",
+                "resolved_by_commit": "1111111",
+            }),
+        )
+        .await
+        .expect("mark_resolved commit 1");
+
+    // Advance past cooldown and record a post-fix recurrence.
+    clock.advance(2_000);
+    client
+        .call(
+            "telemetry.record_reflection",
+            json!({
+                "source_session_id": "sess-xa-recur",
+                "swarm_id": "sw-x-a",
+                "project": "xswarm-proj",
+                "status": "defects_found",
+                "summary": "Recurred after commit 1",
+                "findings": [finding],
+                "cooldown_ms": 1_000
+            }),
+        )
+        .await
+        .expect("record recurrence");
+
+    let v1 = client
+        .call(
+            "telemetry.verify_outcomes",
+            json!({ "project": "xswarm-proj", "persist": true }),
+        )
+        .await
+        .expect("verify_outcomes after recurrence");
+    assert_eq!(v1["report"]["recurred_defects"], json!(1));
+    assert_eq!(v1["report"]["outcomes"][0]["recurrence_count"], json!(1));
+
+    // Re-resolve defect_key with commit 2 -> recurrence_count must reset to 0 on BOTH finding & record!
+    clock.advance(500);
+    client
+        .call(
+            "telemetry.mark_resolved",
+            json!({
+                "defect_key": "harness_bug:cross-swarm-dedup",
+                "resolved_by_commit": "2222222",
+            }),
+        )
+        .await
+        .expect("re-resolve commit 2");
+
+    let v2 = client
+        .call(
+            "telemetry.verify_outcomes",
+            json!({ "project": "xswarm-proj", "persist": true }),
+        )
+        .await
+        .expect("verify_outcomes after re-resolve");
+    assert_eq!(v2["report"]["recurred_defects"], json!(0));
+    assert_eq!(v2["report"]["outcomes"][0]["recurrence_count"], json!(0));
+
+    let refls_res = client
+        .call(
+            "telemetry.reflections",
+            json!({ "project": "xswarm-proj", "limit": 20 }),
+        )
+        .await
+        .expect("telemetry.reflections");
+    let refls: Vec<ReflectionRecord> =
+        serde_json::from_value(refls_res["reflections"].clone()).expect("ReflectionRecord vec");
+    assert!(
+        refls
+            .iter()
+            .all(|r| r.recurrence_count == 0 && r.findings.iter().all(|f| f.recurrence_count == 0)),
+        "after re-resolution, no ReflectionRecord or ReflectionFinding may retain stale-high recurrence_count"
+    );
+
+    running.shutdown().await.expect("shutdown");
+}
