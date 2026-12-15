@@ -1259,6 +1259,61 @@ fn validate_sha256_hex(hex: &str) -> CoreResult<()> {
     Ok(())
 }
 
+/// Maximum length in UTF-8 bytes/chars for `delegated_by` provenance (`PR-08`).
+pub const MAX_DELEGATED_BY_LEN: usize = 64;
+
+/// Validate and normalize non-impersonating `delegated_by` provenance (`[D83]`, `PR-08`).
+///
+/// - Trims whitespace and strips optional leading `@`.
+/// - Rejects empty strings, lengths `> 64`, control characters, or embedded whitespace.
+/// - **Hard anti-impersonation (`PR-08`)**: rejects any `delegated_by` when `from` is `"user"`
+///   (case-insensitive, ignoring optional leading `@`), because delegated agents must post under
+///   their own identity (e.g. `"chief-of-staff"`) and may never forge `from: "user"`.
+/// - Rejects self-delegation (`delegated_by == from`, case-insensitive).
+pub fn validate_delegated_by(from: &str, delegated_by: Option<&str>) -> CoreResult<Option<String>> {
+    let Some(raw) = delegated_by else {
+        return Ok(None);
+    };
+    let from_norm = from.trim().trim_start_matches('@');
+    if from_norm.is_empty() {
+        return Err(CoreError::InvalidEntry(
+            "board sender 'from' must not be empty".to_owned(),
+        ));
+    }
+    let trimmed = raw.trim();
+    let cleaned = trimmed.strip_prefix('@').unwrap_or(trimmed);
+    if cleaned.is_empty() {
+        return Err(CoreError::InvalidEntry(
+            "'delegated_by' must not be empty".to_owned(),
+        ));
+    }
+    if cleaned.len() > MAX_DELEGATED_BY_LEN || cleaned.chars().count() > MAX_DELEGATED_BY_LEN {
+        return Err(CoreError::InvalidEntry(format!(
+            "'delegated_by' must be <= {MAX_DELEGATED_BY_LEN} characters"
+        )));
+    }
+    if cleaned
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || c == '@')
+    {
+        return Err(CoreError::InvalidEntry(format!(
+            "'delegated_by' ('{cleaned}') contains invalid whitespace, '@', or control characters"
+        )));
+    }
+    if from_norm.eq_ignore_ascii_case("user") {
+        return Err(CoreError::InvalidEntry(
+            "from: \"user\" cannot be forged via delegated_by; delegated agents must post under their own identity such as \"chief-of-staff\""
+                .to_owned(),
+        ));
+    }
+    if cleaned.eq_ignore_ascii_case(from_norm) {
+        return Err(CoreError::InvalidEntry(format!(
+            "self-delegation is not allowed: 'delegated_by' ('{cleaned}') must differ from 'from' ('{from_norm}')"
+        )));
+    }
+    Ok(Some(cleaned.to_owned()))
+}
+
 fn validate_sync_op_kind(kind: &SyncOpKind) -> CoreResult<()> {
     match kind {
         SyncOpKind::BoardPost { from, .. } => {
@@ -1273,6 +1328,7 @@ fn validate_sync_op_kind(kind: &SyncOpKind) -> CoreResult<()> {
             from,
             entry_kind,
             payload,
+            delegated_by,
             ..
         } => {
             if from.trim().is_empty() {
@@ -1280,6 +1336,7 @@ fn validate_sync_op_kind(kind: &SyncOpKind) -> CoreResult<()> {
                     "board post 'from' must not be empty".to_owned(),
                 ));
             }
+            validate_delegated_by(from, delegated_by.as_deref())?;
             if let Some(p) = payload {
                 if p.kind() != *entry_kind {
                     return Err(CoreError::InvalidEntry(format!(
@@ -1401,6 +1458,47 @@ mod tests {
             assert!(
                 validate_transfer_rel_path(bad).is_err(),
                 "expected '{bad}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_delegated_by_enforces_anti_impersonation_and_bounds() {
+        assert_eq!(validate_delegated_by("chief-of-staff", None).unwrap(), None);
+        assert_eq!(
+            validate_delegated_by("chief-of-staff", Some(" @user ")).unwrap(),
+            Some("user".to_owned())
+        );
+
+        // Hard anti-impersonation: never allow forging from: "user" via delegated_by.
+        for forged_from in ["user", "USER", "@user", " @User "] {
+            let err = validate_delegated_by(forged_from, Some("chief-of-staff"))
+                .expect_err("forging from: user must fail closed");
+            assert!(
+                err.to_string().contains("cannot be forged"),
+                "unexpected error: {err}"
+            );
+        }
+
+        // Self-delegation must fail closed.
+        assert!(validate_delegated_by("chief-of-staff", Some("chief-of-staff")).is_err());
+        assert!(validate_delegated_by("chief-of-staff", Some("@CHIEF-OF-STAFF")).is_err());
+
+        // Empty, control, whitespace, or >64 chars must fail closed.
+        let too_long = "a".repeat(MAX_DELEGATED_BY_LEN + 1);
+        for bad in [
+            "",
+            "   ",
+            "@",
+            "bad name",
+            "bad\nname",
+            "bad\0name",
+            "@@user",
+            &too_long,
+        ] {
+            assert!(
+                validate_delegated_by("chief-of-staff", Some(bad)).is_err(),
+                "expected delegated_by='{bad}' to fail"
             );
         }
     }

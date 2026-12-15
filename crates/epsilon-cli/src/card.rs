@@ -45,6 +45,9 @@ pub enum CardCommands {
         /// Sender name (defaults to `$EPSILON_AGENT`, else `user`).
         #[arg(long, value_name = "NAME")]
         from: Option<String>,
+        /// Honest non-impersonating delegator provenance (e.g. `--from chief-of-staff --delegated-by user`, `PR-08`).
+        #[arg(long, value_name = "NAME")]
+        delegated_by: Option<String>,
         /// Recipient(s) (defaults to `@user`); repeatable.
         #[arg(long, value_name = "NAME")]
         to: Vec<String>,
@@ -87,6 +90,9 @@ pub enum CardCommands {
         /// Sender name (defaults to `$EPSILON_AGENT`, else `user`).
         #[arg(long, value_name = "NAME")]
         from: Option<String>,
+        /// Honest non-impersonating delegator provenance (e.g. `--from chief-of-staff --delegated-by user`, `PR-08`).
+        #[arg(long, value_name = "NAME")]
+        delegated_by: Option<String>,
         /// Card kind (`question`, `handoff`, `review`, `artifact`, `alert`, `custom`, `approval`).
         #[arg(long, value_name = "KIND")]
         kind: Option<String>,
@@ -130,6 +136,9 @@ pub enum CardCommands {
         /// Responder name (defaults to `$EPSILON_AGENT`, else `user`).
         #[arg(long, value_name = "NAME")]
         from: Option<String>,
+        /// Honest non-impersonating delegator provenance (e.g. `--from chief-of-staff --delegated-by user`, `PR-08`).
+        #[arg(long, value_name = "NAME")]
+        delegated_by: Option<String>,
         /// Selected choice ID(s); repeatable.
         #[arg(long = "choice", value_name = "ID")]
         choices: Vec<String>,
@@ -197,7 +206,7 @@ pub enum CardCommands {
         #[arg(long, value_name = "THREAD_ID")]
         thread: Option<String>,
         /// Show only open cards.
-        #[arg(long)]
+        #[arg(long, alias = "open-only")]
         open: bool,
     },
     /// Show full details, responses, and child cards for one Card.
@@ -397,12 +406,18 @@ pub fn format_card_list(cards: &[Card]) -> String {
             .as_deref()
             .filter(|t| !t.trim().is_empty())
             .unwrap_or_else(|| card.kind.summary_text());
+        let delegated_suffix = card
+            .delegated_by
+            .as_deref()
+            .map(|d| format!(" [delegated by {d}]"))
+            .unwrap_or_default();
         lines.push(format!(
-            "{} [{}|{}] {} -> {} (responses={}): {}",
+            "{} [{}|{}] {}{} -> {} (responses={}): {}",
             card.card_id,
             card.kind.kind_name(),
             card.state,
             card.from,
+            delegated_suffix,
             to_str,
             card.responses.len(),
             label
@@ -422,9 +437,15 @@ pub fn format_card_detail(card: &Card, children: &[Card]) -> String {
         card.kind.kind_name(),
         card.state
     ));
+    let card_delegated_suffix = card
+        .delegated_by
+        .as_deref()
+        .map(|d| format!(" [delegated by {d}]"))
+        .unwrap_or_default();
     out.push(format!(
-        "from: {}  to: {}",
+        "from: {}{}  to: {}",
         card.from,
+        card_delegated_suffix,
         if card.to.is_empty() {
             "-".to_owned()
         } else {
@@ -473,10 +494,16 @@ pub fn format_card_detail(card: &Card, children: &[Card]) -> String {
             if let Some(ref txt) = r.text {
                 parts.push(txt.clone());
             }
+            let resp_delegated_suffix = r
+                .delegated_by
+                .as_deref()
+                .map(|d| format!(" [delegated by {d}]"))
+                .unwrap_or_default();
             out.push(format!(
-                "  - {} [{}]: {}",
+                "  - {} [{}]{}: {}",
                 r.response_id,
                 r.from,
+                resp_delegated_suffix,
                 parts.join(" | ")
             ));
         }
@@ -496,12 +523,17 @@ pub fn format_card_detail(card: &Card, children: &[Card]) -> String {
     out.join("\n")
 }
 
-pub async fn run_card_command(client: &RpcClient, args: CardArgs) -> CliResult<()> {
+pub async fn run_card_command(
+    client: &RpcClient,
+    node_target: Option<&str>,
+    args: CardArgs,
+) -> CliResult<()> {
     let json_out = args.json;
     match args.command {
         CardCommands::Ask {
             swarm,
             from,
+            delegated_by,
             to,
             choices,
             multi,
@@ -559,6 +591,9 @@ pub async fn run_card_command(client: &RpcClient, args: CardArgs) -> CliResult<(
                 if let Some(exp) = expires_ms {
                     obj.insert("expires_at_ms".to_owned(), json!(exp));
                 }
+                if let Some(d) = delegated_by {
+                    obj.insert("delegated_by".to_owned(), json!(d));
+                }
             }
 
             let val = client.call("card.ask", params).await?;
@@ -582,6 +617,7 @@ pub async fn run_card_command(client: &RpcClient, args: CardArgs) -> CliResult<(
         CardCommands::Post {
             swarm,
             from,
+            delegated_by,
             kind,
             to,
             parent,
@@ -636,6 +672,9 @@ pub async fn run_card_command(client: &RpcClient, args: CardArgs) -> CliResult<(
                 if !body_text.trim().is_empty() {
                     obj.insert("body".to_owned(), json!(body_text));
                 }
+                if let Some(d) = delegated_by {
+                    obj.insert("delegated_by".to_owned(), json!(d));
+                }
             }
 
             let val = client.call("card.post", params).await?;
@@ -660,6 +699,7 @@ pub async fn run_card_command(client: &RpcClient, args: CardArgs) -> CliResult<(
             card_id,
             swarm,
             from,
+            delegated_by,
             choices,
             action,
             state,
@@ -692,6 +732,9 @@ pub async fn run_card_command(client: &RpcClient, args: CardArgs) -> CliResult<(
                     let parsed: Value = serde_json::from_str(&raw_json)
                         .map_err(|err| CliError::Usage(format!("invalid `--data-json`: {err}")))?;
                     obj.insert("data_json".to_owned(), parsed);
+                }
+                if let Some(d) = delegated_by {
+                    obj.insert("delegated_by".to_owned(), json!(d));
                 }
             }
 
@@ -774,8 +817,9 @@ pub async fn run_card_command(client: &RpcClient, args: CardArgs) -> CliResult<(
             thread,
             open,
         } => {
+            let resolved_swarm = swarm.or_else(|| non_empty_env_string(ENV_EPSILON_SWARM));
             let mut params = serde_json::Map::new();
-            if let Some(sw) = swarm.or_else(|| non_empty_env_string(ENV_EPSILON_SWARM)) {
+            if let Some(ref sw) = resolved_swarm {
                 params.insert("swarm_id".to_owned(), json!(sw));
             }
             if let Some(t) = to {
@@ -796,7 +840,14 @@ pub async fn run_card_command(client: &RpcClient, args: CardArgs) -> CliResult<(
             if open {
                 params.insert("open_only".to_owned(), json!(true));
             }
-            let val = client.call("card.list", Value::Object(params)).await?;
+            let val = crate::status::call_read_rpc_with_node(
+                client,
+                node_target,
+                resolved_swarm.as_deref(),
+                "card.list",
+                Value::Object(params),
+            )
+            .await?;
             if json_out {
                 print_json(&val)?;
             } else {
@@ -809,13 +860,21 @@ pub async fn run_card_command(client: &RpcClient, args: CardArgs) -> CliResult<(
             }
         }
         CardCommands::Show { card_id, swarm } => {
+            let resolved_swarm = swarm.or_else(|| non_empty_env_string(ENV_EPSILON_SWARM));
             let mut params = json!({ "card_id": card_id });
-            if let Some(sw) = swarm.or_else(|| non_empty_env_string(ENV_EPSILON_SWARM))
+            if let Some(ref sw) = resolved_swarm
                 && let Some(obj) = params.as_object_mut()
             {
                 obj.insert("swarm_id".to_owned(), json!(sw));
             }
-            let val = client.call("card.show", params).await?;
+            let val = crate::status::call_read_rpc_with_node(
+                client,
+                node_target,
+                resolved_swarm.as_deref(),
+                "card.show",
+                params,
+            )
+            .await?;
             if json_out {
                 print_json(&val)?;
             } else {
