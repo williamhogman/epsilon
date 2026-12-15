@@ -434,33 +434,340 @@ fn normalize_command(raw: &str) -> String {
     out
 }
 
-/// Pure deterministic `\bsleep\s+\d+` heuristic for bash commands (`[D79]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SleepScanState {
+    CommandPos,
+    AfterSleep,
+    Arg,
+}
+
+struct ShellWord {
+    start: usize,
+    end: usize,
+    has_quotes_or_escapes: bool,
+    is_env_assignment: bool,
+}
+
+fn is_shell_word_break(b: u8) -> bool {
+    matches!(
+        b,
+        b' ' | b'\t' | b'\r' | b'\n' | b';' | b'&' | b'|' | b'(' | b')' | b'<' | b'>' | b'`'
+    )
+}
+
+fn is_valid_env_name(name: &[u8]) -> bool {
+    let Some((&first, rest)) = name.split_first() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && rest.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn skip_single_quoted(bytes: &[u8], i: &mut usize) {
+    // Advance past opening `'`.
+    *i += 1;
+    while *i < bytes.len() {
+        if bytes[*i] == b'\'' {
+            *i += 1;
+            break;
+        }
+        *i += 1;
+    }
+}
+
+fn skip_double_quoted(bytes: &[u8], i: &mut usize) {
+    // Advance past opening `"`.
+    *i += 1;
+    while *i < bytes.len() {
+        match bytes[*i] {
+            b'\\' => {
+                *i = (*i + 2).min(bytes.len());
+            }
+            b'"' => {
+                *i += 1;
+                break;
+            }
+            _ => *i += 1,
+        }
+    }
+}
+
+fn read_shell_word(bytes: &[u8], i: &mut usize) -> ShellWord {
+    let start = *i;
+    let mut has_quotes_or_escapes = false;
+    let mut is_env_assignment = false;
+    let mut saw_eq = false;
+
+    while *i < bytes.len() && !is_shell_word_break(bytes[*i]) {
+        match bytes[*i] {
+            b'\'' => {
+                has_quotes_or_escapes = true;
+                skip_single_quoted(bytes, i);
+            }
+            b'"' => {
+                has_quotes_or_escapes = true;
+                skip_double_quoted(bytes, i);
+            }
+            b'\\' => {
+                has_quotes_or_escapes = true;
+                *i = (*i + 2).min(bytes.len());
+            }
+            b'=' if !saw_eq => {
+                saw_eq = true;
+                if !has_quotes_or_escapes && is_valid_env_name(&bytes[start..*i]) {
+                    is_env_assignment = true;
+                }
+                *i += 1;
+            }
+            _ => *i += 1,
+        }
+    }
+
+    ShellWord {
+        start,
+        end: *i,
+        has_quotes_or_escapes,
+        is_env_assignment,
+    }
+}
+
+fn parse_heredoc_delimiter(bytes: &[u8], i: &mut usize) -> Option<Vec<u8>> {
+    while *i < bytes.len() && matches!(bytes[*i], b' ' | b'\t' | b'\r') {
+        *i += 1;
+    }
+    let mut delim = Vec::new();
+    while *i < bytes.len() && !is_shell_word_break(bytes[*i]) {
+        match bytes[*i] {
+            b'\'' => {
+                *i += 1;
+                while *i < bytes.len() && bytes[*i] != b'\'' {
+                    delim.push(bytes[*i]);
+                    *i += 1;
+                }
+                if *i < bytes.len() {
+                    *i += 1;
+                }
+            }
+            b'"' => {
+                *i += 1;
+                while *i < bytes.len() && bytes[*i] != b'"' {
+                    if bytes[*i] == b'\\' && *i + 1 < bytes.len() {
+                        delim.push(bytes[*i + 1]);
+                        *i += 2;
+                    } else {
+                        delim.push(bytes[*i]);
+                        *i += 1;
+                    }
+                }
+                if *i < bytes.len() {
+                    *i += 1;
+                }
+            }
+            b'\\' => {
+                if *i + 1 < bytes.len() && bytes[*i + 1] != b'\n' {
+                    delim.push(bytes[*i + 1]);
+                    *i += 2;
+                } else {
+                    *i += 1;
+                }
+            }
+            b => {
+                delim.push(b);
+                *i += 1;
+            }
+        }
+    }
+    if delim.is_empty() { None } else { Some(delim) }
+}
+
+fn skip_heredoc_bodies(bytes: &[u8], i: &mut usize, pending: &mut Vec<(Vec<u8>, bool)>) {
+    for (delim, strip_tabs) in pending.drain(..) {
+        while *i < bytes.len() {
+            let line_start = *i;
+            while *i < bytes.len() && bytes[*i] != b'\n' {
+                *i += 1;
+            }
+            let mut line_end = *i;
+            if *i < bytes.len() && bytes[*i] == b'\n' {
+                *i += 1;
+            }
+            if line_end > line_start && bytes[line_end - 1] == b'\r' {
+                line_end -= 1;
+            }
+            let mut candidate = &bytes[line_start..line_end];
+            if strip_tabs {
+                while let Some(rest) = candidate.strip_prefix(b"\t") {
+                    candidate = rest;
+                }
+            }
+            if candidate == delim.as_slice() {
+                break;
+            }
+        }
+    }
+}
+
+fn skip_redirection_target(bytes: &[u8], i: &mut usize) {
+    while *i < bytes.len() && matches!(bytes[*i], b' ' | b'\t' | b'\r') {
+        *i += 1;
+    }
+    if *i < bytes.len() && !is_shell_word_break(bytes[*i]) && bytes[*i] != b'#' {
+        let _ = read_shell_word(bytes, i);
+    }
+}
+
+/// Pure deterministic shell-aware `sleep <digits>` heuristic for bash commands (`[D79]`).
+///
+/// Skips heredoc bodies (`<<` / `<<-`), single/double-quoted strings, and unquoted `#` comments,
+/// and only matches `sleep` (or a path ending in `/sleep`) followed by whitespace and ASCII digits
+/// when invoked in shell command position.
 fn contains_sleep_heuristic(cmd: &str) -> bool {
     let bytes = cmd.as_bytes();
-    let needle = b"sleep";
-    if bytes.len() < needle.len() + 2 {
-        return false;
-    }
     let mut i = 0usize;
-    while i + needle.len() <= bytes.len() {
-        if &bytes[i..i + needle.len()] == needle {
-            let prev_ok = i == 0 || {
-                let prev = bytes[i - 1];
-                !(prev.is_ascii_alphanumeric() || prev == b'_' || prev == b'-')
-            };
-            if prev_ok {
-                let mut j = i + needle.len();
-                let ws_start = j;
-                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                    j += 1;
+    let mut state = SleepScanState::CommandPos;
+    let mut pending_heredocs: Vec<(Vec<u8>, bool)> = Vec::new();
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b' ' | b'\t' | b'\r' => {
+                i += 1;
+            }
+            b'\n' => {
+                i += 1;
+                if !pending_heredocs.is_empty() {
+                    skip_heredoc_bodies(bytes, &mut i, &mut pending_heredocs);
                 }
-                if j > ws_start && j < bytes.len() && bytes[j].is_ascii_digit() {
-                    return true;
+                state = SleepScanState::CommandPos;
+            }
+            b'#' => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'\\' if i + 1 < bytes.len() && bytes[i + 1] == b'\n' => {
+                // Line continuation: treat as horizontal whitespace.
+                i += 2;
+            }
+            b'\\' if i + 2 < bytes.len() && bytes[i + 1] == b'\r' && bytes[i + 2] == b'\n' => {
+                i += 3;
+            }
+            b';' => {
+                i += 1;
+                if i < bytes.len() && matches!(bytes[i], b';' | b'&') {
+                    i += 1;
+                    if i < bytes.len() && bytes[i] == b'&' {
+                        i += 1;
+                    }
+                }
+                state = SleepScanState::CommandPos;
+            }
+            b'|' => {
+                i += 1;
+                if i < bytes.len() && matches!(bytes[i], b'|' | b'&') {
+                    i += 1;
+                }
+                state = SleepScanState::CommandPos;
+            }
+            b'&' => {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'>' {
+                    i += 2;
+                    if i < bytes.len() && bytes[i] == b'>' {
+                        i += 1;
+                    }
+                    skip_redirection_target(bytes, &mut i);
+                } else {
+                    i += 1;
+                    if i < bytes.len() && bytes[i] == b'&' {
+                        i += 1;
+                    }
+                    state = SleepScanState::CommandPos;
+                }
+            }
+            b'(' | b'`' => {
+                i += 1;
+                state = SleepScanState::CommandPos;
+            }
+            b')' => {
+                i += 1;
+                state = SleepScanState::Arg;
+            }
+            b'<' => {
+                if i + 2 < bytes.len() && bytes[i + 1] == b'<' && bytes[i + 2] == b'<' {
+                    // Here-string `<<<`.
+                    i += 3;
+                    skip_redirection_target(bytes, &mut i);
+                } else if i + 1 < bytes.len() && bytes[i + 1] == b'<' {
+                    // Heredoc `<<` or `<<-`.
+                    i += 2;
+                    let strip_tabs = if i < bytes.len() && bytes[i] == b'-' {
+                        i += 1;
+                        true
+                    } else {
+                        false
+                    };
+                    if let Some(delim) = parse_heredoc_delimiter(bytes, &mut i) {
+                        pending_heredocs.push((delim, strip_tabs));
+                    }
+                } else {
+                    i += 1;
+                    if i < bytes.len() && matches!(bytes[i], b'&' | b'>') {
+                        i += 1;
+                    }
+                    skip_redirection_target(bytes, &mut i);
+                }
+            }
+            b'>' => {
+                i += 1;
+                if i < bytes.len() && matches!(bytes[i], b'>' | b'&' | b'|') {
+                    i += 1;
+                }
+                skip_redirection_target(bytes, &mut i);
+            }
+            _ => {
+                let word = read_shell_word(bytes, &mut i);
+                let raw = &bytes[word.start..word.end];
+                match state {
+                    SleepScanState::CommandPos => {
+                        if !word.has_quotes_or_escapes
+                            && (raw == b"sleep" || raw.ends_with(b"/sleep"))
+                        {
+                            state = SleepScanState::AfterSleep;
+                        } else if (!word.has_quotes_or_escapes
+                            && matches!(
+                                raw,
+                                b"then"
+                                    | b"do"
+                                    | b"else"
+                                    | b"elif"
+                                    | b"if"
+                                    | b"while"
+                                    | b"until"
+                                    | b"!"
+                                    | b"{"
+                                    | b"time"
+                                    | b"exec"
+                            ))
+                            || word.is_env_assignment
+                        {
+                            state = SleepScanState::CommandPos;
+                        } else {
+                            state = SleepScanState::Arg;
+                        }
+                    }
+                    SleepScanState::AfterSleep => {
+                        if !word.has_quotes_or_escapes
+                            && raw.first().is_some_and(u8::is_ascii_digit)
+                        {
+                            return true;
+                        }
+                        state = SleepScanState::Arg;
+                    }
+                    SleepScanState::Arg => {}
                 }
             }
         }
-        i += 1;
     }
+
     false
 }
 
@@ -911,5 +1218,67 @@ mod tests {
         assert_eq!(digest.total_sleep_calls, 1);
         assert!(digest.avg_cache_hit_ratio.is_finite());
         assert!((digest.avg_cache_hit_ratio - 0.60).abs() < 1e-9);
+    }
+
+    #[test]
+    fn contains_sleep_heuristic_matches_real_command_positions_only() {
+        // True positives: real `sleep <digits>` in shell command position.
+        for cmd in [
+            "sleep 5",
+            "sleep 0.5",
+            "cmd && sleep 1",
+            "cmd || sleep 3",
+            "cmd | sleep 2",
+            "cmd & sleep 1",
+            "echo hi; sleep 4",
+            "(sleep 1)",
+            "while true; do sleep 2; done",
+            "if true; then sleep 1; fi",
+            "if false; then echo ok; else sleep 2; fi",
+            "if false; then echo ok; elif sleep 1; then echo ok; fi",
+            "FOO=1 sleep 5",
+            "FOO=\"bar baz\" BAR=2 sleep 0.5",
+            "foo && /bin/sleep 0.5",
+            "cat <<'EOF'\necho ok\nEOF\nsleep 1",
+            "echo \"a\\\"b\" && sleep 2",
+            "# comment with <<EOF\nsleep 1",
+        ] {
+            assert!(
+                contains_sleep_heuristic(cmd),
+                "expected true for real sleep command: {cmd:?}"
+            );
+        }
+
+        // False positives that MUST return false: heredocs, quotes, comments, args.
+        for cmd in [
+            "python3 - <<'PY'\nprint(\"sleep 0\")\nPY",
+            "cat <<'EOF'\nsleep 5\nEOF",
+            "cat <<EOF\nsleep 5\nEOF",
+            "cat <<\"END\"\nsleep 5\nEND",
+            "cat <<-EOF\n\tsleep 5\n\tEOF",
+            "echo \"sleep 5\"",
+            "echo \"foo \\\"sleep 5\\\" bar\"",
+            "echo 'sleep 10'",
+            "# sleep 5",
+            "echo hi # sleep 5",
+            "grep \"sleep 3\" foo.rs",
+            "grep sleep 3 foo.rs",
+            "nosleep 5",
+            "cmd --sleep 5",
+            "sleep forever",
+            "sleep\n5",
+            "echo $(date) sleep 5",
+            "A=\"sleep 5\" echo ok",
+            "cat <<< \"sleep 5\"",
+            "",
+            "\"unterminated sleep 5",
+            "'unterminated sleep 5",
+            "cat <<EOF\nsleep 5",
+        ] {
+            assert!(
+                !contains_sleep_heuristic(cmd),
+                "expected false for non-command/quoted/heredoc sleep: {cmd:?}"
+            );
+        }
     }
 }
