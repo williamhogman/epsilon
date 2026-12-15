@@ -244,6 +244,10 @@ final class RendezvousClient: Sendable {
         let response: URLResponse
         do {
             (bytesStream, response) = try await session.bytes(for: request)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let urlError as URLError where urlError.code == .cancelled {
+            throw CancellationError()
         } catch {
             throw RendezvousError.networkUnavailable
         }
@@ -268,6 +272,10 @@ final class RendezvousClient: Sendable {
                 }
                 data.append(byte)
             }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let urlError as URLError where urlError.code == .cancelled {
+            throw CancellationError()
         } catch let error as RendezvousError {
             throw error
         } catch {

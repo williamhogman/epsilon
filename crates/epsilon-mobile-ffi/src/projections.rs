@@ -861,8 +861,14 @@ pub fn parse_swarm_pulse_snapshot(raw_json: &str) -> Result<SwarmPulseProjection
         .iter()
         .filter(|s| s.status == "active" || s.active_workers > 0)
         .count();
-    let open_cards_from_swarms: usize = swarms.iter().map(|s| s.open_cards).sum();
-    let open_cards_from_projects: usize = projects.iter().map(|p| p.open_cards).sum();
+    let open_cards_from_swarms: usize = swarms
+        .iter()
+        .map(|s| s.open_cards)
+        .fold(0usize, usize::saturating_add);
+    let open_cards_from_projects: usize = projects
+        .iter()
+        .map(|p| p.open_cards)
+        .fold(0usize, usize::saturating_add);
     let open_cards = open_cards_from_swarms.max(open_cards_from_projects);
 
     Ok(SwarmPulseProjection {
@@ -1564,4 +1570,29 @@ fn truncate_utf8_clean(text: &str, max_bytes: usize) -> String {
         end -= 1;
     }
     format!("{}...", &text[..end])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn swarm_pulse_open_cards_saturates_instead_of_overflowing() {
+        let max = usize::MAX;
+        let raw = serde_json::json!({
+            "projects": [
+                {"slug": "p1", "label": "P1", "status": "active", "active_swarms": 1, "open_cards": max},
+                {"slug": "p2", "label": "P2", "status": "active", "active_swarms": 1, "open_cards": 2}
+            ],
+            "swarms": [
+                {"swarm_id": "sw-1", "label": "S1", "status": "active", "member_count": 1, "active_workers": 1, "open_cards": max, "stalled_count": 0},
+                {"swarm_id": "sw-2", "label": "S2", "status": "active", "member_count": 1, "active_workers": 1, "open_cards": 1, "stalled_count": 0}
+            ]
+        })
+        .to_string();
+
+        let projected =
+            parse_swarm_pulse_snapshot(&raw).expect("overflowing open_cards must saturate cleanly");
+        assert_eq!(projected.summary.open_cards, usize::MAX);
+    }
 }

@@ -266,18 +266,23 @@ final class CompanionStore {
 
         do {
             let ok = try await rendezvous.checkHealth(baseURLString: info.rendezvousUrl)
+            guard !Task.isCancelled, pairingInfo?.swarmIdHash == info.swarmIdHash else { return }
             if !ok {
                 connectionState = .reconnecting
                 return
             }
 
-            // Request fresh Inbox, Swarm Pulse, and CoS snapshots over zero-knowledge envelopes.
+            // Request fresh Inbox, Swarm Pulse, and CoS snapshots over real daemon RPC methods.
             try await sendRPCRequest(method: "inbox.list", params: .object([:]))
-            try await sendRPCRequest(method: "swarm.pulse", params: .object([:]))
-            try await sendRPCRequest(method: "user_agent.history", params: .object([:]))
+            try await sendRPCRequest(method: "mesh.gateway.snapshot", params: .object([:]))
+            try await sendRPCRequest(method: "user_agent.status", params: .object([:]))
 
+            guard !Task.isCancelled, pairingInfo?.swarmIdHash == info.swarmIdHash else { return }
             await pollOnce()
+        } catch is CancellationError {
+            return
         } catch {
+            guard !Task.isCancelled, pairingInfo?.swarmIdHash == info.swarmIdHash else { return }
             connectionState = .offline
             recordSafeError("Unable to reach the rendezvous server.")
         }
@@ -292,6 +297,7 @@ final class CompanionStore {
                 swarmIdHash: info.swarmIdHash,
                 afterSeq: lastSeq
             )
+            guard !Task.isCancelled, pairingInfo?.swarmIdHash == info.swarmIdHash else { return }
 
             var inboxDirty = false
 
@@ -313,7 +319,10 @@ final class CompanionStore {
 
             connectionState = .connected
             lastSyncDate = Date()
+        } catch is CancellationError {
+            return
         } catch {
+            guard !Task.isCancelled, pairingInfo?.swarmIdHash == info.swarmIdHash else { return }
             if connectionState == .connected {
                 connectionState = .reconnecting
             } else {
@@ -615,9 +624,9 @@ final class CompanionStore {
                 }
             }
 
-            if result["messages"] != nil {
+            if let rawMessages = result["messages"] ?? result["entries"] {
                 let cosPayload: JSONValue = .object([
-                    "messages": result["messages"] ?? .array([]),
+                    "messages": rawMessages,
                     "active_status": result["active_status"] ?? .null
                 ])
                 if let cosJSON = try? cosPayload.toJSONString(),

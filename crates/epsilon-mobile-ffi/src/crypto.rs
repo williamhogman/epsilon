@@ -215,11 +215,9 @@ impl EpsilonMobileClient {
         let mut seed_hex = hex::encode(seed);
         seed.zeroize();
 
-        // Build JSON directly without intermediate `serde_json::Value` allocations.
-        let mut json = String::with_capacity(96);
-        json.push_str(r#"{"ok":true,"data":{"seed_hex":""#);
-        json.push_str(&seed_hex);
-        json.push_str(r#""}}"#);
+        // Build JSON directly in a pre-sized buffer (`>= 98` bytes) without intermediate
+        // `serde_json::Value` allocations or reallocations that would leave an unzeroized copy.
+        let mut json = build_seed_envelope_json(&seed_hex);
         seed_hex.zeroize();
 
         let out = match CString::new(json.as_bytes()) {
@@ -528,4 +526,59 @@ fn verify_decision_with_core(
         &Ed25519Verifier,
     )
     .map_err(|err| FfiError::VerificationFailed(err.to_string()))
+}
+
+const SEED_ENVELOPE_PREFIX: &str = r#"{"ok":true,"data":{"seed_hex":""#;
+const SEED_ENVELOPE_SUFFIX: &str = r#""}}"#;
+const SEED_ENVELOPE_CAPACITY: usize = 128;
+
+fn build_seed_envelope_json(seed_hex: &str) -> String {
+    let required = SEED_ENVELOPE_PREFIX.len() + seed_hex.len() + SEED_ENVELOPE_SUFFIX.len();
+    let capacity = SEED_ENVELOPE_CAPACITY.max(required);
+    let mut json = String::with_capacity(capacity);
+    let initial_ptr = json.as_ptr();
+    assert!(
+        json.capacity() >= required,
+        "seed envelope capacity {} is smaller than required {} bytes",
+        json.capacity(),
+        required
+    );
+    json.push_str(SEED_ENVELOPE_PREFIX);
+    json.push_str(seed_hex);
+    json.push_str(SEED_ENVELOPE_SUFFIX);
+    debug_assert_eq!(
+        json.as_ptr(),
+        initial_ptr,
+        "seed envelope JSON must never reallocate while holding private key hex"
+    );
+    json
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seed_envelope_json_never_reallocates_secret_buffer() {
+        let seed_hex = "ab".repeat(32);
+        let required = SEED_ENVELOPE_PREFIX.len() + seed_hex.len() + SEED_ENVELOPE_SUFFIX.len();
+        const { assert!(SEED_ENVELOPE_CAPACITY >= 98) };
+        assert!(SEED_ENVELOPE_CAPACITY >= required);
+
+        let mut json = String::with_capacity(SEED_ENVELOPE_CAPACITY);
+        let initial_ptr = json.as_ptr();
+        let initial_cap = json.capacity();
+        json.push_str(SEED_ENVELOPE_PREFIX);
+        json.push_str(&seed_hex);
+        json.push_str(SEED_ENVELOPE_SUFFIX);
+        assert_eq!(json.as_ptr(), initial_ptr);
+        assert_eq!(json.capacity(), initial_cap);
+        assert_eq!(json.len(), required);
+
+        let mut built = build_seed_envelope_json(&seed_hex);
+        assert_eq!(built, json);
+        assert!(built.capacity() >= 98);
+        volatile_zeroize_string(&mut json);
+        volatile_zeroize_string(&mut built);
+    }
 }

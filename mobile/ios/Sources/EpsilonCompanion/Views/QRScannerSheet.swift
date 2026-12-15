@@ -266,26 +266,36 @@ private final class QRCaptureCoordinator: NSObject, AVCaptureMetadataOutputObjec
     }
 
     private func configureAndStartOnQueue() {
+        guard !captureSession.isRunning else { return }
+        guard configureOnQueue() else { return }
+        captureSession.startRunning()
+    }
+
+    private func configureOnQueue() -> Bool {
         captureSession.beginConfiguration()
         defer { captureSession.commitConfiguration() }
 
-        guard let device = AVCaptureDevice.default(for: .video),
-              let input = try? AVCaptureDeviceInput(device: device),
-              captureSession.canAddInput(input)
-        else {
-            return
-        }
-        captureSession.addInput(input)
-
-        let metadataOutput = AVCaptureMetadataOutput()
-        guard captureSession.canAddOutput(metadataOutput) else { return }
-        captureSession.addOutput(metadataOutput)
-        metadataOutput.setMetadataObjectsDelegate(self, queue: sessionQueue)
-        if metadataOutput.availableMetadataObjectTypes.contains(.qr) {
-            metadataOutput.metadataObjectTypes = [.qr]
+        if captureSession.inputs.isEmpty {
+            guard let device = AVCaptureDevice.default(for: .video),
+                  let input = try? AVCaptureDeviceInput(device: device),
+                  captureSession.canAddInput(input)
+            else {
+                return false
+            }
+            captureSession.addInput(input)
         }
 
-        captureSession.startRunning()
+        if captureSession.outputs.isEmpty {
+            let metadataOutput = AVCaptureMetadataOutput()
+            guard captureSession.canAddOutput(metadataOutput) else { return false }
+            captureSession.addOutput(metadataOutput)
+            metadataOutput.setMetadataObjectsDelegate(self, queue: sessionQueue)
+            if metadataOutput.availableMetadataObjectTypes.contains(.qr) {
+                metadataOutput.metadataObjectTypes = [.qr]
+            }
+        }
+
+        return true
     }
 
     func metadataOutput(
