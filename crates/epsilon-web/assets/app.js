@@ -813,7 +813,10 @@
         ev.preventDefault();
         dispatchUiEvent({ type: "inbox_move", delta: -1 }, true);
         scrollFocusedTriageIntoView();
-      } else if (ev.key === "Enter") {
+      } else if (
+        ev.key === "Enter" &&
+        !(ev.target && ev.target.closest && ev.target.closest("button, a[href], summary"))
+      ) {
         ev.preventDefault();
         dispatchUiEvent({ type: "inbox_toggle_expand", item_id: null }, true);
         scrollFocusedTriageIntoView();

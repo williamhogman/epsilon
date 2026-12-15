@@ -1396,8 +1396,13 @@ impl DaemonState {
                             .is_some_and(|sw| allowed_swarms.contains(sw))
                     });
                     let count = arr.len();
+                    let open_count = arr
+                        .iter()
+                        .filter(|item| item.get("state").and_then(Value::as_str) == Some("open"))
+                        .count();
                     if let Some(obj) = value.as_object_mut() {
                         obj.insert("count".to_owned(), json!(count));
+                        obj.insert("open_count".to_owned(), json!(open_count));
                     }
                 }
             }
@@ -1695,6 +1700,7 @@ mod tests {
         assert_eq!(filtered_cards.len(), 1);
         assert_eq!(filtered_cards[0]["swarm_id"].as_str(), Some("sw-a"));
         assert_eq!(cards_val["count"].as_u64(), Some(1));
+        assert_eq!(cards_val["open_count"].as_u64(), Some(1));
 
         let mut agents_val = state
             .dispatch_read_only_rpc_proxy("agent.list", json!({}))
