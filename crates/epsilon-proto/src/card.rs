@@ -600,6 +600,8 @@ pub struct CardResponse {
     pub response_id: String,
     pub card_id: String,
     pub from: String,
+    /// Non-impersonating delegation principal (`--from <acting_agent> --delegated-by <principal>`,
+    /// `[D83]`, `PR-08`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegated_by: Option<String>,
     #[serde(default)]
@@ -622,6 +624,8 @@ pub struct Card {
     pub swarm_id: SwarmId,
     pub seq: u64,
     pub from: String,
+    /// Non-impersonating delegation principal (`--from <acting_agent> --delegated-by <principal>`,
+    /// `[D83]`, `PR-08`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegated_by: Option<String>,
     #[serde(default)]
@@ -639,6 +643,67 @@ pub struct Card {
     pub expires_at_ms: Option<u64>,
     #[serde(default)]
     pub responses: Vec<CardResponse>,
+}
+
+/// Durable causal Card triage operation for snooze / unsnooze with wake-on-activity (`OPP-06`,
+/// `[D83]`, `[D85]`, `PR-01`, `PR-02`, ADR 0021).
+///
+/// Setting `snoozed_until_ms = Some(ts)` snoozes the card until `ts`; setting
+/// `snoozed_until_ms = None` explicitly unsnoozes it. When `wake_on_activity` is `true`, any
+/// causal activity on `card_id` wakes the card immediately.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardTriageOp {
+    pub card_id: String,
+    pub actor: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snoozed_until_ms: Option<u64>,
+    #[serde(default)]
+    pub wake_on_activity: bool,
+    pub updated_at_ms: u64,
+}
+
+impl CardTriageOp {
+    /// Fail-closed validation (`PR-08`).
+    pub fn validate(&self) -> Result<(), String> {
+        if self.card_id.trim().is_empty() {
+            return Err("card triage 'card_id' must not be empty".to_owned());
+        }
+        if self.actor.trim().is_empty() {
+            return Err("card triage 'actor' must not be empty".to_owned());
+        }
+        Ok(())
+    }
+
+    /// Deterministic length-prefixed canonical encoding for signed `ScopeSyncLog` envelopes
+    /// (`PR-01`, `PR-08`).
+    pub fn write_canonical_into(&self, buf: &mut Vec<u8>) {
+        write_len_prefixed_str(buf, &self.card_id);
+        write_len_prefixed_str(buf, &self.actor);
+        write_opt_u64(buf, self.snoozed_until_ms);
+        buf.push(u8::from(self.wake_on_activity));
+        buf.extend_from_slice(&self.updated_at_ms.to_be_bytes());
+    }
+}
+
+/// Canonical wire parameters for Card lifecycle transitions (`card.resolve`, `card.cancel`,
+/// `OPP-04`, `[D78]`, `[D83]`, `[D85]`, `PR-02`, `PR-08`, ADR 0021).
+///
+/// Locked delegation polarity (`[D83]`, `PR-08`): `--from <acting_agent> --delegated-by <principal>`
+/// (e.g. `from = "chief-of-staff"`, `delegated_by = Some("user")`). Agents always post under
+/// their own identity and must never impersonate `"user"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardTransitionParams {
+    pub swarm_id: SwarmId,
+    pub card_id: String,
+    pub from: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rationale: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chosen_option: Option<String>,
+    /// Non-impersonating delegation principal (`--from <acting_agent> --delegated-by <principal>`,
+    /// `[D83]`, `PR-08`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegated_by: Option<String>,
 }
 
 /// Deterministic sorted-key JSON serialization (`PR-01`).
@@ -849,5 +914,69 @@ mod tests {
                 "next_state={allowed:?} must be accepted"
             );
         }
+    }
+
+    #[test]
+    fn card_triage_op_roundtrips_validates_and_supports_pr02_defaults() {
+        let op = CardTriageOp {
+            card_id: "card-42".to_owned(),
+            actor: "user".to_owned(),
+            snoozed_until_ms: Some(1_700_000_060_000),
+            wake_on_activity: true,
+            updated_at_ms: 1_700_000_000_000,
+        };
+        assert!(op.validate().is_ok());
+        let json = serde_json::to_string(&op).expect("serialize CardTriageOp");
+        let back: CardTriageOp = serde_json::from_str(&json).expect("deserialize CardTriageOp");
+        assert_eq!(back, op);
+
+        // PR-02 minimal legacy JSON omitting snoozed_until_ms and wake_on_activity.
+        let unsnooze_json = r#"{"card_id":"card-42","actor":"user","updated_at_ms":500}"#;
+        let unsnooze: CardTriageOp =
+            serde_json::from_str(unsnooze_json).expect("deserialize minimal CardTriageOp");
+        assert!(unsnooze.snoozed_until_ms.is_none());
+        assert!(!unsnooze.wake_on_activity);
+
+        // Canonical encoding distinguishes snooze vs unsnooze.
+        let mut b1 = Vec::new();
+        let mut b2 = Vec::new();
+        op.write_canonical_into(&mut b1);
+        unsnooze.write_canonical_into(&mut b2);
+        assert_ne!(b1, b2);
+
+        // Empty card_id or actor must fail closed.
+        let mut bad = op.clone();
+        bad.card_id = "  ".to_owned();
+        assert!(bad.validate().is_err());
+        let mut bad_actor = op;
+        bad_actor.actor = String::new();
+        assert!(bad_actor.validate().is_err());
+    }
+
+    #[test]
+    fn card_transition_params_preserves_delegated_by_and_pr02_legacy_json() {
+        let params = CardTransitionParams {
+            swarm_id: SwarmId::from("sw-1"),
+            card_id: "card-9".to_owned(),
+            from: "chief-of-staff".to_owned(),
+            rationale: Some("Owner confirmed via inbox".to_owned()),
+            chosen_option: Some("opt-a".to_owned()),
+            delegated_by: Some("user".to_owned()),
+        };
+        let json = serde_json::to_string(&params).expect("serialize CardTransitionParams");
+        assert!(json.contains("\"delegated_by\":\"user\""));
+        let back: CardTransitionParams =
+            serde_json::from_str(&json).expect("deserialize CardTransitionParams");
+        assert_eq!(back, params);
+
+        // PR-02 legacy JSON omitting optional fields and delegated_by.
+        let legacy = r#"{"swarm_id":"sw-1","card_id":"card-9","from":"coordinator"}"#;
+        let parsed: CardTransitionParams =
+            serde_json::from_str(legacy).expect("deserialize legacy CardTransitionParams");
+        assert!(parsed.rationale.is_none());
+        assert!(parsed.chosen_option.is_none());
+        assert!(parsed.delegated_by.is_none());
+        let reserialized = serde_json::to_string(&parsed).unwrap();
+        assert!(!reserialized.contains("delegated_by"));
     }
 }

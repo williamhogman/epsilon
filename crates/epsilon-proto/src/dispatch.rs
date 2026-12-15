@@ -897,11 +897,15 @@ fn workspace_mode_tag(mode: WorkspaceMode) -> u8 {
         WorkspaceMode::Inherit => 1,
         WorkspaceMode::Worktree => 2,
         WorkspaceMode::Fork => 3,
+        WorkspaceMode::None => 4,
+        WorkspaceMode::Isolated => 5,
     }
 }
 
 fn workspace_mode_str(mode: WorkspaceMode) -> &'static str {
     match mode {
+        WorkspaceMode::None => "none",
+        WorkspaceMode::Isolated => "isolated",
         WorkspaceMode::Inherit => "inherit",
         WorkspaceMode::Worktree => "worktree",
         WorkspaceMode::Fork => "fork",
@@ -1177,5 +1181,28 @@ mod tests {
             MobilePairingBundle::from_pairing_uri(&loopback_uri).expect("parse loopback"),
             loopback
         );
+    }
+
+    #[test]
+    fn dispatch_workspace_mode_tags_preserve_legacy_and_distinguish_all_five_modes() {
+        assert_eq!(workspace_mode_tag(WorkspaceMode::Inherit), 1);
+        assert_eq!(workspace_mode_tag(WorkspaceMode::Worktree), 2);
+        assert_eq!(workspace_mode_tag(WorkspaceMode::Fork), 3);
+        assert_eq!(workspace_mode_tag(WorkspaceMode::None), 4);
+        assert_eq!(workspace_mode_tag(WorkspaceMode::Isolated), 5);
+
+        let mut tags = std::collections::BTreeSet::new();
+        let mut strs = std::collections::BTreeSet::new();
+        for mode in [
+            WorkspaceMode::None,
+            WorkspaceMode::Isolated,
+            WorkspaceMode::Inherit,
+            WorkspaceMode::Worktree,
+            WorkspaceMode::Fork,
+        ] {
+            assert!(tags.insert(workspace_mode_tag(mode)));
+            assert!(strs.insert(workspace_mode_str(mode)));
+            assert_eq!(workspace_mode_str(mode), mode.as_str());
+        }
     }
 }
