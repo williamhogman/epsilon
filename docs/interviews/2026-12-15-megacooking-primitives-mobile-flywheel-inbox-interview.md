@@ -68,3 +68,11 @@ Owner answer (verbatim):
 > Some more work around attention inboxes looking at how people are doing these things inboxes and CoS agents being the replacement for a bunch of stuff
 
 Reading (interviewer note, non-owner text): Research calm triage inboxes and Chief-of-Staff agent patterns to replace fragmented dashboards, terminal tabs, and notification clutter with a keyboard-first Attention Inbox + built-in user-overridable `skills/chief-of-staff/SKILL.md`, bird's-eye `epsilon status`, global `--node` read routing, and non-impersonating provenance.
+
+### D84. Design-thinking subagent pipeline for layered, orthogonal, simpler, and more complete architecture
+
+Owner answer (verbatim):
+
+> also dispatch a design thinking subagent which will dispatch an ideator which  then triggers checks on those agents basically allowing us look at how we keep the design layered an orthagonal looking for deviations from it and ways to make the design simpler and mroe complete at the same time
+
+Reading (interviewer note, non-owner text): Dispatch a design-thinking subagent that orchestrates an ideator and subsequent checking agents to audit adherence to the layered, orthogonal architecture (`[D74]`), surface deviations, and identify opportunities to make the design simultaneously simpler and more complete under `Correctness > Verifiability > Simplicity` (`[D4]`).
