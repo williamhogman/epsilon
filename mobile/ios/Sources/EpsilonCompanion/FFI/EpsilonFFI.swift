@@ -110,6 +110,24 @@ enum JSONValue: Codable, Sendable, Equatable {
         return nil
     }
 
+    var boolValue: Bool? {
+        if case .bool(let b) = self { return b }
+        return nil
+    }
+
+    var uint64Value: UInt64? {
+        switch self {
+        case .uint(let u):
+            return u
+        case .int(let i) where i >= 0:
+            return UInt64(i)
+        case .double(let d) where d.isFinite && d >= 0 && d < Double(UInt64.max):
+            return UInt64(d)
+        default:
+            return nil
+        }
+    }
+
     func toJSONString() throws -> String {
         let data = try JSONEncoder().encode(self)
         guard let str = String(data: data, encoding: .utf8) else {

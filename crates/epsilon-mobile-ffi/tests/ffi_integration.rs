@@ -29,11 +29,13 @@ use epsilon_mobile_ffi::{
 };
 use epsilon_proto::{
     ApprovalRecord, ApprovalStatus, AssistantPart, Card, CardChoice, CardKind, CardLifecycleState,
-    CoreTool, EntryId, EntryKind, MAX_CARD_BODY_BYTES, MAX_MOBILE_APPROVAL_TTL_MS,
-    MOBILE_PAIRING_BUNDLE_VERSION, MobilePairingBundle, MobileRendezvousMessage, NodeTrustTier,
-    PeerId, ProjectSlug, PromptMode, RemoteDispatchOp, RemoteDispatchRequest, RendezvousEnvelope,
-    RpcRequest, SessionEntry, SignedMobileApprovalDecision, SwarmId, SystemNoticeKind, ToolCall,
-    ToolResult,
+    CoreTool, CrossNodeBudgetSummary, EntryId, EntryKind, GatewayNodeSnapshot, MAX_CARD_BODY_BYTES,
+    MAX_MOBILE_APPROVAL_TTL_MS, MOBILE_PAIRING_BUNDLE_VERSION, MemberState, MeshGatewaySnapshot,
+    MobilePairingBundle, MobileRendezvousMessage, ModelConfig, NodeCapabilities, NodeTrustTier,
+    PeerId, ProjectRecord, ProjectSlug, PromptMode, ReflectionPolicy, RemoteDispatchOp,
+    RemoteDispatchRequest, RendezvousEnvelope, RpcRequest, SessionEntry, SessionId,
+    SignedMobileApprovalDecision, SwarmId, SwarmMember, SwarmRoster, SystemNoticeKind, ToolCall,
+    ToolResult, WorkspaceMode,
 };
 use serde_json::{Value, json};
 
@@ -1266,4 +1268,284 @@ fn cos_trace_and_swarm_pulse_enforce_strict_bounds_and_utf8_safe_truncation() {
         take_json(unsafe { epsilon_mobile_parse_swarm_pulse_snapshot(c_over_pulse.as_ptr()) });
     assert_eq!(over_pulse["ok"], false);
     assert_eq!(over_pulse["error"]["code"], "input_too_large");
+
+    // >256 nested projects across MeshGatewaySnapshot nodes fails closed.
+    let nested_projects_a: Vec<Value> = (0..130)
+        .map(|i| json!({"slug": format!("proj-a-{i}"), "title": format!("Proj A {i}")}))
+        .collect();
+    let nested_projects_b: Vec<Value> = (0..127)
+        .map(|i| json!({"slug": format!("proj-b-{i}"), "title": format!("Proj B {i}")}))
+        .collect();
+    let c_over_nested_proj = cstr(
+        &json!({
+            "nodes": [
+                {"peer_id": "aa".repeat(32), "online": true, "projects": nested_projects_a},
+                {"peer_id": "bb".repeat(32), "online": true, "projects": nested_projects_b}
+            ]
+        })
+        .to_string(),
+    );
+    // SAFETY: valid C string.
+    let over_nested_proj = take_json(unsafe {
+        epsilon_mobile_parse_swarm_pulse_snapshot(c_over_nested_proj.as_ptr())
+    });
+    assert_eq!(over_nested_proj["ok"], false);
+    assert_eq!(over_nested_proj["error"]["code"], "input_too_large");
+
+    // >256 nested swarms across MeshGatewaySnapshot nodes fails closed.
+    let nested_swarms_a: Vec<Value> = (0..130)
+        .map(|i| json!({"swarm_id": format!("sw-a-{i}"), "title": format!("Swarm A {i}")}))
+        .collect();
+    let nested_swarms_b: Vec<Value> = (0..127)
+        .map(|i| json!({"swarm_id": format!("sw-b-{i}"), "title": format!("Swarm B {i}")}))
+        .collect();
+    let c_over_nested_sw = cstr(
+        &json!({
+            "nodes": [
+                {"peer_id": "aa".repeat(32), "online": true, "swarms": nested_swarms_a},
+                {"peer_id": "bb".repeat(32), "online": true, "swarms": nested_swarms_b}
+            ]
+        })
+        .to_string(),
+    );
+    // SAFETY: valid C string.
+    let over_nested_sw =
+        take_json(unsafe { epsilon_mobile_parse_swarm_pulse_snapshot(c_over_nested_sw.as_ptr()) });
+    assert_eq!(over_nested_sw["ok"], false);
+    assert_eq!(over_nested_sw["error"]["code"], "input_too_large");
+}
+
+fn make_test_project(slug: &str, title: &str) -> ProjectRecord {
+    ProjectRecord {
+        slug: ProjectSlug::from(slug),
+        title: title.to_owned(),
+        repo_path: format!("/srv/repos/{slug}"),
+        canonical_git_remote: None,
+        default_model: None,
+        token_budget: None,
+        mcp_config_path: None,
+        skills_paths: Vec::new(),
+        reflection_policy: ReflectionPolicy::Off,
+        created_at_ms: 1_000,
+        updated_at_ms: 2_000,
+    }
+}
+
+fn make_test_member(name: &str, state: MemberState) -> SwarmMember {
+    SwarmMember {
+        name: name.to_owned(),
+        session_id: SessionId::from(format!("sess-{name}")),
+        state,
+        model: ModelConfig::new("gemini-2.5-pro"),
+        workspace_mode: WorkspaceMode::Worktree,
+        workspace_path: format!("/tmp/wt/{name}"),
+        branch: Some(format!("epsilon/{name}")),
+        spawned_by: None,
+        parent: None,
+        depth: 0,
+        last_board_seq: 0,
+        host_peer: None,
+    }
+}
+
+#[test]
+fn swarm_pulse_roundtrips_real_mesh_gateway_snapshot_with_nested_projects_and_swarms() {
+    let dev_peer = "11223344".repeat(8);
+    let laptop_peer = "aabbccdd".repeat(8);
+    let vm_peer = "99887766".repeat(8);
+
+    let mut self_host_members = BTreeMap::new();
+    self_host_members.insert(
+        "coordinator".to_owned(),
+        make_test_member("coordinator", MemberState::Working),
+    );
+    self_host_members.insert(
+        "worker-1".to_owned(),
+        make_test_member("worker-1", MemberState::Waiting),
+    );
+    self_host_members.insert(
+        "worker-done".to_owned(),
+        make_test_member("worker-done", MemberState::Stopped),
+    );
+
+    let mut archived_members = BTreeMap::new();
+    archived_members.insert(
+        "coordinator".to_owned(),
+        make_test_member("coordinator", MemberState::Stopped),
+    );
+
+    let mut ios_members = BTreeMap::new();
+    ios_members.insert(
+        "coordinator".to_owned(),
+        make_test_member("coordinator", MemberState::Working),
+    );
+
+    let snapshot = MeshGatewaySnapshot {
+        local_peer_id: PeerId::from(dev_peer.as_str()),
+        nodes: vec![
+            GatewayNodeSnapshot {
+                peer_id: PeerId::from(dev_peer.as_str()),
+                label: "dev-server".to_owned(),
+                trust_tier: NodeTrustTier::DevServer,
+                is_local: true,
+                online: true,
+                capabilities: NodeCapabilities::default(),
+                projects: vec![
+                    make_test_project("epsilon", "Epsilon Harness"),
+                    make_test_project("sim-bench", "Sim Bench"),
+                ],
+                swarms: vec![
+                    SwarmRoster {
+                        swarm_id: SwarmId::from("self-host"),
+                        title: "Self-Host Swarm".to_owned(),
+                        base_repo_path: "/srv/repos/epsilon".to_owned(),
+                        project: Some(ProjectSlug::from("epsilon")),
+                        members: self_host_members,
+                        stall_timeout_ms: Some(60_000),
+                        created_at_ms: 1_000,
+                    },
+                    SwarmRoster {
+                        swarm_id: SwarmId::from("archived-audit"),
+                        title: "Archived Audit".to_owned(),
+                        base_repo_path: "/srv/repos/sim-bench".to_owned(),
+                        project: Some(ProjectSlug::from("sim-bench")),
+                        members: archived_members,
+                        stall_timeout_ms: None,
+                        created_at_ms: 1_500,
+                    },
+                ],
+                sessions: Vec::new(),
+                last_refreshed_ms: Some(5_000),
+            },
+            GatewayNodeSnapshot {
+                peer_id: PeerId::from(laptop_peer.as_str()),
+                label: "laptop".to_owned(),
+                trust_tier: NodeTrustTier::OwnerDevice,
+                is_local: false,
+                online: true,
+                capabilities: NodeCapabilities::default(),
+                // Duplicate `epsilon` slug across nodes must deduplicate cleanly.
+                projects: vec![make_test_project("epsilon", "Epsilon Harness")],
+                swarms: vec![SwarmRoster {
+                    swarm_id: SwarmId::from("ios-hotfix"),
+                    title: "iOS Hotfix".to_owned(),
+                    base_repo_path: "/Users/owner/epsilon".to_owned(),
+                    project: Some(ProjectSlug::from("epsilon")),
+                    members: ios_members,
+                    stall_timeout_ms: None,
+                    created_at_ms: 2_000,
+                }],
+                sessions: Vec::new(),
+                last_refreshed_ms: Some(5_100),
+            },
+            GatewayNodeSnapshot {
+                peer_id: PeerId::from(vm_peer.as_str()),
+                label: "ephemeral-vm".to_owned(),
+                trust_tier: NodeTrustTier::EphemeralVm,
+                is_local: false,
+                online: false,
+                capabilities: NodeCapabilities::default(),
+                projects: Vec::new(),
+                swarms: Vec::new(),
+                sessions: Vec::new(),
+                last_refreshed_ms: None,
+            },
+        ],
+        budgets: vec![CrossNodeBudgetSummary {
+            project: ProjectSlug::from("epsilon"),
+            local_spent_total: 12_000,
+            local_cap_total: Some(100_000),
+            aggregate_spent_total: 18_000,
+            per_node: Vec::new(),
+        }],
+        pending_approvals_count: 2,
+    };
+
+    let wire_json = serde_json::to_string(&snapshot).expect("serialize MeshGatewaySnapshot");
+    let c_wire = cstr(&wire_json);
+    // SAFETY: valid C string.
+    let res = take_json(unsafe { epsilon_mobile_parse_swarm_pulse_snapshot(c_wire.as_ptr()) });
+    assert_eq!(
+        res["ok"], true,
+        "MeshGatewaySnapshot must parse cleanly: {res}"
+    );
+
+    let serialized = res.to_string();
+    assert!(!serialized.contains(&dev_peer));
+    assert!(!serialized.contains(&laptop_peer));
+    assert!(!serialized.contains(&vm_peer));
+
+    let data = &res["data"];
+    assert_eq!(data["summary"]["total_nodes"], 3);
+    assert_eq!(data["summary"]["online_nodes"], 2);
+    assert_eq!(data["summary"]["total_projects"], 2);
+    assert_eq!(data["summary"]["active_swarms"], 2);
+    assert_eq!(data["summary"]["stalled_swarms"], 0);
+
+    let nodes = data["nodes"].as_array().expect("nodes array");
+    assert_eq!(nodes.len(), 3);
+    assert_eq!(nodes[0]["label"], "dev-server");
+    assert_eq!(nodes[0]["role"], "dev_server");
+    assert_eq!(nodes[0]["status"], "online");
+    assert_eq!(nodes[0]["active_swarms"], 1);
+    assert_eq!(nodes[0]["active_workers"], 2);
+    assert_eq!(nodes[1]["label"], "laptop");
+    assert_eq!(nodes[1]["role"], "owner_device");
+    assert_eq!(nodes[1]["status"], "online");
+    assert_eq!(nodes[1]["active_swarms"], 1);
+    assert_eq!(nodes[1]["active_workers"], 1);
+    assert_eq!(nodes[2]["label"], "ephemeral-vm");
+    assert_eq!(nodes[2]["status"], "offline");
+    assert_eq!(nodes[2]["active_swarms"], 0);
+    assert_eq!(nodes[2]["active_workers"], 0);
+
+    let projects = data["projects"].as_array().expect("projects array");
+    assert_eq!(projects.len(), 2);
+    assert_eq!(projects[0]["slug"], "epsilon");
+    assert_eq!(projects[0]["label"], "Epsilon Harness");
+    assert_eq!(projects[0]["status"], "active");
+    assert_eq!(projects[0]["active_swarms"], 2);
+    assert_eq!(projects[1]["slug"], "sim-bench");
+    assert_eq!(projects[1]["label"], "Sim Bench");
+    assert_eq!(projects[1]["status"], "idle");
+    assert_eq!(projects[1]["active_swarms"], 0);
+
+    let swarms = data["swarms"].as_array().expect("swarms array");
+    assert_eq!(swarms.len(), 3);
+    // Active swarms sorted by swarm_id before idle swarms.
+    assert_eq!(swarms[0]["swarm_id"], "ios-hotfix");
+    assert_eq!(swarms[0]["label"], "iOS Hotfix");
+    assert_eq!(swarms[0]["project_slug"], "epsilon");
+    assert_eq!(swarms[0]["status"], "active");
+    assert_eq!(swarms[0]["member_count"], 1);
+    assert_eq!(swarms[0]["active_workers"], 1);
+    assert_eq!(swarms[1]["swarm_id"], "self-host");
+    assert_eq!(swarms[1]["label"], "Self-Host Swarm");
+    assert_eq!(swarms[1]["project_slug"], "epsilon");
+    assert_eq!(swarms[1]["status"], "active");
+    assert_eq!(swarms[1]["member_count"], 3);
+    assert_eq!(swarms[1]["active_workers"], 2);
+    assert_eq!(swarms[2]["swarm_id"], "archived-audit");
+    assert_eq!(swarms[2]["label"], "Archived Audit");
+    assert_eq!(swarms[2]["project_slug"], "sim-bench");
+    assert_eq!(swarms[2]["status"], "idle");
+    assert_eq!(swarms[2]["member_count"], 1);
+    assert_eq!(swarms[2]["active_workers"], 0);
+
+    // Backwards-compatible flat top-level payload still parses cleanly.
+    let flat_json = json!({
+        "nodes": [{"peer_id": "22".repeat(32), "label": "flat-node", "online": true, "active_swarms": 1, "active_workers": 2}],
+        "projects": [{"slug": "flat-proj", "name": "Flat Project", "active_swarms": 1, "open_cards": 4}],
+        "swarms": [{"swarm_id": "flat-sw", "project_slug": "flat-proj", "status": "active", "member_count": 2, "active_workers": 2, "open_cards": 4}]
+    })
+    .to_string();
+    let c_flat = cstr(&flat_json);
+    // SAFETY: valid C string.
+    let flat_res = take_json(unsafe { epsilon_mobile_parse_swarm_pulse_snapshot(c_flat.as_ptr()) });
+    assert_eq!(flat_res["ok"], true);
+    assert_eq!(flat_res["data"]["summary"]["total_projects"], 1);
+    assert_eq!(flat_res["data"]["summary"]["active_swarms"], 1);
+    assert_eq!(flat_res["data"]["summary"]["open_cards"], 4);
+    assert_eq!(flat_res["data"]["projects"][0]["label"], "Flat Project");
+    assert_eq!(flat_res["data"]["swarms"][0]["swarm_id"], "flat-sw");
 }

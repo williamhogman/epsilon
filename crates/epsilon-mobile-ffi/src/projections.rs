@@ -4,7 +4,7 @@
 //! Strictly uses `BTreeSet` / `BTreeMap` (zero `HashMap`) and performs zero OS or network I/O.
 
 use std::cmp::Reverse;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use epsilon_proto::{
     ApprovalRecord, ApprovalStatus, AssistantPart, Card, CardChoice, CardKind, CardLifecycleState,
@@ -569,9 +569,13 @@ struct RawPulseNode {
     #[serde(default)]
     online: Option<bool>,
     #[serde(default)]
-    active_swarms: usize,
+    active_swarms: Option<usize>,
     #[serde(default)]
-    active_workers: usize,
+    active_workers: Option<usize>,
+    #[serde(default)]
+    projects: Vec<RawPulseProject>,
+    #[serde(default)]
+    swarms: Vec<RawPulseSwarm>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -580,13 +584,23 @@ struct RawPulseProject {
     #[serde(default)]
     name: Option<String>,
     #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
     status: Option<String>,
     #[serde(default)]
-    active_swarms: usize,
+    active_swarms: Option<usize>,
     #[serde(default)]
     open_cards: usize,
     #[serde(default)]
     spend_usd: Option<f64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawPulseSwarmMember {
+    #[serde(default)]
+    state: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -595,13 +609,19 @@ struct RawPulseSwarm {
     #[serde(default)]
     project_slug: Option<String>,
     #[serde(default)]
+    project: Option<String>,
+    #[serde(default)]
     label: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
     #[serde(default)]
     status: Option<String>,
     #[serde(default)]
-    member_count: usize,
+    member_count: Option<usize>,
     #[serde(default)]
-    active_workers: usize,
+    active_workers: Option<usize>,
+    #[serde(default)]
+    members: BTreeMap<String, RawPulseSwarmMember>,
     #[serde(default)]
     open_cards: usize,
     #[serde(default)]
@@ -688,7 +708,168 @@ pub struct SwarmPulseProjection {
     pub board_highlights: Vec<PulseBoardHighlightView>,
 }
 
+struct AggregatedPulseProject {
+    slug: String,
+    preferred_label: Option<String>,
+    explicit_status: Option<String>,
+    explicit_active_swarms: Option<usize>,
+    open_cards: usize,
+    spend_usd: Option<f64>,
+}
+
+fn first_non_empty<const N: usize>(candidates: [Option<&str>; N]) -> Option<&str> {
+    candidates
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+}
+
+fn is_active_member_state(state: Option<&str>) -> bool {
+    state
+        .map(str::trim)
+        .is_some_and(|s| s.eq_ignore_ascii_case("working") || s.eq_ignore_ascii_case("waiting"))
+}
+
+fn swarm_status_rank(status: &str, active_workers: usize, stalled_count: usize) -> u8 {
+    if stalled_count > 0 || status == "stalled" {
+        0
+    } else if status == "active" || active_workers > 0 {
+        1
+    } else {
+        2
+    }
+}
+
+fn project_raw_swarm(sw: RawPulseSwarm) -> PulseSwarmView {
+    let member_count = sw.member_count.unwrap_or(sw.members.len());
+    let active_workers = sw.active_workers.unwrap_or_else(|| {
+        sw.members
+            .values()
+            .filter(|m| is_active_member_state(m.state.as_deref()))
+            .count()
+    });
+    let status = sw
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(if sw.stalled_count > 0 {
+            "stalled"
+        } else if active_workers > 0 {
+            "active"
+        } else {
+            "idle"
+        })
+        .to_ascii_lowercase();
+    let preferred_label = first_non_empty([sw.label.as_deref(), sw.title.as_deref()]);
+    let label = calm_label(preferred_label, &sw.swarm_id, "Swarm");
+    let project_slug =
+        first_non_empty([sw.project_slug.as_deref(), sw.project.as_deref()]).map(ToOwned::to_owned);
+    PulseSwarmView {
+        swarm_id: sw.swarm_id,
+        label,
+        project_slug,
+        status,
+        member_count,
+        active_workers,
+        open_cards: sw.open_cards,
+        stalled_count: sw.stalled_count,
+    }
+}
+
+fn merge_swarm_view(by_id: &mut BTreeMap<String, PulseSwarmView>, incoming: PulseSwarmView) {
+    match by_id.get_mut(&incoming.swarm_id) {
+        None => {
+            by_id.insert(incoming.swarm_id.clone(), incoming);
+        }
+        Some(existing) => {
+            if existing.project_slug.is_none() {
+                existing.project_slug = incoming.project_slug;
+            }
+            if existing.label == existing.swarm_id && incoming.label != incoming.swarm_id {
+                existing.label = incoming.label;
+            }
+            existing.member_count = existing.member_count.max(incoming.member_count);
+            existing.active_workers = existing.active_workers.max(incoming.active_workers);
+            existing.open_cards = existing.open_cards.max(incoming.open_cards);
+            existing.stalled_count = existing.stalled_count.max(incoming.stalled_count);
+            let existing_rank = swarm_status_rank(
+                &existing.status,
+                existing.active_workers,
+                existing.stalled_count,
+            );
+            let incoming_rank = swarm_status_rank(
+                &incoming.status,
+                incoming.active_workers,
+                incoming.stalled_count,
+            );
+            if incoming_rank < existing_rank {
+                existing.status = incoming.status;
+            }
+        }
+    }
+}
+
+fn merge_project_record(
+    by_slug: &mut BTreeMap<String, AggregatedPulseProject>,
+    proj: RawPulseProject,
+) {
+    let preferred_label = first_non_empty([
+        proj.name.as_deref(),
+        proj.title.as_deref(),
+        proj.label.as_deref(),
+    ])
+    .filter(|s| !is_raw_hex_wall(s))
+    .map(ToOwned::to_owned);
+    let explicit_status = proj
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let spend_usd = proj.spend_usd.filter(|v| v.is_finite() && *v >= 0.0);
+
+    match by_slug.get_mut(&proj.slug) {
+        None => {
+            by_slug.insert(
+                proj.slug.clone(),
+                AggregatedPulseProject {
+                    slug: proj.slug,
+                    preferred_label,
+                    explicit_status,
+                    explicit_active_swarms: proj.active_swarms,
+                    open_cards: proj.open_cards,
+                    spend_usd,
+                },
+            );
+        }
+        Some(existing) => {
+            if existing.preferred_label.is_none() {
+                existing.preferred_label = preferred_label;
+            }
+            if existing.explicit_status.is_none() {
+                existing.explicit_status = explicit_status;
+            }
+            existing.explicit_active_swarms =
+                match (existing.explicit_active_swarms, proj.active_swarms) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                };
+            existing.open_cards = existing.open_cards.max(proj.open_cards);
+            if existing.spend_usd.is_none() {
+                existing.spend_usd = spend_usd;
+            }
+        }
+    }
+}
+
 /// Parse and project raw mesh/projects/swarms/board JSON into a calm Swarm Pulse snapshot.
+///
+/// Accepts both live `MeshGatewaySnapshot` JSON (with `projects` and `swarms` nested inside
+/// `nodes[i]`) and flat top-level `projects`/`swarms` JSON for backwards compatibility.
 pub fn parse_swarm_pulse_snapshot(raw_json: &str) -> Result<SwarmPulseProjection, FfiError> {
     let input: SwarmPulseInput = serde_json::from_str(raw_json).map_err(|err| {
         FfiError::InvalidJson(format!("invalid swarm pulse snapshot JSON: {err}"))
@@ -700,16 +881,20 @@ pub fn parse_swarm_pulse_snapshot(raw_json: &str) -> Result<SwarmPulseProjection
             input.nodes.len()
         )));
     }
-    if input.projects.len() > MAX_PULSE_SECTION_ITEMS {
+    let total_raw_projects = input.nodes.iter().fold(input.projects.len(), |acc, node| {
+        acc.saturating_add(node.projects.len())
+    });
+    if total_raw_projects > MAX_PULSE_SECTION_ITEMS {
         return Err(FfiError::InputTooLarge(format!(
-            "swarm pulse contains {} projects (max {MAX_PULSE_SECTION_ITEMS})",
-            input.projects.len()
+            "swarm pulse contains {total_raw_projects} projects (max {MAX_PULSE_SECTION_ITEMS})"
         )));
     }
-    if input.swarms.len() > MAX_PULSE_SECTION_ITEMS {
+    let total_raw_swarms = input.nodes.iter().fold(input.swarms.len(), |acc, node| {
+        acc.saturating_add(node.swarms.len())
+    });
+    if total_raw_swarms > MAX_PULSE_SECTION_ITEMS {
         return Err(FfiError::InputTooLarge(format!(
-            "swarm pulse contains {} swarms (max {MAX_PULSE_SECTION_ITEMS})",
-            input.swarms.len()
+            "swarm pulse contains {total_raw_swarms} swarms (max {MAX_PULSE_SECTION_ITEMS})"
         )));
     }
     if input.board_highlights.len() > MAX_PULSE_SECTION_ITEMS {
@@ -719,34 +904,59 @@ pub fn parse_swarm_pulse_snapshot(raw_json: &str) -> Result<SwarmPulseProjection
         )));
     }
 
-    let mut nodes: Vec<PulseNodeView> = input
-        .nodes
-        .into_iter()
-        .map(|node| {
-            let role = node
-                .role
-                .or(node.trust_tier)
-                .map(|r| r.trim().to_owned())
-                .filter(|r| !r.is_empty() && !is_raw_hex_wall(r))
-                .unwrap_or_else(|| "peer".to_owned());
-            let status = match (node.status, node.online) {
-                (Some(s), _) if !s.trim().is_empty() => s.trim().to_ascii_lowercase(),
-                (_, Some(true)) => "online".to_owned(),
-                (_, Some(false)) => "offline".to_owned(),
-                _ => "unknown".to_owned(),
-            };
-            let label = calm_label(node.label.as_deref(), &node.peer_id, "Node");
-            let fp = short_fingerprint(&node.peer_id);
-            PulseNodeView {
-                label,
-                role,
-                status,
-                short_fingerprint: fp,
-                active_swarms: node.active_swarms,
-                active_workers: node.active_workers,
-            }
-        })
-        .collect();
+    let mut projects_by_slug: BTreeMap<String, AggregatedPulseProject> = BTreeMap::new();
+    for proj in input.projects {
+        merge_project_record(&mut projects_by_slug, proj);
+    }
+
+    let mut swarms_by_id: BTreeMap<String, PulseSwarmView> = BTreeMap::new();
+    for sw in input.swarms {
+        merge_swarm_view(&mut swarms_by_id, project_raw_swarm(sw));
+    }
+
+    let mut nodes: Vec<PulseNodeView> = Vec::with_capacity(input.nodes.len());
+    for node in input.nodes {
+        for proj in node.projects {
+            merge_project_record(&mut projects_by_slug, proj);
+        }
+
+        let node_swarms: Vec<PulseSwarmView> =
+            node.swarms.into_iter().map(project_raw_swarm).collect();
+        let derived_active_swarms = node_swarms
+            .iter()
+            .filter(|s| s.status == "active" || s.active_workers > 0)
+            .count();
+        let derived_active_workers = node_swarms
+            .iter()
+            .map(|s| s.active_workers)
+            .fold(0usize, usize::saturating_add);
+        for sw in node_swarms {
+            merge_swarm_view(&mut swarms_by_id, sw);
+        }
+
+        let role = node
+            .role
+            .or(node.trust_tier)
+            .map(|r| r.trim().to_owned())
+            .filter(|r| !r.is_empty() && !is_raw_hex_wall(r))
+            .unwrap_or_else(|| "peer".to_owned());
+        let status = match (node.status, node.online) {
+            (Some(s), _) if !s.trim().is_empty() => s.trim().to_ascii_lowercase(),
+            (_, Some(true)) => "online".to_owned(),
+            (_, Some(false)) => "offline".to_owned(),
+            _ => "unknown".to_owned(),
+        };
+        let label = calm_label(node.label.as_deref(), &node.peer_id, "Node");
+        let fp = short_fingerprint(&node.peer_id);
+        nodes.push(PulseNodeView {
+            label,
+            role,
+            status,
+            short_fingerprint: fp,
+            active_swarms: node.active_swarms.unwrap_or(derived_active_swarms),
+            active_workers: node.active_workers.unwrap_or(derived_active_workers),
+        });
+    }
 
     nodes.sort_by(|a, b| {
         let a_rank = u8::from(a.status != "online");
@@ -758,77 +968,53 @@ pub fn parse_swarm_pulse_snapshot(raw_json: &str) -> Result<SwarmPulseProjection
         ))
     });
 
-    let mut projects: Vec<PulseProjectView> = input
-        .projects
-        .into_iter()
+    let mut swarms: Vec<PulseSwarmView> = swarms_by_id.into_values().collect();
+    swarms.sort_by(|a, b| {
+        let a_rank = swarm_status_rank(&a.status, a.active_workers, a.stalled_count);
+        let b_rank = swarm_status_rank(&b.status, b.active_workers, b.stalled_count);
+        (a_rank, a.swarm_id.as_str()).cmp(&(b_rank, b.swarm_id.as_str()))
+    });
+
+    let mut active_swarms_by_project: BTreeMap<&str, usize> = BTreeMap::new();
+    for sw in &swarms {
+        if (sw.status == "active" || sw.active_workers > 0)
+            && let Some(slug) = sw.project_slug.as_deref()
+        {
+            let entry = active_swarms_by_project.entry(slug).or_insert(0);
+            *entry = entry.saturating_add(1);
+        }
+    }
+
+    let projects: Vec<PulseProjectView> = projects_by_slug
+        .into_values()
         .map(|proj| {
-            let label = calm_label(proj.name.as_deref(), &proj.slug, "Project");
+            let active_swarms = proj.explicit_active_swarms.unwrap_or_else(|| {
+                active_swarms_by_project
+                    .get(proj.slug.as_str())
+                    .copied()
+                    .unwrap_or(0)
+            });
+            let label = calm_label(proj.preferred_label.as_deref(), &proj.slug, "Project");
             let status = proj
-                .status
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(if proj.active_swarms > 0 {
-                    "active"
-                } else {
-                    "idle"
+                .explicit_status
+                .unwrap_or_else(|| {
+                    if active_swarms > 0 {
+                        "active".to_owned()
+                    } else {
+                        "idle".to_owned()
+                    }
                 })
                 .to_ascii_lowercase();
-            let spend_usd = proj.spend_usd.filter(|v| v.is_finite() && *v >= 0.0);
             PulseProjectView {
                 slug: proj.slug,
                 label,
                 status,
-                active_swarms: proj.active_swarms,
+                active_swarms,
                 open_cards: proj.open_cards,
-                spend_usd,
+                spend_usd: proj.spend_usd,
             }
         })
         .collect();
-    projects.sort_by(|a, b| a.slug.cmp(&b.slug));
-
-    let mut swarms: Vec<PulseSwarmView> = input
-        .swarms
-        .into_iter()
-        .map(|sw| {
-            let status = sw
-                .status
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(if sw.stalled_count > 0 {
-                    "stalled"
-                } else if sw.active_workers > 0 {
-                    "active"
-                } else {
-                    "idle"
-                })
-                .to_ascii_lowercase();
-            let label = calm_label(sw.label.as_deref(), &sw.swarm_id, "Swarm");
-            PulseSwarmView {
-                swarm_id: sw.swarm_id,
-                label,
-                project_slug: sw.project_slug,
-                status,
-                member_count: sw.member_count,
-                active_workers: sw.active_workers,
-                open_cards: sw.open_cards,
-                stalled_count: sw.stalled_count,
-            }
-        })
-        .collect();
-    swarms.sort_by(|a, b| {
-        let rank = |s: &PulseSwarmView| -> u8 {
-            if s.stalled_count > 0 || s.status == "stalled" {
-                0
-            } else if s.status == "active" || s.active_workers > 0 {
-                1
-            } else {
-                2
-            }
-        };
-        (rank(a), a.swarm_id.as_str()).cmp(&(rank(b), b.swarm_id.as_str()))
-    });
 
     let mut board_highlights: Vec<PulseBoardHighlightView> = input
         .board_highlights
