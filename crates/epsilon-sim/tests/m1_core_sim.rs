@@ -3479,8 +3479,8 @@ async fn run_post_board_preserves_sender_unread_scenario(
 
     let mut all_wakes = Vec::new();
 
-    // Exact #129 trace:
-    // Seq 1: worker-1 posts to @worker-2 (coordinator is not woken; cursor remains 0).
+    // Exact #129 + Card #167 Option (A) trace:
+    // Seq 1: worker-1 posts mentioning ONLY @worker-2 (not bundled into coordinator catch-up).
     clock.advance(100);
     let (m1, w1) = swarm
         .post_board("worker-1", "@worker-2 handoff ready", &[], false)
@@ -3492,81 +3492,93 @@ async fn run_post_board_preserves_sender_unread_scenario(
     assert_eq!(swarm.member(COORDINATOR_NAME).unwrap().last_board_seq, 0);
     all_wakes.push(w1);
 
-    // Seq 2: coordinator posts to @worker-3 -> MUST NOT jump coordinator.last_board_seq past seq 1!
+    // Seq 2: worker-1 posts an unmentioned status update (stays unread for coordinator).
     clock.advance(100);
-    let (m2, w2) = swarm
+    let (m2_unmentioned, w2_unmentioned) = swarm
+        .post_board("worker-1", "worker-1 handoff status logged.", &[], false)
+        .await
+        .unwrap();
+    assert_eq!(m2_unmentioned.seq, 2, "replay seed={seed}");
+    assert!(w2_unmentioned.is_empty());
+    assert_eq!(swarm.member(COORDINATOR_NAME).unwrap().last_board_seq, 0);
+    all_wakes.push(w2_unmentioned);
+
+    // Seq 3: coordinator posts to @worker-3 -> MUST NOT jump coordinator.last_board_seq past seq 2!
+    clock.advance(100);
+    let (m3, w3) = swarm
         .post_board(COORDINATOR_NAME, "@worker-3 start verification", &[], false)
         .await
         .unwrap();
-    assert_eq!(m2.seq, 2, "replay seed={seed}");
-    assert_eq!(w2.len(), 1, "replay seed={seed}");
-    assert_eq!(w2[0].member, "worker-3");
+    assert_eq!(m3.seq, 3, "replay seed={seed}");
+    assert_eq!(w3.len(), 1, "replay seed={seed}");
+    assert_eq!(w3[0].member, "worker-3");
     assert_eq!(
         swarm.member(COORDINATOR_NAME).unwrap().last_board_seq,
         0,
         "posting must never jump sender cursor past unread messages (replay seed={seed})"
     );
-    all_wakes.push(w2);
+    all_wakes.push(w3);
 
-    // Seq 3: worker-2 posts to @coordinator -> coordinator MUST receive BOTH [seq 1, seq 3]
-    // (excluding its own seq 2, never dropping seq 1).
+    // Seq 4: worker-2 posts to @coordinator -> coordinator MUST receive [seq 2, seq 4]
+    // (preserving unmentioned seq 2 across seq 3, excluding @worker-2-only seq 1 per Card #167
+    // Option A, and excluding its own seq 3).
     clock.advance(100);
-    let (m3, w3) = swarm
+    let (m4, w4) = swarm
         .post_board("worker-2", "@coordinator handoff verified", &[], false)
         .await
         .unwrap();
-    assert_eq!(m3.seq, 3, "replay seed={seed}");
-    assert_eq!(w3.len(), 1, "replay seed={seed}");
-    assert_eq!(w3[0].member, COORDINATOR_NAME);
-    let coord_seqs_3: Vec<u64> = w3[0].unread_messages.iter().map(|m| m.seq).collect();
+    assert_eq!(m4.seq, 4, "replay seed={seed}");
+    assert_eq!(w4.len(), 1, "replay seed={seed}");
+    assert_eq!(w4[0].member, COORDINATOR_NAME);
+    let coord_seqs_4: Vec<u64> = w4[0].unread_messages.iter().map(|m| m.seq).collect();
     assert_eq!(
-        coord_seqs_3,
-        vec![1, 3],
-        "PR-06 regression #129: coordinator must receive [1, 3] without dropping seq 1 or self-echoing seq 2 (replay seed={seed})"
+        coord_seqs_4,
+        vec![2, 4],
+        "PR-06 #129 + Card #167 Option A: coordinator must receive [2, 4] without dropping unmentioned seq 2, bundling @worker-2-only seq 1, or self-echoing seq 3 (replay seed={seed})"
     );
-    assert_eq!(swarm.member(COORDINATOR_NAME).unwrap().last_board_seq, 3);
-    all_wakes.push(w3);
+    assert_eq!(swarm.member(COORDINATOR_NAME).unwrap().last_board_seq, 4);
+    all_wakes.push(w4);
 
     // Also verify unmentioned status update + reload durability:
-    // Seq 4: worker-1 posts unmentioned status update (coordinator is not woken).
+    // Seq 5: worker-1 posts unmentioned status update (coordinator is not woken).
     clock.advance(100);
-    let (m4, w4) = swarm
+    let (m5, w5) = swarm
         .post_board("worker-1", "Background benchmark finished.", &[], false)
         .await
         .unwrap();
-    assert_eq!(m4.seq, 4, "replay seed={seed}");
-    assert!(w4.is_empty());
-    all_wakes.push(w4);
+    assert_eq!(m5.seq, 5, "replay seed={seed}");
+    assert!(w5.is_empty());
+    all_wakes.push(w5);
 
-    // Seq 5: coordinator posts to @worker-1 (must keep coordinator.last_board_seq at 3).
+    // Seq 6: coordinator posts to @worker-1 (must keep coordinator.last_board_seq at 4).
     clock.advance(100);
-    let (m5, w5) = swarm
+    let (m6, w6) = swarm
         .post_board(COORDINATOR_NAME, "@worker-1 proceed to cleanup", &[], false)
         .await
         .unwrap();
-    assert_eq!(m5.seq, 5, "replay seed={seed}");
-    assert_eq!(swarm.member(COORDINATOR_NAME).unwrap().last_board_seq, 3);
-    all_wakes.push(w5);
+    assert_eq!(m6.seq, 6, "replay seed={seed}");
+    assert_eq!(swarm.member(COORDINATOR_NAME).unwrap().last_board_seq, 4);
+    all_wakes.push(w6);
 
-    // Reload swarm from durable files and wake coordinator at seq 6 -> must receive [4, 6].
+    // Reload swarm from durable files and wake coordinator at seq 7 -> must receive [5, 7].
     let mut reloaded = SwarmManager::load(deps, "/state/swarms/129").await.unwrap();
-    assert_eq!(reloaded.member(COORDINATOR_NAME).unwrap().last_board_seq, 3);
+    assert_eq!(reloaded.member(COORDINATOR_NAME).unwrap().last_board_seq, 4);
     clock.advance(100);
-    let (m6, w6) = reloaded
+    let (m7, w7) = reloaded
         .post_board("worker-3", "@coordinator checks green", &[], false)
         .await
         .unwrap();
-    assert_eq!(m6.seq, 6, "replay seed={seed}");
-    assert_eq!(w6.len(), 1, "replay seed={seed}");
-    assert_eq!(w6[0].member, COORDINATOR_NAME);
-    let coord_seqs_6: Vec<u64> = w6[0].unread_messages.iter().map(|m| m.seq).collect();
+    assert_eq!(m7.seq, 7, "replay seed={seed}");
+    assert_eq!(w7.len(), 1, "replay seed={seed}");
+    assert_eq!(w7[0].member, COORDINATOR_NAME);
+    let coord_seqs_7: Vec<u64> = w7[0].unread_messages.iter().map(|m| m.seq).collect();
     assert_eq!(
-        coord_seqs_6,
-        vec![4, 6],
-        "PR-06 reload regression #129: coordinator must receive [4, 6] across restart (replay seed={seed})"
+        coord_seqs_7,
+        vec![5, 7],
+        "PR-06 reload regression #129: coordinator must receive [5, 7] across restart (replay seed={seed})"
     );
-    assert_eq!(reloaded.member(COORDINATOR_NAME).unwrap().last_board_seq, 6);
-    all_wakes.push(w6);
+    assert_eq!(reloaded.member(COORDINATOR_NAME).unwrap().last_board_seq, 7);
+    all_wakes.push(w7);
 
     let roster_json = fs
         .read_to_string("/state/swarms/129/roster.json")

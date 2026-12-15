@@ -27,9 +27,9 @@ use epsilon_core::{
 use epsilon_proto::reflection::{FlywheelHealthStatus, is_valid_commit_ref, is_valid_defect_key};
 use epsilon_proto::{
     AlertSeverity, CardChoice, CardKind, CardLifecycleState, DEFAULT_TELEMETRY_QUERY_LIMIT,
-    MAX_TELEMETRY_QUERY_LIMIT, ProjectSlug, ReflectionFinding, ReflectionPolicy, ReflectionRecord,
-    ReflectionStatus, ReflectionTarget, RpcError, ScheduleId, ScheduleKind, SessionEntry,
-    SessionId, SessionMeta, SessionMetrics, SessionOutcome, SwarmId,
+    MAX_TELEMETRY_QUERY_LIMIT, ModelConfig, ProjectSlug, ReflectionFinding, ReflectionPolicy,
+    ReflectionRecord, ReflectionStatus, ReflectionTarget, RpcError, ScheduleId, ScheduleKind,
+    SessionEntry, SessionId, SessionMeta, SessionMetrics, SessionOutcome, SwarmId,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -671,6 +671,15 @@ impl DaemonState {
         normalize_posix_path(self.config().home_dir.to_string_lossy().as_ref())
     }
 
+    /// Build the model configuration for one-shot read-only reflector sessions, opting out of
+    /// Gemini 4 implicit cache writes (`cacheControl: {"mode": "off"}`) to avoid the 1.25x
+    /// cache-write surcharge on non-repeating turns.
+    fn reflector_model_config(&self) -> ModelConfig {
+        let mut model_config = self.config().default_model.clone();
+        model_config.disable_implicit_cache = true;
+        model_config
+    }
+
     async fn spawn_post_session_reflector(
         self: &Arc<Self>,
         source_meta: &SessionMeta,
@@ -723,7 +732,7 @@ impl DaemonState {
             loop_cfg,
             Some(reflector_session_id.clone()),
             project_key,
-            self.config().default_model.clone(),
+            self.reflector_model_config(),
             title,
         )
         .await?;
@@ -977,7 +986,7 @@ impl DaemonState {
             loop_cfg,
             Some(reflector_session_id.clone()),
             project_key,
-            self.config().default_model.clone(),
+            self.reflector_model_config(),
             title,
         )
         .await?;
@@ -3039,5 +3048,20 @@ mod tests {
         fs::write(&global_skill, "TRUSTED_GLOBAL_CONFIG_SKILL").expect("write global skill");
         let from_global = state.load_self_reflect_skill_text().await;
         assert_eq!(from_global, "TRUSTED_GLOBAL_CONFIG_SKILL");
+    }
+
+    #[tokio::test]
+    async fn reflector_model_config_disables_gemini_4_implicit_cache_writes() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let home_dir = tmp.path().join("home");
+        let cfg = crate::DaemonConfig::for_home_dir(&home_dir)
+            .with_default_model(ModelConfig::new("gemini-4-neon"))
+            .with_enable_iroh_inbound_supervisor(false);
+        let (state, _) = DaemonState::initialize(cfg).await.expect("init daemon");
+
+        assert!(!state.config().default_model.disable_implicit_cache);
+        let refl_model = state.reflector_model_config();
+        assert_eq!(refl_model.model, "gemini-4-neon");
+        assert!(refl_model.disable_implicit_cache);
     }
 }

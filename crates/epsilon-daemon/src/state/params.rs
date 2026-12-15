@@ -118,6 +118,8 @@ pub(super) struct ModelConfigInput {
     pub(super) code_execution: bool,
     #[serde(default)]
     pub(super) persistent_mode: Option<bool>,
+    #[serde(default)]
+    pub(super) disable_implicit_cache: bool,
 }
 
 impl ModelConfigInput {
@@ -133,6 +135,7 @@ impl ModelConfigInput {
             url_context: self.url_context,
             code_execution: self.code_execution,
             persistent_mode: self.persistent_mode.unwrap_or(fallback_persistent_mode),
+            disable_implicit_cache: self.disable_implicit_cache,
         }
     }
 }

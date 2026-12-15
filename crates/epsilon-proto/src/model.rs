@@ -53,6 +53,14 @@ pub struct ModelConfig {
     /// Enable OpenAI Persistent / background Responses API mode (`[D48]`).
     #[serde(default)]
     pub persistent_mode: bool,
+    /// Opt out of Gemini 4 implicit prefix cache writes (`cacheControl: {"mode": "off"}`)
+    /// for one-shot sessions such as reflectors to avoid the 1.25x cache-write surcharge.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub disable_implicit_cache: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl ModelConfig {
@@ -69,6 +77,7 @@ impl ModelConfig {
             url_context: false,
             code_execution: false,
             persistent_mode: false,
+            disable_implicit_cache: false,
         }
     }
 }
@@ -146,5 +155,28 @@ mod tests {
             serde_json::from_str(persistent_json).expect("deserialize persistent ModelConfig");
         assert_eq!(parsed_persistent.thinking_level, ThinkingLevel::Max);
         assert!(parsed_persistent.persistent_mode);
+    }
+
+    #[test]
+    fn model_config_disable_implicit_cache_is_backwards_compatible_and_omitted_when_false() {
+        let cfg = ModelConfig::new("gemini-4-neon");
+        assert!(!cfg.disable_implicit_cache);
+
+        // PR-02: false default is omitted on the wire so legacy readers remain unaffected.
+        let serialized = serde_json::to_string(&cfg).expect("serialize default ModelConfig");
+        assert!(!serialized.contains("disable_implicit_cache"));
+
+        let legacy_json = r#"{"model":"gemini-4-neon","thinking_level":"high"}"#;
+        let parsed: ModelConfig =
+            serde_json::from_str(legacy_json).expect("deserialize legacy ModelConfig");
+        assert!(!parsed.disable_implicit_cache);
+
+        let mut disabled = ModelConfig::new("gemini-4-neon");
+        disabled.disable_implicit_cache = true;
+        let disabled_json = serde_json::to_string(&disabled).expect("serialize disabled cache");
+        assert!(disabled_json.contains("\"disable_implicit_cache\":true"));
+        let roundtrip: ModelConfig =
+            serde_json::from_str(&disabled_json).expect("roundtrip disabled cache");
+        assert!(roundtrip.disable_implicit_cache);
     }
 }

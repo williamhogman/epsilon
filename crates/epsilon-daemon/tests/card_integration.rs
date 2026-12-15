@@ -1527,3 +1527,86 @@ async fn delegated_by_provenance_persists_syncs_and_enforces_anti_impersonation(
     node_b.shutdown().await;
     rendezvous.shutdown().await;
 }
+
+#[tokio::test]
+async fn card_respond_prose_mentions_do_not_wake_workers_rpc_integration() {
+    let clock = Arc::new(ManualClock::new(1_735_000_000_000));
+    let node = TestNode::start(Arc::clone(&clock)).await;
+    let client = node.client().await;
+
+    create_swarm(&client, "sw-card-245", &node.workspace_dir).await;
+    client
+        .call(
+            "swarm.add",
+            json!({
+                "swarm_id": "sw-card-245",
+                "requester": "coordinator",
+                "name": "worker-1",
+                "workspace_mode": "inherit",
+                "brief": "stand by"
+            }),
+        )
+        .await
+        .expect("add worker-1");
+
+    // Coordinator asks user a Question card.
+    let ask_res = client
+        .call(
+            "card.ask",
+            json!({
+                "swarm_id": "sw-card-245",
+                "from": "coordinator",
+                "to": ["user"],
+                "title": "Board catch-up policy",
+                "prompt": "Choose catch-up option",
+                "choices": [
+                    { "id": "option-a", "label": "Option A" }
+                ],
+                "allow_freeform": true
+            }),
+        )
+        .await
+        .expect("card.ask");
+    let card_id = ask_res["card"]["card_id"].as_str().unwrap().to_owned();
+
+    // User responds with prose mentioning `@all` and `@worker-1` (Card #245).
+    let resp = client
+        .call(
+            "card.respond",
+            json!({
+                "swarm_id": "sw-card-245",
+                "card_id": card_id,
+                "from": "user",
+                "selected_choices": ["option-a"],
+                "text": "Option (A): scope catch-up instead of waking @all or @worker-1"
+            }),
+        )
+        .await
+        .expect("card.respond");
+
+    let resp_mentions: Vec<&str> = resp["entry"]["mentions"]
+        .as_array()
+        .expect("mentions array")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(
+        resp_mentions,
+        vec!["coordinator"],
+        "CardResponse mentions must derive strictly from explicit recipients, never prose @all/@worker-1"
+    );
+
+    let wake_ups = resp["wake_ups"].as_array().expect("wake_ups array");
+    let woken_members: Vec<&str> = wake_ups
+        .iter()
+        .filter_map(|w| w["member"].as_str())
+        .collect();
+    assert!(
+        !woken_members.contains(&"worker-1"),
+        "worker-1 must NOT be woken by @all/@worker-1 in CardResponse prose: {woken_members:?}"
+    );
+    assert_eq!(woken_members, vec!["coordinator"]);
+
+    drop(client);
+    node.shutdown().await;
+}

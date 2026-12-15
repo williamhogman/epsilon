@@ -27,8 +27,9 @@ pub const DEFAULT_ANOMALY_MIN_TURNS_FOR_CACHE: u32 = 3;
 /// Proposed minimum prompt tokens before low cache hit ratio triggers reflection (`[D79]`, TBD, measure first).
 pub const DEFAULT_ANOMALY_MIN_PROMPT_TOKENS_FOR_CACHE: u64 = 20_000;
 
-/// Proposed low prompt prefix cache hit ratio threshold (`[D79]`, TBD, measure first).
-pub const DEFAULT_ANOMALY_LOW_CACHE_HIT_RATIO: f64 = 0.25;
+/// Low prompt prefix cache hit ratio anomaly threshold (`[D79]`, proposed; calibrated from live
+/// `lovable-dev` telemetry showing single-session `cache_hit_ratio` `p50=0.936`).
+pub const DEFAULT_ANOMALY_LOW_CACHE_HIT_RATIO: f64 = 0.75;
 
 /// Proposed post-resolution per-defect deduplication cooldown in milliseconds
 /// (`[D82]`, TBD, measure first).
@@ -1325,13 +1326,23 @@ mod tests {
         let with_low_cache = SessionMetrics {
             turns: 3,
             prompt_tokens: 25_000,
-            cached_tokens: 2_500,
-            cache_hit_ratio: 0.10,
-            ..clean
+            cached_tokens: 18_500,
+            cache_hit_ratio: 0.74,
+            ..clean.clone()
         };
         let dec = should_reflect(&with_low_cache, ReflectionPolicy::OnAnomaly, false);
         assert!(dec.should_reflect);
-        assert_eq!(dec.reasons, vec!["low_cache_hit_ratio=0.100"]);
+        assert_eq!(dec.reasons, vec!["low_cache_hit_ratio=0.740"]);
+
+        let at_threshold_cache = SessionMetrics {
+            turns: 3,
+            prompt_tokens: 25_000,
+            cached_tokens: 18_750,
+            cache_hit_ratio: 0.75,
+            ..clean
+        };
+        let dec = should_reflect(&at_threshold_cache, ReflectionPolicy::OnAnomaly, false);
+        assert!(!dec.should_reflect);
     }
 
     #[test]

@@ -23,6 +23,39 @@ pub const SYNTHETIC_CALL_ID_PREFIX: &str = "__epsilon_synth_call_";
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EmptyObject {}
 
+/// Gemini 4 implicit cache control mode (`cacheControl.mode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheControlMode {
+    /// Opt out of Gemini 4 implicit prefix cache writes while still allowing cache reads.
+    Off,
+}
+
+/// Native Gemini 4 `cacheControl` directive (`{"mode": "off"}`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CacheControl {
+    pub mode: CacheControlMode,
+}
+
+impl CacheControl {
+    /// Construct a `{"mode": "off"}` implicit cache opt-out directive.
+    pub const fn off() -> Self {
+        Self {
+            mode: CacheControlMode::Off,
+        }
+    }
+}
+
+/// Returns `true` for Gemini 4 family model identifiers (`gemini-4-*`, with optional `models/`
+/// prefix), which support implicit prefix caching only (never explicit `cachedContent`) and
+/// accept `cacheControl: {"mode": "off"}`.
+fn is_gemini_4_model(model: &str) -> bool {
+    let trimmed = model.trim();
+    let stripped = trimmed.strip_prefix("models/").unwrap_or(trimmed);
+    stripped.starts_with("gemini-4-")
+}
+
 /// Native Gemini `generateContent` / `streamGenerateContent` request body (ADR 0009).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -36,6 +69,8 @@ pub struct GenerateContentRequest {
     pub generation_config: Option<GenerationConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cached_content: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_control: Option<CacheControl>,
 }
 
 /// Native Gemini `Content` object containing an optional role and ordered `Part` list.
@@ -507,18 +542,31 @@ impl GenerateContentRequest {
             )),
         });
 
-        let cached_content = match &req.model.cached_content {
-            Some(name) => {
-                let trimmed = name.trim();
-                if trimmed.is_empty() {
-                    return Err(CoreError::Model(
-                        "configuration error: cached_content resource name must not be empty"
-                            .to_owned(),
-                    ));
+        let is_gemini_4 = is_gemini_4_model(&req.model.model);
+        let cached_content = if is_gemini_4 {
+            // Gemini 4 models (`gemini-4-*`) support implicit prefix caching only and reject
+            // explicit `cachedContent` resource names; skip serializing it cleanly.
+            None
+        } else {
+            match &req.model.cached_content {
+                Some(name) => {
+                    let trimmed = name.trim();
+                    if trimmed.is_empty() {
+                        return Err(CoreError::Model(
+                            "configuration error: cached_content resource name must not be empty"
+                                .to_owned(),
+                        ));
+                    }
+                    Some(trimmed.to_owned())
                 }
-                Some(trimmed.to_owned())
+                None => None,
             }
-            None => None,
+        };
+
+        let cache_control = if is_gemini_4 && req.model.disable_implicit_cache {
+            Some(CacheControl::off())
+        } else {
+            None
         };
 
         Ok(Self {
@@ -527,6 +575,7 @@ impl GenerateContentRequest {
             tools,
             generation_config,
             cached_content,
+            cache_control,
         })
     }
 }
@@ -935,7 +984,25 @@ fn default_empty_object() -> Value {
 
 #[cfg(test)]
 mod tests {
+    use epsilon_core::ModelMessage;
+    use epsilon_proto::ModelConfig;
+
     use super::*;
+
+    fn minimal_model_request(model: ModelConfig) -> ModelRequest {
+        ModelRequest {
+            model,
+            system_instruction: Some("You are epsilon.".to_owned()),
+            contents: vec![ModelMessage {
+                role: ModelMessageRole::User,
+                parts: vec![ModelPart::Text {
+                    text: "hello".to_owned(),
+                    thought_signature: None,
+                }],
+            }],
+            tools: Vec::new(),
+        }
+    }
 
     #[test]
     fn thinking_level_max_maps_cleanly_to_gemini_xhigh() {
@@ -943,5 +1010,55 @@ mod tests {
         assert_eq!(cfg.include_thoughts, Some(true));
         assert_eq!(cfg.thinking_budget, None);
         assert_eq!(cfg.thinking_level, Some(WireThinkingLevel::XHigh));
+    }
+
+    #[test]
+    fn gemini_4_omits_explicit_cached_content_and_honors_disable_implicit_cache() {
+        for model_id in ["gemini-4-neon", "models/gemini-4-neon"] {
+            let mut model = ModelConfig::new(model_id);
+            model.cached_content = Some("cachedContents/legacy-prefix".to_owned());
+
+            let wire = GenerateContentRequest::from_model_request(&minimal_model_request(model))
+                .expect("build gemini-4 request");
+            assert_eq!(wire.cached_content, None);
+            assert_eq!(wire.cache_control, None);
+            let json_val = serde_json::to_value(&wire).expect("serialize gemini-4 request");
+            assert!(json_val.get("cachedContent").is_none());
+            assert!(json_val.get("cacheControl").is_none());
+
+            let mut opt_out = ModelConfig::new(model_id);
+            opt_out.cached_content = Some("cachedContents/legacy-prefix".to_owned());
+            opt_out.disable_implicit_cache = true;
+
+            let wire_off =
+                GenerateContentRequest::from_model_request(&minimal_model_request(opt_out))
+                    .expect("build gemini-4 opt-out request");
+            assert_eq!(wire_off.cached_content, None);
+            assert_eq!(wire_off.cache_control, Some(CacheControl::off()));
+            let json_off = serde_json::to_value(&wire_off).expect("serialize opt-out request");
+            assert!(json_off.get("cachedContent").is_none());
+            assert_eq!(json_off["cacheControl"], json!({"mode": "off"}));
+        }
+    }
+
+    #[test]
+    fn gemini_3_still_emits_explicit_cached_content_and_omits_gemini_4_cache_control() {
+        let mut model = ModelConfig::new("gemini-3.1-pro-preview");
+        model.cached_content = Some("cachedContents/epsilon-prefix-001".to_owned());
+        model.disable_implicit_cache = true;
+
+        let wire = GenerateContentRequest::from_model_request(&minimal_model_request(model))
+            .expect("build gemini-3 request");
+        assert_eq!(
+            wire.cached_content.as_deref(),
+            Some("cachedContents/epsilon-prefix-001")
+        );
+        assert_eq!(wire.cache_control, None);
+        let json_val = serde_json::to_value(&wire).expect("serialize gemini-3 request");
+        assert_eq!(
+            json_val["cachedContent"],
+            json!("cachedContents/epsilon-prefix-001")
+        );
+        assert!(json_val.get("cacheControl").is_none());
     }
 }

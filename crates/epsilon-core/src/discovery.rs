@@ -490,23 +490,39 @@ async fn discover_prompts(
     Ok(by_name.into_values().collect())
 }
 
+/// Render `path` relative to `workspace_root` when it lives inside the workspace so parallel
+/// workers in distinct worktree mount paths produce byte-identical static prompt prefixes.
+fn prompt_display_path(workspace_root: &str, path: &str) -> String {
+    let norm_ws = normalize_posix_path(workspace_root);
+    let norm_path = normalize_posix_path(path);
+    if norm_ws == "/" {
+        if let Some(rel) = norm_path.strip_prefix('/')
+            && !rel.is_empty()
+        {
+            return rel.to_owned();
+        }
+        return norm_path;
+    }
+    let prefix = format!("{norm_ws}/");
+    if let Some(rel) = norm_path.strip_prefix(&prefix)
+        && !rel.is_empty()
+    {
+        rel.to_owned()
+    } else {
+        norm_path
+    }
+}
+
 /// Build the deterministic base system prompt listing strictly the two built-in core tools
 /// (`bash` and `view_image`), discovered `AGENTS.md` files, skill metadata summaries (never full
 /// bodies), and MCP server names/descriptions (ADR 0003, ADR 0006, PR-03).
+///
+/// Emits the byte-identical static prefix first (using repo-relative paths for workspace-local
+/// `AGENTS.md` and skills) and moves per-worker dynamic context (`Workspace:`, `Swarm:`, and any
+/// per-agent instructions) to the tail so parallel worktrees share implicit prefix caches.
 pub fn build_system_prompt(input: &SystemPromptInput<'_>) -> String {
     let mut out = String::new();
     out.push_str("You are epsilon, a deterministic coding agent.\n");
-    out.push_str(&format!(
-        "Workspace: {}\n",
-        normalize_posix_path(input.workspace_path)
-    ));
-
-    if let Some(swarm) = input.swarm {
-        out.push_str(&format!(
-            "Swarm: {} (agent: {})\n",
-            swarm.swarm_id, swarm.agent_name
-        ));
-    }
 
     // Strictly two core tools (ADR 0003, PR-03).
     out.push_str("\n## Core Tools\n");
@@ -518,11 +534,12 @@ pub fn build_system_prompt(input: &SystemPromptInput<'_>) -> String {
         "Use `bash` for file inspection/editing (prefer `epsilon patch` for exact multi-line edits: `epsilon patch --file <path> --old <old> --new <new>` or `epsilon patch --stdin` JSON), git, builds, tests, `epsilon mcp`, `epsilon task`, `epsilon schedule`, `epsilon swarm`, and `epsilon board` commands (use `epsilon board post --file -` with a single-quoted heredoc so backticks and quotes never expand in the shell).\n",
     );
 
-    // Discovered AGENTS.md files in exact deterministic order.
+    // Discovered AGENTS.md files in exact deterministic order (repo-relative inside workspace).
     if !input.discovery.agents_docs.is_empty() {
         out.push_str("\n## Project Instructions (AGENTS.md)\n");
         for doc in &input.discovery.agents_docs {
-            out.push_str(&format!("\n### {}\n{}\n", doc.path, doc.content.trim()));
+            let display_path = prompt_display_path(input.workspace_path, &doc.path);
+            out.push_str(&format!("\n### {display_path}\n{}\n", doc.content.trim()));
         }
     }
 
@@ -534,11 +551,11 @@ pub fn build_system_prompt(input: &SystemPromptInput<'_>) -> String {
         );
         for skill in &input.discovery.skills {
             let bounded_desc = bound_skill_description(&skill.description);
+            let display_path = prompt_display_path(input.workspace_path, &skill.path);
             out.push_str(&format!(
-                "- `{}`: {} (path: `{}`)\n",
+                "- `{}`: {} (path: `{display_path}`)\n",
                 skill.qualified_name(),
                 bounded_desc,
-                skill.path
             ));
         }
     }
@@ -556,12 +573,25 @@ pub fn build_system_prompt(input: &SystemPromptInput<'_>) -> String {
         }
     }
 
+    // Per-worker dynamic tail: optional role/brief plus Workspace and Swarm identity.
     if let Some(extra) = input.extra_instructions
         && !extra.trim().is_empty()
     {
         out.push_str("\n## Additional Instructions\n");
         out.push_str(extra.trim());
         out.push('\n');
+    }
+
+    out.push_str(&format!(
+        "\nWorkspace: {}\n",
+        normalize_posix_path(input.workspace_path)
+    ));
+
+    if let Some(swarm) = input.swarm {
+        out.push_str(&format!(
+            "Swarm: {} (agent: {})\n",
+            swarm.swarm_id, swarm.agent_name
+        ));
     }
 
     out
@@ -831,9 +861,7 @@ mod tests {
                 .expect("manual skill line");
             let desc_part = skill_line
                 .strip_prefix("- `repo:manual`: ")
-                .and_then(|rest| {
-                    rest.strip_suffix(" (path: `/work/repo/.epsilon/skills/manual/SKILL.md`)")
-                })
+                .and_then(|rest| rest.strip_suffix(" (path: `.epsilon/skills/manual/SKILL.md`)"))
                 .expect("skill line format");
             assert_eq!(desc_part.chars().count(), MAX_SKILL_DESC_CHARS);
             assert!(!desc_part.contains('\n'));
@@ -847,5 +875,118 @@ mod tests {
         let parsed: SkillSummary = serde_json::from_str(raw).expect("deserialize legacy summary");
         assert_eq!(parsed.source, SkillSource::Repo);
         assert_eq!(parsed.qualified_name(), "repo:deploy");
+    }
+
+    #[test]
+    fn parallel_workers_in_distinct_worktrees_share_byte_identical_static_prefix() {
+        futures::executor::block_on(async {
+            let fs = MemoryFs::default();
+
+            // Shared global AGENTS.md and global/builtin skills.
+            fs.insert(
+                "/home/dev/.config/epsilon/AGENTS.md",
+                "Global rules apply everywhere.",
+            );
+            fs.insert(
+                "/home/dev/.config/epsilon/skills/rust-check/SKILL.md",
+                "---\nname: rust-check\ndescription: Global rust verification\n---\nGLOBAL",
+            );
+            fs.insert(
+                "/opt/epsilon/skills/ship/SKILL.md",
+                "---\nname: ship\ndescription: Builtin release helper\n---\nBUILTIN",
+            );
+
+            // Identical repository contents mounted at two distinct worktree paths.
+            for wt in ["/tmp/wt-a", "/tmp/wt-b"] {
+                fs.insert(&format!("{wt}/AGENTS.md"), "Repo root rules.");
+                fs.insert(
+                    &format!("{wt}/crates/core/AGENTS.md"),
+                    "Nested crate rules.",
+                );
+                fs.insert(
+                    &format!("{wt}/.epsilon/skills/deploy/SKILL.md"),
+                    "---\nname: deploy\ndescription: Repo deploy helper\n---\nREPO",
+                );
+            }
+
+            let bundle_a = discover_context(
+                &fs,
+                &DiscoveryConfig::new("/home/dev/.config/epsilon", "/tmp/wt-a")
+                    .with_cwd("/tmp/wt-a/crates/core")
+                    .with_builtin_skills_dir("/opt/epsilon/skills"),
+            )
+            .await
+            .expect("discover wt-a");
+            let bundle_b = discover_context(
+                &fs,
+                &DiscoveryConfig::new("/home/dev/.config/epsilon", "/tmp/wt-b")
+                    .with_cwd("/tmp/wt-b/crates/core")
+                    .with_builtin_skills_dir("/opt/epsilon/skills"),
+            )
+            .await
+            .expect("discover wt-b");
+
+            let mcp_servers = vec![McpServerInfo {
+                name: "docs".to_owned(),
+                description: "Internal documentation search".to_owned(),
+                transport: epsilon_proto::McpTransportKind::Stdio,
+                health: epsilon_proto::McpServerHealth::Healthy,
+            }];
+
+            let swarm_a = SwarmPromptContext {
+                swarm_id: SwarmId::from("swarm-42"),
+                agent_name: "maker-a".to_owned(),
+            };
+            let swarm_b = SwarmPromptContext {
+                swarm_id: SwarmId::from("swarm-42"),
+                agent_name: "maker-b".to_owned(),
+            };
+
+            let prompt_a = build_system_prompt(&SystemPromptInput {
+                workspace_path: "/tmp/wt-a",
+                discovery: &bundle_a,
+                mcp_servers: &mcp_servers,
+                swarm: Some(&swarm_a),
+                extra_instructions: None,
+            });
+            let prompt_b = build_system_prompt(&SystemPromptInput {
+                workspace_path: "/tmp/wt-b",
+                discovery: &bundle_b,
+                mcp_servers: &mcp_servers,
+                swarm: Some(&swarm_b),
+                extra_instructions: None,
+            });
+
+            let (prefix_a, tail_a) = prompt_a
+                .split_once("\nWorkspace: ")
+                .expect("prompt_a contains trailing Workspace block");
+            let (prefix_b, tail_b) = prompt_b
+                .split_once("\nWorkspace: ")
+                .expect("prompt_b contains trailing Workspace block");
+
+            // Entire static prefix (identity, Core Tools, AGENTS.md, Skills, MCP) is byte-identical!
+            assert_eq!(prefix_a, prefix_b);
+            assert!(
+                prefix_a.starts_with(
+                    "You are epsilon, a deterministic coding agent.\n\n## Core Tools\n"
+                )
+            );
+            assert!(prefix_a.contains("### /home/dev/.config/epsilon/AGENTS.md\n"));
+            assert!(prefix_a.contains("### AGENTS.md\n"));
+            assert!(prefix_a.contains("### crates/core/AGENTS.md\n"));
+            assert!(prefix_a.contains("(path: `.epsilon/skills/deploy/SKILL.md`)"));
+            assert!(
+                prefix_a.contains("(path: `/home/dev/.config/epsilon/skills/rust-check/SKILL.md`)")
+            );
+            assert!(prefix_a.contains("## Configured MCP Servers\n"));
+            assert!(!prefix_a.contains("/tmp/wt-a"));
+            assert!(!prefix_a.contains("/tmp/wt-b"));
+            assert!(!prefix_a.contains("maker-a"));
+            assert!(!prefix_a.contains("maker-b"));
+
+            // Only the trailing Workspace:/Swarm: block differs per worker.
+            assert_eq!(tail_a, "/tmp/wt-a\nSwarm: swarm-42 (agent: maker-a)\n");
+            assert_eq!(tail_b, "/tmp/wt-b\nSwarm: swarm-42 (agent: maker-b)\n");
+        });
     }
 }

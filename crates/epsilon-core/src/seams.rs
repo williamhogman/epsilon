@@ -252,7 +252,26 @@ pub trait WorkspaceBackend: Send + Sync {
     ) -> CoreResult<WorkspaceHandle>;
     async fn fork(&self, source: &WorkspaceHandle, new_name: &str) -> CoreResult<WorkspaceHandle>;
     async fn is_dirty(&self, handle: &WorkspaceHandle) -> CoreResult<DirtyStatus>;
+    /// Inspect dirty status while treating commits reachable from `extra_merged_refs` (in
+    /// addition to the main repository HEAD) as merged (`PR-09`, Card #166).
+    async fn is_dirty_with_merged_refs(
+        &self,
+        handle: &WorkspaceHandle,
+        _extra_merged_refs: &[String],
+    ) -> CoreResult<DirtyStatus> {
+        self.is_dirty(handle).await
+    }
     async fn remove(&self, handle: &WorkspaceHandle, force: bool) -> CoreResult<()>;
+    /// Remove a workspace while treating commits reachable from `extra_merged_refs` (in
+    /// addition to the main repository HEAD) as merged during the `PR-09` guard (Card #166).
+    async fn remove_with_merged_refs(
+        &self,
+        handle: &WorkspaceHandle,
+        force: bool,
+        _extra_merged_refs: &[String],
+    ) -> CoreResult<()> {
+        self.remove(handle, force).await
+    }
     async fn salvage(&self, handle: &WorkspaceHandle) -> CoreResult<SalvageReport>;
 }
 
