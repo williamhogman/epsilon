@@ -7,10 +7,9 @@ use std::ptr;
 use std::sync::Arc;
 use std::thread;
 
-use epsilon_bus::{ChaCha20Poly1305Cipher, Ed25519Verifier, SwarmKey};
-use epsilon_core::{
-    hash_swarm_id, open_rendezvous_envelope, seal_rendezvous_envelope,
-    verify_mobile_approval_decision,
+use epsilon_crypto::{
+    ChaCha20Poly1305Cipher, Ed25519Verifier, SwarmKey, hash_swarm_id, open_rendezvous_envelope,
+    seal_rendezvous_envelope, verify_mobile_approval_decision,
 };
 use epsilon_mobile_ffi::ffi_util::{
     MAX_HEX_INPUT_BYTES, MAX_JSON_INPUT_BYTES, MAX_PAIRING_URI_BYTES,
