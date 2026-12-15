@@ -13,12 +13,12 @@ pub use bus::{
     FakeBusNetwork, FakeBusStats, FakeBusTransport, FakeEd25519Signer, FakeEd25519Verifier,
     FakeEnvelopeCipher, FaultProfile,
 };
-pub use clock::{SeededRng, VirtualClock};
+pub use clock::{SeededRng, SleepGapEvent, VirtualClock};
 pub use compute::FakeComputeProvider;
 pub use fs::FakeFs;
 pub use mcp::FakeMcpClient;
 pub use model::FakeModelClient;
-pub use process::{FakeProcessRunner, ScriptedBashOutcome};
+pub use process::{FakeProcessRunner, ForegroundKillEvent, ScriptedBashOutcome};
 pub use workspace::FakeWorkspaceBackend;
 
 #[cfg(test)]
@@ -731,5 +731,115 @@ mod tests {
         let err =
             SessionTree::from_jsonl(&format!("{base_jsonl}{bad_branch_summary}\n")).unwrap_err();
         assert!(matches!(err, CoreError::CorruptSessionLog { line: 5, .. }));
+    }
+
+    #[tokio::test]
+    async fn adr0021_fault_injection_helpers_are_deterministic_and_fail_closed() {
+        use std::sync::Arc;
+
+        use epsilon_core::BusTransport;
+        use epsilon_proto::{PeerId, TransportLayer};
+
+        // (1) VirtualClock sleep-gap monotonic jump recording.
+        let clock = Arc::new(VirtualClock::new(10_000));
+        let after = clock.simulate_sleep_gap(120_000);
+        assert_eq!(after, 130_000);
+        assert_eq!(clock.now_ms(), 130_000);
+        assert_eq!(
+            clock.sleep_gaps(),
+            vec![SleepGapEvent {
+                from_ms: 10_000,
+                to_ms: 130_000,
+                gap_ms: 120_000,
+            }]
+        );
+
+        // (2) FakeProcessRunner killpg event recording with VirtualClock timestamp.
+        let runner = FakeProcessRunner::with_clock(clock.clone());
+        let sid = SessionId::from("sess-killpg");
+        assert!(runner.cancel_foreground(&sid).await.unwrap());
+        clock.advance(500);
+        assert!(
+            runner
+                .cancel_foreground_with_reason(&sid, "pre_expiry_margin")
+                .unwrap()
+        );
+        let events = runner.killpg_events();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].seq, 1);
+        assert_eq!(events[0].timestamp_ms, Some(130_000));
+        assert_eq!(events[0].reason, None);
+        assert_eq!(events[1].seq, 2);
+        assert_eq!(events[1].timestamp_ms, Some(130_500));
+        assert_eq!(events[1].reason.as_deref(), Some("pre_expiry_margin"));
+
+        // (3) FakeFs torn trailing line, interior corruption, and atomic rename crash fault.
+        let fs = FakeFs::new();
+        fs.write_bytes("/log.jsonl", b"line0\nline1\nline2\n")
+            .await
+            .unwrap();
+        fs.inject_torn_trailing_line("/log.jsonl", "{\"partial\":");
+        let raw = fs.raw_bytes("/log.jsonl").unwrap();
+        assert!(raw.ends_with(b"{\"partial\":"));
+        fs.corrupt_interior_line("/log.jsonl", 1, "CORRUPT")
+            .unwrap();
+        let corrupted = fs.read_to_string("/log.jsonl").await.unwrap();
+        assert!(corrupted.starts_with("line0\nCORRUPT\nline2\n"));
+
+        fs.write_atomic_with_fault("/m.tmp", "/m.json", b"v1")
+            .unwrap();
+        assert_eq!(fs.durable_sync_count(), 1);
+        fs.fail_next_atomic_rename("power loss");
+        assert!(
+            fs.write_atomic_with_fault("/m.tmp", "/m.json", b"v2")
+                .is_err()
+        );
+        assert_eq!(fs.raw_bytes("/m.json").as_deref(), Some(b"v1".as_slice()));
+        assert_eq!(fs.durable_sync_count(), 1);
+
+        // (4) FakeBusNetwork isolate/rejoin, group partition/heal, forced drops & duplicates.
+        let rng = Arc::new(SeededRng::new(0x51A0));
+        let net = FakeBusNetwork::new(clock.clone(), rng);
+        let p1 = PeerId::parse("peer-1").unwrap();
+        let p2 = PeerId::parse("peer-2").unwrap();
+        let p3 = PeerId::parse("peer-3").unwrap();
+        let t1 = net
+            .register_peer(p1.clone(), TransportLayer::IrohQuic)
+            .unwrap();
+        let t2 = net
+            .register_peer(p2.clone(), TransportLayer::IrohQuic)
+            .unwrap();
+        let _t3 = net
+            .register_peer(p3.clone(), TransportLayer::IrohQuic)
+            .unwrap();
+
+        net.partition_group(std::slice::from_ref(&p1), &[p2.clone(), p3.clone()]);
+        assert!(net.is_partitioned(&p1, &p2));
+        assert!(net.is_partitioned(&p1, &p3));
+        assert!(!net.is_partitioned(&p2, &p3));
+        net.heal_group(std::slice::from_ref(&p1), &[p2.clone(), p3.clone()]);
+        assert!(!net.is_partitioned(&p1, &p2));
+
+        net.isolate_peer(&p1);
+        assert!(net.is_partitioned(&p1, &p2));
+        net.rejoin_peer(&p1);
+        assert!(!net.is_partitioned(&p1, &p2));
+
+        net.drop_next_frames(&p2, 1);
+        net.duplicate_next_frames(&p2, 1);
+        t1.send_frame(&p2, "epsilon/test/1", b"dropped".to_vec())
+            .await
+            .unwrap();
+        assert_eq!(net.stats().dropped_frames, 1);
+        assert!(t2.recv_frame().await.unwrap().is_none());
+
+        t1.send_frame(&p2, "epsilon/test/1", b"duplicated".to_vec())
+            .await
+            .unwrap();
+        net.shuffle_all_inboxes();
+        assert_eq!(net.stats().duplicated_frames, 1);
+        assert!(t2.recv_frame().await.unwrap().is_some());
+        assert!(t2.recv_frame().await.unwrap().is_some());
+        assert!(t2.recv_frame().await.unwrap().is_none());
     }
 }
