@@ -6,12 +6,12 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use epsilon_bus::{BusTransport, Ed25519KeyPair};
+use epsilon_bus::{Ed25519KeyPair, Ed25519Verifier};
 use epsilon_core::{
-    AuthorizedNode, CoreError, CoreResult, DEFAULT_MAX_RPC_PROXY_TTL_MS, MeshNodeAuthorizer,
-    aggregate_cross_node_budgets, is_rpc_proxy_method_allowed, sign_rpc_proxy_request,
-    sign_rpc_proxy_response, validate_project_slug, verify_rpc_proxy_request_envelope,
-    verify_rpc_proxy_response,
+    AuthorizedNode, BusTransport, CoreError, CoreResult, DEFAULT_MAX_RPC_PROXY_TTL_MS,
+    MeshNodeAuthorizer, aggregate_cross_node_budgets, is_rpc_proxy_method_allowed,
+    sign_rpc_proxy_request, sign_rpc_proxy_response, validate_project_slug,
+    verify_rpc_proxy_request_envelope, verify_rpc_proxy_response,
 };
 use epsilon_proto::{
     ALPN_MESH_CTRL, ALPN_RPC_PROXY, GatewayNodeSnapshot, MeshGatewaySnapshot, NodeCapabilities,
@@ -23,7 +23,6 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tracing::warn;
 
-use crate::bus_bridge::{CoreEd25519Signer, CoreEd25519Verifier, bus_err_to_core, map_bus_err};
 use crate::mesh_sync::MeshControlFrame;
 use crate::state::{
     DaemonState, error_codes, map_core_err, map_serde_err, parse_optional_params, parse_params,
@@ -460,14 +459,14 @@ impl DaemonState {
             let event = tokio::time::timeout_at(deadline, async {
                 tokio::select! {
                     _ = notified.as_mut() => Ok(None),
-                    frame_res = transport.recv_frame() => frame_res.map(Some).map_err(bus_err_to_core),
+                    frame_res = transport.recv_frame() => frame_res.map(Some),
                 }
             })
             .await;
 
             match event {
                 Err(_) => return Ok(None),
-                Ok(Err(err)) => return Err(err),
+                Ok(Err(err)) => return Err(err.into()),
                 Ok(Ok(None)) => continue,
                 Ok(Ok(Some(None))) => return Ok(None),
                 Ok(Ok(Some(Some((from_peer, alpn, payload))))) => {
@@ -614,7 +613,7 @@ impl DaemonState {
         })?;
         let mut authz = MeshNodeAuthorizer::new(ca_hex);
         peer_store.sync_revocations_to(&mut authz);
-        authz.authorize(&rec.cert, from_peer, now_ms, &CoreEd25519Verifier)
+        Ok(authz.authorize(&rec.cert, from_peer, now_ms, &Ed25519Verifier)?)
     }
 
     pub(crate) async fn handle_inbound_rpc_proxy_request(
@@ -639,7 +638,7 @@ impl DaemonState {
             &local_peer_id,
             now_ms,
             DEFAULT_MAX_RPC_PROXY_TTL_MS,
-            &CoreEd25519Verifier,
+            &Ed25519Verifier,
         )?;
 
         if !is_rpc_proxy_method_allowed(&req.method) {
@@ -774,7 +773,7 @@ impl DaemonState {
             }
         }
 
-        verify_rpc_proxy_response(&resp, from_peer, &resp.request_id, &CoreEd25519Verifier)?;
+        verify_rpc_proxy_response(&resp, from_peer, &resp.request_id, &Ed25519Verifier)?;
 
         {
             let mut outbound = self
@@ -1047,7 +1046,7 @@ impl DaemonState {
                 expires_at_ms: now_ms.saturating_add(DEFAULT_MAX_RPC_PROXY_TTL_MS),
                 signature_hex: String::new(),
             },
-            &CoreEd25519Signer(&local_key),
+            &local_key,
         )
         .map_err(map_core_err)?;
 
@@ -1079,7 +1078,7 @@ impl DaemonState {
         .await
         {
             Ok(Ok(())) => {}
-            Ok(Err(err)) => return Err(map_bus_err(err)),
+            Ok(Err(err)) => return Err(map_core_err(err)),
             Err(_) => {
                 return Err(RpcError::new(
                     error_codes::INVALID_STATE,
@@ -1336,7 +1335,7 @@ impl DaemonState {
                 handled_at_ms,
                 signature_hex: String::new(),
             },
-            &CoreEd25519Signer(local_key),
+            local_key,
         )
     }
 

@@ -22,12 +22,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
-use epsilon_bus::{BusTransport, Ed25519KeyPair, SignatureSigner};
+use epsilon_bus::{Ed25519KeyPair, Ed25519KeyPairExt};
 use epsilon_core::{
-    Clock, CoreResult, ModelClient, ModelEventStream, ModelRequest, ModelStreamEvent,
-    sign_rpc_proxy_response,
+    BusTransport, Clock, CoreResult, ModelClient, ModelEventStream, ModelRequest, ModelStreamEvent,
+    SignatureSigner, sign_rpc_proxy_response,
 };
-use epsilon_daemon::bus_bridge::CoreEd25519Signer;
 use epsilon_daemon::{
     DaemonConfig, DaemonServer, MeshControlFrame, RpcClient, RpcClientError, error_codes,
 };
@@ -813,7 +812,7 @@ async fn live_rpc_proxy_allowlist_ephemeral_scoping_spoofing_snapshot_and_budget
                     handled_at_ms: now_ms + 10,
                     signature_hex: String::new(),
                 },
-                &CoreEd25519Signer(&vm_key_for_task),
+                &vm_key_for_task,
             )
             .unwrap();
             let spoof_wire = serde_json::to_vec(&RpcProxyWireFrame::Response(spoofed)).unwrap();

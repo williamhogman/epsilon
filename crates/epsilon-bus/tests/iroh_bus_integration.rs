@@ -6,10 +6,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use epsilon_bus::{
-    BusError, BusTransport, ChaCha20Poly1305Cipher, Clock, Ed25519KeyPair, Ed25519Verifier,
-    EnvelopeCipher, IrohBusConfig, IrohBusTransport, JoinCertAuthorizer, KeySource,
-    MAX_FRAME_BYTES, RelayConfig, SignatureSigner, SignatureVerifier, SwarmKey, decode_base64,
-    encode_base64, hash_swarm_id, issue_join_cert, open_rendezvous_envelope,
+    BusError, BusTransport, ChaCha20Poly1305Cipher, Clock, Ed25519KeyPair, Ed25519KeyPairExt,
+    Ed25519Verifier, EnvelopeCipher, IrohBusConfig, IrohBusTransport, JoinCertAuthorizer,
+    KeySource, MAX_FRAME_BYTES, RelayConfig, SignatureSigner, SignatureVerifier, SwarmKey,
+    decode_base64, encode_base64, hash_swarm_id, issue_join_cert, open_rendezvous_envelope,
     seal_rendezvous_envelope, sha256_hex,
 };
 use epsilon_proto::{

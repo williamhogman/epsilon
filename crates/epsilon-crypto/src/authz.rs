@@ -126,6 +126,10 @@ impl JoinCertAuthorizer {
         self.revoked_cert_ids.insert(cert_id.into());
     }
 
+    pub fn revoke_certs(&mut self, cert_ids: impl IntoIterator<Item = String>) {
+        self.revoked_cert_ids.extend(cert_ids);
+    }
+
     pub fn is_revoked(&self, cert_id: &str) -> bool {
         self.revoked_cert_ids.contains(cert_id)
     }
@@ -510,8 +514,16 @@ impl MeshNodeAuthorizer {
         self.revoked_cert_ids.insert(cert_id.into());
     }
 
+    pub fn revoke_certs(&mut self, cert_ids: impl IntoIterator<Item = String>) {
+        self.revoked_cert_ids.extend(cert_ids);
+    }
+
     pub fn revoke_peer(&mut self, peer_id: PeerId) {
         self.revoked_peers.insert(peer_id);
+    }
+
+    pub fn revoke_peers(&mut self, peers: impl IntoIterator<Item = PeerId>) {
+        self.revoked_peers.extend(peers);
     }
 
     pub fn is_cert_revoked(&self, cert_id: &str) -> bool {

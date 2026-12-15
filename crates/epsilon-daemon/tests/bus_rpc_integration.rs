@@ -11,7 +11,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use epsilon_bus::{
-    Ed25519KeyPair, MAX_PEER_ANNOUNCEMENT_TTL_MS, PeerAnnouncement, RendezvousServer, SwarmKey,
+    Ed25519KeyPair, Ed25519KeyPairExt, MAX_PEER_ANNOUNCEMENT_TTL_MS, PeerAnnouncement,
+    RendezvousServer, SwarmKey,
 };
 use epsilon_core::{Clock, decode_base64, encode_base64, hash_swarm_id};
 use epsilon_daemon::{

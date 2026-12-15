@@ -855,6 +855,12 @@ impl SwarmManager {
                         )
                         .await?
                 }
+                WorkspaceMode::None | WorkspaceMode::Isolated => {
+                    return Err(CoreError::InvalidState(format!(
+                        "workspace mode '{:?}' is not yet provisioned by SwarmManager (planned for ADR 0021 Wave 2)",
+                        req.workspace_mode
+                    )));
+                }
             };
 
             let session_id = SessionId::from(self.deps.rng.next_id("sess"));

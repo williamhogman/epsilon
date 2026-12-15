@@ -789,12 +789,13 @@ async fn stall_check_silent_without_workers_and_does_not_spam_overnight() {
         coord_sid: &str,
         expected_assistant_turns: usize,
     ) {
-        let mut last_turns = 0usize;
-        let mut last_state = serde_json::Value::Null;
-        let mut last_active_turns = None;
-        for _ in 0..50 {
+        let mut sub = state.subscribe_events(epsilon_proto::EventScope::Global, None);
+        // Durable `OsWorkspaceFs` writes (`sync_data` + parent-dir `fsync`) can take >500ms
+        // under parallel nextest I/O contention; wait event-driven with a bounded 10s deadline.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
             let opened = rpc_ok(state, "session.open", json!({ "session_id": coord_sid })).await;
-            last_turns = opened["active_branch"]
+            let last_turns = opened["active_branch"]
                 .as_array()
                 .map(|entries| {
                     entries
@@ -804,9 +805,9 @@ async fn stall_check_silent_without_workers_and_does_not_spam_overnight() {
                 })
                 .unwrap_or(0);
             let st = rpc_ok(state, "swarm.status", json!({ "swarm_id": swarm_id })).await;
-            last_state = st["roster"]["members"]["coordinator"]["state"].clone();
+            let last_state = st["roster"]["members"]["coordinator"]["state"].clone();
             let info = rpc_ok(state, "daemon.info", json!({})).await;
-            last_active_turns = info["active_turns"].as_u64();
+            let last_active_turns = info["active_turns"].as_u64();
 
             if last_turns == expected_assistant_turns
                 && last_state == "waiting"
@@ -818,11 +819,15 @@ async fn stall_check_silent_without_workers_and_does_not_spam_overnight() {
                 );
                 return;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                panic!(
+                    "coordinator did not settle: assistant_turns={last_turns} (expected {expected_assistant_turns}), member_state={last_state}, active_turns={last_active_turns:?}"
+                );
+            }
+            let step = (deadline - now).min(Duration::from_millis(25));
+            let _ = tokio::time::timeout(step, sub.rx.recv()).await;
         }
-        panic!(
-            "coordinator did not settle: assistant_turns={last_turns} (expected {expected_assistant_turns}), member_state={last_state}, active_turns={last_active_turns:?}"
-        );
     }
 
     // Run one coordinator turn so coordinator transitions Working -> Waiting with 0 workers.

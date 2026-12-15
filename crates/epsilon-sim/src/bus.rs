@@ -3,8 +3,8 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use epsilon_core::{
-    BusTransport, Clock, CoreError, CoreResult, EnvelopeCipher, RngSource, SignatureSigner,
-    SignatureVerifier, constant_time_eq, sha256, sha256_hex,
+    BusTransport, Clock, CoreError, CoreResult, CryptoError, CryptoResult, EnvelopeCipher,
+    RngSource, SignatureSigner, SignatureVerifier, constant_time_eq, sha256, sha256_hex,
 };
 use epsilon_proto::{PeerId, TransportLayer};
 
@@ -141,9 +141,9 @@ impl EnvelopeCipher for FakeEnvelopeCipher {
         nonce: &[u8],
         aad: &[u8],
         plaintext: &[u8],
-    ) -> CoreResult<Vec<u8>> {
+    ) -> CryptoResult<Vec<u8>> {
         if nonce.is_empty() {
-            return Err(CoreError::InvalidEntry(
+            return Err(CryptoError::InvalidEntry(
                 "cipher nonce must not be empty".to_owned(),
             ));
         }
@@ -161,14 +161,14 @@ impl EnvelopeCipher for FakeEnvelopeCipher {
         nonce: &[u8],
         aad: &[u8],
         ciphertext: &[u8],
-    ) -> CoreResult<Vec<u8>> {
+    ) -> CryptoResult<Vec<u8>> {
         if nonce.is_empty() {
-            return Err(CoreError::InvalidEntry(
+            return Err(CryptoError::InvalidEntry(
                 "cipher nonce must not be empty".to_owned(),
             ));
         }
         if ciphertext.len() < 32 {
-            return Err(CoreError::InvalidState(
+            return Err(CryptoError::InvalidState(
                 "ciphertext truncated (missing authentication tag)".to_owned(),
             ));
         }
@@ -176,7 +176,7 @@ impl EnvelopeCipher for FakeEnvelopeCipher {
         let (body, tag) = ciphertext.split_at(split);
         let expected_mac = Self::compute_mac(key, nonce, aad, body);
         if !constant_time_eq(&expected_mac, tag) {
-            return Err(CoreError::InvalidState(
+            return Err(CryptoError::InvalidState(
                 "envelope authentication tag mismatch (tampered payload, AAD, or wrong key)"
                     .to_owned(),
             ));
@@ -341,23 +341,23 @@ impl FakeBusNetwork {
         to: &PeerId,
         alpn: &str,
         payload: Vec<u8>,
-    ) -> CoreResult<()> {
+    ) -> CryptoResult<()> {
         if alpn.is_empty() {
-            return Err(CoreError::InvalidEntry(
+            return Err(CryptoError::InvalidEntry(
                 "bus frame ALPN must not be empty".to_owned(),
             ));
         }
         let mut guard = self.lock();
         if !guard.inboxes.contains_key(from) {
-            return Err(CoreError::NotFound(format!("local bus peer '{from}'")));
+            return Err(CryptoError::NotFound(format!("local bus peer '{from}'")));
         }
         if !guard.inboxes.contains_key(to) {
-            return Err(CoreError::NotFound(format!("remote bus peer '{to}'")));
+            return Err(CryptoError::NotFound(format!("remote bus peer '{to}'")));
         }
         if guard.partitions.contains(&canonical_pair(from, to)) {
             guard.stats.partition_blocked_frames =
                 guard.stats.partition_blocked_frames.saturating_add(1);
-            return Err(CoreError::Io(format!(
+            return Err(CryptoError::Io(format!(
                 "network partition between '{from}' and '{to}'"
             )));
         }
@@ -408,14 +408,14 @@ impl FakeBusNetwork {
         Ok(())
     }
 
-    fn recv_frame_inner(&self, peer: &PeerId) -> CoreResult<Option<(PeerId, String, Vec<u8>)>> {
+    fn recv_frame_inner(&self, peer: &PeerId) -> CryptoResult<Option<(PeerId, String, Vec<u8>)>> {
         let mut guard = self.lock();
         let now = self.clock.now_ms();
         let ready_key = {
             let inbox = guard
                 .inboxes
                 .get(peer)
-                .ok_or_else(|| CoreError::NotFound(format!("local bus peer '{peer}'")))?;
+                .ok_or_else(|| CryptoError::NotFound(format!("local bus peer '{peer}'")))?;
             inbox
                 .keys()
                 .next()
@@ -480,12 +480,12 @@ impl BusTransport for FakeBusTransport {
         &self.peer_id
     }
 
-    async fn send_frame(&self, peer: &PeerId, alpn: &str, payload: Vec<u8>) -> CoreResult<()> {
+    async fn send_frame(&self, peer: &PeerId, alpn: &str, payload: Vec<u8>) -> CryptoResult<()> {
         self.network
             .send_frame_inner(&self.peer_id, peer, alpn, payload)
     }
 
-    async fn recv_frame(&self) -> CoreResult<Option<(PeerId, String, Vec<u8>)>> {
+    async fn recv_frame(&self) -> CryptoResult<Option<(PeerId, String, Vec<u8>)>> {
         self.network.recv_frame_inner(&self.peer_id)
     }
 }

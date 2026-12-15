@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use crate::bus_bridge::{CoreEd25519Signer, CoreEd25519Verifier};
+use epsilon_bus::Ed25519Verifier;
 use epsilon_core::{
     AgentLoop, AgentLoopConfig, CoreError, CoreResult, CreateProjectRequest, SwarmManager,
     UpdateProjectRequest, build_user_agent_system_prompt, canonicalize_or_validate_git_remote,
@@ -344,7 +344,7 @@ impl DaemonState {
                 updated.epoch,
                 params.expected_epoch,
                 updated.updated_at_ms,
-                &CoreEd25519Signer(&bus_kp),
+                &bus_kp,
             )
             .map_err(map_core_err)?;
             let peers = self.broadcast_epoch_fence(&notice).await;
@@ -541,7 +541,7 @@ impl DaemonState {
                     &notice,
                     Some(local_peer.as_str()),
                     Some(&allowed_issuers),
-                    &CoreEd25519Verifier,
+                    &Ed25519Verifier,
                 )
                 .await
                 .map_err(map_core_err)?;
@@ -627,7 +627,7 @@ impl DaemonState {
             record.epoch,
             entries,
             now_ms,
-            &CoreEd25519Signer(&bus_kp),
+            &bus_kp,
         )
         .map_err(map_core_err)?;
         Ok(json!({ "snapshot": snapshot }))
@@ -645,7 +645,7 @@ impl DaemonState {
         let (applied_epoch, backup_path, record) = {
             let mut store = self.user_agent_store.lock().await;
             let epoch = store
-                .apply_backup_snapshot(&params.snapshot, &CoreEd25519Verifier)
+                .apply_backup_snapshot(&params.snapshot, &Ed25519Verifier)
                 .await
                 .map_err(map_core_err)?;
             let backup_path = store.backup_session_path();

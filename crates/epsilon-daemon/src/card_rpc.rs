@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::str::FromStr;
 use std::sync::Arc;
 
-use crate::bus_bridge::{CoreEd25519Signer, CoreEd25519Verifier};
+use epsilon_bus::Ed25519Verifier;
 use epsilon_proto::{
     ApprovalStatus, BoardEntryKind, BoardPayload, BoardResolution, BoardResolutionStatus, Card,
     CardChoice, CardKind, CardLifecycleState, CardPayload, CardResponse, CardResponsePayload,
@@ -360,8 +360,8 @@ impl DaemonState {
                     Some(BoardPayload::Card(Box::new(payload))),
                     delegated_by,
                     author_peer,
-                    &CoreEd25519Signer(&bus_kp),
-                    &CoreEd25519Verifier,
+                    &bus_kp,
+                    &Ed25519Verifier,
                 )
                 .await
                 .map_err(map_core_err)?;
@@ -696,8 +696,8 @@ impl DaemonState {
                     Some(BoardPayload::CardResponse(Box::new(resp_payload))),
                     delegated_by,
                     author_peer,
-                    &CoreEd25519Signer(&bus_kp),
-                    &CoreEd25519Verifier,
+                    &bus_kp,
+                    &Ed25519Verifier,
                 )
                 .await
                 .map_err(map_core_err)?;
@@ -833,8 +833,8 @@ impl DaemonState {
                     resolution,
                     body,
                     author_peer,
-                    &CoreEd25519Signer(&bus_kp),
-                    &CoreEd25519Verifier,
+                    &bus_kp,
+                    &Ed25519Verifier,
                 )
                 .await
                 .map_err(map_core_err)?;

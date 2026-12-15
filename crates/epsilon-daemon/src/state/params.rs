@@ -49,8 +49,10 @@ pub(crate) fn validate_id_slug(kind: &str, raw: &str) -> Result<(), RpcError> {
     Ok(())
 }
 
-/// Map a `CoreError` to a structured fail-closed `RpcError` (`PR-08`, `PR-09`).
-pub fn map_core_err(err: CoreError) -> RpcError {
+/// Map a `CoreError` (or any L1 error convertible into `CoreError`) to a structured fail-closed
+/// `RpcError` (`PR-08`, `PR-09`).
+pub fn map_core_err(err: impl Into<CoreError>) -> RpcError {
+    let err = err.into();
     let code = match &err {
         CoreError::NotFound(_) | CoreError::EntryNotFound(_) => error_codes::NOT_FOUND,
         CoreError::DirtyWorkspace { .. } => error_codes::DIRTY_WORKSPACE,

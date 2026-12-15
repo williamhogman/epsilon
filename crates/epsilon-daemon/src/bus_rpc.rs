@@ -17,11 +17,14 @@ use std::sync::atomic::{Ordering, compiler_fence};
 
 use epsilon_bus::{
     CHACHA20_POLY1305_KEY_LEN, CHACHA20_POLY1305_TAG_LEN, ChaCha20Poly1305Cipher, Ed25519KeyPair,
-    Ed25519Verifier, JoinCertAuthorizer, MAX_ENVELOPE_CIPHERTEXT_BYTES,
+    Ed25519KeyPairExt, Ed25519Verifier, MAX_ENVELOPE_CIPHERTEXT_BYTES,
     MAX_PEER_ANNOUNCEMENT_TTL_MS, MAX_RENDEZVOUS_BODY_BYTES, PeerAnnouncement, RendezvousClient,
-    SwarmKey, issue_join_cert,
+    SwarmKey,
 };
-use epsilon_core::{CoreError, CoreResult, decode_base64, encode_base64, hash_swarm_id};
+use epsilon_core::{
+    CoreError, CoreResult, JoinCertAuthorizer, decode_base64, encode_base64, hash_swarm_id,
+    issue_join_cert,
+};
 use epsilon_proto::{
     JoinCertClaims, PeerId, PeerRole, ProjectSlug, RpcError, SignedJoinCert, SwarmId,
 };
@@ -30,7 +33,6 @@ use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::bus_bridge::{bus_err_to_core, map_bus_err};
 use crate::state::{
     DaemonState, map_core_err, map_serde_err, parse_optional_params, parse_params, validate_id_slug,
 };
@@ -232,7 +234,7 @@ impl DaemonState {
             issued_at_ms,
             expires_at_ms,
         };
-        let cert = issue_join_cert(claims, &ca_keypair).map_err(map_bus_err)?;
+        let cert = issue_join_cert(claims, &ca_keypair).map_err(map_core_err)?;
         let ca_public_key_hex = ca_keypair.public_key_hex();
         drop(ca_keypair);
 
@@ -286,7 +288,7 @@ impl DaemonState {
                 now_ms,
                 &Ed25519Verifier,
             )
-            .map_err(map_bus_err)?;
+            .map_err(map_core_err)?;
 
         Ok(json!({
             "valid": true,
@@ -311,7 +313,7 @@ impl DaemonState {
             ));
         }
 
-        let client = RendezvousClient::new(&params.url).map_err(map_bus_err)?;
+        let client = RendezvousClient::new(&params.url).map_err(map_core_err)?;
         let swarm_id_hash = hash_swarm_id(&params.swarm_id);
         let keypair = self
             .load_or_generate_keypair(self.bus_identity_key_path())
@@ -332,13 +334,13 @@ impl DaemonState {
             issued_at_ms,
             expires_at_ms,
         )
-        .map_err(map_bus_err)?;
+        .map_err(map_core_err)?;
         drop(keypair);
 
         client
             .announce_peer(&announcement)
             .await
-            .map_err(map_bus_err)?;
+            .map_err(map_core_err)?;
 
         let announcement_json = serde_json::to_value(&announcement).map_err(map_serde_err)?;
         Ok(json!({
@@ -357,12 +359,12 @@ impl DaemonState {
         let params: BusRendezvousDiscoverParams = parse_params(params)?;
         validate_id_slug("swarm_id", params.swarm_id.as_str())?;
         let swarm_id_hash = hash_swarm_id(&params.swarm_id);
-        let client = RendezvousClient::new(&params.url).map_err(map_bus_err)?;
+        let client = RendezvousClient::new(&params.url).map_err(map_core_err)?;
         let now_ms = self.clock().now_ms();
         let peers = client
             .discover_peers(&swarm_id_hash, now_ms)
             .await
-            .map_err(map_bus_err)?;
+            .map_err(map_core_err)?;
 
         let peers_json = serde_json::to_value(&peers).map_err(map_serde_err)?;
         Ok(json!({
@@ -403,7 +405,7 @@ impl DaemonState {
             ));
         }
 
-        let client = RendezvousClient::new(&params.url).map_err(map_bus_err)?;
+        let client = RendezvousClient::new(&params.url).map_err(map_core_err)?;
         let keypair = self
             .load_or_generate_keypair(self.bus_identity_key_path())
             .await?;
@@ -411,7 +413,7 @@ impl DaemonState {
         drop(keypair);
 
         // Fresh 12-byte OS CSPRNG nonce per message (never reused or static).
-        let nonce = ChaCha20Poly1305Cipher::try_generate_nonce().map_err(map_bus_err)?;
+        let nonce = ChaCha20Poly1305Cipher::try_generate_nonce().map_err(map_core_err)?;
         let now_ms = self.clock().now_ms();
 
         let seq = client
@@ -424,7 +426,7 @@ impl DaemonState {
                 now_ms,
             )
             .await
-            .map_err(map_bus_err)?;
+            .map_err(map_core_err)?;
 
         Ok(json!({
             "seq": seq,
@@ -438,12 +440,12 @@ impl DaemonState {
         validate_id_slug("swarm_id", params.swarm_id.as_str())?;
         let swarm_key = parse_swarm_key_hex(&params.key_hex)?;
         let after_seq = params.after_seq.unwrap_or(0);
-        let client = RendezvousClient::new(&params.url).map_err(map_bus_err)?;
+        let client = RendezvousClient::new(&params.url).map_err(map_core_err)?;
 
         let decrypted = client
             .poll_decrypted(&params.swarm_id, &swarm_key, after_seq)
             .await
-            .map_err(map_bus_err)?;
+            .map_err(map_core_err)?;
 
         let mut envelopes = Vec::with_capacity(decrypted.len());
         for (seq, sender_peer, plaintext) in decrypted {
@@ -490,7 +492,7 @@ impl DaemonState {
                     format!("bus key worker panicked: {err}"),
                 )
             })?
-            .map_err(map_bus_err)
+            .map_err(map_core_err)
     }
 
     async fn load_or_generate_swarm_ca_keypair(
@@ -503,7 +505,7 @@ impl DaemonState {
         tokio::task::spawn_blocking(move || -> CoreResult<Ed25519KeyPair> {
             ensure_non_symlink_dir(&swarms_dir)?;
             ensure_non_symlink_dir(&swarm_dir)?;
-            Ed25519KeyPair::load_or_generate(&ca_key_path).map_err(bus_err_to_core)
+            Ok(Ed25519KeyPair::load_or_generate(&ca_key_path)?)
         })
         .await
         .map_err(|err| {
@@ -525,7 +527,7 @@ impl DaemonState {
         tokio::task::spawn_blocking(move || -> CoreResult<Ed25519KeyPair> {
             ensure_non_symlink_dir(&swarms_dir)?;
             ensure_non_symlink_dir(&swarm_dir)?;
-            Ed25519KeyPair::load_from_file(&ca_key_path).map_err(bus_err_to_core)
+            Ok(Ed25519KeyPair::load_from_file(&ca_key_path)?)
         })
         .await
         .map_err(|err| {

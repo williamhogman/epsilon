@@ -22,12 +22,10 @@ use std::sync::{Arc, RwLock as StdRwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::error::{BusError, BusResult};
-use crate::primitives::{
-    constant_time_eq, decode_base64, hash_swarm_id, open_rendezvous_envelope,
-    seal_rendezvous_envelope,
+use crate::{
+    BusError, BusResult, Clock, SignatureSigner, SignatureVerifier, constant_time_eq,
+    decode_base64, hash_swarm_id, open_rendezvous_envelope, seal_rendezvous_envelope,
 };
-use crate::traits::{BusClock as Clock, SignatureSigner, SignatureVerifier};
 use bytes::Bytes;
 use epsilon_proto::{PeerId, RendezvousEnvelope, SwarmId};
 use http::header::{

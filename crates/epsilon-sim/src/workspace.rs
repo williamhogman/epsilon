@@ -87,9 +87,11 @@ impl WorkspaceBackend for FakeWorkspaceBackend {
             WorkspaceMode::Worktree | WorkspaceMode::Fork => {
                 format!("{repo_path}/.fake-worktrees/{name}")
             }
+            WorkspaceMode::Isolated => format!("{repo_path}/.fake-isolated/{name}"),
+            WorkspaceMode::None => String::new(),
         };
         let branch = match mode {
-            WorkspaceMode::Inherit => None,
+            WorkspaceMode::Inherit | WorkspaceMode::Isolated | WorkspaceMode::None => None,
             WorkspaceMode::Worktree | WorkspaceMode::Fork => Some(format!("swarm/{name}")),
         };
         let handle = WorkspaceHandle {

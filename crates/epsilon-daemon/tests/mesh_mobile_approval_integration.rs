@@ -19,14 +19,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use epsilon_bus::{
-    BusTransport, ChaCha20Poly1305Cipher, Ed25519KeyPair, RendezvousClient, RendezvousServer,
+    ChaCha20Poly1305Cipher, Ed25519KeyPair, Ed25519KeyPairExt, RendezvousClient, RendezvousServer,
     SwarmKey,
 };
 use epsilon_core::{
-    Clock, CoreResult, ModelClient, ModelEventStream, ModelRequest, ModelStreamEvent,
+    BusTransport, Clock, CoreResult, ModelClient, ModelEventStream, ModelRequest, ModelStreamEvent,
     sign_mobile_approval_decision,
 };
-use epsilon_daemon::bus_bridge::CoreEd25519Signer;
 use epsilon_daemon::{DaemonConfig, DaemonServer, RpcClient};
 use epsilon_proto::{
     ALPN_DISPATCH, ApprovalDecisionKind, ApprovalRecord, DispatchAck, DispatchAckStatus,
@@ -408,7 +407,7 @@ async fn live_zero_knowledge_mobile_approval_over_loopback_rendezvous_e2e() {
             owner_public_key_hex: dev_bus_key.public_key_hex(),
             signature_hex: String::new(),
         },
-        &CoreEd25519Signer(&dev_bus_key),
+        &dev_bus_key,
     )
     .expect("sign dev adversarial");
 
@@ -425,7 +424,7 @@ async fn live_zero_knowledge_mobile_approval_over_loopback_rendezvous_e2e() {
             owner_public_key_hex: owner_ca_key.public_key_hex(),
             signature_hex: String::new(),
         },
-        &CoreEd25519Signer(&owner_ca_key),
+        &owner_ca_key,
     )
     .expect("sign wrong target adversarial");
 
@@ -442,7 +441,7 @@ async fn live_zero_knowledge_mobile_approval_over_loopback_rendezvous_e2e() {
             owner_public_key_hex: owner_ca_key.public_key_hex(),
             signature_hex: String::new(),
         },
-        &CoreEd25519Signer(&owner_ca_key),
+        &owner_ca_key,
     )
     .expect("sign wrong sha adversarial");
 
@@ -459,7 +458,7 @@ async fn live_zero_knowledge_mobile_approval_over_loopback_rendezvous_e2e() {
             owner_public_key_hex: owner_ca_key.public_key_hex(),
             signature_hex: String::new(),
         },
-        &CoreEd25519Signer(&owner_ca_key),
+        &owner_ca_key,
     )
     .expect("sign expired adversarial");
 
@@ -535,7 +534,7 @@ async fn live_zero_knowledge_mobile_approval_over_loopback_rendezvous_e2e() {
             owner_public_key_hex: owner_ca_key.public_key_hex(),
             signature_hex: String::new(),
         },
-        &CoreEd25519Signer(&owner_ca_key),
+        &owner_ca_key,
     )
     .expect("sign valid mobile approval");
 
@@ -648,7 +647,7 @@ async fn live_zero_knowledge_mobile_approval_over_loopback_rendezvous_e2e() {
             owner_public_key_hex: owner_ca_key.public_key_hex(),
             signature_hex: String::new(),
         },
-        &CoreEd25519Signer(&owner_ca_key),
+        &owner_ca_key,
     )
     .expect("sign deny");
 

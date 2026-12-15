@@ -4,8 +4,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex as StdMutex};
 
-use crate::bus_bridge::{CoreEd25519Signer, CoreEd25519Verifier};
 use async_trait::async_trait;
+use epsilon_bus::Ed25519Verifier;
 use epsilon_core::{
     AddWorkerRequest, AgentLoop, CoreError, CoreResult, CreateSwarmConfig, DirtyStatus,
     SalvageReport, SwarmDeps, SwarmManager, WakeUpDelivery, WakeUpMode, WorkspaceBackend,
@@ -1294,8 +1294,8 @@ impl DaemonState {
                     &explicit_to,
                     urgent,
                     author_peer,
-                    &CoreEd25519Signer(&bus_kp),
-                    &CoreEd25519Verifier,
+                    &bus_kp,
+                    &Ed25519Verifier,
                 )
                 .await
                 .map_err(map_core_err)?;

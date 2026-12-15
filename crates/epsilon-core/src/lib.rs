@@ -48,6 +48,7 @@ pub use dispatch::{
     validate_policy_config, verify_dispatch_ack, verify_dispatch_request,
     verify_mobile_approval_decision,
 };
+pub use epsilon_crypto::{CryptoError, CryptoResult};
 pub use error::{CoreError, CoreResult};
 pub use mesh::{
     AuthorizedNode, DEFAULT_MAX_RPC_PROXY_TTL_MS, MAX_RPC_PROXY_REQUEST_ID_LEN, MeshNodeAuthorizer,

@@ -11,9 +11,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::authz::{JoinCertAuthorizer, MeshNodeAuthorizer, MultiScopeAuthorizer};
-use crate::error::{BusError, BusResult};
-use crate::traits::{BusClock as Clock, BusTransport};
+use crate::{
+    BusError, BusResult, BusTransport, Clock, JoinCertAuthorizer, MeshNodeAuthorizer,
+    MultiScopeAuthorizer,
+};
 use async_trait::async_trait;
 use epsilon_proto::{
     ALPN_DISPATCH, ALPN_FILE_TRANSFER, ALPN_MESH_CTRL, ALPN_RENDEZVOUS, ALPN_RPC_PROXY,
@@ -29,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc, watch};
 use url::Url;
 
-use crate::crypto::{Ed25519KeyPair, Ed25519Verifier};
+use crate::crypto::{Ed25519KeyPair, Ed25519KeyPairExt, Ed25519Verifier};
 
 /// Canonical QUIC ALPN for the epsilon peer bus (ADR 0016).
 pub const EPSILON_BUS_ALPN: &[u8] = b"/epsilon/bus/1";

@@ -320,6 +320,8 @@ fn workspace_mode_str(mode: WorkspaceMode) -> &'static str {
         WorkspaceMode::Inherit => "inherit",
         WorkspaceMode::Worktree => "worktree",
         WorkspaceMode::Fork => "fork",
+        WorkspaceMode::None => "none",
+        WorkspaceMode::Isolated => "isolated",
     }
 }
 
