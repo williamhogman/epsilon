@@ -91,3 +91,5 @@ commit or SHA-256 reviewed, concrete checks tried, and result (`REFUTED` or
 | [0019](0019-personal-multi-project-multi-node-mesh.md) | Personal multi-project, multi-node mesh | Accepted | Owner [D66], [D67], [D68], [D69], [D70], [D71] |
 | [0020](0020-five-layer-orthogonal-primitives-agent-and-board-v2.md) | Five-layer orthogonal primitives, unified Agent, Board v2 Cards, and hyperrepo adapter | Accepted | Owner [D73], [D74], [D75], [D76], [D78] |
 | [0021](0021-five-primitive-consolidation-scopesynclog-and-layer-dag.md) | Five-primitive consolidation, ScopeSyncLog persistence, and downward-only layer DAG | Accepted | Owner [D80], [D84], [D85] |
+| [0022](0022-external-ci-gate-enforcement.md) | Enforce mechanical gates externally via GitHub Actions CI | Proposed | Awaiting ADR 0015 reviewer |
+| [0023](0023-verdict-validity-and-freshness.md) | Define mechanical verdict validity and freshness rules | Proposed | Awaiting ADR 0015 reviewer |
