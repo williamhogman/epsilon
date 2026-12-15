@@ -1769,3 +1769,26 @@ fn parses_status_global_node_read_routing_and_delegated_by_flags() {
         })) if delegated_by.as_deref() == Some("user")
     ));
 }
+
+#[test]
+fn board_tail_accepts_tail_alias_for_limit() {
+    let via_tail = parse_cli_from(["epsilon", "board", "tail", "--swarm", "sw-1", "--tail", "5"])
+        .expect("board tail --tail 5");
+    assert!(matches!(
+        via_tail.command,
+        Some(Commands::Board(BoardArgs {
+            command: BoardCommands::Tail { limit: Some(5), .. },
+            ..
+        }))
+    ));
+
+    let via_limit =
+        parse_cli_from(["epsilon", "board", "tail", "--limit", "7"]).expect("board tail --limit 7");
+    assert!(matches!(
+        via_limit.command,
+        Some(Commands::Board(BoardArgs {
+            command: BoardCommands::Tail { limit: Some(7), .. },
+            ..
+        }))
+    ));
+}

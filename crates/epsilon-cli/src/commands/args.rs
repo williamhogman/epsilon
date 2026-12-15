@@ -1282,7 +1282,7 @@ pub enum BoardCommands {
         #[arg(long, value_name = "SEQ")]
         since: Option<u64>,
         /// Return only the last `N` matching messages (must be >= 1).
-        #[arg(short = 'n', long, value_name = "N")]
+        #[arg(short = 'n', long, alias = "tail", value_name = "N")]
         limit: Option<usize>,
         /// Filter by Board v2 entry kind.
         #[arg(long, value_name = "KIND")]

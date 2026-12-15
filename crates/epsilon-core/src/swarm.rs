@@ -1646,7 +1646,13 @@ impl SwarmManager {
         }
 
         let body = body.into();
-        let mentions = parse_mentions(&body, explicit_to);
+        // `BoardEntryKind::Card` wake-ups are routed strictly by explicit recipients (`to`),
+        // never by scanning Card prose for `@all` or `@member` substrings (`op-930ea2d023c75b4c`).
+        let mentions = if kind == BoardEntryKind::Card {
+            parse_mentions("", explicit_to)
+        } else {
+            parse_mentions(&body, explicit_to)
+        };
         let ts_ms = self.deps.clock.now_ms();
         let op_id = self.deps.rng.next_id("op");
 
@@ -1903,7 +1909,11 @@ impl SwarmManager {
                 payload,
                 delegated_by,
             } => {
-                let normalized_mentions = parse_mentions(body, mentions);
+                let normalized_mentions = if *entry_kind == BoardEntryKind::Card {
+                    parse_mentions("", mentions)
+                } else {
+                    parse_mentions(body, mentions)
+                };
                 let (entry, wake_ups) = self
                     .append_board_entry_and_wakeups(
                         from,
@@ -3787,6 +3797,134 @@ mod tests {
                 q.state,
                 CardLifecycleState::Responded,
                 "Responded must never regress back to Open"
+            );
+        });
+    }
+
+    #[test]
+    fn card_prose_mentions_do_not_trigger_worker_wakeups_locally_or_via_sync() {
+        futures::executor::block_on(async {
+            let deps_a = SwarmDeps {
+                clock: Arc::new(TestClock(1_700_000_000_000)),
+                rng: Arc::new(TestRng(std::sync::atomic::AtomicU64::new(11))),
+                fs: Arc::new(TestFs::default()),
+                workspace: Arc::new(TestWorkspace),
+            };
+            let mut sw_a = SwarmManager::create(
+                deps_a,
+                CreateSwarmConfig {
+                    swarm_id: Some(SwarmId::from("sw-card-mentions")),
+                    title: "card mention isolation".to_owned(),
+                    base_repo_path: "/repo".to_owned(),
+                    swarm_dir: "/sw-card-mentions-a".to_owned(),
+                    coordinator_model: ModelConfig::new("test-model"),
+                    stall_timeout_ms: None,
+                    project: None,
+                },
+            )
+            .await
+            .expect("create swarm a");
+            sw_a.add_worker(AddWorkerRequest {
+                requester: "coordinator".to_owned(),
+                name: "worker-1".to_owned(),
+                workspace_mode: WorkspaceMode::Inherit,
+                fork_from_member: None,
+                model: None,
+                shards: None,
+                brief: "stand by".to_owned(),
+            })
+            .await
+            .expect("add worker-1 a");
+            sw_a.set_member_state("worker-1", MemberState::Waiting)
+                .await
+                .expect("waiting a");
+
+            let deps_b = SwarmDeps {
+                clock: Arc::new(TestClock(1_700_000_000_000)),
+                rng: Arc::new(TestRng(std::sync::atomic::AtomicU64::new(22))),
+                fs: Arc::new(TestFs::default()),
+                workspace: Arc::new(TestWorkspace),
+            };
+            let mut sw_b = SwarmManager::create(
+                deps_b,
+                CreateSwarmConfig {
+                    swarm_id: Some(SwarmId::from("sw-card-mentions")),
+                    title: "card mention isolation".to_owned(),
+                    base_repo_path: "/repo".to_owned(),
+                    swarm_dir: "/sw-card-mentions-b".to_owned(),
+                    coordinator_model: ModelConfig::new("test-model"),
+                    stall_timeout_ms: None,
+                    project: None,
+                },
+            )
+            .await
+            .expect("create swarm b");
+            sw_b.add_worker(AddWorkerRequest {
+                requester: "coordinator".to_owned(),
+                name: "worker-1".to_owned(),
+                workspace_mode: WorkspaceMode::Inherit,
+                fork_from_member: None,
+                model: None,
+                shards: None,
+                brief: "stand by".to_owned(),
+            })
+            .await
+            .expect("add worker-1 b");
+            sw_b.set_member_state("worker-1", MemberState::Waiting)
+                .await
+                .expect("waiting b");
+
+            let peer_hex = "a".repeat(64);
+            let peer_id = PeerId::parse(&peer_hex).expect("peer id");
+            let signer = TestStubSigner(peer_hex);
+            let verifier = TestStubVerifier;
+
+            let card_payload = epsilon_proto::CardPayload {
+                kind: epsilon_proto::CardKind::Question {
+                    prompt: "Should @all and @worker-1 stop receiving @user prose pings?"
+                        .to_owned(),
+                    choices: vec![],
+                    multi_select: false,
+                    allow_freeform: true,
+                },
+                to: vec!["user".to_owned()],
+                title: Some("Routing @all question".to_owned()),
+                parent_card_id: None,
+                expires_at_ms: None,
+            };
+            let (entry, env, wake_ups) = sw_a
+                .post_board_v2_signed(
+                    "self-reflect",
+                    "[card:question] Routing @all question - Should @all and @worker-1 stop receiving @user prose pings?",
+                    &["user".to_owned()],
+                    false,
+                    BoardEntryKind::Card,
+                    None,
+                    None,
+                    Some(BoardPayload::Card(Box::new(card_payload))),
+                    peer_id,
+                    &signer,
+                    &verifier,
+                )
+                .await
+                .expect("post card");
+
+            assert_eq!(entry.mentions, vec!["user".to_owned()]);
+            assert!(
+                wake_ups.is_empty(),
+                "Card prose mentioning @all/@worker-1 must not emit worker wake-ups: {wake_ups:?}"
+            );
+
+            let synced = sw_b
+                .apply_remote_sync_envelope(env, 1_700_000_000_000, None, &verifier)
+                .await
+                .expect("apply synced card envelope");
+            let synced_entry = synced.board_entry.expect("synced board entry");
+            assert_eq!(synced_entry.mentions, vec!["user".to_owned()]);
+            assert!(
+                synced.wake_ups.is_empty(),
+                "Synced Card prose mentioning @all/@worker-1 must not emit worker wake-ups: {:?}",
+                synced.wake_ups
             );
         });
     }
