@@ -46,7 +46,11 @@ pub enum AgentCommands {
 }
 
 /// Execute `epsilon agent {list,get,tree}` against the connected daemon RPC client (`[D73]`, ADR 0020).
-pub async fn run_agent_command(client: &RpcClient, args: AgentArgs) -> CliResult<()> {
+pub async fn run_agent_command(
+    client: &RpcClient,
+    node_target: Option<&str>,
+    args: AgentArgs,
+) -> CliResult<()> {
     let json_out = args.json;
     match args.command {
         AgentCommands::List {
@@ -58,13 +62,20 @@ pub async fn run_agent_command(client: &RpcClient, args: AgentArgs) -> CliResult
             if let Some(kind) = kind {
                 params.insert("kind".to_owned(), Value::String(kind));
             }
-            if let Some(swarm_id) = swarm {
-                params.insert("swarm_id".to_owned(), Value::String(swarm_id));
+            if let Some(ref swarm_id) = swarm {
+                params.insert("swarm_id".to_owned(), Value::String(swarm_id.clone()));
             }
             if let Some(project) = project {
                 params.insert("project".to_owned(), Value::String(project));
             }
-            let val = client.call("agent.list", Value::Object(params)).await?;
+            let val = crate::status::call_read_rpc_with_node(
+                client,
+                node_target,
+                swarm.as_deref(),
+                "agent.list",
+                Value::Object(params),
+            )
+            .await?;
             if json_out {
                 print_json(&val)?;
             } else {
@@ -78,20 +89,42 @@ pub async fn run_agent_command(client: &RpcClient, args: AgentArgs) -> CliResult
             if agent_id.trim().is_empty() {
                 return Err(CliError::Usage("agent_id must not be empty".to_owned()));
             }
-            let val = match client
-                .call("agent.get", json!({ "agent_id": agent_id }))
-                .await
+            let val = match crate::status::call_read_rpc_with_node(
+                client,
+                node_target,
+                None,
+                "agent.get",
+                json!({ "agent_id": agent_id }),
+            )
+            .await
             {
                 Ok(val) => val,
-                Err(RpcClientError::Rpc {
+                Err(CliError::Rpc(RpcClientError::Rpc {
                     code: error_codes::NOT_FOUND,
                     ..
-                }) => {
-                    client
-                        .call("agent.get", json!({ "session_id": agent_id }))
-                        .await?
+                })) => {
+                    crate::status::call_read_rpc_with_node(
+                        client,
+                        node_target,
+                        None,
+                        "agent.get",
+                        json!({ "session_id": agent_id }),
+                    )
+                    .await?
                 }
-                Err(err) => return Err(err.into()),
+                Err(CliError::Rpc(RpcClientError::Rpc { ref message, .. }))
+                    if node_target.is_some() && message.contains("not found") =>
+                {
+                    crate::status::call_read_rpc_with_node(
+                        client,
+                        node_target,
+                        None,
+                        "agent.get",
+                        json!({ "session_id": agent_id }),
+                    )
+                    .await?
+                }
+                Err(err) => return Err(err),
             };
             if json_out {
                 print_json(&val)?;
@@ -105,10 +138,17 @@ pub async fn run_agent_command(client: &RpcClient, args: AgentArgs) -> CliResult
         }
         AgentCommands::Tree { swarm } => {
             let mut params = Map::new();
-            if let Some(swarm_id) = swarm {
-                params.insert("swarm_id".to_owned(), Value::String(swarm_id));
+            if let Some(ref swarm_id) = swarm {
+                params.insert("swarm_id".to_owned(), Value::String(swarm_id.clone()));
             }
-            let val = client.call("agent.tree", Value::Object(params)).await?;
+            let val = crate::status::call_read_rpc_with_node(
+                client,
+                node_target,
+                swarm.as_deref(),
+                "agent.tree",
+                Value::Object(params),
+            )
+            .await?;
             if json_out {
                 print_json(&val)?;
             } else {

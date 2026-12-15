@@ -11,6 +11,7 @@ use epsilon_proto::{
 use futures::channel::mpsc::UnboundedSender;
 use serde::{Deserialize, Serialize};
 
+pub use crate::bus::validate_delegated_by;
 use crate::bus::{JoinCertAuthorizer, OfflineSwarmSync, SignatureSigner, SignatureVerifier};
 use crate::discovery::{join_posix_path, normalize_posix_path};
 use crate::error::{CoreError, CoreResult};
@@ -115,6 +116,7 @@ pub struct AppliedSyncOutcome {
 
 #[derive(Default)]
 struct BoardEntryV2Fields {
+    delegated_by: Option<String>,
     kind: BoardEntryKind,
     thread_id: Option<String>,
     reply_to: Option<String>,
@@ -1545,12 +1547,13 @@ impl SwarmManager {
         verifier: &dyn SignatureVerifier,
     ) -> CoreResult<(BoardMessage, SyncEnvelope, Vec<WakeUpDelivery>)> {
         let (entry, envelope, wake_ups) = self
-            .post_board_v2_signed(
+            .post_board_v2_delegated_signed(
                 from,
                 body,
                 explicit_to,
                 urgent,
                 BoardEntryKind::Message,
+                None,
                 None,
                 None,
                 None,
@@ -1583,7 +1586,43 @@ impl SwarmManager {
         signer: &dyn SignatureSigner,
         verifier: &dyn SignatureVerifier,
     ) -> CoreResult<(BoardEntry, SyncEnvelope, Vec<WakeUpDelivery>)> {
+        self.post_board_v2_delegated_signed(
+            from,
+            body,
+            explicit_to,
+            urgent,
+            kind,
+            thread_id,
+            reply_to,
+            payload,
+            None,
+            author_peer,
+            signer,
+            verifier,
+        )
+        .await
+    }
+
+    /// Append a structured/threaded Board v2 entry with optional non-impersonating `delegated_by`
+    /// provenance AND mint/persist a signed [`SyncEnvelope`] (`[D75]`, `[D83]`, `PR-02`, `PR-06`, `PR-08`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn post_board_v2_delegated_signed(
+        &mut self,
+        from: &str,
+        body: impl Into<String>,
+        explicit_to: &[String],
+        urgent: bool,
+        kind: BoardEntryKind,
+        thread_id: Option<String>,
+        reply_to: Option<String>,
+        payload: Option<BoardPayload>,
+        delegated_by: Option<String>,
+        author_peer: PeerId,
+        signer: &dyn SignatureSigner,
+        verifier: &dyn SignatureVerifier,
+    ) -> CoreResult<(BoardEntry, SyncEnvelope, Vec<WakeUpDelivery>)> {
         self.validate_local_board_sender(from)?;
+        let delegated_by = validate_delegated_by(from, delegated_by.as_deref())?;
         PeerId::parse(author_peer.as_str()).map_err(CoreError::InvalidEntry)?;
         let thread_id = normalize_optional_board_id("thread_id", thread_id)?;
         let reply_to = normalize_optional_board_id("reply_to", reply_to)?;
@@ -1614,7 +1653,8 @@ impl SwarmManager {
         let is_plain_v1 = kind == BoardEntryKind::Message
             && thread_id.is_none()
             && reply_to.is_none()
-            && payload.is_none();
+            && payload.is_none()
+            && delegated_by.is_none();
         let sync_op = if is_plain_v1 {
             SyncOpKind::BoardPost {
                 from: from.to_owned(),
@@ -1630,6 +1670,7 @@ impl SwarmManager {
                 thread_id: thread_id.clone(),
                 reply_to: reply_to.clone(),
                 payload: payload.clone(),
+                delegated_by: delegated_by.clone(),
             }
         };
 
@@ -1650,6 +1691,7 @@ impl SwarmManager {
                 Some(author_peer),
                 Some(envelope.lamport_ts),
                 BoardEntryV2Fields {
+                    delegated_by,
                     kind,
                     thread_id,
                     reply_to,
@@ -1714,6 +1756,7 @@ impl SwarmManager {
                 Some(author_peer),
                 Some(envelope.lamport_ts),
                 BoardEntryV2Fields {
+                    delegated_by: None,
                     kind: BoardEntryKind::Message,
                     thread_id: None,
                     reply_to: None,
@@ -1858,6 +1901,7 @@ impl SwarmManager {
                 thread_id,
                 reply_to,
                 payload,
+                delegated_by,
             } => {
                 let normalized_mentions = parse_mentions(body, mentions);
                 let (entry, wake_ups) = self
@@ -1871,6 +1915,7 @@ impl SwarmManager {
                         Some(envelope.author_peer.clone()),
                         Some(envelope.lamport_ts),
                         BoardEntryV2Fields {
+                            delegated_by: delegated_by.clone(),
                             kind: *entry_kind,
                             thread_id: thread_id.clone(),
                             reply_to: reply_to.clone(),
@@ -1912,6 +1957,7 @@ impl SwarmManager {
                         Some(envelope.author_peer.clone()),
                         Some(envelope.lamport_ts),
                         BoardEntryV2Fields {
+                            delegated_by: None,
                             kind: BoardEntryKind::Message,
                             thread_id: None,
                             reply_to: None,
@@ -1942,7 +1988,7 @@ impl SwarmManager {
     }
 
     fn validate_local_board_sender(&self, from: &str) -> CoreResult<()> {
-        if from != "user" && from != "self-reflect" {
+        if from != "user" && from != "self-reflect" && from != "chief-of-staff" {
             let sender = self
                 .roster
                 .members
@@ -1975,6 +2021,7 @@ impl SwarmManager {
             seq,
             swarm_id: self.roster.swarm_id.clone(),
             from: from.to_owned(),
+            delegated_by: v2.delegated_by,
             mentions: mentions.clone(),
             body,
             ts_ms,
@@ -2277,6 +2324,7 @@ impl SwarmManager {
                         swarm_id: entry.swarm_id.clone(),
                         seq: entry.seq,
                         from: entry.from.clone(),
+                        delegated_by: entry.delegated_by.clone(),
                         to: payload.to.clone(),
                         parent_card_id: payload.parent_card_id.clone(),
                         thread_id: entry.thread_id.clone(),
@@ -2300,6 +2348,7 @@ impl SwarmManager {
                             response_id: entry_id,
                             card_id: resp.card_id.clone(),
                             from: entry.from.clone(),
+                            delegated_by: entry.delegated_by.clone(),
                             selected_choices: resp.selected_choices.clone(),
                             action: resp.action.clone(),
                             text: resp.text.clone(),
@@ -3598,6 +3647,7 @@ mod tests {
                 seq: 1,
                 swarm_id: SwarmId::from("sw-card-guard"),
                 from: "coordinator".to_owned(),
+                delegated_by: None,
                 mentions: vec![],
                 body: "approval".to_owned(),
                 ts_ms: 1_000,
@@ -3634,6 +3684,7 @@ mod tests {
                 seq: 2,
                 swarm_id: SwarmId::from("sw-card-guard"),
                 from: "coordinator".to_owned(),
+                delegated_by: None,
                 mentions: vec![],
                 body: "q".to_owned(),
                 ts_ms: 1_100,
@@ -3665,6 +3716,7 @@ mod tests {
                 seq: 3,
                 swarm_id: SwarmId::from("sw-card-guard"),
                 from: "user".to_owned(),
+                delegated_by: None,
                 mentions: vec![],
                 body: "ans".to_owned(),
                 ts_ms: 1_200,
@@ -3694,6 +3746,7 @@ mod tests {
                 seq: 4,
                 swarm_id: SwarmId::from("sw-card-guard"),
                 from: "user".to_owned(),
+                delegated_by: None,
                 mentions: vec![],
                 body: "regress".to_owned(),
                 ts_ms: 1_300,

@@ -299,7 +299,7 @@ pub fn build_user_agent_system_prompt(record: &UserAgentRecord) -> String {
          - Use the `epsilon` CLI inside `bash` to inspect and coordinate across Projects and Swarms:\n\
            - `epsilon project list --json` / `epsilon project show <slug> --json`\n\
            - `epsilon swarm list --json` / `epsilon swarm tree --swarm <id>` / `epsilon swarm status --swarm <id>`\n\
-           - `epsilon board tail --swarm <id>` / `epsilon board post --swarm <id> --from user --to @coordinator \"...\"`\n\
+           - `epsilon board tail --swarm <id>` / `epsilon board post --swarm <id> --from chief-of-staff --delegated-by user --to @coordinator \"...\"`\n\
            - `epsilon task list --json`\n\
          - Answer owner questions directly and concisely with verified command evidence.\n\
          - When meta-discussing with other agents, communicate over the durable swarm board rather than modifying project workspaces directly.\n\
@@ -770,5 +770,28 @@ impl<F: WorkspaceFs + ?Sized> UserAgentStore<F> {
         self.fs
             .write_bytes(&self.meta_path(), json.as_bytes())
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn user_agent_system_prompt_uses_non_impersonating_delegated_provenance() {
+        let record = UserAgentRecord {
+            session_id: SessionId::from("sess-ua-1"),
+            placement: UserAgentPlacement::Pinned {
+                server_id: "home-server".to_owned(),
+            },
+            epoch: 1,
+            home_dir: "/tmp/ua".to_owned(),
+            model: ModelConfig::new("gemini-3.1-pro-preview"),
+            created_at_ms: 100,
+            updated_at_ms: 100,
+        };
+        let prompt = build_user_agent_system_prompt(&record);
+        assert!(prompt.contains("--from chief-of-staff --delegated-by user"));
+        assert!(!prompt.contains("--from user"));
     }
 }

@@ -33,6 +33,8 @@ struct BoardPostV2Params {
     reply_to: Option<String>,
     #[serde(default)]
     payload: Option<BoardPayload>,
+    #[serde(default)]
+    delegated_by: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -134,6 +136,11 @@ impl DaemonState {
             ));
         }
 
+        let delegated_by = epsilon_core::swarm::validate_delegated_by(
+            &params.from,
+            params.delegated_by.as_deref(),
+        )
+        .map_err(map_core_err)?;
         let kind = params.kind.unwrap_or_default();
         let thread_id = validate_optional_board_ref_id("thread_id", params.thread_id)?;
         let reply_to = validate_optional_board_ref_id("reply_to", params.reply_to)?;
@@ -172,6 +179,7 @@ impl DaemonState {
             && thread_id.is_none()
             && reply_to.is_none()
             && params.payload.is_none()
+            && delegated_by.is_none()
         {
             let mut v1 = json!({
                 "swarm_id": params.swarm_id,
@@ -206,7 +214,7 @@ impl DaemonState {
         let (entry, wake_ups, member_meta, wakeup_guards) = {
             let mut swarm = swarm_arc.lock().await;
             let (entry, _env, wakes) = swarm
-                .post_board_v2_signed(
+                .post_board_v2_delegated_signed(
                     &params.from,
                     params.body,
                     &explicit_to,
@@ -215,6 +223,7 @@ impl DaemonState {
                     thread_id,
                     reply_to,
                     params.payload,
+                    delegated_by,
                     author_peer,
                     &bus_kp,
                     &Ed25519Verifier,

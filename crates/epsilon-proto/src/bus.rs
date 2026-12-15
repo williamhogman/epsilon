@@ -337,6 +337,8 @@ pub enum SyncOpKind {
         reply_to: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         payload: Option<BoardPayload>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delegated_by: Option<String>,
     },
     BoardResolve {
         from: String,
@@ -380,6 +382,7 @@ impl SyncOpKind {
                 thread_id,
                 reply_to,
                 payload,
+                delegated_by,
             } => {
                 buf.push(4);
                 write_len_prefixed_str(buf, from);
@@ -397,6 +400,10 @@ impl SyncOpKind {
                         p.write_canonical_into(buf);
                     }
                     None => buf.push(0),
+                }
+                if let Some(d) = delegated_by {
+                    buf.push(1);
+                    write_len_prefixed_str(buf, d);
                 }
             }
             Self::BoardResolve {
@@ -661,9 +668,45 @@ mod tests {
                 thread_id: Some("thr-1".to_owned()),
                 reply_to: None,
                 payload: None,
+                delegated_by: None,
             },
             ..v1.clone()
         };
+        let v2_delegated = SyncEnvelope {
+            kind: SyncOpKind::BoardPostV2 {
+                from: "chief-of-staff".to_owned(),
+                mentions: vec![],
+                body: "hello".to_owned(),
+                entry_kind: BoardEntryKind::DecisionRequest,
+                thread_id: Some("thr-1".to_owned()),
+                reply_to: None,
+                payload: None,
+                delegated_by: Some("user".to_owned()),
+            },
+            ..v1.clone()
+        };
+        let v2_delegated_none = SyncEnvelope {
+            kind: SyncOpKind::BoardPostV2 {
+                from: "chief-of-staff".to_owned(),
+                mentions: vec![],
+                body: "hello".to_owned(),
+                entry_kind: BoardEntryKind::DecisionRequest,
+                thread_id: Some("thr-1".to_owned()),
+                reply_to: None,
+                payload: None,
+                delegated_by: None,
+            },
+            ..v1.clone()
+        };
+        assert_ne!(
+            v2_delegated.canonical_bytes(),
+            v2_delegated_none.canonical_bytes()
+        );
+        assert!(
+            v2_delegated
+                .canonical_bytes()
+                .starts_with(&v2_delegated_none.canonical_bytes())
+        );
         let res = SyncEnvelope {
             kind: SyncOpKind::BoardResolve {
                 from: "coord".to_owned(),

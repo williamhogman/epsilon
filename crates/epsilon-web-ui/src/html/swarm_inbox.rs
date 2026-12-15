@@ -1272,6 +1272,7 @@ mod tests {
                 seq: 1,
                 swarm_id: SwarmId::from("sw-ui"),
                 from: "ui-director".to_owned(),
+                delegated_by: None,
                 mentions: vec!["ui-swarm-inbox".to_owned()],
                 body: "[urgent] @ui-swarm-inbox ship the inspector".to_owned(),
                 ts_ms: 10,

@@ -16,6 +16,9 @@ pub struct Cli {
     /// Target a remote daemon over SSH (`epsilon --ssh <host> <subcommand>`).
     pub ssh: Option<String>,
 
+    /// Route a read-only inspection command to a Personal Mesh node by label or `PeerId` (`[D83]`, `PR-08`).
+    pub node: Option<String>,
+
     /// Explicit SSH private identity key path (mode `0600`/`0400`, overrides `$EPSILON_SSH_KEY`).
     pub ssh_key: Option<PathBuf>,
 
@@ -44,6 +47,10 @@ struct RawCli {
     #[arg(long, global = true, allow_hyphen_values = true, value_name = "HOST")]
     ssh: Option<String>,
 
+    /// Route a read-only inspection command to a Personal Mesh node by label or `PeerId` (`[D83]`, `PR-08`).
+    #[arg(long, global = true, value_name = "LABEL|PEER")]
+    node: Option<String>,
+
     /// Explicit SSH private identity key path (mode `0600`/`0400`, overrides `$EPSILON_SSH_KEY`).
     #[arg(long, global = true, value_name = "PATH")]
     ssh_key: Option<PathBuf>,
@@ -68,6 +75,7 @@ impl From<RawCli> for Cli {
     fn from(raw: RawCli) -> Self {
         Self {
             ssh: raw.ssh,
+            node: raw.node,
             ssh_key: raw.ssh_key,
             sock: raw.sock,
             home: raw.home,
@@ -81,6 +89,7 @@ impl Cli {
     fn take_into_raw(&mut self) -> RawCli {
         RawCli {
             ssh: self.ssh.take(),
+            node: self.node.take(),
             ssh_key: self.ssh_key.take(),
             sock: self.sock.take(),
             home: self.home.take(),
@@ -91,6 +100,7 @@ impl Cli {
 
     fn restore_from_raw(&mut self, raw: RawCli) {
         self.ssh = raw.ssh;
+        self.node = raw.node;
         self.ssh_key = raw.ssh_key;
         self.sock = raw.sock;
         self.home = raw.home;
@@ -107,7 +117,116 @@ where
     T: Into<OsString> + Clone,
 {
     let normalized = normalize_board_post_args(args);
-    RawCli::try_parse_from(normalized).map(Cli::from)
+    let (saw_global_node, saw_subcommand_node) = classify_swarm_add_node_flags(&normalized);
+    let mut cli = RawCli::try_parse_from(normalized).map(Cli::from)?;
+    if let Some(Commands::Swarm(SwarmArgs {
+        command: SwarmCommands::Add { ref mut node, .. },
+        ..
+    })) = cli.command
+    {
+        if saw_subcommand_node && !saw_global_node {
+            cli.node = None;
+        } else if saw_global_node && !saw_subcommand_node {
+            *node = None;
+        }
+    }
+    Ok(cli)
+}
+
+/// Distinguish global `--node` (before `swarm add|spawn`) from remote worker dispatch `--node`
+/// (after `swarm add|spawn`, `[D68]`) when Clap propagates the shared `node` arg id.
+fn classify_swarm_add_node_flags(tokens: &[OsString]) -> (bool, bool) {
+    let mut i = 1;
+    let mut saw_global_node = false;
+    let swarm_idx = loop {
+        let Some(tok) = tokens.get(i) else {
+            return (false, false);
+        };
+        if os_str_eq_ascii(tok, "--") {
+            return (false, false);
+        }
+        if os_str_eq_ascii(tok, "--node") {
+            saw_global_node = true;
+            i = i.saturating_add(2);
+            continue;
+        }
+        if os_str_starts_with_ascii(tok, "--node=") {
+            saw_global_node = true;
+            i += 1;
+            continue;
+        }
+        if is_cli_global_value_flag(tok) {
+            i = i.saturating_add(2);
+            continue;
+        }
+        if is_cli_global_inline_flag(tok) {
+            i += 1;
+            continue;
+        }
+        if os_str_starts_with_ascii(tok, "-") {
+            return (false, false);
+        }
+        if os_str_eq_ascii(tok, "swarm") {
+            break i;
+        }
+        return (false, false);
+    };
+
+    i = swarm_idx + 1;
+    let add_idx = loop {
+        let Some(tok) = tokens.get(i) else {
+            return (false, false);
+        };
+        if os_str_eq_ascii(tok, "--") {
+            return (false, false);
+        }
+        if os_str_eq_ascii(tok, "--node") {
+            saw_global_node = true;
+            i = i.saturating_add(2);
+            continue;
+        }
+        if os_str_starts_with_ascii(tok, "--node=") {
+            saw_global_node = true;
+            i += 1;
+            continue;
+        }
+        if is_cli_global_value_flag(tok) {
+            i = i.saturating_add(2);
+            continue;
+        }
+        if is_cli_global_inline_flag(tok) || os_str_eq_ascii(tok, "--json") {
+            i += 1;
+            continue;
+        }
+        if os_str_starts_with_ascii(tok, "-") {
+            return (false, false);
+        }
+        if os_str_eq_ascii(tok, "add") || os_str_eq_ascii(tok, "spawn") {
+            break i;
+        }
+        return (false, false);
+    };
+
+    let mut saw_subcommand_node = false;
+    let mut j = add_idx + 1;
+    while j < tokens.len() {
+        let tok = &tokens[j];
+        if os_str_eq_ascii(tok, "--") {
+            break;
+        }
+        if os_str_eq_ascii(tok, "--node") {
+            saw_subcommand_node = true;
+            j = j.saturating_add(2);
+            continue;
+        }
+        if os_str_starts_with_ascii(tok, "--node=") {
+            saw_subcommand_node = true;
+            j += 1;
+            continue;
+        }
+        j += 1;
+    }
+    (saw_global_node, saw_subcommand_node)
 }
 
 impl CommandFactory for Cli {
@@ -205,6 +324,7 @@ fn os_str_starts_with_ascii(tok: &OsStr, prefix: &str) -> bool {
 
 fn is_cli_global_value_flag(tok: &OsStr) -> bool {
     os_str_eq_ascii(tok, "--ssh")
+        || os_str_eq_ascii(tok, "--node")
         || os_str_eq_ascii(tok, "--ssh-key")
         || os_str_eq_ascii(tok, "--sock")
         || os_str_eq_ascii(tok, "--socket")
@@ -214,6 +334,7 @@ fn is_cli_global_value_flag(tok: &OsStr) -> bool {
 fn is_cli_global_inline_flag(tok: &OsStr) -> bool {
     os_str_eq_ascii(tok, "--no-autostart")
         || os_str_starts_with_ascii(tok, "--ssh=")
+        || os_str_starts_with_ascii(tok, "--node=")
         || os_str_starts_with_ascii(tok, "--ssh-key=")
         || os_str_starts_with_ascii(tok, "--sock=")
         || os_str_starts_with_ascii(tok, "--socket=")
@@ -224,6 +345,7 @@ fn is_board_post_value_flag(tok: &OsStr) -> bool {
     is_cli_global_value_flag(tok)
         || os_str_eq_ascii(tok, "--to")
         || os_str_eq_ascii(tok, "--from")
+        || os_str_eq_ascii(tok, "--delegated-by")
         || os_str_eq_ascii(tok, "--swarm")
         || os_str_eq_ascii(tok, "--file")
         || os_str_eq_ascii(tok, "--kind")
@@ -234,12 +356,14 @@ fn is_board_post_value_flag(tok: &OsStr) -> bool {
 
 fn is_board_post_inline_value_flag(tok: &OsStr) -> bool {
     os_str_starts_with_ascii(tok, "--ssh=")
+        || os_str_starts_with_ascii(tok, "--node=")
         || os_str_starts_with_ascii(tok, "--ssh-key=")
         || os_str_starts_with_ascii(tok, "--sock=")
         || os_str_starts_with_ascii(tok, "--socket=")
         || os_str_starts_with_ascii(tok, "--home=")
         || os_str_starts_with_ascii(tok, "--to=")
         || os_str_starts_with_ascii(tok, "--from=")
+        || os_str_starts_with_ascii(tok, "--delegated-by=")
         || os_str_starts_with_ascii(tok, "--swarm=")
         || os_str_starts_with_ascii(tok, "--file=")
         || os_str_starts_with_ascii(tok, "--kind=")
@@ -376,6 +500,8 @@ where
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
+    /// Bird's-eye overview of local daemon, mesh nodes, swarms, attention inbox, and reflection health (`[D83]`).
+    Status(crate::status::StatusArgs),
     /// Launch the interactive TUI attached to the local (or `--ssh`) daemon.
     Tui(TuiArgs),
     /// Serve the fail-closed Rust/WASM WebUI thin RPC client on `127.0.0.1` (`[D55]`, ADR 0017).
@@ -1119,6 +1245,9 @@ pub enum BoardCommands {
         /// Sender name (defaults to `$EPSILON_AGENT`, else `user`).
         #[arg(long, value_name = "NAME")]
         from: Option<String>,
+        /// Honest non-impersonating delegator provenance (e.g. `--from chief-of-staff --delegated-by user`, `PR-08`).
+        #[arg(long, value_name = "NAME")]
+        delegated_by: Option<String>,
         /// Explicit recipient(s) (e.g. `--to @worker` or `--to all`); repeatable.
         #[arg(long, value_name = "@NAME")]
         to: Vec<String>,

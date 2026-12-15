@@ -108,9 +108,15 @@ pub async fn run_cli(cli: Cli) -> CliResult<()> {
             "`--ssh-key` requires `--ssh <host>` or `epsilon ssh <host>`".to_owned(),
         ));
     }
+    crate::status::validate_global_node_usage(&cli)?;
+    let node_target = cli.node.as_deref();
 
     match cli.command {
         None => run_tui_command(ssh_host, ssh_key, &endpoints, autostart, TuiArgs::default()).await,
+        Some(Commands::Status(args)) => {
+            let conn = connect_rpc(ssh_host, ssh_key, &endpoints, autostart).await?;
+            crate::status::run_status_command(conn.client(), node_target, args).await
+        }
         Some(Commands::Tui(args)) => {
             run_tui_command(ssh_host, ssh_key, &endpoints, autostart, args).await
         }
@@ -136,7 +142,7 @@ pub async fn run_cli(cli: Cli) -> CliResult<()> {
         }
         Some(Commands::Agent(args)) => {
             let conn = connect_rpc(ssh_host, ssh_key, &endpoints, autostart).await?;
-            crate::agent::run_agent_command(conn.client(), args).await
+            crate::agent::run_agent_command(conn.client(), node_target, args).await
         }
         Some(Commands::Session(args)) => {
             let conn = connect_rpc(ssh_host, ssh_key, &endpoints, autostart).await?;
@@ -154,7 +160,7 @@ pub async fn run_cli(cli: Cli) -> CliResult<()> {
                 ));
             }
             let conn = connect_rpc(ssh_host, ssh_key, &endpoints, autostart).await?;
-            run_swarm_command(conn.client(), is_remote, args).await
+            run_swarm_command(conn.client(), is_remote, node_target, args).await
         }
         Some(Commands::UserAgent(args)) => {
             let conn = connect_rpc(ssh_host, ssh_key, &endpoints, autostart).await?;
@@ -162,11 +168,11 @@ pub async fn run_cli(cli: Cli) -> CliResult<()> {
         }
         Some(Commands::Board(args)) => {
             let conn = connect_rpc(ssh_host, ssh_key, &endpoints, autostart).await?;
-            run_board_v2_command(conn.client(), args).await
+            run_board_v2_command(conn.client(), node_target, args).await
         }
         Some(Commands::Card(args)) => {
             let conn = connect_rpc(ssh_host, ssh_key, &endpoints, autostart).await?;
-            crate::card::run_card_command(conn.client(), args).await
+            crate::card::run_card_command(conn.client(), node_target, args).await
         }
         Some(Commands::Task(args)) => {
             let conn = connect_rpc(ssh_host, ssh_key, &endpoints, autostart).await?;

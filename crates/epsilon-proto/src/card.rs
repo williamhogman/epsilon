@@ -600,6 +600,8 @@ pub struct CardResponse {
     pub response_id: String,
     pub card_id: String,
     pub from: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegated_by: Option<String>,
     #[serde(default)]
     pub selected_choices: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -620,6 +622,8 @@ pub struct Card {
     pub swarm_id: SwarmId,
     pub seq: u64,
     pub from: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegated_by: Option<String>,
     #[serde(default)]
     pub to: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -42,6 +42,8 @@ struct CardPostParams {
     body: Option<String>,
     #[serde(default)]
     urgent: Option<bool>,
+    #[serde(default)]
+    delegated_by: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -68,6 +70,8 @@ struct CardAskParams {
     expires_at_ms: Option<u64>,
     #[serde(default)]
     urgent: Option<bool>,
+    #[serde(default)]
+    delegated_by: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -88,6 +92,8 @@ struct CardRespondParams {
     next_state: Option<CardLifecycleState>,
     #[serde(default)]
     urgent: Option<bool>,
+    #[serde(default)]
+    delegated_by: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -237,6 +243,7 @@ impl DaemonState {
             expires_at_ms: params.expires_at_ms,
             body: None,
             urgent: params.urgent,
+            delegated_by: params.delegated_by,
         };
         self.post_card_inner(post).await
     }
@@ -254,6 +261,11 @@ impl DaemonState {
                 "card.post 'from' must not be empty",
             ));
         }
+        let delegated_by = epsilon_core::swarm::validate_delegated_by(
+            &params.from,
+            params.delegated_by.as_deref(),
+        )
+        .map_err(map_core_err)?;
 
         let mut to: Vec<String> = params
             .to
@@ -337,7 +349,7 @@ impl DaemonState {
                 .collect();
 
             let (entry, _env, wakes) = swarm
-                .post_board_v2_signed(
+                .post_board_v2_delegated_signed(
                     &params.from,
                     summary_body,
                     &wakeup_to,
@@ -346,6 +358,7 @@ impl DaemonState {
                     resolved_thread_id,
                     params.parent_card_id,
                     Some(BoardPayload::Card(Box::new(payload))),
+                    delegated_by,
                     author_peer,
                     &bus_kp,
                     &Ed25519Verifier,
@@ -422,6 +435,11 @@ impl DaemonState {
                 "card.respond 'card_id' must not be empty",
             ));
         }
+        let delegated_by = epsilon_core::swarm::validate_delegated_by(
+            &params.from,
+            params.delegated_by.as_deref(),
+        )
+        .map_err(map_core_err)?;
 
         let swarm_arc = self.get_swarm(&params.swarm_id).await?;
         let now_ms = self.clock().now_ms();
@@ -667,7 +685,7 @@ impl DaemonState {
                 .or_else(|| Some(target_card.card_id.clone()));
 
             let (entry, _env, wakes) = swarm
-                .post_board_v2_signed(
+                .post_board_v2_delegated_signed(
                     &params.from,
                     body,
                     &explicit_to,
@@ -676,6 +694,7 @@ impl DaemonState {
                     thread_id,
                     Some(target_card.card_id.clone()),
                     Some(BoardPayload::CardResponse(Box::new(resp_payload))),
+                    delegated_by,
                     author_peer,
                     &bus_kp,
                     &Ed25519Verifier,

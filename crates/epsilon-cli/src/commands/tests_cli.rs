@@ -1483,3 +1483,289 @@ fn patch_help_renders_flag_syntax_and_stdin_json_schema() {
         }
     }
 }
+
+#[test]
+fn parses_status_global_node_read_routing_and_delegated_by_flags() {
+    use crate::agent::AgentCommands;
+    use crate::card::CardCommands;
+    use crate::status::validate_global_node_usage;
+
+    // 1. `epsilon status [--all-nodes] [--json]` + global `--node`.
+    let st = parse_cli_from(["epsilon", "status", "--all-nodes", "--json"]).expect("status");
+    assert!(st.node.is_none());
+    assert!(validate_global_node_usage(&st).is_ok());
+    match st.command {
+        Some(Commands::Status(args)) => {
+            assert!(args.all_nodes);
+            assert!(args.json);
+        }
+        other => panic!("unexpected status parse: {other:?}"),
+    }
+
+    let st_node = parse_cli_from(["epsilon", "--node", "gpu-box", "status", "--json"])
+        .expect("status with --node");
+    assert_eq!(st_node.node.as_deref(), Some("gpu-box"));
+    assert!(validate_global_node_usage(&st_node).is_ok());
+
+    // 2. Global `--node` allowed on all read-only commands.
+    for argv in [
+        &["epsilon", "--node", "gpu", "swarm", "list"][..],
+        &[
+            "epsilon", "--node", "gpu", "swarm", "status", "--swarm", "sw-1",
+        ][..],
+        &[
+            "epsilon", "--node", "gpu", "swarm", "tree", "--swarm", "sw-1",
+        ][..],
+        &[
+            "epsilon", "--node", "gpu", "board", "tail", "--swarm", "sw-1",
+        ][..],
+        &[
+            "epsilon", "--node", "gpu", "board", "threads", "--swarm", "sw-1",
+        ][..],
+        &[
+            "epsilon", "--node", "gpu", "board", "open", "--swarm", "sw-1",
+        ][..],
+        &["epsilon", "--node", "gpu", "card", "list", "--open-only"][..],
+        &[
+            "epsilon", "--node", "gpu", "card", "show", "op-1", "--swarm", "sw-1",
+        ][..],
+        &[
+            "epsilon", "--node", "gpu", "agent", "list", "--swarm", "sw-1",
+        ][..],
+        &["epsilon", "--node", "gpu", "agent", "get", "user-agent"][..],
+        &[
+            "epsilon", "--node", "gpu", "agent", "tree", "--swarm", "sw-1",
+        ][..],
+        &[
+            "epsilon", "board", "tail", "--swarm", "sw-1", "--node", "gpu",
+        ][..],
+    ] {
+        let cli = parse_cli_from(argv.iter().copied()).expect("read command with --node");
+        assert_eq!(cli.node.as_deref(), Some("gpu"), "argv={argv:?}");
+        assert!(
+            validate_global_node_usage(&cli).is_ok(),
+            "expected read command to allow --node: {argv:?}"
+        );
+    }
+
+    // Verify `agent list` parsed cleanly with global `--node`.
+    let ag = parse_cli_from([
+        "epsilon", "--node", "gpu", "agent", "list", "--swarm", "sw-1",
+    ])
+    .expect("agent list");
+    assert!(matches!(
+        ag.command,
+        Some(Commands::Agent(crate::agent::AgentArgs {
+            command: AgentCommands::List { .. },
+            ..
+        }))
+    ));
+
+    // 3. Global `--node` rejected fail-closed with `--ssh` or on mutating commands.
+    let ssh_conflict = parse_cli_from(["epsilon", "--ssh", "vm1", "--node", "gpu", "status"])
+        .expect("parses before validation");
+    let err = validate_global_node_usage(&ssh_conflict)
+        .expect_err("--node + --ssh must fail closed")
+        .to_string();
+    assert!(err.contains("--ssh"));
+
+    for mutating in [
+        &[
+            "epsilon", "--node", "gpu", "board", "post", "--swarm", "sw-1", "hi",
+        ][..],
+        &[
+            "epsilon", "--node", "gpu", "board", "resolve", "op-1", "--swarm", "sw-1",
+        ][..],
+        &[
+            "epsilon", "--node", "gpu", "card", "ask", "--swarm", "sw-1", "Pick?",
+        ][..],
+        &[
+            "epsilon", "--node", "gpu", "card", "post", "--swarm", "sw-1", "Summary",
+        ][..],
+        &[
+            "epsilon", "--node", "gpu", "card", "respond", "op-1", "--swarm", "sw-1", "ok",
+        ][..],
+        &[
+            "epsilon", "--node", "gpu", "card", "resolve", "op-1", "--swarm", "sw-1",
+        ][..],
+        &[
+            "epsilon", "--node", "gpu", "card", "cancel", "op-1", "--swarm", "sw-1",
+        ][..],
+        &["epsilon", "--node", "gpu", "swarm", "create", "Demo"][..],
+        &[
+            "epsilon", "--node", "gpu", "swarm", "kill", "worker-1", "--swarm", "sw-1",
+        ][..],
+        &[
+            "epsilon",
+            "--node",
+            "gpu",
+            "swarm",
+            "model",
+            "worker-1",
+            "gemini-3.1-pro-preview",
+            "--swarm",
+            "sw-1",
+        ][..],
+        &[
+            "epsilon", "--node", "gpu", "swarm", "add", "worker-1", "--swarm", "sw-1",
+        ][..],
+    ] {
+        let cli = parse_cli_from(mutating.iter().copied()).expect("parse mutating");
+        assert!(
+            validate_global_node_usage(&cli).is_err(),
+            "global --node on mutating command must fail closed: {mutating:?}"
+        );
+    }
+
+    // 4. `epsilon swarm add --node <peer> worker-1` preserves remote worker dispatch ([D68])
+    //    without triggering the global `--node` mutating guard!
+    let add_remote = parse_cli_from([
+        "epsilon",
+        "swarm",
+        "add",
+        "--node",
+        "gpu-box",
+        "worker-1",
+        "--swarm",
+        "sw-1",
+        "--workspace",
+        "worktree",
+    ])
+    .expect("swarm add --node");
+    assert!(
+        add_remote.node.is_none(),
+        "swarm add --node must bind to SwarmCommands::Add.node, not global Cli.node"
+    );
+    assert!(
+        validate_global_node_usage(&add_remote).is_ok(),
+        "swarm add --node must pass global node usage validation"
+    );
+    match add_remote.command {
+        Some(Commands::Swarm(SwarmArgs {
+            command:
+                SwarmCommands::Add {
+                    name,
+                    node,
+                    node_selector,
+                    ..
+                },
+            ..
+        })) => {
+            assert_eq!(name, "worker-1");
+            assert_eq!(node.as_deref(), Some("gpu-box"));
+            assert!(node_selector.is_none());
+        }
+        other => panic!("unexpected swarm add parse: {other:?}"),
+    }
+
+    // 5. `--delegated-by` parses on `board post` (including hyphenated prose!) and `card {ask,post,respond}`.
+    let bp = parse_cli_from([
+        "epsilon",
+        "board",
+        "post",
+        "--swarm",
+        "sw-1",
+        "--from",
+        "chief-of-staff",
+        "--delegated-by",
+        "user",
+        "--to",
+        "@coordinator",
+        "- item one",
+    ])
+    .expect("board post --delegated-by");
+    match bp.command {
+        Some(Commands::Board(BoardArgs {
+            command:
+                BoardCommands::Post {
+                    from,
+                    delegated_by,
+                    message,
+                    ..
+                },
+            ..
+        })) => {
+            assert_eq!(from.as_deref(), Some("chief-of-staff"));
+            assert_eq!(delegated_by.as_deref(), Some("user"));
+            assert_eq!(message, vec!["- item one"]);
+        }
+        other => panic!("unexpected board post parse: {other:?}"),
+    }
+
+    let ca = parse_cli_from([
+        "epsilon",
+        "card",
+        "ask",
+        "--swarm",
+        "sw-1",
+        "--from",
+        "chief-of-staff",
+        "--delegated-by",
+        "user",
+        "--to",
+        "coordinator",
+        "Proceed with slice B?",
+    ])
+    .expect("card ask --delegated-by");
+    assert!(matches!(
+        ca.command,
+        Some(Commands::Card(crate::card::CardArgs {
+            command: CardCommands::Ask {
+                ref from,
+                ref delegated_by,
+                ..
+            },
+            ..
+        })) if from.as_deref() == Some("chief-of-staff") && delegated_by.as_deref() == Some("user")
+    ));
+
+    let cp = parse_cli_from([
+        "epsilon",
+        "card",
+        "post",
+        "--swarm",
+        "sw-1",
+        "--from",
+        "chief-of-staff",
+        "--delegated-by=user",
+        "--kind",
+        "handoff",
+        "Ready",
+    ])
+    .expect("card post --delegated-by");
+    assert!(matches!(
+        cp.command,
+        Some(Commands::Card(crate::card::CardArgs {
+            command: CardCommands::Post {
+                ref delegated_by,
+                ..
+            },
+            ..
+        })) if delegated_by.as_deref() == Some("user")
+    ));
+
+    let cr = parse_cli_from([
+        "epsilon",
+        "card",
+        "respond",
+        "op-1",
+        "--swarm",
+        "sw-1",
+        "--from",
+        "chief-of-staff",
+        "--delegated-by",
+        "user",
+        "Approved Option A",
+    ])
+    .expect("card respond --delegated-by");
+    assert!(matches!(
+        cr.command,
+        Some(Commands::Card(crate::card::CardArgs {
+            command: CardCommands::Respond {
+                ref delegated_by,
+                ..
+            },
+            ..
+        })) if delegated_by.as_deref() == Some("user")
+    ));
+}
