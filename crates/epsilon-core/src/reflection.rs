@@ -8,10 +8,13 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
+use epsilon_proto::reflection::{
+    DefectOutcomeSummary, MAX_DEFECT_KEY_LEN, OutcomeVerificationReport, OutcomeVerificationStatus,
+};
 use epsilon_proto::{
-    AssistantPart, CoreTool, EntryKind, ProjectSlug, ReflectionPolicy, ReflectionRecord,
-    ReflectionStatus, SessionEntry, SessionId, SessionMeta, SessionMetrics, SessionOutcome,
-    SynthesisDigest, ToolCall,
+    AssistantPart, CoreTool, EntryKind, ProjectSlug, ReflectionFinding, ReflectionPolicy,
+    ReflectionRecord, ReflectionStatus, SessionEntry, SessionId, SessionMeta, SessionMetrics,
+    SessionOutcome, SynthesisDigest, ToolCall,
 };
 use serde::{Deserialize, Serialize};
 
@@ -26,6 +29,22 @@ pub const DEFAULT_ANOMALY_MIN_PROMPT_TOKENS_FOR_CACHE: u64 = 20_000;
 
 /// Proposed low prompt prefix cache hit ratio threshold (`[D79]`, TBD, measure first).
 pub const DEFAULT_ANOMALY_LOW_CACHE_HIT_RATIO: f64 = 0.25;
+
+/// Proposed post-resolution per-defect deduplication cooldown in milliseconds
+/// (`[D82]`, TBD, measure first).
+pub const DEFAULT_DEFECT_COOLDOWN_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// Reserved synthetic session ID for recurring scheduled cross-session synthesis triggers
+/// (`[D82]`, TBD, measure first).
+pub const SYNTHESIS_SCHEDULE_SESSION_ID: &str = "sys-reflection-synthesis";
+
+/// Proposed default UTC cron cadence for scheduled cross-session synthesis
+/// (`[D82]`, TBD, measure first).
+pub const DEFAULT_SYNTHESIS_CRON_EXPR: &str = "0 */6 * * *";
+
+/// Proposed minimum unresolved finding count in one category to flag a recurring category
+/// during scheduled synthesis gating (`[D82]`, TBD, measure first).
+pub const DEFAULT_SYNTHESIS_RECURRING_THRESHOLD: u32 = 2;
 
 /// Deterministic output of [`should_reflect`] with explicit human-readable reasons (`[D79]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -383,6 +402,398 @@ pub fn build_synthesis_digest(
         avg_cache_hit_ratio,
         recurring_categories,
         suggested_focus,
+    }
+}
+
+/// Reason why a [`ReflectionFinding`] Card emission was suppressed by per-defect deduplication
+/// or post-fix cooldown (`[D82]`, `PR-01`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum DefectSuppressionReason {
+    OpenCard {
+        card_id: String,
+    },
+    CooldownActive {
+        resolved_at_ms: u64,
+        cooldown_until_ms: u64,
+    },
+}
+
+/// Deterministic zero-token scheduled synthesis gate decision (`[D82]`, `PR-01`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SynthesisGateDecision {
+    pub should_synthesize: bool,
+    pub status: ReflectionStatus,
+    pub reasons: Vec<String>,
+    pub digest: SynthesisDigest,
+}
+
+/// Pure deterministic deduplication of [`SessionMetrics`] by `session_id`, retaining the latest
+/// cumulative snapshot `(recorded_at_ms, idx)` per unique session and preserving chronological
+/// order `(recorded_at_ms, idx)` (`PR-01`).
+pub fn deduplicate_sessions_latest(sessions: &[SessionMetrics]) -> Vec<SessionMetrics> {
+    let mut latest: BTreeMap<&SessionId, (u64, usize, &SessionMetrics)> = BTreeMap::new();
+    for (idx, s) in sessions.iter().enumerate() {
+        match latest.get(&s.session_id) {
+            Some(&(prev_ts, prev_idx, _)) if (s.recorded_at_ms, idx) < (prev_ts, prev_idx) => {}
+            _ => {
+                latest.insert(&s.session_id, (s.recorded_at_ms, idx, s));
+            }
+        }
+    }
+    let mut ordered: Vec<(u64, usize, SessionMetrics)> = latest
+        .into_values()
+        .map(|(ts, idx, s)| (ts, idx, s.clone()))
+        .collect();
+    ordered.sort_by_key(|a| (a.0, a.1));
+    ordered.into_iter().map(|(_, _, s)| s).collect()
+}
+
+/// Pure deterministic per-finding defect key normalizer (`[D82]`, `PR-01`, `PR-08`).
+///
+/// - If `finding.defect_key` is `Some(k)` with non-empty trimmed content, returns lowercase `k`.
+/// - Otherwise builds `"{category}:{slug}"` by lowercasing ASCII alphanumerics from
+///   `finding.summary`, collapsing runs of non-alphanumeric chars to `-`, trimming edge `-`,
+///   truncating safely on an ASCII boundary to `<= MAX_DEFECT_KEY_LEN`, and falling back to
+///   `"unspecified"` if the slug is empty.
+pub fn normalize_defect_key(finding: &ReflectionFinding) -> String {
+    if let Some(ref explicit) = finding.defect_key {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_ascii_lowercase();
+        }
+    }
+
+    let mut cat = String::new();
+    for c in finding.category.trim().chars() {
+        if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+            cat.push(c.to_ascii_lowercase());
+        }
+    }
+    let cat = cat.trim_matches(['-', '_']);
+    let cat = if cat.is_empty() || !cat.as_bytes()[0].is_ascii_alphanumeric() {
+        "defect"
+    } else {
+        cat
+    };
+
+    let mut slug = String::new();
+    let mut last_dash = false;
+    for c in finding.summary.chars() {
+        if c.is_ascii_alphanumeric() {
+            slug.push(c.to_ascii_lowercase());
+            last_dash = false;
+        } else if !slug.is_empty() && !last_dash {
+            slug.push('-');
+            last_dash = true;
+        }
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    if slug.is_empty() {
+        slug.push_str("unspecified");
+    }
+
+    let prefix = format!("{cat}:");
+    let max_slug_len = MAX_DEFECT_KEY_LEN.saturating_sub(prefix.len());
+    if slug.len() > max_slug_len {
+        slug.truncate(max_slug_len);
+        while slug.ends_with('-') {
+            slug.pop();
+        }
+        if slug.is_empty() {
+            let fb = "unspecified";
+            slug.push_str(&fb[..fb.len().min(max_slug_len)]);
+        }
+    }
+
+    let mut combined = format!("{prefix}{slug}");
+    if combined.len() > MAX_DEFECT_KEY_LEN {
+        combined.truncate(MAX_DEFECT_KEY_LEN);
+    }
+    combined
+}
+
+/// Pure deterministic per-defect deduplication and cooldown check (`[D82]`, `PR-01`, `PR-08`).
+///
+/// Scans ALL matching historical `DefectsFound` entries so either an active open/responded Card
+/// or the most recent active resolution cooldown suppresses duplicate Card emission cleanly.
+pub fn check_defect_suppression(
+    defect_key: &str,
+    existing_reflections: &[ReflectionRecord],
+    open_card_ids: &BTreeSet<String>,
+    now_ms: u64,
+    cooldown_ms: u64,
+) -> Option<DefectSuppressionReason> {
+    let target_key = defect_key.trim().to_ascii_lowercase();
+    if target_key.is_empty() {
+        return None;
+    }
+
+    let mut open_card: Option<String> = None;
+    let mut latest_resolved_at_ms: Option<u64> = None;
+
+    for record in existing_reflections {
+        if record.status != ReflectionStatus::DefectsFound {
+            continue;
+        }
+        let legacy_indexed_cards = record.suppressed_defect_keys.is_empty()
+            && record.emitted_card_ids.len() == record.findings.len();
+        for (idx, finding) in record.findings.iter().enumerate() {
+            if normalize_defect_key(finding) != target_key {
+                continue;
+            }
+            let candidate_card_id = finding.card_id.as_deref().or_else(|| {
+                if legacy_indexed_cards {
+                    record.emitted_card_ids.get(idx).map(String::as_str)
+                } else {
+                    None
+                }
+            });
+            if let Some(cid) = candidate_card_id
+                && open_card_ids.contains(cid)
+                && open_card.is_none()
+            {
+                open_card = Some(cid.to_owned());
+            }
+            if let Some(res_ms) = finding.resolved_at_ms.or(record.resolved_at_ms) {
+                latest_resolved_at_ms =
+                    Some(latest_resolved_at_ms.map_or(res_ms, |prev| prev.max(res_ms)));
+            }
+        }
+    }
+
+    if let Some(card_id) = open_card {
+        return Some(DefectSuppressionReason::OpenCard { card_id });
+    }
+    if let Some(resolved_at_ms) = latest_resolved_at_ms {
+        let cooldown_until_ms = resolved_at_ms.saturating_add(cooldown_ms);
+        if now_ms < cooldown_until_ms {
+            return Some(DefectSuppressionReason::CooldownActive {
+                resolved_at_ms,
+                cooldown_until_ms,
+            });
+        }
+    }
+    None
+}
+
+/// Pure deterministic post-fix outcome & recurrence verification (`[D82]`, `[D4]`, `PR-01`).
+pub fn verify_reflection_outcomes(
+    reflections: &[ReflectionRecord],
+    sessions: &[SessionMetrics],
+) -> OutcomeVerificationReport {
+    let dedup_sessions = deduplicate_sessions_latest(sessions);
+
+    #[derive(Clone)]
+    struct ResolvedMeta {
+        resolved_at_ms: u64,
+        record_idx: usize,
+        finding_idx: usize,
+        resolved_by_commit: Option<String>,
+        category: String,
+        project: Option<ProjectSlug>,
+        source_reflection_id: String,
+    }
+
+    let mut defects: BTreeMap<String, Option<ResolvedMeta>> = BTreeMap::new();
+    for (r_idx, record) in reflections.iter().enumerate() {
+        if record.status != ReflectionStatus::DefectsFound {
+            continue;
+        }
+        for (f_idx, finding) in record.findings.iter().enumerate() {
+            let key = normalize_defect_key(finding);
+            let entry = defects.entry(key).or_insert(None);
+            if let Some(res_ms) = finding.resolved_at_ms.or(record.resolved_at_ms) {
+                let candidate = ResolvedMeta {
+                    resolved_at_ms: res_ms,
+                    record_idx: r_idx,
+                    finding_idx: f_idx,
+                    resolved_by_commit: finding
+                        .resolved_by_commit
+                        .clone()
+                        .or_else(|| record.resolved_by_commit.clone()),
+                    category: finding.category.clone(),
+                    project: record.project.clone(),
+                    source_reflection_id: record.reflection_id.clone(),
+                };
+                let should_replace = match entry {
+                    None => true,
+                    Some(prev) => {
+                        (
+                            candidate.resolved_at_ms,
+                            candidate.record_idx,
+                            candidate.finding_idx,
+                        ) >= (prev.resolved_at_ms, prev.record_idx, prev.finding_idx)
+                    }
+                };
+                if should_replace {
+                    *entry = Some(candidate);
+                }
+            }
+        }
+    }
+
+    let mut unresolved_defects: u32 = 0;
+    let mut resolved_defects: u32 = 0;
+    let mut verified_non_recurring: u32 = 0;
+    let mut recurred_defects: u32 = 0;
+    let mut awaiting_verification: u32 = 0;
+    let mut outcomes = Vec::new();
+
+    for (defect_key, maybe_resolved) in defects {
+        let Some(meta) = maybe_resolved else {
+            unresolved_defects = unresolved_defects.saturating_add(1);
+            continue;
+        };
+        resolved_defects = resolved_defects.saturating_add(1);
+
+        let mut post_fix_sessions: u32 = 0;
+        let mut post_fix_anomalous_sessions: u32 = 0;
+        for s in &dedup_sessions {
+            if s.recorded_at_ms <= meta.resolved_at_ms {
+                continue;
+            }
+            if let Some(ref proj) = meta.project
+                && s.project.as_ref() != Some(proj)
+            {
+                continue;
+            }
+            post_fix_sessions = post_fix_sessions.saturating_add(1);
+            if should_reflect(s, ReflectionPolicy::OnAnomaly, false).should_reflect {
+                post_fix_anomalous_sessions = post_fix_anomalous_sessions.saturating_add(1);
+            }
+        }
+
+        let mut recurrence_count: u32 = 0;
+        for r in reflections {
+            if r.status != ReflectionStatus::DefectsFound {
+                continue;
+            }
+            if r.recorded_at_ms <= meta.resolved_at_ms
+                || r.reflection_id == meta.source_reflection_id
+            {
+                continue;
+            }
+            if let Some(ref proj) = meta.project
+                && r.project.as_ref().is_some_and(|rp| rp != proj)
+            {
+                continue;
+            }
+            if r.findings
+                .iter()
+                .any(|f| normalize_defect_key(f) == defect_key)
+            {
+                recurrence_count = recurrence_count.saturating_add(1);
+            }
+        }
+
+        let status = if recurrence_count > 0 {
+            recurred_defects = recurred_defects.saturating_add(1);
+            OutcomeVerificationStatus::Recurred
+        } else if post_fix_sessions > 0 {
+            verified_non_recurring = verified_non_recurring.saturating_add(1);
+            OutcomeVerificationStatus::VerifiedNonRecurring
+        } else {
+            awaiting_verification = awaiting_verification.saturating_add(1);
+            OutcomeVerificationStatus::AwaitingPostFixSessions
+        };
+
+        outcomes.push(DefectOutcomeSummary {
+            defect_key,
+            category: meta.category,
+            project: meta.project,
+            source_reflection_id: meta.source_reflection_id,
+            resolved_by_commit: meta.resolved_by_commit,
+            resolved_at_ms: meta.resolved_at_ms,
+            post_fix_sessions,
+            post_fix_anomalous_sessions,
+            recurrence_count,
+            status,
+        });
+    }
+
+    OutcomeVerificationReport {
+        total_defects: unresolved_defects.saturating_add(resolved_defects),
+        unresolved_defects,
+        resolved_defects,
+        verified_non_recurring,
+        recurred_defects,
+        awaiting_verification,
+        outcomes,
+    }
+}
+
+/// Pure deterministic zero-token gate for scheduled cross-session synthesis (`[D82]`, `PR-01`).
+///
+/// Only evaluates records strictly after `since_ms` (`recorded_at_ms > since_ms`) and excludes
+/// already-resolved findings from active recurrence triggers so fixed defects never re-trigger
+/// synthesis. Returns `should_synthesize = false` (`ReflectionStatus::NothingNotable`) when
+/// nothing notable occurred since `since_ms` -> strictly zero LLM tokens and zero Cards.
+pub fn evaluate_synthesis_gate(
+    sessions: &[SessionMetrics],
+    reflections: &[ReflectionRecord],
+    since_ms: u64,
+) -> SynthesisGateDecision {
+    let new_sessions: Vec<SessionMetrics> = sessions
+        .iter()
+        .filter(|s| s.recorded_at_ms > since_ms)
+        .cloned()
+        .collect();
+    let new_reflections: Vec<ReflectionRecord> = reflections
+        .iter()
+        .filter(|r| r.recorded_at_ms > since_ms)
+        .cloned()
+        .collect();
+
+    let digest = build_synthesis_digest(&new_sessions, &new_reflections);
+
+    let mut unresolved_defects: u32 = 0;
+    let mut unresolved_categories: BTreeMap<String, u32> = BTreeMap::new();
+    for rec in &new_reflections {
+        if rec.status != ReflectionStatus::DefectsFound {
+            continue;
+        }
+        for finding in &rec.findings {
+            if finding.resolved_at_ms.is_some() || rec.resolved_at_ms.is_some() {
+                continue;
+            }
+            unresolved_defects = unresolved_defects.saturating_add(1);
+            let entry = unresolved_categories
+                .entry(finding.category.clone())
+                .or_insert(0);
+            *entry = entry.saturating_add(1);
+        }
+    }
+
+    let mut reasons = Vec::new();
+    if digest.anomalous_sessions > 0 {
+        reasons.push(format!("anomalous_sessions={}", digest.anomalous_sessions));
+    }
+    if unresolved_defects > 0 {
+        reasons.push(format!("unresolved_defects={unresolved_defects}"));
+    }
+    for (cat, count) in unresolved_categories {
+        if count >= DEFAULT_SYNTHESIS_RECURRING_THRESHOLD {
+            reasons.push(format!("recurring_category={cat}:{count}"));
+        }
+    }
+
+    if reasons.is_empty() {
+        SynthesisGateDecision {
+            should_synthesize: false,
+            status: ReflectionStatus::NothingNotable,
+            reasons,
+            digest,
+        }
+    } else {
+        SynthesisGateDecision {
+            should_synthesize: true,
+            status: ReflectionStatus::DefectsFound,
+            reasons,
+            digest,
+        }
     }
 }
 
@@ -1115,6 +1526,10 @@ mod tests {
             summary: "Clean.".to_owned(),
             findings: vec![],
             emitted_card_ids: vec![],
+            suppressed_defect_keys: vec![],
+            resolved_by_commit: None,
+            resolved_at_ms: None,
+            recurrence_count: 0,
         };
         let r2 = ReflectionRecord {
             reflection_id: "refl-2".to_owned(),
@@ -1132,6 +1547,11 @@ mod tests {
                     evidence: "exit_code=2".to_owned(),
                     target: ReflectionTarget::Coordinator,
                     proposed_fix: None,
+                    defect_key: None,
+                    card_id: None,
+                    resolved_by_commit: None,
+                    resolved_at_ms: None,
+                    recurrence_count: 0,
                 },
                 ReflectionFinding {
                     category: "harness_bug".to_owned(),
@@ -1139,6 +1559,11 @@ mod tests {
                     evidence: "ent-4".to_owned(),
                     target: ReflectionTarget::Coordinator,
                     proposed_fix: None,
+                    defect_key: None,
+                    card_id: None,
+                    resolved_by_commit: None,
+                    resolved_at_ms: None,
+                    recurrence_count: 0,
                 },
                 ReflectionFinding {
                     category: "tool_error".to_owned(),
@@ -1146,9 +1571,18 @@ mod tests {
                     evidence: "exit_code=2".to_owned(),
                     target: ReflectionTarget::Owner,
                     proposed_fix: None,
+                    defect_key: None,
+                    card_id: None,
+                    resolved_by_commit: None,
+                    resolved_at_ms: None,
+                    recurrence_count: 0,
                 },
             ],
             emitted_card_ids: vec!["card-1".to_owned()],
+            suppressed_defect_keys: vec![],
+            resolved_by_commit: None,
+            resolved_at_ms: None,
+            recurrence_count: 0,
         };
 
         let digest = build_synthesis_digest(&[s1, s2], &[r1, r2]);
@@ -1280,5 +1714,279 @@ mod tests {
                 "expected false for non-command/quoted/heredoc sleep: {cmd:?}"
             );
         }
+    }
+
+    fn make_finding(category: &str, summary: &str, defect_key: Option<&str>) -> ReflectionFinding {
+        ReflectionFinding {
+            category: category.to_owned(),
+            summary: summary.to_owned(),
+            evidence: "ent-1: exit_code=1".to_owned(),
+            target: ReflectionTarget::Coordinator,
+            proposed_fix: None,
+            defect_key: defect_key.map(ToOwned::to_owned),
+            card_id: None,
+            resolved_by_commit: None,
+            resolved_at_ms: None,
+            recurrence_count: 0,
+        }
+    }
+
+    fn make_defect_record(
+        refl_id: &str,
+        recorded_at_ms: u64,
+        project: Option<&str>,
+        findings: Vec<ReflectionFinding>,
+        emitted_card_ids: Vec<String>,
+    ) -> ReflectionRecord {
+        ReflectionRecord {
+            reflection_id: refl_id.to_owned(),
+            source_session_id: SessionId::from(format!("sess-{refl_id}")),
+            reflector_session_id: None,
+            project: project.map(ProjectSlug::from),
+            swarm_id: None,
+            recorded_at_ms,
+            status: ReflectionStatus::DefectsFound,
+            summary: "Defect found".to_owned(),
+            findings,
+            emitted_card_ids,
+            suppressed_defect_keys: vec![],
+            resolved_by_commit: None,
+            resolved_at_ms: None,
+            recurrence_count: 0,
+        }
+    }
+
+    #[test]
+    fn normalize_defect_key_is_deterministic_bounded_and_handles_explicit_or_fallback() {
+        let explicit = make_finding("tool_error", "Ignored", Some("  Tool_Error:Patch.Flag-1  "));
+        assert_eq!(normalize_defect_key(&explicit), "tool_error:patch.flag-1");
+
+        let auto = make_finding(
+            "harness_bug",
+            "  Ephemeral worktree CWD deleted!! (swarm kill) ",
+            None,
+        );
+        assert_eq!(
+            normalize_defect_key(&auto),
+            "harness_bug:ephemeral-worktree-cwd-deleted-swarm-kill"
+        );
+
+        let symbols_only = make_finding("tool_error", "!!! ??? ---", None);
+        assert_eq!(
+            normalize_defect_key(&symbols_only),
+            "tool_error:unspecified"
+        );
+
+        let huge_summary = "a".repeat(300);
+        let bounded = make_finding("harness_bug", &huge_summary, None);
+        let key = normalize_defect_key(&bounded);
+        assert!(key.len() <= MAX_DEFECT_KEY_LEN);
+        assert!(epsilon_proto::reflection::is_valid_defect_key(&key));
+    }
+
+    #[test]
+    fn check_defect_suppression_enforces_open_card_and_latest_cooldown() {
+        let mut f1 = make_finding("harness_bug", "Stale worktree cwd", None);
+        f1.card_id = Some("card-open-1".to_owned());
+        let r1 = make_defect_record(
+            "r1",
+            1_000,
+            Some("epsilon"),
+            vec![f1],
+            vec!["card-open-1".to_owned()],
+        );
+
+        let key = normalize_defect_key(&r1.findings[0]);
+        let open_cards = BTreeSet::from(["card-open-1".to_owned()]);
+        assert_eq!(
+            check_defect_suppression(&key, std::slice::from_ref(&r1), &open_cards, 2_000, 10_000),
+            Some(DefectSuppressionReason::OpenCard {
+                card_id: "card-open-1".to_owned()
+            })
+        );
+
+        // Once card is closed and defect resolved at t=2_000 with cooldown 10_000 -> suppressed until 12_000.
+        let mut r1_resolved = r1;
+        r1_resolved.findings[0].resolved_at_ms = Some(2_000);
+        r1_resolved.findings[0].resolved_by_commit = Some("abc1234".to_owned());
+        let no_open = BTreeSet::new();
+        assert_eq!(
+            check_defect_suppression(
+                &key,
+                std::slice::from_ref(&r1_resolved),
+                &no_open,
+                11_999,
+                10_000
+            ),
+            Some(DefectSuppressionReason::CooldownActive {
+                resolved_at_ms: 2_000,
+                cooldown_until_ms: 12_000,
+            })
+        );
+        // At exact boundary 12_000 -> cooldown expired -> allowed!
+        assert_eq!(
+            check_defect_suppression(&key, &[r1_resolved], &no_open, 12_000, 10_000),
+            None
+        );
+    }
+
+    #[test]
+    fn verify_reflection_outcomes_tracks_awaiting_verified_and_recurred() {
+        let mut f_verified = make_finding("harness_bug", "Bug A", Some("harness_bug:a"));
+        f_verified.resolved_at_ms = Some(2_000);
+        f_verified.resolved_by_commit = Some("aaa1111".to_owned());
+
+        let mut f_recurred = make_finding("tool_error", "Bug B", Some("tool_error:b"));
+        f_recurred.resolved_at_ms = Some(2_000);
+        f_recurred.resolved_by_commit = Some("bbb2222".to_owned());
+
+        let mut f_awaiting = make_finding("flaky_test", "Bug C", Some("flaky_test:c"));
+        f_awaiting.resolved_at_ms = Some(9_000);
+        f_awaiting.resolved_by_commit = Some("ccc3333".to_owned());
+
+        let f_unresolved = make_finding("prompt_gap", "Bug D", Some("prompt_gap:d"));
+
+        let r1 = make_defect_record(
+            "r1",
+            1_000,
+            Some("epsilon"),
+            vec![f_verified, f_recurred, f_awaiting, f_unresolved],
+            vec![],
+        );
+        // Post-fix recurrence of Bug B at t=4_000
+        let r2 = make_defect_record(
+            "r2",
+            4_000,
+            Some("epsilon"),
+            vec![make_finding(
+                "tool_error",
+                "Bug B again",
+                Some("tool_error:b"),
+            )],
+            vec![],
+        );
+
+        let clean_post_fix = SessionMetrics {
+            session_id: SessionId::from("sess-post-1"),
+            project: Some(ProjectSlug::from("epsilon")),
+            swarm_id: None,
+            agent_name: None,
+            recorded_at_ms: 3_000,
+            turns: 2,
+            tool_calls: 2,
+            tool_errors: 0,
+            repeated_failed_cmds: 0,
+            cache_hit_ratio: 0.9,
+            sleep_calls: 0,
+            compactions: 0,
+            prompt_tokens: 1_000,
+            cached_tokens: 900,
+            output_tokens: 100,
+            total_tokens: 1_100,
+            wall_ms: 100,
+            outcome: SessionOutcome::Completed,
+        };
+        let other_proj = SessionMetrics {
+            session_id: SessionId::from("sess-other"),
+            project: Some(ProjectSlug::from("other")),
+            recorded_at_ms: 10_000,
+            ..clean_post_fix.clone()
+        };
+
+        let report = verify_reflection_outcomes(&[r1, r2], &[clean_post_fix, other_proj]);
+        assert_eq!(report.total_defects, 4);
+        assert_eq!(report.unresolved_defects, 1);
+        assert_eq!(report.resolved_defects, 3);
+        assert_eq!(report.verified_non_recurring, 1);
+        assert_eq!(report.recurred_defects, 1);
+        assert_eq!(report.awaiting_verification, 1);
+        assert_eq!(report.outcomes.len(), 3);
+        // Sorted deterministically by defect_key: flaky_test:c, harness_bug:a, tool_error:b
+        assert_eq!(report.outcomes[0].defect_key, "flaky_test:c");
+        assert_eq!(
+            report.outcomes[0].status,
+            OutcomeVerificationStatus::AwaitingPostFixSessions
+        );
+        assert_eq!(report.outcomes[1].defect_key, "harness_bug:a");
+        assert_eq!(
+            report.outcomes[1].status,
+            OutcomeVerificationStatus::VerifiedNonRecurring
+        );
+        assert_eq!(report.outcomes[1].post_fix_sessions, 1);
+        assert_eq!(report.outcomes[1].recurrence_count, 0);
+        assert_eq!(report.outcomes[2].defect_key, "tool_error:b");
+        assert_eq!(
+            report.outcomes[2].status,
+            OutcomeVerificationStatus::Recurred
+        );
+        assert_eq!(report.outcomes[2].recurrence_count, 1);
+    }
+
+    #[test]
+    fn evaluate_synthesis_gate_stays_silent_on_clean_and_resolved_records() {
+        let clean = SessionMetrics {
+            session_id: SessionId::from("sess-clean"),
+            project: Some(ProjectSlug::from("epsilon")),
+            swarm_id: None,
+            agent_name: None,
+            recorded_at_ms: 2_000,
+            turns: 2,
+            tool_calls: 2,
+            tool_errors: 0,
+            repeated_failed_cmds: 0,
+            cache_hit_ratio: 0.9,
+            sleep_calls: 0,
+            compactions: 0,
+            prompt_tokens: 1_000,
+            cached_tokens: 900,
+            output_tokens: 100,
+            total_tokens: 1_100,
+            wall_ms: 100,
+            outcome: SessionOutcome::Completed,
+        };
+        let mut resolved_finding = make_finding("tool_error", "Fixed issue", None);
+        resolved_finding.resolved_at_ms = Some(2_500);
+        let r_resolved = make_defect_record(
+            "r-res",
+            2_100,
+            Some("epsilon"),
+            vec![resolved_finding],
+            vec![],
+        );
+
+        // Only clean session + already-resolved defect after watermark -> strictly NothingNotable!
+        let quiet = evaluate_synthesis_gate(std::slice::from_ref(&clean), &[r_resolved], 1_000);
+        assert!(!quiet.should_synthesize);
+        assert_eq!(quiet.status, ReflectionStatus::NothingNotable);
+        assert!(quiet.reasons.is_empty());
+
+        // New anomalous session + recurring unresolved defects -> triggers synthesis!
+        let anom = SessionMetrics {
+            session_id: SessionId::from("sess-anom"),
+            recorded_at_ms: 3_000,
+            sleep_calls: 1,
+            ..clean
+        };
+        let r_unres = make_defect_record(
+            "r-unres",
+            3_100,
+            Some("epsilon"),
+            vec![
+                make_finding("tool_error", "Flag error 1", None),
+                make_finding("tool_error", "Flag error 2", None),
+            ],
+            vec![],
+        );
+        let active = evaluate_synthesis_gate(&[anom], &[r_unres], 2_500);
+        assert!(active.should_synthesize);
+        assert_eq!(active.status, ReflectionStatus::DefectsFound);
+        assert!(active.reasons.iter().any(|r| r == "anomalous_sessions=1"));
+        assert!(active.reasons.iter().any(|r| r == "unresolved_defects=2"));
+        assert!(
+            active
+                .reasons
+                .iter()
+                .any(|r| r == "recurring_category=tool_error:2")
+        );
     }
 }
