@@ -39,7 +39,7 @@ post-Milestone 1 items are Proposed.
 | [docs/north-star/08-verification.md](north-star/08-verification.md) | Verification pillars, `PR-*` matrix, protected set |
 | [docs/north-star/09-agent-workflow.md](north-star/09-agent-workflow.md) | Roles, owner-led design, risk-tiered review, gates, escalation |
 | [docs/north-star/10-roadmap.md](north-star/10-roadmap.md) | Milestones and checkable exit criteria (no dates) |
-| [docs/adr/README.md](adr/README.md) | ADR rules, statuses, index (ADRs 0001..0021) |
+| [docs/adr/README.md](adr/README.md) | ADR rules, statuses, index (ADRs 0001..0023; 0022..0023 Proposed) |
 | [docs/adr/template.md](adr/template.md) | ADR template |
 | [docs/research/2026-12-11-hyperrepo-worktrees.md](research/2026-12-11-hyperrepo-worktrees.md) | Read-only digest of `hyperrepo` mounted worktrees |
 | `docs/adr/verdicts/` | Historical quorum verdicts and operational ADR reviews (ADR 0015) |
