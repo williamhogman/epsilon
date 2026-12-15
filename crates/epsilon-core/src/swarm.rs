@@ -11,6 +11,7 @@ use epsilon_proto::{
 use futures::channel::mpsc::UnboundedSender;
 use serde::{Deserialize, Serialize};
 
+pub use crate::bus::validate_delegated_by;
 use crate::bus::{JoinCertAuthorizer, OfflineSwarmSync, SignatureSigner, SignatureVerifier};
 use crate::discovery::{join_posix_path, normalize_posix_path};
 use crate::error::{CoreError, CoreResult};
@@ -115,6 +116,7 @@ pub struct AppliedSyncOutcome {
 
 #[derive(Default)]
 struct BoardEntryV2Fields {
+    delegated_by: Option<String>,
     kind: BoardEntryKind,
     thread_id: Option<String>,
     reply_to: Option<String>,
@@ -1545,12 +1547,13 @@ impl SwarmManager {
         verifier: &dyn SignatureVerifier,
     ) -> CoreResult<(BoardMessage, SyncEnvelope, Vec<WakeUpDelivery>)> {
         let (entry, envelope, wake_ups) = self
-            .post_board_v2_signed(
+            .post_board_v2_delegated_signed(
                 from,
                 body,
                 explicit_to,
                 urgent,
                 BoardEntryKind::Message,
+                None,
                 None,
                 None,
                 None,
@@ -1583,7 +1586,43 @@ impl SwarmManager {
         signer: &dyn SignatureSigner,
         verifier: &dyn SignatureVerifier,
     ) -> CoreResult<(BoardEntry, SyncEnvelope, Vec<WakeUpDelivery>)> {
+        self.post_board_v2_delegated_signed(
+            from,
+            body,
+            explicit_to,
+            urgent,
+            kind,
+            thread_id,
+            reply_to,
+            payload,
+            None,
+            author_peer,
+            signer,
+            verifier,
+        )
+        .await
+    }
+
+    /// Append a structured/threaded Board v2 entry with optional non-impersonating `delegated_by`
+    /// provenance AND mint/persist a signed [`SyncEnvelope`] (`[D75]`, `[D83]`, `PR-02`, `PR-06`, `PR-08`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn post_board_v2_delegated_signed(
+        &mut self,
+        from: &str,
+        body: impl Into<String>,
+        explicit_to: &[String],
+        urgent: bool,
+        kind: BoardEntryKind,
+        thread_id: Option<String>,
+        reply_to: Option<String>,
+        payload: Option<BoardPayload>,
+        delegated_by: Option<String>,
+        author_peer: PeerId,
+        signer: &dyn SignatureSigner,
+        verifier: &dyn SignatureVerifier,
+    ) -> CoreResult<(BoardEntry, SyncEnvelope, Vec<WakeUpDelivery>)> {
         self.validate_local_board_sender(from)?;
+        let delegated_by = validate_delegated_by(from, delegated_by.as_deref())?;
         PeerId::parse(author_peer.as_str()).map_err(CoreError::InvalidEntry)?;
         let thread_id = normalize_optional_board_id("thread_id", thread_id)?;
         let reply_to = normalize_optional_board_id("reply_to", reply_to)?;
@@ -1607,14 +1646,21 @@ impl SwarmManager {
         }
 
         let body = body.into();
-        let mentions = parse_mentions(&body, explicit_to);
+        // `BoardEntryKind::Card` wake-ups are routed strictly by explicit recipients (`to`),
+        // never by scanning Card prose for `@all` or `@member` substrings (`op-930ea2d023c75b4c`).
+        let mentions = if kind == BoardEntryKind::Card {
+            parse_mentions("", explicit_to)
+        } else {
+            parse_mentions(&body, explicit_to)
+        };
         let ts_ms = self.deps.clock.now_ms();
         let op_id = self.deps.rng.next_id("op");
 
         let is_plain_v1 = kind == BoardEntryKind::Message
             && thread_id.is_none()
             && reply_to.is_none()
-            && payload.is_none();
+            && payload.is_none()
+            && delegated_by.is_none();
         let sync_op = if is_plain_v1 {
             SyncOpKind::BoardPost {
                 from: from.to_owned(),
@@ -1630,6 +1676,7 @@ impl SwarmManager {
                 thread_id: thread_id.clone(),
                 reply_to: reply_to.clone(),
                 payload: payload.clone(),
+                delegated_by: delegated_by.clone(),
             }
         };
 
@@ -1650,6 +1697,7 @@ impl SwarmManager {
                 Some(author_peer),
                 Some(envelope.lamport_ts),
                 BoardEntryV2Fields {
+                    delegated_by,
                     kind,
                     thread_id,
                     reply_to,
@@ -1714,6 +1762,7 @@ impl SwarmManager {
                 Some(author_peer),
                 Some(envelope.lamport_ts),
                 BoardEntryV2Fields {
+                    delegated_by: None,
                     kind: BoardEntryKind::Message,
                     thread_id: None,
                     reply_to: None,
@@ -1858,8 +1907,13 @@ impl SwarmManager {
                 thread_id,
                 reply_to,
                 payload,
+                delegated_by,
             } => {
-                let normalized_mentions = parse_mentions(body, mentions);
+                let normalized_mentions = if *entry_kind == BoardEntryKind::Card {
+                    parse_mentions("", mentions)
+                } else {
+                    parse_mentions(body, mentions)
+                };
                 let (entry, wake_ups) = self
                     .append_board_entry_and_wakeups(
                         from,
@@ -1871,6 +1925,7 @@ impl SwarmManager {
                         Some(envelope.author_peer.clone()),
                         Some(envelope.lamport_ts),
                         BoardEntryV2Fields {
+                            delegated_by: delegated_by.clone(),
                             kind: *entry_kind,
                             thread_id: thread_id.clone(),
                             reply_to: reply_to.clone(),
@@ -1912,6 +1967,7 @@ impl SwarmManager {
                         Some(envelope.author_peer.clone()),
                         Some(envelope.lamport_ts),
                         BoardEntryV2Fields {
+                            delegated_by: None,
                             kind: BoardEntryKind::Message,
                             thread_id: None,
                             reply_to: None,
@@ -1942,7 +1998,7 @@ impl SwarmManager {
     }
 
     fn validate_local_board_sender(&self, from: &str) -> CoreResult<()> {
-        if from != "user" && from != "self-reflect" {
+        if from != "user" && from != "self-reflect" && from != "chief-of-staff" {
             let sender = self
                 .roster
                 .members
@@ -1975,6 +2031,7 @@ impl SwarmManager {
             seq,
             swarm_id: self.roster.swarm_id.clone(),
             from: from.to_owned(),
+            delegated_by: v2.delegated_by,
             mentions: mentions.clone(),
             body,
             ts_ms,
@@ -2277,6 +2334,7 @@ impl SwarmManager {
                         swarm_id: entry.swarm_id.clone(),
                         seq: entry.seq,
                         from: entry.from.clone(),
+                        delegated_by: entry.delegated_by.clone(),
                         to: payload.to.clone(),
                         parent_card_id: payload.parent_card_id.clone(),
                         thread_id: entry.thread_id.clone(),
@@ -2300,6 +2358,7 @@ impl SwarmManager {
                             response_id: entry_id,
                             card_id: resp.card_id.clone(),
                             from: entry.from.clone(),
+                            delegated_by: entry.delegated_by.clone(),
                             selected_choices: resp.selected_choices.clone(),
                             action: resp.action.clone(),
                             text: resp.text.clone(),
@@ -3598,6 +3657,7 @@ mod tests {
                 seq: 1,
                 swarm_id: SwarmId::from("sw-card-guard"),
                 from: "coordinator".to_owned(),
+                delegated_by: None,
                 mentions: vec![],
                 body: "approval".to_owned(),
                 ts_ms: 1_000,
@@ -3634,6 +3694,7 @@ mod tests {
                 seq: 2,
                 swarm_id: SwarmId::from("sw-card-guard"),
                 from: "coordinator".to_owned(),
+                delegated_by: None,
                 mentions: vec![],
                 body: "q".to_owned(),
                 ts_ms: 1_100,
@@ -3665,6 +3726,7 @@ mod tests {
                 seq: 3,
                 swarm_id: SwarmId::from("sw-card-guard"),
                 from: "user".to_owned(),
+                delegated_by: None,
                 mentions: vec![],
                 body: "ans".to_owned(),
                 ts_ms: 1_200,
@@ -3694,6 +3756,7 @@ mod tests {
                 seq: 4,
                 swarm_id: SwarmId::from("sw-card-guard"),
                 from: "user".to_owned(),
+                delegated_by: None,
                 mentions: vec![],
                 body: "regress".to_owned(),
                 ts_ms: 1_300,
@@ -3734,6 +3797,134 @@ mod tests {
                 q.state,
                 CardLifecycleState::Responded,
                 "Responded must never regress back to Open"
+            );
+        });
+    }
+
+    #[test]
+    fn card_prose_mentions_do_not_trigger_worker_wakeups_locally_or_via_sync() {
+        futures::executor::block_on(async {
+            let deps_a = SwarmDeps {
+                clock: Arc::new(TestClock(1_700_000_000_000)),
+                rng: Arc::new(TestRng(std::sync::atomic::AtomicU64::new(11))),
+                fs: Arc::new(TestFs::default()),
+                workspace: Arc::new(TestWorkspace),
+            };
+            let mut sw_a = SwarmManager::create(
+                deps_a,
+                CreateSwarmConfig {
+                    swarm_id: Some(SwarmId::from("sw-card-mentions")),
+                    title: "card mention isolation".to_owned(),
+                    base_repo_path: "/repo".to_owned(),
+                    swarm_dir: "/sw-card-mentions-a".to_owned(),
+                    coordinator_model: ModelConfig::new("test-model"),
+                    stall_timeout_ms: None,
+                    project: None,
+                },
+            )
+            .await
+            .expect("create swarm a");
+            sw_a.add_worker(AddWorkerRequest {
+                requester: "coordinator".to_owned(),
+                name: "worker-1".to_owned(),
+                workspace_mode: WorkspaceMode::Inherit,
+                fork_from_member: None,
+                model: None,
+                shards: None,
+                brief: "stand by".to_owned(),
+            })
+            .await
+            .expect("add worker-1 a");
+            sw_a.set_member_state("worker-1", MemberState::Waiting)
+                .await
+                .expect("waiting a");
+
+            let deps_b = SwarmDeps {
+                clock: Arc::new(TestClock(1_700_000_000_000)),
+                rng: Arc::new(TestRng(std::sync::atomic::AtomicU64::new(22))),
+                fs: Arc::new(TestFs::default()),
+                workspace: Arc::new(TestWorkspace),
+            };
+            let mut sw_b = SwarmManager::create(
+                deps_b,
+                CreateSwarmConfig {
+                    swarm_id: Some(SwarmId::from("sw-card-mentions")),
+                    title: "card mention isolation".to_owned(),
+                    base_repo_path: "/repo".to_owned(),
+                    swarm_dir: "/sw-card-mentions-b".to_owned(),
+                    coordinator_model: ModelConfig::new("test-model"),
+                    stall_timeout_ms: None,
+                    project: None,
+                },
+            )
+            .await
+            .expect("create swarm b");
+            sw_b.add_worker(AddWorkerRequest {
+                requester: "coordinator".to_owned(),
+                name: "worker-1".to_owned(),
+                workspace_mode: WorkspaceMode::Inherit,
+                fork_from_member: None,
+                model: None,
+                shards: None,
+                brief: "stand by".to_owned(),
+            })
+            .await
+            .expect("add worker-1 b");
+            sw_b.set_member_state("worker-1", MemberState::Waiting)
+                .await
+                .expect("waiting b");
+
+            let peer_hex = "a".repeat(64);
+            let peer_id = PeerId::parse(&peer_hex).expect("peer id");
+            let signer = TestStubSigner(peer_hex);
+            let verifier = TestStubVerifier;
+
+            let card_payload = epsilon_proto::CardPayload {
+                kind: epsilon_proto::CardKind::Question {
+                    prompt: "Should @all and @worker-1 stop receiving @user prose pings?"
+                        .to_owned(),
+                    choices: vec![],
+                    multi_select: false,
+                    allow_freeform: true,
+                },
+                to: vec!["user".to_owned()],
+                title: Some("Routing @all question".to_owned()),
+                parent_card_id: None,
+                expires_at_ms: None,
+            };
+            let (entry, env, wake_ups) = sw_a
+                .post_board_v2_signed(
+                    "self-reflect",
+                    "[card:question] Routing @all question - Should @all and @worker-1 stop receiving @user prose pings?",
+                    &["user".to_owned()],
+                    false,
+                    BoardEntryKind::Card,
+                    None,
+                    None,
+                    Some(BoardPayload::Card(Box::new(card_payload))),
+                    peer_id,
+                    &signer,
+                    &verifier,
+                )
+                .await
+                .expect("post card");
+
+            assert_eq!(entry.mentions, vec!["user".to_owned()]);
+            assert!(
+                wake_ups.is_empty(),
+                "Card prose mentioning @all/@worker-1 must not emit worker wake-ups: {wake_ups:?}"
+            );
+
+            let synced = sw_b
+                .apply_remote_sync_envelope(env, 1_700_000_000_000, None, &verifier)
+                .await
+                .expect("apply synced card envelope");
+            let synced_entry = synced.board_entry.expect("synced board entry");
+            assert_eq!(synced_entry.mentions, vec!["user".to_owned()]);
+            assert!(
+                synced.wake_ups.is_empty(),
+                "Synced Card prose mentioning @all/@worker-1 must not emit worker wake-ups: {:?}",
+                synced.wake_ups
             );
         });
     }

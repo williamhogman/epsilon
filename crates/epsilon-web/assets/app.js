@@ -129,6 +129,21 @@
     ta.style.height = `${Math.min(ta.scrollHeight, 220)}px`;
   }
 
+  function isEditableTarget(el) {
+    if (!el || el.nodeType !== 1) return false;
+    const tag = el.tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+    if (el.isContentEditable) return true;
+    return Boolean(el.closest('[contenteditable="true"], [contenteditable=""]'));
+  }
+
+  function scrollFocusedTriageIntoView() {
+    const focused = root.querySelector(".eps-triage-focused");
+    if (focused && typeof focused.scrollIntoView === "function") {
+      focused.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    }
+  }
+
   function updateJumpLatestButton() {
     const scroller = root.querySelector('[data-scroll-key="transcript"]');
     const btn = root.querySelector('[data-action="jump-latest"]');
@@ -454,6 +469,51 @@
         true
       );
     }
+    else if (action === "set-inbox-filter") {
+      dispatchUiEvent({ type: "set_inbox_filter", filter: btn.dataset.filter }, true);
+    }
+    else if (action === "inbox-toggle-expand") {
+      dispatchUiEvent(
+        { type: "inbox_toggle_expand", item_id: btn.dataset.itemId || null },
+        true
+      );
+    }
+    else if (action === "snooze-card") {
+      dispatchUiEvent({ type: "snooze_card", card_id: btn.dataset.cardId }, true);
+    }
+    else if (action === "unsnooze-card") {
+      dispatchUiEvent({ type: "unsnooze_card", card_id: btn.dataset.cardId }, true);
+    }
+    else if (action === "discuss-with-cos") {
+      stickToBottom = true;
+      dispatchUiEvent(
+        {
+          type: "discuss_card_with_cos",
+          card_id: btn.dataset.cardId,
+          is_approval: btn.dataset.isApproval === "true",
+        },
+        false
+      );
+      const ta = root.querySelector('textarea[name="prompt"]');
+      if (ta) {
+        ta.focus();
+        const len = ta.value.length;
+        if (typeof ta.setSelectionRange === "function") {
+          ta.setSelectionRange(len, len);
+        }
+        autoResizeTextarea(ta);
+      }
+    }
+    else if (action === "toggle-retired-workers") {
+      dispatchUiEvent(
+        {
+          type: "toggle_retired_workers",
+          swarm_id: btn.dataset.swarmId,
+          host_peer: btn.dataset.hostPeer || null,
+        },
+        true
+      );
+    }
     else if (action === "disconnect-rendezvous") dispatchUiEvent({ type: "disconnect_rendezvous" }, true);
     else if (action === "palette-select") dispatchUiEvent({ type: "palette_select", index: Number(btn.dataset.index) });
     else if (action === "slash-select") dispatchUiEvent({ type: "slash_select", index: Number(btn.dataset.index) });
@@ -728,6 +788,57 @@
           stickToBottom = true;
           dispatchUiEvent({ type: "submit_prompt", text: ev.target.value, mode: "normal" });
         }
+      }
+      return;
+    }
+
+    // Keyboard-first Attention Inbox card triage ([D83])
+    const inboxPanel = root.querySelector(".eps-panel.eps-inbox");
+    const overlayOpen = Boolean(
+      root.querySelector(".eps-modal") || root.querySelector(".eps-diagnostics-drawer")
+    );
+    if (
+      inboxPanel &&
+      !overlayOpen &&
+      !ev.metaKey &&
+      !ev.ctrlKey &&
+      !ev.altKey &&
+      !isEditableTarget(ev.target)
+    ) {
+      if (ev.key === "j") {
+        ev.preventDefault();
+        dispatchUiEvent({ type: "inbox_move", delta: 1 }, true);
+        scrollFocusedTriageIntoView();
+      } else if (ev.key === "k") {
+        ev.preventDefault();
+        dispatchUiEvent({ type: "inbox_move", delta: -1 }, true);
+        scrollFocusedTriageIntoView();
+      } else if (
+        ev.key === "Enter" &&
+        !(ev.target && ev.target.closest && ev.target.closest("button, a[href], summary"))
+      ) {
+        ev.preventDefault();
+        dispatchUiEvent({ type: "inbox_toggle_expand", item_id: null }, true);
+        scrollFocusedTriageIntoView();
+        const expandedFocused = root.querySelector(".eps-triage-focused.is-expanded");
+        const replyInput = expandedFocused
+          ? expandedFocused.querySelector('input[name="card_reply"]')
+          : null;
+        if (replyInput) {
+          replyInput.focus();
+        }
+      } else if (ev.key === "a") {
+        ev.preventDefault();
+        dispatchUiEvent({ type: "inbox_quick_approve" }, true);
+        scrollFocusedTriageIntoView();
+      } else if (ev.key === "d") {
+        ev.preventDefault();
+        dispatchUiEvent({ type: "inbox_quick_deny" }, true);
+        scrollFocusedTriageIntoView();
+      } else if (ev.key === "s") {
+        ev.preventDefault();
+        dispatchUiEvent({ type: "inbox_quick_snooze" }, true);
+        scrollFocusedTriageIntoView();
       }
     }
   });

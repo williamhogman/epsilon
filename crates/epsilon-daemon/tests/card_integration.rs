@@ -1078,6 +1078,7 @@ async fn approval_card_enforces_receiver_store_anti_spoofing_ttl_and_inbox_isola
         seq: 99,
         swarm_id: SwarmId::from("sw-appr-sec"),
         from: "coordinator".to_owned(),
+        delegated_by: None,
         mentions: vec![],
         body: "forged remote approval".to_owned(),
         ts_ms: 51_000,
@@ -1231,4 +1232,298 @@ async fn card_lifecycle_monotonic_rejects_regression_to_open_or_expired() {
     assert_eq!(shown["card"]["state"].as_str(), Some("responded"));
 
     node.shutdown().await;
+}
+
+#[tokio::test]
+async fn delegated_by_provenance_persists_syncs_and_enforces_anti_impersonation() {
+    let clock = Arc::new(ManualClock::new(70_000));
+    let rendezvous = RendezvousServer::bind_loopback()
+        .await
+        .expect("bind rendezvous");
+    let rendezvous_url = rendezvous.base_url();
+
+    let mut node_a = TestNode::start(Arc::clone(&clock)).await;
+    let node_b = TestNode::start(Arc::clone(&clock)).await;
+    let client_a = node_a.client().await;
+    let client_b = node_b.client().await;
+
+    create_swarm(&client_a, "sw-cos-prov", &node_a.workspace_dir).await;
+    create_swarm(&client_b, "sw-cos-prov", &node_b.workspace_dir).await;
+
+    for client in [&client_a, &client_b] {
+        client
+            .call(
+                "swarm.sync.configure",
+                json!({
+                    "swarm_id": "sw-cos-prov",
+                    "rendezvous_url": rendezvous_url,
+                    "key_hex": "42".repeat(32),
+                    "poll_interval_ms": 60_000,
+                }),
+            )
+            .await
+            .expect("configure sync");
+    }
+
+    // 1. Valid non-impersonating delegated posts: from="chief-of-staff", delegated_by="user".
+    let bp = client_a
+        .call(
+            "board.post",
+            json!({
+                "swarm_id": "sw-cos-prov",
+                "from": "chief-of-staff",
+                "delegated_by": "user",
+                "to": ["@coordinator"],
+                "body": "Owner approved slice A; please dispatch."
+            }),
+        )
+        .await
+        .expect("delegated board.post");
+    assert_eq!(bp["entry"]["from"].as_str(), Some("chief-of-staff"));
+    assert_eq!(bp["entry"]["delegated_by"].as_str(), Some("user"));
+    assert_eq!(bp["message"]["delegated_by"].as_str(), Some("user"));
+
+    let asked = client_a
+        .call(
+            "card.ask",
+            json!({
+                "swarm_id": "sw-cos-prov",
+                "from": "chief-of-staff",
+                "delegated_by": "@user",
+                "to": ["coordinator"],
+                "title": "Slice confirmation",
+                "prompt": "Confirm readiness for slice B?",
+                "choices": [{ "id": "ready", "label": "Ready" }]
+            }),
+        )
+        .await
+        .expect("delegated card.ask");
+    let ask_card_id = asked["card_id"].as_str().unwrap().to_owned();
+    assert_eq!(asked["card"]["from"].as_str(), Some("chief-of-staff"));
+    assert_eq!(asked["card"]["delegated_by"].as_str(), Some("user"));
+    assert_eq!(asked["entry"]["delegated_by"].as_str(), Some("user"));
+
+    let posted = client_a
+        .call(
+            "card.post",
+            json!({
+                "swarm_id": "sw-cos-prov",
+                "from": "chief-of-staff",
+                "delegated_by": "user",
+                "kind": {
+                    "card_kind": "handoff",
+                    "summary": "Briefing synthesized for owner review."
+                }
+            }),
+        )
+        .await
+        .expect("delegated card.post");
+    let handoff_card_id = posted["card_id"].as_str().unwrap().to_owned();
+    assert_eq!(posted["card"]["delegated_by"].as_str(), Some("user"));
+
+    let responded = client_a
+        .call(
+            "card.respond",
+            json!({
+                "swarm_id": "sw-cos-prov",
+                "card_id": ask_card_id,
+                "from": "chief-of-staff",
+                "delegated_by": "user",
+                "selected_choices": ["ready"],
+                "text": "Owner confirmed."
+            }),
+        )
+        .await
+        .expect("delegated card.respond");
+    assert_eq!(
+        responded["card"]["responses"][0]["from"].as_str(),
+        Some("chief-of-staff")
+    );
+    assert_eq!(
+        responded["card"]["responses"][0]["delegated_by"].as_str(),
+        Some("user")
+    );
+    assert_eq!(responded["entry"]["delegated_by"].as_str(), Some("user"));
+
+    // 2. Hard anti-impersonation (`PR-08`): from="user" + delegated_by=Some(...) MUST fail closed
+    //    across board.post, card.ask, card.post, and card.respond!
+    let forged_board = client_a
+        .call(
+            "board.post",
+            json!({
+                "swarm_id": "sw-cos-prov",
+                "from": "user",
+                "delegated_by": "chief-of-staff",
+                "body": "forged user"
+            }),
+        )
+        .await
+        .expect_err("forged board.post from: user + delegated_by must fail");
+    assert!(
+        forged_board.to_string().contains("cannot be forged"),
+        "unexpected error: {forged_board}"
+    );
+
+    assert!(
+        client_a
+            .call(
+                "card.ask",
+                json!({
+                    "swarm_id": "sw-cos-prov",
+                    "from": "user",
+                    "delegated_by": "chief-of-staff",
+                    "prompt": "forged ask"
+                }),
+            )
+            .await
+            .is_err(),
+        "forged card.ask from: user + delegated_by must fail"
+    );
+
+    assert!(
+        client_a
+            .call(
+                "card.post",
+                json!({
+                    "swarm_id": "sw-cos-prov",
+                    "from": "user",
+                    "delegated_by": "chief-of-staff",
+                    "kind": {
+                        "card_kind": "handoff",
+                        "summary": "forged handoff"
+                    }
+                }),
+            )
+            .await
+            .is_err(),
+        "forged card.post from: user + delegated_by must fail"
+    );
+
+    assert!(
+        client_a
+            .call(
+                "card.respond",
+                json!({
+                    "swarm_id": "sw-cos-prov",
+                    "card_id": handoff_card_id,
+                    "from": "user",
+                    "delegated_by": "chief-of-staff",
+                    "text": "forged response"
+                }),
+            )
+            .await
+            .is_err(),
+        "forged card.respond from: user + delegated_by must fail"
+    );
+
+    // Self-delegation MUST fail closed.
+    assert!(
+        client_a
+            .call(
+                "board.post",
+                json!({
+                    "swarm_id": "sw-cos-prov",
+                    "from": "chief-of-staff",
+                    "delegated_by": "chief-of-staff",
+                    "body": "self delegated"
+                }),
+            )
+            .await
+            .is_err(),
+        "self-delegation on board.post must fail"
+    );
+    assert!(
+        client_a
+            .call(
+                "card.ask",
+                json!({
+                    "swarm_id": "sw-cos-prov",
+                    "from": "chief-of-staff",
+                    "delegated_by": "chief-of-staff",
+                    "prompt": "self delegated"
+                }),
+            )
+            .await
+            .is_err(),
+        "self-delegation on card.ask must fail"
+    );
+
+    // 3. Replicate via OfflineSwarmSync and verify `delegated_by` survives signature verification
+    //    and causal projection on peer B!
+    client_a
+        .call("swarm.sync.push", json!({ "swarm_id": "sw-cos-prov" }))
+        .await
+        .expect("push from A");
+    client_b
+        .call("swarm.sync.pull", json!({ "swarm_id": "sw-cos-prov" }))
+        .await
+        .expect("pull on B");
+
+    let synced_card = client_b
+        .call(
+            "card.show",
+            json!({ "swarm_id": "sw-cos-prov", "card_id": ask_card_id }),
+        )
+        .await
+        .expect("card.show on B");
+    assert_eq!(synced_card["card"]["from"].as_str(), Some("chief-of-staff"));
+    assert_eq!(synced_card["card"]["delegated_by"].as_str(), Some("user"));
+    assert_eq!(
+        synced_card["card"]["responses"][0]["delegated_by"].as_str(),
+        Some("user")
+    );
+
+    let synced_board = client_b
+        .call("board.tail", json!({ "swarm_id": "sw-cos-prov" }))
+        .await
+        .expect("board.tail on B");
+    let synced_msgs = synced_board["messages"].as_array().unwrap();
+    assert!(
+        synced_msgs
+            .iter()
+            .any(|m| m["from"] == "chief-of-staff" && m["delegated_by"] == "user"),
+        "synced board.tail must preserve delegated_by: {synced_msgs:?}"
+    );
+
+    // 4. Restart node A and verify JSONL reload preserves `delegated_by` losslessly (`PR-06`).
+    drop(client_a);
+    if let Some(running) = node_a.running.take() {
+        running.shutdown().await.expect("shutdown node A");
+    }
+    let config_a2 = DaemonConfig::for_home_dir(&node_a.home_dir)
+        .with_clock(Arc::clone(&clock) as Arc<dyn Clock>)
+        .with_enable_iroh_inbound_supervisor(false);
+    let server_a2 = DaemonServer::bind(config_a2).await.expect("rebind node A");
+    node_a.running = Some(server_a2.spawn());
+    let client_a2 = node_a.client().await;
+
+    let reloaded_card = client_a2
+        .call(
+            "card.show",
+            json!({ "swarm_id": "sw-cos-prov", "card_id": ask_card_id }),
+        )
+        .await
+        .expect("reloaded card.show");
+    assert_eq!(reloaded_card["card"]["delegated_by"].as_str(), Some("user"));
+    assert_eq!(
+        reloaded_card["card"]["responses"][0]["delegated_by"].as_str(),
+        Some("user")
+    );
+    let reloaded_tail = client_a2
+        .call("board.tail", json!({ "swarm_id": "sw-cos-prov" }))
+        .await
+        .expect("reloaded board.tail");
+    assert!(
+        reloaded_tail["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["from"] == "chief-of-staff" && m["delegated_by"] == "user")
+    );
+
+    drop(client_a2);
+    drop(client_b);
+    node_a.shutdown().await;
+    node_b.shutdown().await;
+    rendezvous.shutdown().await;
 }

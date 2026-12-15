@@ -114,14 +114,18 @@ fn render_user_agent_card(state: &WebUiState, out: &mut String) {
         (
             if is_active { " is-active" } else { "" },
             "is-online",
-            placement,
+            format!("User Agent · {placement}"),
         )
     } else {
-        ("", "is-offline", "Personal assistant".to_owned())
+        (
+            "",
+            "is-offline",
+            "User Agent · Personal assistant".to_owned(),
+        )
     };
     let _ = write!(
         out,
-        r#"<div class="eps-ua-wrap"><button type="button" class="eps-ua-card{active_cls}" data-action="open-user-agent"><span class="eps-ua-icon">{}</span><span class="eps-nav-item-text"><span class="eps-nav-title">User Agent</span><span class="eps-nav-sub">{}</span></span><span class="eps-presence-dot {presence_cls}" aria-hidden="true"></span></button></div>"#,
+        r#"<div class="eps-ua-wrap"><button type="button" class="eps-ua-card{active_cls}" data-action="open-user-agent"><span class="eps-ua-icon">{}</span><span class="eps-nav-item-text"><span class="eps-nav-title">Chief of Staff</span><span class="eps-nav-sub">{}</span></span><span class="eps-presence-dot {presence_cls}" aria-hidden="true"></span></button></div>"#,
         icons::SPARKLE,
         escape_html(&subtitle),
     );
@@ -351,38 +355,61 @@ fn render_sidebar_swarm_group(state: &WebUiState, sw: &WebSwarmSummary, out: &mu
     if !collapsed && let Some(roster) = state.swarm_rosters.get(&sw_key) {
         let rows = state.build_swarm_tree_rows_for(roster);
         if !rows.is_empty() {
-            out.push_str(r#"<ul class="eps-agent-tree">"#);
-            for row in &rows {
-                let mname = escape_html(&row.name);
-                let is_live = state.active_session_id.as_ref() == Some(&row.session_id);
-                let row_active = if is_live { " is-active" } else { "" };
-                let dot_cls = member_dot_class(row.state);
-                let m_unread = state.worker_unread_mentions_for_key(&sw_key, &row.name);
-                let clamped_depth = row.depth.min(4);
+            let (active_rows, retired_rows) = state.partition_swarm_tree_rows(&rows);
+            let show_retired = state.show_retired_workers.contains(&sw_key);
+            let visible_rows: Vec<&_> = if show_retired {
+                rows.iter().collect()
+            } else {
+                active_rows
+            };
+            if !visible_rows.is_empty() {
+                out.push_str(r#"<ul class="eps-agent-tree">"#);
+                for row in visible_rows {
+                    let mname = escape_html(&row.name);
+                    let is_live = state.active_session_id.as_ref() == Some(&row.session_id);
+                    let row_active = if is_live { " is-active" } else { "" };
+                    let retired_cls =
+                        if matches!(row.state, MemberState::Stopped | MemberState::Killed) {
+                            " is-retired"
+                        } else {
+                            ""
+                        };
+                    let dot_cls = member_dot_class(row.state);
+                    let m_unread = state.worker_unread_mentions_for_key(&sw_key, &row.name);
+                    let clamped_depth = row.depth.min(4);
+                    let _ = write!(
+                        out,
+                        r#"<li><button type="button" class="eps-agent-node{row_active}{retired_cls}" data-depth="{clamped_depth}" data-action="jump-worker" data-swarm-id="{sid}"{host_peer_attr} data-member="{mname}" title="{mname} ({})"><span class="eps-dot {dot_cls}" aria-hidden="true"></span><span class="eps-agent-name">{mname}</span>"#,
+                        member_state_label(row.state)
+                    );
+                    if let Some(peer) = &row.host_peer
+                        && state.is_remote_peer(peer)
+                    {
+                        let label = sanitize_human_label(&state.peer_label(peer), "remote");
+                        let esc_label = escape_html(&label);
+                        let _ = write!(
+                            out,
+                            r#"<span class="eps-node-pill" title="Running on {esc_label}">{esc_label}</span>"#
+                        );
+                    }
+                    if m_unread > 0 {
+                        let _ = write!(
+                            out,
+                            r#"<span class="eps-unread-badge eps-tabular">@{m_unread}</span>"#
+                        );
+                    }
+                    out.push_str("</button></li>");
+                }
+                out.push_str("</ul>");
+            }
+            if !retired_rows.is_empty() {
+                let retired_count = retired_rows.len();
+                let verb = if show_retired { "Hide" } else { "Show" };
                 let _ = write!(
                     out,
-                    r#"<li><button type="button" class="eps-agent-node{row_active}" data-depth="{clamped_depth}" data-action="jump-worker" data-swarm-id="{sid}"{host_peer_attr} data-member="{mname}" title="{mname} ({})"><span class="eps-dot {dot_cls}" aria-hidden="true"></span><span class="eps-agent-name">{mname}</span>"#,
-                    member_state_label(row.state)
+                    r#"<div class="eps-retired-toggle-wrap"><button type="button" class="eps-retired-toggle eps-tabular" data-action="toggle-retired-workers" data-swarm-id="{sid}"{host_peer_attr}>{verb} {retired_count} retired</button></div>"#
                 );
-                if let Some(peer) = &row.host_peer
-                    && state.is_remote_peer(peer)
-                {
-                    let label = sanitize_human_label(&state.peer_label(peer), "remote");
-                    let esc_label = escape_html(&label);
-                    let _ = write!(
-                        out,
-                        r#"<span class="eps-node-pill" title="Running on {esc_label}">{esc_label}</span>"#
-                    );
-                }
-                if m_unread > 0 {
-                    let _ = write!(
-                        out,
-                        r#"<span class="eps-unread-badge eps-tabular">@{m_unread}</span>"#
-                    );
-                }
-                out.push_str("</button></li>");
             }
-            out.push_str("</ul>");
         }
     }
     out.push_str("</div>");

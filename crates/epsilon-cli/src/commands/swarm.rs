@@ -20,6 +20,7 @@ use super::{
 pub(super) async fn run_swarm_command(
     client: &RpcClient,
     is_remote: bool,
+    node_target: Option<&str>,
     args: SwarmArgs,
 ) -> CliResult<()> {
     let json_out = args.json;
@@ -93,7 +94,14 @@ pub(super) async fn run_swarm_command(
             if let Some(proj) = project {
                 params.insert("project".to_owned(), Value::String(proj));
             }
-            let val = client.call("swarm.list", Value::Object(params)).await?;
+            let val = crate::status::call_read_rpc_with_node(
+                client,
+                node_target,
+                None,
+                "swarm.list",
+                Value::Object(params),
+            )
+            .await?;
             if json_out {
                 print_json(&val)?;
             } else {
@@ -124,9 +132,14 @@ pub(super) async fn run_swarm_command(
         }
         SwarmCommands::Tree { swarm } => {
             let swarm_id = resolve_swarm_id(swarm)?;
-            let val = client
-                .call("swarm.tree", json!({ "swarm_id": swarm_id }))
-                .await?;
+            let val = crate::status::call_read_rpc_with_node(
+                client,
+                node_target,
+                Some(swarm_id.as_str()),
+                "swarm.tree",
+                json!({ "swarm_id": swarm_id }),
+            )
+            .await?;
             if json_out {
                 print_json(&val)?;
             } else if let Some(tree) = val
@@ -140,9 +153,14 @@ pub(super) async fn run_swarm_command(
         }
         SwarmCommands::Status { swarm } => {
             let swarm_id = resolve_swarm_id(swarm)?;
-            let val = client
-                .call("swarm.status", json!({ "swarm_id": swarm_id }))
-                .await?;
+            let val = crate::status::call_read_rpc_with_node(
+                client,
+                node_target,
+                Some(swarm_id.as_str()),
+                "swarm.status",
+                json!({ "swarm_id": swarm_id }),
+            )
+            .await?;
             if json_out {
                 print_json(&val)?;
             } else if let Some(roster) = val
@@ -854,12 +872,17 @@ pub(super) async fn run_user_agent_command(
 // Board commands
 // -----------------------------------------------------------------------------
 
-pub(super) async fn run_board_command_legacy(client: &RpcClient, args: BoardArgs) -> CliResult<()> {
+pub(super) async fn run_board_command_legacy(
+    client: &RpcClient,
+    node_target: Option<&str>,
+    args: BoardArgs,
+) -> CliResult<()> {
     let json_out = args.json;
     match args.command {
         BoardCommands::Post {
             swarm,
             from,
+            delegated_by,
             to,
             urgent,
             file,
@@ -892,10 +915,13 @@ pub(super) async fn run_board_command_legacy(client: &RpcClient, args: BoardArgs
                 "body": body,
                 "urgent": urgent,
             });
-            if !to.is_empty()
-                && let Some(obj) = params.as_object_mut()
-            {
-                obj.insert("to".to_owned(), json!(to));
+            if let Some(obj) = params.as_object_mut() {
+                if !to.is_empty() {
+                    obj.insert("to".to_owned(), json!(to));
+                }
+                if let Some(ref d) = delegated_by {
+                    obj.insert("delegated_by".to_owned(), json!(d));
+                }
             }
 
             let val = client.call("board.post", params).await?;
@@ -905,7 +931,12 @@ pub(super) async fn run_board_command_legacy(client: &RpcClient, args: BoardArgs
                 .get("message")
                 .and_then(|v| serde_json::from_value::<BoardMessage>(v.clone()).ok())
             {
-                println!("#{} from @{} posted", msg.seq, msg.from);
+                let delegated_suffix = msg
+                    .delegated_by
+                    .as_deref()
+                    .map(|d| format!(" [delegated by {d}]"))
+                    .unwrap_or_default();
+                println!("#{} from @{}{} posted", msg.seq, msg.from, delegated_suffix);
             } else {
                 print_json(&val)?;
             }
@@ -928,7 +959,14 @@ pub(super) async fn run_board_command_legacy(client: &RpcClient, args: BoardArgs
             {
                 obj.insert("since_seq".to_owned(), json!(seq));
             }
-            let mut val = client.call("board.tail", params).await?;
+            let mut val = crate::status::call_read_rpc_with_node(
+                client,
+                node_target,
+                Some(swarm_id.as_str()),
+                "board.tail",
+                params,
+            )
+            .await?;
             if let Some(n) = limit
                 && let Some(arr) = val.get_mut("messages").and_then(Value::as_array_mut)
                 && arr.len() > n
@@ -945,7 +983,15 @@ pub(super) async fn run_board_command_legacy(client: &RpcClient, args: BoardArgs
                     .and_then(|v| serde_json::from_value(v).ok())
                     .unwrap_or_default();
                 for msg in messages {
-                    println!("#{} [{}] {}", msg.seq, msg.from, msg.body);
+                    let delegated_suffix = msg
+                        .delegated_by
+                        .as_deref()
+                        .map(|d| format!(" [delegated by {d}]"))
+                        .unwrap_or_default();
+                    println!(
+                        "#{} [{}]{} {}",
+                        msg.seq, msg.from, delegated_suffix, msg.body
+                    );
                 }
             }
         }

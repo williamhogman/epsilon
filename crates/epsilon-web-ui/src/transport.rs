@@ -197,6 +197,18 @@ pub enum InspectorTab {
     Inbox,
 }
 
+/// Calm Attention Inbox filter pill selection (`[D83]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InboxFilter {
+    #[default]
+    AllOpen,
+    Approvals,
+    Questions,
+    Snoozed,
+    Resolved,
+}
+
 /// Active overlay modal dialog (`[D65]`, `[D71]`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -538,6 +550,35 @@ pub enum UiEvent {
         choice: Option<String>,
         #[serde(default)]
         text: Option<String>,
+    },
+    SetInboxFilter {
+        filter: InboxFilter,
+    },
+    InboxMove {
+        delta: i32,
+    },
+    InboxToggleExpand {
+        #[serde(default)]
+        item_id: Option<String>,
+    },
+    InboxQuickApprove,
+    InboxQuickDeny,
+    SnoozeCard {
+        card_id: String,
+    },
+    UnsnoozeCard {
+        card_id: String,
+    },
+    InboxQuickSnooze,
+    DiscussCardWithCos {
+        card_id: String,
+        #[serde(default)]
+        is_approval: bool,
+    },
+    ToggleRetiredWorkers {
+        swarm_id: String,
+        #[serde(default)]
+        host_peer: Option<PeerId>,
     },
     DisconnectRendezvous,
     ConnectionChanged {

@@ -717,7 +717,8 @@ impl DaemonState {
         let resp = match rpc_outcome {
             Ok(mut value) => {
                 if let Some(ref allowed) = project_scope {
-                    filter_scoped_proxy_result(&req.method, &mut value, allowed);
+                    self.filter_scoped_proxy_result(&req.method, &mut value, allowed)
+                        .await;
                 }
                 self.build_signed_rpc_proxy_response(
                     &local_key,
@@ -845,11 +846,15 @@ impl DaemonState {
                 }
                 Ok(())
             }
-            "swarm.status" | "swarm.tree" | "board.tail" => {
-                let swarm_id_str = params
-                    .get("swarm_id")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| format!("{method} requires string 'swarm_id'"))?;
+            "swarm.status" | "swarm.tree" | "board.tail" | "board.list" | "board.threads"
+            | "card.show" => {
+                let swarm_id_str =
+                    params
+                        .get("swarm_id")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            format!("{method} requires string 'swarm_id' for scoped {tier} peer")
+                        })?;
                 validate_id_slug("swarm_id", swarm_id_str).map_err(|e| e.message)?;
                 let swarm_id = SwarmId::from(swarm_id_str);
                 match self.swarm_project_for(&swarm_id).await {
@@ -858,6 +863,107 @@ impl DaemonState {
                         "{tier} peer is not authorized to read swarm '{swarm_id}'"
                     )),
                 }
+            }
+            "card.list" => {
+                if let Some(swarm_val) = params.get("swarm_id")
+                    && !swarm_val.is_null()
+                {
+                    let swarm_id_str = swarm_val
+                        .as_str()
+                        .ok_or_else(|| "card.list 'swarm_id' must be a string".to_owned())?;
+                    validate_id_slug("swarm_id", swarm_id_str).map_err(|e| e.message)?;
+                    let swarm_id = SwarmId::from(swarm_id_str);
+                    match self.swarm_project_for(&swarm_id).await {
+                        Some(slug) if allowed.contains(&slug) => {}
+                        _ => {
+                            return Err(format!(
+                                "{tier} peer is not authorized to read swarm '{swarm_id}'"
+                            ));
+                        }
+                    }
+                }
+                Ok(())
+            }
+            "agent.list" => {
+                if let Some(slug_val) = params.get("project")
+                    && !slug_val.is_null()
+                {
+                    let slug_str = slug_val
+                        .as_str()
+                        .ok_or_else(|| "agent.list 'project' must be a string".to_owned())?;
+                    let slug = ProjectSlug::parse(slug_str)?;
+                    if !allowed.contains(&slug) {
+                        return Err(format!(
+                            "{tier} peer is not authorized for project '{slug}'"
+                        ));
+                    }
+                }
+                if let Some(swarm_val) = params.get("swarm_id")
+                    && !swarm_val.is_null()
+                {
+                    let swarm_id_str = swarm_val
+                        .as_str()
+                        .ok_or_else(|| "agent.list 'swarm_id' must be a string".to_owned())?;
+                    validate_id_slug("swarm_id", swarm_id_str).map_err(|e| e.message)?;
+                    let swarm_id = SwarmId::from(swarm_id_str);
+                    match self.swarm_project_for(&swarm_id).await {
+                        Some(slug) if allowed.contains(&slug) => {}
+                        _ => {
+                            return Err(format!(
+                                "{tier} peer is not authorized to read swarm '{swarm_id}'"
+                            ));
+                        }
+                    }
+                }
+                Ok(())
+            }
+            "agent.tree" => {
+                if let Some(swarm_val) = params.get("swarm_id")
+                    && !swarm_val.is_null()
+                {
+                    let swarm_id_str = swarm_val
+                        .as_str()
+                        .ok_or_else(|| "agent.tree 'swarm_id' must be a string".to_owned())?;
+                    validate_id_slug("swarm_id", swarm_id_str).map_err(|e| e.message)?;
+                    let swarm_id = SwarmId::from(swarm_id_str);
+                    match self.swarm_project_for(&swarm_id).await {
+                        Some(slug) if allowed.contains(&slug) => {}
+                        _ => {
+                            return Err(format!(
+                                "{tier} peer is not authorized to read swarm '{swarm_id}'"
+                            ));
+                        }
+                    }
+                }
+                Ok(())
+            }
+            "agent.get" => {
+                let req_agent_id = params
+                    .get("agent_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty());
+                let req_session_id = params
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty());
+                if req_agent_id.is_none() && req_session_id.is_none() {
+                    return Err("agent.get requires string 'agent_id' or 'session_id'".to_owned());
+                }
+                let agents = self.collect_all_agents().await.map_err(|e| e.message)?;
+                let authorized = agents.into_iter().any(|agent| {
+                    req_agent_id.is_none_or(|id| agent.agent_id == id)
+                        && req_session_id.is_none_or(|sid| agent.session_id.as_str() == sid)
+                        && agent
+                            .project
+                            .as_ref()
+                            .is_some_and(|proj| allowed.contains(proj))
+                });
+                if !authorized {
+                    return Err(format!(
+                        "{tier} peer is not authorized to read requested agent"
+                    ));
+                }
+                Ok(())
             }
             "session.open" | "session.tree" => {
                 let session_id_str = params
@@ -1244,30 +1350,107 @@ impl DaemonState {
             .send_scoped_frame(to_peer, ALPN_RPC_PROXY, StreamScope::MeshControl, &wire)
             .await;
     }
+
+    async fn filter_scoped_proxy_result(
+        &self,
+        method: &str,
+        value: &mut Value,
+        allowed: &BTreeSet<ProjectSlug>,
+    ) {
+        match method {
+            "project.list" => {
+                if let Some(arr) = value.get_mut("projects").and_then(Value::as_array_mut) {
+                    arr.retain(|item| {
+                        item.get("slug")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| allowed.contains(&ProjectSlug::from(s)))
+                    });
+                }
+            }
+            "swarm.list" => {
+                if let Some(arr) = value.get_mut("swarms").and_then(Value::as_array_mut) {
+                    arr.retain(|item| {
+                        item.get("project")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| allowed.contains(&ProjectSlug::from(s)))
+                    });
+                }
+            }
+            "card.list" => {
+                let allowed_swarms: BTreeSet<String> = match self.local_gateway_node_data().await {
+                    Ok((_projects, swarms, _sessions)) => swarms
+                        .into_iter()
+                        .filter(|sw| {
+                            sw.project
+                                .as_ref()
+                                .is_some_and(|proj| allowed.contains(proj))
+                        })
+                        .map(|sw| sw.swarm_id.0)
+                        .collect(),
+                    Err(_) => BTreeSet::new(),
+                };
+                if let Some(arr) = value.get_mut("cards").and_then(Value::as_array_mut) {
+                    arr.retain(|item| {
+                        item.get("swarm_id")
+                            .and_then(Value::as_str)
+                            .is_some_and(|sw| allowed_swarms.contains(sw))
+                    });
+                    let count = arr.len();
+                    let open_count = arr
+                        .iter()
+                        .filter(|item| item.get("state").and_then(Value::as_str) == Some("open"))
+                        .count();
+                    if let Some(obj) = value.as_object_mut() {
+                        obj.insert("count".to_owned(), json!(count));
+                        obj.insert("open_count".to_owned(), json!(open_count));
+                    }
+                }
+            }
+            "agent.list" => {
+                if let Some(arr) = value.get_mut("agents").and_then(Value::as_array_mut) {
+                    arr.retain(|item| {
+                        item.get("project")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| allowed.contains(&ProjectSlug::from(s)))
+                    });
+                    let count = arr.len();
+                    if let Some(obj) = value.as_object_mut() {
+                        obj.insert("count".to_owned(), json!(count));
+                    }
+                }
+            }
+            "agent.tree" => {
+                if let Some(roots) = value.get_mut("roots").and_then(Value::as_array_mut) {
+                    let total = filter_scoped_agent_tree_nodes(roots, allowed);
+                    if let Some(obj) = value.as_object_mut() {
+                        obj.insert("total".to_owned(), json!(total));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
-fn filter_scoped_proxy_result(method: &str, value: &mut Value, allowed: &BTreeSet<ProjectSlug>) {
-    match method {
-        "project.list" => {
-            if let Some(arr) = value.get_mut("projects").and_then(Value::as_array_mut) {
-                arr.retain(|item| {
-                    item.get("slug")
-                        .and_then(Value::as_str)
-                        .is_some_and(|s| allowed.contains(&ProjectSlug::from(s)))
-                });
-            }
+fn filter_scoped_agent_tree_nodes(
+    nodes: &mut Vec<Value>,
+    allowed: &BTreeSet<ProjectSlug>,
+) -> usize {
+    nodes.retain(|node| {
+        node.get("agent")
+            .and_then(|a| a.get("project"))
+            .or_else(|| node.get("project"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| allowed.contains(&ProjectSlug::from(s)))
+    });
+    let mut total = 0;
+    for node in nodes.iter_mut() {
+        total += 1;
+        if let Some(children) = node.get_mut("children").and_then(Value::as_array_mut) {
+            total += filter_scoped_agent_tree_nodes(children, allowed);
         }
-        "swarm.list" => {
-            if let Some(arr) = value.get_mut("swarms").and_then(Value::as_array_mut) {
-                arr.retain(|item| {
-                    item.get("project")
-                        .and_then(Value::as_str)
-                        .is_some_and(|s| allowed.contains(&ProjectSlug::from(s)))
-                });
-            }
-        }
-        _ => {}
     }
+    total
 }
 
 fn project_record_to_spend_report(
@@ -1299,5 +1482,262 @@ fn project_record_to_spend_report(
             local_cap_total_tokens: None,
             reported_at_ms: reported_at_ms.max(project.updated_at_ms),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::fs;
+    use std::process::Command;
+
+    use epsilon_proto::{NodeTrustTier, ProjectSlug, RpcId, RpcRequest};
+    use serde_json::{Value, json};
+    use tempfile::TempDir;
+
+    use crate::{DaemonConfig, DaemonState};
+
+    async fn call_state(state: &std::sync::Arc<DaemonState>, method: &str, params: Value) -> Value {
+        let resp = state
+            .handle_request(RpcRequest {
+                id: RpcId::Number(1),
+                method: method.to_owned(),
+                params,
+            })
+            .await;
+        assert!(
+            resp.error().is_none(),
+            "rpc {method} failed: {:?}",
+            resp.error()
+        );
+        resp.result().cloned().expect("rpc result")
+    }
+
+    fn init_git_repo(dir: &std::path::Path) {
+        for args in [
+            &["init", "-q"][..],
+            &["config", "user.email", "test@example.com"][..],
+            &["config", "user.name", "Test User"][..],
+            &["commit", "--allow-empty", "-q", "-m", "init"][..],
+        ] {
+            let status = Command::new("git")
+                .current_dir(dir)
+                .args(args)
+                .status()
+                .expect("spawn git");
+            assert!(status.success(), "git {args:?} failed");
+        }
+    }
+
+    #[tokio::test]
+    async fn ephemeral_vm_scoped_proxy_enforces_allowed_projects_for_board_card_and_agent_reads() {
+        let tmp = TempDir::new().expect("tempdir");
+        let home_dir = tmp.path().join("home");
+        let repo_a = tmp.path().join("repo-a");
+        let repo_b = tmp.path().join("repo-b");
+        fs::create_dir_all(&repo_a).unwrap();
+        fs::create_dir_all(&repo_b).unwrap();
+        init_git_repo(&repo_a);
+        init_git_repo(&repo_b);
+
+        let config =
+            DaemonConfig::for_home_dir(&home_dir).with_enable_iroh_inbound_supervisor(false);
+        fs::create_dir_all(&home_dir).unwrap();
+        let (state, _rx) = DaemonState::initialize(config).await.expect("daemon state");
+
+        call_state(
+            &state,
+            "project.create",
+            json!({
+                "slug": "proj-a",
+                "title": "Project A",
+                "repo_path": repo_a.to_str().unwrap(),
+            }),
+        )
+        .await;
+        call_state(
+            &state,
+            "project.create",
+            json!({
+                "slug": "proj-b",
+                "title": "Project B",
+                "repo_path": repo_b.to_str().unwrap(),
+            }),
+        )
+        .await;
+
+        call_state(
+            &state,
+            "swarm.create",
+            json!({
+                "swarm_id": "sw-a",
+                "title": "Swarm A",
+                "project": "proj-a",
+                "base_repo_path": repo_a.to_str().unwrap(),
+            }),
+        )
+        .await;
+        call_state(
+            &state,
+            "swarm.create",
+            json!({
+                "swarm_id": "sw-b",
+                "title": "Swarm B",
+                "project": "proj-b",
+                "base_repo_path": repo_b.to_str().unwrap(),
+            }),
+        )
+        .await;
+
+        let card_a = call_state(
+            &state,
+            "card.ask",
+            json!({
+                "swarm_id": "sw-a",
+                "from": "coordinator",
+                "prompt": "Question A?"
+            }),
+        )
+        .await;
+        let card_a_id = card_a["card_id"].as_str().unwrap().to_owned();
+
+        let card_b = call_state(
+            &state,
+            "card.ask",
+            json!({
+                "swarm_id": "sw-b",
+                "from": "coordinator",
+                "prompt": "Question B?"
+            }),
+        )
+        .await;
+        let card_b_id = card_b["card_id"].as_str().unwrap().to_owned();
+
+        let mut allowed = BTreeSet::new();
+        allowed.insert(ProjectSlug::from("proj-a"));
+        let tier = NodeTrustTier::EphemeralVm;
+
+        // Allowed prechecks on proj-a / sw-a.
+        assert!(
+            state
+                .enforce_scoped_proxy_precheck(
+                    tier,
+                    "board.list",
+                    &json!({ "swarm_id": "sw-a" }),
+                    &allowed,
+                )
+                .await
+                .is_ok()
+        );
+        assert!(
+            state
+                .enforce_scoped_proxy_precheck(
+                    tier,
+                    "board.threads",
+                    &json!({ "swarm_id": "sw-a" }),
+                    &allowed,
+                )
+                .await
+                .is_ok()
+        );
+        assert!(
+            state
+                .enforce_scoped_proxy_precheck(
+                    tier,
+                    "card.show",
+                    &json!({ "swarm_id": "sw-a", "card_id": card_a_id }),
+                    &allowed,
+                )
+                .await
+                .is_ok()
+        );
+        assert!(
+            state
+                .enforce_scoped_proxy_precheck(
+                    tier,
+                    "agent.get",
+                    &json!({ "agent_id": "sw-a/coordinator" }),
+                    &allowed,
+                )
+                .await
+                .is_ok()
+        );
+
+        // Fail-closed rejections on proj-b / sw-b or unscoped card.show.
+        for (method, params) in [
+            ("board.list", json!({ "swarm_id": "sw-b" })),
+            ("board.threads", json!({ "swarm_id": "sw-b" })),
+            ("card.show", json!({ "card_id": card_a_id })),
+            (
+                "card.show",
+                json!({ "swarm_id": "sw-b", "card_id": card_b_id }),
+            ),
+            ("card.list", json!({ "swarm_id": "sw-b" })),
+            ("agent.list", json!({ "project": "proj-b" })),
+            ("agent.list", json!({ "swarm_id": "sw-b" })),
+            ("agent.tree", json!({ "swarm_id": "sw-b" })),
+            ("agent.get", json!({ "agent_id": "sw-b/coordinator" })),
+        ] {
+            assert!(
+                state
+                    .enforce_scoped_proxy_precheck(tier, method, &params, &allowed)
+                    .await
+                    .is_err(),
+                "expected EphemeralVm precheck to reject {method} {params}"
+            );
+        }
+
+        // Result filtering strips proj-b entries from unscoped card.list, agent.list, and agent.tree.
+        let mut cards_val = state
+            .dispatch_read_only_rpc_proxy("card.list", json!({}))
+            .await
+            .expect("card.list");
+        assert_eq!(cards_val["cards"].as_array().unwrap().len(), 2);
+        state
+            .filter_scoped_proxy_result("card.list", &mut cards_val, &allowed)
+            .await;
+        let filtered_cards = cards_val["cards"].as_array().unwrap();
+        assert_eq!(filtered_cards.len(), 1);
+        assert_eq!(filtered_cards[0]["swarm_id"].as_str(), Some("sw-a"));
+        assert_eq!(cards_val["count"].as_u64(), Some(1));
+        assert_eq!(cards_val["open_count"].as_u64(), Some(1));
+
+        let mut agents_val = state
+            .dispatch_read_only_rpc_proxy("agent.list", json!({}))
+            .await
+            .expect("agent.list");
+        state
+            .filter_scoped_proxy_result("agent.list", &mut agents_val, &allowed)
+            .await;
+        let filtered_agents = agents_val["agents"].as_array().unwrap();
+        assert!(!filtered_agents.is_empty());
+        assert!(
+            filtered_agents
+                .iter()
+                .all(|a| a["project"].as_str() == Some("proj-a"))
+        );
+        assert_eq!(
+            agents_val["count"].as_u64(),
+            Some(filtered_agents.len() as u64)
+        );
+
+        let mut tree_val = state
+            .dispatch_read_only_rpc_proxy("agent.tree", json!({}))
+            .await
+            .expect("agent.tree");
+        state
+            .filter_scoped_proxy_result("agent.tree", &mut tree_val, &allowed)
+            .await;
+        let filtered_roots = tree_val["roots"].as_array().unwrap();
+        assert!(!filtered_roots.is_empty());
+        assert!(
+            filtered_roots
+                .iter()
+                .all(|r| r["agent"]["project"].as_str() == Some("proj-a"))
+        );
+        assert_eq!(
+            tree_val["total"].as_u64(),
+            Some(filtered_roots.len() as u64)
+        );
     }
 }

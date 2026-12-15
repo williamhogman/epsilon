@@ -15,12 +15,17 @@ use super::{
     print_json, read_optional_text_or_file, resolve_swarm_id,
 };
 
-pub(super) async fn run_board_v2_command(client: &RpcClient, args: BoardArgs) -> CliResult<()> {
+pub(super) async fn run_board_v2_command(
+    client: &RpcClient,
+    node_target: Option<&str>,
+    args: BoardArgs,
+) -> CliResult<()> {
     let json_out = args.json;
     match args.command {
         BoardCommands::Post {
             swarm,
             from,
+            delegated_by,
             to,
             urgent,
             kind,
@@ -30,14 +35,21 @@ pub(super) async fn run_board_v2_command(client: &RpcClient, args: BoardArgs) ->
             file,
             message,
         } => {
-            if kind.is_none() && thread.is_none() && reply_to.is_none() && payload_json.is_none() {
+            if kind.is_none()
+                && thread.is_none()
+                && reply_to.is_none()
+                && payload_json.is_none()
+                && delegated_by.is_none()
+            {
                 return run_board_command_legacy(
                     client,
+                    node_target,
                     BoardArgs {
                         json: json_out,
                         command: BoardCommands::Post {
                             swarm,
                             from,
+                            delegated_by,
                             to,
                             urgent,
                             kind,
@@ -120,6 +132,9 @@ pub(super) async fn run_board_v2_command(client: &RpcClient, args: BoardArgs) ->
                 if let Some(payload) = parsed_payload {
                     obj.insert("payload".to_owned(), json!(payload));
                 }
+                if let Some(d) = delegated_by {
+                    obj.insert("delegated_by".to_owned(), json!(d));
+                }
             }
 
             let val = client.call("board.post", params).await?;
@@ -151,6 +166,7 @@ pub(super) async fn run_board_v2_command(client: &RpcClient, args: BoardArgs) ->
             if kind.is_none() && thread.is_none() && !open_only {
                 return run_board_command_legacy(
                     client,
+                    node_target,
                     BoardArgs {
                         json: json_out,
                         command: BoardCommands::Tail {
@@ -189,7 +205,14 @@ pub(super) async fn run_board_v2_command(client: &RpcClient, args: BoardArgs) ->
                 }
             }
 
-            let mut val = client.call("board.list", params).await?;
+            let mut val = crate::status::call_read_rpc_with_node(
+                client,
+                node_target,
+                Some(swarm_id.as_str()),
+                "board.list",
+                params,
+            )
+            .await?;
             if let Some(n) = limit {
                 trim_json_array_tail(&mut val, "messages", n);
                 trim_json_array_tail(&mut val, "entries", n);
@@ -259,15 +282,17 @@ pub(super) async fn run_board_v2_command(client: &RpcClient, args: BoardArgs) ->
         }
         BoardCommands::Threads { swarm, open_only } => {
             let swarm_id = resolve_swarm_id(swarm)?;
-            let val = client
-                .call(
-                    "board.threads",
-                    json!({
-                        "swarm_id": swarm_id,
-                        "open_only": open_only,
-                    }),
-                )
-                .await?;
+            let val = crate::status::call_read_rpc_with_node(
+                client,
+                node_target,
+                Some(swarm_id.as_str()),
+                "board.threads",
+                json!({
+                    "swarm_id": swarm_id,
+                    "open_only": open_only,
+                }),
+            )
+            .await?;
             if json_out {
                 print_json(&val)?;
             } else {
@@ -287,17 +312,19 @@ pub(super) async fn run_board_v2_command(client: &RpcClient, args: BoardArgs) ->
         }
         BoardCommands::Open { swarm } => {
             let swarm_id = resolve_swarm_id(swarm)?;
-            let val = client
-                .call(
-                    "board.list",
-                    json!({
-                        "swarm_id": swarm_id,
-                        "canonical": true,
-                        "kind": BoardEntryKind::DecisionRequest,
-                        "open_only": true,
-                    }),
-                )
-                .await?;
+            let val = crate::status::call_read_rpc_with_node(
+                client,
+                node_target,
+                Some(swarm_id.as_str()),
+                "board.list",
+                json!({
+                    "swarm_id": swarm_id,
+                    "canonical": true,
+                    "kind": BoardEntryKind::DecisionRequest,
+                    "open_only": true,
+                }),
+            )
+            .await?;
             if json_out {
                 print_json(&val)?;
             } else {
@@ -349,9 +376,14 @@ fn trim_json_array_tail(val: &mut Value, field: &str, limit: usize) {
 }
 
 fn format_posted_entry_line(entry: &BoardEntry) -> String {
+    let delegated_suffix = entry
+        .delegated_by
+        .as_deref()
+        .map(|d| format!(" [delegated by {d}]"))
+        .unwrap_or_default();
     let mut parts = vec![format!(
-        "#{} [{}] from @{} posted",
-        entry.seq, entry.kind, entry.from
+        "#{} [{}] from @{}{} posted",
+        entry.seq, entry.kind, entry.from, delegated_suffix
     )];
     if let Some(ref oid) = entry.op_id {
         parts.push(format!("(op: {oid})"));
@@ -400,13 +432,22 @@ fn format_resolved_entry_line(resolved: &ResolvedBoardEntry) -> String {
         badges.push("OPEN".to_owned());
     }
 
+    let delegated_suffix = entry
+        .delegated_by
+        .as_deref()
+        .map(|d| format!(" [delegated by {d}]"))
+        .unwrap_or_default();
     if badges.is_empty() {
-        format!("#{} [{}] {}", entry.seq, entry.from, entry.body)
+        format!(
+            "#{} [{}]{} {}",
+            entry.seq, entry.from, delegated_suffix, entry.body
+        )
     } else {
         format!(
-            "#{} [{}] ({}) {}",
+            "#{} [{}]{} ({}) {}",
             entry.seq,
             entry.from,
+            delegated_suffix,
             badges.join(", "),
             entry.body
         )
@@ -562,6 +603,7 @@ mod tests {
             seq: 4,
             swarm_id: SwarmId::from("sw-1"),
             from: "coordinator".to_owned(),
+            delegated_by: None,
             mentions: vec![],
             body: "Pick backend".to_owned(),
             ts_ms: 100,

@@ -130,6 +130,8 @@ pub struct BoardMessage {
     pub seq: u64,
     pub swarm_id: SwarmId,
     pub from: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegated_by: Option<String>,
     #[serde(default)]
     pub mentions: Vec<String>,
     pub body: String,
@@ -517,6 +519,8 @@ pub struct BoardEntry {
     pub seq: u64,
     pub swarm_id: SwarmId,
     pub from: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegated_by: Option<String>,
     #[serde(default)]
     pub mentions: Vec<String>,
     pub body: String,
@@ -548,6 +552,7 @@ impl BoardEntry {
             seq: msg.seq,
             swarm_id: msg.swarm_id,
             from: msg.from,
+            delegated_by: msg.delegated_by,
             mentions: msg.mentions,
             body: msg.body,
             ts_ms: msg.ts_ms,
@@ -569,6 +574,7 @@ impl BoardEntry {
             seq: self.seq,
             swarm_id: self.swarm_id.clone(),
             from: self.from.clone(),
+            delegated_by: self.delegated_by.clone(),
             mentions: self.mentions.clone(),
             body: self.body.clone(),
             ts_ms: self.ts_ms,
@@ -724,6 +730,7 @@ mod tests {
             seq: 2,
             swarm_id: SwarmId::from("sw-1"),
             from: "worker-b".to_owned(),
+            delegated_by: None,
             mentions: vec![],
             body: "from b".to_owned(),
             ts_ms: 200,
@@ -735,6 +742,7 @@ mod tests {
             seq: 9,
             swarm_id: SwarmId::from("sw-1"),
             from: "worker-a".to_owned(),
+            delegated_by: None,
             mentions: vec![],
             body: "from a".to_owned(),
             ts_ms: 205,
@@ -771,11 +779,15 @@ mod tests {
         assert!(!reserialized.contains("thread_id"));
         assert!(!reserialized.contains("resolves_op_id"));
 
+        assert!(entry.delegated_by.is_none());
+        assert!(!reserialized.contains("delegated_by"));
+
         // Rich v2 entry deserializes cleanly into legacy BoardMessage.
         let v2 = BoardEntry {
             seq: 2,
             swarm_id: SwarmId::from("sw-1"),
-            from: "coordinator".to_owned(),
+            from: "chief-of-staff".to_owned(),
+            delegated_by: Some("user".to_owned()),
             mentions: vec!["worker".to_owned()],
             body: "Pick backend".to_owned(),
             ts_ms: 200,
@@ -795,10 +807,14 @@ mod tests {
             resolution: None,
         };
         let v2_json = serde_json::to_string(&v2).expect("serialize v2");
+        assert!(v2_json.contains("\"delegated_by\":\"user\""));
         let back_v2: BoardEntry = serde_json::from_str(&v2_json).expect("deserialize v2");
         assert_eq!(back_v2, v2);
         let back_legacy: BoardMessage =
             serde_json::from_str(&v2_json).expect("v2 readable by legacy BoardMessage");
         assert_eq!(back_legacy, v2.to_board_message());
+        assert_eq!(back_legacy.delegated_by.as_deref(), Some("user"));
+        let upgraded = BoardEntry::from_message(back_legacy);
+        assert_eq!(upgraded.delegated_by.as_deref(), Some("user"));
     }
 }
