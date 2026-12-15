@@ -9,8 +9,7 @@ name = "epsilon_mobile_ffi"
 crate-type = ["rlib", "staticlib", "cdylib"]
 
 [dependencies]
-epsilon-bus = { workspace = true }
-epsilon-core = { workspace = true }
+epsilon-crypto = { workspace = true }
 epsilon-proto = { workspace = true }
 hex = "0.4"
 serde = { workspace = true }
