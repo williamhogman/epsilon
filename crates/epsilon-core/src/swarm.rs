@@ -2943,14 +2943,18 @@ fn visit_postorder(
 }
 
 /// Validate that a swarm worker slug is non-empty, lowercase ASCII (`[a-z0-9][a-z0-9_-]*`),
-/// and does not collide with reserved names (`coordinator`, `all`, `user`).
+/// and does not collide with reserved names (`coordinator`, `all`, `user`, `self-reflect`,
+/// `chief-of-staff`).
 pub fn validate_member_slug(name: &str) -> CoreResult<()> {
     if name.is_empty() {
         return Err(CoreError::InvalidEntry(
             "swarm member name must not be empty".to_owned(),
         ));
     }
-    if matches!(name, COORDINATOR_NAME | "all" | "user" | "self-reflect") {
+    if matches!(
+        name,
+        COORDINATOR_NAME | "all" | "user" | "self-reflect" | "chief-of-staff"
+    ) {
         return Err(CoreError::InvalidEntry(format!(
             "swarm member name '{name}' is reserved"
         )));
@@ -3927,5 +3931,25 @@ mod tests {
                 synced.wake_ups
             );
         });
+    }
+
+    #[test]
+    fn validate_member_slug_rejects_reserved_identities_including_chief_of_staff() {
+        for reserved in [
+            COORDINATOR_NAME,
+            "all",
+            "user",
+            "self-reflect",
+            "chief-of-staff",
+        ] {
+            let err = validate_member_slug(reserved)
+                .expect_err(&format!("reserved slug '{reserved}' must be rejected"));
+            assert!(
+                err.to_string().contains("reserved"),
+                "unexpected error for '{reserved}': {err}"
+            );
+        }
+        assert!(validate_member_slug("worker-1").is_ok());
+        assert!(validate_member_slug("cos-helper").is_ok());
     }
 }
