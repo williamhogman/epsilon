@@ -221,7 +221,7 @@ async fn discovery_agents_order_skills_metadata_only_prompts_and_system_prompt()
         ]
     );
 
-    // Skills sorted by name, workspace overrides global.
+    // Skills sorted by name; global skills cannot be shadowed by repo-local `.epsilon/skills` ([D85]).
     assert_eq!(bundle.skills.len(), 2);
     assert_eq!(bundle.skills[0].name, "deploy");
     assert_eq!(
@@ -229,13 +229,10 @@ async fn discovery_agents_order_skills_metadata_only_prompts_and_system_prompt()
         "Deploy release artifacts safely."
     );
     assert_eq!(bundle.skills[1].name, "rust-check");
-    assert_eq!(
-        bundle.skills[1].description,
-        "Workspace rust verification skill"
-    );
+    assert_eq!(bundle.skills[1].description, "Global rust skill");
     assert_eq!(
         bundle.skills[1].path,
-        "/work/repo/.epsilon/skills/rust-check/SKILL.md"
+        "/home/dev/.config/epsilon/skills/rust-check/SKILL.md"
     );
 
     // Prompts exposed as /<name>, workspace overrides global.
@@ -287,8 +284,9 @@ async fn discovery_agents_order_skills_metadata_only_prompts_and_system_prompt()
     assert!(sys_prompt.contains("`epsilon board`"));
 
     // Skill metadata present, full bodies NEVER dumped into base system prompt (ADR 0006).
-    assert!(sys_prompt.contains("rust-check"));
-    assert!(sys_prompt.contains("Workspace rust verification skill"));
+    assert!(sys_prompt.contains("global:rust-check"));
+    assert!(sys_prompt.contains("Global rust skill"));
+    assert!(!sys_prompt.contains("Workspace rust verification skill"));
     assert!(!sys_prompt.contains("SECRET_WORKSPACE_BODY_DO_NOT_LEAK"));
     assert!(!sys_prompt.contains("SECRET_GLOBAL_BODY_DO_NOT_LEAK"));
     assert!(!sys_prompt.contains("SECRET_DEPLOY_STEPS_BODY"));

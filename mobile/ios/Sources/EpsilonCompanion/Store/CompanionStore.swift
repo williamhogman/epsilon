@@ -72,8 +72,13 @@ final class CompanionStore {
     private var ffi: EpsilonFFI?
     private var pollTask: Task<Void, Never>?
 
+    private static let maxInboxCards = 256
+    private static let maxInboxApprovals = 256
+    private static let maxCosRawMessages = 512
+
     private var rawCardsById: [String: JSONValue] = [:]
     private var rawApprovalsById: [String: JSONValue] = [:]
+    private var cosSessionId: String?
     private var rawCosSnapshotJSON: String?
     private var requestCounter: UInt64 = 1
 
@@ -201,6 +206,10 @@ final class CompanionStore {
 
             self.pairingInfo = info
             self.lastSeq = 0
+            self.rawCardsById.removeAll()
+            self.rawApprovalsById.removeAll()
+            self.cosSessionId = nil
+            self.rawCosSnapshotJSON = nil
             self.errorBanner = nil
             self.connectionState = .reconnecting
             self.approvalSignedTick &+= 1
@@ -235,6 +244,7 @@ final class CompanionStore {
         lastSeq = 0
         rawCardsById.removeAll()
         rawApprovalsById.removeAll()
+        cosSessionId = nil
         rawCosSnapshotJSON = nil
         inbox = .empty
         pulse = .empty
@@ -255,6 +265,7 @@ final class CompanionStore {
             while !Task.isCancelled {
                 guard let self else { return }
                 await self.pollOnce()
+                // Temporary 3s polling fallback ('TBD, measure first') until Wave 2 replaces polling with push.
                 try? await Task.sleep(for: .seconds(3))
             }
         }
@@ -300,6 +311,7 @@ final class CompanionStore {
             guard !Task.isCancelled, pairingInfo?.swarmIdHash == info.swarmIdHash else { return }
 
             var inboxDirty = false
+            var cosSessionIdToOpen: String?
 
             for item in sequenced {
                 if item.seq > lastSeq {
@@ -308,13 +320,27 @@ final class CompanionStore {
                 guard let opened = try? ffi.openEnvelope(item.envelope) else {
                     continue
                 }
-                if ingestOpenedMessage(opened) {
+                let outcome = ingestOpenedMessage(opened)
+                if outcome.inboxDirty {
                     inboxDirty = true
+                }
+                if let sessionId = outcome.cosSessionIdToOpen {
+                    cosSessionIdToOpen = sessionId
                 }
             }
 
             if inboxDirty {
                 reprojectInbox()
+            }
+
+            if let sessionIdToOpen = cosSessionIdToOpen {
+                guard !Task.isCancelled, pairingInfo?.swarmIdHash == info.swarmIdHash else { return }
+                try? await sendRPCRequest(
+                    method: "session.open",
+                    params: .object([
+                        "session_id": .string(sessionIdToOpen)
+                    ])
+                )
             }
 
             connectionState = .connected
@@ -576,12 +602,19 @@ final class CompanionStore {
 
     // MARK: - Opened Envelope Ingestion
 
-    private func ingestOpenedMessage(_ message: JSONValue) -> Bool {
+    private struct IngestOutcome {
+        var inboxDirty: Bool = false
+        var cosSessionIdToOpen: String?
+    }
+
+    private func ingestOpenedMessage(_ message: JSONValue) -> IngestOutcome {
         guard let obj = message.objectValue,
               let kind = obj["kind"]?.stringValue
         else {
-            return false
+            return IngestOutcome()
         }
+
+        var outcome = IngestOutcome()
 
         switch kind {
         case "pending_approval_notice":
@@ -589,30 +622,39 @@ final class CompanionStore {
                 var record = obj
                 record.removeValue(forKey: "kind")
                 rawApprovalsById[approvalId] = .object(record)
-                return true
+                pruneAndBoundInboxCaches(nowMs: Self.nowEpochMs())
+                outcome.inboxDirty = true
             }
-            return false
+            return outcome
 
         case "server_frame":
-            guard let result = obj["result"]?.objectValue else { return false }
-            var inboxChanged = false
+            guard let result = obj["result"]?.objectValue else { return outcome }
 
             if result["cards"] != nil || result["approvals"] != nil || result["open_cards"] != nil {
                 if let cards = (result["cards"] ?? result["open_cards"])?.arrayValue {
+                    var nextCards: [String: JSONValue] = [:]
+                    nextCards.reserveCapacity(min(cards.count, Self.maxInboxCards))
                     for card in cards {
                         if let id = card.objectValue?["card_id"]?.stringValue {
-                            rawCardsById[id] = card
-                            inboxChanged = true
+                            nextCards[id] = card
                         }
                     }
+                    rawCardsById = nextCards
+                    outcome.inboxDirty = true
                 }
                 if let approvals = result["approvals"]?.arrayValue {
+                    var nextApprovals: [String: JSONValue] = [:]
+                    nextApprovals.reserveCapacity(min(approvals.count, Self.maxInboxApprovals))
                     for rec in approvals {
                         if let id = rec.objectValue?["approval_id"]?.stringValue {
-                            rawApprovalsById[id] = rec
-                            inboxChanged = true
+                            nextApprovals[id] = rec
                         }
                     }
+                    rawApprovalsById = nextApprovals
+                    outcome.inboxDirty = true
+                }
+                if outcome.inboxDirty {
+                    pruneAndBoundInboxCaches(nowMs: Self.nowEpochMs())
                 }
             }
 
@@ -624,10 +666,48 @@ final class CompanionStore {
                 }
             }
 
-            if let rawMessages = result["messages"] ?? result["entries"] {
+            // `user_agent.status` returns `{ initialized, user_agent: { session_id, ... } }`.
+            // Follow up with `session.open` for that `session_id` to load real CoS conversation history.
+            if let userAgentObj = result["user_agent"]?.objectValue,
+               let rawSessionId = userAgentObj["session_id"]?.stringValue
+            {
+                let trimmedSessionId = rawSessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmedSessionId.isEmpty {
+                    self.cosSessionId = trimmedSessionId
+                    outcome.cosSessionIdToOpen = trimmedSessionId
+                }
+            } else if result["initialized"]?.boolValue == false {
+                self.cosSessionId = nil
+            }
+
+            // `session.open` returns `{ session, meta, entries, active_branch, latest_seq }`.
+            // Prefer `active_branch` (linear conversation branch), falling back to `entries` / `messages`.
+            let responseSessionId = result["session"]?.objectValue?["session_id"]?.stringValue
+            let matchesCosSession = responseSessionId == nil
+                || cosSessionId == nil
+                || responseSessionId == cosSessionId
+
+            if matchesCosSession,
+               let rawEntries = (result["active_branch"] ?? result["entries"] ?? result["messages"])?.arrayValue
+            {
+                let boundedEntries = rawEntries.count > Self.maxCosRawMessages
+                    ? Array(rawEntries.suffix(Self.maxCosRawMessages))
+                    : rawEntries
+
+                let activeStatus: JSONValue
+                if let explicitStatus = result["active_status"], explicitStatus != .null {
+                    activeStatus = explicitStatus
+                } else if let sessionState = result["session"]?.objectValue?["state"]?.stringValue,
+                          sessionState == "streaming" || sessionState == "running_tool" || sessionState == "compacting"
+                {
+                    activeStatus = .string("Working...")
+                } else {
+                    activeStatus = .null
+                }
+
                 let cosPayload: JSONValue = .object([
-                    "messages": rawMessages,
-                    "active_status": result["active_status"] ?? .null
+                    "messages": .array(boundedEntries),
+                    "active_status": activeStatus
                 ])
                 if let cosJSON = try? cosPayload.toJSONString(),
                    let projected = try? EpsilonFFI.parseCosMessages(rawJSON: cosJSON, includeTrace: false)
@@ -637,20 +717,91 @@ final class CompanionStore {
                 }
             }
 
-            return inboxChanged
+            return outcome
 
         default:
-            return false
+            return outcome
         }
     }
 
+    private func pruneAndBoundInboxCaches(nowMs: UInt64) {
+        Self.pruneAndBoundMap(
+            &rawCardsById,
+            maxCount: Self.maxInboxCards,
+            nowMs: nowMs,
+            isOpen: { Self.isOpenCard($0, nowMs: $1) }
+        )
+        Self.pruneAndBoundMap(
+            &rawApprovalsById,
+            maxCount: Self.maxInboxApprovals,
+            nowMs: nowMs,
+            isOpen: { Self.isOpenApproval($0, nowMs: $1) }
+        )
+    }
+
+    private static func isOpenCard(_ raw: JSONValue, nowMs: UInt64) -> Bool {
+        guard let obj = raw.objectValue else { return false }
+        guard obj["state"]?.stringValue?.lowercased() == "open" else { return false }
+        let expiresAtMs = obj["kind"]?.objectValue?["expires_at_ms"]?.uint64Value
+            ?? obj["expires_at_ms"]?.uint64Value
+        if let expiresAtMs, nowMs >= expiresAtMs {
+            return false
+        }
+        return true
+    }
+
+    private static func isOpenApproval(_ raw: JSONValue, nowMs: UInt64) -> Bool {
+        guard let obj = raw.objectValue else { return false }
+        guard obj["status"]?.stringValue?.lowercased() == "pending" else { return false }
+        if let expiresAtMs = obj["expires_at_ms"]?.uint64Value, nowMs >= expiresAtMs {
+            return false
+        }
+        return true
+    }
+
+    private static func pruneAndBoundMap(
+        _ map: inout [String: JSONValue],
+        maxCount: Int,
+        nowMs: UInt64,
+        isOpen: (JSONValue, UInt64) -> Bool
+    ) {
+        guard map.count > maxCount else { return }
+
+        // Evict resolved/expired/stale entries before open items, then keep newest `created_at_ms`
+        // with deterministic ID tie-breaking (`PR-01`, `PR-08`).
+        let kept = map.sorted { lhs, rhs in
+            let lhsOpen = isOpen(lhs.value, nowMs)
+            let rhsOpen = isOpen(rhs.value, nowMs)
+            if lhsOpen != rhsOpen {
+                return lhsOpen && !rhsOpen
+            }
+            let lhsCreated = lhs.value.objectValue?["created_at_ms"]?.uint64Value ?? 0
+            let rhsCreated = rhs.value.objectValue?["created_at_ms"]?.uint64Value ?? 0
+            if lhsCreated != rhsCreated {
+                return lhsCreated > rhsCreated
+            }
+            return lhs.key < rhs.key
+        }
+        .prefix(maxCount)
+
+        var bounded: [String: JSONValue] = [:]
+        bounded.reserveCapacity(maxCount)
+        for (key, value) in kept {
+            bounded[key] = value
+        }
+        map = bounded
+    }
+
     private func reprojectInbox() {
+        let nowMs = Self.nowEpochMs()
+        pruneAndBoundInboxCaches(nowMs: nowMs)
+
         let snapshot: JSONValue = .object([
             "cards": .array(Array(rawCardsById.values)),
             "approvals": .array(Array(rawApprovalsById.values))
         ])
         guard let rawJSON = try? snapshot.toJSONString(),
-              let projected = try? EpsilonFFI.parseInboxSnapshot(rawJSON: rawJSON, nowMs: Self.nowEpochMs())
+              let projected = try? EpsilonFFI.parseInboxSnapshot(rawJSON: rawJSON, nowMs: nowMs)
         else {
             return
         }
@@ -671,8 +822,23 @@ final class CompanionStore {
     }
 
     private func applyOptimisticResolution(itemId: String, nextState: String) {
+        for item in inbox.items where item.id == itemId {
+            rawCardsById.removeValue(forKey: item.id)
+            rawApprovalsById.removeValue(forKey: item.id)
+            if let cardId = item.card?.cardId {
+                rawCardsById.removeValue(forKey: cardId)
+            }
+            if let approvalId = item.approval?.approvalId {
+                rawApprovalsById.removeValue(forKey: approvalId)
+            }
+        }
+
         let updated = inbox.items.map { item -> MobileInboxItem in
             guard item.id == itemId else { return item }
+            // Decided approvals must use urgencyRank 3 matching Rust `projections.rs:152`;
+            // responded non-approval cards use 2, other closed cards use 3.
+            let resolvedUrgencyRank: UInt8 =
+                (item.itemKind == "approval" || item.approval != nil || nextState != "responded") ? 3 : 2
             return MobileInboxItem(
                 id: item.id,
                 itemKind: item.itemKind,
@@ -684,12 +850,21 @@ final class CompanionStore {
                 state: nextState,
                 isOpen: false,
                 isExpired: false,
-                urgencyRank: 2,
+                urgencyRank: resolvedUrgencyRank,
                 createdAtMs: item.createdAtMs,
                 expiresAtMs: item.expiresAtMs,
                 approval: item.approval,
                 card: item.card
             )
+        }
+        .sorted { lhs, rhs in
+            let lhsDeadline = lhs.isOpen ? (lhs.expiresAtMs ?? UInt64.max) : UInt64.max
+            let rhsDeadline = rhs.isOpen ? (rhs.expiresAtMs ?? UInt64.max) : UInt64.max
+            if lhs.urgencyRank != rhs.urgencyRank { return lhs.urgencyRank < rhs.urgencyRank }
+            if lhs.isExpired != rhs.isExpired { return !lhs.isExpired && rhs.isExpired }
+            if lhsDeadline != rhsDeadline { return lhsDeadline < rhsDeadline }
+            if lhs.createdAtMs != rhs.createdAtMs { return lhs.createdAtMs > rhs.createdAtMs }
+            return lhs.id < rhs.id
         }
         let openCount = updated.filter(\.isOpen).count
         let approvalCount = updated.filter { $0.isOpen && $0.itemKind == "approval" }.count

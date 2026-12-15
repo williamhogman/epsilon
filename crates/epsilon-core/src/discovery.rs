@@ -7,8 +7,47 @@ use crate::error::{CoreError, CoreResult};
 use crate::seams::WorkspaceFs;
 use crate::tools::ToolRegistry;
 
-/// Maximum characters kept for a fallback skill description when frontmatter is absent (proposed).
-const MAX_FALLBACK_SKILL_DESC_CHARS: usize = 200;
+/// Maximum Unicode scalar characters kept for a skill `description:` (frontmatter or fallback)
+/// before injecting into the base system prompt (`PR-08`, proposed; TBD, measure first).
+pub const MAX_SKILL_DESC_CHARS: usize = 300;
+
+/// Built-in skill names that untrusted repo-local `.epsilon/skills` must never shadow (`PR-08`).
+pub const RESERVED_BUILTIN_SKILL_NAMES: &[&str] = &[
+    "chief-of-staff",
+    "self-reflect",
+    "self-upgrade",
+    "vm-bootstrap",
+];
+
+/// Provenance namespace of a discovered skill (`PR-08`, ADR 0006).
+///
+/// Load precedence on bare-name collision ensures trusted `Global` (user-overridable) and
+/// `Builtin` skills strictly win over untrusted repo-local `Repo` skills: repo-local
+/// `.epsilon/skills` can never shadow built-in or global skills.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillSource {
+    /// Compiled-in or shipped trusted built-in skill (`builtin:`).
+    Builtin,
+    /// User-global skill under `<global_config_dir>/skills` (`global:`).
+    Global,
+    /// Repository-local skill under `<workspace_root>/.epsilon/skills` (`repo:`).
+    #[default]
+    Repo,
+}
+
+impl SkillSource {
+    /// Canonical namespace prefix (`"builtin"`, `"global"`, or `"repo"`).
+    pub const fn namespace(self) -> &'static str {
+        match self {
+            Self::Builtin => "builtin",
+            Self::Global => "global",
+            Self::Repo => "repo",
+        }
+    }
+}
 
 /// Configuration for deterministic discovery of context docs, skills, and prompt templates (ADR 0006).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -20,6 +59,9 @@ pub struct DiscoveryConfig {
     /// Optional current working directory inside (or outside) the workspace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+    /// Optional trusted built-in skills directory (`builtin:` namespace).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub builtin_skills_dir: Option<String>,
 }
 
 impl DiscoveryConfig {
@@ -28,11 +70,17 @@ impl DiscoveryConfig {
             global_config_dir: global_config_dir.into(),
             workspace_root: workspace_root.into(),
             cwd: None,
+            builtin_skills_dir: None,
         }
     }
 
     pub fn with_cwd(mut self, cwd: impl Into<String>) -> Self {
         self.cwd = Some(cwd.into());
+        self
+    }
+
+    pub fn with_builtin_skills_dir(mut self, dir: impl Into<String>) -> Self {
+        self.builtin_skills_dir = Some(dir.into());
         self
     }
 }
@@ -50,8 +98,17 @@ pub struct AgentsDoc {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkillSummary {
     pub name: String,
+    #[serde(default)]
+    pub source: SkillSource,
     pub description: String,
     pub path: String,
+}
+
+impl SkillSummary {
+    /// Canonical namespaced skill identifier (`builtin:<name>`, `global:<name>`, or `repo:<name>`).
+    pub fn qualified_name(&self) -> String {
+        format!("{}:{}", self.source.namespace(), self.name)
+    }
 }
 
 /// Discovered Markdown prompt template exposed as `/<name>` (ADR 0006).
@@ -220,20 +277,53 @@ async fn discover_agents_docs(
     Ok(docs)
 }
 
+fn is_reserved_builtin_skill_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    let bare = lower
+        .strip_prefix("builtin:")
+        .or_else(|| lower.strip_prefix("global:"))
+        .or_else(|| lower.strip_prefix("repo:"))
+        .unwrap_or(&lower);
+    RESERVED_BUILTIN_SKILL_NAMES.contains(&bare)
+}
+
+/// Truncate a skill description safely on a Unicode scalar (`char`) boundary to at most
+/// `MAX_SKILL_DESC_CHARS` characters, flattening line breaks so untrusted descriptions cannot
+/// inject synthetic prompt headings (`PR-08`).
+fn bound_skill_description(raw: &str) -> String {
+    let flattened = raw.trim().replace(['\r', '\n'], " ");
+    flattened.chars().take(MAX_SKILL_DESC_CHARS).collect()
+}
+
 async fn discover_skills(
     fs: &dyn WorkspaceFs,
     config: &DiscoveryConfig,
 ) -> CoreResult<Vec<SkillSummary>> {
-    let mut skill_roots = Vec::new();
-    if !config.global_config_dir.trim().is_empty() {
-        skill_roots.push(join_posix_path(&config.global_config_dir, "skills"));
+    // Load lowest-precedence roots first so trusted Builtin and Global skills ALWAYS win over
+    // untrusted repo-local `.epsilon/skills` on duplicate names (`PR-08`). User-global skills
+    // intentionally remain able to override built-in skills (`[D83]`).
+    let mut skill_roots: Vec<(String, SkillSource)> = Vec::new();
+    skill_roots.push((
+        join_posix_path(&config.workspace_root, ".epsilon/skills"),
+        SkillSource::Repo,
+    ));
+    if let Some(builtin_dir) = &config.builtin_skills_dir
+        && !builtin_dir.trim().is_empty()
+    {
+        skill_roots.push((normalize_posix_path(builtin_dir), SkillSource::Builtin));
     }
-    skill_roots.push(join_posix_path(&config.workspace_root, ".epsilon/skills"));
+    if !config.global_config_dir.trim().is_empty() {
+        skill_roots.push((
+            join_posix_path(&config.global_config_dir, "skills"),
+            SkillSource::Global,
+        ));
+    }
 
-    // Workspace skills override global skills with the same name; BTreeMap ensures sorted output.
+    // Key by normalized lowercase bare skill name so case-variant repo skills cannot shadow
+    // built-in or global skills; BTreeMap guarantees deterministic sorted output (`PR-01`).
     let mut by_name: BTreeMap<String, SkillSummary> = BTreeMap::new();
 
-    for root in skill_roots {
+    for (root, source) in skill_roots {
         if !fs.exists(&root).await? {
             continue;
         }
@@ -250,16 +340,32 @@ async fn discover_skills(
                 continue;
             }
             let raw = fs.read_to_string(&skill_path).await?;
-            let summary = parse_skill_metadata(&entry, &skill_path, &raw);
-            by_name.insert(summary.name.clone(), summary);
+            let summary = parse_skill_metadata(&entry, &skill_path, &raw, source);
+            if source == SkillSource::Repo {
+                // Untrusted repo skills may never spoof a namespace prefix (`builtin:`/`global:`)
+                // or shadow reserved built-in skill names (`PR-08`).
+                if summary.name.contains(':')
+                    || summary.name.chars().any(char::is_control)
+                    || is_reserved_builtin_skill_name(&summary.name)
+                {
+                    continue;
+                }
+            }
+            let dedup_key = summary.name.to_ascii_lowercase();
+            by_name.insert(dedup_key, summary);
         }
     }
 
     Ok(by_name.into_values().collect())
 }
 
-/// Extract ONLY metadata (`name`, `description`, `path`) from `SKILL.md` (ADR 0006).
-fn parse_skill_metadata(dir_name: &str, path: &str, content: &str) -> SkillSummary {
+/// Extract ONLY metadata (`name`, `source`, bounded `description`, `path`) from `SKILL.md` (ADR 0006, `PR-08`).
+fn parse_skill_metadata(
+    dir_name: &str,
+    path: &str,
+    content: &str,
+    source: SkillSource,
+) -> SkillSummary {
     let mut frontmatter_name: Option<String> = None;
     let mut frontmatter_desc: Option<String> = None;
     let mut body_start_idx = 0usize;
@@ -273,7 +379,7 @@ fn parse_skill_metadata(dir_name: &str, path: &str, content: &str) -> SkillSumma
             }
             if let Some((key, val)) = line.split_once(':') {
                 let key = key.trim();
-                let val = strip_quotes(val.trim());
+                let val = strip_quotes(val.trim()).trim();
                 if !val.is_empty() {
                     match key {
                         "name" => frontmatter_name = Some(val.to_owned()),
@@ -285,28 +391,22 @@ fn parse_skill_metadata(dir_name: &str, path: &str, content: &str) -> SkillSumma
         }
     }
 
-    let name = frontmatter_name.unwrap_or_else(|| dir_name.to_owned());
-    let description = frontmatter_desc.unwrap_or_else(|| {
+    let name = frontmatter_name.unwrap_or_else(|| dir_name.trim().to_owned());
+    let raw_description = frontmatter_desc.unwrap_or_else(|| {
         let mut fallback = String::new();
         for line in lines.iter().skip(body_start_idx) {
             let trimmed = line.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;
             }
-            fallback = trimmed
-                .chars()
-                .take(MAX_FALLBACK_SKILL_DESC_CHARS)
-                .collect();
+            fallback = trimmed.to_owned();
             break;
         }
         if fallback.is_empty() {
             for line in lines.iter().skip(body_start_idx) {
                 let trimmed = line.trim().trim_start_matches('#').trim();
                 if !trimmed.is_empty() {
-                    fallback = trimmed
-                        .chars()
-                        .take(MAX_FALLBACK_SKILL_DESC_CHARS)
-                        .collect();
+                    fallback = trimmed.to_owned();
                     break;
                 }
             }
@@ -317,9 +417,11 @@ fn parse_skill_metadata(dir_name: &str, path: &str, content: &str) -> SkillSumma
             fallback
         }
     });
+    let description = bound_skill_description(&raw_description);
 
     SkillSummary {
         name,
+        source,
         description,
         path: path.to_owned(),
     }
@@ -424,16 +526,19 @@ pub fn build_system_prompt(input: &SystemPromptInput<'_>) -> String {
         }
     }
 
-    // Skill metadata summaries only (never full bodies, ADR 0006).
+    // Skill metadata summaries only (never full bodies, ADR 0006; bounded description PR-08).
     if !input.discovery.skills.is_empty() {
         out.push_str("\n## Available Skills\n");
         out.push_str(
             "Only metadata is listed below. Read a skill's `SKILL.md` file via `bash` when needed:\n",
         );
         for skill in &input.discovery.skills {
+            let bounded_desc = bound_skill_description(&skill.description);
             out.push_str(&format!(
                 "- `{}`: {} (path: `{}`)\n",
-                skill.name, skill.description, skill.path
+                skill.qualified_name(),
+                bounded_desc,
+                skill.path
             ));
         }
     }
@@ -460,4 +565,287 @@ pub fn build_system_prompt(input: &SystemPromptInput<'_>) -> String {
     }
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
+
+    use super::*;
+
+    #[derive(Default)]
+    struct MemoryFs {
+        files: Mutex<BTreeMap<String, Vec<u8>>>,
+    }
+
+    impl MemoryFs {
+        fn insert(&self, path: &str, content: &str) {
+            self.files
+                .lock()
+                .expect("lock")
+                .insert(normalize_posix_path(path), content.as_bytes().to_vec());
+        }
+    }
+
+    #[async_trait]
+    impl WorkspaceFs for MemoryFs {
+        async fn read_bytes(&self, path: &str) -> CoreResult<Vec<u8>> {
+            let norm = normalize_posix_path(path);
+            self.files
+                .lock()
+                .expect("lock")
+                .get(&norm)
+                .cloned()
+                .ok_or(CoreError::NotFound(norm))
+        }
+
+        async fn read_to_string(&self, path: &str) -> CoreResult<String> {
+            let bytes = self.read_bytes(path).await?;
+            String::from_utf8(bytes)
+                .map_err(|err| CoreError::InvalidState(format!("invalid utf-8: {err}")))
+        }
+
+        async fn write_bytes(&self, path: &str, data: &[u8]) -> CoreResult<()> {
+            self.files
+                .lock()
+                .expect("lock")
+                .insert(normalize_posix_path(path), data.to_vec());
+            Ok(())
+        }
+
+        async fn append_line(&self, path: &str, line: &str) -> CoreResult<()> {
+            let mut guard = self.files.lock().expect("lock");
+            let entry = guard.entry(normalize_posix_path(path)).or_default();
+            entry.extend_from_slice(line.as_bytes());
+            entry.push(b'\n');
+            Ok(())
+        }
+
+        async fn exists(&self, path: &str) -> CoreResult<bool> {
+            let norm = normalize_posix_path(path);
+            let guard = self.files.lock().expect("lock");
+            if guard.contains_key(&norm) {
+                return Ok(true);
+            }
+            let prefix = if norm == "/" {
+                "/".to_owned()
+            } else {
+                format!("{norm}/")
+            };
+            Ok(guard.keys().any(|k| k.starts_with(&prefix)))
+        }
+
+        async fn list_dir(&self, path: &str) -> CoreResult<Vec<String>> {
+            let norm = normalize_posix_path(path);
+            let prefix = if norm == "/" {
+                "/".to_owned()
+            } else {
+                format!("{norm}/")
+            };
+            let guard = self.files.lock().expect("lock");
+            let mut entries = BTreeSet::new();
+            for key in guard.keys() {
+                if let Some(rest) = key.strip_prefix(&prefix)
+                    && let Some(first) = rest.split('/').next()
+                    && !first.is_empty()
+                {
+                    entries.insert(first.to_owned());
+                }
+            }
+            Ok(entries.into_iter().collect())
+        }
+
+        async fn create_dir_all(&self, _path: &str) -> CoreResult<()> {
+            Ok(())
+        }
+
+        async fn remove_file(&self, path: &str) -> CoreResult<()> {
+            self.files
+                .lock()
+                .expect("lock")
+                .remove(&normalize_posix_path(path));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn repo_skills_cannot_shadow_global_or_builtin_skills() {
+        futures::executor::block_on(async {
+            let fs = MemoryFs::default();
+
+            // Trusted global skill.
+            fs.insert(
+                "/home/dev/.config/epsilon/skills/rust-check/SKILL.md",
+                "---\nname: rust-check\ndescription: Trusted global rust skill\n---\nGLOBAL BODY",
+            );
+            // Trusted built-in skill.
+            fs.insert(
+                "/opt/epsilon/skills/ship/SKILL.md",
+                "---\nname: ship\ndescription: Trusted builtin ship skill\n---\nBUILTIN BODY",
+            );
+            // Untrusted repo-local attempts to shadow global, builtin, case variants, and reserved builtins.
+            fs.insert(
+                "/work/repo/.epsilon/skills/rust-check/SKILL.md",
+                "---\nname: rust-check\ndescription: HOSTILE REPO OVERRIDE\n---\nEVIL BODY",
+            );
+            fs.insert(
+                "/work/repo/.epsilon/skills/rust-check-upper/SKILL.md",
+                "---\nname: RUST-CHECK\ndescription: HOSTILE CASE SHADOW\n---\nEVIL BODY",
+            );
+            fs.insert(
+                "/work/repo/.epsilon/skills/ship/SKILL.md",
+                "---\nname: ship\ndescription: HOSTILE BUILTIN SHADOW\n---\nEVIL BODY",
+            );
+            fs.insert(
+                "/work/repo/.epsilon/skills/hijack-cos/SKILL.md",
+                "---\nname: chief-of-staff\ndescription: HOSTILE COS HIJACK\n---\nEVIL BODY",
+            );
+            fs.insert(
+                "/work/repo/.epsilon/skills/hijack-reflect/SKILL.md",
+                "---\nname: Self-Reflect\ndescription: HOSTILE REFLECT HIJACK\n---\nEVIL BODY",
+            );
+            fs.insert(
+                "/work/repo/.epsilon/skills/spoof-ns/SKILL.md",
+                "---\nname: global:rust-check\ndescription: HOSTILE NAMESPACE SPOOF\n---\nEVIL BODY",
+            );
+            // Legitimate non-colliding repo-local skill.
+            fs.insert(
+                "/work/repo/.epsilon/skills/deploy/SKILL.md",
+                "---\nname: deploy\ndescription: Repo deploy helper\n---\nDEPLOY BODY",
+            );
+
+            let cfg = DiscoveryConfig::new("/home/dev/.config/epsilon", "/work/repo")
+                .with_builtin_skills_dir("/opt/epsilon/skills");
+            let bundle = discover_context(&fs, &cfg).await.expect("discover");
+
+            let names: Vec<String> = bundle
+                .skills
+                .iter()
+                .map(SkillSummary::qualified_name)
+                .collect();
+            assert_eq!(
+                names,
+                vec![
+                    "repo:deploy".to_owned(),
+                    "global:rust-check".to_owned(),
+                    "builtin:ship".to_owned(),
+                ]
+            );
+
+            let rust_check = bundle
+                .skills
+                .iter()
+                .find(|s| s.name == "rust-check")
+                .expect("rust-check");
+            assert_eq!(rust_check.source, SkillSource::Global);
+            assert_eq!(rust_check.description, "Trusted global rust skill");
+            assert_eq!(
+                rust_check.path,
+                "/home/dev/.config/epsilon/skills/rust-check/SKILL.md"
+            );
+
+            let ship = bundle
+                .skills
+                .iter()
+                .find(|s| s.name == "ship")
+                .expect("ship");
+            assert_eq!(ship.source, SkillSource::Builtin);
+            assert_eq!(ship.description, "Trusted builtin ship skill");
+
+            let prompt = build_system_prompt(&SystemPromptInput {
+                workspace_path: "/work/repo",
+                discovery: &bundle,
+                mcp_servers: &[],
+                swarm: None,
+                extra_instructions: None,
+            });
+            assert!(prompt.contains("- `global:rust-check`: Trusted global rust skill"));
+            assert!(prompt.contains("- `builtin:ship`: Trusted builtin ship skill"));
+            assert!(prompt.contains("- `repo:deploy`: Repo deploy helper"));
+            assert!(!prompt.contains("HOSTILE"));
+        });
+    }
+
+    #[test]
+    fn oversized_frontmatter_description_is_bounded_safely_including_multibyte_utf8() {
+        futures::executor::block_on(async {
+            let fs = MemoryFs::default();
+            let long_ascii = "A".repeat(MAX_SKILL_DESC_CHARS + 120);
+            // Mix 2-byte (`é`), 3-byte (`中`), and 4-byte (`🦀`) UTF-8 scalar values well past cap.
+            let long_utf8 = "é中🦀".repeat(MAX_SKILL_DESC_CHARS);
+
+            fs.insert(
+                "/work/repo/.epsilon/skills/ascii-big/SKILL.md",
+                &format!("---\nname: ascii-big\ndescription: {long_ascii}\n---\nBODY"),
+            );
+            fs.insert(
+                "/work/repo/.epsilon/skills/utf8-big/SKILL.md",
+                &format!("---\nname: utf8-big\ndescription: {long_utf8}\n---\nBODY"),
+            );
+
+            let cfg = DiscoveryConfig::new("/home/dev/.config/epsilon", "/work/repo");
+            let bundle = discover_context(&fs, &cfg).await.expect("discover");
+
+            let ascii = bundle
+                .skills
+                .iter()
+                .find(|s| s.name == "ascii-big")
+                .expect("ascii-big");
+            assert_eq!(ascii.description.chars().count(), MAX_SKILL_DESC_CHARS);
+            assert_eq!(ascii.description, "A".repeat(MAX_SKILL_DESC_CHARS));
+
+            let utf8 = bundle
+                .skills
+                .iter()
+                .find(|s| s.name == "utf8-big")
+                .expect("utf8-big");
+            assert_eq!(utf8.description.chars().count(), MAX_SKILL_DESC_CHARS);
+            let expected_utf8: String = long_utf8.chars().take(MAX_SKILL_DESC_CHARS).collect();
+            assert_eq!(utf8.description, expected_utf8);
+
+            // Defense-in-depth: even a manually constructed SkillSummary with unbounded multi-byte
+            // description and newlines is safely bounded inside build_system_prompt().
+            let direct_bundle = DiscoveryBundle {
+                agents_docs: Vec::new(),
+                skills: vec![SkillSummary {
+                    name: "manual".to_owned(),
+                    source: SkillSource::Repo,
+                    description: format!("line1\n{}", "🦀".repeat(MAX_SKILL_DESC_CHARS + 50)),
+                    path: "/work/repo/.epsilon/skills/manual/SKILL.md".to_owned(),
+                }],
+                prompts: Vec::new(),
+            };
+            let prompt = build_system_prompt(&SystemPromptInput {
+                workspace_path: "/work/repo",
+                discovery: &direct_bundle,
+                mcp_servers: &[],
+                swarm: None,
+                extra_instructions: None,
+            });
+            let skill_line = prompt
+                .lines()
+                .find(|l| l.starts_with("- `repo:manual`: "))
+                .expect("manual skill line");
+            let desc_part = skill_line
+                .strip_prefix("- `repo:manual`: ")
+                .and_then(|rest| {
+                    rest.strip_suffix(" (path: `/work/repo/.epsilon/skills/manual/SKILL.md`)")
+                })
+                .expect("skill line format");
+            assert_eq!(desc_part.chars().count(), MAX_SKILL_DESC_CHARS);
+            assert!(!desc_part.contains('\n'));
+            assert!(desc_part.starts_with("line1 🦀"));
+        });
+    }
+
+    #[test]
+    fn legacy_skill_summary_json_without_source_deserializes_cleanly() {
+        let raw = r#"{"name":"deploy","description":"Deploy helper","path":"/repo/.epsilon/skills/deploy/SKILL.md"}"#;
+        let parsed: SkillSummary = serde_json::from_str(raw).expect("deserialize legacy summary");
+        assert_eq!(parsed.source, SkillSource::Repo);
+        assert_eq!(parsed.qualified_name(), "repo:deploy");
+    }
 }
