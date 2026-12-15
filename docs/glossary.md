@@ -1,11 +1,14 @@
 # Glossary
 
-Status: Draft v1 (2026-12-11). Canonical vocabulary for `epsilon`. Use these
+Status: Draft v2 (2026-12-15). Canonical vocabulary for `epsilon`. Use these
 terms with their exact meanings; do not coin synonyms.
 
 - **Agent loop**: One turn cycle of projecting the active session branch to
   Gemini, streaming text/thoughts/tool calls, executing `bash` or `view_image`,
   and appending entries to the JSONL tree (ADR 0004).
+- **CardTriage**: Durable causal `ScopeSyncLog` operation recording user snooze
+  and triage state on a Board `Card` with wake-on-activity across surfaces
+  `[D83]` `[D85]` (ADR 0021).
 - **Compaction node**: An append-only JSONL entry storing a summary checkpoint
   and boundary pointer so raw history stays lossless on disk `[D16]` (ADR 0004).
 - **Core tool**: One of the two built-in LLM tools shipped by `epsilon`
@@ -24,6 +27,10 @@ terms with their exact meanings; do not coin synonyms.
   coordinator, and Gemini client `[D1]`.
 - **Headless mode**: Non-interactive execution of `epsilon` for scripted runs,
   SSH stdio bridging, or autonomous worker loops `[D1]` `[D11]`.
+- **InboxProjection**: Single canonical pure Layer-5 read projection in
+  `epsilon-core` ranking Open Cards, receiver-validated approvals, snoozes, and
+  `delegated_by` provenance identically across CLI, TUI, WebUI, and Mobile
+  `[D83]` `[D84]` `[D85]` (ADR 0021).
 - **MCP CLI bridge**: Daemon-managed persistent MCP server connections exposed
   to agents on demand via `epsilon mcp` subcommands inside `bash` `[D26]`
   `[D32]` (ADR 0006).
@@ -32,10 +39,20 @@ terms with their exact meanings; do not coin synonyms.
 - **Quorum**: Historical three-reviewer acceptance process from superseded
   ADR 0002, retired in favor of single-reviewer risk-tiered review `[D64]`
   (ADR 0015).
+- **ReadOnlyProxyMethod**: Exhaustive protocol enum governing every RPC method
+  permitted across `--node` mesh read routing and peer scoping so unscoped
+  bypasses fail at compile time `[D84]` `[D85]` (ADR 0021).
 - **Remote VM**: An SSH-accessible machine hosting an `epsilon daemon` reached
   via `epsilon ssh <host>` `[D11]` `[D31]` (ADR 0005).
 - **RPC transport**: Sequenced newline-delimited JSON-RPC protocol over local
   Unix socket or SSH stdio bridge supporting reconnect replay `[D18]` (ADR 0005).
+- **ScopeNode**: Recursive hierarchy node (`Mesh -> Project -> Swarm -> Agent`)
+  owning an optional `ScopeSyncLog`, inheritable policy, `memory/` directory,
+  and workspace `[D80]` `[D85]` (ADR 0021).
+- **ScopeSyncLog**: Scope-generalized causal append-only sync substrate
+  replicating `BoardEntry`, `SessionAppend`, content-addressed `MemoryWrite`,
+  `CardTriage`, and `LeaseGrant` ops with offline convergence `[D40]` `[D80]`
+  `[D85]` (ADR 0021).
 - **Seam**: A Rust trait boundary separating pure core logic from real OS,
   clock, filesystem, process, workspace, or Gemini network I/O `[D6]`.
 - **Session tree**: Append-only JSONL file where every entry carries `id` and
