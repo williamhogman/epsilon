@@ -77,6 +77,11 @@ fn resolve_swarm_title<'a>(state: &'a WebUiState, swarm_id: &'a str) -> &'a str 
 
 fn resolve_session_title(state: &WebUiState) -> (Option<&str>, &str) {
     if let Some(meta) = &state.session_meta {
+        if state.is_user_agent_session(&meta.session_id)
+            || meta.agent_name.as_deref() == Some("user-agent")
+        {
+            return (Some("User Agent"), "Chief of Staff");
+        }
         let swarm_crumb = meta
             .swarm_id
             .as_ref()
@@ -199,14 +204,16 @@ fn render_header(state: &WebUiState, show_inspector: bool, out: &mut String) {
         );
     }
 
-    let (theme_ico, theme_title) = match state.theme {
-        ThemeMode::Dark => (icons::SUN, "Switch to Light mode"),
-        ThemeMode::Light => (icons::MOON, "Switch to Dark mode"),
-    };
-    let _ = write!(
-        out,
-        r#"<button type="button" class="eps-icon-btn eps-theme-btn" data-action="toggle-theme" title="{theme_title}" aria-label="{theme_title}">{theme_ico}</button>"#
-    );
+    if !state.sidebar_open {
+        let (theme_ico, theme_title) = match state.theme {
+            ThemeMode::Dark => (icons::SUN, "Switch to Light mode"),
+            ThemeMode::Light => (icons::MOON, "Switch to Dark mode"),
+        };
+        let _ = write!(
+            out,
+            r#"<button type="button" class="eps-icon-btn eps-theme-btn" data-action="toggle-theme" title="{theme_title}" aria-label="{theme_title}">{theme_ico}</button>"#
+        );
+    }
 
     let insp_cls = if show_inspector { " is-active" } else { "" };
     let inbox_dot = if state.inbox_pending_count > 0 && !show_inspector {
@@ -436,7 +443,7 @@ fn render_empty_transcript(out: &mut String) {
     );
     let _ = write!(
         out,
-        r#"<button type="button" class="eps-quick-pill" data-action="open-user-agent">{}<span>User Agent</span></button>"#,
+        r#"<button type="button" class="eps-quick-pill" data-action="open-user-agent">{}<span>Chief of Staff</span></button>"#,
         icons::SPARKLE
     );
     let _ = write!(
@@ -818,20 +825,11 @@ fn render_model_popover(state: &WebUiState, out: &mut String) {
     out.push_str("</div></div>");
 
     // Quiet secondary session utilities tucked inside popover
-    let pair_cls = if state.rendezvous_pairing.is_some() {
-        " is-on"
-    } else {
-        ""
-    };
     out.push_str(r#"<div class="eps-popover-footer">"#);
     let _ = write!(
         out,
         r#"<button type="button" class="eps-popover-action" data-action="compact-session" title="Compact session (/compact)">{}<span>Compact</span></button>"#,
         icons::COMPACT
-    );
-    let _ = write!(
-        out,
-        r#"<button type="button" class="eps-popover-action{pair_cls}" data-action="open-modal" data-modal="pair_mobile" title="Pair Mobile / Zero-Knowledge Rendezvous"><span>Pair Mobile</span></button>"#
     );
     out.push_str("</div></div></details>");
 }

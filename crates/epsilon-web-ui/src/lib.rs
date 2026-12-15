@@ -35,14 +35,16 @@ pub use rendezvous_crypto::{
 pub use state::{
     ALL_THINKING_LEVELS, AssistantTurnView, BashBlockView, BudgetSummarySnapshot,
     DEFAULT_MODEL_NAME, DaemonInfoSnapshot, DiagnosticErrorEntry, FALLBACK_MODELS, ImageMarkerView,
-    InboundPolicySnapshot, MAX_DIAGNOSTIC_ERRORS, MeshStatusSnapshot, QueuedPromptChip,
-    RemoteSessionContext, RendezvousPairingView, SwarmKey, SwarmTreeRow, ThoughtBlockState,
-    TreeNodeRow, WebCardKind, WebCardStatus, WebCardView, WebSessionSummary, WebSwarmSummary,
-    WebTranscriptItem, WebUiState, extract_mentions, model_badges, thinking_level_label,
+    InboundPolicySnapshot, InboxFilterCounts, InboxItemKind, InboxTriageRow, MAX_DIAGNOSTIC_ERRORS,
+    MeshStatusSnapshot, QueuedPromptChip, RemoteSessionContext, RendezvousPairingView, SwarmKey,
+    SwarmTreeRow, ThoughtBlockState, TreeNodeRow, WebCardChoice, WebCardKind, WebCardStatus,
+    WebCardView, WebSessionSummary, WebSwarmSummary, WebTranscriptItem, WebUiState,
+    extract_mentions, model_badges, thinking_level_label,
 };
 pub use transport::{
-    ActiveModal, ConnectionStatus, EnvelopeCodec, InspectorTab, PlaintextJsonCodec, QueueTransport,
-    ThemeMode, TransportError, TransportKind, UiEvent, WebAction, WebTransport, WebView,
+    ActiveModal, ConnectionStatus, EnvelopeCodec, InboxFilter, InspectorTab, PlaintextJsonCodec,
+    QueueTransport, ThemeMode, TransportError, TransportKind, UiEvent, WebAction, WebTransport,
+    WebView,
 };
 pub use wasm_abi::{
     ABI_ERR_CRYPTO, ABI_ERR_JSON, ABI_ERR_UNINITIALIZED, ABI_ERR_UTF8, ABI_OK, WasmHostBridge,
@@ -1170,6 +1172,25 @@ mod tests {
                     "swarm_id": "sw-1",
                     "choice": "Approve",
                     "text": null
+                }),
+                "set_inbox_filter" => json!({ "type": tag, "filter": "approvals" }),
+                "inbox_move" => json!({ "type": tag, "delta": 1 }),
+                "inbox_toggle_expand" => json!({ "type": tag, "item_id": "card-1" }),
+                "inbox_quick_approve" | "inbox_quick_deny" | "inbox_quick_snooze" => {
+                    json!({ "type": tag })
+                }
+                "snooze_card" | "unsnooze_card" => {
+                    json!({ "type": tag, "card_id": "card-1" })
+                }
+                "discuss_card_with_cos" => json!({
+                    "type": tag,
+                    "card_id": "card-1",
+                    "is_approval": false
+                }),
+                "toggle_retired_workers" => json!({
+                    "type": tag,
+                    "swarm_id": "sw-1",
+                    "host_peer": null
                 }),
                 other => {
                     // Any newly added tag in app.js still gets deserialized (and fails loudly
@@ -2792,8 +2813,22 @@ mod tests {
         assert!(html.contains("Attention Inbox"));
         assert!(html.contains("is-amber"));
         assert!(html.contains("DevServer"));
-        assert!(html.contains("EphemeralVm"));
         assert!(html.contains("Approve Once"));
+        // Decided approvals (`ApprovalStatus::Denied`) live under the Resolved filter ([D83]).
+        state.handle_ui_event(
+            UiEvent::SetInboxFilter {
+                filter: InboxFilter::Resolved,
+            },
+            &mut transport,
+        );
+        let resolved_html = state.render_app_html();
+        assert!(resolved_html.contains("EphemeralVm"));
+        state.handle_ui_event(
+            UiEvent::SetInboxFilter {
+                filter: InboxFilter::AllOpen,
+            },
+            &mut transport,
+        );
         assert!(html.contains("Approve for Swarm"));
         assert!(html.contains("Deny"));
 
@@ -3707,7 +3742,7 @@ mod tests {
             status: WebCardStatus::Open,
             kind: WebCardKind::Question {
                 prompt: "Pick one".to_owned(),
-                choices: vec!["A".to_owned()],
+                choices: vec![WebCardChoice::new("A", "A")],
                 multi_select: false,
                 allow_freeform: true,
             },
@@ -3758,7 +3793,7 @@ mod tests {
             status: WebCardStatus::Open,
             kind: WebCardKind::Question {
                 prompt: "Proceed?".to_owned(),
-                choices: vec!["Yes".to_owned()],
+                choices: vec![WebCardChoice::new("Yes", "Yes")],
                 multi_select: false,
                 allow_freeform: false,
             },
@@ -4055,15 +4090,32 @@ mod tests {
         assert!(html.contains("Deep Obsidian Dark"));
         assert!(html.contains(r#"data-action="respond-card""#));
         assert!(html.contains(r#"data-action="respond-card-form""#));
-        assert!(html.contains("eps-card-handoff"));
-        assert!(html.contains("epsilon/ui-diagnostics"));
-        assert!(html.contains("NO REFUTATION"));
-        assert!(html.contains("eps-depth-1"));
         assert!(!html.contains("<script>xss()</script>"));
         assert!(html.contains("&lt;script&gt;xss()&lt;/script&gt;"));
         assert!(!html.contains(r#"style=""#));
 
-        // Clicking a choice emits `card.respond` RPC and marks card Responded on Ok response.
+        // Resolved cards live under the Resolved filter pill ([D83]).
+        state.handle_ui_event(
+            UiEvent::SetInboxFilter {
+                filter: InboxFilter::Resolved,
+            },
+            &mut transport,
+        );
+        let resolved_html = state.render_app_html();
+        assert!(resolved_html.contains("eps-card-handoff"));
+        assert!(resolved_html.contains("epsilon/ui-diagnostics"));
+        assert!(resolved_html.contains("NO REFUTATION"));
+        assert!(resolved_html.contains("eps-depth-1"));
+        assert!(!resolved_html.contains(r#"style=""#));
+
+        state.handle_ui_event(
+            UiEvent::SetInboxFilter {
+                filter: InboxFilter::AllOpen,
+            },
+            &mut transport,
+        );
+
+        // Clicking a choice emits canonical `card.respond` RPC (`from: "user"`, `selected_choices`, no `"choice"`).
         state.handle_ui_event(
             UiEvent::RespondCard {
                 card_id: "card-q-1".to_owned(),
@@ -4077,16 +4129,920 @@ mod tests {
         assert_eq!(resp_reqs.len(), 1);
         assert_eq!(resp_reqs[0].method, "card.respond");
         assert_eq!(resp_reqs[0].params["card_id"], "card-q-1");
-        assert_eq!(resp_reqs[0].params["choice"], "Warm Paper Light");
+        assert_eq!(resp_reqs[0].params["from"], "user");
+        assert_eq!(resp_reqs[0].params["swarm_id"], "self-host");
+        assert_eq!(
+            resp_reqs[0].params["selected_choices"],
+            json!(["Warm Paper Light"])
+        );
+        assert!(resp_reqs[0].params.get("choice").is_none());
 
         state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
             resp_reqs[0].id.clone(),
-            json!({ "status": "responded", "choice": "Warm Paper Light" }),
+            json!({ "status": "responded", "selected_choices": ["Warm Paper Light"] }),
         )));
         assert_eq!(state.inbox_cards[0].status, WebCardStatus::Responded);
         assert_eq!(
             state.inbox_cards[0].response_summary.as_deref(),
             Some("Warm Paper Light")
         );
+    }
+
+    fn make_sample_approval(id: &str, status: ApprovalStatus) -> ApprovalRecord {
+        ApprovalRecord {
+            approval_id: id.to_owned(),
+            dispatch_id: format!("disp-{id}"),
+            requester_peer: PeerId::from("d".repeat(64)),
+            requester_label: "dev-server".to_owned(),
+            requester_tier: NodeTrustTier::DevServer,
+            swarm_id: SwarmId::from("self-host"),
+            project: ProjectSlug::from("epsilon"),
+            op_summary: format!("spawn_member:{id}"),
+            payload_sha256_hex: "e".repeat(64),
+            request: RemoteDispatchRequest {
+                dispatch_id: format!("disp-{id}"),
+                requester_peer: PeerId::from("d".repeat(64)),
+                target_peer: PeerId::from("local"),
+                swarm_id: SwarmId::from("self-host"),
+                project: ProjectSlug::from("epsilon"),
+                op: RemoteDispatchOp::SpawnMember {
+                    swarm_id: SwarmId::from("self-host"),
+                    project: ProjectSlug::from("epsilon"),
+                    member_name: format!("worker-{id}"),
+                    brief: "Run checks".to_owned(),
+                    model: Some(ModelConfig::new("gemini-4-neon")),
+                    workspace_mode: WorkspaceMode::Worktree,
+                    git_bundle_b64: None,
+                    git_ref: None,
+                },
+                issued_at_ms: 1,
+                expires_at_ms: 60_001,
+                payload_sha256_hex: "e".repeat(64),
+                signature_hex: "f".repeat(128),
+            },
+            status,
+            created_at_ms: 1,
+            expires_at_ms: 60_001,
+            decided_at_ms: None,
+            decided_by: None,
+        }
+    }
+
+    #[test]
+    fn d83_live_open_cards_wire_schema_and_respond_card_payload() {
+        let mut state = WebUiState::new();
+        let mut transport = QueueTransport::default();
+        assert_eq!(state.board_author, "user");
+
+        state.bootstrap(&mut transport);
+        let reqs = transport.drain_outgoing_requests();
+        let inbox_req = reqs
+            .iter()
+            .find(|r| r.method == "inbox.list")
+            .expect("inbox.list");
+
+        // Canonical `epsilon_proto::Card` JSON inside `"open_cards"` as returned by daemon `rpc_inbox_list`.
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
+            inbox_req.id.clone(),
+            json!({
+                "approvals": [],
+                "pending_count": 0,
+                "open_cards_count": 2,
+                "open_cards": [
+                    {
+                        "card_id": "card-live-q1",
+                        "swarm_id": "self-host",
+                        "seq": 42,
+                        "from": "inbox-cos-director",
+                        "to": ["user"],
+                        "title": "Rollout Cadence",
+                        "state": "open",
+                        "created_at_ms": 1000,
+                        "kind": {
+                            "card_kind": "question",
+                            "prompt": "Which rollout track?",
+                            "choices": [
+                                { "id": "opt_canary", "label": "Canary First", "description": "10% traffic" },
+                                { "id": "opt_full", "label": "Full Rollout" }
+                            ],
+                            "multi_select": false,
+                            "allow_freeform": true
+                        }
+                    },
+                    {
+                        "card_id": "card-live-a1",
+                        "swarm_id": "self-host",
+                        "seq": 43,
+                        "from": "daemon",
+                        "to": ["user"],
+                        "title": "Dirty Worktree",
+                        "state": "open",
+                        "created_at_ms": 1001,
+                        "kind": {
+                            "card_kind": "alert",
+                            "severity": "warn",
+                            "code": "dirty_worktree",
+                            "summary": "Uncommitted edits detected in worker branch."
+                        }
+                    }
+                ],
+                "items": []
+            }),
+        )));
+
+        assert_eq!(state.inbox_cards.len(), 2);
+        assert_eq!(state.inbox_pending_count, 2);
+
+        // Verify choice id vs label preservation and Alert summary parsing.
+        match &state.inbox_cards[0].kind {
+            WebCardKind::Question { choices, .. } => {
+                assert_eq!(choices.len(), 2);
+                assert_eq!(choices[0].id, "opt_canary");
+                assert_eq!(choices[0].label, "Canary First");
+                assert_eq!(choices[0].description.as_deref(), Some("10% traffic"));
+                assert_eq!(choices[1].id, "opt_full");
+                assert_eq!(choices[1].label, "Full Rollout");
+            }
+            other => panic!("expected Question card, got {other:?}"),
+        }
+        match &state.inbox_cards[1].kind {
+            WebCardKind::Alert { message, .. } => {
+                assert_eq!(message, "Uncommitted edits detected in worker branch.");
+            }
+            other => panic!("expected Alert card, got {other:?}"),
+        }
+
+        // Gateway snapshot with 0 approvals must NOT clobber the 2 open cards in pending badge!
+        let gw_req = reqs
+            .iter()
+            .find(|r| r.method == "mesh.gateway.snapshot")
+            .expect("gateway snapshot");
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
+            gw_req.id.clone(),
+            serde_json::to_value(MeshGatewaySnapshot {
+                local_peer_id: PeerId::from("local-peer"),
+                nodes: Vec::new(),
+                budgets: Vec::new(),
+                pending_approvals_count: 0,
+            })
+            .expect("snapshot json"),
+        )));
+        assert_eq!(state.inbox_pending_count, 2);
+
+        state.handle_ui_event(
+            UiEvent::SwitchInspectorTab {
+                tab: InspectorTab::Inbox,
+            },
+            &mut transport,
+        );
+        let _ = transport.drain_outgoing_requests();
+        let html = state.render_app_html();
+        assert!(html.contains(r#"data-choice="opt_canary""#));
+        assert!(html.contains(">Canary First</button>"));
+        assert!(html.contains("Uncommitted edits detected in worker branch."));
+        assert!(!html.contains(r#"style=""#));
+
+        // RespondCard submits `from: "user"`, `swarm_id`, `selected_choices: ["opt_canary"]`, and NO `"choice"`.
+        state.handle_ui_event(
+            UiEvent::RespondCard {
+                card_id: "card-live-q1".to_owned(),
+                swarm_id: None,
+                choice: Some("opt_canary".to_owned()),
+                text: None,
+            },
+            &mut transport,
+        );
+        let resp_reqs = transport.drain_outgoing_requests();
+        assert_eq!(resp_reqs.len(), 1);
+        assert_eq!(resp_reqs[0].method, "card.respond");
+        assert_eq!(resp_reqs[0].params["from"], "user");
+        assert_eq!(resp_reqs[0].params["swarm_id"], "self-host");
+        assert_eq!(resp_reqs[0].params["card_id"], "card-live-q1");
+        assert_eq!(
+            resp_reqs[0].params["selected_choices"],
+            json!(["opt_canary"])
+        );
+        assert!(resp_reqs[0].params.get("choice").is_none());
+    }
+
+    #[test]
+    fn d83_priority_grouping_and_all_five_filter_pills() {
+        let mut state = WebUiState::new();
+        let mut transport = QueueTransport::default();
+
+        state.inbox_approvals = vec![
+            make_sample_approval("appr-pending", ApprovalStatus::Pending),
+            make_sample_approval("appr-decided", ApprovalStatus::ApprovedOnce),
+        ];
+        state.inbox_cards = vec![
+            WebCardView {
+                card_id: "card-alert".to_owned(),
+                parent_card_id: None,
+                thread_id: None,
+                swarm_id: Some(SwarmId::from("self-host")),
+                author: "daemon".to_owned(),
+                title: "Stall Warning".to_owned(),
+                status: WebCardStatus::Open,
+                kind: WebCardKind::Alert {
+                    severity: "warn".to_owned(),
+                    message: "Worker stalled".to_owned(),
+                },
+                response_summary: None,
+            },
+            WebCardView {
+                card_id: "card-question".to_owned(),
+                parent_card_id: None,
+                thread_id: None,
+                swarm_id: Some(SwarmId::from("self-host")),
+                author: "director".to_owned(),
+                title: "Design Choice".to_owned(),
+                status: WebCardStatus::Open,
+                kind: WebCardKind::Question {
+                    prompt: "Proceed with A?".to_owned(),
+                    choices: vec![WebCardChoice::new("a", "Option A")],
+                    multi_select: false,
+                    allow_freeform: true,
+                },
+                response_summary: None,
+            },
+            WebCardView {
+                card_id: "card-resolved".to_owned(),
+                parent_card_id: None,
+                thread_id: None,
+                swarm_id: Some(SwarmId::from("self-host")),
+                author: "builder".to_owned(),
+                title: "Done".to_owned(),
+                status: WebCardStatus::Resolved,
+                kind: WebCardKind::Handoff {
+                    branch: Some("epsilon/done".to_owned()),
+                    commit: Some("abc1234".to_owned()),
+                    tree: None,
+                    checks: Some("ok".to_owned()),
+                    summary: "Finished".to_owned(),
+                },
+                response_summary: None,
+            },
+        ];
+        state.recompute_inbox_pending_count();
+        assert_eq!(state.inbox_pending_count, 3);
+
+        // Deterministic priority order under AllOpen: Tier 0 (Approval) -> Tier 1 (Question) -> Tier 2 (Alert).
+        let open_rows = state.build_inbox_triage_rows();
+        let open_ids: Vec<&str> = open_rows.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(
+            open_ids,
+            vec!["appr-pending", "card-question", "card-alert"]
+        );
+        assert_eq!(
+            open_rows.iter().map(|r| r.tier).collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+
+        // Snooze card-alert so all 5 tiers are populated!
+        state.handle_ui_event(
+            UiEvent::SnoozeCard {
+                card_id: "card-alert".to_owned(),
+            },
+            &mut transport,
+        );
+        assert_eq!(state.inbox_pending_count, 2);
+
+        let counts = state.inbox_filter_counts();
+        assert_eq!(counts.all_open, 2);
+        assert_eq!(counts.approvals, 1);
+        assert_eq!(counts.questions, 1);
+        assert_eq!(counts.snoozed, 1);
+        assert_eq!(counts.resolved, 2);
+
+        // AllOpen HTML renders Tier 0, Tier 1, and collapsible `<details class="eps-inbox-snoozed">`.
+        state.inspector_tab = InspectorTab::Inbox;
+        let all_open_html = state.render_app_html();
+        let pos_appr = all_open_html.find("appr-pending").expect("appr-pending");
+        let pos_q = all_open_html.find("card-question").expect("card-question");
+        let pos_snz = all_open_html
+            .find(r#"<details class="eps-inbox-snoozed">"#)
+            .expect("snoozed details");
+        assert!(pos_appr < pos_q && pos_q < pos_snz);
+        assert!(!all_open_html.contains("card-resolved"));
+        assert!(!all_open_html.contains(r#"style=""#));
+
+        // Filter: Approvals
+        state.handle_ui_event(
+            UiEvent::SetInboxFilter {
+                filter: InboxFilter::Approvals,
+            },
+            &mut transport,
+        );
+        assert_eq!(
+            state
+                .build_inbox_triage_rows()
+                .iter()
+                .map(|r| r.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["appr-pending"]
+        );
+
+        // Filter: Questions
+        state.handle_ui_event(
+            UiEvent::SetInboxFilter {
+                filter: InboxFilter::Questions,
+            },
+            &mut transport,
+        );
+        assert_eq!(
+            state
+                .build_inbox_triage_rows()
+                .iter()
+                .map(|r| r.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["card-question"]
+        );
+
+        // Filter: Snoozed (expanded directly without closed <details>)
+        state.handle_ui_event(
+            UiEvent::SetInboxFilter {
+                filter: InboxFilter::Snoozed,
+            },
+            &mut transport,
+        );
+        assert_eq!(
+            state
+                .build_inbox_triage_rows()
+                .iter()
+                .map(|r| r.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["card-alert"]
+        );
+        let snoozed_html = state.render_app_html();
+        assert!(snoozed_html.contains("card-alert"));
+        assert!(!snoozed_html.contains(r#"<details class="eps-inbox-snoozed">"#));
+        assert!(snoozed_html.contains(r#"data-action="unsnooze-card""#));
+
+        // Filter: Resolved
+        state.handle_ui_event(
+            UiEvent::SetInboxFilter {
+                filter: InboxFilter::Resolved,
+            },
+            &mut transport,
+        );
+        let resolved_ids: Vec<String> = state
+            .build_inbox_triage_rows()
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(resolved_ids, vec!["appr-decided", "card-resolved"]);
+    }
+
+    #[test]
+    fn d83_keyboard_triage_navigation_expand_approve_deny_and_snooze() {
+        let mut state = WebUiState::new();
+        let mut transport = QueueTransport::default();
+        state.inspector_tab = InspectorTab::Inbox;
+        state.inbox_approvals = vec![make_sample_approval("appr-1", ApprovalStatus::Pending)];
+        state.inbox_cards = vec![WebCardView {
+            card_id: "card-q-1".to_owned(),
+            parent_card_id: None,
+            thread_id: None,
+            swarm_id: Some(SwarmId::from("self-host")),
+            author: "director".to_owned(),
+            title: "Question 1".to_owned(),
+            status: WebCardStatus::Open,
+            kind: WebCardKind::Question {
+                prompt: "Ship it?".to_owned(),
+                choices: vec![WebCardChoice::new("yes", "Yes")],
+                multi_select: false,
+                allow_freeform: true,
+            },
+            response_summary: None,
+        }];
+        state.recompute_inbox_pending_count();
+
+        // j/k navigation with deterministic clamping.
+        assert_eq!(state.inbox_selected_index, 0);
+        state.handle_ui_event(UiEvent::InboxMove { delta: -1 }, &mut transport);
+        assert_eq!(state.inbox_selected_index, 0);
+        state.handle_ui_event(UiEvent::InboxMove { delta: 1 }, &mut transport);
+        assert_eq!(state.inbox_selected_index, 1);
+        state.handle_ui_event(UiEvent::InboxMove { delta: 5 }, &mut transport);
+        assert_eq!(state.inbox_selected_index, 1);
+
+        // Enter toggles expand on focused row (card-q-1).
+        state.handle_ui_event(UiEvent::InboxToggleExpand { item_id: None }, &mut transport);
+        assert!(state.inbox_expanded_ids.contains("card-q-1"));
+        let html = state.render_app_html();
+        assert!(html.contains("eps-triage-focused is-expanded"));
+        assert!(html.contains("j/k navigate"));
+
+        // Quick approve (`a`) on non-approval shows quiet hint and emits no RPC.
+        state.handle_ui_event(UiEvent::InboxQuickApprove, &mut transport);
+        assert!(transport.drain_outgoing_requests().is_empty());
+        assert!(state.status_banner.is_some());
+
+        // Quick deny (`d`) on non-approval is a no-op.
+        state.handle_ui_event(UiEvent::InboxQuickDeny, &mut transport);
+        assert!(transport.drain_outgoing_requests().is_empty());
+
+        // Quick snooze (`s`) snoozes focused card-q-1, decrements badge, clamps index to 0.
+        state.handle_ui_event(UiEvent::InboxQuickSnooze, &mut transport);
+        assert!(state.snoozed_card_ids.contains("card-q-1"));
+        assert_eq!(state.inbox_pending_count, 1);
+        assert_eq!(state.inbox_selected_index, 0);
+
+        // Quick approve (`a`) on focused pending approval emits inbox.approve once!
+        state.handle_ui_event(UiEvent::InboxQuickApprove, &mut transport);
+        let appr_reqs = transport.drain_outgoing_requests();
+        assert_eq!(appr_reqs.len(), 1);
+        assert_eq!(appr_reqs[0].method, "inbox.approve");
+        assert_eq!(appr_reqs[0].params["approval_id"], "appr-1");
+        assert_eq!(appr_reqs[0].params["mode"], "once");
+
+        // Quick deny (`d`) on focused pending approval emits inbox.deny!
+        state.handle_ui_event(UiEvent::InboxQuickDeny, &mut transport);
+        let deny_reqs = transport.drain_outgoing_requests();
+        assert_eq!(deny_reqs.len(), 1);
+        assert_eq!(deny_reqs[0].method, "inbox.deny");
+        assert_eq!(deny_reqs[0].params["approval_id"], "appr-1");
+
+        // Switch to Snoozed filter and press `s` to unsnooze card-q-1.
+        state.handle_ui_event(
+            UiEvent::SetInboxFilter {
+                filter: InboxFilter::Snoozed,
+            },
+            &mut transport,
+        );
+        state.handle_ui_event(UiEvent::InboxQuickSnooze, &mut transport);
+        assert!(!state.snoozed_card_ids.contains("card-q-1"));
+        assert_eq!(state.inbox_pending_count, 2);
+    }
+
+    #[test]
+    fn d83_snooze_badge_decrement_and_auto_prune_on_resolution_and_decision() {
+        let mut state = WebUiState::new();
+        let mut transport = QueueTransport::default();
+        state.inbox_approvals = vec![make_sample_approval("appr-snz", ApprovalStatus::Pending)];
+        state.inbox_cards = vec![WebCardView {
+            card_id: "card-snz".to_owned(),
+            parent_card_id: None,
+            thread_id: None,
+            swarm_id: Some(SwarmId::from("self-host")),
+            author: "builder".to_owned(),
+            title: "Check".to_owned(),
+            status: WebCardStatus::Open,
+            kind: WebCardKind::Question {
+                prompt: "Ok?".to_owned(),
+                choices: vec![WebCardChoice::new("ok", "OK")],
+                multi_select: false,
+                allow_freeform: false,
+            },
+            response_summary: None,
+        }];
+        state.recompute_inbox_pending_count();
+        assert_eq!(state.inbox_pending_count, 2);
+
+        state.handle_ui_event(
+            UiEvent::SnoozeCard {
+                card_id: "card-snz".to_owned(),
+            },
+            &mut transport,
+        );
+        state.handle_ui_event(
+            UiEvent::SnoozeCard {
+                card_id: "appr-snz".to_owned(),
+            },
+            &mut transport,
+        );
+        assert_eq!(state.inbox_pending_count, 0);
+        assert_eq!(state.snoozed_card_ids.len(), 2);
+
+        // Responding to snoozed card auto-prunes it from `snoozed_card_ids`.
+        state.handle_ui_event(
+            UiEvent::RespondCard {
+                card_id: "card-snz".to_owned(),
+                swarm_id: Some("self-host".to_owned()),
+                choice: Some("ok".to_owned()),
+                text: None,
+            },
+            &mut transport,
+        );
+        let card_req = transport.drain_outgoing_requests().pop().expect("card req");
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
+            card_req.id,
+            json!({ "status": "responded", "selected_choices": ["ok"] }),
+        )));
+        assert!(!state.snoozed_card_ids.contains("card-snz"));
+        assert!(state.snoozed_card_ids.contains("appr-snz"));
+
+        // Deciding the snoozed approval auto-prunes it from `snoozed_card_ids`.
+        state.handle_ui_event(
+            UiEvent::ApproveInbox {
+                approval_id: "appr-snz".to_owned(),
+                for_swarm: false,
+            },
+            &mut transport,
+        );
+        let appr_req = transport.drain_outgoing_requests().pop().expect("appr req");
+        let decided = make_sample_approval("appr-snz", ApprovalStatus::ApprovedOnce);
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
+            appr_req.id,
+            json!({ "approval": decided }),
+        )));
+        assert!(state.snoozed_card_ids.is_empty());
+        assert_eq!(state.inbox_pending_count, 0);
+    }
+
+    #[test]
+    fn d83_discuss_with_chief_of_staff_handoff_for_card_and_approval() {
+        let mut state = WebUiState::new();
+        let mut transport = QueueTransport::default();
+        state.user_agent = Some(UserAgentRecord {
+            session_id: SessionId::from("sess-cos"),
+            home_dir: "/home/user/.epsilon/user-agent".to_owned(),
+            placement: UserAgentPlacement::Pinned {
+                server_id: "local".to_owned(),
+            },
+            model: ModelConfig::new("gemini-4-neon"),
+            created_at_ms: 1,
+            updated_at_ms: 1,
+            epoch: 1,
+        });
+        state.inbox_approvals = vec![make_sample_approval("appr-cos", ApprovalStatus::Pending)];
+        state.inbox_cards = vec![WebCardView {
+            card_id: "card-cos".to_owned(),
+            parent_card_id: None,
+            thread_id: None,
+            swarm_id: Some(SwarmId::from("self-host")),
+            author: "inbox-cos-director".to_owned(),
+            title: "Priority Triage".to_owned(),
+            status: WebCardStatus::Open,
+            kind: WebCardKind::Question {
+                prompt: "Approve schema v2?".to_owned(),
+                choices: vec![
+                    WebCardChoice::new("yes_v2", "Yes, ship v2"),
+                    WebCardChoice::new("hold", "Hold"),
+                ],
+                multi_select: false,
+                allow_freeform: true,
+            },
+            response_summary: None,
+        }];
+        state.inspector_tab = InspectorTab::Inbox;
+
+        let inbox_html = state.render_app_html();
+        assert!(inbox_html.contains("Chief of Staff"));
+        assert!(inbox_html.contains("User Agent"));
+        assert!(inbox_html.contains(
+            r#"data-action="discuss-with-cos" data-card-id="card-cos" data-is-approval="false""#
+        ));
+        assert!(inbox_html.contains(
+            r#"data-action="discuss-with-cos" data-card-id="appr-cos" data-is-approval="true""#
+        ));
+
+        // 1. Card handoff preloads structured context and routes to Chief of Staff session.
+        state.handle_ui_event(
+            UiEvent::DiscussCardWithCos {
+                card_id: "card-cos".to_owned(),
+                is_approval: false,
+            },
+            &mut transport,
+        );
+        assert_eq!(state.active_view, WebView::Transcript);
+        assert!(state.composer_text.contains("[Card Context]"));
+        assert!(state.composer_text.contains("ID: card-cos"));
+        assert!(state.composer_text.contains("Kind: Question"));
+        assert!(state.composer_text.contains("From: inbox-cos-director"));
+        assert!(state.composer_text.contains("Swarm: self-host"));
+        assert!(state.composer_text.contains("Approve schema v2?"));
+        assert!(state.composer_text.contains("Yes, ship v2 (yes_v2)"));
+        assert!(
+            state
+                .composer_text
+                .contains("Please review this item, inspect relevant context, and recommend how to respond before taking action.")
+        );
+        let reqs = transport.drain_outgoing_requests();
+        let open_req = reqs
+            .iter()
+            .find(|r| r.method == "session.open")
+            .expect("session.open request");
+        assert_eq!(open_req.params["session_id"], "sess-cos");
+
+        // Composer brief survives `session.open` hydration roundtrip!
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
+            open_req.id.clone(),
+            json!({
+                "meta": sample_meta("sess-cos", None),
+                "state": "idle",
+                "entries": [],
+                "latest_seq": 0
+            }),
+        )));
+        assert!(state.composer_text.contains("ID: card-cos"));
+
+        // 2. Approval handoff when User Agent not yet initialized dispatches `user_agent.init`.
+        state.user_agent = None;
+        state.handle_ui_event(
+            UiEvent::DiscussCardWithCos {
+                card_id: "appr-cos".to_owned(),
+                is_approval: true,
+            },
+            &mut transport,
+        );
+        assert!(state.composer_text.contains("[Card Context]"));
+        assert!(state.composer_text.contains("ID: appr-cos"));
+        assert!(state.composer_text.contains("Kind: Approval"));
+        assert!(state.composer_text.contains("spawn_member:appr-cos"));
+        let init_reqs = transport.drain_outgoing_requests();
+        assert_eq!(init_reqs.len(), 1);
+        assert_eq!(init_reqs[0].method, "user_agent.init");
+    }
+
+    #[test]
+    fn d83_calm_empty_state_counts_active_agents_across_local_remote_and_solo_deduplicated() {
+        let mut state = WebUiState::new();
+        state.inspector_tab = InspectorTab::Inbox;
+
+        // 0 active agents -> "All clear"
+        assert_eq!(state.total_active_agents_count(), 0);
+        let html0 = state.render_app_html();
+        assert!(html0.contains(r#"<p class="eps-empty-title">All clear</p>"#));
+
+        // 1 active local swarm member -> "All clear — 1 agent active"
+        let mut local_members = BTreeMap::new();
+        local_members.insert(
+            "coordinator".to_owned(),
+            SwarmMember {
+                name: "coordinator".to_owned(),
+                session_id: SessionId::from("sess-shared"),
+                state: MemberState::Working,
+                model: ModelConfig::new("gemini-4-neon"),
+                workspace_mode: WorkspaceMode::Worktree,
+                workspace_path: "/tmp/coord".to_owned(),
+                branch: None,
+                spawned_by: None,
+                last_board_seq: 0,
+                parent: None,
+                depth: 0,
+                host_peer: None,
+            },
+        );
+        local_members.insert(
+            "retired-w".to_owned(),
+            SwarmMember {
+                name: "retired-w".to_owned(),
+                session_id: SessionId::from("sess-retired"),
+                state: MemberState::Stopped,
+                model: ModelConfig::new("gemini-4-neon"),
+                workspace_mode: WorkspaceMode::Worktree,
+                workspace_path: "/tmp/ret".to_owned(),
+                branch: None,
+                spawned_by: Some("coordinator".to_owned()),
+                last_board_seq: 0,
+                parent: Some("coordinator".to_owned()),
+                depth: 1,
+                host_peer: None,
+            },
+        );
+        state.swarm_rosters.insert(
+            SwarmKey::local(SwarmId::from("sw-local")),
+            SwarmRoster {
+                swarm_id: SwarmId::from("sw-local"),
+                title: "Local".to_owned(),
+                base_repo_path: "/tmp/repo".to_owned(),
+                members: local_members,
+                stall_timeout_ms: None,
+                project: None,
+                created_at_ms: 1,
+            },
+        );
+        assert_eq!(state.total_active_agents_count(), 1);
+        let html1 = state.render_app_html();
+        assert!(html1.contains("All clear — 1 agent active"));
+
+        // Add remote roster (1 duplicate SessionId + 1 new Waiting member) + 1 active solo session + 1 idle solo session -> total 3!
+        let remote_peer = PeerId::from("r".repeat(64));
+        let mut remote_members = BTreeMap::new();
+        remote_members.insert(
+            "dup".to_owned(),
+            SwarmMember {
+                name: "dup".to_owned(),
+                session_id: SessionId::from("sess-shared"),
+                state: MemberState::Working,
+                model: ModelConfig::new("gemini-4-neon"),
+                workspace_mode: WorkspaceMode::Worktree,
+                workspace_path: "/tmp/dup".to_owned(),
+                branch: None,
+                spawned_by: None,
+                last_board_seq: 0,
+                parent: None,
+                depth: 0,
+                host_peer: Some(remote_peer.clone()),
+            },
+        );
+        remote_members.insert(
+            "remote-waiter".to_owned(),
+            SwarmMember {
+                name: "remote-waiter".to_owned(),
+                session_id: SessionId::from("sess-remote-2"),
+                state: MemberState::Waiting,
+                model: ModelConfig::new("gemini-4-neon"),
+                workspace_mode: WorkspaceMode::Worktree,
+                workspace_path: "/tmp/r2".to_owned(),
+                branch: None,
+                spawned_by: None,
+                last_board_seq: 0,
+                parent: None,
+                depth: 0,
+                host_peer: Some(remote_peer.clone()),
+            },
+        );
+        state.swarm_rosters.insert(
+            SwarmKey::remote(remote_peer, SwarmId::from("sw-remote")),
+            SwarmRoster {
+                swarm_id: SwarmId::from("sw-remote"),
+                title: "Remote".to_owned(),
+                base_repo_path: "/tmp/repo".to_owned(),
+                members: remote_members,
+                stall_timeout_ms: None,
+                project: None,
+                created_at_ms: 2,
+            },
+        );
+        state.sessions.push(WebSessionSummary {
+            session_id: SessionId::from("sess-solo-active"),
+            title: Some("Solo Active".to_owned()),
+            workspace_path: "/tmp/solo".to_owned(),
+            model: Some(ModelConfig::new("gemini-4-neon")),
+            state: SessionState::Streaming,
+            swarm_id: None,
+            agent_name: None,
+        });
+        state.sessions.push(WebSessionSummary {
+            session_id: SessionId::from("sess-solo-idle"),
+            title: Some("Solo Idle".to_owned()),
+            workspace_path: "/tmp/solo2".to_owned(),
+            model: Some(ModelConfig::new("gemini-4-neon")),
+            state: SessionState::Idle,
+            swarm_id: None,
+            agent_name: None,
+        });
+        assert_eq!(state.total_active_agents_count(), 3);
+        let html3 = state.render_app_html();
+        assert!(html3.contains("All clear — 3 agents active"));
+    }
+
+    #[test]
+    fn d83_retired_workers_hidden_by_default_and_toggled_cleanly_in_sidebar_and_inspector() {
+        let mut state = WebUiState::new();
+        let mut transport = QueueTransport::default();
+
+        let mk = |name: &str, parent: Option<&str>, st: MemberState| SwarmMember {
+            name: name.to_owned(),
+            session_id: SessionId::from(format!("sess-{name}")),
+            state: st,
+            model: ModelConfig::new("gemini-4-neon"),
+            workspace_mode: WorkspaceMode::Worktree,
+            workspace_path: format!("/tmp/{name}"),
+            branch: None,
+            spawned_by: parent.map(str::to_owned),
+            last_board_seq: 0,
+            parent: parent.map(str::to_owned),
+            depth: 0,
+            host_peer: None,
+        };
+        let mut members = BTreeMap::new();
+        for m in [
+            mk("coordinator", None, MemberState::Working),
+            mk("retired-parent", Some("coordinator"), MemberState::Stopped),
+            mk("live-child", Some("retired-parent"), MemberState::Waiting),
+            mk("old-worker-1", Some("coordinator"), MemberState::Stopped),
+            mk("old-worker-2", Some("coordinator"), MemberState::Killed),
+        ] {
+            members.insert(m.name.clone(), m);
+        }
+        state.hydrate_swarm(
+            SwarmRoster {
+                swarm_id: SwarmId::from("sw-calm"),
+                title: "Calm Swarm".to_owned(),
+                base_repo_path: "/tmp/repo".to_owned(),
+                members,
+                stall_timeout_ms: None,
+                project: None,
+                created_at_ms: 1,
+            },
+            Vec::new(),
+            1,
+        );
+        state.inspector_tab = InspectorTab::Board;
+
+        // By default: `retired-parent` stays visible (has active descendant `live-child`),
+        // while `old-worker-1` and `old-worker-2` are collapsed behind `"Show 2 retired"`.
+        let collapsed_html = state.render_app_html();
+        assert!(collapsed_html.contains("coordinator"));
+        assert!(collapsed_html.contains("retired-parent"));
+        assert!(collapsed_html.contains("live-child"));
+        assert!(!collapsed_html.contains("old-worker-1"));
+        assert!(!collapsed_html.contains("old-worker-2"));
+        assert!(collapsed_html.contains("Show 2 retired"));
+        assert!(collapsed_html.contains(r#"data-action="toggle-retired-workers""#));
+        assert!(!collapsed_html.contains(r#"style=""#));
+
+        // Chrome deduplication checks:
+        // - sidebar_open == true -> no header eps-theme-btn, no duplicate Pair Mobile in popover, no eps-swarm-picker
+        assert!(!collapsed_html.contains("eps-theme-btn"));
+        assert!(!collapsed_html.contains("eps-swarm-picker"));
+        assert!(!collapsed_html.contains(
+            r#"class="eps-popover-action" data-action="open-modal" data-modal="pair_mobile""#
+        ));
+
+        // Toggle retired workers on -> reveals both retired workers with `"Hide 2 retired"`.
+        state.handle_ui_event(
+            UiEvent::ToggleRetiredWorkers {
+                swarm_id: "sw-calm".to_owned(),
+                host_peer: None,
+            },
+            &mut transport,
+        );
+        let expanded_html = state.render_app_html();
+        assert!(expanded_html.contains("old-worker-1"));
+        assert!(expanded_html.contains("old-worker-2"));
+        assert!(expanded_html.contains("Hide 2 retired"));
+        assert!(!expanded_html.contains(r#"style=""#));
+
+        // Toggle retired workers off again -> hidden again.
+        state.handle_ui_event(
+            UiEvent::ToggleRetiredWorkers {
+                swarm_id: "sw-calm".to_owned(),
+                host_peer: None,
+            },
+            &mut transport,
+        );
+        let recollapsed_html = state.render_app_html();
+        assert!(!recollapsed_html.contains("old-worker-1"));
+        assert!(recollapsed_html.contains("Show 2 retired"));
+    }
+
+    #[test]
+    fn d83_xss_escaping_and_zero_inline_styles_across_all_new_views() {
+        let mut state = WebUiState::new();
+        let mut transport = QueueTransport::default();
+        let xss = r#"<script>alert(1)</script>"><img src=x onerror=alert(2)>"#;
+
+        state.inbox_cards = vec![WebCardView {
+            card_id: format!("card-{xss}"),
+            parent_card_id: None,
+            thread_id: None,
+            swarm_id: Some(SwarmId::from(format!("sw-{xss}"))),
+            author: xss.to_owned(),
+            title: xss.to_owned(),
+            status: WebCardStatus::Open,
+            kind: WebCardKind::Question {
+                prompt: xss.to_owned(),
+                choices: vec![WebCardChoice {
+                    id: format!("id-{xss}"),
+                    label: format!("lbl-{xss}"),
+                    description: Some(xss.to_owned()),
+                }],
+                multi_select: false,
+                allow_freeform: true,
+            },
+            response_summary: None,
+        }];
+        state.recompute_inbox_pending_count();
+        state.inspector_tab = InspectorTab::Inbox;
+
+        for filter in [
+            InboxFilter::AllOpen,
+            InboxFilter::Approvals,
+            InboxFilter::Questions,
+            InboxFilter::Snoozed,
+            InboxFilter::Resolved,
+        ] {
+            state.handle_ui_event(UiEvent::SetInboxFilter { filter }, &mut transport);
+            let html = state.render_app_html();
+            assert!(
+                !html.contains("style=\""),
+                "inline style attribute forbidden by ADR 0017 CSP (filter={filter:?})"
+            );
+            assert!(
+                !html.contains("<script>alert(1)</script>"),
+                "raw <script> must be escaped (filter={filter:?})"
+            );
+            assert!(
+                !html.contains("<img src=x onerror=alert(2)>"),
+                "raw <img> injection must be escaped (filter={filter:?})"
+            );
+        }
+
+        // CoS handoff HTML rendering also escapes XSS cleanly in textarea with zero inline styles.
+        state.handle_ui_event(
+            UiEvent::DiscussCardWithCos {
+                card_id: format!("card-{xss}"),
+                is_approval: false,
+            },
+            &mut transport,
+        );
+        let cos_html = state.render_app_html();
+        assert!(!cos_html.contains("style=\""));
+        assert!(!cos_html.contains("<script>alert(1)</script>"));
+        assert!(!cos_html.contains("<img src=x onerror=alert(2)>"));
     }
 }

@@ -187,15 +187,18 @@ pub struct PaletteItem {
 pub fn build_palette_items(state: &WebUiState, query: &str) -> Vec<PaletteItem> {
     let mut all = Vec::new();
 
-    // 1. User Agent
+    // 1. Chief of Staff (User Agent)
     let ua_sub = if let Some(ua) = &state.user_agent {
-        format!("session {} · epoch {}", ua.session_id, ua.epoch)
+        format!(
+            "User Agent · session {} · epoch {}",
+            ua.session_id, ua.epoch
+        )
     } else {
         "Initialize persistent singleton User Agent".to_owned()
     };
     all.push(PaletteItem {
-        category: "User Agent",
-        title: "User Agent".to_owned(),
+        category: "Chief of Staff",
+        title: "Chief of Staff".to_owned(),
         subtitle: ua_sub,
         badge: Some(if state.user_agent.is_some() {
             "active".to_owned()
