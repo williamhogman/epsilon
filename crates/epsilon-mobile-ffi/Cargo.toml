@@ -1,0 +1,19 @@
+[package]
+name = "epsilon-mobile-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "epsilon_mobile_ffi"
+crate-type = ["rlib", "staticlib", "cdylib"]
+
+[dependencies]
+epsilon-bus = { workspace = true }
+epsilon-core = { workspace = true }
+epsilon-proto = { workspace = true }
+hex = "0.4"
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+zeroize = "1"

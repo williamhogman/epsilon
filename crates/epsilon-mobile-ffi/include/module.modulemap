@@ -1,0 +1,4 @@
+module EpsilonMobileFFI {
+    header "epsilon_mobile_ffi.h"
+    export *
+}

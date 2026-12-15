@@ -1,0 +1,457 @@
+//! Hand-crafted C-ABI FFI crate for the `[D81]` iOS Companion App.
+//!
+//! Exposes zero-knowledge ChaCha20-Poly1305 AEAD rendezvous crypto (`epsilon-bus` + `epsilon-core`),
+//! Ed25519 owner-signed mobile approvals (`[D70]`), strict `#fragment`-only pairing validation
+//! (`ADR 0017`, `PR-08`), and pure deterministic mobile UI projections (`[D77]`, `[D78]`, `[D81]`).
+//!
+//! Every `extern "C"` entrypoint:
+//! - Catches all Rust panics via `std::panic::catch_unwind` (never unwinding across FFI).
+//! - Reads C strings with tight explicit byte bounds (`PR-08`).
+//! - Returns a uniform owned JSON envelope (`{"ok":true,"data":...}` or
+//!   `{"ok":false,"error":{"code":"...","message":"..."}}`).
+//! - Zeroizes all secret material on drop or via `epsilon_mobile_secret_string_free`.
+
+pub mod crypto;
+pub mod ffi_util;
+pub mod projections;
+
+use std::ffi::{CString, c_char};
+use std::panic::{self, AssertUnwindSafe};
+
+pub use crypto::{
+    ClearPairingResponse, EpsilonMobileClient, OwnerIdentity, PairingInfo, SignApprovalRequest,
+    SignApprovalResponse, VerifyApprovalResponse,
+};
+use ffi_util::{
+    FfiError, MAX_HEX_INPUT_BYTES, MAX_JSON_INPUT_BYTES, MAX_PAIRING_URI_BYTES, catch_ffi,
+    catch_ffi_raw, encode_error_json, free_secret_c_string_in_place, read_c_str_bounded,
+};
+
+/// Convert a non-NULL const client pointer into a shared reference, failing closed on NULL.
+///
+/// # Safety
+/// If `handle` is non-NULL, it must point to a live [`EpsilonMobileClient`] created by this
+/// library that will not be freed during the call.
+unsafe fn client_ref<'a>(
+    handle: *const EpsilonMobileClient,
+) -> Result<&'a EpsilonMobileClient, FfiError> {
+    if handle.is_null() {
+        return Err(FfiError::NullPointer(
+            "client handle pointer must not be null".to_owned(),
+        ));
+    }
+    // SAFETY: Caller guarantees `handle` is a valid, aligned, live `EpsilonMobileClient` pointer.
+    Ok(unsafe { &*handle })
+}
+
+// -----------------------------------------------------------------------------
+// Identity & Keychain Lifecycle
+// -----------------------------------------------------------------------------
+
+/// Generate a fresh Ed25519 owner identity using the OS CSPRNG.
+///
+/// # Safety
+/// If `out_handle` is non-NULL, it must be a valid, aligned, writable pointer to a
+/// `*mut EpsilonMobileClient`. Free the returned JSON string with `epsilon_mobile_string_free`,
+/// and destroy `*out_handle` with `epsilon_mobile_handle_free`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn epsilon_mobile_client_create_generated(
+    out_handle: *mut *mut EpsilonMobileClient,
+) -> *mut c_char {
+    catch_ffi(|| {
+        if out_handle.is_null() {
+            return Err(FfiError::NullPointer(
+                "out_handle pointer must not be null".to_owned(),
+            ));
+        }
+        // SAFETY: `out_handle` was checked non-NULL and caller guarantees it is writable.
+        unsafe { *out_handle = std::ptr::null_mut() };
+
+        let client = EpsilonMobileClient::create_generated()?;
+        let identity = client.owner_identity();
+        let raw = Box::into_raw(Box::new(client));
+        // SAFETY: `out_handle` was checked non-NULL and caller guarantees it is writable.
+        unsafe { *out_handle = raw };
+        Ok(identity)
+    })
+}
+
+/// Construct a client from an existing 64-character lowercase hex Ed25519 seed.
+///
+/// # Safety
+/// - If `seed_hex` is non-NULL, it must point to readable NUL-terminated bytes (scanned at most
+///   `MAX_HEX_INPUT_BYTES + 1` bytes).
+/// - If `out_handle` is non-NULL, it must be a valid, aligned, writable pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn epsilon_mobile_client_create_from_seed_hex(
+    seed_hex: *const c_char,
+    out_handle: *mut *mut EpsilonMobileClient,
+) -> *mut c_char {
+    catch_ffi(|| {
+        if out_handle.is_null() {
+            return Err(FfiError::NullPointer(
+                "out_handle pointer must not be null".to_owned(),
+            ));
+        }
+        // SAFETY: `out_handle` was checked non-NULL and caller guarantees it is writable.
+        unsafe { *out_handle = std::ptr::null_mut() };
+
+        // SAFETY: `read_c_str_bounded` checks NULL and scans at most `MAX_HEX_INPUT_BYTES + 1` bytes.
+        let seed_str = unsafe { read_c_str_bounded(seed_hex, MAX_HEX_INPUT_BYTES, "seed_hex") }?;
+        let client = EpsilonMobileClient::create_from_seed_hex(seed_str)?;
+        let identity = client.owner_identity();
+        let raw = Box::into_raw(Box::new(client));
+        // SAFETY: `out_handle` was checked non-NULL and caller guarantees it is writable.
+        unsafe { *out_handle = raw };
+        Ok(identity)
+    })
+}
+
+/// Export the client's 64-character lowercase hex Ed25519 seed for immediate Keychain storage.
+///
+/// SECURITY: Caller MUST free the returned pointer with `epsilon_mobile_secret_string_free`.
+///
+/// # Safety
+/// If `handle` is non-NULL, it must point to a live [`EpsilonMobileClient`] created by this library.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn epsilon_mobile_client_export_seed_hex(
+    handle: *const EpsilonMobileClient,
+) -> *mut c_char {
+    catch_ffi_raw(|| {
+        // SAFETY: `client_ref` checks NULL and caller guarantees liveness for the call duration.
+        match unsafe { client_ref(handle) } {
+            Ok(client) => client.export_seed_hex_c_string(),
+            Err(err) => encode_error_json(&err),
+        }
+    })
+}
+
+/// Return public owner identity metadata without exposing any private key bytes.
+///
+/// # Safety
+/// If `handle` is non-NULL, it must point to a live [`EpsilonMobileClient`] created by this library.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn epsilon_mobile_client_owner_identity(
+    handle: *const EpsilonMobileClient,
+) -> *mut c_char {
+    catch_ffi(|| {
+        // SAFETY: `client_ref` checks NULL and caller guarantees liveness for the call duration.
+        let client = unsafe { client_ref(handle) }?;
+        Ok(client.owner_identity())
+    })
+}
+
+/// Destroy an [`EpsilonMobileClient`] handle, zeroizing all held secret key material. NULL-safe.
+///
+/// # Safety
+/// `handle` must be NULL or a pointer previously created by `epsilon_mobile_client_create_*`
+/// that has not yet been freed and is not concurrently accessed by another thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn epsilon_mobile_handle_free(handle: *mut EpsilonMobileClient) {
+    let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return;
+        }
+        // SAFETY: Caller guarantees `handle` was produced by `Box::into_raw` from this library
+        // and is uniquely owned for destruction.
+        let boxed = unsafe { Box::from_raw(handle) };
+        drop(boxed);
+    }));
+}
+
+/// Free an owned non-secret C string returned by this library. NULL-safe.
+///
+/// # Safety
+/// `ptr` must be NULL or a pointer previously returned by this library and not yet freed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn epsilon_mobile_string_free(ptr: *mut c_char) {
+    let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+        if ptr.is_null() {
+            return;
+        }
+        // SAFETY: Caller guarantees `ptr` came from `CString::into_raw` in this library and has
+        // not yet been freed.
+        let cstr = unsafe { CString::from_raw(ptr) };
+        drop(cstr);
+    }));
+}
+
+/// Volatile-zeroize every byte in place and free an owned secret C string returned by
+/// `epsilon_mobile_client_export_seed_hex`. NULL-safe.
+///
+/// # Safety
+/// `ptr` must be NULL or a pointer previously returned by this library and not yet freed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn epsilon_mobile_secret_string_free(ptr: *mut c_char) {
+    let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+        if ptr.is_null() {
+            return;
+        }
+        // SAFETY: Caller guarantees `ptr` came from `CString::into_raw` in this library and has
+        // not yet been freed.
+        unsafe { free_secret_c_string_in_place(ptr) };
+    }));
+}
+
+// -----------------------------------------------------------------------------
+// #fragment-Only Zero-Knowledge Pairing
+// -----------------------------------------------------------------------------
+
+/// Parse and validate an `epsilon-pair://v1#...` pairing URI and return SAFE preview metadata.
+///
+/// # Safety
+/// If `uri` is non-NULL, it must point to readable NUL-terminated bytes (scanned at most
+/// `MAX_PAIRING_URI_BYTES + 1` bytes).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn epsilon_mobile_parse_pairing_uri(uri: *const c_char) -> *mut c_char {
+    catch_ffi(|| {
+        // SAFETY: `read_c_str_bounded` checks NULL and scans at most `MAX_PAIRING_URI_BYTES + 1` bytes.
+        let uri_str = unsafe { read_c_str_bounded(uri, MAX_PAIRING_URI_BYTES, "pairing_uri") }?;
+        crypto::parse_pairing_uri_preview(uri_str)
+    })
+}
+
+/// Parse an `epsilon-pair://v1#...` pairing URI, store the derived `SwarmKey` and `swarm_id_hash`
+/// in `handle`, and return SAFE pairing metadata.
+///
+/// # Safety
+/// - If `handle` is non-NULL, it must point to a live [`EpsilonMobileClient`].
+/// - If `uri` is non-NULL, it must point to readable NUL-terminated bytes (scanned at most
+///   `MAX_PAIRING_URI_BYTES + 1` bytes).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn epsilon_mobile_client_configure_pairing(
+    handle: *mut EpsilonMobileClient,
+    uri: *const c_char,
+) -> *mut c_char {
+    catch_ffi(|| {
+        // SAFETY: `client_ref` checks NULL and caller guarantees `handle` is live.
+        let client = unsafe { client_ref(handle.cast_const()) }?;
+        // SAFETY: `read_c_str_bounded` checks NULL and scans at most `MAX_PAIRING_URI_BYTES + 1` bytes.
+        let uri_str = unsafe { read_c_str_bounded(uri, MAX_PAIRING_URI_BYTES, "pairing_uri") }?;
+        client.configure_pairing(uri_str)
+    })
+}
+
+/// Return SAFE pairing metadata currently stored in `handle`, or `null` when unpaired.
+///
+/// # Safety
+/// If `handle` is non-NULL, it must point to a live [`EpsilonMobileClient`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn epsilon_mobile_client_pairing_info(
+    handle: *const EpsilonMobileClient,
+) -> *mut c_char {
+    catch_ffi(|| {
+        // SAFETY: `client_ref` checks NULL and caller guarantees `handle` is live.
+        let client = unsafe { client_ref(handle) }?;
+        client.pairing_info()
+    })
+}
+
+/// Clear and zeroize any stored pairing state in `handle`.
+///
+/// # Safety
+/// If `handle` is non-NULL, it must point to a live [`EpsilonMobileClient`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn epsilon_mobile_client_clear_pairing(
+    handle: *mut EpsilonMobileClient,
+) -> *mut c_char {
+    catch_ffi(|| {
+        // SAFETY: `client_ref` checks NULL and caller guarantees `handle` is live.
+        let client = unsafe { client_ref(handle.cast_const()) }?;
+        client.clear_pairing()
+    })
+}
+
+// -----------------------------------------------------------------------------
+// Zero-Knowledge ChaCha20-Poly1305 AEAD Rendezvous Codec
+// -----------------------------------------------------------------------------
+
+/// Encrypt a validated `MobileRendezvousMessage` JSON payload into a zero-knowledge
+/// `RendezvousEnvelope`.
+///
+/// # Safety
+/// - If `handle` is non-NULL, it must point to a live [`EpsilonMobileClient`].
+/// - If `message_json` is non-NULL, it must point to readable NUL-terminated bytes (scanned at
+///   most `MAX_JSON_INPUT_BYTES + 1` bytes).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn epsilon_mobile_client_seal_envelope(
+    handle: *const EpsilonMobileClient,
+    message_json: *const c_char,
+    created_at_ms: u64,
+) -> *mut c_char {
+    catch_ffi(|| {
+        // SAFETY: `client_ref` checks NULL and caller guarantees `handle` is live.
+        let client = unsafe { client_ref(handle) }?;
+        // SAFETY: `read_c_str_bounded` checks NULL and scans at most `MAX_JSON_INPUT_BYTES + 1` bytes.
+        let msg_str =
+            unsafe { read_c_str_bounded(message_json, MAX_JSON_INPUT_BYTES, "message_json") }?;
+        client.seal_envelope(msg_str, created_at_ms)
+    })
+}
+
+/// Verify and decrypt a `RendezvousEnvelope` JSON payload into a `MobileRendezvousMessage`.
+///
+/// # Safety
+/// - If `handle` is non-NULL, it must point to a live [`EpsilonMobileClient`].
+/// - If `envelope_json` is non-NULL, it must point to readable NUL-terminated bytes (scanned at
+///   most `MAX_JSON_INPUT_BYTES + 1` bytes).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn epsilon_mobile_client_open_envelope(
+    handle: *const EpsilonMobileClient,
+    envelope_json: *const c_char,
+) -> *mut c_char {
+    catch_ffi(|| {
+        // SAFETY: `client_ref` checks NULL and caller guarantees `handle` is live.
+        let client = unsafe { client_ref(handle) }?;
+        // SAFETY: `read_c_str_bounded` checks NULL and scans at most `MAX_JSON_INPUT_BYTES + 1` bytes.
+        let env_str =
+            unsafe { read_c_str_bounded(envelope_json, MAX_JSON_INPUT_BYTES, "envelope_json") }?;
+        client.open_envelope(env_str)
+    })
+}
+
+// -----------------------------------------------------------------------------
+// Owner-Signed Mobile Approvals
+// -----------------------------------------------------------------------------
+
+/// Sign and self-verify an owner mobile Attention Inbox approval decision (`[D70]`).
+///
+/// # Safety
+/// - If `handle` is non-NULL, it must point to a live [`EpsilonMobileClient`].
+/// - If `request_json` is non-NULL, it must point to readable NUL-terminated bytes (scanned at
+///   most `MAX_JSON_INPUT_BYTES + 1` bytes).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn epsilon_mobile_client_sign_approval(
+    handle: *const EpsilonMobileClient,
+    request_json: *const c_char,
+) -> *mut c_char {
+    catch_ffi(|| {
+        // SAFETY: `client_ref` checks NULL and caller guarantees `handle` is live.
+        let client = unsafe { client_ref(handle) }?;
+        // SAFETY: `read_c_str_bounded` checks NULL and scans at most `MAX_JSON_INPUT_BYTES + 1` bytes.
+        let req_str =
+            unsafe { read_c_str_bounded(request_json, MAX_JSON_INPUT_BYTES, "request_json") }?;
+        client.sign_approval(req_str)
+    })
+}
+
+/// Strictly verify a `SignedMobileApprovalDecision` JSON payload against
+/// `expected_owner_pubkey_hex` and `now_ms`.
+///
+/// # Safety
+/// - If `decision_json` is non-NULL, it must point to readable NUL-terminated bytes (scanned at
+///   most `MAX_JSON_INPUT_BYTES + 1` bytes).
+/// - If `expected_owner_pubkey_hex` is non-NULL, it must point to readable NUL-terminated bytes
+///   (scanned at most `MAX_HEX_INPUT_BYTES + 1` bytes).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn epsilon_mobile_verify_approval(
+    decision_json: *const c_char,
+    expected_owner_pubkey_hex: *const c_char,
+    now_ms: u64,
+) -> *mut c_char {
+    catch_ffi(|| {
+        // SAFETY: `read_c_str_bounded` checks NULL and scans at most `MAX_JSON_INPUT_BYTES + 1` bytes.
+        let decision_str =
+            unsafe { read_c_str_bounded(decision_json, MAX_JSON_INPUT_BYTES, "decision_json") }?;
+        // SAFETY: `read_c_str_bounded` checks NULL and scans at most `MAX_HEX_INPUT_BYTES + 1` bytes.
+        let pubkey_str = unsafe {
+            read_c_str_bounded(
+                expected_owner_pubkey_hex,
+                MAX_HEX_INPUT_BYTES,
+                "expected_owner_pubkey_hex",
+            )
+        }?;
+        crypto::verify_approval(decision_str, pubkey_str, now_ms)
+    })
+}
+
+// -----------------------------------------------------------------------------
+// Pure Deterministic Mobile Projections
+// -----------------------------------------------------------------------------
+
+/// Project raw Attention Inbox JSON `{cards?, approvals?}` into a calm, urgency-sorted mobile view.
+///
+/// # Safety
+/// If `raw_json` is non-NULL, it must point to readable NUL-terminated bytes (scanned at most
+/// `MAX_JSON_INPUT_BYTES + 1` bytes).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn epsilon_mobile_parse_inbox_snapshot(
+    raw_json: *const c_char,
+    now_ms: u64,
+) -> *mut c_char {
+    catch_ffi(|| {
+        // SAFETY: `read_c_str_bounded` checks NULL and scans at most `MAX_JSON_INPUT_BYTES + 1` bytes.
+        let raw_str = unsafe { read_c_str_bounded(raw_json, MAX_JSON_INPUT_BYTES, "raw_json") }?;
+        projections::parse_inbox_snapshot(raw_str, now_ms)
+    })
+}
+
+/// Construct and validate a `CardResponsePayload`, daemon-compatible `card.respond` `RpcRequest`,
+/// and `MobileRendezvousMessage::RpcRequest`.
+///
+/// # Safety
+/// If `request_json` is non-NULL, it must point to readable NUL-terminated bytes (scanned at most
+/// `MAX_JSON_INPUT_BYTES + 1` bytes).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn epsilon_mobile_build_card_response_payload(
+    request_json: *const c_char,
+) -> *mut c_char {
+    catch_ffi(|| {
+        // SAFETY: `read_c_str_bounded` checks NULL and scans at most `MAX_JSON_INPUT_BYTES + 1` bytes.
+        let req_str =
+            unsafe { read_c_str_bounded(request_json, MAX_JSON_INPUT_BYTES, "request_json") }?;
+        projections::build_card_response_payload(req_str)
+    })
+}
+
+/// Project raw mesh/projects/swarms/board JSON into a calm Swarm Pulse view with zero raw
+/// 64-character hex PeerIds in display fields.
+///
+/// # Safety
+/// If `raw_json` is non-NULL, it must point to readable NUL-terminated bytes (scanned at most
+/// `MAX_JSON_INPUT_BYTES + 1` bytes).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn epsilon_mobile_parse_swarm_pulse_snapshot(
+    raw_json: *const c_char,
+) -> *mut c_char {
+    catch_ffi(|| {
+        // SAFETY: `read_c_str_bounded` checks NULL and scans at most `MAX_JSON_INPUT_BYTES + 1` bytes.
+        let raw_str = unsafe { read_c_str_bounded(raw_json, MAX_JSON_INPUT_BYTES, "raw_json") }?;
+        projections::parse_swarm_pulse_snapshot(raw_str)
+    })
+}
+
+/// Project raw Chief-of-Staff conversation entries honoring `[D77]` trace filtering by default.
+///
+/// # Safety
+/// If `raw_json` is non-NULL, it must point to readable NUL-terminated bytes (scanned at most
+/// `MAX_JSON_INPUT_BYTES + 1` bytes).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn epsilon_mobile_parse_cos_messages(
+    raw_json: *const c_char,
+    include_trace: bool,
+) -> *mut c_char {
+    catch_ffi(|| {
+        // SAFETY: `read_c_str_bounded` checks NULL and scans at most `MAX_JSON_INPUT_BYTES + 1` bytes.
+        let raw_str = unsafe { read_c_str_bounded(raw_json, MAX_JSON_INPUT_BYTES, "raw_json") }?;
+        projections::parse_cos_messages(raw_str, include_trace)
+    })
+}
+
+/// Build a crisp, bounded `user_agent.prompt` `RpcRequest` and `MobileRendezvousMessage::RpcRequest`
+/// for 1-tap "Discuss Card with CoS".
+///
+/// # Safety
+/// If `request_json` is non-NULL, it must point to readable NUL-terminated bytes (scanned at most
+/// `MAX_JSON_INPUT_BYTES + 1` bytes).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn epsilon_mobile_build_cos_card_handoff_request(
+    request_json: *const c_char,
+) -> *mut c_char {
+    catch_ffi(|| {
+        // SAFETY: `read_c_str_bounded` checks NULL and scans at most `MAX_JSON_INPUT_BYTES + 1` bytes.
+        let req_str =
+            unsafe { read_c_str_bounded(request_json, MAX_JSON_INPUT_BYTES, "request_json") }?;
+        projections::build_cos_card_handoff_request(req_str)
+    })
+}

@@ -1046,6 +1046,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "epsilon-mobile-ffi"
+version = "0.1.0"
+dependencies = [
+ "epsilon-bus",
+ "epsilon-core",
+ "epsilon-proto",
+ "hex",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "zeroize",
+]
+
+[[package]]
 name = "epsilon-openai"
 version = "0.1.0"
 dependencies = [
