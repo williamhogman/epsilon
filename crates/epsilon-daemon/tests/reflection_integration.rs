@@ -3659,3 +3659,498 @@ async fn telemetry_calibrate_rpc_reports_tbd_below_min_samples_and_calibrates_wh
 
     running.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn scheduled_synthesis_gate_ignores_pre_watermark_cumulative_errors_on_clean_post_watermark_turn()
+ {
+    let tmp = TempDir::new().expect("tempdir");
+    let home_dir = tmp.path().join("home");
+    let repo_dir = tmp.path().join("repo");
+    fs::create_dir_all(&repo_dir).expect("mkdir repo");
+    init_git_repo(&repo_dir);
+
+    let clock = Arc::new(ManualClock::new(600_000));
+    let model = Arc::new(ScriptedModelClient::new(vec![
+        // Call 1: pre-watermark anomalous turn (`sleep 0`) on long-lived session
+        bash_call_turn("delta-sl-1", "sleep 0", 1_000, 800),
+        text_turn_with_usage("pre-watermark turn done", 1_000, 800, 40),
+        // Call 3: scheduled synthesis reflector #1 (consumes pre-watermark anomaly & advances watermark)
+        text_turn_with_usage("initial synthesis done", 500, 200, 30),
+        // Call 4: clean post-watermark turn on the SAME long-lived session (must NOT re-trigger!)
+        text_turn_with_usage("clean post-watermark turn done", 1_000, 900, 40),
+        // Calls 5-6: NEW post-watermark anomaly (`sleep 0` again -> sleep_calls 1 -> 2, delta +1)
+        bash_call_turn("delta-sl-2", "sleep 0", 1_000, 800),
+        text_turn_with_usage("new anomaly turn done", 1_000, 800, 40),
+        // Call 7: scheduled synthesis reflector #2 (MUST trigger on new post-watermark delta!)
+        text_turn_with_usage("second synthesis done", 500, 200, 30),
+    ]));
+
+    let config = DaemonConfig::for_home_dir(&home_dir)
+        .with_clock(Arc::clone(&clock) as Arc<dyn Clock>)
+        .with_model(Arc::clone(&model) as Arc<dyn ModelClient>)
+        .with_enable_auto_reflection(true)
+        .with_enable_iroh_inbound_supervisor(false);
+    let server = DaemonServer::bind(config).await.expect("bind daemon");
+    let sock = server.socket_path().to_path_buf();
+    let running = server.spawn();
+    let client = RpcClient::connect_unix(&sock).await.expect("connect");
+
+    client
+        .call(
+            "project.create",
+            json!({
+                "slug": "delta-proj",
+                "repo_path": repo_dir.to_string_lossy(),
+                "reflection_policy": "off",
+            }),
+        )
+        .await
+        .expect("project.create");
+
+    let sched_res = client
+        .call(
+            "telemetry.schedule_synthesis",
+            json!({
+                "enabled": true,
+                "expression": "* * * * *",
+                "project": "delta-proj",
+            }),
+        )
+        .await
+        .expect("telemetry.schedule_synthesis");
+    let first_fire = sched_res["schedule"]["next_fire_at_ms"].as_u64().unwrap();
+
+    // 1. Long-lived session incurs a pre-watermark anomaly (`sleep 0`).
+    clock.advance(1_000);
+    client
+        .call(
+            "session.create",
+            json!({
+                "workspace_path": repo_dir.to_string_lossy(),
+                "session_id": "sess-long-lived",
+            }),
+        )
+        .await
+        .expect("session.create");
+    client
+        .call(
+            "session.prompt",
+            json!({ "session_id": "sess-long-lived", "text": "turn 1 with sleep", "wait": true }),
+        )
+        .await
+        .expect("prompt 1");
+    assert_eq!(model.calls(), 2);
+
+    // First cron tick sees the pre-watermark anomaly, spawns reflector #1, and advances watermark.
+    clock.advance(first_fire.saturating_sub(clock.now_ms()) + 1);
+    let t1 = running.state().tick_scheduler().await;
+    assert_eq!(t1.len(), 1);
+    running.state().wait_for_idle_reflectors().await;
+    assert_eq!(
+        model.calls(),
+        3,
+        "initial synthesis reflector should run once"
+    );
+
+    let st1: FlywheelHealthStatus = serde_json::from_value(
+        client
+            .call("telemetry.status", json!({ "project": "delta-proj" }))
+            .await
+            .expect("status 1")["status"]
+            .clone(),
+    )
+    .expect("status 1 deser");
+    assert_eq!(
+        st1.last_synthesis_outcome,
+        Some(ReflectionStatus::DefectsFound)
+    );
+    let wm_after_t1 = st1.last_synthesis_watermark_ms;
+
+    // 2. Run a CLEAN post-watermark turn on the SAME long-lived session!
+    // Cumulative lifetime metrics still show sleep_calls=1, but post-watermark delta is 0!
+    clock.advance(1_000);
+    client
+        .call(
+            "session.prompt",
+            json!({ "session_id": "sess-long-lived", "text": "clean turn 2", "wait": true }),
+        )
+        .await
+        .expect("prompt 2");
+    assert_eq!(model.calls(), 4);
+
+    // Verify windowed `telemetry.synthesize` reports 0 delta sleep_calls & 0 anomalous sessions.
+    let clean_synth = client
+        .call(
+            "telemetry.synthesize",
+            json!({ "project": "delta-proj", "since_ms": wm_after_t1 + 1 }),
+        )
+        .await
+        .expect("telemetry.synthesize clean window");
+    assert_eq!(clean_synth["digest"]["total_sessions"], 1);
+    assert_eq!(clean_synth["digest"]["anomalous_sessions"], 0);
+    assert_eq!(clean_synth["digest"]["total_sleep_calls"], 0);
+
+    // Second cron tick MUST stay strictly silent (zero LLM calls, NothingNotable)!
+    clock.advance(60_000);
+    let t2 = running.state().tick_scheduler().await;
+    assert_eq!(t2.len(), 1);
+    running.state().wait_for_idle_reflectors().await;
+    assert_eq!(
+        model.calls(),
+        4,
+        "clean post-watermark turn on long-lived session must stay strictly zero-token"
+    );
+    let st2: FlywheelHealthStatus = serde_json::from_value(
+        client
+            .call("telemetry.status", json!({ "project": "delta-proj" }))
+            .await
+            .expect("status 2")["status"]
+            .clone(),
+    )
+    .expect("status 2 deser");
+    assert_eq!(
+        st2.last_synthesis_outcome,
+        Some(ReflectionStatus::NothingNotable)
+    );
+    let wm_after_t2 = st2.last_synthesis_watermark_ms;
+
+    // 3. Now incur a NEW post-watermark anomaly (`sleep 0` again: cumulative 1 -> 2, delta +1).
+    clock.advance(1_000);
+    client
+        .call(
+            "session.prompt",
+            json!({ "session_id": "sess-long-lived", "text": "turn 3 with new sleep", "wait": true }),
+        )
+        .await
+        .expect("prompt 3");
+    assert_eq!(model.calls(), 6);
+
+    // Windowed synthesis reports exact delta (+1 sleep_call, NOT lifetime 2!).
+    let anom_synth = client
+        .call(
+            "telemetry.synthesize",
+            json!({ "project": "delta-proj", "since_ms": wm_after_t2 + 1 }),
+        )
+        .await
+        .expect("telemetry.synthesize new anomaly window");
+    assert_eq!(anom_synth["digest"]["anomalous_sessions"], 1);
+    assert_eq!(anom_synth["digest"]["total_sleep_calls"], 1);
+
+    // Third cron tick MUST trigger synthesis reflector #2!
+    clock.advance(60_000);
+    let t3 = running.state().tick_scheduler().await;
+    assert_eq!(t3.len(), 1);
+    running.state().wait_for_idle_reflectors().await;
+    assert_eq!(
+        model.calls(),
+        7,
+        "new post-watermark anomaly must trigger scheduled synthesis reflector"
+    );
+    let st3: FlywheelHealthStatus = serde_json::from_value(
+        client
+            .call("telemetry.status", json!({ "project": "delta-proj" }))
+            .await
+            .expect("status 3")["status"]
+            .clone(),
+    )
+    .expect("status 3 deser");
+    assert_eq!(
+        st3.last_synthesis_outcome,
+        Some(ReflectionStatus::DefectsFound)
+    );
+
+    running.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn closing_reflection_card_via_card_respond_or_resolve_updates_telemetry_and_verify_outcomes()
+{
+    let tmp = TempDir::new().expect("tempdir");
+    let home_dir = tmp.path().join("home");
+    let repo_dir = tmp.path().join("repo");
+    fs::create_dir_all(&repo_dir).expect("mkdir repo");
+    init_git_repo(&repo_dir);
+
+    let clock = Arc::new(ManualClock::new(200_000));
+    let model = Arc::new(ScriptedModelClient::new(vec![text_turn_with_usage(
+        "post-fix clean session done",
+        1_000,
+        900,
+        30,
+    )]));
+
+    let config = DaemonConfig::for_home_dir(&home_dir)
+        .with_clock(Arc::clone(&clock) as Arc<dyn Clock>)
+        .with_model(Arc::clone(&model) as Arc<dyn ModelClient>)
+        .with_enable_auto_reflection(false)
+        .with_enable_iroh_inbound_supervisor(false);
+    let server = DaemonServer::bind(config).await.expect("bind daemon");
+    let sock = server.socket_path().to_path_buf();
+    let running = server.spawn();
+    let client = RpcClient::connect_unix(&sock).await.expect("connect");
+
+    client
+        .call(
+            "project.create",
+            json!({
+                "slug": "bridge-proj",
+                "repo_path": repo_dir.to_string_lossy(),
+                "reflection_policy": "on_anomaly",
+            }),
+        )
+        .await
+        .expect("project.create");
+    client
+        .call(
+            "swarm.create",
+            json!({
+                "swarm_id": "sw-bridge",
+                "base_repo_path": repo_dir.to_string_lossy(),
+                "title": "Card-to-telemetry resolution bridge test",
+            }),
+        )
+        .await
+        .expect("swarm.create");
+
+    // 1. Record two reflection defects -> emits Card 1 and Card 2 on swarm board.
+    let rec = client
+        .call(
+            "telemetry.record_reflection",
+            json!({
+                "source_session_id": "sess-bridge-1",
+                "swarm_id": "sw-bridge",
+                "project": "bridge-proj",
+                "status": "defects_found",
+                "summary": "Two defects for card bridge verification",
+                "findings": [
+                    {
+                        "category": "harness_bug",
+                        "summary": "Card respond does not resolve telemetry",
+                        "evidence": "ent-1: resolved_defects remained 0",
+                        "target": "coordinator",
+                        "defect_key": "harness_bug:card-respond-bridge",
+                    },
+                    {
+                        "category": "tool_error",
+                        "summary": "Card resolve does not resolve telemetry",
+                        "evidence": "ent-2: resolved_defects remained 0",
+                        "target": "coordinator",
+                        "defect_key": "tool_error:card-resolve-bridge",
+                    }
+                ],
+            }),
+        )
+        .await
+        .expect("record_reflection");
+    let emitted = rec["emitted_card_ids"]
+        .as_array()
+        .expect("emitted_card_ids");
+    assert_eq!(emitted.len(), 2);
+    let card_1_id = emitted[0].as_str().unwrap().to_owned();
+    let card_2_id = emitted[1].as_str().unwrap().to_owned();
+
+    // Baseline: 0 resolved, 2 unresolved.
+    let st0: FlywheelHealthStatus = serde_json::from_value(
+        client
+            .call("telemetry.status", json!({ "project": "bridge-proj" }))
+            .await
+            .expect("status 0")["status"]
+            .clone(),
+    )
+    .expect("status 0 deser");
+    assert_eq!(st0.defects_resolved, 0);
+    let vo0 = client
+        .call(
+            "telemetry.verify_outcomes",
+            json!({ "project": "bridge-proj", "persist": false }),
+        )
+        .await
+        .expect("verify_outcomes 0");
+    assert_eq!(vo0["report"]["total_defects"], 2);
+    assert_eq!(vo0["report"]["resolved_defects"], 0);
+    assert_eq!(vo0["report"]["unresolved_defects"], 2);
+
+    // 2. Non-closing `card.respond` (no next_state -> Responded) MUST NOT resolve the defect.
+    clock.advance(500);
+    client
+        .call(
+            "card.respond",
+            json!({
+                "swarm_id": "sw-bridge",
+                "card_id": card_1_id,
+                "from": "coordinator",
+                "text": "Investigating this issue (not closed yet)",
+            }),
+        )
+        .await
+        .expect("card.respond non-closing");
+    let vo_mid = client
+        .call(
+            "telemetry.verify_outcomes",
+            json!({ "project": "bridge-proj", "persist": false }),
+        )
+        .await
+        .expect("verify_outcomes mid");
+    assert_eq!(vo_mid["report"]["resolved_defects"], 0);
+    assert_eq!(vo_mid["report"]["unresolved_defects"], 2);
+
+    // 3. Invalid explicit `commit_sha` fails closed before mutating the board.
+    let bad_sha = client
+        .call(
+            "card.respond",
+            json!({
+                "swarm_id": "sw-bridge",
+                "card_id": card_1_id,
+                "from": "coordinator",
+                "next_state": "resolved",
+                "commit_sha": "bad sha with spaces",
+            }),
+        )
+        .await;
+    assert!(bad_sha.is_err(), "invalid commit_sha must fail closed");
+
+    // 4. Close Card 1 via `card.respond` with `next_state: "resolved"` and commit SHA in note.
+    clock.advance(500);
+    client
+        .call(
+            "card.respond",
+            json!({
+                "swarm_id": "sw-bridge",
+                "card_id": card_1_id,
+                "from": "coordinator",
+                "next_state": "resolved",
+                "text": "Fixed and merged on main (5e5ac9c): bridged card.respond to telemetry.",
+            }),
+        )
+        .await
+        .expect("card.respond close");
+
+    let st1: FlywheelHealthStatus = serde_json::from_value(
+        client
+            .call("telemetry.status", json!({ "project": "bridge-proj" }))
+            .await
+            .expect("status 1")["status"]
+            .clone(),
+    )
+    .expect("status 1 deser");
+    assert_eq!(st1.defects_resolved, 1);
+
+    let vo1 = client
+        .call(
+            "telemetry.verify_outcomes",
+            json!({ "project": "bridge-proj", "persist": false }),
+        )
+        .await
+        .expect("verify_outcomes 1");
+    assert_eq!(vo1["report"]["resolved_defects"], 1);
+    assert_eq!(vo1["report"]["unresolved_defects"], 1);
+    assert_eq!(
+        vo1["report"]["outcomes"][0]["resolved_by_commit"],
+        "5e5ac9c"
+    );
+
+    // 5. Close Card 2 via `card.resolve` with explicit `fix_commit`.
+    clock.advance(500);
+    client
+        .call(
+            "card.resolve",
+            json!({
+                "swarm_id": "sw-bridge",
+                "card_id": card_2_id,
+                "from": "coordinator",
+                "rationale": "Resolved via card.resolve bridge",
+                "fix_commit": "c611ed9",
+            }),
+        )
+        .await
+        .expect("card.resolve close");
+
+    let st2: FlywheelHealthStatus = serde_json::from_value(
+        client
+            .call("telemetry.status", json!({ "project": "bridge-proj" }))
+            .await
+            .expect("status 2")["status"]
+            .clone(),
+    )
+    .expect("status 2 deser");
+    assert_eq!(st2.defects_resolved, 2);
+
+    // 6. Run a clean post-fix session and verify `verify-outcomes` is unblocked (`verified_non_recurring == 2`).
+    clock.advance(1_000);
+    client
+        .call(
+            "session.create",
+            json!({
+                "workspace_path": repo_dir.to_string_lossy(),
+                "session_id": "sess-bridge-postfix",
+            }),
+        )
+        .await
+        .expect("session.create post-fix");
+    client
+        .call(
+            "session.prompt",
+            json!({ "session_id": "sess-bridge-postfix", "text": "clean post-fix turn", "wait": true }),
+        )
+        .await
+        .expect("prompt post-fix");
+
+    let vo2 = client
+        .call(
+            "telemetry.verify_outcomes",
+            json!({ "project": "bridge-proj", "persist": true }),
+        )
+        .await
+        .expect("verify_outcomes 2");
+    assert_eq!(vo2["report"]["resolved_defects"], 2);
+    assert_eq!(vo2["report"]["unresolved_defects"], 0);
+    assert_eq!(vo2["report"]["verified_non_recurring"], 2);
+    let commits: Vec<&str> = vo2["report"]["outcomes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|o| o["resolved_by_commit"].as_str())
+        .collect();
+    assert!(commits.contains(&"5e5ac9c"), "missing 5e5ac9c: {commits:?}");
+    assert!(commits.contains(&"c611ed9"), "missing c611ed9: {commits:?}");
+
+    // 7. Fail-soft on non-reflection Cards: closing a regular `card.ask` succeeds and keeps telemetry intact.
+    let ask = client
+        .call(
+            "card.ask",
+            json!({
+                "swarm_id": "sw-bridge",
+                "from": "coordinator",
+                "prompt": "Normal non-reflection question",
+                "allow_freeform": true,
+            }),
+        )
+        .await
+        .expect("card.ask");
+    let non_refl_card_id = ask["card_id"].as_str().unwrap();
+    client
+        .call(
+            "card.respond",
+            json!({
+                "swarm_id": "sw-bridge",
+                "card_id": non_refl_card_id,
+                "from": "user",
+                "text": "Looks good!",
+                "next_state": "resolved",
+            }),
+        )
+        .await
+        .expect("card.respond on non-reflection card must fail-soft");
+
+    let st3: FlywheelHealthStatus = serde_json::from_value(
+        client
+            .call("telemetry.status", json!({ "project": "bridge-proj" }))
+            .await
+            .expect("status 3")["status"]
+            .clone(),
+    )
+    .expect("status 3 deser");
+    assert_eq!(st3.defects_resolved, 2);
+
+    running.shutdown().await.expect("shutdown");
+}

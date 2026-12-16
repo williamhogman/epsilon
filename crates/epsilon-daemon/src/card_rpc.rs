@@ -13,6 +13,7 @@ use epsilon_core::{
     CardTriageState, MeshNodeAuthorizer, is_internal_board_meta_card,
     verify_approval_card_response_signature,
 };
+use epsilon_proto::reflection::is_valid_commit_ref;
 use epsilon_proto::{
     ApprovalDecisionKind, ApprovalStatus, BoardEntryKind, BoardPayload, BoardResolution,
     BoardResolutionStatus, Card, CardChoice, CardKind, CardLifecycleState, CardPayload,
@@ -110,6 +111,12 @@ struct CardRespondParams {
     /// Optional Ed25519 owner public key (64-char lowercase hex) paired with `owner_signature_hex`.
     #[serde(default)]
     owner_pubkey_hex: Option<String>,
+    /// Optional git commit SHA/ref that fixed a self-reflection finding (`[D82]`).
+    #[serde(default)]
+    commit_sha: Option<String>,
+    /// Alias for `commit_sha` when closing a self-reflection finding Card (`[D82]`).
+    #[serde(default)]
+    fix_commit: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -583,6 +590,20 @@ impl DaemonState {
             params.delegated_by.as_deref(),
         )
         .map_err(map_core_err)?;
+        let data_json_commit = params.data_json.as_ref().and_then(|v| {
+            v.get("commit_sha")
+                .or_else(|| v.get("fix_commit"))
+                .and_then(|c| c.as_str())
+                .map(str::trim)
+                .filter(|c| is_valid_commit_ref(c))
+                .map(str::to_owned)
+        });
+        let resolved_commit = resolve_optional_commit_param(
+            params.commit_sha.as_deref(),
+            params.fix_commit.as_deref(),
+            data_json_commit.as_deref(),
+            params.text.as_deref(),
+        )?;
 
         let swarm_arc = self.get_swarm(&params.swarm_id).await?;
         let now_ms = self.clock().now_ms();
@@ -995,6 +1016,21 @@ impl DaemonState {
         .map_err(map_core_err)?;
         drop(wakeup_guards);
 
+        if updated_card.state == CardLifecycleState::Resolved
+            && let Err(err) = self
+                .auto_mark_reflection_resolved_for_card(
+                    &updated_card.card_id,
+                    resolved_commit,
+                    now_ms,
+                )
+                .await
+        {
+            tracing::warn!(
+                "card.respond failed to sync telemetry resolution for card '{}': {err}",
+                updated_card.card_id
+            );
+        }
+
         self.flush_swarm_events(&params.swarm_id).await;
         self.notify_swarm_activity(&params.swarm_id).await;
         self.sync_swarm_stall_status(&params.swarm_id).await;
@@ -1110,6 +1146,8 @@ impl DaemonState {
         params: Value,
         status: BoardResolutionStatus,
     ) -> Result<Value, RpcError> {
+        let explicit_commit_sha = extract_optional_string_field(&params, "commit_sha")?;
+        let explicit_fix_commit = extract_optional_string_field(&params, "fix_commit")?;
         let params: CardTransitionParams = parse_params(params)?;
         validate_id_slug("swarm_id", params.swarm_id.as_str())?;
         if params.from.trim().is_empty() {
@@ -1129,6 +1167,12 @@ impl DaemonState {
             params.delegated_by.as_deref(),
         )
         .map_err(map_core_err)?;
+        let resolved_commit = resolve_optional_commit_param(
+            explicit_commit_sha.as_deref(),
+            explicit_fix_commit.as_deref(),
+            None,
+            params.rationale.as_deref(),
+        )?;
 
         let swarm_arc = self.get_swarm(&params.swarm_id).await?;
         let bus_kp = self.load_or_generate_bus_identity_key().await?;
@@ -1208,6 +1252,18 @@ impl DaemonState {
         .await
         .map_err(map_core_err)?;
         drop(wakeup_guards);
+
+        if status == BoardResolutionStatus::Resolved
+            && card.state == CardLifecycleState::Resolved
+            && let Err(err) = self
+                .auto_mark_reflection_resolved_for_card(&card.card_id, resolved_commit, now_ms)
+                .await
+        {
+            tracing::warn!(
+                "card.resolve failed to sync telemetry resolution for card '{}': {err}",
+                card.card_id
+            );
+        }
 
         self.flush_swarm_events(&params.swarm_id).await;
         self.notify_swarm_activity(&params.swarm_id).await;
@@ -1409,5 +1465,136 @@ fn format_card_response_body(card_id: &str, resp: &CardResponsePayload) -> Strin
         format!("[card_response:{card_id}]")
     } else {
         format!("[card_response:{card_id}] {}", parts.join(" | "))
+    }
+}
+
+fn extract_optional_string_field(params: &Value, key: &str) -> Result<Option<String>, RpcError> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(RpcError::new(
+            RpcError::INVALID_PARAMS,
+            format!("'{key}' must be a string"),
+        )),
+    }
+}
+
+fn resolve_optional_commit_param(
+    commit_sha: Option<&str>,
+    fix_commit: Option<&str>,
+    data_json_commit: Option<&str>,
+    note: Option<&str>,
+) -> Result<Option<String>, RpcError> {
+    let explicit_sha = match commit_sha {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if !is_valid_commit_ref(trimmed) {
+                return Err(RpcError::new(
+                    RpcError::INVALID_PARAMS,
+                    format!(
+                        "invalid 'commit_sha' '{raw}': must be 1..=64 non-whitespace printable ASCII chars"
+                    ),
+                ));
+            }
+            Some(trimmed.to_owned())
+        }
+        None => None,
+    };
+    let explicit_fix = match fix_commit {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if !is_valid_commit_ref(trimmed) {
+                return Err(RpcError::new(
+                    RpcError::INVALID_PARAMS,
+                    format!(
+                        "invalid 'fix_commit' '{raw}': must be 1..=64 non-whitespace printable ASCII chars"
+                    ),
+                ));
+            }
+            Some(trimmed.to_owned())
+        }
+        None => None,
+    };
+    if let (Some(a), Some(b)) = (&explicit_sha, &explicit_fix)
+        && a != b
+    {
+        return Err(RpcError::new(
+            RpcError::INVALID_PARAMS,
+            format!("conflicting 'commit_sha' ('{a}') and 'fix_commit' ('{b}')"),
+        ));
+    }
+    if let Some(explicit) = explicit_sha.or(explicit_fix) {
+        return Ok(Some(explicit));
+    }
+    if let Some(data_commit) = data_json_commit {
+        return Ok(Some(data_commit.to_owned()));
+    }
+    Ok(note.and_then(extract_commit_sha_from_note))
+}
+
+/// Extract a standalone 7..=40 hex git commit SHA from a card resolution note (`[D82]`).
+///
+/// Ignores hyphen/underscore-attached IDs (`op-...`, `sess-...`, `refl-...`, `ent-...`) and
+/// pure decimal numbers (timestamps/counts) so only genuine hex commit SHAs match.
+fn extract_commit_sha_from_note(note: &str) -> Option<String> {
+    const TRIM_CHARS: &[char] = &[
+        '(', ')', '[', ']', '{', '}', ',', '.', ';', ':', '\'', '"', '`', '#', '!', '?',
+    ];
+    for raw_token in note.split_whitespace() {
+        let trimmed = raw_token.trim_matches(TRIM_CHARS);
+        if trimmed.is_empty() {
+            continue;
+        }
+        let candidate = if let Some((_, after)) = trimmed.rsplit_once(':') {
+            after.trim_matches(TRIM_CHARS)
+        } else if let Some((_, after)) = trimmed.rsplit_once('@') {
+            after.trim_matches(TRIM_CHARS)
+        } else {
+            trimmed
+        };
+        if (7..=40).contains(&candidate.len())
+            && candidate.bytes().all(|b| b.is_ascii_hexdigit())
+            && candidate
+                .bytes()
+                .any(|b| matches!(b, b'a'..=b'f' | b'A'..=b'F'))
+        {
+            return Some(candidate.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_commit_sha_from_note_handles_real_notes_and_ignores_ids_and_timestamps() {
+        assert_eq!(
+            extract_commit_sha_from_note(
+                "Fixed and merged on main (5e5ac9c): BoardEntryKind::CardResponse fix"
+            ),
+            Some("5e5ac9c".to_owned())
+        );
+        assert_eq!(
+            extract_commit_sha_from_note(
+                "Resolved op-930ea2d023c75b4c and sess-0c803a6a2627b550 at 1797367677462 in `c611ed9`."
+            ),
+            Some("c611ed9".to_owned())
+        );
+        assert_eq!(
+            extract_commit_sha_from_note(
+                "Landed via commit:2E44604A1B2C3D4E5F6A7B8C9D0E1F2A3B4C5D6E"
+            ),
+            Some("2e44604a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e".to_owned())
+        );
+        assert_eq!(
+            extract_commit_sha_from_note("Merged main@deadbeef!"),
+            Some("deadbeef".to_owned())
+        );
+        assert_eq!(
+            extract_commit_sha_from_note("Closed op-54b411c6d92d83fc at 1797367677462 without sha"),
+            None
+        );
     }
 }

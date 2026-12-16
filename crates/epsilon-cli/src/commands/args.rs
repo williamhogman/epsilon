@@ -1707,11 +1707,26 @@ pub struct ModelsArgs {
 
 const PATCH_AFTER_HELP: &str = "\
 Examples:
+  Raw multiline block stdin mode (`--stdin`, recommended for multi-line edits; no JSON escaping):
+    epsilon patch --stdin <<'PATCH'
+    FILE: src/lib.rs
+    <<<<<<< SEARCH
+    fn old<'a>(s: &'a str) -> &'a str {
+        s
+    }
+    =======
+    fn new<'a>(s: &'a str) -> &'a str {
+        s.trim()
+    }
+    >>>>>>> REPLACE
+    PATCH
+    (Repeat blocks for multi-edit/multi-file patches; optional `replace_all: true` header before a block.)
+
   Flag mode (single exact edit):
     epsilon patch --file src/lib.rs --old 'old text' --new 'new text'
     epsilon patch --file src/lib.rs --old-file old.txt --new-file new.txt --replace-all
 
-  JSON stdin mode (`--stdin`, strict schema; `replace_all` optional, default false):
+  JSON stdin mode (`--stdin`, auto-detected when stdin starts with `{` or `[`; `replace_all` optional, default false):
     Single edit:
       epsilon patch --stdin <<'JSON'
       {\"file\":\"src/lib.rs\",\"old\":\"a\",\"new\":\"b\",\"replace_all\":false}
@@ -1730,7 +1745,7 @@ Examples:
 #[derive(Debug, Args)]
 #[command(after_help = PATCH_AFTER_HELP)]
 pub struct PatchArgs {
-    /// Target file path (omit or pass `--stdin` to read a JSON patch spec from stdin).
+    /// Target file path (omit or pass `--stdin` to read raw SEARCH/REPLACE blocks or JSON from stdin).
     #[arg(long, value_name = "PATH")]
     pub file: Option<PathBuf>,
     /// Exact search text to replace.
@@ -1748,7 +1763,7 @@ pub struct PatchArgs {
     /// Opt in to replacing every matching occurrence instead of failing closed on ambiguity.
     #[arg(long)]
     pub replace_all: bool,
-    /// Read a JSON patch specification from stdin.
+    /// Read raw SEARCH/REPLACE blocks (recommended for multi-line edits) or JSON from stdin.
     #[arg(long)]
     pub stdin: bool,
     /// Emit machine-readable JSON report.

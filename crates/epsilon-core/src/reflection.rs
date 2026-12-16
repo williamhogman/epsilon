@@ -808,22 +808,121 @@ pub fn verify_reflection_outcomes(
     }
 }
 
+/// Compute per-session post-watermark delta [`SessionMetrics`] between a post-watermark cumulative
+/// snapshot (`latest`) and the same session's latest pre-watermark snapshot (`baseline`),
+/// subtracting cumulative counters via `saturating_sub` (`[D82]`, `PR-01`).
+pub fn session_metrics_delta(latest: &SessionMetrics, baseline: &SessionMetrics) -> SessionMetrics {
+    let turns = latest.turns.saturating_sub(baseline.turns);
+    let tool_calls = latest.tool_calls.saturating_sub(baseline.tool_calls);
+    let tool_errors = latest.tool_errors.saturating_sub(baseline.tool_errors);
+    let repeated_failed_cmds = latest
+        .repeated_failed_cmds
+        .saturating_sub(baseline.repeated_failed_cmds);
+    let sleep_calls = latest.sleep_calls.saturating_sub(baseline.sleep_calls);
+    let compactions = latest.compactions.saturating_sub(baseline.compactions);
+    let prompt_tokens = latest.prompt_tokens.saturating_sub(baseline.prompt_tokens);
+    let cached_tokens = latest.cached_tokens.saturating_sub(baseline.cached_tokens);
+    let output_tokens = latest.output_tokens.saturating_sub(baseline.output_tokens);
+    let total_tokens = latest.total_tokens.saturating_sub(baseline.total_tokens);
+    let wall_ms = latest.wall_ms.saturating_sub(baseline.wall_ms);
+
+    let cache_hit_ratio = if prompt_tokens > 0 {
+        ((cached_tokens as f64) / (prompt_tokens as f64)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    // Preserve a new post-watermark Error outcome, but do not re-flag a stale pre-watermark
+    // Error outcome if no new turns/tools/tokens occurred since the baseline snapshot.
+    let outcome = if latest.outcome == SessionOutcome::Error
+        && baseline.outcome == SessionOutcome::Error
+        && turns == 0
+        && tool_calls == 0
+        && tool_errors == 0
+        && prompt_tokens == 0
+    {
+        SessionOutcome::Unknown
+    } else {
+        latest.outcome
+    };
+
+    SessionMetrics {
+        session_id: latest.session_id.clone(),
+        project: latest.project.clone(),
+        swarm_id: latest.swarm_id.clone(),
+        agent_name: latest.agent_name.clone(),
+        recorded_at_ms: latest.recorded_at_ms,
+        turns,
+        tool_calls,
+        tool_errors,
+        repeated_failed_cmds,
+        cache_hit_ratio,
+        sleep_calls,
+        compactions,
+        prompt_tokens,
+        cached_tokens,
+        output_tokens,
+        total_tokens,
+        wall_ms,
+        outcome,
+    }
+}
+
+/// Deduplicate post-watermark session snapshots (`recorded_at_ms > since_ms`) by `session_id`
+/// and subtract each session's latest pre-watermark snapshot (`recorded_at_ms <= since_ms`)
+/// when one exists (`[D82]`, `PR-01`).
+///
+/// Sessions without any pre-watermark snapshot retain their full post-watermark snapshot
+/// unchanged. Returns results in deterministic chronological `(recorded_at_ms, idx)` order.
+pub fn post_watermark_session_deltas(
+    sessions: &[SessionMetrics],
+    since_ms: u64,
+) -> Vec<SessionMetrics> {
+    let mut pre_watermark: BTreeMap<&SessionId, (u64, usize, &SessionMetrics)> = BTreeMap::new();
+    let mut post_watermark: BTreeMap<&SessionId, (u64, usize, &SessionMetrics)> = BTreeMap::new();
+
+    for (idx, s) in sessions.iter().enumerate() {
+        let map = if s.recorded_at_ms <= since_ms {
+            &mut pre_watermark
+        } else {
+            &mut post_watermark
+        };
+        match map.get(&s.session_id) {
+            Some(&(prev_ts, prev_idx, _)) if (s.recorded_at_ms, idx) < (prev_ts, prev_idx) => {}
+            _ => {
+                map.insert(&s.session_id, (s.recorded_at_ms, idx, s));
+            }
+        }
+    }
+
+    let mut ordered: Vec<(u64, usize, SessionMetrics)> = post_watermark
+        .into_iter()
+        .map(|(sid, (ts, idx, latest))| {
+            let metrics = match pre_watermark.get(sid) {
+                Some(&(_, _, baseline)) => session_metrics_delta(latest, baseline),
+                None => latest.clone(),
+            };
+            (ts, idx, metrics)
+        })
+        .collect();
+    ordered.sort_by_key(|(ts, idx, _)| (*ts, *idx));
+    ordered.into_iter().map(|(_, _, m)| m).collect()
+}
+
 /// Pure deterministic zero-token gate for scheduled cross-session synthesis (`[D82]`, `PR-01`).
 ///
-/// Only evaluates records strictly after `since_ms` (`recorded_at_ms > since_ms`) and excludes
-/// already-resolved findings from active recurrence triggers so fixed defects never re-trigger
-/// synthesis. Returns `should_synthesize = false` (`ReflectionStatus::NothingNotable`) when
-/// nothing notable occurred since `since_ms` -> strictly zero LLM tokens and zero Cards.
+/// Evaluates per-session post-watermark deltas strictly after `since_ms` (`recorded_at_ms > since_ms`)
+/// against each session's latest snapshot at-or-before `since_ms` (preserving full snapshots when a
+/// session has no pre-watermark baseline) so clean post-watermark turns on long-lived sessions never
+/// re-trigger anomalies on historical cumulative counters. Excludes already-resolved findings from
+/// active recurrence triggers. Returns `should_synthesize = false` (`ReflectionStatus::NothingNotable`)
+/// when nothing notable occurred since `since_ms` -> strictly zero LLM tokens and zero Cards.
 pub fn evaluate_synthesis_gate(
     sessions: &[SessionMetrics],
     reflections: &[ReflectionRecord],
     since_ms: u64,
 ) -> SynthesisGateDecision {
-    let new_sessions: Vec<SessionMetrics> = sessions
-        .iter()
-        .filter(|s| s.recorded_at_ms > since_ms)
-        .cloned()
-        .collect();
+    let delta_sessions = post_watermark_session_deltas(sessions, since_ms);
     let new_reflections: Vec<ReflectionRecord> = reflections
         .iter()
         .filter(|r| {
@@ -832,7 +931,7 @@ pub fn evaluate_synthesis_gate(
         .cloned()
         .collect();
 
-    let digest = build_synthesis_digest(&new_sessions, &new_reflections);
+    let digest = build_synthesis_digest(&delta_sessions, &new_reflections);
 
     let mut unresolved_defects: u32 = 0;
     let mut unresolved_categories: BTreeMap<String, u32> = BTreeMap::new();
@@ -3279,5 +3378,165 @@ mod tests {
             .unwrap();
         assert_eq!(bash_rec.status, TBD_MEASURE_FIRST);
         assert_eq!(bash_rec.recommended_value, None);
+    }
+
+    #[test]
+    fn evaluate_synthesis_gate_uses_post_watermark_deltas_for_long_lived_sessions() {
+        let base_coord = SessionMetrics {
+            session_id: SessionId::from("sess-coord"),
+            project: Some(ProjectSlug::from("epsilon")),
+            swarm_id: None,
+            agent_name: Some("coordinator".to_owned()),
+            recorded_at_ms: 1_000,
+            turns: 10,
+            tool_calls: 20,
+            tool_errors: 12,
+            repeated_failed_cmds: 2,
+            cache_hit_ratio: 0.50,
+            sleep_calls: 1,
+            compactions: 1,
+            prompt_tokens: 40_000,
+            cached_tokens: 20_000,
+            output_tokens: 2_000,
+            total_tokens: 42_000,
+            wall_ms: 50_000,
+            outcome: SessionOutcome::Completed,
+        };
+        // Clean post-watermark turn on the SAME long-lived session: cumulative counters unchanged.
+        let clean_post_coord = SessionMetrics {
+            recorded_at_ms: 2_000,
+            turns: 11,
+            tool_calls: 22,
+            prompt_tokens: 50_000,
+            cached_tokens: 29_500,
+            cache_hit_ratio: 29_500.0 / 50_000.0,
+            output_tokens: 2_300,
+            total_tokens: 52_300,
+            wall_ms: 55_000,
+            ..base_coord.clone()
+        };
+
+        // Verify direct delta math (counters subtracted via saturating_sub, cache ratio recomputed).
+        let delta_coord = session_metrics_delta(&clean_post_coord, &base_coord);
+        assert_eq!(delta_coord.turns, 1);
+        assert_eq!(delta_coord.tool_calls, 2);
+        assert_eq!(delta_coord.tool_errors, 0);
+        assert_eq!(delta_coord.repeated_failed_cmds, 0);
+        assert_eq!(delta_coord.sleep_calls, 0);
+        assert_eq!(delta_coord.compactions, 0);
+        assert_eq!(delta_coord.prompt_tokens, 10_000);
+        assert_eq!(delta_coord.cached_tokens, 9_500);
+        assert_eq!(delta_coord.output_tokens, 300);
+        assert_eq!(delta_coord.total_tokens, 10_300);
+        assert!((delta_coord.cache_hit_ratio - 0.95).abs() < 1e-9);
+
+        // 1. Clean post-watermark turn MUST stay silent (zero-token NothingNotable gate).
+        let quiet =
+            evaluate_synthesis_gate(&[base_coord.clone(), clean_post_coord.clone()], &[], 1_000);
+        assert!(
+            !quiet.should_synthesize,
+            "clean post-watermark turn on session with pre-watermark errors must not re-trigger: {:?}",
+            quiet.reasons
+        );
+        assert_eq!(quiet.status, ReflectionStatus::NothingNotable);
+        assert_eq!(quiet.digest.total_sessions, 1);
+        assert_eq!(quiet.digest.anomalous_sessions, 0);
+        assert_eq!(quiet.digest.total_tool_errors, 0);
+        assert_eq!(quiet.digest.total_repeated_failed_cmds, 0);
+        assert_eq!(quiet.digest.total_sleep_calls, 0);
+
+        // 2. Sub-threshold post-watermark delta (+1 tool_error on 4->5) stays silent with accurate count.
+        let base_minor = SessionMetrics {
+            session_id: SessionId::from("sess-dir-minor"),
+            recorded_at_ms: 900,
+            tool_errors: 4,
+            repeated_failed_cmds: 0,
+            sleep_calls: 0,
+            ..base_coord.clone()
+        };
+        let post_minor = SessionMetrics {
+            recorded_at_ms: 2_100,
+            turns: 11,
+            tool_errors: 5,
+            ..base_minor.clone()
+        };
+        let minor_gate = evaluate_synthesis_gate(
+            &[
+                base_coord.clone(),
+                clean_post_coord.clone(),
+                base_minor.clone(),
+                post_minor.clone(),
+            ],
+            &[],
+            1_000,
+        );
+        assert!(!minor_gate.should_synthesize);
+        assert_eq!(minor_gate.digest.total_sessions, 2);
+        assert_eq!(minor_gate.digest.anomalous_sessions, 0);
+        assert_eq!(minor_gate.digest.total_tool_errors, 1);
+
+        // 3. NEW post-watermark errors (+3 tool_errors, +1 sleep_call) trigger with exact delta counts.
+        let base_err = SessionMetrics {
+            session_id: SessionId::from("sess-dir-new-err"),
+            recorded_at_ms: 950,
+            tool_errors: 4,
+            repeated_failed_cmds: 1,
+            sleep_calls: 1,
+            ..base_coord.clone()
+        };
+        let post_err = SessionMetrics {
+            recorded_at_ms: 2_200,
+            turns: 13,
+            tool_errors: 7,
+            repeated_failed_cmds: 1,
+            sleep_calls: 2,
+            ..base_err.clone()
+        };
+        let flagged = evaluate_synthesis_gate(
+            &[
+                base_coord,
+                clean_post_coord,
+                base_minor,
+                post_minor,
+                base_err,
+                post_err,
+            ],
+            &[],
+            1_000,
+        );
+        assert!(flagged.should_synthesize);
+        assert_eq!(flagged.status, ReflectionStatus::DefectsFound);
+        assert_eq!(flagged.digest.total_sessions, 3);
+        assert_eq!(flagged.digest.anomalous_sessions, 1);
+        assert_eq!(flagged.digest.total_tool_errors, 4); // 0 + 1 + 3
+        assert_eq!(flagged.digest.total_repeated_failed_cmds, 0);
+        assert_eq!(flagged.digest.total_sleep_calls, 1);
+
+        // 4. Brand-new session with NO pre-watermark snapshot preserves full post-watermark metrics.
+        let brand_new = SessionMetrics {
+            session_id: SessionId::from("sess-brand-new"),
+            project: Some(ProjectSlug::from("epsilon")),
+            swarm_id: None,
+            agent_name: None,
+            recorded_at_ms: 2_500,
+            turns: 2,
+            tool_calls: 3,
+            tool_errors: 3,
+            repeated_failed_cmds: 0,
+            cache_hit_ratio: 0.9,
+            sleep_calls: 0,
+            compactions: 0,
+            prompt_tokens: 2_000,
+            cached_tokens: 1_800,
+            output_tokens: 200,
+            total_tokens: 2_200,
+            wall_ms: 1_000,
+            outcome: SessionOutcome::Completed,
+        };
+        let new_only = evaluate_synthesis_gate(&[brand_new], &[], 1_000);
+        assert!(new_only.should_synthesize);
+        assert_eq!(new_only.digest.total_sessions, 1);
+        assert_eq!(new_only.digest.anomalous_sessions, 1);
+        assert_eq!(new_only.digest.total_tool_errors, 3);
     }
 }

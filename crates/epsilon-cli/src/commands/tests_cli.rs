@@ -1472,6 +1472,11 @@ fn patch_help_renders_flag_syntax_and_stdin_json_schema() {
         for expected in [
             "epsilon patch --file src/lib.rs --old 'old text' --new 'new text'",
             "epsilon patch --stdin",
+            "FILE: src/lib.rs",
+            "<<<<<<< SEARCH",
+            "=======",
+            ">>>>>>> REPLACE",
+            "replace_all: true",
             "{\"file\":\"src/lib.rs\",\"old\":\"a\",\"new\":\"b\",\"replace_all\":false}",
             "{\"file\":\"src/lib.rs\",\"edits\":[{\"old\":\"a\",\"new\":\"b\"},{\"old\":\"c\",\"new\":\"d\"}]}",
             "[{\"file\":\"src/a.rs\",\"old\":\"x\",\"new\":\"y\"},{\"file\":\"src/b.rs\",\"old\":\"m\",\"new\":\"n\"}]",
