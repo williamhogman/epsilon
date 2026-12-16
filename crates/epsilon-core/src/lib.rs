@@ -52,10 +52,10 @@ pub use epsilon_crypto::{CryptoError, CryptoResult};
 pub use error::{CoreError, CoreResult};
 pub use mesh::{
     AuthorizedNode, DEFAULT_MAX_RPC_PROXY_TTL_MS, MAX_RPC_PROXY_REQUEST_ID_LEN, MeshNodeAuthorizer,
-    MultiScopeAuthorizer, PeerStore, RPC_PROXY_READ_ONLY_METHODS, is_rpc_proxy_method_allowed,
-    issue_delegated_ephemeral_cert, issue_root_node_cert, sign_rpc_proxy_request,
-    sign_rpc_proxy_response, verify_rpc_proxy_request, verify_rpc_proxy_request_envelope,
-    verify_rpc_proxy_response,
+    MultiScopeAuthorizer, PeerStore, RPC_PROXY_READ_ONLY_METHODS, ReadOnlyProxyMethod,
+    is_rpc_proxy_method_allowed, issue_delegated_ephemeral_cert, issue_root_node_cert,
+    sign_rpc_proxy_request, sign_rpc_proxy_response, verify_rpc_proxy_request,
+    verify_rpc_proxy_request_envelope, verify_rpc_proxy_response,
 };
 pub use project::{
     CreateProjectRequest, ProjectStore, UpdateProjectRequest, aggregate_cross_node_budgets,

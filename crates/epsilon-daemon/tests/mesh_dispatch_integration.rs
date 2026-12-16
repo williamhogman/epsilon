@@ -1059,12 +1059,15 @@ async fn live_dispatch_poll_inbox_deny_and_git_bundle_sync_e2e() {
         "git-sync staging directory must be cleaned up"
     );
 
-    // Exercise `dispatch.poll` RPC cleanly (idempotent 0 frames when idle).
-    let poll_val = rpc_laptop
+    // Verify `dispatch.poll` RPC is retired from public daemon RPC dispatch (ADR 0021 OPP-08).
+    let poll_err = rpc_laptop
         .call("dispatch.poll", json!({}))
         .await
-        .expect("dispatch.poll");
-    assert_eq!(poll_val["processed"], json!(0));
+        .expect_err("dispatch.poll must be retired from public RPC dispatch");
+    assert!(
+        matches!(poll_err, RpcClientError::Rpc { code, .. } if code == epsilon_proto::RpcError::METHOD_NOT_FOUND),
+        "expected METHOD_NOT_FOUND for retired dispatch.poll, got {poll_err:?}"
+    );
 
     dev.shutdown().await;
     laptop.shutdown().await;
