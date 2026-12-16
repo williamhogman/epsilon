@@ -3,12 +3,12 @@
 
 use std::fmt::Write as _;
 
-use epsilon_proto::PromptMode;
+use epsilon_proto::{PromptMode, SessionState, TaskState};
 
 use crate::commands::filter_slash_commands;
 use crate::html::{
     active_member_branch, connection_pill, escape_html, format_compact_tokens, format_usage,
-    short_path,
+    short_path, swarm_inbox,
 };
 use crate::icons;
 use crate::markdown::render_markdown;
@@ -16,35 +16,49 @@ use crate::state::{
     ALL_THINKING_LEVELS, BashBlockView, ImageMarkerView, WebTranscriptItem, WebUiState,
     model_badges, thinking_level_label, truncate_single_line,
 };
-use crate::transport::{ConnectionStatus, ThemeMode};
+use crate::transport::{ConnectionStatus, SwarmTab, ThemeMode, WebView};
 
-pub(crate) fn render_workspace(state: &WebUiState, show_inspector: bool, out: &mut String) {
+pub(crate) fn render_workspace(state: &WebUiState, out: &mut String) {
     out.push_str(r#"<div class="eps-workspace">"#);
-    render_header(state, show_inspector, out);
+    render_header(state, out);
     render_banners(state, out);
 
-    // Scrollable single-column conversation stream
-    let empty_cls = if state.transcript.is_empty() {
-        " is-empty"
-    } else {
-        ""
-    };
-    let _ = write!(
-        out,
-        r#"<div class="eps-scroll-area{empty_cls}" data-scroll-key="transcript">"#
-    );
-    out.push_str(r#"<main class="eps-stream">"#);
-    render_transcript_stream(state, out);
-    out.push_str("</main></div>");
+    match state.active_view {
+        WebView::Inbox => {
+            swarm_inbox::render_inbox_canvas(state, out);
+        }
+        WebView::Swarm if state.swarm_tab == SwarmTab::Board => {
+            swarm_inbox::render_swarm_board_canvas(state, out);
+        }
+        WebView::Swarm if state.swarm_tab == SwarmTab::Agents => {
+            swarm_inbox::render_swarm_agents_canvas(state, out);
+        }
+        _ => {
+            // Scrollable single-column conversation stream
+            let empty_cls = if state.transcript.is_empty() && !state.is_session_busy() {
+                " is-empty"
+            } else {
+                ""
+            };
+            let _ = write!(
+                out,
+                r#"<div class="eps-scroll-area{empty_cls}" data-scroll-key="transcript">"#
+            );
+            out.push_str(r#"<main class="eps-stream">"#);
+            render_transcript_stream(state, out);
+            out.push_str("</main></div>");
 
-    // Floating Jump to latest button (toggled by app.js when scrolled up)
-    let _ = write!(
-        out,
-        r#"<button type="button" class="eps-jump-latest" data-action="jump-latest" hidden>{}<span>Jump to latest</span></button>"#,
-        icons::ARROW_DOWN
-    );
+            // Floating Jump to latest button (toggled by app.js when scrolled up)
+            let _ = write!(
+                out,
+                r#"<button type="button" class="eps-jump-latest" data-action="jump-latest" hidden>{}<span>Jump to latest</span></button>"#,
+                icons::ARROW_DOWN
+            );
 
-    render_composer_dock(state, out);
+            render_composer_dock(state, out);
+        }
+    }
+
     out.push_str("</div>");
 }
 
@@ -127,10 +141,10 @@ fn resolve_session_title(state: &WebUiState) -> (Option<&str>, &str) {
     (None, "epsilon")
 }
 
-fn render_header(state: &WebUiState, show_inspector: bool, out: &mut String) {
+fn render_header(state: &WebUiState, out: &mut String) {
     out.push_str(r#"<header class="eps-header">"#);
 
-    // Left: sidebar toggle (when collapsed) + calm human breadcrumb + subtle branch pill
+    // Left: sidebar toggle (when collapsed) + calm human breadcrumb + Swarm center tabs
     out.push_str(r#"<div class="eps-header-left">"#);
     if !state.sidebar_open {
         let _ = write!(
@@ -140,33 +154,180 @@ fn render_header(state: &WebUiState, show_inspector: bool, out: &mut String) {
         );
     }
 
-    let (swarm_crumb, session_title) = resolve_session_title(state);
     out.push_str(r#"<div class="eps-breadcrumb">"#);
-    if let Some(sw_title) = swarm_crumb {
+    if state.active_view == WebView::Inbox {
         let _ = write!(
             out,
-            r#"<span class="eps-crumb-muted">{}</span><span class="eps-crumb-sep" aria-hidden="true">/</span>"#,
+            r#"<span class="eps-crumb-icon">{}</span><span class="eps-crumb-title">Attention Inbox</span>"#,
+            icons::INBOX
+        );
+    } else if state.active_view == WebView::Swarm
+        && let Some(sw_id) = &state.active_swarm_id
+    {
+        let sw_title = resolve_swarm_title(state, sw_id.as_str());
+        let _ = write!(
+            out,
+            r#"<span class="eps-crumb-icon">{}</span><span class="eps-crumb-title">{}</span>"#,
+            icons::SWARM,
             escape_html(sw_title)
         );
-    }
-    let _ = write!(
-        out,
-        r#"<span class="eps-crumb-title">{}</span>"#,
-        escape_html(session_title)
-    );
-    if let Some(branch) = active_member_branch(state) {
+    } else {
+        let (swarm_crumb, session_title) = resolve_session_title(state);
+        if let Some(sw_title) = swarm_crumb {
+            let _ = write!(
+                out,
+                r#"<span class="eps-crumb-muted">{}</span><span class="eps-crumb-sep" aria-hidden="true">/</span>"#,
+                escape_html(sw_title)
+            );
+        }
         let _ = write!(
             out,
-            r#"<span class="eps-pill eps-pill-branch" title="Git branch">{}<span>{}</span></span>"#,
-            icons::BRANCH,
-            escape_html(branch)
+            r#"<span class="eps-crumb-title">{}</span>"#,
+            escape_html(session_title)
+        );
+        if let Some(branch) = active_member_branch(state) {
+            let _ = write!(
+                out,
+                r#"<span class="eps-pill eps-pill-branch" title="Git branch">{}<span>{}</span></span>"#,
+                icons::BRANCH,
+                escape_html(branch)
+            );
+        }
+    }
+    out.push_str("</div>");
+
+    // First-class Swarm center tabs (Chat | Board | Agents) whenever a Swarm is in context (#235)
+    let in_swarm_context = state.active_view != WebView::Inbox
+        && (state.active_view == WebView::Swarm
+            || state
+                .session_meta
+                .as_ref()
+                .and_then(|m| m.swarm_id.as_ref())
+                .is_some());
+    if in_swarm_context && state.active_swarm_key().is_some() {
+        let active_tab = if state.active_view == WebView::Swarm {
+            state.swarm_tab
+        } else {
+            SwarmTab::Chat
+        };
+        let board_count = state.board_messages.len();
+        let active_swarm_unread = state
+            .active_swarm_key()
+            .as_ref()
+            .map_or(0, |k| state.swarm_unread_mentions_for_key(k));
+        let agent_count = state
+            .swarm_roster
+            .as_ref()
+            .map(|r| r.members.len())
+            .unwrap_or(0);
+
+        out.push_str(r#"<nav class="eps-swarm-tabs" role="tablist" aria-label="Swarm views">"#);
+        for (tab, key, label, badge_opt, accent) in [
+            (SwarmTab::Chat, "chat", "Chat", None, false),
+            (
+                SwarmTab::Board,
+                "board",
+                "Board",
+                Some(board_count),
+                active_swarm_unread > 0,
+            ),
+            (
+                SwarmTab::Agents,
+                "agents",
+                "Agents",
+                Some(agent_count),
+                false,
+            ),
+        ] {
+            let is_active = active_tab == tab;
+            let active_cls = if is_active { " is-active" } else { "" };
+            let aria_sel = if is_active { "true" } else { "false" };
+            let tone = if accent { " is-accent" } else { "" };
+            let _ = write!(
+                out,
+                r#"<button type="button" role="tab" aria-selected="{aria_sel}" class="eps-swarm-tab{active_cls}" data-action="switch-swarm-tab" data-tab="{key}"><span>{label}</span>"#
+            );
+            if let Some(badge) = badge_opt {
+                let _ = write!(
+                    out,
+                    r#"<span class="eps-tab-count{tone} eps-tabular">{badge}</span>"#
+                );
+            }
+            out.push_str("</button>");
+        }
+        out.push_str("</nav>");
+    }
+
+    out.push_str("</div>");
+
+    // Right: calm contextual workspace pills (Offline branch reconciliation, Live Tasks pill,
+    // on-demand Branches modal trigger, Trace toggle, paired badge, collapsed-sidebar controls)
+    out.push_str(r#"<div class="eps-header-controls">"#);
+
+    // Offline-branch reconciliation pill
+    if let Some(notice) = &state.divergent_branch {
+        let node = escape_html(&notice.node_label);
+        let _ = write!(
+            out,
+            r#"<button type="button" class="eps-header-pill eps-reconcile-pill" data-action="open-modal" data-modal="reconcile_branch" title="Compare and reconcile divergent offline branch">{}<span>Also continued offline on {node} · Compare</span></button>"#,
+            icons::BRANCH
         );
     }
-    out.push_str("</div></div>");
 
-    // Right: quiet minimalist controls (paired badge if active, Diagnostics quick dot when
-    // sidebar is collapsed, Theme toggle, Inspector toggle)
-    out.push_str(r#"<div class="eps-header-controls">"#);
+    // Compact Live Background Tasks pill (hidden when 0 tasks, calm pulse when running, amber on failure)
+    if !state.tasks.is_empty() {
+        let running = state
+            .tasks
+            .iter()
+            .filter(|t| matches!(t.state, TaskState::Running))
+            .count();
+        let failed = state
+            .tasks
+            .iter()
+            .filter(|t| match &t.state {
+                TaskState::Failed { .. } => true,
+                TaskState::Exited { exit_code } => *exit_code != 0,
+                _ => false,
+            })
+            .count();
+        let (pill_cls, dot_cls, label) = if running > 0 {
+            let w = if running == 1 { "task" } else { "tasks" };
+            (
+                " is-running",
+                "dot-working",
+                format!("{running} {w} running"),
+            )
+        } else if failed > 0 {
+            let w = if failed == 1 { "task" } else { "tasks" };
+            (" is-failed", "dot-waiting", format!("{failed} {w} failed"))
+        } else {
+            let n = state.tasks.len();
+            let w = if n == 1 { "task" } else { "tasks" };
+            ("", "dot-muted", format!("{n} {w}"))
+        };
+        let _ = write!(
+            out,
+            r#"<button type="button" class="eps-header-pill eps-tasks-pill{pill_cls}" data-action="open-tasks-modal" title="Inspect background task logs (/tasks)"><span class="eps-dot {dot_cls}" aria-hidden="true"></span><span class="eps-tabular">{}</span></button>"#,
+            escape_html(&label)
+        );
+    }
+
+    // On-demand "Branches" modal pill (Cmd+T / Ctrl+T)
+    let is_transcript_view = state.active_view != WebView::Inbox
+        && !(state.active_view == WebView::Swarm && state.swarm_tab != SwarmTab::Chat);
+    if is_transcript_view && state.active_session_id.is_some() {
+        let tree_count = state.tree_entries.len();
+        let count_html = if tree_count > 0 {
+            format!(r#"<span class="eps-pill-count eps-tabular">{tree_count}</span>"#)
+        } else {
+            String::new()
+        };
+        let _ = write!(
+            out,
+            r#"<button type="button" class="eps-header-pill eps-branches-pill" data-action="open-branches-modal" title="Open Session Branches timeline (⌘T)">{}<span>Branches</span>{count_html}</button>"#,
+            icons::BRANCH
+        );
+    }
 
     if let Some(pair) = &state.rendezvous_pairing {
         let _ = write!(
@@ -190,7 +351,7 @@ fn render_header(state: &WebUiState, show_inspector: bool, out: &mut String) {
         );
     }
 
-    if has_trace_items(state) || state.show_trace {
+    if is_transcript_view && (has_trace_items(state) || state.show_trace) {
         let trace_active = if state.show_trace { " is-active" } else { "" };
         let trace_label = if state.show_trace {
             "Hide trace"
@@ -214,18 +375,6 @@ fn render_header(state: &WebUiState, show_inspector: bool, out: &mut String) {
             r#"<button type="button" class="eps-icon-btn eps-theme-btn" data-action="toggle-theme" title="{theme_title}" aria-label="{theme_title}">{theme_ico}</button>"#
         );
     }
-
-    let insp_cls = if show_inspector { " is-active" } else { "" };
-    let inbox_dot = if state.inbox_pending_count > 0 && !show_inspector {
-        r#"<span class="eps-icon-indicator" aria-hidden="true"></span>"#
-    } else {
-        ""
-    };
-    let _ = write!(
-        out,
-        r#"<button type="button" class="eps-icon-btn eps-inspector-toggle{insp_cls}" data-action="toggle-inspector" title="Toggle inspector (⌘.)" aria-label="Toggle inspector">{}{inbox_dot}</button>"#,
-        icons::INSPECTOR
-    );
 
     out.push_str("</div></header>");
 }
@@ -287,19 +436,80 @@ fn has_trace_items(state: &WebUiState) -> bool {
     })
 }
 
+#[derive(Default)]
 struct ActivitySummary {
     steps: usize,
     running: bool,
     failed: usize,
+    active_tool: Option<String>,
+    active_command: Option<String>,
+    active_lines: usize,
+    thinking_active: bool,
 }
 
 impl ActivitySummary {
-    fn flush(&mut self, out: &mut String) {
-        if self.steps == 0 && !self.running {
+    fn flush(&mut self, out: &mut String, tail_session_state: Option<SessionState>) {
+        let live_tail = tail_session_state.is_some_and(|st| {
+            matches!(
+                st,
+                SessionState::Streaming
+                    | SessionState::RunningTool
+                    | SessionState::Compacting
+                    | SessionState::Waiting
+            )
+        });
+        let is_live = self.running || live_tail;
+        if self.steps == 0 && !is_live {
             return;
         }
-        let (state_cls, dot_cls, label) = if self.running {
-            (" is-running", "dot-working", "Working…".to_owned())
+        let (state_cls, dot_cls, label, cmd_preview) = if is_live {
+            let step_suffix = if self.steps > 0 {
+                let w = if self.steps == 1 { "step" } else { "steps" };
+                format!(" · {} {w}", self.steps)
+            } else {
+                String::new()
+            };
+            if let Some(tool) = &self.active_tool {
+                let lines_suffix = if self.active_lines > 0 {
+                    format!(" · {} lines", self.active_lines)
+                } else {
+                    String::new()
+                };
+                (
+                    " is-running is-live",
+                    "dot-working",
+                    format!("Running {tool}{step_suffix}{lines_suffix}"),
+                    self.active_command.clone(),
+                )
+            } else if tail_session_state == Some(SessionState::Compacting) {
+                (
+                    " is-running is-live",
+                    "dot-working",
+                    "Compacting conversation context…".to_owned(),
+                    None,
+                )
+            } else if self.thinking_active {
+                (
+                    " is-running is-live",
+                    "dot-working",
+                    format!("Thinking…{step_suffix}"),
+                    None,
+                )
+            } else if tail_session_state == Some(SessionState::RunningTool) {
+                (
+                    " is-running is-live",
+                    "dot-working",
+                    format!("Running tool…{step_suffix}"),
+                    self.active_command.clone(),
+                )
+            } else {
+                (
+                    " is-running is-live",
+                    "dot-working",
+                    format!("Working…{step_suffix}"),
+                    self.active_command.clone(),
+                )
+            }
         } else if self.failed > 0 {
             let step_word = if self.steps == 1 { "step" } else { "steps" };
             (
@@ -309,6 +519,7 @@ impl ActivitySummary {
                     "Completed {} {step_word} · {} failed",
                     self.steps, self.failed
                 ),
+                None,
             )
         } else {
             let step_word = if self.steps == 1 { "step" } else { "steps" };
@@ -316,17 +527,28 @@ impl ActivitySummary {
                 "",
                 "dot-ok",
                 format!("Completed in {} {step_word}", self.steps),
+                None,
             )
         };
+        out.push_str(r#"<div class="eps-activity-row">"#);
         let _ = write!(
             out,
-            r#"<div class="eps-activity-row"><button type="button" class="eps-activity-pill{state_cls}" data-action="toggle-trace" title="Click to inspect full execution trace"><span class="eps-dot {dot_cls}" aria-hidden="true"></span><span class="eps-activity-label">{}</span><span class="eps-activity-meta">Show trace</span>{}</button></div>"#,
-            escape_html(&label),
+            r#"<button type="button" class="eps-activity-pill{state_cls}" data-action="toggle-trace" title="Click to inspect full execution trace"><span class="eps-dot {dot_cls}" aria-hidden="true"></span><span class="eps-activity-label">{}</span>"#,
+            escape_html(&label)
+        );
+        if let Some(cmd) = cmd_preview.filter(|s| !s.trim().is_empty()) {
+            let _ = write!(
+                out,
+                r#"<code class="eps-activity-cmd">$ {}</code>"#,
+                escape_html(&truncate_single_line(&cmd, 64))
+            );
+        }
+        let _ = write!(
+            out,
+            r#"<span class="eps-activity-meta">Show trace</span>{}</button></div>"#,
             icons::CHEVRON_RIGHT
         );
-        self.steps = 0;
-        self.running = false;
-        self.failed = 0;
+        *self = Self::default();
     }
 }
 
@@ -336,22 +558,32 @@ fn render_transcript_stream(state: &WebUiState, out: &mut String) {
         out,
         r#"<section class="eps-transcript" data-trace-visible="{trace_attr}" aria-label="Conversation transcript">"#
     );
-    if state.transcript.is_empty() {
+    if state.transcript.is_empty() && !state.is_session_busy() {
         render_empty_transcript(out);
     } else if state.show_trace {
         for (idx, item) in state.transcript.iter().enumerate() {
             render_transcript_item(idx, item, true, out);
         }
+        if state.is_session_busy()
+            && !matches!(
+                state.transcript.last(),
+                Some(WebTranscriptItem::AssistantTurn(t)) if t.streaming
+            )
+            && !matches!(
+                state.transcript.last(),
+                Some(WebTranscriptItem::BashBlock(b)) if b.running
+            )
+        {
+            let mut tail = ActivitySummary::default();
+            tail.flush(out, Some(state.session_state));
+        }
     } else {
-        // [D77] Calm human-focused primary view: fold raw trajectory items into a single
-        // quiet collapsed activity pill per run while surfacing clean user/assistant prose,
-        // visual artifacts, and actionable errors.
-        let mut activity = ActivitySummary {
-            steps: 0,
-            running: false,
-            failed: 0,
-        };
+        // [D77] + #242: Calm human-focused primary view that folds raw trajectory items into a
+        // quiet activity pill while surfacing live tool name, command preview, and step progress
+        // so tool-heavy Chief of Staff turns never feel stuck.
+        let mut activity = ActivitySummary::default();
         let last_idx = state.transcript.len().saturating_sub(1);
+        let mut tail_is_streaming_text = false;
         for (idx, item) in state.transcript.iter().enumerate() {
             let is_tail = idx == last_idx;
             match item {
@@ -359,6 +591,13 @@ fn render_transcript_stream(state: &WebUiState, out: &mut String) {
                     activity.steps += 1;
                     if block.running {
                         activity.running = true;
+                        activity.active_tool = Some("bash".to_owned());
+                        if !block.command.trim().is_empty() {
+                            activity.active_command = Some(block.command.clone());
+                        }
+                        activity.active_lines = block.line_count();
+                    } else if !block.command.trim().is_empty() {
+                        activity.active_command = Some(block.command.clone());
                     }
                     if block.is_failed() {
                         activity.failed += 1;
@@ -378,11 +617,15 @@ fn render_transcript_stream(state: &WebUiState, out: &mut String) {
                         activity.steps += 1;
                         if is_tail && turn.streaming && turn.text.is_empty() {
                             activity.running = true;
+                            activity.thinking_active = true;
                         }
                     }
                     if !turn.text.is_empty() {
-                        activity.flush(out);
+                        activity.flush(out, None);
                         render_transcript_item(idx, item, false, out);
+                        if is_tail && turn.streaming {
+                            tail_is_streaming_text = true;
+                        }
                     } else if is_tail && turn.streaming {
                         activity.running = true;
                     }
@@ -391,12 +634,17 @@ fn render_transcript_stream(state: &WebUiState, out: &mut String) {
                 | WebTranscriptItem::ImageAttachment(_)
                 | WebTranscriptItem::TurnError { .. }
                 | WebTranscriptItem::Cancelled { .. } => {
-                    activity.flush(out);
+                    activity.flush(out, None);
                     render_transcript_item(idx, item, false, out);
                 }
             }
         }
-        activity.flush(out);
+        let tail_state = if state.is_session_busy() && !tail_is_streaming_text {
+            Some(state.session_state)
+        } else {
+            None
+        };
+        activity.flush(out, tail_state);
     }
     out.push_str("</section>");
 }

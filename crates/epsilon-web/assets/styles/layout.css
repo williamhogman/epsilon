@@ -1,5 +1,5 @@
 /* ============================================================================
-   3-Pane Spatial Workspace Shell ([D72])
+   2-Pane Full-Width Spatial Workspace Shell (#235, [D72])
    ============================================================================ */
 
 .eps-shell {
@@ -1106,18 +1106,6 @@
    Responsive Narrow / Mobile Viewports
    ============================================================================ */
 
-@media (max-width: 1080px) {
-  .eps-inspector {
-    position: fixed;
-    top: 0;
-    right: 0;
-    bottom: 0;
-    width: min(90vw, var(--inspector-width));
-    z-index: 30;
-    box-shadow: var(--shadow-lg);
-  }
-}
-
 @media (max-width: 780px) {
   .eps-sidebar {
     position: fixed;
@@ -1127,10 +1115,6 @@
     width: min(86vw, var(--sidebar-width));
     z-index: 35;
     box-shadow: var(--shadow-lg);
-  }
-
-  .eps-inspector {
-    width: min(92vw, var(--inspector-width));
   }
 
   .eps-modal-backdrop {
