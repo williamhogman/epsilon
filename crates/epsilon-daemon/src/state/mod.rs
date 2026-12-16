@@ -5,7 +5,7 @@ mod compaction;
 mod config;
 mod drain;
 mod driver;
-mod params;
+pub(crate) mod params;
 mod rpc_gemini;
 mod rpc_project;
 mod rpc_session;
@@ -31,8 +31,8 @@ use epsilon_mcp::{McpConfig, McpPool};
 use epsilon_proto::{
     BoardMessage, DaemonEvent, DispatchAck, EntryId, EventEnvelope, EventScope,
     GatewayNodeSnapshot, MemberState, ModelConfig, PeerId, ProjectRecord, ProjectSlug,
-    ProjectSpendReport, PromptMode, RpcError, RpcProxyResponse, RpcRequest, RpcResponse, SessionId,
-    SessionState, SwarmId, SwarmRoster, SystemNoticeKind, TaskId, TaskInfo,
+    ProjectSpendReport, PromptMode, ReadOnlyProxyMethod, RpcError, RpcProxyResponse, RpcRequest,
+    RpcResponse, SessionId, SessionState, SwarmId, SwarmRoster, SystemNoticeKind, TaskId, TaskInfo,
 };
 use epsilon_workspace::CompositeWorkspaceBackend;
 use serde::{Deserialize, Serialize};
@@ -42,6 +42,7 @@ use tokio::task::JoinHandle;
 use tracing::warn;
 
 use crate::events::{EventHub, EventSubscription};
+use crate::layers_rpc::LegacyShimCounters;
 use crate::mesh_dispatch::OutboundDispatchTarget;
 use crate::mesh_sync::{InboundBusDemux, SwarmSyncRuntime};
 use crate::os_seams::{OsProcessRunner, OsWorkspaceFs, SystemClock, SystemRng};
@@ -286,6 +287,7 @@ pub struct DaemonState {
     proxy_response_notify: Arc<Notify>,
     remote_budget_reports: AsyncMutex<BTreeMap<(PeerId, ProjectSlug), ProjectSpendReport>>,
     remote_gateway_snapshots: AsyncMutex<BTreeMap<PeerId, GatewayNodeSnapshot>>,
+    legacy_shim_counters: LegacyShimCounters,
 }
 
 impl DaemonState {
@@ -442,6 +444,7 @@ impl DaemonState {
             proxy_response_notify: Arc::new(Notify::new()),
             remote_budget_reports: AsyncMutex::new(BTreeMap::new()),
             remote_gateway_snapshots: AsyncMutex::new(BTreeMap::new()),
+            legacy_shim_counters: LegacyShimCounters::new(),
         });
 
         state.hydrate_reflection_tracker_from_telemetry();
@@ -594,6 +597,12 @@ impl DaemonState {
 
     pub(crate) fn telemetry_lock(&self) -> &AsyncMutex<()> {
         &self.telemetry_lock
+    }
+
+    pub(crate) fn reflection_tracker(
+        &self,
+    ) -> &StdMutex<crate::reflection::ReflectionSessionTracker> {
+        &self.reflection_tracker
     }
 
     pub(crate) fn scheduler_lock(&self) -> &AsyncMutex<Scheduler> {
@@ -785,36 +794,78 @@ impl DaemonState {
         &self.remote_gateway_snapshots
     }
 
-    /// Strict 12-method read-only dispatcher exclusively backing `ALPN_RPC_PROXY` (`[D68]`, `PR-08`).
+    pub(crate) fn legacy_shim_counters(&self) -> &LegacyShimCounters {
+        &self.legacy_shim_counters
+    }
+
+    async fn rpc_daemon_info_with_shims(&self, params: Value) -> Result<Value, RpcError> {
+        let mut info = self.rpc_daemon_info(params).await?;
+        if let Some(obj) = info.as_object_mut() {
+            obj.insert(
+                "legacy_shim_usage".to_owned(),
+                self.legacy_shim_counters.to_json(),
+            );
+        }
+        Ok(info)
+    }
+
+    /// Deprecated `session.set_tools` alias routed directly onto canonical `session.set_model`
+    /// (ADR 0021 OPP-13).
+    async fn rpc_session_set_tools_alias(
+        self: &Arc<Self>,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        self.rpc_session_set_model(params).await
+    }
+
+    /// Retained strictly to avoid `dead_code` on `rpc_session.rs::rpc_session_set_tools` until
+    /// Wave 2A removes the obsolete duplicate handler.
+    #[doc(hidden)]
+    pub async fn _legacy_session_set_tools_unused(
+        self: &Arc<Self>,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        self.rpc_session_set_tools(params).await
+    }
+
+    /// Exhaustive read-only dispatcher exclusively backing `ALPN_RPC_PROXY` (`[D68]`, `PR-08`,
+    /// ADR 0021 OPP-12).
+    ///
+    /// Matches every [`ReadOnlyProxyMethod`] variant exhaustively at compile time with zero
+    /// catch-all arms.
     pub(crate) async fn dispatch_read_only_rpc_proxy(
         self: &Arc<Self>,
         method: &str,
         params: Value,
     ) -> Result<Value, RpcError> {
-        match method {
-            "daemon.info" => self.rpc_daemon_info(params).await,
-            "project.list" => self.rpc_project_list(params).await,
-            "project.get" => self.rpc_project_get(params).await,
-            "swarm.list" => self.rpc_swarm_list(params).await,
-            "swarm.status" => self.rpc_swarm_status(params).await,
-            "swarm.tree" => self.rpc_swarm_tree(params).await,
-            "agent.list" => self.rpc_agent_list(params).await,
-            "agent.get" => self.rpc_agent_get(params).await,
-            "agent.tree" => self.rpc_agent_tree(params).await,
-            "board.tail" => self.rpc_board_tail(params).await,
-            "board.list" => self.rpc_board_list(params).await,
-            "board.threads" => self.rpc_board_threads(params).await,
-            "card.list" => self.rpc_card_list(params).await,
-            "card.show" | "card.get" => self.rpc_card_show(params).await,
-            "session.list" => self.rpc_session_list(params).await,
-            "session.open" => self.rpc_session_open(params).await,
-            "session.tree" => self.rpc_session_tree(params).await,
-            "task.list" => self.rpc_task_list(params).await,
-            "task.status" => self.rpc_task_status(params).await,
-            other => Err(RpcError::new(
+        let parsed = ReadOnlyProxyMethod::from_method_name(method).ok_or_else(|| {
+            RpcError::new(
                 error_codes::INVALID_STATE,
-                format!("method '{other}' is blocked on epsilon/rpc-proxy/1"),
-            )),
+                format!("method '{method}' is blocked on epsilon/rpc-proxy/1"),
+            )
+        })?;
+        match parsed {
+            ReadOnlyProxyMethod::DaemonInfo => self.rpc_daemon_info_with_shims(params).await,
+            ReadOnlyProxyMethod::ProjectList => self.rpc_project_list(params).await,
+            ReadOnlyProxyMethod::ProjectGet => self.rpc_project_get(params).await,
+            ReadOnlyProxyMethod::SwarmList => self.rpc_swarm_list(params).await,
+            ReadOnlyProxyMethod::SwarmStatus => self.rpc_swarm_status(params).await,
+            ReadOnlyProxyMethod::SwarmTree => self.rpc_swarm_tree(params).await,
+            ReadOnlyProxyMethod::AgentList => self.rpc_agent_list(params).await,
+            ReadOnlyProxyMethod::AgentGet => self.rpc_agent_get(params).await,
+            ReadOnlyProxyMethod::AgentTree => self.rpc_agent_tree(params).await,
+            ReadOnlyProxyMethod::BoardTail => self.rpc_board_tail(params).await,
+            ReadOnlyProxyMethod::BoardList => self.rpc_board_list(params).await,
+            ReadOnlyProxyMethod::BoardThreads => self.rpc_board_threads(params).await,
+            ReadOnlyProxyMethod::CardList => self.rpc_card_list(params).await,
+            ReadOnlyProxyMethod::CardShow => self.rpc_card_show(params).await,
+            ReadOnlyProxyMethod::SessionList => self.rpc_session_list(params).await,
+            ReadOnlyProxyMethod::SessionOpen => self.rpc_session_open(params).await,
+            ReadOnlyProxyMethod::SessionTree => self.rpc_session_tree(params).await,
+            ReadOnlyProxyMethod::TaskList => self.rpc_task_list(params).await,
+            ReadOnlyProxyMethod::TaskStatus => self.rpc_task_status(params).await,
+            ReadOnlyProxyMethod::InboxList => Box::pin(self.rpc_inbox_list(params)).await,
+            ReadOnlyProxyMethod::TelemetryStatus => self.rpc_telemetry_status(params).await,
         }
     }
 
@@ -976,15 +1027,18 @@ impl DaemonState {
                             prompt: prompt.clone(),
                         },
                     );
-                    if session_id.as_str()
-                        == epsilon_core::reflection::SYNTHESIS_SCHEDULE_SESSION_ID
-                    {
+                    if epsilon_core::reflection::is_synthesis_trigger_id(session_id.as_str()) {
                         self.handle_scheduled_synthesis_trigger(schedule_id, prompt, *fired_at_ms)
                             .await;
                         continue;
                     }
                     if self.is_session_killed(session_id) {
                         continue;
+                    }
+                    if let Some(swarm_id) = self.find_swarm_id_for_session(session_id).await {
+                        let (ev_kind, summary, details) = trigger.to_board_event();
+                        self.emit_swarm_board_event(&swarm_id, ev_kind, summary, details)
+                            .await;
                     }
                     if let Ok(record) = self.ensure_session_loaded(session_id).await {
                         let mut metadata = BTreeMap::new();
@@ -1024,6 +1078,9 @@ impl DaemonState {
                             .set_member_state(epsilon_core::COORDINATOR_NAME, MemberState::Working)
                             .await;
                     }
+                    let (ev_kind, summary, details) = trigger.to_board_event();
+                    self.emit_swarm_board_event(swarm_id, ev_kind, summary, details)
+                        .await;
                     if let Ok(record) = self.ensure_session_loaded(coordinator_session_id).await {
                         let mut metadata = BTreeMap::new();
                         metadata.insert("swarm_id".to_owned(), swarm_id.as_str().to_owned());
@@ -1304,8 +1361,9 @@ impl DaemonState {
         let id = req.id;
         let method = req.method;
         let params = req.params;
+        self.legacy_shim_counters.record(&method);
         let outcome = match method.as_str() {
-            "daemon.ping" | "daemon.info" | "daemon.drain" => {
+            "daemon.ping" | "daemon.info" | "daemon.drain" | "layers.info" => {
                 Box::pin(self.dispatch_daemon_rpc(&method, params)).await
             }
             m if m.starts_with("session.")
@@ -1363,8 +1421,9 @@ impl DaemonState {
     ) -> Result<Value, RpcError> {
         match method {
             "daemon.ping" => self.rpc_daemon_ping(params).await,
-            "daemon.info" => self.rpc_daemon_info(params).await,
+            "daemon.info" => self.rpc_daemon_info_with_shims(params).await,
             "daemon.drain" => self.rpc_daemon_drain(params).await,
+            "layers.info" => self.rpc_layers_info(params).await,
             other => Err(RpcError::new(
                 RpcError::METHOD_NOT_FOUND,
                 format!("unknown RPC method '{other}'"),
@@ -1388,7 +1447,7 @@ impl DaemonState {
             "session.compact" => Box::pin(self.rpc_session_compact(params)).await,
             "session.promote" => Box::pin(self.rpc_session_promote(params)).await,
             "session.set_model" => self.rpc_session_set_model(params).await,
-            "session.set_tools" => self.rpc_session_set_tools(params).await,
+            "session.set_tools" => self.rpc_session_set_tools_alias(params).await,
             "agent.list" => self.rpc_agent_list(params).await,
             "agent.get" => self.rpc_agent_get(params).await,
             "agent.tree" => self.rpc_agent_tree(params).await,
@@ -1443,6 +1502,7 @@ impl DaemonState {
             "telemetry.verify_outcomes" => self.rpc_telemetry_verify_outcomes(params).await,
             "telemetry.schedule_synthesis" => self.rpc_telemetry_schedule_synthesis(params).await,
             "telemetry.status" => self.rpc_telemetry_status(params).await,
+            "telemetry.calibrate" => self.rpc_telemetry_calibrate(params).await,
             other => Err(RpcError::new(
                 RpcError::METHOD_NOT_FOUND,
                 format!("unknown RPC method '{other}'"),
@@ -1477,6 +1537,7 @@ impl DaemonState {
             "card.respond" => Box::pin(self.rpc_card_respond(params)).await,
             "card.resolve" => Box::pin(self.rpc_card_resolve(params)).await,
             "card.cancel" => Box::pin(self.rpc_card_cancel(params)).await,
+            "card.triage" => Box::pin(self.rpc_card_triage(params)).await,
             "card.list" => self.rpc_card_list(params).await,
             "card.show" | "card.get" => self.rpc_card_show(params).await,
             "schedule.create" => self.rpc_schedule_create(params).await,
@@ -1508,13 +1569,14 @@ impl DaemonState {
             "bus.rendezvous.announce" => self.rpc_bus_rendezvous_announce(params).await,
             "bus.rendezvous.discover" => self.rpc_bus_rendezvous_discover(params).await,
             "bus.rendezvous.post" => self.rpc_bus_rendezvous_post(params).await,
-            "bus.rendezvous.poll" => self.rpc_bus_rendezvous_poll(params).await,
             "mesh.bus.id" => self.rpc_mesh_bus_id(params).await,
             "mesh.cert.issue" => self.rpc_mesh_cert_issue(params).await,
             "mesh.cert.verify" => self.rpc_mesh_cert_verify(params).await,
             "mesh.rendezvous.announce" => self.rpc_mesh_rendezvous_announce(params).await,
             "mesh.rendezvous.discover" => self.rpc_mesh_rendezvous_discover(params).await,
             "mesh.rendezvous.post" => self.rpc_mesh_rendezvous_post(params).await,
+            // Tracked deprecated shim pending Wave 2C removal of `epsilon bus rendezvous poll`
+            // (`crates/epsilon-cli/src/bus.rs:947`, `crates/epsilon-cli/tests/bus_cli_e2e.rs:1022`).
             "mesh.rendezvous.poll" => self.rpc_mesh_rendezvous_poll(params).await,
             "mesh.init" => self.rpc_mesh_init(params).await,
             "mesh.status" => self.rpc_mesh_status(params).await,
@@ -1526,7 +1588,6 @@ impl DaemonState {
             "mesh.ca.export" => self.rpc_mesh_ca_export(params).await,
             "mesh.gateway.proxy" => Box::pin(self.rpc_mesh_gateway_proxy(params)).await,
             "mesh.gateway.snapshot" => Box::pin(self.rpc_mesh_gateway_snapshot(params)).await,
-            "mesh.gateway.poll" => Box::pin(self.rpc_mesh_gateway_poll(params)).await,
             "mesh.budget.summary" => self.rpc_mesh_budget_summary(params).await,
             other => Err(RpcError::new(
                 RpcError::METHOD_NOT_FOUND,
@@ -1546,10 +1607,8 @@ impl DaemonState {
             "inbox.list" => Box::pin(self.rpc_inbox_list(params)).await,
             "inbox.approve" => Box::pin(self.rpc_inbox_approve(params)).await,
             "inbox.approve_signed" => Box::pin(self.rpc_inbox_approve_signed(params)).await,
-            "inbox.poll_remote" => Box::pin(self.rpc_inbox_poll_remote(params)).await,
             "inbox.pairing_uri" => self.rpc_inbox_pairing_uri(params).await,
             "inbox.deny" => Box::pin(self.rpc_inbox_deny(params)).await,
-            "dispatch.poll" => Box::pin(self.rpc_dispatch_poll(params)).await,
             other => Err(RpcError::new(
                 RpcError::METHOD_NOT_FOUND,
                 format!("unknown RPC method '{other}'"),

@@ -2,22 +2,22 @@
 //! `mesh.gateway.snapshot` aggregation, and best-effort cross-node `TokenBudget` spend summary
 //! (`[D68]`, `[D71]`, `PR-08`, ADR 0019).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use epsilon_bus::{Ed25519KeyPair, Ed25519Verifier};
 use epsilon_core::{
     AuthorizedNode, BusTransport, CoreError, CoreResult, DEFAULT_MAX_RPC_PROXY_TTL_MS,
-    MeshNodeAuthorizer, aggregate_cross_node_budgets, is_rpc_proxy_method_allowed,
-    sign_rpc_proxy_request, sign_rpc_proxy_response, validate_project_slug,
-    verify_rpc_proxy_request_envelope, verify_rpc_proxy_response,
+    MeshNodeAuthorizer, aggregate_cross_node_budgets, sign_rpc_proxy_request,
+    sign_rpc_proxy_response, validate_project_slug, verify_rpc_proxy_request_envelope,
+    verify_rpc_proxy_response,
 };
 use epsilon_proto::{
     ALPN_MESH_CTRL, ALPN_RPC_PROXY, GatewayNodeSnapshot, MeshGatewaySnapshot, NodeCapabilities,
-    NodeTrustTier, PeerId, PeerRecord, ProjectRecord, ProjectSlug, ProjectSpendReport, RpcError,
-    RpcProxyRequest, RpcProxyResponse, RpcProxyWireFrame, SessionId, StreamScope, SwarmId,
-    SwarmRoster, TaskId,
+    NodeTrustTier, PeerId, PeerRecord, ProjectRecord, ProjectSlug, ProjectSpendReport,
+    ReadOnlyProxyMethod, RpcError, RpcProxyRequest, RpcProxyResponse, RpcProxyWireFrame, SessionId,
+    StreamScope, SwarmId, SwarmRoster, TaskId,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -117,10 +117,6 @@ struct MeshGatewaySnapshotParams {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct MeshGatewayPollParams {}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct MeshBudgetSummaryParams {
     #[serde(default)]
     project: Option<ProjectSlug>,
@@ -128,8 +124,9 @@ struct MeshBudgetSummaryParams {
 
 impl DaemonState {
     // -------------------------------------------------------------------------
-    // Local RPCs: `mesh.gateway.proxy`, `mesh.gateway.snapshot`, `mesh.gateway.poll`,
-    // `mesh.budget.summary`
+    // Local RPCs: `mesh.gateway.proxy`, `mesh.gateway.snapshot`, `mesh.budget.summary`
+    // (Inbound `ALPN_RPC_PROXY` framing is served automatically by the background supervisor;
+    // `mesh.gateway.poll` is retired per ADR 0021 OPP-08.)
     // -------------------------------------------------------------------------
 
     pub(crate) async fn rpc_mesh_gateway_proxy(
@@ -140,15 +137,16 @@ impl DaemonState {
         PeerId::parse(params.peer_id.as_str())
             .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
 
-        if !is_rpc_proxy_method_allowed(&params.method) {
-            return Err(RpcError::new(
-                error_codes::INVALID_STATE,
-                format!(
-                    "rpc proxy method '{}' is blocked (strict read-only allowlist)",
-                    params.method
-                ),
-            ));
-        }
+        let parsed_method =
+            ReadOnlyProxyMethod::from_method_name(&params.method).ok_or_else(|| {
+                RpcError::new(
+                    error_codes::INVALID_STATE,
+                    format!(
+                        "rpc proxy method '{}' is blocked (strict read-only allowlist)",
+                        params.method
+                    ),
+                )
+            })?;
 
         let timeout_ms = params.timeout_ms.unwrap_or(DEFAULT_RPC_PROXY_TIMEOUT_MS);
         if timeout_ms == 0 || timeout_ms > MAX_RPC_PROXY_TIMEOUT_MS {
@@ -167,7 +165,7 @@ impl DaemonState {
         let result = self
             .send_rpc_proxy_call(
                 &params.peer_id,
-                &params.method,
+                parsed_method.as_method_name(),
                 normalized_params,
                 timeout_ms,
             )
@@ -175,24 +173,8 @@ impl DaemonState {
 
         Ok(json!({
             "peer_id": params.peer_id,
-            "method": params.method,
+            "method": parsed_method.as_method_name(),
             "result": result,
-        }))
-    }
-
-    pub(crate) async fn rpc_mesh_gateway_poll(
-        self: &Arc<Self>,
-        params: Value,
-    ) -> Result<Value, RpcError> {
-        let _params: MeshGatewayPollParams = parse_optional_params(params)?;
-        let responses = self
-            .poll_inbound_rpc_proxy_frames()
-            .await
-            .map_err(map_core_err)?;
-        self.drain_buffered_budget_reports().await;
-        Ok(json!({
-            "processed": responses.len(),
-            "responses": responses,
         }))
     }
 
@@ -641,7 +623,7 @@ impl DaemonState {
             &Ed25519Verifier,
         )?;
 
-        if !is_rpc_proxy_method_allowed(&req.method) {
+        let Some(parsed_method) = ReadOnlyProxyMethod::from_method_name(&req.method) else {
             let resp = self.build_signed_rpc_proxy_response(
                 &local_key,
                 &req.request_id,
@@ -656,7 +638,7 @@ impl DaemonState {
             self.send_rpc_proxy_response_best_effort(from_peer, &resp)
                 .await;
             return Ok(resp);
-        }
+        };
 
         // Enforce strict project scoping for `EphemeralVm` (and any cert carrying explicit
         // `allowed_projects` constraints) so no remote worker can snoop unrelated projects.
@@ -674,7 +656,7 @@ impl DaemonState {
                     None,
                     Some(format!(
                         "peer '{from_peer}' ({}) has no allowed_projects for '{}'",
-                        auth_node.trust_tier, req.method
+                        auth_node.trust_tier, parsed_method
                     )),
                     now_ms,
                 )?;
@@ -691,7 +673,7 @@ impl DaemonState {
             && let Err(reason) = self
                 .enforce_scoped_proxy_precheck(
                     auth_node.trust_tier,
-                    &req.method,
+                    parsed_method,
                     &req.params,
                     allowed,
                 )
@@ -711,13 +693,13 @@ impl DaemonState {
         }
 
         let rpc_outcome = self
-            .dispatch_read_only_rpc_proxy(&req.method, req.params)
+            .dispatch_read_only_rpc_proxy(parsed_method.as_method_name(), req.params)
             .await;
 
         let resp = match rpc_outcome {
             Ok(mut value) => {
                 if let Some(ref allowed) = project_scope {
-                    self.filter_scoped_proxy_result(&req.method, &mut value, allowed)
+                    self.filter_scoped_proxy_result(parsed_method, &mut value, allowed)
                         .await;
                 }
                 self.build_signed_rpc_proxy_response(
@@ -802,22 +784,22 @@ impl DaemonState {
     async fn enforce_scoped_proxy_precheck(
         &self,
         tier: NodeTrustTier,
-        method: &str,
+        method: ReadOnlyProxyMethod,
         params: &Value,
         allowed: &BTreeSet<ProjectSlug>,
     ) -> Result<(), String> {
         match method {
-            "daemon.info" => Err(format!(
+            ReadOnlyProxyMethod::DaemonInfo => Err(format!(
                 "{tier} peer is not authorized to invoke unscoped 'daemon.info'"
             )),
-            "session.list" => Err(format!(
+            ReadOnlyProxyMethod::SessionList => Err(format!(
                 "{tier} peer is not authorized to invoke unscoped 'session.list'"
             )),
-            "task.list" => Err(format!(
+            ReadOnlyProxyMethod::TaskList => Err(format!(
                 "{tier} peer is not authorized to invoke unscoped 'task.list'"
             )),
-            "project.list" => Ok(()),
-            "project.get" => {
+            ReadOnlyProxyMethod::ProjectList => Ok(()),
+            ReadOnlyProxyMethod::ProjectGet => {
                 let slug_str = params
                     .get("slug")
                     .and_then(Value::as_str)
@@ -830,7 +812,7 @@ impl DaemonState {
                 }
                 Ok(())
             }
-            "swarm.list" => {
+            ReadOnlyProxyMethod::SwarmList => {
                 if let Some(slug_val) = params.get("project")
                     && !slug_val.is_null()
                 {
@@ -846,8 +828,12 @@ impl DaemonState {
                 }
                 Ok(())
             }
-            "swarm.status" | "swarm.tree" | "board.tail" | "board.list" | "board.threads"
-            | "card.show" => {
+            ReadOnlyProxyMethod::SwarmStatus
+            | ReadOnlyProxyMethod::SwarmTree
+            | ReadOnlyProxyMethod::BoardTail
+            | ReadOnlyProxyMethod::BoardList
+            | ReadOnlyProxyMethod::BoardThreads
+            | ReadOnlyProxyMethod::CardShow => {
                 let swarm_id_str =
                     params
                         .get("swarm_id")
@@ -864,7 +850,7 @@ impl DaemonState {
                     )),
                 }
             }
-            "card.list" => {
+            ReadOnlyProxyMethod::CardList => {
                 if let Some(swarm_val) = params.get("swarm_id")
                     && !swarm_val.is_null()
                 {
@@ -884,7 +870,7 @@ impl DaemonState {
                 }
                 Ok(())
             }
-            "agent.list" => {
+            ReadOnlyProxyMethod::AgentList => {
                 if let Some(slug_val) = params.get("project")
                     && !slug_val.is_null()
                 {
@@ -917,7 +903,7 @@ impl DaemonState {
                 }
                 Ok(())
             }
-            "agent.tree" => {
+            ReadOnlyProxyMethod::AgentTree => {
                 if let Some(swarm_val) = params.get("swarm_id")
                     && !swarm_val.is_null()
                 {
@@ -937,7 +923,7 @@ impl DaemonState {
                 }
                 Ok(())
             }
-            "agent.get" => {
+            ReadOnlyProxyMethod::AgentGet => {
                 let req_agent_id = params
                     .get("agent_id")
                     .and_then(Value::as_str)
@@ -965,7 +951,7 @@ impl DaemonState {
                 }
                 Ok(())
             }
-            "session.open" | "session.tree" => {
+            ReadOnlyProxyMethod::SessionOpen | ReadOnlyProxyMethod::SessionTree => {
                 let session_id_str = params
                     .get("session_id")
                     .and_then(Value::as_str)
@@ -982,7 +968,7 @@ impl DaemonState {
                 }
                 Ok(())
             }
-            "task.status" => {
+            ReadOnlyProxyMethod::TaskStatus => {
                 let task_id_str = params
                     .get("task_id")
                     .and_then(Value::as_str)
@@ -1001,7 +987,55 @@ impl DaemonState {
                 }
                 Ok(())
             }
-            other => Err(format!("method '{other}' is forbidden on ALPN_RPC_PROXY")),
+            ReadOnlyProxyMethod::InboxList => {
+                if let Some(slug_val) = params.get("project")
+                    && !slug_val.is_null()
+                {
+                    let slug_str = slug_val
+                        .as_str()
+                        .ok_or_else(|| "inbox.list 'project' must be a string".to_owned())?;
+                    let slug = ProjectSlug::parse(slug_str)?;
+                    if !allowed.contains(&slug) {
+                        return Err(format!(
+                            "{tier} peer is not authorized for project '{slug}'"
+                        ));
+                    }
+                }
+                if let Some(swarm_val) = params.get("swarm_id")
+                    && !swarm_val.is_null()
+                {
+                    let swarm_id_str = swarm_val
+                        .as_str()
+                        .ok_or_else(|| "inbox.list 'swarm_id' must be a string".to_owned())?;
+                    validate_id_slug("swarm_id", swarm_id_str).map_err(|e| e.message)?;
+                    let swarm_id = SwarmId::from(swarm_id_str);
+                    match self.swarm_project_for(&swarm_id).await {
+                        Some(slug) if allowed.contains(&slug) => {}
+                        _ => {
+                            return Err(format!(
+                                "{tier} peer is not authorized to read swarm '{swarm_id}'"
+                            ));
+                        }
+                    }
+                }
+                Ok(())
+            }
+            ReadOnlyProxyMethod::TelemetryStatus => {
+                if let Some(slug_val) = params.get("project")
+                    && !slug_val.is_null()
+                {
+                    let slug_str = slug_val
+                        .as_str()
+                        .ok_or_else(|| "telemetry.status 'project' must be a string".to_owned())?;
+                    let slug = ProjectSlug::parse(slug_str)?;
+                    if !allowed.contains(&slug) {
+                        return Err(format!(
+                            "{tier} peer is not authorized for project '{slug}'"
+                        ));
+                    }
+                }
+                Ok(())
+            }
         }
     }
 
@@ -1012,12 +1046,13 @@ impl DaemonState {
         params: Value,
         timeout_ms: u64,
     ) -> Result<Value, RpcError> {
-        if !is_rpc_proxy_method_allowed(method) {
-            return Err(RpcError::new(
+        let parsed_method = ReadOnlyProxyMethod::from_method_name(method).ok_or_else(|| {
+            RpcError::new(
                 error_codes::INVALID_STATE,
                 format!("rpc proxy method '{method}' is blocked (strict read-only allowlist)"),
-            ));
-        }
+            )
+        })?;
+        let method = parsed_method.as_method_name();
 
         let transport = self.iroh_transport().await.ok_or_else(|| {
             RpcError::new(
@@ -1351,14 +1386,29 @@ impl DaemonState {
             .await;
     }
 
+    async fn allowed_swarm_ids(&self, allowed: &BTreeSet<ProjectSlug>) -> BTreeSet<String> {
+        match self.local_gateway_node_data().await {
+            Ok((_projects, swarms, _sessions)) => swarms
+                .into_iter()
+                .filter(|sw| {
+                    sw.project
+                        .as_ref()
+                        .is_some_and(|proj| allowed.contains(proj))
+                })
+                .map(|sw| sw.swarm_id.0)
+                .collect(),
+            Err(_) => BTreeSet::new(),
+        }
+    }
+
     async fn filter_scoped_proxy_result(
         &self,
-        method: &str,
+        method: ReadOnlyProxyMethod,
         value: &mut Value,
         allowed: &BTreeSet<ProjectSlug>,
     ) {
         match method {
-            "project.list" => {
+            ReadOnlyProxyMethod::ProjectList => {
                 if let Some(arr) = value.get_mut("projects").and_then(Value::as_array_mut) {
                     arr.retain(|item| {
                         item.get("slug")
@@ -1367,7 +1417,7 @@ impl DaemonState {
                     });
                 }
             }
-            "swarm.list" => {
+            ReadOnlyProxyMethod::SwarmList => {
                 if let Some(arr) = value.get_mut("swarms").and_then(Value::as_array_mut) {
                     arr.retain(|item| {
                         item.get("project")
@@ -1376,19 +1426,8 @@ impl DaemonState {
                     });
                 }
             }
-            "card.list" => {
-                let allowed_swarms: BTreeSet<String> = match self.local_gateway_node_data().await {
-                    Ok((_projects, swarms, _sessions)) => swarms
-                        .into_iter()
-                        .filter(|sw| {
-                            sw.project
-                                .as_ref()
-                                .is_some_and(|proj| allowed.contains(proj))
-                        })
-                        .map(|sw| sw.swarm_id.0)
-                        .collect(),
-                    Err(_) => BTreeSet::new(),
-                };
+            ReadOnlyProxyMethod::CardList => {
+                let allowed_swarms = self.allowed_swarm_ids(allowed).await;
                 if let Some(arr) = value.get_mut("cards").and_then(Value::as_array_mut) {
                     arr.retain(|item| {
                         item.get("swarm_id")
@@ -1406,7 +1445,7 @@ impl DaemonState {
                     }
                 }
             }
-            "agent.list" => {
+            ReadOnlyProxyMethod::AgentList => {
                 if let Some(arr) = value.get_mut("agents").and_then(Value::as_array_mut) {
                     arr.retain(|item| {
                         item.get("project")
@@ -1419,7 +1458,7 @@ impl DaemonState {
                     }
                 }
             }
-            "agent.tree" => {
+            ReadOnlyProxyMethod::AgentTree => {
                 if let Some(roots) = value.get_mut("roots").and_then(Value::as_array_mut) {
                     let total = filter_scoped_agent_tree_nodes(roots, allowed);
                     if let Some(obj) = value.as_object_mut() {
@@ -1427,7 +1466,214 @@ impl DaemonState {
                     }
                 }
             }
-            _ => {}
+            ReadOnlyProxyMethod::InboxList => {
+                let allowed_swarms = self.allowed_swarm_ids(allowed).await;
+                let mut pending_count = 0usize;
+                if let Some(arr) = value.get_mut("approvals").and_then(Value::as_array_mut) {
+                    arr.retain(|item| {
+                        item.get("project")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| allowed.contains(&ProjectSlug::from(s)))
+                    });
+                    pending_count = arr
+                        .iter()
+                        .filter(|item| {
+                            item.get("status").and_then(Value::as_str) == Some("pending")
+                        })
+                        .count();
+                }
+                let mut open_cards_count = 0usize;
+                if let Some(arr) = value.get_mut("open_cards").and_then(Value::as_array_mut) {
+                    arr.retain(|item| {
+                        item.get("project")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| allowed.contains(&ProjectSlug::from(s)))
+                            || item
+                                .get("swarm_id")
+                                .and_then(Value::as_str)
+                                .is_some_and(|sw| allowed_swarms.contains(sw))
+                    });
+                    open_cards_count = arr.len();
+                }
+                let mut open_decisions_count = 0usize;
+                let mut open_alerts_count = 0usize;
+                let mut items_count = 0usize;
+                let mut recomputed_tiers: BTreeMap<String, usize> = BTreeMap::new();
+                if let Some(arr) = value.get_mut("items").and_then(Value::as_array_mut) {
+                    arr.retain(|item| match item.get("project").and_then(Value::as_str) {
+                        Some(proj) => allowed.contains(&ProjectSlug::from(proj)),
+                        None => item
+                            .get("swarm_id")
+                            .and_then(Value::as_str)
+                            .is_some_and(|sw| allowed_swarms.contains(sw)),
+                    });
+                    items_count = arr.len();
+                    for item in arr.iter() {
+                        match item.get("kind").and_then(Value::as_str) {
+                            Some("decision_request") => open_decisions_count += 1,
+                            Some("alert") => open_alerts_count += 1,
+                            _ => {}
+                        }
+                        if let Some(tier) = item.get("tier").and_then(Value::as_str) {
+                            *recomputed_tiers.entry(tier.to_owned()).or_insert(0) += 1;
+                        }
+                    }
+                }
+                if let Some(obj) = value.as_object_mut() {
+                    obj.insert("pending_count".to_owned(), json!(pending_count));
+                    obj.insert(
+                        "open_decisions_count".to_owned(),
+                        json!(open_decisions_count),
+                    );
+                    obj.insert("open_alerts_count".to_owned(), json!(open_alerts_count));
+                    obj.insert("open_cards_count".to_owned(), json!(open_cards_count));
+                    if obj.contains_key("count") {
+                        obj.insert("count".to_owned(), json!(items_count));
+                    }
+                    if obj.contains_key("total_count") {
+                        obj.insert("total_count".to_owned(), json!(items_count));
+                    }
+                    if let Some(tier_obj) =
+                        obj.get_mut("tier_counts").and_then(Value::as_object_mut)
+                    {
+                        for (tier_key, count_val) in tier_obj.iter_mut() {
+                            let updated = recomputed_tiers.get(tier_key).copied().unwrap_or(0);
+                            *count_val = json!(updated);
+                        }
+                        for (tier_key, count) in recomputed_tiers {
+                            tier_obj.entry(tier_key).or_insert_with(|| json!(count));
+                        }
+                    }
+                }
+            }
+            ReadOnlyProxyMethod::TelemetryStatus => {
+                if let Some(status_obj) = value.get_mut("status").and_then(Value::as_object_mut) {
+                    let mut scoped_projects: Vec<ProjectSlug> = Vec::new();
+                    if let Some(policies) = status_obj
+                        .get_mut("project_policies")
+                        .and_then(Value::as_object_mut)
+                    {
+                        policies
+                            .retain(|slug, _| allowed.contains(&ProjectSlug::from(slug.as_str())));
+                        scoped_projects = policies
+                            .keys()
+                            .map(|k| ProjectSlug::from(k.as_str()))
+                            .collect();
+                    }
+
+                    // Recompute aggregate counters strictly over the allowed projects in scope so
+                    // out-of-scope or unscoped project sessions/reflections never leak to an
+                    // `EphemeralVm` peer (`PR-08`).
+                    let mut total_unique_sessions_audited = 0u32;
+                    let mut anomalous_sessions = 0u32;
+                    let mut total_reflections = 0u32;
+                    let mut nothing_notable_count = 0u32;
+                    let mut defects_found_count = 0u32;
+                    let mut defects_emitted = 0u32;
+                    let mut defects_suppressed_dedup = 0u32;
+                    let mut defects_resolved = 0u32;
+                    let mut defects_verified_non_recurring = 0u32;
+                    let mut defects_recurred = 0u32;
+                    let mut defects_awaiting_verification = 0u32;
+
+                    for slug in &scoped_projects {
+                        if let Ok(proj_val) = self
+                            .rpc_telemetry_status(json!({ "project": slug.as_str() }))
+                            .await
+                            && let Some(ps) = proj_val.get("status").and_then(Value::as_object)
+                        {
+                            let add_u32 = |field: &str| -> u32 {
+                                ps.get(field)
+                                    .and_then(Value::as_u64)
+                                    .and_then(|n| u32::try_from(n).ok())
+                                    .unwrap_or(0)
+                            };
+                            total_unique_sessions_audited = total_unique_sessions_audited
+                                .saturating_add(add_u32("total_unique_sessions_audited"));
+                            anomalous_sessions =
+                                anomalous_sessions.saturating_add(add_u32("anomalous_sessions"));
+                            total_reflections =
+                                total_reflections.saturating_add(add_u32("total_reflections"));
+                            nothing_notable_count = nothing_notable_count
+                                .saturating_add(add_u32("nothing_notable_count"));
+                            defects_found_count =
+                                defects_found_count.saturating_add(add_u32("defects_found_count"));
+                            defects_emitted =
+                                defects_emitted.saturating_add(add_u32("defects_emitted"));
+                            defects_suppressed_dedup = defects_suppressed_dedup
+                                .saturating_add(add_u32("defects_suppressed_dedup"));
+                            defects_resolved =
+                                defects_resolved.saturating_add(add_u32("defects_resolved"));
+                            defects_verified_non_recurring = defects_verified_non_recurring
+                                .saturating_add(add_u32("defects_verified_non_recurring"));
+                            defects_recurred =
+                                defects_recurred.saturating_add(add_u32("defects_recurred"));
+                            defects_awaiting_verification = defects_awaiting_verification
+                                .saturating_add(add_u32("defects_awaiting_verification"));
+                        }
+                    }
+
+                    let nothing_notable_rate = if total_reflections > 0 {
+                        (f64::from(nothing_notable_count) / f64::from(total_reflections))
+                            .clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+
+                    status_obj.insert(
+                        "total_unique_sessions_audited".to_owned(),
+                        json!(total_unique_sessions_audited),
+                    );
+                    status_obj.insert("anomalous_sessions".to_owned(), json!(anomalous_sessions));
+                    status_obj.insert("total_reflections".to_owned(), json!(total_reflections));
+                    status_obj.insert(
+                        "nothing_notable_count".to_owned(),
+                        json!(nothing_notable_count),
+                    );
+                    status_obj.insert(
+                        "nothing_notable_rate".to_owned(),
+                        json!(nothing_notable_rate),
+                    );
+                    status_obj.insert("defects_found_count".to_owned(), json!(defects_found_count));
+                    status_obj.insert("defects_emitted".to_owned(), json!(defects_emitted));
+                    status_obj.insert(
+                        "defects_suppressed_dedup".to_owned(),
+                        json!(defects_suppressed_dedup),
+                    );
+                    status_obj.insert("defects_resolved".to_owned(), json!(defects_resolved));
+                    status_obj.insert(
+                        "defects_verified_non_recurring".to_owned(),
+                        json!(defects_verified_non_recurring),
+                    );
+                    status_obj.insert("defects_recurred".to_owned(), json!(defects_recurred));
+                    status_obj.insert(
+                        "defects_awaiting_verification".to_owned(),
+                        json!(defects_awaiting_verification),
+                    );
+                    // Redact daemon-wide cross-project synthesis metadata for scoped peers.
+                    status_obj.insert("in_flight_reflectors".to_owned(), json!(0));
+                    status_obj.insert("last_synthesis_at_ms".to_owned(), Value::Null);
+                    status_obj.insert("last_synthesis_watermark_ms".to_owned(), Value::Null);
+                    status_obj.insert("last_synthesis_outcome".to_owned(), Value::Null);
+                    status_obj.insert("next_synthesis_at_ms".to_owned(), Value::Null);
+                    status_obj.insert("synthesis_cron_expression".to_owned(), Value::Null);
+                }
+            }
+            // Already strictly prechecked or hard-denied by `enforce_scoped_proxy_precheck`.
+            ReadOnlyProxyMethod::DaemonInfo
+            | ReadOnlyProxyMethod::ProjectGet
+            | ReadOnlyProxyMethod::SwarmStatus
+            | ReadOnlyProxyMethod::SwarmTree
+            | ReadOnlyProxyMethod::AgentGet
+            | ReadOnlyProxyMethod::BoardTail
+            | ReadOnlyProxyMethod::BoardList
+            | ReadOnlyProxyMethod::BoardThreads
+            | ReadOnlyProxyMethod::CardShow
+            | ReadOnlyProxyMethod::SessionList
+            | ReadOnlyProxyMethod::SessionOpen
+            | ReadOnlyProxyMethod::SessionTree
+            | ReadOnlyProxyMethod::TaskList
+            | ReadOnlyProxyMethod::TaskStatus => {}
         }
     }
 }
@@ -1491,7 +1737,7 @@ mod tests {
     use std::fs;
     use std::process::Command;
 
-    use epsilon_proto::{NodeTrustTier, ProjectSlug, RpcId, RpcRequest};
+    use epsilon_proto::{NodeTrustTier, ProjectSlug, ReadOnlyProxyMethod, RpcId, RpcRequest};
     use serde_json::{Value, json};
     use tempfile::TempDir;
 
@@ -1622,7 +1868,7 @@ mod tests {
             state
                 .enforce_scoped_proxy_precheck(
                     tier,
-                    "board.list",
+                    ReadOnlyProxyMethod::BoardList,
                     &json!({ "swarm_id": "sw-a" }),
                     &allowed,
                 )
@@ -1633,7 +1879,7 @@ mod tests {
             state
                 .enforce_scoped_proxy_precheck(
                     tier,
-                    "board.threads",
+                    ReadOnlyProxyMethod::BoardThreads,
                     &json!({ "swarm_id": "sw-a" }),
                     &allowed,
                 )
@@ -1644,7 +1890,7 @@ mod tests {
             state
                 .enforce_scoped_proxy_precheck(
                     tier,
-                    "card.show",
+                    ReadOnlyProxyMethod::CardShow,
                     &json!({ "swarm_id": "sw-a", "card_id": card_a_id }),
                     &allowed,
                 )
@@ -1655,8 +1901,41 @@ mod tests {
             state
                 .enforce_scoped_proxy_precheck(
                     tier,
-                    "agent.get",
+                    ReadOnlyProxyMethod::AgentGet,
                     &json!({ "agent_id": "sw-a/coordinator" }),
+                    &allowed,
+                )
+                .await
+                .is_ok()
+        );
+        assert!(
+            state
+                .enforce_scoped_proxy_precheck(
+                    tier,
+                    ReadOnlyProxyMethod::InboxList,
+                    &json!({}),
+                    &allowed,
+                )
+                .await
+                .is_ok()
+        );
+        assert!(
+            state
+                .enforce_scoped_proxy_precheck(
+                    tier,
+                    ReadOnlyProxyMethod::TelemetryStatus,
+                    &json!({ "project": "proj-a" }),
+                    &allowed,
+                )
+                .await
+                .is_ok()
+        );
+        assert!(
+            state
+                .enforce_scoped_proxy_precheck(
+                    tier,
+                    ReadOnlyProxyMethod::TelemetryStatus,
+                    &json!({}),
                     &allowed,
                 )
                 .await
@@ -1665,18 +1944,51 @@ mod tests {
 
         // Fail-closed rejections on proj-b / sw-b or unscoped card.show.
         for (method, params) in [
-            ("board.list", json!({ "swarm_id": "sw-b" })),
-            ("board.threads", json!({ "swarm_id": "sw-b" })),
-            ("card.show", json!({ "card_id": card_a_id })),
             (
-                "card.show",
+                ReadOnlyProxyMethod::BoardList,
+                json!({ "swarm_id": "sw-b" }),
+            ),
+            (
+                ReadOnlyProxyMethod::BoardThreads,
+                json!({ "swarm_id": "sw-b" }),
+            ),
+            (
+                ReadOnlyProxyMethod::CardShow,
+                json!({ "card_id": card_a_id }),
+            ),
+            (
+                ReadOnlyProxyMethod::CardShow,
                 json!({ "swarm_id": "sw-b", "card_id": card_b_id }),
             ),
-            ("card.list", json!({ "swarm_id": "sw-b" })),
-            ("agent.list", json!({ "project": "proj-b" })),
-            ("agent.list", json!({ "swarm_id": "sw-b" })),
-            ("agent.tree", json!({ "swarm_id": "sw-b" })),
-            ("agent.get", json!({ "agent_id": "sw-b/coordinator" })),
+            (ReadOnlyProxyMethod::CardList, json!({ "swarm_id": "sw-b" })),
+            (
+                ReadOnlyProxyMethod::AgentList,
+                json!({ "project": "proj-b" }),
+            ),
+            (
+                ReadOnlyProxyMethod::AgentList,
+                json!({ "swarm_id": "sw-b" }),
+            ),
+            (
+                ReadOnlyProxyMethod::AgentTree,
+                json!({ "swarm_id": "sw-b" }),
+            ),
+            (
+                ReadOnlyProxyMethod::AgentGet,
+                json!({ "agent_id": "sw-b/coordinator" }),
+            ),
+            (
+                ReadOnlyProxyMethod::InboxList,
+                json!({ "project": "proj-b" }),
+            ),
+            (
+                ReadOnlyProxyMethod::InboxList,
+                json!({ "swarm_id": "sw-b" }),
+            ),
+            (
+                ReadOnlyProxyMethod::TelemetryStatus,
+                json!({ "project": "proj-b" }),
+            ),
         ] {
             assert!(
                 state
@@ -1687,14 +1999,15 @@ mod tests {
             );
         }
 
-        // Result filtering strips proj-b entries from unscoped card.list, agent.list, and agent.tree.
+        // Result filtering strips proj-b entries from unscoped card.list, agent.list, agent.tree,
+        // inbox.list, and telemetry.status!
         let mut cards_val = state
             .dispatch_read_only_rpc_proxy("card.list", json!({}))
             .await
             .expect("card.list");
         assert_eq!(cards_val["cards"].as_array().unwrap().len(), 2);
         state
-            .filter_scoped_proxy_result("card.list", &mut cards_val, &allowed)
+            .filter_scoped_proxy_result(ReadOnlyProxyMethod::CardList, &mut cards_val, &allowed)
             .await;
         let filtered_cards = cards_val["cards"].as_array().unwrap();
         assert_eq!(filtered_cards.len(), 1);
@@ -1707,7 +2020,7 @@ mod tests {
             .await
             .expect("agent.list");
         state
-            .filter_scoped_proxy_result("agent.list", &mut agents_val, &allowed)
+            .filter_scoped_proxy_result(ReadOnlyProxyMethod::AgentList, &mut agents_val, &allowed)
             .await;
         let filtered_agents = agents_val["agents"].as_array().unwrap();
         assert!(!filtered_agents.is_empty());
@@ -1726,7 +2039,7 @@ mod tests {
             .await
             .expect("agent.tree");
         state
-            .filter_scoped_proxy_result("agent.tree", &mut tree_val, &allowed)
+            .filter_scoped_proxy_result(ReadOnlyProxyMethod::AgentTree, &mut tree_val, &allowed)
             .await;
         let filtered_roots = tree_val["roots"].as_array().unwrap();
         assert!(!filtered_roots.is_empty());
@@ -1738,6 +2051,67 @@ mod tests {
         assert_eq!(
             tree_val["total"].as_u64(),
             Some(filtered_roots.len() as u64)
+        );
+
+        // `inbox.list`: strips proj-b cards/items and recomputes counts + tier_counts cleanly!
+        let mut inbox_val = state
+            .dispatch_read_only_rpc_proxy("inbox.list", json!({}))
+            .await
+            .expect("inbox.list");
+        assert_eq!(inbox_val["open_cards"].as_array().unwrap().len(), 2);
+        assert_eq!(inbox_val["items"].as_array().unwrap().len(), 2);
+        // Attach synthetic tier tags & tier_counts to verify clean recomputation.
+        if let Some(items) = inbox_val["items"].as_array_mut() {
+            for item in items.iter_mut() {
+                if let Some(obj) = item.as_object_mut() {
+                    obj.insert("tier".to_owned(), json!("needs_answer"));
+                }
+            }
+        }
+        inbox_val.as_object_mut().unwrap().insert(
+            "tier_counts".to_owned(),
+            json!({ "needs_answer": 2, "urgent": 1 }),
+        );
+        state
+            .filter_scoped_proxy_result(ReadOnlyProxyMethod::InboxList, &mut inbox_val, &allowed)
+            .await;
+        let filtered_inbox_items = inbox_val["items"].as_array().unwrap();
+        assert_eq!(filtered_inbox_items.len(), 1);
+        assert_eq!(filtered_inbox_items[0]["project"].as_str(), Some("proj-a"));
+        assert_eq!(inbox_val["open_cards"].as_array().unwrap().len(), 1);
+        assert_eq!(inbox_val["open_cards_count"].as_u64(), Some(1));
+        assert_eq!(inbox_val["tier_counts"]["needs_answer"].as_u64(), Some(1));
+        assert_eq!(inbox_val["tier_counts"]["urgent"].as_u64(), Some(0));
+
+        // `telemetry.status`: strips proj-b from project_policies & redacts cross-project synthesis!
+        let mut telemetry_val = state
+            .dispatch_read_only_rpc_proxy("telemetry.status", json!({}))
+            .await
+            .expect("telemetry.status");
+        let raw_policies = telemetry_val["status"]["project_policies"]
+            .as_object()
+            .unwrap();
+        assert!(raw_policies.contains_key("proj-a"));
+        assert!(raw_policies.contains_key("proj-b"));
+        state
+            .filter_scoped_proxy_result(
+                ReadOnlyProxyMethod::TelemetryStatus,
+                &mut telemetry_val,
+                &allowed,
+            )
+            .await;
+        let filtered_policies = telemetry_val["status"]["project_policies"]
+            .as_object()
+            .unwrap();
+        assert!(filtered_policies.contains_key("proj-a"));
+        assert!(
+            !filtered_policies.contains_key("proj-b"),
+            "out-of-scope proj-b policy MUST be stripped for EphemeralVm"
+        );
+        assert!(telemetry_val["status"]["last_synthesis_outcome"].is_null());
+        assert_eq!(
+            telemetry_val["status"]["in_flight_reflectors"].as_u64(),
+            Some(0)
         );
     }
 }

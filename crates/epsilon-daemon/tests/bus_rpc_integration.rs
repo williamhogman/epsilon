@@ -11,10 +11,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use epsilon_bus::{
-    Ed25519KeyPair, Ed25519KeyPairExt, MAX_PEER_ANNOUNCEMENT_TTL_MS, PeerAnnouncement,
-    RendezvousServer, SwarmKey,
+    ChaCha20Poly1305Cipher, Ed25519KeyPair, Ed25519KeyPairExt, MAX_PEER_ANNOUNCEMENT_TTL_MS,
+    PeerAnnouncement, RendezvousClient, RendezvousServer, SwarmKey,
 };
-use epsilon_core::{Clock, decode_base64, encode_base64, hash_swarm_id};
+use epsilon_core::{Clock, encode_base64, hash_swarm_id, open_rendezvous_envelope};
 use epsilon_daemon::{
     DaemonConfig, DaemonServer, MAX_JOIN_CERT_TTL_MS, RpcClient, RpcClientError, error_codes,
 };
@@ -790,60 +790,7 @@ async fn bus_rendezvous_announce_discover_post_poll_end_to_end_zero_plaintext() 
         "each bus.rendezvous.post MUST use a fresh 12-byte CSPRNG nonce"
     );
 
-    // Peer B polls and decrypts both envelopes.
-    let poll_all = client_b
-        .call(
-            "bus.rendezvous.poll",
-            json!({
-                "url": &url,
-                "swarm_id": swarm_id,
-                "key_hex": &key_hex
-            }),
-        )
-        .await
-        .expect("poll all envelopes");
-    let envelopes = poll_all["envelopes"].as_array().expect("envelopes array");
-    assert_eq!(envelopes.len(), 2);
-    for (idx, env) in envelopes.iter().enumerate() {
-        assert_eq!(env["seq"], json!((idx + 1) as u64));
-        assert_eq!(env["sender_peer"], json!(&peer_a));
-        let decoded = decode_base64(env["payload_b64"].as_str().expect("payload_b64"))
-            .expect("decode returned payload_b64");
-        assert_eq!(decoded, secret_payload);
-    }
-
-    // Incremental cursor (`after_seq: 1`) returns only seq 2; `after_seq: 2` returns empty.
-    let poll_after_1 = client_b
-        .call(
-            "bus.rendezvous.poll",
-            json!({
-                "url": &url,
-                "swarm_id": swarm_id,
-                "key_hex": &key_hex,
-                "after_seq": 1
-            }),
-        )
-        .await
-        .expect("poll after_seq=1");
-    let env_after_1 = poll_after_1["envelopes"].as_array().unwrap();
-    assert_eq!(env_after_1.len(), 1);
-    assert_eq!(env_after_1[0]["seq"], json!(2u64));
-
-    let poll_after_2 = client_b
-        .call(
-            "bus.rendezvous.poll",
-            json!({
-                "url": &url,
-                "swarm_id": swarm_id,
-                "key_hex": &key_hex,
-                "after_seq": 2
-            }),
-        )
-        .await
-        .expect("poll after_seq=2");
-    assert_eq!(poll_after_2["envelopes"].as_array().unwrap().len(), 0);
-
-    // Wrong SwarmKey MUST fail closed on AEAD decryption.
+    // `bus.rendezvous.poll` is retired from public daemon RPC dispatch (ADR 0021 OPP-08).
     expect_rpc_err(
         client_b
             .call(
@@ -851,12 +798,62 @@ async fn bus_rendezvous_announce_discover_post_poll_end_to_end_zero_plaintext() 
                 json!({
                     "url": &url,
                     "swarm_id": swarm_id,
-                    "key_hex": &wrong_key_hex
+                    "key_hex": &key_hex
                 }),
             )
             .await,
-        error_codes::INVALID_STATE,
+        RpcError::METHOD_NOT_FOUND,
     );
+
+    // Verify posted zero-knowledge envelopes, incremental cursor, and AEAD fail-closed directly
+    // via `RendezvousClient` + `open_rendezvous_envelope`.
+    let rv_client = RendezvousClient::new(&url).expect("rv client");
+    let swarm = SwarmId::from(swarm_id);
+    let envelopes = rv_client
+        .poll_envelopes(&swarm, 0)
+        .await
+        .expect("poll all envelopes");
+    assert_eq!(envelopes.len(), 2);
+    for (idx, item) in envelopes.iter().enumerate() {
+        assert_eq!(item.seq, (idx + 1) as u64);
+        assert_eq!(item.envelope.sender_peer.as_str(), peer_a.as_str());
+        let decoded = open_rendezvous_envelope(
+            &item.envelope,
+            &swarm,
+            swarm_key.as_bytes(),
+            &ChaCha20Poly1305Cipher,
+        )
+        .expect("decrypt envelope");
+        assert_eq!(decoded, secret_payload);
+    }
+
+    // Incremental cursor (`after_seq: 1`) returns only seq 2; `after_seq: 2` returns empty.
+    let env_after_1 = rv_client
+        .poll_envelopes(&swarm, 1)
+        .await
+        .expect("poll after_seq=1");
+    assert_eq!(env_after_1.len(), 1);
+    assert_eq!(env_after_1[0].seq, 2u64);
+
+    let env_after_2 = rv_client
+        .poll_envelopes(&swarm, 2)
+        .await
+        .expect("poll after_seq=2");
+    assert!(env_after_2.is_empty());
+
+    // Wrong SwarmKey MUST fail closed on AEAD decryption.
+    let wrong_key_bytes = wrong_key.as_bytes();
+    assert!(
+        open_rendezvous_envelope(
+            &envelopes[0].envelope,
+            &swarm,
+            wrong_key_bytes,
+            &ChaCha20Poly1305Cipher,
+        )
+        .is_err(),
+        "wrong SwarmKey must fail closed on AEAD decryption"
+    );
+    let _ = wrong_key_hex;
 
     // Fail-closed validation checks: bad key_hex (must not echo secret), bad base64,
     // non-loopback plaintext http://, traversal swarm_id, invalid announce ttl_ms.

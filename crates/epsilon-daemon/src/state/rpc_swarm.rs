@@ -1491,13 +1491,26 @@ impl DaemonState {
         wake_ups: &[WakeUpDelivery],
         member_meta: &BTreeMap<String, (String, String)>,
     ) -> CoreResult<()> {
+        let board_entry = if let Some(swarm_arc) = self.swarms.lock().await.get(swarm_id).cloned() {
+            let swarm = swarm_arc.lock().await;
+            swarm
+                .board_entries(message_seq.saturating_sub(1))
+                .into_iter()
+                .find(|e| e.seq == message_seq)
+        } else {
+            None
+        };
+
         for delivery in wake_ups {
             if self.is_session_killed(&delivery.session_id) {
                 continue;
             }
             {
                 let mut sched = self.scheduler.lock().await;
-                let cancelled = sched.notify_message(&delivery.session_id, from);
+                let cancelled = match board_entry.as_ref() {
+                    Some(entry) => sched.notify_board_entry(&delivery.session_id, entry),
+                    None => sched.notify_message(&delivery.session_id, from),
+                };
                 if !cancelled.is_empty() {
                     let path = self.config.scheduler_path.to_string_lossy().into_owned();
                     let _ = sched.save(self.fs.as_ref(), &path).await;
@@ -1545,28 +1558,98 @@ impl DaemonState {
         self.scheduler.lock().await.notify_swarm_activity(swarm_id);
     }
 
+    /// Emit a signed typed Board `Event` (`BoardEventKind`) onto a loaded swarm's Board and
+    /// evaluate any `cancel_on` schedule hooks matching that event (`OPP-13`, ADR 0021).
+    pub(crate) async fn emit_swarm_board_event(
+        &self,
+        swarm_id: &SwarmId,
+        event_kind: epsilon_proto::BoardEventKind,
+        summary: String,
+        details: BTreeMap<String, String>,
+    ) {
+        let Some(swarm_arc) = self.swarms.lock().await.get(swarm_id).cloned() else {
+            return;
+        };
+        let Ok(bus_kp) = self.load_or_generate_bus_identity_key().await else {
+            return;
+        };
+        let author_peer = bus_kp.peer_id();
+        let (entry, member_sessions) = {
+            let mut swarm = swarm_arc.lock().await;
+            let Ok((entry, _env)) = swarm
+                .post_board_event_signed(
+                    epsilon_core::SYSTEM_ACTOR_NAME,
+                    event_kind,
+                    summary,
+                    details,
+                    None,
+                    None,
+                    author_peer,
+                    &bus_kp,
+                    &Ed25519Verifier,
+                )
+                .await
+            else {
+                return;
+            };
+            let sessions: Vec<SessionId> = swarm
+                .roster()
+                .members
+                .values()
+                .filter(|m| m.state != MemberState::Killed)
+                .map(|m| m.session_id.clone())
+                .collect();
+            (entry, sessions)
+        };
+
+        let mut any_cancelled = false;
+        {
+            let mut sched = self.scheduler.lock().await;
+            for sid in &member_sessions {
+                if !sched.notify_board_entry(sid, &entry).is_empty() {
+                    any_cancelled = true;
+                }
+            }
+            if any_cancelled {
+                let path = self.config.scheduler_path.to_string_lossy().into_owned();
+                let _ = sched.save(self.fs.as_ref(), &path).await;
+            }
+        }
+    }
+
+    /// Find the loaded swarm owning `session_id`, if any (`OPP-13`).
+    pub(crate) async fn find_swarm_id_for_session(
+        &self,
+        session_id: &SessionId,
+    ) -> Option<SwarmId> {
+        let swarm_arcs: Vec<(SwarmId, Arc<AsyncMutex<SwarmManager>>)> = self
+            .swarms
+            .lock()
+            .await
+            .iter()
+            .map(|(k, v)| (k.clone(), Arc::clone(v)))
+            .collect();
+        for (swarm_id, swarm_arc) in swarm_arcs {
+            let swarm = swarm_arc.lock().await;
+            if swarm
+                .roster()
+                .members
+                .values()
+                .any(|m| &m.session_id == session_id)
+            {
+                return Some(swarm_id);
+            }
+        }
+        None
+    }
+
     pub(crate) async fn sync_swarm_stall_status(&self, swarm_id: &SwarmId) {
         let Some(swarm_arc) = self.swarms.lock().await.get(swarm_id).cloned() else {
             return;
         };
         let (all_waiting, has_active_workers) = {
             let swarm = swarm_arc.lock().await;
-            let mut has_active_workers = false;
-            let mut all_wait = true;
-            for (name, member) in &swarm.roster().members {
-                if member.state == MemberState::Killed {
-                    continue;
-                }
-                if name != epsilon_core::COORDINATOR_NAME
-                    && matches!(member.state, MemberState::Working | MemberState::Waiting)
-                {
-                    has_active_workers = true;
-                }
-                if member.state != MemberState::Waiting {
-                    all_wait = false;
-                }
-            }
-            (has_active_workers && all_wait, has_active_workers)
+            swarm.stall_readiness()
         };
         self.scheduler
             .lock()

@@ -4,20 +4,26 @@
 //! swarm's append-only causal `board.jsonl` and replicated via `OfflineSwarmSync` (`PR-06`),
 //! preserving reactive wake-ups and strict receiver-side `Approval` governance (`[D68]`, `[D70]`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 use std::sync::Arc;
 
 use epsilon_bus::Ed25519Verifier;
+use epsilon_core::{
+    CardTriageState, MeshNodeAuthorizer, is_internal_board_meta_card,
+    verify_approval_card_response_signature,
+};
 use epsilon_proto::{
-    ApprovalStatus, BoardEntryKind, BoardPayload, BoardResolution, BoardResolutionStatus, Card,
-    CardChoice, CardKind, CardLifecycleState, CardPayload, CardResponse, CardResponsePayload,
-    RpcError, SwarmId,
+    ApprovalDecisionKind, ApprovalStatus, BoardEntryKind, BoardPayload, BoardResolution,
+    BoardResolutionStatus, Card, CardChoice, CardKind, CardLifecycleState, CardPayload,
+    CardResponse, CardResponsePayload, CardTransitionParams, CardTriageOp, NodeTrustTier, PeerId,
+    RpcError, SignedMobileApprovalDecision, SwarmId,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::Mutex as AsyncMutex;
 
+use crate::state::params::CardTriageParams;
 use crate::state::{
     DaemonState, error_codes, map_core_err, parse_optional_params, parse_params, validate_id_slug,
 };
@@ -94,18 +100,16 @@ struct CardRespondParams {
     urgent: Option<bool>,
     #[serde(default)]
     delegated_by: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CardTransitionParams {
-    swarm_id: SwarmId,
-    card_id: String,
-    from: String,
+    /// Optional Ed25519 owner-signed approval decision (`OPP-04`, `[D68]`, `[D70]`, ADR 0021).
     #[serde(default)]
-    rationale: Option<String>,
+    signed_decision: Option<SignedMobileApprovalDecision>,
+    /// Optional detached Ed25519 owner signature (hex) over the canonical approval `CardResponse`
+    /// signing payload (`OPP-04`, `[D68]`, `[D70]`, ADR 0021).
     #[serde(default)]
-    chosen_option: Option<String>,
+    owner_signature_hex: Option<String>,
+    /// Optional Ed25519 owner public key (64-char lowercase hex) paired with `owner_signature_hex`.
+    #[serde(default)]
+    owner_pubkey_hex: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -125,6 +129,10 @@ struct CardListParams {
     thread_id: Option<String>,
     #[serde(default)]
     open_only: Option<bool>,
+    #[serde(default)]
+    snoozed_only: Option<bool>,
+    #[serde(default)]
+    exclude_snoozed: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -137,7 +145,7 @@ struct CardShowParams {
 
 impl DaemonState {
     /// Shared fail-closed validator for `CardKind::Approval` invoked by BOTH `card.post` and
-    /// `board.post` (`[D68]`, `[D70]`, `PR-08`).
+    /// `board.post` (`OPP-04`, `[D68]`, `[D70]`, `PR-08`).
     pub(crate) async fn validate_approval_card_against_store(
         &self,
         payload: &CardPayload,
@@ -147,6 +155,7 @@ impl DaemonState {
             ref approval_id,
             ref dispatch_id,
             ref payload_sha256,
+            ref target_peer_id,
             expires_at_ms,
             ..
         } = payload.kind
@@ -167,6 +176,18 @@ impl DaemonState {
                 RpcError::INVALID_PARAMS,
                 "approval card outer 'expires_at_ms' must not exceed approval 'expires_at_ms'",
             ));
+        }
+        if let Some(tp) = target_peer_id {
+            let local_peer = self.load_or_generate_bus_identity_key().await?.peer_id();
+            if tp != &local_peer {
+                return Err(RpcError::new(
+                    RpcError::INVALID_PARAMS,
+                    format!(
+                        "approval card target_peer_id '{}' does not match local receiving daemon peer '{}'",
+                        tp, local_peer
+                    ),
+                ));
+            }
         }
 
         let _guard = self.dispatch_lock().lock().await;
@@ -218,6 +239,116 @@ impl DaemonState {
             ));
         }
         Ok(())
+    }
+
+    /// Authoritative local receiver-side admission path for posting a locally signed
+    /// `CardKind::Approval` onto a Swarm Board (`OPP-04`, `[D68]`, `[D70]`, `PR-08`).
+    ///
+    /// Binds `target_peer_id` to this daemon's local Ed25519 `PeerId`, validates against the
+    /// authoritative receiver `ApprovalStore`, and signs the Board entry with the local daemon key.
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub(crate) async fn admit_receiver_approval_card(
+        self: &Arc<Self>,
+        swarm_id: &SwarmId,
+        approval_id: String,
+        dispatch_id: String,
+        payload_sha256: String,
+        expires_at_ms: u64,
+        summary: String,
+        title: Option<String>,
+    ) -> Result<Card, RpcError> {
+        let local_peer = self.load_or_generate_bus_identity_key().await?.peer_id();
+        let params = CardPostParams {
+            swarm_id: swarm_id.clone(),
+            from: epsilon_core::SYSTEM_ACTOR_NAME.to_owned(),
+            kind: CardKind::Approval {
+                approval_id,
+                dispatch_id,
+                payload_sha256,
+                target_peer_id: Some(local_peer),
+                expires_at_ms,
+                summary,
+            },
+            to: Some(vec![epsilon_core::OWNER_ACTOR_NAME.to_owned()]),
+            title,
+            parent_card_id: None,
+            thread_id: None,
+            expires_at_ms: Some(expires_at_ms),
+            body: None,
+            urgent: Some(false),
+            delegated_by: None,
+        };
+        let res = self.post_card_inner(params).await?;
+        serde_json::from_value(res["card"].clone()).map_err(|err| {
+            RpcError::new(
+                RpcError::INTERNAL_ERROR,
+                format!("failed to decode admitted approval card: {err}"),
+            )
+        })
+    }
+
+    /// Compute the fail-closed set of trusted Personal Mesh owner Ed25519 public keys
+    /// (`{ Mesh Root CA pubkey } U { active non-revoked enrolled OwnerDevice peers }`), strictly
+    /// excluding `DevServer` and `EphemeralVm` peers (`OPP-04`, `[D68]`, `[D70]`, `PR-08`).
+    async fn load_trusted_owner_ed25519_pubkeys(
+        &self,
+        local_peer_id: &PeerId,
+        now_ms: u64,
+    ) -> Result<BTreeSet<String>, RpcError> {
+        let ca_hex = self
+            .load_mesh_ca_public_key_hex()
+            .await
+            .map_err(map_core_err)?
+            .ok_or_else(|| {
+                RpcError::new(
+                    error_codes::INVALID_STATE,
+                    "Personal Mesh CA public key missing; cannot verify owner-signed CardResponse",
+                )
+            })?;
+        let ca_norm = ca_hex.trim().to_ascii_lowercase();
+        if !is_strict_64_lower_hex(&ca_norm) {
+            return Err(RpcError::new(
+                error_codes::INVALID_STATE,
+                "Personal Mesh CA public key is malformed",
+            ));
+        }
+
+        let mut authorized_pubkeys = BTreeSet::new();
+        authorized_pubkeys.insert(ca_norm.clone());
+
+        if let Some(peer_store) = self
+            .load_persisted_peer_store()
+            .await
+            .map_err(map_core_err)?
+        {
+            let mut authz = MeshNodeAuthorizer::new(ca_norm);
+            peer_store.sync_revocations_to(&mut authz);
+
+            for rec in peer_store.peers().values() {
+                if rec.revoked || peer_store.is_peer_revoked(&rec.peer_id) {
+                    continue;
+                }
+                if let Ok(authorized) =
+                    authz.authorize(&rec.cert, &rec.peer_id, now_ms, &Ed25519Verifier)
+                    && authorized.trust_tier == NodeTrustTier::OwnerDevice
+                    && is_strict_64_lower_hex(rec.peer_id.as_str())
+                {
+                    authorized_pubkeys.insert(rec.peer_id.as_str().to_owned());
+                }
+            }
+
+            if let Some(local_cert) = self.load_local_node_cert().await.map_err(map_core_err)?
+                && !peer_store.is_peer_revoked(local_peer_id)
+                && let Ok(authorized) =
+                    authz.authorize(&local_cert, local_peer_id, now_ms, &Ed25519Verifier)
+                && authorized.trust_tier == NodeTrustTier::OwnerDevice
+                && is_strict_64_lower_hex(local_peer_id.as_str())
+            {
+                authorized_pubkeys.insert(local_peer_id.as_str().to_owned());
+            }
+        }
+
+        Ok(authorized_pubkeys)
     }
 
     pub(crate) async fn rpc_card_ask(self: &Arc<Self>, params: Value) -> Result<Value, RpcError> {
@@ -292,9 +423,21 @@ impl DaemonState {
             expires_at_ms: params.expires_at_ms,
             kind: params.kind,
         };
+        if is_internal_board_meta_card(&payload) {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                "card.post cannot forge internal system event/triage meta-cards",
+            ));
+        }
         payload
             .validate()
             .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
+        if matches!(payload.kind, CardKind::Approval { .. }) && delegated_by.is_some() {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                "CardKind::Approval cannot be posted with 'delegated_by' ([D68]/[D70])",
+            ));
+        }
 
         // Enforce receiver-side Approval card invariants fail-closed ([D68], [D70], PR-08).
         self.validate_approval_card_against_store(&payload, now_ms)
@@ -444,10 +587,11 @@ impl DaemonState {
         let swarm_arc = self.get_swarm(&params.swarm_id).await?;
         let now_ms = self.clock().now_ms();
 
-        // Snapshot target card for strict fail-closed validation BEFORE any side effects (`PR-08`).
-        let target_card = {
+        // Snapshot target card and its originating peer for strict fail-closed validation BEFORE
+        // any side effects (`OPP-04`, `[D68]`, `[D70]`, `PR-08`).
+        let (target_card, target_origin_peer) = {
             let swarm = swarm_arc.lock().await;
-            swarm.project_card(&params.card_id, now_ms).ok_or_else(|| {
+            let card = swarm.project_card(&params.card_id, now_ms).ok_or_else(|| {
                 RpcError::new(
                     error_codes::NOT_FOUND,
                     format!(
@@ -455,7 +599,11 @@ impl DaemonState {
                         params.card_id, params.swarm_id
                     ),
                 )
-            })?
+            })?;
+            let origin_peer = swarm
+                .board_entry_by_op_id(&card.card_id)
+                .and_then(|e| e.origin_peer.clone());
+            (card, origin_peer)
         };
 
         if target_card.state.is_terminal() {
@@ -469,6 +617,7 @@ impl DaemonState {
         }
 
         let mut effective_next_state = params.next_state;
+        let mut effective_action = params.action.clone();
 
         match &target_card.kind {
             CardKind::Question {
@@ -515,10 +664,11 @@ impl DaemonState {
                 approval_id,
                 dispatch_id,
                 payload_sha256,
+                target_peer_id,
                 expires_at_ms,
                 ..
             } => {
-                // Only the local owner ("user") may decide receiver-side Approval cards ([D68]/[D70]).
+                // Only the owner ("user") may decide receiver-side Approval cards ([D68]/[D70]).
                 if params.from != "user" {
                     return Err(RpcError::new(
                         RpcError::INVALID_PARAMS,
@@ -528,26 +678,85 @@ impl DaemonState {
                         ),
                     ));
                 }
+                // Verify the Approval card was admitted/signed locally by this receiving daemon
+                // so a remotely spoofed entry can never be executed ([D68], [D70], PR-08).
+                let local_peer = self.load_or_generate_bus_identity_key().await?.peer_id();
+                if target_origin_peer.as_ref() != Some(&local_peer) {
+                    return Err(RpcError::new(
+                        RpcError::INVALID_PARAMS,
+                        format!(
+                            "approval card '{}' was not admitted by the local receiving daemon peer '{}'",
+                            target_card.card_id, local_peer
+                        ),
+                    ));
+                }
+                if let Some(tp) = target_peer_id
+                    && tp != &local_peer
+                {
+                    return Err(RpcError::new(
+                        RpcError::INVALID_PARAMS,
+                        format!(
+                            "approval card '{}' target_peer_id '{}' does not match local daemon peer '{}'",
+                            target_card.card_id, tp, local_peer
+                        ),
+                    ));
+                }
                 if now_ms >= *expires_at_ms {
                     return Err(RpcError::new(
                         RpcError::INVALID_PARAMS,
                         format!("approval card '{}' has expired", target_card.card_id),
                     ));
                 }
-                let action = params.action.as_deref().ok_or_else(|| {
-                    RpcError::new(
-                        RpcError::INVALID_PARAMS,
-                        "approval card response requires 'action' ('approve_once', 'approve_swarm', or 'deny')",
-                    )
-                })?;
-                if !matches!(action, "approve_once" | "approve_swarm" | "deny") {
-                    return Err(RpcError::new(
-                        RpcError::INVALID_PARAMS,
-                        format!(
-                            "invalid approval card action '{action}' (expected 'approve_once', 'approve_swarm', or 'deny')"
-                        ),
-                    ));
-                }
+
+                let action_str: String = if let Some(ref signed) = params.signed_decision {
+                    let derived = match signed.decision {
+                        ApprovalDecisionKind::ApproveOnce => "approve_once",
+                        ApprovalDecisionKind::ApproveForSwarm => "approve_swarm",
+                        ApprovalDecisionKind::Deny => "deny",
+                    };
+                    if let Some(ref explicit) = params.action
+                        && explicit != derived
+                    {
+                        return Err(RpcError::new(
+                            RpcError::INVALID_PARAMS,
+                            format!(
+                                "card.respond action '{explicit}' does not match signed_decision '{derived}'"
+                            ),
+                        ));
+                    }
+                    if signed.approval_id != *approval_id
+                        || signed.dispatch_id != *dispatch_id
+                        || !signed
+                            .payload_sha256_hex
+                            .eq_ignore_ascii_case(payload_sha256)
+                    {
+                        return Err(RpcError::new(
+                            RpcError::INVALID_PARAMS,
+                            format!(
+                                "signed_decision does not match approval card '{}' (approval_id/dispatch_id/payload_sha256)",
+                                target_card.card_id
+                            ),
+                        ));
+                    }
+                    derived.to_owned()
+                } else {
+                    let action = params.action.as_deref().ok_or_else(|| {
+                        RpcError::new(
+                            RpcError::INVALID_PARAMS,
+                            "approval card response requires 'action' ('approve_once', 'approve_swarm', or 'deny')",
+                        )
+                    })?;
+                    if !matches!(action, "approve_once" | "approve_swarm" | "deny") {
+                        return Err(RpcError::new(
+                            RpcError::INVALID_PARAMS,
+                            format!(
+                                "invalid approval card action '{action}' (expected 'approve_once', 'approve_swarm', or 'deny')"
+                            ),
+                        ));
+                    }
+                    action.to_owned()
+                };
+                effective_action = Some(action_str.clone());
 
                 // Strictly verify against authoritative Layer-4 ApprovalStore fail-closed:
                 // unbacked, already-decided, expired, mismatched, or TTL-extended Approval cards
@@ -607,29 +816,69 @@ impl DaemonState {
                     }
                 }
 
-                match action {
-                    "approve_once" => {
-                        self.rpc_inbox_approve(json!({
-                            "approval_id": approval_id,
-                            "mode": "once",
-                        }))
+                // Route through Ed25519 owner-signature verification when supplied (`OPP-04`,
+                // `[D68]`, `[D70]`), preserving backwards-compatible local `inbox.approve` /
+                // `inbox.deny` behavior.
+                if let Some(ref signed) = params.signed_decision {
+                    self.rpc_inbox_approve_signed(json!({ "decision": signed }))
                         .await?;
+                } else {
+                    if params.owner_signature_hex.is_some() || params.owner_pubkey_hex.is_some() {
+                        let sig = params.owner_signature_hex.as_deref().ok_or_else(|| {
+                            RpcError::new(
+                                RpcError::INVALID_PARAMS,
+                                "owner_pubkey_hex requires matching owner_signature_hex",
+                            )
+                        })?;
+                        let pubkey = params.owner_pubkey_hex.as_deref().ok_or_else(|| {
+                            RpcError::new(
+                                RpcError::INVALID_PARAMS,
+                                "owner_signature_hex requires matching owner_pubkey_hex",
+                            )
+                        })?;
+                        let authorized_pubkeys = self
+                            .load_trusted_owner_ed25519_pubkeys(&local_peer, now_ms)
+                            .await?;
+                        verify_approval_card_response_signature(
+                            &params.swarm_id,
+                            &target_card.card_id,
+                            approval_id,
+                            dispatch_id,
+                            payload_sha256,
+                            &action_str,
+                            target_peer_id.as_ref(),
+                            pubkey,
+                            sig,
+                            &authorized_pubkeys,
+                            &Ed25519Verifier,
+                        )
+                        .map_err(map_core_err)?;
                     }
-                    "approve_swarm" => {
-                        self.rpc_inbox_approve(json!({
-                            "approval_id": approval_id,
-                            "mode": "swarm",
-                        }))
-                        .await?;
+
+                    match action_str.as_str() {
+                        "approve_once" => {
+                            self.rpc_inbox_approve(json!({
+                                "approval_id": approval_id,
+                                "mode": "once",
+                            }))
+                            .await?;
+                        }
+                        "approve_swarm" => {
+                            self.rpc_inbox_approve(json!({
+                                "approval_id": approval_id,
+                                "mode": "swarm",
+                            }))
+                            .await?;
+                        }
+                        "deny" => {
+                            self.rpc_inbox_deny(json!({
+                                "approval_id": approval_id,
+                                "reason": params.text.clone().unwrap_or_else(|| "denied via card".to_owned()),
+                            }))
+                            .await?;
+                        }
+                        _ => unreachable!(),
                     }
-                    "deny" => {
-                        self.rpc_inbox_deny(json!({
-                            "approval_id": approval_id,
-                            "reason": params.text.clone().unwrap_or_else(|| "denied via card".to_owned()),
-                        }))
-                        .await?;
-                    }
-                    _ => unreachable!(),
                 }
                 effective_next_state = Some(CardLifecycleState::Resolved);
             }
@@ -654,7 +903,7 @@ impl DaemonState {
         let resp_payload = CardResponsePayload {
             card_id: params.card_id.clone(),
             selected_choices: params.selected_choices.clone(),
-            action: params.action.clone(),
+            action: effective_action,
             text: params.text.clone(),
             data_json: params.data_json.clone(),
             next_state: effective_next_state,
@@ -775,6 +1024,87 @@ impl DaemonState {
             .await
     }
 
+    /// Durable `card.triage` RPC for snooze / unsnooze with automatic wake-on-activity
+    /// (`OPP-06`, `[D83]`, `[D85]`, `PR-06`, `PR-08`, ADR 0021).
+    pub(crate) async fn rpc_card_triage(
+        self: &Arc<Self>,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        let params: CardTriageParams = parse_params(params)?;
+        validate_id_slug("swarm_id", params.swarm_id.as_str())?;
+        if params.actor.trim().is_empty() {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                "card.triage 'actor' must not be empty",
+            ));
+        }
+        if params.card_id.trim().is_empty() {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                "card.triage 'card_id' must not be empty",
+            ));
+        }
+        if params.snoozed_until_ms == Some(0) {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                "card.triage 'snoozed_until_ms' must be > 0 when set",
+            ));
+        }
+        let delegated_by = epsilon_core::swarm::validate_delegated_by(
+            &params.actor,
+            params.delegated_by.as_deref(),
+        )
+        .map_err(map_core_err)?;
+
+        let swarm_arc = self.get_swarm(&params.swarm_id).await?;
+        let bus_kp = self.load_or_generate_bus_identity_key().await?;
+        let author_peer = bus_kp.peer_id();
+        let now_ms = self.clock().now_ms();
+        let wake_on_activity = params
+            .wake_on_activity
+            .unwrap_or(params.snoozed_until_ms.is_some());
+
+        let op = CardTriageOp {
+            card_id: params.card_id.clone(),
+            actor: params.actor.clone(),
+            snoozed_until_ms: params.snoozed_until_ms,
+            wake_on_activity,
+            updated_at_ms: now_ms,
+        };
+        op.validate()
+            .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
+
+        let (entry, triage, card) = {
+            let mut swarm = swarm_arc.lock().await;
+            let (entry, _env, triage) = swarm
+                .triage_card_signed(
+                    op.clone(),
+                    delegated_by,
+                    author_peer,
+                    &bus_kp,
+                    &Ed25519Verifier,
+                )
+                .await
+                .map_err(map_core_err)?;
+            let card = swarm.project_card(&params.card_id, now_ms).ok_or_else(|| {
+                RpcError::new(
+                    RpcError::INTERNAL_ERROR,
+                    "card missing from projection after triage",
+                )
+            })?;
+            (entry, triage, card)
+        };
+
+        self.flush_swarm_events(&params.swarm_id).await;
+        Ok(json!({
+            "card_id": card.card_id,
+            "op": op,
+            "triage": triage,
+            "card": card,
+            "entry": entry,
+        }))
+    }
+
     async fn transition_card_state(
         self: &Arc<Self>,
         params: Value,
@@ -794,6 +1124,11 @@ impl DaemonState {
                 "card transition 'card_id' must not be empty",
             ));
         }
+        let delegated_by = epsilon_core::swarm::validate_delegated_by(
+            &params.from,
+            params.delegated_by.as_deref(),
+        )
+        .map_err(map_core_err)?;
 
         let swarm_arc = self.get_swarm(&params.swarm_id).await?;
         let bus_kp = self.load_or_generate_bus_identity_key().await?;
@@ -827,11 +1162,12 @@ impl DaemonState {
                 }
             });
             let (entry, _env, wakes) = swarm
-                .resolve_board_entry_signed(
+                .resolve_board_entry_delegated_signed(
                     &params.from,
                     &params.card_id,
                     resolution,
                     body,
+                    delegated_by,
                     author_peer,
                     &bus_kp,
                     &Ed25519Verifier,
@@ -933,12 +1269,24 @@ impl DaemonState {
 
         let now_ms = self.clock().now_ms();
         let mut cards: Vec<Card> = Vec::new();
+        let mut triage_map: BTreeMap<String, CardTriageState> = BTreeMap::new();
         for swarm_arc in swarm_arcs {
             let swarm = swarm_arc.lock().await;
             cards.extend(swarm.project_cards(now_ms));
+            triage_map.extend(swarm.project_card_triage_map(now_ms));
         }
 
+        let snoozed_only = params.snoozed_only.unwrap_or(false);
+        let exclude_snoozed = params.exclude_snoozed.unwrap_or(false);
+
         cards.retain(|c| {
+            let is_snoozed = triage_map.get(&c.card_id).is_some_and(|t| t.is_snoozed);
+            if snoozed_only && !is_snoozed {
+                return false;
+            }
+            if exclude_snoozed && is_snoozed {
+                return false;
+            }
             if params.open_only.unwrap_or(false) && c.state != CardLifecycleState::Open {
                 return false;
             }
@@ -985,11 +1333,20 @@ impl DaemonState {
             .iter()
             .filter(|c| c.state == CardLifecycleState::Open)
             .count();
+        let filtered_triage: BTreeMap<String, CardTriageState> = cards
+            .iter()
+            .filter_map(|c| {
+                triage_map
+                    .get(&c.card_id)
+                    .map(|t| (c.card_id.clone(), t.clone()))
+            })
+            .collect();
 
         Ok(json!({
             "cards": cards,
             "count": cards.len(),
             "open_count": open_count,
+            "triage": filtered_triage,
         }))
     }
 
@@ -1015,9 +1372,11 @@ impl DaemonState {
             let swarm = swarm_arc.lock().await;
             if let Some(card) = swarm.project_card(&params.card_id, now_ms) {
                 let children = swarm.child_cards(&card.card_id, now_ms);
+                let triage = swarm.project_card_triage(&card.card_id, now_ms);
                 return Ok(json!({
                     "card": card,
                     "children": children,
+                    "triage": triage,
                 }));
             }
         }
@@ -1027,6 +1386,10 @@ impl DaemonState {
             format!("card '{}' not found", params.card_id),
         ))
     }
+}
+
+fn is_strict_64_lower_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn format_card_response_body(card_id: &str, resp: &CardResponsePayload) -> String {

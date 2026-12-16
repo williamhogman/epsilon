@@ -6,9 +6,9 @@ use std::sync::Arc;
 
 use epsilon_core::{CoreError, CoreResult, QueuedSystemNotice, TurnRunSummary};
 use epsilon_proto::{
-    BoardMessage, DaemonEvent, EntryKind, EventScope, MemberState, PromptMode, SessionEntry,
-    SessionId, SessionMeta, SessionOutcome, SessionState, SwarmId, SystemNoticeKind, TaskInfo,
-    TokenUsage,
+    BoardMessage, CausalProvenance, DaemonEvent, EntryKind, EventScope, MemberState, PromptMode,
+    SessionEntry, SessionId, SessionMeta, SessionOutcome, SessionState, SwarmId, SystemNoticeKind,
+    TaskInfo, TokenUsage,
 };
 use tokio::sync::oneshot;
 use tracing::{info, warn};
@@ -361,27 +361,12 @@ impl DaemonState {
 
             let was_run_existing_head = matches!(next_work, PendingSessionWork::RunExistingHead);
             let was_consume_cancel = matches!(next_work, PendingSessionWork::ConsumeCancel);
-            // Break indirect `@coordinator <-> self-reflect` recursion (`PR-08`): never spawn
-            // an auto-reflector for a turn woken by a `SwarmMention` from `"self-reflect"`.
-            let skip_auto_reflection = match &next_work {
-                PendingSessionWork::SwarmMention {
-                    from,
-                    unread_messages,
-                    ..
-                } => {
-                    from.split(",").any(|s| s.trim() == "self-reflect")
-                        || unread_messages.iter().any(|m| m.from == "self-reflect")
-                }
-                PendingSessionWork::Notice { notice, .. } => {
-                    notice.kind == SystemNoticeKind::SwarmMention
-                        && (notice.source.ends_with("/self-reflect")
-                            || notice
-                                .metadata
-                                .get("from")
-                                .is_some_and(|f| f.split(",").any(|s| s.trim() == "self-reflect")))
-                }
-                _ => false,
-            };
+            // Daemon-enforced `CausalProvenance` propagation (`OPP-09`, `PR-08`): inherit
+            // server-side provenance for reactive turns woken by `"self-reflect"` or any
+            // causally-tracked sender so indirect `A -> B -> A` loops are blocked fail-closed.
+            let turn_provenance = self
+                .resolve_turn_causal_provenance(&next_work, record.swarm_id.as_ref())
+                .await;
             let turn_started_ms = self.clock.now_ms();
             let preflight = if was_consume_cancel {
                 Ok(())
@@ -710,7 +695,7 @@ impl DaemonState {
                     })
                 });
                 match meta_opt {
-                    Some(meta) if !meta.is_reflector => {
+                    Some(meta) if !self.is_session_causally_excluded(&meta) => {
                         let entries = collect_tree_entries(agent.tree());
                         let source_session_path = agent.config().session_path.clone();
                         let outcome = match &result {
@@ -731,7 +716,7 @@ impl DaemonState {
                             outcome,
                             recorded_at_ms,
                             wall_ms,
-                            skip_auto_reflection,
+                            turn_provenance,
                         })
                     }
                     _ => None,
@@ -806,6 +791,7 @@ impl DaemonState {
                     snap.recorded_at_ms,
                     snap.wall_ms,
                     true,
+                    snap.turn_provenance,
                 )
                 .await;
             }
@@ -828,9 +814,8 @@ impl DaemonState {
                     || ctrl.has_pending_steer()
                     || ctrl.has_pending_follow_up()
             };
-            let skip_auto_reflection = snap.skip_auto_reflection
-                || has_concurrent_work
-                || self.has_running_tasks_for_session(&record.session_id);
+            let skip_auto_reflection =
+                has_concurrent_work || self.has_running_tasks_for_session(&record.session_id);
             self.handle_post_session_telemetry(
                 snap.meta,
                 snap.entries,
@@ -839,6 +824,7 @@ impl DaemonState {
                 snap.recorded_at_ms,
                 snap.wall_ms,
                 skip_auto_reflection,
+                snap.turn_provenance,
             )
             .await;
         }
@@ -1167,7 +1153,7 @@ struct PostTurnTelemetrySnapshot {
     outcome: SessionOutcome,
     recorded_at_ms: u64,
     wall_ms: u64,
-    skip_auto_reflection: bool,
+    turn_provenance: Option<CausalProvenance>,
 }
 
 pub(super) struct FinalTurnWaiters {

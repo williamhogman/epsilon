@@ -52,10 +52,10 @@ pub use epsilon_crypto::{CryptoError, CryptoResult};
 pub use error::{CoreError, CoreResult};
 pub use mesh::{
     AuthorizedNode, DEFAULT_MAX_RPC_PROXY_TTL_MS, MAX_RPC_PROXY_REQUEST_ID_LEN, MeshNodeAuthorizer,
-    MultiScopeAuthorizer, PeerStore, RPC_PROXY_READ_ONLY_METHODS, is_rpc_proxy_method_allowed,
-    issue_delegated_ephemeral_cert, issue_root_node_cert, sign_rpc_proxy_request,
-    sign_rpc_proxy_response, verify_rpc_proxy_request, verify_rpc_proxy_request_envelope,
-    verify_rpc_proxy_response,
+    MultiScopeAuthorizer, PeerStore, RPC_PROXY_READ_ONLY_METHODS, ReadOnlyProxyMethod,
+    is_rpc_proxy_method_allowed, issue_delegated_ephemeral_cert, issue_root_node_cert,
+    sign_rpc_proxy_request, sign_rpc_proxy_response, verify_rpc_proxy_request,
+    verify_rpc_proxy_request_envelope, verify_rpc_proxy_response,
 };
 pub use project::{
     CreateProjectRequest, ProjectStore, UpdateProjectRequest, aggregate_cross_node_budgets,
@@ -63,10 +63,19 @@ pub use project::{
     suggest_project_slug, validate_project_slug,
 };
 pub use reflection::{
+    BUILTIN_SELF_REFLECT_SUBSCRIPTION_ID, BoardEventSubscription, CacheHitQuantiles,
+    CalibrationRecommendation, CausalProvenanceRegistry, CausalWakeRejection,
     DEFAULT_ANOMALY_LOW_CACHE_HIT_RATIO, DEFAULT_ANOMALY_MIN_PROMPT_TOKENS_FOR_CACHE,
-    DEFAULT_ANOMALY_MIN_TURNS_FOR_CACHE, DEFAULT_ANOMALY_TOOL_ERROR_THRESHOLD, ReflectionDecision,
-    build_synthesis_digest, extract_session_metrics, extract_session_metrics_with_context,
-    should_reflect,
+    DEFAULT_ANOMALY_MIN_TURNS_FOR_CACHE, DEFAULT_ANOMALY_TOOL_ERROR_THRESHOLD,
+    DEFAULT_CALIBRATION_MIN_SAMPLES, DEFAULT_MAX_CAUSAL_WAKE_DEPTH, DurationQuantiles,
+    MAX_DELIVERED_EVENT_CURSORS, MAX_TRACKED_PROVENANCE_SESSIONS, ReflectionBoardEvent,
+    ReflectionBoardLog, ReflectionDecision, SCHEDULE_FIRED_SYNTHESIS_TARGET,
+    SCHEDULE_FIRED_SYNTHESIS_TRIGGER_PREFIX, SubscriptionDeliveryCursor, SubscriptionMatchOutcome,
+    TBD_MEASURE_FIRST, TelemetryCalibrationReport, ToolErrorRateQuantiles, build_synthesis_digest,
+    calibrate_telemetry, drain_subscription_events, evaluate_causal_wake, extract_session_metrics,
+    extract_session_metrics_with_context, inherit_child_session_provenance, is_active_provenance,
+    is_synthesis_trigger_id, legacy_no_recurse_provenance, match_and_advance_subscription,
+    should_reflect, synthesis_schedule_trigger_id,
 };
 pub use safety::{BoundedSlotTable, PanicRollbackGuard, SlotTableError};
 pub use scheduler::{CronExpr, Scheduler, SchedulerTrigger, StallMonitorEntry};
@@ -77,9 +86,15 @@ pub use seams::{
 };
 pub use session_tree::SessionTree;
 pub use swarm::{
-    AddWorkerRequest, AppliedSyncOutcome, COORDINATOR_NAME, CreateSwarmConfig, SwarmDeps,
-    SwarmManager, SwarmStallAlert, WakeUpDelivery, WakeUpMode, parse_mentions,
-    validate_member_slug,
+    AddWorkerRequest, AppliedSyncOutcome, BOARD_EVENT_TYPE_TAG, BROADCAST_TARGET_NAME,
+    BUILTIN_SCOPE_SKILL_ACTORS, BoardEventPayload, CARD_TRIAGE_TYPE_TAG, COORDINATOR_NAME,
+    CanonicalBoardKind, CardTriageState, CreateSwarmConfig, LEGACY_TASK_CARD_TYPE_TAG,
+    OWNER_ACTOR_NAME, RESERVED_SYSTEM_ACTORS, SYSTEM_ACTOR_NAME, SwarmDeps, SwarmManager,
+    SwarmStallAlert, WakeUpDelivery, WakeUpMode, canonical_approval_card_response_bytes,
+    canonical_board_kind, extract_board_event, extract_card_triage, is_authorized_system_actor,
+    is_internal_board_meta_card, is_reserved_system_slug, parse_mentions,
+    sign_approval_card_response, upcast_board_entry, upcast_legacy_entry_to_card_payload,
+    validate_member_slug, verify_approval_card_response_signature,
 };
 pub use tools::ToolRegistry;
 pub use user_agent::{

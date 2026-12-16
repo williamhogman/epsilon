@@ -2550,13 +2550,15 @@ async fn scheduled_synthesis_finding_never_self_triggers_next_cron_tick() {
     );
 
     // Simulate synthesis reflector emitting a `defects_found` reflection attributed to
-    // `sys-reflection-synthesis` AFTER the synthesis watermark.
+    // the canonical `BoardEventKind::ScheduleFired` causal trigger ID AFTER the watermark.
     clock.advance(5_000);
+    let canonical_trigger_id =
+        epsilon_core::reflection::synthesis_schedule_trigger_id("sched-noloop", 3_600_000);
     client
         .call(
             "telemetry.record_reflection",
             json!({
-                "source_session_id": epsilon_core::reflection::SYNTHESIS_SCHEDULE_SESSION_ID,
+                "source_session_id": canonical_trigger_id,
                 "swarm_id": "sw-synth-noloop",
                 "project": "synth-noloop",
                 "status": "defects_found",
@@ -3242,6 +3244,418 @@ async fn auto_reflection_never_fires_mid_session_on_queued_task_completed_contin
         .await
         .expect("telemetry.sessions final");
     assert_eq!(final_telemetry["count"], json!(2));
+
+    running.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn board_native_reflection_events_cursor_and_causal_provenance_flag_stripping() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home_dir = tmp.path().join("home");
+    let repo_dir = tmp.path().join("repo");
+    fs::create_dir_all(&repo_dir).expect("mkdir repo");
+    init_git_repo(&repo_dir);
+
+    let clock = Arc::new(ManualClock::new(200_000));
+    let model = Arc::new(ScriptedModelClient::new(vec![
+        // Call 1: anomalous user session (sleep call -> BoardEventKind::AnomalyDetected)
+        bash_call_turn("call-sleep-ev", "sleep 0.01", 1_000, 900),
+        text_turn_with_usage("done after sleep", 1_000, 900, 30),
+        // Call 3: auto-spawned builtin:self-reflect reflector
+        text_turn_with_usage("reflector completed", 200, 0, 20),
+        // Call 4: child session spawned from reflector with stripped flags (`is_reflector: false`)
+        //         MUST STILL inherit server-side `no_recurse_inherited = true` and trigger 0 reflectors!
+        text_turn_with_usage("child bash turn under stripped flags", 200, 0, 20),
+    ]));
+
+    let config = DaemonConfig::for_home_dir(&home_dir)
+        .with_clock(Arc::clone(&clock) as Arc<dyn Clock>)
+        .with_model(Arc::clone(&model) as Arc<dyn ModelClient>)
+        .with_enable_auto_reflection(true)
+        .with_enable_iroh_inbound_supervisor(false);
+    let server = DaemonServer::bind(config).await.expect("bind daemon");
+    let sock = server.socket_path().to_path_buf();
+    let running = server.spawn();
+    let client = RpcClient::connect_unix(&sock).await.expect("connect");
+
+    client
+        .call(
+            "project.create",
+            json!({
+                "slug": "board-refl-proj",
+                "repo_path": repo_dir.to_string_lossy(),
+                "reflection_policy": "always",
+            }),
+        )
+        .await
+        .expect("project.create");
+
+    client
+        .call(
+            "session.create",
+            json!({
+                "session_id": "sess-board-src-1",
+                "workspace_path": repo_dir.to_string_lossy(),
+            }),
+        )
+        .await
+        .expect("session.create");
+
+    client
+        .call(
+            "session.prompt",
+            json!({
+                "session_id": "sess-board-src-1",
+                "text": "run anomalous command",
+                "wait": true,
+            }),
+        )
+        .await
+        .expect("session.prompt");
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        running.state().wait_for_idle_reflectors(),
+    )
+    .await
+    .expect("reflector finishes");
+    assert_eq!(model.calls(), 3);
+
+    // 1. Verify Board-native `AnomalyDetected` event persisted in `board_events.jsonl`.
+    let events_raw = fs::read_to_string(home_dir.join("telemetry").join("board_events.jsonl"))
+        .expect("read board_events.jsonl");
+    let events: Vec<epsilon_core::reflection::ReflectionBoardEvent> = events_raw
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("parse ReflectionBoardEvent"))
+        .collect();
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        events[0].kind,
+        epsilon_proto::BoardEventKind::AnomalyDetected
+    );
+    assert_eq!(
+        events[0].source_session_id.as_ref().map(|s| s.as_str()),
+        Some("sess-board-src-1")
+    );
+
+    // 2. Verify durable `delivered_op_ids` cursor in `subscription_cursors.json`.
+    let cursors_raw =
+        fs::read_to_string(home_dir.join("telemetry").join("subscription_cursors.json"))
+            .expect("read subscription_cursors.json");
+    let cursors: std::collections::BTreeMap<
+        String,
+        epsilon_core::reflection::SubscriptionDeliveryCursor,
+    > = serde_json::from_str(&cursors_raw).expect("parse cursors");
+    let sub_cursor = cursors
+        .get(epsilon_core::reflection::BUILTIN_SELF_REFLECT_SUBSCRIPTION_ID)
+        .expect("builtin:self-reflect cursor present");
+    assert!(sub_cursor.contains(&events[0].op_id));
+
+    // 3. Verify daemon-enforced `CausalProvenance` persisted in `session_provenance.json`.
+    let prov_raw = fs::read_to_string(home_dir.join("telemetry").join("session_provenance.json"))
+        .expect("read session_provenance.json");
+    let prov_reg: epsilon_core::reflection::CausalProvenanceRegistry =
+        serde_json::from_str(&prov_raw).expect("parse CausalProvenanceRegistry");
+    let (refl_sid, refl_prov) = prov_reg
+        .entries
+        .iter()
+        .find(|(sid, _)| sid.as_str().starts_with("refl_sess"))
+        .expect("reflector provenance persisted");
+    assert!(refl_prov.no_recurse_inherited);
+    assert_eq!(refl_prov.wake_depth, 1);
+    assert!(refl_prov.has_cycle(epsilon_core::reflection::BUILTIN_SELF_REFLECT_SUBSCRIPTION_ID));
+
+    // 4. Child bash flag-stripping test: create a child session with `is_reflector: false`,
+    //    register server-side parent->child provenance with `client_requested_no_recurse = false`,
+    //    prompt it under `ReflectionPolicy::Always`, and prove ZERO telemetry/reflector recursion!
+    let child_sid = epsilon_proto::SessionId::from("sess-child-stripped-flags");
+    let child_prov = running
+        .state()
+        .register_child_session_provenance(refl_sid, child_sid.clone(), "bash:child-spawn", false)
+        .await;
+    assert!(
+        child_prov.no_recurse_inherited,
+        "server-side inheritance must defeat child flag stripping"
+    );
+    assert_eq!(child_prov.wake_depth, 2);
+
+    client
+        .call(
+            "session.create",
+            json!({
+                "session_id": child_sid.as_str(),
+                "workspace_path": repo_dir.to_string_lossy(),
+                "is_reflector": false,
+            }),
+        )
+        .await
+        .expect("create child session with stripped flag");
+    client
+        .call(
+            "session.prompt",
+            json!({
+                "session_id": child_sid.as_str(),
+                "text": "attempt recursion with stripped flags",
+                "wait": true,
+            }),
+        )
+        .await
+        .expect("prompt child session");
+    running.state().wait_for_idle_reflectors().await;
+
+    assert_eq!(
+        model.calls(),
+        4,
+        "PR-08: child session with stripped flags MUST NOT spawn another reflector"
+    );
+    let sess_res = client
+        .call(
+            "telemetry.sessions",
+            json!({ "project": "board-refl-proj" }),
+        )
+        .await
+        .expect("telemetry.sessions");
+    assert_eq!(
+        sess_res["count"],
+        json!(1),
+        "causally excluded child session must not append recursive telemetry"
+    );
+
+    running.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn pr02_legacy_telemetry_and_retired_synthesis_id_compat() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home_dir = tmp.path().join("home");
+    let telemetry_dir = home_dir.join("telemetry");
+    let repo_dir = tmp.path().join("repo");
+    fs::create_dir_all(&telemetry_dir).expect("mkdir telemetry");
+    fs::create_dir_all(&repo_dir).expect("mkdir repo");
+    init_git_repo(&repo_dir);
+
+    // Pre-populate legacy pre-ADR-0021 `sessions.jsonl` and `reflections.jsonl`
+    // (including retired `"sys-reflection-synthesis"` source_session_id).
+    let legacy_session = json!({
+        "session_id": "sess-legacy-1",
+        "project": "legacy-proj",
+        "recorded_at_ms": 1_000,
+        "turns": 2,
+        "tool_calls": 4,
+        "tool_errors": 0,
+        "repeated_failed_cmds": 0,
+        "cache_hit_ratio": 0.92,
+        "sleep_calls": 0,
+        "compactions": 0,
+        "prompt_tokens": 12000,
+        "cached_tokens": 11040,
+        "output_tokens": 300,
+        "total_tokens": 12300,
+        "wall_ms": 4000,
+        "outcome": "completed"
+    });
+    let legacy_reflection = json!({
+        "reflection_id": "refl-legacy-synth-1",
+        "source_session_id": "sys-reflection-synthesis",
+        "project": "legacy-proj",
+        "recorded_at_ms": 2_000,
+        "status": "defects_found",
+        "summary": "Historical synthesis finding under retired synthetic ID.",
+        "findings": [{
+            "category": "harness_bug",
+            "summary": "Legacy synthesis defect",
+            "evidence": "ent-1: exit_code=1",
+            "target": "coordinator"
+        }],
+        "emitted_card_ids": ["card-legacy-1"]
+    });
+    fs::write(
+        telemetry_dir.join("sessions.jsonl"),
+        format!("{legacy_session}\n"),
+    )
+    .expect("write legacy sessions.jsonl");
+    fs::write(
+        telemetry_dir.join("reflections.jsonl"),
+        format!("{legacy_reflection}\n"),
+    )
+    .expect("write legacy reflections.jsonl");
+
+    let clock = Arc::new(ManualClock::new(10_000));
+    let model = Arc::new(ScriptedModelClient::new(vec![]));
+    let config = DaemonConfig::for_home_dir(&home_dir)
+        .with_clock(Arc::clone(&clock) as Arc<dyn Clock>)
+        .with_model(Arc::clone(&model) as Arc<dyn ModelClient>)
+        .with_enable_auto_reflection(true)
+        .with_enable_iroh_inbound_supervisor(false);
+    let server = DaemonServer::bind(config).await.expect("bind daemon");
+    let sock = server.socket_path().to_path_buf();
+    let running = server.spawn();
+    let client = RpcClient::connect_unix(&sock).await.expect("connect");
+
+    // Zero historical telemetry lost across all existing telemetry RPCs.
+    let sessions_res = client
+        .call("telemetry.sessions", json!({ "project": "legacy-proj" }))
+        .await
+        .expect("telemetry.sessions");
+    assert_eq!(sessions_res["count"], json!(1));
+    assert_eq!(
+        sessions_res["sessions"][0]["session_id"],
+        json!("sess-legacy-1")
+    );
+
+    let refl_res = client
+        .call("telemetry.reflections", json!({ "project": "legacy-proj" }))
+        .await
+        .expect("telemetry.reflections");
+    assert_eq!(refl_res["count"], json!(1));
+    assert_eq!(
+        refl_res["reflections"][0]["reflection_id"],
+        json!("refl-legacy-synth-1")
+    );
+
+    // Schedule synthesis & fire cron tick: legacy `"sys-reflection-synthesis"` finding MUST NOT
+    // self-trigger a synthesis reflector (0 LLM calls!).
+    client
+        .call(
+            "telemetry.schedule_synthesis",
+            json!({
+                "enabled": true,
+                "expression": "0 * * * *",
+                "project": "legacy-proj",
+            }),
+        )
+        .await
+        .expect("schedule synthesis");
+    clock.advance(3_600_000);
+    running.state().tick_scheduler().await;
+    running.state().wait_for_idle_reflectors().await;
+    assert_eq!(
+        model.calls(),
+        0,
+        "PR-02: retired legacy synthesis record must never self-trigger synthesis"
+    );
+
+    let status_res = client
+        .call("telemetry.status", json!({ "project": "legacy-proj" }))
+        .await
+        .expect("telemetry.status");
+    assert_eq!(
+        status_res["status"]["last_synthesis_outcome"],
+        json!("nothing_notable")
+    );
+    assert_eq!(
+        status_res["status"]["synthesis_cron_expression"],
+        json!("0 * * * *")
+    );
+
+    running.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn telemetry_calibrate_rpc_reports_tbd_below_min_samples_and_calibrates_when_sufficient() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home_dir = tmp.path().join("home");
+    let telemetry_dir = home_dir.join("telemetry");
+    fs::create_dir_all(&telemetry_dir).expect("mkdir telemetry");
+
+    let mut lines = String::new();
+    for i in 1..=10u64 {
+        let rec = json!({
+            "session_id": format!("sess-cal-{i}"),
+            "project": "cal-proj",
+            "recorded_at_ms": i * 10_000,
+            "turns": 2,
+            "tool_calls": 10,
+            "tool_errors": if i == 10 { 2 } else { 0 },
+            "repeated_failed_cmds": 0,
+            "cache_hit_ratio": 0.80 + (i as f64) * 0.01,
+            "sleep_calls": 0,
+            "compactions": 0,
+            "prompt_tokens": 20_000,
+            "cached_tokens": 16_000 + i * 200,
+            "output_tokens": 500,
+            "total_tokens": 20_500,
+            "wall_ms": i * 4_000,
+            "outcome": "completed"
+        });
+        lines.push_str(&rec.to_string());
+        lines.push('\n');
+    }
+    fs::write(telemetry_dir.join("sessions.jsonl"), lines).expect("write sessions.jsonl");
+
+    let clock = Arc::new(ManualClock::new(500_000));
+    let model = Arc::new(ScriptedModelClient::new(vec![]));
+    let config = DaemonConfig::for_home_dir(&home_dir)
+        .with_clock(Arc::clone(&clock) as Arc<dyn Clock>)
+        .with_model(Arc::clone(&model) as Arc<dyn ModelClient>)
+        .with_enable_auto_reflection(false)
+        .with_enable_iroh_inbound_supervisor(false);
+    let server = DaemonServer::bind(config).await.expect("bind daemon");
+    let sock = server.socket_path().to_path_buf();
+    let running = server.spawn();
+    let client = RpcClient::connect_unix(&sock).await.expect("connect");
+
+    // 1. With `since_ms` filtering down to only 3 sessions -> insufficient samples -> "TBD, measure first".
+    let low_res = client
+        .call(
+            "telemetry.calibrate",
+            json!({
+                "project": "cal-proj",
+                "since_ms": 80_000,
+                "min_samples": 10,
+            }),
+        )
+        .await
+        .expect("telemetry.calibrate low samples");
+    let low_cal: epsilon_core::reflection::TelemetryCalibrationReport =
+        serde_json::from_value(low_res["calibration"].clone()).expect("deserialize low cal");
+    assert_eq!(low_cal.total_unique_sessions, 3);
+    assert!(!low_cal.sufficient_samples);
+    assert!(
+        low_cal
+            .recommendations
+            .iter()
+            .all(|r| r.recommended_value.is_none()
+                && r.status == epsilon_core::reflection::TBD_MEASURE_FIRST)
+    );
+
+    // 2. Full 10 sessions -> calibrated empirical quantiles & lease recommendations + zero LLM tokens.
+    let full_res = client
+        .call("telemetry.calibrate", json!({ "project": "cal-proj" }))
+        .await
+        .expect("telemetry.calibrate full");
+    let full_cal: epsilon_core::reflection::TelemetryCalibrationReport =
+        serde_json::from_value(full_res["calibration"].clone()).expect("deserialize full cal");
+    assert_eq!(full_cal.total_unique_sessions, 10);
+    assert!(full_cal.sufficient_samples);
+    assert_eq!(full_cal.turn_duration_ms.p50_ms, Some(10_000));
+    assert_eq!(full_cal.turn_duration_ms.p99_ms, Some(20_000));
+    assert!((full_cal.cache_hit_ratio.p10.unwrap() - 0.81).abs() < 1e-9);
+    assert!((full_cal.cache_hit_ratio.p50.unwrap() - 0.85).abs() < 1e-9);
+    assert!((full_cal.tool_error_rate.overall_error_rate.unwrap() - 0.02).abs() < 1e-9);
+
+    let ttl = full_cal
+        .recommendations
+        .iter()
+        .find(|r| r.metric == "lease_ttl_ms")
+        .unwrap();
+    assert_eq!(ttl.status, "calibrated");
+    assert_eq!(ttl.recommended_value, Some(20_000.0));
+
+    let bash_rec = full_cal
+        .recommendations
+        .iter()
+        .find(|r| r.metric == "bash_command_duration_ms")
+        .unwrap();
+    assert_eq!(bash_rec.status, epsilon_core::reflection::TBD_MEASURE_FIRST);
+    assert_eq!(bash_rec.recommended_value, None);
+
+    assert_eq!(
+        model.calls(),
+        0,
+        "telemetry.calibrate must use strictly ZERO LLM tokens"
+    );
 
     running.shutdown().await.expect("shutdown");
 }

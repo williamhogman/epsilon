@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use epsilon_proto::{ScheduleId, ScheduleInfo, ScheduleKind, SessionId, SwarmId};
+use epsilon_proto::{
+    BoardEntry, BoardEventKind, ScheduleId, ScheduleInfo, ScheduleKind, SessionId, SwarmId,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, CoreResult};
@@ -307,7 +309,62 @@ pub enum SchedulerTrigger {
     },
 }
 
-/// Durable registration for a swarm stall monitor inside `Scheduler` (ADR 0007).
+impl SchedulerTrigger {
+    /// Canonical typed [`BoardEventKind`] corresponding to this trigger (`OPP-13`, ADR 0021).
+    pub const fn board_event_kind(&self) -> BoardEventKind {
+        match self {
+            Self::ScheduleFired { .. } => BoardEventKind::ScheduleFired,
+            Self::SwarmStallCheck { .. } => BoardEventKind::StallDetected,
+        }
+    }
+
+    /// Build the canonical `(event_kind, summary, details)` tuple for emitting a typed Board Event
+    /// onto a Scope/Swarm Board (`OPP-13`, `PR-01`, ADR 0021).
+    pub fn to_board_event(&self) -> (BoardEventKind, String, BTreeMap<String, String>) {
+        let mut details = BTreeMap::new();
+        match self {
+            Self::ScheduleFired {
+                schedule_id,
+                session_id,
+                prompt,
+                fired_at_ms,
+            } => {
+                details.insert("schedule_id".to_owned(), schedule_id.as_str().to_owned());
+                details.insert("session_id".to_owned(), session_id.as_str().to_owned());
+                details.insert("fired_at_ms".to_owned(), fired_at_ms.to_string());
+                (
+                    BoardEventKind::ScheduleFired,
+                    format!("Schedule '{schedule_id}' fired: {prompt}"),
+                    details,
+                )
+            }
+            Self::SwarmStallCheck {
+                swarm_id,
+                coordinator_session_id,
+                stalled_for_ms,
+                fired_at_ms,
+            } => {
+                details.insert("swarm_id".to_owned(), swarm_id.as_str().to_owned());
+                details.insert(
+                    "coordinator_session_id".to_owned(),
+                    coordinator_session_id.as_str().to_owned(),
+                );
+                details.insert("stalled_for_ms".to_owned(), stalled_for_ms.to_string());
+                details.insert("fired_at_ms".to_owned(), fired_at_ms.to_string());
+                (
+                    BoardEventKind::StallDetected,
+                    format!(
+                        "Swarm '{swarm_id}' stalled: all active members waiting for {stalled_for_ms}ms"
+                    ),
+                    details,
+                )
+            }
+        }
+    }
+}
+
+/// Single-source-of-truth durable stall monitor state machine shared by `Scheduler` and
+/// `SwarmManager` (`OPP-13`, ADR 0007, ADR 0021).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StallMonitorEntry {
     pub swarm_id: SwarmId,
@@ -315,10 +372,64 @@ pub struct StallMonitorEntry {
     pub timeout_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting_since_ms: Option<u64>,
-    /// Set to `true` after a `SwarmStallCheck` fires so the monitor does not re-arm
-    /// endlessly while idle until genuine new board or worker activity occurs.
+    /// Set to `true` after a `SwarmStallCheck` / `StallDetected` fires so the monitor does not
+    /// re-arm endlessly while idle until genuine new board or worker activity occurs.
     #[serde(default)]
     pub fired: bool,
+}
+
+impl StallMonitorEntry {
+    /// Construct a new stall monitor entry, failing closed if `timeout_ms == 0` (`PR-08`).
+    pub fn new(
+        swarm_id: SwarmId,
+        coordinator_session_id: SessionId,
+        timeout_ms: u64,
+    ) -> CoreResult<Self> {
+        if timeout_ms == 0 {
+            return Err(CoreError::InvalidEntry(
+                "stall monitor timeout_ms must be > 0".to_owned(),
+            ));
+        }
+        Ok(Self {
+            swarm_id,
+            coordinator_session_id,
+            timeout_ms,
+            waiting_since_ms: None,
+            fired: false,
+        })
+    }
+
+    /// Clear the one-shot `fired` latch and waiting timer upon genuine new swarm activity.
+    pub fn notify_activity(&mut self) {
+        self.fired = false;
+        self.waiting_since_ms = None;
+    }
+
+    /// Arm or disarm the stall timer according to whether all active members are waiting with open
+    /// work. Never re-arms while `fired == true`.
+    pub fn report_waiting(&mut self, all_waiting: bool, has_open_work: bool, now_ms: u64) {
+        if all_waiting && has_open_work {
+            if !self.fired && self.waiting_since_ms.is_none() {
+                self.waiting_since_ms = Some(now_ms);
+            }
+        } else {
+            self.waiting_since_ms = None;
+        }
+    }
+
+    /// Evaluate the monitor against `now_ms`. When elapsed waiting time reaches `timeout_ms`,
+    /// latches `fired = true`, clears `waiting_since_ms`, and returns `Some(elapsed_ms)`.
+    pub fn check_elapsed(&mut self, now_ms: u64) -> Option<u64> {
+        let since_ms = self.waiting_since_ms?;
+        let elapsed = now_ms.saturating_sub(since_ms);
+        if elapsed >= self.timeout_ms {
+            self.waiting_since_ms = None;
+            self.fired = true;
+            Some(elapsed)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -474,6 +585,47 @@ impl Scheduler {
     /// Notify the scheduler that a message from `sender` arrived for `session_id`, cancelling any
     /// matching `Once` timers with `cancel_on = "any"` or `cancel_on = sender`.
     pub fn notify_message(&mut self, session_id: &SessionId, sender: &str) -> Vec<ScheduleId> {
+        self.cancel_matching_once(session_id, |cond| cond == "any" || cond == sender)
+    }
+
+    /// Notify the scheduler that a canonical [`BoardEntry`] (including `Card`, `CardResponse`,
+    /// `Resolve`, or typed `BoardEventKind` Event) arrived for `session_id` (`OPP-13`, ADR 0021).
+    ///
+    /// Internal `CardTriage` snooze/unsnooze ops never cancel worker timers. Typed Board Events
+    /// match `cancel_on = "event:<event_kind>"`, `cancel_on = "<event_kind>"`, `cancel_on = "any"`,
+    /// or `cancel_on = entry.from`.
+    pub fn notify_board_entry(
+        &mut self,
+        session_id: &SessionId,
+        entry: &BoardEntry,
+    ) -> Vec<ScheduleId> {
+        if crate::swarm::extract_card_triage(entry).is_some() {
+            return Vec::new();
+        }
+        let event_kind = crate::swarm::extract_board_event(entry).map(|ev| ev.event_kind);
+        let sender = entry.from.as_str();
+        self.cancel_matching_once(session_id, |cond| {
+            if cond == "any" || cond == sender {
+                return true;
+            }
+            if let Some(kind) = event_kind {
+                let kind_str = kind.as_str();
+                if cond == kind_str
+                    || cond
+                        .strip_prefix("event:")
+                        .is_some_and(|suffix| suffix == kind_str)
+                {
+                    return true;
+                }
+            }
+            false
+        })
+    }
+
+    fn cancel_matching_once<F>(&mut self, session_id: &SessionId, predicate: F) -> Vec<ScheduleId>
+    where
+        F: Fn(&str) -> bool,
+    {
         let mut cancelled = Vec::new();
         for (id, entry) in &mut self.schedules {
             if !entry.info.active || &entry.info.session_id != session_id {
@@ -483,7 +635,7 @@ impl Scheduler {
                 cancel_on: Some(cond),
                 ..
             } = &entry.info.kind
-                && (cond == "any" || cond == sender)
+                && predicate(cond)
             {
                 entry.info.active = false;
                 entry.info.next_fire_at_ms = None;
@@ -493,28 +645,15 @@ impl Scheduler {
         cancelled
     }
 
-    /// Register or update a stall monitor for a swarm (ADR 0007).
+    /// Register or update a stall monitor for a swarm (ADR 0007, OPP-13).
     pub fn register_stall_monitor(
         &mut self,
         swarm_id: SwarmId,
         coordinator_session_id: SessionId,
         timeout_ms: u64,
     ) -> CoreResult<()> {
-        if timeout_ms == 0 {
-            return Err(CoreError::InvalidEntry(
-                "stall monitor timeout_ms must be > 0".to_owned(),
-            ));
-        }
-        self.stall_monitors.insert(
-            swarm_id.clone(),
-            StallMonitorEntry {
-                swarm_id,
-                coordinator_session_id,
-                timeout_ms,
-                waiting_since_ms: None,
-                fired: false,
-            },
-        );
+        let monitor = StallMonitorEntry::new(swarm_id.clone(), coordinator_session_id, timeout_ms)?;
+        self.stall_monitors.insert(swarm_id, monitor);
         Ok(())
     }
 
@@ -532,8 +671,7 @@ impl Scheduler {
     /// clearing the one-shot `fired` latch so a future genuine stall can alert once again.
     pub fn notify_swarm_activity(&mut self, swarm_id: &SwarmId) {
         if let Some(mon) = self.stall_monitors.get_mut(swarm_id) {
-            mon.fired = false;
-            mon.waiting_since_ms = None;
+            mon.notify_activity();
         }
     }
 
@@ -547,14 +685,9 @@ impl Scheduler {
         all_waiting: bool,
         has_open_work: bool,
     ) {
+        let now_ms = self.clock.now_ms();
         if let Some(mon) = self.stall_monitors.get_mut(swarm_id) {
-            if all_waiting && has_open_work {
-                if !mon.fired && mon.waiting_since_ms.is_none() {
-                    mon.waiting_since_ms = Some(self.clock.now_ms());
-                }
-            } else {
-                mon.waiting_since_ms = None;
-            }
+            mon.report_waiting(all_waiting, has_open_work, now_ms);
         }
     }
 
@@ -614,20 +747,16 @@ impl Scheduler {
             }
         }
 
-        // Evaluate swarm stall monitors in deterministic SwarmId order.
+        // Evaluate swarm stall monitors in deterministic SwarmId order using the unified
+        // `StallMonitorEntry::check_elapsed` state machine (`OPP-13`).
         for mon in self.stall_monitors.values_mut() {
-            if let Some(since_ms) = mon.waiting_since_ms {
-                let elapsed = now_ms.saturating_sub(since_ms);
-                if elapsed >= mon.timeout_ms {
-                    mon.waiting_since_ms = None;
-                    mon.fired = true;
-                    triggers.push(SchedulerTrigger::SwarmStallCheck {
-                        swarm_id: mon.swarm_id.clone(),
-                        coordinator_session_id: mon.coordinator_session_id.clone(),
-                        stalled_for_ms: elapsed,
-                        fired_at_ms: now_ms,
-                    });
-                }
+            if let Some(elapsed) = mon.check_elapsed(now_ms) {
+                triggers.push(SchedulerTrigger::SwarmStallCheck {
+                    swarm_id: mon.swarm_id.clone(),
+                    coordinator_session_id: mon.coordinator_session_id.clone(),
+                    stalled_for_ms: elapsed,
+                    fired_at_ms: now_ms,
+                });
             }
         }
 
@@ -670,5 +799,256 @@ impl Scheduler {
             scheduler.stall_monitors.insert(mon.swarm_id.clone(), mon);
         }
         Ok(scheduler)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use epsilon_proto::{BoardEntryKind, BoardPayload, CardKind, CardPayload, CardTriageOp};
+
+    use super::*;
+    use crate::swarm::{BOARD_EVENT_TYPE_TAG, BoardEventPayload, CARD_TRIAGE_TYPE_TAG};
+
+    struct TestClock(AtomicU64);
+    impl Clock for TestClock {
+        fn now_ms(&self) -> u64 {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    struct TestRng(AtomicU64);
+    impl RngSource for TestRng {
+        fn next_u64(&self) -> u64 {
+            self.0.fetch_add(1, Ordering::SeqCst)
+        }
+        fn next_id(&self, prefix: &str) -> String {
+            format!("{prefix}-{}", self.next_u64())
+        }
+    }
+
+    #[test]
+    fn stall_monitor_entry_state_machine_and_trigger_board_events() {
+        assert!(
+            StallMonitorEntry::new(SwarmId::from("sw-1"), SessionId::from("s-1"), 0).is_err(),
+            "zero timeout must fail closed"
+        );
+        let mut mon = StallMonitorEntry::new(SwarmId::from("sw-1"), SessionId::from("s-1"), 5_000)
+            .expect("valid monitor");
+        mon.report_waiting(true, true, 1_000);
+        assert_eq!(mon.waiting_since_ms, Some(1_000));
+        assert!(mon.check_elapsed(5_999).is_none());
+        assert_eq!(mon.check_elapsed(6_000), Some(5_000));
+        assert!(mon.fired);
+        assert!(mon.waiting_since_ms.is_none());
+
+        // Latch prevents re-arming until notify_activity.
+        mon.report_waiting(true, true, 7_000);
+        assert!(mon.waiting_since_ms.is_none());
+        mon.notify_activity();
+        assert!(!mon.fired);
+        mon.report_waiting(true, true, 8_000);
+        assert_eq!(mon.waiting_since_ms, Some(8_000));
+
+        let sched_trig = SchedulerTrigger::ScheduleFired {
+            schedule_id: ScheduleId::from("sched-1"),
+            session_id: SessionId::from("s-1"),
+            prompt: "check".to_owned(),
+            fired_at_ms: 9_000,
+        };
+        assert_eq!(sched_trig.board_event_kind(), BoardEventKind::ScheduleFired);
+        let (kind, summary, details) = sched_trig.to_board_event();
+        assert_eq!(kind, BoardEventKind::ScheduleFired);
+        assert!(summary.contains("sched-1"));
+        assert_eq!(
+            details.get("schedule_id").map(String::as_str),
+            Some("sched-1")
+        );
+
+        let stall_trig = SchedulerTrigger::SwarmStallCheck {
+            swarm_id: SwarmId::from("sw-1"),
+            coordinator_session_id: SessionId::from("s-1"),
+            stalled_for_ms: 5_000,
+            fired_at_ms: 6_000,
+        };
+        assert_eq!(stall_trig.board_event_kind(), BoardEventKind::StallDetected);
+        let (kind, summary, details) = stall_trig.to_board_event();
+        assert_eq!(kind, BoardEventKind::StallDetected);
+        assert!(summary.contains("sw-1"));
+        assert_eq!(
+            details.get("stalled_for_ms").map(String::as_str),
+            Some("5000")
+        );
+    }
+
+    #[test]
+    fn notify_board_entry_cancels_on_canonical_entries_and_typed_events_but_ignores_triage() {
+        let clock = Arc::new(TestClock(AtomicU64::new(1_000)));
+        let rng = Arc::new(TestRng(AtomicU64::new(1)));
+        let mut sched = Scheduler::new(clock, rng);
+        let sid = SessionId::from("sess-coord");
+
+        let s_ev_prefixed = sched
+            .schedule_once(
+                sid.clone(),
+                10_000,
+                "wait stall",
+                Some("event:stall_detected".to_owned()),
+            )
+            .unwrap();
+        let s_ev_bare = sched
+            .schedule_once(
+                sid.clone(),
+                10_000,
+                "wait sched",
+                Some("schedule_fired".to_owned()),
+            )
+            .unwrap();
+        let s_sender = sched
+            .schedule_once(
+                sid.clone(),
+                10_000,
+                "wait worker",
+                Some("worker-1".to_owned()),
+            )
+            .unwrap();
+        let s_any = sched
+            .schedule_once(sid.clone(), 10_000, "wait any", Some("any".to_owned()))
+            .unwrap();
+
+        // Internal CardTriage snooze op must NEVER cancel timers (even `cancel_on = "any"`).
+        let triage_op = CardTriageOp {
+            card_id: "card-1".to_owned(),
+            actor: "user".to_owned(),
+            snoozed_until_ms: Some(99_000),
+            wake_on_activity: true,
+            updated_at_ms: 1_500,
+        };
+        let triage_entry = BoardEntry {
+            seq: 1,
+            swarm_id: SwarmId::from("sw-1"),
+            from: "user".to_owned(),
+            delegated_by: None,
+            mentions: vec![],
+            body: "triage".to_owned(),
+            ts_ms: 1_500,
+            op_id: Some("op-t1".to_owned()),
+            origin_peer: None,
+            lamport_ts: Some(1),
+            kind: BoardEntryKind::Card,
+            thread_id: None,
+            reply_to: Some("card-1".to_owned()),
+            payload: Some(BoardPayload::Card(Box::new(CardPayload {
+                title: None,
+                parent_card_id: Some("card-1".to_owned()),
+                to: vec![],
+                expires_at_ms: None,
+                kind: CardKind::Custom {
+                    type_tag: CARD_TRIAGE_TYPE_TAG.to_owned(),
+                    schema_version: 1,
+                    body_md: "snoozed".to_owned(),
+                    actions: vec![],
+                    data_json: Some(serde_json::to_value(&triage_op).unwrap()),
+                },
+            }))),
+            resolves_op_id: None,
+            resolution: None,
+        };
+        assert!(sched.notify_board_entry(&sid, &triage_entry).is_empty());
+
+        // Typed StallDetected Board Event cancels `event:stall_detected` and `any`.
+        let stall_event = BoardEntry {
+            seq: 2,
+            swarm_id: SwarmId::from("sw-1"),
+            from: "system".to_owned(),
+            delegated_by: None,
+            mentions: vec![],
+            body: "[event:stall_detected] stalled".to_owned(),
+            ts_ms: 2_000,
+            op_id: Some("op-ev1".to_owned()),
+            origin_peer: None,
+            lamport_ts: Some(2),
+            kind: BoardEntryKind::Card,
+            thread_id: None,
+            reply_to: None,
+            payload: Some(BoardPayload::Card(Box::new(CardPayload {
+                title: None,
+                parent_card_id: None,
+                to: vec![],
+                expires_at_ms: None,
+                kind: CardKind::Custom {
+                    type_tag: BOARD_EVENT_TYPE_TAG.to_owned(),
+                    schema_version: 1,
+                    body_md: "stalled".to_owned(),
+                    actions: vec![],
+                    data_json: Some(
+                        serde_json::to_value(BoardEventPayload {
+                            event_kind: BoardEventKind::StallDetected,
+                            summary: "stalled".to_owned(),
+                            details: BTreeMap::new(),
+                        })
+                        .unwrap(),
+                    ),
+                },
+            }))),
+            resolves_op_id: None,
+            resolution: None,
+        };
+        let c1 = sched.notify_board_entry(&sid, &stall_event);
+        assert!(c1.contains(&s_ev_prefixed.id));
+        assert!(c1.contains(&s_any.id));
+        assert!(!c1.contains(&s_ev_bare.id));
+        assert!(!c1.contains(&s_sender.id));
+
+        // Typed ScheduleFired Board Event cancels `schedule_fired`.
+        let sched_event = BoardEntry {
+            seq: 3,
+            payload: Some(BoardPayload::Card(Box::new(CardPayload {
+                title: None,
+                parent_card_id: None,
+                to: vec![],
+                expires_at_ms: None,
+                kind: CardKind::Custom {
+                    type_tag: BOARD_EVENT_TYPE_TAG.to_owned(),
+                    schema_version: 1,
+                    body_md: "fired".to_owned(),
+                    actions: vec![],
+                    data_json: Some(
+                        serde_json::to_value(BoardEventPayload {
+                            event_kind: BoardEventKind::ScheduleFired,
+                            summary: "fired".to_owned(),
+                            details: BTreeMap::new(),
+                        })
+                        .unwrap(),
+                    ),
+                },
+            }))),
+            ..stall_event
+        };
+        let c2 = sched.notify_board_entry(&sid, &sched_event);
+        assert_eq!(c2, vec![s_ev_bare.id]);
+
+        // Plain message from worker-1 cancels `worker-1`.
+        let msg_entry = BoardEntry {
+            seq: 4,
+            swarm_id: SwarmId::from("sw-1"),
+            from: "worker-1".to_owned(),
+            delegated_by: None,
+            mentions: vec!["coordinator".to_owned()],
+            body: "done".to_owned(),
+            ts_ms: 3_000,
+            op_id: Some("op-m1".to_owned()),
+            origin_peer: None,
+            lamport_ts: Some(4),
+            kind: BoardEntryKind::Message,
+            thread_id: None,
+            reply_to: None,
+            payload: None,
+            resolves_op_id: None,
+            resolution: None,
+        };
+        let c3 = sched.notify_board_entry(&sid, &msg_entry);
+        assert_eq!(c3, vec![s_sender.id]);
     }
 }

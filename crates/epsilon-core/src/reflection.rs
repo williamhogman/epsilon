@@ -12,9 +12,10 @@ use epsilon_proto::reflection::{
     DefectOutcomeSummary, MAX_DEFECT_KEY_LEN, OutcomeVerificationReport, OutcomeVerificationStatus,
 };
 use epsilon_proto::{
-    AssistantPart, CoreTool, EntryKind, ProjectSlug, ReflectionFinding, ReflectionPolicy,
-    ReflectionRecord, ReflectionStatus, SessionEntry, SessionId, SessionMeta, SessionMetrics,
-    SessionOutcome, SynthesisDigest, ToolCall,
+    AssistantPart, BoardEventKind, CausalProvenance, CoreTool, EntryKind, ProjectSlug,
+    ReflectionFinding, ReflectionPolicy, ReflectionRecord, ReflectionStatus, SessionEntry,
+    SessionId, SessionMeta, SessionMetrics, SessionOutcome, SkillNamespace, SkillRef, SwarmId,
+    SynthesisDigest, ToolCall,
 };
 use serde::{Deserialize, Serialize};
 
@@ -35,9 +36,21 @@ pub const DEFAULT_ANOMALY_LOW_CACHE_HIT_RATIO: f64 = 0.75;
 /// (`[D82]`, TBD, measure first).
 pub const DEFAULT_DEFECT_COOLDOWN_MS: u64 = 24 * 60 * 60 * 1000;
 
-/// Reserved synthetic session ID for recurring scheduled cross-session synthesis triggers
-/// (`[D82]`, TBD, measure first).
-pub const SYNTHESIS_SCHEDULE_SESSION_ID: &str = "sys-reflection-synthesis";
+/// Canonical declarative subscription ID and skill reference for built-in post-session
+/// reflection and scheduled cross-session synthesis (`OPP-09`, ADR 0021).
+pub const BUILTIN_SELF_REFLECT_SUBSCRIPTION_ID: &str = "builtin:self-reflect";
+
+/// Canonical causal trigger prefix for `BoardEventKind::ScheduleFired` synthesis events
+/// (`OPP-09`, ADR 0021; strictly matches `^[a-z0-9][a-z0-9_-]{0,63}$`).
+pub const SCHEDULE_FIRED_SYNTHESIS_TRIGGER_PREFIX: &str = "ev_schedule_fired_";
+
+/// Canonical scheduler routing target for recurring `BoardEventKind::ScheduleFired` synthesis
+/// subscriptions (`OPP-09`, ADR 0021).
+pub const SCHEDULE_FIRED_SYNTHESIS_TARGET: &str = "ev_schedule_fired_self_reflect";
+
+/// Retired legacy synthetic session ID recognized strictly for `PR-02` read/migration
+/// compatibility with pre-ADR-0021 `reflections.jsonl` and `scheduler.json` records.
+const LEGACY_SYNTHESIS_SESSION_ID: &str = "sys-reflection-synthesis";
 
 /// Proposed default UTC cron cadence for scheduled cross-session synthesis
 /// (`[D82]`, TBD, measure first).
@@ -46,6 +59,59 @@ pub const DEFAULT_SYNTHESIS_CRON_EXPR: &str = "0 */6 * * *";
 /// Proposed minimum unresolved finding count in one category to flag a recurring category
 /// during scheduled synthesis gating (`[D82]`, TBD, measure first).
 pub const DEFAULT_SYNTHESIS_RECURRING_THRESHOLD: u32 = 2;
+
+/// Proposed default maximum causal wake-up depth before fail-closed anti-recursion rejection
+/// (`OPP-09`, `PR-08`, ADR 0021, TBD, measure first).
+pub const DEFAULT_MAX_CAUSAL_WAKE_DEPTH: u32 = 4;
+
+/// Proposed bounded retention cap for durable `delivered_op_ids` subscription cursors
+/// (`OPP-09`, `PR-08`, ADR 0021, TBD, measure first).
+pub const MAX_DELIVERED_EVENT_CURSORS: usize = 4096;
+
+/// Proposed bounded retention cap for daemon-tracked session `CausalProvenance` entries
+/// (`OPP-09`, `PR-08`, ADR 0021, TBD, measure first).
+pub const MAX_TRACKED_PROVENANCE_SESSIONS: usize = 2048;
+
+/// Proposed minimum unique session sample count before `calibrate_telemetry` emits empirical
+/// calibration recommendations instead of `"TBD, measure first"` (scouts-next #6, TBD, measure first).
+pub const DEFAULT_CALIBRATION_MIN_SAMPLES: usize = 10;
+
+/// Canonical unmeasured threshold label required by `AGENTS.md` and ADR 0021 whenever
+/// empirical telemetry is missing or below the minimum sample threshold.
+pub const TBD_MEASURE_FIRST: &str = "TBD, measure first";
+
+/// Build a canonical, deterministic `BoardEventKind::ScheduleFired` causal trigger ID for
+/// scheduled cross-session synthesis (`OPP-09`, `PR-01`, `PR-08`).
+///
+/// Always conforms to `^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$` (`<= 64` bytes) and begins with
+/// [`SCHEDULE_FIRED_SYNTHESIS_TRIGGER_PREFIX`].
+pub fn synthesis_schedule_trigger_id(schedule_id: &str, fired_at_ms: u64) -> String {
+    let ts_suffix = format!("_{fired_at_ms}");
+    let max_sched_len = 64usize
+        .saturating_sub(SCHEDULE_FIRED_SYNTHESIS_TRIGGER_PREFIX.len())
+        .saturating_sub(ts_suffix.len());
+    let mut clean_sched = String::new();
+    for ch in schedule_id.chars() {
+        if clean_sched.len() >= max_sched_len {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            clean_sched.push(ch.to_ascii_lowercase());
+        }
+    }
+    if clean_sched.is_empty() {
+        clean_sched.push_str("sched");
+    }
+    format!("{SCHEDULE_FIRED_SYNTHESIS_TRIGGER_PREFIX}{clean_sched}{ts_suffix}")
+}
+
+/// Returns `true` if `source_id` denotes a `BoardEventKind::ScheduleFired` synthesis trigger
+/// (or a retired pre-ADR-0021 `"sys-reflection-synthesis"` record for `PR-02` compatibility).
+pub fn is_synthesis_trigger_id(source_id: &str) -> bool {
+    source_id == SCHEDULE_FIRED_SYNTHESIS_TARGET
+        || source_id.starts_with(SCHEDULE_FIRED_SYNTHESIS_TRIGGER_PREFIX)
+        || source_id == LEGACY_SYNTHESIS_SESSION_ID
+}
 
 /// Deterministic output of [`should_reflect`] with explicit human-readable reasons (`[D79]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -222,25 +288,41 @@ pub fn extract_session_metrics_with_context(
     }
 }
 
-/// Deterministic reflection policy gate (`[D79]`, `PR-01`, `PR-08`).
+/// Deterministic reflection policy gate (`[D79]`, `OPP-09`, `PR-01`, `PR-08`).
 ///
-/// **HARD INVARIANT (`PR-08` zero recursion)**: When `is_reflector == true`, ALWAYS returns
-/// `should_reflect = false` with reason `"reflector_session_excluded"` even when
-/// `policy == ReflectionPolicy::Always`.
+/// **HARD INVARIANT (`PR-08` causal anti-recursion)**: Evaluated strictly BEFORE `policy`:
+/// - `provenance.no_recurse_inherited == true` -> `should_reflect = false` (`"causal_no_recurse_inherited"`)
+/// - `provenance.has_cycle("builtin:self-reflect")` -> `should_reflect = false` (`"causal_cycle_detected"`)
+/// - `provenance.wake_depth >= DEFAULT_MAX_CAUSAL_WAKE_DEPTH` -> `should_reflect = false`
+///   (`"causal_wake_depth_exceeded=..."`)
 ///
 /// Anomaly thresholds under `ReflectionPolicy::OnAnomaly` are proposed initial defaults
 /// (`"TBD, measure first"`).
 pub fn should_reflect(
     metrics: &SessionMetrics,
     policy: ReflectionPolicy,
-    is_reflector: bool,
+    provenance: Option<&CausalProvenance>,
 ) -> ReflectionDecision {
-    // Hard PR-08 zero-recursion invariant: checked strictly BEFORE policy.
-    if is_reflector {
-        return ReflectionDecision {
-            should_reflect: false,
-            reasons: vec!["reflector_session_excluded".to_owned()],
-        };
+    // Hard PR-08 causal anti-recursion invariant: checked strictly BEFORE policy.
+    if let Some(prov) = provenance {
+        if prov.no_recurse_inherited {
+            return ReflectionDecision {
+                should_reflect: false,
+                reasons: vec!["causal_no_recurse_inherited".to_owned()],
+            };
+        }
+        if prov.has_cycle(BUILTIN_SELF_REFLECT_SUBSCRIPTION_ID) {
+            return ReflectionDecision {
+                should_reflect: false,
+                reasons: vec!["causal_cycle_detected".to_owned()],
+            };
+        }
+        if prov.wake_depth >= DEFAULT_MAX_CAUSAL_WAKE_DEPTH {
+            return ReflectionDecision {
+                should_reflect: false,
+                reasons: vec![format!("causal_wake_depth_exceeded={}", prov.wake_depth)],
+            };
+        }
     }
 
     match policy {
@@ -326,7 +408,7 @@ pub fn build_synthesis_digest(
     let mut cache_ratio_samples: u64 = 0;
 
     for s in latest_by_session.values() {
-        if should_reflect(s, ReflectionPolicy::OnAnomaly, false).should_reflect {
+        if should_reflect(s, ReflectionPolicy::OnAnomaly, None).should_reflect {
             anomalous_sessions = anomalous_sessions.saturating_add(1);
         }
         total_tool_errors = total_tool_errors.saturating_add(u64::from(s.tool_errors));
@@ -662,7 +744,7 @@ pub fn verify_reflection_outcomes(
                 continue;
             }
             post_fix_sessions = post_fix_sessions.saturating_add(1);
-            if should_reflect(s, ReflectionPolicy::OnAnomaly, false).should_reflect {
+            if should_reflect(s, ReflectionPolicy::OnAnomaly, None).should_reflect {
                 post_fix_anomalous_sessions = post_fix_anomalous_sessions.saturating_add(1);
             }
         }
@@ -745,8 +827,7 @@ pub fn evaluate_synthesis_gate(
     let new_reflections: Vec<ReflectionRecord> = reflections
         .iter()
         .filter(|r| {
-            r.recorded_at_ms > since_ms
-                && r.source_session_id.as_str() != SYNTHESIS_SCHEDULE_SESSION_ID
+            r.recorded_at_ms > since_ms && !is_synthesis_trigger_id(r.source_session_id.as_str())
         })
         .cloned()
         .collect();
@@ -1186,6 +1267,855 @@ fn contains_sleep_heuristic(cmd: &str) -> bool {
     false
 }
 
+// -----------------------------------------------------------------------------
+// Board-native reflection events, declarative `builtin:self-reflect` subscription,
+// durable `delivered_op_ids` cursor, and daemon-enforced `CausalProvenance`
+// (`OPP-09`, `[D79]`, `[D82]`, `[D85]`, ADR 0021, `PR-01`, `PR-02`, `PR-08`).
+// -----------------------------------------------------------------------------
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_max_causal_wake_depth() -> u32 {
+    DEFAULT_MAX_CAUSAL_WAKE_DEPTH
+}
+
+/// Fail-closed reason why a reactive/reflection wake-up was blocked by daemon-enforced
+/// [`CausalProvenance`] anti-recursion (`OPP-09`, `PR-08`, ADR 0021).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum CausalWakeRejection {
+    NoRecurseInherited {
+        root_trigger_id: String,
+    },
+    CycleDetected {
+        trigger_id: String,
+        causation_chain: Vec<String>,
+    },
+    WakeDepthExceeded {
+        wake_depth: u32,
+        max_wake_depth: u32,
+    },
+    EmptyTriggerId,
+}
+
+/// Returns `true` when `provenance` represents an active causal ancestor rather than an empty
+/// uninitialized [`CausalProvenance::default()`].
+pub fn is_active_provenance(provenance: &CausalProvenance) -> bool {
+    !provenance.root_trigger_id.is_empty()
+        || !provenance.causation_chain.is_empty()
+        || provenance.wake_depth > 0
+        || provenance.no_recurse_inherited
+}
+
+/// Build a PR-02 compatibility [`CausalProvenance`] for legacy pre-ADR-0021 reflector sessions
+/// persisted with `SessionMeta.is_reflector == true` (`PR-02`, `PR-08`).
+pub fn legacy_no_recurse_provenance(session_id: &SessionId) -> CausalProvenance {
+    let root = format!("legacy_reflector_{}", session_id.as_str());
+    CausalProvenance {
+        root_trigger_id: root.clone(),
+        causation_chain: vec![root, BUILTIN_SELF_REFLECT_SUBSCRIPTION_ID.to_owned()],
+        wake_depth: 1,
+        no_recurse_inherited: true,
+    }
+}
+
+/// Daemon-enforced causal provenance transition for a reactive/reflection wake-up
+/// (`OPP-09`, `PR-01`, `PR-08`, ADR 0021).
+///
+/// Fails closed on:
+/// - empty `next_trigger_id`
+/// - `parent.no_recurse_inherited == true`
+/// - direct (`A -> A`) or indirect (`A -> B -> A`) cycles via `parent.has_cycle(next_trigger_id)`
+/// - `next.wake_depth > max_wake_depth`
+pub fn evaluate_causal_wake(
+    parent: Option<&CausalProvenance>,
+    next_trigger_id: &str,
+    set_no_recurse: bool,
+    max_wake_depth: u32,
+) -> Result<CausalProvenance, CausalWakeRejection> {
+    let trimmed = next_trigger_id.trim();
+    if trimmed.is_empty() {
+        return Err(CausalWakeRejection::EmptyTriggerId);
+    }
+
+    match parent.filter(|p| is_active_provenance(p)) {
+        None => Ok(CausalProvenance {
+            root_trigger_id: trimmed.to_owned(),
+            causation_chain: vec![trimmed.to_owned()],
+            wake_depth: 0,
+            no_recurse_inherited: set_no_recurse,
+        }),
+        Some(p) => {
+            if p.no_recurse_inherited {
+                return Err(CausalWakeRejection::NoRecurseInherited {
+                    root_trigger_id: p.root_trigger_id.clone(),
+                });
+            }
+            if p.has_cycle(trimmed) {
+                return Err(CausalWakeRejection::CycleDetected {
+                    trigger_id: trimmed.to_owned(),
+                    causation_chain: p.causation_chain.clone(),
+                });
+            }
+            let next = p.child(trimmed, set_no_recurse);
+            if next.wake_depth > max_wake_depth {
+                return Err(CausalWakeRejection::WakeDepthExceeded {
+                    wake_depth: next.wake_depth,
+                    max_wake_depth,
+                });
+            }
+            Ok(next)
+        }
+    }
+}
+
+/// Unconditionally derive server-side child [`CausalProvenance`] when a parent session spawns
+/// a child session or triggers downstream work (e.g. via `bash`), defeating client/env
+/// flag-stripping (`OPP-09`, `PR-08`, ADR 0021).
+///
+/// Passing `client_requested_no_recurse == false` NEVER clears `parent.no_recurse_inherited`,
+/// NEVER clears `causation_chain`, and NEVER resets `wake_depth`.
+pub fn inherit_child_session_provenance(
+    parent: Option<&CausalProvenance>,
+    child_trigger_id: &str,
+    client_requested_no_recurse: bool,
+) -> CausalProvenance {
+    let trigger = if child_trigger_id.trim().is_empty() {
+        "child_spawn"
+    } else {
+        child_trigger_id.trim()
+    };
+    match parent.filter(|p| is_active_provenance(p)) {
+        None => CausalProvenance {
+            root_trigger_id: trigger.to_owned(),
+            causation_chain: vec![trigger.to_owned()],
+            wake_depth: 0,
+            no_recurse_inherited: client_requested_no_recurse,
+        },
+        Some(p) => p.child(trigger, client_requested_no_recurse),
+    }
+}
+
+/// Bounded deterministic daemon-side registry mapping `SessionId -> CausalProvenance`
+/// (`OPP-09`, `PR-01`, `PR-02`, `PR-08`).
+///
+/// Persisted across daemon restarts so server-side provenance never relies on CLI flags or
+/// environment variables that a child `bash` process could strip.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CausalProvenanceRegistry {
+    #[serde(default)]
+    pub entries: BTreeMap<SessionId, CausalProvenance>,
+    #[serde(default)]
+    pub insertion_order: Vec<SessionId>,
+}
+
+impl CausalProvenanceRegistry {
+    /// Normalize `insertion_order` against `entries` after deserialization (`PR-02`).
+    pub fn normalize(&mut self) {
+        self.insertion_order
+            .retain(|sid| self.entries.contains_key(sid));
+        let seen: BTreeSet<SessionId> = self.insertion_order.iter().cloned().collect();
+        for sid in self.entries.keys() {
+            if !seen.contains(sid) {
+                self.insertion_order.push(sid.clone());
+            }
+        }
+        self.enforce_cap();
+    }
+
+    pub fn get(&self, session_id: &SessionId) -> Option<&CausalProvenance> {
+        self.entries.get(session_id)
+    }
+
+    /// Record or update server-side provenance for `session_id`, never weakening an existing
+    /// `no_recurse_inherited == true` bit (`PR-08`).
+    pub fn register(&mut self, session_id: SessionId, mut provenance: CausalProvenance) {
+        if let Some(existing) = self.entries.get(&session_id) {
+            provenance.no_recurse_inherited =
+                existing.no_recurse_inherited || provenance.no_recurse_inherited;
+            provenance.wake_depth = existing.wake_depth.max(provenance.wake_depth);
+        } else {
+            self.insertion_order.push(session_id.clone());
+        }
+        self.entries.insert(session_id, provenance);
+        self.enforce_cap();
+    }
+
+    /// Derive and register server-side provenance for a child session spawned by `parent_session_id`,
+    /// monotonically preserving `no_recurse_inherited` even if the child stripped flags (`PR-08`).
+    pub fn register_child_from_parent(
+        &mut self,
+        parent_session_id: &SessionId,
+        child_session_id: SessionId,
+        child_trigger_id: &str,
+        client_requested_no_recurse: bool,
+    ) -> CausalProvenance {
+        let parent_prov = self.entries.get(parent_session_id).cloned();
+        let child_prov = inherit_child_session_provenance(
+            parent_prov.as_ref(),
+            child_trigger_id,
+            client_requested_no_recurse,
+        );
+        self.register(child_session_id, child_prov.clone());
+        child_prov
+    }
+
+    /// Resolve provenance for `meta`, falling back cleanly to PR-02 `legacy_no_recurse_provenance`
+    /// for pre-ADR-0021 sessions persisted with `SessionMeta.is_reflector == true`.
+    pub fn resolve_for_session_meta(&self, meta: &SessionMeta) -> Option<CausalProvenance> {
+        if let Some(prov) = self.entries.get(&meta.session_id) {
+            return Some(prov.clone());
+        }
+        if meta.is_reflector {
+            return Some(legacy_no_recurse_provenance(&meta.session_id));
+        }
+        None
+    }
+
+    fn enforce_cap(&mut self) {
+        while self.entries.len() > MAX_TRACKED_PROVENANCE_SESSIONS {
+            if let Some(oldest) = self.insertion_order.first().cloned() {
+                self.insertion_order.remove(0);
+                self.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+/// Canonical typed Board `Event` carrying zero-token reflection triggers over a Scope's causal log
+/// (`OPP-09`, `[D79]`, `[D82]`, `[D85]`, ADR 0021, `PR-01`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReflectionBoardEvent {
+    /// Globally unique causal operation identifier used for idempotent offline sync & cursor dedup.
+    pub op_id: String,
+    /// Monotonic Lamport logical timestamp for deterministic multi-peer merge ordering (`PR-01`).
+    pub lamport_ts: u64,
+    /// Origin peer identifier (deterministic tie-breaker after `lamport_ts`).
+    pub origin_peer: String,
+    /// Wall-clock epoch milliseconds when the event was emitted.
+    pub emitted_at_ms: u64,
+    /// Canonical [`BoardEventKind`] (`SessionCompleted`, `AnomalyDetected`, `ScheduleFired`, etc.).
+    pub kind: BoardEventKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<ProjectSlug>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swarm_id: Option<SwarmId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_session_id: Option<SessionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasons: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics: Option<SessionMetrics>,
+    /// Daemon-enforced causal provenance carried on every reactive event (`OPP-09`, `PR-08`).
+    #[serde(default)]
+    pub provenance: CausalProvenance,
+}
+
+impl ReflectionBoardEvent {
+    /// Canonical multi-peer deterministic ordering key `(lamport_ts, origin_peer, op_id)` (`PR-01`).
+    pub fn canonical_key(&self) -> (u64, &str, &str) {
+        (
+            self.lamport_ts,
+            self.origin_peer.as_str(),
+            self.op_id.as_str(),
+        )
+    }
+}
+
+/// Pure deterministic causal log of [`ReflectionBoardEvent`]s supporting offline multi-peer merge
+/// convergence (`OPP-09`, `PR-01`, ADR 0021).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ReflectionBoardLog {
+    #[serde(default)]
+    events_by_op: BTreeMap<String, ReflectionBoardEvent>,
+    #[serde(default)]
+    lamport_clock: u64,
+}
+
+impl ReflectionBoardLog {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn lamport_clock(&self) -> u64 {
+        self.lamport_clock
+    }
+
+    pub fn len(&self) -> usize {
+        self.events_by_op.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.events_by_op.is_empty()
+    }
+
+    /// Allocate the next strictly monotonic Lamport timestamp for a local event.
+    pub fn next_lamport_ts(&mut self) -> u64 {
+        self.lamport_clock = self.lamport_clock.saturating_add(1);
+        self.lamport_clock
+    }
+
+    /// Insert a single event idempotently by `op_id`. Returns `true` iff the event was new.
+    pub fn insert(&mut self, event: ReflectionBoardEvent) -> bool {
+        self.lamport_clock = self.lamport_clock.max(event.lamport_ts);
+        if self.events_by_op.contains_key(&event.op_id) {
+            return false;
+        }
+        self.events_by_op.insert(event.op_id.clone(), event);
+        true
+    }
+
+    /// Idempotent, commutative, associative merge of remote events (`PR-01`).
+    /// Returns the number of newly inserted events.
+    pub fn merge<I>(&mut self, remote_events: I) -> usize
+    where
+        I: IntoIterator<Item = ReflectionBoardEvent>,
+    {
+        let mut added = 0usize;
+        for ev in remote_events {
+            if self.insert(ev) {
+                added += 1;
+            }
+        }
+        added
+    }
+
+    /// Return all events in canonical `(lamport_ts, origin_peer, op_id)` order (`PR-01`).
+    pub fn canonical_events(&self) -> Vec<ReflectionBoardEvent> {
+        let mut out: Vec<ReflectionBoardEvent> = self.events_by_op.values().cloned().collect();
+        out.sort_by(|a, b| a.canonical_key().cmp(&b.canonical_key()));
+        out
+    }
+}
+
+/// Declarative Board-filter subscription matching typed [`BoardEventKind`] events
+/// (`OPP-09`, ADR 0021, `PR-01`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardEventSubscription {
+    pub subscription_id: String,
+    pub skill_ref: SkillRef,
+    pub event_kinds: BTreeSet<BoardEventKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_filter: Option<ProjectSlug>,
+    #[serde(default = "default_true")]
+    pub no_recurse: bool,
+    #[serde(default = "default_max_causal_wake_depth")]
+    pub max_wake_depth: u32,
+}
+
+impl BoardEventSubscription {
+    /// Canonical declarative `builtin:self-reflect` subscription listening to
+    /// `SessionCompleted`, `AnomalyDetected`, and `ScheduleFired` with `no_recurse = true`
+    /// (`OPP-09`, ADR 0021).
+    pub fn builtin_self_reflect() -> Self {
+        let mut event_kinds = BTreeSet::new();
+        event_kinds.insert(BoardEventKind::SessionCompleted);
+        event_kinds.insert(BoardEventKind::AnomalyDetected);
+        event_kinds.insert(BoardEventKind::ScheduleFired);
+        Self {
+            subscription_id: BUILTIN_SELF_REFLECT_SUBSCRIPTION_ID.to_owned(),
+            skill_ref: SkillRef {
+                namespace: SkillNamespace::Builtin,
+                name: "self-reflect".to_owned(),
+            },
+            event_kinds,
+            project_filter: None,
+            no_recurse: true,
+            max_wake_depth: DEFAULT_MAX_CAUSAL_WAKE_DEPTH,
+        }
+    }
+
+    /// Returns `true` iff `event` matches this subscription's event kind and optional project filter.
+    pub fn matches_filter(&self, event: &ReflectionBoardEvent) -> bool {
+        if !self.event_kinds.contains(&event.kind) {
+            return false;
+        }
+        if let Some(ref proj) = self.project_filter
+            && event.project.as_ref() != Some(proj)
+        {
+            return false;
+        }
+        true
+    }
+}
+
+/// Durable per-subscription delivery cursor tracking `delivered_op_ids` across offline sync merges
+/// and daemon restarts (`OPP-09`, `PR-01`, `PR-02`, `PR-08`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SubscriptionDeliveryCursor {
+    pub subscription_id: String,
+    #[serde(default)]
+    pub delivered_op_ids: BTreeSet<String>,
+    #[serde(default)]
+    pub delivered_order: Vec<String>,
+    #[serde(default)]
+    pub max_lamport_ts: u64,
+}
+
+impl SubscriptionDeliveryCursor {
+    pub fn new(subscription_id: impl Into<String>) -> Self {
+        Self {
+            subscription_id: subscription_id.into(),
+            delivered_op_ids: BTreeSet::new(),
+            delivered_order: Vec::new(),
+            max_lamport_ts: 0,
+        }
+    }
+
+    /// Normalize `delivered_order` and `delivered_op_ids` after deserialization (`PR-02`).
+    pub fn normalize(&mut self) {
+        self.delivered_order
+            .retain(|op| self.delivered_op_ids.contains(op));
+        let in_order: BTreeSet<String> = self.delivered_order.iter().cloned().collect();
+        for op in &self.delivered_op_ids {
+            if !in_order.contains(op) {
+                self.delivered_order.push(op.clone());
+            }
+        }
+        self.enforce_cap();
+    }
+
+    pub fn contains(&self, op_id: &str) -> bool {
+        self.delivered_op_ids.contains(op_id)
+    }
+
+    /// Record `op_id` as delivered idempotently. Returns `true` iff `op_id` was newly added.
+    pub fn mark_delivered(&mut self, op_id: impl Into<String>, lamport_ts: u64) -> bool {
+        let op_id = op_id.into();
+        self.max_lamport_ts = self.max_lamport_ts.max(lamport_ts);
+        if !self.delivered_op_ids.insert(op_id.clone()) {
+            return false;
+        }
+        self.delivered_order.push(op_id);
+        self.enforce_cap();
+        true
+    }
+
+    fn enforce_cap(&mut self) {
+        while self.delivered_op_ids.len() > MAX_DELIVERED_EVENT_CURSORS {
+            if let Some(oldest) = self.delivered_order.first().cloned() {
+                self.delivered_order.remove(0);
+                self.delivered_op_ids.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+/// Deterministic outcome of matching one [`ReflectionBoardEvent`] against a
+/// [`BoardEventSubscription`] and its durable [`SubscriptionDeliveryCursor`] (`OPP-09`, `PR-01`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SubscriptionMatchOutcome {
+    Deliver {
+        subscription_id: String,
+        op_id: String,
+        event_kind: BoardEventKind,
+        child_provenance: CausalProvenance,
+    },
+    FilterMismatch,
+    AlreadyDelivered {
+        op_id: String,
+    },
+    CausalBlocked {
+        op_id: String,
+        rejection: CausalWakeRejection,
+    },
+}
+
+/// Match `event` against `subscription`, enforce `delivered_op_ids` idempotency and
+/// [`CausalProvenance`] anti-recursion, and advance `cursor` deterministically (`OPP-09`, `PR-01`).
+pub fn match_and_advance_subscription(
+    subscription: &BoardEventSubscription,
+    cursor: &mut SubscriptionDeliveryCursor,
+    event: &ReflectionBoardEvent,
+) -> SubscriptionMatchOutcome {
+    if !subscription.matches_filter(event) {
+        return SubscriptionMatchOutcome::FilterMismatch;
+    }
+    if cursor.contains(&event.op_id) {
+        return SubscriptionMatchOutcome::AlreadyDelivered {
+            op_id: event.op_id.clone(),
+        };
+    }
+
+    let root_or_existing = if is_active_provenance(&event.provenance) {
+        event.provenance.clone()
+    } else {
+        CausalProvenance {
+            root_trigger_id: event.op_id.clone(),
+            causation_chain: vec![event.op_id.clone()],
+            wake_depth: 0,
+            no_recurse_inherited: false,
+        }
+    };
+
+    match evaluate_causal_wake(
+        Some(&root_or_existing),
+        &subscription.subscription_id,
+        subscription.no_recurse,
+        subscription.max_wake_depth,
+    ) {
+        Ok(child_provenance) => {
+            cursor.mark_delivered(event.op_id.clone(), event.lamport_ts);
+            SubscriptionMatchOutcome::Deliver {
+                subscription_id: subscription.subscription_id.clone(),
+                op_id: event.op_id.clone(),
+                event_kind: event.kind,
+                child_provenance,
+            }
+        }
+        Err(rejection) => {
+            cursor.mark_delivered(event.op_id.clone(), event.lamport_ts);
+            SubscriptionMatchOutcome::CausalBlocked {
+                op_id: event.op_id.clone(),
+                rejection,
+            }
+        }
+    }
+}
+
+/// Drain all newly matching, causally approved events from `log` in canonical
+/// `(lamport_ts, origin_peer, op_id)` order, advancing `cursor.delivered_op_ids` (`OPP-09`, `PR-01`).
+pub fn drain_subscription_events(
+    subscription: &BoardEventSubscription,
+    cursor: &mut SubscriptionDeliveryCursor,
+    log: &ReflectionBoardLog,
+) -> Vec<(ReflectionBoardEvent, CausalProvenance)> {
+    let mut delivered = Vec::new();
+    for event in log.canonical_events() {
+        if let SubscriptionMatchOutcome::Deliver {
+            child_provenance, ..
+        } = match_and_advance_subscription(subscription, cursor, &event)
+        {
+            delivered.push((event, child_provenance));
+        }
+    }
+    delivered
+}
+
+// -----------------------------------------------------------------------------
+// Pure Layer-2 zero-token telemetry calibration analyzer (scouts-next #6, PR-01).
+// -----------------------------------------------------------------------------
+
+/// Deterministic nearest-rank duration quantiles in milliseconds (`PR-01`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DurationQuantiles {
+    pub sample_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p50_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p90_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p95_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p99_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_ms: Option<u64>,
+}
+
+/// Deterministic prompt prefix `cache_hit_ratio` quantiles (`PR-01`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct CacheHitQuantiles {
+    pub sample_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p10: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p50: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p90: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean: Option<f64>,
+}
+
+/// Deterministic overall and per-session tool error rate quantiles (`PR-01`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ToolErrorRateQuantiles {
+    pub sessions_with_tool_calls: u32,
+    pub total_tool_calls: u64,
+    pub total_tool_errors: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overall_error_rate: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p50: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p90: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p95: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p99: Option<f64>,
+}
+
+/// Single operational threshold recommendation produced by [`calibrate_telemetry`].
+///
+/// Unmeasured or low-sample thresholds strictly carry `recommended_value = None` and
+/// `status = "TBD, measure first"` (never invented numbers, per `AGENTS.md` and `[D4]`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CalibrationRecommendation {
+    pub metric: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_value: Option<f64>,
+    pub unit: String,
+    pub status: String,
+    pub rationale: String,
+}
+
+/// Zero-token deterministic calibration report returned by `telemetry.calibrate` and
+/// `epsilon telemetry calibrate [--json]` (scouts-next #6, `PR-01`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TelemetryCalibrationReport {
+    pub total_unique_sessions: u32,
+    pub min_samples_required: u32,
+    pub sufficient_samples: bool,
+    pub session_wall_ms: DurationQuantiles,
+    pub turn_duration_ms: DurationQuantiles,
+    pub bash_duration_status: String,
+    pub cache_hit_ratio: CacheHitQuantiles,
+    pub tool_error_rate: ToolErrorRateQuantiles,
+    pub recommendations: Vec<CalibrationRecommendation>,
+}
+
+fn nearest_rank_u64(sorted: &[u64], p_num: usize, p_den: usize) -> Option<u64> {
+    if sorted.is_empty() {
+        return None;
+    }
+    let rank = sorted.len().saturating_mul(p_num).div_ceil(p_den);
+    let idx = rank.saturating_sub(1).min(sorted.len() - 1);
+    Some(sorted[idx])
+}
+
+fn nearest_rank_f64(sorted: &[f64], p_num: usize, p_den: usize) -> Option<f64> {
+    if sorted.is_empty() {
+        return None;
+    }
+    let rank = sorted.len().saturating_mul(p_num).div_ceil(p_den);
+    let idx = rank.saturating_sub(1).min(sorted.len() - 1);
+    Some(sorted[idx])
+}
+
+fn compute_duration_quantiles(mut samples: Vec<u64>) -> DurationQuantiles {
+    samples.sort_unstable();
+    let sample_count: u32 = samples.len().try_into().unwrap_or(u32::MAX);
+    DurationQuantiles {
+        sample_count,
+        min_ms: samples.first().copied(),
+        p50_ms: nearest_rank_u64(&samples, 50, 100),
+        p90_ms: nearest_rank_u64(&samples, 90, 100),
+        p95_ms: nearest_rank_u64(&samples, 95, 100),
+        p99_ms: nearest_rank_u64(&samples, 99, 100),
+        max_ms: samples.last().copied(),
+    }
+}
+
+/// Pure deterministic zero-token calibration analyzer over recorded [`SessionMetrics`]
+/// (scouts-next #6, `PR-01`, `[D4]`).
+///
+/// Deduplicates `sessions` by `session_id` (retaining latest cumulative snapshot), computes
+/// nearest-rank quantiles for session/turn durations, `cache_hit_ratio`, and tool error rates,
+/// and derives empirical lease heartbeat / TTL and anomaly recommendations ONLY when measured
+/// sample counts meet `min_samples`; all unmeasured or low-sample thresholds are explicitly
+/// labeled `"TBD, measure first"`.
+pub fn calibrate_telemetry(
+    sessions: &[SessionMetrics],
+    min_samples: usize,
+) -> TelemetryCalibrationReport {
+    let min_samples = min_samples.max(1);
+    let dedup = deduplicate_sessions_latest(sessions);
+    let total_unique_sessions: u32 = dedup.len().try_into().unwrap_or(u32::MAX);
+    let sufficient_samples = dedup.len() >= min_samples;
+
+    let mut wall_samples: Vec<u64> = Vec::new();
+    let mut turn_dur_samples: Vec<u64> = Vec::new();
+    let mut cache_samples: Vec<f64> = Vec::new();
+    let mut cache_sum: f64 = 0.0;
+    let mut total_tool_calls: u64 = 0;
+    let mut total_tool_errors: u64 = 0;
+    let mut session_err_rates: Vec<f64> = Vec::new();
+
+    for s in &dedup {
+        if s.wall_ms > 0 {
+            wall_samples.push(s.wall_ms);
+            if s.turns > 0 {
+                turn_dur_samples.push(s.wall_ms / u64::from(s.turns));
+            }
+        }
+        if s.prompt_tokens > 0 && s.cache_hit_ratio.is_finite() {
+            let clamped = s.cache_hit_ratio.clamp(0.0, 1.0);
+            cache_samples.push(clamped);
+            cache_sum += clamped;
+        }
+        total_tool_calls = total_tool_calls.saturating_add(u64::from(s.tool_calls));
+        total_tool_errors = total_tool_errors.saturating_add(u64::from(s.tool_errors));
+        if s.tool_calls > 0 {
+            let rate = (f64::from(s.tool_errors) / f64::from(s.tool_calls)).clamp(0.0, 1.0);
+            session_err_rates.push(rate);
+        }
+    }
+
+    let session_wall_ms = compute_duration_quantiles(wall_samples);
+    let turn_duration_ms = compute_duration_quantiles(turn_dur_samples);
+
+    cache_samples.sort_by(f64::total_cmp);
+    let cache_count: u32 = cache_samples.len().try_into().unwrap_or(u32::MAX);
+    let cache_hit_ratio = CacheHitQuantiles {
+        sample_count: cache_count,
+        p10: nearest_rank_f64(&cache_samples, 10, 100),
+        p50: nearest_rank_f64(&cache_samples, 50, 100),
+        p90: nearest_rank_f64(&cache_samples, 90, 100),
+        mean: if !cache_samples.is_empty() {
+            Some((cache_sum / (cache_samples.len() as f64)).clamp(0.0, 1.0))
+        } else {
+            None
+        },
+    };
+
+    session_err_rates.sort_by(f64::total_cmp);
+    let sessions_with_tool_calls: u32 = session_err_rates.len().try_into().unwrap_or(u32::MAX);
+    let overall_error_rate = if total_tool_calls > 0 {
+        Some(((total_tool_errors as f64) / (total_tool_calls as f64)).clamp(0.0, 1.0))
+    } else {
+        None
+    };
+    let tool_error_rate = ToolErrorRateQuantiles {
+        sessions_with_tool_calls,
+        total_tool_calls,
+        total_tool_errors,
+        overall_error_rate,
+        p50: nearest_rank_f64(&session_err_rates, 50, 100),
+        p90: nearest_rank_f64(&session_err_rates, 90, 100),
+        p95: nearest_rank_f64(&session_err_rates, 95, 100),
+        p99: nearest_rank_f64(&session_err_rates, 99, 100),
+    };
+
+    let mut recommendations = Vec::new();
+
+    // 1. Lease TTL & heartbeat derived from empirical turn_duration_ms p99 when enough samples exist.
+    if (turn_duration_ms.sample_count as usize) >= min_samples
+        && let Some(p99_ms) = turn_duration_ms.p99_ms
+        && p99_ms > 0
+    {
+        let ttl_ms = p99_ms;
+        let heartbeat_ms = (ttl_ms / 3).max(1);
+        recommendations.push(CalibrationRecommendation {
+            metric: "lease_ttl_ms".to_owned(),
+            recommended_value: Some(ttl_ms as f64),
+            unit: "ms".to_owned(),
+            status: "calibrated".to_owned(),
+            rationale: format!(
+                "Empirical turn_duration_ms p99 across {} session(s)",
+                turn_duration_ms.sample_count
+            ),
+        });
+        recommendations.push(CalibrationRecommendation {
+            metric: "lease_heartbeat_ms".to_owned(),
+            recommended_value: Some(heartbeat_ms as f64),
+            unit: "ms".to_owned(),
+            status: "calibrated".to_owned(),
+            rationale: format!(
+                "Derived as lease_ttl_ms / 3 (3-heartbeat liveness budget over empirical turn p99={}ms)",
+                ttl_ms
+            ),
+        });
+    } else {
+        recommendations.push(CalibrationRecommendation {
+            metric: "lease_ttl_ms".to_owned(),
+            recommended_value: None,
+            unit: "ms".to_owned(),
+            status: TBD_MEASURE_FIRST.to_owned(),
+            rationale: format!(
+                "Insufficient turn duration samples ({} < min_samples={min_samples}); {TBD_MEASURE_FIRST}",
+                turn_duration_ms.sample_count
+            ),
+        });
+        recommendations.push(CalibrationRecommendation {
+            metric: "lease_heartbeat_ms".to_owned(),
+            recommended_value: None,
+            unit: "ms".to_owned(),
+            status: TBD_MEASURE_FIRST.to_owned(),
+            rationale: format!(
+                "Insufficient turn duration samples ({} < min_samples={min_samples}); {TBD_MEASURE_FIRST}",
+                turn_duration_ms.sample_count
+            ),
+        });
+    }
+
+    // 2. Low cache-hit anomaly threshold derived from empirical cache_hit_ratio p10.
+    if (cache_hit_ratio.sample_count as usize) >= min_samples
+        && let Some(p10) = cache_hit_ratio.p10
+    {
+        recommendations.push(CalibrationRecommendation {
+            metric: "low_cache_hit_ratio".to_owned(),
+            recommended_value: Some(p10),
+            unit: "ratio".to_owned(),
+            status: "calibrated".to_owned(),
+            rationale: format!(
+                "Empirical p10 of cache_hit_ratio across {} prompt-bearing session(s)",
+                cache_hit_ratio.sample_count
+            ),
+        });
+    } else {
+        recommendations.push(CalibrationRecommendation {
+            metric: "low_cache_hit_ratio".to_owned(),
+            recommended_value: None,
+            unit: "ratio".to_owned(),
+            status: TBD_MEASURE_FIRST.to_owned(),
+            rationale: format!(
+                "Insufficient prompt-bearing cache samples ({} < min_samples={min_samples}); {TBD_MEASURE_FIRST}",
+                cache_hit_ratio.sample_count
+            ),
+        });
+    }
+
+    // 3. Unmeasured operational fields remain explicitly labeled "TBD, measure first".
+    recommendations.push(CalibrationRecommendation {
+        metric: "bash_command_duration_ms".to_owned(),
+        recommended_value: None,
+        unit: "ms".to_owned(),
+        status: TBD_MEASURE_FIRST.to_owned(),
+        rationale: format!(
+            "Per-bash-call durations are not yet recorded in SessionMetrics (only session wall_ms/turns); {TBD_MEASURE_FIRST}"
+        ),
+    });
+    recommendations.push(CalibrationRecommendation {
+        metric: "lease_pre_expiry_margin_ms".to_owned(),
+        recommended_value: None,
+        unit: "ms".to_owned(),
+        status: TBD_MEASURE_FIRST.to_owned(),
+        rationale: format!(
+            "Foreground killpg teardown latency is not yet recorded in SessionMetrics; {TBD_MEASURE_FIRST}"
+        ),
+    });
+    recommendations.push(CalibrationRecommendation {
+        metric: "causal_wake_depth_limit".to_owned(),
+        recommended_value: None,
+        unit: "count".to_owned(),
+        status: TBD_MEASURE_FIRST.to_owned(),
+        rationale: format!(
+            "Multi-agent causal fan-out depth is not yet recorded in SessionMetrics; {TBD_MEASURE_FIRST}"
+        ),
+    });
+
+    TelemetryCalibrationReport {
+        total_unique_sessions,
+        min_samples_required: min_samples.try_into().unwrap_or(u32::MAX),
+        sufficient_samples,
+        session_wall_ms,
+        turn_duration_ms,
+        bash_duration_status: TBD_MEASURE_FIRST.to_owned(),
+        cache_hit_ratio,
+        tool_error_rate,
+        recommendations,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1242,17 +2172,67 @@ mod tests {
             outcome: SessionOutcome::Error,
         };
 
+        let no_recurse_prov = CausalProvenance {
+            root_trigger_id: "ev-root".to_owned(),
+            causation_chain: vec![
+                "ev-root".to_owned(),
+                BUILTIN_SELF_REFLECT_SUBSCRIPTION_ID.to_owned(),
+            ],
+            wake_depth: 1,
+            no_recurse_inherited: true,
+        };
+        let cycle_prov = CausalProvenance {
+            root_trigger_id: "ev-root".to_owned(),
+            causation_chain: vec![
+                "ev-root".to_owned(),
+                BUILTIN_SELF_REFLECT_SUBSCRIPTION_ID.to_owned(),
+            ],
+            wake_depth: 1,
+            no_recurse_inherited: false,
+        };
+        let deep_prov = CausalProvenance {
+            root_trigger_id: "ev-root".to_owned(),
+            causation_chain: vec![
+                "ev-root".to_owned(),
+                "a".to_owned(),
+                "b".to_owned(),
+                "c".to_owned(),
+                "d".to_owned(),
+            ],
+            wake_depth: DEFAULT_MAX_CAUSAL_WAKE_DEPTH,
+            no_recurse_inherited: false,
+        };
+
         for policy in [
             ReflectionPolicy::Always,
             ReflectionPolicy::OnAnomaly,
             ReflectionPolicy::Off,
         ] {
-            let decision = should_reflect(&noisy_metrics, policy, true);
+            let d1 = should_reflect(&noisy_metrics, policy, Some(&no_recurse_prov));
             assert!(
-                !decision.should_reflect,
-                "PR-08 hard invariant violated for policy={policy:?}"
+                !d1.should_reflect,
+                "PR-08 no_recurse violated for {policy:?}"
             );
-            assert_eq!(decision.reasons, vec!["reflector_session_excluded"]);
+            assert_eq!(d1.reasons, vec!["causal_no_recurse_inherited"]);
+
+            let d2 = should_reflect(&noisy_metrics, policy, Some(&cycle_prov));
+            assert!(
+                !d2.should_reflect,
+                "PR-08 cycle check violated for {policy:?}"
+            );
+            assert_eq!(d2.reasons, vec!["causal_cycle_detected"]);
+
+            let d3 = should_reflect(&noisy_metrics, policy, Some(&deep_prov));
+            assert!(
+                !d3.should_reflect,
+                "PR-08 wake_depth check violated for {policy:?}"
+            );
+            assert_eq!(
+                d3.reasons,
+                vec![format!(
+                    "causal_wake_depth_exceeded={DEFAULT_MAX_CAUSAL_WAKE_DEPTH}"
+                )]
+            );
         }
     }
 
@@ -1278,16 +2258,16 @@ mod tests {
             wall_ms: 2_000,
             outcome: SessionOutcome::Completed,
         };
-        let clean_dec = should_reflect(&clean, ReflectionPolicy::OnAnomaly, false);
+        let clean_dec = should_reflect(&clean, ReflectionPolicy::OnAnomaly, None);
         assert!(!clean_dec.should_reflect);
         assert!(clean_dec.reasons.is_empty());
 
         assert!(
-            should_reflect(&clean, ReflectionPolicy::Always, false).should_reflect,
+            should_reflect(&clean, ReflectionPolicy::Always, None).should_reflect,
             "Always reflects non-empty non-reflector session"
         );
         assert!(
-            !should_reflect(&clean, ReflectionPolicy::Off, false).should_reflect,
+            !should_reflect(&clean, ReflectionPolicy::Off, None).should_reflect,
             "Off never reflects"
         );
 
@@ -1295,7 +2275,7 @@ mod tests {
             repeated_failed_cmds: 1,
             ..clean.clone()
         };
-        let dec = should_reflect(&with_repeat, ReflectionPolicy::OnAnomaly, false);
+        let dec = should_reflect(&with_repeat, ReflectionPolicy::OnAnomaly, None);
         assert!(dec.should_reflect);
         assert_eq!(dec.reasons, vec!["repeated_failed_cmds=1"]);
 
@@ -1303,7 +2283,7 @@ mod tests {
             sleep_calls: 2,
             ..clean.clone()
         };
-        let dec = should_reflect(&with_sleep, ReflectionPolicy::OnAnomaly, false);
+        let dec = should_reflect(&with_sleep, ReflectionPolicy::OnAnomaly, None);
         assert!(dec.should_reflect);
         assert_eq!(dec.reasons, vec!["sleep_calls=2"]);
 
@@ -1311,7 +2291,7 @@ mod tests {
             outcome: SessionOutcome::Error,
             ..clean.clone()
         };
-        let dec = should_reflect(&with_error, ReflectionPolicy::OnAnomaly, false);
+        let dec = should_reflect(&with_error, ReflectionPolicy::OnAnomaly, None);
         assert!(dec.should_reflect);
         assert_eq!(dec.reasons, vec!["session_error_outcome"]);
 
@@ -1319,7 +2299,7 @@ mod tests {
             tool_errors: 3,
             ..clean.clone()
         };
-        let dec = should_reflect(&with_tool_errors, ReflectionPolicy::OnAnomaly, false);
+        let dec = should_reflect(&with_tool_errors, ReflectionPolicy::OnAnomaly, None);
         assert!(dec.should_reflect);
         assert_eq!(dec.reasons, vec!["tool_errors=3"]);
 
@@ -1330,7 +2310,7 @@ mod tests {
             cache_hit_ratio: 0.74,
             ..clean.clone()
         };
-        let dec = should_reflect(&with_low_cache, ReflectionPolicy::OnAnomaly, false);
+        let dec = should_reflect(&with_low_cache, ReflectionPolicy::OnAnomaly, None);
         assert!(dec.should_reflect);
         assert_eq!(dec.reasons, vec!["low_cache_hit_ratio=0.740"]);
 
@@ -1341,7 +2321,7 @@ mod tests {
             cache_hit_ratio: 0.75,
             ..clean
         };
-        let dec = should_reflect(&at_threshold_cache, ReflectionPolicy::OnAnomaly, false);
+        let dec = should_reflect(&at_threshold_cache, ReflectionPolicy::OnAnomaly, None);
         assert!(!dec.should_reflect);
     }
 
@@ -2003,22 +2983,301 @@ mod tests {
                 .any(|r| r == "recurring_category=tool_error:2")
         );
 
-        // Synthesis-authored findings (`source_session_id == SYNTHESIS_SCHEDULE_SESSION_ID`) MUST
-        // NOT self-trigger another synthesis run on the next cron tick (`PR-08`).
-        let mut synth_self = make_defect_record(
-            "r-synth-self",
-            4_000,
-            Some("epsilon"),
-            vec![make_finding("harness_bug", "Cross-session pattern", None)],
-            vec![],
+        // Synthesis-authored findings (both canonical `BoardEventKind::ScheduleFired` trigger ID
+        // and legacy pre-ADR-0021 `"sys-reflection-synthesis"` for PR-02) MUST NOT self-trigger
+        // another synthesis run on the next cron tick (`PR-08`).
+        let canonical_trigger = synthesis_schedule_trigger_id("sched-1", 4_000);
+        assert!(is_synthesis_trigger_id(&canonical_trigger));
+        assert!(is_synthesis_trigger_id(SCHEDULE_FIRED_SYNTHESIS_TARGET));
+        assert!(is_synthesis_trigger_id("sys-reflection-synthesis"));
+        assert!(!is_synthesis_trigger_id("sess-normal-1"));
+        assert!(canonical_trigger.len() <= 64);
+
+        for src_id in [canonical_trigger.as_str(), "sys-reflection-synthesis"] {
+            let mut synth_self = make_defect_record(
+                "r-synth-self",
+                4_000,
+                Some("epsilon"),
+                vec![make_finding("harness_bug", "Cross-session pattern", None)],
+                vec![],
+            );
+            synth_self.source_session_id = SessionId::from(src_id);
+            let no_loop = evaluate_synthesis_gate(&[], &[synth_self], 3_500);
+            assert!(
+                !no_loop.should_synthesize,
+                "synthesis-authored reflection '{src_id}' must never re-trigger scheduled synthesis"
+            );
+            assert_eq!(no_loop.status, ReflectionStatus::NothingNotable);
+            assert!(no_loop.reasons.is_empty());
+        }
+    }
+
+    #[test]
+    fn causal_provenance_blocks_direct_indirect_cycles_depth_and_flag_stripping() {
+        // Direct cycle A -> A
+        let root_a = evaluate_causal_wake(None, "agent:a", false, 4).expect("root A");
+        assert_eq!(
+            evaluate_causal_wake(Some(&root_a), "agent:a", false, 4),
+            Err(CausalWakeRejection::CycleDetected {
+                trigger_id: "agent:a".to_owned(),
+                causation_chain: vec!["agent:a".to_owned()],
+            })
         );
-        synth_self.source_session_id = SessionId::from(SYNTHESIS_SCHEDULE_SESSION_ID);
-        let no_loop = evaluate_synthesis_gate(&[], &[synth_self], 3_500);
+
+        // Indirect cycle A -> B -> A
+        let wake_b = evaluate_causal_wake(Some(&root_a), "agent:b", false, 4).expect("A -> B");
+        assert_eq!(wake_b.wake_depth, 1);
+        assert_eq!(
+            evaluate_causal_wake(Some(&wake_b), "agent:a", false, 4),
+            Err(CausalWakeRejection::CycleDetected {
+                trigger_id: "agent:a".to_owned(),
+                causation_chain: vec!["agent:a".to_owned(), "agent:b".to_owned()],
+            })
+        );
+
+        // Depth cap enforcement
+        let wake_c = evaluate_causal_wake(Some(&wake_b), "agent:c", false, 2).expect("depth 2");
+        assert_eq!(wake_c.wake_depth, 2);
+        assert_eq!(
+            evaluate_causal_wake(Some(&wake_c), "agent:d", false, 2),
+            Err(CausalWakeRejection::WakeDepthExceeded {
+                wake_depth: 3,
+                max_wake_depth: 2,
+            })
+        );
+
+        // Server-side child provenance inheritance defeats bash flag-stripping
+        let mut reg = CausalProvenanceRegistry::default();
+        let refl_sid = SessionId::from("refl_sess_1");
+        let refl_prov = evaluate_causal_wake(
+            Some(&root_a),
+            BUILTIN_SELF_REFLECT_SUBSCRIPTION_ID,
+            true,
+            DEFAULT_MAX_CAUSAL_WAKE_DEPTH,
+        )
+        .expect("reflector wake");
+        assert!(refl_prov.no_recurse_inherited);
+        reg.register(refl_sid.clone(), refl_prov);
+
+        // Child spawned by reflector passes `client_requested_no_recurse = false` (flag stripped!)
+        let child_sid = SessionId::from("child_from_bash");
+        let child_prov =
+            reg.register_child_from_parent(&refl_sid, child_sid.clone(), "bash:child", false);
         assert!(
-            !no_loop.should_synthesize,
-            "synthesis-authored reflection must never re-trigger scheduled synthesis"
+            child_prov.no_recurse_inherited,
+            "flag-stripping must never clear server-side no_recurse_inherited"
         );
-        assert_eq!(no_loop.status, ReflectionStatus::NothingNotable);
-        assert!(no_loop.reasons.is_empty());
+        assert_eq!(child_prov.wake_depth, 2);
+        assert!(child_prov.has_cycle(BUILTIN_SELF_REFLECT_SUBSCRIPTION_ID));
+
+        assert_eq!(
+            evaluate_causal_wake(
+                Some(&child_prov),
+                BUILTIN_SELF_REFLECT_SUBSCRIPTION_ID,
+                true,
+                DEFAULT_MAX_CAUSAL_WAKE_DEPTH
+            ),
+            Err(CausalWakeRejection::NoRecurseInherited {
+                root_trigger_id: "agent:a".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn board_subscription_matches_events_and_dedups_via_durable_cursor() {
+        let sub = BoardEventSubscription::builtin_self_reflect();
+        let mut cursor = SubscriptionDeliveryCursor::new(BUILTIN_SELF_REFLECT_SUBSCRIPTION_ID);
+        let mut log = ReflectionBoardLog::new();
+
+        let ev_completed = ReflectionBoardEvent {
+            op_id: "op-1".to_owned(),
+            lamport_ts: log.next_lamport_ts(),
+            origin_peer: "peer-a".to_owned(),
+            emitted_at_ms: 1_000,
+            kind: BoardEventKind::SessionCompleted,
+            project: Some(ProjectSlug::from("epsilon")),
+            swarm_id: None,
+            source_session_id: Some(SessionId::from("s1")),
+            schedule_id: None,
+            reasons: vec![],
+            metrics: None,
+            provenance: CausalProvenance::default(),
+        };
+        let ev_stall = ReflectionBoardEvent {
+            op_id: "op-2".to_owned(),
+            lamport_ts: log.next_lamport_ts(),
+            origin_peer: "peer-a".to_owned(),
+            emitted_at_ms: 1_100,
+            kind: BoardEventKind::StallDetected,
+            project: Some(ProjectSlug::from("epsilon")),
+            swarm_id: None,
+            source_session_id: None,
+            schedule_id: None,
+            reasons: vec![],
+            metrics: None,
+            provenance: CausalProvenance::default(),
+        };
+        let ev_schedule = ReflectionBoardEvent {
+            op_id: "op-3".to_owned(),
+            lamport_ts: log.next_lamport_ts(),
+            origin_peer: "peer-a".to_owned(),
+            emitted_at_ms: 1_200,
+            kind: BoardEventKind::ScheduleFired,
+            project: Some(ProjectSlug::from("epsilon")),
+            swarm_id: None,
+            source_session_id: None,
+            schedule_id: Some("sched-1".to_owned()),
+            reasons: vec!["anomalous_sessions=1".to_owned()],
+            metrics: None,
+            provenance: CausalProvenance::default(),
+        };
+
+        assert!(log.insert(ev_completed.clone()));
+        assert!(log.insert(ev_stall));
+        assert!(log.insert(ev_schedule));
+
+        let delivered = drain_subscription_events(&sub, &mut cursor, &log);
+        assert_eq!(delivered.len(), 2);
+        assert_eq!(delivered[0].0.op_id, "op-1");
+        assert!(delivered[0].1.no_recurse_inherited);
+        assert_eq!(delivered[1].0.op_id, "op-3");
+        assert!(cursor.contains("op-1"));
+        assert!(!cursor.contains("op-2"));
+        assert!(cursor.contains("op-3"));
+
+        // Re-draining after JSON restart yields zero duplicates.
+        let json = serde_json::to_string(&cursor).expect("serialize cursor");
+        let mut reloaded: SubscriptionDeliveryCursor =
+            serde_json::from_str(&json).expect("deserialize cursor");
+        reloaded.normalize();
+        let replay = drain_subscription_events(&sub, &mut reloaded, &log);
+        assert!(replay.is_empty());
+        assert_eq!(
+            match_and_advance_subscription(&sub, &mut reloaded, &ev_completed),
+            SubscriptionMatchOutcome::AlreadyDelivered {
+                op_id: "op-1".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn calibrate_telemetry_computes_exact_quantiles_and_marks_unmeasured_tbd() {
+        // Low-sample case: recommendations must say "TBD, measure first".
+        let few: Vec<SessionMetrics> = (1..=3)
+            .map(|i| SessionMetrics {
+                session_id: SessionId::from(format!("s-{i}")),
+                project: Some(ProjectSlug::from("epsilon")),
+                swarm_id: None,
+                agent_name: None,
+                recorded_at_ms: i * 1_000,
+                turns: 2,
+                tool_calls: 4,
+                tool_errors: 1,
+                repeated_failed_cmds: 0,
+                cache_hit_ratio: 0.90,
+                sleep_calls: 0,
+                compactions: 0,
+                prompt_tokens: 10_000,
+                cached_tokens: 9_000,
+                output_tokens: 500,
+                total_tokens: 10_500,
+                wall_ms: i * 2_000,
+                outcome: SessionOutcome::Completed,
+            })
+            .collect();
+        let low_report = calibrate_telemetry(&few, DEFAULT_CALIBRATION_MIN_SAMPLES);
+        assert_eq!(low_report.total_unique_sessions, 3);
+        assert!(!low_report.sufficient_samples);
+        assert_eq!(low_report.bash_duration_status, TBD_MEASURE_FIRST);
+        assert!(
+            low_report
+                .recommendations
+                .iter()
+                .all(|r| r.recommended_value.is_none() && r.status == TBD_MEASURE_FIRST),
+            "insufficient samples must label every recommendation 'TBD, measure first'"
+        );
+
+        // Sufficient-sample case (10 unique sessions + duplicate older snapshot + NaN cache outlier).
+        let mut sessions = Vec::new();
+        // Older snapshot of s-1 that must be deduplicated away!
+        sessions.push(SessionMetrics {
+            session_id: SessionId::from("s-1"),
+            project: Some(ProjectSlug::from("epsilon")),
+            swarm_id: None,
+            agent_name: None,
+            recorded_at_ms: 50,
+            turns: 1,
+            tool_calls: 1,
+            tool_errors: 1,
+            repeated_failed_cmds: 0,
+            cache_hit_ratio: f64::NAN,
+            sleep_calls: 0,
+            compactions: 0,
+            prompt_tokens: 1_000,
+            cached_tokens: 0,
+            output_tokens: 100,
+            total_tokens: 1_100,
+            wall_ms: 999_999,
+            outcome: SessionOutcome::Error,
+        });
+        for i in 1..=10u64 {
+            sessions.push(SessionMetrics {
+                session_id: SessionId::from(format!("s-{i}")),
+                project: Some(ProjectSlug::from("epsilon")),
+                swarm_id: None,
+                agent_name: None,
+                recorded_at_ms: i * 1_000,
+                turns: 2,
+                tool_calls: 10,
+                tool_errors: if i >= 9 { 2 } else { 0 },
+                repeated_failed_cmds: 0,
+                cache_hit_ratio: 0.80 + (i as f64) * 0.01,
+                sleep_calls: 0,
+                compactions: 0,
+                prompt_tokens: 10_000,
+                cached_tokens: 8_000 + i * 100,
+                output_tokens: 500,
+                total_tokens: 10_500,
+                // turn_duration_ms = wall_ms / 2 = i * 1_000 (1000..=10000ms)
+                wall_ms: i * 2_000,
+                outcome: SessionOutcome::Completed,
+            });
+        }
+
+        let report = calibrate_telemetry(&sessions, 10);
+        assert_eq!(report.total_unique_sessions, 10);
+        assert!(report.sufficient_samples);
+        assert_eq!(report.turn_duration_ms.p50_ms, Some(5_000));
+        assert_eq!(report.turn_duration_ms.p90_ms, Some(9_000));
+        assert_eq!(report.turn_duration_ms.p95_ms, Some(10_000));
+        assert_eq!(report.turn_duration_ms.p99_ms, Some(10_000));
+        assert!((report.cache_hit_ratio.p10.unwrap() - 0.81).abs() < 1e-9);
+        assert!((report.cache_hit_ratio.p50.unwrap() - 0.85).abs() < 1e-9);
+        assert!((report.tool_error_rate.overall_error_rate.unwrap() - 0.04).abs() < 1e-9);
+        assert!((report.tool_error_rate.p90.unwrap() - 0.20).abs() < 1e-9);
+
+        let ttl_rec = report
+            .recommendations
+            .iter()
+            .find(|r| r.metric == "lease_ttl_ms")
+            .unwrap();
+        assert_eq!(ttl_rec.status, "calibrated");
+        assert_eq!(ttl_rec.recommended_value, Some(10_000.0));
+
+        let hb_rec = report
+            .recommendations
+            .iter()
+            .find(|r| r.metric == "lease_heartbeat_ms")
+            .unwrap();
+        assert_eq!(hb_rec.status, "calibrated");
+        assert_eq!(hb_rec.recommended_value, Some(3_333.0));
+
+        let bash_rec = report
+            .recommendations
+            .iter()
+            .find(|r| r.metric == "bash_command_duration_ms")
+            .unwrap();
+        assert_eq!(bash_rec.status, TBD_MEASURE_FIRST);
+        assert_eq!(bash_rec.recommended_value, None);
     }
 }

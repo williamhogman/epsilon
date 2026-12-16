@@ -12,12 +12,14 @@
 //! All legacy `bus.*` and `gemini.*` RPC shims remain wired with identical request/response
 //! schemas for lossless backwards compatibility (`PR-02`).
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use epsilon_proto::RpcError;
-use serde_json::Value;
+use serde_json::{Value, json};
 
-use crate::state::DaemonState;
+use crate::state::{DaemonState, parse_optional_params};
 
 /// Strict downward-only architectural layer in the five-layer model (`[D74]`, ADR 0020).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -79,12 +81,7 @@ pub const LAYER_NAMESPACE_MAP: &[LayerNamespaceAlias] = &[
         canonical: "mesh.rendezvous.post",
         layer: ArchitectureLayer::MeshTransport,
     },
-    LayerNamespaceAlias {
-        legacy: "bus.rendezvous.poll",
-        canonical: "mesh.rendezvous.poll",
-        layer: ArchitectureLayer::MeshTransport,
-    },
-    // Layer 2: Execution / Provider-Agnostic Model Assets (`gemini.*` -> `models.*`)
+    // Layer 2: Execution / Provider-Agnostic Model Assets (`gemini.*` -> `models.*`) & `session.set_tools`
     LayerNamespaceAlias {
         legacy: "gemini.cache.create",
         canonical: "models.cache.create",
@@ -130,10 +127,110 @@ pub const LAYER_NAMESPACE_MAP: &[LayerNamespaceAlias] = &[
         canonical: "models.files.delete",
         layer: ArchitectureLayer::Execution,
     },
+    // Layer 2: Deprecated `session.set_tools` alias folded into `session.set_model` (ADR 0021 OPP-13)
+    LayerNamespaceAlias {
+        legacy: "session.set_tools",
+        canonical: "session.set_model",
+        layer: ArchitectureLayer::Execution,
+    },
 ];
 
-/// Resolve a legacy backwards-compatible RPC shim (`bus.*`, `gemini.cache.*`, `gemini.file.*`)
-/// to its canonical five-layer RPC method name (`[D74]`, ADR 0020).
+/// Unmeasured legacy shim removal cutoff (`AGENTS.md`, ADR 0021 OPP-13).
+pub const LEGACY_SHIM_REMOVAL_THRESHOLD: &str = "TBD, measure first";
+
+/// Additional deprecated non-alias RPC shims tracked by [`LegacyShimCounters`] pending CLI
+/// retirement (ADR 0021 OPP-08):
+/// - `mesh.rendezvous.poll`: retained strictly until Wave 2C removes `epsilon bus rendezvous poll`
+///   (`crates/epsilon-cli/src/bus.rs:947`, `crates/epsilon-cli/tests/bus_cli_e2e.rs:1022`).
+pub const TRACKED_DEPRECATED_SHIMS: &[&str] = &["mesh.rendezvous.poll"];
+
+const TRACKED_LEGACY_SHIM_COUNT: usize = LAYER_NAMESPACE_MAP.len() + TRACKED_DEPRECATED_SHIMS.len();
+
+/// Lock-free, zero-token `AtomicU64` invocation counters for every legacy RPC shim
+/// (`bus.*`, `gemini.*`, `session.set_tools`, and tracked deprecated shims, ADR 0021 OPP-13).
+#[derive(Debug)]
+pub struct LegacyShimCounters {
+    counts: [AtomicU64; TRACKED_LEGACY_SHIM_COUNT],
+}
+
+impl Default for LegacyShimCounters {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LegacyShimCounters {
+    pub fn new() -> Self {
+        Self {
+            counts: std::array::from_fn(|_| AtomicU64::new(0)),
+        }
+    }
+
+    fn slot_index(method: &str) -> Option<usize> {
+        if let Some(idx) = LAYER_NAMESPACE_MAP
+            .iter()
+            .position(|entry| entry.legacy == method)
+        {
+            return Some(idx);
+        }
+        TRACKED_DEPRECATED_SHIMS
+            .iter()
+            .position(|&name| name == method)
+            .map(|idx| LAYER_NAMESPACE_MAP.len() + idx)
+    }
+
+    fn slot_name(idx: usize) -> &'static str {
+        if idx < LAYER_NAMESPACE_MAP.len() {
+            LAYER_NAMESPACE_MAP[idx].legacy
+        } else {
+            TRACKED_DEPRECATED_SHIMS[idx - LAYER_NAMESPACE_MAP.len()]
+        }
+    }
+
+    /// Atomically increment the invocation counter if `method` is a tracked legacy shim.
+    ///
+    /// Returns `true` iff `method` matched a tracked legacy shim.
+    pub fn record(&self, method: &str) -> bool {
+        let Some(idx) = Self::slot_index(method) else {
+            return false;
+        };
+        self.counts[idx].fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    /// Return the current invocation count for `method` (`0` if untracked or never called).
+    pub fn count(&self, method: &str) -> u64 {
+        Self::slot_index(method)
+            .map(|idx| self.counts[idx].load(Ordering::Relaxed))
+            .unwrap_or(0)
+    }
+
+    /// Return a deterministic snapshot of all tracked legacy shim invocation counts (`PR-01`).
+    pub fn snapshot(&self) -> BTreeMap<&'static str, u64> {
+        let mut out = BTreeMap::new();
+        for (idx, counter) in self.counts.iter().enumerate() {
+            out.insert(Self::slot_name(idx), counter.load(Ordering::Relaxed));
+        }
+        out
+    }
+
+    /// Render the usage snapshot with the explicit `"TBD, measure first"` removal threshold.
+    pub fn to_json(&self) -> Value {
+        let snap = self.snapshot();
+        let total: u64 = snap
+            .values()
+            .copied()
+            .fold(0u64, |acc, n| acc.saturating_add(n));
+        json!({
+            "counts": snap,
+            "total": total,
+            "removal_threshold": LEGACY_SHIM_REMOVAL_THRESHOLD,
+        })
+    }
+}
+
+/// Resolve a legacy backwards-compatible RPC shim (`bus.*`, `gemini.cache.*`, `gemini.file.*`,
+/// `session.set_tools`) to its canonical five-layer RPC method name (`[D74]`, ADR 0020, ADR 0021).
 ///
 /// Returns `None` if `method` is already canonical or is not a mapped legacy shim.
 pub fn canonical_rpc_alias(method: &str) -> Option<&'static str> {
@@ -220,17 +317,60 @@ impl DaemonState {
         self.rpc_bus_rendezvous_post(params).await
     }
 
-    /// **Layer 1 (Mesh & Transport)** — Poll and decrypt ordered zero-knowledge rendezvous
-    /// envelopes after an optional sequence cursor.
+    /// **Layer 1 (Mesh & Transport)** — Deprecated rendezvous envelope poll shim retained strictly
+    /// until Wave 2C retires `epsilon bus rendezvous poll` (`crates/epsilon-cli/src/bus.rs:947`).
     ///
-    /// Retained for low-level transport interop while background inbound framing automates
-    /// higher-layer sync (`[D74]`, ADR 0020). Backwards-compatible shim: `bus.rendezvous.poll`
-    /// (`PR-02`).
+    /// Every invocation is counted by [`LegacyShimCounters`] (ADR 0021 OPP-08, OPP-13).
     pub(crate) async fn rpc_mesh_rendezvous_poll(
         self: &Arc<Self>,
         params: Value,
     ) -> Result<Value, RpcError> {
         self.rpc_bus_rendezvous_poll(params).await
+    }
+
+    /// **Layer 5 (Diagnostics)** — Return the canonical five-layer alias map and live zero-token
+    /// [`LegacyShimCounters`] usage snapshot (`ADR 0021`, `OPP-13`).
+    pub(crate) async fn rpc_layers_info(&self, params: Value) -> Result<Value, RpcError> {
+        #[derive(serde::Deserialize, Default)]
+        #[serde(deny_unknown_fields)]
+        struct LayersInfoParams {}
+        let _: LayersInfoParams = parse_optional_params(params)?;
+        let aliases: Vec<Value> = LAYER_NAMESPACE_MAP
+            .iter()
+            .map(|entry| {
+                json!({
+                    "legacy": entry.legacy,
+                    "canonical": entry.canonical,
+                    "layer": entry.layer as u8,
+                    "count": self.legacy_shim_counters().count(entry.legacy),
+                })
+            })
+            .collect();
+        Ok(json!({
+            "aliases": aliases,
+            "legacy_shim_usage": self.legacy_shim_counters().to_json(),
+            "removal_threshold": LEGACY_SHIM_REMOVAL_THRESHOLD,
+        }))
+    }
+
+    /// Deterministic internal stepping helper for remote mobile approval envelopes while
+    /// `inbox.poll_remote` is retired from public daemon RPC dispatch (ADR 0021 OPP-08).
+    #[doc(hidden)]
+    pub async fn step_remote_mobile_approvals(
+        self: &Arc<Self>,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        self.rpc_inbox_poll_remote(params).await
+    }
+
+    /// Deterministic internal stepping helper for inbound dispatch frames while
+    /// `dispatch.poll` is retired from public daemon RPC dispatch (ADR 0021 OPP-08).
+    #[doc(hidden)]
+    pub async fn step_inbound_dispatch_rpc(
+        self: &Arc<Self>,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        self.rpc_dispatch_poll(params).await
     }
 
     // -------------------------------------------------------------------------
@@ -355,10 +495,12 @@ mod tests {
                     assert!(
                         entry.legacy.starts_with("gemini.cache.")
                             || entry.legacy.starts_with("gemini.file.")
+                            || entry.legacy == "session.set_tools"
                     );
                     assert!(
                         entry.canonical.starts_with("models.cache.")
                             || entry.canonical.starts_with("models.files.")
+                            || entry.canonical == "session.set_model"
                     );
                 }
                 other => panic!("unexpected layer in alias table: {other:?}"),
@@ -366,7 +508,48 @@ mod tests {
         }
 
         assert_eq!(LAYER_NAMESPACE_MAP.len(), 16);
+        assert_eq!(
+            canonical_rpc_alias("session.set_tools"),
+            Some("session.set_model")
+        );
+        assert_eq!(canonical_rpc_alias("bus.rendezvous.poll"), None);
         assert_eq!(canonical_rpc_alias("inbox.list"), None);
         assert_eq!(rpc_architecture_layer("unknown.method"), None);
+    }
+
+    #[test]
+    fn legacy_shim_counters_record_atomically_with_unmeasured_threshold() {
+        let counters = LegacyShimCounters::new();
+        assert_eq!(counters.count("bus.id"), 0);
+        assert_eq!(counters.count("session.set_tools"), 0);
+        assert_eq!(counters.count("mesh.rendezvous.poll"), 0);
+
+        assert!(counters.record("bus.id"));
+        assert!(counters.record("bus.id"));
+        assert!(counters.record("gemini.cache.list"));
+        assert!(counters.record("session.set_tools"));
+        assert!(counters.record("mesh.rendezvous.poll"));
+
+        // Canonical methods and retired poll RPCs are NOT tracked as legacy shims.
+        assert!(!counters.record("mesh.bus.id"));
+        assert!(!counters.record("session.set_model"));
+        assert!(!counters.record("bus.rendezvous.poll"));
+        assert!(!counters.record("mesh.gateway.poll"));
+        assert!(!counters.record("dispatch.poll"));
+        assert!(!counters.record("inbox.poll_remote"));
+
+        assert_eq!(counters.count("bus.id"), 2);
+        assert_eq!(counters.count("gemini.cache.list"), 1);
+        assert_eq!(counters.count("session.set_tools"), 1);
+        assert_eq!(counters.count("mesh.rendezvous.poll"), 1);
+        assert_eq!(counters.count("session.set_model"), 0);
+
+        let val = counters.to_json();
+        assert_eq!(val["total"], json!(5));
+        assert_eq!(val["removal_threshold"], json!("TBD, measure first"));
+        assert_eq!(val["counts"]["bus.id"], json!(2));
+        assert_eq!(val["counts"]["session.set_tools"], json!(1));
+        assert_eq!(val["counts"]["gemini.cache.list"], json!(1));
+        assert_eq!(val["counts"]["mesh.rendezvous.poll"], json!(1));
     }
 }

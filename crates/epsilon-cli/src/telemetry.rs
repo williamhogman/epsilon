@@ -4,6 +4,7 @@
 use std::str::FromStr;
 
 use clap::{Args, Subcommand};
+use epsilon_core::reflection::TelemetryCalibrationReport;
 use epsilon_daemon::RpcClient;
 use epsilon_proto::reflection::{FlywheelHealthStatus, OutcomeVerificationReport};
 use epsilon_proto::{
@@ -137,6 +138,18 @@ pub enum TelemetryCommands {
         /// Disable and cancel any active scheduled synthesis cron job.
         #[arg(long)]
         disable: bool,
+    },
+    /// Compute pure zero-token quantile calibration tables from recorded `SessionMetrics`.
+    Calibrate {
+        /// Filter recorded sessions by registered project slug.
+        #[arg(long, value_name = "SLUG")]
+        project: Option<String>,
+        /// Only include sessions with `recorded_at_ms >= MS`.
+        #[arg(long, value_name = "MS")]
+        since_ms: Option<u64>,
+        /// Minimum unique sessions required before deriving calibrated recommendations (default 10, TBD, measure first).
+        #[arg(long, value_name = "N")]
+        min_samples: Option<usize>,
     },
 }
 
@@ -540,6 +553,161 @@ pub(crate) async fn run_telemetry_command(
                 print_json(&val)?;
             }
         }
+        TelemetryCommands::Calibrate {
+            project,
+            since_ms,
+            min_samples,
+        } => {
+            let mut params = json!({});
+            if let Some(obj) = params.as_object_mut() {
+                if let Some(p) = project {
+                    obj.insert("project".to_owned(), Value::String(p));
+                }
+                if let Some(since) = since_ms {
+                    obj.insert("since_ms".to_owned(), json!(since));
+                }
+                if let Some(n) = min_samples {
+                    obj.insert("min_samples".to_owned(), json!(n));
+                }
+            }
+            let val = client.call("telemetry.calibrate", params).await?;
+            if json_out {
+                print_json(&val)?;
+            } else if let Some(report) = val
+                .get("calibration")
+                .cloned()
+                .and_then(|v| serde_json::from_value::<TelemetryCalibrationReport>(v).ok())
+            {
+                print_calibration_report(&report);
+            } else {
+                print_json(&val)?;
+            }
+        }
     }
     Ok(())
+}
+
+fn fmt_opt_u64(v: Option<u64>) -> String {
+    v.map(|n| format!("{n}ms"))
+        .unwrap_or_else(|| "TBD, measure first".to_owned())
+}
+
+fn fmt_opt_ratio(v: Option<f64>) -> String {
+    v.map(|n| format!("{n:.3}"))
+        .unwrap_or_else(|| "TBD, measure first".to_owned())
+}
+
+fn print_calibration_report(report: &TelemetryCalibrationReport) {
+    println!(
+        "sessions={} min_samples_required={} sufficient_samples={}",
+        report.total_unique_sessions, report.min_samples_required, report.sufficient_samples,
+    );
+    println!(
+        "turn_duration_ms (n={}): p50={} p90={} p95={} p99={}",
+        report.turn_duration_ms.sample_count,
+        fmt_opt_u64(report.turn_duration_ms.p50_ms),
+        fmt_opt_u64(report.turn_duration_ms.p90_ms),
+        fmt_opt_u64(report.turn_duration_ms.p95_ms),
+        fmt_opt_u64(report.turn_duration_ms.p99_ms),
+    );
+    println!(
+        "session_wall_ms (n={}): p50={} p90={} p95={} p99={}",
+        report.session_wall_ms.sample_count,
+        fmt_opt_u64(report.session_wall_ms.p50_ms),
+        fmt_opt_u64(report.session_wall_ms.p90_ms),
+        fmt_opt_u64(report.session_wall_ms.p95_ms),
+        fmt_opt_u64(report.session_wall_ms.p99_ms),
+    );
+    println!("bash_duration_ms: {}", report.bash_duration_status);
+    println!(
+        "cache_hit_ratio (n={}): p50={} p10={} p90={} mean={}",
+        report.cache_hit_ratio.sample_count,
+        fmt_opt_ratio(report.cache_hit_ratio.p50),
+        fmt_opt_ratio(report.cache_hit_ratio.p10),
+        fmt_opt_ratio(report.cache_hit_ratio.p90),
+        fmt_opt_ratio(report.cache_hit_ratio.mean),
+    );
+    println!(
+        "tool_error_rate (sessions={} calls={} errors={}): overall={} p50={} p90={} p95={} p99={}",
+        report.tool_error_rate.sessions_with_tool_calls,
+        report.tool_error_rate.total_tool_calls,
+        report.tool_error_rate.total_tool_errors,
+        fmt_opt_ratio(report.tool_error_rate.overall_error_rate),
+        fmt_opt_ratio(report.tool_error_rate.p50),
+        fmt_opt_ratio(report.tool_error_rate.p90),
+        fmt_opt_ratio(report.tool_error_rate.p95),
+        fmt_opt_ratio(report.tool_error_rate.p99),
+    );
+    if !report.recommendations.is_empty() {
+        println!("recommendations:");
+        for rec in &report.recommendations {
+            let val_str = rec
+                .recommended_value
+                .map(|v| {
+                    if rec.unit == "ratio" {
+                        format!("{v:.3}")
+                    } else {
+                        format!("{v:.0}{}", rec.unit)
+                    }
+                })
+                .unwrap_or_else(|| rec.status.clone());
+            println!(
+                "  {}\tvalue={}\tstatus={}\trationale={}",
+                rec.metric, val_str, rec.status, rec.rationale
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Debug, Parser)]
+    struct WrapperCli {
+        #[command(flatten)]
+        telemetry: TelemetryArgs,
+    }
+
+    #[test]
+    fn telemetry_calibrate_cli_parses_flags_and_global_json() {
+        let parsed = WrapperCli::try_parse_from([
+            "telemetry",
+            "calibrate",
+            "--project",
+            "epsilon",
+            "--since-ms",
+            "1000",
+            "--min-samples",
+            "12",
+            "--json",
+        ])
+        .expect("parse calibrate args");
+        assert!(parsed.telemetry.json);
+        match parsed.telemetry.command {
+            TelemetryCommands::Calibrate {
+                project,
+                since_ms,
+                min_samples,
+            } => {
+                assert_eq!(project.as_deref(), Some("epsilon"));
+                assert_eq!(since_ms, Some(1000));
+                assert_eq!(min_samples, Some(12));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let bare = WrapperCli::try_parse_from(["telemetry", "calibrate"])
+            .expect("parse bare calibrate args");
+        assert!(!bare.telemetry.json);
+        assert!(matches!(
+            bare.telemetry.command,
+            TelemetryCommands::Calibrate {
+                project: None,
+                since_ms: None,
+                min_samples: None
+            }
+        ));
+    }
 }
