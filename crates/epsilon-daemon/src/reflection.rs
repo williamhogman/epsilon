@@ -667,11 +667,16 @@ impl DaemonState {
 
     /// Register and durably persist server-side [`CausalProvenance`] for `session_id` (`OPP-09`,
     /// `PR-08`).
+    ///
+    /// Strictly enforces lock order `telemetry_lock -> reflection_tracker` (dropping leaf
+    /// `reflection_tracker` before `spawn_blocking`) so concurrent registrations can never
+    /// overwrite `session_provenance.json` with a stale snapshot.
     pub async fn register_and_persist_session_provenance(
         &self,
         session_id: SessionId,
         provenance: CausalProvenance,
     ) {
+        let guard = self.telemetry_lock().lock().await;
         let snapshot = {
             let mut tracker = self
                 .reflection_tracker()
@@ -682,7 +687,10 @@ impl DaemonState {
                 .register(session_id, provenance);
             tracker.provenance_registry().clone()
         };
-        if let Err(err) = self.write_session_provenance_state(&snapshot).await {
+        if let Err(err) = self
+            .write_session_provenance_locked(&guard, &snapshot)
+            .await
+        {
             warn!("failed to persist session_provenance.json: {err}");
         }
     }
@@ -690,6 +698,9 @@ impl DaemonState {
     /// Derive, register, and persist server-side [`CausalProvenance`] for a child session spawned
     /// by `parent_session_id`, monotonically inheriting `no_recurse_inherited`, `causation_chain`,
     /// and `wake_depth` even if the child stripped CLI/env flags (`OPP-09`, `PR-08`).
+    ///
+    /// Strictly enforces lock order `telemetry_lock -> reflection_tracker` (dropping leaf
+    /// `reflection_tracker` before `spawn_blocking`) to prevent TOCTOU snapshot overwrites.
     pub async fn register_child_session_provenance(
         &self,
         parent_session_id: &SessionId,
@@ -697,6 +708,7 @@ impl DaemonState {
         child_trigger_id: &str,
         client_requested_no_recurse: bool,
     ) -> CausalProvenance {
+        let guard = self.telemetry_lock().lock().await;
         let (child_prov, snapshot) = {
             let mut tracker = self
                 .reflection_tracker()
@@ -712,7 +724,10 @@ impl DaemonState {
                 );
             (child, tracker.provenance_registry().clone())
         };
-        if let Err(err) = self.write_session_provenance_state(&snapshot).await {
+        if let Err(err) = self
+            .write_session_provenance_locked(&guard, &snapshot)
+            .await
+        {
             warn!("failed to persist session_provenance.json for child session: {err}");
         }
         child_prov
@@ -944,21 +959,12 @@ impl DaemonState {
         if !decision.should_reflect {
             // Advance durable `delivered_op_ids` cursor so quiet/causally-blocked events are never
             // re-evaluated across restarts.
-            let cursors_snapshot = {
-                let mut tracker = self
-                    .reflection_tracker()
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let cursor = tracker.subscription_cursor_mut(BUILTIN_SELF_REFLECT_SUBSCRIPTION_ID);
-                cursor.mark_delivered(board_event.op_id.clone(), board_event.lamport_ts);
-                tracker.subscription_cursors_snapshot()
-            };
-            if let Err(err) = self
-                .write_subscription_cursors_state(&cursors_snapshot)
-                .await
-            {
-                warn!("failed to persist subscription_cursors.json: {err}");
-            }
+            self.mark_subscription_delivered_and_persist(
+                BUILTIN_SELF_REFLECT_SUBSCRIPTION_ID,
+                board_event.op_id.clone(),
+                board_event.lamport_ts,
+            )
+            .await;
             return;
         }
 
@@ -985,21 +991,13 @@ impl DaemonState {
         // Declarative `builtin:self-reflect` Board subscription matching with durable
         // `delivered_op_ids` cursor + daemon-enforced `CausalProvenance` (`OPP-09`, `PR-08`).
         let subscription = BoardEventSubscription::builtin_self_reflect();
-        let (match_outcome, cursors_snapshot) = {
-            let mut tracker = self
-                .reflection_tracker()
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let cursor = tracker.subscription_cursor_mut(BUILTIN_SELF_REFLECT_SUBSCRIPTION_ID);
-            let outcome = match_and_advance_subscription(&subscription, cursor, &board_event);
-            (outcome, tracker.subscription_cursors_snapshot())
-        };
-        if let Err(err) = self
-            .write_subscription_cursors_state(&cursors_snapshot)
-            .await
-        {
-            warn!("failed to persist subscription_cursors.json: {err}");
-        }
+        let match_outcome = self
+            .match_advance_and_persist_subscription(
+                BUILTIN_SELF_REFLECT_SUBSCRIPTION_ID,
+                &subscription,
+                &board_event,
+            )
+            .await;
 
         let child_provenance = match match_outcome {
             SubscriptionMatchOutcome::Deliver {
@@ -1389,21 +1387,12 @@ impl DaemonState {
 
         if !decision.should_synthesize {
             // Strictly ZERO LLM tokens, ZERO reflector sessions, ZERO Cards (`[D82]`).
-            let cursors_snapshot = {
-                let mut tracker = self
-                    .reflection_tracker()
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let cursor = tracker.subscription_cursor_mut(BUILTIN_SELF_REFLECT_SUBSCRIPTION_ID);
-                cursor.mark_delivered(board_event.op_id.clone(), board_event.lamport_ts);
-                tracker.subscription_cursors_snapshot()
-            };
-            if let Err(err) = self
-                .write_subscription_cursors_state(&cursors_snapshot)
-                .await
-            {
-                warn!("failed to persist subscription_cursors.json: {err}");
-            }
+            self.mark_subscription_delivered_and_persist(
+                BUILTIN_SELF_REFLECT_SUBSCRIPTION_ID,
+                board_event.op_id.clone(),
+                board_event.lamport_ts,
+            )
+            .await;
             wm_state.last_synthesis_at_ms = Some(fired_at_ms);
             wm_state.last_watermark_ms = next_watermark_ms;
             wm_state.last_outcome = Some(ReflectionStatus::NothingNotable);
@@ -1434,21 +1423,13 @@ impl DaemonState {
         // Match `BoardEventKind::ScheduleFired` against `builtin:self-reflect` subscription with
         // durable `delivered_op_ids` cursor + daemon-enforced `CausalProvenance` (`OPP-09`).
         let subscription = BoardEventSubscription::builtin_self_reflect();
-        let (match_outcome, cursors_snapshot) = {
-            let mut tracker = self
-                .reflection_tracker()
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let cursor = tracker.subscription_cursor_mut(BUILTIN_SELF_REFLECT_SUBSCRIPTION_ID);
-            let outcome = match_and_advance_subscription(&subscription, cursor, &board_event);
-            (outcome, tracker.subscription_cursors_snapshot())
-        };
-        if let Err(err) = self
-            .write_subscription_cursors_state(&cursors_snapshot)
-            .await
-        {
-            warn!("failed to persist subscription_cursors.json: {err}");
-        }
+        let match_outcome = self
+            .match_advance_and_persist_subscription(
+                BUILTIN_SELF_REFLECT_SUBSCRIPTION_ID,
+                &subscription,
+                &board_event,
+            )
+            .await;
         let child_provenance = match match_outcome {
             SubscriptionMatchOutcome::Deliver {
                 child_provenance, ..
@@ -1644,11 +1625,69 @@ impl DaemonState {
             .map_err(|err| CoreError::Io(format!("board_events append task failed: {err}")))?
     }
 
-    async fn write_subscription_cursors_state(
+    /// Mark `op_id` delivered on `subscription_id` and durably persist `subscription_cursors.json`
+    /// under strict lock order `telemetry_lock -> reflection_tracker` (dropping leaf
+    /// `reflection_tracker` before `spawn_blocking`) so concurrent tasks can never overwrite disk
+    /// with a stale snapshot.
+    async fn mark_subscription_delivered_and_persist(
         &self,
+        subscription_id: &str,
+        op_id: String,
+        lamport_ts: u64,
+    ) {
+        let guard = self.telemetry_lock().lock().await;
+        let snapshot = {
+            let mut tracker = self
+                .reflection_tracker()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let cursor = tracker.subscription_cursor_mut(subscription_id);
+            cursor.mark_delivered(op_id, lamport_ts);
+            tracker.subscription_cursors_snapshot()
+        };
+        if let Err(err) = self
+            .write_subscription_cursors_locked(&guard, &snapshot)
+            .await
+        {
+            warn!("failed to persist subscription_cursors.json: {err}");
+        }
+    }
+
+    /// Match & advance `subscription` against `board_event` and durably persist
+    /// `subscription_cursors.json` under strict lock order `telemetry_lock -> reflection_tracker`
+    /// (dropping leaf `reflection_tracker` before `spawn_blocking`).
+    async fn match_advance_and_persist_subscription(
+        &self,
+        subscription_id: &str,
+        subscription: &BoardEventSubscription,
+        board_event: &ReflectionBoardEvent,
+    ) -> SubscriptionMatchOutcome {
+        let guard = self.telemetry_lock().lock().await;
+        let (outcome, snapshot) = {
+            let mut tracker = self
+                .reflection_tracker()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let cursor = tracker.subscription_cursor_mut(subscription_id);
+            let outcome = match_and_advance_subscription(subscription, cursor, board_event);
+            (outcome, tracker.subscription_cursors_snapshot())
+        };
+        if let Err(err) = self
+            .write_subscription_cursors_locked(&guard, &snapshot)
+            .await
+        {
+            warn!("failed to persist subscription_cursors.json: {err}");
+        }
+        outcome
+    }
+
+    /// Persist `cursors` while holding `self.telemetry_lock()` (`telemetry_lock ->
+    /// reflection_tracker`, leaf mutex already dropped before `spawn_blocking`).
+    async fn write_subscription_cursors_locked(
+        &self,
+        _telemetry_guard: &tokio::sync::MutexGuard<'_, ()>,
         cursors: &BTreeMap<String, SubscriptionDeliveryCursor>,
     ) -> CoreResult<()> {
-        let _guard = self.telemetry_lock().lock().await;
         let dir = self.telemetry_dir();
         let path = self.telemetry_subscription_cursors_path();
         let cloned = cursors.clone();
@@ -1659,11 +1698,13 @@ impl DaemonState {
             })?
     }
 
-    async fn write_session_provenance_state(
+    /// Persist `provenance` while holding `self.telemetry_lock()` (`telemetry_lock ->
+    /// reflection_tracker`, leaf mutex already dropped before `spawn_blocking`).
+    async fn write_session_provenance_locked(
         &self,
+        _telemetry_guard: &tokio::sync::MutexGuard<'_, ()>,
         provenance: &CausalProvenanceRegistry,
     ) -> CoreResult<()> {
-        let _guard = self.telemetry_lock().lock().await;
         let dir = self.telemetry_dir();
         let path = self.telemetry_session_provenance_path();
         let cloned = provenance.clone();

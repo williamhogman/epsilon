@@ -2671,19 +2671,43 @@ impl SwarmManager {
         authz: Option<&JoinCertAuthorizer>,
         verifier: &dyn SignatureVerifier,
     ) -> CoreResult<AppliedSyncOutcome> {
-        // Fail closed against remote peer CardKind::Approval spoofing (`OPP-04`, `[D68]`, `[D70]`,
-        // `PR-08`): only the local receiving daemon's authorized admission path may admit an
-        // Approval card onto the Scope Board.
-        if let SyncOpKind::BoardPostV2 {
-            payload: Some(BoardPayload::Card(card_payload)),
-            ..
-        } = &envelope.kind
-            && matches!(card_payload.kind, CardKind::Approval { .. })
-        {
-            return Err(CoreError::InvalidState(format!(
-                "remote peer '{}' cannot admit CardKind::Approval onto the local Board ([D68]/[D70])",
-                envelope.author_peer
-            )));
+        // Fail closed against remote peer CardKind::Approval spoofing or unauthorized termination
+        // (`OPP-04`, `[D68]`, `[D70]`, `PR-08`): only the local receiving daemon's authorized
+        // admission path may admit, respond to, or resolve a receiver-admitted Approval card.
+        match &envelope.kind {
+            SyncOpKind::BoardPostV2 {
+                payload: Some(BoardPayload::Card(card_payload)),
+                ..
+            } if matches!(card_payload.kind, CardKind::Approval { .. }) => {
+                return Err(CoreError::InvalidState(format!(
+                    "remote peer '{}' cannot admit CardKind::Approval onto the local Board ([D68]/[D70])",
+                    envelope.author_peer
+                )));
+            }
+            SyncOpKind::BoardPostV2 {
+                payload: Some(BoardPayload::CardResponse(resp)),
+                ..
+            } => {
+                if let Some(card_entry) = self.find_approval_card_entry(&resp.card_id)
+                    && card_entry.origin_peer.as_ref() != Some(&envelope.author_peer)
+                {
+                    return Err(CoreError::InvalidState(format!(
+                        "remote peer '{}' cannot post CardResponse to receiver-admitted CardKind::Approval '{}' ([D68]/[D70])",
+                        envelope.author_peer, resp.card_id
+                    )));
+                }
+            }
+            SyncOpKind::BoardResolve { target_op_id, .. } => {
+                if let Some(card_entry) = self.find_approval_card_entry(target_op_id)
+                    && card_entry.origin_peer.as_ref() != Some(&envelope.author_peer)
+                {
+                    return Err(CoreError::InvalidState(format!(
+                        "remote peer '{}' cannot resolve receiver-admitted CardKind::Approval '{}' ([D68]/[D70])",
+                        envelope.author_peer, target_op_id
+                    )));
+                }
+            }
+            _ => {}
         }
 
         let applied = match (authz, cert) {
@@ -3126,12 +3150,42 @@ impl SwarmManager {
     ///
     /// When multiple `Resolve` ops target the same `op_id`, the deterministically latest one by
     /// `canonical_sort_key()` wins identically on every syncing peer.
+    fn find_approval_card_entry(&self, target_id: &str) -> Option<&BoardEntry> {
+        self.board.iter().find(|entry| {
+            let matches_id = entry.op_id.as_deref() == Some(target_id)
+                || format!("seq-{}", entry.seq) == target_id;
+            matches_id
+                && matches!(
+                    &entry.payload,
+                    Some(BoardPayload::Card(card))
+                        if matches!(card.kind, CardKind::Approval { .. })
+                )
+        })
+    }
+
     fn effective_resolutions(&self) -> BTreeMap<String, BoardResolution> {
         let mut sorted: Vec<&BoardEntry> = self.board.iter().collect();
         sorted.sort_by(|a, b| a.canonical_sort_key().cmp(&b.canonical_sort_key()));
+        let mut approval_origins: BTreeMap<String, Option<PeerId>> = BTreeMap::new();
+        for entry in &sorted {
+            if let Some(BoardPayload::Card(card)) = &entry.payload
+                && matches!(card.kind, CardKind::Approval { .. })
+            {
+                let entry_id = entry
+                    .op_id
+                    .clone()
+                    .unwrap_or_else(|| format!("seq-{}", entry.seq));
+                approval_origins.insert(entry_id, entry.origin_peer.clone());
+            }
+        }
         let mut map = BTreeMap::new();
         for entry in sorted {
             if let (Some(target), Some(res)) = (&entry.resolves_op_id, &entry.resolution) {
+                if let Some(expected_origin) = approval_origins.get(target)
+                    && entry.origin_peer != *expected_origin
+                {
+                    continue;
+                }
                 map.insert(target.clone(), res.clone());
             }
         }
@@ -3233,8 +3287,10 @@ impl SwarmManager {
         let resolutions = self.effective_resolutions();
 
         let mut cards_by_id: BTreeMap<String, Card> = BTreeMap::new();
+        let mut card_origin_peers: BTreeMap<String, Option<PeerId>> = BTreeMap::new();
         let mut order: Vec<String> = Vec::new();
-        let mut pending_responses: BTreeMap<String, Vec<CardResponse>> = BTreeMap::new();
+        let mut pending_responses: BTreeMap<String, Vec<(Option<PeerId>, CardResponse)>> =
+            BTreeMap::new();
 
         for entry in &canonical {
             let entry_id = entry
@@ -3273,24 +3329,28 @@ impl SwarmManager {
                     if !cards_by_id.contains_key(&entry_id) {
                         order.push(entry_id.clone());
                     }
+                    card_origin_peers.insert(entry_id.clone(), entry.origin_peer.clone());
                     cards_by_id.insert(entry_id, card);
                 }
                 Some(BoardPayload::CardResponse(resp)) => {
                     pending_responses
                         .entry(resp.card_id.clone())
                         .or_default()
-                        .push(CardResponse {
-                            response_id: entry_id,
-                            card_id: resp.card_id.clone(),
-                            from: entry.from.clone(),
-                            delegated_by: entry.delegated_by.clone(),
-                            selected_choices: resp.selected_choices.clone(),
-                            action: resp.action.clone(),
-                            text: resp.text.clone(),
-                            data_json: resp.data_json.clone(),
-                            next_state: resp.next_state,
-                            created_at_ms: entry.ts_ms,
-                        });
+                        .push((
+                            entry.origin_peer.clone(),
+                            CardResponse {
+                                response_id: entry_id,
+                                card_id: resp.card_id.clone(),
+                                from: entry.from.clone(),
+                                delegated_by: entry.delegated_by.clone(),
+                                selected_choices: resp.selected_choices.clone(),
+                                action: resp.action.clone(),
+                                text: resp.text.clone(),
+                                data_json: resp.data_json.clone(),
+                                next_state: resp.next_state,
+                                created_at_ms: entry.ts_ms,
+                            },
+                        ));
                 }
                 _ => {
                     if let Some(payload) = upcast_legacy_entry_to_card_payload(entry) {
@@ -3324,8 +3384,16 @@ impl SwarmManager {
             let Some(mut card) = cards_by_id.remove(&card_id) else {
                 continue;
             };
+            let card_origin_peer = card_origin_peers.get(&card.card_id).cloned().flatten();
+            let is_approval_card = matches!(card.kind, CardKind::Approval { .. });
             if let Some(resps) = pending_responses.remove(&card.card_id) {
-                for resp in resps {
+                for (resp_origin_peer, resp) in resps {
+                    // Defense-in-depth (`OPP-04`, `[D68]`/`[D70]`): ignore any response to a
+                    // receiver-admitted `CardKind::Approval` whose `origin_peer` does not match
+                    // the card's admitting peer.
+                    if is_approval_card && resp_origin_peer != card_origin_peer {
+                        continue;
+                    }
                     if !card.state.is_terminal() {
                         match resp.next_state {
                             Some(CardLifecycleState::Resolved) => {
@@ -3387,9 +3455,9 @@ impl SwarmManager {
     /// every card that has a recorded [`CardTriageOp`] (`OPP-06`, `[D83]`, `[D85]`, `PR-01`).
     ///
     /// When `wake_on_activity` is `true`, any subsequent causal `CardResponse`, `Resolve`, child
-    /// `Card`, follow-up `Message`, or typed `Event` referencing `card_id` (with `ts_ms >
-    /// triage.updated_at_ms`, `ts_ms > triage.ts_ms`, or `seq > triage.seq`) immediately clears
-    /// the active snooze.
+    /// `Card`, follow-up `Message`, or typed `Event` referencing `card_id` visited strictly after
+    /// the triage entry in deterministic `canonical_sort_key()` order immediately clears the
+    /// active snooze identically across all syncing peers.
     pub fn project_card_triage_map(&self, now_ms: u64) -> BTreeMap<String, CardTriageState> {
         let canonical = self.canonical_board_entries();
         let cards_by_id: BTreeMap<String, Card> = self
@@ -3411,8 +3479,6 @@ impl SwarmManager {
 
         struct TrackedTriage {
             op: CardTriageOp,
-            triage_seq: u64,
-            triage_ts_ms: u64,
             effective_snoozed_until_ms: Option<u64>,
             woken_by_activity: bool,
             woken_at_ms: Option<u64>,
@@ -3427,8 +3493,6 @@ impl SwarmManager {
                     op.card_id.clone(),
                     TrackedTriage {
                         op,
-                        triage_seq: entry.seq,
-                        triage_ts_ms: entry.ts_ms,
                         effective_snoozed_until_ms: snoozed_until,
                         woken_by_activity: false,
                         woken_at_ms: None,
@@ -3476,13 +3540,13 @@ impl SwarmManager {
             }
             referenced_cards.remove(&entry_id);
 
+            // Because `canonical` is sorted by deterministic `canonical_sort_key()`, every entry
+            // visited after `extract_card_triage(entry)` in this forward scan is canonically
+            // subsequent to the latest triage op regardless of local arrival `seq` or clock skew.
             for cid in referenced_cards {
                 if let Some(state) = tracked.get_mut(&cid)
                     && state.effective_snoozed_until_ms.is_some()
                     && state.op.wake_on_activity
-                    && (entry.ts_ms > state.op.updated_at_ms
-                        || entry.ts_ms > state.triage_ts_ms
-                        || entry.seq > state.triage_seq)
                 {
                     state.effective_snoozed_until_ms = None;
                     state.woken_by_activity = true;
@@ -5956,6 +6020,454 @@ mod tests {
             );
             assert!(receiver.project_cards(20_002).is_empty());
             assert_eq!(receiver.last_board_seq(), 0);
+        });
+    }
+
+    #[test]
+    fn multi_peer_card_triage_out_of_order_convergence() {
+        futures::executor::block_on(async {
+            let swarm_id = SwarmId::from("sw-triage-converge");
+            let peer_a = PeerId::from("a".repeat(64));
+            let peer_b = PeerId::from("b".repeat(64));
+            let signer_a = TestStubSigner(peer_a.as_str().to_owned());
+            let signer_b = TestStubSigner(peer_b.as_str().to_owned());
+            let verifier = TestStubVerifier;
+
+            // Author 3 envelopes: Card (L=1), earlier Activity (L=2), later Triage snooze (L=3).
+            // Activity has a LATER wall-clock ts_ms than Triage (clock skew), and on Node 2 it
+            // arrives AFTER Triage (local arrival `activity.seq > triage.seq`). In canonical
+            // causal order, Activity (L=2) precedes Triage (L=3), so BOTH peers MUST stay snoozed!
+            let mut author_a = OfflineSwarmSync::new(swarm_id.clone());
+            let mut author_b = OfflineSwarmSync::new(swarm_id.clone());
+
+            let card_env = author_a.create_signed_envelope(
+                "op-card-1",
+                peer_a.clone(),
+                10_000,
+                SyncOpKind::BoardPostV2 {
+                    from: COORDINATOR_NAME.to_owned(),
+                    mentions: vec![],
+                    body: "Approve release?".to_owned(),
+                    entry_kind: BoardEntryKind::Card,
+                    thread_id: Some("thr-1".to_owned()),
+                    reply_to: None,
+                    payload: Some(BoardPayload::Card(Box::new(CardPayload {
+                        title: Some("Release".to_owned()),
+                        parent_card_id: None,
+                        to: vec!["user".to_owned()],
+                        expires_at_ms: None,
+                        kind: CardKind::Question {
+                            prompt: "Approve?".to_owned(),
+                            choices: vec![],
+                            multi_select: false,
+                            allow_freeform: true,
+                        },
+                    }))),
+                    delegated_by: None,
+                },
+                &signer_a,
+            );
+            author_a
+                .apply_peer_signed(card_env.clone(), &verifier)
+                .unwrap();
+            author_b
+                .apply_peer_signed(card_env.clone(), &verifier)
+                .unwrap();
+
+            // Activity from peer_b at lamport=2, skewed ts_ms=15_000.
+            let early_activity_env = author_b.create_signed_envelope(
+                "op-act-early",
+                peer_b.clone(),
+                15_000,
+                SyncOpKind::BoardPostV2 {
+                    from: COORDINATOR_NAME.to_owned(),
+                    mentions: vec![],
+                    body: "Early comment before snooze".to_owned(),
+                    entry_kind: BoardEntryKind::Message,
+                    thread_id: Some("thr-1".to_owned()),
+                    reply_to: Some("op-card-1".to_owned()),
+                    payload: None,
+                    delegated_by: None,
+                },
+                &signer_b,
+            );
+            author_b
+                .apply_peer_signed(early_activity_env.clone(), &verifier)
+                .unwrap();
+            author_a
+                .apply_peer_signed(early_activity_env.clone(), &verifier)
+                .unwrap();
+
+            // Triage snooze from peer_a at lamport=3 (causally AFTER early_activity_env), ts_ms=12_000.
+            let triage_op = CardTriageOp {
+                card_id: "op-card-1".to_owned(),
+                actor: "user".to_owned(),
+                snoozed_until_ms: Some(90_000),
+                wake_on_activity: true,
+                updated_at_ms: 12_000,
+            };
+            let triage_env = author_a.create_signed_envelope(
+                "op-triage-1",
+                peer_a.clone(),
+                12_000,
+                SyncOpKind::BoardPostV2 {
+                    from: "user".to_owned(),
+                    mentions: vec![],
+                    body: "[card_triage:op-card-1] snoozed".to_owned(),
+                    entry_kind: BoardEntryKind::Card,
+                    thread_id: None,
+                    reply_to: Some("op-card-1".to_owned()),
+                    payload: Some(BoardPayload::Card(Box::new(CardPayload {
+                        title: Some("card_triage:op-card-1".to_owned()),
+                        parent_card_id: Some("op-card-1".to_owned()),
+                        to: vec![],
+                        expires_at_ms: None,
+                        kind: CardKind::Custom {
+                            type_tag: CARD_TRIAGE_TYPE_TAG.to_owned(),
+                            schema_version: 1,
+                            body_md: "[card_triage:op-card-1] snoozed".to_owned(),
+                            data_json: Some(serde_json::to_value(&triage_op).unwrap()),
+                            actions: vec![],
+                        },
+                    }))),
+                    delegated_by: None,
+                },
+                &signer_a,
+            );
+            author_a
+                .apply_peer_signed(triage_env.clone(), &verifier)
+                .unwrap();
+
+            let make_node = |dir: &str| {
+                let swarm_id = swarm_id.clone();
+                let dir = dir.to_owned();
+                async move {
+                    let deps = SwarmDeps {
+                        clock: Arc::new(TestClock(20_000)),
+                        rng: Arc::new(TestRng(std::sync::atomic::AtomicU64::new(1))),
+                        fs: Arc::new(TestFs::default()),
+                        workspace: Arc::new(TestWorkspace),
+                    };
+                    SwarmManager::create(
+                        deps,
+                        CreateSwarmConfig {
+                            swarm_id: Some(swarm_id),
+                            title: "Converge".to_owned(),
+                            base_repo_path: "/repo".to_owned(),
+                            swarm_dir: dir,
+                            coordinator_model: ModelConfig::new("gemini-4-neon"),
+                            stall_timeout_ms: None,
+                            project: None,
+                        },
+                    )
+                    .await
+                    .expect("create node")
+                }
+            };
+
+            // Node 1 receives in causal order: card -> early_activity -> triage.
+            let mut node1 = make_node("/sw-node1").await;
+            node1
+                .apply_remote_sync_envelope(card_env.clone(), 20_000, None, &verifier)
+                .await
+                .unwrap();
+            node1
+                .apply_remote_sync_envelope(early_activity_env.clone(), 20_001, None, &verifier)
+                .await
+                .unwrap();
+            node1
+                .apply_remote_sync_envelope(triage_env.clone(), 20_002, None, &verifier)
+                .await
+                .unwrap();
+
+            // Node 2 receives OUT OF ORDER: card -> triage (seq=2) -> early_activity (seq=3)!
+            let mut node2 = make_node("/sw-node2").await;
+            node2
+                .apply_remote_sync_envelope(card_env, 20_000, None, &verifier)
+                .await
+                .unwrap();
+            node2
+                .apply_remote_sync_envelope(triage_env.clone(), 20_001, None, &verifier)
+                .await
+                .unwrap();
+            node2
+                .apply_remote_sync_envelope(early_activity_env, 20_002, None, &verifier)
+                .await
+                .unwrap();
+
+            let map1 = node1.project_card_triage_map(25_000);
+            let map2 = node2.project_card_triage_map(25_000);
+            assert_eq!(map1, map2, "out-of-order peers MUST converge identically");
+            assert!(map1["op-card-1"].is_snoozed);
+            assert!(!map1["op-card-1"].woken_by_activity);
+
+            // Now peer_b posts a causally SUBSEQUENT activity (lamport=4) with a skewed EARLIER
+            // wall-clock ts_ms=11_000 (< triage.updated_at_ms=12_000). Both peers MUST wake!
+            author_b.apply_peer_signed(triage_env, &verifier).unwrap();
+            let late_activity_env = author_b.create_signed_envelope(
+                "op-act-late",
+                peer_b,
+                11_000,
+                SyncOpKind::BoardPostV2 {
+                    from: COORDINATOR_NAME.to_owned(),
+                    mentions: vec![],
+                    body: "Post-snooze wake activity".to_owned(),
+                    entry_kind: BoardEntryKind::Message,
+                    thread_id: Some("thr-1".to_owned()),
+                    reply_to: Some("op-card-1".to_owned()),
+                    payload: None,
+                    delegated_by: None,
+                },
+                &signer_b,
+            );
+            node1
+                .apply_remote_sync_envelope(late_activity_env.clone(), 26_000, None, &verifier)
+                .await
+                .unwrap();
+            node2
+                .apply_remote_sync_envelope(late_activity_env, 26_000, None, &verifier)
+                .await
+                .unwrap();
+
+            let woken1 = node1.project_card_triage_map(27_000);
+            let woken2 = node2.project_card_triage_map(27_000);
+            assert_eq!(woken1, woken2);
+            assert!(!woken1["op-card-1"].is_snoozed);
+            assert!(woken1["op-card-1"].woken_by_activity);
+        });
+    }
+
+    #[test]
+    fn remote_sync_blocks_unauthorized_termination_of_receiver_approval_card() {
+        futures::executor::block_on(async {
+            let fs = Arc::new(TestFs::default());
+            let deps = SwarmDeps {
+                clock: Arc::new(TestClock(30_000)),
+                rng: Arc::new(TestRng(std::sync::atomic::AtomicU64::new(1))),
+                fs: fs.clone(),
+                workspace: Arc::new(TestWorkspace),
+            };
+            let local_peer = PeerId::from("a".repeat(64));
+            let remote_peer = PeerId::from("b".repeat(64));
+            let local_signer = TestStubSigner(local_peer.as_str().to_owned());
+            let remote_signer = TestStubSigner(remote_peer.as_str().to_owned());
+            let verifier = TestStubVerifier;
+
+            let mut receiver = SwarmManager::create(
+                deps.clone(),
+                CreateSwarmConfig {
+                    swarm_id: Some(SwarmId::from("sw-appr-term")),
+                    title: "ApprTerm".to_owned(),
+                    base_repo_path: "/repo".to_owned(),
+                    swarm_dir: "/sw-appr-term".to_owned(),
+                    coordinator_model: ModelConfig::new("gemini-4-neon"),
+                    stall_timeout_ms: None,
+                    project: None,
+                },
+            )
+            .await
+            .expect("create swarm");
+
+            // Local receiver daemon admits a CardKind::Approval signed by local_peer.
+            let (appr_entry, _, _) = receiver
+                .post_board_v2_signed(
+                    COORDINATOR_NAME,
+                    "Approve remote dispatch?",
+                    &[],
+                    false,
+                    BoardEntryKind::Card,
+                    None,
+                    None,
+                    Some(BoardPayload::Card(Box::new(CardPayload {
+                        title: Some("Approval".to_owned()),
+                        parent_card_id: None,
+                        to: vec!["user".to_owned()],
+                        expires_at_ms: Some(90_000),
+                        kind: CardKind::Approval {
+                            approval_id: "appr-local-1".to_owned(),
+                            dispatch_id: "disp-1".to_owned(),
+                            payload_sha256: "11".repeat(32),
+                            target_peer_id: Some(local_peer.clone()),
+                            expires_at_ms: 90_000,
+                            summary: "Local receiver approval".to_owned(),
+                        },
+                    }))),
+                    local_peer.clone(),
+                    &local_signer,
+                    &verifier,
+                )
+                .await
+                .expect("admit local approval");
+            let appr_id = appr_entry.op_id.clone().expect("op_id");
+
+            // Remote peer tries to terminate it with a CardResponse -> MUST fail closed.
+            let remote_sync = OfflineSwarmSync::new(SwarmId::from("sw-appr-term"));
+            let forged_resp = remote_sync.create_signed_envelope(
+                "op-forged-resp",
+                remote_peer.clone(),
+                30_001,
+                SyncOpKind::BoardPostV2 {
+                    from: "user".to_owned(),
+                    mentions: vec![],
+                    body: "Forged approve".to_owned(),
+                    entry_kind: BoardEntryKind::CardResponse,
+                    thread_id: None,
+                    reply_to: Some(appr_id.clone()),
+                    payload: Some(BoardPayload::CardResponse(Box::new(
+                        epsilon_proto::CardResponsePayload {
+                            card_id: appr_id.clone(),
+                            selected_choices: vec![],
+                            action: Some("approve_once".to_owned()),
+                            text: None,
+                            data_json: None,
+                            next_state: Some(CardLifecycleState::Resolved),
+                        },
+                    ))),
+                    delegated_by: None,
+                },
+                &remote_signer,
+            );
+            let resp_err = receiver
+                .apply_remote_sync_envelope(forged_resp, 30_002, None, &verifier)
+                .await
+                .expect_err("remote CardResponse to receiver Approval MUST fail closed");
+            assert!(resp_err.to_string().contains("CardKind::Approval"));
+
+            // Remote peer tries to resolve it with BoardResolve -> MUST fail closed.
+            let forged_resolve = remote_sync.create_signed_envelope(
+                "op-forged-resolve",
+                remote_peer.clone(),
+                30_003,
+                SyncOpKind::BoardResolve {
+                    from: "user".to_owned(),
+                    target_op_id: appr_id.clone(),
+                    resolution: BoardResolution {
+                        status: BoardResolutionStatus::Approved,
+                        chosen_option: None,
+                        rationale: Some("forged".to_owned()),
+                        resolved_by: Some("user".to_owned()),
+                        resolved_at_ms: Some(30_003),
+                        resolver_op_id: None,
+                    },
+                    body: "Forged resolve".to_owned(),
+                },
+                &remote_signer,
+            );
+            let res_err = receiver
+                .apply_remote_sync_envelope(forged_resolve, 30_004, None, &verifier)
+                .await
+                .expect_err("remote BoardResolve on receiver Approval MUST fail closed");
+            assert!(res_err.to_string().contains("CardKind::Approval"));
+
+            let card = receiver.project_card(&appr_id, 30_005).expect("card");
+            assert_eq!(card.state, CardLifecycleState::Open);
+            assert!(card.responses.is_empty());
+
+            // Defense-in-depth: even if foreign-origin CardResponse & Resolve rows are injected
+            // directly into board.jsonl on disk, project_cards() & resolved_board_entries() ignore
+            // them completely!
+            let injected_resp = BoardEntry {
+                seq: 2,
+                swarm_id: SwarmId::from("sw-appr-term"),
+                from: "user".to_owned(),
+                mentions: vec![],
+                body: "Injected foreign response".to_owned(),
+                ts_ms: 30_010,
+                op_id: Some("op-injected-resp".to_owned()),
+                origin_peer: Some(remote_peer.clone()),
+                lamport_ts: Some(10),
+                kind: BoardEntryKind::CardResponse,
+                thread_id: None,
+                reply_to: Some(appr_id.clone()),
+                payload: Some(BoardPayload::CardResponse(Box::new(
+                    epsilon_proto::CardResponsePayload {
+                        card_id: appr_id.clone(),
+                        selected_choices: vec![],
+                        action: Some("approve_once".to_owned()),
+                        text: None,
+                        data_json: None,
+                        next_state: Some(CardLifecycleState::Resolved),
+                    },
+                ))),
+                resolves_op_id: None,
+                resolution: None,
+                delegated_by: None,
+            };
+            let injected_resolve = BoardEntry {
+                seq: 3,
+                swarm_id: SwarmId::from("sw-appr-term"),
+                from: "user".to_owned(),
+                mentions: vec![],
+                body: "Injected foreign resolve".to_owned(),
+                ts_ms: 30_011,
+                op_id: Some("op-injected-resolve".to_owned()),
+                origin_peer: Some(remote_peer),
+                lamport_ts: Some(11),
+                kind: BoardEntryKind::Message,
+                thread_id: None,
+                reply_to: Some(appr_id.clone()),
+                payload: None,
+                resolves_op_id: Some(appr_id.clone()),
+                resolution: Some(BoardResolution {
+                    status: BoardResolutionStatus::Approved,
+                    chosen_option: None,
+                    rationale: None,
+                    resolved_by: Some("user".to_owned()),
+                    resolved_at_ms: Some(30_011),
+                    resolver_op_id: None,
+                }),
+                delegated_by: None,
+            };
+            let board_path = "/sw-appr-term/board.jsonl";
+            let mut raw = fs.read_to_string(board_path).await.unwrap();
+            raw.push_str(&serde_json::to_string(&injected_resp).unwrap());
+            raw.push('\n');
+            raw.push_str(&serde_json::to_string(&injected_resolve).unwrap());
+            raw.push('\n');
+            fs.write_bytes(board_path, raw.as_bytes()).await.unwrap();
+
+            let mut reloaded = SwarmManager::load(deps, "/sw-appr-term")
+                .await
+                .expect("reload");
+            let reloaded_card = reloaded.project_card(&appr_id, 30_020).expect("card");
+            assert_eq!(reloaded_card.state, CardLifecycleState::Open);
+            assert!(reloaded_card.responses.is_empty());
+            let resolved_entries = reloaded.resolved_board_entries(true);
+            let appr_resolved = resolved_entries
+                .iter()
+                .find(|r| r.entry.op_id.as_deref() == Some(appr_id.as_str()))
+                .expect("approval entry");
+            assert!(!appr_resolved.is_resolved);
+
+            // Matching local_peer response still transitions cleanly!
+            reloaded
+                .post_board_v2_signed(
+                    "user",
+                    "Local verified owner approval",
+                    &[],
+                    false,
+                    BoardEntryKind::CardResponse,
+                    None,
+                    Some(appr_id.clone()),
+                    Some(BoardPayload::CardResponse(Box::new(
+                        epsilon_proto::CardResponsePayload {
+                            card_id: appr_id.clone(),
+                            selected_choices: vec![],
+                            action: Some("approve_once".to_owned()),
+                            text: None,
+                            data_json: None,
+                            next_state: Some(CardLifecycleState::Resolved),
+                        },
+                    ))),
+                    local_peer,
+                    &local_signer,
+                    &verifier,
+                )
+                .await
+                .expect("local response");
+            let final_card = reloaded.project_card(&appr_id, 30_030).expect("card");
+            assert_eq!(final_card.state, CardLifecycleState::Resolved);
+            assert_eq!(final_card.responses.len(), 1);
         });
     }
 
