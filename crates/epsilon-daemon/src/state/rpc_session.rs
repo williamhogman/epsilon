@@ -5,14 +5,17 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use epsilon_core::{
     AgentLoop, AgentLoopConfig, COORDINATOR_NAME, CoreError, CoreResult, CreateSwarmConfig,
-    DiscoveryConfig, SessionTree, SwarmManager, SwarmPromptContext, SystemPromptInput,
-    build_system_prompt, build_user_agent_system_prompt, discover_context, join_posix_path,
-    normalize_posix_path, validate_project_slug,
+    DEFAULT_MAX_WAKE_DEPTH, DEFAULT_MESH_SCOPE_ID, DiscoveryConfig, SessionTree, SwarmManager,
+    SwarmPromptContext, SystemPromptInput, build_system_prompt, build_user_agent_system_prompt,
+    discover_context, format_boot_skills_prompt, join_posix_path, normalize_posix_path,
+    resolve_boot_skills, validate_project_slug, validate_spawn_provenance,
 };
 use epsilon_proto::{
-    AssistantPart, DaemonEvent, EntryId, EntryKind, EventScope, McpServerInfo, MemberState,
-    PromptMode, RpcError, SessionEntry, SessionId, SessionState, SwarmId, TaskId, TaskInfo,
-    TaskState, UserAgentRecord,
+    AgentKind, AgentLifecycleState, AgentRecord, AssistantPart, BootSkillSnapshot,
+    CausalProvenance, DaemonEvent, EntryId, EntryKind, EventScope, McpServerInfo, MemberState,
+    PeerId, PromptMode, RpcError, ScopeId, ScopeKind, ScopeNode, ScopePolicy, SessionEntry,
+    SessionId, SessionState, SkillNamespace, SkillRef, SwarmId, TaskId, TaskInfo, TaskState,
+    UserAgentRecord, WorkspaceMode,
 };
 use futures::StreamExt;
 use serde_json::{Value, json};
@@ -38,7 +41,12 @@ impl DaemonState {
         params: Value,
     ) -> Result<Value, RpcError> {
         let params: SessionCreateParams = parse_params(params)?;
-        if params.workspace_path.trim().is_empty() {
+        let effective_mode = params.workspace_mode.unwrap_or(WorkspaceMode::Inherit);
+        if matches!(
+            effective_mode,
+            WorkspaceMode::Inherit | WorkspaceMode::Worktree | WorkspaceMode::Fork
+        ) && params.workspace_path.trim().is_empty()
+        {
             return Err(RpcError::new(
                 RpcError::INVALID_PARAMS,
                 "workspace_path must not be empty",
@@ -50,12 +58,104 @@ impl DaemonState {
         if let Some(ref swid) = params.swarm_id {
             validate_id_slug("swarm_id", swid.as_str())?;
         }
+        if let Some(ref proj) = params.project {
+            validate_project_slug(proj.as_str()).map_err(map_core_err)?;
+        }
+        if let Some(ref pinned) = params.pinned_node {
+            PeerId::parse(pinned.as_str())
+                .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
+        }
 
-        let norm_ws = normalize_posix_path(&params.workspace_path);
-        let project_key = project_key_for_workspace(&norm_ws);
+        let mut parsed_skills: Vec<SkillRef> = Vec::with_capacity(params.skills.len());
+        for raw_skill in &params.skills {
+            let parsed: SkillRef = raw_skill
+                .parse()
+                .map_err(|msg: String| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
+            parsed_skills.push(parsed);
+        }
+
         let session_id = params
             .session_id
             .unwrap_or_else(|| SessionId::from(self.rng.next_id("sess")));
+        let agent_scope_id = match params.scope_id {
+            Some(explicit) => ScopeId::new(explicit.as_str())
+                .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?,
+            None => derive_scope_id_for_session(&session_id),
+        };
+
+        // Resolve parent scope, inheritable ScopePolicy, and authorization ScopeKind (`OPP-03`).
+        let (parent_scope_id, effective_policy, auth_scope_kind) = {
+            let mut scopes = self.scope_store.lock().await;
+            scopes.ensure_mesh_root(self.clock.now_ms());
+            let parent_id = if let Some(ref explicit_parent) = params.parent_scope_id {
+                let valid = ScopeId::new(explicit_parent.as_str())
+                    .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
+                if scopes.get_scope(&valid).is_none() {
+                    return Err(RpcError::new(
+                        error_codes::NOT_FOUND,
+                        format!("parent scope '{valid}' not found"),
+                    ));
+                }
+                valid
+            } else if let Some(ref proj) = params.project {
+                let candidate = ScopeId::from(proj.as_str());
+                if scopes.get_scope(&candidate).is_some() {
+                    candidate
+                } else {
+                    ScopeId::from(DEFAULT_MESH_SCOPE_ID)
+                }
+            } else {
+                ScopeId::from(DEFAULT_MESH_SCOPE_ID)
+            };
+
+            let policy = scopes.effective_policy(&parent_id).map_err(map_core_err)?;
+            let is_mesh_parent = scopes
+                .is_mesh_level_scope(&parent_id)
+                .map_err(map_core_err)?;
+            let kind_for_auth = if is_mesh_parent
+                && params.project.is_none()
+                && params.swarm_id.is_none()
+                && (params.parent_scope_id.is_some()
+                    || matches!(
+                        effective_mode,
+                        WorkspaceMode::None | WorkspaceMode::Isolated
+                    )) {
+                ScopeKind::Mesh
+            } else {
+                ScopeKind::Agent
+            };
+            (parent_id, policy, kind_for_auth)
+        };
+
+        // Enforce daemon-side causal provenance (sticky no_recurse, cycles, max_wake_depth, `PR-08`).
+        let max_wake_depth = effective_policy
+            .max_wake_depth
+            .unwrap_or(DEFAULT_MAX_WAKE_DEPTH);
+        let requested_no_recurse = params.no_recurse.unwrap_or(false)
+            || params.is_reflector.unwrap_or(false)
+            || parsed_skills
+                .iter()
+                .any(|s| s.namespace == SkillNamespace::Builtin && s.name == "self-reflect");
+        let validated_provenance: Option<CausalProvenance> = if params.provenance.is_some()
+            || params.trigger_op_id.is_some()
+            || requested_no_recurse
+        {
+            let trigger_id = params
+                .trigger_op_id
+                .clone()
+                .unwrap_or_else(|| self.rng.next_id("spawn"));
+            Some(
+                validate_spawn_provenance(
+                    params.provenance.as_ref(),
+                    &trigger_id,
+                    max_wake_depth,
+                    requested_no_recurse,
+                )
+                .map_err(map_core_err)?,
+            )
+        } else {
+            None
+        };
 
         let _load_guard = self.session_load_lock.lock().await;
         if self.sessions.lock().await.contains_key(&session_id) {
@@ -65,6 +165,45 @@ impl DaemonState {
             ));
         }
 
+        // Provision workspace according to the orthogonal WorkspaceMode (`OPP-03`, ADR 0021).
+        let (norm_ws, provisioned_branch) = match effective_mode {
+            WorkspaceMode::Inherit => (normalize_posix_path(&params.workspace_path), None),
+            WorkspaceMode::None => {
+                let handle = self
+                    .workspace
+                    .create("", agent_scope_id.as_str(), WorkspaceMode::None)
+                    .await
+                    .map_err(map_core_err)?;
+                let ws = normalize_posix_path(&handle.path);
+                let _ = self.fs.create_dir_all(&ws).await;
+                (ws, handle.branch)
+            }
+            WorkspaceMode::Isolated => {
+                let home_str = self.config.home_dir.to_string_lossy().into_owned();
+                let handle = self
+                    .workspace
+                    .create(&home_str, agent_scope_id.as_str(), WorkspaceMode::Isolated)
+                    .await
+                    .map_err(map_core_err)?;
+                let ws = normalize_posix_path(&handle.path);
+                let _ = self
+                    .fs
+                    .create_dir_all(&join_posix_path(&ws, "memory"))
+                    .await;
+                (ws, handle.branch)
+            }
+            WorkspaceMode::Worktree | WorkspaceMode::Fork => {
+                let base_ws = normalize_posix_path(&params.workspace_path);
+                let handle = self
+                    .workspace
+                    .create(&base_ws, agent_scope_id.as_str(), effective_mode)
+                    .await
+                    .map_err(map_core_err)?;
+                (normalize_posix_path(&handle.path), handle.branch)
+            }
+        };
+
+        let project_key = project_key_for_workspace(&norm_ws);
         let session_path = self.session_path_for(&project_key, &session_id);
         if self.fs.exists(&session_path).await.map_err(map_core_err)? {
             return Err(RpcError::new(
@@ -76,6 +215,7 @@ impl DaemonState {
         let mut model = params
             .model
             .map(ModelInput::into_config)
+            .or_else(|| effective_policy.default_model.clone())
             .unwrap_or_else(|| self.config.default_model.clone());
         apply_model_tool_overrides(
             &mut model,
@@ -88,14 +228,51 @@ impl DaemonState {
         validate_model_config_rpc(&model)?;
         let agent_name = params.agent_name.unwrap_or_else(|| "solo".to_owned());
 
-        let system_instruction = self
-            .build_session_system_prompt(
-                &norm_ws,
-                params.swarm_id.as_ref(),
-                &agent_name,
-                params.extra_instructions.as_deref(),
+        // Discover context (`AGENTS.md`, skills, `memory/MEMORY.md`) and resolve boot skills (`OPP-10`).
+        let discovery_cfg = DiscoveryConfig::new(
+            self.config.global_config_dir.to_string_lossy().as_ref(),
+            &norm_ws,
+        );
+        let discovery = discover_context(self.fs.as_ref(), &discovery_cfg)
+            .await
+            .unwrap_or_default();
+        let boot_snapshots: Vec<BootSkillSnapshot> = if parsed_skills.is_empty() {
+            Vec::new()
+        } else {
+            resolve_boot_skills(
+                &discovery,
+                &parsed_skills,
+                &effective_policy,
+                auth_scope_kind,
             )
-            .await;
+            .map_err(map_core_err)?
+        };
+
+        let boot_prompt = format_boot_skills_prompt(&boot_snapshots);
+        let combined_extra: Option<String> =
+            match (boot_prompt.is_empty(), params.extra_instructions.as_deref()) {
+                (true, None) => None,
+                (true, Some(extra)) => Some(extra.to_owned()),
+                (false, None) => Some(boot_prompt),
+                (false, Some(extra)) if extra.trim().is_empty() => Some(boot_prompt),
+                (false, Some(extra)) => Some(format!("{boot_prompt}\n{extra}")),
+            };
+
+        let mcp_servers: Vec<McpServerInfo> = match self.mcp_client_for(Some(&norm_ws)).await {
+            Ok(client) => client.list_servers().await.unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+        let swarm_ctx = params.swarm_id.as_ref().map(|sid| SwarmPromptContext {
+            swarm_id: sid.clone(),
+            agent_name: agent_name.clone(),
+        });
+        let system_instruction = build_system_prompt(&SystemPromptInput {
+            workspace_path: &norm_ws,
+            discovery: &discovery,
+            mcp_servers: &mcp_servers,
+            swarm: swarm_ctx.as_ref(),
+            extra_instructions: combined_extra.as_deref(),
+        });
 
         let mut loop_cfg = AgentLoopConfig::new(
             &session_path,
@@ -103,24 +280,87 @@ impl DaemonState {
             self.config.logs_dir.to_string_lossy().as_ref(),
             self.config.socket_path.to_string_lossy().as_ref(),
         );
-        loop_cfg.agent_name = agent_name;
-        loop_cfg.swarm_id = params.swarm_id;
+        loop_cfg.agent_name = agent_name.clone();
+        loop_cfg.swarm_id = params.swarm_id.clone();
         loop_cfg.system_instruction = Some(system_instruction);
-        loop_cfg.is_reflector = params.is_reflector.unwrap_or(false);
+        loop_cfg.is_reflector = params.is_reflector.unwrap_or(false)
+            || validated_provenance
+                .as_ref()
+                .is_some_and(|p| p.no_recurse_inherited);
 
         let agent = AgentLoop::create(
             self.agent_deps(),
             loop_cfg,
             Some(session_id.clone()),
             project_key,
-            model,
-            params.title,
+            model.clone(),
+            params.title.clone(),
         )
         .await
         .map_err(map_core_err)?;
 
         let record = self.register_agent_loop(agent).await;
         let summary = record.summary();
+
+        // Register unified ScopeNode + AgentRecord + BootSkillSnapshots + CausalProvenance in ScopeStore.
+        let display_name = summary
+            .title
+            .clone()
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| summary.session_id.as_str().to_owned());
+        let agent_id = summary.session_id.as_str().to_owned();
+        let mut scope_policy = ScopePolicy::default();
+        if let Some(persistent) = params.persistent {
+            scope_policy.persistent = Some(persistent);
+        }
+        {
+            let mut scopes = self.scope_store.lock().await;
+            scopes.ensure_mesh_root(summary.created_at_ms);
+            let scope_node = ScopeNode {
+                scope_id: agent_scope_id.clone(),
+                parent_id: Some(parent_scope_id),
+                kind: ScopeKind::Agent,
+                label: display_name.clone(),
+                policy: scope_policy,
+                workspace_mode: effective_mode,
+                pinned_node: params.pinned_node.clone(),
+                created_at_ms: summary.created_at_ms,
+            };
+            scopes.upsert_scope(scope_node).map_err(map_core_err)?;
+            scopes
+                .upsert_agent(AgentRecord {
+                    agent_id: agent_id.clone(),
+                    session_id: summary.session_id.clone(),
+                    kind: AgentKind::Solo,
+                    name: display_name,
+                    state: AgentLifecycleState::from(summary.state),
+                    model: summary.model.clone(),
+                    workspace_path: summary.workspace_path.clone(),
+                    workspace_mode: params.workspace_mode,
+                    branch: provisioned_branch,
+                    project: params.project,
+                    swarm_id: summary.swarm_id.clone(),
+                    host_peer: params.pinned_node,
+                    parent: None,
+                    depth: 0,
+                    epoch: None,
+                    created_at_ms: summary.created_at_ms,
+                })
+                .map_err(map_core_err)?;
+            scopes
+                .set_agent_scope(&agent_id, agent_scope_id)
+                .map_err(map_core_err)?;
+            if !boot_snapshots.is_empty() {
+                scopes
+                    .set_agent_boot_skills(&agent_id, boot_snapshots)
+                    .map_err(map_core_err)?;
+            }
+            if let Some(prov) = validated_provenance {
+                scopes.set_agent_provenance(&agent_id, prov);
+            }
+        }
+        self.persist_scope_store().await.map_err(map_core_err)?;
+
         serde_json::to_value(summary).map_err(map_serde_err)
     }
 
@@ -1769,6 +2009,37 @@ pub(super) fn collect_tree_entries(tree: &SessionTree) -> Vec<SessionEntry> {
         .iter()
         .filter_map(|id| tree.get(id).cloned())
         .collect()
+}
+
+fn derive_scope_id_for_session(session_id: &SessionId) -> ScopeId {
+    let mut sanitized: String = session_id
+        .as_str()
+        .chars()
+        .map(|c| {
+            let lower = c.to_ascii_lowercase();
+            if lower.is_ascii_lowercase()
+                || lower.is_ascii_digit()
+                || matches!(lower, '.' | '_' | '-')
+            {
+                lower
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    sanitized = sanitized.replace("..", "-");
+    if sanitized.is_empty()
+        || !sanitized
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    {
+        sanitized = format!("agent-{sanitized}");
+    }
+    if sanitized.len() > epsilon_proto::MAX_SCOPE_ID_LEN {
+        sanitized.truncate(epsilon_proto::MAX_SCOPE_ID_LEN);
+    }
+    ScopeId::from(sanitized)
 }
 
 pub(super) fn extract_last_assistant_text(tree: &SessionTree) -> String {

@@ -15,6 +15,7 @@ pub mod project;
 pub mod reflection;
 pub mod safety;
 pub mod scheduler;
+pub mod scope;
 pub mod seams;
 pub mod session_tree;
 pub mod swarm;
@@ -37,9 +38,12 @@ pub use compute::{
     BudgetedComputeManager, ComputeProvider, build_nixos_anywhere_bootstrap_plan, validate_vm_spec,
 };
 pub use discovery::{
-    AgentsDoc, DiscoveryBundle, DiscoveryConfig, PromptTemplate, SkillSummary, SwarmPromptContext,
-    SystemPromptInput, build_system_prompt, discover_context, join_posix_path,
-    normalize_posix_path,
+    AgentsDoc, BuiltinSkill, DEFAULT_MAX_MEMORY_MD_BYTES, DiscoveryBundle, DiscoveryConfig,
+    MAX_SKILL_BODY_BYTES, MAX_SKILL_DESC_CHARS, MAX_SKILL_DESCRIPTION_CHARS,
+    MAX_SKILL_FRONTMATTER_BYTES, PromptTemplate, RESERVED_BUILTIN_SKILL_NAMES, SkillSource,
+    SkillSummary, SwarmPromptContext, SystemPromptInput, build_system_prompt, builtin_skills,
+    discover_context, format_boot_skills_prompt, get_builtin_skill, join_posix_path,
+    normalize_posix_path, resolve_boot_skills, resolve_boot_skills_with_options,
 };
 pub use dispatch::{
     ApprovalQueueStore, DispatchDedupEntry, DispatchDedupLog, InboundDecision, InboundEvalContext,
@@ -70,6 +74,11 @@ pub use reflection::{
 };
 pub use safety::{BoundedSlotTable, PanicRollbackGuard, SlotTableError};
 pub use scheduler::{CronExpr, Scheduler, SchedulerTrigger, StallMonitorEntry};
+pub use scope::{
+    DEFAULT_MAX_WAKE_DEPTH, DEFAULT_MESH_SCOPE_ID, ScopeCapability, ScopeStore,
+    authorize_skill_ref, build_agent_tree_from_records, is_repo_skill_allowlisted,
+    sort_agent_records, validate_spawn_provenance,
+};
 pub use seams::{
     BashOutputEvent, BashRunRequest, BashRunResult, Clock, DirtyStatus, McpClient, ModelClient,
     ModelEventStream, ModelMessage, ModelMessageRole, ModelPart, ModelRequest, ModelStreamEvent,
@@ -83,7 +92,9 @@ pub use swarm::{
 };
 pub use tools::ToolRegistry;
 pub use user_agent::{
-    MAX_SERVER_ID_LEN, UserAgentManager, UserAgentStore, build_user_agent_system_prompt,
-    is_ed25519_peer_id_hex, sign_backup_snapshot, sign_epoch_fence, validate_server_id,
+    MAX_SERVER_ID_LEN, USER_AGENT_AGENT_ID, USER_AGENT_SCOPE_ID, UserAgentManager, UserAgentStore,
+    build_user_agent_system_prompt, chief_of_staff_boot_snapshot, is_ed25519_peer_id_hex,
+    sign_backup_snapshot, sign_epoch_fence, user_agent_from_agent_record,
+    user_agent_to_agent_record, user_agent_to_scope_node, validate_server_id,
     verify_backup_snapshot, verify_epoch_fence,
 };

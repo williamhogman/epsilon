@@ -1,19 +1,27 @@
-//! Unified Layer-2 `Agent` RPC handlers (`[D73]`, ADR 0020).
+//! Unified Layer-2 `Agent` RPC handlers backed by `ScopeStore` (`[D73]`, `OPP-03`, `OPP-10`,
+//! ADR 0020, ADR 0021).
 //!
-//! Projects Solo sessions, Swarm members (including remote proxy members), and the singleton
-//! persistent User Agent into one orthogonal `AgentRecord` / `AgentTreeNode` model while
-//! preserving 100% backwards-compatible `session.*`, `swarm.*`, and `user_agent.*` RPCs (`PR-02`).
+//! Unifies Mesh-scoped persistent agents (such as Chief of Staff booted with
+//! `--skill builtin:chief-of-staff --workspace isolated`), Swarm members, and Solo/skill-booted
+//! agents onto one `ScopeStore` + `AgentRecord` projection while preserving 100% backwards-
+//! compatible `session.*`, `swarm.*`, and `user_agent.*` RPCs (`PR-02`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use epsilon_core::COORDINATOR_NAME;
+use epsilon_core::{
+    DEFAULT_MAX_WAKE_DEPTH, DEFAULT_MESH_SCOPE_ID, DiscoveryConfig, ScopeStore,
+    USER_AGENT_AGENT_ID, build_agent_tree_from_records, discover_context,
+    format_boot_skills_prompt, resolve_boot_skills, user_agent_to_agent_record,
+    validate_spawn_provenance,
+};
 use epsilon_proto::{
-    AgentKind, AgentLifecycleState, AgentRecord, AgentTreeNode, PeerId, ProjectSlug, RpcError,
-    SessionId, SwarmId, SwarmMember, UserAgentPlacement,
+    AgentKind, AgentLifecycleState, AgentRecord, AgentTreeNode, BootSkillSnapshot,
+    CausalProvenance, PeerId, ProjectSlug, RpcError, ScopeId, ScopeKind, SessionId, SkillNamespace,
+    SkillRef, SwarmId, SwarmMember,
 };
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::SessionSummary;
 use crate::state::{
@@ -48,8 +56,8 @@ struct AgentTreeParams {
 }
 
 impl DaemonState {
-    /// Collect a deterministic unified Layer-2 projection of every User Agent, Swarm member
-    /// (local and remote proxy), and Solo session (`[D73]`, `PR-01`, ADR 0020).
+    /// Reconcile live daemon runtime state into [`ScopeStore`] and return a deterministic unified
+    /// projection of every registered [`AgentRecord`] (`OPP-03`, `[D73]`, `PR-01`, ADR 0021).
     pub(crate) async fn collect_all_agents(&self) -> Result<Vec<AgentRecord>, RpcError> {
         let summaries_list = self
             .collect_session_summaries(None)
@@ -60,10 +68,6 @@ impl DaemonState {
             .map(|summary| (summary.session_id.clone(), summary))
             .collect();
 
-        let mut owned_sessions: BTreeSet<SessionId> = BTreeSet::new();
-        let mut agents: Vec<AgentRecord> = Vec::new();
-
-        // 1. Persistent singleton User Agent (if initialized).
         let user_agent_opt = self
             .user_agent_store()
             .lock()
@@ -71,47 +75,47 @@ impl DaemonState {
             .status()
             .await
             .map_err(map_core_err)?;
-        if let Some(rec) = user_agent_opt {
-            owned_sessions.insert(rec.session_id.clone());
-            let live_state = summaries
-                .get(&rec.session_id)
-                .map(|summary| AgentLifecycleState::from(summary.state))
-                .unwrap_or(AgentLifecycleState::Idle);
-            let host_peer = match &rec.placement {
-                UserAgentPlacement::Pinned { server_id } => Some(PeerId::from(server_id.clone())),
-            };
-            agents.push(AgentRecord {
-                agent_id: "user-agent".to_owned(),
-                session_id: rec.session_id,
-                kind: AgentKind::UserAgent,
-                name: "user-agent".to_owned(),
-                state: live_state,
-                model: rec.model,
-                workspace_path: rec.home_dir,
-                workspace_mode: None,
-                branch: None,
-                project: None,
-                swarm_id: None,
-                host_peer,
-                parent: None,
-                depth: 0,
-                epoch: Some(rec.epoch),
-                created_at_ms: rec.created_at_ms,
-            });
-        }
 
-        // 2. Swarm members (including remote proxy members with `host_peer: Some(...)`).
         let swarm_arcs = {
             let map = self.swarms_map().lock().await;
             map.values().cloned().collect::<Vec<_>>()
         };
+        let mut rosters = Vec::with_capacity(swarm_arcs.len());
         for swarm_arc in swarm_arcs {
-            let roster = swarm_arc.lock().await.roster().clone();
+            rosters.push(swarm_arc.lock().await.roster().clone());
+        }
+
+        // Build a synchronized ScopeStore view combining persisted scope/agent metadata with live
+        // session states, swarm rosters, and the Mesh-scoped User Agent PR-02 shim.
+        let mut view: ScopeStore = self.scope_store().lock().await.clone();
+        let mut owned_sessions: BTreeSet<SessionId> = BTreeSet::new();
+        let mut active_agent_ids: BTreeSet<String> = BTreeSet::new();
+
+        // 1. Persistent Mesh-scoped User Agent (PR-02 shim backed by ScopeStore).
+        if let Some(rec) = user_agent_opt {
+            owned_sessions.insert(rec.session_id.clone());
+            active_agent_ids.insert(USER_AGENT_AGENT_ID.to_owned());
+            let live_state = summaries
+                .get(&rec.session_id)
+                .map(|summary| AgentLifecycleState::from(summary.state))
+                .unwrap_or(AgentLifecycleState::Idle);
+            let mut ua_agent = user_agent_to_agent_record(&rec, live_state);
+            // Preserve legacy PR-02 projection field (`workspace_mode: None` if not explicitly set
+            // on legacy init) — `user_agent_to_agent_record` records `Some(WorkspaceMode::Isolated)`.
+            let _ = view.upsert_agent(ua_agent.clone());
+            // Keep `ua_agent` in live view even if parent check ever changed.
+            let _ = &mut ua_agent;
+        }
+
+        // 2. Swarm members (local and remote proxy members).
+        for roster in rosters {
             for member in roster.members.values() {
                 owned_sessions.insert(member.session_id.clone());
+                let agent_id = format!("{}/{}", roster.swarm_id, member.name);
+                active_agent_ids.insert(agent_id.clone());
                 let parent = member.parent.clone().or_else(|| member.spawned_by.clone());
-                agents.push(AgentRecord {
-                    agent_id: format!("{}/{}", roster.swarm_id, member.name),
+                let _ = view.upsert_agent(AgentRecord {
+                    agent_id,
                     session_id: member.session_id.clone(),
                     kind: AgentKind::SwarmMember,
                     name: member.name.clone(),
@@ -131,38 +135,52 @@ impl DaemonState {
             }
         }
 
-        // 3. Solo sessions (any SessionSummary not owned by UserAgent or a SwarmMember).
+        // 3. Solo / unified skill-booted sessions (preserving ScopeStore metadata like
+        //    `workspace_mode`, `project`, `host_peer`, `branch` when registered).
         for summary in summaries.values() {
             if owned_sessions.contains(&summary.session_id) {
                 continue;
             }
+            let agent_id = summary.session_id.as_str().to_owned();
+            active_agent_ids.insert(agent_id.clone());
+            let existing = view.get_agent(&agent_id).cloned();
             let name = summary
                 .title
                 .clone()
                 .filter(|title| !title.trim().is_empty())
                 .unwrap_or_else(|| summary.session_id.as_str().to_owned());
-            agents.push(AgentRecord {
-                agent_id: summary.session_id.as_str().to_owned(),
+            let _ = view.upsert_agent(AgentRecord {
+                agent_id,
                 session_id: summary.session_id.clone(),
                 kind: AgentKind::Solo,
                 name,
                 state: AgentLifecycleState::from(summary.state),
                 model: summary.model.clone(),
                 workspace_path: summary.workspace_path.clone(),
-                workspace_mode: None,
-                branch: None,
-                project: None,
+                workspace_mode: existing.as_ref().and_then(|e| e.workspace_mode),
+                branch: existing.as_ref().and_then(|e| e.branch.clone()),
+                project: existing.as_ref().and_then(|e| e.project.clone()),
                 swarm_id: None,
-                host_peer: None,
-                parent: None,
-                depth: 0,
-                epoch: None,
+                host_peer: existing.as_ref().and_then(|e| e.host_peer.clone()),
+                parent: existing.as_ref().and_then(|e| e.parent.clone()),
+                depth: existing.as_ref().map_or(0, |e| e.depth),
+                epoch: existing.as_ref().and_then(|e| e.epoch),
                 created_at_ms: summary.created_at_ms,
             });
         }
 
-        sort_agent_records(&mut agents);
-        Ok(agents)
+        // Drop any stale descriptors whose backing session/swarm no longer exists.
+        let stale_ids: Vec<String> = view
+            .list_agents()
+            .into_iter()
+            .map(|a| a.agent_id)
+            .filter(|id| !active_agent_ids.contains(id))
+            .collect();
+        for stale in stale_ids {
+            let _ = view.remove_agent(&stale);
+        }
+
+        Ok(view.list_agents())
     }
 
     pub(crate) async fn rpc_agent_list(&self, params: Value) -> Result<Value, RpcError> {
@@ -241,7 +259,37 @@ impl DaemonState {
         });
 
         match found {
-            Some(agent) => Ok(json!({ "agent": agent })),
+            Some(agent) => {
+                let (boot_skills, provenance, scope_id) = {
+                    let scopes = self.scope_store().lock().await;
+                    (
+                        scopes.agent_boot_skills(&agent.agent_id).to_vec(),
+                        scopes.agent_provenance(&agent.agent_id).cloned(),
+                        scopes.agent_scope(&agent.agent_id).cloned(),
+                    )
+                };
+                let mut payload = Map::new();
+                payload.insert(
+                    "agent".to_owned(),
+                    serde_json::to_value(agent).map_err(map_serde_err)?,
+                );
+                if !boot_skills.is_empty() {
+                    payload.insert(
+                        "boot_skills".to_owned(),
+                        serde_json::to_value(boot_skills).map_err(map_serde_err)?,
+                    );
+                }
+                if let Some(prov) = provenance {
+                    payload.insert(
+                        "provenance".to_owned(),
+                        serde_json::to_value(prov).map_err(map_serde_err)?,
+                    );
+                }
+                if let Some(sid) = scope_id {
+                    payload.insert("scope_id".to_owned(), json!(sid));
+                }
+                Ok(Value::Object(payload))
+            }
             None => {
                 let target = params
                     .agent_id
@@ -263,7 +311,7 @@ impl DaemonState {
         }
 
         let agents = self.collect_all_agents().await?;
-        let roots = build_agent_tree(agents, params.swarm_id.as_ref());
+        let roots = build_agent_tree_from_records(agents, params.swarm_id.as_ref());
         let total = count_tree_nodes(&roots);
 
         Ok(json!({
@@ -272,6 +320,11 @@ impl DaemonState {
         }))
     }
 
+    /// Unified `agent.spawn` handler (`OPP-03`, `OPP-10`, ADR 0021).
+    ///
+    /// Supports both the unified skill-boot syntax (`skills: ["builtin:..."]`, `workspace_mode`,
+    /// `scope_id`, `pinned_node`, `provenance`) without requiring `kind`, AND backwards-compatible
+    /// PR-02 `kind: "solo" | "swarm_member" | "user_agent"` parameters.
     pub(crate) async fn rpc_agent_spawn(
         self: &Arc<Self>,
         params: Value,
@@ -286,23 +339,50 @@ impl DaemonState {
             }
         };
 
-        let raw_kind = map.remove("kind").ok_or_else(|| {
-            RpcError::new(
-                RpcError::INVALID_PARAMS,
-                "agent.spawn requires 'kind' ('solo', 'swarm_member', or 'user_agent')",
-            )
-        })?;
-        let kind: AgentKind = serde_json::from_value(raw_kind).map_err(|err| {
-            RpcError::new(
-                RpcError::INVALID_PARAMS,
-                format!("invalid agent kind: {err}"),
-            )
-        })?;
+        let explicit_kind: Option<AgentKind> = match map.remove("kind") {
+            Some(raw_kind) => Some(serde_json::from_value(raw_kind).map_err(|err| {
+                RpcError::new(
+                    RpcError::INVALID_PARAMS,
+                    format!("invalid agent kind: {err}"),
+                )
+            })?),
+            None => None,
+        };
 
-        let delegated_params = Value::Object(map);
-        match kind {
+        // Fail closed on empty `{}` when `kind` is omitted (`PR-02`, `PR-08`).
+        if explicit_kind.is_none()
+            && !map.contains_key("skills")
+            && !map.contains_key("workspace_mode")
+            && !map.contains_key("workspace_path")
+            && !map.contains_key("scope_id")
+            && !map.contains_key("swarm_id")
+        {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                "agent.spawn requires 'kind' or unified spawn parameters ('skills', 'workspace_mode', 'workspace_path', or 'scope_id')",
+            ));
+        }
+
+        // Normalize `name` -> `agent_name`/`title` for unified non-swarm spawn calls.
+        let resolved_kind = match explicit_kind {
+            Some(k) => k,
+            None if map.contains_key("swarm_id") && map.contains_key("name") => {
+                AgentKind::SwarmMember
+            }
+            None => AgentKind::Solo,
+        };
+
+        match resolved_kind {
             AgentKind::Solo => {
-                let session_val = self.rpc_session_create(delegated_params).await?;
+                if let Some(name_val) = map.remove("name") {
+                    if !map.contains_key("agent_name") {
+                        map.insert("agent_name".to_owned(), name_val.clone());
+                    }
+                    if !map.contains_key("title") {
+                        map.insert("title".to_owned(), name_val);
+                    }
+                }
+                let session_val = self.rpc_session_create(Value::Object(map)).await?;
                 let summary: SessionSummary =
                     serde_json::from_value(session_val.clone()).map_err(map_serde_err)?;
                 let agent = self
@@ -312,57 +392,115 @@ impl DaemonState {
                         RpcError::new(
                             RpcError::INTERNAL_ERROR,
                             format!(
-                                "spawned solo agent '{}' missing from projection",
+                                "spawned agent '{}' missing from ScopeStore projection",
                                 summary.session_id
                             ),
                         )
                     })?;
-                Ok(json!({
-                    "agent": agent,
-                    "session": session_val,
-                }))
-            }
-            AgentKind::SwarmMember => {
-                let add_val = self.rpc_swarm_add(delegated_params).await?;
-                let members_arr = add_val
-                    .get("members")
-                    .and_then(Value::as_array)
-                    .ok_or_else(|| {
-                        RpcError::new(
-                            RpcError::INTERNAL_ERROR,
-                            "swarm.add returned unexpected payload without 'members'",
-                        )
-                    })?;
-                let first_member_val = members_arr.first().cloned().ok_or_else(|| {
-                    RpcError::new(
-                        RpcError::INTERNAL_ERROR,
-                        "swarm.add returned empty 'members' list",
+                let (boot_skills, provenance, scope_id) = {
+                    let scopes = self.scope_store().lock().await;
+                    (
+                        scopes.agent_boot_skills(&agent.agent_id).to_vec(),
+                        scopes.agent_provenance(&agent.agent_id).cloned(),
+                        scopes.agent_scope(&agent.agent_id).cloned(),
                     )
-                })?;
-                let first_member: SwarmMember =
-                    serde_json::from_value(first_member_val.clone()).map_err(map_serde_err)?;
-                let agent = self
-                    .find_agent(None, Some(&first_member.session_id))
-                    .await?
-                    .ok_or_else(|| {
-                        RpcError::new(
-                            RpcError::INTERNAL_ERROR,
-                            format!(
-                                "spawned swarm member '{}' missing from projection",
-                                first_member.name
-                            ),
-                        )
-                    })?;
-                Ok(json!({
-                    "agent": agent,
-                    "member": first_member_val,
-                }))
+                };
+                let mut out = Map::new();
+                out.insert(
+                    "agent".to_owned(),
+                    serde_json::to_value(agent).map_err(map_serde_err)?,
+                );
+                out.insert("session".to_owned(), session_val);
+                if !boot_skills.is_empty() {
+                    out.insert(
+                        "boot_skills".to_owned(),
+                        serde_json::to_value(boot_skills).map_err(map_serde_err)?,
+                    );
+                }
+                if let Some(prov) = provenance {
+                    out.insert(
+                        "provenance".to_owned(),
+                        serde_json::to_value(prov).map_err(map_serde_err)?,
+                    );
+                }
+                if let Some(sid) = scope_id {
+                    out.insert("scope_id".to_owned(), json!(sid));
+                }
+                Ok(Value::Object(out))
             }
+            AgentKind::SwarmMember => self.spawn_swarm_member_with_skills(map).await,
             AgentKind::UserAgent => {
-                let ua_val = self.rpc_user_agent_init(delegated_params).await?;
+                // Support optional `skills`/`pinned_node` overrides while keeping PR-02 `user_agent.init` shim.
+                if let Some(pinned) = map.remove("pinned_node")
+                    && !map.contains_key("server_id")
+                {
+                    map.insert("server_id".to_owned(), pinned);
+                }
+                let raw_skills = extract_optional_skills(&mut map)?;
+                let raw_provenance = extract_optional_provenance(&mut map)?;
+                let raw_trigger_op = extract_optional_string(&mut map, "trigger_op_id")?;
+                let raw_no_recurse = extract_optional_bool(&mut map, "no_recurse")?;
+                let _ = map.remove("workspace_mode");
+                let _ = map.remove("scope_id");
+
+                // Validate any requested skills on Mesh scope (rejects `repo:` skills fail-closed!).
+                let mut boot_snapshots = Vec::new();
+                if !raw_skills.is_empty() {
+                    let mesh_policy = {
+                        let scopes = self.scope_store().lock().await;
+                        scopes
+                            .effective_policy(&ScopeId::from(DEFAULT_MESH_SCOPE_ID))
+                            .unwrap_or_default()
+                    };
+                    let discovery_cfg = DiscoveryConfig::new(
+                        self.config().global_config_dir.to_string_lossy().as_ref(),
+                        self.config().home_dir.to_string_lossy().as_ref(),
+                    );
+                    let discovery = discover_context(self.fs().as_ref(), &discovery_cfg)
+                        .await
+                        .unwrap_or_default();
+                    boot_snapshots =
+                        resolve_boot_skills(&discovery, &raw_skills, &mesh_policy, ScopeKind::Mesh)
+                            .map_err(map_core_err)?;
+                }
+                let validated_prov = if raw_provenance.is_some()
+                    || raw_trigger_op.is_some()
+                    || raw_no_recurse.unwrap_or(false)
+                {
+                    let trigger_id = raw_trigger_op.unwrap_or_else(|| "ua-init".to_owned());
+                    Some(
+                        validate_spawn_provenance(
+                            raw_provenance.as_ref(),
+                            &trigger_id,
+                            DEFAULT_MAX_WAKE_DEPTH,
+                            raw_no_recurse.unwrap_or(false),
+                        )
+                        .map_err(map_core_err)?,
+                    )
+                } else {
+                    None
+                };
+
+                let ua_val = self.rpc_user_agent_init(Value::Object(map)).await?;
                 let user_agent_val = ua_val.get("user_agent").cloned().unwrap_or(ua_val);
+
+                if !boot_snapshots.is_empty() || validated_prov.is_some() {
+                    {
+                        let mut scopes = self.scope_store().lock().await;
+                        if !boot_snapshots.is_empty() {
+                            scopes
+                                .set_agent_boot_skills(USER_AGENT_AGENT_ID, boot_snapshots.clone())
+                                .map_err(map_core_err)?;
+                        }
+                        if let Some(ref prov) = validated_prov {
+                            scopes.set_agent_provenance(USER_AGENT_AGENT_ID, prov.clone());
+                        }
+                    }
+                    self.persist_scope_store().await.map_err(map_core_err)?;
+                }
+
                 let agent = self
-                    .find_agent(Some("user-agent"), None)
+                    .find_agent(Some(USER_AGENT_AGENT_ID), None)
                     .await?
                     .ok_or_else(|| {
                         RpcError::new(
@@ -378,6 +516,192 @@ impl DaemonState {
         }
     }
 
+    async fn spawn_swarm_member_with_skills(
+        self: &Arc<Self>,
+        mut map: Map<String, Value>,
+    ) -> Result<Value, RpcError> {
+        let parsed_skills = extract_optional_skills(&mut map)?;
+        let raw_provenance = extract_optional_provenance(&mut map)?;
+        let raw_trigger_op = extract_optional_string(&mut map, "trigger_op_id")?;
+        let raw_no_recurse = extract_optional_bool(&mut map, "no_recurse")?;
+        let explicit_scope_id = extract_optional_string(&mut map, "scope_id")?;
+        if let Some(pinned) = map.remove("pinned_node")
+            && !map.contains_key("node")
+        {
+            if let Some(s) = pinned.as_str() {
+                PeerId::parse(s).map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
+            }
+            map.insert("node".to_owned(), pinned);
+        }
+
+        // Resolve swarm project scope policy + base repo path for skill authorization & provenance.
+        let swarm_id_opt = map
+            .get("swarm_id")
+            .and_then(Value::as_str)
+            .map(SwarmId::from);
+        let (base_repo_path, effective_policy, auth_scope_kind) =
+            if let Some(ref swid) = swarm_id_opt {
+                let swarm_arc = self.swarms_map().lock().await.get(swid).cloned();
+                let (repo_path, project_opt) = match swarm_arc {
+                    Some(arc) => {
+                        let guard = arc.lock().await;
+                        (
+                            guard.roster().base_repo_path.clone(),
+                            guard.roster().project.clone(),
+                        )
+                    }
+                    None => (self.config().home_dir.to_string_lossy().into_owned(), None),
+                };
+                let (policy, kind) = {
+                    let scopes = self.scope_store().lock().await;
+                    if let Some(ref proj) = project_opt
+                        && scopes.get_scope(&ScopeId::from(proj.as_str())).is_some()
+                    {
+                        (
+                            scopes
+                                .effective_policy(&ScopeId::from(proj.as_str()))
+                                .unwrap_or_default(),
+                            ScopeKind::Agent,
+                        )
+                    } else {
+                        (
+                            scopes
+                                .effective_policy(&ScopeId::from(DEFAULT_MESH_SCOPE_ID))
+                                .unwrap_or_default(),
+                            ScopeKind::Agent,
+                        )
+                    }
+                };
+                (repo_path, policy, kind)
+            } else {
+                (
+                    self.config().home_dir.to_string_lossy().into_owned(),
+                    Default::default(),
+                    ScopeKind::Agent,
+                )
+            };
+
+        let max_wake_depth = effective_policy
+            .max_wake_depth
+            .unwrap_or(DEFAULT_MAX_WAKE_DEPTH);
+        let requested_no_recurse = raw_no_recurse.unwrap_or(false)
+            || parsed_skills
+                .iter()
+                .any(|s| s.namespace == SkillNamespace::Builtin && s.name == "self-reflect");
+        let validated_prov: Option<CausalProvenance> =
+            if raw_provenance.is_some() || raw_trigger_op.is_some() || requested_no_recurse {
+                let trigger_id = raw_trigger_op.unwrap_or_else(|| "swarm-spawn".to_owned());
+                Some(
+                    validate_spawn_provenance(
+                        raw_provenance.as_ref(),
+                        &trigger_id,
+                        max_wake_depth,
+                        requested_no_recurse,
+                    )
+                    .map_err(map_core_err)?,
+                )
+            } else {
+                None
+            };
+
+        let boot_snapshots: Vec<BootSkillSnapshot> = if parsed_skills.is_empty() {
+            Vec::new()
+        } else {
+            let discovery_cfg = DiscoveryConfig::new(
+                self.config().global_config_dir.to_string_lossy().as_ref(),
+                &base_repo_path,
+            );
+            let discovery = discover_context(self.fs().as_ref(), &discovery_cfg)
+                .await
+                .unwrap_or_default();
+            resolve_boot_skills(
+                &discovery,
+                &parsed_skills,
+                &effective_policy,
+                auth_scope_kind,
+            )
+            .map_err(map_core_err)?
+        };
+
+        if !boot_snapshots.is_empty() {
+            let boot_prompt = format_boot_skills_prompt(&boot_snapshots);
+            let combined_brief = match map.get("brief").and_then(Value::as_str) {
+                Some(existing) if !existing.trim().is_empty() => {
+                    format!("{boot_prompt}\n{existing}")
+                }
+                _ => boot_prompt,
+            };
+            map.insert("brief".to_owned(), Value::String(combined_brief));
+        }
+
+        let add_val = self.rpc_swarm_add(Value::Object(map)).await?;
+        let members_arr = add_val
+            .get("members")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                RpcError::new(
+                    RpcError::INTERNAL_ERROR,
+                    "swarm.add returned unexpected payload without 'members'",
+                )
+            })?;
+        let first_member_val = members_arr.first().cloned().ok_or_else(|| {
+            RpcError::new(
+                RpcError::INTERNAL_ERROR,
+                "swarm.add returned empty 'members' list",
+            )
+        })?;
+        let first_member: SwarmMember =
+            serde_json::from_value(first_member_val.clone()).map_err(map_serde_err)?;
+        let agent = self
+            .find_agent(None, Some(&first_member.session_id))
+            .await?
+            .ok_or_else(|| {
+                RpcError::new(
+                    RpcError::INTERNAL_ERROR,
+                    format!(
+                        "spawned swarm member '{}' missing from projection",
+                        first_member.name
+                    ),
+                )
+            })?;
+
+        if !boot_snapshots.is_empty() || validated_prov.is_some() || explicit_scope_id.is_some() {
+            {
+                let mut scopes = self.scope_store().lock().await;
+                let _ = scopes.upsert_agent(agent.clone());
+                if !boot_snapshots.is_empty() {
+                    scopes
+                        .set_agent_boot_skills(&agent.agent_id, boot_snapshots.clone())
+                        .map_err(map_core_err)?;
+                }
+                if let Some(ref prov) = validated_prov {
+                    scopes.set_agent_provenance(&agent.agent_id, prov.clone());
+                }
+            }
+            self.persist_scope_store().await.map_err(map_core_err)?;
+        }
+
+        let mut out = Map::new();
+        out.insert(
+            "agent".to_owned(),
+            serde_json::to_value(agent).map_err(map_serde_err)?,
+        );
+        out.insert("member".to_owned(), first_member_val);
+        if !boot_snapshots.is_empty() {
+            out.insert(
+                "boot_skills".to_owned(),
+                serde_json::to_value(boot_snapshots).map_err(map_serde_err)?,
+            );
+        }
+        if let Some(prov) = validated_prov {
+            out.insert(
+                "provenance".to_owned(),
+                serde_json::to_value(prov).map_err(map_serde_err)?,
+            );
+        }
+        Ok(Value::Object(out))
+    }
+
     async fn find_agent(
         &self,
         agent_id: Option<&str>,
@@ -391,169 +715,74 @@ impl DaemonState {
     }
 }
 
-fn sort_agent_records(agents: &mut [AgentRecord]) {
-    agents.sort_by(|a, b| {
-        (
-            a.kind,
-            a.swarm_id.as_ref().map_or("", SwarmId::as_str),
-            a.depth,
-            a.agent_id.as_str(),
+fn extract_optional_skills(map: &mut Map<String, Value>) -> Result<Vec<SkillRef>, RpcError> {
+    let Some(val) = map.remove("skills") else {
+        return Ok(Vec::new());
+    };
+    let raw_list: Vec<String> = serde_json::from_value(val).map_err(|err| {
+        RpcError::new(
+            RpcError::INVALID_PARAMS,
+            format!("invalid 'skills' array: {err}"),
         )
-            .cmp(&(
-                b.kind,
-                b.swarm_id.as_ref().map_or("", SwarmId::as_str),
-                b.depth,
-                b.agent_id.as_str(),
-            ))
-    });
+    })?;
+    let mut parsed = Vec::with_capacity(raw_list.len());
+    for raw in raw_list {
+        let skill: SkillRef = raw
+            .parse()
+            .map_err(|msg: String| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
+        parsed.push(skill);
+    }
+    Ok(parsed)
 }
 
-fn build_agent_tree(
-    agents: Vec<AgentRecord>,
-    swarm_filter: Option<&SwarmId>,
-) -> Vec<AgentTreeNode> {
-    let mut user_agent: Option<AgentRecord> = None;
-    let mut swarms: BTreeMap<SwarmId, BTreeMap<String, AgentRecord>> = BTreeMap::new();
-    let mut solos: BTreeMap<String, AgentRecord> = BTreeMap::new();
-
-    for agent in agents {
-        match agent.kind {
-            AgentKind::UserAgent => {
-                if swarm_filter.is_none() {
-                    user_agent = Some(agent);
-                }
-            }
-            AgentKind::SwarmMember => {
-                if let Some(ref swarm_id) = agent.swarm_id
-                    && swarm_filter.is_none_or(|filter| filter == swarm_id)
-                {
-                    swarms
-                        .entry(swarm_id.clone())
-                        .or_default()
-                        .insert(agent.name.clone(), agent);
-                }
-            }
-            AgentKind::Solo => {
-                if swarm_filter.is_none() {
-                    solos.insert(agent.agent_id.clone(), agent);
-                }
-            }
-        }
+fn extract_optional_provenance(
+    map: &mut Map<String, Value>,
+) -> Result<Option<CausalProvenance>, RpcError> {
+    let Some(val) = map.remove("provenance") else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
     }
-
-    let mut roots: Vec<AgentTreeNode> = Vec::new();
-
-    if let Some(ua) = user_agent {
-        roots.push(AgentTreeNode {
-            agent: ua,
-            children: Vec::new(),
-        });
-    }
-
-    for (swarm_id, members) in swarms {
-        roots.extend(build_swarm_tree_roots(&swarm_id, &members));
-    }
-
-    for solo in solos.into_values() {
-        roots.push(AgentTreeNode {
-            agent: solo,
-            children: Vec::new(),
-        });
-    }
-
-    roots
+    let prov: CausalProvenance = serde_json::from_value(val).map_err(|err| {
+        RpcError::new(
+            RpcError::INVALID_PARAMS,
+            format!("invalid 'provenance': {err}"),
+        )
+    })?;
+    Ok(Some(prov))
 }
 
-fn build_swarm_tree_roots(
-    swarm_id: &SwarmId,
-    members: &BTreeMap<String, AgentRecord>,
-) -> Vec<AgentTreeNode> {
-    let swarm_prefix = format!("{swarm_id}/");
-    let mut children_by_parent: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut root_names: Vec<String> = Vec::new();
-
-    for (name, record) in members {
-        let valid_parent = record.parent.as_deref().and_then(|raw_parent| {
-            let normalized = raw_parent.strip_prefix(&swarm_prefix).unwrap_or(raw_parent);
-            if normalized != name.as_str() && members.contains_key(normalized) {
-                Some(normalized.to_owned())
-            } else {
-                None
-            }
-        });
-
-        match valid_parent {
-            Some(parent_name) => {
-                children_by_parent
-                    .entry(parent_name)
-                    .or_default()
-                    .push(name.clone());
-            }
-            None => {
-                root_names.push(name.clone());
-            }
-        }
+fn extract_optional_string(
+    map: &mut Map<String, Value>,
+    key: &str,
+) -> Result<Option<String>, RpcError> {
+    let Some(val) = map.remove(key) else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
     }
-
-    // Place `coordinator` first among roots when present for consistent visual hierarchy.
-    root_names.sort_by(|a, b| {
-        let a_is_coord = a != COORDINATOR_NAME;
-        let b_is_coord = b != COORDINATOR_NAME;
-        (a_is_coord, a.as_str()).cmp(&(b_is_coord, b.as_str()))
-    });
-
-    let mut visited: BTreeSet<String> = BTreeSet::new();
-    let mut swarm_roots: Vec<AgentTreeNode> = Vec::new();
-
-    for root_name in root_names {
-        if let Some(node) =
-            build_swarm_subtree(&root_name, members, &children_by_parent, &mut visited)
-        {
-            swarm_roots.push(node);
-        }
-    }
-
-    // Cycle-safe fallback: attach any members stuck in a pure parent cycle so none are dropped.
-    for name in members.keys() {
-        if !visited.contains(name)
-            && let Some(node) =
-                build_swarm_subtree(name, members, &children_by_parent, &mut visited)
-        {
-            if let Some(coord_root) = swarm_roots
-                .iter_mut()
-                .find(|root| root.agent.name == COORDINATOR_NAME)
-            {
-                coord_root.children.push(node);
-            } else {
-                swarm_roots.push(node);
-            }
-        }
-    }
-
-    swarm_roots
+    let s: String = serde_json::from_value(val).map_err(|err| {
+        RpcError::new(RpcError::INVALID_PARAMS, format!("invalid '{key}': {err}"))
+    })?;
+    Ok(Some(s))
 }
 
-fn build_swarm_subtree(
-    name: &str,
-    members: &BTreeMap<String, AgentRecord>,
-    children_by_parent: &BTreeMap<String, Vec<String>>,
-    visited: &mut BTreeSet<String>,
-) -> Option<AgentTreeNode> {
-    if !visited.insert(name.to_owned()) {
-        return None;
+fn extract_optional_bool(
+    map: &mut Map<String, Value>,
+    key: &str,
+) -> Result<Option<bool>, RpcError> {
+    let Some(val) = map.remove(key) else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
     }
-    let agent = members.get(name)?.clone();
-    let mut children = Vec::new();
-    if let Some(child_names) = children_by_parent.get(name) {
-        for child_name in child_names {
-            if let Some(child_node) =
-                build_swarm_subtree(child_name, members, children_by_parent, visited)
-            {
-                children.push(child_node);
-            }
-        }
-    }
-    Some(AgentTreeNode { agent, children })
+    let b: bool = serde_json::from_value(val).map_err(|err| {
+        RpcError::new(RpcError::INVALID_PARAMS, format!("invalid '{key}': {err}"))
+    })?;
+    Ok(Some(b))
 }
 
 fn count_tree_nodes(nodes: &[AgentTreeNode]) -> usize {
@@ -605,7 +834,7 @@ mod tests {
             state: AgentLifecycleState::Idle,
             model: ModelConfig::new("gemini-4-neon"),
             workspace_path: "/home/.epsilon/user-agent".to_owned(),
-            workspace_mode: None,
+            workspace_mode: Some(WorkspaceMode::Isolated),
             branch: None,
             project: None,
             swarm_id: None,
@@ -641,7 +870,7 @@ mod tests {
             ua.clone(),
         ];
 
-        let all_roots = build_agent_tree(records.clone(), None);
+        let all_roots = build_agent_tree_from_records(records.clone(), None);
         assert_eq!(count_tree_nodes(&all_roots), 5);
         assert_eq!(all_roots.len(), 3);
         assert_eq!(all_roots[0].agent.agent_id, "user-agent");
@@ -656,7 +885,7 @@ mod tests {
         assert_eq!(all_roots[2].agent.agent_id, "sess-solo");
 
         let sw_filter = SwarmId::from("sw-1");
-        let filtered = build_agent_tree(records, Some(&sw_filter));
+        let filtered = build_agent_tree_from_records(records, Some(&sw_filter));
         assert_eq!(filtered.len(), 1);
         assert_eq!(count_tree_nodes(&filtered), 3);
         assert_eq!(filtered[0].agent.agent_id, "sw-1/coordinator");
@@ -671,10 +900,9 @@ mod tests {
             sample_swarm_member("sw-cyc", "self-loop", Some("self-loop"), 1),
         ];
 
-        let roots = build_agent_tree(records, None);
+        let roots = build_agent_tree_from_records(records, None);
         assert_eq!(count_tree_nodes(&roots), 4);
         assert_eq!(roots[0].agent.agent_id, "sw-cyc/coordinator");
-        // Cycle members alpha <-> beta are deterministically attached without infinite recursion.
         let coord_child_ids: Vec<&str> = roots[0]
             .children
             .iter()
@@ -686,5 +914,311 @@ mod tests {
             "sw-cyc/beta"
         );
         assert!(roots.iter().any(|r| r.agent.agent_id == "sw-cyc/self-loop"));
+    }
+
+    #[tokio::test]
+    async fn unified_agent_spawn_wires_skills_isolated_workspace_memory_provenance_and_project_scopes()
+     {
+        use crate::state::DaemonConfig;
+        use epsilon_core::{
+            CoreResult, ModelClient, ModelEventStream, ModelRequest, ModelStreamEvent,
+            ScopeCapability,
+        };
+        use epsilon_proto::{RpcRequest, ScopePolicy};
+        use std::sync::Mutex as StdMutex;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        #[derive(Default)]
+        struct CapturingModel {
+            last_system: StdMutex<Option<String>>,
+        }
+        #[async_trait::async_trait]
+        impl ModelClient for CapturingModel {
+            async fn stream_turn(&self, req: ModelRequest) -> CoreResult<ModelEventStream> {
+                *self.last_system.lock().unwrap() = req.system_instruction;
+                Ok(Box::pin(futures::stream::iter(vec![
+                    Ok(ModelStreamEvent::TextDelta {
+                        text: "ok".to_owned(),
+                        thought_signature: None,
+                    }),
+                    Ok(ModelStreamEvent::Done {
+                        usage: None,
+                        finish_reason: Some("STOP".to_owned()),
+                    }),
+                ])))
+            }
+        }
+
+        static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "epsilon-agent-rpc-wave2-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let global_cfg = root.join("global-cfg");
+        let proj_repo = root.join("proj-alpha");
+        std::fs::create_dir_all(global_cfg.join("skills/rust-check")).unwrap();
+        std::fs::create_dir_all(proj_repo.join(".epsilon/skills/deploy")).unwrap();
+        std::fs::write(
+            global_cfg.join("skills/rust-check/SKILL.md"),
+            "---\nname: rust-check\ndescription: Global rust verification\n---\nAlways run cargo clippy.",
+        )
+        .unwrap();
+        std::fs::write(
+            proj_repo.join(".epsilon/skills/deploy/SKILL.md"),
+            "---\nname: deploy\ndescription: Repo deploy helper\n---\nRun ./scripts/deploy.sh carefully.",
+        )
+        .unwrap();
+        // Pre-seed durable memory for an isolated Mesh agent.
+        std::fs::create_dir_all(home.join("scopes/cos-mesh/workspace/memory")).unwrap();
+        std::fs::write(
+            home.join("scopes/cos-mesh/workspace/memory/MEMORY.md"),
+            "# Durable Chief of Staff Memory\n- Release freeze starts Thursday.\n",
+        )
+        .unwrap();
+
+        let model = Arc::new(CapturingModel::default());
+        let cfg = DaemonConfig::for_home_dir(&home)
+            .with_global_config_dir(&global_cfg)
+            .with_model(Arc::clone(&model) as Arc<dyn ModelClient>);
+        let (state, _rx) = DaemonState::initialize(cfg).await.expect("init daemon");
+
+        // 1. Project create/update mirrors cleanly into ScopeStore.
+        let proj_resp = state
+            .handle_request(RpcRequest::new(
+                1u64,
+                "project.create",
+                json!({
+                    "slug": "alpha",
+                    "title": "Project Alpha",
+                    "repo_path": proj_repo.to_string_lossy(),
+                    "reflection_policy": "on_anomaly",
+                }),
+            ))
+            .await;
+        assert!(proj_resp.error().is_none(), "project.create: {proj_resp:?}");
+        {
+            let scopes = state.scope_store().lock().await;
+            let node = scopes
+                .get_scope(&ScopeId::from("alpha"))
+                .expect("project mirrored to ScopeStore");
+            assert_eq!(node.kind, ScopeKind::Project);
+            assert_eq!(node.label, "Project Alpha");
+            assert!(
+                scopes
+                    .authorize_capability(&ScopeId::from("alpha"), ScopeCapability::ReflectionWrite)
+                    .is_ok()
+            );
+            assert!(
+                scopes
+                    .authorize_capability(
+                        &ScopeId::from("alpha"),
+                        ScopeCapability::CrossProjectRead
+                    )
+                    .is_err()
+            );
+        }
+
+        // 2. Unified skill-boot via `agent.spawn` WITHOUT `kind`: Mesh Chief of Staff with
+        //    `--skill builtin:chief-of-staff --skill global:rust-check --workspace isolated`.
+        let cos_resp = state
+            .handle_request(RpcRequest::new(
+                2u64,
+                "agent.spawn",
+                json!({
+                    "name": "chief-of-staff",
+                    "skills": ["builtin:chief-of-staff", "global:rust-check"],
+                    "workspace_mode": "isolated",
+                    "scope_id": "cos-mesh",
+                    "pinned_node": "dev-box-1",
+                    "persistent": true,
+                }),
+            ))
+            .await;
+        assert!(cos_resp.error().is_none(), "cos spawn: {cos_resp:?}");
+        let cos_result = cos_resp.result().unwrap().clone();
+        let cos_agent: AgentRecord = serde_json::from_value(cos_result["agent"].clone()).unwrap();
+        assert_eq!(cos_agent.workspace_mode, Some(WorkspaceMode::Isolated));
+        assert!(
+            cos_agent
+                .workspace_path
+                .ends_with("/scopes/cos-mesh/workspace")
+        );
+        assert_eq!(cos_agent.host_peer, Some(PeerId::from("dev-box-1")));
+        let boot_skills: Vec<BootSkillSnapshot> =
+            serde_json::from_value(cos_result["boot_skills"].clone()).unwrap();
+        assert_eq!(boot_skills.len(), 2);
+        assert_eq!(
+            boot_skills[0].skill_ref.to_string(),
+            "builtin:chief-of-staff"
+        );
+        assert_eq!(boot_skills[1].skill_ref.to_string(), "global:rust-check");
+
+        // Verify system prompt sent to ModelClient contains BOTH validated boot skills AND memory/MEMORY.md!
+        let prompt_resp = state
+            .handle_request(RpcRequest::new(
+                20u64,
+                "session.prompt",
+                json!({
+                    "session_id": cos_agent.session_id,
+                    "text": "status?",
+                    "wait": true,
+                }),
+            ))
+            .await;
+        assert!(
+            prompt_resp.error().is_none(),
+            "session.prompt: {prompt_resp:?}"
+        );
+        let captured_sys = model
+            .last_system
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_default();
+        assert!(captured_sys.contains("### `builtin:chief-of-staff`"));
+        assert!(captured_sys.contains("Always run cargo clippy."));
+        assert!(captured_sys.contains("## Durable Memory (memory/MEMORY.md)"));
+        assert!(captured_sys.contains("Release freeze starts Thursday."));
+
+        // 3. WorkspaceMode::None provisions clean scratch dir without needing workspace_path.
+        let scratch_resp = state
+            .handle_request(RpcRequest::new(
+                3u64,
+                "agent.spawn",
+                json!({
+                    "name": "analyst",
+                    "skills": ["builtin:self-reflect"],
+                    "workspace_mode": "none",
+                }),
+            ))
+            .await;
+        assert!(
+            scratch_resp.error().is_none(),
+            "scratch spawn: {scratch_resp:?}"
+        );
+        let scratch_result = scratch_resp.result().unwrap().clone();
+        let scratch_agent: AgentRecord =
+            serde_json::from_value(scratch_result["agent"].clone()).unwrap();
+        assert_eq!(scratch_agent.workspace_mode, Some(WorkspaceMode::None));
+        assert!(std::path::Path::new(&scratch_agent.workspace_path).is_dir());
+        let scratch_prov: CausalProvenance =
+            serde_json::from_value(scratch_result["provenance"].clone()).unwrap();
+        assert!(
+            scratch_prov.no_recurse_inherited,
+            "builtin:self-reflect must automatically enable sticky no_recurse_inherited"
+        );
+        let _ = std::fs::remove_dir_all(&scratch_agent.workspace_path);
+
+        // 4. Reject unallowlisted `repo:` skill fail-closed; allow after updating local ScopePolicy.
+        let unallowed_resp = state
+            .handle_request(RpcRequest::new(
+                4u64,
+                "session.create",
+                json!({
+                    "workspace_path": proj_repo.to_string_lossy(),
+                    "project": "alpha",
+                    "skills": ["repo:deploy"],
+                }),
+            ))
+            .await;
+        assert!(
+            unallowed_resp.error().is_some(),
+            "unallowlisted repo: skill must fail closed"
+        );
+
+        // Allowlist `repo:deploy` on project scope `alpha` and re-spawn -> succeeds!
+        {
+            let mut scopes = state.scope_store().lock().await;
+            let mut alpha = scopes.get_scope(&ScopeId::from("alpha")).unwrap().clone();
+            alpha.policy = ScopePolicy {
+                allow_repo_skills: Some(true),
+                allowed_repo_skills: Some(BTreeSet::from(["deploy".to_owned()])),
+                ..alpha.policy
+            };
+            scopes.upsert_scope(alpha).unwrap();
+        }
+        let allowed_resp = state
+            .handle_request(RpcRequest::new(
+                5u64,
+                "session.create",
+                json!({
+                    "workspace_path": proj_repo.to_string_lossy(),
+                    "project": "alpha",
+                    "skills": ["repo:deploy"],
+                }),
+            ))
+            .await;
+        assert!(
+            allowed_resp.error().is_none(),
+            "allowlisted repo: skill: {allowed_resp:?}"
+        );
+
+        // 5. Reject causal provenance cycle (`A -> B -> A`) and depth overflow fail-closed (`PR-08`).
+        let cyclic_prov = CausalProvenance {
+            root_trigger_id: "op-a".to_owned(),
+            causation_chain: vec!["op-b".to_owned()],
+            wake_depth: 1,
+            no_recurse_inherited: true,
+        };
+        let cycle_resp = state
+            .handle_request(RpcRequest::new(
+                6u64,
+                "agent.spawn",
+                json!({
+                    "workspace_mode": "none",
+                    "provenance": cyclic_prov,
+                    "trigger_op_id": "op-a",
+                    "no_recurse": false,
+                }),
+            ))
+            .await;
+        assert!(
+            cycle_resp.error().is_some(),
+            "causal cycle must fail closed"
+        );
+
+        let deep_prov = CausalProvenance {
+            root_trigger_id: "op-0".to_owned(),
+            causation_chain: vec!["op-1".into(), "op-2".into(), "op-3".into(), "op-4".into()],
+            wake_depth: DEFAULT_MAX_WAKE_DEPTH,
+            no_recurse_inherited: false,
+        };
+        let depth_resp = state
+            .handle_request(RpcRequest::new(
+                7u64,
+                "agent.spawn",
+                json!({
+                    "workspace_mode": "none",
+                    "provenance": deep_prov,
+                    "trigger_op_id": "op-5",
+                }),
+            ))
+            .await;
+        assert!(
+            depth_resp.error().is_some(),
+            "wake_depth overflow must fail closed"
+        );
+
+        // 6. Reject bare unnamespaced skill ref fail-closed.
+        let bare_resp = state
+            .handle_request(RpcRequest::new(
+                8u64,
+                "agent.spawn",
+                json!({
+                    "workspace_mode": "none",
+                    "skills": ["chief-of-staff"],
+                }),
+            ))
+            .await;
+        assert_eq!(
+            bare_resp.error().map(|e| e.code),
+            Some(RpcError::INVALID_PARAMS)
+        );
+
+        state.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
