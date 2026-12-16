@@ -222,6 +222,10 @@ struct NetworkState {
     inboxes: BTreeMap<PeerId, BTreeMap<(u64, u64), QueuedFrame>>,
     /// Symmetric partitioned peer pairs normalized as `(min, max)`.
     partitions: BTreeSet<(PeerId, PeerId)>,
+    /// Deterministic per-destination forced drop countdown (`drop_next_frames`).
+    forced_drops: BTreeMap<PeerId, usize>,
+    /// Deterministic per-destination forced duplicate countdown (`duplicate_next_frames`).
+    forced_duplicates: BTreeMap<PeerId, usize>,
     fault_profile: FaultProfile,
     next_seq: u64,
     stats: FakeBusStats,
@@ -291,6 +295,90 @@ impl FakeBusNetwork {
     /// Restore all partitioned links.
     pub fn heal_all(&self) {
         self.lock().partitions.clear();
+    }
+
+    /// Isolate `peer` from every other currently registered peer (simulating offline mode or
+    /// permanent VM loss, ADR 0021, `PR-01`).
+    pub fn isolate_peer(&self, peer: &PeerId) {
+        let mut guard = self.lock();
+        let others: Vec<PeerId> = guard
+            .inboxes
+            .keys()
+            .filter(|id| *id != peer)
+            .cloned()
+            .collect();
+        for other in others {
+            guard.partitions.insert(canonical_pair(peer, &other));
+        }
+    }
+
+    /// Heal all partitioned links between `peer` and every other currently registered peer.
+    pub fn rejoin_peer(&self, peer: &PeerId) {
+        let mut guard = self.lock();
+        let others: Vec<PeerId> = guard
+            .inboxes
+            .keys()
+            .filter(|id| *id != peer)
+            .cloned()
+            .collect();
+        for other in others {
+            guard.partitions.remove(&canonical_pair(peer, &other));
+        }
+    }
+
+    /// Sever all bidirectional links between `group_a` and `group_b` (ADR 0021, `PR-01`).
+    pub fn partition_group(&self, group_a: &[PeerId], group_b: &[PeerId]) {
+        let mut guard = self.lock();
+        for a in group_a {
+            for b in group_b {
+                if a != b {
+                    guard.partitions.insert(canonical_pair(a, b));
+                }
+            }
+        }
+    }
+
+    /// Restore all bidirectional links between `group_a` and `group_b`.
+    pub fn heal_group(&self, group_a: &[PeerId], group_b: &[PeerId]) {
+        let mut guard = self.lock();
+        for a in group_a {
+            for b in group_b {
+                if a != b {
+                    guard.partitions.remove(&canonical_pair(a, b));
+                }
+            }
+        }
+    }
+
+    /// Deterministically drop the next `count` frames addressed to `to` (counted in
+    /// `FakeBusStats::dropped_frames`, ADR 0021, `PR-01`).
+    pub fn drop_next_frames(&self, to: &PeerId, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let mut guard = self.lock();
+        let entry = guard.forced_drops.entry(to.clone()).or_insert(0);
+        *entry = entry.saturating_add(count);
+    }
+
+    /// Deterministically duplicate the next `count` frames addressed to `to` (counted in
+    /// `FakeBusStats::duplicated_frames`, ADR 0021, `PR-01`).
+    pub fn duplicate_next_frames(&self, to: &PeerId, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let mut guard = self.lock();
+        let entry = guard.forced_duplicates.entry(to.clone()).or_insert(0);
+        *entry = entry.saturating_add(count);
+    }
+
+    /// Deterministically shuffle every registered peer inbox in sorted `PeerId` order using
+    /// `SeededRng` (ADR 0021, `PR-01`).
+    pub fn shuffle_all_inboxes(&self) {
+        let peers: Vec<PeerId> = self.lock().inboxes.keys().cloned().collect();
+        for peer in peers {
+            self.shuffle_inbox(&peer);
+        }
     }
 
     pub fn is_partitioned(&self, a: &PeerId, b: &PeerId) -> bool {
@@ -365,6 +453,18 @@ impl FakeBusNetwork {
         guard.stats.sent_frames = guard.stats.sent_frames.saturating_add(1);
         let profile = guard.fault_profile;
 
+        // Targeted deterministic forced drop injection (takes priority over probabilistic drop).
+        if let Some(remaining) = guard.forced_drops.get_mut(to)
+            && *remaining > 0
+        {
+            *remaining -= 1;
+            if *remaining == 0 {
+                guard.forced_drops.remove(to);
+            }
+            guard.stats.dropped_frames = guard.stats.dropped_frames.saturating_add(1);
+            return Ok(());
+        }
+
         // Transient in-flight packet drop simulation.
         if profile.drop_permille > 0
             && (self.rng.next_u64() % 1000) < u64::from(profile.drop_permille)
@@ -387,9 +487,21 @@ impl FakeBusNetwork {
             inbox.insert((deliver_at, seq), frame);
         }
 
-        // Duplicate delivery simulation.
-        if profile.duplicate_permille > 0
-            && (self.rng.next_u64() % 1000) < u64::from(profile.duplicate_permille)
+        // Targeted or probabilistic duplicate delivery simulation.
+        let forced_dup = if let Some(remaining) = guard.forced_duplicates.get_mut(to)
+            && *remaining > 0
+        {
+            *remaining -= 1;
+            if *remaining == 0 {
+                guard.forced_duplicates.remove(to);
+            }
+            true
+        } else {
+            false
+        };
+        if forced_dup
+            || (profile.duplicate_permille > 0
+                && (self.rng.next_u64() % 1000) < u64::from(profile.duplicate_permille))
         {
             let dup_deliver_at = compute_deliver_at(now, profile, &self.rng);
             let dup_seq = guard.next_seq;
