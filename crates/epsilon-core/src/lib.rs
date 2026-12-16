@@ -24,14 +24,20 @@ pub mod user_agent;
 
 pub use agent_loop::{
     AgentControlHandle, AgentLoop, AgentLoopConfig, AgentRuntimeDeps, DEFAULT_BASH_TAIL_MAX_BYTES,
-    DEFAULT_MAX_TURN_ITERATIONS, DEFAULT_VIEW_IMAGE_MAX_BYTES, QueuedSystemNotice, TurnRunSummary,
-    detect_image_mime, truncate_tail_utf8,
+    DEFAULT_MAX_TURN_ITERATIONS, DEFAULT_VIEW_IMAGE_MAX_BYTES, JsonlLoadReport, QueuedSystemNotice,
+    TurnRunSummary, detect_image_mime, enforce_active_writer_lease,
+    parse_jsonl_bytes_with_tail_quarantine, parse_jsonl_with_tail_quarantine,
+    repair_unmatched_tool_calls, truncate_tail_utf8,
 };
 pub use base64::{decode_base64, encode_base64};
 pub use bus::{
-    BusTransport, EnvelopeCipher, FileTransferReceiver, JoinCertAuthorizer, OfflineSwarmSync,
-    SignatureSigner, SignatureVerifier, chunk_file_for_transfer, constant_time_eq, hash_swarm_id,
-    issue_join_cert, open_rendezvous_envelope, seal_rendezvous_envelope, sha256, sha256_hex,
+    ActiveWriterLease, ActiveWriterLeasePolicy, BusTransport, CardTriageState,
+    DEFAULT_LEASE_HEARTBEAT_MS, DEFAULT_LEASE_PRE_EXPIRY_KILLPG_MARGIN_MS, DEFAULT_LEASE_TTL_MS,
+    EnvelopeCipher, FileTransferReceiver, JoinCertAuthorizer, LeaseGrantRecord, LeaseGuardDecision,
+    MemoryConflict, MemoryMaterialization, OfflineSwarmSync, ScopeSyncEnvelope, ScopeSyncLog,
+    ScopeSyncOpKind, SessionDagProjection, SignatureSigner, SignatureVerifier,
+    chunk_file_for_transfer, constant_time_eq, hash_swarm_id, issue_join_cert,
+    open_rendezvous_envelope, seal_rendezvous_envelope, sha256, sha256_hex,
     validate_transfer_rel_path,
 };
 pub use compute::{

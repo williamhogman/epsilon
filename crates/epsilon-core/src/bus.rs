@@ -20,6 +20,32 @@ use crate::error::{CoreError, CoreResult};
 const MAX_ID_LEN: usize = 128;
 const INITIAL_TRANSFER_BUF_CAP: usize = 64 * 1024;
 
+/// Causal happened-before boundary captured from a committed `RevokeCert` envelope (`PR-01`,
+/// `PR-08`, ADR 0021). An op signed by a revoked certificate is considered a preserved historical
+/// DAG ancestor iff it strictly happened-before at least one committed `RevokeCert` for that cert.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RevocationCutoff {
+    rev_lamport_ts: u64,
+    rev_author_peer: PeerId,
+    rev_author_seq: u64,
+    clock: CausalClock,
+}
+
+impl RevocationCutoff {
+    fn op_strictly_precedes(
+        &self,
+        author_peer: &PeerId,
+        author_seq: u64,
+        op_lamport_ts: u64,
+        op_clock: &CausalClock,
+    ) -> bool {
+        author_seq > 0
+            && author_seq <= self.clock.get(author_peer)
+            && op_lamport_ts < self.rev_lamport_ts
+            && op_clock.get(&self.rev_author_peer) < self.rev_author_seq
+    }
+}
+
 /// Deterministic offline multi-master causal/CRDT sync log (`[D40]`, `PR-01`, `PR-08`, ADR 0016).
 ///
 /// Operations are keyed by total deterministic order `(lamport_ts, author_peer, op_id)` so all
@@ -35,6 +61,7 @@ pub struct OfflineSwarmSync {
     author_seqs: BTreeMap<PeerId, BTreeMap<u64, String>>,
     clock: CausalClock,
     revoked_certs: BTreeSet<String>,
+    revocation_cutoffs: BTreeMap<String, BTreeMap<(u64, PeerId, String), RevocationCutoff>>,
     max_lamport_ts: u64,
 }
 
@@ -49,6 +76,7 @@ impl OfflineSwarmSync {
             author_seqs: BTreeMap::new(),
             clock: CausalClock::new(),
             revoked_certs: BTreeSet::new(),
+            revocation_cutoffs: BTreeMap::new(),
             max_lamport_ts: 0,
         }
     }
@@ -75,6 +103,21 @@ impl OfflineSwarmSync {
 
     pub fn revoked_certs(&self) -> &BTreeSet<String> {
         &self.revoked_certs
+    }
+
+    fn is_historical_under_revocation(
+        &self,
+        cert_id: &str,
+        author_peer: &PeerId,
+        author_seq: u64,
+        op_lamport_ts: u64,
+        op_clock: &CausalClock,
+    ) -> bool {
+        self.revocation_cutoffs.get(cert_id).is_some_and(|cutoffs| {
+            cutoffs
+                .values()
+                .any(|c| c.op_strictly_precedes(author_peer, author_seq, op_lamport_ts, op_clock))
+        })
     }
 
     pub fn ops(&self) -> &BTreeMap<(u64, PeerId, String), SyncEnvelope> {
@@ -160,16 +203,31 @@ impl OfflineSwarmSync {
         }
         validate_sync_op_kind(&env.kind)?;
 
-        // Check local propagated revocations first (fail closed even before caller syncs authz).
-        if self.revoked_certs.contains(&cert.claims.cert_id) {
-            return Err(CoreError::InvalidState(format!(
-                "join cert '{}' is revoked in swarm sync state",
-                cert.claims.cert_id
-            )));
-        }
-
-        // Verify author peer join certificate against CA, swarm, project, validity window, and revocations.
-        let role = authz.authorize(cert, &env.author_peer, now_ms, verifier)?;
+        // Causal-watermark tombstone revocation (ADR 0021, PR-01, PR-08):
+        // Historical ops causally preceding a RevokeCert watermark remain valid even when
+        // delivered out of order during anti-entropy; any op exceeding the watermark fails closed.
+        let role = if self.revoked_certs.contains(&cert.claims.cert_id) {
+            if !self.is_historical_under_revocation(
+                &cert.claims.cert_id,
+                &env.author_peer,
+                author_seq,
+                env.lamport_ts,
+                &env.clock,
+            ) {
+                return Err(CoreError::InvalidState(format!(
+                    "join cert '{}' is revoked in swarm sync state",
+                    cert.claims.cert_id
+                )));
+            }
+            let historical_authz = JoinCertAuthorizer::new(
+                authz.ca_public_key_hex(),
+                authz.swarm_id().clone(),
+                authz.project().cloned(),
+            );
+            historical_authz.authorize(cert, &env.author_peer, now_ms, verifier)?
+        } else {
+            authz.authorize(cert, &env.author_peer, now_ms, verifier)?
+        };
         if cert.claims.swarm_id != self.swarm_id {
             return Err(CoreError::InvalidState(format!(
                 "join cert swarm_id '{}' does not match sync swarm '{}'",
@@ -309,12 +367,28 @@ impl OfflineSwarmSync {
             )));
         }
 
-        // Commit atomically using tombstone cert revocation (ADR 0021, PR-02, PR-08):
-        // record `cert_id` to reject all future ops signed by that cert while NEVER deleting
-        // already-committed historical DAG ancestors.
-        if let SyncOpKind::RevokeCert { ref cert_id } = env.kind {
+        // Commit atomically using causal-watermark tombstone cert revocation (ADR 0021, PR-01, PR-08):
+        // Historical ops causally observed at or before `env.clock` are NEVER deleted; only ops
+        // strictly exceeding the revocation watermark are excluded so out-of-order peers converge
+        // 100% byte-identically.
+        let newly_revoked_cert = if let SyncOpKind::RevokeCert { ref cert_id } = env.kind {
             self.revoked_certs.insert(cert_id.clone());
-        }
+            self.revocation_cutoffs
+                .entry(cert_id.clone())
+                .or_default()
+                .insert(
+                    (env.lamport_ts, env.author_peer.clone(), env.op_id.clone()),
+                    RevocationCutoff {
+                        rev_lamport_ts: env.lamport_ts,
+                        rev_author_peer: env.author_peer.clone(),
+                        rev_author_seq: author_seq,
+                        clock: env.clock.clone(),
+                    },
+                );
+            Some(cert_id.clone())
+        } else {
+            None
+        };
 
         self.seen_op_ids.insert(env.op_id.clone());
         self.op_digests.insert(env.op_id.clone(), incoming_digest);
@@ -334,7 +408,54 @@ impl OfflineSwarmSync {
         self.max_lamport_ts = self.max_lamport_ts.max(env.lamport_ts);
         let key = (env.lamport_ts, env.author_peer.clone(), env.op_id.clone());
         self.ops.insert(key, env);
+        if let Some(rev_cert_id) = newly_revoked_cert {
+            self.exclude_post_revocation_ops(&rev_cert_id);
+        }
         Ok(true)
+    }
+
+    /// Exclude only ops signed by `cert_id` whose `author_seq` strictly exceeds the revocation
+    /// causal watermark, preserving all causally-preceding historical ancestors intact (`PR-01`).
+    fn exclude_post_revocation_ops(&mut self, cert_id: &str) {
+        let mut excluded_op_ids = BTreeSet::new();
+        for env in self.ops.values() {
+            if self.op_certs.get(&env.op_id).map(String::as_str) == Some(cert_id)
+                && !self.is_historical_under_revocation(
+                    cert_id,
+                    &env.author_peer,
+                    env.clock.get(&env.author_peer),
+                    env.lamport_ts,
+                    &env.clock,
+                )
+            {
+                excluded_op_ids.insert(env.op_id.clone());
+            }
+        }
+        if excluded_op_ids.is_empty() {
+            return;
+        }
+        self.ops
+            .retain(|_, env| !excluded_op_ids.contains(&env.op_id));
+        for op_id in &excluded_op_ids {
+            self.seen_op_ids.remove(op_id);
+            self.op_digests.remove(op_id);
+            self.op_certs.remove(op_id);
+        }
+        self.author_seqs.clear();
+        self.clock = CausalClock::new();
+        self.max_lamport_ts = 0;
+        for env in self.ops.values() {
+            let seq = env.clock.get(&env.author_peer);
+            let seqs = self.author_seqs.entry(env.author_peer.clone()).or_default();
+            seqs.insert(seq, env.op_id.clone());
+            self.max_lamport_ts = self.max_lamport_ts.max(env.lamport_ts);
+        }
+        for (peer, seqs) in &self.author_seqs {
+            let prefix = contiguous_prefix(seqs);
+            if prefix > 0 {
+                self.clock.entries.insert(peer.clone(), prefix);
+            }
+        }
     }
 
     /// Compute the exact missing operations that `remote_clock` has not yet observed, returned
@@ -1396,6 +1517,7 @@ pub struct ScopeSyncLog {
     author_seqs: BTreeMap<PeerId, BTreeMap<u64, String>>,
     clock: CausalClock,
     revoked_certs: BTreeSet<String>,
+    revocation_cutoffs: BTreeMap<String, BTreeMap<(u64, PeerId, String), RevocationCutoff>>,
     root_ca_issuers: BTreeSet<PeerId>,
     retired_peers: BTreeSet<PeerId>,
     lease_grants_by_epoch: BTreeMap<u64, LeaseGrantRecord>,
@@ -1413,6 +1535,7 @@ impl ScopeSyncLog {
             author_seqs: BTreeMap::new(),
             clock: CausalClock::new(),
             revoked_certs: BTreeSet::new(),
+            revocation_cutoffs: BTreeMap::new(),
             root_ca_issuers: BTreeSet::new(),
             retired_peers: BTreeSet::new(),
             lease_grants_by_epoch: BTreeMap::new(),
@@ -1448,6 +1571,21 @@ impl ScopeSyncLog {
 
     pub fn revoked_certs(&self) -> &BTreeSet<String> {
         &self.revoked_certs
+    }
+
+    fn is_historical_under_revocation(
+        &self,
+        cert_id: &str,
+        author_peer: &PeerId,
+        author_seq: u64,
+        op_lamport_ts: u64,
+        op_clock: &CausalClock,
+    ) -> bool {
+        self.revocation_cutoffs.get(cert_id).is_some_and(|cutoffs| {
+            cutoffs
+                .values()
+                .any(|c| c.op_strictly_precedes(author_peer, author_seq, op_lamport_ts, op_clock))
+        })
     }
 
     pub fn root_ca_issuers(&self) -> &BTreeSet<PeerId> {
@@ -1565,15 +1703,31 @@ impl ScopeSyncLog {
         let author_seq = self.validate_envelope_structure(&env)?;
         self.check_live_peer_and_break_glass(&env)?;
 
-        // Check local tombstoned revocations first (fail closed even before caller syncs authz).
-        if self.revoked_certs.contains(&cert.claims.cert_id) {
-            return Err(CoreError::InvalidState(format!(
-                "join cert '{}' is revoked in scope sync state",
-                cert.claims.cert_id
-            )));
-        }
-
-        let role = authz.authorize(cert, &env.author_peer, now_ms, verifier)?;
+        // Causal-watermark tombstone revocation (ADR 0021, PR-01, PR-08):
+        // Historical ops causally preceding a RevokeCert watermark remain valid even when
+        // delivered out of order during anti-entropy; any op exceeding the watermark fails closed.
+        let role = if self.revoked_certs.contains(&cert.claims.cert_id) {
+            if !self.is_historical_under_revocation(
+                &cert.claims.cert_id,
+                &env.author_peer,
+                author_seq,
+                env.lamport_ts,
+                &env.clock,
+            ) {
+                return Err(CoreError::InvalidState(format!(
+                    "join cert '{}' is revoked in scope sync state",
+                    cert.claims.cert_id
+                )));
+            }
+            let historical_authz = JoinCertAuthorizer::new(
+                authz.ca_public_key_hex(),
+                authz.swarm_id().clone(),
+                authz.project().cloned(),
+            );
+            historical_authz.authorize(cert, &env.author_peer, now_ms, verifier)?
+        } else {
+            authz.authorize(cert, &env.author_peer, now_ms, verifier)?
+        };
         if cert.claims.swarm_id.as_str() != self.scope_id.as_str() {
             return Err(CoreError::InvalidState(format!(
                 "join cert swarm_id '{}' does not match sync scope '{}'",
@@ -1849,15 +2003,29 @@ impl ScopeSyncLog {
             );
         }
 
-        // Tombstone cert revocation (ADR 0021, PR-02, PR-08): record cert_id to block all
-        // future ops signed by that cert while NEVER deleting historical DAG ancestors.
-        match &env.kind {
+        // Causal-watermark tombstone cert revocation (ADR 0021, PR-01, PR-08): record cert_id
+        // and causal watermark to block all future ops signed by that cert while NEVER deleting
+        // causally-preceding historical DAG ancestors.
+        let newly_revoked_cert = match &env.kind {
             ScopeSyncOpKind::RevokeCert { cert_id }
             | ScopeSyncOpKind::BoardEntry(SyncOpKind::RevokeCert { cert_id }) => {
                 self.revoked_certs.insert(cert_id.clone());
+                self.revocation_cutoffs
+                    .entry(cert_id.clone())
+                    .or_default()
+                    .insert(
+                        (env.lamport_ts, env.author_peer.clone(), env.op_id.clone()),
+                        RevocationCutoff {
+                            rev_lamport_ts: env.lamport_ts,
+                            rev_author_peer: env.author_peer.clone(),
+                            rev_author_seq: author_seq,
+                            clock: env.clock.clone(),
+                        },
+                    );
+                Some(cert_id.clone())
             }
-            _ => {}
-        }
+            _ => None,
+        };
 
         self.seen_op_ids.insert(env.op_id.clone());
         self.op_digests.insert(env.op_id.clone(), incoming_digest);
@@ -1877,7 +2045,75 @@ impl ScopeSyncLog {
         self.max_lamport_ts = self.max_lamport_ts.max(env.lamport_ts);
         let key = (env.lamport_ts, env.author_peer.clone(), env.op_id.clone());
         self.ops.insert(key, env);
+        if let Some(rev_cert_id) = newly_revoked_cert {
+            self.exclude_post_revocation_ops(&rev_cert_id);
+        }
         Ok(true)
+    }
+
+    /// Exclude only ops signed by `cert_id` whose `author_seq` strictly exceeds the revocation
+    /// causal watermark, preserving all causally-preceding historical DAG ancestors intact (`PR-01`).
+    fn exclude_post_revocation_ops(&mut self, cert_id: &str) {
+        let mut excluded_op_ids = BTreeSet::new();
+        for env in self.ops.values() {
+            if self.op_certs.get(&env.op_id).map(String::as_str) == Some(cert_id)
+                && !self.is_historical_under_revocation(
+                    cert_id,
+                    &env.author_peer,
+                    env.clock.get(&env.author_peer),
+                    env.lamport_ts,
+                    &env.clock,
+                )
+            {
+                excluded_op_ids.insert(env.op_id.clone());
+            }
+        }
+        if excluded_op_ids.is_empty() {
+            return;
+        }
+        self.ops
+            .retain(|_, env| !excluded_op_ids.contains(&env.op_id));
+        for op_id in &excluded_op_ids {
+            self.seen_op_ids.remove(op_id);
+            self.op_digests.remove(op_id);
+            self.op_certs.remove(op_id);
+        }
+        self.author_seqs.clear();
+        self.clock = CausalClock::new();
+        self.max_lamport_ts = 0;
+        self.lease_grants_by_epoch.clear();
+        for env in self.ops.values() {
+            let seq = env.clock.get(&env.author_peer);
+            let seqs = self.author_seqs.entry(env.author_peer.clone()).or_default();
+            seqs.insert(seq, env.op_id.clone());
+            self.max_lamport_ts = self.max_lamport_ts.max(env.lamport_ts);
+            if let ScopeSyncOpKind::LeaseGrant {
+                epoch,
+                holder_peer,
+                ttl_ms,
+                break_glass_root_ca,
+            } = &env.kind
+            {
+                self.lease_grants_by_epoch.insert(
+                    *epoch,
+                    LeaseGrantRecord {
+                        epoch: *epoch,
+                        holder_peer: holder_peer.clone(),
+                        ttl_ms: *ttl_ms,
+                        break_glass_root_ca: *break_glass_root_ca,
+                        granted_by: env.author_peer.clone(),
+                        op_id: env.op_id.clone(),
+                        created_at_ms: env.created_at_ms,
+                    },
+                );
+            }
+        }
+        for (peer, seqs) in &self.author_seqs {
+            let prefix = contiguous_prefix(seqs);
+            if prefix > 0 {
+                self.clock.entries.insert(peer.clone(), prefix);
+            }
+        }
     }
 
     /// Compute missing operations that `remote_clock` has not yet observed, returned in

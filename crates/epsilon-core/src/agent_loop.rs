@@ -295,8 +295,8 @@ impl AgentLoop {
     /// and deterministically appends synthetic interrupted `ToolResult` crash-repair entries
     /// for any trailing unmatched `FunctionCall` / `ToolCall`.
     pub async fn load(deps: AgentRuntimeDeps, config: AgentLoopConfig) -> CoreResult<Self> {
-        let raw = deps.fs.read_to_string(&config.session_path).await?;
-        let report = parse_jsonl_with_tail_quarantine(&raw)?;
+        let raw = deps.fs.read_bytes(&config.session_path).await?;
+        let report = parse_jsonl_bytes_with_tail_quarantine(&raw)?;
         let tree = report.tree;
         let branch = tree.active_branch()?;
         let root = branch.first().ok_or_else(|| {
@@ -1593,6 +1593,13 @@ pub struct JsonlLoadReport {
 /// Any interior malformed line, any newline-terminated malformed line, or any line violating
 /// `SessionTree` structural invariants fails closed with [`CoreError::CorruptSessionLog`].
 pub fn parse_jsonl_with_tail_quarantine(raw: &str) -> CoreResult<JsonlLoadReport> {
+    parse_jsonl_bytes_with_tail_quarantine(raw.as_bytes())
+}
+
+/// Byte-level variant of [`parse_jsonl_with_tail_quarantine`] that also safely quarantines a torn
+/// mid-codepoint UTF-8 fragment at EOF while failing closed on invalid UTF-8 on any interior or
+/// newline-terminated line (`PR-08`, ADR 0021).
+pub fn parse_jsonl_bytes_with_tail_quarantine(raw: &[u8]) -> CoreResult<JsonlLoadReport> {
     let mut tree = SessionTree::new();
     if raw.is_empty() {
         return Ok(JsonlLoadReport {
@@ -1602,13 +1609,29 @@ pub fn parse_jsonl_with_tail_quarantine(raw: &str) -> CoreResult<JsonlLoadReport
         });
     }
 
-    let ends_with_newline = raw.ends_with('\n');
-    let segments: Vec<&str> = raw.split('\n').collect();
+    let ends_with_newline = raw.ends_with(b"\n");
+    let segments: Vec<&[u8]> = raw.split(|&b| b == b'\n').collect();
     let last_idx = segments.len().saturating_sub(1);
 
-    for (idx, segment) in segments.iter().enumerate() {
+    for (idx, segment_bytes) in segments.iter().enumerate() {
         let line_no = idx + 1;
         let is_unterminated_tail = !ends_with_newline && idx == last_idx;
+        let segment = match std::str::from_utf8(segment_bytes) {
+            Ok(s) => s,
+            Err(err) => {
+                if is_unterminated_tail {
+                    return Ok(JsonlLoadReport {
+                        tree,
+                        quarantined_tail: Some(String::from_utf8_lossy(segment_bytes).into_owned()),
+                        needs_peer_resync: true,
+                    });
+                }
+                return Err(CoreError::CorruptSessionLog {
+                    line: line_no,
+                    message: format!("invalid UTF-8 on line {line_no}: {err}"),
+                });
+            }
+        };
         let trimmed = segment.trim();
         if trimmed.is_empty() {
             continue;
@@ -1626,7 +1649,7 @@ pub fn parse_jsonl_with_tail_quarantine(raw: &str) -> CoreResult<JsonlLoadReport
                 if is_unterminated_tail {
                     return Ok(JsonlLoadReport {
                         tree,
-                        quarantined_tail: Some((*segment).to_owned()),
+                        quarantined_tail: Some(segment.to_owned()),
                         needs_peer_resync: true,
                     });
                 }
