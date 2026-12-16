@@ -35,6 +35,7 @@ Built strictly with Apple system frameworks (`SwiftUI`, `Foundation`, `Security`
 3. **Run on iOS Simulator or Device**:
    - Select the `EpsilonCompanion` scheme and an iOS 17+ Simulator or physical iPhone.
    - Press `Cmd+R` to build and run.
+   - For headless generic Simulator builds (`xcodebuild -destination 'generic/platform=iOS Simulator'`), target `ARCHS=arm64` (`project.yml` already excludes `x86_64` on `iphonesimulator*` to match the `aarch64-apple-ios-sim` XCFramework slice).
 
 ## Pairing
 

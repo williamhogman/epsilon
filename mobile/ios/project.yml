@@ -14,6 +14,10 @@ settings:
     ENABLE_USER_SCRIPT_SANDBOXING: YES
     DEAD_CODE_STRIPPING: YES
     TARGETED_DEVICE_FAMILY: "1,2"
+    # XCFramework Simulator slice is built for Apple Silicon (aarch64-apple-ios-sim).
+    # Generic iOS Simulator builds (`-destination 'generic/platform=iOS Simulator'`) must target ARCHS=arm64.
+    "ARCHS[sdk=iphonesimulator*]": arm64
+    "EXCLUDED_ARCHS[sdk=iphonesimulator*]": x86_64
 
 targets:
   EpsilonCompanion:

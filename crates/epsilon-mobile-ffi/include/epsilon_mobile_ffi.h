@@ -227,9 +227,16 @@ char *epsilon_mobile_verify_approval(
  * -------------------------------------------------------------------------- */
 
 /**
- * Project raw Attention Inbox JSON `{cards?: [Card], approvals?: [ApprovalRecord]}`
- * (bounded max 256 cards + 256 approvals) into a calm, urgency-sorted mobile
- * inbox view `{open_count, approval_count, question_count, items: [...]}`.
+ * Project Attention Inbox JSON — either a direct canonical
+ * `epsilon_proto::InboxProjectionSnapshot` (wrapped under `"projection"` or at
+ * the top level) or PR-02 fallback `{cards?, open_cards?, approvals?,
+ * triage_ops?, items?, decisions?, alerts?}` — into the canonical 5-tier
+ * unblock-oldest-first mobile inbox view:
+ * `{open_count, approval_count, question_count, tier_counts, pruned_count,
+ *   generated_at_ms, revision, cursor?, items: [...]}`.
+ *
+ * Deterministically prunes beyond 256 projected items by evicting oldest
+ * resolved/expired items first (hard DoS cap: 4096 raw entries).
  *
  * Free return value with `epsilon_mobile_string_free`.
  */
@@ -240,16 +247,33 @@ char *epsilon_mobile_parse_inbox_snapshot(
 
 /**
  * Construct and validate a `CardResponsePayload`, daemon-compatible
- * `card.respond` `RpcRequest`, and `MobileRendezvousMessage::RpcRequest`.
+ * `card.respond` (or cross-node `inbox.respond` when `peer_id` is provided)
+ * `RpcRequest`, and `MobileRendezvousMessage::RpcRequest`.
  *
  * Input JSON:
- * `{request_id?, swarm_id, card_id, actor?, choice_ids?, text?, action?, approved?, next_state?, data_json?}`
+ * `{request_id?, swarm_id?, peer_id?, card_id, actor?, delegated_by?, choice_ids?, text?, action?, approved?, next_state?, data_json?}`
  *
  * Returns `{"ok":true,"data":{"payload":...,"rpc_request":...,"message":...}}`.
  *
  * Free return value with `epsilon_mobile_string_free`.
  */
 char *epsilon_mobile_build_card_response_payload(const char *request_json);
+
+/**
+ * Construct and validate a durable snooze/unsnooze `CardTriageOp`,
+ * daemon-compatible `inbox.triage` `RpcRequest`, and
+ * `MobileRendezvousMessage::RpcRequest`.
+ *
+ * Input JSON:
+ * `{request_id?, card_id, snoozed_until_ms?, wake_on_activity?, actor?, peer_id?, updated_at_ms?}`
+ * (omit `snoozed_until_ms` or pass `null` to unsnooze; `wake_on_activity`
+ * defaults to `true`; `actor` defaults to `"user"`).
+ *
+ * Returns `{"ok":true,"data":{"op":...,"rpc_request":...,"message":...}}`.
+ *
+ * Free return value with `epsilon_mobile_string_free`.
+ */
+char *epsilon_mobile_build_inbox_triage_request(const char *request_json);
 
 /**
  * Project raw mesh/projects/swarms/board JSON into a calm Swarm Pulse view

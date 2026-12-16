@@ -3224,6 +3224,7 @@ async fn tui_slash_inbox_approve_deny_and_promote_dispatch_exact_rpcs() {
         vec![TuiAction::ApproveInbox {
             approval_id: "appr-1".to_owned(),
             for_swarm: false,
+            peer_id: None,
         }]
     );
     for act in actions {
@@ -3238,6 +3239,7 @@ async fn tui_slash_inbox_approve_deny_and_promote_dispatch_exact_rpcs() {
         vec![TuiAction::ApproveInbox {
             approval_id: "appr-1".to_owned(),
             for_swarm: true,
+            peer_id: None,
         }]
     );
     for act in actions {
@@ -3252,6 +3254,7 @@ async fn tui_slash_inbox_approve_deny_and_promote_dispatch_exact_rpcs() {
         vec![TuiAction::DenyInbox {
             approval_id: "appr-2".to_owned(),
             reason: Some("untrusted node".to_owned()),
+            peer_id: None,
         }]
     );
     for act in actions {
@@ -3284,7 +3287,15 @@ async fn tui_slash_inbox_approve_deny_and_promote_dispatch_exact_rpcs() {
     let seen = server.await.expect("server join");
     assert_eq!(
         seen[0],
-        ("inbox.list".to_owned(), json!({ "pending_only": false }))
+        (
+            "inbox.list".to_owned(),
+            json!({
+                "pending_only": false,
+                "include_remote": true,
+                "include_snoozed": true,
+                "include_resolved": true
+            })
+        )
     );
     assert_eq!(
         seen[1],
@@ -3318,4 +3329,446 @@ async fn tui_slash_inbox_approve_deny_and_promote_dispatch_exact_rpcs() {
             })
         )
     );
+}
+
+#[tokio::test]
+async fn tui_canonical_inbox_projection_5_tiers_provenance_calm_empty_and_triage_rpcs() {
+    use epsilon_proto::{
+        InboxItemKind, InboxProjectionItem, InboxProjectionSnapshot, InboxTier, PeerId,
+    };
+    use epsilon_tui::{ActiveView, DEFAULT_SNOOZE_DURATION_MS, RemoteInboxNodeStatus};
+
+    let (transport, mut handle) =
+        ChannelTransport::pair(ConnectionStatus::connected(ConnectionTarget::Local));
+    let mut state = AppState::new(ConnectionTarget::Local);
+    state.apply_session_snapshot(SessionSnapshot {
+        meta: sample_meta("sess-cos", None, Some("sw-main")),
+        state: SessionState::Idle,
+        entries: vec![],
+        tree_entries: vec![],
+        running_tasks: vec![],
+        last_seq: 0,
+        prompt_templates: vec![],
+    });
+    state.apply_swarm_snapshot(sample_swarm_snapshot());
+
+    // 1. Calm empty state when InboxOverlay opens with 0 items.
+    let open_actions = state.handle_key(alt(KeyCode::Char('i')));
+    assert_eq!(state.active_view, ActiveView::InboxOverlay);
+    assert_eq!(open_actions, vec![TuiAction::ListInbox]);
+    let empty_rendered = render_to_string(&state, 100, 28);
+    assert!(
+        empty_rendered.contains("All clear — 2 agents active"),
+        "expected calm empty state with active agents count, got:\n{empty_rendered}"
+    );
+
+    // 2. Hydrate canonical 5-tier InboxProjectionSnapshot with node_label + delegated_by.
+    let items = vec![
+        InboxProjectionItem {
+            id: "card-appr-1".to_owned(),
+            card_id: Some("card-appr-1".to_owned()),
+            approval_id: Some("appr-1".to_owned()),
+            tier: InboxTier::NeedsApproval,
+            item_kind: Some(InboxItemKind::Approval),
+            card_kind: Some("approval".to_owned()),
+            swarm_id: Some(SwarmId::from("sw-remote")),
+            peer_id: Some(PeerId::from("peer-dev-box")),
+            node_label: Some("dev-box".to_owned()),
+            title: "Approve prod deploy".to_owned(),
+            summary: "Deploy v2".to_owned(),
+            from: Some("chief-of-staff".to_owned()),
+            delegated_by: Some("user".to_owned()),
+            status: "open".to_owned(),
+            created_at_ms: 100,
+            updated_at_ms: 100,
+            ..InboxProjectionItem::default()
+        },
+        InboxProjectionItem {
+            id: "card-q-1".to_owned(),
+            card_id: Some("card-q-1".to_owned()),
+            tier: InboxTier::Questions,
+            item_kind: Some(InboxItemKind::Card),
+            card_kind: Some("question".to_owned()),
+            swarm_id: Some(SwarmId::from("sw-42")),
+            node_label: Some("local-box".to_owned()),
+            title: "Choose cache strategy".to_owned(),
+            from: Some("coordinator".to_owned()),
+            status: "open".to_owned(),
+            created_at_ms: 200,
+            updated_at_ms: 200,
+            ..InboxProjectionItem::default()
+        },
+        InboxProjectionItem {
+            id: "card-alert-1".to_owned(),
+            card_id: Some("card-alert-1".to_owned()),
+            tier: InboxTier::AlertsAndUpdates,
+            item_kind: Some(InboxItemKind::Alert),
+            title: "CI flake detected".to_owned(),
+            from: Some("self-reflect".to_owned()),
+            status: "open".to_owned(),
+            created_at_ms: 300,
+            updated_at_ms: 300,
+            ..InboxProjectionItem::default()
+        },
+        InboxProjectionItem {
+            id: "card-snz-1".to_owned(),
+            card_id: Some("card-snz-1".to_owned()),
+            tier: InboxTier::Snoozed,
+            item_kind: Some(InboxItemKind::Card),
+            title: "Deferred upgrade".to_owned(),
+            from: Some("director".to_owned()),
+            status: "open".to_owned(),
+            snoozed_until_ms: Some(9_000),
+            wake_on_activity: true,
+            created_at_ms: 400,
+            updated_at_ms: 400,
+            ..InboxProjectionItem::default()
+        },
+        InboxProjectionItem {
+            id: "card-res-1".to_owned(),
+            card_id: Some("card-res-1".to_owned()),
+            tier: InboxTier::Resolved,
+            item_kind: Some(InboxItemKind::Card),
+            title: "Done handoff".to_owned(),
+            from: Some("worker-1".to_owned()),
+            status: "resolved".to_owned(),
+            created_at_ms: 500,
+            updated_at_ms: 500,
+            ..InboxProjectionItem::default()
+        },
+    ];
+    let snap = InboxProjectionSnapshot::from_items(items, 1_000, 3, None);
+    let remote_nodes = vec![RemoteInboxNodeStatus {
+        peer_id: PeerId::from("peer-dev-box"),
+        node_label: "dev-box".to_owned(),
+        ok: true,
+        error: None,
+        item_count: 1,
+    }];
+
+    let snap_for_server = snap.clone();
+    let nodes_for_server = remote_nodes.clone();
+    let server = tokio::spawn(async move {
+        let mut seen = Vec::new();
+        while let Some(call) = handle.rpc_rx.recv().await {
+            seen.push((call.method.clone(), call.params.clone()));
+            let resp = match call.method.as_str() {
+                "inbox.list" => Ok(json!({
+                    "approvals": [],
+                    "pending_count": 0,
+                    "projection": snap_for_server,
+                    "remote_nodes": nodes_for_server,
+                })),
+                "inbox.triage" => Ok(json!({ "ok": true })),
+                "inbox.respond" => Ok(json!({ "ok": true })),
+                "inbox.approve" | "inbox.deny" => Ok(json!({ "ok": true })),
+                other => panic!("unexpected RPC method: {other}"),
+            };
+            let _ = call.reply.send(resp);
+        }
+        seen
+    });
+
+    for act in open_actions {
+        assert!(!dispatch_action(&transport, &mut state, act).await);
+    }
+    assert_eq!(state.inbox_active_count(), 3);
+
+    let rendered = render_to_string(&state, 120, 32);
+    for expected in [
+        "Needs Approval",
+        "Questions",
+        "Alerts & Updates",
+        "Snoozed",
+        "Resolved",
+        "[dev-box] chief-of-staff (delegated by user): Approve prod deploy",
+        "Choose cache strategy",
+        "CI flake detected",
+        "Deferred upgrade",
+        "Done handoff",
+        "remote:1/1",
+    ] {
+        assert!(
+            rendered.contains(expected),
+            "expected '{expected}' in Inbox overlay:\n{rendered}"
+        );
+    }
+    // Zero panics on tiny & degenerate terminals.
+    let _ = render_to_string(&state, 20, 6);
+    let _ = render_to_string(&state, 0, 0);
+
+    // 3. Keyboard triage: 'a' approves remote approval via inbox.approve (with peer_id).
+    let approve_acts = state.handle_key(key(KeyCode::Char('a')));
+    for act in approve_acts {
+        assert!(!dispatch_action(&transport, &mut state, act).await);
+    }
+
+    // 4. Keyboard triage: 's' snoozes selected item (card-appr-1) via durable inbox.triage.
+    let snooze_acts = state.handle_key(key(KeyCode::Char('s')));
+    for act in snooze_acts {
+        assert!(!dispatch_action(&transport, &mut state, act).await);
+    }
+
+    // 5. Move down 3 rows to the snoozed item and press 's' to unsnooze (snoozed_until_ms = null).
+    state.handle_key(key(KeyCode::Char('j')));
+    state.handle_key(key(KeyCode::Char('j')));
+    state.handle_key(key(KeyCode::Char('j')));
+    let unsnooze_acts = state.handle_key(key(KeyCode::Char('s')));
+    for act in unsnooze_acts {
+        assert!(!dispatch_action(&transport, &mut state, act).await);
+    }
+
+    // 6. Move up to Questions card and reply inline via 'r' + text + Enter -> inbox.respond.
+    state.handle_key(key(KeyCode::Char('k')));
+    state.handle_key(key(KeyCode::Char('k')));
+    assert!(state.handle_key(key(KeyCode::Char('r'))).is_empty());
+    assert!(state.inbox_overlay.replying);
+    type_text(&mut state, "Use explicit cache");
+    let reply_acts = state.handle_key(key(KeyCode::Enter));
+    assert!(!state.inbox_overlay.replying);
+    for act in reply_acts {
+        assert!(!dispatch_action(&transport, &mut state, act).await);
+    }
+
+    drop(transport);
+    let seen = server.await.expect("server join");
+    assert_eq!(seen[0].0, "inbox.list");
+    assert_eq!(seen[1].0, "inbox.approve");
+    assert_eq!(seen[1].1["approval_id"], "appr-1");
+    assert_eq!(seen[1].1["mode"], "once");
+    assert_eq!(seen[1].1["peer_id"], "peer-dev-box");
+
+    assert_eq!(seen[2].0, "inbox.triage");
+    assert_eq!(seen[2].1["card_id"], "card-appr-1");
+    assert_eq!(
+        seen[2].1["snoozed_until_ms"],
+        json!(1_000 + DEFAULT_SNOOZE_DURATION_MS)
+    );
+    assert_eq!(seen[2].1["wake_on_activity"], json!(true));
+    assert_eq!(seen[2].1["actor"], "user");
+    assert_eq!(seen[2].1["peer_id"], "peer-dev-box");
+
+    assert_eq!(seen[3].0, "inbox.triage");
+    assert_eq!(seen[3].1["card_id"], "card-snz-1");
+    assert_eq!(seen[3].1["snoozed_until_ms"], serde_json::Value::Null);
+    assert_eq!(seen[3].1["wake_on_activity"], json!(true));
+
+    assert_eq!(seen[4].0, "inbox.respond");
+    assert_eq!(seen[4].1["card_id"], "card-q-1");
+    assert_eq!(seen[4].1["answer"], "Use explicit cache");
+}
+
+#[tokio::test]
+async fn tui_wires_unified_agent_card_and_board_v2_threads_rpcs_and_renders() {
+    use epsilon_proto::{
+        AgentKind, AgentLifecycleState, AgentRecord, AgentTreeNode, BoardEntry, BoardEntryKind,
+        BoardThreadSummary, Card, CardKind, CardLifecycleState, ResolvedBoardEntry,
+    };
+    use epsilon_tui::{ActiveView, SwarmBoardTab};
+
+    let (transport, mut handle) =
+        ChannelTransport::pair(ConnectionStatus::connected(ConnectionTarget::Local));
+    let mut state = AppState::new(ConnectionTarget::Local);
+    state.apply_session_snapshot(SessionSnapshot {
+        meta: sample_meta("sess-coord", None, Some("sw-42")),
+        state: SessionState::Idle,
+        entries: vec![],
+        tree_entries: vec![],
+        running_tasks: vec![],
+        last_seq: 0,
+        prompt_templates: vec![],
+    });
+    state.apply_swarm_snapshot(sample_swarm_snapshot());
+
+    let spawned_agent = AgentRecord {
+        agent_id: "sw-42/cos".to_owned(),
+        session_id: SessionId::from("sess-cos-1"),
+        kind: AgentKind::SwarmMember,
+        name: "cos".to_owned(),
+        state: AgentLifecycleState::Waiting,
+        model: ModelConfig::new("gemini-4-neon"),
+        workspace_path: "/home/.epsilon/scopes/cos/workspace".to_owned(),
+        workspace_mode: Some(WorkspaceMode::Isolated),
+        branch: None,
+        project: Some(ProjectSlug::from("epsilon")),
+        swarm_id: Some(SwarmId::from("sw-42")),
+        host_peer: None,
+        parent: None,
+        depth: 0,
+        epoch: None,
+        created_at_ms: 100,
+    };
+    let tree_root = AgentTreeNode {
+        agent: spawned_agent.clone(),
+        children: vec![],
+    };
+    let sample_card = Card {
+        card_id: "card-1".to_owned(),
+        swarm_id: SwarmId::from("sw-42"),
+        seq: 5,
+        from: "chief-of-staff".to_owned(),
+        delegated_by: Some("user".to_owned()),
+        to: vec!["user".to_owned()],
+        parent_card_id: None,
+        thread_id: Some("thr-1".to_owned()),
+        title: Some("Release approval".to_owned()),
+        kind: CardKind::Question {
+            prompt: "Ship Wave 2?".to_owned(),
+            choices: vec![],
+            multi_select: false,
+            allow_freeform: true,
+        },
+        state: CardLifecycleState::Open,
+        created_at_ms: 200,
+        expires_at_ms: None,
+        responses: vec![],
+    };
+    let sample_thread = BoardThreadSummary {
+        thread_id: "thr-arch".to_owned(),
+        root_seq: 3,
+        root_op_id: Some("op-3".to_owned()),
+        root_kind: BoardEntryKind::DecisionRequest,
+        root_from: "coordinator".to_owned(),
+        root_body_preview: "Pick workspace backend".to_owned(),
+        entry_count: 2,
+        latest_seq: 4,
+        latest_ts_ms: 250,
+        participants: vec!["coordinator".to_owned(), "worker-1".to_owned()],
+        open_decision_count: 1,
+        resolved: false,
+        resolution: None,
+    };
+    let sample_entry = ResolvedBoardEntry {
+        entry: BoardEntry {
+            seq: 3,
+            swarm_id: SwarmId::from("sw-42"),
+            from: "coordinator".to_owned(),
+            delegated_by: Some("user".to_owned()),
+            mentions: vec![],
+            body: "Pick workspace backend".to_owned(),
+            ts_ms: 250,
+            op_id: Some("op-3".to_owned()),
+            origin_peer: None,
+            lamport_ts: Some(3),
+            kind: BoardEntryKind::DecisionRequest,
+            thread_id: Some("thr-arch".to_owned()),
+            reply_to: None,
+            payload: None,
+            resolves_op_id: None,
+            resolution: None,
+        },
+        is_resolved: false,
+        effective_resolution: None,
+    };
+
+    let ag_srv = spawned_agent.clone();
+    let tree_srv = tree_root.clone();
+    let card_srv = sample_card.clone();
+    let thread_srv = sample_thread.clone();
+    let entry_srv = sample_entry.clone();
+    let server = tokio::spawn(async move {
+        let mut seen = Vec::new();
+        while let Some(call) = handle.rpc_rx.recv().await {
+            seen.push((call.method.clone(), call.params.clone()));
+            let resp = match call.method.as_str() {
+                "agent.spawn" => Ok(json!({ "agent": ag_srv })),
+                "agent.list" => Ok(json!({ "agents": [ag_srv] })),
+                "agent.get" => Ok(json!({ "agent": ag_srv })),
+                "agent.tree" => Ok(json!({ "roots": [tree_srv] })),
+                "card.list" => Ok(json!({ "cards": [card_srv] })),
+                "card.show" => Ok(json!({ "card": card_srv, "children": [] })),
+                "card.ask" => Ok(json!({ "card_id": "card-new" })),
+                "card.respond" => Ok(json!({ "card": card_srv })),
+                "board.threads" => Ok(json!({ "threads": [thread_srv] })),
+                "board.list" => Ok(json!({ "entries": [entry_srv] })),
+                other => panic!("unexpected RPC method: {other}"),
+            };
+            let _ = call.reply.send(resp);
+        }
+        seen
+    });
+
+    // 1. Unified agent.* slash commands.
+    type_text(
+        &mut state,
+        "/agent spawn cos --skill builtin:chief-of-staff --workspace isolated --pin dev-box",
+    );
+    for act in state.handle_key(key(KeyCode::Enter)) {
+        assert!(!dispatch_action(&transport, &mut state, act).await);
+    }
+    assert_eq!(state.agents.len(), 1);
+
+    type_text(&mut state, "/agents list");
+    for act in state.handle_key(key(KeyCode::Enter)) {
+        assert!(!dispatch_action(&transport, &mut state, act).await);
+    }
+    type_text(&mut state, "/agent get sw-42/cos");
+    for act in state.handle_key(key(KeyCode::Enter)) {
+        assert!(!dispatch_action(&transport, &mut state, act).await);
+    }
+    type_text(&mut state, "/agents tree");
+    for act in state.handle_key(key(KeyCode::Enter)) {
+        assert!(!dispatch_action(&transport, &mut state, act).await);
+    }
+    assert_eq!(state.agent_tree.len(), 1);
+
+    // 2. Unified card.* slash commands.
+    type_text(&mut state, "/cards list");
+    for act in state.handle_key(key(KeyCode::Enter)) {
+        assert!(!dispatch_action(&transport, &mut state, act).await);
+    }
+    assert_eq!(state.cards.len(), 1);
+    type_text(&mut state, "/card show card-1");
+    for act in state.handle_key(key(KeyCode::Enter)) {
+        assert!(!dispatch_action(&transport, &mut state, act).await);
+    }
+    assert!(state.selected_card.is_some());
+    type_text(&mut state, "/card ask Ready to merge?");
+    for act in state.handle_key(key(KeyCode::Enter)) {
+        assert!(!dispatch_action(&transport, &mut state, act).await);
+    }
+    type_text(&mut state, "/card respond card-1 Ship it");
+    for act in state.handle_key(key(KeyCode::Enter)) {
+        assert!(!dispatch_action(&transport, &mut state, act).await);
+    }
+
+    // 3. Board v2 threads + Cards tabs inside SwarmOverlay.
+    type_text(&mut state, "/threads");
+    for act in state.handle_key(key(KeyCode::Enter)) {
+        assert!(!dispatch_action(&transport, &mut state, act).await);
+    }
+    assert_eq!(state.active_view, ActiveView::SwarmOverlay);
+    assert_eq!(state.swarm_overlay.board_tab, SwarmBoardTab::Threads);
+    assert_eq!(state.swarm_overlay.threads.len(), 1);
+
+    // Press 'o' to open selected thread entries via board.list.
+    for act in state.handle_key(key(KeyCode::Char('o'))) {
+        assert!(!dispatch_action(&transport, &mut state, act).await);
+    }
+    assert_eq!(state.swarm_overlay.entries.len(), 1);
+    let threads_rendered = render_to_string(&state, 120, 32);
+    assert!(threads_rendered.contains("thr-arch"));
+    assert!(threads_rendered.contains("Pick workspace backend"));
+    assert!(threads_rendered.contains("(delegated by user)"));
+
+    // Press 't' to switch to Cards tab and render.
+    for act in state.handle_key(key(KeyCode::Char('t'))) {
+        assert!(!dispatch_action(&transport, &mut state, act).await);
+    }
+    assert_eq!(state.swarm_overlay.board_tab, SwarmBoardTab::Cards);
+    let cards_rendered = render_to_string(&state, 120, 32);
+    assert!(cards_rendered.contains("card-1"));
+    assert!(cards_rendered.contains("chief-of-staff (delegated by user)"));
+    assert!(cards_rendered.contains("Release approval"));
+
+    drop(transport);
+    let seen = server.await.expect("server join");
+    assert_eq!(seen[0].0, "agent.spawn");
+    assert_eq!(seen[0].1["workspace_mode"], "isolated");
+    assert_eq!(seen[0].1["skills"], json!(["builtin:chief-of-staff"]));
+    assert_eq!(seen[0].1["pinned_node"], "dev-box");
+    assert!(seen.iter().any(|(m, _)| m == "board.threads"));
+    assert!(seen.iter().any(|(m, _)| m == "board.list"));
+    assert!(seen.iter().any(|(m, _)| m == "card.ask"));
+    assert!(seen.iter().any(|(m, _)| m == "card.respond"));
 }

@@ -61,7 +61,19 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
     SlashCommandSpec {
         name: "/tree",
         usage: "/tree",
-        description: "Open the Session Tree inspector",
+        description: "Open the Session Branches timeline modal",
+        takes_arg: false,
+    },
+    SlashCommandSpec {
+        name: "/tasks",
+        usage: "/tasks",
+        description: "Open the Background Tasks log modal",
+        takes_arg: false,
+    },
+    SlashCommandSpec {
+        name: "/spawn",
+        usage: "/spawn",
+        description: "Spawn a unified agent with --skill and workspace mode",
         takes_arg: false,
     },
     SlashCommandSpec {
@@ -225,6 +237,13 @@ pub fn build_palette_items(state: &WebUiState, query: &str) -> Vec<PaletteItem> 
     });
     all.push(PaletteItem {
         category: "Action",
+        title: "Spawn Agent".to_owned(),
+        subtitle: "Boot an agent with --skill tags and WorkspaceMode".to_owned(),
+        badge: Some("/spawn".to_owned()),
+        action: PaletteAction::OpenModal(ActiveModal::SpawnAgent),
+    });
+    all.push(PaletteItem {
+        category: "Action",
         title: "Toggle Theme".to_owned(),
         subtitle: "Switch between Dark and Light appearance".to_owned(),
         badge: None,
@@ -239,29 +258,29 @@ pub fn build_palette_items(state: &WebUiState, query: &str) -> Vec<PaletteItem> 
     });
     all.push(PaletteItem {
         category: "Action",
-        title: "Open Board Inspector".to_owned(),
-        subtitle: "Show live swarm board and @mentions".to_owned(),
+        title: "Open Swarm Board".to_owned(),
+        subtitle: "Switch to full-width swarm board, reports, and cards".to_owned(),
         badge: Some("⌘.".to_owned()),
         action: PaletteAction::OpenInspector(InspectorTab::Board),
     });
     all.push(PaletteItem {
         category: "Action",
-        title: "Open Tree Inspector".to_owned(),
-        subtitle: "Navigate and switch JSONL conversation branches".to_owned(),
-        badge: Some("/tree".to_owned()),
-        action: PaletteAction::OpenInspector(InspectorTab::Tree),
+        title: "Open Branches".to_owned(),
+        subtitle: "Visual timeline of session turns with Jump and Fork".to_owned(),
+        badge: Some("⌘T".to_owned()),
+        action: PaletteAction::OpenModal(ActiveModal::Branches),
     });
     all.push(PaletteItem {
         category: "Action",
-        title: "Open Tasks Inspector".to_owned(),
-        subtitle: "View and kill background bash tasks".to_owned(),
-        badge: None,
-        action: PaletteAction::OpenInspector(InspectorTab::Tasks),
+        title: "Open Background Tasks".to_owned(),
+        subtitle: "Inspect background command logs and stop running tasks".to_owned(),
+        badge: Some("/tasks".to_owned()),
+        action: PaletteAction::OpenModal(ActiveModal::Tasks),
     });
     all.push(PaletteItem {
         category: "Action",
         title: "Open Attention Inbox".to_owned(),
-        subtitle: "Review and decide pending remote dispatch approvals".to_owned(),
+        subtitle: "Global mesh-wide Approvals, Questions, and Alerts".to_owned(),
         badge: Some(if state.inbox_pending_count > 0 {
             format!("{} pending", state.inbox_pending_count)
         } else {

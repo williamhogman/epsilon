@@ -1,6 +1,8 @@
 import SwiftUI
 
-/// Push detail view for `[D78]` Attention Inbox cards and `[D70]` Ed25519 approvals.
+/// Push detail view for `[D78]` Attention Inbox cards, `[D70]` Ed25519 approvals,
+/// durable `inbox.triage` snooze/unsnooze (`OPP-06`), and non-impersonating `delegated_by`
+/// provenance (`[D83]`, ADR 0021).
 struct CardDetailView: View {
     @Bindable var store: CompanionStore
     let initialItem: MobileInboxItem
@@ -10,12 +12,24 @@ struct CardDetailView: View {
     @State private var selectedChoiceIds: Set<String> = []
     @State private var freeformReply = ""
 
+    /// Proposed snooze preset durations ("TBD, measure first" per AGENTS.md).
+    private static let snoozePresets: [(label: String, durationMs: UInt64)] = [
+        ("15 minutes", 15 * 60 * 1000),
+        ("1 hour", 60 * 60 * 1000),
+        ("4 hours", 4 * 60 * 60 * 1000),
+        ("Tomorrow (24h)", 24 * 60 * 60 * 1000)
+    ]
+
     private var item: MobileInboxItem {
         store.inbox.items.first(where: { $0.id == initialItem.id }) ?? initialItem
     }
 
     private var visuals: (symbol: String, foreground: Color, background: Color) {
         CalmFormat.cardVisuals(for: item.itemKind)
+    }
+
+    private var isActionable: Bool {
+        item.isOpen || item.isSnoozed
     }
 
     var body: some View {
@@ -25,8 +39,9 @@ struct CardDetailView: View {
                 bodySection
                 contextBlock
 
-                if item.isOpen {
+                if isActionable {
                     actionSurface
+                    triageSnoozeControl
                 }
 
                 cosHandoffButton
@@ -53,6 +68,16 @@ struct CardDetailView: View {
 
                 lifecycleBadge
 
+                if let nodeLabel = item.nodeLabel, !nodeLabel.isEmpty {
+                    Label(nodeLabel, systemImage: "desktopcomputer")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(Theme.textSecondary)
+                        .lineLimit(1)
+                        .padding(.horizontal, Theme.Spacing.sm)
+                        .padding(.vertical, Theme.Spacing.xs)
+                        .companionCapsule(fill: Theme.bgSubtle, borderColor: Theme.borderSubtle)
+                }
+
                 Spacer(minLength: Theme.Spacing.sm)
 
                 if let countdown = CalmFormat.expiryCountdown(expiresAtMs: item.expiresAtMs),
@@ -61,11 +86,34 @@ struct CardDetailView: View {
                     Text(countdown)
                         .font(.caption.weight(.medium))
                         .foregroundStyle(Theme.statusWarn)
+                } else if item.isSnoozed,
+                          let wake = CalmFormat.snoozeCountdown(untilMs: item.snoozedUntilMs)
+                {
+                    Text(wake)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(Theme.accent)
                 } else {
                     Text(CalmFormat.relativeTime(fromMs: item.createdAtMs))
                         .font(.caption)
                         .foregroundStyle(Theme.textMuted)
                 }
+            }
+
+            if let delegation = item.delegationBadgeLabel {
+                HStack(spacing: Theme.Spacing.xs) {
+                    Image(systemName: "person.badge.shield.checkmark")
+                        .font(.caption)
+                        .foregroundStyle(Theme.accent)
+                        .accessibilityHidden(true)
+                    Text(delegation)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(Theme.accent)
+                }
+                .padding(.horizontal, Theme.Spacing.sm)
+                .padding(.vertical, Theme.Spacing.xs)
+                .companionCapsule(fill: Theme.accentSoft, borderColor: Theme.borderSubtle)
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel("Provenance: \(delegation)")
             }
 
             Text(item.title)
@@ -76,20 +124,23 @@ struct CardDetailView: View {
     }
 
     private var lifecycleBadge: some View {
-        let (fg, bg): (Color, Color) = {
+        let (label, fg, bg): (String, Color, Color) = {
+            if item.isSnoozed {
+                return ("Snoozed", Theme.accent, Theme.accentSoft)
+            }
             switch item.state.lowercased() {
             case "pending", "open":
-                return (Theme.statusWarn, Theme.statusWarnSoft)
+                return (CalmFormat.displayStateLabel(item.state), Theme.statusWarn, Theme.statusWarnSoft)
             case "approved_once", "approved_for_swarm", "resolved", "responded":
-                return (Theme.statusOnline, Theme.statusOnlineSoft)
+                return (CalmFormat.displayStateLabel(item.state), Theme.statusOnline, Theme.statusOnlineSoft)
             case "denied", "expired":
-                return (Theme.statusError, Theme.statusErrorSoft)
+                return (CalmFormat.displayStateLabel(item.state), Theme.statusError, Theme.statusErrorSoft)
             default:
-                return (Theme.textSecondary, Theme.bgSubtle)
+                return (CalmFormat.displayStateLabel(item.state), Theme.textSecondary, Theme.bgSubtle)
             }
         }()
 
-        return Text(CalmFormat.displayStateLabel(item.state))
+        return Text(label)
             .font(.caption.weight(.medium))
             .foregroundStyle(fg)
             .padding(.horizontal, Theme.Spacing.sm)
@@ -117,6 +168,22 @@ struct CardDetailView: View {
 
     private var contextBlock: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+            contextRow(label: "Tier", value: CalmFormat.displayTierLabel(item.tier), monospaced: false)
+
+            if let nodeLabel = item.nodeLabel, !nodeLabel.isEmpty {
+                contextRow(label: "Node", value: nodeLabel, monospaced: false)
+            }
+
+            if let from = item.from, !from.isEmpty {
+                contextRow(label: "Actor", value: from, monospaced: false)
+            } else if let card = item.card, !card.from.isEmpty {
+                contextRow(label: "Actor", value: card.from, monospaced: false)
+            }
+
+            if let delegatedBy = item.delegatedBy, !delegatedBy.isEmpty {
+                contextRow(label: "Delegated by", value: delegatedBy, monospaced: false)
+            }
+
             if let approval = item.approval {
                 if !approval.shortTargetFingerprint.isEmpty {
                     contextRow(label: "Target", value: approval.shortTargetFingerprint, monospaced: false)
@@ -135,15 +202,19 @@ struct CardDetailView: View {
                     monospaced: true
                 )
             } else {
-                if let card = item.card, !card.from.isEmpty {
-                    contextRow(label: "From", value: card.from, monospaced: false)
-                }
                 contextRow(label: "Swarm", value: swarmDisplayValue, monospaced: false)
                 contextRow(
                     label: "Created",
                     value: CalmFormat.relativeTime(fromMs: item.createdAtMs),
                     monospaced: false
                 )
+            }
+
+            if item.isSnoozed, let wake = CalmFormat.snoozeCountdown(untilMs: item.snoozedUntilMs) {
+                let snoozeSummary = item.wakeOnActivity
+                    ? "\(wake) · wakes on activity"
+                    : wake
+                contextRow(label: "Snooze", value: snoozeSummary, monospaced: false)
             }
         }
         .padding(Theme.Spacing.md)
@@ -157,9 +228,9 @@ struct CardDetailView: View {
 
     private var swarmDisplayValue: String {
         if let project = item.projectSlug, !project.isEmpty {
-            return "\(project) · \(item.swarmId)"
+            return item.swarmId.isEmpty ? project : "\(project) · \(item.swarmId)"
         }
-        return item.swarmId
+        return item.swarmId.isEmpty ? "inbox" : item.swarmId
     }
 
     private func contextRow(label: String, value: String, monospaced: Bool) -> some View {
@@ -184,16 +255,75 @@ struct CardDetailView: View {
             }
         }
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(label): \(value)")
     }
 
-    // MARK: - Action Surface (`item.isOpen == true`)
+    // MARK: - Durable Snooze / Unsnooze (`inbox.triage`)
+
+    private var triageSnoozeControl: some View {
+        Group {
+            if item.isSnoozed {
+                Button {
+                    Task {
+                        _ = await store.triageInboxItem(
+                            item: item,
+                            snoozedUntilMs: nil,
+                            wakeOnActivity: true
+                        )
+                    }
+                } label: {
+                    Label("Unsnooze", systemImage: "bell")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Theme.accent)
+                        .frame(maxWidth: .infinity, minHeight: Theme.minTapTarget)
+                        .companionSurface(
+                            fill: Theme.accentSoft,
+                            cornerRadius: Theme.Radius.row,
+                            borderColor: Theme.borderSubtle
+                        )
+                }
+                .buttonStyle(.plain)
+                .disabled(store.isSubmittingAction)
+                .accessibilityHint("Immediately returns this item to your active inbox.")
+            } else {
+                Menu {
+                    ForEach(Self.snoozePresets, id: \.label) { preset in
+                        Button {
+                            let nowMs = UInt64(max(0, Date().timeIntervalSince1970 * 1000.0))
+                            Task {
+                                _ = await store.triageInboxItem(
+                                    item: item,
+                                    snoozedUntilMs: nowMs + preset.durationMs,
+                                    wakeOnActivity: true
+                                )
+                            }
+                        } label: {
+                            Label(preset.label, systemImage: "clock")
+                        }
+                    }
+                } label: {
+                    Label("Snooze (wakes on activity)", systemImage: "clock.arrow.circlepath")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(Theme.textPrimary)
+                        .frame(maxWidth: .infinity, minHeight: Theme.minTapTarget)
+                        .companionSurface(
+                            fill: Theme.bgSurface,
+                            cornerRadius: Theme.Radius.row,
+                            borderColor: Theme.borderDefault
+                        )
+                }
+                .disabled(store.isSubmittingAction)
+                .accessibilityHint("Durably defers this item and wakes it automatically on new activity.")
+            }
+        }
+    }
+
+    // MARK: - Interactive Action Surface
 
     @ViewBuilder
     private var actionSurface: some View {
         if item.itemKind == "approval", item.approval != nil {
             approvalActionSurface
-        } else if item.itemKind == "question", let card = item.card {
+        } else if let card = item.card, card.cardKind == "question" {
             questionActionSurface(card: card)
         } else if let card = item.card, !card.actions.isEmpty {
             customActionSurface(actions: card.actions)
@@ -222,7 +352,7 @@ struct CardDetailView: View {
             }
             .buttonStyle(.plain)
             .disabled(store.isSubmittingAction)
-            .accessibilityHint("Signs a one-time Ed25519 approval for this remote dispatch.")
+            .accessibilityHint("Signs a one-time Ed25519 approval decision on this device.")
 
             Button {
                 Task {
@@ -514,5 +644,12 @@ struct CardDetailView: View {
     let store = CompanionStore.previewDemo(paired: true)
     NavigationStack {
         CardDetailView(store: store, initialItem: store.inbox.items[1])
+    }
+}
+
+#Preview("Snoozed Detail") {
+    let store = CompanionStore.previewDemo(paired: true)
+    NavigationStack {
+        CardDetailView(store: store, initialItem: store.inbox.items[3])
     }
 }

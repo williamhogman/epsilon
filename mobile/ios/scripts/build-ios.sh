@@ -69,6 +69,7 @@ if [[ "${CHECK_ONLY}" -eq 1 ]]; then
   echo "ok: header found at ${HEADER_DIR}/epsilon_mobile_ffi.h"
   echo "ok: modulemap found at ${HEADER_DIR}/module.modulemap"
   echo "ok: output target ${XCFRAMEWORK_PATH} (profile=${PROFILE})"
+  echo "note: Simulator XCFramework slice targets arm64 (aarch64-apple-ios-sim); use ARCHS=arm64 for generic iOS Simulator builds."
   if [[ "$(uname -s)" != "Darwin" ]]; then
     echo "note: building Apple XCFrameworks requires macOS with Xcode command line tools."
   fi
@@ -137,3 +138,4 @@ xcodebuild -create-xcframework \
   -output "${XCFRAMEWORK_PATH}"
 
 echo "==> Built ${XCFRAMEWORK_PATH} successfully."
+echo "note: Simulator slice targets arm64 (aarch64-apple-ios-sim); pass ARCHS=arm64 when invoking xcodebuild for generic/platform=iOS Simulator."

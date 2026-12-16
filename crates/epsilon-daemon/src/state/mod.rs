@@ -872,7 +872,20 @@ impl DaemonState {
             ReadOnlyProxyMethod::SessionTree => self.rpc_session_tree(params).await,
             ReadOnlyProxyMethod::TaskList => self.rpc_task_list(params).await,
             ReadOnlyProxyMethod::TaskStatus => self.rpc_task_status(params).await,
-            ReadOnlyProxyMethod::InboxList => Box::pin(self.rpc_inbox_list(params)).await,
+            ReadOnlyProxyMethod::InboxList => {
+                let mut map = match params {
+                    Value::Null => serde_json::Map::new(),
+                    Value::Object(map) => map,
+                    _ => {
+                        return Err(RpcError::new(
+                            RpcError::INVALID_PARAMS,
+                            "inbox.list params must be a JSON object or null",
+                        ));
+                    }
+                };
+                map.insert("include_remote".to_owned(), Value::Bool(false));
+                Box::pin(self.rpc_inbox_list_local(Value::Object(map))).await
+            }
             ReadOnlyProxyMethod::TelemetryStatus => self.rpc_telemetry_status(params).await,
         }
     }
@@ -1606,7 +1619,13 @@ impl DaemonState {
             "card.respond" => Box::pin(self.rpc_card_respond(params)).await,
             "card.resolve" => Box::pin(self.rpc_card_resolve(params)).await,
             "card.cancel" => Box::pin(self.rpc_card_cancel(params)).await,
-            "card.triage" => Box::pin(self.rpc_card_triage(params)).await,
+            "card.triage" => {
+                if params.get("swarm_id").and_then(Value::as_str).is_some() {
+                    Box::pin(self.rpc_card_triage(params)).await
+                } else {
+                    Box::pin(self.rpc_inbox_triage(params)).await
+                }
+            }
             "card.list" => self.rpc_card_list(params).await,
             "card.show" | "card.get" => self.rpc_card_show(params).await,
             "schedule.create" => self.rpc_schedule_create(params).await,
@@ -1673,7 +1692,9 @@ impl DaemonState {
         match method {
             "policy.get" => self.rpc_policy_get(params).await,
             "policy.set" => self.rpc_policy_set(params).await,
-            "inbox.list" => Box::pin(self.rpc_inbox_list(params)).await,
+            "inbox.list" => Box::pin(self.rpc_inbox_list_rpc(params)).await,
+            "inbox.triage" => Box::pin(self.rpc_inbox_triage(params)).await,
+            "inbox.respond" => Box::pin(self.rpc_inbox_respond(params)).await,
             "inbox.approve" => Box::pin(self.rpc_inbox_approve(params)).await,
             "inbox.approve_signed" => Box::pin(self.rpc_inbox_approve_signed(params)).await,
             "inbox.pairing_uri" => self.rpc_inbox_pairing_uri(params).await,

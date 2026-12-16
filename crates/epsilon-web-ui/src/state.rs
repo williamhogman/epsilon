@@ -7,14 +7,15 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use epsilon_proto::{
-    ApprovalRecord, ApprovalStatus, AssistantPart, BashArgs, BoardMessage, CoreTool,
-    CrossNodeBudgetSummary, DaemonEvent, EntryId, EntryKind, EventEnvelope, EventScope,
-    GatewayNodeSnapshot, InboundPolicyConfig, MemberState, MeshGatewaySnapshot, ModelConfig,
-    NodeTrustTier, PeerId, PeerRecord, ProjectRecord, ProjectSlug, PromptMode, RpcId, RpcOutcome,
-    RpcRequest, RpcResponse, ServerFrame, SessionEntry, SessionId, SessionMeta, SessionState,
-    SignedNodeCert, StreamChannel, SwarmId, SwarmMember, SwarmRoster, SystemNoticeKind, TaskId,
-    TaskInfo, TaskState, ThinkingLevel, TokenUsage, ToolCall, ToolResult, UserAgentRecord,
-    ViewImageArgs, WorkspaceMode,
+    AgentKind, AgentRecord, AgentTreeNode, ApprovalRecord, ApprovalStatus, AssistantPart, BashArgs,
+    BoardMessage, CoreTool, CrossNodeBudgetSummary, DaemonEvent, EntryId, EntryKind, EventEnvelope,
+    EventScope, GatewayNodeSnapshot, InboundPolicyConfig, InboxItemKind, InboxProjectionItem,
+    InboxProjectionSnapshot, InboxTier, InboxTierCounts, MemberState, MeshGatewaySnapshot,
+    ModelConfig, NodeTrustTier, PeerId, PeerRecord, ProjectRecord, ProjectSlug, PromptMode, RpcId,
+    RpcOutcome, RpcRequest, RpcResponse, ServerFrame, SessionEntry, SessionId, SessionMeta,
+    SessionState, SignedNodeCert, StreamChannel, SwarmId, SwarmMember, SwarmRoster,
+    SystemNoticeKind, TaskId, TaskInfo, TaskState, ThinkingLevel, TokenUsage, ToolCall, ToolResult,
+    UserAgentRecord, ViewImageArgs, WorkspaceMode,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -25,8 +26,8 @@ use crate::commands::{
 };
 use crate::markdown::build_safe_image_data_uri;
 use crate::transport::{
-    ActiveModal, ConnectionStatus, InboxFilter, InspectorTab, ThemeMode, UiEvent, WebAction,
-    WebTransport, WebView,
+    ActiveModal, ConnectionStatus, InboxFilter, InspectorTab, SwarmTab, ThemeMode, UiEvent,
+    WebAction, WebTransport, WebView,
 };
 
 /// Default model identifier displayed before a session snapshot arrives (`[D37]`, `[D51]`).
@@ -216,25 +217,37 @@ impl WebCardChoice {
     }
 }
 
-/// Distinguishes receiver-side Layer-4 Approvals from Layer-3 Board Cards in the unified Inbox (`[D83]`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum InboxItemKind {
-    Approval,
-    Card,
+/// Soft-failed or reachable remote node status returned by cross-node `inbox.list` (`ADR 0021`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteInboxNodeStatus {
+    pub peer_id: PeerId,
+    #[serde(default)]
+    pub node_label: String,
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub item_count: usize,
 }
 
-/// One deterministic row in the Attention Inbox priority triage queue (`[D83]`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InboxTriageRow {
-    pub id: String,
-    pub tier: u8,
-    pub kind: InboxItemKind,
-    pub is_snoozed: bool,
-    pub is_resolved: bool,
+/// Divergent offline-branch metadata surfaced as a calm reconciliation pill in the workspace header.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DivergentBranchNotice {
+    pub node_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_id: Option<PeerId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_head_id: Option<EntryId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_head_id: Option<EntryId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub remote_turn_count: usize,
 }
 
-/// Tabular counts for the calm Attention Inbox filter pills (`[D83]`).
+/// Tabular counts for the calm Attention Inbox filter pills (`[D83]`, ADR 0021).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct InboxFilterCounts {
     pub all_open: usize,
@@ -287,18 +300,23 @@ pub enum WebCardKind {
     },
 }
 
-/// Interactive calm Card block rendered in Attention Inbox and Swarm Board (`[D78]`).
+/// Interactive calm Card block rendered in Attention Inbox and Swarm Board (`[D78]`, ADR 0021).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebCardView {
     pub card_id: String,
     pub parent_card_id: Option<String>,
     pub thread_id: Option<String>,
     pub swarm_id: Option<SwarmId>,
+    pub peer_id: Option<PeerId>,
+    pub node_label: Option<String>,
     pub author: String,
+    pub delegated_by: Option<String>,
     pub title: String,
     pub status: WebCardStatus,
     pub kind: WebCardKind,
     pub response_summary: Option<String>,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
 }
 
 /// Visible chip representing a Steer or Follow-up prompt queued while a turn is active.
@@ -440,7 +458,7 @@ pub enum WebTranscriptItem {
     },
 }
 
-/// One deterministic row in the `/tree` session branching view.
+/// One deterministic row in the visual Branches (`/tree`) session timeline.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TreeNodeRow {
     pub entry_id: EntryId,
@@ -452,6 +470,7 @@ pub struct TreeNodeRow {
     pub is_active_branch: bool,
     pub is_head: bool,
     pub is_selected: bool,
+    pub is_fork_point: bool,
 }
 
 /// Context when viewing a read-only remote session fetched via `mesh.gateway.proxy` (`[D71]`).
@@ -628,7 +647,26 @@ enum PendingRequest {
     MeshStatus,
     PolicyGet,
     MeshBudgetSummary,
-    RespondCard(String),
+    RespondCard {
+        card_id: String,
+        swarm_id: Option<SwarmId>,
+        choice: Option<String>,
+        action: Option<String>,
+        text: Option<String>,
+        is_legacy_fallback: bool,
+    },
+    TriageInbox {
+        card_id: String,
+        snoozed_until_ms: Option<u64>,
+        wake_on_activity: bool,
+    },
+    AgentList,
+    AgentTree,
+    AgentSpawn {
+        kind: AgentKind,
+        workspace_path: String,
+        title: Option<String>,
+    },
 }
 
 impl PendingRequest {
@@ -667,7 +705,15 @@ impl PendingRequest {
             Self::MeshStatus => "mesh.status",
             Self::PolicyGet => "policy.get",
             Self::MeshBudgetSummary => "mesh.budget.summary",
-            Self::RespondCard(_) => "card.respond",
+            Self::RespondCard {
+                is_legacy_fallback: true,
+                ..
+            } => "card.respond",
+            Self::RespondCard { .. } => "inbox.respond",
+            Self::TriageInbox { .. } => "inbox.triage",
+            Self::AgentList => "agent.list",
+            Self::AgentTree => "agent.tree",
+            Self::AgentSpawn { .. } => "agent.spawn",
         }
     }
 }
@@ -676,8 +722,10 @@ impl PendingRequest {
 #[derive(Debug, Clone)]
 pub struct WebUiState {
     pub active_view: WebView,
+    pub swarm_tab: SwarmTab,
     pub theme: ThemeMode,
     pub sidebar_open: bool,
+    /// Retired permanent right-hand inspector flag (kept `false`; `Cmd+.` toggles Swarm Board/Chat).
     pub inspector_open: bool,
     pub inspector_tab: InspectorTab,
     pub active_modal: ActiveModal,
@@ -715,18 +763,27 @@ pub struct WebUiState {
     pub composer_mode: PromptMode,
     pub board_author: String,
     pub local_peer_id: Option<PeerId>,
+    pub local_node_label: Option<String>,
     pub mesh_nodes: Vec<GatewayNodeSnapshot>,
+    remote_project_slugs: BTreeSet<ProjectSlug>,
     pub mesh_peers: Vec<PeerRecord>,
     pub peer_labels: BTreeMap<PeerId, String>,
     pub swarm_host_peers: BTreeMap<SwarmId, PeerId>,
     pub cross_node_budgets: Vec<CrossNodeBudgetSummary>,
+    /// Canonical 5-tier Attention Inbox projection from `inbox.list` (`OPP-07`, ADR 0021).
+    pub inbox_projection: InboxProjectionSnapshot,
+    /// Soft-failed or reachable remote peer statuses from cross-node `inbox.list`.
+    pub inbox_remote_nodes: Vec<RemoteInboxNodeStatus>,
+    /// Detail cache for local/legacy Approvals and PR-02 fallback projection synthesis.
     pub inbox_approvals: Vec<ApprovalRecord>,
     pub inbox_pending_count: usize,
     pub inbox_filter: InboxFilter,
     pub inbox_selected_index: usize,
     pub inbox_expanded_ids: BTreeSet<String>,
-    pub snoozed_card_ids: BTreeSet<String>,
     pub show_retired_workers: BTreeSet<SwarmKey>,
+    pub agents: Vec<AgentRecord>,
+    pub agent_tree: Vec<AgentTreeNode>,
+    pub divergent_branch: Option<DivergentBranchNotice>,
     pub remote_session_view: Option<RemoteSessionContext>,
     pub promote_target_session: Option<SessionId>,
     pub rendezvous_pairing: Option<RendezvousPairingView>,
@@ -759,9 +816,10 @@ impl WebUiState {
     pub fn new() -> Self {
         Self {
             active_view: WebView::Transcript,
+            swarm_tab: SwarmTab::Board,
             theme: ThemeMode::Dark,
             sidebar_open: true,
-            inspector_open: true,
+            inspector_open: false,
             inspector_tab: InspectorTab::Board,
             active_modal: ActiveModal::None,
             palette_query: String::new(),
@@ -798,18 +856,24 @@ impl WebUiState {
             composer_mode: PromptMode::Normal,
             board_author: "user".to_owned(),
             local_peer_id: None,
+            local_node_label: None,
             mesh_nodes: Vec::new(),
+            remote_project_slugs: BTreeSet::new(),
             mesh_peers: Vec::new(),
             peer_labels: BTreeMap::new(),
             swarm_host_peers: BTreeMap::new(),
             cross_node_budgets: Vec::new(),
+            inbox_projection: InboxProjectionSnapshot::default(),
+            inbox_remote_nodes: Vec::new(),
             inbox_approvals: Vec::new(),
             inbox_pending_count: 0,
             inbox_filter: InboxFilter::AllOpen,
             inbox_selected_index: 0,
             inbox_expanded_ids: BTreeSet::new(),
-            snoozed_card_ids: BTreeSet::new(),
             show_retired_workers: BTreeSet::new(),
+            agents: Vec::new(),
+            agent_tree: Vec::new(),
+            divergent_branch: None,
             remote_session_view: None,
             promote_target_session: None,
             rendezvous_pairing: None,
@@ -1024,37 +1088,47 @@ impl WebUiState {
         );
         let _ = self.dispatch_action(WebAction::RefreshInbox, transport);
         let _ = self.dispatch_action(WebAction::ListMeshPeers, transport);
+        let _ = self.dispatch_action(WebAction::ListAgents { swarm_id: None }, transport);
+        let _ = self.dispatch_action(
+            WebAction::Subscribe {
+                scope: EventScope::Global,
+                after_seq: self.after_seq(&EventScope::Global),
+            },
+            transport,
+        );
     }
 
     /// Handle one UI/host event, mutating state and emitting any required RPC requests.
     pub fn handle_ui_event<T: WebTransport>(&mut self, event: UiEvent, transport: &mut T) {
         match event {
-            UiEvent::SwitchView { view } => {
-                self.active_view = view;
-                match view {
-                    WebView::Tree => {
-                        self.inspector_open = true;
-                        self.inspector_tab = InspectorTab::Tree;
-                        if let Some(session_id) = self.active_session_id.clone() {
-                            let _ =
-                                self.dispatch_action(WebAction::OpenTree { session_id }, transport);
-                        }
+            UiEvent::SwitchView { view } => match view {
+                WebView::Tree => {
+                    self.active_modal = ActiveModal::Branches;
+                    if let Some(session_id) = self.active_session_id.clone() {
+                        let _ = self.dispatch_action(WebAction::OpenTree { session_id }, transport);
                     }
-                    WebView::Swarm => {
-                        self.inspector_open = true;
-                        self.inspector_tab = InspectorTab::Board;
-                        if let Some(key) = self.active_swarm_key() {
-                            self.unread_mentions_by_swarm.remove(&key);
-                        }
-                        self.refresh_active_swarm_key(transport);
-                    }
-                    WebView::Sessions => {
-                        self.sidebar_open = true;
-                        let _ = self.dispatch_action(WebAction::ListSessions, transport);
-                    }
-                    WebView::Transcript => {}
                 }
-            }
+                WebView::Swarm => {
+                    self.active_view = WebView::Swarm;
+                    self.swarm_tab = SwarmTab::Board;
+                    if let Some(key) = self.active_swarm_key() {
+                        self.unread_mentions_by_swarm.remove(&key);
+                    }
+                    self.refresh_active_swarm_key(transport);
+                }
+                WebView::Inbox => {
+                    self.active_view = WebView::Inbox;
+                    let _ = self.dispatch_action(WebAction::RefreshInbox, transport);
+                }
+                WebView::Sessions => {
+                    self.sidebar_open = true;
+                    let _ = self.dispatch_action(WebAction::ListSessions, transport);
+                }
+                WebView::Transcript => {
+                    self.active_view = WebView::Transcript;
+                    self.swarm_tab = SwarmTab::Chat;
+                }
+            },
             UiEvent::ToggleTheme => {
                 self.theme = match self.theme {
                     ThemeMode::Dark => ThemeMode::Light,
@@ -1071,30 +1145,114 @@ impl WebUiState {
                 self.sidebar_open = open;
             }
             UiEvent::ToggleInspector => {
-                self.inspector_open = !self.inspector_open;
-                if self.inspector_open {
-                    self.refresh_active_inspector_tab(transport);
-                } else if matches!(self.active_view, WebView::Tree | WebView::Swarm) {
+                // Retired right sidebar (#235): Cmd+. toggles between Swarm Board and Chat,
+                // or between Attention Inbox and Transcript when no swarm is active.
+                self.inspector_open = false;
+                if self.active_view == WebView::Swarm && self.swarm_tab == SwarmTab::Board {
                     self.active_view = WebView::Transcript;
+                    self.swarm_tab = SwarmTab::Chat;
+                } else if self.active_swarm_key().is_some() {
+                    self.active_view = WebView::Swarm;
+                    self.swarm_tab = SwarmTab::Board;
+                    if let Some(key) = self.active_swarm_key() {
+                        self.unread_mentions_by_swarm.remove(&key);
+                    }
+                    self.refresh_active_swarm_key(transport);
+                } else if self.active_view == WebView::Inbox {
+                    self.active_view = WebView::Transcript;
+                } else {
+                    self.active_view = WebView::Inbox;
+                    let _ = self.dispatch_action(WebAction::RefreshInbox, transport);
                 }
             }
-            UiEvent::SetInspectorOpen { open } => {
-                self.inspector_open = open;
-                if !self.inspector_open
-                    && matches!(self.active_view, WebView::Tree | WebView::Swarm)
-                {
-                    self.active_view = WebView::Transcript;
-                }
+            UiEvent::SetInspectorOpen { .. } => {
+                // Permanent right-hand inspector sidebar is retired (#235).
+                self.inspector_open = false;
             }
             UiEvent::SwitchInspectorTab { tab } => {
-                self.inspector_open = true;
+                self.inspector_open = false;
                 self.inspector_tab = tab;
-                if tab == InspectorTab::Board
-                    && let Some(key) = self.active_swarm_key()
-                {
-                    self.unread_mentions_by_swarm.remove(&key);
+                match tab {
+                    InspectorTab::Board => {
+                        self.active_view = WebView::Swarm;
+                        self.swarm_tab = SwarmTab::Board;
+                        if let Some(key) = self.active_swarm_key() {
+                            self.unread_mentions_by_swarm.remove(&key);
+                        }
+                        self.refresh_active_swarm_key(transport);
+                    }
+                    InspectorTab::Tree => {
+                        self.active_modal = ActiveModal::Branches;
+                        if let Some(session_id) = self.active_session_id.clone() {
+                            let _ =
+                                self.dispatch_action(WebAction::OpenTree { session_id }, transport);
+                        }
+                    }
+                    InspectorTab::Tasks => {
+                        self.active_modal = ActiveModal::Tasks;
+                        let _ = self
+                            .dispatch_action(WebAction::ListTasks { session_id: None }, transport);
+                    }
+                    InspectorTab::Inbox => {
+                        self.active_view = WebView::Inbox;
+                        let _ = self.dispatch_action(WebAction::RefreshInbox, transport);
+                    }
                 }
-                self.refresh_active_inspector_tab(transport);
+            }
+            UiEvent::OpenInbox => {
+                self.active_view = WebView::Inbox;
+                self.active_modal = ActiveModal::None;
+                let _ = self.dispatch_action(WebAction::RefreshInbox, transport);
+            }
+            UiEvent::SwitchSwarmTab { tab } => {
+                self.swarm_tab = tab;
+                match tab {
+                    SwarmTab::Chat => {
+                        self.active_view = WebView::Transcript;
+                    }
+                    SwarmTab::Board => {
+                        self.active_view = WebView::Swarm;
+                        if let Some(key) = self.active_swarm_key() {
+                            self.unread_mentions_by_swarm.remove(&key);
+                        }
+                        self.refresh_active_swarm_key(transport);
+                    }
+                    SwarmTab::Agents => {
+                        self.active_view = WebView::Swarm;
+                        let sw = self.active_swarm_id.clone();
+                        let _ =
+                            self.dispatch_action(WebAction::AgentTree { swarm_id: sw }, transport);
+                        self.refresh_active_swarm_key(transport);
+                    }
+                }
+            }
+            UiEvent::OpenBranchesModal => {
+                self.active_modal = ActiveModal::Branches;
+                if let Some(session_id) = self.active_session_id.clone() {
+                    let _ = self.dispatch_action(WebAction::OpenTree { session_id }, transport);
+                }
+            }
+            UiEvent::ForkBranch { target_id } => {
+                let target = EntryId::from(target_id);
+                self.selected_tree_entry = Some(target.clone());
+                self.active_modal = ActiveModal::None;
+                self.active_view = WebView::Transcript;
+                if let Some(session_id) = self.active_session_id.clone() {
+                    let _ = self.dispatch_action(
+                        WebAction::SwitchBranch {
+                            session_id,
+                            target_id: target,
+                            summary: None,
+                        },
+                        transport,
+                    );
+                } else {
+                    self.status_banner = Some("No active session selected.".to_owned());
+                }
+            }
+            UiEvent::OpenTasksModal => {
+                self.active_modal = ActiveModal::Tasks;
+                let _ = self.dispatch_action(WebAction::ListTasks { session_id: None }, transport);
             }
             UiEvent::ToggleSwarmGroup {
                 swarm_id,
@@ -1224,9 +1382,30 @@ impl WebUiState {
             }
             UiEvent::OpenModal { modal } => {
                 self.active_modal = modal;
-                if modal == ActiveModal::CommandPalette {
-                    self.palette_query.clear();
-                    self.palette_selected_index = 0;
+                match modal {
+                    ActiveModal::CommandPalette => {
+                        self.palette_query.clear();
+                        self.palette_selected_index = 0;
+                    }
+                    ActiveModal::Branches => {
+                        if let Some(session_id) = self.active_session_id.clone() {
+                            let _ =
+                                self.dispatch_action(WebAction::OpenTree { session_id }, transport);
+                        }
+                    }
+                    ActiveModal::Tasks => {
+                        let _ = self
+                            .dispatch_action(WebAction::ListTasks { session_id: None }, transport);
+                    }
+                    ActiveModal::SpawnAgent => {
+                        let _ = self.dispatch_action(
+                            WebAction::ListAgents {
+                                swarm_id: self.active_swarm_id.clone(),
+                            },
+                            transport,
+                        );
+                    }
+                    _ => {}
                 }
             }
             UiEvent::CloseModal => {
@@ -1237,6 +1416,8 @@ impl WebUiState {
             UiEvent::CreateSession {
                 workspace_path,
                 title,
+                skills,
+                workspace_mode,
             } => {
                 let ws = workspace_path.trim();
                 if ws.is_empty() {
@@ -1252,13 +1433,29 @@ impl WebUiState {
                         Some(tr.to_owned())
                     }
                 });
-                let _ = self.dispatch_action(
-                    WebAction::CreateSession {
-                        workspace_path: ws.to_owned(),
-                        title: clean_title,
-                    },
-                    transport,
-                );
+                let clean_skills = normalize_skill_tags(&skills);
+                if !clean_skills.is_empty() || workspace_mode.is_some() {
+                    let _ = self.dispatch_action(
+                        WebAction::SpawnAgent {
+                            kind: AgentKind::Solo,
+                            name: clean_title.clone(),
+                            swarm_id: None,
+                            workspace_path: ws.to_owned(),
+                            workspace_mode,
+                            skills: clean_skills,
+                            title: clean_title,
+                        },
+                        transport,
+                    );
+                } else {
+                    let _ = self.dispatch_action(
+                        WebAction::CreateSession {
+                            workspace_path: ws.to_owned(),
+                            title: clean_title,
+                        },
+                        transport,
+                    );
+                }
             }
             UiEvent::CreateSwarm {
                 title,
@@ -1467,8 +1664,8 @@ impl WebUiState {
                 let sw = SwarmId::from(swarm_id);
                 let key = self.resolve_swarm_key(&sw, host_peer);
                 self.active_view = WebView::Swarm;
-                self.inspector_open = true;
-                self.inspector_tab = InspectorTab::Board;
+                self.swarm_tab = SwarmTab::Board;
+                self.inspector_open = false;
                 self.unread_mentions_by_swarm.remove(&key);
                 if let Some(remote_peer) = key.host_peer.clone()
                     && self.is_remote_peer(&remote_peer)
@@ -1687,16 +1884,33 @@ impl WebUiState {
             UiEvent::ApproveInbox {
                 approval_id,
                 for_swarm,
+                peer_id,
+                card_id,
             } => {
                 let trimmed = approval_id.trim();
                 if trimmed.is_empty() {
                     self.status_banner = Some("Approval ID is required.".to_owned());
                     return;
                 }
+                let resolved_peer = peer_id.or_else(|| {
+                    self.inbox_projection
+                        .items
+                        .iter()
+                        .find(|it| {
+                            it.approval_id.as_deref() == Some(trimmed)
+                                || it.id == trimmed
+                                || card_id
+                                    .as_deref()
+                                    .is_some_and(|cid| it.card_id.as_deref() == Some(cid))
+                        })
+                        .and_then(|it| it.peer_id.clone())
+                });
+                let remote_peer = resolved_peer.filter(|p| self.is_remote_peer(p));
                 let _ = self.dispatch_action(
                     WebAction::ApproveInbox {
                         approval_id: trimmed.to_owned(),
                         for_swarm,
+                        peer_id: remote_peer,
                     },
                     transport,
                 );
@@ -1704,6 +1918,8 @@ impl WebUiState {
             UiEvent::DenyInbox {
                 approval_id,
                 reason,
+                peer_id,
+                card_id,
             } => {
                 let trimmed = approval_id.trim();
                 if trimmed.is_empty() {
@@ -1718,10 +1934,25 @@ impl WebUiState {
                         Some(t.to_owned())
                     }
                 });
+                let resolved_peer = peer_id.or_else(|| {
+                    self.inbox_projection
+                        .items
+                        .iter()
+                        .find(|it| {
+                            it.approval_id.as_deref() == Some(trimmed)
+                                || it.id == trimmed
+                                || card_id
+                                    .as_deref()
+                                    .is_some_and(|cid| it.card_id.as_deref() == Some(cid))
+                        })
+                        .and_then(|it| it.peer_id.clone())
+                });
+                let remote_peer = resolved_peer.filter(|p| self.is_remote_peer(p));
                 let _ = self.dispatch_action(
                     WebAction::DenyInbox {
                         approval_id: trimmed.to_owned(),
                         reason: clean_reason,
+                        peer_id: remote_peer,
                     },
                     transport,
                 );
@@ -1832,24 +2063,25 @@ impl WebUiState {
             UiEvent::RespondCard {
                 card_id,
                 swarm_id,
+                peer_id,
                 choice,
+                action,
                 text,
             } => {
-                let is_local_inbox_card = self.inbox_cards.iter().any(|c| c.card_id == card_id);
-                if !is_local_inbox_card
-                    && let Some(key) = self.active_swarm_key()
-                    && let Some(remote_peer) = key.host_peer
-                {
-                    let node_label = self.peer_display_label(&remote_peer);
-                    self.status_banner = Some(format!(
-                        "Remote swarm '{}' on {} is read-only; cannot respond to remote board cards locally.",
-                        key.swarm_id, node_label
-                    ));
-                    return;
-                }
+                let proj_item = self.find_projection_item(&card_id).cloned();
+                let resolved_peer = peer_id
+                    .or_else(|| proj_item.as_ref().and_then(|it| it.peer_id.clone()))
+                    .or_else(|| {
+                        self.inbox_cards
+                            .iter()
+                            .chain(self.board_cards.iter())
+                            .find(|c| c.card_id == card_id)
+                            .and_then(|c| c.peer_id.clone())
+                    });
                 let sw = swarm_id
                     .filter(|s| !s.trim().is_empty())
                     .map(SwarmId::from)
+                    .or_else(|| proj_item.as_ref().and_then(|it| it.swarm_id.clone()))
                     .or_else(|| {
                         self.inbox_cards
                             .iter()
@@ -1862,8 +2094,11 @@ impl WebUiState {
                     WebAction::RespondCard {
                         card_id,
                         swarm_id: sw,
+                        peer_id: resolved_peer,
                         choice,
+                        card_action: action,
                         text,
+                        delegated_by: None,
                     },
                     transport,
                 );
@@ -1874,31 +2109,35 @@ impl WebUiState {
                 self.clamp_inbox_selection();
             }
             UiEvent::InboxMove { delta } => {
-                let rows = self.build_inbox_triage_rows();
-                if rows.is_empty() {
+                let len = self.visible_inbox_items().len();
+                if len == 0 {
                     self.inbox_selected_index = 0;
                 } else {
-                    let max_idx = (rows.len() - 1) as isize;
+                    let max_idx = (len - 1) as isize;
                     let next = (self.inbox_selected_index as isize + delta as isize)
                         .clamp(0, max_idx) as usize;
                     self.inbox_selected_index = next;
                 }
             }
             UiEvent::InboxToggleExpand { item_id } => {
-                let rows = self.build_inbox_triage_rows();
+                let visible_ids: Vec<String> = self
+                    .visible_inbox_items()
+                    .into_iter()
+                    .map(|it| it.id.clone())
+                    .collect();
                 let explicit = item_id
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned);
                 let target_id = if let Some(id) = explicit {
-                    if let Some(pos) = rows.iter().position(|r| r.id == id) {
+                    if let Some(pos) = visible_ids.iter().position(|vid| vid == &id) {
                         self.inbox_selected_index = pos;
                     }
                     Some(id)
                 } else {
                     self.clamp_inbox_selection();
-                    rows.get(self.inbox_selected_index).map(|r| r.id.clone())
+                    visible_ids.get(self.inbox_selected_index).cloned()
                 };
                 if let Some(id) = target_id
                     && !self.inbox_expanded_ids.remove(&id)
@@ -1908,15 +2147,21 @@ impl WebUiState {
             }
             UiEvent::InboxQuickApprove => {
                 self.clamp_inbox_selection();
-                let rows = self.build_inbox_triage_rows();
-                let Some(row) = rows.get(self.inbox_selected_index) else {
+                let Some(item) = self
+                    .visible_inbox_items()
+                    .get(self.inbox_selected_index)
+                    .cloned()
+                    .cloned()
+                else {
                     return;
                 };
-                if let Some(approval_id) = self.pending_approval_id_for_row(row) {
-                    let _ = self.dispatch_action(
-                        WebAction::ApproveInbox {
+                if let Some(approval_id) = self.pending_approval_id_for_item(&item) {
+                    self.handle_ui_event(
+                        UiEvent::ApproveInbox {
                             approval_id,
                             for_swarm: false,
+                            peer_id: item.peer_id,
+                            card_id: item.card_id,
                         },
                         transport,
                     );
@@ -1927,50 +2172,266 @@ impl WebUiState {
             }
             UiEvent::InboxQuickDeny => {
                 self.clamp_inbox_selection();
-                let rows = self.build_inbox_triage_rows();
-                let Some(row) = rows.get(self.inbox_selected_index) else {
+                let Some(item) = self
+                    .visible_inbox_items()
+                    .get(self.inbox_selected_index)
+                    .cloned()
+                    .cloned()
+                else {
                     return;
                 };
-                if let Some(approval_id) = self.pending_approval_id_for_row(row) {
-                    let _ = self.dispatch_action(
-                        WebAction::DenyInbox {
+                if let Some(approval_id) = self.pending_approval_id_for_item(&item) {
+                    self.handle_ui_event(
+                        UiEvent::DenyInbox {
                             approval_id,
                             reason: None,
+                            peer_id: item.peer_id,
+                            card_id: item.card_id,
+                        },
+                        transport,
+                    );
+                } else if item.tier.is_active() {
+                    let target_card = item.card_id.unwrap_or(item.id);
+                    let _ = self.dispatch_action(
+                        WebAction::RespondCard {
+                            card_id: target_card,
+                            swarm_id: item.swarm_id,
+                            peer_id: item.peer_id,
+                            choice: None,
+                            card_action: Some("dismiss".to_owned()),
+                            text: None,
+                            delegated_by: None,
                         },
                         transport,
                     );
                 }
             }
-            UiEvent::SnoozeCard { card_id } => {
+            UiEvent::SnoozeCard {
+                card_id,
+                duration_ms,
+                now_ms,
+                peer_id,
+            } => {
                 let trimmed = card_id.trim();
-                if !trimmed.is_empty() && self.is_inbox_item_active(trimmed) {
-                    self.snoozed_card_ids.insert(trimmed.to_owned());
-                    self.recompute_inbox_pending_count();
-                    self.clamp_inbox_selection();
+                if trimmed.is_empty() {
+                    return;
                 }
+                let proj_item = self.find_projection_item(trimmed).cloned();
+                if proj_item
+                    .as_ref()
+                    .is_some_and(|it| it.tier == InboxTier::Resolved)
+                {
+                    return;
+                }
+                let resolved_peer =
+                    peer_id.or_else(|| proj_item.as_ref().and_then(|it| it.peer_id.clone()));
+                let target_card = proj_item
+                    .as_ref()
+                    .and_then(|it| it.card_id.clone())
+                    .unwrap_or_else(|| trimmed.to_owned());
+                let base_ms = now_ms
+                    .filter(|&ts| ts > 0)
+                    .unwrap_or(self.inbox_projection.generated_at_ms);
+                let dur = duration_ms.filter(|&d| d > 0).unwrap_or(3_600_000);
+                let until_ms = base_ms.saturating_add(dur);
+                let _ = self.dispatch_action(
+                    WebAction::TriageInbox {
+                        card_id: target_card,
+                        snoozed_until_ms: Some(until_ms),
+                        wake_on_activity: true,
+                        peer_id: resolved_peer,
+                    },
+                    transport,
+                );
             }
-            UiEvent::UnsnoozeCard { card_id } => {
+            UiEvent::UnsnoozeCard { card_id, peer_id } => {
                 let trimmed = card_id.trim();
-                if !trimmed.is_empty() {
-                    self.snoozed_card_ids.remove(trimmed);
-                    self.recompute_inbox_pending_count();
-                    self.clamp_inbox_selection();
+                if trimmed.is_empty() {
+                    return;
                 }
+                let proj_item = self.find_projection_item(trimmed).cloned();
+                let resolved_peer =
+                    peer_id.or_else(|| proj_item.as_ref().and_then(|it| it.peer_id.clone()));
+                let target_card = proj_item
+                    .as_ref()
+                    .and_then(|it| it.card_id.clone())
+                    .unwrap_or_else(|| trimmed.to_owned());
+                let _ = self.dispatch_action(
+                    WebAction::TriageInbox {
+                        card_id: target_card,
+                        snoozed_until_ms: None,
+                        wake_on_activity: true,
+                        peer_id: resolved_peer,
+                    },
+                    transport,
+                );
             }
-            UiEvent::InboxQuickSnooze => {
+            UiEvent::InboxQuickSnooze { now_ms } => {
                 self.clamp_inbox_selection();
-                let rows = self.build_inbox_triage_rows();
-                let Some(row) = rows.get(self.inbox_selected_index) else {
+                let Some(item) = self
+                    .visible_inbox_items()
+                    .get(self.inbox_selected_index)
+                    .cloned()
+                    .cloned()
+                else {
                     return;
                 };
-                if row.is_resolved {
+                if item.tier == InboxTier::Resolved {
                     return;
                 }
-                if !self.snoozed_card_ids.remove(&row.id) && self.is_inbox_item_active(&row.id) {
-                    self.snoozed_card_ids.insert(row.id.clone());
+                let target_id = item.card_id.clone().unwrap_or_else(|| item.id.clone());
+                if item.tier == InboxTier::Snoozed {
+                    self.handle_ui_event(
+                        UiEvent::UnsnoozeCard {
+                            card_id: target_id,
+                            peer_id: item.peer_id,
+                        },
+                        transport,
+                    );
+                } else {
+                    self.handle_ui_event(
+                        UiEvent::SnoozeCard {
+                            card_id: target_id,
+                            duration_ms: Some(3_600_000),
+                            now_ms,
+                            peer_id: item.peer_id,
+                        },
+                        transport,
+                    );
                 }
-                self.recompute_inbox_pending_count();
-                self.clamp_inbox_selection();
+            }
+            UiEvent::RefreshAgents => {
+                let _ = self.dispatch_action(
+                    WebAction::ListAgents {
+                        swarm_id: self.active_swarm_id.clone(),
+                    },
+                    transport,
+                );
+                let _ = self.dispatch_action(
+                    WebAction::AgentTree {
+                        swarm_id: self.active_swarm_id.clone(),
+                    },
+                    transport,
+                );
+            }
+            UiEvent::SpawnAgent {
+                kind,
+                name,
+                swarm_id,
+                workspace_path,
+                workspace_mode,
+                skills,
+                title,
+            } => {
+                let ws = workspace_path.trim();
+                if ws.is_empty() && kind == AgentKind::Solo {
+                    self.status_banner = Some("Workspace path is required.".to_owned());
+                    return;
+                }
+                let clean_skills = normalize_skill_tags(&skills);
+                let clean_swarm = swarm_id
+                    .and_then(|s| {
+                        let t = s.trim();
+                        if t.is_empty() {
+                            None
+                        } else {
+                            Some(SwarmId::from(t))
+                        }
+                    })
+                    .or_else(|| {
+                        if kind == AgentKind::SwarmMember {
+                            self.active_swarm_id.clone()
+                        } else {
+                            None
+                        }
+                    });
+                let clean_name = name.and_then(|s| {
+                    let t = s.trim();
+                    if t.is_empty() {
+                        None
+                    } else {
+                        Some(t.to_owned())
+                    }
+                });
+                let clean_title = title.and_then(|s| {
+                    let t = s.trim();
+                    if t.is_empty() {
+                        None
+                    } else {
+                        Some(t.to_owned())
+                    }
+                });
+                self.active_modal = ActiveModal::None;
+                let _ = self.dispatch_action(
+                    WebAction::SpawnAgent {
+                        kind,
+                        name: clean_name,
+                        swarm_id: clean_swarm,
+                        workspace_path: ws.to_owned(),
+                        workspace_mode,
+                        skills: clean_skills,
+                        title: clean_title,
+                    },
+                    transport,
+                );
+            }
+            UiEvent::ReconcileBranch { strategy } => {
+                let Some(notice) = self.divergent_branch.clone() else {
+                    self.active_modal = ActiveModal::None;
+                    return;
+                };
+                self.active_modal = ActiveModal::None;
+                match strategy.as_str() {
+                    "switch_branch" => {
+                        if let (Some(session_id), Some(target_id)) =
+                            (self.active_session_id.clone(), notice.remote_head_id)
+                        {
+                            let _ = self.dispatch_action(
+                                WebAction::SwitchBranch {
+                                    session_id,
+                                    target_id,
+                                    summary: None,
+                                },
+                                transport,
+                            );
+                            self.divergent_branch = None;
+                        } else {
+                            self.status_banner = Some(
+                                "Offline branch head ID unavailable to switch directly.".to_owned(),
+                            );
+                        }
+                    }
+                    "summarize_fold_in" => {
+                        let summary_line = notice
+                            .summary
+                            .as_deref()
+                            .map(|s| format!(" Summary: {s}"))
+                            .unwrap_or_default();
+                        let prompt = format!(
+                            "Summarize and fold in the divergent offline branch from {} ({} turns).{}",
+                            notice.node_label, notice.remote_turn_count, summary_line
+                        );
+                        if let Some(session_id) = self.active_session_id.clone() {
+                            let _ = self.dispatch_action(
+                                WebAction::SendPrompt {
+                                    session_id,
+                                    text: prompt,
+                                    mode: PromptMode::Normal,
+                                },
+                                transport,
+                            );
+                            self.divergent_branch = None;
+                        }
+                    }
+                    _ => {
+                        // "keep_separate"
+                        self.divergent_branch = None;
+                        self.status_banner = Some(format!(
+                            "Kept offline branch on {} separate.",
+                            notice.node_label
+                        ));
+                    }
+                }
             }
             UiEvent::DiscussCardWithCos {
                 card_id,
@@ -2361,7 +2822,12 @@ impl WebUiState {
             WebAction::RefreshInbox => {
                 let req = self.alloc_request(
                     "inbox.list",
-                    json!({ "pending_only": false }),
+                    json!({
+                        "pending_only": false,
+                        "include_remote": true,
+                        "include_snoozed": true,
+                        "include_resolved": true,
+                    }),
                     PendingRequest::InboxList,
                 );
                 transport.enqueue_request(req)?;
@@ -2369,27 +2835,40 @@ impl WebUiState {
             WebAction::ApproveInbox {
                 approval_id,
                 for_swarm,
+                peer_id,
             } => {
                 let mode = if for_swarm { "swarm" } else { "once" };
-                let req = self.alloc_request(
-                    "inbox.approve",
-                    json!({
-                        "approval_id": approval_id,
-                        "mode": mode,
-                    }),
-                    PendingRequest::InboxApprove,
-                );
+                let mut params = json!({
+                    "approval_id": approval_id,
+                    "mode": mode,
+                });
+                if let Some(peer) = peer_id
+                    && let Some(obj) = params.as_object_mut()
+                {
+                    obj.insert(
+                        "peer_id".to_owned(),
+                        Value::String(peer.as_str().to_owned()),
+                    );
+                }
+                let req = self.alloc_request("inbox.approve", params, PendingRequest::InboxApprove);
                 transport.enqueue_request(req)?;
             }
             WebAction::DenyInbox {
                 approval_id,
                 reason,
+                peer_id,
             } => {
                 let mut params = json!({ "approval_id": approval_id });
-                if let Some(r) = reason
-                    && let Some(obj) = params.as_object_mut()
-                {
-                    obj.insert("reason".to_owned(), Value::String(r));
+                if let Some(obj) = params.as_object_mut() {
+                    if let Some(r) = reason {
+                        obj.insert("reason".to_owned(), Value::String(r));
+                    }
+                    if let Some(peer) = peer_id {
+                        obj.insert(
+                            "peer_id".to_owned(),
+                            Value::String(peer.as_str().to_owned()),
+                        );
+                    }
                 }
                 let req = self.alloc_request("inbox.deny", params, PendingRequest::InboxDeny);
                 transport.enqueue_request(req)?;
@@ -2444,28 +2923,142 @@ impl WebUiState {
             WebAction::RespondCard {
                 card_id,
                 swarm_id,
+                peer_id,
                 choice,
+                card_action: action,
                 text,
+                delegated_by,
             } => {
                 let mut params = json!({
                     "card_id": card_id,
                     "from": "user",
                 });
                 if let Some(obj) = params.as_object_mut() {
-                    if let Some(sw) = swarm_id {
+                    if let Some(sw) = &swarm_id {
                         obj.insert("swarm_id".to_owned(), json!(sw));
                     }
-                    if let Some(c) = choice {
-                        obj.insert("selected_choices".to_owned(), json!([c]));
+                    if let Some(peer) = &peer_id {
+                        obj.insert("peer_id".to_owned(), json!(peer));
                     }
-                    if let Some(t) = text {
-                        obj.insert("text".to_owned(), Value::String(t));
+                    if let Some(c) = &choice {
+                        obj.insert("selected_choice".to_owned(), Value::String(c.clone()));
+                    }
+                    if let Some(act) = &action {
+                        obj.insert("action".to_owned(), Value::String(act.clone()));
+                    }
+                    if let Some(t) = &text {
+                        obj.insert("answer".to_owned(), Value::String(t.clone()));
+                        obj.insert("body".to_owned(), Value::String(t.clone()));
+                    }
+                    if let Some(del) = &delegated_by {
+                        obj.insert("delegated_by".to_owned(), Value::String(del.clone()));
                     }
                 }
                 let req = self.alloc_request(
-                    "card.respond",
+                    "inbox.respond",
                     params,
-                    PendingRequest::RespondCard(card_id),
+                    PendingRequest::RespondCard {
+                        card_id,
+                        swarm_id,
+                        choice,
+                        action,
+                        text,
+                        is_legacy_fallback: false,
+                    },
+                );
+                transport.enqueue_request(req)?;
+            }
+            WebAction::TriageInbox {
+                card_id,
+                snoozed_until_ms,
+                wake_on_activity,
+                peer_id,
+            } => {
+                let mut params = json!({
+                    "card_id": card_id,
+                    "snoozed_until_ms": snoozed_until_ms,
+                    "wake_on_activity": wake_on_activity,
+                    "actor": "user",
+                });
+                if let Some(peer) = peer_id
+                    && let Some(obj) = params.as_object_mut()
+                {
+                    obj.insert("peer_id".to_owned(), json!(peer));
+                }
+                let req = self.alloc_request(
+                    "inbox.triage",
+                    params,
+                    PendingRequest::TriageInbox {
+                        card_id,
+                        snoozed_until_ms,
+                        wake_on_activity,
+                    },
+                );
+                transport.enqueue_request(req)?;
+            }
+            WebAction::ListAgents { swarm_id } => {
+                let mut params = json!({});
+                if let Some(sw) = swarm_id
+                    && let Some(obj) = params.as_object_mut()
+                {
+                    obj.insert("swarm_id".to_owned(), json!(sw));
+                }
+                let req = self.alloc_request("agent.list", params, PendingRequest::AgentList);
+                transport.enqueue_request(req)?;
+            }
+            WebAction::AgentTree { swarm_id } => {
+                let mut params = json!({});
+                if let Some(sw) = swarm_id
+                    && let Some(obj) = params.as_object_mut()
+                {
+                    obj.insert("swarm_id".to_owned(), json!(sw));
+                }
+                let req = self.alloc_request("agent.tree", params, PendingRequest::AgentTree);
+                transport.enqueue_request(req)?;
+            }
+            WebAction::SpawnAgent {
+                kind,
+                name,
+                swarm_id,
+                workspace_path,
+                workspace_mode,
+                skills,
+                title,
+            } => {
+                let mut params = json!({
+                    "kind": kind,
+                });
+                if let Some(obj) = params.as_object_mut() {
+                    if !workspace_path.is_empty() {
+                        obj.insert(
+                            "workspace_path".to_owned(),
+                            Value::String(workspace_path.clone()),
+                        );
+                    }
+                    if let Some(n) = name {
+                        obj.insert("name".to_owned(), Value::String(n));
+                    }
+                    if let Some(sw) = swarm_id {
+                        obj.insert("swarm_id".to_owned(), json!(sw));
+                    }
+                    if let Some(mode) = workspace_mode {
+                        obj.insert("workspace_mode".to_owned(), json!(mode));
+                    }
+                    if !skills.is_empty() {
+                        obj.insert("skills".to_owned(), json!(skills));
+                    }
+                    if let Some(t) = &title {
+                        obj.insert("title".to_owned(), Value::String(t.clone()));
+                    }
+                }
+                let req = self.alloc_request(
+                    "agent.spawn",
+                    params,
+                    PendingRequest::AgentSpawn {
+                        kind,
+                        workspace_path,
+                        title,
+                    },
                 );
                 transport.enqueue_request(req)?;
             }
@@ -2474,11 +3067,21 @@ impl WebUiState {
     }
 
     /// Re-subscribe to active session and swarm scopes using tracked `after_seq` (`PR-05`).
+    /// When reconnecting while a session was busy, also refresh `session.open` so a turn that
+    /// completed during the disconnect never leaves a stuck spinner (#242).
     pub fn resubscribe_after_reconnect<T: WebTransport>(&mut self, transport: &mut T) {
         if let Some(session_id) = self.active_session_id.clone() {
-            let scope = EventScope::Session(session_id);
+            let scope = EventScope::Session(session_id.clone());
             let after_seq = self.after_seq(&scope);
             let _ = self.dispatch_action(WebAction::Subscribe { scope, after_seq }, transport);
+            if self.is_session_busy() {
+                let open_req = self.alloc_request(
+                    "session.open",
+                    json!({ "session_id": session_id }),
+                    PendingRequest::SessionOpen(session_id),
+                );
+                let _ = transport.enqueue_request(open_req);
+            }
         } else {
             let _ = self.dispatch_action(WebAction::ListSessions, transport);
         }
@@ -2487,6 +3090,15 @@ impl WebUiState {
             let after_seq = self.after_seq(&scope);
             let _ = self.dispatch_action(WebAction::Subscribe { scope, after_seq }, transport);
         }
+        let global_after = self.after_seq(&EventScope::Global);
+        let _ = self.dispatch_action(
+            WebAction::Subscribe {
+                scope: EventScope::Global,
+                after_seq: global_after,
+            },
+            transport,
+        );
+        let _ = self.dispatch_action(WebAction::ListSwarms, transport);
     }
 
     /// Apply a decoded [`ServerFrame`] (either an `RpcResponse` or a sequenced
@@ -2546,15 +3158,15 @@ impl WebUiState {
                 usage,
             } => {
                 if self.is_active_session(&session_id) {
-                    self.session_state = SessionState::Idle;
-                    self.queued_prompts.clear();
                     if self.rendered_entry_ids.insert(entry_id.clone()) {
                         if let Some(u) = usage {
                             self.total_usage = self.total_usage.saturating_add(u);
                         }
-                        if let Some(WebTranscriptItem::AssistantTurn(turn)) =
-                            self.transcript.last_mut()
-                            && turn.streaming
+                        if let Some(WebTranscriptItem::AssistantTurn(turn)) = self
+                            .transcript
+                            .iter_mut()
+                            .rev()
+                            .find(|item| matches!(item, WebTranscriptItem::AssistantTurn(t) if t.streaming))
                         {
                             turn.streaming = false;
                             turn.id = Some(entry_id);
@@ -2564,6 +3176,7 @@ impl WebUiState {
                             }
                         }
                     }
+                    self.clear_active_turn_indicators();
                 }
             }
             DaemonEvent::TurnError {
@@ -2571,13 +3184,7 @@ impl WebUiState {
                 message,
             } => {
                 if self.is_active_session(&session_id) {
-                    self.session_state = SessionState::Idle;
-                    self.queued_prompts.clear();
-                    if let Some(WebTranscriptItem::AssistantTurn(turn)) = self.transcript.last_mut()
-                        && turn.streaming
-                    {
-                        turn.streaming = false;
-                    }
+                    self.clear_active_turn_indicators();
                     self.auto_collapse_previous_successful_bash_blocks();
                     self.status_banner = Some(message.clone());
                     self.transcript
@@ -2635,13 +3242,20 @@ impl WebUiState {
             DaemonEvent::ToolCompleted { session_id, result } => {
                 if self.is_active_session(&session_id) {
                     self.apply_tool_completed(result);
+                    let still_running_tool = self.transcript.iter().any(
+                        |item| matches!(item, WebTranscriptItem::BashBlock(block) if block.running),
+                    );
+                    if self.session_state == SessionState::RunningTool && !still_running_tool {
+                        self.session_state = SessionState::Streaming;
+                    }
                 }
             }
             DaemonEvent::SessionStateChanged { session_id, state } => {
                 if self.is_active_session(&session_id) {
-                    self.session_state = state;
                     if state == SessionState::Idle {
-                        self.queued_prompts.clear();
+                        self.clear_active_turn_indicators();
+                    } else {
+                        self.session_state = state;
                     }
                 }
                 for summary in &mut self.sessions {
@@ -2670,12 +3284,21 @@ impl WebUiState {
             }
             DaemonEvent::BoardPosted { message } => {
                 let local_key = SwarmKey::local(message.swarm_id.clone());
+                if (!self.swarms.iter().any(|s| s.key() == local_key)
+                    || !self.swarm_rosters.contains_key(&local_key))
+                    && !self
+                        .pending_followups
+                        .iter()
+                        .any(|a| matches!(a, WebAction::ListSwarms))
+                {
+                    self.pending_followups.push(WebAction::ListSwarms);
+                }
                 if self.active_swarm_id.is_none() {
                     self.active_swarm_id = Some(message.swarm_id.clone());
                     self.active_swarm_host_peer = None;
                 }
-                let is_viewing_board = self.inspector_open
-                    && self.inspector_tab == InspectorTab::Board
+                let is_viewing_board = self.active_view == WebView::Swarm
+                    && self.swarm_tab == SwarmTab::Board
                     && self.active_swarm_key().as_ref() == Some(&local_key);
                 if !is_viewing_board {
                     let targets = if message.mentions.is_empty() {
@@ -2703,6 +3326,15 @@ impl WebUiState {
                 state,
             } => {
                 let local_key = SwarmKey::local(swarm_id.clone());
+                if (!self.swarms.iter().any(|s| s.key() == local_key)
+                    || !self.swarm_rosters.contains_key(&local_key))
+                    && !self
+                        .pending_followups
+                        .iter()
+                        .any(|a| matches!(a, WebAction::ListSwarms))
+                {
+                    self.pending_followups.push(WebAction::ListSwarms);
+                }
                 let is_active_local = self.active_swarm_key().as_ref() == Some(&local_key);
                 if is_active_local
                     && let Some(roster) = &mut self.swarm_roster
@@ -2804,179 +3436,101 @@ impl WebUiState {
         self.build_swarm_tree_rows_for(roster)
     }
 
-    /// Centralized Attention Inbox badge count: non-snoozed Pending approvals + non-snoozed Open cards (`[D83]`).
-    pub fn recompute_inbox_pending_count(&mut self) {
-        let pending_approvals = self
-            .inbox_approvals
-            .iter()
-            .filter(|a| {
-                a.status == ApprovalStatus::Pending
-                    && !self.snoozed_card_ids.contains(&a.approval_id)
-            })
-            .count();
-        let open_cards = self
-            .inbox_cards
-            .iter()
-            .filter(|c| {
-                c.status == WebCardStatus::Open && !self.snoozed_card_ids.contains(&c.card_id)
-            })
-            .count();
-        self.inbox_pending_count = pending_approvals + open_cards;
+    /// Look up one canonical [`InboxProjectionItem`] by `id`, `card_id`, or `approval_id`.
+    pub fn find_projection_item(&self, id: &str) -> Option<&InboxProjectionItem> {
+        let trimmed = id.trim();
+        self.inbox_projection.items.iter().find(|it| {
+            it.id == trimmed
+                || it.card_id.as_deref() == Some(trimmed)
+                || it.approval_id.as_deref() == Some(trimmed)
+        })
     }
 
-    /// Prune any snoozed IDs that are no longer an Open card or Pending approval (`[D83]`).
-    fn prune_snoozed_ids(&mut self) {
-        self.snoozed_card_ids.retain(|id| {
-            self.inbox_cards
-                .iter()
-                .any(|c| c.card_id == *id && c.status == WebCardStatus::Open)
-                || self
-                    .inbox_approvals
-                    .iter()
-                    .any(|a| a.approval_id == *id && a.status == ApprovalStatus::Pending)
-        });
-    }
-
-    fn is_inbox_item_active(&self, id: &str) -> bool {
-        self.inbox_cards
-            .iter()
-            .any(|c| c.card_id == id && c.status == WebCardStatus::Open)
-            || self
-                .inbox_approvals
-                .iter()
-                .any(|a| a.approval_id == id && a.status == ApprovalStatus::Pending)
-    }
-
-    fn pending_approval_id_for_row(&self, row: &InboxTriageRow) -> Option<String> {
-        match row.kind {
-            InboxItemKind::Approval => self
-                .inbox_approvals
-                .iter()
-                .find(|a| a.approval_id == row.id && a.status == ApprovalStatus::Pending)
-                .map(|a| a.approval_id.clone()),
-            InboxItemKind::Card => self.inbox_cards.iter().find_map(|c| {
-                if c.card_id == row.id
-                    && c.status == WebCardStatus::Open
-                    && let WebCardKind::Approval { approval_id, .. } = &c.kind
-                {
-                    Some(approval_id.clone())
-                } else {
-                    None
+    /// Clear all active streaming, running-tool, and queued-prompt indicators when a turn ends,
+    /// fails, cancels, or returns to `Idle` (#242).
+    pub fn clear_active_turn_indicators(&mut self) {
+        self.session_state = SessionState::Idle;
+        self.queued_prompts.clear();
+        for item in &mut self.transcript {
+            match item {
+                WebTranscriptItem::AssistantTurn(turn) => {
+                    if turn.streaming {
+                        turn.streaming = false;
+                    }
+                    if let Some(thought) = &mut turn.thought {
+                        thought.collapsed = true;
+                    }
                 }
-            }),
-        }
-    }
-
-    /// Build all Attention Inbox triage rows across Tiers 0..=4 in deterministic priority order (`[D83]`).
-    ///
-    /// - Tier 0: Needs Approval (non-snoozed Pending approvals)
-    /// - Tier 1: Questions (non-snoozed Open Question cards)
-    /// - Tier 2: Alerts & Updates (non-snoozed Open Alert / Handoff / Review / Artifact / Custom cards)
-    /// - Tier 3: Snoozed (snoozed Open cards & Pending approvals)
-    /// - Tier 4: Resolved (Responded/Resolved/Expired/Cancelled cards & decided approvals)
-    pub fn build_all_inbox_triage_rows(&self) -> Vec<InboxTriageRow> {
-        let mut rows = Vec::with_capacity(self.inbox_approvals.len() + self.inbox_cards.len());
-
-        for rec in &self.inbox_approvals {
-            let is_pending = rec.status == ApprovalStatus::Pending;
-            let is_resolved = !is_pending;
-            let is_snoozed = is_pending && self.snoozed_card_ids.contains(&rec.approval_id);
-            let tier = if is_resolved {
-                4
-            } else if is_snoozed {
-                3
-            } else {
-                0
-            };
-            rows.push(InboxTriageRow {
-                id: rec.approval_id.clone(),
-                tier,
-                kind: InboxItemKind::Approval,
-                is_snoozed,
-                is_resolved,
-            });
-        }
-
-        for card in &self.inbox_cards {
-            let is_open = card.status == WebCardStatus::Open;
-            let is_resolved = !is_open;
-            let is_snoozed = is_open && self.snoozed_card_ids.contains(&card.card_id);
-            let tier = if is_resolved {
-                4
-            } else if is_snoozed {
-                3
-            } else if matches!(card.kind, WebCardKind::Approval { .. }) {
-                0
-            } else if matches!(card.kind, WebCardKind::Question { .. }) {
-                1
-            } else {
-                2
-            };
-            rows.push(InboxTriageRow {
-                id: card.card_id.clone(),
-                tier,
-                kind: InboxItemKind::Card,
-                is_snoozed,
-                is_resolved,
-            });
-        }
-
-        rows.sort_by_key(|r| (r.tier, r.kind));
-        rows
-    }
-
-    /// Build deterministic priority-grouped triage rows visible under the active [`InboxFilter`] (`[D83]`).
-    pub fn build_inbox_triage_rows(&self) -> Vec<InboxTriageRow> {
-        self.build_all_inbox_triage_rows()
-            .into_iter()
-            .filter(|row| match self.inbox_filter {
-                InboxFilter::AllOpen => row.tier <= 2,
-                InboxFilter::Approvals => row.tier == 0,
-                InboxFilter::Questions => row.tier == 1,
-                InboxFilter::Snoozed => row.tier == 3,
-                InboxFilter::Resolved => row.tier == 4,
-            })
-            .collect()
-    }
-
-    /// Snoozed (Tier 3) triage rows rendered inside the collapsible bucket at the bottom of `All Open`.
-    pub fn inbox_snoozed_rows(&self) -> Vec<InboxTriageRow> {
-        self.build_all_inbox_triage_rows()
-            .into_iter()
-            .filter(|r| r.tier == 3)
-            .collect()
-    }
-
-    /// Tabular counts for the 5 Attention Inbox filter pills (`[D83]`).
-    pub fn inbox_filter_counts(&self) -> InboxFilterCounts {
-        let mut counts = InboxFilterCounts::default();
-        for row in self.build_all_inbox_triage_rows() {
-            match row.tier {
-                0 => {
-                    counts.all_open += 1;
-                    counts.approvals += 1;
+                WebTranscriptItem::BashBlock(block) if block.running => {
+                    block.running = false;
                 }
-                1 => {
-                    counts.all_open += 1;
-                    counts.questions += 1;
-                }
-                2 => {
-                    counts.all_open += 1;
-                }
-                3 => {
-                    counts.snoozed += 1;
-                }
-                _ => {
-                    counts.resolved += 1;
-                }
+                _ => {}
             }
         }
-        counts
     }
 
-    /// Deterministically clamp `inbox_selected_index` to visible triage rows.
+    /// Recompute canonical [`InboxTierCounts`] and sidebar badge count from `inbox_projection` (`OPP-07`).
+    pub fn recompute_inbox_pending_count(&mut self) {
+        self.inbox_projection.counts = InboxTierCounts::from_items(&self.inbox_projection.items);
+        self.inbox_pending_count = self.inbox_projection.counts.all_open();
+    }
+
+    fn pending_approval_id_for_item(&self, item: &InboxProjectionItem) -> Option<String> {
+        if item.tier == InboxTier::Resolved {
+            return None;
+        }
+        if let Some(aid) = item.approval_id.as_ref().filter(|s| !s.trim().is_empty()) {
+            return Some(aid.clone());
+        }
+        if item.item_kind == Some(InboxItemKind::Approval)
+            || item.card_kind.as_deref() == Some("approval")
+        {
+            return Some(item.id.clone());
+        }
+        None
+    }
+
+    /// Canonical Attention Inbox items visible under the active [`InboxFilter`] (`OPP-07`, ADR 0021).
+    /// Preserves the exact daemon-projected unblock-oldest-first ordering without re-ranking.
+    pub fn visible_inbox_items(&self) -> Vec<&InboxProjectionItem> {
+        self.inbox_projection
+            .items
+            .iter()
+            .filter(|item| match self.inbox_filter {
+                InboxFilter::AllOpen => item.tier.is_active(),
+                InboxFilter::Approvals => item.tier == InboxTier::NeedsApproval,
+                InboxFilter::Questions => item.tier == InboxTier::Questions,
+                InboxFilter::Snoozed => item.tier == InboxTier::Snoozed,
+                InboxFilter::Resolved => item.tier == InboxTier::Resolved,
+            })
+            .collect()
+    }
+
+    /// Snoozed (`InboxTier::Snoozed`) items rendered inside the collapsible bucket at the bottom of `All Open`.
+    pub fn snoozed_inbox_items(&self) -> Vec<&InboxProjectionItem> {
+        self.inbox_projection
+            .items
+            .iter()
+            .filter(|item| item.tier == InboxTier::Snoozed)
+            .collect()
+    }
+
+    /// Tabular counts for the 5 Attention Inbox filter pills derived directly from canonical
+    /// [`InboxProjectionSnapshot::counts`] (`OPP-07`, `[D83]`).
+    pub fn inbox_filter_counts(&self) -> InboxFilterCounts {
+        let c = self.inbox_projection.counts;
+        InboxFilterCounts {
+            all_open: c.all_open(),
+            approvals: c.needs_approval,
+            questions: c.questions,
+            snoozed: c.snoozed,
+            resolved: c.resolved,
+        }
+    }
+
+    /// Deterministically clamp `inbox_selected_index` to visible canonical items.
     pub fn clamp_inbox_selection(&mut self) {
-        let len = self.build_inbox_triage_rows().len();
+        let len = self.visible_inbox_items().len();
         if len == 0 {
             self.inbox_selected_index = 0;
         } else if self.inbox_selected_index >= len {
@@ -3144,6 +3698,59 @@ impl WebUiState {
             lines.join("\n")
         };
 
+        if let Some(item) = self.find_projection_item(trimmed) {
+            let mut lines = vec![
+                "[Card Context]".to_owned(),
+                format!("ID: {}", truncate_single_line(&item.id, 120)),
+                format!(
+                    "Kind: {}",
+                    truncate_single_line(
+                        item.card_kind.as_deref().unwrap_or(if is_approval {
+                            "approval"
+                        } else {
+                            "card"
+                        }),
+                        64
+                    )
+                ),
+            ];
+            if let Some(from) = item.from.as_deref().filter(|s| !s.trim().is_empty()) {
+                if let Some(del) = item
+                    .delegated_by
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    lines.push(format!(
+                        "From: {} (delegated by {})",
+                        truncate_single_line(from, 80),
+                        truncate_single_line(del, 80)
+                    ));
+                } else {
+                    lines.push(format!("From: {}", truncate_single_line(from, 120)));
+                }
+            }
+            if let Some(node) = item.node_label.as_deref().filter(|s| !s.trim().is_empty()) {
+                lines.push(format!("Node: {}", truncate_single_line(node, 80)));
+            }
+            if let Some(sw) = &item.swarm_id {
+                lines.push(format!("Swarm: {}", truncate_single_line(sw.as_str(), 80)));
+            }
+            if !item.title.trim().is_empty() {
+                lines.push(format!("Title: {}", truncate_single_line(&item.title, 180)));
+            }
+            if !item.summary.trim().is_empty() {
+                lines.push(format!(
+                    "Summary: {}",
+                    truncate_single_line(&item.summary, 480)
+                ));
+            }
+            lines.push(String::new());
+            lines.push(
+                "Please review this item, inspect relevant context, and recommend how to respond before taking action."
+                    .to_owned(),
+            );
+            return Some(lines.join("\n"));
+        }
         if is_approval {
             if let Some(rec) = self
                 .inbox_approvals
@@ -3319,25 +3926,6 @@ impl WebUiState {
         }
     }
 
-    fn refresh_active_inspector_tab<T: WebTransport>(&mut self, transport: &mut T) {
-        match self.inspector_tab {
-            InspectorTab::Board => {
-                self.refresh_active_swarm_key(transport);
-            }
-            InspectorTab::Tree => {
-                if let Some(session_id) = self.active_session_id.clone() {
-                    let _ = self.dispatch_action(WebAction::OpenTree { session_id }, transport);
-                }
-            }
-            InspectorTab::Tasks => {
-                let _ = self.dispatch_action(WebAction::ListTasks { session_id: None }, transport);
-            }
-            InspectorTab::Inbox => {
-                let _ = self.dispatch_action(WebAction::RefreshInbox, transport);
-            }
-        }
-    }
-
     fn execute_palette_action<T: WebTransport>(
         &mut self,
         action: PaletteAction,
@@ -3474,9 +4062,15 @@ impl WebUiState {
                 self.handle_ui_event(UiEvent::CompactSession { focus }, transport);
             }
             "/tree" => {
+                self.handle_ui_event(UiEvent::OpenBranchesModal, transport);
+            }
+            "/tasks" => {
+                self.handle_ui_event(UiEvent::OpenTasksModal, transport);
+            }
+            "/spawn" => {
                 self.handle_ui_event(
-                    UiEvent::SwitchInspectorTab {
-                        tab: InspectorTab::Tree,
+                    UiEvent::OpenModal {
+                        modal: ActiveModal::SpawnAgent,
                     },
                     transport,
                 );
@@ -3497,6 +4091,8 @@ impl WebUiState {
                         UiEvent::CreateSession {
                             workspace_path: rest.to_owned(),
                             title: None,
+                            skills: Vec::new(),
+                            workspace_mode: None,
                         },
                         transport,
                     );
@@ -3511,12 +4107,7 @@ impl WebUiState {
                 );
             }
             "/inbox" => {
-                self.handle_ui_event(
-                    UiEvent::SwitchInspectorTab {
-                        tab: InspectorTab::Inbox,
-                    },
-                    transport,
-                );
+                self.handle_ui_event(UiEvent::OpenInbox, transport);
             }
             "/diagnostics" => {
                 self.handle_ui_event(UiEvent::OpenDiagnostics, transport);
@@ -3641,6 +4232,26 @@ impl WebUiState {
                 ) {
                     self.update_diagnostics_loading_flag();
                 }
+                if matches!(pending, Some(PendingRequest::Prompt)) {
+                    self.queued_prompts.clear();
+                    if self.session_state == SessionState::Waiting {
+                        self.session_state = SessionState::Idle;
+                    }
+                }
+                // PR-02 graceful fallback: if an older daemon lacks `agent.spawn` (Solo), fall back to `session.create`.
+                if err.code == -32601
+                    && let Some(PendingRequest::AgentSpawn {
+                        kind: AgentKind::Solo,
+                        workspace_path,
+                        title,
+                    }) = pending
+                {
+                    self.pending_followups.push(WebAction::CreateSession {
+                        workspace_path,
+                        title,
+                    });
+                    return;
+                }
                 // Background/optional RPCs fail quietly into the diagnostics log instead of
                 // spamming the primary workspace banner.
                 if !matches!(
@@ -3650,6 +4261,8 @@ impl WebUiState {
                             | PendingRequest::GatewaySnapshot
                             | PendingRequest::MeshList
                             | PendingRequest::InboxList
+                            | PendingRequest::AgentList
+                            | PendingRequest::AgentTree
                             | PendingRequest::DaemonInfo
                             | PendingRequest::MeshStatus
                             | PendingRequest::PolicyGet
@@ -3667,6 +4280,8 @@ impl WebUiState {
                             | PendingRequest::GatewaySnapshot
                             | PendingRequest::MeshList
                             | PendingRequest::InboxList
+                            | PendingRequest::AgentList
+                            | PendingRequest::AgentTree
                             | PendingRequest::DaemonInfo
                             | PendingRequest::MeshStatus
                             | PendingRequest::PolicyGet
@@ -3808,12 +4423,35 @@ impl WebUiState {
                         }
                         self.update_diagnostics_loading_flag();
                     }
-                    Some(PendingRequest::RespondCard(card_id)) => {
+                    Some(PendingRequest::RespondCard { card_id, .. }) => {
                         self.apply_card_response_payload(&card_id, &val);
+                    }
+                    Some(PendingRequest::TriageInbox {
+                        card_id,
+                        snoozed_until_ms,
+                        wake_on_activity,
+                    }) => {
+                        self.apply_inbox_triage_payload(
+                            &card_id,
+                            snoozed_until_ms,
+                            wake_on_activity,
+                            &val,
+                        );
+                    }
+                    Some(PendingRequest::AgentList) => {
+                        self.apply_agent_list_payload(&val);
+                    }
+                    Some(PendingRequest::AgentTree) => {
+                        self.apply_agent_tree_payload(&val);
+                    }
+                    Some(PendingRequest::AgentSpawn { .. }) => {
+                        self.apply_agent_spawn_payload(&val);
+                    }
+                    Some(PendingRequest::Cancel) => {
+                        self.queued_prompts.clear();
                     }
                     Some(
                         PendingRequest::Prompt
-                        | PendingRequest::Cancel
                         | PendingRequest::Compact
                         | PendingRequest::BoardPost,
                     )
@@ -3854,7 +4492,21 @@ impl WebUiState {
                 });
             }
         }
+        let has_unseen_swarm = parsed.iter().any(|s| {
+            s.swarm_id.as_ref().is_some_and(|sw| {
+                let key = SwarmKey::local(sw.clone());
+                !self.swarms.iter().any(|existing| existing.key() == key)
+            })
+        });
         self.sessions = parsed;
+        if has_unseen_swarm
+            && !self
+                .pending_followups
+                .iter()
+                .any(|a| matches!(a, WebAction::ListSwarms))
+        {
+            self.pending_followups.push(WebAction::ListSwarms);
+        }
     }
 
     fn apply_session_create_payload(&mut self, val: &Value) {
@@ -3917,6 +4569,7 @@ impl WebUiState {
             self.tree_entries = entries;
             self.rebuild_transcript_from_tree();
         }
+        self.divergent_branch = parse_divergent_branch_notice(val);
     }
 
     fn hydrate_session_meta_from_payload(
@@ -4038,6 +4691,9 @@ impl WebUiState {
         {
             meta.head_id = Some(head);
         }
+        if let Some(div) = parse_divergent_branch_notice(val) {
+            self.divergent_branch = Some(div);
+        }
     }
 
     fn apply_swarm_list_payload(&mut self, val: &Value) {
@@ -4084,8 +4740,9 @@ impl WebUiState {
             let sw = roster.swarm_id.clone();
             self.hydrate_swarm(roster, Vec::new(), 0);
             self.collapsed_swarms.remove(&SwarmKey::local(sw.clone()));
-            self.inspector_open = true;
-            self.inspector_tab = InspectorTab::Board;
+            self.active_view = WebView::Swarm;
+            self.swarm_tab = SwarmTab::Board;
+            self.inspector_open = false;
             self.pending_followups.push(WebAction::Subscribe {
                 scope: EventScope::Swarm(sw),
                 after_seq: 0,
@@ -4101,13 +4758,24 @@ impl WebUiState {
         else {
             return;
         };
-        let mut parsed = Vec::with_capacity(arr.len());
+        let mut merged = Vec::with_capacity(arr.len() + self.remote_project_slugs.len());
+        let mut seen = BTreeSet::new();
         for item in arr {
-            if let Ok(rec) = serde_json::from_value::<ProjectRecord>(item.clone()) {
-                parsed.push(rec);
+            if let Ok(rec) = serde_json::from_value::<ProjectRecord>(item.clone())
+                && seen.insert(rec.slug.clone())
+            {
+                merged.push(rec);
             }
         }
-        self.projects = parsed;
+        // Preserve remote mesh projects populated by `mesh.gateway.snapshot` (#264).
+        for existing in &self.projects {
+            if self.remote_project_slugs.contains(&existing.slug)
+                && seen.insert(existing.slug.clone())
+            {
+                merged.push(existing.clone());
+            }
+        }
+        self.projects = merged;
     }
 
     fn apply_user_agent_payload(&mut self, val: &Value, focus_session: bool) {
@@ -4121,6 +4789,9 @@ impl WebUiState {
                 }
             })
             .or_else(|| serde_json::from_value::<UserAgentRecord>(val.clone()).ok());
+        if let Some(div) = parse_divergent_branch_notice(val) {
+            self.divergent_branch = Some(div);
+        }
         if focus_session && let Some(ref ua) = rec {
             let meta = SessionMeta {
                 session_id: ua.session_id.clone(),
@@ -4135,9 +4806,9 @@ impl WebUiState {
                 is_reflector: false,
             };
             self.hydrate_session(meta, SessionState::Idle, Vec::new(), 0);
-            self.pending_followups.push(WebAction::Subscribe {
-                scope: EventScope::Session(ua.session_id.clone()),
-                after_seq: 0,
+            self.active_view = WebView::Transcript;
+            self.pending_followups.push(WebAction::OpenSession {
+                session_id: ua.session_id.clone(),
             });
         }
         self.user_agent = rec;
@@ -4200,6 +4871,7 @@ impl WebUiState {
             }
         }
 
+        self.remote_project_slugs.clear();
         for node in &snap.nodes {
             for proj in &node.projects {
                 if node.is_local {
@@ -4209,8 +4881,11 @@ impl WebUiState {
                         known_project_slugs.insert(proj.slug.clone());
                         self.projects.push(proj.clone());
                     }
-                } else if known_project_slugs.insert(proj.slug.clone()) {
-                    self.projects.push(proj.clone());
+                } else {
+                    self.remote_project_slugs.insert(proj.slug.clone());
+                    if known_project_slugs.insert(proj.slug.clone()) {
+                        self.projects.push(proj.clone());
+                    }
                 }
             }
 
@@ -4333,7 +5008,29 @@ impl WebUiState {
     }
 
     fn apply_inbox_list_payload(&mut self, val: &Value) {
-        // Live daemon `inbox.list` returns `"open_cards"`, while legacy fixtures may use `"cards"` or `"items"`.
+        if let Some(peer) = val
+            .get("local_peer_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            self.local_peer_id = Some(PeerId::from(peer));
+        }
+        if let Some(label) = val
+            .get("local_node_label")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            self.local_node_label = Some(label.to_owned());
+        }
+        if let Some(remote_nodes) = val
+            .get("remote_nodes")
+            .and_then(|v| serde_json::from_value::<Vec<RemoteInboxNodeStatus>>(v.clone()).ok())
+        {
+            self.inbox_remote_nodes = remote_nodes;
+        }
+
+        // Hydrate legacy detail caches (`open_cards`, `cards`, `approvals`) for rich choice/action
+        // rendering and PR-02 graceful fallback when connecting to an older daemon without `projection`.
         if let Some(raw_cards) = val
             .get("open_cards")
             .and_then(Value::as_array)
@@ -4353,15 +5050,84 @@ impl WebUiState {
             had_approvals = true;
         }
 
-        self.prune_snoozed_ids();
-        self.recompute_inbox_pending_count();
-        if !had_approvals
-            && self.inbox_approvals.is_empty()
-            && let Some(count) = val.get("pending_count").and_then(Value::as_u64)
+        if let Some(mut snap) = val
+            .get("projection")
+            .and_then(|v| serde_json::from_value::<InboxProjectionSnapshot>(v.clone()).ok())
         {
-            self.inbox_pending_count += count as usize;
+            if snap.counts.total() == 0 && !snap.items.is_empty() {
+                snap.counts = InboxTierCounts::from_items(&snap.items);
+            }
+            self.inbox_pending_count = snap.counts.all_open();
+            self.inbox_projection = snap;
+        } else {
+            // PR-02 graceful fallback for older daemons lacking `"projection"`.
+            self.inbox_projection = synthesize_pr02_inbox_projection(
+                &self.inbox_approvals,
+                &self.inbox_cards,
+                self.local_peer_id.as_ref(),
+                self.local_node_label.as_deref(),
+            );
+            self.recompute_inbox_pending_count();
+            if !had_approvals
+                && self.inbox_approvals.is_empty()
+                && self.inbox_projection.items.is_empty()
+                && let Some(count) = val.get("pending_count").and_then(Value::as_u64)
+            {
+                self.inbox_pending_count = count as usize;
+            }
         }
         self.clamp_inbox_selection();
+    }
+
+    fn apply_inbox_triage_payload(
+        &mut self,
+        card_id: &str,
+        requested_until_ms: Option<u64>,
+        requested_wake: bool,
+        val: &Value,
+    ) {
+        let snoozed = val
+            .get("snoozed")
+            .and_then(Value::as_bool)
+            .unwrap_or(requested_until_ms.is_some());
+        let snoozed_until_ms = val
+            .get("triage")
+            .and_then(|t| t.get("snoozed_until_ms"))
+            .and_then(Value::as_u64)
+            .or(if snoozed { requested_until_ms } else { None });
+        let wake_on_activity = val
+            .get("triage")
+            .and_then(|t| t.get("wake_on_activity"))
+            .and_then(Value::as_bool)
+            .unwrap_or(requested_wake);
+
+        for item in &mut self.inbox_projection.items {
+            if item.id == card_id
+                || item.card_id.as_deref() == Some(card_id)
+                || item.approval_id.as_deref() == Some(card_id)
+            {
+                item.snoozed_until_ms = snoozed_until_ms;
+                item.wake_on_activity = wake_on_activity;
+                if item.tier != InboxTier::Resolved {
+                    if snoozed {
+                        item.tier = InboxTier::Snoozed;
+                    } else {
+                        item.tier = active_tier_for_item(item);
+                    }
+                }
+            }
+        }
+        self.inbox_projection
+            .items
+            .sort_by(|a, b| a.canonical_sort_key().cmp(&b.canonical_sort_key()));
+        self.recompute_inbox_pending_count();
+        self.clamp_inbox_selection();
+        self.status_banner = Some(if snoozed {
+            format!("Snoozed '{card_id}' (will wake on new activity).")
+        } else {
+            format!("Unsnoozed '{card_id}'.")
+        });
+        self.pending_followups.push(WebAction::RefreshInbox);
     }
 
     fn apply_card_response_payload(&mut self, card_id: &str, val: &Value) {
@@ -4369,7 +5135,10 @@ impl WebUiState {
             .get("response")
             .and_then(|r| {
                 r.get("choice")
+                    .or_else(|| r.get("selected_choice"))
+                    .or_else(|| r.get("answer"))
                     .or_else(|| r.get("text"))
+                    .or_else(|| r.get("body"))
                     .or_else(|| r.get("action"))
                     .and_then(Value::as_str)
                     .map(str::to_owned)
@@ -4387,7 +5156,10 @@ impl WebUiState {
             })
             .or_else(|| {
                 val.get("choice")
+                    .or_else(|| val.get("selected_choice"))
+                    .or_else(|| val.get("answer"))
                     .or_else(|| val.get("text"))
+                    .or_else(|| val.get("action"))
                     .and_then(Value::as_str)
                     .map(str::to_owned)
             })
@@ -4423,19 +5195,46 @@ impl WebUiState {
                 }
             }
         }
-        self.prune_snoozed_ids();
+        for item in &mut self.inbox_projection.items {
+            if item.id == card_id
+                || item.card_id.as_deref() == Some(card_id)
+                || item.approval_id.as_deref() == Some(card_id)
+            {
+                item.status = match next_status {
+                    WebCardStatus::Open => "open",
+                    WebCardStatus::Responded => "responded",
+                    WebCardStatus::Resolved => "resolved",
+                    WebCardStatus::Expired => "expired",
+                    WebCardStatus::Cancelled => "cancelled",
+                }
+                .to_owned();
+                if next_status != WebCardStatus::Open {
+                    item.tier = InboxTier::Resolved;
+                    item.snoozed_until_ms = None;
+                }
+                if let Some(s) = &summary {
+                    item.metadata
+                        .insert("response_summary".to_owned(), s.clone());
+                }
+            }
+        }
         self.recompute_inbox_pending_count();
         self.clamp_inbox_selection();
         self.status_banner = Some(format!("Response sent for card '{card_id}'."));
+        self.pending_followups.push(WebAction::RefreshInbox);
     }
 
     fn apply_inbox_decision_payload(&mut self, val: &Value, approved: bool) {
+        let mut decided_id: Option<String> = None;
+        let mut decided_status: Option<String> = None;
         if let Some(rec) = val
             .get("approval")
             .and_then(|v| serde_json::from_value::<ApprovalRecord>(v.clone()).ok())
         {
             let id = rec.approval_id.clone();
-            let status_str = rec.status.as_str();
+            let status_str = rec.status.as_str().to_owned();
+            decided_id = Some(id.clone());
+            decided_status = Some(status_str.clone());
             if let Some(existing) = self
                 .inbox_approvals
                 .iter_mut()
@@ -4453,7 +5252,17 @@ impl WebUiState {
                 "Approval denied.".to_owned()
             });
         }
-        self.prune_snoozed_ids();
+        if let Some(id) = decided_id {
+            for item in &mut self.inbox_projection.items {
+                if item.id == id || item.approval_id.as_deref() == Some(id.as_str()) {
+                    item.tier = InboxTier::Resolved;
+                    item.snoozed_until_ms = None;
+                    if let Some(st) = &decided_status {
+                        item.status = st.clone();
+                    }
+                }
+            }
+        }
         self.recompute_inbox_pending_count();
         self.clamp_inbox_selection();
         self.pending_followups.push(WebAction::RefreshInbox);
@@ -4461,6 +5270,50 @@ impl WebUiState {
         self.pending_followups.push(WebAction::RefreshGateway {
             refresh_remote: false,
         });
+    }
+
+    fn apply_agent_list_payload(&mut self, val: &Value) {
+        if let Some(agents) = val
+            .get("agents")
+            .and_then(|v| serde_json::from_value::<Vec<AgentRecord>>(v.clone()).ok())
+            .or_else(|| serde_json::from_value::<Vec<AgentRecord>>(val.clone()).ok())
+        {
+            self.agents = agents;
+        }
+    }
+
+    fn apply_agent_tree_payload(&mut self, val: &Value) {
+        if let Some(tree) = val
+            .get("tree")
+            .or_else(|| val.get("roots"))
+            .and_then(|v| serde_json::from_value::<Vec<AgentTreeNode>>(v.clone()).ok())
+            .or_else(|| serde_json::from_value::<Vec<AgentTreeNode>>(val.clone()).ok())
+        {
+            self.agent_tree = tree;
+        }
+    }
+
+    fn apply_agent_spawn_payload(&mut self, val: &Value) {
+        if let Some(session_val) = val.get("session") {
+            self.apply_session_create_payload(session_val);
+        } else if let Some(agent) = val
+            .get("agent")
+            .and_then(|v| serde_json::from_value::<AgentRecord>(v.clone()).ok())
+        {
+            let sid = agent.session_id.clone();
+            self.status_banner = Some(format!("Spawned agent '{}' ({sid}).", agent.name));
+            self.agents.retain(|a| a.agent_id != agent.agent_id);
+            self.agents.push(agent);
+            self.pending_followups
+                .push(WebAction::OpenSession { session_id: sid });
+        }
+        self.pending_followups.push(WebAction::ListAgents {
+            swarm_id: self.active_swarm_id.clone(),
+        });
+        if let Some(sw) = self.active_swarm_id.clone() {
+            self.pending_followups
+                .push(WebAction::OpenSwarm { swarm_id: sw });
+        }
     }
 
     fn apply_promote_session_payload(
@@ -4503,8 +5356,9 @@ impl WebUiState {
         }
         self.collapsed_swarms
             .remove(&SwarmKey::local(sw_id.clone()));
-        self.inspector_open = true;
-        self.inspector_tab = InspectorTab::Board;
+        self.active_view = WebView::Swarm;
+        self.swarm_tab = SwarmTab::Board;
+        self.inspector_open = false;
         self.active_view = WebView::Swarm;
         self.status_banner = Some(format!(
             "Promoted session '{}' into swarm '{}'.",
@@ -5036,8 +5890,8 @@ impl WebUiState {
                 });
             }
             EntryKind::Cancelled { reason } => {
+                self.clear_active_turn_indicators();
                 self.auto_collapse_previous_successful_bash_blocks();
-                self.queued_prompts.clear();
                 self.transcript.push(WebTranscriptItem::Cancelled {
                     id: Some(entry.id.clone()),
                     reason: reason.clone(),
@@ -5089,6 +5943,9 @@ impl WebUiState {
             format!("{ancestors_prefix}{connector}")
         };
         let (kind_badge, label) = summarize_entry_kind(&entry.kind);
+        let is_fork_point = children
+            .get(&Some(&entry.id))
+            .is_some_and(|kids| kids.len() > 1);
         rows.push(TreeNodeRow {
             entry_id: entry.id.clone(),
             parent_id: entry.parent_id.clone(),
@@ -5099,6 +5956,7 @@ impl WebUiState {
             is_active_branch: active_set.contains(&entry.id),
             is_head: head == Some(&entry.id),
             is_selected: self.selected_tree_entry.as_ref() == Some(&entry.id),
+            is_fork_point,
         });
 
         let child_prefix = if depth == 0 {
@@ -5376,12 +6234,35 @@ pub(crate) fn parse_web_card_value(val: &Value) -> Option<WebCardView> {
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(SwarmId::from);
+    let peer_id = obj
+        .get("peer_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(PeerId::from);
+    let node_label = obj
+        .get("node_label")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned);
     let author = obj
         .get("author")
         .or_else(|| obj.get("from"))
         .and_then(Value::as_str)
         .unwrap_or("agent")
         .to_owned();
+    let delegated_by = obj
+        .get("delegated_by")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned);
+    let created_at_ms = obj
+        .get("created_at_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let updated_at_ms = obj
+        .get("updated_at_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(created_at_ms);
     let title = obj
         .get("title")
         .and_then(Value::as_str)
@@ -5654,12 +6535,217 @@ pub(crate) fn parse_web_card_value(val: &Value) -> Option<WebCardView> {
         parent_card_id,
         thread_id,
         swarm_id,
+        peer_id,
+        node_label,
         author,
+        delegated_by,
         title,
         status,
         kind,
         response_summary,
+        created_at_ms,
+        updated_at_ms,
     })
+}
+
+fn normalize_skill_tags(skills: &[String]) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for raw in skills {
+        for tok in raw.split(|c: char| c == ',' || c.is_whitespace()) {
+            let trimmed = tok.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
+                out.push(trimmed.to_owned());
+            }
+        }
+    }
+    out
+}
+
+fn parse_divergent_branch_notice(val: &Value) -> Option<DivergentBranchNotice> {
+    let obj = val
+        .get("divergent_branch")
+        .or_else(|| val.get("offline_branch"))
+        .or_else(|| val.get("conflict_branch"))
+        .or_else(|| val.get("session").and_then(|s| s.get("divergent_branch")))
+        .and_then(Value::as_object)?;
+    let node_label = obj
+        .get("node_label")
+        .or_else(|| obj.get("node"))
+        .or_else(|| obj.get("peer_label"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_owned();
+    let peer_id = obj
+        .get("peer_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(PeerId::from);
+    let local_head_id = obj
+        .get("local_head_id")
+        .and_then(|v| serde_json::from_value::<EntryId>(v.clone()).ok());
+    let remote_head_id = obj
+        .get("remote_head_id")
+        .or_else(|| obj.get("branch_head_id"))
+        .and_then(|v| serde_json::from_value::<EntryId>(v.clone()).ok());
+    let summary = obj
+        .get("summary")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned);
+    let remote_turn_count = obj
+        .get("remote_turn_count")
+        .or_else(|| obj.get("turn_count"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    Some(DivergentBranchNotice {
+        node_label,
+        peer_id,
+        local_head_id,
+        remote_head_id,
+        summary,
+        remote_turn_count,
+    })
+}
+
+fn active_tier_for_item(item: &InboxProjectionItem) -> InboxTier {
+    if item.item_kind == Some(InboxItemKind::Approval)
+        || item.card_kind.as_deref() == Some("approval")
+    {
+        InboxTier::NeedsApproval
+    } else if item.card_kind.as_deref() == Some("question") {
+        InboxTier::Questions
+    } else {
+        InboxTier::AlertsAndUpdates
+    }
+}
+
+/// PR-02 graceful fallback projection synthesizer when connecting to an older daemon whose
+/// `inbox.list` response omits the canonical `"projection"` field.
+fn synthesize_pr02_inbox_projection(
+    approvals: &[ApprovalRecord],
+    cards: &[WebCardView],
+    local_peer_id: Option<&PeerId>,
+    local_node_label: Option<&str>,
+) -> InboxProjectionSnapshot {
+    let mut items = Vec::with_capacity(approvals.len() + cards.len());
+    let mut seen_approval_ids = BTreeSet::new();
+
+    for rec in approvals {
+        seen_approval_ids.insert(rec.approval_id.clone());
+        let tier = if rec.status == ApprovalStatus::Pending {
+            InboxTier::NeedsApproval
+        } else {
+            InboxTier::Resolved
+        };
+        items.push(InboxProjectionItem {
+            id: rec.approval_id.clone(),
+            card_id: None,
+            approval_id: Some(rec.approval_id.clone()),
+            tier,
+            item_kind: Some(InboxItemKind::Approval),
+            card_kind: Some("approval".to_owned()),
+            scope_id: None,
+            swarm_id: Some(rec.swarm_id.clone()),
+            project_slug: Some(rec.project.clone()),
+            peer_id: local_peer_id.cloned(),
+            node_label: local_node_label.map(str::to_owned),
+            title: format!("Dispatch approval from {}", rec.requester_label),
+            summary: rec.op_summary.clone(),
+            from: Some(rec.requester_label.clone()),
+            delegated_by: None,
+            thread_id: None,
+            target_op_id: None,
+            status: rec.status.as_str().to_owned(),
+            snoozed_until_ms: None,
+            wake_on_activity: false,
+            created_at_ms: rec.created_at_ms,
+            updated_at_ms: rec.decided_at_ms.unwrap_or(rec.created_at_ms),
+            expires_at_ms: Some(rec.expires_at_ms),
+            metadata: BTreeMap::new(),
+        });
+    }
+
+    for card in cards {
+        if let WebCardKind::Approval { approval_id, .. } = &card.kind
+            && seen_approval_ids.contains(approval_id)
+        {
+            continue;
+        }
+        let is_open = card.status == WebCardStatus::Open;
+        let (card_kind, summary, approval_id) = match &card.kind {
+            WebCardKind::Question { prompt, .. } => ("question", prompt.clone(), None),
+            WebCardKind::Approval {
+                approval_id,
+                op_summary,
+                ..
+            } => ("approval", op_summary.clone(), Some(approval_id.clone())),
+            WebCardKind::Handoff { summary, .. } => ("handoff", summary.clone(), None),
+            WebCardKind::Review { verdict, .. } => ("review", verdict.clone(), None),
+            WebCardKind::Artifact { preview, .. } => ("artifact", preview.clone(), None),
+            WebCardKind::Alert { message, .. } => ("alert", message.clone(), None),
+            WebCardKind::Custom {
+                type_tag, body_md, ..
+            } => (type_tag.as_str(), body_md.clone(), None),
+        };
+        let tier = if !is_open {
+            InboxTier::Resolved
+        } else if card_kind == "approval" {
+            InboxTier::NeedsApproval
+        } else if card_kind == "question" {
+            InboxTier::Questions
+        } else {
+            InboxTier::AlertsAndUpdates
+        };
+        let mut metadata = BTreeMap::new();
+        if let Some(resp) = &card.response_summary {
+            metadata.insert("response_summary".to_owned(), resp.clone());
+        }
+        items.push(InboxProjectionItem {
+            id: card.card_id.clone(),
+            card_id: Some(card.card_id.clone()),
+            approval_id,
+            tier,
+            item_kind: Some(if card_kind == "approval" {
+                InboxItemKind::Approval
+            } else {
+                InboxItemKind::Card
+            }),
+            card_kind: Some(card_kind.to_owned()),
+            scope_id: None,
+            swarm_id: card.swarm_id.clone(),
+            project_slug: None,
+            peer_id: card.peer_id.clone().or_else(|| local_peer_id.cloned()),
+            node_label: card
+                .node_label
+                .clone()
+                .or_else(|| local_node_label.map(str::to_owned)),
+            title: card.title.clone(),
+            summary,
+            from: Some(card.author.clone()),
+            delegated_by: card.delegated_by.clone(),
+            thread_id: card.thread_id.clone(),
+            target_op_id: None,
+            status: match card.status {
+                WebCardStatus::Open => "open",
+                WebCardStatus::Responded => "responded",
+                WebCardStatus::Resolved => "resolved",
+                WebCardStatus::Expired => "expired",
+                WebCardStatus::Cancelled => "cancelled",
+            }
+            .to_owned(),
+            snoozed_until_ms: None,
+            wake_on_activity: false,
+            created_at_ms: card.created_at_ms,
+            updated_at_ms: card.updated_at_ms,
+            expires_at_ms: None,
+            metadata,
+        });
+    }
+
+    items.sort_by(|a, b| a.canonical_sort_key().cmp(&b.canonical_sort_key()));
+    InboxProjectionSnapshot::from_items(items, 0, 0, None)
 }
 
 pub(crate) fn truncate_single_line(s: &str, max_chars: usize) -> String {

@@ -27,8 +27,35 @@ enum ConnectionState: Equatable, Sendable {
     }
 }
 
+/// Thread-safe task holder allowing `@MainActor` `CompanionStore.deinit` to cancel any active
+/// push stream task cleanly under Swift strict concurrency without leaking background tasks.
+private final class StreamTaskBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var task: Task<Void, Never>?
+
+    func replace(with next: Task<Void, Never>?) {
+        let previous: Task<Void, Never>?
+        lock.lock()
+        previous = task
+        task = next
+        lock.unlock()
+        previous?.cancel()
+    }
+
+    func cancel() {
+        replace(with: nil)
+    }
+
+    deinit {
+        cancel()
+    }
+}
+
 /// Primary `@Observable @MainActor` state store orchestrating `EpsilonFFI`,
-/// `KeychainStore`, and `RendezvousClient` (`[D70]`, `[D77]`, `[D78]`, `[D81]`).
+/// `KeychainStore`, and `RendezvousClient` (`[D70]`, `[D77]`, `[D78]`, `[D81]`, `[D83]`, ADR 0021).
+///
+/// All Attention Inbox ranking, deduplication, and 5-tier projection flow strictly through Rust
+/// FFI (`EpsilonFFI.parseInboxSnapshot`); Swift never computes local urgency ranks or sorts items.
 @Observable
 @MainActor
 final class CompanionStore {
@@ -46,7 +73,7 @@ final class CompanionStore {
     private(set) var lastSyncDate: Date?
     private(set) var lastSeq: UInt64 = 0
 
-    // MARK: - Projected Views
+    // MARK: - Projected Views (Rust FFI Single Source of Truth)
 
     private(set) var inbox: MobileInboxProjection = .empty
     private(set) var pulse: SwarmPulseProjection = .empty
@@ -54,10 +81,12 @@ final class CompanionStore {
     private(set) var optInTraceMessages: [CosChatMessage] = []
     private(set) var optInTrailingTrace: [CosTraceEntry] = []
 
-    // MARK: - Transient UI Feedback & Haptic Triggers
+    // MARK: - Transient UI Feedback & In-Flight Tracking
 
     var errorBanner: String?
     private(set) var isSubmittingAction: Bool = false
+    /// Item IDs with an in-flight approval, response, or triage RPC (replaces local rank drift).
+    private(set) var pendingActionItemIds: Set<String> = []
 
     private(set) var approvalSignedTick: Int = 0
     private(set) var denyConfirmedTick: Int = 0
@@ -70,19 +99,30 @@ final class CompanionStore {
     private let rendezvous: RendezvousClient
     private let isPreviewMode: Bool
     private var ffi: EpsilonFFI?
-    private var pollTask: Task<Void, Never>?
+    private let streamTaskBox = StreamTaskBox()
 
     private static let maxInboxCards = 256
     private static let maxInboxApprovals = 256
+    private static let maxInboxTriageOps = 256
     private static let maxCosRawMessages = 512
 
+    // Proposed SSE reconnect & non-SSE fallback intervals ("TBD, measure first" per AGENTS.md).
+    private static let streamInitialBackoffSeconds: Double = 1.0
+    private static let streamMaxBackoffSeconds: Double = 30.0
+    private static let jsonFallbackBaseIntervalSeconds: Double = 2.0
+    private static let jsonFallbackMaxIntervalSeconds: Double = 15.0
+
+    /// Canonical daemon `InboxProjectionSnapshot` when `inbox.list` returns `"projection"`.
+    private var latestCanonicalProjection: JSONValue?
     private var rawCardsById: [String: JSONValue] = [:]
     private var rawApprovalsById: [String: JSONValue] = [:]
+    private var rawTriageOpsByCardId: [String: JSONValue] = [:]
+    private var rawLegacyItems: [JSONValue] = []
     private var cosSessionId: String?
     private var rawCosSnapshotJSON: String?
     private var requestCounter: UInt64 = 1
 
-    // MARK: - Computed Helpers
+    // MARK: - Computed Helpers (Canonical 5-Tier Slices Preserving Rust Order)
 
     var isPaired: Bool {
         pairingInfo != nil
@@ -92,12 +132,35 @@ final class CompanionStore {
         inbox.openCount
     }
 
-    var needsYouItems: [MobileInboxItem] {
+    var needsApprovalItems: [MobileInboxItem] {
+        inbox.items.filter { $0.tier == 0 }
+    }
+
+    var questionItems: [MobileInboxItem] {
+        inbox.items.filter { $0.tier == 1 }
+    }
+
+    var alertAndUpdateItems: [MobileInboxItem] {
+        inbox.items.filter { $0.tier == 2 }
+    }
+
+    var activeInboxItems: [MobileInboxItem] {
         inbox.items.filter(\.isOpen)
     }
 
-    var recentItems: [MobileInboxItem] {
-        inbox.items.filter { !$0.isOpen }
+    var snoozedItems: [MobileInboxItem] {
+        inbox.items.filter { $0.tier == 3 }
+    }
+
+    var resolvedItems: [MobileInboxItem] {
+        inbox.items.filter { $0.tier == 4 }
+    }
+
+    /// Peripheral vitality count for calm empty state (`"All clear — N agents active"`).
+    var activeAgentsCount: Int {
+        let fromNodes = pulse.nodes.reduce(0) { $0 + max(0, $1.activeWorkers) }
+        let fromSwarms = pulse.swarms.reduce(0) { $0 + max(0, $1.activeWorkers) }
+        return max(fromNodes, fromSwarms)
     }
 
     // MARK: - Lifecycle
@@ -116,18 +179,21 @@ final class CompanionStore {
         }
     }
 
+    deinit {
+        streamTaskBox.cancel()
+    }
+
     func start() {
         guard !isPreviewMode else { return }
         if isPaired {
-            startPolling()
+            startEventStream()
         } else {
             isPairingSheetPresented = true
         }
     }
 
     func stop() {
-        pollTask?.cancel()
-        pollTask = nil
+        streamTaskBox.cancel()
     }
 
     func triggerSelectionHaptic() {
@@ -206,8 +272,12 @@ final class CompanionStore {
 
             self.pairingInfo = info
             self.lastSeq = 0
+            self.latestCanonicalProjection = nil
             self.rawCardsById.removeAll()
             self.rawApprovalsById.removeAll()
+            self.rawTriageOpsByCardId.removeAll()
+            self.rawLegacyItems.removeAll()
+            self.pendingActionItemIds.removeAll()
             self.cosSessionId = nil
             self.rawCosSnapshotJSON = nil
             self.errorBanner = nil
@@ -220,7 +290,7 @@ final class CompanionStore {
                 self.lastSyncDate = Date()
             }
 
-            startPolling()
+            startEventStream()
             await requestRefresh()
             return true
         } catch {
@@ -242,8 +312,12 @@ final class CompanionStore {
         connectionState = .unpaired
         lastSyncDate = nil
         lastSeq = 0
+        latestCanonicalProjection = nil
         rawCardsById.removeAll()
         rawApprovalsById.removeAll()
+        rawTriageOpsByCardId.removeAll()
+        rawLegacyItems.removeAll()
+        pendingActionItemIds.removeAll()
         cosSessionId = nil
         rawCosSnapshotJSON = nil
         inbox = .empty
@@ -256,17 +330,103 @@ final class CompanionStore {
         denyConfirmedTick &+= 1
     }
 
-    // MARK: - Live Polling & Refresh
+    // MARK: - Live SSE / Long-Poll Push Stream & Exponential Backoff (`OPP-08`)
 
-    func startPolling() {
+    /// Starts the zero-polling SSE / long-poll push stream with exponential reconnect backoff
+    /// (`"TBD, measure first"` for unmeasured backoff and fallback intervals per AGENTS.md).
+    func startEventStream() {
         guard !isPreviewMode else { return }
-        pollTask?.cancel()
-        pollTask = Task { [weak self] in
+        guard let initialPairingHash = pairingInfo?.swarmIdHash else { return }
+
+        let task = Task { [weak self] in
+            var reconnectBackoff = Self.streamInitialBackoffSeconds
+            var fallbackDelay = Self.jsonFallbackBaseIntervalSeconds
+
             while !Task.isCancelled {
                 guard let self else { return }
-                await self.pollOnce()
-                // Temporary 3s polling fallback ('TBD, measure first') until Wave 2 replaces polling with push.
-                try? await Task.sleep(for: .seconds(3))
+                guard let info = self.pairingInfo, info.swarmIdHash == initialPairingHash else {
+                    return
+                }
+
+                let startSeq = self.lastSeq
+                var receivedAnyEnvelopes = false
+
+                do {
+                    let outcome = try await self.rendezvous.streamEnvelopes(
+                        baseURLString: info.rendezvousUrl,
+                        swarmIdHash: info.swarmIdHash,
+                        afterSeq: startSeq
+                    ) { [weak self] event in
+                        guard let self else { return }
+                        await self.handleStreamEvent(event, expectedSwarmHash: initialPairingHash)
+                    }
+
+                    guard !Task.isCancelled, self.pairingInfo?.swarmIdHash == initialPairingHash else {
+                        return
+                    }
+
+                    receivedAnyEnvelopes = self.lastSeq > startSeq
+                    reconnectBackoff = Self.streamInitialBackoffSeconds
+                    self.connectionState = .connected
+                    self.lastSyncDate = Date()
+
+                    switch outcome {
+                    case .sseEnded:
+                        // Server closed a clean SSE stream; reconnect with gentle initial backoff
+                        // ("TBD, measure first").
+                        try? await Task.sleep(for: .seconds(reconnectBackoff))
+                    case .didNotUpgradeToSSE:
+                        // Server replied with application/json instead of text/event-stream:
+                        // drain promptly when active, back off gently when idle ("TBD, measure first").
+                        if receivedAnyEnvelopes {
+                            fallbackDelay = Self.jsonFallbackBaseIntervalSeconds
+                        } else {
+                            fallbackDelay = min(
+                                fallbackDelay * 1.5,
+                                Self.jsonFallbackMaxIntervalSeconds
+                            )
+                        }
+                        try? await Task.sleep(for: .seconds(fallbackDelay))
+                    }
+                } catch is CancellationError {
+                    return
+                } catch {
+                    guard !Task.isCancelled, self.pairingInfo?.swarmIdHash == initialPairingHash else {
+                        return
+                    }
+                    if self.connectionState == .connected {
+                        self.connectionState = .reconnecting
+                    } else {
+                        self.connectionState = .offline
+                    }
+                    let delay = reconnectBackoff
+                    reconnectBackoff = min(
+                        reconnectBackoff * 2.0,
+                        Self.streamMaxBackoffSeconds
+                    )
+                    try? await Task.sleep(for: .seconds(delay))
+                }
+            }
+        }
+        streamTaskBox.replace(with: task)
+    }
+
+    private func handleStreamEvent(
+        _ event: RendezvousStreamEvent,
+        expectedSwarmHash: String
+    ) async {
+        guard !Task.isCancelled, pairingInfo?.swarmIdHash == expectedSwarmHash else { return }
+
+        switch event {
+        case .envelopes(let sequenced), .jsonFallback(let sequenced):
+            await ingestSequencedEnvelopes(sequenced, expectedSwarmHash: expectedSwarmHash)
+        case .pushSignal(let eventName, _):
+            connectionState = .connected
+            lastSyncDate = Date()
+            if eventName == "refresh" || eventName == "inbox_changed" {
+                await requestRefresh()
+            } else {
+                await drainEnvelopesOnce()
             }
         }
     }
@@ -289,7 +449,7 @@ final class CompanionStore {
             try await sendRPCRequest(method: "user_agent.status", params: .object([:]))
 
             guard !Task.isCancelled, pairingInfo?.swarmIdHash == info.swarmIdHash else { return }
-            await pollOnce()
+            await drainEnvelopesOnce()
         } catch is CancellationError {
             return
         } catch {
@@ -299,52 +459,15 @@ final class CompanionStore {
         }
     }
 
-    private func pollOnce() async {
-        guard let ffi, let info = pairingInfo else { return }
-
+    private func drainEnvelopesOnce() async {
+        guard let info = pairingInfo else { return }
         do {
             let sequenced = try await rendezvous.pollEnvelopes(
                 baseURLString: info.rendezvousUrl,
                 swarmIdHash: info.swarmIdHash,
                 afterSeq: lastSeq
             )
-            guard !Task.isCancelled, pairingInfo?.swarmIdHash == info.swarmIdHash else { return }
-
-            var inboxDirty = false
-            var cosSessionIdToOpen: String?
-
-            for item in sequenced {
-                if item.seq > lastSeq {
-                    lastSeq = item.seq
-                }
-                guard let opened = try? ffi.openEnvelope(item.envelope) else {
-                    continue
-                }
-                let outcome = ingestOpenedMessage(opened)
-                if outcome.inboxDirty {
-                    inboxDirty = true
-                }
-                if let sessionId = outcome.cosSessionIdToOpen {
-                    cosSessionIdToOpen = sessionId
-                }
-            }
-
-            if inboxDirty {
-                reprojectInbox()
-            }
-
-            if let sessionIdToOpen = cosSessionIdToOpen {
-                guard !Task.isCancelled, pairingInfo?.swarmIdHash == info.swarmIdHash else { return }
-                try? await sendRPCRequest(
-                    method: "session.open",
-                    params: .object([
-                        "session_id": .string(sessionIdToOpen)
-                    ])
-                )
-            }
-
-            connectionState = .connected
-            lastSyncDate = Date()
+            await ingestSequencedEnvelopes(sequenced, expectedSwarmHash: info.swarmIdHash)
         } catch is CancellationError {
             return
         } catch {
@@ -357,7 +480,51 @@ final class CompanionStore {
         }
     }
 
-    // MARK: - Outgoing Actions (Approvals, Card Responses, CoS Handoff & Chat)
+    private func ingestSequencedEnvelopes(
+        _ sequenced: [SequencedRendezvousEnvelope],
+        expectedSwarmHash: String
+    ) async {
+        guard let ffi else { return }
+        guard !Task.isCancelled, pairingInfo?.swarmIdHash == expectedSwarmHash else { return }
+
+        var inboxDirty = false
+        var cosSessionIdToOpen: String?
+
+        for item in sequenced {
+            if item.seq > lastSeq {
+                lastSeq = item.seq
+            }
+            guard let opened = try? ffi.openEnvelope(item.envelope) else {
+                continue
+            }
+            let outcome = ingestOpenedMessage(opened)
+            if outcome.inboxDirty {
+                inboxDirty = true
+            }
+            if let sessionId = outcome.cosSessionIdToOpen {
+                cosSessionIdToOpen = sessionId
+            }
+        }
+
+        if inboxDirty {
+            reprojectInbox()
+        }
+
+        if let sessionIdToOpen = cosSessionIdToOpen {
+            guard !Task.isCancelled, pairingInfo?.swarmIdHash == expectedSwarmHash else { return }
+            try? await sendRPCRequest(
+                method: "session.open",
+                params: .object([
+                    "session_id": .string(sessionIdToOpen)
+                ])
+            )
+        }
+
+        connectionState = .connected
+        lastSyncDate = Date()
+    }
+
+    // MARK: - Outgoing Actions (Approvals, Card Responses, Durable Triage, CoS Handoff & Chat)
 
     func signAndSendApproval(
         item: MobileInboxItem,
@@ -370,10 +537,7 @@ final class CompanionStore {
         }
 
         if isPreviewMode {
-            applyOptimisticResolution(
-                itemId: item.id,
-                nextState: decision.rawValue
-            )
+            pendingActionItemIds.insert(item.id)
             if decision == .deny {
                 denyConfirmedTick &+= 1
             } else {
@@ -388,7 +552,11 @@ final class CompanionStore {
         }
 
         isSubmittingAction = true
-        defer { isSubmittingAction = false }
+        pendingActionItemIds.insert(item.id)
+        defer {
+            isSubmittingAction = false
+            pendingActionItemIds.remove(item.id)
+        }
 
         let nowMs = Self.nowEpochMs()
         let expiresAtMs: UInt64
@@ -399,6 +567,7 @@ final class CompanionStore {
             }
             expiresAtMs = itemExpiresAtMs
         } else {
+            // Proposed fallback approval TTL if daemon omitted expiry ("TBD, measure first").
             expiresAtMs = nowMs + 300_000
         }
         let targetPeer = approval.targetPeerId ?? info.targetPeerId
@@ -431,7 +600,8 @@ final class CompanionStore {
             let envelope = try ffi.sealEnvelope(messageJSON: messageJSON, createdAtMs: nowMs)
             _ = try await rendezvous.postEnvelope(baseURLString: info.rendezvousUrl, envelope: envelope)
 
-            applyOptimisticResolution(itemId: item.id, nextState: decision.rawValue)
+            // Trigger authoritative daemon re-projection (zero local ranking drift).
+            try? await sendRPCRequest(method: "inbox.list", params: .object([:]))
             errorBanner = nil
             if decision == .deny {
                 denyConfirmedTick &+= 1
@@ -454,7 +624,7 @@ final class CompanionStore {
         let cardId = item.card?.cardId ?? item.id
 
         if isPreviewMode {
-            applyOptimisticResolution(itemId: item.id, nextState: "responded")
+            pendingActionItemIds.insert(item.id)
             approvalSignedTick &+= 1
             return true
         }
@@ -465,13 +635,19 @@ final class CompanionStore {
         }
 
         isSubmittingAction = true
-        defer { isSubmittingAction = false }
+        pendingActionItemIds.insert(item.id)
+        defer {
+            isSubmittingAction = false
+            pendingActionItemIds.remove(item.id)
+        }
 
         let req = BuildCardResponseRequest(
             requestId: nextRequestId(prefix: "mobile-card"),
-            swarmId: item.swarmId,
+            swarmId: item.swarmId.isEmpty ? nil : item.swarmId,
+            peerId: item.peerId,
             cardId: cardId,
-            actor: "owner",
+            actor: "user",
+            delegatedBy: nil,
             choiceIds: choiceIds.isEmpty ? nil : choiceIds,
             text: text,
             action: action,
@@ -485,12 +661,71 @@ final class CompanionStore {
             let envelope = try ffi.sealEnvelope(messageJSON: messageJSON, createdAtMs: Self.nowEpochMs())
             _ = try await rendezvous.postEnvelope(baseURLString: info.rendezvousUrl, envelope: envelope)
 
-            applyOptimisticResolution(itemId: item.id, nextState: "responded")
+            // Trigger authoritative daemon re-projection (zero local ranking drift).
+            try? await sendRPCRequest(method: "inbox.list", params: .object([:]))
             errorBanner = nil
             approvalSignedTick &+= 1
             return true
         } catch {
             recordSafeError("Could not send card response.")
+            return false
+        }
+    }
+
+    /// Persist a durable snooze (`snoozedUntilMs != nil`) or explicit unsnooze (`snoozedUntilMs == nil`)
+    /// via daemon `inbox.triage` (`OPP-06`, `[D83]`, ADR 0021) and re-project strictly via Rust FFI.
+    func triageInboxItem(
+        item: MobileInboxItem,
+        snoozedUntilMs: UInt64?,
+        wakeOnActivity: Bool = true
+    ) async -> Bool {
+        let cardId = item.card?.cardId ?? item.approval?.approvalId ?? item.id
+        let nowMs = Self.nowEpochMs()
+
+        if isPreviewMode {
+            pendingActionItemIds.insert(item.id)
+            selectionTick &+= 1
+            return true
+        }
+
+        guard let ffi, let info = pairingInfo else {
+            recordSafeError("Pair your device before snoozing inbox items.")
+            return false
+        }
+
+        isSubmittingAction = true
+        pendingActionItemIds.insert(item.id)
+        defer {
+            isSubmittingAction = false
+            pendingActionItemIds.remove(item.id)
+        }
+
+        let req = BuildInboxTriageRequest(
+            requestId: nextRequestId(prefix: "mobile-triage"),
+            cardId: cardId,
+            snoozedUntilMs: snoozedUntilMs,
+            wakeOnActivity: wakeOnActivity,
+            actor: "user",
+            peerId: item.peerId,
+            updatedAtMs: nowMs
+        )
+
+        do {
+            let built = try EpsilonFFI.buildInboxTriageRequest(req)
+            let messageJSON = try built.message.toJSONString()
+            let envelope = try ffi.sealEnvelope(messageJSON: messageJSON, createdAtMs: nowMs)
+            _ = try await rendezvous.postEnvelope(baseURLString: info.rendezvousUrl, envelope: envelope)
+
+            // Record the validated CardTriageOp and immediately re-project through Rust FFI
+            // so canonical 5-tier placement updates instantaneously without any Swift ranking logic.
+            rawTriageOpsByCardId[cardId] = built.op
+            reprojectInbox()
+            try? await sendRPCRequest(method: "inbox.list", params: .object([:]))
+            errorBanner = nil
+            selectionTick &+= 1
+            return true
+        } catch {
+            recordSafeError("Could not update snooze state for this item.")
             return false
         }
     }
@@ -546,7 +781,7 @@ final class CompanionStore {
                     cardId: handoff.card?.cardId ?? handoff.id,
                     cardTitle: handoff.title,
                     cardKind: handoff.itemKind,
-                    swarmId: handoff.swarmId,
+                    swarmId: handoff.swarmId.isEmpty ? nil : handoff.swarmId,
                     projectSlug: handoff.projectSlug,
                     userNote: trimmed.isEmpty ? nil : trimmed,
                     wait: false
@@ -554,8 +789,8 @@ final class CompanionStore {
                 let built = try EpsilonFFI.buildCosCardHandoffRequest(req)
                 messageJSON = try built.message.toJSONString()
                 displayText = trimmed.isEmpty
-                    ? "Discussing \"\(handoff.title)\""
-                    : trimmed
+                    ? "Let's discuss card \"\(handoff.title)\"."
+                    : "[\(handoff.title)] \(trimmed)"
             } else {
                 let rpcMsg: JSONValue = .object([
                     "kind": .string("rpc_request"),
@@ -573,8 +808,8 @@ final class CompanionStore {
             let envelope = try ffi.sealEnvelope(messageJSON: messageJSON, createdAtMs: nowMs)
             _ = try await rendezvous.postEnvelope(baseURLString: info.rendezvousUrl, envelope: envelope)
 
-            activeHandoffCard = nil
             appendLocalCosTurn(userText: displayText, nowMs: nowMs)
+            activeHandoffCard = nil
             errorBanner = nil
             selectionTick &+= 1
             return true
@@ -584,53 +819,91 @@ final class CompanionStore {
         }
     }
 
-    /// Loads opt-in `[D77]` trace entries on demand when the user taps the collapsed activity pill.
+    /// Re-projects the cached Chief-of-Staff conversation with `includeTrace == true` strictly
+    /// when the user explicitly opens the opt-in "Show trace" sheet (`[D77]`).
     func loadOptInTrace() {
         if isPreviewMode {
             return
         }
-        guard let rawCosSnapshotJSON else {
+        guard let rawJSON = rawCosSnapshotJSON else {
             optInTraceMessages = cos.messages
-            optInTrailingTrace = cos.trailingTrace
+            optInTrailingTrace = []
             return
         }
-        if let withTrace = try? EpsilonFFI.parseCosMessages(rawJSON: rawCosSnapshotJSON, includeTrace: true) {
-            optInTraceMessages = withTrace.messages
-            optInTrailingTrace = withTrace.trailingTrace
+        if let projected = try? EpsilonFFI.parseCosMessages(rawJSON: rawJSON, includeTrace: true) {
+            optInTraceMessages = projected.messages
+            optInTrailingTrace = projected.trailingTrace
         }
     }
 
-    // MARK: - Opened Envelope Ingestion
+    // MARK: - Envelope Ingestion & Rust FFI Re-Projection
 
     private struct IngestOutcome {
-        var inboxDirty: Bool = false
+        var inboxDirty = false
         var cosSessionIdToOpen: String?
     }
 
     private func ingestOpenedMessage(_ message: JSONValue) -> IngestOutcome {
+        var outcome = IngestOutcome()
         guard let obj = message.objectValue,
               let kind = obj["kind"]?.stringValue
         else {
-            return IngestOutcome()
+            return outcome
         }
-
-        var outcome = IngestOutcome()
 
         switch kind {
         case "pending_approval_notice":
             if let approvalId = obj["approval_id"]?.stringValue {
                 var record = obj
                 record.removeValue(forKey: "kind")
+                latestCanonicalProjection = nil
                 rawApprovalsById[approvalId] = .object(record)
                 pruneAndBoundInboxCaches(nowMs: Self.nowEpochMs())
                 outcome.inboxDirty = true
             }
             return outcome
 
-        case "server_frame":
+        case "approval_record":
+            if let record = obj["record"],
+               let id = record.objectValue?["approval_id"]?.stringValue
+            {
+                latestCanonicalProjection = nil
+                rawApprovalsById[id] = record
+                pruneAndBoundInboxCaches(nowMs: Self.nowEpochMs())
+                outcome.inboxDirty = true
+            }
+            return outcome
+
+        case "card_event":
+            if let card = obj["card"],
+               let id = card.objectValue?["card_id"]?.stringValue
+            {
+                latestCanonicalProjection = nil
+                rawCardsById[id] = card
+                pruneAndBoundInboxCaches(nowMs: Self.nowEpochMs())
+                outcome.inboxDirty = true
+            }
+            return outcome
+
+        case "server_frame", "rpc_response":
             guard let result = obj["result"]?.objectValue else { return outcome }
 
-            if result["cards"] != nil || result["approvals"] != nil || result["open_cards"] != nil {
+            // Canonical Wave 2 `inbox.list` response carries `"projection": InboxProjectionSnapshot`
+            // plus optional legacy fields (`open_cards`, `cards`, `approvals`, `triage_ops`, `items`).
+            if let projection = result["projection"], projection.objectValue != nil {
+                latestCanonicalProjection = projection
+                outcome.inboxDirty = true
+            }
+
+            if result["cards"] != nil
+                || result["open_cards"] != nil
+                || result["approvals"] != nil
+                || result["triage_ops"] != nil
+                || result["items"] != nil
+            {
+                if result["projection"] == nil {
+                    latestCanonicalProjection = nil
+                }
                 if let cards = (result["cards"] ?? result["open_cards"])?.arrayValue {
                     var nextCards: [String: JSONValue] = [:]
                     nextCards.reserveCapacity(min(cards.count, Self.maxInboxCards))
@@ -651,6 +924,21 @@ final class CompanionStore {
                         }
                     }
                     rawApprovalsById = nextApprovals
+                    outcome.inboxDirty = true
+                }
+                if let triageOps = result["triage_ops"]?.arrayValue {
+                    var nextTriage: [String: JSONValue] = [:]
+                    nextTriage.reserveCapacity(min(triageOps.count, Self.maxInboxTriageOps))
+                    for op in triageOps {
+                        if let cardId = op.objectValue?["card_id"]?.stringValue {
+                            nextTriage[cardId] = op
+                        }
+                    }
+                    rawTriageOpsByCardId = nextTriage
+                    outcome.inboxDirty = true
+                }
+                if let legacyItems = result["items"]?.arrayValue {
+                    rawLegacyItems = Array(legacyItems.prefix(Self.maxInboxCards))
                     outcome.inboxDirty = true
                 }
                 if outcome.inboxDirty {
@@ -737,6 +1025,21 @@ final class CompanionStore {
             nowMs: nowMs,
             isOpen: { Self.isOpenApproval($0, nowMs: $1) }
         )
+        if rawTriageOpsByCardId.count > Self.maxInboxTriageOps {
+            let kept = rawTriageOpsByCardId.sorted { lhs, rhs in
+                let lhsTs = lhs.value.objectValue?["updated_at_ms"]?.uint64Value ?? 0
+                let rhsTs = rhs.value.objectValue?["updated_at_ms"]?.uint64Value ?? 0
+                if lhsTs != rhsTs { return lhsTs > rhsTs }
+                return lhs.key < rhs.key
+            }
+            .prefix(Self.maxInboxTriageOps)
+            var bounded: [String: JSONValue] = [:]
+            bounded.reserveCapacity(Self.maxInboxTriageOps)
+            for (k, v) in kept {
+                bounded[k] = v
+            }
+            rawTriageOpsByCardId = bounded
+        }
     }
 
     private static func isOpenCard(_ raw: JSONValue, nowMs: UInt64) -> Bool {
@@ -767,7 +1070,7 @@ final class CompanionStore {
     ) {
         guard map.count > maxCount else { return }
 
-        // Evict resolved/expired/stale entries before open items, then keep newest `created_at_ms`
+        // Evict resolved/expired entries before open items, then keep newest timestamps
         // with deterministic ID tie-breaking (`PR-01`, `PR-08`).
         let kept = map.sorted { lhs, rhs in
             let lhsOpen = isOpen(lhs.value, nowMs)
@@ -775,10 +1078,12 @@ final class CompanionStore {
             if lhsOpen != rhsOpen {
                 return lhsOpen && !rhsOpen
             }
-            let lhsCreated = lhs.value.objectValue?["created_at_ms"]?.uint64Value ?? 0
-            let rhsCreated = rhs.value.objectValue?["created_at_ms"]?.uint64Value ?? 0
-            if lhsCreated != rhsCreated {
-                return lhsCreated > rhsCreated
+            let lhsUpdated = lhs.value.objectValue?["updated_at_ms"]?.uint64Value
+                ?? lhs.value.objectValue?["created_at_ms"]?.uint64Value ?? 0
+            let rhsUpdated = rhs.value.objectValue?["updated_at_ms"]?.uint64Value
+                ?? rhs.value.objectValue?["created_at_ms"]?.uint64Value ?? 0
+            if lhsUpdated != rhsUpdated {
+                return lhsUpdated > rhsUpdated
             }
             return lhs.key < rhs.key
         }
@@ -796,11 +1101,18 @@ final class CompanionStore {
         let nowMs = Self.nowEpochMs()
         pruneAndBoundInboxCaches(nowMs: nowMs)
 
-        let snapshot: JSONValue = .object([
+        var payload: [String: JSONValue] = [
             "cards": .array(Array(rawCardsById.values)),
-            "approvals": .array(Array(rawApprovalsById.values))
-        ])
-        guard let rawJSON = try? snapshot.toJSONString(),
+            "approvals": .array(Array(rawApprovalsById.values)),
+            "triage_ops": .array(Array(rawTriageOpsByCardId.values))
+        ]
+        if let projection = latestCanonicalProjection {
+            payload["projection"] = projection
+        } else if !rawLegacyItems.isEmpty {
+            payload["items"] = .array(rawLegacyItems)
+        }
+
+        guard let rawJSON = try? JSONValue.object(payload).toJSONString(),
               let projected = try? EpsilonFFI.parseInboxSnapshot(rawJSON: rawJSON, nowMs: nowMs)
         else {
             return
@@ -819,62 +1131,6 @@ final class CompanionStore {
         let json = try msg.toJSONString()
         let envelope = try ffi.sealEnvelope(messageJSON: json, createdAtMs: Self.nowEpochMs())
         _ = try await rendezvous.postEnvelope(baseURLString: info.rendezvousUrl, envelope: envelope)
-    }
-
-    private func applyOptimisticResolution(itemId: String, nextState: String) {
-        for item in inbox.items where item.id == itemId {
-            rawCardsById.removeValue(forKey: item.id)
-            rawApprovalsById.removeValue(forKey: item.id)
-            if let cardId = item.card?.cardId {
-                rawCardsById.removeValue(forKey: cardId)
-            }
-            if let approvalId = item.approval?.approvalId {
-                rawApprovalsById.removeValue(forKey: approvalId)
-            }
-        }
-
-        let updated = inbox.items.map { item -> MobileInboxItem in
-            guard item.id == itemId else { return item }
-            // Decided approvals must use urgencyRank 3 matching Rust `projections.rs:152`;
-            // responded non-approval cards use 2, other closed cards use 3.
-            let resolvedUrgencyRank: UInt8 =
-                (item.itemKind == "approval" || item.approval != nil || nextState != "responded") ? 3 : 2
-            return MobileInboxItem(
-                id: item.id,
-                itemKind: item.itemKind,
-                title: item.title,
-                subtitle: item.subtitle,
-                summary: item.summary,
-                swarmId: item.swarmId,
-                projectSlug: item.projectSlug,
-                state: nextState,
-                isOpen: false,
-                isExpired: false,
-                urgencyRank: resolvedUrgencyRank,
-                createdAtMs: item.createdAtMs,
-                expiresAtMs: item.expiresAtMs,
-                approval: item.approval,
-                card: item.card
-            )
-        }
-        .sorted { lhs, rhs in
-            let lhsDeadline = lhs.isOpen ? (lhs.expiresAtMs ?? UInt64.max) : UInt64.max
-            let rhsDeadline = rhs.isOpen ? (rhs.expiresAtMs ?? UInt64.max) : UInt64.max
-            if lhs.urgencyRank != rhs.urgencyRank { return lhs.urgencyRank < rhs.urgencyRank }
-            if lhs.isExpired != rhs.isExpired { return !lhs.isExpired && rhs.isExpired }
-            if lhsDeadline != rhsDeadline { return lhsDeadline < rhsDeadline }
-            if lhs.createdAtMs != rhs.createdAtMs { return lhs.createdAtMs > rhs.createdAtMs }
-            return lhs.id < rhs.id
-        }
-        let openCount = updated.filter(\.isOpen).count
-        let approvalCount = updated.filter { $0.isOpen && $0.itemKind == "approval" }.count
-        let questionCount = updated.filter { $0.isOpen && $0.itemKind == "question" }.count
-        inbox = MobileInboxProjection(
-            openCount: openCount,
-            approvalCount: approvalCount,
-            questionCount: questionCount,
-            items: updated
-        )
     }
 
     private func appendLocalCosTurn(userText: String, nowMs: UInt64) {
@@ -948,11 +1204,20 @@ final class CompanionStore {
             summary: "Remote dispatch requests spawning a scoped worker on **laptop** to run `cargo nextest run -p epsilon-mobile-ffi` inside an isolated worktree.",
             swarmId: "self-host",
             projectSlug: "epsilon",
+            nodeLabel: "dev-server",
+            peerId: String(repeating: "3b1e", count: 16),
+            from: "chief-of-staff",
+            delegatedBy: "user",
             state: "pending",
             isOpen: true,
             isExpired: false,
-            urgencyRank: 0,
+            isSnoozed: false,
+            tier: 0,
+            tierName: "needs_approval",
+            snoozedUntilMs: nil,
+            wakeOnActivity: false,
             createdAtMs: nowMs - 120_000,
+            updatedAtMs: nowMs - 120_000,
             expiresAtMs: nowMs + 45_000,
             approval: MobileApprovalMeta(
                 approvalId: "appr-spawn-laptop-01",
@@ -975,11 +1240,20 @@ final class CompanionStore {
             summary: "Should nightly simulation replay run only on modified core crates or across the full workspace?",
             swarmId: "self-host",
             projectSlug: "epsilon",
+            nodeLabel: "laptop",
+            peerId: String(repeating: "8f2a", count: 16),
+            from: "chief-of-staff",
+            delegatedBy: "user",
             state: "open",
             isOpen: true,
             isExpired: false,
-            urgencyRank: 1,
+            isSnoozed: false,
+            tier: 1,
+            tierName: "questions",
+            snoozedUntilMs: nil,
+            wakeOnActivity: false,
             createdAtMs: nowMs - 480_000,
+            updatedAtMs: nowMs - 480_000,
             expiresAtMs: nil,
             approval: nil,
             card: MobileCardMeta(
@@ -1005,23 +1279,104 @@ final class CompanionStore {
             )
         )
 
+        let alertItem = MobileInboxItem(
+            id: "card-alert-disk-03",
+            itemKind: "alert",
+            title: "Alert: worktree-cache-pressure",
+            subtitle: "home-server • self-host",
+            summary: "Ephemeral build cache on `home-server` passed 85% watermark; clean old worktree targets when convenient.",
+            swarmId: "self-host",
+            projectSlug: "epsilon",
+            nodeLabel: "home-server",
+            peerId: String(repeating: "c904", count: 16),
+            from: "self-reflect",
+            delegatedBy: nil,
+            state: "open",
+            isOpen: true,
+            isExpired: false,
+            isSnoozed: false,
+            tier: 2,
+            tierName: "alerts_and_updates",
+            snoozedUntilMs: nil,
+            wakeOnActivity: false,
+            createdAtMs: nowMs - 600_000,
+            updatedAtMs: nowMs - 600_000,
+            expiresAtMs: nil,
+            approval: nil,
+            card: MobileCardMeta(
+                cardId: "card-alert-disk-03",
+                cardKind: "alert",
+                from: "self-reflect",
+                choices: [],
+                multiSelect: false,
+                allowFreeform: false,
+                actions: [],
+                responseCount: 0
+            )
+        )
+
+        let snoozedItem = MobileInboxItem(
+            id: "card-snoozed-04",
+            itemKind: "handoff",
+            title: "Review benchmark harness summary",
+            subtitle: "director • self-host",
+            summary: "Deferred until after lunch; wakes automatically if a worker posts a new measurement.",
+            swarmId: "self-host",
+            projectSlug: "sim-bench",
+            nodeLabel: "dev-server",
+            peerId: String(repeating: "3b1e", count: 16),
+            from: "director",
+            delegatedBy: nil,
+            state: "open",
+            isOpen: false,
+            isExpired: false,
+            isSnoozed: true,
+            tier: 3,
+            tierName: "snoozed",
+            snoozedUntilMs: nowMs + 3_600_000,
+            wakeOnActivity: true,
+            createdAtMs: nowMs - 900_000,
+            updatedAtMs: nowMs - 900_000,
+            expiresAtMs: nil,
+            approval: nil,
+            card: MobileCardMeta(
+                cardId: "card-snoozed-04",
+                cardKind: "handoff",
+                from: "director",
+                choices: [],
+                multiSelect: false,
+                allowFreeform: false,
+                actions: [],
+                responseCount: 0
+            )
+        )
+
         let recentReview = MobileInboxItem(
-            id: "card-rev-03",
+            id: "card-rev-05",
             itemKind: "review",
             title: "Review (no_refutation) from correctness-reviewer",
             subtitle: "correctness-reviewer • self-host",
             summary: "Verified zero-knowledge pairing fragment validation and C-ABI volatile zeroization with zero refutations.",
             swarmId: "self-host",
             projectSlug: "epsilon",
+            nodeLabel: "laptop",
+            peerId: String(repeating: "8f2a", count: 16),
+            from: "correctness-reviewer",
+            delegatedBy: nil,
             state: "resolved",
             isOpen: false,
             isExpired: false,
-            urgencyRank: 3,
+            isSnoozed: false,
+            tier: 4,
+            tierName: "resolved",
+            snoozedUntilMs: nil,
+            wakeOnActivity: false,
             createdAtMs: nowMs - 2_400_000,
+            updatedAtMs: nowMs - 1_800_000,
             expiresAtMs: nil,
             approval: nil,
             card: MobileCardMeta(
-                cardId: "card-rev-03",
+                cardId: "card-rev-05",
                 cardKind: "review",
                 from: "correctness-reviewer",
                 choices: [],
@@ -1033,10 +1388,21 @@ final class CompanionStore {
         )
 
         store.inbox = MobileInboxProjection(
-            openCount: 2,
+            openCount: 3,
             approvalCount: 1,
             questionCount: 1,
-            items: [approvalItem, questionItem, recentReview]
+            tierCounts: InboxTierCounts(
+                needsApproval: 1,
+                questions: 1,
+                alertsAndUpdates: 1,
+                snoozed: 1,
+                resolved: 1
+            ),
+            prunedCount: 0,
+            generatedAtMs: nowMs,
+            revision: 1,
+            cursor: nil,
+            items: [approvalItem, questionItem, alertItem, snoozedItem, recentReview]
         )
 
         let traceEntries = [
@@ -1049,7 +1415,7 @@ final class CompanionStore {
             CosTraceEntry(
                 kind: "tool_result",
                 label: "Tool output: inbox.list",
-                summary: "2 open items: 1 remote approval expiring in 45s, 1 cadence question.",
+                summary: "3 active items: 1 remote approval expiring in 45s, 1 cadence question, 1 alert.",
                 tsMs: nowMs - 295_000
             ),
             CosTraceEntry(
@@ -1072,7 +1438,7 @@ final class CompanionStore {
             CosChatMessage(
                 id: "cos-2",
                 role: "assistant",
-                text: "Two items are waiting in your Attention Inbox:\n\n1. **Approval on laptop** — `dev-server` wants to run the mobile FFI test suite in a clean worktree (safe to approve once).\n2. **Nightly cadence question** — choose whether simulation replay runs on changed crates or the full workspace.",
+                text: "Three items are waiting in your Attention Inbox:\n\n1. **Approval on laptop** — `dev-server` wants to run the mobile FFI test suite in a clean worktree (safe to approve once).\n2. **Nightly cadence question** — choose whether simulation replay runs on changed crates or the full workspace.\n3. **Worktree cache alert** — `home-server` passed 85% cache watermark.",
                 tsMs: nowMs - 290_000,
                 stepCount: 3,
                 trace: traceEntries
@@ -1098,7 +1464,7 @@ final class CompanionStore {
                 totalProjects: 2,
                 activeSwarms: 2,
                 stalledSwarms: 0,
-                openCards: 2
+                openCards: 3
             ),
             nodes: [
                 PulseNodeView(label: "laptop", role: "laptop", status: "online", shortFingerprint: "8f2a…19cd", activeSwarms: 2, activeWorkers: 2),
@@ -1106,17 +1472,17 @@ final class CompanionStore {
                 PulseNodeView(label: "home-server", role: "vm", status: "online", shortFingerprint: "c904…e512", activeSwarms: 1, activeWorkers: 0)
             ],
             projects: [
-                PulseProjectView(slug: "epsilon", label: "Epsilon Harness", status: "active", activeSwarms: 2, openCards: 2, spendUsd: 1.42),
+                PulseProjectView(slug: "epsilon", label: "Epsilon Harness", status: "active", activeSwarms: 2, openCards: 3, spendUsd: 1.42),
                 PulseProjectView(slug: "sim-bench", label: "Simulation Bench", status: "idle", activeSwarms: 0, openCards: 0, spendUsd: 0.18)
             ],
             swarms: [
-                PulseSwarmView(swarmId: "self-host", label: "Self-Host Companion", projectSlug: "epsilon", status: "active", memberCount: 4, activeWorkers: 3, openCards: 2, stalledCount: 0),
+                PulseSwarmView(swarmId: "self-host", label: "Self-Host Companion", projectSlug: "epsilon", status: "active", memberCount: 4, activeWorkers: 3, openCards: 3, stalledCount: 0),
                 PulseSwarmView(swarmId: "docs-audit", label: "Docs Gate Audit", projectSlug: "epsilon", status: "active", memberCount: 2, activeWorkers: 1, openCards: 0, stalledCount: 0)
             ],
             boardHighlights: [
-                PulseBoardHighlightView(id: "hl-1", swarmId: "self-host", from: "coordinator", kind: "handoff", summary: "Merged epsilon-mobile-ffi with 15/15 passing FFI tests.", createdAtMs: nowMs - 180_000),
+                PulseBoardHighlightView(id: "hl-1", swarmId: "self-host", from: "coordinator", kind: "handoff", summary: "Merged epsilon-mobile-ffi with canonical 5-tier InboxProjectionSnapshot.", createdAtMs: nowMs - 180_000),
                 PulseBoardHighlightView(id: "hl-2", swarmId: "self-host", from: "chief-of-staff", kind: "summary", summary: "Prepared nightly verification cadence options for owner review.", createdAtMs: nowMs - 490_000),
-                PulseBoardHighlightView(id: "hl-3", swarmId: "docs-audit", from: "verifier", kind: "status", summary: "All 51 documentation files pass check_docs.py cleanly.", createdAtMs: nowMs - 1_500_000)
+                PulseBoardHighlightView(id: "hl-3", swarmId: "docs-audit", from: "verifier", kind: "status", summary: "All documentation files pass check_docs.py cleanly.", createdAtMs: nowMs - 1_500_000)
             ]
         )
 

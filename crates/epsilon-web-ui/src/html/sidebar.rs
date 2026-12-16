@@ -13,7 +13,7 @@ use crate::html::{
 };
 use crate::icons;
 use crate::state::{SwarmKey, WebSwarmSummary, WebUiState};
-use crate::transport::{ConnectionStatus, InspectorTab, ThemeMode};
+use crate::transport::{ConnectionStatus, ThemeMode, WebView};
 
 /// Minimal geometric mobile-device icon matching `icons.rs` stroke language.
 const MOBILE_ICON: &str = r#"<svg class="eps-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4.5" y="1.8" width="7" height="12.4" rx="1.6"/><line x1="7.2" y1="11.6" x2="8.8" y2="11.6"/></svg>"#;
@@ -133,7 +133,7 @@ fn render_user_agent_card(state: &WebUiState, out: &mut String) {
 
 fn render_inbox_shortcut(state: &WebUiState, out: &mut String) {
     let pending = state.inbox_pending_count;
-    let is_active = state.inspector_open && state.inspector_tab == InspectorTab::Inbox;
+    let is_active = state.active_view == WebView::Inbox;
     let active_cls = if is_active { " is-active" } else { "" };
     let pending_cls = if pending > 0 { " has-pending" } else { "" };
     let badge_cls = if pending > 0 {
@@ -143,7 +143,7 @@ fn render_inbox_shortcut(state: &WebUiState, out: &mut String) {
     };
     let _ = write!(
         out,
-        r#"<div class="eps-inbox-shortcut-wrap"><button type="button" class="eps-inbox-shortcut{active_cls}{pending_cls}" data-action="switch-inspector-tab" data-tab="inbox"><span class="eps-inbox-ico">{}</span><span class="eps-nav-title">Attention Inbox</span><span class="{badge_cls}">{pending}</span></button></div>"#,
+        r#"<div class="eps-inbox-shortcut-wrap"><button type="button" class="eps-inbox-shortcut{active_cls}{pending_cls}" data-action="open-inbox"><span class="eps-inbox-ico">{}</span><span class="eps-nav-title">Attention Inbox</span><span class="{badge_cls}">{pending}</span></button></div>"#,
         icons::INBOX
     );
 }

@@ -18,23 +18,18 @@ use crate::commands::build_palette_items;
 use crate::icons;
 use crate::rendezvous_crypto::render_pairing_qr_svg;
 use crate::state::WebUiState;
-use crate::transport::{ActiveModal, ConnectionStatus, InspectorTab, ThemeMode, WebView};
+use crate::transport::{ActiveModal, ConnectionStatus, ThemeMode};
 
 pub use crate::markdown::escape_html;
 
-/// Render the full minimalist WebUI application into an HTML string.
+/// Render the full minimalist 2-pane WebUI application into an HTML string (`#235`, `[D72]`).
+/// The permanent right-hand inspector sidebar is retired so center workspaces (CoS chat,
+/// Swarm Chat/Board/Agents, global Attention Inbox) enjoy full width.
 pub fn render_app_html(state: &WebUiState) -> String {
     let mut html = String::with_capacity(8192);
     let (theme_class, theme_attr) = match state.theme {
         ThemeMode::Dark => ("theme-dark", "dark"),
         ThemeMode::Light => ("theme-light", "light"),
-    };
-    let show_inspector =
-        state.inspector_open || matches!(state.active_view, WebView::Tree | WebView::Swarm);
-    let effective_inspector_tab = match state.active_view {
-        WebView::Tree if !state.inspector_open => InspectorTab::Tree,
-        WebView::Swarm if !state.inspector_open => InspectorTab::Board,
-        _ => state.inspector_tab,
     };
 
     let sidebar_cls = if state.sidebar_open {
@@ -42,33 +37,23 @@ pub fn render_app_html(state: &WebUiState) -> String {
     } else {
         " is-sidebar-collapsed"
     };
-    let inspector_cls = if show_inspector {
-        " has-inspector"
-    } else {
-        " is-inspector-collapsed"
-    };
     let diag_cls = if state.diagnostics_open {
         " has-diagnostics"
     } else {
         ""
     };
 
-    let inspector_open_attr = if show_inspector { "1" } else { "0" };
     let diag_open_attr = if state.diagnostics_open { "1" } else { "0" };
     let _ = write!(
         html,
-        r#"<div class="eps-shell {theme_class}{sidebar_cls}{inspector_cls}{diag_cls}" data-theme="{theme_attr}" data-inspector-open="{inspector_open_attr}" data-diagnostics-open="{diag_open_attr}">"#
+        r#"<div class="eps-shell {theme_class}{sidebar_cls}{diag_cls}" data-theme="{theme_attr}" data-diagnostics-open="{diag_open_attr}">"#
     );
 
     if state.sidebar_open {
         sidebar::render_sidebar(state, &mut html);
     }
 
-    canvas::render_workspace(state, show_inspector, &mut html);
-
-    if show_inspector {
-        swarm_inbox::render_inspector(state, effective_inspector_tab, &mut html);
-    }
+    canvas::render_workspace(state, &mut html);
 
     if state.diagnostics_open {
         diagnostics::render_diagnostics_drawer(state, &mut html);
@@ -81,6 +66,10 @@ pub fn render_app_html(state: &WebUiState) -> String {
         ActiveModal::NewSwarm => render_new_swarm_modal(state, &mut html),
         ActiveModal::PromoteSession => render_promote_session_modal(state, &mut html),
         ActiveModal::PairMobile => render_pair_mobile_modal(state, &mut html),
+        ActiveModal::Branches => swarm_inbox::render_branches_modal(state, &mut html),
+        ActiveModal::Tasks => swarm_inbox::render_tasks_modal(state, &mut html),
+        ActiveModal::SpawnAgent => render_spawn_agent_modal(state, &mut html),
+        ActiveModal::ReconcileBranch => render_reconcile_branch_modal(state, &mut html),
     }
 
     html.push_str("</div>");
@@ -164,8 +153,138 @@ fn render_new_session_modal(state: &WebUiState, out: &mut String) {
         r#"<label class="eps-field"><span>Title <em class="eps-muted">(optional)</em></span><input type="text" name="title" class="eps-input" placeholder="e.g. Refactor auth middleware" /></label>"#,
     );
     out.push_str(
+        r#"<label class="eps-field"><span>Workspace Mode</span><select name="workspace_mode" class="eps-input"><option value="">Default (inherit)</option><option value="none">none — no repo checkout</option><option value="isolated">isolated — non-git state dir</option><option value="inherit">inherit — shared workspace</option><option value="worktree">worktree — isolated git worktree</option><option value="fork">fork — independent workspace clone</option></select></label>"#,
+    );
+    out.push_str(
+        r#"<label class="eps-field"><span>Skills <em class="eps-muted">(--skill &lt;ns:name&gt;, comma-separated)</em></span><input type="text" name="skills" class="eps-input" placeholder="e.g. builtin:chief-of-staff, repo:reviewer" /></label>"#,
+    );
+    out.push_str(
         r#"<div class="eps-modal-actions"><button type="button" class="eps-btn eps-btn-ghost" data-action="close-modal">Cancel</button><button type="submit" class="eps-btn eps-btn-primary">Create Session</button></div></form></div></div>"#,
     );
+}
+
+fn render_spawn_agent_modal(state: &WebUiState, out: &mut String) {
+    let default_ws = state
+        .session_meta
+        .as_ref()
+        .map(|m| m.workspace_path.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| state.projects.first().map(|p| p.repo_path.as_str()))
+        .unwrap_or(".");
+    let has_swarm = state.active_swarm_id.is_some();
+
+    out.push_str(
+        r#"<div class="eps-modal-backdrop" data-action="close-modal" role="dialog" aria-modal="true" aria-label="Spawn Agent">"#,
+    );
+    out.push_str(r#"<div class="eps-modal" data-stop-propagation="true">"#);
+    let _ = write!(
+        out,
+        r#"<div class="eps-modal-head"><h3>Spawn Agent</h3><button type="button" class="eps-icon-btn eps-icon-btn-xs" data-action="close-modal" aria-label="Close">{}</button></div>"#,
+        icons::CLOSE
+    );
+    out.push_str(r#"<form class="eps-modal-form" data-action="spawn-agent">"#);
+    let solo_sel = if has_swarm { "" } else { " selected" };
+    let member_sel = if has_swarm { " selected" } else { "" };
+    let _ = write!(
+        out,
+        r#"<label class="eps-field"><span>Agent Kind</span><select name="kind" class="eps-input"><option value="solo"{solo_sel}>Solo Agent</option><option value="swarm_member"{member_sel}>Swarm Worker</option><option value="user_agent">Chief of Staff (User Agent)</option></select></label>"#
+    );
+    if !state.swarms.is_empty() {
+        out.push_str(
+            r#"<label class="eps-field"><span>Target Swarm <em class="eps-muted">(for Swarm Worker)</em></span><select name="swarm_id" class="eps-input"><option value="">None</option>"#,
+        );
+        for sw in &state.swarms {
+            if sw.host_peer.is_some() {
+                continue;
+            }
+            let sid = escape_html(sw.swarm_id.as_str());
+            let selected = if state.active_swarm_id.as_ref() == Some(&sw.swarm_id) {
+                " selected"
+            } else {
+                ""
+            };
+            let title = if sw.title.is_empty() {
+                sw.swarm_id.as_str()
+            } else {
+                sw.title.as_str()
+            };
+            let _ = write!(
+                out,
+                r#"<option value="{sid}"{selected}>{} ({sid})</option>"#,
+                escape_html(title)
+            );
+        }
+        out.push_str("</select></label>");
+    }
+    out.push_str(
+        r#"<label class="eps-field"><span>Name / Title <em class="eps-muted">(optional)</em></span><input type="text" name="name" class="eps-input" placeholder="e.g. reviewer-1" /></label>"#,
+    );
+    let _ = write!(
+        out,
+        r#"<label class="eps-field"><span>Workspace Path</span><input type="text" name="workspace_path" class="eps-input" value="{}" placeholder="/path/to/repo" /></label>"#,
+        escape_html(default_ws)
+    );
+    out.push_str(
+        r#"<label class="eps-field"><span>Workspace Mode</span><select name="workspace_mode" class="eps-input"><option value="worktree" selected>worktree — isolated git worktree</option><option value="inherit">inherit — shared workspace</option><option value="isolated">isolated — non-git state dir</option><option value="fork">fork — independent workspace clone</option><option value="none">none — no repo checkout</option></select></label>"#,
+    );
+    out.push_str(
+        r#"<label class="eps-field"><span>Skills <em class="eps-muted">(--skill &lt;ns:name&gt;, comma-separated)</em></span><input type="text" name="skills" class="eps-input" placeholder="e.g. builtin:chief-of-staff, builtin:self-reflect" /></label>"#,
+    );
+    out.push_str(
+        r#"<div class="eps-skill-presets"><span class="eps-muted">Presets:</span><button type="button" class="eps-chip-btn" data-action="append-skill" data-skill="builtin:chief-of-staff">builtin:chief-of-staff</button><button type="button" class="eps-chip-btn" data-action="append-skill" data-skill="builtin:self-reflect">builtin:self-reflect</button></div>"#,
+    );
+    out.push_str(
+        r#"<div class="eps-modal-actions"><button type="button" class="eps-btn eps-btn-ghost" data-action="close-modal">Cancel</button><button type="submit" class="eps-btn eps-btn-primary">Spawn Agent</button></div></form></div></div>"#,
+    );
+}
+
+fn render_reconcile_branch_modal(state: &WebUiState, out: &mut String) {
+    out.push_str(
+        r#"<div class="eps-modal-backdrop" data-action="close-modal" role="dialog" aria-modal="true" aria-label="Reconcile Offline Branch">"#,
+    );
+    out.push_str(r#"<div class="eps-modal eps-reconcile-modal" data-stop-propagation="true">"#);
+    let _ = write!(
+        out,
+        r#"<div class="eps-modal-head"><h3>Offline Branch Reconciliation</h3><button type="button" class="eps-icon-btn eps-icon-btn-xs" data-action="close-modal" aria-label="Close">{}</button></div>"#,
+        icons::CLOSE
+    );
+    out.push_str(r#"<div class="eps-modal-body">"#);
+    if let Some(notice) = &state.divergent_branch {
+        let node = escape_html(&notice.node_label);
+        let turns_word = if notice.remote_turn_count == 1 {
+            "turn"
+        } else {
+            "turns"
+        };
+        let _ = write!(
+            out,
+            r#"<p class="eps-reconcile-lead">This conversation was also continued offline on <strong>{node}</strong> ({} {turns_word}). Choose how to reconcile both branches.</p>"#,
+            notice.remote_turn_count
+        );
+        if let Some(summary) = &notice.summary {
+            let _ = write!(
+                out,
+                r#"<div class="eps-reconcile-summary"><span class="eps-chip eps-chip-subtle">{node}</span><p>{}</p></div>"#,
+                escape_html(summary)
+            );
+        }
+        out.push_str(r#"<div class="eps-reconcile-actions">"#);
+        out.push_str(
+            r#"<button type="button" class="eps-btn eps-btn-primary" data-action="reconcile-branch" data-strategy="summarize_fold_in">Summarize &amp; fold in</button>"#,
+        );
+        if notice.remote_head_id.is_some() {
+            out.push_str(
+                r#"<button type="button" class="eps-btn" data-action="reconcile-branch" data-strategy="switch_branch">Switch branch</button>"#,
+            );
+        }
+        out.push_str(
+            r#"<button type="button" class="eps-btn eps-btn-ghost" data-action="reconcile-branch" data-strategy="keep_separate">Keep separate</button>"#,
+        );
+        out.push_str("</div>");
+    } else {
+        out.push_str(r#"<div class="eps-empty">No divergent offline branch detected.</div>"#);
+    }
+    out.push_str("</div></div></div>");
 }
 
 fn render_new_swarm_modal(state: &WebUiState, out: &mut String) {

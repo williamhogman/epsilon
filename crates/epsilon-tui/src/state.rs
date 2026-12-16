@@ -5,16 +5,20 @@
 //! reconnecting the TUI never interrupts work running on the daemon.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::str::FromStr;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use epsilon_proto::{
-    ApprovalRecord, ApprovalStatus, AssistantPart, BashArgs, BoardMessage, CoreTool,
-    CrossNodeBudgetSummary, DaemonEvent, EntryId, EntryKind, EventEnvelope, EventScope,
-    GatewayNodeSnapshot, MemberState, MeshGatewaySnapshot, ModelConfig, PeerId, ProjectRecord,
-    ProjectSlug, PromptMode, SessionEntry, SessionId, SessionMeta, SessionState, StreamChannel,
-    SwarmId, SwarmMember, SwarmRoster, SystemNoticeKind, TaskId, TaskInfo, TaskState,
-    ThinkingLevel, TokenUsage, ToolCall, ToolResult, UserAgentPlacement, UserAgentRecord,
-    ViewImageArgs,
+    AgentKind, AgentLifecycleState, AgentRecord, AgentTreeNode, ApprovalRecord, ApprovalStatus,
+    AssistantPart, BashArgs, BoardMessage, BoardThreadSummary, Card, CardKind, CardLifecycleState,
+    CoreTool, CrossNodeBudgetSummary, DaemonEvent, EntryId, EntryKind, EventEnvelope, EventScope,
+    GatewayNodeSnapshot, InboxItem, InboxItemKind, InboxProjectionItem, InboxProjectionSnapshot,
+    InboxTier, InboxTierCounts, MemberState, MeshGatewaySnapshot, ModelConfig, PeerId,
+    ProjectRecord, ProjectSlug, PromptMode, ResolvedBoardEntry, SessionEntry, SessionId,
+    SessionMeta, SessionState, SkillRef, StreamChannel, SwarmId, SwarmMember, SwarmRoster,
+    SystemNoticeKind, TaskId, TaskInfo, TaskState, ThinkingLevel, TokenUsage, ToolCall, ToolResult,
+    UserAgentPlacement, UserAgentRecord, ViewImageArgs, WorkspaceMode,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -24,7 +28,7 @@ use crate::transport::{ConnectionStatus, ConnectionTarget};
 /// Default placeholder Gemini model identifier shown before a session snapshot arrives (`[D37]`).
 pub const DEFAULT_MODEL_LABEL: &str = "gemini-4-neon";
 
-/// Active top-level view or modal overlay displayed by the renderer (ADR 0010).
+/// Active top-level view or modal overlay displayed by the renderer (ADR 0010, ADR 0021).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ActiveView {
     #[default]
@@ -32,6 +36,7 @@ pub enum ActiveView {
     TreeOverlay,
     SwarmOverlay,
     SessionsOverlay,
+    InboxOverlay,
 }
 
 /// Discovered `.epsilon/prompts/*.md` template invoked via `/<name>` (ADR 0010).
@@ -288,15 +293,87 @@ pub enum TuiAction {
     ApproveInbox {
         approval_id: String,
         for_swarm: bool,
+        peer_id: Option<PeerId>,
     },
     DenyInbox {
         approval_id: String,
         reason: Option<String>,
+        peer_id: Option<PeerId>,
     },
     PromoteSession {
         session_id: Option<SessionId>,
         swarm_id: SwarmId,
         project: Option<ProjectSlug>,
+    },
+    ListAgents {
+        kind: Option<String>,
+        swarm_id: Option<SwarmId>,
+        project: Option<ProjectSlug>,
+    },
+    GetAgent {
+        agent_id: String,
+    },
+    AgentTree {
+        swarm_id: Option<SwarmId>,
+    },
+    SpawnAgent {
+        name: Option<String>,
+        kind: AgentKind,
+        swarm_id: Option<SwarmId>,
+        project: Option<ProjectSlug>,
+        workspace_mode: WorkspaceMode,
+        skills: Vec<String>,
+        model: Option<String>,
+        pin: Option<String>,
+        brief: Option<String>,
+        persistent: bool,
+    },
+    ListCards {
+        swarm_id: Option<SwarmId>,
+        open_only: bool,
+    },
+    ShowCard {
+        card_id: String,
+        swarm_id: Option<SwarmId>,
+    },
+    AskCard {
+        swarm_id: SwarmId,
+        prompt: String,
+        choices: Vec<String>,
+        to: Vec<String>,
+    },
+    RespondCard {
+        card_id: String,
+        swarm_id: SwarmId,
+        text: Option<String>,
+        selected_choices: Vec<String>,
+        action: Option<String>,
+    },
+    RespondInbox {
+        card_id: String,
+        swarm_id: Option<SwarmId>,
+        peer_id: Option<PeerId>,
+        selected_choice: Option<String>,
+        answer: Option<String>,
+        action: Option<String>,
+        body: Option<String>,
+        from: Option<String>,
+        delegated_by: Option<String>,
+    },
+    TriageInbox {
+        card_id: String,
+        snoozed_until_ms: Option<u64>,
+        wake_on_activity: bool,
+        peer_id: Option<PeerId>,
+    },
+    ListBoardThreads {
+        swarm_id: SwarmId,
+        open_only: bool,
+    },
+    ListBoardEntries {
+        swarm_id: SwarmId,
+        thread_id: Option<String>,
+        open_only: bool,
     },
     Quit,
 }
@@ -577,11 +654,129 @@ pub struct SwarmTreeRow {
     pub descendant_count: usize,
 }
 
-/// Interactive Swarm overlay view state: worker roster + live durable board tail (ADR 0010, ADR 0014).
+/// Active board pane tab inside the Swarm overlay (`[D75]`, `[D78]`, ADR 0020).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SwarmBoardTab {
+    #[default]
+    Messages,
+    Threads,
+    Cards,
+}
+
+impl SwarmBoardTab {
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Messages => Self::Threads,
+            Self::Threads => Self::Cards,
+            Self::Cards => Self::Messages,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Messages => "Messages",
+            Self::Threads => "Threads",
+            Self::Cards => "Cards",
+        }
+    }
+}
+
+/// Remote node fan-out health entry returned alongside canonical `inbox.list` (`OPP-07`, ADR 0021).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteInboxNodeStatus {
+    pub peer_id: PeerId,
+    pub node_label: String,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub item_count: usize,
+}
+
+/// Canonical 5-tier Attention Inbox overlay view state (`OPP-07`, `[D83]`, ADR 0021).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InboxOverlayState {
+    pub snapshot: InboxProjectionSnapshot,
+    pub remote_nodes: Vec<RemoteInboxNodeStatus>,
+    pub selected: usize,
+    pub replying: bool,
+    pub reply_composer: ComposerState,
+}
+
+impl InboxOverlayState {
+    /// Replace the canonical projection snapshot and clamp selection.
+    pub fn apply_projection(
+        &mut self,
+        snapshot: InboxProjectionSnapshot,
+        remote_nodes: Vec<RemoteInboxNodeStatus>,
+    ) {
+        self.snapshot = snapshot;
+        self.remote_nodes = remote_nodes;
+        self.clamp_selection();
+    }
+
+    /// Return all items in strict canonical 5-tier unblock-oldest-first order.
+    pub fn visible_items(&self) -> Vec<&InboxProjectionItem> {
+        let mut out = Vec::with_capacity(self.snapshot.items.len());
+        for &tier in InboxTier::ALL {
+            let mut tier_items: Vec<&InboxProjectionItem> = self
+                .snapshot
+                .items
+                .iter()
+                .filter(|item| item.tier == tier)
+                .collect();
+            tier_items.sort_by(|a, b| {
+                a.created_at_ms
+                    .cmp(&b.created_at_ms)
+                    .then_with(|| a.updated_at_ms.cmp(&b.updated_at_ms))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            out.extend(tier_items);
+        }
+        out
+    }
+
+    pub fn selected_item(&self) -> Option<&InboxProjectionItem> {
+        let items = self.visible_items();
+        items.get(self.selected).copied()
+    }
+
+    pub fn select_prev(&mut self) {
+        self.selected = self.selected.saturating_sub(1);
+    }
+
+    pub fn select_next(&mut self) {
+        let len = self.snapshot.items.len();
+        if len > 0 {
+            self.selected = (self.selected + 1).min(len - 1);
+        }
+    }
+
+    pub fn clamp_selection(&mut self) {
+        let len = self.snapshot.items.len();
+        if len == 0 {
+            self.selected = 0;
+        } else if self.selected >= len {
+            self.selected = len - 1;
+        }
+    }
+}
+
+/// Default snooze window (1 hour in milliseconds) for keyboard triage (`s`).
+pub const DEFAULT_SNOOZE_DURATION_MS: u64 = 60 * 60 * 1000;
+
+/// Interactive Swarm overlay view state: worker roster + live durable board tail, Board v2
+/// threads, and causal Cards (ADR 0010, ADR 0014, ADR 0020).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SwarmOverlayState {
     pub roster: Option<SwarmRoster>,
     pub board: Vec<BoardMessage>,
+    pub threads: Vec<BoardThreadSummary>,
+    pub entries: Vec<ResolvedBoardEntry>,
+    pub cards: Vec<Card>,
+    pub board_tab: SwarmBoardTab,
+    pub selected_thread: usize,
+    pub active_thread_id: Option<String>,
     pub selected_member: usize,
     pub board_scroll_from_bottom: usize,
     pub composing_board: bool,
@@ -696,6 +891,29 @@ impl SwarmOverlayState {
     pub fn total_member_count(&self) -> usize {
         self.roster.as_ref().map_or(0, |r| r.members.len())
     }
+
+    pub fn select_prev_thread(&mut self) {
+        self.selected_thread = self.selected_thread.saturating_sub(1);
+    }
+
+    pub fn select_next_thread(&mut self) {
+        if !self.threads.is_empty() {
+            self.selected_thread = (self.selected_thread + 1).min(self.threads.len() - 1);
+        }
+    }
+
+    pub fn selected_thread(&self) -> Option<&BoardThreadSummary> {
+        self.threads.get(self.selected_thread)
+    }
+
+    pub fn set_threads(&mut self, threads: Vec<BoardThreadSummary>) {
+        self.threads = threads;
+        if self.threads.is_empty() {
+            self.selected_thread = 0;
+        } else {
+            self.selected_thread = self.selected_thread.min(self.threads.len() - 1);
+        }
+    }
 }
 
 /// Interactive `/sessions` picker overlay state across daemon workspaces and swarms.
@@ -760,12 +978,17 @@ pub struct AppState {
     pub tree_overlay: TreeOverlayState,
     pub swarm_overlay: SwarmOverlayState,
     pub sessions_overlay: SessionsOverlayState,
+    pub inbox_overlay: InboxOverlayState,
     pub collapsed_tree_nodes: BTreeSet<String>,
     pub active_project: Option<ProjectRecord>,
     pub projects: Vec<ProjectRecord>,
     pub projects_loading: bool,
     pub user_agent: Option<UserAgentRecord>,
     pub user_agent_loading: bool,
+    pub agents: Vec<AgentRecord>,
+    pub agent_tree: Vec<AgentTreeNode>,
+    pub cards: Vec<Card>,
+    pub selected_card: Option<Card>,
     pub mesh_nodes: Vec<GatewayNodeSnapshot>,
     pub peer_labels: BTreeMap<PeerId, String>,
     pub cross_node_budgets: Vec<CrossNodeBudgetSummary>,
@@ -809,12 +1032,17 @@ impl AppState {
             tree_overlay: TreeOverlayState::default(),
             swarm_overlay: SwarmOverlayState::default(),
             sessions_overlay: SessionsOverlayState::default(),
+            inbox_overlay: InboxOverlayState::default(),
             collapsed_tree_nodes: BTreeSet::new(),
             active_project: None,
             projects: Vec::new(),
             projects_loading: false,
             user_agent: None,
             user_agent_loading: false,
+            agents: Vec::new(),
+            agent_tree: Vec::new(),
+            cards: Vec::new(),
+            selected_card: None,
             mesh_nodes: Vec::new(),
             peer_labels: BTreeMap::new(),
             cross_node_budgets: Vec::new(),
@@ -908,14 +1136,209 @@ impl AppState {
         self.pending_approvals_count = snapshot.pending_approvals_count;
     }
 
-    /// Hydrate Attention Inbox approval records and pending count from `inbox.list`.
+    /// Hydrate Attention Inbox approval records and pending count from `inbox.list` (`PR-02`).
     pub fn apply_inbox_list(&mut self, approvals: Vec<ApprovalRecord>, pending_count: usize) {
+        let fallback_projection = project_legacy_inbox_snapshot(&approvals, &[], &[]);
         self.inbox_approvals = approvals;
         self.pending_approvals_count = pending_count;
+        self.inbox_overlay
+            .apply_projection(fallback_projection, Vec::new());
+    }
+
+    /// Hydrate the canonical 5-tier [`InboxProjectionSnapshot`] (plus legacy approvals and remote
+    /// node health) from `inbox.list` (`OPP-07`, `[D83]`, ADR 0021).
+    pub fn apply_inbox_projection(
+        &mut self,
+        snapshot: InboxProjectionSnapshot,
+        remote_nodes: Vec<RemoteInboxNodeStatus>,
+        approvals: Vec<ApprovalRecord>,
+        pending_count: usize,
+    ) {
+        for item in &snapshot.items {
+            if let (Some(peer), Some(label)) = (&item.peer_id, &item.node_label)
+                && !label.is_empty()
+            {
+                self.peer_labels.insert(peer.clone(), label.clone());
+            }
+        }
+        for node in &remote_nodes {
+            if !node.node_label.is_empty() {
+                self.peer_labels
+                    .insert(node.peer_id.clone(), node.node_label.clone());
+            }
+        }
+        self.inbox_approvals = approvals;
+        self.pending_approvals_count = pending_count;
+        self.inbox_overlay.apply_projection(snapshot, remote_nodes);
+    }
+
+    /// Count of active non-snoozed Attention Inbox items for the status bar badge.
+    pub fn inbox_active_count(&self) -> usize {
+        let proj_open = self.inbox_overlay.snapshot.counts.all_open();
+        if proj_open > 0 || !self.inbox_overlay.snapshot.items.is_empty() {
+            proj_open
+        } else {
+            self.pending_approvals_count
+        }
+    }
+
+    /// Count of currently active agents for the calm Inbox empty state (`"All clear — N agents active"`).
+    pub fn active_agents_count(&self) -> usize {
+        if !self.agents.is_empty() {
+            return self
+                .agents
+                .iter()
+                .filter(|a| {
+                    !matches!(
+                        a.state,
+                        AgentLifecycleState::Stopped | AgentLifecycleState::Killed
+                    )
+                })
+                .count();
+        }
+        let mesh_active: usize = self
+            .mesh_nodes
+            .iter()
+            .flat_map(|n| n.swarms.iter())
+            .flat_map(|r| r.members.values())
+            .filter(|m| matches!(m.state, MemberState::Working | MemberState::Waiting))
+            .count();
+        if mesh_active > 0 {
+            return mesh_active;
+        }
+        let swarm_active = self.swarm_overlay.active_worker_count();
+        if swarm_active > 0 {
+            return swarm_active;
+        }
+        usize::from(self.active_session_id.is_some())
+    }
+
+    /// Deterministic snooze deadline: `snapshot.generated_at_ms + dur` when hydrated, else wall clock.
+    pub fn compute_snooze_until_ms(&self, duration_ms: u64) -> u64 {
+        let base_ms = if self.inbox_overlay.snapshot.generated_at_ms > 0 {
+            self.inbox_overlay.snapshot.generated_at_ms
+        } else {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0)
+        };
+        base_ms.saturating_add(duration_ms)
+    }
+
+    /// Apply a `agent.list` response.
+    pub fn apply_agents_list(&mut self, agents: Vec<AgentRecord>) {
+        self.agents = agents;
+        if self.agents.is_empty() {
+            self.set_status_message("Agents: none");
+        } else {
+            let preview: Vec<String> = self
+                .agents
+                .iter()
+                .take(5)
+                .map(|a| format!("{} ({:?})", a.agent_id, a.state))
+                .collect();
+            let more = self.agents.len().saturating_sub(preview.len());
+            let suffix = if more > 0 {
+                format!(" (+{more} more)")
+            } else {
+                String::new()
+            };
+            self.set_status_message(format!(
+                "Agents ({}): {}{suffix}",
+                self.agents.len(),
+                preview.join(", ")
+            ));
+        }
+    }
+
+    /// Apply an `agent.get` or `agent.spawn` response.
+    pub fn apply_agent_record(&mut self, agent: AgentRecord, label: &str) {
+        if let Some(existing) = self
+            .agents
+            .iter_mut()
+            .find(|a| a.agent_id == agent.agent_id)
+        {
+            *existing = agent.clone();
+        } else {
+            self.agents.push(agent.clone());
+        }
+        let ws = agent
+            .workspace_mode
+            .map(|m| m.as_str())
+            .unwrap_or("inherit");
+        self.set_status_message(format!(
+            "{label}: {} ({:?}, model={}, workspace={ws})",
+            agent.agent_id, agent.state, agent.model.model
+        ));
+    }
+
+    /// Apply an `agent.tree` response.
+    pub fn apply_agent_tree(&mut self, roots: Vec<AgentTreeNode>) {
+        let total = count_agent_tree_nodes(&roots);
+        self.agent_tree = roots;
+        self.set_status_message(format!("Agent tree: {total} agent(s)"));
+    }
+
+    /// Apply a `card.list` response.
+    pub fn apply_cards_list(&mut self, cards: Vec<Card>) {
+        self.swarm_overlay.cards = cards.clone();
+        self.cards = cards;
+        let open = self
+            .cards
+            .iter()
+            .filter(|c| c.state == CardLifecycleState::Open)
+            .count();
+        self.set_status_message(format!("Cards: {} total ({open} open)", self.cards.len()));
+    }
+
+    /// Apply a `card.show` response.
+    pub fn apply_card_detail(&mut self, card: Card) {
+        let delegated = card
+            .delegated_by
+            .as_deref()
+            .map(|d| format!(" (delegated by {d})"))
+            .unwrap_or_default();
+        let msg = format!(
+            "Card {} [{}|{}] {}{delegated}: {}",
+            card.card_id,
+            card.kind.kind_name(),
+            card.state,
+            card.from,
+            card.kind.summary_text()
+        );
+        self.selected_card = Some(card);
+        self.set_status_message(msg);
+    }
+
+    /// Apply a `board.threads` response (`[D75]`, ADR 0020).
+    pub fn apply_board_threads(&mut self, threads: Vec<BoardThreadSummary>) {
+        let count = threads.len();
+        let open = threads.iter().filter(|t| !t.resolved).count();
+        self.swarm_overlay.set_threads(threads);
+        self.set_status_message(format!("Board threads: {count} ({open} open)"));
+    }
+
+    /// Apply a `board.list` response (`[D75]`, ADR 0020).
+    pub fn apply_board_entries(
+        &mut self,
+        entries: Vec<ResolvedBoardEntry>,
+        thread_id: Option<String>,
+    ) {
+        let count = entries.len();
+        self.swarm_overlay.entries = entries;
+        self.swarm_overlay.active_thread_id = thread_id.clone();
+        if let Some(tid) = thread_id {
+            self.set_status_message(format!("Thread '{tid}': {count} entry/entries"));
+        } else {
+            self.set_status_message(format!("Board entries: {count}"));
+        }
     }
 
     /// Update a single [`ApprovalRecord`] after `inbox.approve` or `inbox.deny`.
     pub fn apply_inbox_decision(&mut self, record: ApprovalRecord) {
+        let approval_id = record.approval_id.clone();
+        let next_status = record.status;
         if let Some(existing) = self
             .inbox_approvals
             .iter_mut()
@@ -930,6 +1353,18 @@ impl AppState {
             .iter()
             .filter(|a| a.status == ApprovalStatus::Pending)
             .count();
+        if next_status != ApprovalStatus::Pending {
+            for item in &mut self.inbox_overlay.snapshot.items {
+                if item.approval_id.as_deref() == Some(approval_id.as_str())
+                    || item.id == approval_id
+                {
+                    item.tier = InboxTier::Resolved;
+                    item.status = next_status.to_string();
+                }
+            }
+            self.inbox_overlay.snapshot.counts =
+                InboxTierCounts::from_items(&self.inbox_overlay.snapshot.items);
+        }
     }
 
     /// Look up cross-node budget summary for `slug` if present.
@@ -1580,6 +2015,7 @@ impl AppState {
             ActiveView::TreeOverlay => self.handle_tree_key(key),
             ActiveView::SwarmOverlay => self.handle_swarm_key(key),
             ActiveView::SessionsOverlay => self.handle_sessions_key(key),
+            ActiveView::InboxOverlay => self.handle_inbox_key(key),
         }
     }
 
@@ -1610,6 +2046,14 @@ impl AppState {
             KeyCode::Char('j') if ctrl => {
                 self.composer.insert_newline();
                 Vec::new()
+            }
+            KeyCode::Char('i') if alt => {
+                self.active_view = ActiveView::InboxOverlay;
+                vec![TuiAction::ListInbox]
+            }
+            KeyCode::Char('n') if ctrl => {
+                self.active_view = ActiveView::InboxOverlay;
+                vec![TuiAction::ListInbox]
             }
             KeyCode::Tab => {
                 self.active_view = ActiveView::SwarmOverlay;
@@ -1844,6 +2288,46 @@ impl AppState {
                 self.swarm_overlay.composing_board = true;
                 Vec::new()
             }
+            KeyCode::Char('t') => {
+                let next_tab = self.swarm_overlay.board_tab.next();
+                self.swarm_overlay.board_tab = next_tab;
+                self.swarm_overlay.board_scroll_from_bottom = 0;
+                match (next_tab, self.active_swarm_id()) {
+                    (SwarmBoardTab::Threads, Some(swarm_id)) => {
+                        vec![TuiAction::ListBoardThreads {
+                            swarm_id,
+                            open_only: false,
+                        }]
+                    }
+                    (SwarmBoardTab::Cards, swarm_id) => vec![TuiAction::ListCards {
+                        swarm_id,
+                        open_only: false,
+                    }],
+                    _ => Vec::new(),
+                }
+            }
+            KeyCode::Char('[') if self.swarm_overlay.board_tab == SwarmBoardTab::Threads => {
+                self.swarm_overlay.select_prev_thread();
+                Vec::new()
+            }
+            KeyCode::Char(']') if self.swarm_overlay.board_tab == SwarmBoardTab::Threads => {
+                self.swarm_overlay.select_next_thread();
+                Vec::new()
+            }
+            KeyCode::Char('o') if self.swarm_overlay.board_tab == SwarmBoardTab::Threads => {
+                if let (Some(swarm_id), Some(thread)) = (
+                    self.active_swarm_id(),
+                    self.swarm_overlay.selected_thread().cloned(),
+                ) {
+                    vec![TuiAction::ListBoardEntries {
+                        swarm_id,
+                        thread_id: Some(thread.thread_id),
+                        open_only: false,
+                    }]
+                } else {
+                    Vec::new()
+                }
+            }
             KeyCode::Char('c') => {
                 if let Some(coord) = self
                     .swarm_overlay
@@ -1905,6 +2389,162 @@ impl AppState {
                     self.active_view = ActiveView::Transcript;
                     Vec::new()
                 }
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn handle_inbox_key(&mut self, key: KeyEvent) -> Vec<TuiAction> {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+
+        if self.inbox_overlay.replying {
+            return match key.code {
+                KeyCode::Esc => {
+                    self.inbox_overlay.replying = false;
+                    self.inbox_overlay.reply_composer.clear();
+                    Vec::new()
+                }
+                KeyCode::Enter => {
+                    let reply_text = self.inbox_overlay.reply_composer.take();
+                    let trimmed = reply_text.trim().to_owned();
+                    self.inbox_overlay.replying = false;
+                    if trimmed.is_empty() {
+                        return Vec::new();
+                    }
+                    let Some(item) = self.inbox_overlay.selected_item().cloned() else {
+                        return Vec::new();
+                    };
+                    let card_id = item.card_id.unwrap_or(item.id);
+                    vec![TuiAction::RespondInbox {
+                        card_id,
+                        swarm_id: item.swarm_id,
+                        peer_id: item.peer_id,
+                        selected_choice: None,
+                        answer: Some(trimmed.clone()),
+                        action: None,
+                        body: Some(trimmed),
+                        from: Some("user".to_owned()),
+                        delegated_by: None,
+                    }]
+                }
+                KeyCode::Backspace => {
+                    self.inbox_overlay.reply_composer.backspace();
+                    Vec::new()
+                }
+                KeyCode::Delete => {
+                    self.inbox_overlay.reply_composer.delete();
+                    Vec::new()
+                }
+                KeyCode::Left => {
+                    self.inbox_overlay.reply_composer.move_left();
+                    Vec::new()
+                }
+                KeyCode::Right => {
+                    self.inbox_overlay.reply_composer.move_right();
+                    Vec::new()
+                }
+                KeyCode::Char(c) if !ctrl && !alt => {
+                    self.inbox_overlay.reply_composer.insert_char(c);
+                    Vec::new()
+                }
+                _ => Vec::new(),
+            };
+        }
+
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.active_view = ActiveView::Transcript;
+                Vec::new()
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.inbox_overlay.select_prev();
+                Vec::new()
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.inbox_overlay.select_next();
+                Vec::new()
+            }
+            KeyCode::Char('a') => {
+                let Some(item) = self.inbox_overlay.selected_item().cloned() else {
+                    return Vec::new();
+                };
+                if let Some(approval_id) = item.approval_id {
+                    return vec![TuiAction::ApproveInbox {
+                        approval_id,
+                        for_swarm: false,
+                        peer_id: item.peer_id,
+                    }];
+                }
+                let card_id = item.card_id.unwrap_or(item.id);
+                vec![TuiAction::RespondInbox {
+                    card_id,
+                    swarm_id: item.swarm_id,
+                    peer_id: item.peer_id,
+                    selected_choice: None,
+                    answer: None,
+                    action: Some("approve_once".to_owned()),
+                    body: Some("Approved".to_owned()),
+                    from: Some("user".to_owned()),
+                    delegated_by: None,
+                }]
+            }
+            KeyCode::Char('d') => {
+                let Some(item) = self.inbox_overlay.selected_item().cloned() else {
+                    return Vec::new();
+                };
+                if let Some(approval_id) = item.approval_id {
+                    return vec![TuiAction::DenyInbox {
+                        approval_id,
+                        reason: None,
+                        peer_id: item.peer_id,
+                    }];
+                }
+                let card_id = item.card_id.unwrap_or(item.id);
+                vec![TuiAction::RespondInbox {
+                    card_id,
+                    swarm_id: item.swarm_id,
+                    peer_id: item.peer_id,
+                    selected_choice: None,
+                    answer: None,
+                    action: Some("deny".to_owned()),
+                    body: Some("Denied".to_owned()),
+                    from: Some("user".to_owned()),
+                    delegated_by: None,
+                }]
+            }
+            KeyCode::Char('r') if ctrl => {
+                self.set_status_message("Refreshing Attention Inbox...");
+                vec![TuiAction::ListInbox]
+            }
+            KeyCode::Char('r') | KeyCode::Enter => {
+                if self.inbox_overlay.selected_item().is_some() {
+                    self.inbox_overlay.replying = true;
+                    self.inbox_overlay.reply_composer.clear();
+                }
+                Vec::new()
+            }
+            KeyCode::Char('s') => {
+                let Some(item) = self.inbox_overlay.selected_item().cloned() else {
+                    return Vec::new();
+                };
+                let card_id = item.card_id.unwrap_or(item.id);
+                let is_snoozed = item.tier == InboxTier::Snoozed || item.snoozed_until_ms.is_some();
+                let snoozed_until_ms = if is_snoozed {
+                    None
+                } else {
+                    Some(self.compute_snooze_until_ms(DEFAULT_SNOOZE_DURATION_MS))
+                };
+                vec![TuiAction::TriageInbox {
+                    card_id,
+                    snoozed_until_ms,
+                    wake_on_activity: true,
+                    peer_id: item.peer_id,
+                }]
+            }
+            KeyCode::Char('R') | KeyCode::F(5) => {
+                self.set_status_message("Refreshing Attention Inbox...");
+                vec![TuiAction::ListInbox]
             }
             _ => Vec::new(),
         }
@@ -2210,6 +2850,11 @@ impl AppState {
                 }
             },
             "inbox" => {
+                if matches!(arg, "open" | "view" | "ui") {
+                    self.active_view = ActiveView::InboxOverlay;
+                    self.set_status_message("Opening Attention Inbox...");
+                    return vec![TuiAction::ListInbox];
+                }
                 let pending: Vec<String> = self
                     .inbox_approvals
                     .iter()
@@ -2233,6 +2878,52 @@ impl AppState {
                 }
                 vec![TuiAction::ListInbox]
             }
+            "snooze" => {
+                let mut parts = arg.split_whitespace();
+                let Some(card_id) = parts.next() else {
+                    self.set_status_message("Usage: /snooze <card-id> [30m|1h|4h|1d|off]");
+                    return Vec::new();
+                };
+                let snoozed_until_ms = match parts.next() {
+                    Some("off" | "none" | "unsnooze") => None,
+                    Some(dur_raw) => match parse_tui_duration_ms(dur_raw) {
+                        Ok(ms) => Some(self.compute_snooze_until_ms(ms)),
+                        Err(err) => {
+                            self.set_status_message(err);
+                            return Vec::new();
+                        }
+                    },
+                    None => Some(self.compute_snooze_until_ms(DEFAULT_SNOOZE_DURATION_MS)),
+                };
+                let peer_id = self
+                    .inbox_overlay
+                    .snapshot
+                    .items
+                    .iter()
+                    .find(|i| i.card_id.as_deref() == Some(card_id) || i.id == card_id)
+                    .and_then(|i| i.peer_id.clone());
+                vec![TuiAction::TriageInbox {
+                    card_id: card_id.to_owned(),
+                    snoozed_until_ms,
+                    wake_on_activity: true,
+                    peer_id,
+                }]
+            }
+            "agents" | "agent" => self.dispatch_agent_slash_command(arg),
+            "cards" | "card" => self.dispatch_card_slash_command(arg),
+            "threads" => {
+                let Some(swarm_id) = self.active_swarm_id() else {
+                    self.set_status_message("No active swarm for /threads");
+                    return Vec::new();
+                };
+                let open_only = matches!(arg, "open" | "--open-only");
+                self.swarm_overlay.board_tab = SwarmBoardTab::Threads;
+                self.active_view = ActiveView::SwarmOverlay;
+                vec![TuiAction::ListBoardThreads {
+                    swarm_id,
+                    open_only,
+                }]
+            }
             "approve" => {
                 let mut parts = arg.split_whitespace();
                 let Some(approval_id) = parts.next() else {
@@ -2254,9 +2945,17 @@ impl AppState {
                     "Approving '{approval_id}' ({})...",
                     if for_swarm { "swarm" } else { "once" }
                 ));
+                let peer_id = self
+                    .inbox_overlay
+                    .snapshot
+                    .items
+                    .iter()
+                    .find(|it| it.approval_id.as_deref() == Some(approval_id))
+                    .and_then(|it| it.peer_id.clone());
                 vec![TuiAction::ApproveInbox {
                     approval_id: approval_id.to_owned(),
                     for_swarm,
+                    peer_id,
                 }]
             }
             "deny" => {
@@ -2271,9 +2970,17 @@ impl AppState {
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned);
                 self.set_status_message(format!("Denying '{approval_id}'..."));
+                let peer_id = self
+                    .inbox_overlay
+                    .snapshot
+                    .items
+                    .iter()
+                    .find(|it| it.approval_id.as_deref() == Some(approval_id))
+                    .and_then(|it| it.peer_id.clone());
                 vec![TuiAction::DenyInbox {
                     approval_id: approval_id.to_owned(),
                     reason,
+                    peer_id,
                 }]
             }
             "promote" => {
@@ -2333,6 +3040,277 @@ impl AppState {
                     self.set_status_message(format!("Unknown slash command: /{other}"));
                     Vec::new()
                 }
+            }
+        }
+    }
+
+    fn dispatch_agent_slash_command(&mut self, arg: &str) -> Vec<TuiAction> {
+        let mut parts = arg.split_whitespace();
+        match parts.next() {
+            None | Some("list") => {
+                self.set_status_message("Fetching agents...");
+                vec![TuiAction::ListAgents {
+                    kind: None,
+                    swarm_id: self.active_swarm_id(),
+                    project: self.active_project.as_ref().map(|p| p.slug.clone()),
+                }]
+            }
+            Some("tree") => {
+                self.set_status_message("Fetching agent tree...");
+                vec![TuiAction::AgentTree {
+                    swarm_id: self.active_swarm_id(),
+                }]
+            }
+            Some("get") => {
+                let Some(agent_id) = parts.next() else {
+                    self.set_status_message("Usage: /agent get <agent-id>");
+                    return Vec::new();
+                };
+                self.set_status_message(format!("Fetching agent '{agent_id}'..."));
+                vec![TuiAction::GetAgent {
+                    agent_id: agent_id.to_owned(),
+                }]
+            }
+            Some("spawn") => {
+                let tokens: Vec<&str> = parts.collect();
+                let mut name: Option<String> = None;
+                let mut swarm_id = self.active_swarm_id();
+                let mut project = self.active_project.as_ref().map(|p| p.slug.clone());
+                let mut workspace_mode = WorkspaceMode::Inherit;
+                let mut skills: Vec<String> = Vec::new();
+                let mut model: Option<String> = None;
+                let mut pin: Option<String> = None;
+                let mut brief_parts: Vec<&str> = Vec::new();
+                let mut persistent = false;
+                let mut i = 0usize;
+                while i < tokens.len() {
+                    match tokens[i] {
+                        "--skill" => {
+                            let Some(raw) = tokens.get(i + 1) else {
+                                self.set_status_message("--skill requires <ns:name>");
+                                return Vec::new();
+                            };
+                            match SkillRef::from_str(raw) {
+                                Ok(parsed) => skills.push(parsed.to_string()),
+                                Err(err) => {
+                                    self.set_status_message(err);
+                                    return Vec::new();
+                                }
+                            }
+                            i += 2;
+                        }
+                        "--workspace" => {
+                            let Some(raw) = tokens.get(i + 1) else {
+                                self.set_status_message(
+                                    "--workspace requires none|isolated|inherit|worktree|fork",
+                                );
+                                return Vec::new();
+                            };
+                            match parse_workspace_mode_str(raw) {
+                                Some(mode) => workspace_mode = mode,
+                                None => {
+                                    self.set_status_message(format!(
+                                        "Invalid workspace mode '{raw}' (expected none|isolated|inherit|worktree|fork)"
+                                    ));
+                                    return Vec::new();
+                                }
+                            }
+                            i += 2;
+                        }
+                        "--pin" => {
+                            let Some(raw) = tokens.get(i + 1) else {
+                                self.set_status_message("--pin requires <node>");
+                                return Vec::new();
+                            };
+                            pin = Some((*raw).to_owned());
+                            i += 2;
+                        }
+                        "--swarm" => {
+                            let Some(raw) = tokens.get(i + 1) else {
+                                self.set_status_message("--swarm requires <id>");
+                                return Vec::new();
+                            };
+                            swarm_id = Some(SwarmId::from(*raw));
+                            i += 2;
+                        }
+                        "--project" => {
+                            let Some(raw) = tokens.get(i + 1) else {
+                                self.set_status_message("--project requires <slug>");
+                                return Vec::new();
+                            };
+                            match ProjectSlug::parse(*raw) {
+                                Ok(slug) => project = Some(slug),
+                                Err(err) => {
+                                    self.set_status_message(err);
+                                    return Vec::new();
+                                }
+                            }
+                            i += 2;
+                        }
+                        "--model" => {
+                            let Some(raw) = tokens.get(i + 1) else {
+                                self.set_status_message("--model requires <model>");
+                                return Vec::new();
+                            };
+                            model = Some((*raw).to_owned());
+                            i += 2;
+                        }
+                        "--persistent" => {
+                            persistent = true;
+                            i += 1;
+                        }
+                        "--brief" => {
+                            if i + 1 < tokens.len() {
+                                brief_parts.extend_from_slice(&tokens[i + 1..]);
+                            }
+                            break;
+                        }
+                        tok if name.is_none() && !tok.starts_with('-') => {
+                            name = Some(tok.to_owned());
+                            i += 1;
+                        }
+                        other => {
+                            self.set_status_message(format!("Unknown /agent spawn flag '{other}'"));
+                            return Vec::new();
+                        }
+                    }
+                }
+                let kind = if swarm_id.is_some() {
+                    AgentKind::SwarmMember
+                } else {
+                    AgentKind::Solo
+                };
+                let brief = if brief_parts.is_empty() {
+                    None
+                } else {
+                    Some(brief_parts.join(" "))
+                };
+                self.set_status_message("Spawning agent...");
+                vec![TuiAction::SpawnAgent {
+                    name,
+                    kind,
+                    swarm_id,
+                    project,
+                    workspace_mode,
+                    skills,
+                    model,
+                    pin,
+                    brief,
+                    persistent,
+                }]
+            }
+            _ => {
+                self.set_status_message(
+                    "Usage: /agents [list|tree|get <id>|spawn <name> [--skill <ns:name>] [--workspace <mode>] [--pin <node>]]",
+                );
+                Vec::new()
+            }
+        }
+    }
+
+    fn dispatch_card_slash_command(&mut self, arg: &str) -> Vec<TuiAction> {
+        let mut parts = arg.split_whitespace();
+        match parts.next() {
+            None | Some("list") => {
+                self.set_status_message("Fetching cards...");
+                vec![TuiAction::ListCards {
+                    swarm_id: self.active_swarm_id(),
+                    open_only: false,
+                }]
+            }
+            Some("open") => {
+                self.set_status_message("Fetching open cards...");
+                vec![TuiAction::ListCards {
+                    swarm_id: self.active_swarm_id(),
+                    open_only: true,
+                }]
+            }
+            Some("show") | Some("get") => {
+                let Some(card_id) = parts.next() else {
+                    self.set_status_message("Usage: /card show <card-id>");
+                    return Vec::new();
+                };
+                vec![TuiAction::ShowCard {
+                    card_id: card_id.to_owned(),
+                    swarm_id: self.active_swarm_id(),
+                }]
+            }
+            Some("ask") => {
+                let Some(swarm_id) = self.active_swarm_id() else {
+                    self.set_status_message("No active swarm for /card ask");
+                    return Vec::new();
+                };
+                let prompt = parts.collect::<Vec<_>>().join(" ");
+                if prompt.trim().is_empty() {
+                    self.set_status_message("Usage: /card ask <question prompt>");
+                    return Vec::new();
+                }
+                vec![TuiAction::AskCard {
+                    swarm_id,
+                    prompt,
+                    choices: Vec::new(),
+                    to: vec!["user".to_owned()],
+                }]
+            }
+            Some("respond") | Some("reply") => {
+                let Some(card_id) = parts.next() else {
+                    self.set_status_message("Usage: /card respond <card-id> <text>");
+                    return Vec::new();
+                };
+                let text = parts.collect::<Vec<_>>().join(" ");
+                if text.trim().is_empty() {
+                    self.set_status_message("Usage: /card respond <card-id> <text>");
+                    return Vec::new();
+                }
+                let inbox_match = self
+                    .inbox_overlay
+                    .snapshot
+                    .items
+                    .iter()
+                    .find(|i| i.card_id.as_deref() == Some(card_id) || i.id == card_id)
+                    .cloned();
+                if let Some(item) = inbox_match
+                    && item.peer_id.is_some()
+                {
+                    return vec![TuiAction::RespondInbox {
+                        card_id: item.card_id.unwrap_or(item.id),
+                        swarm_id: item.swarm_id,
+                        peer_id: item.peer_id,
+                        selected_choice: None,
+                        answer: Some(text.clone()),
+                        action: None,
+                        body: Some(text),
+                        from: Some("user".to_owned()),
+                        delegated_by: None,
+                    }];
+                }
+                if let Some(swarm_id) = self.active_swarm_id() {
+                    vec![TuiAction::RespondCard {
+                        card_id: card_id.to_owned(),
+                        swarm_id,
+                        text: Some(text),
+                        selected_choices: Vec::new(),
+                        action: None,
+                    }]
+                } else {
+                    vec![TuiAction::RespondInbox {
+                        card_id: card_id.to_owned(),
+                        swarm_id: None,
+                        peer_id: None,
+                        selected_choice: None,
+                        answer: Some(text.clone()),
+                        action: None,
+                        body: Some(text),
+                        from: Some("user".to_owned()),
+                        delegated_by: None,
+                    }]
+                }
+            }
+            _ => {
+                self.set_status_message(
+                    "Usage: /cards [list|open|show <id>|ask <prompt>|respond <id> <text>]",
+                );
+                Vec::new()
             }
         }
     }
@@ -3356,4 +4334,187 @@ fn build_swarm_tree_rows(
         );
     }
     rows
+}
+
+/// PR-02 fallback builder producing a canonical 5-tier [`InboxProjectionSnapshot`] when an older
+/// daemon returns only legacy `inbox.list` fields without `"projection"`.
+pub fn project_legacy_inbox_snapshot(
+    approvals: &[ApprovalRecord],
+    open_cards: &[Card],
+    legacy_items: &[InboxItem],
+) -> InboxProjectionSnapshot {
+    let mut items = Vec::new();
+    let mut seen_ids = BTreeSet::new();
+
+    for approval in approvals {
+        let tier = if approval.status == ApprovalStatus::Pending {
+            InboxTier::NeedsApproval
+        } else {
+            InboxTier::Resolved
+        };
+        seen_ids.insert(approval.approval_id.clone());
+        items.push(InboxProjectionItem {
+            id: approval.approval_id.clone(),
+            card_id: None,
+            approval_id: Some(approval.approval_id.clone()),
+            tier,
+            item_kind: Some(InboxItemKind::Approval),
+            card_kind: Some("approval".to_owned()),
+            scope_id: None,
+            swarm_id: Some(approval.swarm_id.clone()),
+            project_slug: Some(approval.project.clone()),
+            peer_id: None,
+            node_label: Some(approval.requester_label.clone()),
+            title: format!("Approve: {}", approval.op_summary),
+            summary: approval.op_summary.clone(),
+            from: Some(approval.requester_label.clone()),
+            delegated_by: None,
+            thread_id: None,
+            target_op_id: None,
+            status: approval.status.to_string(),
+            snoozed_until_ms: None,
+            wake_on_activity: false,
+            created_at_ms: approval.created_at_ms,
+            updated_at_ms: approval.decided_at_ms.unwrap_or(approval.created_at_ms),
+            expires_at_ms: Some(approval.expires_at_ms),
+            metadata: BTreeMap::new(),
+        });
+    }
+
+    for card in open_cards {
+        if !seen_ids.insert(card.card_id.clone()) {
+            continue;
+        }
+        let tier = if card.state.is_terminal() || card.state == CardLifecycleState::Responded {
+            InboxTier::Resolved
+        } else {
+            match card.kind {
+                CardKind::Approval { .. } => InboxTier::NeedsApproval,
+                CardKind::Question { .. } => InboxTier::Questions,
+                _ => InboxTier::AlertsAndUpdates,
+            }
+        };
+        let title = card
+            .title
+            .clone()
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| card.kind.summary_text().to_owned());
+        items.push(InboxProjectionItem {
+            id: card.card_id.clone(),
+            card_id: Some(card.card_id.clone()),
+            approval_id: None,
+            tier,
+            item_kind: Some(InboxItemKind::Card),
+            card_kind: Some(card.kind.kind_name().to_owned()),
+            scope_id: None,
+            swarm_id: Some(card.swarm_id.clone()),
+            project_slug: None,
+            peer_id: None,
+            node_label: None,
+            title,
+            summary: card.kind.summary_text().to_owned(),
+            from: Some(card.from.clone()),
+            delegated_by: card.delegated_by.clone(),
+            thread_id: card.thread_id.clone(),
+            target_op_id: None,
+            status: card.state.to_string(),
+            snoozed_until_ms: None,
+            wake_on_activity: false,
+            created_at_ms: card.created_at_ms,
+            updated_at_ms: card.created_at_ms,
+            expires_at_ms: card.expires_at_ms,
+            metadata: BTreeMap::new(),
+        });
+    }
+
+    for legacy in legacy_items {
+        let key = legacy
+            .approval_id
+            .as_deref()
+            .unwrap_or(legacy.item_id.as_str());
+        if !seen_ids.insert(key.to_owned()) {
+            continue;
+        }
+        let tier = match legacy.kind {
+            InboxItemKind::Approval => InboxTier::NeedsApproval,
+            InboxItemKind::DecisionRequest | InboxItemKind::Card => InboxTier::Questions,
+            InboxItemKind::Alert => InboxTier::AlertsAndUpdates,
+        };
+        items.push(InboxProjectionItem {
+            id: legacy.item_id.clone(),
+            card_id: (legacy.kind == InboxItemKind::Card).then(|| legacy.item_id.clone()),
+            approval_id: legacy.approval_id.clone(),
+            tier,
+            item_kind: Some(legacy.kind),
+            card_kind: None,
+            scope_id: None,
+            swarm_id: legacy.swarm_id.clone(),
+            project_slug: legacy.project.clone(),
+            peer_id: legacy.source_peer.clone(),
+            node_label: None,
+            title: legacy.title.clone(),
+            summary: legacy.summary.clone(),
+            from: legacy.from.clone(),
+            delegated_by: None,
+            thread_id: legacy.thread_id.clone(),
+            target_op_id: legacy.target_op_id.clone(),
+            status: legacy.status.clone(),
+            snoozed_until_ms: None,
+            wake_on_activity: false,
+            created_at_ms: legacy.created_at_ms,
+            updated_at_ms: legacy.created_at_ms,
+            expires_at_ms: legacy.expires_at_ms,
+            metadata: legacy.metadata.clone(),
+        });
+    }
+
+    InboxProjectionSnapshot::from_items(items, 0, 0, None)
+}
+
+fn count_agent_tree_nodes(roots: &[AgentTreeNode]) -> usize {
+    roots
+        .iter()
+        .map(|node| 1 + count_agent_tree_nodes(&node.children))
+        .sum()
+}
+
+fn parse_workspace_mode_str(raw: &str) -> Option<WorkspaceMode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "none" => Some(WorkspaceMode::None),
+        "isolated" => Some(WorkspaceMode::Isolated),
+        "inherit" => Some(WorkspaceMode::Inherit),
+        "worktree" => Some(WorkspaceMode::Worktree),
+        "fork" => Some(WorkspaceMode::Fork),
+        _ => None,
+    }
+}
+
+fn parse_tui_duration_ms(raw: &str) -> Result<u64, String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err("snooze duration must not be empty".to_owned());
+    }
+    let ms = if let Some(num) = s.strip_suffix("ms") {
+        num.parse::<u64>().ok()
+    } else if let Some(num) = s.strip_suffix('s') {
+        num.parse::<u64>().ok().and_then(|v| v.checked_mul(1_000))
+    } else if let Some(num) = s.strip_suffix('m') {
+        num.parse::<u64>().ok().and_then(|v| v.checked_mul(60_000))
+    } else if let Some(num) = s.strip_suffix('h') {
+        num.parse::<u64>()
+            .ok()
+            .and_then(|v| v.checked_mul(3_600_000))
+    } else if let Some(num) = s.strip_suffix('d') {
+        num.parse::<u64>()
+            .ok()
+            .and_then(|v| v.checked_mul(86_400_000))
+    } else {
+        s.parse::<u64>().ok()
+    };
+    match ms {
+        Some(v) if v > 0 => Ok(v),
+        _ => Err(format!(
+            "Invalid duration '{raw}' (use e.g. 30m, 1h, 4h, 1d, or off)"
+        )),
+    }
 }

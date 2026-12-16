@@ -474,6 +474,7 @@ pub fn format_swarm_tree(root: &SwarmTreeNode) -> String {
 pub(super) async fn run_project_command(
     client: &RpcClient,
     is_remote: bool,
+    node_target: Option<&str>,
     args: ProjectArgs,
 ) -> CliResult<()> {
     let json_out = args.json;
@@ -599,7 +600,14 @@ pub(super) async fn run_project_command(
             }
         }
         ProjectCommands::List => {
-            let val = client.call("project.list", json!({})).await?;
+            let val = crate::status::call_read_rpc_with_node(
+                client,
+                node_target,
+                None,
+                "project.list",
+                json!({}),
+            )
+            .await?;
             if json_out {
                 print_json(&val)?;
             } else {
@@ -644,7 +652,14 @@ pub(super) async fn run_project_command(
             }
         }
         ProjectCommands::Show { slug } => {
-            let val = client.call("project.get", json!({ "slug": slug })).await?;
+            let val = crate::status::call_read_rpc_with_node(
+                client,
+                node_target,
+                None,
+                "project.get",
+                json!({ "slug": slug }),
+            )
+            .await?;
             if json_out {
                 print_json(&val)?;
             } else if let Some(proj) = val

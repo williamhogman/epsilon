@@ -11,8 +11,8 @@ use std::collections::VecDeque;
 use std::fmt;
 
 use epsilon_proto::{
-    EntryId, EventScope, ModelConfig, PeerId, ProjectSlug, PromptMode, RpcRequest, ServerFrame,
-    SessionId, SwarmId, TaskId, ThinkingLevel,
+    AgentKind, EntryId, EventScope, ModelConfig, PeerId, ProjectSlug, PromptMode, RpcRequest,
+    ServerFrame, SessionId, SwarmId, TaskId, ThinkingLevel, WorkspaceMode,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -175,18 +175,34 @@ impl<C: EnvelopeCodec> WebTransport for QueueTransport<C> {
     }
 }
 
-/// Top-level UI tab / legacy view focus preserved for backwards compatibility.
+/// Top-level center workspace view (`#235`, `[D72]`, `[D83]`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WebView {
     #[default]
     Transcript,
+    /// Legacy alias: opens the on-demand Branches modal.
     Tree,
+    /// Full-width Swarm workspace (`Chat` | `Board` | `Agents`).
     Swarm,
     Sessions,
+    /// Full-width global mesh-wide Attention Inbox workspace.
+    Inbox,
 }
 
-/// Active tab inside the collapsible right-hand Inspector Drawer (`[D65]`, `[D70]`).
+/// First-class center tab inside a Swarm workspace (`#235`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwarmTab {
+    Chat,
+    #[default]
+    Board,
+    Agents,
+}
+
+/// Legacy inspector tab enum retained for backwards-compatible UI event routing.
+/// The permanent right-hand inspector sidebar is retired (`#235`); tabs route to
+/// full-width center views (`Inbox`, `Swarm::Board`) or on-demand modals (`Branches`, `Tasks`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InspectorTab {
@@ -209,7 +225,7 @@ pub enum InboxFilter {
     Resolved,
 }
 
-/// Active overlay modal dialog (`[D65]`, `[D71]`).
+/// Active overlay modal dialog (`[D65]`, `[D71]`, `#235`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ActiveModal {
@@ -220,6 +236,14 @@ pub enum ActiveModal {
     PromoteSession,
     PairMobile,
     CommandPalette,
+    /// On-demand Session Tree visual timeline modal (`Cmd+T` / `Ctrl+T`).
+    Branches,
+    /// On-demand Background Tasks log modal triggered from workspace header pill.
+    Tasks,
+    /// Unified `agent.spawn` modal with `--skill` and 5 `WorkspaceMode`s.
+    SpawnAgent,
+    /// Offline-branch reconciliation comparison modal.
+    ReconcileBranch,
 }
 
 /// Visual color theme.
@@ -338,11 +362,15 @@ pub enum WebAction {
         approval_id: String,
         #[serde(default)]
         for_swarm: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peer_id: Option<PeerId>,
     },
     DenyInbox {
         approval_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peer_id: Option<PeerId>,
     },
     PromoteSession {
         session_id: SessionId,
@@ -354,15 +382,56 @@ pub enum WebAction {
     },
     /// Fetch on-demand diagnostics (`daemon.info`, `mesh.status`, `policy.get`, `mesh.budget.summary`).
     FetchDiagnostics,
-    /// Respond to an interactive Board/Inbox Card (`[D78]`, `card.respond`).
+    /// Respond to an interactive local or remote paired-node Card (`inbox.respond`, PR-02 fallback `card.respond`).
     RespondCard {
         card_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         swarm_id: Option<SwarmId>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        peer_id: Option<PeerId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         choice: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        card_action: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delegated_by: Option<String>,
+    },
+    /// Persist durable Card triage snooze/unsnooze (`inbox.triage`, ADR 0021).
+    TriageInbox {
+        card_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        snoozed_until_ms: Option<u64>,
+        #[serde(default)]
+        wake_on_activity: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peer_id: Option<PeerId>,
+    },
+    /// Unified Layer-2 agent listing (`agent.list`, PR-02 graceful fallback).
+    ListAgents {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        swarm_id: Option<SwarmId>,
+    },
+    /// Unified Layer-2 agent hierarchy (`agent.tree`, PR-02 graceful fallback).
+    AgentTree {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        swarm_id: Option<SwarmId>,
+    },
+    /// Unified Layer-2 agent spawn (`agent.spawn` with `--skill` and 5 `WorkspaceMode`s).
+    SpawnAgent {
+        kind: AgentKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        swarm_id: Option<SwarmId>,
+        workspace_path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_mode: Option<WorkspaceMode>,
+        #[serde(default)]
+        skills: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
     },
 }
 
@@ -420,6 +489,10 @@ pub enum UiEvent {
         workspace_path: String,
         #[serde(default)]
         title: Option<String>,
+        #[serde(default)]
+        skills: Vec<String>,
+        #[serde(default)]
+        workspace_mode: Option<WorkspaceMode>,
     },
     CreateSwarm {
         title: String,
@@ -510,15 +583,32 @@ pub enum UiEvent {
         params: Value,
     },
     RefreshInbox,
+    OpenInbox,
+    SwitchSwarmTab {
+        tab: SwarmTab,
+    },
+    OpenBranchesModal,
+    ForkBranch {
+        target_id: String,
+    },
+    OpenTasksModal,
     ApproveInbox {
         approval_id: String,
         #[serde(default)]
         for_swarm: bool,
+        #[serde(default)]
+        peer_id: Option<PeerId>,
+        #[serde(default)]
+        card_id: Option<String>,
     },
     DenyInbox {
         approval_id: String,
         #[serde(default)]
         reason: Option<String>,
+        #[serde(default)]
+        peer_id: Option<PeerId>,
+        #[serde(default)]
+        card_id: Option<String>,
     },
     OpenPromoteModal {
         #[serde(default)]
@@ -547,7 +637,11 @@ pub enum UiEvent {
         #[serde(default)]
         swarm_id: Option<String>,
         #[serde(default)]
+        peer_id: Option<PeerId>,
+        #[serde(default)]
         choice: Option<String>,
+        #[serde(default)]
+        action: Option<String>,
         #[serde(default)]
         text: Option<String>,
     },
@@ -565,11 +659,40 @@ pub enum UiEvent {
     InboxQuickDeny,
     SnoozeCard {
         card_id: String,
+        #[serde(default)]
+        duration_ms: Option<u64>,
+        #[serde(default)]
+        now_ms: Option<u64>,
+        #[serde(default)]
+        peer_id: Option<PeerId>,
     },
     UnsnoozeCard {
         card_id: String,
+        #[serde(default)]
+        peer_id: Option<PeerId>,
     },
-    InboxQuickSnooze,
+    InboxQuickSnooze {
+        #[serde(default)]
+        now_ms: Option<u64>,
+    },
+    RefreshAgents,
+    SpawnAgent {
+        kind: AgentKind,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        swarm_id: Option<String>,
+        workspace_path: String,
+        #[serde(default)]
+        workspace_mode: Option<WorkspaceMode>,
+        #[serde(default)]
+        skills: Vec<String>,
+        #[serde(default)]
+        title: Option<String>,
+    },
+    ReconcileBranch {
+        strategy: String,
+    },
     DiscussCardWithCos {
         card_id: String,
         #[serde(default)]

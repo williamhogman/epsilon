@@ -7,21 +7,20 @@
 //! - `epsilon mesh list`
 //! - `epsilon mesh revoke`
 
-use std::fs::{self, OpenOptions};
-use std::io::{self, ErrorKind, Read, Write};
-use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
-use std::time::Duration;
-
 use clap::{ArgGroup, Args, Subcommand, ValueEnum};
 use epsilon_bus::validate_http_relay_url;
 use epsilon_daemon::{DEFAULT_ROOT_NODE_CERT_TTL_MS, MAX_NODE_CERT_TTL_MS};
 use epsilon_proto::{
-    MAX_NODE_LABEL_LEN, MeshInviteToken, NodeTrustTier, PeerId, ProjectSlug, SignedNodeCert,
+    MAX_NODE_LABEL_LEN, MeshInviteToken, NodeTrustTier, PeerId, ProjectSlug, ReadOnlyProxyMethod,
+    SignedNodeCert,
 };
 use rand::TryRngCore;
 use rand::rngs::OsRng;
 use serde_json::{Map, Value, json};
+use std::fs::{self, OpenOptions};
+use std::io::{self, ErrorKind, Read, Write};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 
 use crate::commands::{CliError, CliResult, connect_rpc, parse_duration_ms, print_json};
 use crate::connect::{DaemonEndpoints, connect_local_daemon};
@@ -757,7 +756,6 @@ async fn run_mesh_pair_ssh(
     } else {
         verify_mutual_mtls_connectivity(
             &local_client,
-            remote_client,
             &remote_peer_id,
             DEFAULT_PAIR_VERIFY_TIMEOUT_MS,
         )
@@ -818,40 +816,22 @@ async fn run_mesh_pair_ssh(
 
 async fn verify_mutual_mtls_connectivity(
     local_client: &epsilon_daemon::RpcClient,
-    remote_client: &epsilon_daemon::RpcClient,
     remote_peer_id: &str,
     timeout_ms: u64,
 ) -> (bool, Option<String>) {
-    let proxy_fut = local_client.call(
-        "mesh.gateway.proxy",
-        json!({
-            "peer_id": remote_peer_id,
-            "method": "daemon.info",
-            "params": {},
-            "timeout_ms": timeout_ms,
-        }),
-    );
-    tokio::pin!(proxy_fut);
-
-    // Modern daemons serve `ALPN_RPC_PROXY` automatically via the background `iroh` inbound
-    // supervisor, so yield a brief grace window before falling back to `mesh.gateway.poll` for
-    // backwards compatibility with older remote daemons.
-    let poll_fut = async {
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        let mut delay = Duration::from_millis(50);
-        loop {
-            let _ = remote_client.call("mesh.gateway.poll", json!({})).await;
-            tokio::time::sleep(delay).await;
-            delay = (delay * 2).min(Duration::from_millis(250));
-        }
-    };
-    tokio::pin!(poll_fut);
-
-    let proxy_res = tokio::select! {
-        biased;
-        res = &mut proxy_fut => res,
-        _ = &mut poll_fut => unreachable!("poll_fut never terminates"),
-    };
+    // Daemons serve `ALPN_RPC_PROXY` via the push-based background `iroh` inbound supervisor;
+    // retired `mesh.gateway.poll` loops are not invoked (`OPP-08`, `OPP-12`, ADR 0021).
+    let proxy_res = local_client
+        .call(
+            "mesh.gateway.proxy",
+            json!({
+                "peer_id": remote_peer_id,
+                "method": ReadOnlyProxyMethod::DaemonInfo.as_method_name(),
+                "params": {},
+                "timeout_ms": timeout_ms,
+            }),
+        )
+        .await;
 
     match proxy_res {
         Ok(_) => (true, None),

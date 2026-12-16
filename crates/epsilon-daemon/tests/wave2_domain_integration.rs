@@ -790,9 +790,9 @@ async fn stall_check_silent_without_workers_and_does_not_spam_overnight() {
         expected_assistant_turns: usize,
     ) {
         let mut sub = state.subscribe_events(epsilon_proto::EventScope::Global, None);
-        // Durable `OsWorkspaceFs` writes (`sync_data` + parent-dir `fsync`) can take >500ms
-        // under parallel nextest I/O contention; wait event-driven with a bounded 10s deadline.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        // Durable `OsWorkspaceFs` writes (`sync_data` + parent-dir `fsync`) can serialize under
+        // parallel nextest I/O contention; wait event-driven with a bounded 30s deadline.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         loop {
             let opened = rpc_ok(state, "session.open", json!({ "session_id": coord_sid })).await;
             let last_turns = opened["active_branch"]

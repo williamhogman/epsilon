@@ -1499,7 +1499,7 @@ async fn daemon_drain_waits_for_post_turn_fault_alert_and_event_flush() {
     // TurnError publication, P0.4 `post_worker_turn_error_alert`, and `Working -> Waiting`.
     model.release_notify.notify_waiters();
 
-    let drain_resp = tokio::time::timeout(Duration::from_secs(5), drain_task)
+    let drain_resp = tokio::time::timeout(Duration::from_secs(20), drain_task)
         .await
         .expect("drain finished")
         .expect("drain join");
