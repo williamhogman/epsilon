@@ -4,15 +4,24 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use epsilon_proto::{
-    EntryId, EntryKind, EpochFenceNotice, ModelConfig, PeerId, SessionEntry, SessionId,
-    SessionMeta, UserAgentBackupSnapshot, UserAgentPlacement, UserAgentRecord,
+    AgentKind, AgentLifecycleState, AgentRecord, BootSkillSnapshot, EntryId, EntryKind,
+    EpochFenceNotice, ModelConfig, PeerId, ScopeId, ScopeKind, ScopeNode, ScopePolicy,
+    SessionEntry, SessionId, SessionMeta, SkillNamespace, SkillRef, UserAgentBackupSnapshot,
+    UserAgentPlacement, UserAgentRecord, WorkspaceMode,
 };
 
 use crate::bus::{SignatureSigner, SignatureVerifier, constant_time_eq, sha256_hex};
-use crate::discovery::{join_posix_path, normalize_posix_path};
+use crate::discovery::{get_builtin_skill, join_posix_path, normalize_posix_path};
 use crate::error::{CoreError, CoreResult};
+use crate::scope::{DEFAULT_MESH_SCOPE_ID, ScopeStore};
 use crate::seams::{Clock, RngSource, WorkspaceFs};
 use crate::session_tree::SessionTree;
+
+/// Canonical `ScopeId` for the persistent Mesh-scoped Chief of Staff / User Agent (`OPP-03`, ADR 0021).
+pub const USER_AGENT_SCOPE_ID: &str = "user-agent";
+
+/// Canonical `agent_id` for the persistent Mesh-scoped Chief of Staff / User Agent (`PR-02`).
+pub const USER_AGENT_AGENT_ID: &str = "user-agent";
 
 /// Maximum length in bytes for a pinned User Agent `server_id`.
 pub const MAX_SERVER_ID_LEN: usize = 128;
@@ -284,28 +293,116 @@ fn validate_and_encode_backup_entries(
     tree.to_jsonl()
 }
 
-/// Build the concise Chief-of-Staff system prompt for the persistent User Agent (ADR 0014, `[D57]`).
+/// Build the canonical [`BootSkillSnapshot`] for `builtin:chief-of-staff` (`OPP-10`, ADR 0021).
+pub fn chief_of_staff_boot_snapshot() -> BootSkillSnapshot {
+    let prompt_text = get_builtin_skill("chief-of-staff")
+        .map(|s| s.prompt_text.to_owned())
+        .unwrap_or_default();
+    BootSkillSnapshot {
+        skill_ref: SkillRef {
+            namespace: SkillNamespace::Builtin,
+            name: "chief-of-staff".to_owned(),
+        },
+        sha256_hex: sha256_hex(prompt_text.as_bytes()),
+        prompt_text,
+    }
+}
+
+/// Project a [`UserAgentRecord`] into a unified Mesh-scoped [`ScopeNode`] (`OPP-03`, ADR 0021).
+pub fn user_agent_to_scope_node(record: &UserAgentRecord) -> ScopeNode {
+    let pinned_node = match &record.placement {
+        UserAgentPlacement::Pinned { server_id } => Some(PeerId::from(server_id.clone())),
+    };
+    ScopeNode {
+        scope_id: ScopeId::from(USER_AGENT_SCOPE_ID),
+        parent_id: Some(ScopeId::from(DEFAULT_MESH_SCOPE_ID)),
+        kind: ScopeKind::Agent,
+        label: "Chief of Staff".to_owned(),
+        policy: ScopePolicy {
+            default_model: Some(record.model.clone()),
+            allow_repo_skills: Some(false),
+            persistent: Some(true),
+            ..ScopePolicy::default()
+        },
+        workspace_mode: WorkspaceMode::Isolated,
+        pinned_node,
+        created_at_ms: record.created_at_ms,
+    }
+}
+
+/// Project a [`UserAgentRecord`] into a unified Layer-2 [`AgentRecord`] (`PR-02`, ADR 0021).
+pub fn user_agent_to_agent_record(
+    record: &UserAgentRecord,
+    state: AgentLifecycleState,
+) -> AgentRecord {
+    let host_peer = match &record.placement {
+        UserAgentPlacement::Pinned { server_id } => Some(PeerId::from(server_id.clone())),
+    };
+    AgentRecord {
+        agent_id: USER_AGENT_AGENT_ID.to_owned(),
+        session_id: record.session_id.clone(),
+        kind: AgentKind::UserAgent,
+        name: USER_AGENT_AGENT_ID.to_owned(),
+        state,
+        model: record.model.clone(),
+        workspace_path: record.home_dir.clone(),
+        workspace_mode: Some(WorkspaceMode::Isolated),
+        branch: None,
+        project: None,
+        swarm_id: None,
+        host_peer,
+        parent: None,
+        depth: 0,
+        epoch: Some(record.epoch),
+        created_at_ms: record.created_at_ms,
+    }
+}
+
+/// Convert a unified [`AgentRecord`] for the persistent Mesh-scoped agent back into the legacy
+/// PR-02 [`UserAgentRecord`] shim (`PR-02`, ADR 0021).
+pub fn user_agent_from_agent_record(
+    agent: &AgentRecord,
+    updated_at_ms: u64,
+) -> CoreResult<UserAgentRecord> {
+    let server_id = agent
+        .host_peer
+        .as_ref()
+        .map(|p| p.as_str().to_owned())
+        .unwrap_or_else(|| "local".to_owned());
+    validate_server_id(&server_id)?;
+    let epoch = agent.epoch.unwrap_or(1);
+    if epoch == 0 {
+        return Err(CoreError::InvalidEntry(
+            "corrupt user-agent AgentRecord: epoch must be >= 1".to_owned(),
+        ));
+    }
+    Ok(UserAgentRecord {
+        session_id: agent.session_id.clone(),
+        placement: UserAgentPlacement::Pinned { server_id },
+        epoch,
+        home_dir: agent.workspace_path.clone(),
+        model: agent.model.clone(),
+        created_at_ms: agent.created_at_ms,
+        updated_at_ms,
+    })
+}
+
+/// Build the concise Chief-of-Staff system prompt for the persistent User Agent (ADR 0014, ADR 0021, `[D57]`).
 ///
-/// Preserves the strict two-tool core (`bash` and `view_image`, `[D10]`) and guides the User Agent
-/// to coordinate across Projects and Swarms via the `epsilon` CLI.
+/// Composes directly from the compiled-in `builtin:chief-of-staff` skill blueprint (`OPP-10`),
+/// preserving the strict two-tool core (`bash` and `view_image`, `[D10]`).
 pub fn build_user_agent_system_prompt(record: &UserAgentRecord) -> String {
     let server_id = match &record.placement {
         UserAgentPlacement::Pinned { server_id } => server_id.as_str(),
     };
+    let skill_body = get_builtin_skill("chief-of-staff")
+        .map(|s| s.prompt_text)
+        .unwrap_or("");
     format!(
         "You are the persistent User Agent (Chief of Staff) for epsilon.\n\
          Placement: pinned to home server '{server_id}' (epoch {}).\n\
          Isolated home directory: {}.\n\n\
-         ## Operating Rules\n\
-         - You have ONLY the strict two-tool core: `bash` and `view_image`.\n\
-         - Use the `epsilon` CLI inside `bash` to inspect and coordinate across Projects and Swarms:\n\
-           - `epsilon project list --json` / `epsilon project show <slug> --json`\n\
-           - `epsilon swarm list --json` / `epsilon swarm tree --swarm <id>` / `epsilon swarm status --swarm <id>`\n\
-           - `epsilon board tail --swarm <id>` / `epsilon board post --swarm <id> --from chief-of-staff --delegated-by user --to @coordinator \"...\"`\n\
-           - `epsilon task list --json`\n\
-         - Answer owner questions directly and concisely with verified command evidence.\n\
-         - When meta-discussing with other agents, communicate over the durable swarm board rather than modifying project workspaces directly.\n\
-         - Respect Project boundaries and never fabricate results or claim unverified state.",
+         {skill_body}",
         record.epoch, record.home_dir
     )
 }
@@ -387,24 +484,56 @@ impl<F: WorkspaceFs + ?Sized> UserAgentStore<F> {
         join_posix_path(&self.user_agent_dir(), "fence-pending.json")
     }
 
+    /// Canonical [`ScopeStore`] path backing unified persistent Mesh-scoped agents (`OPP-03`, ADR 0021).
+    pub fn scope_store_path(&self) -> String {
+        ScopeStore::store_path(&self.home_dir)
+    }
+
+    async fn sync_scope_store(&self, record: &UserAgentRecord) -> CoreResult<()> {
+        let path = self.scope_store_path();
+        let mut store = ScopeStore::load_or_new(self.fs.as_ref(), &path).await?;
+        store.ensure_mesh_root(record.created_at_ms);
+        store.upsert_scope(user_agent_to_scope_node(record))?;
+        store.upsert_agent(user_agent_to_agent_record(
+            record,
+            AgentLifecycleState::Idle,
+        ))?;
+        store.set_agent_scope(USER_AGENT_AGENT_ID, ScopeId::from(USER_AGENT_SCOPE_ID))?;
+        store.set_agent_boot_skills(USER_AGENT_AGENT_ID, vec![chief_of_staff_boot_snapshot()])?;
+        store.save(self.fs.as_ref(), &path).await
+    }
+
     async fn read_meta_raw(&self) -> CoreResult<Option<UserAgentRecord>> {
         let meta_path = self.meta_path();
-        if !self.fs.exists(&meta_path).await? {
-            return Ok(None);
+        if self.fs.exists(&meta_path).await? {
+            let raw = self.fs.read_to_string(&meta_path).await?;
+            let record: UserAgentRecord = serde_json::from_str(&raw).map_err(|err| {
+                CoreError::InvalidEntry(format!("corrupt user-agent metadata '{meta_path}': {err}"))
+            })?;
+            if record.epoch == 0 {
+                return Err(CoreError::InvalidEntry(format!(
+                    "corrupt user-agent metadata '{meta_path}': epoch must be >= 1"
+                )));
+            }
+            match &record.placement {
+                UserAgentPlacement::Pinned { server_id } => validate_server_id(server_id)?,
+            }
+            return Ok(Some(record));
         }
-        let raw = self.fs.read_to_string(&meta_path).await?;
-        let record: UserAgentRecord = serde_json::from_str(&raw).map_err(|err| {
-            CoreError::InvalidEntry(format!("corrupt user-agent metadata '{meta_path}': {err}"))
-        })?;
-        if record.epoch == 0 {
-            return Err(CoreError::InvalidEntry(format!(
-                "corrupt user-agent metadata '{meta_path}': epoch must be >= 1"
-            )));
+
+        // Fall back to unified ScopeStore when booted solely through `ScopeStore` (`OPP-03`, ADR 0021).
+        let scope_path = self.scope_store_path();
+        if self.fs.exists(&scope_path).await? {
+            let store = ScopeStore::load(self.fs.as_ref(), &scope_path).await?;
+            if let Some(agent) = store.get_agent(USER_AGENT_AGENT_ID) {
+                return Ok(Some(user_agent_from_agent_record(
+                    agent,
+                    agent.created_at_ms,
+                )?));
+            }
         }
-        match &record.placement {
-            UserAgentPlacement::Pinned { server_id } => validate_server_id(server_id)?,
-        }
-        Ok(Some(record))
+
+        Ok(None)
     }
 
     /// Reconcile any staged `fence-pending.json` left behind by a mid-commit crash (`PR-02`, `PR-08`).
@@ -812,6 +941,7 @@ impl<F: WorkspaceFs + ?Sized> UserAgentStore<F> {
             Ok(()) | Err(CoreError::NotFound(_)) => {}
             Err(err) => return Err(err),
         }
+        self.sync_scope_store(&next).await?;
 
         Ok(next)
     }
@@ -909,7 +1039,8 @@ impl<F: WorkspaceFs + ?Sized> UserAgentStore<F> {
             .map_err(|err| CoreError::InvalidEntry(err.to_string()))?;
         self.fs
             .write_bytes(&self.meta_path(), json.as_bytes())
-            .await
+            .await?;
+        self.sync_scope_store(record).await
     }
 }
 

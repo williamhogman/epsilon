@@ -5,14 +5,17 @@ use std::sync::Arc;
 
 use epsilon_bus::Ed25519Verifier;
 use epsilon_core::{
-    AgentLoop, AgentLoopConfig, CoreError, CoreResult, CreateProjectRequest, SwarmManager,
-    UpdateProjectRequest, build_user_agent_system_prompt, canonicalize_or_validate_git_remote,
-    constant_time_eq, is_ed25519_peer_id_hex, resolve_cross_node_project_slug,
-    sign_backup_snapshot, sign_epoch_fence, validate_project_slug,
+    AgentLoop, AgentLoopConfig, CoreError, CoreResult, CreateProjectRequest, DEFAULT_MESH_SCOPE_ID,
+    SwarmManager, USER_AGENT_AGENT_ID, USER_AGENT_SCOPE_ID, UpdateProjectRequest,
+    build_user_agent_system_prompt, canonicalize_or_validate_git_remote,
+    chief_of_staff_boot_snapshot, constant_time_eq, is_ed25519_peer_id_hex,
+    resolve_cross_node_project_slug, sign_backup_snapshot, sign_epoch_fence,
+    user_agent_to_agent_record, user_agent_to_scope_node, validate_project_slug,
 };
 use epsilon_proto::{
-    EpochFenceNotice, MemberState, NodeTrustTier, PeerId, ProjectSlug, PromptMode, RpcError,
-    SwarmId, TokenBudget, TokenUsage, UserAgentBackupSnapshot, UserAgentPlacement, UserAgentRecord,
+    AgentLifecycleState, EpochFenceNotice, MemberState, NodeTrustTier, PeerId, ProjectRecord,
+    ProjectSlug, PromptMode, RpcError, ScopeId, ScopeKind, ScopeNode, SwarmId, TokenBudget,
+    TokenUsage, UserAgentBackupSnapshot, UserAgentPlacement, UserAgentRecord, WorkspaceMode,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
@@ -87,6 +90,9 @@ impl DaemonState {
             })
             .await
             .map_err(map_core_err)?;
+        self.mirror_project_to_scope_store(&record)
+            .await
+            .map_err(map_core_err)?;
         Ok(json!({ "project": record }))
     }
 
@@ -146,6 +152,9 @@ impl DaemonState {
             )
             .await
             .map_err(map_core_err)?;
+        self.mirror_project_to_scope_store(&record)
+            .await
+            .map_err(map_core_err)?;
         Ok(json!({ "project": record }))
     }
 
@@ -191,6 +200,15 @@ impl DaemonState {
             .delete(params.slug.as_str())
             .await
             .map_err(map_core_err)?;
+        if let Ok(scope_id) = ScopeId::new(project.slug.as_str()) {
+            let removed = {
+                let mut scopes = self.scope_store.lock().await;
+                scopes.remove_scope(&scope_id).is_ok()
+            };
+            if removed {
+                let _ = self.persist_scope_store().await;
+            }
+        }
         Ok(json!({ "project": project }))
     }
 
@@ -247,6 +265,9 @@ impl DaemonState {
             .lock()
             .await
             .init_pinned(params.server_id, model)
+            .await
+            .map_err(map_core_err)?;
+        self.mirror_user_agent_to_scope_store(&record)
             .await
             .map_err(map_core_err)?;
         Ok(json!({ "user_agent": record }))
@@ -335,6 +356,9 @@ impl DaemonState {
         }
         drop(agent_guard);
         drop(_load_guard);
+        self.mirror_user_agent_to_scope_store(&updated)
+            .await
+            .map_err(map_core_err)?;
 
         let (fence_notice, broadcast_peers) = if PeerId::is_valid(&new_server_id) {
             let bus_kp = self.load_or_generate_bus_identity_key().await?;
@@ -574,6 +598,9 @@ impl DaemonState {
             **agent = reloaded;
         }
         drop(agent_guard);
+        self.mirror_user_agent_to_scope_store(&updated)
+            .await
+            .map_err(map_core_err)?;
 
         Ok(json!({
             "user_agent": updated,
@@ -652,6 +679,9 @@ impl DaemonState {
             let rec = store.require_record().await.map_err(map_core_err)?;
             (epoch, backup_path, rec)
         };
+        self.mirror_user_agent_to_scope_store(&record)
+            .await
+            .map_err(map_core_err)?;
         Ok(json!({
             "applied": true,
             "epoch": applied_epoch,
@@ -771,6 +801,58 @@ impl DaemonState {
             "mode": mode,
             "was_running": was_running,
         }))
+    }
+
+    /// Mirror a created or updated [`ProjectRecord`] into the unified [`ScopeStore`] (`OPP-03`, ADR 0021).
+    pub(crate) async fn mirror_project_to_scope_store(
+        &self,
+        record: &ProjectRecord,
+    ) -> CoreResult<()> {
+        let scope_id = ScopeId::new(record.slug.as_str()).map_err(CoreError::InvalidEntry)?;
+        {
+            let mut scopes = self.scope_store.lock().await;
+            scopes.ensure_mesh_root(record.created_at_ms);
+            let mut policy = scopes
+                .get_scope(&scope_id)
+                .map(|n| n.policy.clone())
+                .unwrap_or_default();
+            policy.default_model = record.default_model.clone();
+            policy.token_budget = record.token_budget.clone();
+            policy.reflection_policy = Some(record.reflection_policy);
+            policy.mcp_config_path = record.mcp_config_path.clone();
+            scopes.upsert_scope(ScopeNode {
+                scope_id,
+                parent_id: Some(ScopeId::from(DEFAULT_MESH_SCOPE_ID)),
+                kind: ScopeKind::Project,
+                label: record.title.clone(),
+                policy,
+                workspace_mode: WorkspaceMode::Inherit,
+                pinned_node: None,
+                created_at_ms: record.created_at_ms,
+            })?;
+        }
+        self.persist_scope_store().await
+    }
+
+    /// Mirror a persistent Mesh-scoped User Agent record into the unified [`ScopeStore`]
+    /// with its `builtin:chief-of-staff` boot snapshot (`OPP-03`, `OPP-10`, ADR 0021).
+    pub(crate) async fn mirror_user_agent_to_scope_store(
+        &self,
+        record: &UserAgentRecord,
+    ) -> CoreResult<()> {
+        {
+            let mut scopes = self.scope_store.lock().await;
+            scopes.ensure_mesh_root(record.created_at_ms);
+            scopes.upsert_scope(user_agent_to_scope_node(record))?;
+            scopes.upsert_agent(user_agent_to_agent_record(
+                record,
+                AgentLifecycleState::Idle,
+            ))?;
+            scopes.set_agent_scope(USER_AGENT_AGENT_ID, ScopeId::from(USER_AGENT_SCOPE_ID))?;
+            scopes
+                .set_agent_boot_skills(USER_AGENT_AGENT_ID, vec![chief_of_staff_boot_snapshot()])?;
+        }
+        self.persist_scope_store().await
     }
 
     pub(super) async fn swarm_project_slug(&self, swarm_id: &SwarmId) -> Option<ProjectSlug> {

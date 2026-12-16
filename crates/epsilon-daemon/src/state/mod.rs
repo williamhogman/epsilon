@@ -21,10 +21,12 @@ use std::time::Duration;
 
 use epsilon_bus::IrohBusTransport;
 use epsilon_core::{
-    AgentControlHandle, AgentLoop, AgentRuntimeDeps, Clock, CoreError, CoreResult, McpClient,
-    ModelClient, ProcessRunner, ProjectStore, QueuedSystemNotice, RngSource, Scheduler,
-    SchedulerTrigger, SessionTree, SwarmManager, TurnRunSummary, UserAgentStore, WorkspaceBackend,
-    WorkspaceFs, join_posix_path, normalize_posix_path,
+    AgentControlHandle, AgentLoop, AgentRuntimeDeps, Clock, CoreError, CoreResult,
+    DEFAULT_MESH_SCOPE_ID, McpClient, ModelClient, ProcessRunner, ProjectStore, QueuedSystemNotice,
+    RngSource, Scheduler, SchedulerTrigger, ScopeStore, SessionTree, SwarmManager, TurnRunSummary,
+    USER_AGENT_AGENT_ID, USER_AGENT_SCOPE_ID, UserAgentStore, WorkspaceBackend, WorkspaceFs,
+    chief_of_staff_boot_snapshot, join_posix_path, normalize_posix_path,
+    user_agent_to_agent_record, user_agent_to_scope_node,
 };
 use epsilon_gemini::GeminiClient;
 use epsilon_mcp::{McpConfig, McpPool};
@@ -252,6 +254,7 @@ pub struct DaemonState {
     session_load_lock: AsyncMutex<()>,
     project_store: AsyncMutex<ProjectStore<dyn WorkspaceFs>>,
     user_agent_store: AsyncMutex<UserAgentStore<dyn WorkspaceFs>>,
+    scope_store: AsyncMutex<ScopeStore>,
     swarms: AsyncMutex<BTreeMap<SwarmId, Arc<AsyncMutex<SwarmManager>>>>,
     swarm_event_flushers: StdMutex<BTreeMap<SwarmId, mpsc::UnboundedSender<oneshot::Sender<()>>>>,
     swarm_workspace_overrides: StdMutex<BTreeMap<SwarmId, Arc<StdMutex<Option<String>>>>>,
@@ -379,6 +382,9 @@ impl DaemonState {
         let home_str = config.home_dir.to_string_lossy().into_owned();
         let project_store =
             ProjectStore::new(home_str.clone(), Arc::clone(&fs), Arc::clone(&clock));
+        let scope_store_path = ScopeStore::store_path(&home_str);
+        let mut scope_store = ScopeStore::load_or_new(fs.as_ref(), &scope_store_path).await?;
+        scope_store.ensure_mesh_root(clock.now_ms());
         let user_agent_store = UserAgentStore::new(
             home_str,
             Arc::clone(&fs),
@@ -406,6 +412,7 @@ impl DaemonState {
             session_load_lock: AsyncMutex::new(()),
             project_store: AsyncMutex::new(project_store),
             user_agent_store: AsyncMutex::new(user_agent_store),
+            scope_store: AsyncMutex::new(scope_store),
             swarms: AsyncMutex::new(BTreeMap::new()),
             swarm_event_flushers: StdMutex::new(BTreeMap::new()),
             swarm_workspace_overrides: StdMutex::new(BTreeMap::new()),
@@ -445,6 +452,7 @@ impl DaemonState {
         });
 
         state.hydrate_reflection_tracker_from_telemetry();
+        state.hydrate_scope_store().await?;
         state.reload_persisted_swarms().await?;
         state.reload_persisted_mesh().await?;
         state.revive_from_drain_manifest().await;
@@ -901,6 +909,67 @@ impl DaemonState {
 
     pub(crate) fn user_agent_store(&self) -> &AsyncMutex<UserAgentStore<dyn WorkspaceFs>> {
         &self.user_agent_store
+    }
+
+    pub(crate) fn scope_store(&self) -> &AsyncMutex<ScopeStore> {
+        &self.scope_store
+    }
+
+    pub(crate) async fn persist_scope_store(&self) -> CoreResult<()> {
+        let home_str = self.config.home_dir.to_string_lossy().into_owned();
+        let path = ScopeStore::store_path(&home_str);
+        let snapshot = self.scope_store.lock().await.clone();
+        snapshot.save(self.fs.as_ref(), &path).await
+    }
+
+    pub(crate) async fn hydrate_scope_store(&self) -> CoreResult<()> {
+        let projects = self.project_store.lock().await.list().await?;
+        let ua_opt = self.user_agent_store.lock().await.status().await?;
+        let now_ms = self.clock.now_ms();
+        {
+            let mut scopes = self.scope_store.lock().await;
+            scopes.ensure_mesh_root(now_ms);
+            for proj in projects {
+                let Ok(scope_id) = epsilon_proto::ScopeId::new(proj.slug.as_str()) else {
+                    continue;
+                };
+                let existing_policy = scopes
+                    .get_scope(&scope_id)
+                    .map(|n| n.policy.clone())
+                    .unwrap_or_default();
+                let mut policy = existing_policy;
+                policy.default_model = proj.default_model.clone();
+                policy.token_budget = proj.token_budget.clone();
+                policy.reflection_policy = Some(proj.reflection_policy);
+                policy.mcp_config_path = proj.mcp_config_path.clone();
+                let _ = scopes.upsert_scope(epsilon_proto::ScopeNode {
+                    scope_id,
+                    parent_id: Some(epsilon_proto::ScopeId::from(DEFAULT_MESH_SCOPE_ID)),
+                    kind: epsilon_proto::ScopeKind::Project,
+                    label: proj.title,
+                    policy,
+                    workspace_mode: epsilon_proto::WorkspaceMode::Inherit,
+                    pinned_node: None,
+                    created_at_ms: proj.created_at_ms,
+                });
+            }
+            if let Some(ua) = ua_opt {
+                let _ = scopes.upsert_scope(user_agent_to_scope_node(&ua));
+                let _ = scopes.upsert_agent(user_agent_to_agent_record(
+                    &ua,
+                    epsilon_proto::AgentLifecycleState::Idle,
+                ));
+                let _ = scopes.set_agent_scope(
+                    USER_AGENT_AGENT_ID,
+                    epsilon_proto::ScopeId::from(USER_AGENT_SCOPE_ID),
+                );
+                let _ = scopes.set_agent_boot_skills(
+                    USER_AGENT_AGENT_ID,
+                    vec![chief_of_staff_boot_snapshot()],
+                );
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn swarms_map(

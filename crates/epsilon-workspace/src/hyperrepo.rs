@@ -351,16 +351,20 @@ impl HyperrepoBackend {
         branch: Option<&str>,
         mode: WorkspaceMode,
     ) -> CoreResult<WorkspaceHandle> {
-        validate_worker_name(name)?;
-        if let Some(base) = base_ref {
-            validate_base_ref(base)?;
-        }
-        if let Some(br) = branch {
-            validate_base_ref(br)?;
-        }
-
         match mode {
+            WorkspaceMode::None => {
+                return crate::provision_scratch_workspace(None, name, self.name()).await;
+            }
+            WorkspaceMode::Isolated => {
+                return crate::provision_isolated_workspace(
+                    Path::new(repo_path),
+                    name,
+                    self.name(),
+                )
+                .await;
+            }
             WorkspaceMode::Inherit => {
+                validate_worker_name(name)?;
                 let root = Path::new(repo_path);
                 if !root.is_dir() {
                     return Err(CoreError::NotFound(format!(
@@ -378,11 +382,14 @@ impl HyperrepoBackend {
                     backend: self.name().to_owned(),
                 });
             }
-            WorkspaceMode::Worktree | WorkspaceMode::Fork => {}
-            WorkspaceMode::None | WorkspaceMode::Isolated => {
-                return Err(CoreError::InvalidState(format!(
-                    "workspace mode '{mode:?}' is not provisioned by HyperrepoBackend (planned for ADR 0021 Wave 2)"
-                )));
+            WorkspaceMode::Worktree | WorkspaceMode::Fork => {
+                validate_worker_name(name)?;
+                if let Some(base) = base_ref {
+                    validate_base_ref(base)?;
+                }
+                if let Some(br) = branch {
+                    validate_base_ref(br)?;
+                }
             }
         }
 
@@ -469,6 +476,12 @@ impl HyperrepoBackend {
         new_name: &str,
         branch: Option<&str>,
     ) -> CoreResult<WorkspaceHandle> {
+        if matches!(source.mode, WorkspaceMode::None | WorkspaceMode::Isolated) {
+            return Err(CoreError::InvalidState(format!(
+                "cannot git-fork non-git workspace '{}' (mode '{:?}')",
+                source.name, source.mode
+            )));
+        }
         validate_worker_name(&source.name)?;
         validate_worker_name(new_name)?;
         if let Some(br) = branch {
@@ -564,6 +577,9 @@ impl HyperrepoBackend {
         handle: &WorkspaceHandle,
         extra_merged_refs: &[String],
     ) -> CoreResult<DirtyStatus> {
+        if matches!(handle.mode, WorkspaceMode::None | WorkspaceMode::Isolated) {
+            return crate::non_git_dirty_status(handle).await;
+        }
         validate_worker_name(&handle.name)?;
         let wt_path = Path::new(&handle.path);
         if !wt_path.is_dir() {
@@ -683,13 +699,10 @@ impl HyperrepoBackend {
     ) -> CoreResult<()> {
         match handle.mode {
             WorkspaceMode::Inherit => return Ok(()),
-            WorkspaceMode::Worktree | WorkspaceMode::Fork => {}
             WorkspaceMode::None | WorkspaceMode::Isolated => {
-                return Err(CoreError::InvalidState(format!(
-                    "workspace mode '{:?}' is not managed by HyperrepoBackend (planned for ADR 0021 Wave 2)",
-                    handle.mode
-                )));
+                return crate::remove_non_git_workspace(handle, force).await;
             }
+            WorkspaceMode::Worktree | WorkspaceMode::Fork => {}
         }
 
         validate_worker_name(&handle.name)?;
@@ -1045,6 +1058,9 @@ impl WorkspaceBackend for HyperrepoBackend {
     }
 
     async fn salvage(&self, handle: &WorkspaceHandle) -> CoreResult<SalvageReport> {
+        if matches!(handle.mode, WorkspaceMode::None | WorkspaceMode::Isolated) {
+            return crate::salvage_non_git_workspace(handle).await;
+        }
         let wt_path = Path::new(&handle.path);
         let dest = default_salvage_dir(
             &self.git_bin,
@@ -2279,47 +2295,60 @@ mod tests {
         let marker = dir.join("keep.txt");
         std::fs::write(&marker, b"untouched").expect("write marker");
 
-        // Non-existent hr/git binaries prove neither create nor remove even spawns subprocesses.
+        // Non-existent hr/git binaries prove None/Isolated never spawn subprocesses.
         let backend = HyperrepoBackend::new()
             .with_hr_bin(dir.join("nonexistent-hr-bin"))
             .with_git_bin(dir.join("nonexistent-git-bin"));
+        let home_dir = dir.join("home");
+        let home_str = home_dir.to_str().expect("utf8 home path");
         let repo_str = dir.to_str().expect("utf8 temp path");
 
-        for mode in [WorkspaceMode::None, WorkspaceMode::Isolated] {
-            let create_err = backend
-                .create(repo_str, "worker-a", mode)
+        let scratch = backend
+            .create(repo_str, "worker-a", WorkspaceMode::None)
+            .await
+            .expect("provision None workspace");
+        assert!(Path::new(&scratch.path).is_dir());
+        assert!(
+            !backend
+                .is_dirty(&scratch)
                 .await
-                .expect_err("create must fail closed for unimplemented Wave 2 workspace mode");
-            assert!(
-                matches!(create_err, CoreError::InvalidState(_)),
-                "expected InvalidState on create({mode:?}), got: {create_err:?}"
-            );
+                .unwrap()
+                .has_uncommitted_work()
+        );
+        backend.remove(&scratch, false).await.expect("remove None");
+        assert!(!Path::new(&scratch.path).exists());
 
-            let fake_handle = WorkspaceHandle {
-                name: "worker-a".to_owned(),
-                path: repo_str.to_owned(),
-                branch: None,
-                mode,
-                backend: backend.name().to_owned(),
-            };
-            for force in [false, true] {
-                let remove_err = backend
-                    .remove(&fake_handle, force)
-                    .await
-                    .expect_err("remove must fail closed for unimplemented Wave 2 workspace mode");
-                assert!(
-                    matches!(remove_err, CoreError::InvalidState(_)),
-                    "expected InvalidState on remove({mode:?}, force={force}), got: {remove_err:?}"
-                );
-            }
-        }
+        let iso = backend
+            .create(home_str, "scope-hr", WorkspaceMode::Isolated)
+            .await
+            .expect("provision Isolated workspace");
+        assert!(iso.path.ends_with("/scopes/scope-hr/workspace"));
+        std::fs::write(
+            Path::new(&iso.path).join("memory/MEMORY.md"),
+            "durable note\n",
+        )
+        .expect("write MEMORY.md");
+        assert!(backend.is_dirty(&iso).await.unwrap().has_uncommitted_work());
+        assert!(matches!(
+            backend.remove(&iso, false).await,
+            Err(CoreError::DirtyWorkspace { .. })
+        ));
+        backend
+            .remove(&iso, true)
+            .await
+            .expect("force remove Isolated");
+        assert!(!Path::new(&iso.path).exists());
 
+        // Forged handle pointing to arbitrary directory fails closed without touching marker.
+        let forged = WorkspaceHandle {
+            name: "worker-a".to_owned(),
+            path: repo_str.to_owned(),
+            branch: None,
+            mode: WorkspaceMode::Isolated,
+            backend: backend.name().to_owned(),
+        };
+        assert!(backend.remove(&forged, true).await.is_err());
         assert_eq!(std::fs::read(&marker).expect("marker intact"), b"untouched");
-        let entries: Vec<_> = std::fs::read_dir(&dir)
-            .expect("read temp dir")
-            .collect::<Result<Vec<_>, _>>()
-            .expect("entries");
-        assert_eq!(entries.len(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

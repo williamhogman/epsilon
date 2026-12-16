@@ -116,10 +116,20 @@ impl GitWorktreeBackend {
         base_ref: Option<&str>,
         worktree_root: Option<&WorktreeRoot>,
     ) -> CoreResult<WorkspaceHandle> {
-        validate_worker_name(worker_name)?;
-
         match mode {
+            WorkspaceMode::None => {
+                return crate::provision_scratch_workspace(None, worker_name, self.name()).await;
+            }
+            WorkspaceMode::Isolated => {
+                return crate::provision_isolated_workspace(
+                    Path::new(repo_path),
+                    worker_name,
+                    self.name(),
+                )
+                .await;
+            }
             WorkspaceMode::Inherit => {
+                validate_worker_name(worker_name)?;
                 let repo_root = resolve_repo_toplevel(&self.git_bin, Path::new(repo_path)).await?;
                 return Ok(WorkspaceHandle {
                     name: worker_name.to_owned(),
@@ -129,11 +139,8 @@ impl GitWorktreeBackend {
                     backend: self.name().to_owned(),
                 });
             }
-            WorkspaceMode::Worktree | WorkspaceMode::Fork => {}
-            WorkspaceMode::None | WorkspaceMode::Isolated => {
-                return Err(CoreError::InvalidState(format!(
-                    "workspace mode '{mode:?}' is not provisioned by GitWorktreeBackend (planned for ADR 0021 Wave 2)"
-                )));
+            WorkspaceMode::Worktree | WorkspaceMode::Fork => {
+                validate_worker_name(worker_name)?;
             }
         }
 
@@ -224,6 +231,12 @@ impl WorkspaceBackend for GitWorktreeBackend {
     }
 
     async fn fork(&self, source: &WorkspaceHandle, new_name: &str) -> CoreResult<WorkspaceHandle> {
+        if matches!(source.mode, WorkspaceMode::None | WorkspaceMode::Isolated) {
+            return Err(CoreError::InvalidState(format!(
+                "cannot git-fork non-git workspace '{}' (mode '{:?}')",
+                source.name, source.mode
+            )));
+        }
         validate_worker_name(new_name)?;
 
         let source_path = Path::new(&source.path);
@@ -306,6 +319,9 @@ impl WorkspaceBackend for GitWorktreeBackend {
         handle: &WorkspaceHandle,
         extra_merged_refs: &[String],
     ) -> CoreResult<DirtyStatus> {
+        if matches!(handle.mode, WorkspaceMode::None | WorkspaceMode::Isolated) {
+            return crate::non_git_dirty_status(handle).await;
+        }
         git_dirty_status_with_extra_refs(
             &self.git_bin,
             Path::new(&handle.path),
@@ -328,13 +344,10 @@ impl WorkspaceBackend for GitWorktreeBackend {
     ) -> CoreResult<()> {
         match handle.mode {
             WorkspaceMode::Inherit => return Ok(()),
-            WorkspaceMode::Worktree | WorkspaceMode::Fork => {}
             WorkspaceMode::None | WorkspaceMode::Isolated => {
-                return Err(CoreError::InvalidState(format!(
-                    "workspace mode '{:?}' is not managed by GitWorktreeBackend (planned for ADR 0021 Wave 2)",
-                    handle.mode
-                )));
+                return crate::remove_non_git_workspace(handle, force).await;
             }
+            WorkspaceMode::Worktree | WorkspaceMode::Fork => {}
         }
 
         // PR-09: ALWAYS inspect dirty status before removing anything.
@@ -444,6 +457,9 @@ impl WorkspaceBackend for GitWorktreeBackend {
     }
 
     async fn salvage(&self, handle: &WorkspaceHandle) -> CoreResult<SalvageReport> {
+        if matches!(handle.mode, WorkspaceMode::None | WorkspaceMode::Isolated) {
+            return crate::salvage_non_git_workspace(handle).await;
+        }
         let wt_path = Path::new(&handle.path);
         let dest = default_salvage_dir(
             &self.git_bin,
@@ -1789,56 +1805,106 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn git_backend_fails_closed_on_none_and_isolated_without_mutating_repo() {
+    async fn git_backend_provisions_none_and_isolated_without_spawning_git_and_protects_memory() {
         let seq = SALVAGE_COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "epsilon-git-mode-fail-closed-{}-{seq}",
+            "epsilon-git-mode-non-git-{}-{seq}",
             std::process::id()
         ));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp dir");
-        let marker = dir.join("keep.txt");
-        std::fs::write(&marker, b"untouched").expect("write marker");
+        let repo_marker = dir.join("keep.txt");
+        std::fs::write(&repo_marker, b"untouched").expect("write marker");
 
-        // Non-existent git binary proves neither create nor remove even spawns git.
+        // Non-existent git binary proves None/Isolated never spawn git.
         let backend = GitWorktreeBackend::new().with_git_bin(dir.join("nonexistent-git-bin"));
-        let repo_str = dir.to_str().expect("utf8 temp path");
+        let home_dir = dir.join("home");
+        let home_str = home_dir.to_str().expect("utf8 home path");
+        let repo_str = dir.to_str().expect("utf8 repo path");
 
-        for mode in [WorkspaceMode::None, WorkspaceMode::Isolated] {
-            let create_err = backend
-                .create(repo_str, "worker-a", mode)
+        // 1. WorkspaceMode::None creates clean scratch dir without touching repo.
+        let scratch = backend
+            .create(repo_str, "analyst-1", WorkspaceMode::None)
+            .await
+            .expect("provision scratch workspace");
+        assert_eq!(scratch.mode, WorkspaceMode::None);
+        assert!(Path::new(&scratch.path).is_dir());
+        assert!(!Path::new(&scratch.path).join(".git").exists());
+        assert!(
+            !backend
+                .is_dirty(&scratch)
                 .await
-                .expect_err("create must fail closed for unimplemented Wave 2 workspace mode");
-            assert!(
-                matches!(create_err, CoreError::InvalidState(_)),
-                "expected InvalidState on create({mode:?}), got: {create_err:?}"
-            );
+                .expect("scratch dirty")
+                .has_uncommitted_work()
+        );
+        backend
+            .remove(&scratch, false)
+            .await
+            .expect("remove scratch");
+        assert!(!Path::new(&scratch.path).exists());
 
-            let fake_handle = WorkspaceHandle {
-                name: "worker-a".to_owned(),
-                path: repo_str.to_owned(),
-                branch: None,
-                mode,
-                backend: backend.name().to_owned(),
-            };
-            for force in [false, true] {
-                let remove_err = backend
-                    .remove(&fake_handle, force)
-                    .await
-                    .expect_err("remove must fail closed for unimplemented Wave 2 workspace mode");
-                assert!(
-                    matches!(remove_err, CoreError::InvalidState(_)),
-                    "expected InvalidState on remove({mode:?}, force={force}), got: {remove_err:?}"
-                );
-            }
+        // 2. WorkspaceMode::Isolated creates 0700 <home>/scopes/<scope_id>/workspace/ with PR-09 guard.
+        let iso = backend
+            .create(home_str, "agent.cos-1", WorkspaceMode::Isolated)
+            .await
+            .expect("provision isolated workspace");
+        assert_eq!(iso.mode, WorkspaceMode::Isolated);
+        assert!(iso.path.ends_with("/scopes/agent.cos-1/workspace"));
+        assert!(Path::new(&iso.path).join("memory").is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&iso.path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
         }
+        assert!(
+            !backend
+                .is_dirty(&iso)
+                .await
+                .expect("empty isolated clean")
+                .has_uncommitted_work()
+        );
 
-        // Directory and marker file remain completely untouched.
-        assert_eq!(std::fs::read(&marker).expect("marker intact"), b"untouched");
-        let entries: Vec<_> = std::fs::read_dir(&dir)
-            .expect("read temp dir")
-            .collect::<Result<Vec<_>, _>>()
-            .expect("entries");
-        assert_eq!(entries.len(), 1);
+        // Writing memory/MEMORY.md marks isolated workspace dirty and blocks non-force teardown (PR-09).
+        std::fs::write(
+            Path::new(&iso.path).join("memory/MEMORY.md"),
+            "# Chief of Staff Memory\n- Project alpha ships Friday\n",
+        )
+        .expect("write MEMORY.md");
+        let dirty = backend.is_dirty(&iso).await.expect("dirty with MEMORY.md");
+        assert!(dirty.has_uncommitted_work());
+        assert!(
+            dirty
+                .uncommitted_files
+                .contains(&"memory/MEMORY.md".to_owned())
+        );
+        let err = backend
+            .remove(&iso, false)
+            .await
+            .expect_err("non-force teardown must protect MEMORY.md");
+        assert!(matches!(err, CoreError::DirtyWorkspace { .. }));
+        assert!(Path::new(&iso.path).join("memory/MEMORY.md").exists());
+
+        // Force teardown removes isolated workspace cleanly.
+        backend
+            .remove(&iso, true)
+            .await
+            .expect("force remove isolated");
+        assert!(!Path::new(&iso.path).exists());
+
+        // Forged handle pointing to arbitrary directory fails closed without touching it.
+        let forged = WorkspaceHandle {
+            name: "worker-a".to_owned(),
+            path: repo_str.to_owned(),
+            branch: None,
+            mode: WorkspaceMode::None,
+            backend: backend.name().to_owned(),
+        };
+        assert!(backend.remove(&forged, true).await.is_err());
+        assert_eq!(
+            std::fs::read(&repo_marker).expect("marker intact"),
+            b"untouched"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
