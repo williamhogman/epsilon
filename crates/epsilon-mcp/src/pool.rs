@@ -236,7 +236,7 @@ impl McpPool {
             }
         };
 
-        match perform_handshake(transport.as_ref(), entry.spec.timeout()).await {
+        match perform_handshake(transport.as_ref(), entry.spec.initialize_timeout()).await {
             Ok(_init) => {
                 let mut state = entry.state.lock().await;
                 state.transport = Some(Arc::clone(&transport));

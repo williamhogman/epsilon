@@ -21,7 +21,8 @@ use epsilon_proto::{
     ALPN_SWARM_SYNC, PeerId, SignedJoinCert, SignedNodeCert, StreamScope, SwarmId, TransportLayer,
 };
 use iroh::endpoint::{
-    Connection, NetReportConfig, PortmapperConfig, RecvStream, SendStream, VarInt, presets,
+    Connection, NetReportConfig, PortmapperConfig, ReadError, ReadExactError, RecvStream,
+    SendStream, VarInt, WriteError, presets,
 };
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl};
@@ -64,6 +65,7 @@ const READ_CHUNK_CAP: usize = 64 * 1024;
 const ERR_SHUTDOWN: VarInt = VarInt::from_u32(0);
 const ERR_UNAUTHORIZED: VarInt = VarInt::from_u32(1);
 const ERR_PROTOCOL: VarInt = VarInt::from_u32(2);
+const ERR_STREAM_TIMEOUT: VarInt = VarInt::from_u32(3);
 
 type InboundFrame = (PeerId, String, Vec<u8>);
 
@@ -321,7 +323,98 @@ enum ServerHello {
 enum StreamFailure {
     Unauthorized,
     Protocol(String),
+    StreamAborted(String),
     Shutdown,
+}
+
+enum WireReadError {
+    Reset(VarInt),
+    Protocol(BusError),
+    Io(BusError),
+}
+
+impl WireReadError {
+    fn into_bus_error(self) -> BusError {
+        match self {
+            Self::Reset(code) => BusError::Io(format!("stream reset by peer: error {code}")),
+            Self::Protocol(err) | Self::Io(err) => err,
+        }
+    }
+}
+
+enum WireWriteError {
+    Stopped(VarInt),
+    Local(BusError),
+    Io(BusError),
+}
+
+impl WireWriteError {
+    fn into_bus_error(self) -> BusError {
+        match self {
+            Self::Stopped(code) => BusError::Io(format!("sending stopped by peer: error {code}")),
+            Self::Local(err) | Self::Io(err) => err,
+        }
+    }
+}
+
+/// Guard ensuring that if an outbound `send_frame_inner` future is dropped mid-flight (e.g. via
+/// an external caller's `tokio::time::timeout`), the affected bidirectional stream is explicitly
+/// reset/stopped with `ERR_STREAM_TIMEOUT` rather than emitting a misleading clean FIN mid-frame.
+struct StreamCancelGuard {
+    send: Option<SendStream>,
+    recv: Option<RecvStream>,
+    finished_send: bool,
+}
+
+impl StreamCancelGuard {
+    fn new(send: SendStream, recv: RecvStream) -> Self {
+        Self {
+            send: Some(send),
+            recv: Some(recv),
+            finished_send: false,
+        }
+    }
+
+    fn send_mut(&mut self) -> &mut SendStream {
+        self.send.as_mut().expect("send stream present")
+    }
+
+    fn recv_mut(&mut self) -> &mut RecvStream {
+        self.recv.as_mut().expect("recv stream present")
+    }
+
+    fn mark_send_finished(&mut self) {
+        self.finished_send = true;
+    }
+
+    fn reset_and_disarm(&mut self, code: VarInt) {
+        if let Some(mut send) = self.send.take()
+            && !self.finished_send
+        {
+            let _ = send.reset(code);
+        }
+        if let Some(mut recv) = self.recv.take() {
+            let _ = recv.stop(code);
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.send.take();
+        self.recv.take();
+    }
+}
+
+impl Drop for StreamCancelGuard {
+    fn drop(&mut self) {
+        if let Some(mut send) = self.send.take()
+            && !self.finished_send
+        {
+            let _ = send.reset(ERR_STREAM_TIMEOUT);
+        }
+        if let Some(mut recv) = self.recv.take() {
+            let _ = recv.stop(ERR_STREAM_TIMEOUT);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -349,7 +442,9 @@ impl fmt::Debug for BusProtocolHandler {
 impl BusProtocolHandler {
     async fn handle_incoming_stream(
         &self,
+        connection: &Connection,
         remote_peer_id: &PeerId,
+        authenticated_once: bool,
         mut send: SendStream,
         mut recv: RecvStream,
     ) -> Result<(), StreamFailure> {
@@ -358,9 +453,17 @@ impl BusProtocolHandler {
             match tokio::time::timeout(self.handshake_timeout, read_handshake_msg(&mut recv)).await
             {
                 Ok(Ok(hello)) => hello,
+                Ok(Err(WireReadError::Reset(code)))
+                    if authenticated_once && code == ERR_STREAM_TIMEOUT =>
+                {
+                    return Err(StreamFailure::StreamAborted(format!(
+                        "client timed out stream before handshake from '{remote_peer_id}'"
+                    )));
+                }
                 Ok(Err(err)) => {
                     return Err(StreamFailure::Protocol(format!(
-                        "invalid client handshake from '{remote_peer_id}': {err}"
+                        "invalid client handshake from '{remote_peer_id}': {}",
+                        err.into_bus_error()
                     )));
                 }
                 Err(_) => {
@@ -490,9 +593,15 @@ impl BusProtocolHandler {
         .await
         {
             Ok(Ok(())) => {}
+            Ok(Err(WireWriteError::Stopped(code))) if code == ERR_STREAM_TIMEOUT => {
+                return Err(StreamFailure::StreamAborted(format!(
+                    "client timed out waiting for server handshake from '{remote_peer_id}'"
+                )));
+            }
             Ok(Err(err)) => {
                 return Err(StreamFailure::Protocol(format!(
-                    "failed to write server handshake to '{remote_peer_id}': {err}"
+                    "failed to write server handshake to '{remote_peer_id}': {}",
+                    err.into_bus_error()
                 )));
             }
             Err(_) => {
@@ -507,11 +616,17 @@ impl BusProtocolHandler {
             match tokio::time::timeout(self.frame_timeout, read_application_frame(&mut recv)).await
             {
                 Ok(Ok(frame)) => frame,
+                Ok(Err(WireReadError::Reset(code))) if code == ERR_STREAM_TIMEOUT => {
+                    return Err(StreamFailure::StreamAborted(format!(
+                        "client reset timed-out frame stream from '{remote_peer_id}'"
+                    )));
+                }
                 Ok(Err(err)) => {
                     let _ = send.write_all(&[FRAME_ACK_ERR]).await;
                     let _ = send.finish();
                     return Err(StreamFailure::Protocol(format!(
-                        "invalid application frame from '{remote_peer_id}': {err}"
+                        "invalid application frame from '{remote_peer_id}': {}",
+                        err.into_bus_error()
                     )));
                 }
                 Err(_) => {
@@ -546,15 +661,35 @@ impl BusProtocolHandler {
         };
 
         let mut shutdown_rx = self.shutdown_tx.subscribe();
-        let delivered = tokio::select! {
+        enum DeliverOutcome {
+            Delivered,
+            Shutdown,
+            ConnClosed,
+        }
+        let deliver_outcome = tokio::select! {
             biased;
-            _ = shutdown_rx.changed() => false,
-            res = tx.send((remote_peer_id.clone(), alpn, payload)) => res.is_ok(),
+            _ = shutdown_rx.changed() => DeliverOutcome::Shutdown,
+            _ = connection.closed() => DeliverOutcome::ConnClosed,
+            res = tx.send((remote_peer_id.clone(), alpn, payload)) => {
+                if res.is_ok() {
+                    DeliverOutcome::Delivered
+                } else {
+                    DeliverOutcome::Shutdown
+                }
+            }
         };
-        if !delivered {
-            let _ = send.write_all(&[FRAME_ACK_ERR]).await;
-            let _ = send.finish();
-            return Err(StreamFailure::Shutdown);
+        match deliver_outcome {
+            DeliverOutcome::Delivered => {}
+            DeliverOutcome::Shutdown => {
+                let _ = send.write_all(&[FRAME_ACK_ERR]).await;
+                let _ = send.finish();
+                return Err(StreamFailure::Shutdown);
+            }
+            DeliverOutcome::ConnClosed => {
+                return Err(StreamFailure::StreamAborted(format!(
+                    "connection closed before frame delivery for '{remote_peer_id}'"
+                )));
+            }
         }
 
         // Step 6: Acknowledge frame receipt.
@@ -563,12 +698,28 @@ impl BusProtocolHandler {
                 let _ = send.finish();
                 Ok(())
             }
+            Ok(Err(WriteError::Stopped(_))) if connection.close_reason().is_none() => {
+                // Peer already timed out or cancelled waiting for ACK on this single stream
+                // after valid authentication and frame delivery; do NOT close the shared connection.
+                Err(StreamFailure::StreamAborted(format!(
+                    "peer '{remote_peer_id}' stopped reading frame ack"
+                )))
+            }
             Ok(Err(err)) => Err(StreamFailure::Protocol(format!(
                 "failed to write frame ack to '{remote_peer_id}': {err}"
             ))),
-            Err(_) => Err(StreamFailure::Protocol(format!(
-                "frame ack timed out for '{remote_peer_id}'"
-            ))),
+            Err(_) => {
+                let _ = send.reset(ERR_STREAM_TIMEOUT);
+                if connection.close_reason().is_some() {
+                    Err(StreamFailure::Protocol(format!(
+                        "frame ack timed out on closed connection for '{remote_peer_id}'"
+                    )))
+                } else {
+                    Err(StreamFailure::StreamAborted(format!(
+                        "frame ack write timed out for '{remote_peer_id}'"
+                    )))
+                }
+            }
         }
     }
 }
@@ -598,6 +749,7 @@ impl ProtocolHandler for BusProtocolHandler {
         }
 
         let mut authenticated_once = false;
+        let mut in_flight: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
         loop {
             let bi = if authenticated_once {
                 tokio::select! {
@@ -605,6 +757,9 @@ impl ProtocolHandler for BusProtocolHandler {
                     _ = shutdown_rx.changed() => {
                         connection.close(ERR_SHUTDOWN, b"shutdown");
                         break;
+                    }
+                    Some(_) = in_flight.join_next(), if !in_flight.is_empty() => {
+                        continue;
                     }
                     res = connection.accept_bi() => Some(res),
                 }
@@ -641,7 +796,8 @@ impl ProtocolHandler for BusProtocolHandler {
                     connection.close(ERR_SHUTDOWN, b"shutdown");
                     break;
                 }
-                res = self.stream_permits.acquire() => match res {
+                _ = connection.closed() => break,
+                res = self.stream_permits.clone().acquire_owned() => match res {
                     Ok(permit) => permit,
                     Err(_) => {
                         connection.close(ERR_SHUTDOWN, b"shutdown");
@@ -650,31 +806,74 @@ impl ProtocolHandler for BusProtocolHandler {
                 }
             };
 
-            let outcome = self
-                .handle_incoming_stream(&remote_peer_id, send, recv)
-                .await;
-            drop(permit);
-
-            match outcome {
-                Ok(()) => {
-                    authenticated_once = true;
+            if !authenticated_once {
+                // First stream on a new connection runs inline before enabling concurrent
+                // multiplexed stream tasks, preserving fail-closed unauthenticated DoS bounds.
+                let outcome = self
+                    .handle_incoming_stream(&connection, &remote_peer_id, false, send, recv)
+                    .await;
+                drop(permit);
+                match outcome {
+                    Ok(()) => {
+                        authenticated_once = true;
+                    }
+                    Err(StreamFailure::StreamAborted(reason)) => {
+                        // Only reachable AFTER Step 2 zero-trust auth succeeded on this stream.
+                        tracing::debug!(
+                            peer = %remote_peer_id,
+                            %reason,
+                            "first authenticated stream aborted on timeout; keeping connection open"
+                        );
+                        authenticated_once = true;
+                    }
+                    Err(StreamFailure::Unauthorized) => {
+                        connection.close(ERR_UNAUTHORIZED, b"unauthorized");
+                        break;
+                    }
+                    Err(StreamFailure::Protocol(reason)) => {
+                        tracing::warn!(peer = %remote_peer_id, %reason, "closing iroh bus connection on protocol error");
+                        connection.close(ERR_PROTOCOL, b"protocol error");
+                        break;
+                    }
+                    Err(StreamFailure::Shutdown) => {
+                        connection.close(ERR_SHUTDOWN, b"shutdown");
+                        break;
+                    }
                 }
-                Err(StreamFailure::Unauthorized) => {
-                    connection.close(ERR_UNAUTHORIZED, b"unauthorized");
-                    break;
-                }
-                Err(StreamFailure::Protocol(reason)) => {
-                    tracing::warn!(peer = %remote_peer_id, %reason, "closing iroh bus connection on protocol error");
-                    connection.close(ERR_PROTOCOL, b"protocol error");
-                    break;
-                }
-                Err(StreamFailure::Shutdown) => {
-                    connection.close(ERR_SHUTDOWN, b"shutdown");
-                    break;
-                }
+            } else {
+                let handler = self.clone();
+                let conn = connection.clone();
+                let peer = remote_peer_id.clone();
+                in_flight.spawn(async move {
+                    let _permit = permit;
+                    let outcome = handler
+                        .handle_incoming_stream(&conn, &peer, true, send, recv)
+                        .await;
+                    match outcome {
+                        Ok(()) => {}
+                        Err(StreamFailure::StreamAborted(reason)) => {
+                            tracing::debug!(
+                                peer = %peer,
+                                %reason,
+                                "per-stream timeout/cancellation; keeping shared connection open"
+                            );
+                        }
+                        Err(StreamFailure::Unauthorized) => {
+                            conn.close(ERR_UNAUTHORIZED, b"unauthorized");
+                        }
+                        Err(StreamFailure::Protocol(reason)) => {
+                            tracing::warn!(peer = %peer, %reason, "closing iroh bus connection on protocol error");
+                            conn.close(ERR_PROTOCOL, b"protocol error");
+                        }
+                        Err(StreamFailure::Shutdown) => {
+                            conn.close(ERR_SHUTDOWN, b"shutdown");
+                        }
+                    }
+                });
             }
         }
 
+        while in_flight.join_next().await.is_some() {}
         Ok(())
     }
 
@@ -1207,9 +1406,10 @@ impl IrohBusTransport {
         }
 
         let target_addr = self.resolve_peer_addr(peer, expected_id)?;
-        let (conn, mut send, mut recv) = self
+        let (conn, send, recv) = self
             .open_stream_for_peer(peer, expected_id, target_addr)
             .await?;
+        let mut stream = StreamCancelGuard::new(send, recv);
 
         // Step 1: Build ClientHello for the selected StreamScope.
         let client_hello = {
@@ -1239,49 +1439,77 @@ impl IrohBusTransport {
             }
         };
 
-        if let Err(err) = tokio::time::timeout(
+        match tokio::time::timeout(
             self.handshake_timeout,
-            write_handshake_msg(&mut send, &client_hello),
+            write_handshake_msg(stream.send_mut(), &client_hello),
         )
         .await
-        .map_err(|_| BusError::Io(format!("handshake write timed out to '{peer}'")))
-        .and_then(|r| r)
         {
-            self.evict_outbound_conn_if_same(peer, &conn, ERR_PROTOCOL, b"handshake write failed");
-            return Err(err);
+            Ok(Ok(())) => {}
+            Err(_) => {
+                stream.reset_and_disarm(ERR_STREAM_TIMEOUT);
+                self.evict_outbound_conn_if_closed(peer, &conn);
+                return Err(BusError::Io(format!(
+                    "handshake write timed out to '{peer}'"
+                )));
+            }
+            Ok(Err(WireWriteError::Local(err))) => {
+                stream.reset_and_disarm(ERR_STREAM_TIMEOUT);
+                return Err(err);
+            }
+            Ok(Err(WireWriteError::Stopped(_))) if conn.close_reason().is_none() => {
+                stream.reset_and_disarm(ERR_STREAM_TIMEOUT);
+                return Err(BusError::Io(format!(
+                    "handshake stream stopped by peer '{peer}'"
+                )));
+            }
+            Ok(Err(err)) => {
+                stream.disarm();
+                self.evict_outbound_conn_if_same(
+                    peer,
+                    &conn,
+                    ERR_PROTOCOL,
+                    b"handshake write failed",
+                );
+                return Err(err.into_bus_error());
+            }
         }
 
         // Step 2: Receive ServerHello and verify mutual authorization BEFORE sending any frame.
-        let server_hello: ServerHello =
-            match tokio::time::timeout(self.handshake_timeout, read_handshake_msg(&mut recv)).await
-            {
-                Ok(Ok(hello)) => hello,
-                Ok(Err(err)) => {
-                    self.evict_outbound_conn_if_same(
-                        peer,
-                        &conn,
-                        ERR_UNAUTHORIZED,
-                        b"handshake failed",
-                    );
-                    return Err(BusError::InvalidState(format!(
-                        "peer '{peer}' rejected or closed handshake: {err}"
-                    )));
-                }
-                Err(_) => {
-                    self.evict_outbound_conn_if_same(
-                        peer,
-                        &conn,
-                        ERR_PROTOCOL,
-                        b"handshake timeout",
-                    );
-                    return Err(BusError::Io(format!(
-                        "handshake response timed out from '{peer}'"
-                    )));
-                }
-            };
+        let server_hello: ServerHello = match tokio::time::timeout(
+            self.handshake_timeout,
+            read_handshake_msg(stream.recv_mut()),
+        )
+        .await
+        {
+            Ok(Ok(hello)) => hello,
+            Ok(Err(err)) => {
+                stream.disarm();
+                self.evict_outbound_conn_if_same(
+                    peer,
+                    &conn,
+                    ERR_UNAUTHORIZED,
+                    b"handshake failed",
+                );
+                return Err(BusError::InvalidState(format!(
+                    "peer '{peer}' rejected or closed handshake: {}",
+                    err.into_bus_error()
+                )));
+            }
+            Err(_) => {
+                // Per-stream handshake backpressure/timeout: reset only this stream unless the
+                // shared pooled connection itself has already closed.
+                stream.reset_and_disarm(ERR_STREAM_TIMEOUT);
+                self.evict_outbound_conn_if_closed(peer, &conn);
+                return Err(BusError::Io(format!(
+                    "handshake response timed out from '{peer}'"
+                )));
+            }
+        };
 
         match server_hello {
             ServerHello::Rejected { reason } => {
+                stream.disarm();
                 self.evict_outbound_conn_if_same(peer, &conn, ERR_UNAUTHORIZED, b"rejected");
                 return Err(BusError::InvalidState(format!(
                     "peer '{peer}' rejected certificate: {reason}"
@@ -1297,6 +1525,7 @@ impl IrohBusTransport {
                     join_cert.as_deref(),
                     node_cert.as_deref(),
                 ) {
+                    stream.disarm();
                     self.evict_outbound_conn_if_same(
                         peer,
                         &conn,
@@ -1309,37 +1538,78 @@ impl IrohBusTransport {
         }
 
         // Step 3: Write bounded application frame and finish send side.
-        let write_frame_res = tokio::time::timeout(
+        match tokio::time::timeout(
             self.frame_timeout,
-            write_application_frame(&mut send, alpn, payload),
+            write_application_frame(stream.send_mut(), alpn, payload),
         )
         .await
-        .map_err(|_| BusError::Io(format!("frame write timed out to '{peer}'")))
-        .and_then(|r| r);
-        if let Err(err) = write_frame_res {
-            self.evict_outbound_conn_if_same(peer, &conn, ERR_PROTOCOL, b"frame write failed");
-            return Err(err);
+        {
+            Ok(Ok(())) => {
+                stream.mark_send_finished();
+            }
+            Err(_) => {
+                stream.reset_and_disarm(ERR_STREAM_TIMEOUT);
+                self.evict_outbound_conn_if_closed(peer, &conn);
+                return Err(BusError::Io(format!("frame write timed out to '{peer}'")));
+            }
+            Ok(Err(WireWriteError::Local(err))) => {
+                stream.reset_and_disarm(ERR_STREAM_TIMEOUT);
+                return Err(err);
+            }
+            Ok(Err(WireWriteError::Stopped(_))) if conn.close_reason().is_none() => {
+                stream.reset_and_disarm(ERR_STREAM_TIMEOUT);
+                return Err(BusError::Io(format!(
+                    "frame write stream stopped by peer '{peer}'"
+                )));
+            }
+            Ok(Err(err)) => {
+                stream.disarm();
+                self.evict_outbound_conn_if_same(peer, &conn, ERR_PROTOCOL, b"frame write failed");
+                return Err(err.into_bus_error());
+            }
         }
 
         // Step 4: Wait for frame delivery ACK.
         let mut ack = [0u8; 1];
-        let ack_res = tokio::time::timeout(self.frame_timeout, recv.read_exact(&mut ack)).await;
+        let ack_res =
+            tokio::time::timeout(self.frame_timeout, stream.recv_mut().read_exact(&mut ack)).await;
         match ack_res {
-            Ok(Ok(())) if ack[0] == FRAME_ACK_OK => Ok(()),
+            Ok(Ok(())) if ack[0] == FRAME_ACK_OK => {
+                stream.disarm();
+                Ok(())
+            }
             Ok(Ok(())) => {
+                // Genuine peer rejection or ACK wire-protocol error: evict the pooled connection.
+                stream.disarm();
                 self.evict_outbound_conn_if_same(peer, &conn, ERR_PROTOCOL, b"frame rejected");
                 Err(BusError::InvalidState(format!(
                     "peer '{peer}' rejected application frame"
                 )))
             }
+            Ok(Err(ReadExactError::ReadError(ReadError::Reset(_))))
+                if conn.close_reason().is_none() =>
+            {
+                // Peer reset only this stream while the shared QUIC connection stays healthy.
+                stream.reset_and_disarm(ERR_STREAM_TIMEOUT);
+                Err(BusError::Io(format!(
+                    "stream reset while waiting for frame ack from '{peer}'"
+                )))
+            }
             Ok(Err(err)) => {
+                // Genuine connection loss (`ConnectionLost` / `conn.close_reason().is_some()`) or
+                // wire protocol violation (`FinishedEarly` without an ACK byte).
+                stream.disarm();
                 self.evict_outbound_conn_if_same(peer, &conn, ERR_PROTOCOL, b"ack read failed");
                 Err(BusError::Io(format!(
                     "failed to read frame ack from '{peer}': {err}"
                 )))
             }
             Err(_) => {
-                self.evict_outbound_conn_if_same(peer, &conn, ERR_PROTOCOL, b"ack timeout");
+                // Per-stream ACK timeout (e.g. inbound permit/inbox backpressure on remote peer):
+                // reset ONLY this stream so healthy sibling multiplexed streams on the shared
+                // pooled QUIC connection are not aborted. Evict only if the connection itself closed.
+                stream.reset_and_disarm(ERR_STREAM_TIMEOUT);
+                self.evict_outbound_conn_if_closed(peer, &conn);
                 Err(BusError::Io(format!(
                     "timed out waiting for frame ack from '{peer}'"
                 )))
@@ -1445,6 +1715,17 @@ impl IrohBusTransport {
         }
     }
 
+    fn evict_outbound_conn_if_closed(&self, peer: &PeerId, conn: &Connection) {
+        if conn.close_reason().is_some() {
+            let stable_id = conn.stable_id();
+            if let Ok(mut guard) = self.outbound_conns.write()
+                && guard.get(peer).is_some_and(|c| c.stable_id() == stable_id)
+            {
+                guard.remove(peer);
+            }
+        }
+    }
+
     fn evict_outbound_conn_if_same(
         &self,
         peer: &PeerId,
@@ -1514,12 +1795,26 @@ impl IrohBusTransport {
         target_addr: EndpointAddr,
     ) -> BusResult<(Connection, SendStream, RecvStream)> {
         if let Some(cached) = self.cached_outbound_conn(peer) {
-            if let Ok(Ok((send, recv))) =
-                tokio::time::timeout(self.handshake_timeout, cached.open_bi()).await
-            {
-                return Ok((cached, send, recv));
+            match tokio::time::timeout(self.handshake_timeout, cached.open_bi()).await {
+                Ok(Ok((send, recv))) => return Ok((cached, send, recv)),
+                Ok(Err(_)) => {
+                    self.evict_outbound_conn_if_same(
+                        peer,
+                        &cached,
+                        ERR_SHUTDOWN,
+                        b"stale connection",
+                    );
+                }
+                Err(_) => {
+                    if cached.close_reason().is_some() {
+                        self.evict_outbound_conn_if_closed(peer, &cached);
+                    } else {
+                        return Err(BusError::Io(format!(
+                            "timed out opening bidirectional stream to '{peer}'"
+                        )));
+                    }
+                }
             }
-            self.evict_outbound_conn_if_same(peer, &cached, ERR_SHUTDOWN, b"stale connection");
         }
 
         let conn = self.dial_peer(peer, expected_id, target_addr).await?;
@@ -1683,108 +1978,141 @@ fn validate_app_alpn(alpn: &str) -> BusResult<()> {
     Ok(())
 }
 
-async fn write_handshake_msg<T: Serialize>(send: &mut SendStream, msg: &T) -> BusResult<()> {
-    let body = serde_json::to_vec(msg)
-        .map_err(|err| BusError::InvalidEntry(format!("serialize handshake failed: {err}")))?;
+fn map_write_err(ctx: &str, err: WriteError) -> WireWriteError {
+    match err {
+        WriteError::Stopped(code) => WireWriteError::Stopped(code),
+        other => WireWriteError::Io(BusError::Io(format!("{ctx}: {other}"))),
+    }
+}
+
+fn map_read_exact_err(ctx: &str, err: ReadExactError) -> WireReadError {
+    match err {
+        ReadExactError::ReadError(ReadError::Reset(code)) => WireReadError::Reset(code),
+        other => WireReadError::Io(BusError::Io(format!("{ctx}: {other}"))),
+    }
+}
+
+async fn write_handshake_msg<T: Serialize>(
+    send: &mut SendStream,
+    msg: &T,
+) -> Result<(), WireWriteError> {
+    let body = serde_json::to_vec(msg).map_err(|err| {
+        WireWriteError::Local(BusError::InvalidEntry(format!(
+            "serialize handshake failed: {err}"
+        )))
+    })?;
     if body.is_empty() || body.len() > MAX_HANDSHAKE_BYTES {
-        return Err(BusError::InvalidEntry(format!(
+        return Err(WireWriteError::Local(BusError::InvalidEntry(format!(
             "handshake size {} out of bounds (1..={MAX_HANDSHAKE_BYTES})",
             body.len()
-        )));
+        ))));
     }
     let mut header = [0u8; 5];
     header[0] = WIRE_VERSION;
     header[1..5].copy_from_slice(&(body.len() as u32).to_be_bytes());
     send.write_all(&header)
         .await
-        .map_err(|err| BusError::Io(format!("write handshake header failed: {err}")))?;
+        .map_err(|err| map_write_err("write handshake header failed", err))?;
     send.write_all(&body)
         .await
-        .map_err(|err| BusError::Io(format!("write handshake body failed: {err}")))?;
+        .map_err(|err| map_write_err("write handshake body failed", err))?;
     Ok(())
 }
 
-async fn read_handshake_msg<T: DeserializeOwned>(recv: &mut RecvStream) -> BusResult<T> {
+async fn read_handshake_msg<T: DeserializeOwned>(
+    recv: &mut RecvStream,
+) -> Result<T, WireReadError> {
     let mut header = [0u8; 5];
     recv.read_exact(&mut header)
         .await
-        .map_err(|err| BusError::Io(format!("read handshake header failed: {err}")))?;
+        .map_err(|err| map_read_exact_err("read handshake header failed", err))?;
     if header[0] != WIRE_VERSION {
-        return Err(BusError::InvalidEntry(format!(
+        return Err(WireReadError::Protocol(BusError::InvalidEntry(format!(
             "unsupported handshake wire version {}",
             header[0]
-        )));
+        ))));
     }
     let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
     if len == 0 || len > MAX_HANDSHAKE_BYTES {
-        return Err(BusError::InvalidEntry(format!(
+        return Err(WireReadError::Protocol(BusError::InvalidEntry(format!(
             "handshake length {len} exceeds allowed bounds (1..={MAX_HANDSHAKE_BYTES})"
-        )));
+        ))));
     }
     let body = read_bounded_exact(recv, len).await?;
-    serde_json::from_slice(&body)
-        .map_err(|err| BusError::InvalidEntry(format!("invalid handshake JSON: {err}")))
+    serde_json::from_slice(&body).map_err(|err| {
+        WireReadError::Protocol(BusError::InvalidEntry(format!(
+            "invalid handshake JSON: {err}"
+        )))
+    })
 }
 
 async fn write_application_frame(
     send: &mut SendStream,
     alpn: &str,
     payload: &[u8],
-) -> BusResult<()> {
-    validate_app_alpn(alpn)?;
+) -> Result<(), WireWriteError> {
+    validate_app_alpn(alpn).map_err(WireWriteError::Local)?;
     if payload.len() > MAX_FRAME_BYTES {
-        return Err(BusError::InvalidEntry(format!(
+        return Err(WireWriteError::Local(BusError::InvalidEntry(format!(
             "frame payload size {} exceeds MAX_FRAME_BYTES ({MAX_FRAME_BYTES})",
             payload.len()
-        )));
+        ))));
     }
-    let alpn_len = u16::try_from(alpn.len())
-        .map_err(|_| BusError::InvalidEntry("ALPN length overflow".to_owned()))?;
-    let payload_len = u32::try_from(payload.len())
-        .map_err(|_| BusError::InvalidEntry("payload length overflow".to_owned()))?;
+    let alpn_len = u16::try_from(alpn.len()).map_err(|_| {
+        WireWriteError::Local(BusError::InvalidEntry("ALPN length overflow".to_owned()))
+    })?;
+    let payload_len = u32::try_from(payload.len()).map_err(|_| {
+        WireWriteError::Local(BusError::InvalidEntry("payload length overflow".to_owned()))
+    })?;
 
     send.write_all(&alpn_len.to_be_bytes())
         .await
-        .map_err(|err| BusError::Io(format!("write frame alpn_len failed: {err}")))?;
+        .map_err(|err| map_write_err("write frame alpn_len failed", err))?;
     send.write_all(alpn.as_bytes())
         .await
-        .map_err(|err| BusError::Io(format!("write frame alpn failed: {err}")))?;
+        .map_err(|err| map_write_err("write frame alpn failed", err))?;
     send.write_all(&payload_len.to_be_bytes())
         .await
-        .map_err(|err| BusError::Io(format!("write frame payload_len failed: {err}")))?;
+        .map_err(|err| map_write_err("write frame payload_len failed", err))?;
     send.write_all(payload)
         .await
-        .map_err(|err| BusError::Io(format!("write frame payload failed: {err}")))?;
-    send.finish()
-        .map_err(|err| BusError::Io(format!("finish frame send stream failed: {err}")))?;
+        .map_err(|err| map_write_err("write frame payload failed", err))?;
+    send.finish().map_err(|err| {
+        WireWriteError::Io(BusError::Io(format!(
+            "finish frame send stream failed: {err}"
+        )))
+    })?;
     Ok(())
 }
 
-async fn read_application_frame(recv: &mut RecvStream) -> BusResult<(String, Vec<u8>)> {
+async fn read_application_frame(recv: &mut RecvStream) -> Result<(String, Vec<u8>), WireReadError> {
     let mut alpn_len_buf = [0u8; 2];
     recv.read_exact(&mut alpn_len_buf)
         .await
-        .map_err(|err| BusError::Io(format!("read frame alpn_len failed: {err}")))?;
+        .map_err(|err| map_read_exact_err("read frame alpn_len failed", err))?;
     let alpn_len = u16::from_be_bytes(alpn_len_buf) as usize;
     if alpn_len == 0 || alpn_len > MAX_ALPN_LEN {
-        return Err(BusError::InvalidEntry(format!(
+        return Err(WireReadError::Protocol(BusError::InvalidEntry(format!(
             "frame ALPN length {alpn_len} out of bounds (1..={MAX_ALPN_LEN})"
-        )));
+        ))));
     }
     let alpn_bytes = read_bounded_exact(recv, alpn_len).await?;
-    let alpn = String::from_utf8(alpn_bytes)
-        .map_err(|_| BusError::InvalidEntry("frame ALPN is not valid UTF-8".to_owned()))?;
-    validate_app_alpn(&alpn)?;
+    let alpn = String::from_utf8(alpn_bytes).map_err(|_| {
+        WireReadError::Protocol(BusError::InvalidEntry(
+            "frame ALPN is not valid UTF-8".to_owned(),
+        ))
+    })?;
+    validate_app_alpn(&alpn).map_err(WireReadError::Protocol)?;
 
     let mut payload_len_buf = [0u8; 4];
     recv.read_exact(&mut payload_len_buf)
         .await
-        .map_err(|err| BusError::Io(format!("read frame payload_len failed: {err}")))?;
+        .map_err(|err| map_read_exact_err("read frame payload_len failed", err))?;
     let payload_len = u32::from_be_bytes(payload_len_buf) as usize;
     if payload_len > MAX_FRAME_BYTES {
-        return Err(BusError::InvalidEntry(format!(
+        return Err(WireReadError::Protocol(BusError::InvalidEntry(format!(
             "frame payload length {payload_len} exceeds MAX_FRAME_BYTES ({MAX_FRAME_BYTES})"
-        )));
+        ))));
     }
     let payload = read_bounded_exact(recv, payload_len).await?;
 
@@ -1792,17 +2120,18 @@ async fn read_application_frame(recv: &mut RecvStream) -> BusResult<(String, Vec
     let mut extra = [0u8; 1];
     match recv.read(&mut extra).await {
         Ok(None) | Ok(Some(0)) => Ok((alpn, payload)),
-        Ok(Some(_)) => Err(BusError::InvalidEntry(
+        Ok(Some(_)) => Err(WireReadError::Protocol(BusError::InvalidEntry(
             "unexpected trailing bytes after framed payload".to_owned(),
-        )),
-        Err(err) => Err(BusError::Io(format!(
-            "error verifying stream EOF after frame: {err}"
         ))),
+        Err(ReadError::Reset(code)) => Err(WireReadError::Reset(code)),
+        Err(err) => Err(WireReadError::Io(BusError::Io(format!(
+            "error verifying stream EOF after frame: {err}"
+        )))),
     }
 }
 
 /// Read exactly `len` bytes incrementally without allocating `len` bytes upfront (`PR-08` OOM defense).
-async fn read_bounded_exact(recv: &mut RecvStream, len: usize) -> BusResult<Vec<u8>> {
+async fn read_bounded_exact(recv: &mut RecvStream, len: usize) -> Result<Vec<u8>, WireReadError> {
     if len == 0 {
         return Ok(Vec::new());
     }
@@ -1812,17 +2141,18 @@ async fn read_bounded_exact(recv: &mut RecvStream, len: usize) -> BusResult<Vec<
         let want = (len - out.len()).min(chunk.len());
         match recv.read(&mut chunk[..want]).await {
             Ok(Some(0)) | Ok(None) => {
-                return Err(BusError::Io(format!(
+                return Err(WireReadError::Io(BusError::Io(format!(
                     "unexpected EOF after {}/{len} bytes",
                     out.len()
-                )));
+                ))));
             }
             Ok(Some(n)) => out.extend_from_slice(&chunk[..n]),
+            Err(ReadError::Reset(code)) => return Err(WireReadError::Reset(code)),
             Err(err) => {
-                return Err(BusError::Io(format!(
+                return Err(WireReadError::Io(BusError::Io(format!(
                     "stream read error after {}/{len} bytes: {err}",
                     out.len()
-                )));
+                ))));
             }
         }
     }

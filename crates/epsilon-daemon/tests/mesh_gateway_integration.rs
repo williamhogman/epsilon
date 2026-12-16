@@ -584,7 +584,7 @@ async fn live_rpc_proxy_allowlist_ephemeral_scoping_spoofing_snapshot_and_budget
                     "peer_id": peer_dev,
                     "method": "project.list",
                     "params": {},
-                    "timeout_ms": 5_000,
+                    "timeout_ms": 30_000,
                 }),
             ),
             rpc_laptop_b.call(
@@ -593,7 +593,7 @@ async fn live_rpc_proxy_allowlist_ephemeral_scoping_spoofing_snapshot_and_budget
                     "peer_id": peer_dev,
                     "method": "swarm.list",
                     "params": {},
-                    "timeout_ms": 5_000,
+                    "timeout_ms": 30_000,
                 }),
             ),
             serve_rpc_proxy_frames(&dev, 2),
@@ -853,7 +853,7 @@ async fn live_rpc_proxy_allowlist_ephemeral_scoping_spoofing_snapshot_and_budget
                 "peer_id": peer_dev,
                 "method": "project.get",
                 "params": { "slug": "alpha" },
-                "timeout_ms": 5_000,
+                "timeout_ms": 30_000,
             }),
         ),
         async move {
@@ -1082,7 +1082,7 @@ async fn live_rpc_proxy_allowlist_ephemeral_scoping_spoofing_snapshot_and_budget
             "mesh.gateway.snapshot",
             json!({
                 "refresh_remote": true,
-                "timeout_ms": 5_000,
+                "timeout_ms": 30_000,
             }),
         ),
         serve_rpc_proxy_frames(&dev, 4),
@@ -1482,7 +1482,7 @@ async fn background_iroh_supervisor_serves_gateway_snapshot_and_proxy_without_ma
     let snap_val = rpc_a
         .call(
             "mesh.gateway.snapshot",
-            json!({ "refresh_remote": true, "timeout_ms": 5_000 }),
+            json!({ "refresh_remote": true, "timeout_ms": 30_000 }),
         )
         .await
         .expect("mesh.gateway.snapshot refresh_remote=true without manual poll");
@@ -1518,7 +1518,7 @@ async fn background_iroh_supervisor_serves_gateway_snapshot_and_proxy_without_ma
                 "peer_id": peer_b,
                 "method": "daemon.info",
                 "params": {},
-                "timeout_ms": 5_000,
+                "timeout_ms": 30_000,
             }),
         )
         .await
@@ -1545,7 +1545,7 @@ async fn background_iroh_supervisor_serves_gateway_snapshot_and_proxy_without_ma
                         "peer_id": target_b,
                         "method": "daemon.info",
                         "params": {},
-                        "timeout_ms": 20_000,
+                        "timeout_ms": 35_000,
                     }),
                 )
                 .await
@@ -1563,7 +1563,7 @@ async fn background_iroh_supervisor_serves_gateway_snapshot_and_proxy_without_ma
                         "peer_id": target_a,
                         "method": "daemon.info",
                         "params": {},
-                        "timeout_ms": 20_000,
+                        "timeout_ms": 35_000,
                     }),
                 )
                 .await

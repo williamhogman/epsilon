@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 
 use epsilon_core::{CoreError, McpClient};
 use epsilon_mcp::{
-    DEFAULT_TIMEOUT_MS, McpConfig, McpPool, McpServerSpec, McpTransportSpec, filter_tools,
+    DEFAULT_INITIALIZE_TIMEOUT_MS, DEFAULT_TIMEOUT_MS, McpConfig, McpPool, McpServerSpec,
+    McpTransportSpec, filter_tools,
 };
 use epsilon_proto::{McpServerHealth, McpTransportKind};
 use serde_json::{Value, json};
@@ -238,6 +239,7 @@ fn stdio_pool_for_script(script_path: &Path, timeout_ms: u64) -> McpPool {
             name: "mock".to_string(),
             description: "Local Python mock stdio MCP server".to_string(),
             timeout_ms,
+            initialize_timeout_ms: None,
             transport: McpTransportSpec::Stdio {
                 command: "python3".to_string(),
                 args: vec!["-u".to_string(), script_path.display().to_string()],
@@ -337,7 +339,44 @@ fn config_parses_stdio_and_http_and_merges_project_over_global() {
     let shared = &merged.servers["shared"];
     assert_eq!(shared.description, "Project override for shared");
     assert_eq!(shared.timeout_ms, 12_000);
+    assert_eq!(shared.initialize_timeout_ms, None);
+    assert_eq!(
+        shared.initialize_timeout(),
+        Duration::from_millis(DEFAULT_INITIALIZE_TIMEOUT_MS)
+    );
     assert_eq!(shared.transport_kind(), McpTransportKind::Stdio);
+
+    // Short per-call timeout_ms still receives the load-resilient initialize floor unless overridden.
+    let parsed = McpConfig::from_json_str(
+        r#"{
+            "mcpServers": {
+                "short_default_init": {"command": "echo", "timeout_ms": 1500},
+                "long_default_init": {"command": "echo", "timeout_ms": 45000},
+                "explicit_init": {"command": "echo", "timeout_ms": 1500, "initialize_timeout_ms": 20000}
+            }
+        }"#,
+    )
+    .expect("parse initialize_timeout_ms variants");
+    assert_eq!(
+        parsed.servers["short_default_init"].timeout(),
+        Duration::from_millis(1_500)
+    );
+    assert_eq!(
+        parsed.servers["short_default_init"].initialize_timeout(),
+        Duration::from_millis(DEFAULT_INITIALIZE_TIMEOUT_MS)
+    );
+    assert_eq!(
+        parsed.servers["long_default_init"].initialize_timeout(),
+        Duration::from_millis(45_000)
+    );
+    assert_eq!(
+        parsed.servers["explicit_init"].timeout(),
+        Duration::from_millis(1_500)
+    );
+    assert_eq!(
+        parsed.servers["explicit_init"].initialize_timeout(),
+        Duration::from_millis(20_000)
+    );
 }
 
 #[test]
@@ -400,6 +439,10 @@ fn config_validation_fails_closed_on_invalid_specs() {
         (
             r#"{"mcpServers": {"zero": {"command": "echo", "timeout_ms": 0}}}"#,
             "timeout_ms=0",
+        ),
+        (
+            r#"{"mcpServers": {"zero_init": {"command": "echo", "initialize_timeout_ms": 0}}}"#,
+            "initialize_timeout_ms=0",
         ),
         // Cross-transport field mismatch: headers on stdio
         (
@@ -645,6 +688,16 @@ async fn stdio_timeout_kills_hung_process_and_marks_unhealthy() {
     let dir = TestTempDir::new("stdio-timeout");
     let script = write_mock_stdio_script(&dir);
     let pool = stdio_pool_for_script(&script, 4_000);
+    assert_eq!(
+        pool.config().servers["mock"].timeout(),
+        Duration::from_secs(4),
+        "per-tool-call timeout remains short for slow_hang"
+    );
+    assert_eq!(
+        pool.config().servers["mock"].initialize_timeout(),
+        Duration::from_millis(DEFAULT_INITIALIZE_TIMEOUT_MS),
+        "startup/initialize handshake uses load-resilient floor"
+    );
 
     let r1 = pool
         .call_tool("mock", "counter_inc", json!({}))
@@ -703,6 +756,7 @@ async fn stdio_corrupt_json_fails_closed_and_isolates_healthy_peers() {
                 name: name.to_string(),
                 description: format!("Server {name}"),
                 timeout_ms: 5_000,
+                initialize_timeout_ms: None,
                 transport: McpTransportSpec::Stdio {
                     command: "python3".to_string(),
                     args: vec!["-u".to_string(), script.display().to_string()],
@@ -1228,6 +1282,7 @@ fn http_pool(url: String, timeout_ms: u64) -> McpPool {
             name: "remote".to_string(),
             description: "Local mock Streamable HTTP MCP server".to_string(),
             timeout_ms,
+            initialize_timeout_ms: None,
             transport: McpTransportSpec::StreamableHttp { url, headers },
         },
     );
