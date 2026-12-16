@@ -3,12 +3,16 @@
 //! Owned by `prim-board-v2` during Phase 2.
 
 use std::collections::BTreeMap;
+use std::str::FromStr;
 use std::sync::Arc;
 
 use epsilon_bus::Ed25519Verifier;
+use epsilon_core::{
+    CanonicalBoardKind, canonical_board_kind, is_internal_board_meta_card, upcast_board_entry,
+};
 use epsilon_proto::{
-    BoardEntry, BoardEntryKind, BoardPayload, BoardResolution, BoardResolutionStatus,
-    ResolvedBoardEntry, RpcError, SwarmId,
+    BoardEntry, BoardEntryKind, BoardEventKind, BoardPayload, BoardResolution,
+    BoardResolutionStatus, CardKind, ResolvedBoardEntry, RpcError, SwarmId,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -35,6 +39,11 @@ struct BoardPostV2Params {
     payload: Option<BoardPayload>,
     #[serde(default)]
     delegated_by: Option<String>,
+    /// Optional canonical typed Board Event kind (`OPP-05`, `OPP-13`, ADR 0021).
+    #[serde(default)]
+    event_kind: Option<BoardEventKind>,
+    #[serde(default)]
+    event_details: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -47,6 +56,12 @@ struct BoardListParams {
     canonical: Option<bool>,
     #[serde(default)]
     kind: Option<BoardEntryKind>,
+    /// Optional canonical 5-kind filter (`message | card | card_response | event | resolve`, `OPP-05`).
+    #[serde(default)]
+    canonical_kind: Option<String>,
+    /// When `true`, returns `PR-02` read-side upcasted entries (`OPP-05`).
+    #[serde(default)]
+    upcast: Option<bool>,
     #[serde(default)]
     thread_id: Option<String>,
     #[serde(default)]
@@ -69,6 +84,10 @@ struct BoardResolveParams {
     rationale: Option<String>,
     #[serde(default)]
     body: Option<String>,
+    /// Non-impersonating delegation principal (`--from <acting_agent> --delegated-by <principal>`,
+    /// `OPP-06`, `[D83]`, `PR-08`).
+    #[serde(default)]
+    delegated_by: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -145,6 +164,53 @@ impl DaemonState {
         let thread_id = validate_optional_board_ref_id("thread_id", params.thread_id)?;
         let reply_to = validate_optional_board_ref_id("reply_to", params.reply_to)?;
 
+        if let Some(event_kind) = params.event_kind {
+            if params.payload.is_some() || params.kind.is_some() {
+                return Err(RpcError::new(
+                    RpcError::INVALID_PARAMS,
+                    "board.post with 'event_kind' must not also specify legacy 'kind' or 'payload'",
+                ));
+            }
+            if delegated_by.is_some() {
+                return Err(RpcError::new(
+                    RpcError::INVALID_PARAMS,
+                    "board.post typed events do not accept 'delegated_by'",
+                ));
+            }
+            let swarm_arc = self.get_swarm(&params.swarm_id).await?;
+            let bus_kp = self.load_or_generate_bus_identity_key().await?;
+            let author_peer = bus_kp.peer_id();
+            let entry = {
+                let mut swarm = swarm_arc.lock().await;
+                let (entry, _env) = swarm
+                    .post_board_event_signed(
+                        &params.from,
+                        event_kind,
+                        params.body,
+                        params.event_details.unwrap_or_default(),
+                        thread_id,
+                        reply_to,
+                        author_peer,
+                        &bus_kp,
+                        &Ed25519Verifier,
+                    )
+                    .await
+                    .map_err(map_core_err)?;
+                entry
+            };
+            self.flush_swarm_events(&params.swarm_id).await;
+            if event_kind != BoardEventKind::StallDetected {
+                self.notify_swarm_activity(&params.swarm_id).await;
+            }
+            self.sync_swarm_stall_status(&params.swarm_id).await;
+            return Ok(json!({
+                "message": entry,
+                "entry": entry,
+                "canonical_kind": CanonicalBoardKind::Event,
+                "wake_ups": [],
+            }));
+        }
+
         if let Some(ref payload) = params.payload {
             if payload.kind() != kind {
                 return Err(RpcError::new(
@@ -158,9 +224,23 @@ impl DaemonState {
             }
             match payload {
                 BoardPayload::Card(card_payload) => {
+                    if is_internal_board_meta_card(card_payload) {
+                        return Err(RpcError::new(
+                            RpcError::INVALID_PARAMS,
+                            "board.post cannot forge internal system event/triage meta-cards",
+                        ));
+                    }
                     card_payload
                         .validate()
                         .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
+                    if matches!(card_payload.kind, CardKind::Approval { .. })
+                        && delegated_by.is_some()
+                    {
+                        return Err(RpcError::new(
+                            RpcError::INVALID_PARAMS,
+                            "CardKind::Approval cannot be posted with 'delegated_by' ([D68]/[D70])",
+                        ));
+                    }
                     let now_ms = self.clock().now_ms();
                     self.validate_approval_card_against_store(card_payload, now_ms)
                         .await?;
@@ -272,6 +352,13 @@ impl DaemonState {
         let params: BoardListParams = parse_params(params)?;
         validate_id_slug("swarm_id", params.swarm_id.as_str())?;
         let filter_thread = validate_optional_board_ref_id("thread_id", params.thread_id)?;
+        let canonical_kind_filter = match params.canonical_kind.as_deref() {
+            Some(raw) => Some(
+                CanonicalBoardKind::from_str(raw)
+                    .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?,
+            ),
+            None => None,
+        };
 
         let swarm_arc = self.get_swarm(&params.swarm_id).await?;
         let swarm = swarm_arc.lock().await;
@@ -279,7 +366,10 @@ impl DaemonState {
         let since_seq = params.since_seq.unwrap_or(0);
         let canonical = params.canonical.unwrap_or(false);
         let open_only = params.open_only.unwrap_or(false);
-        let include_resolutions = params.include_resolutions.unwrap_or(!open_only);
+        let upcast = params.upcast.unwrap_or(false);
+        let include_resolutions = params
+            .include_resolutions
+            .unwrap_or(!open_only || canonical_kind_filter == Some(CanonicalBoardKind::Resolve));
 
         let all_resolved = swarm.resolved_board_entries(canonical);
         let filtered_resolved: Vec<ResolvedBoardEntry> = all_resolved
@@ -293,6 +383,11 @@ impl DaemonState {
                     return false;
                 }
                 if open_only && (resolved.is_resolved || entry.is_resolution_op()) {
+                    return false;
+                }
+                if let Some(ck_filter) = canonical_kind_filter
+                    && canonical_board_kind(entry) != ck_filter
+                {
                     return false;
                 }
                 if let Some(kind_filter) = params.kind {
@@ -310,6 +405,12 @@ impl DaemonState {
                     }
                 }
                 true
+            })
+            .map(|mut resolved| {
+                if upcast {
+                    resolved.entry = upcast_board_entry(&resolved.entry);
+                }
+                resolved
             })
             .collect();
 
@@ -338,6 +439,11 @@ impl DaemonState {
                 "board.resolve 'from' must not be empty",
             ));
         }
+        let delegated_by = epsilon_core::swarm::validate_delegated_by(
+            &params.from,
+            params.delegated_by.as_deref(),
+        )
+        .map_err(map_core_err)?;
         let target_op_id = validate_board_ref_id("target_op_id", &params.target_op_id)?;
         let status = params.status.unwrap_or(BoardResolutionStatus::Resolved);
 
@@ -392,11 +498,12 @@ impl DaemonState {
                 resolver_op_id: None,
             };
             let (entry, _env, wakes) = swarm
-                .resolve_board_entry_signed(
+                .resolve_board_entry_delegated_signed(
                     &params.from,
                     &target_op_id,
                     resolution,
                     body,
+                    delegated_by,
                     author_peer,
                     &bus_kp,
                     &Ed25519Verifier,

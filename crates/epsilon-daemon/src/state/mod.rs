@@ -5,7 +5,7 @@ mod compaction;
 mod config;
 mod drain;
 mod driver;
-mod params;
+pub(crate) mod params;
 mod rpc_gemini;
 mod rpc_project;
 mod rpc_session;
@@ -986,6 +986,11 @@ impl DaemonState {
                     if self.is_session_killed(session_id) {
                         continue;
                     }
+                    if let Some(swarm_id) = self.find_swarm_id_for_session(session_id).await {
+                        let (ev_kind, summary, details) = trigger.to_board_event();
+                        self.emit_swarm_board_event(&swarm_id, ev_kind, summary, details)
+                            .await;
+                    }
                     if let Ok(record) = self.ensure_session_loaded(session_id).await {
                         let mut metadata = BTreeMap::new();
                         metadata.insert("schedule_id".to_owned(), schedule_id.as_str().to_owned());
@@ -1024,6 +1029,9 @@ impl DaemonState {
                             .set_member_state(epsilon_core::COORDINATOR_NAME, MemberState::Working)
                             .await;
                     }
+                    let (ev_kind, summary, details) = trigger.to_board_event();
+                    self.emit_swarm_board_event(swarm_id, ev_kind, summary, details)
+                        .await;
                     if let Ok(record) = self.ensure_session_loaded(coordinator_session_id).await {
                         let mut metadata = BTreeMap::new();
                         metadata.insert("swarm_id".to_owned(), swarm_id.as_str().to_owned());
@@ -1477,6 +1485,7 @@ impl DaemonState {
             "card.respond" => Box::pin(self.rpc_card_respond(params)).await,
             "card.resolve" => Box::pin(self.rpc_card_resolve(params)).await,
             "card.cancel" => Box::pin(self.rpc_card_cancel(params)).await,
+            "card.triage" => Box::pin(self.rpc_card_triage(params)).await,
             "card.list" => self.rpc_card_list(params).await,
             "card.show" | "card.get" => self.rpc_card_show(params).await,
             "schedule.create" => self.rpc_schedule_create(params).await,

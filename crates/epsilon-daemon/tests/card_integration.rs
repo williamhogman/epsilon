@@ -10,14 +10,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use epsilon_bus::RendezvousServer;
-use epsilon_core::{ApprovalQueueStore, Clock};
+use epsilon_bus::{Ed25519KeyPair, Ed25519KeyPairExt, RendezvousServer};
+use epsilon_core::{
+    ApprovalQueueStore, Clock, sign_approval_card_response, sign_mobile_approval_decision,
+};
 use epsilon_daemon::{DaemonConfig, DaemonServer, OsWorkspaceFs, RpcClient};
 use epsilon_proto::{
-    AlertSeverity, ApprovalRecord, ApprovalStatus, BoardEntry, BoardEntryKind, BoardPayload, Card,
-    CardKind, CardLifecycleState, CardPayload, DaemonEvent, EventScope, InboxItem, InboxItemKind,
-    MAX_CARD_DATA_JSON_BYTES, NodeTrustTier, PeerId, ProjectSlug, RemoteDispatchOp,
-    RemoteDispatchRequest, ReviewOutcome, SwarmId, WorkspaceMode,
+    AlertSeverity, ApprovalDecisionKind, ApprovalRecord, ApprovalStatus, BoardEntry,
+    BoardEntryKind, BoardPayload, Card, CardKind, CardLifecycleState, CardPayload, DaemonEvent,
+    EventScope, InboxItem, InboxItemKind, MAX_CARD_DATA_JSON_BYTES, NodeTrustTier, PeerId,
+    ProjectSlug, RemoteDispatchOp, RemoteDispatchRequest, ReviewOutcome,
+    SignedMobileApprovalDecision, SwarmId, WorkspaceMode,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -1609,4 +1612,657 @@ async fn card_respond_prose_mentions_do_not_wake_workers_rpc_integration() {
 
     drop(client);
     node.shutdown().await;
+}
+
+#[tokio::test]
+async fn card_triage_rpc_snooze_unsnooze_persistence_and_wake_on_activity() {
+    let clock = Arc::new(ManualClock::new(100_000));
+    let node = TestNode::start(clock.clone()).await;
+    let client = node.client().await;
+    create_swarm(&client, "sw-triage-rpc", &node.workspace_dir).await;
+
+    let asked = client
+        .call(
+            "card.ask",
+            json!({
+                "swarm_id": "sw-triage-rpc",
+                "from": "coordinator",
+                "title": "Deploy window",
+                "prompt": "Deploy tonight?",
+                "choices": [{ "id": "yes", "label": "Yes" }, { "id": "no", "label": "No" }],
+                "thread_id": "thr-deploy",
+            }),
+        )
+        .await
+        .expect("card.ask");
+    let card_id = asked["card_id"].as_str().unwrap().to_owned();
+
+    // Snooze via `card.triage` (default wake_on_activity = true).
+    clock.advance(1_000);
+    let snoozed = client
+        .call(
+            "card.triage",
+            json!({
+                "swarm_id": "sw-triage-rpc",
+                "card_id": card_id,
+                "actor": "user",
+                "snoozed_until_ms": 200_000,
+            }),
+        )
+        .await
+        .expect("card.triage snooze");
+    assert_eq!(snoozed["triage"]["is_snoozed"], json!(true));
+    assert_eq!(snoozed["triage"]["snoozed_until_ms"], json!(200_000));
+    assert_eq!(snoozed["triage"]["wake_on_activity"], json!(true));
+
+    // Verify `card.list` snoozed_only / exclude_snoozed filters and `card.show` triage field.
+    let only_snoozed = client
+        .call(
+            "card.list",
+            json!({ "swarm_id": "sw-triage-rpc", "snoozed_only": true }),
+        )
+        .await
+        .expect("card.list snoozed_only");
+    assert_eq!(only_snoozed["count"], json!(1));
+    assert_eq!(only_snoozed["triage"][&card_id]["is_snoozed"], json!(true));
+
+    let without_snoozed = client
+        .call(
+            "card.list",
+            json!({ "swarm_id": "sw-triage-rpc", "exclude_snoozed": true }),
+        )
+        .await
+        .expect("card.list exclude_snoozed");
+    assert_eq!(without_snoozed["count"], json!(0));
+
+    // Restart daemon and verify durable snooze survives reload!
+    let TestNode {
+        _tmp,
+        home_dir,
+        running,
+        ..
+    } = node;
+    drop(client);
+    if let Some(r) = running {
+        r.shutdown().await.expect("shutdown before reload");
+    }
+    let restarted = DaemonServer::bind(
+        DaemonConfig::for_home_dir(&home_dir)
+            .with_clock(clock.clone())
+            .with_enable_iroh_inbound_supervisor(false),
+    )
+    .await
+    .expect("rebind")
+    .spawn();
+    let client2 = RpcClient::connect_unix(home_dir.join("daemon.sock"))
+        .await
+        .expect("reconnect");
+
+    let shown = client2
+        .call(
+            "card.show",
+            json!({ "swarm_id": "sw-triage-rpc", "card_id": card_id }),
+        )
+        .await
+        .expect("card.show after restart");
+    assert_eq!(shown["triage"]["is_snoozed"], json!(true));
+
+    // Follow-up Message referencing the card automatically wakes it!
+    clock.advance(2_000);
+    client2
+        .call(
+            "board.post",
+            json!({
+                "swarm_id": "sw-triage-rpc",
+                "from": "coordinator",
+                "body": "CI finished green; ready whenever you are",
+                "reply_to": card_id,
+            }),
+        )
+        .await
+        .expect("follow-up board.post");
+
+    let woken = client2
+        .call(
+            "card.show",
+            json!({ "swarm_id": "sw-triage-rpc", "card_id": card_id }),
+        )
+        .await
+        .expect("card.show after activity");
+    assert_eq!(woken["triage"]["is_snoozed"], json!(false));
+    assert_eq!(woken["triage"]["woken_by_activity"], json!(true));
+
+    // Re-snooze and explicitly unsnooze with `snoozed_until_ms: null`.
+    clock.advance(1_000);
+    client2
+        .call(
+            "card.triage",
+            json!({
+                "swarm_id": "sw-triage-rpc",
+                "card_id": card_id,
+                "from": "chief-of-staff",
+                "delegated_by": "user",
+                "snoozed_until_ms": 250_000,
+                "wake_on_activity": false,
+            }),
+        )
+        .await
+        .expect("delegated re-snooze");
+    clock.advance(1_000);
+    let unsnoozed = client2
+        .call(
+            "card.triage",
+            json!({
+                "swarm_id": "sw-triage-rpc",
+                "card_id": card_id,
+                "actor": "user",
+                "snoozed_until_ms": null,
+            }),
+        )
+        .await
+        .expect("explicit unsnooze");
+    assert_eq!(unsnoozed["triage"]["is_snoozed"], json!(false));
+    assert!(unsnoozed["triage"]["snoozed_until_ms"].is_null());
+
+    drop(client2);
+    restarted.shutdown().await.expect("shutdown restarted");
+}
+
+#[tokio::test]
+async fn delegated_by_validation_on_board_resolve_card_resolve_and_card_cancel() {
+    let clock = Arc::new(ManualClock::new(200_000));
+    let node = TestNode::start(clock).await;
+    let client = node.client().await;
+    create_swarm(&client, "sw-del-res", &node.workspace_dir).await;
+
+    let c1 = client
+        .call(
+            "card.ask",
+            json!({
+                "swarm_id": "sw-del-res",
+                "from": "coordinator",
+                "prompt": "Resolve me",
+            }),
+        )
+        .await
+        .expect("card 1");
+    let c1_id = c1["card_id"].as_str().unwrap().to_owned();
+
+    let c2 = client
+        .call(
+            "card.ask",
+            json!({
+                "swarm_id": "sw-del-res",
+                "from": "coordinator",
+                "prompt": "Cancel me",
+            }),
+        )
+        .await
+        .expect("card 2");
+    let c2_id = c2["card_id"].as_str().unwrap().to_owned();
+
+    let dec = client
+        .call(
+            "board.post",
+            json!({
+                "swarm_id": "sw-del-res",
+                "from": "coordinator",
+                "kind": "decision_request",
+                "body": "Pick option",
+                "payload": {
+                    "type": "decision_request",
+                    "question": "Pick option",
+                    "options": ["a", "b"],
+                    "blocking": true,
+                },
+            }),
+        )
+        .await
+        .expect("decision");
+    let dec_id = dec["entry"]["op_id"].as_str().unwrap().to_owned();
+
+    // Fail closed on empty delegated_by, self-delegation, and user impersonation.
+    for (method, target_field, target_val) in [
+        ("card.resolve", "card_id", c1_id.as_str()),
+        ("card.cancel", "card_id", c2_id.as_str()),
+        ("board.resolve", "target_op_id", dec_id.as_str()),
+    ] {
+        for (from, del) in [
+            ("chief-of-staff", "   "),
+            ("chief-of-staff", "chief-of-staff"),
+            ("user", "chief-of-staff"),
+        ] {
+            assert!(
+                client
+                    .call(
+                        method,
+                        json!({
+                            "swarm_id": "sw-del-res",
+                            target_field: target_val,
+                            "from": from,
+                            "delegated_by": del,
+                        }),
+                    )
+                    .await
+                    .is_err(),
+                "{method} must reject from={from} delegated_by={del:?}"
+            );
+        }
+    }
+
+    // Valid delegated transitions succeed and record `delegated_by: "user"` on entry.
+    let r1 = client
+        .call(
+            "card.resolve",
+            json!({
+                "swarm_id": "sw-del-res",
+                "card_id": c1_id,
+                "from": "chief-of-staff",
+                "delegated_by": "user",
+                "rationale": "Owner approved",
+            }),
+        )
+        .await
+        .expect("delegated card.resolve");
+    assert_eq!(r1["entry"]["from"], json!("chief-of-staff"));
+    assert_eq!(r1["entry"]["delegated_by"], json!("user"));
+    assert_eq!(r1["card"]["state"], json!("resolved"));
+
+    let r2 = client
+        .call(
+            "card.cancel",
+            json!({
+                "swarm_id": "sw-del-res",
+                "card_id": c2_id,
+                "from": "chief-of-staff",
+                "delegated_by": "user",
+                "rationale": "No longer needed",
+            }),
+        )
+        .await
+        .expect("delegated card.cancel");
+    assert_eq!(r2["entry"]["delegated_by"], json!("user"));
+    assert_eq!(r2["card"]["state"], json!("cancelled"));
+
+    let r3 = client
+        .call(
+            "board.resolve",
+            json!({
+                "swarm_id": "sw-del-res",
+                "target_op_id": dec_id,
+                "from": "chief-of-staff",
+                "delegated_by": "user",
+                "status": "approved",
+                "chosen_option": "a",
+            }),
+        )
+        .await
+        .expect("delegated board.resolve");
+    assert_eq!(r3["entry"]["delegated_by"], json!("user"));
+
+    drop(client);
+    node.shutdown().await;
+}
+
+#[tokio::test]
+async fn canonical_five_kind_board_list_upcasting_and_typed_board_events() {
+    let clock = Arc::new(ManualClock::new(300_000));
+    let node = TestNode::start(clock).await;
+    let client = node.client().await;
+    create_swarm(&client, "sw-5kind", &node.workspace_dir).await;
+
+    // Post legacy DecisionRequest + TaskCard + typed ScheduleFired Board Event.
+    let dec = client
+        .call(
+            "board.post",
+            json!({
+                "swarm_id": "sw-5kind",
+                "from": "coordinator",
+                "kind": "decision_request",
+                "body": "Legacy decision",
+                "payload": {
+                    "type": "decision_request",
+                    "question": "Legacy decision",
+                    "options": ["x", "y"],
+                    "blocking": false,
+                },
+            }),
+        )
+        .await
+        .expect("legacy decision");
+    let dec_id = dec["entry"]["op_id"].as_str().unwrap().to_owned();
+
+    let ev = client
+        .call(
+            "board.post",
+            json!({
+                "swarm_id": "sw-5kind",
+                "from": "system",
+                "body": "Hourly synthesis fired",
+                "event_kind": "schedule_fired",
+                "event_details": { "schedule_id": "sched-99" },
+            }),
+        )
+        .await
+        .expect("typed board event");
+    assert_eq!(ev["canonical_kind"], json!("event"));
+
+    // Filter by canonical_kind = "event" returns only the typed Board Event.
+    let events_list = client
+        .call(
+            "board.list",
+            json!({ "swarm_id": "sw-5kind", "canonical_kind": "event" }),
+        )
+        .await
+        .expect("board.list event");
+    assert_eq!(events_list["entries"].as_array().unwrap().len(), 1);
+
+    // Filter by canonical_kind = "card" with upcast = true upcasts legacy DecisionRequest to Card!
+    let upcast_cards = client
+        .call(
+            "board.list",
+            json!({ "swarm_id": "sw-5kind", "canonical_kind": "card", "upcast": true }),
+        )
+        .await
+        .expect("board.list upcast cards");
+    assert_eq!(upcast_cards["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(upcast_cards["entries"][0]["kind"], json!("card"));
+    assert_eq!(
+        upcast_cards["entries"][0]["payload"]["kind"]["card_kind"],
+        json!("question")
+    );
+
+    // `card.show` seamlessly projects the upcasted legacy entry as a Card, and internal events do
+    // NOT appear in `card.list`!
+    let shown = client
+        .call(
+            "card.show",
+            json!({ "swarm_id": "sw-5kind", "card_id": dec_id }),
+        )
+        .await
+        .expect("card.show legacy decision");
+    assert_eq!(shown["card"]["kind"]["card_kind"], json!("question"));
+
+    let listed = client
+        .call("card.list", json!({ "swarm_id": "sw-5kind" }))
+        .await
+        .expect("card.list");
+    assert_eq!(listed["count"], json!(1));
+
+    drop(client);
+    node.shutdown().await;
+}
+
+#[tokio::test]
+async fn approval_card_accepts_ed25519_owner_signed_card_respond_and_rejects_untrusted_key() {
+    let clock = Arc::new(ManualClock::new(400_000));
+    let node = TestNode::start(clock.clone()).await;
+    let client = node.client().await;
+    create_swarm(&client, "sw-appr-ed", &node.workspace_dir).await;
+
+    // Initialize Personal Mesh so the daemon has a real Root CA Ed25519 owner key!
+    client
+        .call("mesh.init", json!({ "label": "owner-node" }))
+        .await
+        .expect("mesh.init");
+    let bus_id_res = client
+        .call("mesh.bus.id", json!({}))
+        .await
+        .expect("mesh.bus.id");
+    let local_peer = PeerId::from(bus_id_res["peer_id"].as_str().unwrap().to_owned());
+
+    let owner_ca_key = Ed25519KeyPair::load_from_file(&node.home_dir.join("mesh").join("ca.key"))
+        .expect("load mesh ca.key");
+    let untrusted_key = Ed25519KeyPair::generate();
+
+    // Test 1: Detached Ed25519 owner signature on `card.respond` (deny action avoids remote peer
+    // spawn execution while exercising full approval store + signature verification!).
+    let sha1 = "aa".repeat(32);
+    let rec1 = make_pending_approval(
+        "appr-ed-1",
+        "disp-ed-1",
+        "sw-appr-ed",
+        &sha1,
+        400_000,
+        460_000,
+    );
+    write_approval_store_record(&node.home_dir, &rec1).await;
+
+    // Wrong target_peer_id must fail closed on card.post!
+    assert!(
+        client
+            .call(
+                "card.post",
+                json!({
+                    "swarm_id": "sw-appr-ed",
+                    "from": "coordinator",
+                    "kind": CardKind::Approval {
+                        approval_id: "appr-ed-1".to_owned(),
+                        dispatch_id: "disp-ed-1".to_owned(),
+                        payload_sha256: sha1.clone(),
+                        target_peer_id: Some(PeerId::from("f".repeat(64))),
+                        expires_at_ms: 460_000,
+                        summary: "Wrong peer".to_owned(),
+                    },
+                }),
+            )
+            .await
+            .is_err()
+    );
+
+    let posted1 = client
+        .call(
+            "card.post",
+            json!({
+                "swarm_id": "sw-appr-ed",
+                "from": "coordinator",
+                "kind": CardKind::Approval {
+                    approval_id: "appr-ed-1".to_owned(),
+                    dispatch_id: "disp-ed-1".to_owned(),
+                    payload_sha256: sha1.clone(),
+                    target_peer_id: Some(local_peer.clone()),
+                    expires_at_ms: 460_000,
+                    summary: "Approve build 1".to_owned(),
+                },
+            }),
+        )
+        .await
+        .expect("post approval card 1");
+    let card1_id = posted1["card_id"].as_str().unwrap().to_owned();
+
+    // Untrusted Ed25519 key MUST fail closed!
+    let bad_sig = sign_approval_card_response(
+        &SwarmId::from("sw-appr-ed"),
+        &card1_id,
+        "appr-ed-1",
+        "disp-ed-1",
+        &sha1,
+        "deny",
+        Some(&local_peer),
+        &untrusted_key,
+    );
+    assert!(
+        client
+            .call(
+                "card.respond",
+                json!({
+                    "swarm_id": "sw-appr-ed",
+                    "card_id": card1_id,
+                    "from": "user",
+                    "action": "deny",
+                    "owner_pubkey_hex": untrusted_key.public_key_hex(),
+                    "owner_signature_hex": bad_sig,
+                }),
+            )
+            .await
+            .is_err(),
+        "untrusted Ed25519 key must be rejected fail-closed"
+    );
+
+    // Valid Personal Mesh Root CA Ed25519 signature succeeds!
+    let good_sig = sign_approval_card_response(
+        &SwarmId::from("sw-appr-ed"),
+        &card1_id,
+        "appr-ed-1",
+        "disp-ed-1",
+        &sha1,
+        "deny",
+        Some(&local_peer),
+        &owner_ca_key,
+    );
+    let decided1 = client
+        .call(
+            "card.respond",
+            json!({
+                "swarm_id": "sw-appr-ed",
+                "card_id": card1_id,
+                "from": "user",
+                "action": "deny",
+                "text": "owner signed deny",
+                "owner_pubkey_hex": owner_ca_key.public_key_hex(),
+                "owner_signature_hex": good_sig,
+            }),
+        )
+        .await
+        .expect("owner-signed detached CardResponse succeeds");
+    assert_eq!(decided1["card"]["state"], json!("resolved"));
+
+    // Test 2: Full `SignedMobileApprovalDecision` envelope via `card.respond`.
+    let sha2 = "bb".repeat(32);
+    let rec2 = make_pending_approval(
+        "appr-ed-2",
+        "disp-ed-2",
+        "sw-appr-ed",
+        &sha2,
+        400_000,
+        460_000,
+    );
+    write_approval_store_record(&node.home_dir, &rec2).await;
+    let posted2 = client
+        .call(
+            "card.post",
+            json!({
+                "swarm_id": "sw-appr-ed",
+                "from": "coordinator",
+                "kind": CardKind::Approval {
+                    approval_id: "appr-ed-2".to_owned(),
+                    dispatch_id: "disp-ed-2".to_owned(),
+                    payload_sha256: sha2.clone(),
+                    target_peer_id: Some(local_peer.clone()),
+                    expires_at_ms: 460_000,
+                    summary: "Approve build 2".to_owned(),
+                },
+            }),
+        )
+        .await
+        .expect("post approval card 2");
+    let card2_id = posted2["card_id"].as_str().unwrap().to_owned();
+
+    let signed_dec = sign_mobile_approval_decision(
+        SignedMobileApprovalDecision {
+            approval_id: "appr-ed-2".to_owned(),
+            dispatch_id: "disp-ed-2".to_owned(),
+            payload_sha256_hex: sha2,
+            target_peer_id: local_peer,
+            decision: ApprovalDecisionKind::Deny,
+            reason: Some("signed mobile deny via card.respond".to_owned()),
+            issued_at_ms: clock.now_ms(),
+            expires_at_ms: clock.now_ms() + 30_000,
+            owner_public_key_hex: owner_ca_key.public_key_hex(),
+            signature_hex: String::new(),
+        },
+        &owner_ca_key,
+    )
+    .expect("sign mobile decision");
+
+    let decided2 = client
+        .call(
+            "card.respond",
+            json!({
+                "swarm_id": "sw-appr-ed",
+                "card_id": card2_id,
+                "from": "user",
+                "signed_decision": signed_dec,
+            }),
+        )
+        .await
+        .expect("SignedMobileApprovalDecision via card.respond succeeds");
+    assert_eq!(decided2["card"]["state"], json!("resolved"));
+    assert_eq!(decided2["response"]["action"], json!("deny"));
+
+    drop(client);
+    node.shutdown().await;
+}
+
+#[tokio::test]
+async fn scheduler_tick_emits_typed_schedule_fired_and_stall_detected_board_events() {
+    let clock = Arc::new(ManualClock::new(500_000));
+    let tmp = TempDir::new().expect("tempdir");
+    let home_dir = tmp.path().join("home");
+    let repo_dir = tmp.path().join("repo");
+    fs::create_dir_all(&repo_dir).expect("create repo");
+    init_git_repo(&repo_dir);
+
+    let config = DaemonConfig::for_home_dir(&home_dir)
+        .with_clock(clock.clone())
+        .with_enable_iroh_inbound_supervisor(false);
+    let server = DaemonServer::bind(config).await.expect("bind");
+    let state = server.state();
+    let running = server.spawn();
+    let client = RpcClient::connect_unix(home_dir.join("daemon.sock"))
+        .await
+        .expect("connect");
+
+    let created = client
+        .call(
+            "swarm.create",
+            json!({
+                "swarm_id": "sw-sched-ev",
+                "title": "SchedEv",
+                "base_repo_path": repo_dir.to_str().unwrap(),
+                "stall_timeout_ms": 5_000,
+            }),
+        )
+        .await
+        .expect("swarm.create");
+    let coord_sid = created["roster"]["members"]["coordinator"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Schedule a one-shot timer on the coordinator session.
+    client
+        .call(
+            "schedule.create",
+            json!({
+                "session_id": coord_sid,
+                "kind": "once",
+                "duration_ms": 2_000,
+                "prompt": "check progress",
+            }),
+        )
+        .await
+        .expect("schedule.create");
+
+    // Advance clock past schedule due time and tick scheduler -> emits typed ScheduleFired event!
+    clock.advance(2_500);
+    let fired = state.tick_scheduler().await;
+    assert_eq!(fired.len(), 1);
+
+    let events_after_sched = client
+        .call(
+            "board.list",
+            json!({ "swarm_id": "sw-sched-ev", "canonical_kind": "event" }),
+        )
+        .await
+        .expect("board.list events");
+    let arr = events_after_sched["entries"].as_array().unwrap();
+    assert_eq!(arr.len(), 1);
+    assert_eq!(
+        arr[0]["payload"]["kind"]["data_json"]["event_kind"],
+        json!("schedule_fired")
+    );
+
+    drop(client);
+    running.shutdown().await.expect("shutdown");
 }

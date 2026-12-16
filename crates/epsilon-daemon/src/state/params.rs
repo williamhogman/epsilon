@@ -597,6 +597,22 @@ pub(super) struct BoardTailParams {
     pub(super) canonical: Option<bool>,
 }
 
+/// Wire parameters for durable `card.triage` snooze / unsnooze RPC (`OPP-06`, `[D83]`, `[D85]`, ADR 0021).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CardTriageParams {
+    pub(crate) swarm_id: SwarmId,
+    pub(crate) card_id: String,
+    #[serde(alias = "from")]
+    pub(crate) actor: String,
+    #[serde(default)]
+    pub(crate) snoozed_until_ms: Option<u64>,
+    #[serde(default)]
+    pub(crate) wake_on_activity: Option<bool>,
+    #[serde(default)]
+    pub(crate) delegated_by: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct McpServersParams {
