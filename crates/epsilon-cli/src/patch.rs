@@ -1,8 +1,9 @@
 //! Deterministic atomic CLI edit helper (`epsilon patch`, ADR 0003 `[D17]`, PR-03, PR-08).
 //!
-//! Applies exact search/replace edits from CLI flags or JSON on stdin, failing closed on missing
-//! or ambiguous matches and writing atomically via a same-directory temp file + rename so partial
-//! writes can never corrupt target files.
+//! Applies exact search/replace edits from CLI flags, auto-detected raw multiline SEARCH/REPLACE
+//! blocks on stdin (`FILE: <path>` + `<<<<<<< SEARCH` / `=======` / `>>>>>>> REPLACE`), or JSON on
+//! stdin, failing closed on missing or ambiguous matches and writing atomically via a
+//! same-directory temp file + rename so partial writes can never corrupt target files.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -76,17 +77,24 @@ pub enum JsonPatchSpec {
     Many(Vec<FileEdit>),
 }
 
+const RAW_SEARCH_MARKER: &str = "<<<<<<< SEARCH";
+const RAW_DIVIDER_MARKER: &str = "=======";
+const RAW_REPLACE_MARKER: &str = ">>>>>>> REPLACE";
+
 impl JsonPatchSpec {
-    /// Parse a strict JSON patch specification string fail-closed.
+    /// Parse a stdin patch specification fail-closed, auto-detecting JSON (when trimmed input
+    /// starts with `{` or `[`) vs raw multiline `FILE:` / `<<<<<<< SEARCH` / `=======` /
+    /// `>>>>>>> REPLACE` blocks (`PR-08`).
     pub fn parse_json(raw: &str) -> PatchResult<Vec<FileEdit>> {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return Err(PatchError::InvalidSpec(
-                "patch JSON input on stdin is empty".to_owned(),
-            ));
-        }
-        let parsed: Self = serde_json::from_str(trimmed)
-            .map_err(|err| PatchError::InvalidSpec(format!("malformed patch JSON: {err}")))?;
+        parse_stdin_spec(raw)
+    }
+
+    fn parse_strict_json(trimmed: &str) -> PatchResult<Vec<FileEdit>> {
+        let parsed: Self = serde_json::from_str(trimmed).map_err(|err| {
+            PatchError::InvalidSpec(format!(
+                "malformed patch JSON: {err} (hint: for multi-line edits without JSON escaping, use raw FILE:/<<<<<<< SEARCH/=======/>>>>>>> REPLACE blocks)"
+            ))
+        })?;
         let edits = match parsed {
             Self::Single(edit) => vec![edit],
             Self::SingleFileBatch(batch) => batch
@@ -108,6 +116,229 @@ impl JsonPatchSpec {
         }
         Ok(edits)
     }
+}
+
+/// Auto-detect and parse stdin patch input: JSON when leading non-whitespace starts with `{` or
+/// `[`, otherwise raw multiline delimited SEARCH/REPLACE blocks (`PR-08`).
+pub fn parse_stdin_spec(raw: &str) -> PatchResult<Vec<FileEdit>> {
+    let trimmed_start = raw.trim_start();
+    if trimmed_start.is_empty() {
+        return Err(PatchError::InvalidSpec(
+            "patch input on stdin is empty".to_owned(),
+        ));
+    }
+    if trimmed_start.starts_with('{') || trimmed_start.starts_with('[') {
+        JsonPatchSpec::parse_strict_json(trimmed_start.trim_end())
+    } else {
+        parse_raw_block_spec(raw)
+    }
+}
+
+/// Parse one or more raw multiline delimited SEARCH/REPLACE blocks fail-closed (`PR-08`).
+///
+/// Format:
+/// ```text
+/// FILE: path/to/file.rs
+/// replace_all: true
+/// <<<<<<< SEARCH
+/// exact old lines
+/// =======
+/// exact new lines
+/// >>>>>>> REPLACE
+/// ```
+///
+/// Multiple blocks may either repeat `FILE: <path>` or omit `FILE:` to reuse the previous
+/// file header. `replace_all: true|false` applies only to the immediately following block
+/// (default `false`).
+pub fn parse_raw_block_spec(raw: &str) -> PatchResult<Vec<FileEdit>> {
+    enum State<'a> {
+        Header,
+        Search {
+            file: PathBuf,
+            replace_all: bool,
+            start_line: usize,
+            search_lines: Vec<(&'a str, &'a str)>,
+        },
+        Replace {
+            file: PathBuf,
+            replace_all: bool,
+            start_line: usize,
+            old: String,
+            replace_lines: Vec<(&'a str, &'a str)>,
+        },
+    }
+
+    let mut state = State::Header;
+    let mut current_file: Option<PathBuf> = None;
+    let mut pending_replace_all: Option<bool> = None;
+    let mut has_unconsumed_header = false;
+    let mut edits = Vec::new();
+
+    for (idx, raw_line) in raw.split_inclusive('\n').enumerate() {
+        let line_no = idx + 1;
+        let (body, ending) = if let Some(stripped) = raw_line.strip_suffix("\r\n") {
+            (stripped, "\r\n")
+        } else if let Some(stripped) = raw_line.strip_suffix('\n') {
+            (stripped, "\n")
+        } else {
+            (raw_line, "")
+        };
+
+        state = match state {
+            State::Header => {
+                if body.trim().is_empty() {
+                    State::Header
+                } else if body == RAW_SEARCH_MARKER {
+                    let Some(file) = current_file.clone() else {
+                        return Err(PatchError::InvalidSpec(format!(
+                            "line {line_no}: missing 'FILE: <path>' header before '{RAW_SEARCH_MARKER}'"
+                        )));
+                    };
+                    let replace_all = pending_replace_all.take().unwrap_or(false);
+                    has_unconsumed_header = false;
+                    State::Search {
+                        file,
+                        replace_all,
+                        start_line: line_no,
+                        search_lines: Vec::new(),
+                    }
+                } else if let Some((key, val)) = body.split_once(':') {
+                    match key.trim().to_ascii_lowercase().as_str() {
+                        "file" => {
+                            let path_str = val.trim();
+                            if path_str.is_empty() {
+                                return Err(PatchError::InvalidSpec(format!(
+                                    "line {line_no}: empty path in 'FILE:' header"
+                                )));
+                            }
+                            current_file = Some(PathBuf::from(path_str));
+                            has_unconsumed_header = true;
+                            State::Header
+                        }
+                        "replace_all" | "replace-all" => {
+                            let parsed_bool = match val.trim().to_ascii_lowercase().as_str() {
+                                "true" => true,
+                                "false" => false,
+                                other => {
+                                    return Err(PatchError::InvalidSpec(format!(
+                                        "line {line_no}: invalid 'replace_all' value '{other}' (expected 'true' or 'false')"
+                                    )));
+                                }
+                            };
+                            pending_replace_all = Some(parsed_bool);
+                            has_unconsumed_header = true;
+                            State::Header
+                        }
+                        _ => {
+                            return Err(PatchError::InvalidSpec(format!(
+                                "line {line_no}: unexpected header '{body}' (expected 'FILE: <path>', 'replace_all: true|false', or '{RAW_SEARCH_MARKER}')"
+                            )));
+                        }
+                    }
+                } else {
+                    return Err(PatchError::InvalidSpec(format!(
+                        "line {line_no}: unexpected line '{body}' outside SEARCH/REPLACE block (expected 'FILE: <path>', 'replace_all: true|false', or '{RAW_SEARCH_MARKER}')"
+                    )));
+                }
+            }
+            State::Search {
+                file,
+                replace_all,
+                start_line,
+                mut search_lines,
+            } => {
+                if body == RAW_DIVIDER_MARKER {
+                    let old = join_block_lines(&search_lines);
+                    if old.is_empty() {
+                        return Err(PatchError::InvalidSpec(format!(
+                            "line {start_line}: empty SEARCH block for '{}'",
+                            file.display()
+                        )));
+                    }
+                    State::Replace {
+                        file,
+                        replace_all,
+                        start_line,
+                        old,
+                        replace_lines: Vec::new(),
+                    }
+                } else {
+                    search_lines.push((body, ending));
+                    State::Search {
+                        file,
+                        replace_all,
+                        start_line,
+                        search_lines,
+                    }
+                }
+            }
+            State::Replace {
+                file,
+                replace_all,
+                start_line,
+                old,
+                mut replace_lines,
+            } => {
+                if body == RAW_REPLACE_MARKER {
+                    let new = join_block_lines(&replace_lines);
+                    edits.push(FileEdit {
+                        file,
+                        old,
+                        new,
+                        replace_all,
+                    });
+                    State::Header
+                } else {
+                    replace_lines.push((body, ending));
+                    State::Replace {
+                        file,
+                        replace_all,
+                        start_line,
+                        old,
+                        replace_lines,
+                    }
+                }
+            }
+        };
+    }
+
+    match state {
+        State::Header => {}
+        State::Search { start_line, .. } => {
+            return Err(PatchError::InvalidSpec(format!(
+                "unterminated SEARCH block starting at line {start_line}: missing '{RAW_DIVIDER_MARKER}' delimiter"
+            )));
+        }
+        State::Replace { start_line, .. } => {
+            return Err(PatchError::InvalidSpec(format!(
+                "unterminated REPLACE block starting at line {start_line}: missing '{RAW_REPLACE_MARKER}' delimiter"
+            )));
+        }
+    }
+
+    if has_unconsumed_header {
+        return Err(PatchError::InvalidSpec(format!(
+            "dangling header at end of patch input with no following '{RAW_SEARCH_MARKER}' block"
+        )));
+    }
+    if edits.is_empty() {
+        return Err(PatchError::InvalidSpec(
+            "patch specification contains zero edits".to_owned(),
+        ));
+    }
+
+    Ok(edits)
+}
+
+fn join_block_lines(lines: &[(&str, &str)]) -> String {
+    let mut out = String::new();
+    for (idx, (body, ending)) in lines.iter().enumerate() {
+        out.push_str(body);
+        if idx + 1 < lines.len() {
+            out.push_str(ending);
+        }
+    }
+    out
 }
 
 /// Per-file summary emitted after atomic persistence.
@@ -402,5 +633,195 @@ mod tests {
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].replacements, 2);
         assert_eq!(fs::read_to_string(&direct).unwrap(), "FIRST\nSECOND\n");
+    }
+
+    #[test]
+    fn raw_stdin_single_and_multi_block_roundtrip_with_rust_lifetimes_quotes_tabs_and_newlines() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file_a = dir.path().join("lib.rs");
+        let file_b = dir.path().join("util.rs");
+
+        let original_a = concat!(
+            "pub fn greet<'a>(name: &'a str) -> &'a str {\n",
+            "\tlet raw = r#\"hello \"world\" 'x'\"#;\n",
+            "\tlet _ = raw;\n",
+            "\tname\n",
+            "}\n",
+            "\n",
+            "pub const TAG: &'static str = \"v1\";\n",
+        );
+        let original_b = "fn a() { foo(); foo(); }\n";
+        fs::write(&file_a, original_a).expect("write a");
+        fs::write(&file_b, original_b).expect("write b");
+
+        // Multi-block raw patch: two blocks under one FILE: header + a second FILE: with replace_all: true.
+        let raw_spec = format!(
+            concat!(
+                "FILE: {}\n",
+                "<<<<<<< SEARCH\n",
+                "pub fn greet<'a>(name: &'a str) -> &'a str {{\n",
+                "\tlet raw = r#\"hello \"world\" 'x'\"#;\n",
+                "\tlet _ = raw;\n",
+                "\tname\n",
+                "}}\n",
+                "=======\n",
+                "pub fn greet<'a>(name: &'a str) -> &'a str {{\n",
+                "\tlet raw = r#\"hi \"epsilon\" 'y'\"#;\n",
+                "\tlet _ = raw;\n",
+                "\tname.trim()\n",
+                "}}\n",
+                ">>>>>>> REPLACE\n",
+                "\n",
+                "<<<<<<< SEARCH\n",
+                "pub const TAG: &'static str = \"v1\";\n",
+                "=======\n",
+                "pub const TAG: &'static str = \"v2\";\n",
+                ">>>>>>> REPLACE\n",
+                "\n",
+                "FILE: {}\n",
+                "replace_all: true\n",
+                "<<<<<<< SEARCH\n",
+                "foo()\n",
+                "=======\n",
+                "bar()\n",
+                ">>>>>>> REPLACE\n",
+            ),
+            file_a.display(),
+            file_b.display()
+        );
+
+        let edits = JsonPatchSpec::parse_json(&raw_spec).expect("parse raw multi-block spec");
+        assert_eq!(edits.len(), 3);
+        assert!(!edits[0].replace_all);
+        assert!(!edits[1].replace_all);
+        assert!(edits[2].replace_all);
+
+        let reports = apply_edits(&edits).expect("apply raw edits");
+        assert_eq!(reports.len(), 2);
+
+        let expected_a = concat!(
+            "pub fn greet<'a>(name: &'a str) -> &'a str {\n",
+            "\tlet raw = r#\"hi \"epsilon\" 'y'\"#;\n",
+            "\tlet _ = raw;\n",
+            "\tname.trim()\n",
+            "}\n",
+            "\n",
+            "pub const TAG: &'static str = \"v2\";\n",
+        );
+        assert_eq!(fs::read_to_string(&file_a).unwrap(), expected_a);
+        assert_eq!(
+            fs::read_to_string(&file_b).unwrap(),
+            "fn a() { bar(); bar(); }\n"
+        );
+    }
+
+    #[test]
+    fn raw_stdin_empty_replace_deletes_exact_text_and_replace_all_does_not_leak() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("sample.rs");
+        fs::write(&file, "dup\ndup\nkeep\nremove_me\n").expect("write");
+
+        // Block 1 deletes `remove_me` + trailing newline (empty replace), Block 2 uses replace_all: true on `dup`.
+        let spec_ok = format!(
+            concat!(
+                "FILE: {}\n",
+                "<<<<<<< SEARCH\n",
+                "remove_me\n",
+                "\n",
+                "=======\n",
+                ">>>>>>> REPLACE\n",
+                "replace_all: true\n",
+                "<<<<<<< SEARCH\n",
+                "dup\n",
+                "=======\n",
+                "DUP\n",
+                ">>>>>>> REPLACE\n",
+            ),
+            file.display()
+        );
+        let edits = parse_stdin_spec(&spec_ok).expect("parse ok");
+        apply_edits(&edits).expect("apply ok");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "DUP\nDUP\nkeep\n");
+
+        // Verify `replace_all: true` on block 1 does NOT leak to block 2 (block 2 fails closed on ambiguity).
+        let spec_no_leak = format!(
+            concat!(
+                "FILE: {}\n",
+                "replace_all: true\n",
+                "<<<<<<< SEARCH\n",
+                "keep\n",
+                "=======\n",
+                "KEEP\n",
+                ">>>>>>> REPLACE\n",
+                "<<<<<<< SEARCH\n",
+                "DUP\n",
+                "=======\n",
+                "dup\n",
+                ">>>>>>> REPLACE\n",
+            ),
+            file.display()
+        );
+        let edits_no_leak = parse_stdin_spec(&spec_no_leak).expect("parse no leak");
+        assert!(edits_no_leak[0].replace_all);
+        assert!(!edits_no_leak[1].replace_all);
+        let err = apply_edits(&edits_no_leak).unwrap_err();
+        assert!(matches!(err, PatchError::Ambiguous { count: 2, .. }));
+        // Atomic phase-1 validation leaves file completely untouched on failure!
+        assert_eq!(fs::read_to_string(&file).unwrap(), "DUP\nDUP\nkeep\n");
+    }
+
+    #[test]
+    fn raw_stdin_fail_closed_on_malformed_blocks_and_preserves_json_compat() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("target.rs");
+        fs::write(&file, "hello world\n").expect("write");
+
+        // Missing SEARCH match fails closed without touching file.
+        let mismatch = format!(
+            "FILE: {}\n<<<<<<< SEARCH\nnot present\n=======\nreplacement\n>>>>>>> REPLACE\n",
+            file.display()
+        );
+        let mismatch_edits = parse_stdin_spec(&mismatch).expect("parse mismatch");
+        assert!(matches!(
+            apply_edits(&mismatch_edits),
+            Err(PatchError::NotFound { .. })
+        ));
+        assert_eq!(fs::read_to_string(&file).unwrap(), "hello world\n");
+
+        // Malformed raw specs fail closed.
+        for bad in [
+            "",
+            "   \n\t\n",
+            "<<<<<<< SEARCH\na\n=======\nb\n>>>>>>> REPLACE\n",
+            "FILE:\n<<<<<<< SEARCH\na\n=======\nb\n>>>>>>> REPLACE\n",
+            "FILE: a.rs\n<<<<<<< SEARCH\n=======\nb\n>>>>>>> REPLACE\n",
+            "FILE: a.rs\n<<<<<<< SEARCH\na\n",
+            "FILE: a.rs\n<<<<<<< SEARCH\na\n=======\nb\n",
+            "FILE: a.rs\nreplace_all: maybe\n<<<<<<< SEARCH\na\n=======\nb\n>>>>>>> REPLACE\n",
+            "FILE: a.rs\nunknown_header: 1\n<<<<<<< SEARCH\na\n=======\nb\n>>>>>>> REPLACE\n",
+            "FILE: a.rs\n",
+            "FILE: a.rs\n<<<<<<< SEARCH\na\n=======\nb\n>>>>>>> REPLACE\nFILE: b.rs\n",
+        ] {
+            assert!(
+                matches!(parse_stdin_spec(bad), Err(PatchError::InvalidSpec(_))),
+                "expected InvalidSpec for malformed raw input: {bad:?}"
+            );
+        }
+
+        // JSON auto-detection compatibility: object, batch, array, leading whitespace, and control-char error hint.
+        let arr = parse_stdin_spec(
+            r#"  [{"file":"a.rs","old":"x","new":"y"},{"file":"b.rs","old":"m","new":"n"}]"#,
+        )
+        .expect("json array with leading whitespace");
+        assert_eq!(arr.len(), 2);
+
+        let bad_json =
+            parse_stdin_spec("{\"file\":\"a.rs\",\"old\":\"line1\nline2\",\"new\":\"x\"}")
+                .unwrap_err();
+        let msg = bad_json.to_string();
+        assert!(
+            msg.contains("malformed patch JSON") && msg.contains("<<<<<<< SEARCH"),
+            "expected helpful raw-block hint on malformed JSON: {msg}"
+        );
     }
 }

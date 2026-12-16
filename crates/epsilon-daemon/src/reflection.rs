@@ -20,7 +20,7 @@ use epsilon_core::reflection::{
     calibrate_telemetry, check_defect_suppression, deduplicate_sessions_latest,
     evaluate_synthesis_gate, inherit_child_session_provenance, is_active_provenance,
     is_synthesis_trigger_id, match_and_advance_subscription, normalize_defect_key,
-    synthesis_schedule_trigger_id, verify_reflection_outcomes,
+    post_watermark_session_deltas, synthesis_schedule_trigger_id, verify_reflection_outcomes,
 };
 use epsilon_core::{
     AgentLoop, AgentLoopConfig, CoreError, CoreResult, DEFAULT_ANOMALY_LOW_CACHE_HIT_RATIO,
@@ -2089,11 +2089,6 @@ impl DaemonState {
             {
                 return false;
             }
-            if let Some(since) = params.since_ms
-                && m.recorded_at_ms < since
-            {
-                return false;
-            }
             true
         });
         reflections.retain(|r| {
@@ -2112,7 +2107,14 @@ impl DaemonState {
 
         // Deduplicate cumulative per-turn snapshots by `session_id` BEFORE tail slicing
         // so one busy multi-turn session never evicts older distinct sessions (`PR-01`).
-        let sessions = keep_tail(deduplicate_sessions_latest(&sessions), limit);
+        // When `since_ms` is specified (> 0), compute per-session deltas against each
+        // session's latest pre-window snapshot (`< since_ms`) so long-lived sessions
+        // report accurate post-window deltas rather than historical lifetime counters.
+        let deduplicated_sessions = match params.since_ms {
+            Some(since) if since > 0 => post_watermark_session_deltas(&sessions, since - 1),
+            _ => deduplicate_sessions_latest(&sessions),
+        };
+        let sessions = keep_tail(deduplicated_sessions, limit);
         let reflections = keep_tail(reflections, limit);
         let digest = build_synthesis_digest(&sessions, &reflections);
 
@@ -2264,6 +2266,113 @@ impl DaemonState {
             "resolved_defect_keys": matched_keys,
             "resolved_at_ms": resolved_at_ms,
         }))
+    }
+
+    /// Automatically mark recorded reflection findings matching `card_id` as resolved when a
+    /// self-reflection Board Card is closed via `card.respond` or `card.resolve` (`[D82]`).
+    ///
+    /// Fail-soft for non-reflection Cards: returns `Ok(0)` without touching `reflections.jsonl`
+    /// when no recorded reflection finding references `card_id`.
+    pub(crate) async fn auto_mark_reflection_resolved_for_card(
+        &self,
+        card_id: &str,
+        resolved_by_commit: Option<String>,
+        resolved_at_ms: u64,
+    ) -> CoreResult<usize> {
+        let target_card_id = card_id.to_owned();
+        let _guard = self.telemetry_lock().lock().await;
+        let dir = self.telemetry_dir();
+        let path = self.telemetry_reflections_path();
+
+        tokio::task::spawn_blocking(move || -> CoreResult<usize> {
+            let mut reflections = read_private_jsonl_lines::<ReflectionRecord>(&dir, &path)?;
+            if reflections.is_empty() {
+                return Ok(0);
+            }
+
+            // Pass 1: find findings directly linked to `target_card_id` and gather their
+            // normalized `defect_key`s so suppressed pre-fix duplicates for the same defect
+            // are resolved in lockstep without re-triggering synthesis (`[D82]`).
+            let mut direct_matches: BTreeSet<(usize, usize)> = BTreeSet::new();
+            let mut matched_defect_keys: BTreeSet<String> = BTreeSet::new();
+            for (r_idx, rec) in reflections.iter().enumerate() {
+                if rec.status != ReflectionStatus::DefectsFound {
+                    continue;
+                }
+                let legacy_indexed_cards = rec.suppressed_defect_keys.is_empty()
+                    && rec.emitted_card_ids.len() == rec.findings.len();
+                let record_lists_card = rec.emitted_card_ids.iter().any(|c| c == &target_card_id);
+                for (f_idx, finding) in rec.findings.iter().enumerate() {
+                    let is_direct = finding.card_id.as_deref() == Some(target_card_id.as_str())
+                        || (finding.card_id.is_none()
+                            && legacy_indexed_cards
+                            && rec.emitted_card_ids.get(f_idx).map(String::as_str)
+                                == Some(target_card_id.as_str()))
+                        || (finding.card_id.is_none()
+                            && record_lists_card
+                            && rec.findings.len() == 1);
+                    if is_direct {
+                        direct_matches.insert((r_idx, f_idx));
+                        matched_defect_keys.insert(normalize_defect_key(finding));
+                    }
+                }
+            }
+
+            if direct_matches.is_empty() {
+                return Ok(0);
+            }
+
+            // Pass 2: mark every directly linked finding (plus any still-unresolved duplicate
+            // finding with the same `defect_key` recorded at-or-before `resolved_at_ms`).
+            let mut updated_findings = 0usize;
+            for (r_idx, rec) in reflections.iter_mut().enumerate() {
+                if rec.status != ReflectionStatus::DefectsFound {
+                    continue;
+                }
+                let mut rec_changed = false;
+                for (f_idx, finding) in rec.findings.iter_mut().enumerate() {
+                    let key = normalize_defect_key(finding);
+                    let should_resolve = direct_matches.contains(&(r_idx, f_idx))
+                        || (finding.resolved_at_ms.is_none()
+                            && rec.recorded_at_ms <= resolved_at_ms
+                            && matched_defect_keys.contains(&key));
+                    if !should_resolve {
+                        continue;
+                    }
+                    finding.defect_key = Some(key);
+                    if let Some(ref commit) = resolved_by_commit {
+                        finding.resolved_by_commit = Some(commit.clone());
+                    }
+                    finding.resolved_at_ms = Some(resolved_at_ms);
+                    finding.recurrence_count = 0;
+                    updated_findings += 1;
+                    rec_changed = true;
+                }
+
+                if rec_changed {
+                    rec.recurrence_count = rec
+                        .findings
+                        .iter()
+                        .map(|f| f.recurrence_count)
+                        .max()
+                        .unwrap_or(0);
+                    if rec.findings.iter().all(|f| f.resolved_at_ms.is_some()) {
+                        if let Some(ref commit) = resolved_by_commit {
+                            rec.resolved_by_commit = Some(commit.clone());
+                        }
+                        rec.resolved_at_ms = Some(resolved_at_ms);
+                    }
+                    rec.validate().map_err(CoreError::InvalidState)?;
+                }
+            }
+
+            if updated_findings > 0 {
+                write_private_jsonl_atomic(&dir, &path, &reflections)?;
+            }
+            Ok(updated_findings)
+        })
+        .await
+        .map_err(|err| CoreError::InvalidState(format!("auto mark_resolved task failed: {err}")))?
     }
 
     pub(crate) async fn rpc_telemetry_verify_outcomes(
