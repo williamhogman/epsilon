@@ -13,10 +13,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use epsilon_core::reflection::{
-    DEFAULT_DEFECT_COOLDOWN_MS, DEFAULT_SYNTHESIS_CRON_EXPR, DefectSuppressionReason,
-    SYNTHESIS_SCHEDULE_SESSION_ID, SynthesisGateDecision, check_defect_suppression,
-    deduplicate_sessions_latest, evaluate_synthesis_gate, normalize_defect_key,
-    verify_reflection_outcomes,
+    BUILTIN_SELF_REFLECT_SUBSCRIPTION_ID, BoardEventSubscription, CausalProvenanceRegistry,
+    DEFAULT_CALIBRATION_MIN_SAMPLES, DEFAULT_DEFECT_COOLDOWN_MS, DEFAULT_SYNTHESIS_CRON_EXPR,
+    DefectSuppressionReason, ReflectionBoardEvent, SCHEDULE_FIRED_SYNTHESIS_TARGET,
+    SubscriptionDeliveryCursor, SubscriptionMatchOutcome, SynthesisGateDecision,
+    calibrate_telemetry, check_defect_suppression, deduplicate_sessions_latest,
+    evaluate_synthesis_gate, inherit_child_session_provenance, is_active_provenance,
+    is_synthesis_trigger_id, match_and_advance_subscription, normalize_defect_key,
+    synthesis_schedule_trigger_id, verify_reflection_outcomes,
 };
 use epsilon_core::{
     AgentLoop, AgentLoopConfig, CoreError, CoreResult, DEFAULT_ANOMALY_LOW_CACHE_HIT_RATIO,
@@ -26,10 +30,11 @@ use epsilon_core::{
 };
 use epsilon_proto::reflection::{FlywheelHealthStatus, is_valid_commit_ref, is_valid_defect_key};
 use epsilon_proto::{
-    AlertSeverity, CardChoice, CardKind, CardLifecycleState, DEFAULT_TELEMETRY_QUERY_LIMIT,
-    MAX_TELEMETRY_QUERY_LIMIT, ModelConfig, ProjectSlug, ReflectionFinding, ReflectionPolicy,
-    ReflectionRecord, ReflectionStatus, ReflectionTarget, RpcError, ScheduleId, ScheduleKind,
-    SessionEntry, SessionId, SessionMeta, SessionMetrics, SessionOutcome, SwarmId,
+    AlertSeverity, BoardEventKind, CardChoice, CardKind, CardLifecycleState, CausalProvenance,
+    DEFAULT_TELEMETRY_QUERY_LIMIT, MAX_TELEMETRY_QUERY_LIMIT, ModelConfig, ProjectSlug,
+    ReflectionFinding, ReflectionPolicy, ReflectionRecord, ReflectionStatus, ReflectionTarget,
+    RpcError, ScheduleId, ScheduleKind, SessionEntry, SessionId, SessionMeta, SessionMetrics,
+    SessionOutcome, SwarmId, SystemNoticeKind,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -47,6 +52,10 @@ pub const MAX_TELEMETRY_FILE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Maximum file size read from `synthesis_state.json` (`PR-08`, 64 KiB).
 const MAX_SYNTHESIS_STATE_BYTES: usize = 64 * 1024;
+
+/// Maximum file size read from `subscription_cursors.json` or `session_provenance.json`
+/// (`OPP-09`, `PR-08`, 2 MiB).
+const MAX_REFLECTION_STATE_BYTES: usize = 2 * 1024 * 1024;
 
 static TELEMETRY_ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -84,12 +93,15 @@ struct SessionReflectionWatermark {
     last_low_cache_flagged: bool,
 }
 
-/// Strictly bounded per-session watermark & spawn-cap tracker preventing multi-turn reflector
-/// floods (`[D79]`, `PR-08`).
+/// Strictly bounded per-session watermark, durable Board subscription cursor, and daemon-side
+/// `CausalProvenance` tracker (`[D79]`, `OPP-09`, `PR-08`).
 #[derive(Debug, Default)]
 pub(crate) struct ReflectionSessionTracker {
     entries: BTreeMap<SessionId, SessionReflectionWatermark>,
     fifo_order: VecDeque<SessionId>,
+    provenance: CausalProvenanceRegistry,
+    subscription_cursors: BTreeMap<String, SubscriptionDeliveryCursor>,
+    board_lamport_ts: u64,
 }
 
 impl ReflectionSessionTracker {
@@ -287,6 +299,56 @@ impl ReflectionSessionTracker {
 
         self.entries.len().min(hydrated_count)
     }
+
+    pub(crate) fn provenance_registry(&self) -> &CausalProvenanceRegistry {
+        &self.provenance
+    }
+
+    pub(crate) fn provenance_registry_mut(&mut self) -> &mut CausalProvenanceRegistry {
+        &mut self.provenance
+    }
+
+    pub(crate) fn subscription_cursor_mut(
+        &mut self,
+        subscription_id: &str,
+    ) -> &mut SubscriptionDeliveryCursor {
+        self.subscription_cursors
+            .entry(subscription_id.to_owned())
+            .or_insert_with(|| SubscriptionDeliveryCursor::new(subscription_id))
+    }
+
+    pub(crate) fn subscription_cursors_snapshot(
+        &self,
+    ) -> BTreeMap<String, SubscriptionDeliveryCursor> {
+        self.subscription_cursors.clone()
+    }
+
+    pub(crate) fn hydrate_runtime_state(
+        &mut self,
+        mut provenance: CausalProvenanceRegistry,
+        mut cursors: BTreeMap<String, SubscriptionDeliveryCursor>,
+        max_lamport_ts: u64,
+    ) {
+        provenance.normalize();
+        for (sid, prov) in provenance.entries {
+            self.provenance.register(sid, prov);
+        }
+        let mut highest_lamport = max_lamport_ts;
+        for (sub_id, cursor) in &mut cursors {
+            if cursor.subscription_id.is_empty() {
+                cursor.subscription_id = sub_id.clone();
+            }
+            cursor.normalize();
+            highest_lamport = highest_lamport.max(cursor.max_lamport_ts);
+        }
+        self.subscription_cursors = cursors;
+        self.board_lamport_ts = self.board_lamport_ts.max(highest_lamport);
+    }
+
+    pub(crate) fn next_board_lamport_ts(&mut self) -> u64 {
+        self.board_lamport_ts = self.board_lamport_ts.saturating_add(1);
+        self.board_lamport_ts
+    }
 }
 
 fn is_low_cache_anomaly(metrics: &SessionMetrics) -> bool {
@@ -392,6 +454,17 @@ struct TelemetryStatusParams {
     project: Option<ProjectSlug>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TelemetryCalibrateParams {
+    #[serde(default)]
+    project: Option<ProjectSlug>,
+    #[serde(default)]
+    since_ms: Option<u64>,
+    #[serde(default)]
+    min_samples: Option<usize>,
+}
+
 /// Durable watermark state for recurring zero-token-gated scheduled cross-session synthesis
 /// persisted in `<home>/telemetry/synthesis_state.json` (`[D82]`, `PR-08`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -457,14 +530,81 @@ impl DaemonState {
         self.telemetry_dir().join("synthesis_state.json")
     }
 
-    /// Hydrate the in-memory `ReflectionSessionTracker` from persisted `<home>/telemetry/*.jsonl`
-    /// on daemon startup so revived sessions never re-trigger duplicate reflectors for historical
-    /// already-audited anomalies (`[D79]`, `PR-08`).
+    pub(crate) fn telemetry_board_events_path(&self) -> PathBuf {
+        self.telemetry_dir().join("board_events.jsonl")
+    }
+
+    pub(crate) fn telemetry_subscription_cursors_path(&self) -> PathBuf {
+        self.telemetry_dir().join("subscription_cursors.json")
+    }
+
+    pub(crate) fn telemetry_session_provenance_path(&self) -> PathBuf {
+        self.telemetry_dir().join("session_provenance.json")
+    }
+
+    /// Hydrate the in-memory `ReflectionSessionTracker` (watermarks, server-side
+    /// `CausalProvenanceRegistry`, durable `delivered_op_ids` cursors, and Board Lamport clock)
+    /// from persisted `<home>/telemetry/*` files on daemon startup (`[D79]`, `OPP-09`, `PR-02`,
+    /// `PR-08`).
     ///
     /// Fail-soft with `warn!` on read errors so corrupt or missing telemetry never blocks daemon
-    /// startup; strictly reuses the `O_NOFOLLOW` bounded JSONL reader.
+    /// startup; strictly reuses the `O_NOFOLLOW` bounded private readers.
     pub(crate) fn hydrate_reflection_tracker_from_telemetry(&self) {
         let dir = self.telemetry_dir();
+
+        // 1. Hydrate durable server-side `CausalProvenance`, `delivered_op_ids` cursors, and
+        //    Board-native event Lamport clock (`OPP-09`, `PR-08`).
+        let prov_path = self.telemetry_session_provenance_path();
+        let provenance = match read_private_json_or_default::<CausalProvenanceRegistry>(
+            &dir,
+            &prov_path,
+            MAX_REFLECTION_STATE_BYTES,
+        ) {
+            Ok(reg) => reg,
+            Err(err) => {
+                warn!(
+                    "failed to hydrate session provenance '{}' (continuing empty): {err}",
+                    prov_path.display()
+                );
+                CausalProvenanceRegistry::default()
+            }
+        };
+
+        let cursors_path = self.telemetry_subscription_cursors_path();
+        let cursors = match read_private_json_or_default::<
+            BTreeMap<String, SubscriptionDeliveryCursor>,
+        >(&dir, &cursors_path, MAX_REFLECTION_STATE_BYTES)
+        {
+            Ok(map) => map,
+            Err(err) => {
+                warn!(
+                    "failed to hydrate subscription cursors '{}' (continuing empty): {err}",
+                    cursors_path.display()
+                );
+                BTreeMap::new()
+            }
+        };
+
+        let board_events_path = self.telemetry_board_events_path();
+        let max_lamport_ts =
+            match read_private_jsonl_lines::<ReflectionBoardEvent>(&dir, &board_events_path) {
+                Ok(events) => events.iter().map(|e| e.lamport_ts).max().unwrap_or(0),
+                Err(err) => {
+                    warn!(
+                        "failed to hydrate board events '{}' (continuing lamport=0): {err}",
+                        board_events_path.display()
+                    );
+                    0
+                }
+            };
+
+        self.reflection_tracker()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .hydrate_runtime_state(provenance, cursors, max_lamport_ts);
+
+        // 2. Hydrate per-session reflection watermarks from `reflections.jsonl` + `sessions.jsonl`
+        //    (PR-02 lossless compatibility with pre-ADR-0021 telemetry).
         let reflections_path = self.telemetry_reflections_path();
         let reflections = match read_private_jsonl_lines::<ReflectionRecord>(
             &dir,
@@ -504,12 +644,183 @@ impl DaemonState {
         }
     }
 
+    /// Resolve daemon-enforced [`CausalProvenance`] for a session from the server-side registry
+    /// (with `PR-02` compatibility bridge for legacy on-disk `SessionMeta.is_reflector == true`).
+    pub(crate) fn resolve_session_provenance_for_meta(
+        &self,
+        meta: &SessionMeta,
+    ) -> Option<CausalProvenance> {
+        self.reflection_tracker()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .provenance_registry()
+            .resolve_for_session_meta(meta)
+    }
+
+    /// Returns `true` iff `meta` is causally excluded from telemetry recording & reflection
+    /// spawning because its daemon-enforced [`CausalProvenance`] carries
+    /// `no_recurse_inherited == true` (`OPP-09`, `PR-08`).
+    pub(crate) fn is_session_causally_excluded(&self, meta: &SessionMeta) -> bool {
+        self.resolve_session_provenance_for_meta(meta)
+            .is_some_and(|prov| prov.no_recurse_inherited)
+    }
+
+    /// Register and durably persist server-side [`CausalProvenance`] for `session_id` (`OPP-09`,
+    /// `PR-08`).
+    pub async fn register_and_persist_session_provenance(
+        &self,
+        session_id: SessionId,
+        provenance: CausalProvenance,
+    ) {
+        let snapshot = {
+            let mut tracker = self
+                .reflection_tracker()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            tracker
+                .provenance_registry_mut()
+                .register(session_id, provenance);
+            tracker.provenance_registry().clone()
+        };
+        if let Err(err) = self.write_session_provenance_state(&snapshot).await {
+            warn!("failed to persist session_provenance.json: {err}");
+        }
+    }
+
+    /// Derive, register, and persist server-side [`CausalProvenance`] for a child session spawned
+    /// by `parent_session_id`, monotonically inheriting `no_recurse_inherited`, `causation_chain`,
+    /// and `wake_depth` even if the child stripped CLI/env flags (`OPP-09`, `PR-08`).
+    pub async fn register_child_session_provenance(
+        &self,
+        parent_session_id: &SessionId,
+        child_session_id: SessionId,
+        child_trigger_id: &str,
+        client_requested_no_recurse: bool,
+    ) -> CausalProvenance {
+        let (child_prov, snapshot) = {
+            let mut tracker = self
+                .reflection_tracker()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let child = tracker
+                .provenance_registry_mut()
+                .register_child_from_parent(
+                    parent_session_id,
+                    child_session_id,
+                    child_trigger_id,
+                    client_requested_no_recurse,
+                );
+            (child, tracker.provenance_registry().clone())
+        };
+        if let Err(err) = self.write_session_provenance_state(&snapshot).await {
+            warn!("failed to persist session_provenance.json for child session: {err}");
+        }
+        child_prov
+    }
+
+    /// Inspect a queued reactive turn (`SwarmMention` / `Notice`) and resolve server-side
+    /// inherited [`CausalProvenance`] from daemon state so indirect `@coordinator <-> self-reflect`
+    /// or `A -> B -> A` wake-ups can never bypass anti-recursion (`OPP-09`, `PR-08`).
+    pub(crate) async fn resolve_turn_causal_provenance(
+        &self,
+        work: &PendingSessionWork,
+        swarm_id: Option<&SwarmId>,
+    ) -> Option<CausalProvenance> {
+        let mut sender_names: BTreeSet<String> = BTreeSet::new();
+        let trigger_label = match work {
+            PendingSessionWork::SwarmMention {
+                from,
+                unread_messages,
+                ..
+            } => {
+                for s in from.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    sender_names.insert(s.to_owned());
+                }
+                for msg in unread_messages {
+                    let s = msg.from.trim();
+                    if !s.is_empty() {
+                        sender_names.insert(s.to_owned());
+                    }
+                }
+                Some(format!("swarm_mention:{from}"))
+            }
+            PendingSessionWork::Notice { notice, .. }
+                if notice.kind == SystemNoticeKind::SwarmMention =>
+            {
+                if let Some(tail) = notice.source.rsplit('/').next()
+                    && !tail.is_empty()
+                {
+                    sender_names.insert(tail.to_owned());
+                }
+                if let Some(from) = notice.metadata.get("from") {
+                    for s in from.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                        sender_names.insert(s.to_owned());
+                    }
+                }
+                Some(format!("notice:{}", notice.source))
+            }
+            _ => return None,
+        };
+
+        if sender_names.is_empty() {
+            return None;
+        }
+
+        // 1. Direct built-in reflector origin (`"self-reflect"` / `"builtin:self-reflect"`).
+        if sender_names.contains("self-reflect")
+            || sender_names.contains(BUILTIN_SELF_REFLECT_SUBSCRIPTION_ID)
+        {
+            let root = trigger_label.unwrap_or_else(|| "swarm_mention:self-reflect".to_owned());
+            return Some(CausalProvenance {
+                root_trigger_id: root.clone(),
+                causation_chain: vec![root, BUILTIN_SELF_REFLECT_SUBSCRIPTION_ID.to_owned()],
+                wake_depth: 1,
+                no_recurse_inherited: true,
+            });
+        }
+
+        // 2. General daemon-enforced sender provenance propagation across swarm members.
+        if let Some(swid) = swarm_id {
+            let swarm_opt = self.swarms_map().lock().await.get(swid).cloned();
+            if let Some(swarm_arc) = swarm_opt {
+                let sender_session_ids: Vec<SessionId> = {
+                    let swarm = swarm_arc.lock().await;
+                    let roster = swarm.roster();
+                    sender_names
+                        .iter()
+                        .filter_map(|name| roster.members.get(name).map(|m| m.session_id.clone()))
+                        .collect()
+                };
+                let tracker = self
+                    .reflection_tracker()
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let trigger = trigger_label.as_deref().unwrap_or("swarm_mention");
+                for sid in sender_session_ids {
+                    if let Some(parent_prov) = tracker.provenance_registry().get(&sid)
+                        && is_active_provenance(parent_prov)
+                    {
+                        return Some(inherit_child_session_provenance(
+                            Some(parent_prov),
+                            trigger,
+                            false,
+                        ));
+                    }
+                }
+            }
+        }
+
+        None
+    }
+
     /// Zero-token post-session telemetry hook invoked by `run_session_driver` after a turn finishes
-    /// (`[D79]`, `PR-01`, `PR-08`).
+    /// (`[D79]`, `OPP-09`, `PR-01`, `PR-08`).
     ///
-    /// **HARD ZERO-RECURSION INVARIANT (`PR-08`)**:
-    /// If `meta.is_reflector` is `true`, returns immediately without appending to `sessions.jsonl`
-    /// and without spawning any reflector — even under `ReflectionPolicy::Always`.
+    /// **HARD CAUSAL ANTI-RECURSION INVARIANT (`PR-08`)**:
+    /// Checks daemon-enforced [`CausalProvenance`] (not client flags): if session-level provenance
+    /// has `no_recurse_inherited == true`, returns immediately without appending to
+    /// `sessions.jsonl`, without emitting Board events, and without spawning any reflector — even
+    /// under `ReflectionPolicy::Always`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn handle_post_session_telemetry(
         self: &Arc<Self>,
@@ -520,9 +831,14 @@ impl DaemonState {
         recorded_at_ms: u64,
         wall_ms: u64,
         skip_auto_reflection: bool,
+        turn_provenance: Option<CausalProvenance>,
     ) {
-        // Hard zero-recursion invariant #1 (PR-08).
-        if meta.is_reflector {
+        // Hard causal anti-recursion invariant #1 (OPP-09, PR-08).
+        let session_prov = self.resolve_session_provenance_for_meta(&meta);
+        if session_prov
+            .as_ref()
+            .is_some_and(|prov| prov.no_recurse_inherited)
+        {
             return;
         }
 
@@ -536,7 +852,8 @@ impl DaemonState {
             wall_ms,
         );
 
-        // Append zero-token SessionMetrics to `<home>/telemetry/sessions.jsonl` (never fail user turn).
+        // Append zero-token SessionMetrics to `<home>/telemetry/sessions.jsonl` (PR-02 preserved;
+        // never fail user turn).
         if let Err(err) = self.append_session_metrics(&metrics).await {
             warn!(
                 "failed to append zero-token telemetry for session '{}': {err}",
@@ -544,20 +861,109 @@ impl DaemonState {
             );
         }
 
-        // Break indirect `@coordinator <-> self-reflect` recursion (`PR-08`): never auto-reflect
-        // on a turn woken by a `SwarmMention` from `"self-reflect"`.
+        // Mid-session continuation / concurrent work / running background tasks (Alert Card #227):
+        // metrics are logged, but do not emit terminal Board reflection trigger mid-session.
         if skip_auto_reflection {
             return;
         }
 
-        let decision = should_reflect(&metrics, policy, meta.is_reflector);
+        // Merge session-level and turn-level daemon-enforced `CausalProvenance`.
+        let effective_provenance = match (session_prov, turn_provenance) {
+            (Some(s), Some(t)) => Some(CausalProvenance {
+                root_trigger_id: if !t.root_trigger_id.is_empty() {
+                    t.root_trigger_id
+                } else {
+                    s.root_trigger_id
+                },
+                causation_chain: {
+                    let mut c = s.causation_chain;
+                    for id in t.causation_chain {
+                        if !c.contains(&id) {
+                            c.push(id);
+                        }
+                    }
+                    c
+                },
+                wake_depth: s.wake_depth.max(t.wake_depth),
+                no_recurse_inherited: s.no_recurse_inherited || t.no_recurse_inherited,
+            }),
+            (Some(s), None) => Some(s),
+            (None, Some(t)) => Some(t),
+            (None, None) => None,
+        };
+
+        // Emit Board-native typed reflection event (`AnomalyDetected` vs `SessionCompleted`).
+        let anomaly_check = should_reflect(&metrics, ReflectionPolicy::OnAnomaly, None);
+        let event_kind = if anomaly_check.should_reflect {
+            BoardEventKind::AnomalyDetected
+        } else {
+            BoardEventKind::SessionCompleted
+        };
+        let lamport_ts = self
+            .reflection_tracker()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .next_board_lamport_ts();
+        let op_id = format!(
+            "ev_{}_{}_{}_{}",
+            event_kind.as_str(),
+            meta.session_id.as_str(),
+            recorded_at_ms,
+            lamport_ts
+        );
+        let event_provenance = effective_provenance
+            .clone()
+            .unwrap_or_else(|| CausalProvenance {
+                root_trigger_id: op_id.clone(),
+                causation_chain: vec![op_id.clone()],
+                wake_depth: 0,
+                no_recurse_inherited: false,
+            });
+        let board_event = ReflectionBoardEvent {
+            op_id: op_id.clone(),
+            lamport_ts,
+            origin_peer: "local".to_owned(),
+            emitted_at_ms: recorded_at_ms,
+            kind: event_kind,
+            project: project_slug.clone(),
+            swarm_id: meta.swarm_id.clone(),
+            source_session_id: Some(meta.session_id.clone()),
+            schedule_id: None,
+            reasons: anomaly_check.reasons.clone(),
+            metrics: Some(metrics.clone()),
+            provenance: event_provenance,
+        };
+        if let Err(err) = self.append_board_event(&board_event).await {
+            warn!(
+                "failed to append Board reflection event '{}' for session '{}': {err}",
+                board_event.op_id, meta.session_id
+            );
+        }
+
+        let decision = should_reflect(&metrics, policy, effective_provenance.as_ref());
         if !decision.should_reflect {
+            // Advance durable `delivered_op_ids` cursor so quiet/causally-blocked events are never
+            // re-evaluated across restarts.
+            let cursors_snapshot = {
+                let mut tracker = self
+                    .reflection_tracker()
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let cursor = tracker.subscription_cursor_mut(BUILTIN_SELF_REFLECT_SUBSCRIPTION_ID);
+                cursor.mark_delivered(board_event.op_id.clone(), board_event.lamport_ts);
+                tracker.subscription_cursors_snapshot()
+            };
+            if let Err(err) = self
+                .write_subscription_cursors_state(&cursors_snapshot)
+                .await
+            {
+                warn!("failed to persist subscription_cursors.json: {err}");
+            }
             return;
         }
 
-        // Hard zero-recursion invariant #2 + offline/drain safety gates ([D8], PR-08).
-        if meta.is_reflector
-            || !self.config().enable_auto_reflection
+        // Offline / auth / drain / killed safety gates ([D8], PR-08).
+        if !self.config().enable_auto_reflection
             || self.model_auth_error().is_some()
             || self.is_draining()
             || self.is_session_killed_pub(&meta.session_id)
@@ -569,16 +975,60 @@ impl DaemonState {
         if !self.try_begin_session_reflection(&meta.session_id, policy, &metrics) {
             return;
         }
+        // Arm RAII guard immediately before any `.await` so async cancellation or causal block
+        // never leaks `in_flight = true`.
+        let guard = ActiveReflectorGuard {
+            state: Arc::clone(self),
+            source_session_id: meta.session_id.clone(),
+        };
+
+        // Declarative `builtin:self-reflect` Board subscription matching with durable
+        // `delivered_op_ids` cursor + daemon-enforced `CausalProvenance` (`OPP-09`, `PR-08`).
+        let subscription = BoardEventSubscription::builtin_self_reflect();
+        let (match_outcome, cursors_snapshot) = {
+            let mut tracker = self
+                .reflection_tracker()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let cursor = tracker.subscription_cursor_mut(BUILTIN_SELF_REFLECT_SUBSCRIPTION_ID);
+            let outcome = match_and_advance_subscription(&subscription, cursor, &board_event);
+            (outcome, tracker.subscription_cursors_snapshot())
+        };
+        if let Err(err) = self
+            .write_subscription_cursors_state(&cursors_snapshot)
+            .await
+        {
+            warn!("failed to persist subscription_cursors.json: {err}");
+        }
+
+        let child_provenance = match match_outcome {
+            SubscriptionMatchOutcome::Deliver {
+                child_provenance, ..
+            } => child_provenance,
+            SubscriptionMatchOutcome::CausalBlocked { op_id, rejection } => {
+                info!(
+                    "blocked builtin:self-reflect wake for event '{op_id}' via CausalProvenance: {rejection:?}"
+                );
+                return;
+            }
+            SubscriptionMatchOutcome::AlreadyDelivered { .. }
+            | SubscriptionMatchOutcome::FilterMismatch => {
+                return;
+            }
+        };
 
         let state = Arc::clone(self);
         let reasons = decision.reasons;
         tokio::spawn(async move {
-            let _guard = ActiveReflectorGuard {
-                state: Arc::clone(&state),
-                source_session_id: meta.session_id.clone(),
-            };
+            let _guard = guard;
             if let Err(err) = state
-                .spawn_post_session_reflector(&meta, &source_session_path, &metrics, &reasons)
+                .spawn_post_session_reflector(
+                    &meta,
+                    &source_session_path,
+                    &metrics,
+                    &reasons,
+                    child_provenance,
+                )
                 .await
             {
                 warn!(
@@ -686,9 +1136,11 @@ impl DaemonState {
         source_session_path: &str,
         metrics: &SessionMetrics,
         reasons: &[String],
+        child_provenance: CausalProvenance,
     ) -> CoreResult<()> {
-        // Hard PR-08 defense-in-depth guard.
-        if source_meta.is_reflector {
+        // Hard PR-08 defense-in-depth causal guard (no raw boolean flag trust).
+        if self.is_session_causally_excluded(source_meta) || !child_provenance.no_recurse_inherited
+        {
             return Ok(());
         }
 
@@ -703,10 +1155,19 @@ impl DaemonState {
         let reflector_session_id = SessionId::from(self.rng().next_id("refl_sess"));
         let session_path = self.session_path_for_pub(&project_key, &reflector_session_id);
 
+        // CRITICAL PR-08 INVARIANT: persist server-side `CausalProvenance` BEFORE any turn runs!
+        self.register_and_persist_session_provenance(
+            reflector_session_id.clone(),
+            child_provenance.clone(),
+        )
+        .await;
+
         let skill_instructions = self.load_self_reflect_skill_text().await;
         let extra = format!(
-            "You are a strictly read-only post-session reflector (is_reflector=true, PR-08). \
-             Never modify files, commit, or trigger another reflector.\n\n{skill_instructions}"
+            "You are a strictly read-only post-session reflector (`builtin:self-reflect`, \
+             no_recurse_inherited=true, root_trigger_id={}, PR-08). \
+             Never modify files, commit, or trigger another reflector.\n\n{skill_instructions}",
+            child_provenance.root_trigger_id
         );
 
         let system_instruction = self
@@ -723,8 +1184,8 @@ impl DaemonState {
         loop_cfg.swarm_id = None;
         loop_cfg.system_instruction = Some(system_instruction);
         loop_cfg.max_turn_iterations = DEFAULT_REFLECTOR_MAX_TURN_ITERATIONS;
-        // CRITICAL PR-08 INVARIANT: persisted on disk inside root SessionMeta BEFORE any turn runs!
-        loop_cfg.is_reflector = true;
+        // PR-02 wire projection of `child_provenance.no_recurse_inherited` onto `SessionMeta`.
+        loop_cfg.is_reflector = child_provenance.no_recurse_inherited;
 
         let title = Some(format!("self-reflect: {}", source_meta.session_id));
         let agent = AgentLoop::create(
@@ -877,15 +1338,49 @@ impl DaemonState {
             wm_state.last_watermark_ms,
         );
 
-        // Exclude synthesis-authored reflections (`SYNTHESIS_SCHEDULE_SESSION_ID`) from
-        // watermark advancement so scheduled synthesis never self-triggers across ticks (`PR-08`).
+        // Emit canonical Board-native `BoardEventKind::ScheduleFired` event (`OPP-09`, ADR 0021).
+        let trigger_id = synthesis_schedule_trigger_id(schedule_id.as_str(), fired_at_ms);
+        let lamport_ts = self
+            .reflection_tracker()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .next_board_lamport_ts();
+        let board_event = ReflectionBoardEvent {
+            op_id: trigger_id.clone(),
+            lamport_ts,
+            origin_peer: "local".to_owned(),
+            emitted_at_ms: fired_at_ms,
+            kind: BoardEventKind::ScheduleFired,
+            project: payload.project.clone(),
+            swarm_id: payload.swarm_id.clone(),
+            source_session_id: None,
+            schedule_id: Some(schedule_id.as_str().to_owned()),
+            reasons: decision.reasons.clone(),
+            metrics: None,
+            provenance: CausalProvenance {
+                root_trigger_id: trigger_id.clone(),
+                causation_chain: vec![trigger_id.clone()],
+                wake_depth: 0,
+                no_recurse_inherited: false,
+            },
+        };
+        if let Err(err) = self.append_board_event(&board_event).await {
+            warn!(
+                "failed to append ScheduleFired Board event '{}' for schedule '{schedule_id}': {err}",
+                board_event.op_id
+            );
+        }
+
+        // Exclude synthesis-authored reflections (canonical `ScheduleFired` trigger IDs and
+        // legacy pre-ADR-0021 `"sys-reflection-synthesis"` records for `PR-02`) from watermark
+        // advancement so scheduled synthesis never self-triggers across ticks (`PR-08`).
         let max_record_ts = filtered_sessions
             .iter()
             .map(|s| s.recorded_at_ms)
             .chain(
                 filtered_reflections
                     .iter()
-                    .filter(|r| r.source_session_id.as_str() != SYNTHESIS_SCHEDULE_SESSION_ID)
+                    .filter(|r| !is_synthesis_trigger_id(r.source_session_id.as_str()))
                     .map(|r| r.recorded_at_ms),
             )
             .max()
@@ -894,6 +1389,21 @@ impl DaemonState {
 
         if !decision.should_synthesize {
             // Strictly ZERO LLM tokens, ZERO reflector sessions, ZERO Cards (`[D82]`).
+            let cursors_snapshot = {
+                let mut tracker = self
+                    .reflection_tracker()
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let cursor = tracker.subscription_cursor_mut(BUILTIN_SELF_REFLECT_SUBSCRIPTION_ID);
+                cursor.mark_delivered(board_event.op_id.clone(), board_event.lamport_ts);
+                tracker.subscription_cursors_snapshot()
+            };
+            if let Err(err) = self
+                .write_subscription_cursors_state(&cursors_snapshot)
+                .await
+            {
+                warn!("failed to persist subscription_cursors.json: {err}");
+            }
             wm_state.last_synthesis_at_ms = Some(fired_at_ms);
             wm_state.last_watermark_ms = next_watermark_ms;
             wm_state.last_outcome = Some(ReflectionStatus::NothingNotable);
@@ -921,6 +1431,35 @@ impl DaemonState {
             state: Arc::clone(self),
         };
 
+        // Match `BoardEventKind::ScheduleFired` against `builtin:self-reflect` subscription with
+        // durable `delivered_op_ids` cursor + daemon-enforced `CausalProvenance` (`OPP-09`).
+        let subscription = BoardEventSubscription::builtin_self_reflect();
+        let (match_outcome, cursors_snapshot) = {
+            let mut tracker = self
+                .reflection_tracker()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let cursor = tracker.subscription_cursor_mut(BUILTIN_SELF_REFLECT_SUBSCRIPTION_ID);
+            let outcome = match_and_advance_subscription(&subscription, cursor, &board_event);
+            (outcome, tracker.subscription_cursors_snapshot())
+        };
+        if let Err(err) = self
+            .write_subscription_cursors_state(&cursors_snapshot)
+            .await
+        {
+            warn!("failed to persist subscription_cursors.json: {err}");
+        }
+        let child_provenance = match match_outcome {
+            SubscriptionMatchOutcome::Deliver {
+                child_provenance, ..
+            } => child_provenance,
+            SubscriptionMatchOutcome::AlreadyDelivered { .. }
+            | SubscriptionMatchOutcome::CausalBlocked { .. }
+            | SubscriptionMatchOutcome::FilterMismatch => {
+                return;
+            }
+        };
+
         wm_state.last_synthesis_at_ms = Some(fired_at_ms);
         wm_state.last_watermark_ms = next_watermark_ms;
         wm_state.last_outcome = Some(ReflectionStatus::DefectsFound);
@@ -935,7 +1474,14 @@ impl DaemonState {
         tokio::spawn(async move {
             let _guard = guard;
             if let Err(err) = state
-                .spawn_scheduled_synthesis_reflector(&sched_id, &payload, &decision, fired_at_ms)
+                .spawn_scheduled_synthesis_reflector(
+                    &sched_id,
+                    &trigger_id,
+                    &payload,
+                    &decision,
+                    fired_at_ms,
+                    child_provenance,
+                )
                 .await
             {
                 warn!("scheduled synthesis reflector '{sched_id}' failed: {err}");
@@ -946,10 +1492,16 @@ impl DaemonState {
     async fn spawn_scheduled_synthesis_reflector(
         self: &Arc<Self>,
         schedule_id: &ScheduleId,
+        trigger_id: &str,
         payload: &ScheduledSynthesisPayload,
         decision: &SynthesisGateDecision,
         fired_at_ms: u64,
+        child_provenance: CausalProvenance,
     ) -> CoreResult<()> {
+        if !child_provenance.no_recurse_inherited {
+            return Ok(());
+        }
+
         let norm_ws = self
             .resolve_reflector_workspace_path(None, payload.project.as_ref(), false)
             .await;
@@ -957,10 +1509,19 @@ impl DaemonState {
         let reflector_session_id = SessionId::from(self.rng().next_id("refl_sess"));
         let session_path = self.session_path_for_pub(&project_key, &reflector_session_id);
 
+        // CRITICAL PR-08 INVARIANT: persist server-side `CausalProvenance` BEFORE any turn runs!
+        self.register_and_persist_session_provenance(
+            reflector_session_id.clone(),
+            child_provenance.clone(),
+        )
+        .await;
+
         let skill_instructions = self.load_self_reflect_skill_text().await;
         let extra = format!(
             "You are a strictly read-only scheduled cross-session synthesis reflector \
-             (is_reflector=true, PR-08). Never modify files, commit, or trigger another reflector.\n\n{skill_instructions}"
+             (`builtin:self-reflect`, no_recurse_inherited=true, root_trigger_id={}, PR-08). \
+             Never modify files, commit, or trigger another reflector.\n\n{skill_instructions}",
+            child_provenance.root_trigger_id
         );
 
         let system_instruction = self
@@ -977,8 +1538,8 @@ impl DaemonState {
         loop_cfg.swarm_id = None;
         loop_cfg.system_instruction = Some(system_instruction);
         loop_cfg.max_turn_iterations = DEFAULT_REFLECTOR_MAX_TURN_ITERATIONS;
-        // CRITICAL PR-08 INVARIANT: persisted on disk inside root SessionMeta BEFORE any turn runs!
-        loop_cfg.is_reflector = true;
+        // PR-02 wire projection of `child_provenance.no_recurse_inherited` onto `SessionMeta`.
+        loop_cfg.is_reflector = child_provenance.no_recurse_inherited;
 
         let title = Some(format!("self-reflect-synthesis: {schedule_id}"));
         let agent = AgentLoop::create(
@@ -1006,7 +1567,8 @@ impl DaemonState {
             .unwrap_or_default();
 
         let prompt = format!(
-            "Scheduled cross-session synthesis triggered by schedule `{schedule_id}` at {fired_at_ms}ms              (strictly read-only; do NOT edit files or spawn another reflector).
+            "Scheduled cross-session synthesis triggered by BoardEventKind::ScheduleFired `{trigger_id}` (schedule `{schedule_id}`) at {fired_at_ms}ms \
+             (strictly read-only; do NOT edit files or spawn another reflector).
              Trigger reasons: {}
              Deterministic SynthesisDigest:
 ```json
@@ -1016,7 +1578,8 @@ impl DaemonState {
              1. Review `epsilon telemetry status{project_flag} --json` and `epsilon telemetry reflections{project_flag} --json`.
              2. Check for systemic cross-session patterns and avoid duplicating open Cards (`defect_key` deduplication is active).
              3. If no systemic defect warrants action, finish cleanly without emitting Cards.
-             4. If a genuine recurring cross-session defect warrants action, record a single batched reflection via              `epsilon telemetry record --session {SYNTHESIS_SCHEDULE_SESSION_ID}{project_flag}{swarm_flag} --status defects_found ...`.",
+             4. If a genuine recurring cross-session defect warrants action, record a single batched reflection via \
+             `epsilon telemetry record --session {trigger_id}{project_flag}{swarm_flag} --status defects_found ...`.",
             decision.reasons.join(", "),
         );
 
@@ -1069,6 +1632,44 @@ impl DaemonState {
         tokio::task::spawn_blocking(move || write_private_json_atomic(&dir, &path, &cloned))
             .await
             .map_err(|err| CoreError::Io(format!("synthesis_state write task failed: {err}")))?
+    }
+
+    async fn append_board_event(&self, event: &ReflectionBoardEvent) -> CoreResult<()> {
+        let _guard = self.telemetry_lock().lock().await;
+        let dir = self.telemetry_dir();
+        let path = self.telemetry_board_events_path();
+        let cloned = event.clone();
+        tokio::task::spawn_blocking(move || append_private_jsonl_line(&dir, &path, &cloned))
+            .await
+            .map_err(|err| CoreError::Io(format!("board_events append task failed: {err}")))?
+    }
+
+    async fn write_subscription_cursors_state(
+        &self,
+        cursors: &BTreeMap<String, SubscriptionDeliveryCursor>,
+    ) -> CoreResult<()> {
+        let _guard = self.telemetry_lock().lock().await;
+        let dir = self.telemetry_dir();
+        let path = self.telemetry_subscription_cursors_path();
+        let cloned = cursors.clone();
+        tokio::task::spawn_blocking(move || write_private_json_atomic(&dir, &path, &cloned))
+            .await
+            .map_err(|err| {
+                CoreError::Io(format!("subscription_cursors write task failed: {err}"))
+            })?
+    }
+
+    async fn write_session_provenance_state(
+        &self,
+        provenance: &CausalProvenanceRegistry,
+    ) -> CoreResult<()> {
+        let _guard = self.telemetry_lock().lock().await;
+        let dir = self.telemetry_dir();
+        let path = self.telemetry_session_provenance_path();
+        let cloned = provenance.clone();
+        tokio::task::spawn_blocking(move || write_private_json_atomic(&dir, &path, &cloned))
+            .await
+            .map_err(|err| CoreError::Io(format!("session_provenance write task failed: {err}")))?
     }
 
     /// Load trusted `self-reflect` skill instructions strictly from trusted user-global roots
@@ -1732,13 +2333,15 @@ impl DaemonState {
             validate_id_slug("swarm_id", swid.as_str())?;
         }
         let enabled = params.enabled.unwrap_or(true);
-        let synth_sid = SessionId::from(SYNTHESIS_SCHEDULE_SESSION_ID);
+        let synth_sid = SessionId::from(SCHEDULE_FIRED_SYNTHESIS_TARGET);
 
         let mut sched = self.scheduler_lock().lock().await;
+        // Cancel any prior active synthesis schedule under either the canonical
+        // `BoardEventKind::ScheduleFired` target or the retired legacy ID (`PR-02`).
         let prior_active_ids: Vec<ScheduleId> = sched
-            .list(Some(&synth_sid))
+            .list(None)
             .into_iter()
-            .filter(|s| s.active)
+            .filter(|s| s.active && is_synthesis_trigger_id(s.session_id.as_str()))
             .map(|s| s.id)
             .collect();
 
@@ -1826,7 +2429,7 @@ impl DaemonState {
             dedup_sessions.len().try_into().unwrap_or(u32::MAX);
         let anomalous_sessions: u32 = dedup_sessions
             .iter()
-            .filter(|s| should_reflect(s, ReflectionPolicy::OnAnomaly, false).should_reflect)
+            .filter(|s| should_reflect(s, ReflectionPolicy::OnAnomaly, None).should_reflect)
             .count()
             .try_into()
             .unwrap_or(u32::MAX);
@@ -1880,14 +2483,13 @@ impl DaemonState {
             }
         }
 
-        let synth_sid = SessionId::from(SYNTHESIS_SCHEDULE_SESSION_ID);
         let active_synth_sched = self
             .scheduler_lock()
             .lock()
             .await
-            .list(Some(&synth_sid))
+            .list(None)
             .into_iter()
-            .filter(|s| s.active)
+            .filter(|s| s.active && is_synthesis_trigger_id(s.session_id.as_str()))
             .min_by_key(|s| (s.next_fire_at_ms.unwrap_or(u64::MAX), s.created_at_ms));
         let next_synthesis_at_ms = active_synth_sched.as_ref().and_then(|s| s.next_fire_at_ms);
         let synthesis_cron_expression = active_synth_sched.as_ref().and_then(|s| match &s.kind {
@@ -1922,6 +2524,42 @@ impl DaemonState {
         };
 
         Ok(json!({ "status": status }))
+    }
+
+    pub(crate) async fn rpc_telemetry_calibrate(&self, params: Value) -> Result<Value, RpcError> {
+        let params: TelemetryCalibrateParams = parse_optional_params(params)?;
+        if let Some(ref proj) = params.project {
+            validate_project_slug(proj.as_str()).map_err(map_core_err)?;
+        }
+        let min_samples = params
+            .min_samples
+            .unwrap_or(DEFAULT_CALIBRATION_MIN_SAMPLES);
+        if min_samples == 0 || min_samples > MAX_TELEMETRY_QUERY_LIMIT {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                format!(
+                    "'min_samples' must be in 1..={MAX_TELEMETRY_QUERY_LIMIT} (got {min_samples})"
+                ),
+            ));
+        }
+
+        let mut sessions = self
+            .read_session_metrics_all()
+            .await
+            .map_err(map_core_err)?;
+        sessions.retain(|m| {
+            let proj_ok = params
+                .project
+                .as_ref()
+                .is_none_or(|p| m.project.as_ref() == Some(p));
+            let since_ok = params
+                .since_ms
+                .is_none_or(|since| m.recorded_at_ms >= since);
+            proj_ok && since_ok
+        });
+
+        let calibration = calibrate_telemetry(&sessions, min_samples);
+        Ok(json!({ "calibration": calibration }))
     }
 
     async fn resolve_reflection_context(

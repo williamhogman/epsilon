@@ -63,10 +63,19 @@ pub use project::{
     suggest_project_slug, validate_project_slug,
 };
 pub use reflection::{
+    BUILTIN_SELF_REFLECT_SUBSCRIPTION_ID, BoardEventSubscription, CacheHitQuantiles,
+    CalibrationRecommendation, CausalProvenanceRegistry, CausalWakeRejection,
     DEFAULT_ANOMALY_LOW_CACHE_HIT_RATIO, DEFAULT_ANOMALY_MIN_PROMPT_TOKENS_FOR_CACHE,
-    DEFAULT_ANOMALY_MIN_TURNS_FOR_CACHE, DEFAULT_ANOMALY_TOOL_ERROR_THRESHOLD, ReflectionDecision,
-    build_synthesis_digest, extract_session_metrics, extract_session_metrics_with_context,
-    should_reflect,
+    DEFAULT_ANOMALY_MIN_TURNS_FOR_CACHE, DEFAULT_ANOMALY_TOOL_ERROR_THRESHOLD,
+    DEFAULT_CALIBRATION_MIN_SAMPLES, DEFAULT_MAX_CAUSAL_WAKE_DEPTH, DurationQuantiles,
+    MAX_DELIVERED_EVENT_CURSORS, MAX_TRACKED_PROVENANCE_SESSIONS, ReflectionBoardEvent,
+    ReflectionBoardLog, ReflectionDecision, SCHEDULE_FIRED_SYNTHESIS_TARGET,
+    SCHEDULE_FIRED_SYNTHESIS_TRIGGER_PREFIX, SubscriptionDeliveryCursor, SubscriptionMatchOutcome,
+    TBD_MEASURE_FIRST, TelemetryCalibrationReport, ToolErrorRateQuantiles, build_synthesis_digest,
+    calibrate_telemetry, drain_subscription_events, evaluate_causal_wake, extract_session_metrics,
+    extract_session_metrics_with_context, inherit_child_session_provenance, is_active_provenance,
+    is_synthesis_trigger_id, legacy_no_recurse_provenance, match_and_advance_subscription,
+    should_reflect, synthesis_schedule_trigger_id,
 };
 pub use safety::{BoundedSlotTable, PanicRollbackGuard, SlotTableError};
 pub use scheduler::{CronExpr, Scheduler, SchedulerTrigger, StallMonitorEntry};
