@@ -2357,4 +2357,19 @@ fn c_abi_symbol_parity_and_ios_invariants_hold_mechanically() {
             }
         }
     }
+
+    // Mechanically verify CompanionStore.swift handles real daemon MobileRendezvousMessage kinds
+    // (`"pending_approval_notice"` and `"server_frame"`) so live responses/notices are never dropped.
+    let store_path =
+        repo_root.join("mobile/ios/Sources/EpsilonCompanion/Store/CompanionStore.swift");
+    let store_swift = std::fs::read_to_string(&store_path)
+        .unwrap_or_else(|e| panic!("read {}: {e}", store_path.display()));
+    assert!(
+        store_swift.contains("case \"pending_approval_notice\":"),
+        "CompanionStore.swift must handle pending_approval_notice frames"
+    );
+    assert!(
+        store_swift.contains("case \"server_frame\""),
+        "CompanionStore.swift must handle server_frame daemon RPC responses"
+    );
 }

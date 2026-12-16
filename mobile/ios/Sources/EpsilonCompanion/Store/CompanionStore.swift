@@ -852,6 +852,17 @@ final class CompanionStore {
         }
 
         switch kind {
+        case "pending_approval_notice":
+            if let approvalId = obj["approval_id"]?.stringValue {
+                var record = obj
+                record.removeValue(forKey: "kind")
+                latestCanonicalProjection = nil
+                rawApprovalsById[approvalId] = .object(record)
+                pruneAndBoundInboxCaches(nowMs: Self.nowEpochMs())
+                outcome.inboxDirty = true
+            }
+            return outcome
+
         case "approval_record":
             if let record = obj["record"],
                let id = record.objectValue?["approval_id"]?.stringValue
@@ -874,7 +885,7 @@ final class CompanionStore {
             }
             return outcome
 
-        case "rpc_response":
+        case "server_frame", "rpc_response":
             guard let result = obj["result"]?.objectValue else { return outcome }
 
             // Canonical Wave 2 `inbox.list` response carries `"projection": InboxProjectionSnapshot`

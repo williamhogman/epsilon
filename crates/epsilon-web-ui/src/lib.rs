@@ -4410,13 +4410,13 @@ mod tests {
                     tier: InboxTier::NeedsApproval,
                     item_kind: Some(InboxItemKind::Approval),
                     card_kind: Some("approval".to_owned()),
-                    node_label: Some("lovable-dev".to_owned()),
+                    node_label: Some("dev-box".to_owned()),
                     peer_id: Some(PeerId::from("peer-remote-1")),
                     swarm_id: Some(SwarmId::from("self-host")),
                     from: Some("chief-of-staff".to_owned()),
                     delegated_by: Some("user".to_owned()),
                     title: "Approve remote spawn".to_owned(),
-                    summary: "Spawn worker on lovable-dev".to_owned(),
+                    summary: "Spawn worker on dev-box".to_owned(),
                     status: "pending".to_owned(),
                     created_at_ms: 100,
                     updated_at_ms: 100,
@@ -4495,7 +4495,7 @@ mod tests {
             json!({
                 "projection": snap,
                 "remote_nodes": [
-                    { "peer_id": "peer-remote-1", "node_label": "lovable-dev", "ok": true, "item_count": 1 },
+                    { "peer_id": "peer-remote-1", "node_label": "dev-box", "ok": true, "item_count": 1 },
                     { "peer_id": "peer-offline-2", "node_label": "gpu-box", "ok": false, "error": "timeout", "item_count": 0 }
                 ],
                 "local_peer_id": "peer-local",
@@ -4515,7 +4515,7 @@ mod tests {
         let all_open_html = state.render_app_html();
         assert!(!all_open_html.contains(r#"<aside class="eps-inspector""#));
         assert!(all_open_html.contains("eps-inbox-canvas"));
-        assert!(all_open_html.contains("lovable-dev"));
+        assert!(all_open_html.contains("dev-box"));
         assert!(all_open_html.contains("delegated by user"));
         assert!(all_open_html.contains("gpu-box · offline"));
         let pos_appr = all_open_html.find("appr-pending").expect("appr-pending");
@@ -5293,5 +5293,157 @@ mod tests {
         state.flush_followups(&mut transport);
         let followups = transport.drain_outgoing_requests();
         assert!(followups.iter().any(|r| r.method == "swarm.list"));
+    }
+
+    #[test]
+    fn remote_approvals_route_via_inbox_approve_deny_and_projection_choices_expand_work() {
+        use epsilon_proto::{
+            InboxItemKind, InboxProjectionItem, InboxProjectionSnapshot, InboxTier,
+        };
+        use std::collections::BTreeMap;
+
+        let mut state = WebUiState::new();
+        let mut transport = QueueTransport::default();
+        state.local_peer_id = Some(PeerId::from("peer-local"));
+
+        let mut q_meta = BTreeMap::new();
+        q_meta.insert(
+            "choices_json".to_owned(),
+            r#"[{"id":"opt_fast","label":"Ship fast"},{"id":"opt_safe","label":"Wait for CI"}]"#
+                .to_owned(),
+        );
+        let mut custom_meta = BTreeMap::new();
+        custom_meta.insert(
+            "actions_json".to_owned(),
+            r#"["retry","cancel"]"#.to_owned(),
+        );
+
+        state.inbox_projection = InboxProjectionSnapshot::from_items(
+            vec![
+                InboxProjectionItem {
+                    id: "appr:appr-remote-1".to_owned(),
+                    approval_id: Some("appr-remote-1".to_owned()),
+                    tier: InboxTier::NeedsApproval,
+                    item_kind: Some(InboxItemKind::Approval),
+                    card_kind: Some("approval".to_owned()),
+                    peer_id: Some(PeerId::from("peer-dev-box")),
+                    node_label: Some("dev-box".to_owned()),
+                    title: "Approve remote spawn".to_owned(),
+                    status: "pending".to_owned(),
+                    ..InboxProjectionItem::default()
+                },
+                InboxProjectionItem {
+                    id: "card:sw-1:card-q-9".to_owned(),
+                    card_id: Some("card-q-9".to_owned()),
+                    tier: InboxTier::Questions,
+                    item_kind: Some(InboxItemKind::Card),
+                    card_kind: Some("question".to_owned()),
+                    swarm_id: Some(SwarmId::from("sw-1")),
+                    peer_id: Some(PeerId::from("peer-dev-box")),
+                    node_label: Some("dev-box".to_owned()),
+                    title: "Pick strategy".to_owned(),
+                    summary: "Which rollout?".to_owned(),
+                    status: "open".to_owned(),
+                    metadata: q_meta,
+                    ..InboxProjectionItem::default()
+                },
+                InboxProjectionItem {
+                    id: "card:sw-1:card-c-2".to_owned(),
+                    card_id: Some("card-c-2".to_owned()),
+                    tier: InboxTier::AlertsAndUpdates,
+                    item_kind: Some(InboxItemKind::Card),
+                    card_kind: Some("custom".to_owned()),
+                    swarm_id: Some(SwarmId::from("sw-1")),
+                    peer_id: Some(PeerId::from("peer-dev-box")),
+                    node_label: Some("dev-box".to_owned()),
+                    title: "Build action".to_owned(),
+                    status: "open".to_owned(),
+                    metadata: custom_meta,
+                    ..InboxProjectionItem::default()
+                },
+            ],
+            5_000,
+            1,
+            None,
+        );
+        state.active_view = WebView::Inbox;
+
+        // 1. Remote approval approve & deny MUST route to `inbox.approve` / `inbox.deny` with `peer_id`.
+        state.handle_ui_event(
+            UiEvent::ApproveInbox {
+                approval_id: "appr-remote-1".to_owned(),
+                for_swarm: true,
+                peer_id: Some(PeerId::from("peer-dev-box")),
+                card_id: None,
+            },
+            &mut transport,
+        );
+        state.handle_ui_event(
+            UiEvent::DenyInbox {
+                approval_id: "appr-remote-1".to_owned(),
+                reason: Some("not now".to_owned()),
+                peer_id: Some(PeerId::from("peer-dev-box")),
+                card_id: None,
+            },
+            &mut transport,
+        );
+        let reqs = transport.drain_outgoing_requests();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0].method, "inbox.approve");
+        assert_eq!(reqs[0].params["approval_id"], "appr-remote-1");
+        assert_eq!(reqs[0].params["mode"], "swarm");
+        assert_eq!(reqs[0].params["peer_id"], "peer-dev-box");
+        assert_eq!(reqs[1].method, "inbox.deny");
+        assert_eq!(reqs[1].params["approval_id"], "appr-remote-1");
+        assert_eq!(reqs[1].params["reason"], "not now");
+        assert_eq!(reqs[1].params["peer_id"], "peer-dev-box");
+
+        // 2. `choices_json` and `actions_json` render clickable choice/action buttons without inline style.
+        let html = render_app_html(&state);
+        assert!(html.contains(r#"data-choice="opt_fast">Ship fast</button>"#));
+        assert!(html.contains(r#"data-choice="opt_safe">Wait for CI</button>"#));
+        assert!(html.contains(r#"data-action-name="retry""#));
+        assert!(html.contains(r#"data-action-name="cancel""#));
+        assert!(!html.contains(r#"style=""#));
+
+        // 3. Consistent expand ID works both for canonical items and rich cached local cards.
+        state.inbox_cards.push(WebCardView {
+            card_id: "card-q-9".to_owned(),
+            parent_card_id: None,
+            thread_id: None,
+            swarm_id: Some(SwarmId::from("sw-1")),
+            peer_id: Some(PeerId::from("peer-dev-box")),
+            node_label: Some("dev-box".to_owned()),
+            author: "coordinator".to_owned(),
+            delegated_by: None,
+            title: "Pick strategy".to_owned(),
+            status: WebCardStatus::Open,
+            kind: WebCardKind::Question {
+                prompt: "Which rollout?".to_owned(),
+                choices: vec![WebCardChoice {
+                    id: "opt_fast".to_owned(),
+                    label: "Ship fast".to_owned(),
+                    description: None,
+                }],
+                multi_select: false,
+                allow_freeform: true,
+            },
+            response_summary: None,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        });
+        let collapsed_html = render_app_html(&state);
+        assert!(
+            collapsed_html
+                .contains(r#"data-action="inbox-toggle-expand" data-item-id="card:sw-1:card-q-9""#)
+        );
+        state.handle_ui_event(
+            UiEvent::InboxToggleExpand {
+                item_id: Some("card:sw-1:card-q-9".to_owned()),
+            },
+            &mut transport,
+        );
+        let expanded_html = render_app_html(&state);
+        assert!(expanded_html.contains("Collapse card"));
     }
 }

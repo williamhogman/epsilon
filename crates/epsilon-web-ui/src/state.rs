@@ -1905,56 +1905,15 @@ impl WebUiState {
                         })
                         .and_then(|it| it.peer_id.clone())
                 });
-                let is_remote = resolved_peer
-                    .as_ref()
-                    .is_some_and(|p| self.is_remote_peer(p));
-                if is_remote {
-                    let target_card = card_id
-                        .filter(|s| !s.trim().is_empty())
-                        .or_else(|| {
-                            self.inbox_projection
-                                .items
-                                .iter()
-                                .find(|it| {
-                                    it.approval_id.as_deref() == Some(trimmed) || it.id == trimmed
-                                })
-                                .and_then(|it| it.card_id.clone())
-                        })
-                        .unwrap_or_else(|| trimmed.to_owned());
-                    let swarm_id = self
-                        .inbox_projection
-                        .items
-                        .iter()
-                        .find(|it| it.approval_id.as_deref() == Some(trimmed) || it.id == trimmed)
-                        .and_then(|it| it.swarm_id.clone());
-                    let _ = self.dispatch_action(
-                        WebAction::RespondCard {
-                            card_id: target_card,
-                            swarm_id,
-                            peer_id: resolved_peer,
-                            choice: None,
-                            card_action: Some(
-                                if for_swarm {
-                                    "approve_swarm"
-                                } else {
-                                    "approve"
-                                }
-                                .to_owned(),
-                            ),
-                            text: None,
-                            delegated_by: None,
-                        },
-                        transport,
-                    );
-                } else {
-                    let _ = self.dispatch_action(
-                        WebAction::ApproveInbox {
-                            approval_id: trimmed.to_owned(),
-                            for_swarm,
-                        },
-                        transport,
-                    );
-                }
+                let remote_peer = resolved_peer.filter(|p| self.is_remote_peer(p));
+                let _ = self.dispatch_action(
+                    WebAction::ApproveInbox {
+                        approval_id: trimmed.to_owned(),
+                        for_swarm,
+                        peer_id: remote_peer,
+                    },
+                    transport,
+                );
             }
             UiEvent::DenyInbox {
                 approval_id,
@@ -1988,49 +1947,15 @@ impl WebUiState {
                         })
                         .and_then(|it| it.peer_id.clone())
                 });
-                let is_remote = resolved_peer
-                    .as_ref()
-                    .is_some_and(|p| self.is_remote_peer(p));
-                if is_remote {
-                    let target_card = card_id
-                        .filter(|s| !s.trim().is_empty())
-                        .or_else(|| {
-                            self.inbox_projection
-                                .items
-                                .iter()
-                                .find(|it| {
-                                    it.approval_id.as_deref() == Some(trimmed) || it.id == trimmed
-                                })
-                                .and_then(|it| it.card_id.clone())
-                        })
-                        .unwrap_or_else(|| trimmed.to_owned());
-                    let swarm_id = self
-                        .inbox_projection
-                        .items
-                        .iter()
-                        .find(|it| it.approval_id.as_deref() == Some(trimmed) || it.id == trimmed)
-                        .and_then(|it| it.swarm_id.clone());
-                    let _ = self.dispatch_action(
-                        WebAction::RespondCard {
-                            card_id: target_card,
-                            swarm_id,
-                            peer_id: resolved_peer,
-                            choice: None,
-                            card_action: Some("deny".to_owned()),
-                            text: clean_reason,
-                            delegated_by: None,
-                        },
-                        transport,
-                    );
-                } else {
-                    let _ = self.dispatch_action(
-                        WebAction::DenyInbox {
-                            approval_id: trimmed.to_owned(),
-                            reason: clean_reason,
-                        },
-                        transport,
-                    );
-                }
+                let remote_peer = resolved_peer.filter(|p| self.is_remote_peer(p));
+                let _ = self.dispatch_action(
+                    WebAction::DenyInbox {
+                        approval_id: trimmed.to_owned(),
+                        reason: clean_reason,
+                        peer_id: remote_peer,
+                    },
+                    transport,
+                );
             }
             UiEvent::OpenPromoteModal { session_id } => {
                 let target = session_id
@@ -2910,27 +2835,40 @@ impl WebUiState {
             WebAction::ApproveInbox {
                 approval_id,
                 for_swarm,
+                peer_id,
             } => {
                 let mode = if for_swarm { "swarm" } else { "once" };
-                let req = self.alloc_request(
-                    "inbox.approve",
-                    json!({
-                        "approval_id": approval_id,
-                        "mode": mode,
-                    }),
-                    PendingRequest::InboxApprove,
-                );
+                let mut params = json!({
+                    "approval_id": approval_id,
+                    "mode": mode,
+                });
+                if let Some(peer) = peer_id
+                    && let Some(obj) = params.as_object_mut()
+                {
+                    obj.insert(
+                        "peer_id".to_owned(),
+                        Value::String(peer.as_str().to_owned()),
+                    );
+                }
+                let req = self.alloc_request("inbox.approve", params, PendingRequest::InboxApprove);
                 transport.enqueue_request(req)?;
             }
             WebAction::DenyInbox {
                 approval_id,
                 reason,
+                peer_id,
             } => {
                 let mut params = json!({ "approval_id": approval_id });
-                if let Some(r) = reason
-                    && let Some(obj) = params.as_object_mut()
-                {
-                    obj.insert("reason".to_owned(), Value::String(r));
+                if let Some(obj) = params.as_object_mut() {
+                    if let Some(r) = reason {
+                        obj.insert("reason".to_owned(), Value::String(r));
+                    }
+                    if let Some(peer) = peer_id {
+                        obj.insert(
+                            "peer_id".to_owned(),
+                            Value::String(peer.as_str().to_owned()),
+                        );
+                    }
                 }
                 let req = self.alloc_request("inbox.deny", params, PendingRequest::InboxDeny);
                 transport.enqueue_request(req)?;

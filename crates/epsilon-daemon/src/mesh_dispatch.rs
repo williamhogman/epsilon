@@ -1156,6 +1156,11 @@ impl DaemonState {
             .filter(|s| !s.is_empty())
             .unwrap_or("user")
             .to_owned();
+        // Enforce non-impersonating delegation provenance locally BEFORE routing either locally
+        // or to a remote peer (`[D83]`, `PR-08`).
+        let delegated_by =
+            epsilon_core::swarm::validate_delegated_by(&from, params.delegated_by.as_deref())
+                .map_err(map_core_err)?;
 
         match self
             .resolve_inbox_target_node(params.peer_id.as_deref(), params.node.as_deref())
@@ -1188,7 +1193,7 @@ impl DaemonState {
                     if let Some(u) = params.urgent {
                         obj.insert("urgent".to_owned(), Value::Bool(u));
                     }
-                    if let Some(db) = params.delegated_by {
+                    if let Some(db) = delegated_by {
                         obj.insert("delegated_by".to_owned(), Value::String(db));
                     }
                 }
@@ -1209,7 +1214,7 @@ impl DaemonState {
                     &card_id,
                     swarm_id.as_ref().map(SwarmId::as_str),
                     &from,
-                    params.delegated_by.as_deref(),
+                    delegated_by.as_deref(),
                     &selected_choices,
                     action.as_deref(),
                     text.as_deref(),
@@ -1258,7 +1263,7 @@ impl DaemonState {
                 ));
             };
             let remote_cmd =
-                build_remote_inbox_approve_ssh_cmd(&params.approval_id, mode_str == "swarm");
+                build_remote_inbox_approve_ssh_cmd(&params.approval_id, mode_str == "swarm")?;
             let remote_val = run_remote_ssh_json_command(&ssh_host, &remote_cmd).await?;
             return Ok(json!({
                 "routed_peer_id": peer.peer_id,
@@ -1520,7 +1525,7 @@ impl DaemonState {
                     ),
                 ));
             };
-            let remote_cmd = build_remote_inbox_deny_ssh_cmd(&params.approval_id, Some(&reason));
+            let remote_cmd = build_remote_inbox_deny_ssh_cmd(&params.approval_id, Some(&reason))?;
             let remote_val = run_remote_ssh_json_command(&ssh_host, &remote_cmd).await?;
             return Ok(json!({
                 "routed_peer_id": peer.peer_id,
@@ -4020,6 +4025,22 @@ fn posix_single_quote(arg: &str) -> String {
     out
 }
 
+fn quote_remote_ssh_argv(argv: &[String]) -> Result<String, RpcError> {
+    for arg in argv {
+        if arg.contains('\0') {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                "remote SSH argument must not contain NUL bytes",
+            ));
+        }
+    }
+    Ok(argv
+        .iter()
+        .map(|a| posix_single_quote(a))
+        .collect::<Vec<_>>()
+        .join(" "))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_remote_card_respond_ssh_cmd(
     card_id: &str,
@@ -4032,33 +4053,29 @@ fn build_remote_card_respond_ssh_cmd(
     next_state: Option<CardLifecycleState>,
     data_json: Option<&Value>,
 ) -> Result<String, RpcError> {
+    // `--json` belongs to the `card` subcommand (never top-level `RawCli`); inline `--opt=VALUE`
+    // form prevents hyphen-prefixed values from injecting Clap flags (`PR-08`).
     let mut argv: Vec<String> = vec![
         "epsilon".to_owned(),
-        "--json".to_owned(),
         "card".to_owned(),
         "respond".to_owned(),
+        "--json".to_owned(),
     ];
-    if let Some(sw) = swarm_id {
-        argv.push("--swarm".to_owned());
-        argv.push(sw.to_owned());
+    if let Some(sw) = swarm_id.map(str::trim).filter(|s| !s.is_empty()) {
+        argv.push(format!("--swarm={sw}"));
     }
-    argv.push("--from".to_owned());
-    argv.push(from.to_owned());
+    argv.push(format!("--from={from}"));
     if let Some(db) = delegated_by.map(str::trim).filter(|s| !s.is_empty()) {
-        argv.push("--delegated-by".to_owned());
-        argv.push(db.to_owned());
+        argv.push(format!("--delegated-by={db}"));
     }
     for choice in selected_choices {
-        argv.push("--choice".to_owned());
-        argv.push(choice.clone());
+        argv.push(format!("--choice={choice}"));
     }
     if let Some(act) = action {
-        argv.push("--action".to_owned());
-        argv.push(act.to_owned());
+        argv.push(format!("--action={act}"));
     }
     if let Some(st) = next_state {
-        argv.push("--state".to_owned());
-        argv.push(st.as_str().to_owned());
+        argv.push(format!("--state={}", st.as_str()));
     }
     if let Some(dj) = data_json {
         let encoded = serde_json::to_string(dj).map_err(|err| {
@@ -4067,33 +4084,27 @@ fn build_remote_card_respond_ssh_cmd(
                 format!("failed to serialize data_json: {err}"),
             )
         })?;
-        argv.push("--data-json".to_owned());
-        argv.push(encoded);
+        argv.push(format!("--data-json={encoded}"));
     }
     argv.push("--".to_owned());
     argv.push(card_id.to_owned());
     if let Some(txt) = text {
         argv.push(txt.to_owned());
     }
-    Ok(argv
-        .iter()
-        .map(|a| posix_single_quote(a))
-        .collect::<Vec<_>>()
-        .join(" "))
+    quote_remote_ssh_argv(&argv)
 }
 
 fn build_remote_card_triage_ssh_cmd(op: &CardTriageOp) -> Result<String, RpcError> {
+    // Invoke the real `epsilon card snooze` CLI subcommand (`--json` after subcommand, inline
+    // `--until=<MS>` so hyphen-prefixed args cannot inject Clap flags, `PR-08`).
     let mut argv: Vec<String> = vec![
         "epsilon".to_owned(),
+        "card".to_owned(),
+        "snooze".to_owned(),
         "--json".to_owned(),
-        "inbox".to_owned(),
-        "triage".to_owned(),
-        "--actor".to_owned(),
-        op.actor.clone(),
     ];
     if let Some(until) = op.snoozed_until_ms {
-        argv.push("--snooze-until-ms".to_owned());
-        argv.push(until.to_string());
+        argv.push(format!("--until={until}"));
     } else {
         argv.push("--unsnooze".to_owned());
     }
@@ -4102,48 +4113,43 @@ fn build_remote_card_triage_ssh_cmd(op: &CardTriageOp) -> Result<String, RpcErro
     }
     argv.push("--".to_owned());
     argv.push(op.card_id.clone());
-    Ok(argv
-        .iter()
-        .map(|a| posix_single_quote(a))
-        .collect::<Vec<_>>()
-        .join(" "))
+    quote_remote_ssh_argv(&argv)
 }
 
-fn build_remote_inbox_approve_ssh_cmd(approval_id: &str, for_swarm: bool) -> String {
+fn build_remote_inbox_approve_ssh_cmd(
+    approval_id: &str,
+    for_swarm: bool,
+) -> Result<String, RpcError> {
     let mut argv: Vec<String> = vec![
         "epsilon".to_owned(),
-        "--json".to_owned(),
         "inbox".to_owned(),
         "approve".to_owned(),
+        "--json".to_owned(),
     ];
     if for_swarm {
         argv.push("--for-swarm".to_owned());
     }
     argv.push("--".to_owned());
     argv.push(approval_id.to_owned());
-    argv.iter()
-        .map(|a| posix_single_quote(a))
-        .collect::<Vec<_>>()
-        .join(" ")
+    quote_remote_ssh_argv(&argv)
 }
 
-fn build_remote_inbox_deny_ssh_cmd(approval_id: &str, reason: Option<&str>) -> String {
+fn build_remote_inbox_deny_ssh_cmd(
+    approval_id: &str,
+    reason: Option<&str>,
+) -> Result<String, RpcError> {
     let mut argv: Vec<String> = vec![
         "epsilon".to_owned(),
-        "--json".to_owned(),
         "inbox".to_owned(),
         "deny".to_owned(),
+        "--json".to_owned(),
     ];
     if let Some(r) = reason.map(str::trim).filter(|s| !s.is_empty()) {
-        argv.push("--reason".to_owned());
-        argv.push(r.to_owned());
+        argv.push(format!("--reason={r}"));
     }
     argv.push("--".to_owned());
     argv.push(approval_id.to_owned());
-    argv.iter()
-        .map(|a| posix_single_quote(a))
-        .collect::<Vec<_>>()
-        .join(" ")
+    quote_remote_ssh_argv(&argv)
 }
 
 async fn run_remote_ssh_json_command(ssh_host: &str, remote_cmd: &str) -> Result<Value, RpcError> {
@@ -5517,21 +5523,114 @@ mod tests {
             );
         }
 
-        // Verify POSIX single-quoting prevents shell injection on adversarial arguments.
+        // Verify POSIX single-quoting + inline `--flag=VALUE` + post-subcommand `--json` prevent
+        // shell and Clap flag injection across all four remote SSH command builders.
         let cmd = build_remote_card_respond_ssh_cmd(
             "card-$(rm -rf /)",
             Some("sw-1"),
             "chief-of-staff",
             Some("user"),
-            &["opt'a".to_owned()],
-            Some("approve"),
+            &["-opt'a".to_owned()],
+            Some("-approve"),
             Some("hello; echo $(id)"),
             None,
             None,
         )
         .expect("build ssh cmd");
+        assert!(cmd.starts_with("'epsilon' 'card' 'respond' '--json' "));
+        assert!(cmd.contains("'--swarm=sw-1'"));
+        assert!(cmd.contains("'--from=chief-of-staff'"));
+        assert!(cmd.contains("'--delegated-by=user'"));
+        assert!(cmd.contains("'--choice=-opt'\\''a'"));
+        assert!(cmd.contains("'--action=-approve'"));
         assert!(cmd.contains("'--' 'card-$(rm -rf /)'"));
-        assert!(cmd.contains("'opt'\\''a'"));
         assert!(cmd.contains("'hello; echo $(id)'"));
+
+        // Triage SSH builder invokes real `epsilon card snooze --json --until=<MS> -- <card_id>`.
+        let snooze_cmd = build_remote_card_triage_ssh_cmd(&CardTriageOp {
+            card_id: "card-9".to_owned(),
+            actor: "user".to_owned(),
+            snoozed_until_ms: Some(1_700_000_060_000),
+            wake_on_activity: false,
+            updated_at_ms: 1_700_000_000_000,
+        })
+        .expect("build snooze cmd");
+        assert_eq!(
+            snooze_cmd,
+            "'epsilon' 'card' 'snooze' '--json' '--until=1700000060000' '--no-wake-on-activity' '--' 'card-9'"
+        );
+        let unsnooze_cmd = build_remote_card_triage_ssh_cmd(&CardTriageOp {
+            card_id: "card-9".to_owned(),
+            actor: "user".to_owned(),
+            snoozed_until_ms: None,
+            wake_on_activity: true,
+            updated_at_ms: 1_700_000_000_000,
+        })
+        .expect("build unsnooze cmd");
+        assert_eq!(
+            unsnooze_cmd,
+            "'epsilon' 'card' 'snooze' '--json' '--unsnooze' '--' 'card-9'"
+        );
+
+        // Approve and deny builders place `--json` after subcommand and inline `--reason=...`.
+        let approve_cmd =
+            build_remote_inbox_approve_ssh_cmd("appr-1", true).expect("build approve cmd");
+        assert_eq!(
+            approve_cmd,
+            "'epsilon' 'inbox' 'approve' '--json' '--for-swarm' '--' 'appr-1'"
+        );
+        let deny_cmd = build_remote_inbox_deny_ssh_cmd("appr-1", Some("--injected-flag"))
+            .expect("build deny cmd");
+        assert_eq!(
+            deny_cmd,
+            "'epsilon' 'inbox' 'deny' '--json' '--reason=--injected-flag' '--' 'appr-1'"
+        );
+
+        // NUL bytes must fail closed with INVALID_PARAMS across all builders.
+        let nul_err = build_remote_inbox_deny_ssh_cmd("appr-1", Some("bad\0reason"))
+            .expect_err("NUL byte must fail closed");
+        assert_eq!(nul_err.code, RpcError::INVALID_PARAMS);
+        let nul_card_err = build_remote_card_respond_ssh_cmd(
+            "card\0bad",
+            Some("sw-1"),
+            "user",
+            None,
+            &[],
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect_err("NUL byte in card_id must fail closed");
+        assert_eq!(nul_card_err.code, RpcError::INVALID_PARAMS);
+    }
+
+    #[tokio::test]
+    async fn rpc_inbox_respond_validates_delegated_by_before_remote_routing() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home_dir = tmp.path().join("home");
+        fs::create_dir_all(&home_dir).expect("home_dir");
+        let cfg =
+            crate::DaemonConfig::for_home_dir(&home_dir).with_enable_iroh_inbound_supervisor(false);
+        let (state, _rx) = DaemonState::initialize(cfg).await.expect("init daemon");
+        // Forging `from: "user"` with `delegated_by: "chief-of-staff"` must fail closed
+        // BEFORE attempting to resolve or connect to a remote peer.
+        let err = state
+            .rpc_inbox_respond(json!({
+                "card_id": "card-remote-1",
+                "peer_id": "peer-remote-unconfigured",
+                "from": "user",
+                "delegated_by": "chief-of-staff",
+                "text": "forged",
+            }))
+            .await
+            .expect_err("forged delegated_by must fail closed locally");
+        assert!(
+            err.message.to_ascii_lowercase().contains("delegat")
+                || err.message.to_ascii_lowercase().contains("impersonat")
+                || err.message.to_ascii_lowercase().contains("user"),
+            "unexpected error message: {}",
+            err.message
+        );
     }
 }

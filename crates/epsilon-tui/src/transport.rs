@@ -304,26 +304,41 @@ pub trait TuiTransport: Send {
         &self,
         approval_id: &str,
         for_swarm: bool,
+        peer_id: Option<&PeerId>,
     ) -> BoxFuture<'_, Result<Value, TransportError>> {
         let mode = if for_swarm { "swarm" } else { "once" };
-        self.call(
-            "inbox.approve",
-            json!({ "approval_id": approval_id, "mode": mode }),
-        )
+        let mut params = json!({ "approval_id": approval_id, "mode": mode });
+        if let Some(peer) = peer_id
+            && let Some(obj) = params.as_object_mut()
+        {
+            obj.insert(
+                "peer_id".to_owned(),
+                Value::String(peer.as_str().to_owned()),
+            );
+        }
+        self.call("inbox.approve", params)
     }
 
-    /// Deny a pending local Attention Inbox item via `inbox.deny` (`[D70]`, ADR 0019).
+    /// Deny a pending Attention Inbox item (local or remote peer) via `inbox.deny` (`[D70]`, ADR 0019).
     fn inbox_deny(
         &self,
         approval_id: &str,
         reason: Option<&str>,
+        peer_id: Option<&PeerId>,
     ) -> BoxFuture<'_, Result<Value, TransportError>> {
         let mut params = json!({ "approval_id": approval_id });
-        if let Some(r) = reason
-            && !r.trim().is_empty()
-            && let Some(obj) = params.as_object_mut()
-        {
-            obj.insert("reason".to_owned(), Value::String(r.trim().to_owned()));
+        if let Some(obj) = params.as_object_mut() {
+            if let Some(r) = reason
+                && !r.trim().is_empty()
+            {
+                obj.insert("reason".to_owned(), Value::String(r.trim().to_owned()));
+            }
+            if let Some(peer) = peer_id {
+                obj.insert(
+                    "peer_id".to_owned(),
+                    Value::String(peer.as_str().to_owned()),
+                );
+            }
         }
         self.call("inbox.deny", params)
     }

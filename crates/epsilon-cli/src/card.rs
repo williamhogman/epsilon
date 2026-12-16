@@ -868,7 +868,26 @@ pub async fn run_card_command(
                 }
             }
 
-            let swarm_id = resolve_swarm_id(swarm)?;
+            let swarm_id = match swarm.or_else(|| non_empty_env_string(ENV_EPSILON_SWARM)) {
+                Some(sw) => SwarmId::from(sw),
+                None => {
+                    let shown = client
+                        .call("card.show", json!({ "card_id": card_id }))
+                        .await?;
+                    let discovered = shown
+                        .get("card")
+                        .and_then(|c| c.get("swarm_id"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            CliError::Usage(format!(
+                                "could not determine swarm_id for card '{card_id}'; pass --swarm <ID> or set $EPSILON_SWARM"
+                            ))
+                        })?;
+                    SwarmId::from(discovered)
+                }
+            };
             let mut params = json!({
                 "swarm_id": swarm_id,
                 "card_id": card_id,

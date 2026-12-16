@@ -3224,6 +3224,7 @@ async fn tui_slash_inbox_approve_deny_and_promote_dispatch_exact_rpcs() {
         vec![TuiAction::ApproveInbox {
             approval_id: "appr-1".to_owned(),
             for_swarm: false,
+            peer_id: None,
         }]
     );
     for act in actions {
@@ -3238,6 +3239,7 @@ async fn tui_slash_inbox_approve_deny_and_promote_dispatch_exact_rpcs() {
         vec![TuiAction::ApproveInbox {
             approval_id: "appr-1".to_owned(),
             for_swarm: true,
+            peer_id: None,
         }]
     );
     for act in actions {
@@ -3252,6 +3254,7 @@ async fn tui_slash_inbox_approve_deny_and_promote_dispatch_exact_rpcs() {
         vec![TuiAction::DenyInbox {
             approval_id: "appr-2".to_owned(),
             reason: Some("untrusted node".to_owned()),
+            peer_id: None,
         }]
     );
     for act in actions {
@@ -3364,13 +3367,13 @@ async fn tui_canonical_inbox_projection_5_tiers_provenance_calm_empty_and_triage
         InboxProjectionItem {
             id: "card-appr-1".to_owned(),
             card_id: Some("card-appr-1".to_owned()),
-            approval_id: None,
+            approval_id: Some("appr-1".to_owned()),
             tier: InboxTier::NeedsApproval,
             item_kind: Some(InboxItemKind::Approval),
             card_kind: Some("approval".to_owned()),
             swarm_id: Some(SwarmId::from("sw-remote")),
-            peer_id: Some(PeerId::from("peer-lovable")),
-            node_label: Some("lovable-dev".to_owned()),
+            peer_id: Some(PeerId::from("peer-dev-box")),
+            node_label: Some("dev-box".to_owned()),
             title: "Approve prod deploy".to_owned(),
             summary: "Deploy v2".to_owned(),
             from: Some("chief-of-staff".to_owned()),
@@ -3436,8 +3439,8 @@ async fn tui_canonical_inbox_projection_5_tiers_provenance_calm_empty_and_triage
     ];
     let snap = InboxProjectionSnapshot::from_items(items, 1_000, 3, None);
     let remote_nodes = vec![RemoteInboxNodeStatus {
-        peer_id: PeerId::from("peer-lovable"),
-        node_label: "lovable-dev".to_owned(),
+        peer_id: PeerId::from("peer-dev-box"),
+        node_label: "dev-box".to_owned(),
         ok: true,
         error: None,
         item_count: 1,
@@ -3458,6 +3461,7 @@ async fn tui_canonical_inbox_projection_5_tiers_provenance_calm_empty_and_triage
                 })),
                 "inbox.triage" => Ok(json!({ "ok": true })),
                 "inbox.respond" => Ok(json!({ "ok": true })),
+                "inbox.approve" | "inbox.deny" => Ok(json!({ "ok": true })),
                 other => panic!("unexpected RPC method: {other}"),
             };
             let _ = call.reply.send(resp);
@@ -3477,7 +3481,7 @@ async fn tui_canonical_inbox_projection_5_tiers_provenance_calm_empty_and_triage
         "Alerts & Updates",
         "Snoozed",
         "Resolved",
-        "[lovable-dev] chief-of-staff (delegated by user): Approve prod deploy",
+        "[dev-box] chief-of-staff (delegated by user): Approve prod deploy",
         "Choose cache strategy",
         "CI flake detected",
         "Deferred upgrade",
@@ -3493,7 +3497,7 @@ async fn tui_canonical_inbox_projection_5_tiers_provenance_calm_empty_and_triage
     let _ = render_to_string(&state, 20, 6);
     let _ = render_to_string(&state, 0, 0);
 
-    // 3. Keyboard triage: 'a' approves remote card via inbox.respond.
+    // 3. Keyboard triage: 'a' approves remote approval via inbox.approve (with peer_id).
     let approve_acts = state.handle_key(key(KeyCode::Char('a')));
     for act in approve_acts {
         assert!(!dispatch_action(&transport, &mut state, act).await);
@@ -3529,10 +3533,10 @@ async fn tui_canonical_inbox_projection_5_tiers_provenance_calm_empty_and_triage
     drop(transport);
     let seen = server.await.expect("server join");
     assert_eq!(seen[0].0, "inbox.list");
-    assert_eq!(seen[1].0, "inbox.respond");
-    assert_eq!(seen[1].1["card_id"], "card-appr-1");
-    assert_eq!(seen[1].1["peer_id"], "peer-lovable");
-    assert_eq!(seen[1].1["action"], "approve_once");
+    assert_eq!(seen[1].0, "inbox.approve");
+    assert_eq!(seen[1].1["approval_id"], "appr-1");
+    assert_eq!(seen[1].1["mode"], "once");
+    assert_eq!(seen[1].1["peer_id"], "peer-dev-box");
 
     assert_eq!(seen[2].0, "inbox.triage");
     assert_eq!(seen[2].1["card_id"], "card-appr-1");
@@ -3542,7 +3546,7 @@ async fn tui_canonical_inbox_projection_5_tiers_provenance_calm_empty_and_triage
     );
     assert_eq!(seen[2].1["wake_on_activity"], json!(true));
     assert_eq!(seen[2].1["actor"], "user");
-    assert_eq!(seen[2].1["peer_id"], "peer-lovable");
+    assert_eq!(seen[2].1["peer_id"], "peer-dev-box");
 
     assert_eq!(seen[3].0, "inbox.triage");
     assert_eq!(seen[3].1["card_id"], "card-snz-1");
@@ -3687,7 +3691,7 @@ async fn tui_wires_unified_agent_card_and_board_v2_threads_rpcs_and_renders() {
     // 1. Unified agent.* slash commands.
     type_text(
         &mut state,
-        "/agent spawn cos --skill builtin:chief-of-staff --workspace isolated --pin lovable-dev",
+        "/agent spawn cos --skill builtin:chief-of-staff --workspace isolated --pin dev-box",
     );
     for act in state.handle_key(key(KeyCode::Enter)) {
         assert!(!dispatch_action(&transport, &mut state, act).await);
@@ -3762,7 +3766,7 @@ async fn tui_wires_unified_agent_card_and_board_v2_threads_rpcs_and_renders() {
     assert_eq!(seen[0].0, "agent.spawn");
     assert_eq!(seen[0].1["workspace_mode"], "isolated");
     assert_eq!(seen[0].1["skills"], json!(["builtin:chief-of-staff"]));
-    assert_eq!(seen[0].1["pinned_node"], "lovable-dev");
+    assert_eq!(seen[0].1["pinned_node"], "dev-box");
     assert!(seen.iter().any(|(m, _)| m == "board.threads"));
     assert!(seen.iter().any(|(m, _)| m == "board.list"));
     assert!(seen.iter().any(|(m, _)| m == "card.ask"));

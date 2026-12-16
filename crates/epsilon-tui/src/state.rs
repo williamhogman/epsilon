@@ -293,10 +293,12 @@ pub enum TuiAction {
     ApproveInbox {
         approval_id: String,
         for_swarm: bool,
+        peer_id: Option<PeerId>,
     },
     DenyInbox {
         approval_id: String,
         reason: Option<String>,
+        peer_id: Option<PeerId>,
     },
     PromoteSession {
         session_id: Option<SessionId>,
@@ -2467,12 +2469,11 @@ impl AppState {
                 let Some(item) = self.inbox_overlay.selected_item().cloned() else {
                     return Vec::new();
                 };
-                if let Some(approval_id) = item.approval_id
-                    && item.peer_id.is_none()
-                {
+                if let Some(approval_id) = item.approval_id {
                     return vec![TuiAction::ApproveInbox {
                         approval_id,
                         for_swarm: false,
+                        peer_id: item.peer_id,
                     }];
                 }
                 let card_id = item.card_id.unwrap_or(item.id);
@@ -2492,12 +2493,11 @@ impl AppState {
                 let Some(item) = self.inbox_overlay.selected_item().cloned() else {
                     return Vec::new();
                 };
-                if let Some(approval_id) = item.approval_id
-                    && item.peer_id.is_none()
-                {
+                if let Some(approval_id) = item.approval_id {
                     return vec![TuiAction::DenyInbox {
                         approval_id,
                         reason: None,
+                        peer_id: item.peer_id,
                     }];
                 }
                 let card_id = item.card_id.unwrap_or(item.id);
@@ -2945,9 +2945,17 @@ impl AppState {
                     "Approving '{approval_id}' ({})...",
                     if for_swarm { "swarm" } else { "once" }
                 ));
+                let peer_id = self
+                    .inbox_overlay
+                    .snapshot
+                    .items
+                    .iter()
+                    .find(|it| it.approval_id.as_deref() == Some(approval_id))
+                    .and_then(|it| it.peer_id.clone());
                 vec![TuiAction::ApproveInbox {
                     approval_id: approval_id.to_owned(),
                     for_swarm,
+                    peer_id,
                 }]
             }
             "deny" => {
@@ -2962,9 +2970,17 @@ impl AppState {
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned);
                 self.set_status_message(format!("Denying '{approval_id}'..."));
+                let peer_id = self
+                    .inbox_overlay
+                    .snapshot
+                    .items
+                    .iter()
+                    .find(|it| it.approval_id.as_deref() == Some(approval_id))
+                    .and_then(|it| it.peer_id.clone());
                 vec![TuiAction::DenyInbox {
                     approval_id: approval_id.to_owned(),
                     reason,
+                    peer_id,
                 }]
             }
             "promote" => {

@@ -6,13 +6,28 @@ use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    #[cfg(unix)]
-    // SAFETY: Restores standard Unix pipeline semantics so `epsilon ... | head` exits cleanly
-    // instead of panicking on `Broken pipe (os error 32)`.
-    unsafe {
-        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
-    }
     let cli = Cli::parse();
+    // Only short-lived CLI subcommands restore standard Unix `SIGPIPE = SIG_DFL` pipeline
+    // semantics so `epsilon ... | head` exits cleanly without panicking on `Broken pipe`.
+    // Long-lived server/interactive surfaces (`daemon`, `web`, `tui`, `attach`, `ssh`, and bare
+    // `epsilon` which launches TUI) MUST retain Rust's default `SIG_IGN` so closed client
+    // sockets/pipes return `EPIPE` instead of terminating the process.
+    let is_long_lived_surface = matches!(
+        cli.command,
+        None | Some(Commands::Daemon(_))
+            | Some(Commands::Web(_))
+            | Some(Commands::Tui(_))
+            | Some(Commands::Attach(_))
+            | Some(Commands::Ssh(_))
+    );
+    #[cfg(unix)]
+    if !is_long_lived_surface {
+        // SAFETY: Setting `SIGPIPE` to `SIG_DFL` is async-signal-safe and restricted to
+        // short-lived CLI commands after argument parsing.
+        unsafe {
+            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+        }
+    }
     // Let `run_daemon_command` initialize its own INFO-level stderr tracing subscriber for
     // foreground/detached daemon runs, while keeping non-daemon CLI/TUI commands quiet at WARN.
     let is_daemon_serve = matches!(

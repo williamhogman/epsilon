@@ -425,6 +425,7 @@ fn render_projection_item(
         is_focused,
         is_expanded,
         is_snoozed,
+        expand_item_id: Some(item.id.as_str()),
         node_label,
         peer_id: item.peer_id.as_ref(),
         delegated_by: item.delegated_by.as_deref(),
@@ -565,19 +566,16 @@ fn render_projection_item(
                 r#"<div class="eps-approval-actions"><button type="button" class="eps-btn eps-btn-primary eps-btn-xs" data-action="approve-inbox" data-approval-id="{aid}" data-card-id="{card_id_esc}" data-for-swarm="false"{peer_attr}>Approve Once</button><button type="button" class="eps-btn eps-btn-xs" data-action="approve-inbox" data-approval-id="{aid}" data-card-id="{card_id_esc}" data-for-swarm="true"{peer_attr}>Approve for Swarm</button><button type="button" class="eps-btn eps-btn-danger eps-btn-xs" data-action="deny-inbox" data-approval-id="{aid}" data-card-id="{card_id_esc}"{peer_attr}>Deny</button></div>"#
             );
         } else if is_question {
-            if let Some(choices_raw) = item.metadata.get("choices")
-                && !choices_raw.trim().is_empty()
-            {
+            let choices = extract_projection_choices(&item.metadata);
+            if !choices.is_empty() {
                 out.push_str(r#"<div class="eps-card-choices">"#);
-                for raw in choices_raw.split('|') {
-                    let trimmed = raw.trim();
-                    if !trimmed.is_empty() {
-                        let esc = escape_html(trimmed);
-                        let _ = write!(
-                            out,
-                            r#"<button type="button" class="eps-card-choice" data-action="respond-card" data-card-id="{card_id_esc}"{swarm_attr}{peer_attr} data-choice="{esc}">{esc}</button>"#
-                        );
-                    }
+                for (choice_id, choice_label) in choices {
+                    let id_attr = escape_html(&choice_id);
+                    let label_esc = escape_html(&choice_label);
+                    let _ = write!(
+                        out,
+                        r#"<button type="button" class="eps-card-choice" data-action="respond-card" data-card-id="{card_id_esc}"{swarm_attr}{peer_attr} data-choice="{id_attr}">{label_esc}</button>"#
+                    );
                 }
                 out.push_str("</div>");
             }
@@ -585,21 +583,19 @@ fn render_projection_item(
                 out,
                 r#"<form class="eps-card-reply-form" data-action="respond-card-form" data-card-id="{card_id_esc}"{swarm_attr}{peer_attr}><input type="text" class="eps-input eps-input-sm" name="card_reply" placeholder="Write a reply…" autocomplete="off" /><button type="submit" class="eps-btn eps-btn-primary eps-btn-xs">Send</button></form>"#
             );
-        } else if let Some(actions_raw) = item.metadata.get("actions")
-            && !actions_raw.trim().is_empty()
-        {
-            out.push_str(r#"<div class="eps-card-choices">"#);
-            for act in actions_raw.split('|') {
-                let trimmed = act.trim();
-                if !trimmed.is_empty() {
-                    let esc = escape_html(trimmed);
+        } else {
+            let actions = extract_projection_actions(&item.metadata);
+            if !actions.is_empty() {
+                out.push_str(r#"<div class="eps-card-choices">"#);
+                for act in actions {
+                    let esc = escape_html(&act);
                     let _ = write!(
                         out,
                         r#"<button type="button" class="eps-card-choice" data-action="respond-card" data-card-id="{card_id_esc}"{swarm_attr}{peer_attr} data-action-name="{esc}" data-choice="{esc}">{esc}</button>"#
                     );
                 }
+                out.push_str("</div>");
             }
-            out.push_str("</div>");
         }
     }
 
@@ -1200,10 +1196,112 @@ struct CardRenderOpts<'a> {
     is_focused: bool,
     is_expanded: bool,
     is_snoozed: bool,
+    expand_item_id: Option<&'a str>,
     node_label: Option<&'a str>,
     peer_id: Option<&'a PeerId>,
     delegated_by: Option<&'a str>,
     wake_on_activity: bool,
+}
+
+fn extract_projection_choices(
+    metadata: &std::collections::BTreeMap<String, String>,
+) -> Vec<(String, String)> {
+    if let Some(raw_json) = metadata.get("choices_json")
+        && let Ok(serde_json::Value::Array(arr)) =
+            serde_json::from_str::<serde_json::Value>(raw_json)
+    {
+        let mut out = Vec::with_capacity(arr.len());
+        for entry in arr {
+            match entry {
+                serde_json::Value::Object(obj) => {
+                    let id = obj
+                        .get("id")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let label = obj
+                        .get("label")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    if let Some(id_val) = id.or(label) {
+                        out.push((id_val.to_owned(), label.unwrap_or(id_val).to_owned()));
+                    }
+                }
+                serde_json::Value::String(s) => {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        out.push((trimmed.to_owned(), trimmed.to_owned()));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+    if let Some(choices_raw) = metadata.get("choices")
+        && !choices_raw.trim().is_empty()
+    {
+        let sep = if choices_raw.contains('|') { '|' } else { ',' };
+        return choices_raw
+            .split(sep)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| (s.to_owned(), s.to_owned()))
+            .collect();
+    }
+    Vec::new()
+}
+
+fn extract_projection_actions(
+    metadata: &std::collections::BTreeMap<String, String>,
+) -> Vec<String> {
+    if let Some(raw_json) = metadata.get("actions_json")
+        && let Ok(serde_json::Value::Array(arr)) =
+            serde_json::from_str::<serde_json::Value>(raw_json)
+    {
+        let mut out = Vec::with_capacity(arr.len());
+        for entry in arr {
+            match entry {
+                serde_json::Value::String(s) => {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        out.push(trimmed.to_owned());
+                    }
+                }
+                serde_json::Value::Object(obj) => {
+                    let name = obj
+                        .get("id")
+                        .or_else(|| obj.get("name"))
+                        .or_else(|| obj.get("action"))
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    if let Some(n) = name {
+                        out.push(n.to_owned());
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+    if let Some(actions_raw) = metadata.get("actions")
+        && !actions_raw.trim().is_empty()
+    {
+        let sep = if actions_raw.contains('|') { '|' } else { ',' };
+        return actions_raw
+            .split(sep)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+    }
+    Vec::new()
 }
 
 fn card_status_chip(status: WebCardStatus) -> (&'static str, &'static str) {
@@ -1323,9 +1421,10 @@ fn render_web_card(card: &WebCardView, depth: usize, opts: CardRenderOpts<'_>, o
         } else {
             icons::CHEVRON_RIGHT
         };
+        let expand_id = escape_html(opts.expand_item_id.unwrap_or(card.card_id.as_str()));
         let _ = write!(
             out,
-            r#"<button type="button" class="eps-icon-btn eps-icon-btn-xs eps-card-expand-btn" data-action="inbox-toggle-expand" data-item-id="{cid}" title="{expand_lbl}" aria-label="{expand_lbl}">{expand_ico}</button>"#
+            r#"<button type="button" class="eps-icon-btn eps-icon-btn-xs eps-card-expand-btn" data-action="inbox-toggle-expand" data-item-id="{expand_id}" title="{expand_lbl}" aria-label="{expand_lbl}">{expand_ico}</button>"#
         );
     }
     out.push_str("</div>");

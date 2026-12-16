@@ -614,7 +614,11 @@ pub async fn dispatch_action<T: TuiTransport>(
         TuiAction::ApproveInbox {
             approval_id,
             for_swarm,
-        } => match transport.inbox_approve(&approval_id, for_swarm).await {
+            peer_id,
+        } => match transport
+            .inbox_approve(&approval_id, for_swarm, peer_id.as_ref())
+            .await
+        {
             Ok(val) => {
                 if let Some(rec) = val
                     .get("approval")
@@ -634,7 +638,11 @@ pub async fn dispatch_action<T: TuiTransport>(
         TuiAction::DenyInbox {
             approval_id,
             reason,
-        } => match transport.inbox_deny(&approval_id, reason.as_deref()).await {
+            peer_id,
+        } => match transport
+            .inbox_deny(&approval_id, reason.as_deref(), peer_id.as_ref())
+            .await
+        {
             Ok(val) => {
                 if let Some(rec) = val
                     .get("approval")

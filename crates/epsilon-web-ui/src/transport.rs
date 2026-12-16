@@ -362,11 +362,15 @@ pub enum WebAction {
         approval_id: String,
         #[serde(default)]
         for_swarm: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peer_id: Option<PeerId>,
     },
     DenyInbox {
         approval_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peer_id: Option<PeerId>,
     },
     PromoteSession {
         session_id: SessionId,

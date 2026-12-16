@@ -1817,7 +1817,7 @@ fn parses_agent_spawn_with_skills_five_workspace_modes_and_pin() {
             "--workspace",
             raw_mode,
             "--pin",
-            "lovable-dev",
+            "dev-box",
             "--parent",
             "mesh",
             "--project",
@@ -1842,7 +1842,7 @@ fn parses_agent_spawn_with_skills_five_workspace_modes_and_pin() {
                             spawn.skills,
                             vec!["builtin:chief-of-staff", "global:review"]
                         );
-                        assert_eq!(spawn.pin.as_deref(), Some("lovable-dev"));
+                        assert_eq!(spawn.pin.as_deref(), Some("dev-box"));
                         assert_eq!(spawn.parent.as_deref(), Some("mesh"));
                         assert_eq!(spawn.project.as_deref(), Some("epsilon"));
                         assert!(spawn.persistent);
@@ -1855,7 +1855,7 @@ fn parses_agent_spawn_with_skills_five_workspace_modes_and_pin() {
                             payload["skills"],
                             serde_json::json!(["builtin:chief-of-staff", "global:review"])
                         );
-                        assert_eq!(payload["pinned_node"], "lovable-dev");
+                        assert_eq!(payload["pinned_node"], "dev-box");
                         assert_eq!(payload["persistent_mode"], true);
                         assert_eq!(payload["start"], false);
                     }
@@ -2036,11 +2036,11 @@ fn parses_card_snooze_and_remote_card_respond_and_formats_node_label() {
         expires_at_ms: None,
         responses: vec![],
     };
-    let list_out = format_card_list_with_node(std::slice::from_ref(&card), Some("lovable-dev"));
-    assert!(list_out.contains("[lovable-dev] card-7"));
+    let list_out = format_card_list_with_node(std::slice::from_ref(&card), Some("dev-box"));
+    assert!(list_out.contains("[dev-box] card-7"));
     assert!(list_out.contains("chief-of-staff [delegated by user]"));
-    let detail_out = format_card_detail_with_node(&card, &[], Some("lovable-dev"));
-    assert!(detail_out.contains("node=lovable-dev"));
+    let detail_out = format_card_detail_with_node(&card, &[], Some("dev-box"));
+    assert!(detail_out.contains("node=dev-box"));
     assert!(detail_out.contains("chief-of-staff [delegated by user]"));
 }
 
@@ -2257,7 +2257,7 @@ fn status_report_formats_canonical_inbox_projection_and_local_remote_flywheel() 
             },
             GatewayNodeSnapshot {
                 peer_id: remote_peer.clone(),
-                label: "lovable-dev".to_owned(),
+                label: "dev-box".to_owned(),
                 trust_tier: NodeTrustTier::DevServer,
                 is_local: false,
                 online: true,
@@ -2348,7 +2348,7 @@ fn status_report_formats_canonical_inbox_projection_and_local_remote_flywheel() 
         Some(&local_fw),
         vec![RemoteFlywheelSummary {
             peer_id: remote_peer,
-            label: "lovable-dev".to_owned(),
+            label: "dev-box".to_owned(),
             reflection: reflection_summary_from_flywheel(&remote_fw, 1, 1),
         }],
     );
@@ -2372,8 +2372,148 @@ fn status_report_formats_canonical_inbox_projection_and_local_remote_flywheel() 
     );
     assert!(
         rendered.contains("Remote Flywheel:")
-            && rendered
-                .contains("lovable-dev: audited=7 reflections=3 (nothing_notable=2, defects=1)"),
+            && rendered.contains("dev-box: audited=7 reflections=3 (nothing_notable=2, defects=1)"),
         "rendered:\n{rendered}"
     );
+}
+
+#[test]
+fn remote_ssh_command_shapes_parse_cleanly_with_post_subcommand_json_and_inline_values() {
+    use crate::card::CardCommands;
+    use crate::policy_inbox::InboxCommands;
+
+    // 1. Remote `epsilon card respond --json` with inline `--opt=VALUE` hyphen-prefixed values.
+    let cli = parse_cli_from([
+        "epsilon",
+        "card",
+        "respond",
+        "--json",
+        "--swarm=sw-1",
+        "--from=chief-of-staff",
+        "--delegated-by=user",
+        "--choice=-opt-a",
+        "--action=-approve",
+        "--data-json={\"ok\":true}",
+        "--",
+        "-card-id",
+        "-reply-text",
+    ])
+    .expect("remote card respond ssh argv must parse");
+    match cli.command {
+        Some(Commands::Card(card_args)) => {
+            assert!(card_args.json);
+            match card_args.command {
+                CardCommands::Respond {
+                    card_id,
+                    swarm,
+                    from,
+                    delegated_by,
+                    choices,
+                    action,
+                    text,
+                    ..
+                } => {
+                    assert_eq!(card_id, "-card-id");
+                    assert_eq!(swarm.as_deref(), Some("sw-1"));
+                    assert_eq!(from.as_deref(), Some("chief-of-staff"));
+                    assert_eq!(delegated_by.as_deref(), Some("user"));
+                    assert_eq!(choices, vec!["-opt-a"]);
+                    assert_eq!(action.as_deref(), Some("-approve"));
+                    assert_eq!(text, vec!["-reply-text"]);
+                }
+                other => panic!("expected CardCommands::Respond, got {other:?}"),
+            }
+        }
+        other => panic!("expected Commands::Card, got {other:?}"),
+    }
+
+    // 2. Remote `epsilon card snooze --json` (snooze + unsnooze).
+    let cli = parse_cli_from([
+        "epsilon",
+        "card",
+        "snooze",
+        "--json",
+        "--until=1700000060000",
+        "--no-wake-on-activity",
+        "--",
+        "card-9",
+    ])
+    .expect("remote card snooze ssh argv must parse");
+    match cli.command {
+        Some(Commands::Card(card_args)) => {
+            assert!(card_args.json);
+            match card_args.command {
+                CardCommands::Snooze {
+                    card_id,
+                    until,
+                    unsnooze,
+                    no_wake_on_activity,
+                    ..
+                } => {
+                    assert_eq!(card_id, "card-9");
+                    assert_eq!(until.as_deref(), Some("1700000060000"));
+                    assert!(!unsnooze);
+                    assert!(no_wake_on_activity);
+                }
+                other => panic!("expected CardCommands::Snooze, got {other:?}"),
+            }
+        }
+        other => panic!("expected Commands::Card, got {other:?}"),
+    }
+
+    // 3. Remote `epsilon inbox approve --json`.
+    let cli = parse_cli_from([
+        "epsilon",
+        "inbox",
+        "approve",
+        "--json",
+        "--for-swarm",
+        "--",
+        "appr-1",
+    ])
+    .expect("remote inbox approve ssh argv must parse");
+    match cli.command {
+        Some(Commands::Inbox(inbox_args)) => {
+            assert!(inbox_args.json);
+            match inbox_args.command {
+                InboxCommands::Approve {
+                    approval_id,
+                    for_swarm,
+                } => {
+                    assert_eq!(approval_id, "appr-1");
+                    assert!(for_swarm);
+                }
+                other => panic!("expected InboxCommands::Approve, got {other:?}"),
+            }
+        }
+        other => panic!("expected Commands::Inbox, got {other:?}"),
+    }
+
+    // 4. Remote `epsilon inbox deny --json` with hyphen-prefixed inline `--reason=...`.
+    let cli = parse_cli_from([
+        "epsilon",
+        "inbox",
+        "deny",
+        "--json",
+        "--reason=--injected-flag",
+        "--",
+        "appr-1",
+    ])
+    .expect("remote inbox deny ssh argv must parse");
+    match cli.command {
+        Some(Commands::Inbox(inbox_args)) => {
+            assert!(inbox_args.json);
+            match inbox_args.command {
+                InboxCommands::Deny {
+                    approval_id,
+                    reason,
+                } => {
+                    assert_eq!(approval_id, "appr-1");
+                    assert_eq!(reason.as_deref(), Some("--injected-flag"));
+                }
+                other => panic!("expected InboxCommands::Deny, got {other:?}"),
+            }
+        }
+        other => panic!("expected Commands::Inbox, got {other:?}"),
+    }
 }
