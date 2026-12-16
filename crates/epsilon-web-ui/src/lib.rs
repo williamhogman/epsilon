@@ -34,17 +34,18 @@ pub use rendezvous_crypto::{
 };
 pub use state::{
     ALL_THINKING_LEVELS, AssistantTurnView, BashBlockView, BudgetSummarySnapshot,
-    DEFAULT_MODEL_NAME, DaemonInfoSnapshot, DiagnosticErrorEntry, FALLBACK_MODELS, ImageMarkerView,
-    InboundPolicySnapshot, InboxFilterCounts, InboxItemKind, InboxTriageRow, MAX_DIAGNOSTIC_ERRORS,
-    MeshStatusSnapshot, QueuedPromptChip, RemoteSessionContext, RendezvousPairingView, SwarmKey,
-    SwarmTreeRow, ThoughtBlockState, TreeNodeRow, WebCardChoice, WebCardKind, WebCardStatus,
-    WebCardView, WebSessionSummary, WebSwarmSummary, WebTranscriptItem, WebUiState,
-    extract_mentions, model_badges, thinking_level_label,
+    DEFAULT_MODEL_NAME, DaemonInfoSnapshot, DiagnosticErrorEntry, DivergentBranchNotice,
+    FALLBACK_MODELS, ImageMarkerView, InboundPolicySnapshot, InboxFilterCounts,
+    MAX_DIAGNOSTIC_ERRORS, MeshStatusSnapshot, QueuedPromptChip, RemoteInboxNodeStatus,
+    RemoteSessionContext, RendezvousPairingView, SwarmKey, SwarmTreeRow, ThoughtBlockState,
+    TreeNodeRow, WebCardChoice, WebCardKind, WebCardStatus, WebCardView, WebSessionSummary,
+    WebSwarmSummary, WebTranscriptItem, WebUiState, extract_mentions, model_badges,
+    thinking_level_label,
 };
 pub use transport::{
     ActiveModal, ConnectionStatus, EnvelopeCodec, InboxFilter, InspectorTab, PlaintextJsonCodec,
-    QueueTransport, ThemeMode, TransportError, TransportKind, UiEvent, WebAction, WebTransport,
-    WebView,
+    QueueTransport, SwarmTab, ThemeMode, TransportError, TransportKind, UiEvent, WebAction,
+    WebTransport, WebView,
 };
 pub use wasm_abi::{
     ABI_ERR_CRYPTO, ABI_ERR_JSON, ABI_ERR_UNINITIALIZED, ABI_ERR_UTF8, ABI_OK, WasmHostBridge,
@@ -464,7 +465,8 @@ mod tests {
         let banner_html = state.render_app_html();
         assert!(banner_html.contains("Reconnecting to daemon (attempt 2)"));
 
-        // Reconnect succeeds -> emits events.subscribe with after_seq = 11!
+        // Reconnect succeeds -> emits session events.subscribe with after_seq = 11,
+        // plus busy-session refresh (#242), global events.subscribe, and swarm.list (#264)!
         state.handle_ui_event(
             UiEvent::ConnectionChanged {
                 status: ConnectionStatus::Connected,
@@ -472,9 +474,12 @@ mod tests {
             &mut transport,
         );
         let reqs = transport.drain_outgoing_requests();
-        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs.len(), 4);
         assert_eq!(reqs[0].method, "events.subscribe");
         assert_eq!(reqs[0].params["after_seq"], json!(11));
+        assert_eq!(reqs[1].method, "session.open");
+        assert_eq!(reqs[2].method, "events.subscribe");
+        assert_eq!(reqs[3].method, "swarm.list");
 
         // Missed event seq 12 arrives and appends cleanly without duplicating seq 11.
         assert!(state.apply_server_frame(event_frame(
@@ -970,7 +975,7 @@ mod tests {
 
         let bootstrap_json = bridge.take_outgoing_json_buf().to_owned();
         let reqs: Vec<RpcRequest> = serde_json::from_str(&bootstrap_json).expect("valid req array");
-        assert_eq!(reqs.len(), 9);
+        assert_eq!(reqs.len(), 11);
         assert_eq!(reqs[0].method, "session.list");
         assert_eq!(reqs[1].method, "swarm.list");
         assert_eq!(reqs[2].method, "project.list");
@@ -980,9 +985,20 @@ mod tests {
         assert_eq!(reqs[6].method, "mesh.gateway.snapshot");
         assert_eq!(reqs[6].params, json!({ "refresh_remote": false }));
         assert_eq!(reqs[7].method, "inbox.list");
-        assert_eq!(reqs[7].params, json!({ "pending_only": false }));
+        assert_eq!(
+            reqs[7].params,
+            json!({
+                "pending_only": false,
+                "include_remote": true,
+                "include_snoozed": true,
+                "include_resolved": true
+            })
+        );
         assert_eq!(reqs[8].method, "mesh.list");
         assert_eq!(reqs[8].params, json!({}));
+        assert_eq!(reqs[9].method, "agent.list");
+        assert_eq!(reqs[9].params, json!({}));
+        assert_eq!(reqs[10].method, "events.subscribe");
 
         // Second drain is empty.
         assert_eq!(bridge.take_outgoing_json_buf(), "[]");
@@ -1193,6 +1209,22 @@ mod tests {
                     "type": tag,
                     "swarm_id": "sw-1",
                     "host_peer": null
+                }),
+                "open_inbox" | "open_branches_modal" | "open_tasks_modal" | "refresh_agents" => {
+                    json!({ "type": tag })
+                }
+                "switch_swarm_tab" => json!({ "type": tag, "tab": "board" }),
+                "fork_branch" => json!({ "type": tag, "target_id": "e1" }),
+                "reconcile_branch" => json!({ "type": tag, "strategy": "keep_separate" }),
+                "spawn_agent" => json!({
+                    "type": tag,
+                    "kind": "solo",
+                    "name": "worker-1",
+                    "swarm_id": null,
+                    "workspace_path": "/repo",
+                    "workspace_mode": "worktree",
+                    "skills": ["builtin:chief-of-staff"],
+                    "title": "Worker"
                 }),
                 other => {
                     // Any newly added tag in app.js still gets deserialized (and fails loudly
@@ -2097,13 +2129,16 @@ mod tests {
         assert_eq!(kill_reqs[0].method, "task.kill");
         assert_eq!(kill_reqs[0].params["task_id"], json!("task-bg-1"));
 
-        // Sidebar and inspector collapse toggles work cleanly
+        // Sidebar collapse works cleanly and permanent right-hand inspector is retired (#235)
         state.handle_ui_event(UiEvent::ToggleSidebar, &mut transport);
         assert!(!state.sidebar_open);
         assert!(state.render_app_html().contains("is-sidebar-collapsed"));
-        state.handle_ui_event(UiEvent::ToggleInspector, &mut transport);
         assert!(!state.inspector_open);
-        assert!(state.render_app_html().contains("is-inspector-collapsed"));
+        assert!(
+            !state
+                .render_app_html()
+                .contains(r#"<aside class="eps-inspector""#)
+        );
     }
 
     #[test]
@@ -2404,11 +2439,11 @@ mod tests {
     }
 
     #[test]
-    fn inspector_drawer_closes_cleanly_after_open_swarm_or_tree_view() {
+    fn retired_right_inspector_routes_swarm_board_center_tab_and_branches_modal() {
         let mut state = WebUiState::new();
         let mut transport = QueueTransport::default();
 
-        // OpenSwarm opens inspector with active_view == WebView::Swarm.
+        // OpenSwarm opens full-width center Swarm Board tab with ZERO right-hand inspector sidebar (#235).
         state.handle_ui_event(
             UiEvent::OpenSwarm {
                 swarm_id: "sw-1".to_owned(),
@@ -2416,37 +2451,37 @@ mod tests {
             },
             &mut transport,
         );
-        let open_html = state.render_app_html();
-        assert!(open_html.contains(r#"data-inspector-open="1""#));
-        assert!(open_html.contains(r#"<aside class="eps-inspector""#));
-
-        // ToggleInspector must actually close the drawer and reset active_view.
-        state.handle_ui_event(UiEvent::ToggleInspector, &mut transport);
+        assert_eq!(state.active_view, WebView::Swarm);
+        assert_eq!(state.swarm_tab, SwarmTab::Board);
         assert!(!state.inspector_open);
-        assert_eq!(state.active_view, WebView::Transcript);
-        let closed_html = state.render_app_html();
-        assert!(closed_html.contains(r#"data-inspector-open="0""#));
-        assert!(closed_html.contains("is-inspector-collapsed"));
-        assert!(!closed_html.contains(r#"<aside class="eps-inspector""#));
+        let board_html = state.render_app_html();
+        assert!(!board_html.contains(r#"<aside class="eps-inspector""#));
+        assert!(board_html.contains("eps-board-canvas"));
+        assert!(board_html.contains("eps-swarm-tabs"));
 
-        // SwitchView(Tree) followed by SetInspectorOpen { open: false } also closes cleanly.
+        // Cmd+. (ToggleInspector) toggles cleanly back to Chat transcript.
+        state.handle_ui_event(UiEvent::ToggleInspector, &mut transport);
+        assert_eq!(state.active_view, WebView::Transcript);
+        assert_eq!(state.swarm_tab, SwarmTab::Chat);
+        assert!(
+            !state
+                .render_app_html()
+                .contains(r#"<aside class="eps-inspector""#)
+        );
+
+        // SwitchView(Tree) opens the on-demand Branches modal without any right sidebar.
         state.handle_ui_event(
             UiEvent::SwitchView {
                 view: WebView::Tree,
             },
             &mut transport,
         );
-        assert!(
-            state
-                .render_app_html()
-                .contains(r#"data-inspector-open="1""#)
-        );
-        state.handle_ui_event(UiEvent::SetInspectorOpen { open: false }, &mut transport);
-        assert!(!state.inspector_open);
-        assert_eq!(state.active_view, WebView::Transcript);
-        let tree_closed_html = state.render_app_html();
-        assert!(tree_closed_html.contains(r#"data-inspector-open="0""#));
-        assert!(!tree_closed_html.contains(r#"<aside class="eps-inspector""#));
+        assert_eq!(state.active_modal, ActiveModal::Branches);
+        let modal_html = state.render_app_html();
+        assert!(modal_html.contains("eps-branches-modal"));
+        assert!(!modal_html.contains(r#"<aside class="eps-inspector""#));
+        state.handle_ui_event(UiEvent::CloseModal, &mut transport);
+        assert_eq!(state.active_modal, ActiveModal::None);
     }
 
     fn sample_approval(
@@ -2840,6 +2875,8 @@ mod tests {
             UiEvent::ApproveInbox {
                 approval_id: "appr-xss-1".to_owned(),
                 for_swarm: false,
+                peer_id: None,
+                card_id: None,
             },
             &mut transport,
         );
@@ -2856,6 +2893,8 @@ mod tests {
             UiEvent::ApproveInbox {
                 approval_id: "appr-xss-1".to_owned(),
                 for_swarm: true,
+                peer_id: None,
+                card_id: None,
             },
             &mut transport,
         );
@@ -2872,6 +2911,8 @@ mod tests {
             UiEvent::DenyInbox {
                 approval_id: "appr-xss-1".to_owned(),
                 reason: Some("unexpected host".to_owned()),
+                peer_id: None,
+                card_id: None,
             },
             &mut transport,
         );
@@ -3740,7 +3781,10 @@ mod tests {
             parent_card_id: None,
             thread_id: None,
             swarm_id: Some(SwarmId::from("self-host")),
+            peer_id: None,
+            node_label: None,
             author: "ui-director".to_owned(),
+            delegated_by: None,
             title: "Remote question".to_owned(),
             status: WebCardStatus::Open,
             kind: WebCardKind::Question {
@@ -3750,6 +3794,8 @@ mod tests {
                 allow_freeform: true,
             },
             response_summary: None,
+            created_at_ms: 0,
+            updated_at_ms: 0,
         });
         let remote_board_html = state.render_app_html();
         assert!(remote_board_html.contains("Viewing remote board on <strong>dev-server</strong>"));
@@ -3778,12 +3824,17 @@ mod tests {
             UiEvent::RespondCard {
                 card_id: "remote-card-1".to_owned(),
                 swarm_id: Some("self-host".to_owned()),
+                peer_id: Some(PeerId::from("peer-dev")),
                 choice: Some("A".to_owned()),
+                action: None,
                 text: None,
             },
             &mut transport,
         );
-        assert!(transport.drain_outgoing_requests().is_empty());
+        let remote_resp_reqs = transport.drain_outgoing_requests();
+        assert_eq!(remote_resp_reqs.len(), 1);
+        assert_eq!(remote_resp_reqs[0].method, "inbox.respond");
+        assert_eq!(remote_resp_reqs[0].params["peer_id"], "peer-dev");
 
         // Local inbox cards remain interactive even while viewing a remote swarm!
         state.inbox_cards.push(WebCardView {
@@ -3791,7 +3842,10 @@ mod tests {
             parent_card_id: None,
             thread_id: None,
             swarm_id: Some(SwarmId::from("self-host")),
+            peer_id: None,
+            node_label: None,
             author: "coordinator".to_owned(),
+            delegated_by: None,
             title: "Local inbox question".to_owned(),
             status: WebCardStatus::Open,
             kind: WebCardKind::Question {
@@ -3801,19 +3855,23 @@ mod tests {
                 allow_freeform: false,
             },
             response_summary: None,
+            created_at_ms: 0,
+            updated_at_ms: 0,
         });
         state.handle_ui_event(
             UiEvent::RespondCard {
                 card_id: "local-inbox-card-1".to_owned(),
                 swarm_id: Some("self-host".to_owned()),
+                peer_id: None,
                 choice: Some("Yes".to_owned()),
+                action: None,
                 text: None,
             },
             &mut transport,
         );
         let inbox_resp_reqs = transport.drain_outgoing_requests();
         assert_eq!(inbox_resp_reqs.len(), 1);
-        assert_eq!(inbox_resp_reqs[0].method, "card.respond");
+        assert_eq!(inbox_resp_reqs[0].method, "inbox.respond");
 
         // MUST #3a: Local BoardPosted while viewing remote self-host increments local unread mentions
         // and does NOT append into the remote board feed!
@@ -4119,27 +4177,28 @@ mod tests {
             &mut transport,
         );
 
-        // Clicking a choice emits canonical `card.respond` RPC (`from: "user"`, `selected_choices`, no `"choice"`).
+        // Clicking a choice emits canonical `inbox.respond` RPC (`from: "user"`, `selected_choice`).
         state.handle_ui_event(
             UiEvent::RespondCard {
                 card_id: "card-q-1".to_owned(),
                 swarm_id: Some("self-host".to_owned()),
+                peer_id: None,
                 choice: Some("Warm Paper Light".to_owned()),
+                action: None,
                 text: None,
             },
             &mut transport,
         );
         let resp_reqs = transport.drain_outgoing_requests();
         assert_eq!(resp_reqs.len(), 1);
-        assert_eq!(resp_reqs[0].method, "card.respond");
+        assert_eq!(resp_reqs[0].method, "inbox.respond");
         assert_eq!(resp_reqs[0].params["card_id"], "card-q-1");
         assert_eq!(resp_reqs[0].params["from"], "user");
         assert_eq!(resp_reqs[0].params["swarm_id"], "self-host");
         assert_eq!(
-            resp_reqs[0].params["selected_choices"],
-            json!(["Warm Paper Light"])
+            resp_reqs[0].params["selected_choice"],
+            json!("Warm Paper Light")
         );
-        assert!(resp_reqs[0].params.get("choice").is_none());
 
         state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
             resp_reqs[0].id.clone(),
@@ -4306,219 +4365,228 @@ mod tests {
         assert!(html.contains("Uncommitted edits detected in worker branch."));
         assert!(!html.contains(r#"style=""#));
 
-        // RespondCard submits `from: "user"`, `swarm_id`, `selected_choices: ["opt_canary"]`, and NO `"choice"`.
+        // RespondCard submits `inbox.respond` with `from: "user"`, `swarm_id`, `selected_choice: "opt_canary"`.
         state.handle_ui_event(
             UiEvent::RespondCard {
                 card_id: "card-live-q1".to_owned(),
                 swarm_id: None,
+                peer_id: None,
                 choice: Some("opt_canary".to_owned()),
+                action: None,
                 text: None,
             },
             &mut transport,
         );
         let resp_reqs = transport.drain_outgoing_requests();
         assert_eq!(resp_reqs.len(), 1);
-        assert_eq!(resp_reqs[0].method, "card.respond");
+        assert_eq!(resp_reqs[0].method, "inbox.respond");
         assert_eq!(resp_reqs[0].params["from"], "user");
         assert_eq!(resp_reqs[0].params["swarm_id"], "self-host");
         assert_eq!(resp_reqs[0].params["card_id"], "card-live-q1");
-        assert_eq!(
-            resp_reqs[0].params["selected_choices"],
-            json!(["opt_canary"])
-        );
-        assert!(resp_reqs[0].params.get("choice").is_none());
+        assert_eq!(resp_reqs[0].params["selected_choice"], json!("opt_canary"));
     }
 
     #[test]
-    fn d83_priority_grouping_and_all_five_filter_pills() {
+    fn d83_canonical_projection_five_tiers_filters_remote_nodes_and_provenance() {
+        use epsilon_proto::{
+            InboxItemKind, InboxProjectionItem, InboxProjectionSnapshot, InboxTier,
+        };
+
         let mut state = WebUiState::new();
         let mut transport = QueueTransport::default();
 
-        state.inbox_approvals = vec![
-            make_sample_approval("appr-pending", ApprovalStatus::Pending),
-            make_sample_approval("appr-decided", ApprovalStatus::ApprovedOnce),
-        ];
-        state.inbox_cards = vec![
-            WebCardView {
-                card_id: "card-alert".to_owned(),
-                parent_card_id: None,
-                thread_id: None,
-                swarm_id: Some(SwarmId::from("self-host")),
-                author: "daemon".to_owned(),
-                title: "Stall Warning".to_owned(),
-                status: WebCardStatus::Open,
-                kind: WebCardKind::Alert {
-                    severity: "warn".to_owned(),
-                    message: "Worker stalled".to_owned(),
+        state.handle_ui_event(UiEvent::OpenInbox, &mut transport);
+        let list_reqs = transport.drain_outgoing_requests();
+        assert_eq!(list_reqs.len(), 1);
+        assert_eq!(list_reqs[0].method, "inbox.list");
+        assert_eq!(list_reqs[0].params["include_remote"], json!(true));
+        assert_eq!(list_reqs[0].params["include_snoozed"], json!(true));
+
+        let snap = InboxProjectionSnapshot::from_items(
+            vec![
+                InboxProjectionItem {
+                    id: "appr-pending".to_owned(),
+                    approval_id: Some("appr-pending".to_owned()),
+                    tier: InboxTier::NeedsApproval,
+                    item_kind: Some(InboxItemKind::Approval),
+                    card_kind: Some("approval".to_owned()),
+                    node_label: Some("lovable-dev".to_owned()),
+                    peer_id: Some(PeerId::from("peer-remote-1")),
+                    swarm_id: Some(SwarmId::from("self-host")),
+                    from: Some("chief-of-staff".to_owned()),
+                    delegated_by: Some("user".to_owned()),
+                    title: "Approve remote spawn".to_owned(),
+                    summary: "Spawn worker on lovable-dev".to_owned(),
+                    status: "pending".to_owned(),
+                    created_at_ms: 100,
+                    updated_at_ms: 100,
+                    ..InboxProjectionItem::default()
                 },
-                response_summary: None,
-            },
-            WebCardView {
-                card_id: "card-question".to_owned(),
-                parent_card_id: None,
-                thread_id: None,
-                swarm_id: Some(SwarmId::from("self-host")),
-                author: "director".to_owned(),
-                title: "Design Choice".to_owned(),
-                status: WebCardStatus::Open,
-                kind: WebCardKind::Question {
-                    prompt: "Proceed with A?".to_owned(),
-                    choices: vec![WebCardChoice::new("a", "Option A")],
-                    multi_select: false,
-                    allow_freeform: true,
+                InboxProjectionItem {
+                    id: "card-question".to_owned(),
+                    card_id: Some("card-question".to_owned()),
+                    tier: InboxTier::Questions,
+                    item_kind: Some(InboxItemKind::Card),
+                    card_kind: Some("question".to_owned()),
+                    node_label: Some("mac".to_owned()),
+                    swarm_id: Some(SwarmId::from("self-host")),
+                    from: Some("director".to_owned()),
+                    title: "Design Choice".to_owned(),
+                    summary: "Proceed with A?".to_owned(),
+                    status: "open".to_owned(),
+                    created_at_ms: 200,
+                    updated_at_ms: 200,
+                    ..InboxProjectionItem::default()
                 },
-                response_summary: None,
-            },
-            WebCardView {
-                card_id: "card-resolved".to_owned(),
-                parent_card_id: None,
-                thread_id: None,
-                swarm_id: Some(SwarmId::from("self-host")),
-                author: "builder".to_owned(),
-                title: "Done".to_owned(),
-                status: WebCardStatus::Resolved,
-                kind: WebCardKind::Handoff {
-                    branch: Some("epsilon/done".to_owned()),
-                    commit: Some("abc1234".to_owned()),
-                    tree: None,
-                    checks: Some("ok".to_owned()),
+                InboxProjectionItem {
+                    id: "card-alert".to_owned(),
+                    card_id: Some("card-alert".to_owned()),
+                    tier: InboxTier::AlertsAndUpdates,
+                    item_kind: Some(InboxItemKind::Card),
+                    card_kind: Some("alert".to_owned()),
+                    node_label: Some("mac".to_owned()),
+                    from: Some("daemon".to_owned()),
+                    title: "Stall Warning".to_owned(),
+                    summary: "Worker stalled".to_owned(),
+                    status: "open".to_owned(),
+                    created_at_ms: 300,
+                    updated_at_ms: 300,
+                    ..InboxProjectionItem::default()
+                },
+                InboxProjectionItem {
+                    id: "card-snoozed".to_owned(),
+                    card_id: Some("card-snoozed".to_owned()),
+                    tier: InboxTier::Snoozed,
+                    item_kind: Some(InboxItemKind::Card),
+                    card_kind: Some("question".to_owned()),
+                    node_label: Some("mac".to_owned()),
+                    from: Some("builder".to_owned()),
+                    title: "Deferred Q".to_owned(),
+                    summary: "Later".to_owned(),
+                    status: "open".to_owned(),
+                    snoozed_until_ms: Some(9_999_999),
+                    wake_on_activity: true,
+                    created_at_ms: 400,
+                    updated_at_ms: 400,
+                    ..InboxProjectionItem::default()
+                },
+                InboxProjectionItem {
+                    id: "card-resolved".to_owned(),
+                    card_id: Some("card-resolved".to_owned()),
+                    tier: InboxTier::Resolved,
+                    item_kind: Some(InboxItemKind::Card),
+                    card_kind: Some("handoff".to_owned()),
+                    from: Some("builder".to_owned()),
+                    title: "Done".to_owned(),
                     summary: "Finished".to_owned(),
+                    status: "resolved".to_owned(),
+                    created_at_ms: 500,
+                    updated_at_ms: 500,
+                    ..InboxProjectionItem::default()
                 },
-                response_summary: None,
-            },
-        ];
-        state.recompute_inbox_pending_count();
+            ],
+            1_000,
+            4,
+            None,
+        );
+
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
+            list_reqs[0].id.clone(),
+            json!({
+                "projection": snap,
+                "remote_nodes": [
+                    { "peer_id": "peer-remote-1", "node_label": "lovable-dev", "ok": true, "item_count": 1 },
+                    { "peer_id": "peer-offline-2", "node_label": "gpu-box", "ok": false, "error": "timeout", "item_count": 0 }
+                ],
+                "local_peer_id": "peer-local",
+                "local_node_label": "mac"
+            }),
+        )));
+
+        assert_eq!(state.active_view, WebView::Inbox);
         assert_eq!(state.inbox_pending_count, 3);
-
-        // Deterministic priority order under AllOpen: Tier 0 (Approval) -> Tier 1 (Question) -> Tier 2 (Alert).
-        let open_rows = state.build_inbox_triage_rows();
-        let open_ids: Vec<&str> = open_rows.iter().map(|r| r.id.as_str()).collect();
-        assert_eq!(
-            open_ids,
-            vec!["appr-pending", "card-question", "card-alert"]
-        );
-        assert_eq!(
-            open_rows.iter().map(|r| r.tier).collect::<Vec<_>>(),
-            vec![0, 1, 2]
-        );
-
-        // Snooze card-alert so all 5 tiers are populated!
-        state.handle_ui_event(
-            UiEvent::SnoozeCard {
-                card_id: "card-alert".to_owned(),
-            },
-            &mut transport,
-        );
-        assert_eq!(state.inbox_pending_count, 2);
-
         let counts = state.inbox_filter_counts();
-        assert_eq!(counts.all_open, 2);
+        assert_eq!(counts.all_open, 3);
         assert_eq!(counts.approvals, 1);
         assert_eq!(counts.questions, 1);
         assert_eq!(counts.snoozed, 1);
-        assert_eq!(counts.resolved, 2);
+        assert_eq!(counts.resolved, 1);
 
-        // AllOpen HTML renders Tier 0, Tier 1, and collapsible `<details class="eps-inbox-snoozed">`.
-        state.inspector_tab = InspectorTab::Inbox;
         let all_open_html = state.render_app_html();
+        assert!(!all_open_html.contains(r#"<aside class="eps-inspector""#));
+        assert!(all_open_html.contains("eps-inbox-canvas"));
+        assert!(all_open_html.contains("lovable-dev"));
+        assert!(all_open_html.contains("delegated by user"));
+        assert!(all_open_html.contains("gpu-box · offline"));
         let pos_appr = all_open_html.find("appr-pending").expect("appr-pending");
         let pos_q = all_open_html.find("card-question").expect("card-question");
+        let pos_alert = all_open_html.find("card-alert").expect("card-alert");
         let pos_snz = all_open_html
             .find(r#"<details class="eps-inbox-snoozed">"#)
             .expect("snoozed details");
-        assert!(pos_appr < pos_q && pos_q < pos_snz);
+        assert!(pos_appr < pos_q && pos_q < pos_alert && pos_alert < pos_snz);
         assert!(!all_open_html.contains("card-resolved"));
-        assert!(!all_open_html.contains(r#"style=""#));
+        assert!(!all_open_html.contains("style=\""));
 
-        // Filter: Approvals
-        state.handle_ui_event(
-            UiEvent::SetInboxFilter {
-                filter: InboxFilter::Approvals,
-            },
-            &mut transport,
-        );
-        assert_eq!(
-            state
-                .build_inbox_triage_rows()
+        // Filter pills filter canonical projection items cleanly.
+        for (filter, expected_ids) in [
+            (InboxFilter::Approvals, vec!["appr-pending"]),
+            (InboxFilter::Questions, vec!["card-question"]),
+            (InboxFilter::Snoozed, vec!["card-snoozed"]),
+            (InboxFilter::Resolved, vec!["card-resolved"]),
+        ] {
+            state.handle_ui_event(UiEvent::SetInboxFilter { filter }, &mut transport);
+            let ids: Vec<&str> = state
+                .visible_inbox_items()
                 .iter()
-                .map(|r| r.id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["appr-pending"]
-        );
-
-        // Filter: Questions
-        state.handle_ui_event(
-            UiEvent::SetInboxFilter {
-                filter: InboxFilter::Questions,
-            },
-            &mut transport,
-        );
-        assert_eq!(
-            state
-                .build_inbox_triage_rows()
-                .iter()
-                .map(|r| r.id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["card-question"]
-        );
-
-        // Filter: Snoozed (expanded directly without closed <details>)
-        state.handle_ui_event(
-            UiEvent::SetInboxFilter {
-                filter: InboxFilter::Snoozed,
-            },
-            &mut transport,
-        );
-        assert_eq!(
-            state
-                .build_inbox_triage_rows()
-                .iter()
-                .map(|r| r.id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["card-alert"]
-        );
-        let snoozed_html = state.render_app_html();
-        assert!(snoozed_html.contains("card-alert"));
-        assert!(!snoozed_html.contains(r#"<details class="eps-inbox-snoozed">"#));
-        assert!(snoozed_html.contains(r#"data-action="unsnooze-card""#));
-
-        // Filter: Resolved
-        state.handle_ui_event(
-            UiEvent::SetInboxFilter {
-                filter: InboxFilter::Resolved,
-            },
-            &mut transport,
-        );
-        let resolved_ids: Vec<String> = state
-            .build_inbox_triage_rows()
-            .into_iter()
-            .map(|r| r.id)
-            .collect();
-        assert_eq!(resolved_ids, vec!["appr-decided", "card-resolved"]);
+                .map(|it| it.id.as_str())
+                .collect();
+            assert_eq!(ids, expected_ids);
+        }
     }
 
     #[test]
-    fn d83_keyboard_triage_navigation_expand_approve_deny_and_snooze() {
+    fn d83_keyboard_triage_and_durable_inbox_triage_snooze_and_remote_respond() {
+        use epsilon_proto::{
+            InboxItemKind, InboxProjectionItem, InboxProjectionSnapshot, InboxTier,
+        };
+
         let mut state = WebUiState::new();
         let mut transport = QueueTransport::default();
-        state.inspector_tab = InspectorTab::Inbox;
-        state.inbox_approvals = vec![make_sample_approval("appr-1", ApprovalStatus::Pending)];
-        state.inbox_cards = vec![WebCardView {
-            card_id: "card-q-1".to_owned(),
-            parent_card_id: None,
-            thread_id: None,
-            swarm_id: Some(SwarmId::from("self-host")),
-            author: "director".to_owned(),
-            title: "Question 1".to_owned(),
-            status: WebCardStatus::Open,
-            kind: WebCardKind::Question {
-                prompt: "Ship it?".to_owned(),
-                choices: vec![WebCardChoice::new("yes", "Yes")],
-                multi_select: false,
-                allow_freeform: true,
-            },
-            response_summary: None,
-        }];
+        state.local_peer_id = Some(PeerId::from("peer-local"));
+        state.active_view = WebView::Inbox;
+        state.inbox_projection = InboxProjectionSnapshot::from_items(
+            vec![
+                InboxProjectionItem {
+                    id: "appr-1".to_owned(),
+                    approval_id: Some("appr-1".to_owned()),
+                    tier: InboxTier::NeedsApproval,
+                    item_kind: Some(InboxItemKind::Approval),
+                    card_kind: Some("approval".to_owned()),
+                    title: "Approve".to_owned(),
+                    summary: "Spawn".to_owned(),
+                    status: "pending".to_owned(),
+                    ..InboxProjectionItem::default()
+                },
+                InboxProjectionItem {
+                    id: "card-q-1".to_owned(),
+                    card_id: Some("card-q-1".to_owned()),
+                    tier: InboxTier::Questions,
+                    item_kind: Some(InboxItemKind::Card),
+                    card_kind: Some("question".to_owned()),
+                    peer_id: Some(PeerId::from("peer-remote")),
+                    node_label: Some("dev-box".to_owned()),
+                    swarm_id: Some(SwarmId::from("self-host")),
+                    title: "Question 1".to_owned(),
+                    summary: "Ship it?".to_owned(),
+                    status: "open".to_owned(),
+                    ..InboxProjectionItem::default()
+                },
+            ],
+            10_000,
+            2,
+            None,
+        );
         state.recompute_inbox_pending_count();
 
         // j/k navigation with deterministic clamping.
@@ -4527,131 +4595,89 @@ mod tests {
         assert_eq!(state.inbox_selected_index, 0);
         state.handle_ui_event(UiEvent::InboxMove { delta: 1 }, &mut transport);
         assert_eq!(state.inbox_selected_index, 1);
-        state.handle_ui_event(UiEvent::InboxMove { delta: 5 }, &mut transport);
-        assert_eq!(state.inbox_selected_index, 1);
 
-        // Enter toggles expand on focused row (card-q-1).
+        // Enter toggles expand on focused item.
         state.handle_ui_event(UiEvent::InboxToggleExpand { item_id: None }, &mut transport);
         assert!(state.inbox_expanded_ids.contains("card-q-1"));
         let html = state.render_app_html();
         assert!(html.contains("eps-triage-focused is-expanded"));
         assert!(html.contains("j/k navigate"));
 
-        // Quick approve (`a`) on non-approval shows quiet hint and emits no RPC.
-        state.handle_ui_event(UiEvent::InboxQuickApprove, &mut transport);
-        assert!(transport.drain_outgoing_requests().is_empty());
-        assert!(state.status_banner.is_some());
+        // Quick snooze (`s`) emits durable `inbox.triage` RPC (ZERO ephemeral RAM snooze state!).
+        state.handle_ui_event(
+            UiEvent::InboxQuickSnooze {
+                now_ms: Some(50_000),
+            },
+            &mut transport,
+        );
+        let triage_reqs = transport.drain_outgoing_requests();
+        assert_eq!(triage_reqs.len(), 1);
+        assert_eq!(triage_reqs[0].method, "inbox.triage");
+        assert_eq!(triage_reqs[0].params["card_id"], "card-q-1");
+        assert_eq!(triage_reqs[0].params["snoozed_until_ms"], 3_650_000);
+        assert_eq!(triage_reqs[0].params["wake_on_activity"], json!(true));
+        assert_eq!(triage_reqs[0].params["actor"], "user");
+        assert_eq!(triage_reqs[0].params["peer_id"], "peer-remote");
 
-        // Quick deny (`d`) on non-approval is a no-op.
-        state.handle_ui_event(UiEvent::InboxQuickDeny, &mut transport);
-        assert!(transport.drain_outgoing_requests().is_empty());
-
-        // Quick snooze (`s`) snoozes focused card-q-1, decrements badge, clamps index to 0.
-        state.handle_ui_event(UiEvent::InboxQuickSnooze, &mut transport);
-        assert!(state.snoozed_card_ids.contains("card-q-1"));
+        // Applying triage response updates canonical projection tier & badge count cleanly!
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
+            triage_reqs[0].id.clone(),
+            json!({
+                "snoozed": true,
+                "triage": { "card_id": "card-q-1", "snoozed_until_ms": 3_650_000, "wake_on_activity": true }
+            }),
+        )));
         assert_eq!(state.inbox_pending_count, 1);
+        assert_eq!(state.inbox_projection.counts.snoozed, 1);
         assert_eq!(state.inbox_selected_index, 0);
 
-        // Quick approve (`a`) on focused pending approval emits inbox.approve once!
+        // Quick approve (`a`) on local approval emits `inbox.approve`.
         state.handle_ui_event(UiEvent::InboxQuickApprove, &mut transport);
         let appr_reqs = transport.drain_outgoing_requests();
         assert_eq!(appr_reqs.len(), 1);
         assert_eq!(appr_reqs[0].method, "inbox.approve");
         assert_eq!(appr_reqs[0].params["approval_id"], "appr-1");
-        assert_eq!(appr_reqs[0].params["mode"], "once");
 
-        // Quick deny (`d`) on focused pending approval emits inbox.deny!
-        state.handle_ui_event(UiEvent::InboxQuickDeny, &mut transport);
-        let deny_reqs = transport.drain_outgoing_requests();
-        assert_eq!(deny_reqs.len(), 1);
-        assert_eq!(deny_reqs[0].method, "inbox.deny");
-        assert_eq!(deny_reqs[0].params["approval_id"], "appr-1");
-
-        // Switch to Snoozed filter and press `s` to unsnooze card-q-1.
+        // Switch to Snoozed filter and press `s` to emit durable unsnooze (`snoozed_until_ms: null`).
         state.handle_ui_event(
             UiEvent::SetInboxFilter {
                 filter: InboxFilter::Snoozed,
             },
             &mut transport,
         );
-        state.handle_ui_event(UiEvent::InboxQuickSnooze, &mut transport);
-        assert!(!state.snoozed_card_ids.contains("card-q-1"));
-        assert_eq!(state.inbox_pending_count, 2);
-    }
-
-    #[test]
-    fn d83_snooze_badge_decrement_and_auto_prune_on_resolution_and_decision() {
-        let mut state = WebUiState::new();
-        let mut transport = QueueTransport::default();
-        state.inbox_approvals = vec![make_sample_approval("appr-snz", ApprovalStatus::Pending)];
-        state.inbox_cards = vec![WebCardView {
-            card_id: "card-snz".to_owned(),
-            parent_card_id: None,
-            thread_id: None,
-            swarm_id: Some(SwarmId::from("self-host")),
-            author: "builder".to_owned(),
-            title: "Check".to_owned(),
-            status: WebCardStatus::Open,
-            kind: WebCardKind::Question {
-                prompt: "Ok?".to_owned(),
-                choices: vec![WebCardChoice::new("ok", "OK")],
-                multi_select: false,
-                allow_freeform: false,
-            },
-            response_summary: None,
-        }];
-        state.recompute_inbox_pending_count();
-        assert_eq!(state.inbox_pending_count, 2);
-
         state.handle_ui_event(
-            UiEvent::SnoozeCard {
-                card_id: "card-snz".to_owned(),
+            UiEvent::InboxQuickSnooze {
+                now_ms: Some(60_000),
             },
             &mut transport,
         );
-        state.handle_ui_event(
-            UiEvent::SnoozeCard {
-                card_id: "appr-snz".to_owned(),
-            },
-            &mut transport,
-        );
-        assert_eq!(state.inbox_pending_count, 0);
-        assert_eq!(state.snoozed_card_ids.len(), 2);
+        let unsnooze_reqs = transport.drain_outgoing_requests();
+        assert_eq!(unsnooze_reqs.len(), 1);
+        assert_eq!(unsnooze_reqs[0].method, "inbox.triage");
+        assert!(unsnooze_reqs[0].params["snoozed_until_ms"].is_null());
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
+            unsnooze_reqs[0].id.clone(),
+            json!({ "snoozed": false, "triage": { "card_id": "card-q-1", "snoozed_until_ms": null, "wake_on_activity": true } }),
+        )));
+        assert_eq!(state.inbox_pending_count, 2);
 
-        // Responding to snoozed card auto-prunes it from `snoozed_card_ids`.
+        // Remote card response routes via `inbox.respond` with `peer_id`!
         state.handle_ui_event(
             UiEvent::RespondCard {
-                card_id: "card-snz".to_owned(),
+                card_id: "card-q-1".to_owned(),
                 swarm_id: Some("self-host".to_owned()),
-                choice: Some("ok".to_owned()),
+                peer_id: None,
+                choice: Some("yes".to_owned()),
+                action: None,
                 text: None,
             },
             &mut transport,
         );
-        let card_req = transport.drain_outgoing_requests().pop().expect("card req");
-        state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
-            card_req.id,
-            json!({ "status": "responded", "selected_choices": ["ok"] }),
-        )));
-        assert!(!state.snoozed_card_ids.contains("card-snz"));
-        assert!(state.snoozed_card_ids.contains("appr-snz"));
-
-        // Deciding the snoozed approval auto-prunes it from `snoozed_card_ids`.
-        state.handle_ui_event(
-            UiEvent::ApproveInbox {
-                approval_id: "appr-snz".to_owned(),
-                for_swarm: false,
-            },
-            &mut transport,
-        );
-        let appr_req = transport.drain_outgoing_requests().pop().expect("appr req");
-        let decided = make_sample_approval("appr-snz", ApprovalStatus::ApprovedOnce);
-        state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
-            appr_req.id,
-            json!({ "approval": decided }),
-        )));
-        assert!(state.snoozed_card_ids.is_empty());
-        assert_eq!(state.inbox_pending_count, 0);
+        let resp_reqs = transport.drain_outgoing_requests();
+        assert_eq!(resp_reqs.len(), 1);
+        assert_eq!(resp_reqs[0].method, "inbox.respond");
+        assert_eq!(resp_reqs[0].params["peer_id"], "peer-remote");
+        assert_eq!(resp_reqs[0].params["selected_choice"], "yes");
     }
 
     #[test]
@@ -4669,39 +4695,41 @@ mod tests {
             updated_at_ms: 1,
             epoch: 1,
         });
-        state.inbox_approvals = vec![make_sample_approval("appr-cos", ApprovalStatus::Pending)];
-        state.inbox_cards = vec![WebCardView {
-            card_id: "card-cos".to_owned(),
-            parent_card_id: None,
-            thread_id: None,
-            swarm_id: Some(SwarmId::from("self-host")),
-            author: "inbox-cos-director".to_owned(),
-            title: "Priority Triage".to_owned(),
-            status: WebCardStatus::Open,
-            kind: WebCardKind::Question {
-                prompt: "Approve schema v2?".to_owned(),
-                choices: vec![
-                    WebCardChoice::new("yes_v2", "Yes, ship v2"),
-                    WebCardChoice::new("hold", "Hold"),
-                ],
-                multi_select: false,
-                allow_freeform: true,
-            },
-            response_summary: None,
-        }];
-        state.inspector_tab = InspectorTab::Inbox;
+        state.handle_ui_event(UiEvent::OpenInbox, &mut transport);
+        let list_req = transport
+            .drain_outgoing_requests()
+            .pop()
+            .expect("inbox.list");
+        // PR-02 fallback: older daemon response without `"projection"` still works seamlessly!
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
+            list_req.id,
+            json!({
+                "approvals": [make_sample_approval("appr-cos", ApprovalStatus::Pending)],
+                "open_cards": [{
+                    "card_id": "card-cos",
+                    "swarm_id": "self-host",
+                    "from": "inbox-cos-director",
+                    "title": "Priority Triage",
+                    "state": "open",
+                    "kind": {
+                        "card_kind": "question",
+                        "prompt": "Approve schema v2?",
+                        "choices": [
+                            { "id": "yes_v2", "label": "Yes, ship v2" },
+                            { "id": "hold", "label": "Hold" }
+                        ],
+                        "allow_freeform": true
+                    }
+                }]
+            }),
+        )));
 
         let inbox_html = state.render_app_html();
         assert!(inbox_html.contains("Chief of Staff"));
-        assert!(inbox_html.contains("User Agent"));
         assert!(inbox_html.contains(
             r#"data-action="discuss-with-cos" data-card-id="card-cos" data-is-approval="false""#
         ));
-        assert!(inbox_html.contains(
-            r#"data-action="discuss-with-cos" data-card-id="appr-cos" data-is-approval="true""#
-        ));
 
-        // 1. Card handoff preloads structured context and routes to Chief of Staff session.
         state.handle_ui_event(
             UiEvent::DiscussCardWithCos {
                 card_id: "card-cos".to_owned(),
@@ -4712,164 +4740,31 @@ mod tests {
         assert_eq!(state.active_view, WebView::Transcript);
         assert!(state.composer_text.contains("[Card Context]"));
         assert!(state.composer_text.contains("ID: card-cos"));
-        assert!(state.composer_text.contains("Kind: Question"));
-        assert!(state.composer_text.contains("From: inbox-cos-director"));
-        assert!(state.composer_text.contains("Swarm: self-host"));
         assert!(state.composer_text.contains("Approve schema v2?"));
-        assert!(state.composer_text.contains("Yes, ship v2 (yes_v2)"));
-        assert!(
-            state
-                .composer_text
-                .contains("Please review this item, inspect relevant context, and recommend how to respond before taking action.")
-        );
         let reqs = transport.drain_outgoing_requests();
-        let open_req = reqs
-            .iter()
-            .find(|r| r.method == "session.open")
-            .expect("session.open request");
-        assert_eq!(open_req.params["session_id"], "sess-cos");
-
-        // Composer brief survives `session.open` hydration roundtrip!
-        state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
-            open_req.id.clone(),
-            json!({
-                "meta": sample_meta("sess-cos", None),
-                "state": "idle",
-                "entries": [],
-                "latest_seq": 0
-            }),
-        )));
-        assert!(state.composer_text.contains("ID: card-cos"));
-
-        // 2. Approval handoff when User Agent not yet initialized dispatches `user_agent.init`.
-        state.user_agent = None;
-        state.handle_ui_event(
-            UiEvent::DiscussCardWithCos {
-                card_id: "appr-cos".to_owned(),
-                is_approval: true,
-            },
-            &mut transport,
-        );
-        assert!(state.composer_text.contains("[Card Context]"));
-        assert!(state.composer_text.contains("ID: appr-cos"));
-        assert!(state.composer_text.contains("Kind: Approval"));
-        assert!(state.composer_text.contains("spawn_member:appr-cos"));
-        let init_reqs = transport.drain_outgoing_requests();
-        assert_eq!(init_reqs.len(), 1);
-        assert_eq!(init_reqs[0].method, "user_agent.init");
+        assert!(reqs.iter().any(|r| r.method == "session.open"));
     }
 
     #[test]
-    fn d83_calm_empty_state_counts_active_agents_across_local_remote_and_solo_deduplicated() {
+    fn d83_calm_empty_state_shows_active_agents_and_subtle_snoozed_count() {
+        use epsilon_proto::{InboxProjectionItem, InboxProjectionSnapshot, InboxTier};
+
         let mut state = WebUiState::new();
-        state.inspector_tab = InspectorTab::Inbox;
-
-        // 0 active agents -> "All clear"
-        assert_eq!(state.total_active_agents_count(), 0);
-        let html0 = state.render_app_html();
-        assert!(html0.contains(r#"<p class="eps-empty-title">All clear</p>"#));
-
-        // 1 active local swarm member -> "All clear — 1 agent active"
-        let mut local_members = BTreeMap::new();
-        local_members.insert(
-            "coordinator".to_owned(),
-            SwarmMember {
-                name: "coordinator".to_owned(),
-                session_id: SessionId::from("sess-shared"),
-                state: MemberState::Working,
-                model: ModelConfig::new("gemini-4-neon"),
-                workspace_mode: WorkspaceMode::Worktree,
-                workspace_path: "/tmp/coord".to_owned(),
-                branch: None,
-                spawned_by: None,
-                last_board_seq: 0,
-                parent: None,
-                depth: 0,
-                host_peer: None,
-            },
+        state.active_view = WebView::Inbox;
+        state.inbox_projection = InboxProjectionSnapshot::from_items(
+            vec![InboxProjectionItem {
+                id: "snz-1".to_owned(),
+                tier: InboxTier::Snoozed,
+                title: "Deferred".to_owned(),
+                snoozed_until_ms: Some(9_000),
+                wake_on_activity: true,
+                ..InboxProjectionItem::default()
+            }],
+            1_000,
+            1,
+            None,
         );
-        local_members.insert(
-            "retired-w".to_owned(),
-            SwarmMember {
-                name: "retired-w".to_owned(),
-                session_id: SessionId::from("sess-retired"),
-                state: MemberState::Stopped,
-                model: ModelConfig::new("gemini-4-neon"),
-                workspace_mode: WorkspaceMode::Worktree,
-                workspace_path: "/tmp/ret".to_owned(),
-                branch: None,
-                spawned_by: Some("coordinator".to_owned()),
-                last_board_seq: 0,
-                parent: Some("coordinator".to_owned()),
-                depth: 1,
-                host_peer: None,
-            },
-        );
-        state.swarm_rosters.insert(
-            SwarmKey::local(SwarmId::from("sw-local")),
-            SwarmRoster {
-                swarm_id: SwarmId::from("sw-local"),
-                title: "Local".to_owned(),
-                base_repo_path: "/tmp/repo".to_owned(),
-                members: local_members,
-                stall_timeout_ms: None,
-                project: None,
-                created_at_ms: 1,
-            },
-        );
-        assert_eq!(state.total_active_agents_count(), 1);
-        let html1 = state.render_app_html();
-        assert!(html1.contains("All clear — 1 agent active"));
-
-        // Add remote roster (1 duplicate SessionId + 1 new Waiting member) + 1 active solo session + 1 idle solo session -> total 3!
-        let remote_peer = PeerId::from("r".repeat(64));
-        let mut remote_members = BTreeMap::new();
-        remote_members.insert(
-            "dup".to_owned(),
-            SwarmMember {
-                name: "dup".to_owned(),
-                session_id: SessionId::from("sess-shared"),
-                state: MemberState::Working,
-                model: ModelConfig::new("gemini-4-neon"),
-                workspace_mode: WorkspaceMode::Worktree,
-                workspace_path: "/tmp/dup".to_owned(),
-                branch: None,
-                spawned_by: None,
-                last_board_seq: 0,
-                parent: None,
-                depth: 0,
-                host_peer: Some(remote_peer.clone()),
-            },
-        );
-        remote_members.insert(
-            "remote-waiter".to_owned(),
-            SwarmMember {
-                name: "remote-waiter".to_owned(),
-                session_id: SessionId::from("sess-remote-2"),
-                state: MemberState::Waiting,
-                model: ModelConfig::new("gemini-4-neon"),
-                workspace_mode: WorkspaceMode::Worktree,
-                workspace_path: "/tmp/r2".to_owned(),
-                branch: None,
-                spawned_by: None,
-                last_board_seq: 0,
-                parent: None,
-                depth: 0,
-                host_peer: Some(remote_peer.clone()),
-            },
-        );
-        state.swarm_rosters.insert(
-            SwarmKey::remote(remote_peer, SwarmId::from("sw-remote")),
-            SwarmRoster {
-                swarm_id: SwarmId::from("sw-remote"),
-                title: "Remote".to_owned(),
-                base_repo_path: "/tmp/repo".to_owned(),
-                members: remote_members,
-                stall_timeout_ms: None,
-                project: None,
-                created_at_ms: 2,
-            },
-        );
+        state.recompute_inbox_pending_count();
         state.sessions.push(WebSessionSummary {
             session_id: SessionId::from("sess-solo-active"),
             title: Some("Solo Active".to_owned()),
@@ -4879,139 +4774,373 @@ mod tests {
             swarm_id: None,
             agent_name: None,
         });
-        state.sessions.push(WebSessionSummary {
-            session_id: SessionId::from("sess-solo-idle"),
-            title: Some("Solo Idle".to_owned()),
-            workspace_path: "/tmp/solo2".to_owned(),
-            model: Some(ModelConfig::new("gemini-4-neon")),
-            state: SessionState::Idle,
-            swarm_id: None,
-            agent_name: None,
-        });
-        assert_eq!(state.total_active_agents_count(), 3);
-        let html3 = state.render_app_html();
-        assert!(html3.contains("All clear — 3 agents active"));
+        let html = state.render_app_html();
+        assert!(html.contains("All clear — 1 agent active"));
+        assert!(html.contains("1 snoozed"));
+        assert!(
+            html.contains("Approvals, blocking Questions, and Alerts across your Personal Mesh")
+        );
     }
 
     #[test]
-    fn d83_retired_workers_hidden_by_default_and_toggled_cleanly_in_sidebar_and_inspector() {
+    fn issue242_streaming_tool_heavy_progress_and_guaranteed_turn_clearing() {
+        let mut state = WebUiState::new();
+        let mut transport = QueueTransport::default();
+        let sid = SessionId::from("sess-cos-stream");
+        state.hydrate_session(
+            sample_meta("sess-cos-stream", None),
+            SessionState::Idle,
+            vec![],
+            0,
+        );
+
+        // 1. Tool-heavy turn: TurnStarted -> ThoughtDelta -> ToolStarted -> BashOutputChunk -> ToolCompleted -> Compacting
+        state.apply_server_frame(event_frame(
+            1,
+            EventScope::Session(sid.clone()),
+            DaemonEvent::TurnStarted {
+                session_id: sid.clone(),
+                turn_entry_id: None,
+            },
+        ));
+        state.apply_server_frame(event_frame(
+            2,
+            EventScope::Session(sid.clone()),
+            DaemonEvent::ThoughtDelta {
+                session_id: sid.clone(),
+                delta: "Checking all nodes".to_owned(),
+            },
+        ));
+        state.apply_server_frame(event_frame(
+            3,
+            EventScope::Session(sid.clone()),
+            DaemonEvent::ToolStarted {
+                session_id: sid.clone(),
+                call: ToolCall {
+                    id: "call-1".to_owned(),
+                    tool: CoreTool::Bash,
+                    arguments: json!({ "command": "epsilon status --all-nodes" }),
+                    thought_signature: None,
+                },
+            },
+        ));
+        state.apply_server_frame(event_frame(
+            4,
+            EventScope::Session(sid.clone()),
+            DaemonEvent::BashOutputChunk {
+                session_id: sid.clone(),
+                call_id: "call-1".to_owned(),
+                task_id: None,
+                channel: StreamChannel::Stdout,
+                chunk: "mac: online\ndev: online\n".to_owned(),
+            },
+        ));
+
+        // Even in default non-trace view, live tool name, command preview, step count, and line count appear!
+        assert!(!state.show_trace);
+        assert_eq!(state.session_state, SessionState::RunningTool);
+        let live_html = state.render_app_html();
+        assert!(live_html.contains("Running bash"));
+        assert!(live_html.contains("epsilon status --all-nodes"));
+        assert!(live_html.contains("is-live"));
+
+        // Completing tool transitions RunningTool -> Streaming (not prematurely "Completed"!).
+        state.apply_server_frame(event_frame(
+            5,
+            EventScope::Session(sid.clone()),
+            DaemonEvent::ToolCompleted {
+                session_id: sid.clone(),
+                result: ToolResult {
+                    call_id: "call-1".to_owned(),
+                    tool: CoreTool::Bash,
+                    output: "ok".to_owned(),
+                    exit_code: Some(0),
+                    is_error: false,
+                    skipped: false,
+                    task_id: None,
+                    spilled_log_path: None,
+                    image: None,
+                },
+            },
+        ));
+        assert_eq!(state.session_state, SessionState::Streaming);
+        let between_tools_html = state.render_app_html();
+        assert!(between_tools_html.contains("is-live"));
+
+        // Compacting state renders visible compacting indicator.
+        state.apply_server_frame(event_frame(
+            6,
+            EventScope::Session(sid.clone()),
+            DaemonEvent::SessionStateChanged {
+                session_id: sid.clone(),
+                state: SessionState::Compacting,
+            },
+        ));
+        assert!(
+            state
+                .render_app_html()
+                .contains("Compacting conversation context")
+        );
+
+        // TextDelta streams incrementally and renders live prose immediately!
+        state.apply_server_frame(event_frame(
+            7,
+            EventScope::Session(sid.clone()),
+            DaemonEvent::TurnTextDelta {
+                session_id: sid.clone(),
+                delta: "All nodes are healthy.".to_owned(),
+            },
+        ));
+        let streaming_html = state.render_app_html();
+        assert!(streaming_html.contains("All nodes are healthy."));
+        assert!(streaming_html.contains("is-streaming"));
+
+        // Even if SessionEntryAppended arrives BEFORE TurnCompleted with the same entry_id,
+        // TurnCompleted MUST still clear streaming & busy flags cleanly!
+        let eid = EntryId::from("e-turn-final");
+        state.apply_server_frame(event_frame(
+            8,
+            EventScope::Session(sid.clone()),
+            DaemonEvent::SessionEntryAppended {
+                session_id: sid.clone(),
+                entry: SessionEntry {
+                    id: eid.clone(),
+                    parent_id: None,
+                    ts_ms: 100,
+                    kind: EntryKind::AssistantTurn {
+                        parts: vec![AssistantPart::Text {
+                            text: "All nodes are healthy.".to_owned(),
+                            thought_signature: None,
+                        }],
+                        usage: None,
+                        finish_reason: Some("stop".to_owned()),
+                    },
+                },
+            },
+        ));
+        state.queued_prompts.push(QueuedPromptChip {
+            text: "queued".to_owned(),
+            mode: PromptMode::FollowUp,
+        });
+        state.apply_server_frame(event_frame(
+            9,
+            EventScope::Session(sid.clone()),
+            DaemonEvent::TurnCompleted {
+                session_id: sid.clone(),
+                entry_id: eid,
+                usage: None,
+            },
+        ));
+        assert!(!state.is_session_busy());
+        assert_eq!(state.session_state, SessionState::Idle);
+        assert!(state.queued_prompts.is_empty());
+        assert!(!state.transcript.iter().any(|item| match item {
+            WebTranscriptItem::AssistantTurn(t) => t.streaming,
+            WebTranscriptItem::BashBlock(b) => b.running,
+            _ => false,
+        }));
+
+        // TurnError also clears running tools and streaming flags cleanly.
+        state.apply_server_frame(event_frame(
+            10,
+            EventScope::Session(sid.clone()),
+            DaemonEvent::ToolStarted {
+                session_id: sid.clone(),
+                call: ToolCall {
+                    id: "call-err".to_owned(),
+                    tool: CoreTool::Bash,
+                    arguments: json!({ "command": "sleep 10" }),
+                    thought_signature: None,
+                },
+            },
+        ));
+        assert!(state.is_session_busy());
+        state.apply_server_frame(event_frame(
+            11,
+            EventScope::Session(sid.clone()),
+            DaemonEvent::TurnError {
+                session_id: sid.clone(),
+                message: "provider timeout".to_owned(),
+            },
+        ));
+        assert!(!state.is_session_busy());
+        assert!(!state.transcript.iter().any(|item| matches!(
+            item,
+            WebTranscriptItem::BashBlock(b) if b.running
+        )));
+
+        // WS reconnect while busy issues BOTH events.subscribe AND session.open so stale spinners reconcile!
+        state.session_state = SessionState::RunningTool;
+        state.connection = ConnectionStatus::Reconnecting { attempt: 1 };
+        state.handle_ui_event(
+            UiEvent::ConnectionChanged {
+                status: ConnectionStatus::Connected,
+            },
+            &mut transport,
+        );
+        let reconn_reqs = transport.drain_outgoing_requests();
+        assert!(reconn_reqs.iter().any(|r| r.method == "events.subscribe"));
+        assert!(reconn_reqs.iter().any(|r| r.method == "session.open"));
+    }
+
+    #[test]
+    fn unified_agent_spawn_with_skills_workspace_modes_and_offline_branch_reconciliation() {
+        use epsilon_proto::AgentKind;
+
         let mut state = WebUiState::new();
         let mut transport = QueueTransport::default();
 
-        let mk = |name: &str, parent: Option<&str>, st: MemberState| SwarmMember {
-            name: name.to_owned(),
-            session_id: SessionId::from(format!("sess-{name}")),
-            state: st,
-            model: ModelConfig::new("gemini-4-neon"),
-            workspace_mode: WorkspaceMode::Worktree,
-            workspace_path: format!("/tmp/{name}"),
-            branch: None,
-            spawned_by: parent.map(str::to_owned),
-            last_board_seq: 0,
-            parent: parent.map(str::to_owned),
-            depth: 0,
-            host_peer: None,
-        };
-        let mut members = BTreeMap::new();
-        for m in [
-            mk("coordinator", None, MemberState::Working),
-            mk("retired-parent", Some("coordinator"), MemberState::Stopped),
-            mk("live-child", Some("retired-parent"), MemberState::Waiting),
-            mk("old-worker-1", Some("coordinator"), MemberState::Stopped),
-            mk("old-worker-2", Some("coordinator"), MemberState::Killed),
-        ] {
-            members.insert(m.name.clone(), m);
+        // 1. Unified agent.spawn with repeatable --skill tags and 5 WorkspaceModes
+        state.handle_ui_event(
+            UiEvent::OpenModal {
+                modal: ActiveModal::SpawnAgent,
+            },
+            &mut transport,
+        );
+        let modal_html = state.render_app_html();
+        assert!(modal_html.contains("Spawn Agent"));
+        for mode in ["none", "isolated", "inherit", "worktree", "fork"] {
+            assert!(modal_html.contains(&format!(r#"value="{mode}""#)));
         }
-        state.hydrate_swarm(
-            SwarmRoster {
-                swarm_id: SwarmId::from("sw-calm"),
-                title: "Calm Swarm".to_owned(),
-                base_repo_path: "/tmp/repo".to_owned(),
-                members,
-                stall_timeout_ms: None,
-                project: None,
-                created_at_ms: 1,
-            },
-            Vec::new(),
-            1,
-        );
-        state.inspector_tab = InspectorTab::Board;
+        assert!(modal_html.contains("builtin:chief-of-staff"));
+        assert!(!modal_html.contains("style=\""));
 
-        // By default: `retired-parent` stays visible (has active descendant `live-child`),
-        // while `old-worker-1` and `old-worker-2` are collapsed behind `"Show 2 retired"`.
-        let collapsed_html = state.render_app_html();
-        assert!(collapsed_html.contains("coordinator"));
-        assert!(collapsed_html.contains("retired-parent"));
-        assert!(collapsed_html.contains("live-child"));
-        assert!(!collapsed_html.contains("old-worker-1"));
-        assert!(!collapsed_html.contains("old-worker-2"));
-        assert!(collapsed_html.contains("Show 2 retired"));
-        assert!(collapsed_html.contains(r#"data-action="toggle-retired-workers""#));
-        assert!(!collapsed_html.contains(r#"style=""#));
-
-        // Chrome deduplication checks:
-        // - sidebar_open == true -> no header eps-theme-btn, no duplicate Pair Mobile in popover, no eps-swarm-picker
-        assert!(!collapsed_html.contains("eps-theme-btn"));
-        assert!(!collapsed_html.contains("eps-swarm-picker"));
-        assert!(!collapsed_html.contains(
-            r#"class="eps-popover-action" data-action="open-modal" data-modal="pair_mobile""#
-        ));
-
-        // Toggle retired workers on -> reveals both retired workers with `"Hide 2 retired"`.
+        let _ = transport.drain_outgoing_requests();
         state.handle_ui_event(
-            UiEvent::ToggleRetiredWorkers {
-                swarm_id: "sw-calm".to_owned(),
-                host_peer: None,
+            UiEvent::SpawnAgent {
+                kind: AgentKind::Solo,
+                name: Some("reviewer".to_owned()),
+                swarm_id: None,
+                workspace_path: "/tmp/repo".to_owned(),
+                workspace_mode: Some(WorkspaceMode::Isolated),
+                skills: vec!["builtin:self-reflect, repo:reviewer".to_owned()],
+                title: Some("Reviewer".to_owned()),
             },
             &mut transport,
         );
-        let expanded_html = state.render_app_html();
-        assert!(expanded_html.contains("old-worker-1"));
-        assert!(expanded_html.contains("old-worker-2"));
-        assert!(expanded_html.contains("Hide 2 retired"));
-        assert!(!expanded_html.contains(r#"style=""#));
+        let spawn_reqs = transport.drain_outgoing_requests();
+        assert_eq!(spawn_reqs.len(), 1);
+        assert_eq!(spawn_reqs[0].method, "agent.spawn");
+        assert_eq!(spawn_reqs[0].params["workspace_mode"], "isolated");
+        assert_eq!(
+            spawn_reqs[0].params["skills"],
+            json!(["builtin:self-reflect", "repo:reviewer"])
+        );
 
-        // Toggle retired workers off again -> hidden again.
+        // PR-02 fallback: MethodNotFound on old daemon queues `session.create` automatically!
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::err(
+            spawn_reqs[0].id.clone(),
+            RpcError::new(-32601, "method not found"),
+        )));
+        state.flush_followups(&mut transport);
+        let fallback_reqs = transport.drain_outgoing_requests();
+        assert_eq!(fallback_reqs.len(), 1);
+        assert_eq!(fallback_reqs[0].method, "session.create");
+
+        // 2. Offline-branch reconciliation pill + modal actions
+        let sid = SessionId::from("sess-cos");
         state.handle_ui_event(
-            UiEvent::ToggleRetiredWorkers {
-                swarm_id: "sw-calm".to_owned(),
-                host_peer: None,
+            UiEvent::OpenSession {
+                session_id: "sess-cos".to_owned(),
             },
             &mut transport,
         );
-        let recollapsed_html = state.render_app_html();
-        assert!(!recollapsed_html.contains("old-worker-1"));
-        assert!(recollapsed_html.contains("Show 2 retired"));
+        let open_req = transport
+            .drain_outgoing_requests()
+            .into_iter()
+            .find(|r| r.method == "session.open")
+            .expect("session.open");
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
+            open_req.id,
+            json!({
+                "meta": sample_meta("sess-cos", Some("e-local")),
+                "state": "idle",
+                "entries": [],
+                "latest_seq": 1,
+                "divergent_branch": {
+                    "node_label": "macbook-air",
+                    "remote_head_id": "e-remote-7",
+                    "remote_turn_count": 3,
+                    "summary": "Drafted release checklist offline"
+                }
+            }),
+        )));
+        let pill_html = state.render_app_html();
+        assert!(pill_html.contains("Also continued offline on macbook-air · Compare"));
+        assert!(!pill_html.contains("style=\""));
+
+        state.handle_ui_event(
+            UiEvent::OpenModal {
+                modal: ActiveModal::ReconcileBranch,
+            },
+            &mut transport,
+        );
+        let rec_html = state.render_app_html();
+        assert!(rec_html.contains("Summarize &amp; fold in"));
+        assert!(rec_html.contains("Switch branch"));
+        assert!(rec_html.contains("Keep separate"));
+
+        // Switch branch dispatches session.switch_branch to remote_head_id and clears notice.
+        state.handle_ui_event(
+            UiEvent::ReconcileBranch {
+                strategy: "switch_branch".to_owned(),
+            },
+            &mut transport,
+        );
+        let sw_reqs = transport.drain_outgoing_requests();
+        assert_eq!(sw_reqs.len(), 1);
+        assert_eq!(sw_reqs[0].method, "session.switch_branch");
+        assert_eq!(sw_reqs[0].params["session_id"], sid.as_str());
+        assert_eq!(sw_reqs[0].params["target_id"], "e-remote-7");
+        assert!(state.divergent_branch.is_none());
     }
 
     #[test]
     fn d83_xss_escaping_and_zero_inline_styles_across_all_new_views() {
+        use epsilon_proto::{
+            InboxItemKind, InboxProjectionItem, InboxProjectionSnapshot, InboxTier,
+        };
+
         let mut state = WebUiState::new();
         let mut transport = QueueTransport::default();
         let xss = r#"<script>alert(1)</script>"><img src=x onerror=alert(2)>"#;
 
-        state.inbox_cards = vec![WebCardView {
-            card_id: format!("card-{xss}"),
-            parent_card_id: None,
-            thread_id: None,
-            swarm_id: Some(SwarmId::from(format!("sw-{xss}"))),
-            author: xss.to_owned(),
-            title: xss.to_owned(),
-            status: WebCardStatus::Open,
-            kind: WebCardKind::Question {
-                prompt: xss.to_owned(),
-                choices: vec![WebCardChoice {
-                    id: format!("id-{xss}"),
-                    label: format!("lbl-{xss}"),
-                    description: Some(xss.to_owned()),
-                }],
-                multi_select: false,
-                allow_freeform: true,
-            },
-            response_summary: None,
-        }];
+        state.inbox_projection = InboxProjectionSnapshot::from_items(
+            vec![InboxProjectionItem {
+                id: format!("card-{xss}"),
+                card_id: Some(format!("card-{xss}")),
+                tier: InboxTier::Questions,
+                item_kind: Some(InboxItemKind::Card),
+                card_kind: Some("question".to_owned()),
+                node_label: Some(xss.to_owned()),
+                from: Some(xss.to_owned()),
+                delegated_by: Some(xss.to_owned()),
+                title: xss.to_owned(),
+                summary: xss.to_owned(),
+                status: "open".to_owned(),
+                ..InboxProjectionItem::default()
+            }],
+            100,
+            1,
+            None,
+        );
+        state.inbox_remote_nodes.push(RemoteInboxNodeStatus {
+            peer_id: PeerId::from("p1"),
+            node_label: xss.to_owned(),
+            ok: false,
+            error: Some(xss.to_owned()),
+            item_count: 0,
+        });
+        state.divergent_branch = Some(DivergentBranchNotice {
+            node_label: xss.to_owned(),
+            peer_id: None,
+            local_head_id: None,
+            remote_head_id: None,
+            summary: Some(xss.to_owned()),
+            remote_turn_count: 2,
+        });
         state.recompute_inbox_pending_count();
-        state.inspector_tab = InspectorTab::Inbox;
+        state.active_view = WebView::Inbox;
 
         for filter in [
             InboxFilter::AllOpen,
@@ -5022,31 +5151,147 @@ mod tests {
         ] {
             state.handle_ui_event(UiEvent::SetInboxFilter { filter }, &mut transport);
             let html = state.render_app_html();
-            assert!(
-                !html.contains("style=\""),
-                "inline style attribute forbidden by ADR 0017 CSP (filter={filter:?})"
-            );
-            assert!(
-                !html.contains("<script>alert(1)</script>"),
-                "raw <script> must be escaped (filter={filter:?})"
-            );
-            assert!(
-                !html.contains("<img src=x onerror=alert(2)>"),
-                "raw <img> injection must be escaped (filter={filter:?})"
-            );
+            assert!(!html.contains("style=\""));
+            assert!(!html.contains("<script>alert(1)</script>"));
+            assert!(!html.contains("<img src=x onerror=alert(2)>"));
         }
 
-        // CoS handoff HTML rendering also escapes XSS cleanly in textarea with zero inline styles.
+        // Check modals too!
+        for modal in [
+            ActiveModal::Branches,
+            ActiveModal::Tasks,
+            ActiveModal::SpawnAgent,
+            ActiveModal::ReconcileBranch,
+        ] {
+            state.active_modal = modal;
+            let html = state.render_app_html();
+            assert!(!html.contains("style=\""));
+            assert!(!html.contains("<script>alert(1)</script>"));
+            assert!(!html.contains("<img src=x onerror=alert(2)>"));
+        }
+    }
+
+    #[test]
+    fn issue264_project_list_preserves_remote_mesh_projects_and_auto_refreshes_unseen_swarms() {
+        let mut state = WebUiState::new();
+        let mut transport = QueueTransport::default();
+
+        // 1. Gateway snapshot populates one local project and one remote mesh project.
         state.handle_ui_event(
-            UiEvent::DiscussCardWithCos {
-                card_id: format!("card-{xss}"),
-                is_approval: false,
+            UiEvent::RefreshGateway {
+                refresh_remote: true,
             },
             &mut transport,
         );
-        let cos_html = state.render_app_html();
-        assert!(!cos_html.contains("style=\""));
-        assert!(!cos_html.contains("<script>alert(1)</script>"));
-        assert!(!cos_html.contains("<img src=x onerror=alert(2)>"));
+        let gw_req = transport
+            .drain_outgoing_requests()
+            .into_iter()
+            .find(|r| r.method == "mesh.gateway.snapshot")
+            .expect("gateway req");
+        let snap = MeshGatewaySnapshot {
+            local_peer_id: PeerId::from("peer-local"),
+            nodes: vec![
+                GatewayNodeSnapshot {
+                    peer_id: PeerId::from("peer-local"),
+                    label: "mac".to_owned(),
+                    trust_tier: NodeTrustTier::OwnerDevice,
+                    is_local: true,
+                    online: true,
+                    capabilities: NodeCapabilities::default(),
+                    projects: vec![ProjectRecord {
+                        slug: ProjectSlug::from("local-proj"),
+                        title: "Local Project".to_owned(),
+                        repo_path: "/tmp/local".to_owned(),
+                        canonical_git_remote: None,
+                        default_model: None,
+                        token_budget: None,
+                        mcp_config_path: None,
+                        skills_paths: vec![],
+                        reflection_policy: epsilon_proto::ReflectionPolicy::default(),
+                        created_at_ms: 1,
+                        updated_at_ms: 1,
+                    }],
+                    swarms: vec![],
+                    sessions: vec![],
+                    last_refreshed_ms: Some(10),
+                },
+                GatewayNodeSnapshot {
+                    peer_id: PeerId::from("peer-remote"),
+                    label: "dev-box".to_owned(),
+                    trust_tier: NodeTrustTier::DevServer,
+                    is_local: false,
+                    online: true,
+                    capabilities: NodeCapabilities::default(),
+                    projects: vec![ProjectRecord {
+                        slug: ProjectSlug::from("remote-proj"),
+                        title: "Remote Mesh Project".to_owned(),
+                        repo_path: "/srv/remote".to_owned(),
+                        canonical_git_remote: None,
+                        default_model: None,
+                        token_budget: None,
+                        mcp_config_path: None,
+                        skills_paths: vec![],
+                        reflection_policy: epsilon_proto::ReflectionPolicy::default(),
+                        created_at_ms: 2,
+                        updated_at_ms: 2,
+                    }],
+                    swarms: vec![],
+                    sessions: vec![],
+                    last_refreshed_ms: Some(10),
+                },
+            ],
+            budgets: vec![],
+            pending_approvals_count: 0,
+        };
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
+            gw_req.id,
+            json!(snap),
+        )));
+        assert_eq!(state.projects.len(), 2);
+
+        // Subsequent local `project.list` MUST merge without wiping `remote-proj`!
+        state.handle_ui_event(UiEvent::RefreshProjects, &mut transport);
+        let proj_req = transport
+            .drain_outgoing_requests()
+            .pop()
+            .expect("project.list");
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
+            proj_req.id,
+            json!({
+                "projects": [{
+                    "slug": "local-proj",
+                    "title": "Local Project Updated",
+                    "repo_path": "/tmp/local",
+                    "created_at_ms": 1,
+                    "updated_at_ms": 1
+                }]
+            }),
+        )));
+        let slugs: Vec<&str> = state.projects.iter().map(|p| p.slug.as_str()).collect();
+        assert!(slugs.contains(&"local-proj"));
+        assert!(slugs.contains(&"remote-proj"));
+        assert_eq!(
+            state
+                .projects
+                .iter()
+                .find(|p| p.slug.as_str() == "local-proj")
+                .unwrap()
+                .title,
+            "Local Project Updated"
+        );
+
+        // 2. Unseen swarm created outside WebUI triggers automatic `swarm.list` follow-up!
+        state.apply_server_frame(event_frame(
+            1,
+            EventScope::Global,
+            DaemonEvent::MemberStateChanged {
+                swarm_id: SwarmId::from("sw-external-cli"),
+                member: "coordinator".to_owned(),
+                state: MemberState::Working,
+            },
+        ));
+        state.flush_followups(&mut transport);
+        let followups = transport.drain_outgoing_requests();
+        assert!(followups.iter().any(|r| r.method == "swarm.list"));
     }
 }

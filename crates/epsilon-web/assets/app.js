@@ -14,7 +14,6 @@
   const STORAGE_KEYS = {
     theme: "eps_theme",
     sidebar: "eps_sidebar_open",
-    inspector: "eps_inspector_open",
   };
 
   let wasm = null;
@@ -22,6 +21,7 @@
   let reconnectAttempt = 0;
   let rafPending = false;
   let stickToBottom = true;
+  let programmaticScroll = false;
   let lastModalActive = false;
 
   function storageGet(key) {
@@ -155,6 +155,7 @@
   function captureDomSnapshot() {
     const snap = {
       scrolls: {},
+      nearBottom: stickToBottom,
       activeName: null,
       activeTag: null,
       activeValue: null,
@@ -167,6 +168,10 @@
 
     root.querySelectorAll("[data-scroll-key]").forEach((el) => {
       snap.scrolls[el.dataset.scrollKey] = el.scrollTop;
+      if (el.dataset.scrollKey === "transcript") {
+        const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+        snap.nearBottom = dist <= 72;
+      }
     });
 
     const ta = root.querySelector('textarea[name="prompt"]');
@@ -245,11 +250,14 @@
 
     autoResizeTextarea(root.querySelector('textarea[name="prompt"]'));
 
-    // Restore scroll positions + smart bottom-stick for transcript.
+    // Restore scroll positions + smooth smart bottom-stick for transcript (#242).
+    const shouldPinBottom = stickToBottom || snap.nearBottom;
+    programmaticScroll = true;
     root.querySelectorAll("[data-scroll-key]").forEach((el) => {
       const key = el.dataset.scrollKey;
       if (key === "transcript") {
-        if (stickToBottom) {
+        if (shouldPinBottom) {
+          stickToBottom = true;
           el.scrollTop = el.scrollHeight;
         } else if (typeof snap.scrolls[key] === "number") {
           el.scrollTop = snap.scrolls[key];
@@ -258,12 +266,16 @@
         el.scrollTop = snap.scrolls[key];
       }
     });
+    window.requestAnimationFrame(() => {
+      programmaticScroll = false;
+    });
 
     const scroller = root.querySelector('[data-scroll-key="transcript"]');
     if (scroller) {
       scroller.addEventListener("scroll", () => {
+        if (programmaticScroll) return;
         const dist = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
-        stickToBottom = dist <= 48;
+        stickToBottom = dist <= 72;
         updateJumpLatestButton();
       });
     }
@@ -293,7 +305,6 @@
     document.documentElement.dataset.theme = theme;
     storageSet(STORAGE_KEYS.theme, theme);
     storageSet(STORAGE_KEYS.sidebar, shell.classList.contains("has-sidebar") ? "1" : "0");
-    storageSet(STORAGE_KEYS.inspector, shell.classList.contains("has-inspector") ? "1" : "0");
   }
 
   function flushOutgoing() {
@@ -421,6 +432,24 @@
     }
 
     if (action === "switch-view") dispatchUiEvent({ type: "switch_view", view: btn.dataset.view }, true);
+    else if (action === "open-inbox") dispatchUiEvent({ type: "open_inbox" }, true);
+    else if (action === "switch-swarm-tab") dispatchUiEvent({ type: "switch_swarm_tab", tab: btn.dataset.tab }, true);
+    else if (action === "open-branches-modal") dispatchUiEvent({ type: "open_branches_modal" }, true);
+    else if (action === "fork-branch") dispatchUiEvent({ type: "fork_branch", target_id: btn.dataset.entryId }, true);
+    else if (action === "open-tasks-modal") dispatchUiEvent({ type: "open_tasks_modal" }, true);
+    else if (action === "reconcile-branch") dispatchUiEvent({ type: "reconcile_branch", strategy: btn.dataset.strategy }, true);
+    else if (action === "append-skill") {
+      const form = btn.closest("form");
+      const input = form ? form.querySelector('input[name="skills"]') : null;
+      const skill = btn.dataset.skill || "";
+      if (input && skill) {
+        const existing = input.value.split(/[\s,]+/).filter(Boolean);
+        if (!existing.includes(skill)) existing.push(skill);
+        input.value = existing.join(", ");
+        input.focus();
+      }
+      return;
+    }
     else if (action === "toggle-theme") dispatchUiEvent({ type: "toggle_theme" }, true);
     else if (action === "toggle-sidebar") dispatchUiEvent({ type: "toggle_sidebar" }, true);
     else if (action === "toggle-inspector") dispatchUiEvent({ type: "toggle_inspector" }, true);
@@ -443,8 +472,30 @@
     else if (action === "refresh-tasks") dispatchUiEvent({ type: "refresh_tasks" }, true);
     else if (action === "refresh-gateway") dispatchUiEvent({ type: "refresh_gateway", refresh_remote: btn.dataset.refreshRemote === "true" }, true);
     else if (action === "refresh-inbox") dispatchUiEvent({ type: "refresh_inbox" }, true);
-    else if (action === "approve-inbox") dispatchUiEvent({ type: "approve_inbox", approval_id: btn.dataset.approvalId, for_swarm: btn.dataset.forSwarm === "true" }, true);
-    else if (action === "deny-inbox") dispatchUiEvent({ type: "deny_inbox", approval_id: btn.dataset.approvalId, reason: null }, true);
+    else if (action === "approve-inbox") {
+      dispatchUiEvent(
+        {
+          type: "approve_inbox",
+          approval_id: btn.dataset.approvalId,
+          for_swarm: btn.dataset.forSwarm === "true",
+          peer_id: btn.dataset.peerId || null,
+          card_id: btn.dataset.cardId || null,
+        },
+        true
+      );
+    }
+    else if (action === "deny-inbox") {
+      dispatchUiEvent(
+        {
+          type: "deny_inbox",
+          approval_id: btn.dataset.approvalId,
+          reason: null,
+          peer_id: btn.dataset.peerId || null,
+          card_id: btn.dataset.cardId || null,
+        },
+        true
+      );
+    }
     else if (action === "open-promote-modal") dispatchUiEvent({ type: "open_promote_modal", session_id: btn.dataset.sessionId || null }, true);
     else if (action === "kill-task") dispatchUiEvent({ type: "kill_task", task_id: btn.dataset.taskId }, true);
     else if (action === "toggle-tool") dispatchUiEvent({ type: "toggle_tool_flag", tool: btn.dataset.tool }, true);
@@ -463,7 +514,9 @@
           type: "respond_card",
           card_id: btn.dataset.cardId,
           swarm_id: btn.dataset.swarmId || null,
+          peer_id: btn.dataset.peerId || null,
           choice: btn.dataset.choice || null,
+          action: btn.dataset.actionName || null,
           text: null,
         },
         true
@@ -479,10 +532,27 @@
       );
     }
     else if (action === "snooze-card") {
-      dispatchUiEvent({ type: "snooze_card", card_id: btn.dataset.cardId }, true);
+      const dur = btn.dataset.durationMs ? Number(btn.dataset.durationMs) : null;
+      dispatchUiEvent(
+        {
+          type: "snooze_card",
+          card_id: btn.dataset.cardId,
+          duration_ms: Number.isFinite(dur) ? dur : null,
+          now_ms: Date.now(),
+          peer_id: btn.dataset.peerId || null,
+        },
+        true
+      );
     }
     else if (action === "unsnooze-card") {
-      dispatchUiEvent({ type: "unsnooze_card", card_id: btn.dataset.cardId }, true);
+      dispatchUiEvent(
+        {
+          type: "unsnooze_card",
+          card_id: btn.dataset.cardId,
+          peer_id: btn.dataset.peerId || null,
+        },
+        true
+      );
     }
     else if (action === "discuss-with-cos") {
       stickToBottom = true;
@@ -608,7 +678,9 @@
             type: "respond_card",
             card_id: form.dataset.cardId,
             swarm_id: form.dataset.swarmId || null,
+            peer_id: form.dataset.peerId || null,
             choice: null,
+            action: null,
             text: replyInput.value.trim(),
           },
           true
@@ -629,14 +701,42 @@
     } else if (action === "create-session") {
       const wsInput = form.querySelector('input[name="workspace_path"]');
       const titleInput = form.querySelector('input[name="title"]');
+      const modeInput = form.querySelector('[name="workspace_mode"]');
+      const skillsInput = form.querySelector('input[name="skills"]');
       if (wsInput && wsInput.value.trim()) {
         stickToBottom = true;
+        const skills = skillsInput
+          ? skillsInput.value.split(/[\s,]+/).filter(Boolean)
+          : [];
         dispatchUiEvent({
           type: "create_session",
           workspace_path: wsInput.value,
           title: titleInput && titleInput.value.trim() ? titleInput.value : null,
+          workspace_mode: modeInput && modeInput.value ? modeInput.value : null,
+          skills,
         });
       }
+    } else if (action === "spawn-agent") {
+      const kindInput = form.querySelector('[name="kind"]');
+      const nameInput = form.querySelector('input[name="name"]');
+      const swInput = form.querySelector('[name="swarm_id"]');
+      const wsInput = form.querySelector('input[name="workspace_path"]');
+      const modeInput = form.querySelector('[name="workspace_mode"]');
+      const skillsInput = form.querySelector('input[name="skills"]');
+      const skills = skillsInput
+        ? skillsInput.value.split(/[\s,]+/).filter(Boolean)
+        : [];
+      stickToBottom = true;
+      dispatchUiEvent({
+        type: "spawn_agent",
+        kind: kindInput ? kindInput.value : "solo",
+        name: nameInput && nameInput.value.trim() ? nameInput.value.trim() : null,
+        swarm_id: swInput && swInput.value.trim() ? swInput.value.trim() : null,
+        workspace_path: wsInput ? wsInput.value.trim() : "",
+        workspace_mode: modeInput && modeInput.value ? modeInput.value : null,
+        skills,
+        title: nameInput && nameInput.value.trim() ? nameInput.value.trim() : null,
+      });
     } else if (action === "create-swarm") {
       const titleInput = form.querySelector('input[name="title"]');
       const repoInput = form.querySelector('input[name="base_repo_path"]');
@@ -719,6 +819,12 @@
       return;
     }
 
+    if (mod && !ev.shiftKey && ev.key.toLowerCase() === "t") {
+      ev.preventDefault();
+      dispatchUiEvent({ type: "open_branches_modal" }, true);
+      return;
+    }
+
     if (mod && ev.shiftKey && ev.key.toLowerCase() === "d") {
       ev.preventDefault();
       dispatchUiEvent({ type: "toggle_diagnostics" }, true);
@@ -793,7 +899,7 @@
     }
 
     // Keyboard-first Attention Inbox card triage ([D83])
-    const inboxPanel = root.querySelector(".eps-panel.eps-inbox");
+    const inboxPanel = root.querySelector(".eps-inbox-canvas, .eps-panel.eps-inbox");
     const overlayOpen = Boolean(
       root.querySelector(".eps-modal") || root.querySelector(".eps-diagnostics-drawer")
     );
@@ -837,7 +943,7 @@
         scrollFocusedTriageIntoView();
       } else if (ev.key === "s") {
         ev.preventDefault();
-        dispatchUiEvent({ type: "inbox_quick_snooze" }, true);
+        dispatchUiEvent({ type: "inbox_quick_snooze", now_ms: Date.now() }, true);
         scrollFocusedTriageIntoView();
       }
     }
@@ -854,13 +960,6 @@
       callWithString(
         wasm.handle_ui_event,
         JSON.stringify({ type: "set_sidebar_open", open: savedSidebar === "1" })
-      );
-    }
-    const savedInspector = storageGet(STORAGE_KEYS.inspector);
-    if (savedInspector === "0" || savedInspector === "1") {
-      callWithString(
-        wasm.handle_ui_event,
-        JSON.stringify({ type: "set_inspector_open", open: savedInspector === "1" })
       );
     }
   }
