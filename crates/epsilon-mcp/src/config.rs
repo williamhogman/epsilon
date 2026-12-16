@@ -14,6 +14,9 @@ use serde::{Deserialize, Serialize};
 /// Proposed default per-request timeout in milliseconds (north-star timeout is `"TBD, measure first"`).
 pub const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 
+/// Proposed default floor for MCP process startup + `initialize` handshake timeout in milliseconds.
+pub const DEFAULT_INITIALIZE_TIMEOUT_MS: u64 = 30_000;
+
 /// Validated transport specification for a single MCP server.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -38,6 +41,11 @@ pub struct McpServerSpec {
     pub name: String,
     pub description: String,
     pub timeout_ms: u64,
+    /// Optional explicit startup/`initialize` handshake timeout in milliseconds.
+    /// When omitted (`None`), defaults to `timeout_ms.max(DEFAULT_INITIALIZE_TIMEOUT_MS)` so
+    /// short per-tool-call timeouts do not starve cold process spawn + MCP handshake under load.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initialize_timeout_ms: Option<u64>,
     pub transport: McpTransportSpec,
 }
 
@@ -53,6 +61,14 @@ impl McpServerSpec {
     /// Per-call timeout duration for this server.
     pub fn timeout(&self) -> Duration {
         Duration::from_millis(self.timeout_ms)
+    }
+
+    /// Startup / MCP `initialize` handshake timeout duration for this server.
+    pub fn initialize_timeout(&self) -> Duration {
+        let ms = self
+            .initialize_timeout_ms
+            .unwrap_or_else(|| self.timeout_ms.max(DEFAULT_INITIALIZE_TIMEOUT_MS));
+        Duration::from_millis(ms)
     }
 }
 
@@ -86,6 +102,8 @@ struct RawMcpServerSpec {
     description: Option<String>,
     #[serde(default)]
     timeout_ms: Option<u64>,
+    #[serde(default)]
+    initialize_timeout_ms: Option<u64>,
 }
 
 impl McpConfig {
@@ -215,6 +233,15 @@ fn validate_server_spec(name: &str, raw: RawMcpServerSpec) -> CoreResult<McpServ
         None => DEFAULT_TIMEOUT_MS,
     };
 
+    let initialize_timeout_ms = match raw.initialize_timeout_ms {
+        Some(0) => {
+            return Err(CoreError::Mcp(format!(
+                "MCP server '{name}' has invalid initialize_timeout_ms=0 (must be > 0)"
+            )));
+        }
+        other => other,
+    };
+
     let description = raw.description.unwrap_or_default();
 
     let transport = match (raw.command, raw.url) {
@@ -300,6 +327,7 @@ fn validate_server_spec(name: &str, raw: RawMcpServerSpec) -> CoreResult<McpServ
         name: name.to_string(),
         description,
         timeout_ms,
+        initialize_timeout_ms,
         transport,
     })
 }

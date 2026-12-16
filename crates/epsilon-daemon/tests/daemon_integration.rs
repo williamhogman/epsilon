@@ -300,6 +300,10 @@ impl McpClient for FakeMcpClient {
     }
 }
 
+/// Load-resilient upper bound for event-driven `recv_until` waits on real git worktrees,
+/// child processes, and fsync-backed JSONL session turns under parallel `nextest` load.
+const EVENT_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+
 async fn recv_until<F>(
     rx: &mut mpsc::UnboundedReceiver<EventEnvelope>,
     timeout: Duration,
@@ -424,7 +428,7 @@ async fn unix_socket_permissions_real_bash_streaming_bg_wakeup_and_jsonl_persist
     assert_eq!(prompt_ack["accepted"], json!(true));
 
     // Wait until reactive wake-up turn completes with "Observed background completion!".
-    let collected = recv_until(&mut events, Duration::from_secs(10), |env| {
+    let collected = recv_until(&mut events, EVENT_WAIT_TIMEOUT, |env| {
         matches!(
             &env.event,
             DaemonEvent::TurnTextDelta { delta, .. } if delta.contains("Observed background completion!")
@@ -433,7 +437,7 @@ async fn unix_socket_permissions_real_bash_streaming_bg_wakeup_and_jsonl_persist
     .await;
 
     // Wait briefly for TurnCompleted + Idle.
-    let tail = recv_until(&mut events, Duration::from_secs(5), |env| {
+    let tail = recv_until(&mut events, EVENT_WAIT_TIMEOUT, |env| {
         matches!(
             &env.event,
             DaemonEvent::SessionStateChanged {
@@ -627,7 +631,7 @@ async fn cancel_foreground_kills_entire_process_group_with_zero_leaked_grandchil
     assert_eq!(cancel_ack["foreground_process_cancelled"], json!(true));
 
     // Wait for session to settle back to Idle.
-    let _ = recv_until(&mut events, Duration::from_secs(5), |env| {
+    let _ = recv_until(&mut events, EVENT_WAIT_TIMEOUT, |env| {
         matches!(
             &env.event,
             DaemonEvent::SessionStateChanged {
@@ -695,7 +699,7 @@ async fn disconnect_reconnect_replays_exact_missed_events_and_handles_ring_overf
         .await
         .expect("turn 1");
 
-    let first_events = recv_until(&mut rx1, Duration::from_secs(5), |env| {
+    let first_events = recv_until(&mut rx1, EVENT_WAIT_TIMEOUT, |env| {
         matches!(
             &env.event,
             DaemonEvent::SessionStateChanged {
@@ -879,7 +883,7 @@ async fn multi_client_attach_and_detach_preserves_remote_turn_execution() {
         .await
         .expect("prompt");
 
-    let _ = recv_until(&mut rx1, Duration::from_secs(5), |env| {
+    let _ = recv_until(&mut rx1, EVENT_WAIT_TIMEOUT, |env| {
         matches!(&env.event, DaemonEvent::TurnStarted { .. })
     })
     .await;
@@ -887,7 +891,7 @@ async fn multi_client_attach_and_detach_preserves_remote_turn_execution() {
     drop(client1);
 
     // Client 2 remains attached and observes the bash output and final completion uninterrupted!
-    let evs = recv_until(&mut rx2, Duration::from_secs(10), |env| {
+    let evs = recv_until(&mut rx2, EVENT_WAIT_TIMEOUT, |env| {
         matches!(
             &env.event,
             DaemonEvent::TurnTextDelta { delta, .. } if delta.contains("remote-turn-finished")
@@ -1008,7 +1012,7 @@ async fn swarm_schedule_mcp_rpc_dirty_worktree_refusal_and_malformed_frames() {
     let worker_session_id = SessionId::from(add_resp["members"][0]["session_id"].as_str().unwrap());
 
     // Wait for worker-a to finish its brief and transition to Waiting.
-    let _ = recv_until(&mut swarm_events, Duration::from_secs(5), |env| {
+    let _ = recv_until(&mut swarm_events, EVENT_WAIT_TIMEOUT, |env| {
         matches!(
             &env.event,
             DaemonEvent::MemberStateChanged { member, state: MemberState::Waiting, .. }
@@ -1144,7 +1148,7 @@ async fn swarm_schedule_mcp_rpc_dirty_worktree_refusal_and_malformed_frames() {
     assert_eq!(cancel_cron["schedule"]["active"], json!(false));
 
     // Wait for the 40ms Once timer to fire reactively through the daemon scheduler tick loop!
-    let _ = recv_until(&mut sess_events, Duration::from_secs(5), |env| {
+    let _ = recv_until(&mut sess_events, EVENT_WAIT_TIMEOUT, |env| {
         matches!(
             &env.event,
             DaemonEvent::ScheduleFired { schedule_id, .. } if schedule_id.as_str() == once_id
@@ -1296,7 +1300,7 @@ async fn serve_stream_and_connect_io_stdio_bridge_equivalence() {
     assert_eq!(prompt_res["summary"]["tool_calls_executed"], json!(1));
     assert_eq!(prompt_res["summary"]["model_turns"], json!(2));
 
-    let evs = recv_until(&mut events, Duration::from_secs(5), |env| {
+    let evs = recv_until(&mut events, EVENT_WAIT_TIMEOUT, |env| {
         matches!(
             &env.event,
             DaemonEvent::TurnTextDelta { delta, .. } if delta.contains("stdio-complete")
@@ -1416,7 +1420,7 @@ async fn auto_background_task_input_kill_and_stale_socket_cleanup() {
         .expect("prompt");
 
     // Wait for ToolCompleted with auto-backgrounded task_id.
-    let tool_evs = recv_until(&mut events, Duration::from_secs(5), |env| {
+    let tool_evs = recv_until(&mut events, EVENT_WAIT_TIMEOUT, |env| {
         matches!(
             &env.event,
             DaemonEvent::ToolCompleted { result, .. } if result.task_id.is_some()
@@ -1441,7 +1445,7 @@ async fn auto_background_task_input_kill_and_stale_socket_cleanup() {
         .expect("task.input");
 
     // Wait for TaskExited + reactive model wake-up.
-    let exit_evs = recv_until(&mut events, Duration::from_secs(5), |env| {
+    let exit_evs = recv_until(&mut events, EVENT_WAIT_TIMEOUT, |env| {
         matches!(
             &env.event,
             DaemonEvent::TurnTextDelta { delta, .. } if delta.contains("Stdin task completed")
@@ -1464,7 +1468,7 @@ async fn auto_background_task_input_kill_and_stale_socket_cleanup() {
     );
 
     // Wait for Idle before starting the second background task.
-    let _ = recv_until(&mut events, Duration::from_secs(5), |env| {
+    let _ = recv_until(&mut events, EVENT_WAIT_TIMEOUT, |env| {
         matches!(
             &env.event,
             DaemonEvent::SessionStateChanged {
@@ -1484,7 +1488,7 @@ async fn auto_background_task_input_kill_and_stale_socket_cleanup() {
         .await
         .expect("prompt 2");
 
-    let bg_evs = recv_until(&mut events, Duration::from_secs(5), |env| {
+    let bg_evs = recv_until(&mut events, EVENT_WAIT_TIMEOUT, |env| {
         matches!(
             &env.event,
             DaemonEvent::ToolCompleted { result, .. } if result.task_id.is_some()
@@ -2036,7 +2040,7 @@ async fn regression_must4_swarm_model_writes_single_canonical_model_change_and_s
     let worker_sid = SessionId::from(added["members"][0]["session_id"].as_str().unwrap());
 
     // Wait for worker-m to settle to Waiting (so its AgentLoop is loaded in memory!).
-    let _ = recv_until(&mut swarm_events, Duration::from_secs(5), |env| {
+    let _ = recv_until(&mut swarm_events, EVENT_WAIT_TIMEOUT, |env| {
         matches!(
             &env.event,
             DaemonEvent::MemberStateChanged { member, state: MemberState::Waiting, .. }
@@ -2106,14 +2110,14 @@ async fn regression_must4_swarm_model_writes_single_canonical_model_change_and_s
         .await
         .expect("board.post");
 
-    let _ = recv_until(&mut sess_events, Duration::from_secs(5), |env| {
+    let _ = recv_until(&mut sess_events, EVENT_WAIT_TIMEOUT, |env| {
         matches!(
             &env.event,
             DaemonEvent::TurnTextDelta { delta, .. } if delta.contains("worker-post-model-change-done")
         )
     })
     .await;
-    let _ = recv_until(&mut sess_events, Duration::from_secs(5), |env| {
+    let _ = recv_until(&mut sess_events, EVENT_WAIT_TIMEOUT, |env| {
         matches!(
             &env.event,
             DaemonEvent::SessionStateChanged {
@@ -2731,7 +2735,7 @@ async fn regression_must10_snapshot_catch_up_no_duplicate_committed_entries() {
         .await
         .expect("turn 2");
 
-    let live_events = recv_until(&mut rx, Duration::from_secs(5), |env| {
+    let live_events = recv_until(&mut rx, EVENT_WAIT_TIMEOUT, |env| {
         matches!(
             &env.event,
             DaemonEvent::SessionStateChanged {
@@ -2842,7 +2846,7 @@ async fn async_prompt_model_failure_emits_turn_error_and_idle_state() {
     assert_eq!(prompt_ack["accepted"], json!(true));
 
     // Wait for TurnError and verify SessionStateChanged(Idle) was emitted exactly once (no duplicate).
-    let before_and_err = recv_until(&mut rx, Duration::from_secs(5), |env| {
+    let before_and_err = recv_until(&mut rx, EVENT_WAIT_TIMEOUT, |env| {
         matches!(&env.event, DaemonEvent::TurnError { .. })
     })
     .await;
@@ -3439,7 +3443,7 @@ async fn default_bash_wait_is_120s_and_kill_task_suppresses_exit_wakeup() {
         .await
         .expect("prompt");
 
-    let evs = recv_until(&mut events, Duration::from_secs(5), |env| {
+    let evs = recv_until(&mut events, EVENT_WAIT_TIMEOUT, |env| {
         matches!(
             &env.event,
             DaemonEvent::SessionStateChanged {
@@ -3697,7 +3701,7 @@ async fn pr09_depth1_director_kills_merged_depth2_child_without_force_via_rpc() 
         .expect("add ui-director");
     let director_wt =
         std::path::PathBuf::from(dir_resp["members"][0]["workspace_path"].as_str().unwrap());
-    let _ = recv_until(&mut swarm_events, Duration::from_secs(5), |env| {
+    let _ = recv_until(&mut swarm_events, EVENT_WAIT_TIMEOUT, |env| {
         matches!(
             &env.event,
             DaemonEvent::MemberStateChanged { member, state: MemberState::Waiting, .. }
@@ -3726,7 +3730,7 @@ async fn pr09_depth1_director_kills_merged_depth2_child_without_force_via_rpc() 
         .as_str()
         .expect("child branch")
         .to_owned();
-    let _ = recv_until(&mut swarm_events, Duration::from_secs(5), |env| {
+    let _ = recv_until(&mut swarm_events, EVENT_WAIT_TIMEOUT, |env| {
         matches!(
             &env.event,
             DaemonEvent::MemberStateChanged { member, state: MemberState::Waiting, .. }
