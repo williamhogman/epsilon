@@ -596,6 +596,12 @@ impl DaemonState {
         &self.telemetry_lock
     }
 
+    pub(crate) fn reflection_tracker(
+        &self,
+    ) -> &StdMutex<crate::reflection::ReflectionSessionTracker> {
+        &self.reflection_tracker
+    }
+
     pub(crate) fn scheduler_lock(&self) -> &AsyncMutex<Scheduler> {
         &self.scheduler
     }
@@ -976,9 +982,7 @@ impl DaemonState {
                             prompt: prompt.clone(),
                         },
                     );
-                    if session_id.as_str()
-                        == epsilon_core::reflection::SYNTHESIS_SCHEDULE_SESSION_ID
-                    {
+                    if epsilon_core::reflection::is_synthesis_trigger_id(session_id.as_str()) {
                         self.handle_scheduled_synthesis_trigger(schedule_id, prompt, *fired_at_ms)
                             .await;
                         continue;
@@ -1451,6 +1455,7 @@ impl DaemonState {
             "telemetry.verify_outcomes" => self.rpc_telemetry_verify_outcomes(params).await,
             "telemetry.schedule_synthesis" => self.rpc_telemetry_schedule_synthesis(params).await,
             "telemetry.status" => self.rpc_telemetry_status(params).await,
+            "telemetry.calibrate" => self.rpc_telemetry_calibrate(params).await,
             other => Err(RpcError::new(
                 RpcError::METHOD_NOT_FOUND,
                 format!("unknown RPC method '{other}'"),
