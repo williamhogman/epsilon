@@ -11,15 +11,16 @@
 use std::sync::Arc;
 
 use epsilon_core::{
-    COORDINATOR_NAME, CreateSwarmConfig, DEFAULT_MAX_RPC_PROXY_TTL_MS, RPC_PROXY_READ_ONLY_METHODS,
-    SessionTree, SignatureSigner, SwarmDeps, SwarmManager, WorkspaceFs,
-    aggregate_cross_node_budgets, is_rpc_proxy_method_allowed, sign_rpc_proxy_request,
+    COORDINATOR_NAME, CreateSwarmConfig, DEFAULT_MAX_RPC_PROXY_TTL_MS, MeshNodeAuthorizer,
+    RPC_PROXY_READ_ONLY_METHODS, ReadOnlyProxyMethod, SessionTree, SignatureSigner, SwarmDeps,
+    SwarmManager, WorkspaceFs, aggregate_cross_node_budgets, is_rpc_proxy_method_allowed,
+    issue_delegated_ephemeral_cert, issue_root_node_cert, sign_rpc_proxy_request,
     sign_rpc_proxy_response, verify_rpc_proxy_request, verify_rpc_proxy_response,
 };
 use epsilon_proto::{
-    AssistantPart, CoreTool, EntryId, EntryKind, ModelConfig, PeerId, ProjectRecord, ProjectSlug,
-    ProjectSpendReport, PromptMode, RpcProxyRequest, RpcProxyResponse, SessionEntry, SessionId,
-    SessionMeta, SwarmId, TokenBudget, ToolResult,
+    AssistantPart, CoreTool, EntryId, EntryKind, ModelConfig, NodeCertClaims, NodeTrustTier,
+    PeerId, ProjectRecord, ProjectSlug, ProjectSpendReport, PromptMode, RpcProxyRequest,
+    RpcProxyResponse, SessionEntry, SessionId, SessionMeta, SwarmId, TokenBudget, ToolResult,
 };
 use epsilon_sim::{
     FakeEd25519Signer, FakeEd25519Verifier, FakeFs, FakeWorkspaceBackend, SeededRng, VirtualClock,
@@ -48,13 +49,19 @@ fn rpc_proxy_read_only_allowlist_and_signed_wire_verification() {
         "session.tree",
         "task.list",
         "task.status",
+        "inbox.list",
+        "telemetry.status",
     ];
-    assert_eq!(RPC_PROXY_READ_ONLY_METHODS.len(), expected_allowed.len());
-    for method in expected_allowed {
+    assert_eq!(ReadOnlyProxyMethod::ALL.len(), 21);
+    assert_eq!(RPC_PROXY_READ_ONLY_METHODS, ReadOnlyProxyMethod::ALL_NAMES);
+    assert_eq!(RPC_PROXY_READ_ONLY_METHODS, &expected_allowed);
+    for &variant in ReadOnlyProxyMethod::ALL {
+        let method = variant.as_method_name();
         assert!(
             is_rpc_proxy_method_allowed(method),
             "read-only method '{method}' must be allowed"
         );
+        assert_eq!(ReadOnlyProxyMethod::from_method_name(method), Some(variant));
     }
 
     let forbidden = [
@@ -81,12 +88,14 @@ fn rpc_proxy_read_only_allowlist_and_signed_wire_verification() {
         "card.respond",
         "card.resolve",
         "card.cancel",
+        "card.get",
         "agent.spawn",
         "policy.get",
         "policy.set",
-        "inbox.list",
         "inbox.approve",
+        "inbox.approve_signed",
         "inbox.deny",
+        "inbox.poll_remote",
         "dispatch.poll",
         "mesh.init",
         "mesh.invite",
@@ -96,9 +105,16 @@ fn rpc_proxy_read_only_allowlist_and_signed_wire_verification() {
         "mesh.ca.export",
         "mesh.gateway.proxy",
         "mesh.gateway.snapshot",
+        "mesh.gateway.poll",
+        "mesh.rendezvous.poll",
         "bus.id",
         "bus.cert.issue",
         "bus.rendezvous.post",
+        "bus.rendezvous.poll",
+        "telemetry.synthesize",
+        "telemetry.record_reflection",
+        "telemetry.mark_resolved",
+        "telemetry.schedule_synthesis",
         "daemon.drain",
         "mcp.call",
         "mcp.restart",
@@ -127,6 +143,7 @@ fn rpc_proxy_read_only_allowlist_and_signed_wire_verification() {
             !is_rpc_proxy_method_allowed(method),
             "mutating/sensitive method '{method}' MUST be hard-blocked"
         );
+        assert_eq!(ReadOnlyProxyMethod::from_method_name(method), None);
     }
 
     // Signed request & response verification checks.
@@ -160,6 +177,144 @@ fn rpc_proxy_read_only_allowlist_and_signed_wire_verification() {
         &verifier,
     )
     .expect("valid request verifies");
+
+    // Exhaustively sign & verify ALL 21 `ReadOnlyProxyMethod` variants (including `inbox.list`
+    // and `telemetry.status`) and verify `EphemeralVm` vs `PersonalMesh` cert scoping!
+    for (idx, &variant) in ReadOnlyProxyMethod::ALL.iter().enumerate() {
+        let sample_params = match variant {
+            ReadOnlyProxyMethod::DaemonInfo
+            | ReadOnlyProxyMethod::ProjectList
+            | ReadOnlyProxyMethod::SwarmList
+            | ReadOnlyProxyMethod::AgentList
+            | ReadOnlyProxyMethod::AgentTree
+            | ReadOnlyProxyMethod::CardList
+            | ReadOnlyProxyMethod::SessionList
+            | ReadOnlyProxyMethod::TaskList
+            | ReadOnlyProxyMethod::InboxList => json!({}),
+            ReadOnlyProxyMethod::ProjectGet => json!({ "slug": "proj-a" }),
+            ReadOnlyProxyMethod::SwarmStatus
+            | ReadOnlyProxyMethod::SwarmTree
+            | ReadOnlyProxyMethod::BoardTail
+            | ReadOnlyProxyMethod::BoardList
+            | ReadOnlyProxyMethod::BoardThreads => json!({ "swarm_id": "sw-a" }),
+            ReadOnlyProxyMethod::AgentGet => json!({ "agent_id": "sw-a/coordinator" }),
+            ReadOnlyProxyMethod::CardShow => json!({ "swarm_id": "sw-a", "card_id": "op-1" }),
+            ReadOnlyProxyMethod::SessionOpen | ReadOnlyProxyMethod::SessionTree => {
+                json!({ "session_id": "sess-1" })
+            }
+            ReadOnlyProxyMethod::TaskStatus => json!({ "task_id": "task-1" }),
+            ReadOnlyProxyMethod::TelemetryStatus => json!({ "project": "proj-a" }),
+        };
+        let req = sign_rpc_proxy_request(
+            RpcProxyRequest {
+                request_id: format!("req-all-{idx}"),
+                requester_peer: laptop.peer_id(),
+                target_peer: dev.peer_id(),
+                method: variant.as_method_name().to_owned(),
+                params: sample_params,
+                issued_at_ms: now_ms,
+                expires_at_ms: now_ms + DEFAULT_MAX_RPC_PROXY_TTL_MS,
+                signature_hex: String::new(),
+            },
+            &laptop,
+        )
+        .expect("sign every ReadOnlyProxyMethod variant");
+        verify_rpc_proxy_request(
+            &req,
+            &laptop.peer_id(),
+            &dev.peer_id(),
+            now_ms + 500,
+            DEFAULT_MAX_RPC_PROXY_TTL_MS,
+            &verifier,
+        )
+        .expect("verify every ReadOnlyProxyMethod variant");
+    }
+
+    // Verify `EphemeralVm` delegated cert scoping vs `PersonalMesh` (`DevServer`) cert claims
+    // for `inbox.list` and `telemetry.status` requests.
+    let ca = FakeEd25519Signer::from_seed(1);
+    let vm = FakeEd25519Signer::from_seed(44);
+    let dev_cert = issue_root_node_cert(
+        NodeCertClaims {
+            cert_id: "cert-dev".to_owned(),
+            peer_id: dev.peer_id(),
+            label: "dev-server".to_owned(),
+            trust_tier: NodeTrustTier::DevServer,
+            can_enroll_ephemeral: true,
+            allowed_projects: Vec::new(),
+            issued_at_ms: now_ms,
+            expires_at_ms: now_ms + 3_600_000,
+            delegation_depth: 0,
+            issuer_cert_id: None,
+        },
+        &ca,
+    )
+    .expect("issue dev cert");
+    let vm_cert = issue_delegated_ephemeral_cert(
+        NodeCertClaims {
+            cert_id: "cert-vm".to_owned(),
+            peer_id: vm.peer_id(),
+            label: "ephemeral-vm".to_owned(),
+            trust_tier: NodeTrustTier::EphemeralVm,
+            can_enroll_ephemeral: false,
+            allowed_projects: vec![ProjectSlug::from("proj-a")],
+            issued_at_ms: now_ms,
+            expires_at_ms: now_ms + 600_000,
+            delegation_depth: 1,
+            issuer_cert_id: Some("cert-dev".to_owned()),
+        },
+        &dev_cert,
+        &dev,
+        &ca.public_key_hex(),
+        now_ms,
+        &verifier,
+    )
+    .expect("issue ephemeral vm cert");
+    let authz = MeshNodeAuthorizer::new(ca.public_key_hex());
+    let auth_dev = authz
+        .authorize(&dev_cert, &dev.peer_id(), now_ms + 100, &verifier)
+        .expect("authorize dev");
+    let auth_vm = authz
+        .authorize(&vm_cert, &vm.peer_id(), now_ms + 100, &verifier)
+        .expect("authorize vm");
+    assert_eq!(auth_dev.trust_tier, NodeTrustTier::DevServer);
+    assert!(auth_dev.allowed_projects.is_empty());
+    assert_eq!(auth_vm.trust_tier, NodeTrustTier::EphemeralVm);
+    assert_eq!(auth_vm.allowed_projects, vec![ProjectSlug::from("proj-a")]);
+    assert!(
+        !auth_vm
+            .allowed_projects
+            .contains(&ProjectSlug::from("proj-b"))
+    );
+
+    for method in [
+        ReadOnlyProxyMethod::InboxList,
+        ReadOnlyProxyMethod::TelemetryStatus,
+    ] {
+        let vm_req = sign_rpc_proxy_request(
+            RpcProxyRequest {
+                request_id: format!("vm-req-{}", method.as_method_name()),
+                requester_peer: vm.peer_id(),
+                target_peer: laptop.peer_id(),
+                method: method.as_method_name().to_owned(),
+                params: json!({}),
+                issued_at_ms: now_ms,
+                expires_at_ms: now_ms + 10_000,
+                signature_hex: String::new(),
+            },
+            &vm,
+        )
+        .expect("sign vm inbox/telemetry request");
+        verify_rpc_proxy_request(
+            &vm_req,
+            &vm.peer_id(),
+            &laptop.peer_id(),
+            now_ms + 50,
+            DEFAULT_MAX_RPC_PROXY_TTL_MS,
+            &verifier,
+        )
+        .expect("verify vm inbox/telemetry request");
+    }
 
     // Expired request rejected.
     assert!(

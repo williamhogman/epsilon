@@ -479,8 +479,8 @@ async fn live_zero_knowledge_mobile_approval_over_loopback_rendezvous_e2e() {
             .expect("post adversarial encrypted envelope");
     }
 
-    // Laptop polls -> ALL 4 adversarial decisions strictly rejected fail-closed!
-    let poll_adv = rpc_laptop
+    // Verify `inbox.poll_remote` is retired from public daemon RPC dispatch (ADR 0021 OPP-08).
+    let retired_err = rpc_laptop
         .call(
             "inbox.poll_remote",
             json!({
@@ -491,7 +491,23 @@ async fn live_zero_knowledge_mobile_approval_over_loopback_rendezvous_e2e() {
             }),
         )
         .await
-        .expect("inbox.poll_remote adversarial");
+        .expect_err("inbox.poll_remote must be retired from public RPC dispatch");
+    assert!(
+        matches!(retired_err, epsilon_daemon::RpcClientError::Rpc { code, .. } if code == epsilon_proto::RpcError::METHOD_NOT_FOUND),
+        "expected METHOD_NOT_FOUND for retired inbox.poll_remote, got {retired_err:?}"
+    );
+
+    // Deterministic internal step -> ALL 4 adversarial decisions strictly rejected fail-closed!
+    let poll_adv = laptop
+        .state()
+        .step_remote_mobile_approvals(json!({
+            "url": rendezvous_url,
+            "swarm_id": swarm_id,
+            "key_hex": swarm_key_hex,
+            "after_seq": 0,
+        }))
+        .await
+        .expect("step_remote_mobile_approvals adversarial");
     assert_eq!(poll_adv["applied"].as_array().unwrap().len(), 0);
     assert_eq!(poll_adv["rejected"].as_array().unwrap().len(), 4);
     assert_eq!(poll_adv["last_seq"], json!(4));
@@ -566,21 +582,19 @@ async fn live_zero_knowledge_mobile_approval_over_loopback_rendezvous_e2e() {
     assert_bytes_not_contain(&raw_storage, swarm_id.as_str());
     assert_bytes_not_contain(&raw_storage, &swarm_key_hex);
 
-    // 7. Laptop runs `inbox.poll_remote` after_seq=4 -> rejects poisoned seq 5 cleanly without
+    // 7. Laptop steps remote approvals after_seq=4 -> rejects poisoned seq 5 cleanly without
     //    aborting the batch, verifies owner signature on seq 6, spawns worker in isolated
     //    worktree, and advances last_seq=6!
-    let poll_ok = rpc_laptop
-        .call(
-            "inbox.poll_remote",
-            json!({
-                "url": rendezvous_url,
-                "swarm_id": swarm_id,
-                "key_hex": swarm_key_hex,
-                "after_seq": 4,
-            }),
-        )
+    let poll_ok = laptop
+        .state()
+        .step_remote_mobile_approvals(json!({
+            "url": rendezvous_url,
+            "swarm_id": swarm_id,
+            "key_hex": swarm_key_hex,
+            "after_seq": 4,
+        }))
         .await
-        .expect("inbox.poll_remote valid");
+        .expect("step_remote_mobile_approvals valid");
     let applied = poll_ok["applied"].as_array().unwrap();
     let rejected = poll_ok["rejected"].as_array().unwrap();
     assert_eq!(rejected.len(), 1);

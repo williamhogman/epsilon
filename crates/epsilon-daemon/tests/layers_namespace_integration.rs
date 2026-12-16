@@ -396,18 +396,25 @@ async fn mesh_rendezvous_and_legacy_bus_rendezvous_interoperate_seamlessly() {
     let seq_b = post_b["seq"].as_u64().expect("seq_b");
     assert!(seq_b > seq_a);
 
-    let poll_via_legacy = client_b
-        .call(
-            "bus.rendezvous.poll",
-            json!({
-                "url": &url,
-                "swarm_id": swarm_id,
-                "key_hex": &key_hex,
-                "after_seq": 0,
-            }),
-        )
-        .await
-        .expect("bus.rendezvous.poll");
+    // `bus.rendezvous.poll` is retired from public daemon RPC dispatch (ADR 0021 OPP-08).
+    let retired_legacy_poll = expect_rpc_err(
+        client_b
+            .call(
+                "bus.rendezvous.poll",
+                json!({
+                    "url": &url,
+                    "swarm_id": swarm_id,
+                    "key_hex": &key_hex,
+                    "after_seq": 0,
+                }),
+            )
+            .await,
+        "retired bus.rendezvous.poll",
+    );
+    assert_eq!(retired_legacy_poll.code, RpcError::METHOD_NOT_FOUND);
+
+    // Tracked deprecated `mesh.rendezvous.poll` shim (pending Wave 2C CLI removal) still decrypts
+    // both envelopes cleanly AND increments its zero-token atomic usage counter!
     let poll_via_mesh = client_a
         .call(
             "mesh.rendezvous.poll",
@@ -420,7 +427,6 @@ async fn mesh_rendezvous_and_legacy_bus_rendezvous_interoperate_seamlessly() {
         )
         .await
         .expect("mesh.rendezvous.poll");
-    assert_eq!(poll_via_mesh, poll_via_legacy);
 
     let envelopes = poll_via_mesh["envelopes"]
         .as_array()
@@ -433,6 +439,45 @@ async fn mesh_rendezvous_and_legacy_bus_rendezvous_interoperate_seamlessly() {
     assert_eq!(
         decode_base64(envelopes[1]["payload_b64"].as_str().unwrap()).unwrap(),
         msg_from_b
+    );
+
+    // Verify zero-token atomic shim counters in `daemon.info` and `layers.info` (ADR 0021 OPP-13).
+    let info_a = client_a
+        .call("daemon.info", json!({}))
+        .await
+        .expect("daemon.info A");
+    assert_eq!(
+        info_a["legacy_shim_usage"]["removal_threshold"],
+        json!("TBD, measure first")
+    );
+    assert_eq!(
+        info_a["legacy_shim_usage"]["counts"]["mesh.rendezvous.poll"],
+        json!(1)
+    );
+    let info_b = client_b
+        .call("daemon.info", json!({}))
+        .await
+        .expect("daemon.info B");
+    assert_eq!(
+        info_b["legacy_shim_usage"]["counts"]["bus.rendezvous.post"],
+        json!(1)
+    );
+    assert_eq!(
+        info_b["legacy_shim_usage"]["counts"]["bus.rendezvous.announce"],
+        json!(1)
+    );
+    assert_eq!(
+        info_b["legacy_shim_usage"]["counts"]["bus.rendezvous.discover"],
+        json!(1)
+    );
+    let layers_b = client_b
+        .call("layers.info", json!({}))
+        .await
+        .expect("layers.info B");
+    assert_eq!(layers_b["removal_threshold"], json!("TBD, measure first"));
+    assert_eq!(
+        layers_b["legacy_shim_usage"]["counts"]["bus.rendezvous.post"],
+        json!(1)
     );
 
     daemon_a.shutdown().await;
@@ -508,6 +553,12 @@ async fn models_cache_and_files_rpcs_match_gemini_shims_fail_closed() {
             "models.files.delete",
             "gemini.file.delete",
             json!({ "name": "files/abc123" }),
+            json!({ "unknown_field": true }),
+        ),
+        (
+            "session.set_model",
+            "session.set_tools",
+            json!({ "session_id": "nonexistent-session", "google_search": true }),
             json!({ "unknown_field": true }),
         ),
     ];
@@ -687,6 +738,122 @@ async fn inbox_list_returns_backwards_compatible_and_additive_unified_fields() {
         );
         assert_eq!(err.code, RpcError::INVALID_PARAMS);
     }
+
+    daemon.shutdown().await;
+}
+
+// -----------------------------------------------------------------------------
+// 6. Deprecated `session.set_tools` -> `session.set_model` Alias + Usage Counters (OPP-13)
+// -----------------------------------------------------------------------------
+
+#[tokio::test]
+async fn session_set_tools_alias_routes_to_set_model_and_records_shim_counters() {
+    let daemon = TestDaemon::start().await;
+    let client = daemon.connect().await;
+
+    let ws = daemon._tmp.path().join("ws");
+    fs::create_dir_all(&ws).expect("mkdir ws");
+
+    let created = client
+        .call(
+            "session.create",
+            json!({
+                "workspace_path": ws.to_str().unwrap(),
+                "title": "shim counter test",
+            }),
+        )
+        .await
+        .expect("session.create");
+    let sid = created["session_id"].as_str().unwrap().to_owned();
+
+    // Calling canonical `session.set_model` MUST NOT increment `session.set_tools` counter.
+    let set_model_resp = client
+        .call(
+            "session.set_model",
+            json!({
+                "session_id": &sid,
+                "google_search": true,
+            }),
+        )
+        .await
+        .expect("session.set_model");
+    assert_eq!(set_model_resp["model"]["google_search"], json!(true));
+
+    let info_before = client
+        .call("daemon.info", json!({}))
+        .await
+        .expect("daemon.info before");
+    assert_eq!(
+        info_before["legacy_shim_usage"]["counts"]["session.set_tools"],
+        json!(0)
+    );
+
+    // Calling deprecated alias `session.set_tools` folds onto `session.set_model` AND records
+    // usage in both `daemon.info` and `layers.info` with threshold `"TBD, measure first"`.
+    let set_tools_resp = client
+        .call(
+            "session.set_tools",
+            json!({
+                "session_id": &sid,
+                "url_context": true,
+                "code_execution": true,
+            }),
+        )
+        .await
+        .expect("session.set_tools");
+    assert_eq!(set_tools_resp["session_id"], json!(&sid));
+    assert_eq!(set_tools_resp["model"]["google_search"], json!(true));
+    assert_eq!(set_tools_resp["model"]["url_context"], json!(true));
+    assert_eq!(set_tools_resp["model"]["code_execution"], json!(true));
+
+    // Empty `session.set_tools` still fails closed with exact INVALID_PARAMS error.
+    let empty_err = expect_rpc_err(
+        client
+            .call("session.set_tools", json!({ "session_id": &sid }))
+            .await,
+        "empty session.set_tools",
+    );
+    assert_eq!(empty_err.code, RpcError::INVALID_PARAMS);
+
+    // Invoke one `bus.*` and one `gemini.*` shim to verify multi-shim zero-token counting.
+    let _ = client.call("bus.id", json!({})).await.expect("bus.id");
+    let _ = client.call("gemini.cache.list", json!({})).await;
+
+    let info_after = client
+        .call("daemon.info", json!({}))
+        .await
+        .expect("daemon.info after");
+    assert_eq!(
+        info_after["legacy_shim_usage"]["removal_threshold"],
+        json!("TBD, measure first")
+    );
+    assert_eq!(
+        info_after["legacy_shim_usage"]["counts"]["session.set_tools"],
+        json!(2)
+    );
+    assert_eq!(
+        info_after["legacy_shim_usage"]["counts"]["bus.id"],
+        json!(1)
+    );
+    assert_eq!(
+        info_after["legacy_shim_usage"]["counts"]["gemini.cache.list"],
+        json!(1)
+    );
+    assert_eq!(info_after["legacy_shim_usage"]["total"], json!(4));
+
+    let layers_info = client
+        .call("layers.info", json!({}))
+        .await
+        .expect("layers.info");
+    assert_eq!(
+        layers_info["removal_threshold"],
+        json!("TBD, measure first")
+    );
+    assert_eq!(layers_info["legacy_shim_usage"]["total"], json!(4));
+    assert_eq!(
+        canonical_rpc_alias("session.set_tools"),
+        Some("session.set_model")
+    );
 
     daemon.shutdown().await;
 }

@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+pub use epsilon_proto::ReadOnlyProxyMethod;
 use epsilon_proto::{MAX_NODE_LABEL_LEN, PeerId, PeerRecord, RpcProxyRequest, RpcProxyResponse};
 use serde::{Deserialize, Serialize};
 
@@ -19,35 +20,17 @@ pub const DEFAULT_MAX_RPC_PROXY_TTL_MS: u64 = 60_000;
 /// Maximum length in bytes for a validated `RpcProxyRequest::request_id` (`PR-08`).
 pub const MAX_RPC_PROXY_REQUEST_ID_LEN: usize = 128;
 
-/// Strict read-only method allowlist for `ALPN_RPC_PROXY` (`epsilon/rpc-proxy/1`, `[D68]`, `PR-08`).
+/// Strict read-only method allowlist for `ALPN_RPC_PROXY` (`epsilon/rpc-proxy/1`, `[D68]`,
+/// `PR-08`, ADR 0021 OPP-12).
 ///
+/// Derived directly from the single exhaustive [`ReadOnlyProxyMethod`] enum in `epsilon-proto`.
 /// Every mutating, executing, policy, approval, mesh, bus, transfer, git, MCP, or User Agent RPC
 /// is HARD-BLOCKED from remote proxy execution.
-pub const RPC_PROXY_READ_ONLY_METHODS: &[&str] = &[
-    "daemon.info",
-    "project.list",
-    "project.get",
-    "swarm.list",
-    "swarm.status",
-    "swarm.tree",
-    "agent.list",
-    "agent.get",
-    "agent.tree",
-    "board.tail",
-    "board.list",
-    "board.threads",
-    "card.list",
-    "card.show",
-    "session.list",
-    "session.open",
-    "session.tree",
-    "task.list",
-    "task.status",
-];
+pub const RPC_PROXY_READ_ONLY_METHODS: &[&str] = ReadOnlyProxyMethod::ALL_NAMES;
 
-/// Return `true` iff `method` is strictly in [`RPC_PROXY_READ_ONLY_METHODS`] (`[D68]`, `PR-08`).
+/// Return `true` iff `method` parses into [`ReadOnlyProxyMethod`] (`[D68]`, `PR-08`, ADR 0021).
 pub fn is_rpc_proxy_method_allowed(method: &str) -> bool {
-    RPC_PROXY_READ_ONLY_METHODS.contains(&method)
+    ReadOnlyProxyMethod::from_method_name(method).is_some()
 }
 
 /// Sign a read-only [`RpcProxyRequest`] with `signer`, failing closed on disallowed methods,

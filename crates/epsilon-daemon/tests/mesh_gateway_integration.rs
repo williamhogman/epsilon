@@ -608,12 +608,15 @@ async fn live_rpc_proxy_allowlist_ephemeral_scoping_spoofing_snapshot_and_budget
         );
     }
 
-    // Verify `mesh.gateway.poll` RPC works cleanly when idle.
-    let idle_poll = rpc_dev
+    // Verify `mesh.gateway.poll` RPC is retired from public daemon RPC dispatch (ADR 0021 OPP-08).
+    let retired_poll = rpc_dev
         .call("mesh.gateway.poll", json!({}))
         .await
-        .expect("idle mesh.gateway.poll");
-    assert_eq!(idle_poll["processed"], json!(0));
+        .expect_err("mesh.gateway.poll must be retired from public RPC dispatch");
+    assert!(
+        matches!(retired_poll, RpcClientError::Rpc { code, .. } if code == epsilon_proto::RpcError::METHOD_NOT_FOUND),
+        "expected METHOD_NOT_FOUND for retired mesh.gateway.poll, got {retired_poll:?}"
+    );
 
     // -------------------------------------------------------------------------
     // Test 2: Mutating/sensitive methods HARD-REJECTED fail-closed (both local AND wire)!
@@ -674,9 +677,10 @@ async fn live_rpc_proxy_allowlist_ephemeral_scoping_spoofing_snapshot_and_budget
     // Confirm `dev-server` policy was NOT mutated!
     let dev_policy = rpc_dev.call("policy.get", json!({})).await.unwrap();
     assert_eq!(dev_policy["policy"]["default_dev_server"], json!("ask"));
-    // Drain the denial response that `dev` sent back to `laptop` (unsolicited since laptop never
-    // registered `raw-forbid-1` in `outbound_proxy_requests` -> rejected cleanly).
-    let _ = rpc_laptop.call("mesh.gateway.poll", json!({})).await;
+    // Drain the denial response that `dev` sent back to `laptop` via the internal helper
+    // (unsolicited since laptop never registered `raw-forbid-1` in `outbound_proxy_requests` ->
+    // rejected cleanly).
+    let _ = laptop.state().poll_inbound_rpc_proxy_frames().await;
 
     // -------------------------------------------------------------------------
     // Test 3: `EphemeralVm` strict `allowed_projects` scoping on `laptop`!
@@ -746,6 +750,8 @@ async fn live_rpc_proxy_allowlist_ephemeral_scoping_spoofing_snapshot_and_budget
         ("project.get", json!({ "slug": "secret-beta" })),
         ("board.tail", json!({ "swarm_id": "sw-laptop-beta" })),
         ("session.list", json!({})),
+        ("inbox.list", json!({ "project": "secret-beta" })),
+        ("telemetry.status", json!({ "project": "secret-beta" })),
     ] {
         let (snoop_res, _) = tokio::join!(
             rpc_vm.call(
@@ -763,6 +769,69 @@ async fn live_rpc_proxy_allowlist_ephemeral_scoping_spoofing_snapshot_and_budget
             "EphemeralVm snoop via '{method}' MUST be hard-rejected"
         );
     }
+
+    // 3c. `EphemeralVm` `inbox.list` & `telemetry.status` strip `"secret-beta"` while allowing
+    //     `"alpha"`, whereas PersonalMesh (`laptop` -> `dev`) gets full read!
+    let (vm_telemetry_res, _) = tokio::join!(
+        rpc_vm.call(
+            "mesh.gateway.proxy",
+            json!({
+                "peer_id": peer_laptop,
+                "method": "telemetry.status",
+                "params": {},
+            }),
+        ),
+        serve_rpc_proxy_frames(&laptop, 1),
+    );
+    let vm_telemetry_policies = vm_telemetry_res.expect("vm telemetry.status")["result"]["status"]
+        ["project_policies"]
+        .as_object()
+        .unwrap()
+        .clone();
+    assert!(vm_telemetry_policies.contains_key("alpha"));
+    assert!(
+        !vm_telemetry_policies.contains_key("secret-beta"),
+        "EphemeralVm telemetry.status MUST strip secret-beta"
+    );
+
+    let (vm_inbox_res, _) = tokio::join!(
+        rpc_vm.call(
+            "mesh.gateway.proxy",
+            json!({
+                "peer_id": peer_laptop,
+                "method": "inbox.list",
+                "params": {},
+            }),
+        ),
+        serve_rpc_proxy_frames(&laptop, 1),
+    );
+    let vm_inbox = vm_inbox_res.expect("vm inbox.list")["result"].clone();
+    assert!(
+        vm_inbox["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["project"].as_str() == Some("alpha"))
+    );
+
+    let (mesh_telemetry_res, _) = tokio::join!(
+        rpc_laptop.call(
+            "mesh.gateway.proxy",
+            json!({
+                "peer_id": peer_dev,
+                "method": "telemetry.status",
+                "params": {},
+            }),
+        ),
+        serve_rpc_proxy_frames(&dev, 1),
+    );
+    assert!(
+        mesh_telemetry_res.expect("PersonalMesh telemetry.status")["result"]["status"]
+            ["project_policies"]
+            .as_object()
+            .unwrap()
+            .contains_key("alpha")
+    );
 
     // -------------------------------------------------------------------------
     // Test 4: Cross-peer `RpcProxyResponse` spoofing rejected fail-closed WITHOUT evicting
