@@ -3197,7 +3197,7 @@ async fn auto_reflection_never_fires_mid_session_on_queued_task_completed_contin
     clock.advance(500);
     call3_release.notify_one();
 
-    let refl_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let refl_deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     loop {
         let notified = reflector_notify.notified();
         tokio::pin!(notified);

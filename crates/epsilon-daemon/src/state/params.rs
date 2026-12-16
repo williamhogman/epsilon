@@ -3,9 +3,10 @@
 use epsilon_core::CoreError;
 use epsilon_gemini::{WireContent, WirePart, WireTool};
 use epsilon_proto::{
-    EntryId, EpochFenceNotice, FileTransferChunk, FileTransferHeader, ModelConfig, ProjectSlug,
-    PromptMode, ReflectionPolicy, RemoteProjectSummary, RpcError, ScheduleId, SessionId, SwarmId,
-    TaskId, ThinkingLevel, TokenBudget, UserAgentBackupSnapshot, WorkspaceMode,
+    CausalProvenance, EntryId, EpochFenceNotice, FileTransferChunk, FileTransferHeader,
+    ModelConfig, PeerId, ProjectSlug, PromptMode, ReflectionPolicy, RemoteProjectSummary, RpcError,
+    ScheduleId, ScopeId, SessionId, SwarmId, TaskId, ThinkingLevel, TokenBudget,
+    UserAgentBackupSnapshot, WorkspaceMode,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -172,6 +173,7 @@ pub(super) struct DaemonDrainParams {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct SessionCreateParams {
+    #[serde(default)]
     pub(super) workspace_path: String,
     #[serde(default)]
     pub(super) session_id: Option<SessionId>,
@@ -197,6 +199,26 @@ pub(super) struct SessionCreateParams {
     pub(super) extra_instructions: Option<String>,
     #[serde(default)]
     pub(super) is_reflector: Option<bool>,
+    #[serde(default)]
+    pub(super) skills: Vec<String>,
+    #[serde(default)]
+    pub(super) workspace_mode: Option<WorkspaceMode>,
+    #[serde(default)]
+    pub(super) scope_id: Option<ScopeId>,
+    #[serde(default)]
+    pub(super) parent_scope_id: Option<ScopeId>,
+    #[serde(default)]
+    pub(super) pinned_node: Option<PeerId>,
+    #[serde(default)]
+    pub(super) provenance: Option<CausalProvenance>,
+    #[serde(default)]
+    pub(super) trigger_op_id: Option<String>,
+    #[serde(default)]
+    pub(super) no_recurse: Option<bool>,
+    #[serde(default)]
+    pub(super) persistent: Option<bool>,
+    #[serde(default)]
+    pub(super) project: Option<ProjectSlug>,
 }
 
 #[derive(Debug, Deserialize)]

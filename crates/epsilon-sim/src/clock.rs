@@ -5,16 +5,26 @@ use epsilon_core::{Clock, RngSource};
 use rand::{RngCore, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
+/// Recorded OS suspend / VM freeze monotonic sleep-gap jump on [`VirtualClock`] (ADR 0021, `PR-01`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SleepGapEvent {
+    pub from_ms: u64,
+    pub to_ms: u64,
+    pub gap_ms: u64,
+}
+
 /// Deterministic virtual clock backed by an atomic millisecond counter (`PR-01`).
 #[derive(Debug, Default)]
 pub struct VirtualClock {
     now_ms: AtomicU64,
+    sleep_gaps: Mutex<Vec<SleepGapEvent>>,
 }
 
 impl VirtualClock {
     pub fn new(start_ms: u64) -> Self {
         Self {
             now_ms: AtomicU64::new(start_ms),
+            sleep_gaps: Mutex::new(Vec::new()),
         }
     }
 
@@ -28,6 +38,40 @@ impl VirtualClock {
                 Some(next)
             });
         next
+    }
+
+    /// Simulate an abrupt OS suspend / laptop lid-close / VM freeze monotonic jump by `gap_ms`
+    /// without delivering intermediate timer ticks (ADR 0021, `PR-01`).
+    ///
+    /// Records a [`SleepGapEvent`] and returns the new monotonic timestamp.
+    pub fn simulate_sleep_gap(&self, gap_ms: u64) -> u64 {
+        let mut from_ms = 0;
+        let mut to_ms = 0;
+        let _ = self
+            .now_ms
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |curr| {
+                from_ms = curr;
+                to_ms = curr.saturating_add(gap_ms);
+                Some(to_ms)
+            });
+        let mut guard = self
+            .sleep_gaps
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.push(SleepGapEvent {
+            from_ms,
+            to_ms,
+            gap_ms: to_ms.saturating_sub(from_ms),
+        });
+        to_ms
+    }
+
+    /// Inspect all recorded monotonic sleep-gap jumps in occurrence order.
+    pub fn sleep_gaps(&self) -> Vec<SleepGapEvent> {
+        self.sleep_gaps
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     /// Set the virtual clock to an exact timestamp.

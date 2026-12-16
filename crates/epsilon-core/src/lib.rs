@@ -15,6 +15,7 @@ pub mod project;
 pub mod reflection;
 pub mod safety;
 pub mod scheduler;
+pub mod scope;
 pub mod seams;
 pub mod session_tree;
 pub mod swarm;
@@ -23,23 +24,32 @@ pub mod user_agent;
 
 pub use agent_loop::{
     AgentControlHandle, AgentLoop, AgentLoopConfig, AgentRuntimeDeps, DEFAULT_BASH_TAIL_MAX_BYTES,
-    DEFAULT_MAX_TURN_ITERATIONS, DEFAULT_VIEW_IMAGE_MAX_BYTES, QueuedSystemNotice, TurnRunSummary,
-    detect_image_mime, truncate_tail_utf8,
+    DEFAULT_MAX_TURN_ITERATIONS, DEFAULT_VIEW_IMAGE_MAX_BYTES, JsonlLoadReport, QueuedSystemNotice,
+    TurnRunSummary, detect_image_mime, enforce_active_writer_lease,
+    parse_jsonl_bytes_with_tail_quarantine, parse_jsonl_with_tail_quarantine,
+    repair_unmatched_tool_calls, truncate_tail_utf8,
 };
 pub use base64::{decode_base64, encode_base64};
 pub use bus::{
-    BusTransport, EnvelopeCipher, FileTransferReceiver, JoinCertAuthorizer, OfflineSwarmSync,
-    SignatureSigner, SignatureVerifier, chunk_file_for_transfer, constant_time_eq, hash_swarm_id,
-    issue_join_cert, open_rendezvous_envelope, seal_rendezvous_envelope, sha256, sha256_hex,
-    validate_transfer_rel_path,
+    ActiveWriterLease, ActiveWriterLeasePolicy, BusTransport,
+    CardTriageState as ScopeCardTriageState, DEFAULT_LEASE_HEARTBEAT_MS,
+    DEFAULT_LEASE_PRE_EXPIRY_KILLPG_MARGIN_MS, DEFAULT_LEASE_TTL_MS, EnvelopeCipher,
+    FileTransferReceiver, JoinCertAuthorizer, LeaseGrantRecord, LeaseGuardDecision, MemoryConflict,
+    MemoryMaterialization, OfflineSwarmSync, ScopeSyncEnvelope, ScopeSyncLog, ScopeSyncOpKind,
+    SessionDagProjection, SignatureSigner, SignatureVerifier, chunk_file_for_transfer,
+    constant_time_eq, hash_swarm_id, issue_join_cert, open_rendezvous_envelope,
+    seal_rendezvous_envelope, sha256, sha256_hex, validate_transfer_rel_path,
 };
 pub use compute::{
     BudgetedComputeManager, ComputeProvider, build_nixos_anywhere_bootstrap_plan, validate_vm_spec,
 };
 pub use discovery::{
-    AgentsDoc, DiscoveryBundle, DiscoveryConfig, PromptTemplate, SkillSummary, SwarmPromptContext,
-    SystemPromptInput, build_system_prompt, discover_context, join_posix_path,
-    normalize_posix_path,
+    AgentsDoc, BuiltinSkill, DEFAULT_MAX_MEMORY_MD_BYTES, DiscoveryBundle, DiscoveryConfig,
+    MAX_SKILL_BODY_BYTES, MAX_SKILL_DESC_CHARS, MAX_SKILL_DESCRIPTION_CHARS,
+    MAX_SKILL_FRONTMATTER_BYTES, PromptTemplate, RESERVED_BUILTIN_SKILL_NAMES, SkillSource,
+    SkillSummary, SwarmPromptContext, SystemPromptInput, build_system_prompt, builtin_skills,
+    discover_context, format_boot_skills_prompt, get_builtin_skill, join_posix_path,
+    normalize_posix_path, resolve_boot_skills, resolve_boot_skills_with_options,
 };
 pub use dispatch::{
     ApprovalQueueStore, DispatchDedupEntry, DispatchDedupLog, InboundDecision, InboundEvalContext,
@@ -79,6 +89,11 @@ pub use reflection::{
 };
 pub use safety::{BoundedSlotTable, PanicRollbackGuard, SlotTableError};
 pub use scheduler::{CronExpr, Scheduler, SchedulerTrigger, StallMonitorEntry};
+pub use scope::{
+    DEFAULT_MAX_WAKE_DEPTH, DEFAULT_MESH_SCOPE_ID, ScopeCapability, ScopeStore,
+    authorize_skill_ref, build_agent_tree_from_records, is_repo_skill_allowlisted,
+    sort_agent_records, validate_spawn_provenance,
+};
 pub use seams::{
     BashOutputEvent, BashRunRequest, BashRunResult, Clock, DirtyStatus, McpClient, ModelClient,
     ModelEventStream, ModelMessage, ModelMessageRole, ModelPart, ModelRequest, ModelStreamEvent,
@@ -98,7 +113,9 @@ pub use swarm::{
 };
 pub use tools::ToolRegistry;
 pub use user_agent::{
-    MAX_SERVER_ID_LEN, UserAgentManager, UserAgentStore, build_user_agent_system_prompt,
-    is_ed25519_peer_id_hex, sign_backup_snapshot, sign_epoch_fence, validate_server_id,
+    MAX_SERVER_ID_LEN, USER_AGENT_AGENT_ID, USER_AGENT_SCOPE_ID, UserAgentManager, UserAgentStore,
+    build_user_agent_system_prompt, chief_of_staff_boot_snapshot, is_ed25519_peer_id_hex,
+    sign_backup_snapshot, sign_epoch_fence, user_agent_from_agent_record,
+    user_agent_to_agent_record, user_agent_to_scope_node, validate_server_id,
     verify_backup_snapshot, verify_epoch_fence,
 };

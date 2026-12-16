@@ -1,12 +1,24 @@
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use epsilon_core::{
-    BashOutputEvent, BashRunRequest, BashRunResult, CoreError, CoreResult, ProcessRunner,
+    BashOutputEvent, BashRunRequest, BashRunResult, Clock, CoreError, CoreResult, ProcessRunner,
 };
 use epsilon_proto::{SessionId, TaskId, TaskInfo, TaskState};
 use futures::channel::mpsc::UnboundedSender;
+
+use crate::clock::VirtualClock;
+
+/// Recorded foreground process-group termination (`killpg`) event on [`FakeProcessRunner`]
+/// (ADR 0021, `PR-01`, `PR-10`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForegroundKillEvent {
+    pub seq: u64,
+    pub session_id: SessionId,
+    pub timestamp_ms: Option<u64>,
+    pub reason: Option<String>,
+}
 
 /// Scripted outcome for a single `FakeProcessRunner::run_bash` invocation.
 #[derive(Debug, Clone)]
@@ -38,18 +50,30 @@ struct FakeProcessState {
     tasks: BTreeMap<TaskId, TaskInfo>,
     task_inputs: BTreeMap<TaskId, Vec<String>>,
     cancelled_sessions: Vec<SessionId>,
+    killpg_events: Vec<ForegroundKillEvent>,
+    next_kill_seq: u64,
     next_task_seq: u64,
 }
 
 /// Deterministic process seam for scripted `bash` execution and background task tests (`PR-01`, `PR-03`).
 #[derive(Debug, Default)]
 pub struct FakeProcessRunner {
+    clock: Option<Arc<VirtualClock>>,
     state: Mutex<FakeProcessState>,
 }
 
 impl FakeProcessRunner {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Construct a [`FakeProcessRunner`] bound to a deterministic [`VirtualClock`] so foreground
+    /// `killpg` events capture exact virtual timestamps (ADR 0021, `PR-01`).
+    pub fn with_clock(clock: Arc<VirtualClock>) -> Self {
+        Self {
+            clock: Some(clock),
+            state: Mutex::new(FakeProcessState::default()),
+        }
     }
 
     /// Queue the next scripted foreground `bash` outcome.
@@ -80,6 +104,31 @@ impl FakeProcessRunner {
     /// Inspect all session IDs for which `cancel_foreground` was invoked.
     pub fn cancelled_sessions(&self) -> Vec<SessionId> {
         self.lock().cancelled_sessions.clone()
+    }
+
+    /// Inspect all recorded foreground `killpg` events in exact deterministic order (ADR 0021).
+    pub fn killpg_events(&self) -> Vec<ForegroundKillEvent> {
+        self.lock().killpg_events.clone()
+    }
+
+    /// Record a foreground process-group `killpg` cancellation with an explicit diagnostic reason
+    /// (for pre-expiry lease guard and sleep-gap invalidation tests, ADR 0021).
+    pub fn cancel_foreground_with_reason(
+        &self,
+        session_id: &SessionId,
+        reason: impl Into<String>,
+    ) -> CoreResult<bool> {
+        let mut guard = self.lock();
+        guard.next_kill_seq = guard.next_kill_seq.saturating_add(1);
+        let seq = guard.next_kill_seq;
+        guard.cancelled_sessions.push(session_id.clone());
+        guard.killpg_events.push(ForegroundKillEvent {
+            seq,
+            session_id: session_id.clone(),
+            timestamp_ms: self.clock.as_ref().map(|c| c.now_ms()),
+            reason: Some(reason.into()),
+        });
+        Ok(true)
     }
 
     /// Inspect recorded stdin lines delivered to a background task.
@@ -198,7 +247,15 @@ impl ProcessRunner for FakeProcessRunner {
 
     async fn cancel_foreground(&self, session_id: &SessionId) -> CoreResult<bool> {
         let mut guard = self.lock();
+        guard.next_kill_seq = guard.next_kill_seq.saturating_add(1);
+        let seq = guard.next_kill_seq;
         guard.cancelled_sessions.push(session_id.clone());
+        guard.killpg_events.push(ForegroundKillEvent {
+            seq,
+            session_id: session_id.clone(),
+            timestamp_ms: self.clock.as_ref().map(|c| c.now_ms()),
+            reason: None,
+        });
         Ok(true)
     }
 }

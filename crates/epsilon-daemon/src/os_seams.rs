@@ -15,8 +15,9 @@ use epsilon_core::{
     BashOutputEvent, BashRunRequest, BashRunResult, Clock, CoreError, CoreResult,
     DEFAULT_BASH_TAIL_MAX_BYTES, ProcessRunner, RngSource, WorkspaceFs, truncate_tail_utf8,
 };
-use epsilon_proto::{SessionId, StreamChannel, TaskId, TaskInfo, TaskState};
+use epsilon_proto::{EntryId, SessionId, StreamChannel, TaskId, TaskInfo, TaskState};
 use futures::channel::mpsc::UnboundedSender;
+use serde::{Deserialize, Serialize};
 use tokio::fs::{self, File, OpenOptions};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStdin, Command};
@@ -81,6 +82,139 @@ impl OsWorkspaceFs {
                 .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
         )
     }
+
+    /// Atomically persist a [`DurableManifest`] under this `OsWorkspaceFs`'s per-path lock
+    /// using private `0600` + `O_NOFOLLOW` + `sync_data()` + parent-dir `fsync` (`ADR 0021`).
+    pub async fn write_durable_manifest(
+        &self,
+        path: &str,
+        manifest: &DurableManifest,
+    ) -> CoreResult<()> {
+        let lock = self.lock_for_path(path);
+        let _guard = lock.lock().await;
+        write_durable_manifest(Path::new(path), manifest).await
+    }
+
+    /// Read and validate a [`DurableManifest`] under this `OsWorkspaceFs`'s per-path lock
+    /// using `O_NOFOLLOW` (`ADR 0021`, `PR-08`).
+    pub async fn read_durable_manifest(&self, path: &str) -> CoreResult<DurableManifest> {
+        let lock = self.lock_for_path(path);
+        let _guard = lock.lock().await;
+        read_durable_manifest(Path::new(path)).await
+    }
+}
+
+/// Maximum serialized byte size accepted when reading a [`DurableManifest`] (`PR-08`).
+const MAX_DURABLE_MANIFEST_BYTES: u64 = 1024 * 1024;
+
+/// Atomic durable manifest binding `(session_head, memory_blob_sha256, lease_epoch)` together
+/// so power loss or process crashes can never tear session tip, durable memory hash, and
+/// active-writer lease epoch (`ADR 0021`, `OPP-11`, `PR-02`, `PR-08`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DurableManifest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_head: Option<EntryId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_blob_sha256: Option<String>,
+    pub lease_epoch: u64,
+}
+
+impl DurableManifest {
+    /// Fail-closed structural validation (`PR-08`).
+    pub fn validate(&self) -> CoreResult<()> {
+        if let Some(ref head) = self.session_head {
+            let s = head.as_str();
+            if s.trim().is_empty() || s.chars().any(|c| c == '\0' || c.is_control()) {
+                return Err(CoreError::InvalidEntry(
+                    "durable manifest session_head must be non-empty without control characters"
+                        .to_owned(),
+                ));
+            }
+        }
+        if let Some(ref sha) = self.memory_blob_sha256
+            && (sha.len() != 64 || !sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        {
+            return Err(CoreError::InvalidEntry(
+                "durable manifest memory_blob_sha256 must be exactly 64 lowercase hex characters"
+                    .to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Atomically persist a [`DurableManifest`] using private `0600` mode, `O_NOFOLLOW`,
+/// `sync_data()`, atomic rename, and parent-directory `fsync` (`ADR 0021`, `PR-08`).
+pub async fn write_durable_manifest(path: &Path, manifest: &DurableManifest) -> CoreResult<()> {
+    manifest.validate()?;
+    let path_str = path.to_string_lossy();
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty() && !n.contains('/') && !n.contains('\\'))
+        .ok_or_else(|| CoreError::Io(format!("{path_str}: invalid manifest file name")))?;
+    ensure_parent_dir(path).await?;
+
+    let mut payload = serde_json::to_vec(manifest)
+        .map_err(|err| CoreError::InvalidEntry(format!("serialize durable manifest: {err}")))?;
+    payload.push(b'\n');
+
+    let parent = non_empty_parent(path);
+    let nonce = rand::random::<u64>();
+    let tmp_path = parent.join(format!(
+        ".{file_name}.manifest-tmp-{}-{nonce:016x}",
+        std::process::id()
+    ));
+
+    write_bytes_via_tmp(path, &tmp_path, &payload).await
+}
+
+/// Read and validate a [`DurableManifest`] fail-closed using `O_NOFOLLOW` so symlinks are
+/// rejected without traversal (`ADR 0021`, `PR-08`).
+pub async fn read_durable_manifest(path: &Path) -> CoreResult<DurableManifest> {
+    let path_str = path.to_string_lossy();
+    let exists = reject_symlink_or_non_regular(path).await?;
+    if !exists {
+        return Err(CoreError::NotFound(path_str.into_owned()));
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = opts
+        .open(path)
+        .await
+        .map_err(|err| map_fs_err(&path_str, err))?;
+
+    let meta = file
+        .metadata()
+        .await
+        .map_err(|err| map_fs_err(&path_str, err))?;
+    if !meta.is_file() {
+        return Err(CoreError::Io(format!(
+            "{path_str}: manifest target is not a regular file"
+        )));
+    }
+    if meta.len() > MAX_DURABLE_MANIFEST_BYTES {
+        return Err(CoreError::InvalidEntry(format!(
+            "{path_str}: durable manifest size ({} bytes) exceeds max {MAX_DURABLE_MANIFEST_BYTES}",
+            meta.len()
+        )));
+    }
+
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    file.read_to_end(&mut buf)
+        .await
+        .map_err(|err| map_fs_err(&path_str, err))?;
+
+    let manifest: DurableManifest = serde_json::from_slice(&buf).map_err(|err| {
+        CoreError::InvalidEntry(format!("{path_str}: corrupt durable manifest JSON: {err}"))
+    })?;
+    manifest.validate()?;
+    Ok(manifest)
 }
 
 fn map_fs_err(path: &str, err: std::io::Error) -> CoreError {
@@ -1898,6 +2032,95 @@ mod tests {
             .remove_file(path_str)
             .await
             .expect_err("second remove_file must report NotFound");
+        assert!(matches!(err, CoreError::NotFound(_)), "err={err}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn durable_manifest_atomic_roundtrip_enforces_0600_no_follow_and_validation() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fs_seam = OsWorkspaceFs::new();
+        let manifest_path = dir.path().join("scope-1/manifest.json");
+        let manifest_str = manifest_path.to_str().unwrap();
+
+        let m1 = DurableManifest {
+            session_head: Some(EntryId::from("ent-001")),
+            memory_blob_sha256: Some("a".repeat(64)),
+            lease_epoch: 1,
+        };
+        fs_seam
+            .write_durable_manifest(manifest_str, &m1)
+            .await
+            .expect("write durable manifest");
+
+        let meta = std::fs::symlink_metadata(&manifest_path).expect("stat manifest");
+        assert_eq!(
+            meta.permissions().mode() & 0o777,
+            0o600,
+            "durable manifest must have mode 0600"
+        );
+
+        let loaded = fs_seam
+            .read_durable_manifest(manifest_str)
+            .await
+            .expect("read durable manifest");
+        assert_eq!(loaded, m1);
+
+        // Atomic update advances head, memory sha, and lease epoch with zero leftover tmp files.
+        let m2 = DurableManifest {
+            session_head: Some(EntryId::from("ent-002")),
+            memory_blob_sha256: Some("b".repeat(64)),
+            lease_epoch: 2,
+        };
+        fs_seam
+            .write_durable_manifest(manifest_str, &m2)
+            .await
+            .expect("atomic update manifest");
+        assert_eq!(
+            fs_seam
+                .read_durable_manifest(manifest_str)
+                .await
+                .expect("read updated manifest"),
+            m2
+        );
+        let dir_entries: Vec<String> = std::fs::read_dir(manifest_path.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(dir_entries, vec!["manifest.json".to_owned()]);
+
+        // Invalid sha256 fails closed without writing.
+        let bad_sha = DurableManifest {
+            session_head: Some(EntryId::from("ent-003")),
+            memory_blob_sha256: Some("not-a-sha256".to_owned()),
+            lease_epoch: 3,
+        };
+        assert!(
+            fs_seam
+                .write_durable_manifest(manifest_str, &bad_sha)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            fs_seam.read_durable_manifest(manifest_str).await.unwrap(),
+            m2
+        );
+
+        // Live symlink fails closed on both read and write.
+        let link_path = dir.path().join("scope-1/manifest-link.json");
+        symlink(&manifest_path, &link_path).expect("create symlink");
+        let link_str = link_path.to_str().unwrap();
+        assert!(fs_seam.read_durable_manifest(link_str).await.is_err());
+        assert!(fs_seam.write_durable_manifest(link_str, &m2).await.is_err());
+
+        // Missing file maps cleanly to CoreError::NotFound.
+        let missing = dir.path().join("scope-1/does-not-exist.json");
+        let err = fs_seam
+            .read_durable_manifest(missing.to_str().unwrap())
+            .await
+            .expect_err("missing manifest must return NotFound");
         assert!(matches!(err, CoreError::NotFound(_)), "err={err}");
     }
 }
