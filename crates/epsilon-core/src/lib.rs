@@ -10,6 +10,7 @@ pub mod compute;
 pub mod discovery;
 pub mod dispatch;
 pub mod error;
+pub mod inbox;
 pub mod mesh;
 pub mod project;
 pub mod reflection;
@@ -50,6 +51,10 @@ pub use dispatch::{
 };
 pub use epsilon_crypto::{CryptoError, CryptoResult};
 pub use error::{CoreError, CoreResult};
+pub use inbox::{
+    CardTriageStore, InboxProjectionInput, cmp_inbox_projection_items, merge_inbox_snapshots,
+    project_inbox,
+};
 pub use mesh::{
     AuthorizedNode, DEFAULT_MAX_RPC_PROXY_TTL_MS, MAX_RPC_PROXY_REQUEST_ID_LEN, MeshNodeAuthorizer,
     MultiScopeAuthorizer, PeerStore, RPC_PROXY_READ_ONLY_METHODS, is_rpc_proxy_method_allowed,
