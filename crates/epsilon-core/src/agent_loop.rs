@@ -11,6 +11,7 @@ use futures::channel::mpsc::UnboundedSender;
 use serde::{Deserialize, Serialize};
 
 pub use crate::base64::encode_base64;
+use crate::bus::{ActiveWriterLease, LeaseGuardDecision};
 use crate::discovery::{join_posix_path, normalize_posix_path};
 use crate::error::{CoreError, CoreResult};
 use crate::seams::{
@@ -234,6 +235,9 @@ pub struct AgentLoop {
     tree: SessionTree,
     control: AgentControlHandle,
     event_tx: Option<UnboundedSender<DaemonEvent>>,
+    needs_peer_resync: bool,
+    quarantined_tail: Option<String>,
+    active_writer_lease: Option<ActiveWriterLease>,
 }
 
 impl AgentLoop {
@@ -272,6 +276,9 @@ impl AgentLoop {
             tree: SessionTree::new(),
             control: AgentControlHandle::new(),
             event_tx: None,
+            needs_peer_resync: false,
+            quarantined_tail: None,
+            active_writer_lease: None,
         };
 
         agent
@@ -280,12 +287,17 @@ impl AgentLoop {
         Ok(agent)
     }
 
-    /// Reload an existing durable session JSONL tree from `WorkspaceFs` (PR-02, PR-08).
+    /// Reload an existing durable session JSONL tree from `WorkspaceFs` (PR-02, PR-08, ADR 0021).
     ///
-    /// Fails closed on corrupt JSONL lines or missing `SessionMeta` root.
+    /// Quarantines strictly an incomplete trailing partial JSONL line (setting
+    /// `needs_peer_resync = true` and rewriting the clean valid prefix atomically before
+    /// appending), fails closed on any interior malformed line or missing `SessionMeta` root,
+    /// and deterministically appends synthetic interrupted `ToolResult` crash-repair entries
+    /// for any trailing unmatched `FunctionCall` / `ToolCall`.
     pub async fn load(deps: AgentRuntimeDeps, config: AgentLoopConfig) -> CoreResult<Self> {
         let raw = deps.fs.read_to_string(&config.session_path).await?;
-        let tree = SessionTree::from_jsonl(&raw)?;
+        let report = parse_jsonl_with_tail_quarantine(&raw)?;
+        let tree = report.tree;
         let branch = tree.active_branch()?;
         let root = branch.first().ok_or_else(|| {
             CoreError::InvalidState(format!(
@@ -307,16 +319,48 @@ impl AgentLoop {
             }
         }
 
-        Ok(Self {
+        let active_entries: Vec<SessionEntry> = branch.iter().map(|e| (*e).clone()).collect();
+        let session_id = meta.session_id.clone();
+
+        // If a torn trailing partial line was quarantined, atomically rewrite the clean
+        // newline-terminated prefix so future `append_line` writes never concatenate onto
+        // partial bytes.
+        if report.quarantined_tail.is_some() {
+            let clean_jsonl = tree.to_jsonl()?;
+            deps.fs
+                .write_bytes(&config.session_path, clean_jsonl.as_bytes())
+                .await?;
+        }
+
+        let mut agent = Self {
             deps,
             config,
-            session_id: meta.session_id.clone(),
+            session_id,
             model_config: active_model,
             state: SessionState::Idle,
             tree,
             control: AgentControlHandle::new(),
             event_tx: None,
-        })
+            needs_peer_resync: report.needs_peer_resync,
+            quarantined_tail: report.quarantined_tail,
+            active_writer_lease: None,
+        };
+
+        // Deterministic crash repair: close any trailing unmatched FunctionCall/ToolCall
+        // with a durable synthetic interrupted ToolResult (`is_error = true`) so reloaded
+        // sessions never deadlock with provider HTTP 400 tool-pairing errors (ADR 0021).
+        let now_ms = agent.deps.clock.now_ms();
+        let rng = Arc::clone(&agent.deps.rng);
+        let repairs = repair_unmatched_tool_calls(&active_entries, now_ms, || {
+            EntryId::from(rng.next_id("ent"))
+        });
+        for repair in repairs {
+            agent
+                .append_entry_with_id(repair.id, repair.parent_id, repair.ts_ms, repair.kind)
+                .await?;
+        }
+
+        Ok(agent)
     }
 
     /// Attach an event sink to observe all `DaemonEvent` emissions in exact deterministic order.
@@ -347,6 +391,82 @@ impl AgentLoop {
 
     pub fn tree(&self) -> &SessionTree {
         &self.tree
+    }
+
+    /// Returns `true` if reload quarantined a torn trailing JSONL line and peer anti-entropy
+    /// resync should run (`ADR 0021`).
+    pub fn needs_peer_resync(&self) -> bool {
+        self.needs_peer_resync
+    }
+
+    /// Returns the quarantined incomplete trailing JSONL fragment observed at reload, if any.
+    pub fn quarantined_tail(&self) -> Option<&str> {
+        self.quarantined_tail.as_deref()
+    }
+
+    /// Clear `needs_peer_resync` once peer anti-entropy catch-up completes.
+    pub fn clear_needs_peer_resync(&mut self) {
+        self.needs_peer_resync = false;
+    }
+
+    /// Attach or detach a monotonic [`ActiveWriterLease`] guarding autonomous turns and
+    /// side-effecting commits (`ADR 0021`).
+    pub fn set_active_writer_lease(&mut self, lease: Option<ActiveWriterLease>) {
+        self.active_writer_lease = lease;
+    }
+
+    pub fn active_writer_lease(&self) -> Option<&ActiveWriterLease> {
+        self.active_writer_lease.as_ref()
+    }
+
+    pub fn active_writer_lease_mut(&mut self) -> Option<&mut ActiveWriterLease> {
+        self.active_writer_lease.as_mut()
+    }
+
+    /// Enforce the attached monotonic [`ActiveWriterLease`] at `now_mono_ms` (`ADR 0021`, `PR-08`).
+    ///
+    /// - Returns `Ok(None)` when no lease is attached.
+    /// - Returns `Ok(Some(LeaseGuardDecision::Active { .. }))` when the lease is sync-ready and
+    ///   outside the pre-expiry `killpg` margin.
+    /// - Refuses to start/commit (`Err(CoreError::InvalidState)`) when in `SyncPendingHold`.
+    /// - Invokes `ProcessRunner::cancel_foreground` (`killpg`), flags cancellation on the control
+    ///   handle, and fails closed when `PreExpiryKillpg` or `Expired` triggers.
+    pub async fn enforce_active_writer_lease(
+        &mut self,
+        now_mono_ms: u64,
+    ) -> CoreResult<Option<LeaseGuardDecision>> {
+        let Some(ref mut lease) = self.active_writer_lease else {
+            return Ok(None);
+        };
+        let decision = enforce_active_writer_lease(
+            lease,
+            now_mono_ms,
+            &self.session_id,
+            self.deps.process.as_ref(),
+            Some(&self.control),
+        )
+        .await?;
+        Ok(Some(decision))
+    }
+
+    async fn check_attached_lease_state(&self) -> CoreResult<()> {
+        let Some(ref lease) = self.active_writer_lease else {
+            return Ok(());
+        };
+        if lease.is_expired() {
+            let _ = self.deps.process.cancel_foreground(&self.session_id).await;
+            return Err(CoreError::InvalidState(format!(
+                "active-writer lease at epoch {} is expired; refusing to start or commit",
+                lease.epoch()
+            )));
+        }
+        if !lease.is_sync_ready() {
+            return Err(CoreError::InvalidState(
+                "active-writer lease is in post-boot SyncPending hold; refusing to start or commit until anti-entropy completes"
+                    .to_owned(),
+            ));
+        }
+        Ok(())
     }
 
     pub fn set_system_instruction(&mut self, instruction: Option<String>) {
@@ -567,6 +687,7 @@ impl AgentLoop {
     }
 
     async fn run_pending_inner(&mut self) -> CoreResult<TurnRunSummary> {
+        self.check_attached_lease_state().await?;
         let mut summary = TurnRunSummary::default();
         let max_turns = self.config.max_turn_iterations;
         let soft_warning_at = soft_budget_warning_threshold(max_turns);
@@ -1249,6 +1370,7 @@ impl AgentLoop {
         ts_ms: u64,
         kind: EntryKind,
     ) -> CoreResult<SessionEntry> {
+        self.check_attached_lease_state().await?;
         let entry = SessionEntry {
             id,
             parent_id,
@@ -1449,6 +1571,187 @@ fn truncate_head_tail_utf8_inner(
     out.push_str(&text[tail_start..]);
     debug_assert!(out.len() <= max_bytes);
     (out, true, true)
+}
+
+/// Result of loading an append-only session JSONL log with trailing-line quarantine
+/// (`PR-08`, ADR 0021).
+#[derive(Debug, Clone, PartialEq)]
+pub struct JsonlLoadReport {
+    pub tree: SessionTree,
+    /// Quarantined incomplete trailing partial JSONL line (strictly an unterminated final line
+    /// that failed JSON parsing at EOF). `None` for clean logs.
+    pub quarantined_tail: Option<String>,
+    /// Set to `true` whenever a torn trailing partial line was quarantined so the caller triggers
+    /// peer anti-entropy resync (`ADR 0021`).
+    pub needs_peer_resync: bool,
+}
+
+/// Parse an append-only session JSONL log while quarantining ONLY an incomplete trailing partial
+/// line (no terminating `\n` and incomplete JSON at EOF) and setting `needs_peer_resync = true`
+/// (`PR-08`, ADR 0021).
+///
+/// Any interior malformed line, any newline-terminated malformed line, or any line violating
+/// `SessionTree` structural invariants fails closed with [`CoreError::CorruptSessionLog`].
+pub fn parse_jsonl_with_tail_quarantine(raw: &str) -> CoreResult<JsonlLoadReport> {
+    let mut tree = SessionTree::new();
+    if raw.is_empty() {
+        return Ok(JsonlLoadReport {
+            tree,
+            quarantined_tail: None,
+            needs_peer_resync: false,
+        });
+    }
+
+    let ends_with_newline = raw.ends_with('\n');
+    let segments: Vec<&str> = raw.split('\n').collect();
+    let last_idx = segments.len().saturating_sub(1);
+
+    for (idx, segment) in segments.iter().enumerate() {
+        let line_no = idx + 1;
+        let is_unterminated_tail = !ends_with_newline && idx == last_idx;
+        let trimmed = segment.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        match serde_json::from_str::<SessionEntry>(trimmed) {
+            Ok(entry) => {
+                tree.append(entry)
+                    .map_err(|err| CoreError::CorruptSessionLog {
+                        line: line_no,
+                        message: err.to_string(),
+                    })?;
+            }
+            Err(err) => {
+                if is_unterminated_tail {
+                    return Ok(JsonlLoadReport {
+                        tree,
+                        quarantined_tail: Some((*segment).to_owned()),
+                        needs_peer_resync: true,
+                    });
+                }
+                return Err(CoreError::CorruptSessionLog {
+                    line: line_no,
+                    message: err.to_string(),
+                });
+            }
+        }
+    }
+
+    Ok(JsonlLoadReport {
+        tree,
+        quarantined_tail: None,
+        needs_peer_resync: false,
+    })
+}
+
+/// Deterministically synthesize interrupted `ToolResult` crash-repair entries (`is_error: true`)
+/// for any trailing unmatched `FunctionCall` / `ToolCall` at the tip of `entries` (`ADR 0021`,
+/// `PR-01`, `PR-02`).
+///
+/// Chaining these entries onto `entries.last()` repairs mid-tool crashes durably on session
+/// reload so provider APIs never reject subsequent turns with HTTP 400 tool-pairing errors.
+/// Returns an empty `Vec` when all trailing tool calls already have matching `ToolResult`s or
+/// when a subsequent non-tool entry already closed the turn.
+pub fn repair_unmatched_tool_calls(
+    entries: &[SessionEntry],
+    clock_ms: u64,
+    mut next_id: impl FnMut() -> EntryId,
+) -> Vec<SessionEntry> {
+    let mut pending_calls: Vec<ToolCall> = Vec::new();
+
+    for entry in entries {
+        match &entry.kind {
+            EntryKind::SessionMeta(_) | EntryKind::ModelChange { .. } => {}
+            EntryKind::AssistantTurn { parts, .. } => {
+                pending_calls.clear();
+                for part in parts {
+                    if let AssistantPart::ToolCall(call) = part {
+                        pending_calls.push(call.clone());
+                    }
+                }
+            }
+            EntryKind::ToolCall(call) => {
+                pending_calls.push(call.clone());
+            }
+            EntryKind::ToolResult(result) => {
+                if let Some(pos) = pending_calls.iter().position(|c| c.id == result.call_id) {
+                    pending_calls.remove(pos);
+                }
+            }
+            EntryKind::UserMessage { .. }
+            | EntryKind::SystemNotice { .. }
+            | EntryKind::Compaction { .. }
+            | EntryKind::BranchSummary { .. }
+            | EntryKind::Cancelled { .. } => {
+                pending_calls.clear();
+            }
+        }
+    }
+
+    if pending_calls.is_empty() {
+        return Vec::new();
+    }
+
+    let mut parent_id = entries.last().map(|e| e.id.clone());
+    let mut repairs = Vec::with_capacity(pending_calls.len());
+    for call in pending_calls {
+        let id = next_id();
+        repairs.push(SessionEntry {
+            id: id.clone(),
+            parent_id,
+            ts_ms: clock_ms,
+            kind: EntryKind::ToolResult(synthetic_interrupted_tool_result(&call)),
+        });
+        parent_id = Some(id);
+    }
+    repairs
+}
+
+/// Enforce monotonic [`ActiveWriterLease`] guardrails against a `ProcessRunner` (`ADR 0021`, `PR-08`).
+///
+/// - `Active`: returns `Ok(decision)`.
+/// - `SyncPendingHold`: fails closed refusing to start or commit without cancelling foreground work.
+/// - `PreExpiryKillpg` / `Expired`: immediately invokes `process.cancel_foreground(session_id)`
+///   (foreground `killpg`), flags cancellation on `control` if provided, and fails closed.
+pub async fn enforce_active_writer_lease(
+    lease: &mut ActiveWriterLease,
+    now_mono_ms: u64,
+    session_id: &SessionId,
+    process: &dyn ProcessRunner,
+    control: Option<&AgentControlHandle>,
+) -> CoreResult<LeaseGuardDecision> {
+    let decision = lease.observe_clock(now_mono_ms);
+    match decision {
+        LeaseGuardDecision::Active { .. } => Ok(decision),
+        LeaseGuardDecision::SyncPendingHold => Err(CoreError::InvalidState(
+            "active-writer lease is in post-boot SyncPending hold; refusing to start or commit until anti-entropy completes"
+                .to_owned(),
+        )),
+        LeaseGuardDecision::PreExpiryKillpg { remaining_ms } => {
+            let _ = process.cancel_foreground(session_id).await?;
+            if let Some(ctrl) = control {
+                ctrl.request_cancel(Some(format!(
+                    "pre-expiry active-writer lease killpg ({remaining_ms}ms remaining)"
+                )));
+            }
+            Err(CoreError::InvalidState(format!(
+                "active-writer lease within pre-expiry killpg margin ({remaining_ms}ms remaining); foreground process group cancelled"
+            )))
+        }
+        LeaseGuardDecision::Expired { sleep_gap_detected } => {
+            let _ = process.cancel_foreground(session_id).await?;
+            if let Some(ctrl) = control {
+                ctrl.request_cancel(Some(format!(
+                    "active-writer lease expired (sleep_gap_detected={sleep_gap_detected})"
+                )));
+            }
+            Err(CoreError::InvalidState(format!(
+                "active-writer lease at epoch {} expired (sleep_gap_detected={sleep_gap_detected}); foreground process group cancelled",
+                lease.epoch()
+            )))
+        }
+    }
 }
 
 const INTERRUPTED_TOOL_OUTPUT: &str =
@@ -2119,5 +2422,250 @@ mod tests {
             }
             other => panic!("expected synthetic FunctionResponse, got {other:?}"),
         }
+    }
+
+    struct RecordingCancelProcess {
+        cancel_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl ProcessRunner for RecordingCancelProcess {
+        async fn run_bash(
+            &self,
+            _req: crate::seams::BashRunRequest,
+            _events: Option<futures::channel::mpsc::UnboundedSender<crate::seams::BashOutputEvent>>,
+        ) -> CoreResult<crate::seams::BashRunResult> {
+            Err(CoreError::Io("stub process".to_owned()))
+        }
+        async fn spawn_background(
+            &self,
+            _req: crate::seams::BashRunRequest,
+        ) -> CoreResult<epsilon_proto::TaskInfo> {
+            Err(CoreError::Io("stub process".to_owned()))
+        }
+        async fn task_status(
+            &self,
+            _task_id: &epsilon_proto::TaskId,
+        ) -> CoreResult<epsilon_proto::TaskInfo> {
+            Err(CoreError::Io("stub process".to_owned()))
+        }
+        async fn send_input(
+            &self,
+            _task_id: &epsilon_proto::TaskId,
+            _input: &str,
+        ) -> CoreResult<()> {
+            Err(CoreError::Io("stub process".to_owned()))
+        }
+        async fn kill_task(&self, _task_id: &epsilon_proto::TaskId) -> CoreResult<()> {
+            Err(CoreError::Io("stub process".to_owned()))
+        }
+        async fn cancel_foreground(&self, _session_id: &SessionId) -> CoreResult<bool> {
+            self.cancel_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(true)
+        }
+    }
+
+    #[test]
+    fn parse_jsonl_with_tail_quarantine_isolates_torn_tail_and_rejects_interior_corruption() {
+        let mut tree = SessionTree::new();
+        tree.append(make_session_meta_entry("e0")).unwrap();
+        tree.append(SessionEntry {
+            id: EntryId::from("e1"),
+            parent_id: Some(EntryId::from("e0")),
+            ts_ms: 2,
+            kind: EntryKind::UserMessage {
+                text: "hello".to_owned(),
+                mode: PromptMode::Normal,
+            },
+        })
+        .unwrap();
+        let valid_jsonl = tree.to_jsonl().unwrap();
+
+        // 1. Clean JSONL -> no quarantine, no resync needed.
+        let clean = parse_jsonl_with_tail_quarantine(&valid_jsonl).expect("clean jsonl");
+        assert_eq!(clean.tree.len(), 2);
+        assert!(clean.quarantined_tail.is_none());
+        assert!(!clean.needs_peer_resync);
+
+        // 2. Torn incomplete trailing line (no newline) -> quarantined + needs_peer_resync = true.
+        let torn = format!("{valid_jsonl}{{\"id\":\"e2\",\"parent_id\":\"e1\",\"ts_ms\":");
+        let report = parse_jsonl_with_tail_quarantine(&torn).expect("quarantine torn tail");
+        assert_eq!(report.tree.len(), 2);
+        assert!(report.needs_peer_resync);
+        assert_eq!(
+            report.quarantined_tail.as_deref(),
+            Some("{\"id\":\"e2\",\"parent_id\":\"e1\",\"ts_ms\":")
+        );
+
+        // 3. Interior malformed line -> fails closed with CorruptSessionLog (PR-08).
+        let lines: Vec<&str> = valid_jsonl.lines().collect();
+        let interior = format!("{}\n{{corrupt_mid_line\n{}\n", lines[0], lines[1]);
+        let err = parse_jsonl_with_tail_quarantine(&interior)
+            .expect_err("interior corrupt line must fail closed");
+        assert!(matches!(err, CoreError::CorruptSessionLog { line: 2, .. }));
+
+        // 4. Terminated malformed trailing line (ends with '\n') -> fails closed (not a partial write).
+        let terminated_bad = format!("{valid_jsonl}{{corrupt_terminated\n");
+        let err2 = parse_jsonl_with_tail_quarantine(&terminated_bad)
+            .expect_err("newline-terminated corrupt line must fail closed");
+        assert!(matches!(err2, CoreError::CorruptSessionLog { line: 3, .. }));
+    }
+
+    #[test]
+    fn reload_quarantines_torn_tail_and_durably_repairs_unmatched_tool_calls() {
+        let c1 = make_bash_call("call_1", "cargo test");
+        let c2 = make_bash_call("call_2", "git diff");
+        let r1 = make_bash_result("call_1", "ok\n");
+
+        let mut tree = SessionTree::new();
+        tree.append(make_session_meta_entry("e0")).unwrap();
+        tree.append(SessionEntry {
+            id: EntryId::from("e1"),
+            parent_id: Some(EntryId::from("e0")),
+            ts_ms: 2,
+            kind: EntryKind::UserMessage {
+                text: "run".to_owned(),
+                mode: PromptMode::Normal,
+            },
+        })
+        .unwrap();
+        tree.append(SessionEntry {
+            id: EntryId::from("e2"),
+            parent_id: Some(EntryId::from("e1")),
+            ts_ms: 3,
+            kind: EntryKind::AssistantTurn {
+                parts: vec![AssistantPart::ToolCall(c1), AssistantPart::ToolCall(c2)],
+                usage: None,
+                finish_reason: None,
+            },
+        })
+        .unwrap();
+        tree.append(SessionEntry {
+            id: EntryId::from("e3"),
+            parent_id: Some(EntryId::from("e2")),
+            ts_ms: 4,
+            kind: EntryKind::ToolResult(r1),
+        })
+        .unwrap();
+
+        // Simulate mid-tool crash leaving call_2 unmatched AND a torn trailing partial JSONL line!
+        let torn_disk = format!(
+            "{}{{\"id\":\"e4\",\"parent_id\":\"e3\",",
+            tree.to_jsonl().unwrap()
+        );
+        let fs = Arc::new(StubFs::default());
+        let session_path = "/state/sessions/crash_repair.jsonl";
+        futures::executor::block_on(fs.write_bytes(session_path, torn_disk.as_bytes())).unwrap();
+
+        let make_deps = |fs: Arc<StubFs>| AgentRuntimeDeps {
+            clock: Arc::new(StubClock),
+            rng: Arc::new(StubRng(std::sync::atomic::AtomicU64::new(100))),
+            fs,
+            process: Arc::new(StubProcess),
+            model: Arc::new(StubModel),
+        };
+        let config =
+            AgentLoopConfig::new(session_path, "/work", "/state/logs", "/state/daemon.sock");
+
+        let reloaded = futures::executor::block_on(AgentLoop::load(
+            make_deps(Arc::clone(&fs)),
+            config.clone(),
+        ))
+        .expect("reload crashed session with torn tail");
+
+        assert!(reloaded.needs_peer_resync());
+        assert!(reloaded.quarantined_tail().is_some());
+        // 4 original entries + 1 durably appended synthetic interrupted ToolResult for call_2.
+        assert_eq!(reloaded.tree().len(), 5);
+        let head = reloaded
+            .tree()
+            .get(reloaded.tree().head_id().unwrap())
+            .unwrap();
+        match &head.kind {
+            EntryKind::ToolResult(res) => {
+                assert_eq!(res.call_id, "call_2");
+                assert!(res.is_error);
+                assert_eq!(res.output, INTERRUPTED_TOOL_OUTPUT);
+            }
+            other => panic!("expected durable synthetic ToolResult at head, got {other:?}"),
+        }
+
+        // Second reload reads clean repaired JSONL with zero further repairs or resync flags!
+        let reloaded_again = futures::executor::block_on(AgentLoop::load(make_deps(fs), config))
+            .expect("second reload must be clean and idempotent");
+        assert!(!reloaded_again.needs_peer_resync());
+        assert_eq!(reloaded_again.tree().len(), 5);
+    }
+
+    #[test]
+    fn enforce_active_writer_lease_blocks_sync_pending_and_triggers_killpg_on_margin_or_expiry() {
+        let fs = Arc::new(StubFs::default());
+        let cancel_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let process = Arc::new(RecordingCancelProcess {
+            cancel_calls: Arc::clone(&cancel_calls),
+        });
+        let deps = AgentRuntimeDeps {
+            clock: Arc::new(StubClock),
+            rng: Arc::new(StubRng(std::sync::atomic::AtomicU64::new(1))),
+            fs,
+            process,
+            model: Arc::new(StubModel),
+        };
+        let config = AgentLoopConfig::new(
+            "/state/sessions/leased.jsonl",
+            "/work",
+            "/state/logs",
+            "/state/daemon.sock",
+        );
+
+        let mut agent = futures::executor::block_on(AgentLoop::create(
+            deps,
+            config,
+            Some(SessionId::from("sess-leased")),
+            "proj",
+            ModelConfig::new("gemini-3.1-pro-preview"),
+            None,
+        ))
+        .expect("create session");
+
+        let peer = epsilon_proto::PeerId::from("node-a");
+        let mut lease = ActiveWriterLease::new_default(1, peer, 1_000).unwrap();
+        agent.set_active_writer_lease(Some(lease.clone()));
+
+        // 1. SyncPendingHold refuses to start/commit without cancelling foreground work.
+        let err_pending = futures::executor::block_on(agent.enforce_active_writer_lease(5_000))
+            .expect_err("SyncPendingHold must fail closed");
+        assert!(err_pending.to_string().contains("SyncPending"));
+        assert_eq!(cancel_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(
+            futures::executor::block_on(agent.submit_prompt("blocked", PromptMode::Normal))
+                .is_err()
+        );
+
+        // 2. Lift SyncPending hold -> Active decision succeeds.
+        lease.mark_sync_ready();
+        agent.set_active_writer_lease(Some(lease));
+        let ok_decision = futures::executor::block_on(agent.enforce_active_writer_lease(10_000))
+            .expect("active lease")
+            .expect("attached lease");
+        assert!(matches!(
+            ok_decision,
+            LeaseGuardDecision::Active { epoch: 1, .. }
+        ));
+
+        // 3. Entering pre-expiry killpg margin triggers ProcessRunner::cancel_foreground!
+        let err_margin = futures::executor::block_on(agent.enforce_active_writer_lease(46_000))
+            .expect_err("PreExpiryKillpg must fail closed");
+        assert!(err_margin.to_string().contains("killpg"));
+        assert_eq!(cancel_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(agent.control_handle().is_cancel_requested());
+
+        // 4. Sleep-gap expiry triggers cancel_foreground and latches expired state.
+        let err_expired = futures::executor::block_on(agent.enforce_active_writer_lease(120_000))
+            .expect_err("Expired lease must fail closed");
+        assert!(err_expired.to_string().contains("expired"));
+        assert_eq!(cancel_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(agent.active_writer_lease().unwrap().is_expired());
     }
 }
