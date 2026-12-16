@@ -1218,6 +1218,55 @@ mod tests {
             Some(RpcError::INVALID_PARAMS)
         );
 
+        // 7. Unknown explicit `project` fails closed with NOT_FOUND (never falls back to Mesh).
+        let unknown_proj_resp = state
+            .handle_request(RpcRequest::new(
+                9u64,
+                "session.create",
+                json!({
+                    "workspace_path": proj_repo.to_string_lossy(),
+                    "project": "no-such-project",
+                    "skills": ["repo:deploy"],
+                }),
+            ))
+            .await;
+        assert_eq!(
+            unknown_proj_resp.error().map(|e| e.code),
+            Some(error_codes::NOT_FOUND),
+            "unknown explicit project must fail closed with NOT_FOUND: {unknown_proj_resp:?}"
+        );
+
+        // 8. Mesh-parented session MUST bar `repo:` skills even with WorkspaceMode::Inherit and
+        // even if Mesh policy attempts to allowlist repo skills (`PR-08`, ADR 0021).
+        {
+            let mut scopes = state.scope_store().lock().await;
+            let mut mesh = scopes
+                .get_scope(&ScopeId::from(epsilon_core::DEFAULT_MESH_SCOPE_ID))
+                .unwrap()
+                .clone();
+            mesh.policy = ScopePolicy {
+                allow_repo_skills: Some(true),
+                allowed_repo_skills: Some(BTreeSet::from(["deploy".to_owned()])),
+                ..mesh.policy
+            };
+            scopes.upsert_scope(mesh).unwrap();
+        }
+        let mesh_bypass_resp = state
+            .handle_request(RpcRequest::new(
+                10u64,
+                "session.create",
+                json!({
+                    "workspace_path": proj_repo.to_string_lossy(),
+                    "workspace_mode": "inherit",
+                    "skills": ["repo:deploy"],
+                }),
+            ))
+            .await;
+        assert!(
+            mesh_bypass_resp.error().is_some(),
+            "Mesh-parented session must unconditionally bar repo: skills even under inherit mode: {mesh_bypass_resp:?}"
+        );
+
         state.shutdown().await;
         let _ = std::fs::remove_dir_all(&root);
     }

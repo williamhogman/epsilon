@@ -114,9 +114,10 @@ impl OfflineSwarmSync {
         op_clock: &CausalClock,
     ) -> bool {
         self.revocation_cutoffs.get(cert_id).is_some_and(|cutoffs| {
-            cutoffs
-                .values()
-                .any(|c| c.op_strictly_precedes(author_peer, author_seq, op_lamport_ts, op_clock))
+            !cutoffs.is_empty()
+                && cutoffs.values().all(|c| {
+                    c.op_strictly_precedes(author_peer, author_seq, op_lamport_ts, op_clock)
+                })
         })
     }
 
@@ -408,38 +409,71 @@ impl OfflineSwarmSync {
         self.max_lamport_ts = self.max_lamport_ts.max(env.lamport_ts);
         let key = (env.lamport_ts, env.author_peer.clone(), env.op_id.clone());
         self.ops.insert(key, env);
-        if let Some(rev_cert_id) = newly_revoked_cert {
-            self.exclude_post_revocation_ops(&rev_cert_id);
+        if newly_revoked_cert.is_some() {
+            self.exclude_post_revocation_ops_fixpoint();
         }
         Ok(true)
     }
 
-    /// Exclude only ops signed by `cert_id` whose `author_seq` strictly exceeds the revocation
-    /// causal watermark, preserving all causally-preceding historical ancestors intact (`PR-01`).
-    fn exclude_post_revocation_ops(&mut self, cert_id: &str) {
-        let mut excluded_op_ids = BTreeSet::new();
-        for env in self.ops.values() {
-            if self.op_certs.get(&env.op_id).map(String::as_str) == Some(cert_id)
-                && !self.is_historical_under_revocation(
-                    cert_id,
-                    &env.author_peer,
-                    env.clock.get(&env.author_peer),
-                    env.lamport_ts,
-                    &env.clock,
-                )
-            {
-                excluded_op_ids.insert(env.op_id.clone());
+    /// Rebuild `revoked_certs` and `revocation_cutoffs` from surviving `ops` and exclude any
+    /// non-historical ops signed by currently revoked certs until reaching fixpoint (`PR-01`,
+    /// `PR-08`, ADR 0021). Iterating to fixpoint ensures an excluded `RevokeCert` authored by a
+    /// revoked admin can never leave ghost revocations behind, while preserving all causally-
+    /// preceding historical ancestors intact.
+    fn exclude_post_revocation_ops_fixpoint(&mut self) {
+        let mut any_excluded = false;
+        loop {
+            self.revoked_certs.clear();
+            self.revocation_cutoffs.clear();
+            for env in self.ops.values() {
+                if let SyncOpKind::RevokeCert { ref cert_id } = env.kind {
+                    let rev_seq = env.clock.get(&env.author_peer);
+                    self.revoked_certs.insert(cert_id.clone());
+                    self.revocation_cutoffs
+                        .entry(cert_id.clone())
+                        .or_default()
+                        .insert(
+                            (env.lamport_ts, env.author_peer.clone(), env.op_id.clone()),
+                            RevocationCutoff {
+                                rev_lamport_ts: env.lamport_ts,
+                                rev_author_peer: env.author_peer.clone(),
+                                rev_author_seq: rev_seq,
+                                clock: env.clock.clone(),
+                            },
+                        );
+                }
+            }
+
+            let mut excluded_op_ids = BTreeSet::new();
+            for env in self.ops.values() {
+                if let Some(cid) = self.op_certs.get(&env.op_id)
+                    && self.revoked_certs.contains(cid)
+                    && !self.is_historical_under_revocation(
+                        cid,
+                        &env.author_peer,
+                        env.clock.get(&env.author_peer),
+                        env.lamport_ts,
+                        &env.clock,
+                    )
+                {
+                    excluded_op_ids.insert(env.op_id.clone());
+                }
+            }
+            if excluded_op_ids.is_empty() {
+                break;
+            }
+            any_excluded = true;
+            self.ops
+                .retain(|_, env| !excluded_op_ids.contains(&env.op_id));
+            for op_id in &excluded_op_ids {
+                self.seen_op_ids.remove(op_id);
+                self.op_digests.remove(op_id);
+                self.op_certs.remove(op_id);
             }
         }
-        if excluded_op_ids.is_empty() {
+
+        if !any_excluded {
             return;
-        }
-        self.ops
-            .retain(|_, env| !excluded_op_ids.contains(&env.op_id));
-        for op_id in &excluded_op_ids {
-            self.seen_op_ids.remove(op_id);
-            self.op_digests.remove(op_id);
-            self.op_certs.remove(op_id);
         }
         self.author_seqs.clear();
         self.clock = CausalClock::new();
@@ -1582,9 +1616,10 @@ impl ScopeSyncLog {
         op_clock: &CausalClock,
     ) -> bool {
         self.revocation_cutoffs.get(cert_id).is_some_and(|cutoffs| {
-            cutoffs
-                .values()
-                .any(|c| c.op_strictly_precedes(author_peer, author_seq, op_lamport_ts, op_clock))
+            !cutoffs.is_empty()
+                && cutoffs.values().all(|c| {
+                    c.op_strictly_precedes(author_peer, author_seq, op_lamport_ts, op_clock)
+                })
         })
     }
 
@@ -1780,13 +1815,7 @@ impl ScopeSyncLog {
             }
         }
 
-        self.dedup_and_commit_envelope(
-            env,
-            &payload,
-            author_seq,
-            Some(cert.claims.cert_id.clone()),
-            true,
-        )
+        self.dedup_and_commit_envelope(env, &payload, author_seq, Some(cert.claims.cert_id.clone()))
     }
 
     /// Verify, deduplicate, and commit a peer-signed [`ScopeSyncEnvelope`] on an authenticated
@@ -1811,6 +1840,18 @@ impl ScopeSyncLog {
                     .to_owned(),
             ));
         }
+        if matches!(
+            env.kind,
+            ScopeSyncOpKind::LeaseGrant {
+                break_glass_root_ca: false,
+                ..
+            }
+        ) {
+            return Err(CoreError::InvalidState(
+                "non-break-glass LeaseGrant requires authorized JoinCertAuthorizer admin role via ScopeSyncLog::apply"
+                    .to_owned(),
+            ));
+        }
         let author_seq = self.validate_envelope_structure(&env)?;
         self.check_live_peer_and_break_glass(&env)?;
 
@@ -1822,7 +1863,7 @@ impl ScopeSyncLog {
             )));
         }
 
-        self.dedup_and_commit_envelope(env, &payload, author_seq, None, true)
+        self.dedup_and_commit_envelope(env, &payload, author_seq, None)
     }
 
     /// Apply a Personal Mesh Root-CA break-glass `LeaseGrant` bumping `epoch` to a newly enrolled
@@ -1855,7 +1896,7 @@ impl ScopeSyncLog {
             )));
         }
 
-        self.dedup_and_commit_envelope(env, &payload, author_seq, None, true)
+        self.dedup_and_commit_envelope(env, &payload, author_seq, None)
     }
 
     /// Replay a previously verified [`ScopeSyncEnvelope`] from durable local persistence during
@@ -1864,7 +1905,7 @@ impl ScopeSyncLog {
     pub fn reload_persisted_envelope(&mut self, env: ScopeSyncEnvelope) -> CoreResult<bool> {
         let author_seq = self.validate_envelope_structure(&env)?;
         let payload = env.canonical_bytes();
-        self.dedup_and_commit_envelope(env, &payload, author_seq, None, false)
+        self.dedup_and_commit_envelope(env, &payload, author_seq, None)
     }
 
     fn check_live_peer_and_break_glass(&self, env: &ScopeSyncEnvelope) -> CoreResult<()> {
@@ -1938,7 +1979,6 @@ impl ScopeSyncLog {
         payload: &[u8],
         author_seq: u64,
         cert_id: Option<String>,
-        enforce_live_lease_monotonicity: bool,
     ) -> CoreResult<bool> {
         // Idempotent deduplication by op_id with canonical digest check (rejects same-peer
         // equivocation and cross-peer op_id hijacking fail-closed).
@@ -1980,15 +2020,9 @@ impl ScopeSyncLog {
                     env.op_id, epoch, existing.holder_peer, existing.op_id
                 )));
             }
-            if enforce_live_lease_monotonicity
-                && let Some(cur) = self.current_lease()
-                && epoch <= cur.epoch
-            {
-                return Err(CoreError::InvalidState(format!(
-                    "lease grant '{}' epoch {} must be strictly greater than current epoch {}",
-                    env.op_id, epoch, cur.epoch
-                )));
-            }
+            // Note (ADR 0021, PR-01): Out-of-order historical LeaseGrant epochs (`epoch < cur.epoch`)
+            // are accepted during anti-entropy so `CausalClock` never stalls; `current_lease()`
+            // deterministically projects the highest epoch (`BTreeMap::next_back()`).
             self.lease_grants_by_epoch.insert(
                 epoch,
                 LeaseGrantRecord {
@@ -2045,38 +2079,78 @@ impl ScopeSyncLog {
         self.max_lamport_ts = self.max_lamport_ts.max(env.lamport_ts);
         let key = (env.lamport_ts, env.author_peer.clone(), env.op_id.clone());
         self.ops.insert(key, env);
-        if let Some(rev_cert_id) = newly_revoked_cert {
-            self.exclude_post_revocation_ops(&rev_cert_id);
+        if newly_revoked_cert.is_some() {
+            self.exclude_post_revocation_ops_fixpoint();
         }
         Ok(true)
     }
 
-    /// Exclude only ops signed by `cert_id` whose `author_seq` strictly exceeds the revocation
-    /// causal watermark, preserving all causally-preceding historical DAG ancestors intact (`PR-01`).
-    fn exclude_post_revocation_ops(&mut self, cert_id: &str) {
-        let mut excluded_op_ids = BTreeSet::new();
-        for env in self.ops.values() {
-            if self.op_certs.get(&env.op_id).map(String::as_str) == Some(cert_id)
-                && !self.is_historical_under_revocation(
-                    cert_id,
-                    &env.author_peer,
-                    env.clock.get(&env.author_peer),
-                    env.lamport_ts,
-                    &env.clock,
-                )
-            {
-                excluded_op_ids.insert(env.op_id.clone());
+    /// Rebuild `revoked_certs` and `revocation_cutoffs` from surviving `ops` and exclude any
+    /// non-historical ops signed by currently revoked certs until reaching fixpoint (`PR-01`,
+    /// `PR-08`, ADR 0021). Iterating to fixpoint guarantees that an excluded `RevokeCert`
+    /// authored by a revoked admin can never leave ghost revocations behind, while preserving all
+    /// causally-preceding historical DAG ancestors intact.
+    fn exclude_post_revocation_ops_fixpoint(&mut self) {
+        let mut any_excluded = false;
+        loop {
+            self.revoked_certs.clear();
+            self.revocation_cutoffs.clear();
+            for env in self.ops.values() {
+                let rev_cert = match &env.kind {
+                    ScopeSyncOpKind::RevokeCert { cert_id }
+                    | ScopeSyncOpKind::BoardEntry(SyncOpKind::RevokeCert { cert_id }) => {
+                        Some(cert_id)
+                    }
+                    _ => None,
+                };
+                if let Some(cert_id) = rev_cert {
+                    let rev_seq = env.clock.get(&env.author_peer);
+                    self.revoked_certs.insert(cert_id.clone());
+                    self.revocation_cutoffs
+                        .entry(cert_id.clone())
+                        .or_default()
+                        .insert(
+                            (env.lamport_ts, env.author_peer.clone(), env.op_id.clone()),
+                            RevocationCutoff {
+                                rev_lamport_ts: env.lamport_ts,
+                                rev_author_peer: env.author_peer.clone(),
+                                rev_author_seq: rev_seq,
+                                clock: env.clock.clone(),
+                            },
+                        );
+                }
+            }
+
+            let mut excluded_op_ids = BTreeSet::new();
+            for env in self.ops.values() {
+                if let Some(cid) = self.op_certs.get(&env.op_id)
+                    && self.revoked_certs.contains(cid)
+                    && !self.is_historical_under_revocation(
+                        cid,
+                        &env.author_peer,
+                        env.clock.get(&env.author_peer),
+                        env.lamport_ts,
+                        &env.clock,
+                    )
+                {
+                    excluded_op_ids.insert(env.op_id.clone());
+                }
+            }
+            if excluded_op_ids.is_empty() {
+                break;
+            }
+            any_excluded = true;
+            self.ops
+                .retain(|_, env| !excluded_op_ids.contains(&env.op_id));
+            for op_id in &excluded_op_ids {
+                self.seen_op_ids.remove(op_id);
+                self.op_digests.remove(op_id);
+                self.op_certs.remove(op_id);
             }
         }
-        if excluded_op_ids.is_empty() {
+
+        if !any_excluded {
             return;
-        }
-        self.ops
-            .retain(|_, env| !excluded_op_ids.contains(&env.op_id));
-        for op_id in &excluded_op_ids {
-            self.seen_op_ids.remove(op_id);
-            self.op_digests.remove(op_id);
-            self.op_certs.remove(op_id);
         }
         self.author_seqs.clear();
         self.clock = CausalClock::new();
@@ -3425,5 +3499,428 @@ mod tests {
         };
         equiv.signature_hex = fresh_signer.sign(&equiv.canonical_bytes());
         assert!(log.apply_peer_signed(equiv, &verifier).is_err());
+    }
+
+    #[test]
+    fn out_of_order_lease_grants_converge_byte_identically_without_clock_stall() {
+        let ca_signer = TestSigner {
+            peer_id: "ca-root".to_owned(),
+        };
+        let owner = PeerId::from("owner-1");
+        let holder_a = PeerId::from("vm-a");
+        let holder_b = PeerId::from("vm-b");
+        let owner_signer = TestSigner {
+            peer_id: owner.as_str().to_owned(),
+        };
+        let verifier = TestVerifier;
+        let swarm_id = SwarmId::from("scope-lease-ooo");
+        let scope_id = ScopeId::new("scope-lease-ooo").unwrap();
+        let owner_cert = issue_join_cert(
+            epsilon_proto::JoinCertClaims {
+                cert_id: "cert-owner".to_owned(),
+                swarm_id: swarm_id.clone(),
+                project: None,
+                peer_id: owner.clone(),
+                role: epsilon_proto::PeerRole::Owner,
+                issued_at_ms: 0,
+                expires_at_ms: 100_000,
+            },
+            &ca_signer,
+        )
+        .unwrap();
+        let authz = JoinCertAuthorizer::new("ca-root", swarm_id, None);
+
+        let mut producer = ScopeSyncLog::new(scope_id.clone());
+        let l1 = producer.create_signed_envelope(
+            "op-l1",
+            owner.clone(),
+            100,
+            ScopeSyncOpKind::LeaseGrant {
+                epoch: 1,
+                holder_peer: holder_a,
+                ttl_ms: DEFAULT_LEASE_TTL_MS,
+                break_glass_root_ca: false,
+            },
+            &owner_signer,
+        );
+        producer
+            .apply(l1.clone(), &owner_cert, 100, &authz, &verifier)
+            .unwrap();
+        let l2 = producer.create_signed_envelope(
+            "op-l2",
+            owner.clone(),
+            200,
+            ScopeSyncOpKind::LeaseGrant {
+                epoch: 2,
+                holder_peer: holder_b.clone(),
+                ttl_ms: DEFAULT_LEASE_TTL_MS,
+                break_glass_root_ca: false,
+            },
+            &owner_signer,
+        );
+        producer
+            .apply(l2.clone(), &owner_cert, 200, &authz, &verifier)
+            .unwrap();
+
+        // Replica receives L2 FIRST, then historical L1 SECOND during shuffled anti-entropy.
+        let mut ooo = ScopeSyncLog::new(scope_id);
+        ooo.apply(l2, &owner_cert, 200, &authz, &verifier).unwrap();
+        assert_eq!(ooo.current_lease().map(|l| l.epoch), Some(2));
+        ooo.apply(l1, &owner_cert, 200, &authz, &verifier)
+            .expect("historical LeaseGrant epoch 1 must not stall anti-entropy");
+
+        assert_eq!(ooo.clock().get(&owner), 2, "CausalClock must not stall");
+        assert_eq!(ooo.current_lease().map(|l| l.epoch), Some(2));
+        assert_eq!(
+            ooo.current_lease().map(|l| l.holder_peer.clone()),
+            Some(holder_b)
+        );
+        assert_eq!(producer, ooo, "L1->L2 and L2->L1 must converge identically");
+
+        // Duplicate-epoch conflict still fails closed.
+        let dup_epoch2 = producer.create_signed_envelope(
+            "op-l2-dup",
+            owner,
+            300,
+            ScopeSyncOpKind::LeaseGrant {
+                epoch: 2,
+                holder_peer: PeerId::from("vm-c"),
+                ttl_ms: DEFAULT_LEASE_TTL_MS,
+                break_glass_root_ca: false,
+            },
+            &owner_signer,
+        );
+        assert!(
+            ooo.apply(dup_epoch2, &owner_cert, 300, &authz, &verifier)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn apply_peer_signed_rejects_unprivileged_lease_grant_fail_closed() {
+        let worker = PeerId::from("worker-unpriv");
+        let worker_signer = TestSigner {
+            peer_id: worker.as_str().to_owned(),
+        };
+        let verifier = TestVerifier;
+        let mut log = ScopeSyncLog::new(ScopeId::new("scope-priv").unwrap());
+
+        let lease_op = log.create_signed_envelope(
+            "op-unpriv-lease",
+            worker.clone(),
+            100,
+            ScopeSyncOpKind::LeaseGrant {
+                epoch: 1,
+                holder_peer: worker,
+                ttl_ms: DEFAULT_LEASE_TTL_MS,
+                break_glass_root_ca: false,
+            },
+            &worker_signer,
+        );
+        let err = log
+            .apply_peer_signed(lease_op, &verifier)
+            .expect_err("non-break-glass LeaseGrant must fail closed in apply_peer_signed");
+        assert!(matches!(
+            err,
+            CoreError::InvalidState(ref msg) if msg.contains("LeaseGrant")
+        ));
+        assert!(log.current_lease().is_none());
+    }
+
+    #[test]
+    fn concurrent_multi_revocation_converges_byte_identically_via_monotonic_intersection() {
+        let ca_signer = TestSigner {
+            peer_id: "ca-root".to_owned(),
+        };
+        let admin_a = PeerId::from("admin-a");
+        let admin_b = PeerId::from("admin-b");
+        let worker = PeerId::from("worker-1");
+        let signer_a = TestSigner {
+            peer_id: admin_a.as_str().to_owned(),
+        };
+        let signer_b = TestSigner {
+            peer_id: admin_b.as_str().to_owned(),
+        };
+        let signer_w = TestSigner {
+            peer_id: worker.as_str().to_owned(),
+        };
+        let verifier = TestVerifier;
+        let swarm_id = SwarmId::from("scope-multirev");
+        let scope_id = ScopeId::new("scope-multirev").unwrap();
+
+        let cert_a = issue_join_cert(
+            epsilon_proto::JoinCertClaims {
+                cert_id: "cert-admin-a".to_owned(),
+                swarm_id: swarm_id.clone(),
+                project: None,
+                peer_id: admin_a.clone(),
+                role: epsilon_proto::PeerRole::Owner,
+                issued_at_ms: 0,
+                expires_at_ms: 100_000,
+            },
+            &ca_signer,
+        )
+        .unwrap();
+        let cert_b = issue_join_cert(
+            epsilon_proto::JoinCertClaims {
+                cert_id: "cert-admin-b".to_owned(),
+                swarm_id: swarm_id.clone(),
+                project: None,
+                peer_id: admin_b.clone(),
+                role: epsilon_proto::PeerRole::Coordinator,
+                issued_at_ms: 0,
+                expires_at_ms: 100_000,
+            },
+            &ca_signer,
+        )
+        .unwrap();
+        let cert_w = issue_join_cert(
+            epsilon_proto::JoinCertClaims {
+                cert_id: "cert-worker".to_owned(),
+                swarm_id: swarm_id.clone(),
+                project: None,
+                peer_id: worker.clone(),
+                role: epsilon_proto::PeerRole::Worker,
+                issued_at_ms: 0,
+                expires_at_ms: 100_000,
+            },
+            &ca_signer,
+        )
+        .unwrap();
+        let authz = JoinCertAuthorizer::new("ca-root", swarm_id, None);
+
+        // Worker emits w1 (seq 1) and w2 (seq 2).
+        let mut src = ScopeSyncLog::new(scope_id.clone());
+        let w1 = src.create_signed_envelope(
+            "op-w1",
+            worker.clone(),
+            10,
+            ScopeSyncOpKind::BoardEntry(SyncOpKind::BoardPost {
+                from: "worker".to_owned(),
+                mentions: vec![],
+                body: "one".to_owned(),
+            }),
+            &signer_w,
+        );
+        src.apply(w1.clone(), &cert_w, 10, &authz, &verifier)
+            .unwrap();
+        let w2 = src.create_signed_envelope(
+            "op-w2",
+            worker,
+            20,
+            ScopeSyncOpKind::BoardEntry(SyncOpKind::BoardPost {
+                from: "worker".to_owned(),
+                mentions: vec![],
+                body: "two".to_owned(),
+            }),
+            &signer_w,
+        );
+        src.apply(w2.clone(), &cert_w, 20, &authz, &verifier)
+            .unwrap();
+
+        // Admin A observed w1 & w2 before revoking; Admin B observed ONLY w1 before revoking!
+        let rev_a = src.create_signed_envelope(
+            "op-rev-a",
+            admin_a,
+            30,
+            ScopeSyncOpKind::RevokeCert {
+                cert_id: "cert-worker".to_owned(),
+            },
+            &signer_a,
+        );
+        let mut src_b = ScopeSyncLog::new(scope_id.clone());
+        src_b
+            .apply(w1.clone(), &cert_w, 10, &authz, &verifier)
+            .unwrap();
+        let rev_b = src_b.create_signed_envelope(
+            "op-rev-b",
+            admin_b,
+            35,
+            ScopeSyncOpKind::RevokeCert {
+                cert_id: "cert-worker".to_owned(),
+            },
+            &signer_b,
+        );
+
+        // Peer 1 order: w1, w2, rev_a, rev_b
+        let mut p1 = ScopeSyncLog::new(scope_id.clone());
+        p1.apply(w1.clone(), &cert_w, 50, &authz, &verifier)
+            .unwrap();
+        p1.apply(w2.clone(), &cert_w, 50, &authz, &verifier)
+            .unwrap();
+        p1.apply(rev_a.clone(), &cert_a, 50, &authz, &verifier)
+            .unwrap();
+        p1.apply(rev_b.clone(), &cert_b, 50, &authz, &verifier)
+            .unwrap();
+
+        // Peer 2 order: rev_b, rev_a, w1 (accepted: precedes BOTH), w2 (rejected: does not precede rev_b)
+        let mut p2 = ScopeSyncLog::new(scope_id);
+        p2.apply(rev_b, &cert_b, 50, &authz, &verifier).unwrap();
+        p2.apply(rev_a, &cert_a, 50, &authz, &verifier).unwrap();
+        p2.apply(w1, &cert_w, 50, &authz, &verifier).unwrap();
+        assert!(p2.apply(w2, &cert_w, 50, &authz, &verifier).is_err());
+
+        // Intersection preserves w1 and excludes w2 identically on both peers!
+        assert_eq!(p1.ordered_board_entries().len(), 1);
+        assert_eq!(p1, p2);
+    }
+
+    #[test]
+    fn revoked_admin_revocation_fixpoint_eliminates_ghost_revocations() {
+        let ca_signer = TestSigner {
+            peer_id: "ca-root".to_owned(),
+        };
+        let owner = PeerId::from("owner-1");
+        let coord = PeerId::from("coord-1");
+        let worker = PeerId::from("worker-1");
+        let signer_o = TestSigner {
+            peer_id: owner.as_str().to_owned(),
+        };
+        let signer_c = TestSigner {
+            peer_id: coord.as_str().to_owned(),
+        };
+        let signer_w = TestSigner {
+            peer_id: worker.as_str().to_owned(),
+        };
+        let verifier = TestVerifier;
+        let swarm_id = SwarmId::from("scope-ghost");
+        let scope_id = ScopeId::new("scope-ghost").unwrap();
+
+        let cert_o = issue_join_cert(
+            epsilon_proto::JoinCertClaims {
+                cert_id: "cert-owner".to_owned(),
+                swarm_id: swarm_id.clone(),
+                project: None,
+                peer_id: owner.clone(),
+                role: epsilon_proto::PeerRole::Owner,
+                issued_at_ms: 0,
+                expires_at_ms: 100_000,
+            },
+            &ca_signer,
+        )
+        .unwrap();
+        let cert_c = issue_join_cert(
+            epsilon_proto::JoinCertClaims {
+                cert_id: "cert-coord".to_owned(),
+                swarm_id: swarm_id.clone(),
+                project: None,
+                peer_id: coord.clone(),
+                role: epsilon_proto::PeerRole::Coordinator,
+                issued_at_ms: 0,
+                expires_at_ms: 100_000,
+            },
+            &ca_signer,
+        )
+        .unwrap();
+        let cert_w = issue_join_cert(
+            epsilon_proto::JoinCertClaims {
+                cert_id: "cert-worker".to_owned(),
+                swarm_id: swarm_id.clone(),
+                project: None,
+                peer_id: worker.clone(),
+                role: epsilon_proto::PeerRole::Worker,
+                issued_at_ms: 0,
+                expires_at_ms: 100_000,
+            },
+            &ca_signer,
+        )
+        .unwrap();
+        let authz = JoinCertAuthorizer::new("ca-root", swarm_id.clone(), None);
+
+        // Rogue coordinator revokes worker; concurrently, owner revokes coordinator (not observing coord).
+        let coord_rev = ScopeSyncLog::new(scope_id.clone()).create_signed_envelope(
+            "op-coord-rev-worker",
+            coord,
+            10,
+            ScopeSyncOpKind::RevokeCert {
+                cert_id: "cert-worker".to_owned(),
+            },
+            &signer_c,
+        );
+        let owner_rev = ScopeSyncLog::new(scope_id.clone()).create_signed_envelope(
+            "op-owner-rev-coord",
+            owner,
+            20,
+            ScopeSyncOpKind::RevokeCert {
+                cert_id: "cert-coord".to_owned(),
+            },
+            &signer_o,
+        );
+        let worker_post = ScopeSyncLog::new(scope_id.clone()).create_signed_envelope(
+            "op-worker-ok",
+            worker,
+            30,
+            ScopeSyncOpKind::BoardEntry(SyncOpKind::BoardPost {
+                from: "worker".to_owned(),
+                mentions: vec![],
+                body: "still authorized".to_owned(),
+            }),
+            &signer_w,
+        );
+
+        // Peer X receives coord_rev BEFORE owner_rev -> fixpoint must purge ghost revocation of cert-worker!
+        let mut peer_x = ScopeSyncLog::new(scope_id.clone());
+        peer_x
+            .apply(coord_rev.clone(), &cert_c, 50, &authz, &verifier)
+            .unwrap();
+        assert!(peer_x.revoked_certs().contains("cert-worker"));
+        peer_x
+            .apply(owner_rev.clone(), &cert_o, 50, &authz, &verifier)
+            .unwrap();
+        assert!(
+            !peer_x.revoked_certs().contains("cert-worker"),
+            "excluded admin's RevokeCert must not leave ghost revocation"
+        );
+        peer_x
+            .apply(worker_post.clone(), &cert_w, 50, &authz, &verifier)
+            .expect("worker post succeeds once rogue coord's revocation is purged");
+
+        // Peer Y receives owner_rev FIRST, rejects coord_rev, accepts worker_post.
+        let mut peer_y = ScopeSyncLog::new(scope_id);
+        peer_y
+            .apply(owner_rev, &cert_o, 50, &authz, &verifier)
+            .unwrap();
+        assert!(
+            peer_y
+                .apply(coord_rev, &cert_c, 50, &authz, &verifier)
+                .is_err()
+        );
+        peer_y
+            .apply(worker_post, &cert_w, 50, &authz, &verifier)
+            .unwrap();
+        assert_eq!(peer_x, peer_y);
+
+        // Verify OfflineSwarmSync fixpoint matches identically.
+        let mut leg_x = OfflineSwarmSync::new(swarm_id.clone());
+        let leg_c = leg_x.create_signed_envelope(
+            "op-leg-c",
+            cert_c.claims.peer_id.clone(),
+            10,
+            SyncOpKind::RevokeCert {
+                cert_id: "cert-worker".to_owned(),
+            },
+            &signer_c,
+        );
+        let leg_o = OfflineSwarmSync::new(swarm_id.clone()).create_signed_envelope(
+            "op-leg-o",
+            cert_o.claims.peer_id.clone(),
+            20,
+            SyncOpKind::RevokeCert {
+                cert_id: "cert-coord".to_owned(),
+            },
+            &signer_o,
+        );
+        leg_x
+            .apply(leg_c.clone(), &cert_c, 50, &authz, &verifier)
+            .unwrap();
+        leg_x
+            .apply(leg_o.clone(), &cert_o, 50, &authz, &verifier)
+            .unwrap();
+        assert!(!leg_x.revoked_certs().contains("cert-worker"));
+
+        let mut leg_y = OfflineSwarmSync::new(swarm_id);
+        leg_y.apply(leg_o, &cert_o, 50, &authz, &verifier).unwrap();
+        assert!(leg_y.apply(leg_c, &cert_c, 50, &authz, &verifier).is_err());
+        assert_eq!(leg_x, leg_y);
     }
 }

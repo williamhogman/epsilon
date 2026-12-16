@@ -41,16 +41,6 @@ pub const NON_GIT_BACKEND_NAME: &str = "non-git";
 
 static NON_GIT_SEQ: AtomicU64 = AtomicU64::new(1);
 
-#[cfg(target_os = "linux")]
-const O_NOFOLLOW_FLAG: i32 = 0o400000;
-#[cfg(any(
-    target_os = "macos",
-    target_os = "freebsd",
-    target_os = "openbsd",
-    target_os = "netbsd"
-))]
-const O_NOFOLLOW_FLAG: i32 = 0x0100;
-
 async fn reject_symlink_dir(path: &Path) -> CoreResult<bool> {
     match tokio::fs::symlink_metadata(path).await {
         Ok(meta) => {
@@ -116,7 +106,7 @@ async fn create_private_dir_0700(path: &Path) -> CoreResult<()> {
         tokio::task::spawn_blocking(move || -> Result<(), std::io::Error> {
             use std::os::unix::fs::OpenOptionsExt;
             let mut opts = std::fs::OpenOptions::new();
-            opts.read(true).custom_flags(O_NOFOLLOW_FLAG);
+            opts.read(true).custom_flags(libc::O_NOFOLLOW);
             let file = opts.open(&path_owned)?;
             let meta = file.metadata()?;
             if !meta.is_dir() {
@@ -507,11 +497,42 @@ pub async fn salvage_non_git_workspace(handle: &WorkspaceHandle) -> CoreResult<S
         });
     }
 
+    let safe_name = ScopeId::new(&handle.name).map_err(|msg| {
+        CoreError::Workspace(format!(
+            "invalid non-git workspace name '{}' for salvage: {msg}",
+            handle.name
+        ))
+    })?;
     let salvage_root = std::env::temp_dir().join("epsilon-salvage");
     create_private_dir_0700(&salvage_root).await?;
+    let canonical_salvage_root = tokio::fs::canonicalize(&salvage_root)
+        .await
+        .map_err(|err| {
+            CoreError::Io(format!(
+                "canonicalize salvage root '{}': {err}",
+                salvage_root.display()
+            ))
+        })?;
     let seq = NON_GIT_SEQ.fetch_add(1, Ordering::Relaxed);
-    let dest = salvage_root.join(format!("{}-{}-{seq}", handle.name, std::process::id()));
+    let dest = canonical_salvage_root.join(format!(
+        "{}-{}-{seq}",
+        safe_name.as_str(),
+        std::process::id()
+    ));
     create_private_dir_0700(&dest).await?;
+    let canonical_dest = tokio::fs::canonicalize(&dest).await.map_err(|err| {
+        CoreError::Io(format!(
+            "canonicalize salvage dest '{}': {err}",
+            dest.display()
+        ))
+    })?;
+    if canonical_dest.parent() != Some(canonical_salvage_root.as_path()) {
+        return Err(CoreError::Workspace(format!(
+            "salvage destination '{}' escaped salvage root '{}'",
+            canonical_dest.display(),
+            canonical_salvage_root.display()
+        )));
+    }
 
     let mut preserved = Vec::new();
     for rel in files {
@@ -1020,6 +1041,38 @@ mod tests {
             .await
             .expect("force remove isolated");
         assert!(!Path::new(&handle.path).exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn salvage_non_git_workspace_rejects_path_traversal_handle_name() {
+        let root = std::env::temp_dir().join(format!(
+            "epsilon-salvage-traversal-{}-{}",
+            std::process::id(),
+            NON_GIT_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let handle = provision_isolated_workspace(&root, "agent.safe", NON_GIT_BACKEND_NAME)
+            .await
+            .expect("provision isolated");
+        std::fs::write(
+            Path::new(&handle.path).join("memory/MEMORY.md"),
+            "# Secret note
+",
+        )
+        .expect("write MEMORY.md");
+
+        for hostile in ["../escape", "../../tmp/pwn", "a/b", "..", "", "BadUpper"] {
+            let mut poisoned = handle.clone();
+            poisoned.name = hostile.to_owned();
+            let err = salvage_non_git_workspace(&poisoned)
+                .await
+                .expect_err(&format!("hostile handle.name '{hostile}' must fail closed"));
+            assert!(
+                matches!(err, CoreError::Workspace(ref msg) if msg.contains("invalid non-git workspace name")),
+                "unexpected error for '{hostile}': {err:?}"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }

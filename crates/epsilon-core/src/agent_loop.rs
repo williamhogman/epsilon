@@ -322,10 +322,10 @@ impl AgentLoop {
         let active_entries: Vec<SessionEntry> = branch.iter().map(|e| (*e).clone()).collect();
         let session_id = meta.session_id.clone();
 
-        // If a torn trailing partial line was quarantined, atomically rewrite the clean
-        // newline-terminated prefix so future `append_line` writes never concatenate onto
-        // partial bytes.
-        if report.quarantined_tail.is_some() {
+        // If a torn trailing partial line was quarantined OR a torn write dropped only the
+        // trailing `\n`, atomically rewrite the clean newline-terminated prefix so future
+        // `append_line` writes (including crash-repair ToolResult appends) never produce `}{`.
+        if report.quarantined_tail.is_some() || (!raw.is_empty() && !raw.ends_with(b"\n")) {
             let clean_jsonl = tree.to_jsonl()?;
             deps.fs
                 .write_bytes(&config.session_path, clean_jsonl.as_bytes())
@@ -2690,5 +2690,69 @@ mod tests {
         assert!(err_expired.to_string().contains("expired"));
         assert_eq!(cancel_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
         assert!(agent.active_writer_lease().unwrap().is_expired());
+    }
+
+    #[test]
+    fn reload_normalizes_missing_trailing_newline_before_appending_crash_repair() {
+        let mut tree = SessionTree::new();
+        tree.append(make_session_meta_entry("e0")).unwrap();
+        tree.append(SessionEntry {
+            id: EntryId::from("e1"),
+            parent_id: Some(EntryId::from("e0")),
+            ts_ms: 2,
+            kind: EntryKind::UserMessage {
+                text: "run tool".to_owned(),
+                mode: PromptMode::Normal,
+            },
+        })
+        .unwrap();
+        tree.append(SessionEntry {
+            id: EntryId::from("e2"),
+            parent_id: Some(EntryId::from("e1")),
+            ts_ms: 3,
+            kind: EntryKind::AssistantTurn {
+                parts: vec![AssistantPart::ToolCall(make_bash_call(
+                    "call_no_nl",
+                    "echo hi",
+                ))],
+                usage: None,
+                finish_reason: Some("STOP".to_owned()),
+            },
+        })
+        .unwrap();
+
+        // Simulate a crash that dropped ONLY the trailing `\n` after valid JSON entry `e2`.
+        let jsonl = tree.to_jsonl().unwrap();
+        let no_trailing_nl = jsonl.strip_suffix('\n').expect("ends with newline");
+        let fs = Arc::new(StubFs::default());
+        futures::executor::block_on(fs.write_bytes("/sess.jsonl", no_trailing_nl.as_bytes()))
+            .unwrap();
+
+        let deps = AgentRuntimeDeps {
+            clock: Arc::new(StubClock),
+            rng: Arc::new(StubRng(std::sync::atomic::AtomicU64::new(1))),
+            fs: fs.clone(),
+            process: Arc::new(RecordingCancelProcess {
+                cancel_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            }),
+            model: Arc::new(StubModel),
+        };
+        let cfg = AgentLoopConfig::new("/sess.jsonl", "/repo", "/state/logs", "/state/daemon.sock");
+        let agent = futures::executor::block_on(AgentLoop::load(deps, cfg))
+            .expect("load session missing trailing newline");
+
+        assert!(!agent.needs_peer_resync());
+        assert!(agent.quarantined_tail().is_none());
+
+        // Persisted JSONL must parse cleanly with ZERO `}{` concatenation and contain the repair.
+        let persisted = futures::executor::block_on(fs.read_to_string("/sess.jsonl")).unwrap();
+        assert!(
+            !persisted.contains("}{"),
+            "must not concatenate adjacent JSONL objects"
+        );
+        assert!(persisted.ends_with('\n'));
+        let reparsed = SessionTree::from_jsonl(&persisted)
+            .expect("reloaded + repaired JSONL must parse cleanly");
+        assert_eq!(reparsed.len(), 4);
     }
 }

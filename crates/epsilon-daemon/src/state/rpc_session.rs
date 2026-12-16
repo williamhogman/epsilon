@@ -98,12 +98,15 @@ impl DaemonState {
                 }
                 valid
             } else if let Some(ref proj) = params.project {
-                let candidate = ScopeId::from(proj.as_str());
-                if scopes.get_scope(&candidate).is_some() {
-                    candidate
-                } else {
-                    ScopeId::from(DEFAULT_MESH_SCOPE_ID)
+                let candidate = ScopeId::new(proj.as_str())
+                    .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
+                if scopes.get_scope(&candidate).is_none() {
+                    return Err(RpcError::new(
+                        error_codes::NOT_FOUND,
+                        format!("project scope '{candidate}' not found"),
+                    ));
                 }
+                candidate
             } else {
                 ScopeId::from(DEFAULT_MESH_SCOPE_ID)
             };
@@ -112,14 +115,7 @@ impl DaemonState {
             let is_mesh_parent = scopes
                 .is_mesh_level_scope(&parent_id)
                 .map_err(map_core_err)?;
-            let kind_for_auth = if is_mesh_parent
-                && params.project.is_none()
-                && params.swarm_id.is_none()
-                && (params.parent_scope_id.is_some()
-                    || matches!(
-                        effective_mode,
-                        WorkspaceMode::None | WorkspaceMode::Isolated
-                    )) {
+            let kind_for_auth = if is_mesh_parent {
                 ScopeKind::Mesh
             } else {
                 ScopeKind::Agent
