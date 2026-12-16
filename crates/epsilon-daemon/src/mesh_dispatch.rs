@@ -17,25 +17,27 @@ use epsilon_bus::{
     RendezvousClient, SwarmKey,
 };
 use epsilon_core::{
-    ApprovalQueueStore, BusTransport, CoreError, CoreResult, DispatchDedupLog, InboundDecision,
-    InboundEvalContext, InboundPolicyEngine, InboundRequesterInfo, MeshNodeAuthorizer, PeerStore,
-    decode_base64, encode_base64, hash_swarm_id, open_rendezvous_envelope, sign_dispatch_ack,
-    sign_dispatch_request, validate_policy_config, verify_dispatch_ack, verify_dispatch_request,
-    verify_mobile_approval_decision,
+    ApprovalQueueStore, BusTransport, CardTriageStore, CoreError, CoreResult, DispatchDedupLog,
+    InboundDecision, InboundEvalContext, InboundPolicyEngine, InboundRequesterInfo,
+    InboxProjectionInput, MeshNodeAuthorizer, PeerStore, decode_base64, encode_base64,
+    hash_swarm_id, merge_inbox_snapshots, open_rendezvous_envelope, project_inbox,
+    sign_dispatch_ack, sign_dispatch_request, validate_policy_config, verify_dispatch_ack,
+    verify_dispatch_request, verify_mobile_approval_decision,
 };
 use epsilon_proto::{
     ALPN_DISPATCH, AlertSeverity, ApprovalDecisionKind, ApprovalRecord, ApprovalStatus, BoardEntry,
-    BoardPayload, Card, CardKind, DEFAULT_MAX_DISPATCH_TTL_MS, DispatchAck, DispatchAckStatus,
-    DispatchWireFrame, InboundPolicyConfig, InboundPolicyMode, InboxItem, InboxItemKind,
-    MOBILE_PAIRING_BUNDLE_VERSION, MemberState, MobilePairingBundle, MobileRendezvousMessage,
-    ModelConfig, NodeTrustTier, PeerId, PeerRecord, ProjectInboundPolicy, ProjectSlug,
-    RemoteDispatchOp, RemoteDispatchRequest, RpcError, SignedMobileApprovalDecision, StreamScope,
-    SwarmId, SwarmMember, WorkspaceMode,
+    BoardPayload, Card, CardKind, CardLifecycleState, CardTriageOp, DEFAULT_MAX_DISPATCH_TTL_MS,
+    DispatchAck, DispatchAckStatus, DispatchWireFrame, InboundPolicyConfig, InboundPolicyMode,
+    InboxItem, InboxItemKind, InboxProjectionSnapshot, MOBILE_PAIRING_BUNDLE_VERSION, MemberState,
+    MobilePairingBundle, MobileRendezvousMessage, ModelConfig, NodeTrustTier, PeerId, PeerRecord,
+    ProjectInboundPolicy, ProjectSlug, RemoteDispatchOp, RemoteDispatchRequest, RpcError,
+    SignedMobileApprovalDecision, StreamScope, SwarmId, SwarmMember, WorkspaceMode,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex as AsyncMutex;
+use tokio::task::JoinSet;
 
 use crate::mesh_rpc::{
     ensure_private_dir_created, path_exists_no_symlink, read_private_json,
@@ -64,6 +66,18 @@ const MAX_OUTBOUND_DISPATCH_TARGETS: usize = 1024;
 
 /// Default wait timeout for synchronous remote `swarm.kill` acknowledgement (ms).
 pub const DEFAULT_REMOTE_KILL_ACK_TIMEOUT_MS: u64 = 2_000;
+
+/// Default per-peer timeout for cross-node `inbox.list` aggregation (ms, `#235`).
+const DEFAULT_REMOTE_INBOX_TIMEOUT_MS: u64 = 2_500;
+
+/// Minimum clamped per-peer timeout for cross-node `inbox.list` aggregation (ms).
+const MIN_REMOTE_INBOX_TIMEOUT_MS: u64 = 200;
+
+/// Maximum clamped per-peer timeout for cross-node `inbox.list` aggregation (ms).
+const MAX_REMOTE_INBOX_TIMEOUT_MS: u64 = 15_000;
+
+/// Bounded timeout for remote SSH card/approval response invocations (ms).
+const REMOTE_SSH_COMMAND_TIMEOUT_MS: u64 = 15_000;
 
 /// Kind of outbound remote dispatch operation tracked for proxy-state reconciliation (`PR-08`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,28 +146,115 @@ struct PolicySetParams {
 }
 
 #[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default)]
 struct InboxListParams {
     #[serde(default)]
     pending_only: Option<bool>,
     #[serde(default)]
     kind: Option<String>,
+    #[serde(default)]
+    include_remote: Option<bool>,
+    #[serde(default)]
+    include_snoozed: Option<bool>,
+    #[serde(default)]
+    include_resolved: Option<bool>,
+    #[serde(default)]
+    remote_timeout_ms: Option<u64>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct InboxTriageParams {
+    #[serde(default, alias = "item_id")]
+    card_id: String,
+    #[serde(default)]
+    snoozed_until_ms: Option<u64>,
+    #[serde(default)]
+    wake_on_activity: Option<bool>,
+    #[serde(default)]
+    actor: Option<String>,
+    #[serde(default)]
+    peer_id: Option<String>,
+    #[serde(default)]
+    node: Option<String>,
+    #[serde(default)]
+    ssh_host: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct InboxRespondParams {
+    #[serde(default, alias = "item_id")]
+    card_id: String,
+    #[serde(default)]
+    swarm_id: Option<SwarmId>,
+    #[serde(default)]
+    peer_id: Option<String>,
+    #[serde(default)]
+    node: Option<String>,
+    #[serde(default)]
+    ssh_host: Option<String>,
+    #[serde(default)]
+    selected_choice: Option<String>,
+    #[serde(default)]
+    selected_choices: Vec<String>,
+    #[serde(default)]
+    answer: Option<String>,
+    #[serde(default)]
+    action: Option<String>,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    data_json: Option<Value>,
+    #[serde(default)]
+    next_state: Option<CardLifecycleState>,
+    #[serde(default)]
+    from: Option<String>,
+    #[serde(default)]
+    delegated_by: Option<String>,
+    #[serde(default)]
+    urgent: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 struct InboxApproveParams {
     approval_id: String,
     #[serde(default)]
     mode: Option<String>,
+    #[serde(default)]
+    peer_id: Option<String>,
+    #[serde(default)]
+    node: Option<String>,
+    #[serde(default)]
+    ssh_host: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 struct InboxDenyParams {
     approval_id: String,
     #[serde(default)]
     reason: Option<String>,
+    #[serde(default)]
+    peer_id: Option<String>,
+    #[serde(default)]
+    node: Option<String>,
+    #[serde(default)]
+    ssh_host: Option<String>,
+}
+
+/// Per-peer outcome recorded in `inbox.list` `"remote_nodes"` (`#235`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct RemoteInboxNodeStatus {
+    peer_id: PeerId,
+    node_label: String,
+    ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    item_count: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -256,6 +357,10 @@ impl DaemonState {
 
     fn dispatch_dedup_jsonl_path(&self) -> PathBuf {
         self.mesh_dir().join("dispatch_dedup.jsonl")
+    }
+
+    fn card_triage_jsonl_path(&self) -> PathBuf {
+        self.mesh_dir().join("card_triage.jsonl")
     }
 
     /// Resolve this node's local [`NodeTrustTier`] from `<home>/mesh/node.cert.json`,
@@ -363,6 +468,30 @@ impl DaemonState {
         self.ensure_private_jsonl_file(&path).await?;
         let path_str = path.to_string_lossy().into_owned();
         DispatchDedupLog::load(self.fs().as_ref(), path_str).await
+    }
+
+    pub(crate) async fn load_card_triage_store(&self) -> CoreResult<CardTriageStore> {
+        let path = self.card_triage_jsonl_path();
+        self.ensure_private_jsonl_file(&path).await?;
+        let path_str = path.to_string_lossy().into_owned();
+        CardTriageStore::load(self.fs().as_ref(), path_str).await
+    }
+
+    async fn local_inbox_identity(&self) -> (Option<PeerId>, String) {
+        if let Ok(Some(cert)) = self.load_local_node_cert().await {
+            let label = if cert.claims.label.trim().is_empty() {
+                fallback_local_node_label()
+            } else {
+                cert.claims.label
+            };
+            return (Some(cert.claims.peer_id), label);
+        }
+        let peer_id = self
+            .load_or_generate_bus_identity_key()
+            .await
+            .ok()
+            .map(|k| k.peer_id());
+        (peer_id, fallback_local_node_label())
     }
 
     // -------------------------------------------------------------------------
@@ -486,35 +615,109 @@ impl DaemonState {
     // Local Attention Inbox RPCs (`inbox.list`, `inbox.approve`, `inbox.deny`, `[D70]`)
     // -------------------------------------------------------------------------
 
-    /// **Layer 5 (Stateless Views)** — Unified Attention Inbox projection combining Layer-4
-    /// Governance Approvals, open Layer-3 Board v2 `DecisionRequest`s, and `SystemAlert`s
-    /// (`[D70]`, `[D74]`, `[D75]`, `PR-01`, `PR-02`, `PR-08`, ADR 0020).
-    pub(crate) async fn rpc_inbox_list(self: &Arc<Self>, params: Value) -> Result<Value, RpcError> {
+    /// Local-only Attention Inbox projection (`include_remote` strictly disabled by construction).
+    ///
+    /// Exclusively backs `dispatch_read_only_rpc_proxy("inbox.list", ...)` so remote proxy calls
+    /// can NEVER recursively fan out to paired peers (`#235`, `PR-08`).
+    pub(crate) async fn rpc_inbox_list_local(
+        self: &Arc<Self>,
+        params: Value,
+    ) -> Result<Value, RpcError> {
         let params: InboxListParams = parse_optional_params(params)?;
         let pending_only = params.pending_only.unwrap_or(true);
+        let include_snoozed = params.include_snoozed.unwrap_or(true);
+        let include_resolved = params.include_resolved.unwrap_or(false);
         let kind_filter = params
             .kind
             .as_deref()
             .map(parse_inbox_item_kind_filter)
             .transpose()?;
 
+        let collected = self
+            .collect_local_inbox_state(pending_only, include_snoozed, include_resolved)
+            .await?;
+        let mut items = collected.items;
+        let mut projection = collected.local_snapshot;
+
+        items.sort_by(|a, b| {
+            a.created_at_ms
+                .cmp(&b.created_at_ms)
+                .then_with(|| a.kind.cmp(&b.kind))
+                .then_with(|| a.item_id.cmp(&b.item_id))
+                .then_with(|| a.source_peer.cmp(&b.source_peer))
+        });
+
+        if let Some(filter_kind) = kind_filter {
+            items.retain(|item| item.kind == filter_kind);
+            let filtered_items = projection
+                .items
+                .into_iter()
+                .filter(|item| item.item_kind == Some(filter_kind))
+                .collect();
+            projection = InboxProjectionSnapshot::from_items(
+                filtered_items,
+                projection.generated_at_ms,
+                projection.revision,
+                projection.cursor,
+            );
+        }
+
+        let open_cards_count = collected.open_cards.len();
+        Ok(json!({
+            "approvals": collected.approvals,
+            "pending_count": collected.pending_count,
+            "open_decisions_count": collected.open_decisions_count,
+            "open_alerts_count": collected.open_alerts_count,
+            "open_cards_count": open_cards_count,
+            "open_cards": collected.open_cards,
+            "items": items,
+            "projection": projection,
+            "remote_nodes": Vec::<RemoteInboxNodeStatus>::new(),
+            "local_peer_id": collected.local_peer_id,
+            "local_node_label": collected.local_node_label,
+        }))
+    }
+
+    async fn collect_local_inbox_state(
+        self: &Arc<Self>,
+        pending_only: bool,
+        include_snoozed: bool,
+        include_resolved: bool,
+    ) -> Result<LocalInboxState, RpcError> {
         // Drain any newly arrived `ALPN_DISPATCH` frames so the inbox reflects live dispatches.
         let _ = self.poll_inbound_dispatch_frames().await;
 
+        let (local_peer_id, local_node_label) = self.local_inbox_identity().await;
+
         // Acquire `dispatch_lock` in a tight scope and release it BEFORE acquiring `swarms_map`
         // locks to guarantee a strict lock order with zero inversion risk.
-        let (approvals, pending_count) = {
+        let (approvals, all_approvals, pending_count, triage_ops) = {
             let _guard = self.dispatch_lock().lock().await;
             let store = self.load_approval_store().await.map_err(map_core_err)?;
+            let triage_store = self.load_card_triage_store().await.map_err(map_core_err)?;
             let now_ms = self.clock().now_ms();
             let approvals = store.list(pending_only, now_ms);
-            let pending_count = store
-                .list(true, now_ms)
-                .into_iter()
+            let all_approvals = store.list(false, now_ms);
+            let pending_count = all_approvals
+                .iter()
                 .filter(|r| r.status == ApprovalStatus::Pending)
                 .count();
-            (approvals, pending_count)
+            (
+                approvals,
+                all_approvals,
+                pending_count,
+                triage_store.latest_ops(),
+            )
         };
+
+        let backed_approval_ids: BTreeSet<String> = all_approvals
+            .iter()
+            .map(|r| r.approval_id.clone())
+            .collect();
+        let backed_dispatch_ids: BTreeSet<String> = all_approvals
+            .iter()
+            .map(|r| r.dispatch_id.clone())
+            .collect();
 
         // Clone swarm handles before releasing `swarms_map` so each `SwarmManager` is locked
         // independently.
@@ -524,7 +727,9 @@ impl DaemonState {
         let mut open_decisions = Vec::new();
         let mut open_alerts = Vec::new();
         let mut open_cards = Vec::new();
+        let mut user_cards = Vec::new();
         let mut swarm_projects = BTreeMap::new();
+        let mut activity_timestamps: BTreeMap<String, u64> = BTreeMap::new();
         for swarm_arc in swarm_arcs {
             let swarm = swarm_arc.lock().await;
             let roster = swarm.roster();
@@ -533,28 +738,94 @@ impl DaemonState {
             }
             open_decisions.extend(swarm.open_decisions());
             open_alerts.extend(swarm.open_system_alerts());
-            open_cards.extend(swarm.open_cards_for("user", now_ms));
+
+            let swarm_cards = swarm.project_cards(now_ms);
+            // Record causal activity timestamps for wake-on-activity from child cards,
+            // direct board replies (`reply_to`), and thread activity (`thread_id`).
+            let mut thread_latest_ts: BTreeMap<String, u64> = BTreeMap::new();
+            for entry in swarm.board_entries(0) {
+                if let Some(ref reply_to) = entry.reply_to {
+                    activity_timestamps
+                        .entry(reply_to.clone())
+                        .and_modify(|ts| *ts = (*ts).max(entry.ts_ms))
+                        .or_insert(entry.ts_ms);
+                }
+                if let Some(tid) = entry.effective_thread_id() {
+                    thread_latest_ts
+                        .entry(tid.to_owned())
+                        .and_modify(|ts| *ts = (*ts).max(entry.ts_ms))
+                        .or_insert(entry.ts_ms);
+                }
+            }
+            for card in &swarm_cards {
+                if let Some(ref parent_id) = card.parent_card_id {
+                    activity_timestamps
+                        .entry(parent_id.clone())
+                        .and_modify(|ts| *ts = (*ts).max(card.created_at_ms))
+                        .or_insert(card.created_at_ms);
+                }
+                if let Some(ref tid) = card.thread_id
+                    && let Some(&latest) = thread_latest_ts.get(tid)
+                {
+                    activity_timestamps
+                        .entry(card.card_id.clone())
+                        .and_modify(|ts| *ts = (*ts).max(latest))
+                        .or_insert(latest);
+                }
+            }
+
+            for card in swarm_cards {
+                if !card_targets_user(&card) {
+                    continue;
+                }
+                if card.state == CardLifecycleState::Open
+                    && !matches!(card.kind, CardKind::Approval { .. })
+                {
+                    open_cards.push(card.clone());
+                }
+                // Receiver-side `ApprovalStore` is strictly authoritative for approvals ([D68],
+                // [D70]): drop unbacked/forged `CardKind::Approval` board entries so remotely
+                // synced forged Approval cards can never spoof the Attention Inbox.
+                if let CardKind::Approval {
+                    ref approval_id,
+                    ref dispatch_id,
+                    ..
+                } = card.kind
+                    && !backed_approval_ids.contains(approval_id)
+                    && !backed_dispatch_ids.contains(dispatch_id)
+                    && !backed_approval_ids.contains(&card.card_id)
+                {
+                    continue;
+                }
+                user_cards.push(card);
+            }
         }
 
         let open_decisions_count = open_decisions.len();
         let open_alerts_count = open_alerts.len();
-        // Layer-4 receiver-side `ApprovalStore` is strictly authoritative for approvals ([D68],
-        // [D70]). Exclude all `CardKind::Approval` board entries from `open_cards` and `items` so
-        // already-decided records cannot re-appear and remotely synced forged Approval cards
-        // cannot spoof the Attention Inbox.
-        open_cards.retain(|card| !matches!(card.kind, CardKind::Approval { .. }));
-        let open_cards_count = open_cards.len();
+
+        let local_snapshot = project_inbox(InboxProjectionInput {
+            approvals: all_approvals,
+            cards: user_cards,
+            open_decisions: open_decisions.clone(),
+            open_alerts: open_alerts.clone(),
+            triage_ops: triage_ops.clone(),
+            swarm_projects: swarm_projects.clone(),
+            swarm_scopes: BTreeMap::new(),
+            activity_timestamps,
+            peer_id: local_peer_id.clone(),
+            node_label: Some(local_node_label.clone()),
+            now_ms,
+            include_snoozed,
+            include_resolved,
+            revision: 0,
+            cursor: None,
+        });
+
         let mut items = build_unified_inbox_items(&approvals, &open_decisions, &open_alerts);
         for card in &open_cards {
             items.push(project_open_card_inbox_item(card));
         }
-
-        items.sort_by(|a, b| {
-            a.created_at_ms
-                .cmp(&b.created_at_ms)
-                .then_with(|| a.kind.cmp(&b.kind))
-                .then_with(|| a.item_id.cmp(&b.item_id))
-        });
         for item in &mut items {
             if item.project.is_none()
                 && let Some(ref swarm_id) = item.swarm_id
@@ -563,9 +834,176 @@ impl DaemonState {
                 item.project = Some(project.clone());
             }
         }
+
+        Ok(LocalInboxState {
+            now_ms,
+            local_peer_id,
+            local_node_label,
+            approvals,
+            pending_count,
+            open_decisions_count,
+            open_alerts_count,
+            open_cards,
+            items,
+            triage_ops,
+            local_snapshot,
+        })
+    }
+
+    /// **Layer 5 (Stateless Views)** — Canonical Attention Inbox projection combining Layer-4
+    /// Governance Approvals, first-class Board Cards, open legacy `DecisionRequest`s /
+    /// `SystemAlert`s, durable `CardTriageOp` snooze state, and concurrent cross-node Personal
+    /// Mesh aggregation (`#235`, `OPP-06`, `OPP-07`, `[D70]`, `[D74]`, `[D75]`, `[D83]`, `PR-01`,
+    /// `PR-02`, `PR-08`, ADR 0021).
+    /// Local RPC handler for `"inbox.list"` defaulting `include_remote = true` so paired mesh
+    /// peers aggregate automatically (`#235`).
+    pub(crate) async fn rpc_inbox_list_rpc(
+        self: &Arc<Self>,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        self.rpc_inbox_list_with_default(params, true).await
+    }
+
+    /// Internal/direct helper for `inbox.list` defaulting `include_remote = false` so internal
+    /// callers like `mesh_gateway::local_pending_approvals_count` never trigger unintended
+    /// remote fan-out while still honoring an explicit `include_remote: true` parameter.
+    pub(crate) async fn rpc_inbox_list(self: &Arc<Self>, params: Value) -> Result<Value, RpcError> {
+        self.rpc_inbox_list_with_default(params, false).await
+    }
+
+    async fn rpc_inbox_list_with_default(
+        self: &Arc<Self>,
+        params: Value,
+        default_include_remote: bool,
+    ) -> Result<Value, RpcError> {
+        let params: InboxListParams = parse_optional_params(params)?;
+        let pending_only = params.pending_only.unwrap_or(true);
+        let include_remote = params.include_remote.unwrap_or(default_include_remote);
+        let include_snoozed = params.include_snoozed.unwrap_or(true);
+        let include_resolved = params.include_resolved.unwrap_or(false);
+        let remote_timeout_ms = params
+            .remote_timeout_ms
+            .unwrap_or(DEFAULT_REMOTE_INBOX_TIMEOUT_MS)
+            .clamp(MIN_REMOTE_INBOX_TIMEOUT_MS, MAX_REMOTE_INBOX_TIMEOUT_MS);
+        let kind_filter = params
+            .kind
+            .as_deref()
+            .map(parse_inbox_item_kind_filter)
+            .transpose()?;
+
+        let LocalInboxState {
+            now_ms,
+            local_peer_id,
+            local_node_label,
+            mut approvals,
+            mut pending_count,
+            open_decisions_count,
+            open_alerts_count,
+            mut open_cards,
+            mut items,
+            triage_ops,
+            local_snapshot,
+        } = self
+            .collect_local_inbox_state(pending_only, include_snoozed, include_resolved)
+            .await?;
+
+        // Cross-node Personal Mesh inbox aggregation (#235): fan out read-only queries
+        // concurrently across paired peers with strict anti-recursion (`include_remote: false`)
+        // and PR-02 fallback to `card.list`, failing soft per unreachable peer.
+        let mut remote_nodes: Vec<RemoteInboxNodeStatus> = Vec::new();
+        let mut snapshots_to_merge: Vec<InboxProjectionSnapshot> = vec![local_snapshot];
+
+        if include_remote
+            && let Some(peer_store) = self
+                .load_persisted_peer_store()
+                .await
+                .map_err(map_core_err)?
+        {
+            let active_peers: Vec<PeerRecord> = peer_store
+                .peers()
+                .values()
+                .filter(|rec| {
+                    !rec.revoked
+                        && !peer_store.is_peer_revoked(&rec.peer_id)
+                        && local_peer_id.as_ref() != Some(&rec.peer_id)
+                })
+                .cloned()
+                .collect();
+
+            if !active_peers.is_empty() {
+                let mut join_set: JoinSet<RemotePeerInboxFetch> = JoinSet::new();
+                for peer in active_peers {
+                    let state = Arc::clone(self);
+                    join_set.spawn(async move {
+                        state
+                            .fetch_remote_peer_inbox(
+                                peer,
+                                pending_only,
+                                include_snoozed,
+                                include_resolved,
+                                remote_timeout_ms,
+                                now_ms,
+                            )
+                            .await
+                    });
+                }
+
+                let mut fetched: Vec<RemotePeerInboxFetch> = Vec::new();
+                while let Some(joined) = join_set.join_next().await {
+                    if let Ok(outcome) = joined {
+                        fetched.push(outcome);
+                    }
+                }
+                fetched.sort_by(|a, b| {
+                    (a.status.peer_id.as_str(), a.status.node_label.as_str())
+                        .cmp(&(b.status.peer_id.as_str(), b.status.node_label.as_str()))
+                });
+
+                for outcome in fetched {
+                    remote_nodes.push(outcome.status);
+                    if let Some(snap) = outcome.snapshot {
+                        snapshots_to_merge.push(snap);
+                    }
+                    pending_count += outcome.remote_pending_approvals;
+                    approvals.extend(outcome.approvals);
+                    open_cards.extend(outcome.open_cards);
+                    items.extend(outcome.legacy_items);
+                }
+            }
+        }
+
+        let mut projection = merge_inbox_snapshots(
+            snapshots_to_merge,
+            &triage_ops,
+            now_ms,
+            include_snoozed,
+            include_resolved,
+        );
+
+        items.sort_by(|a, b| {
+            a.created_at_ms
+                .cmp(&b.created_at_ms)
+                .then_with(|| a.kind.cmp(&b.kind))
+                .then_with(|| a.item_id.cmp(&b.item_id))
+                .then_with(|| a.source_peer.cmp(&b.source_peer))
+        });
+
         if let Some(filter_kind) = kind_filter {
             items.retain(|item| item.kind == filter_kind);
+            let filtered_items = projection
+                .items
+                .into_iter()
+                .filter(|item| item.item_kind == Some(filter_kind))
+                .collect();
+            projection = InboxProjectionSnapshot::from_items(
+                filtered_items,
+                projection.generated_at_ms,
+                projection.revision,
+                projection.cursor,
+            );
         }
+
+        let open_cards_count = open_cards.len();
 
         Ok(json!({
             "approvals": approvals,
@@ -575,7 +1013,217 @@ impl DaemonState {
             "open_cards_count": open_cards_count,
             "open_cards": open_cards,
             "items": items,
+            "projection": projection,
+            "remote_nodes": remote_nodes,
+            "local_peer_id": local_peer_id,
+            "local_node_label": local_node_label,
         }))
+    }
+
+    /// Durable Card / Inbox triage (`inbox.triage` & `card.triage`, `OPP-06`, `[D83]`, ADR 0021).
+    ///
+    /// Persists a [`CardTriageOp`] to `<home>/mesh/card_triage.jsonl` (`0600` + `O_NOFOLLOW` +
+    /// `sync_data()` + parent-dir `fsync`) and best-effort forwards over SSH if targeting a remote
+    /// paired peer with a configured SSH host.
+    pub(crate) async fn rpc_inbox_triage(
+        self: &Arc<Self>,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        let params: InboxTriageParams = parse_params(params)?;
+        let card_id = params.card_id.trim().to_owned();
+        if card_id.is_empty() {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                "inbox.triage requires non-empty 'card_id' (or 'item_id')",
+            ));
+        }
+        let actor = params
+            .actor
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("user")
+            .to_owned();
+        let wake_on_activity = params.wake_on_activity.unwrap_or(true);
+        let updated_at_ms = self.clock().now_ms();
+
+        let op = CardTriageOp {
+            card_id,
+            actor,
+            snoozed_until_ms: params.snoozed_until_ms,
+            wake_on_activity,
+            updated_at_ms,
+        };
+        op.validate()
+            .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
+
+        let recorded = {
+            let _guard = self.dispatch_lock().lock().await;
+            let path = self.card_triage_jsonl_path();
+            self.ensure_private_jsonl_file(&path)
+                .await
+                .map_err(map_core_err)?;
+            let mut store =
+                CardTriageStore::load(self.fs().as_ref(), path.to_string_lossy().into_owned())
+                    .await
+                    .map_err(map_core_err)?;
+            let recorded = store
+                .record(self.fs().as_ref(), op)
+                .await
+                .map_err(map_core_err)?;
+            self.tighten_private_jsonl_mode(&path)
+                .await
+                .map_err(map_core_err)?;
+            recorded
+        };
+
+        let mut remote_forwarded = false;
+        let mut remote_forward_error: Option<String> = None;
+        if let Ok(InboxTargetNode::Remote(peer)) = self
+            .resolve_inbox_target_node(params.peer_id.as_deref(), params.node.as_deref())
+            .await
+            && let Some(ssh_host) = resolve_peer_ssh_host(&peer, params.ssh_host.as_deref())
+        {
+            match build_remote_card_triage_ssh_cmd(&recorded) {
+                Ok(remote_cmd) => match run_remote_ssh_json_command(&ssh_host, &remote_cmd).await {
+                    Ok(_) => remote_forwarded = true,
+                    Err(err) => remote_forward_error = Some(err.message),
+                },
+                Err(err) => remote_forward_error = Some(err.message),
+            }
+        }
+
+        let mut resp = json!({
+            "triage": recorded,
+            "snoozed": recorded.snoozed_until_ms.is_some(),
+            "remote_forwarded": remote_forwarded,
+        });
+        if let Some(err_msg) = remote_forward_error
+            && let Some(obj) = resp.as_object_mut()
+        {
+            obj.insert("remote_forward_error".to_owned(), Value::String(err_msg));
+        }
+        Ok(resp)
+    }
+
+    /// Unified Attention Inbox card response (`inbox.respond`, `#235`, `[D78]`, `[D83]`).
+    ///
+    /// Routes directly to local `rpc_card_respond` when targeting the local node, or safely
+    /// forwards via validated SSH (`--` separated, POSIX single-quoted, zero shell interpolation)
+    /// when targeting a remote paired peer with a configured SSH host, failing closed with an
+    /// actionable error otherwise.
+    pub(crate) async fn rpc_inbox_respond(
+        self: &Arc<Self>,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        let params: InboxRespondParams = parse_params(params)?;
+        let raw_card_id = params.card_id.trim().to_owned();
+        if raw_card_id.is_empty() {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                "inbox.respond requires non-empty 'card_id' (or 'item_id')",
+            ));
+        }
+
+        // Accept either raw `card_id` or canonical `card:<swarm_id>:<card_id>` projection ID.
+        let (card_id, inferred_swarm) = parse_card_or_projection_id(&raw_card_id);
+        let swarm_id = params.swarm_id.or(inferred_swarm);
+
+        let mut selected_choices = params.selected_choices;
+        if let Some(choice) = params
+            .selected_choice
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && !selected_choices.iter().any(|c| c == choice)
+        {
+            selected_choices.push(choice.to_owned());
+        }
+        let text = params
+            .text
+            .or(params.answer)
+            .or(params.body)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let action = params
+            .action
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let from = params
+            .from
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("user")
+            .to_owned();
+
+        match self
+            .resolve_inbox_target_node(params.peer_id.as_deref(), params.node.as_deref())
+            .await?
+        {
+            InboxTargetNode::Local => {
+                let resolved_swarm_id = match swarm_id {
+                    Some(sw) => sw,
+                    None => self.find_local_swarm_for_card(&card_id).await?,
+                };
+                let mut card_params = json!({
+                    "swarm_id": resolved_swarm_id,
+                    "card_id": card_id,
+                    "from": from,
+                    "selected_choices": selected_choices,
+                });
+                if let Some(obj) = card_params.as_object_mut() {
+                    if let Some(act) = action {
+                        obj.insert("action".to_owned(), Value::String(act));
+                    }
+                    if let Some(txt) = text {
+                        obj.insert("text".to_owned(), Value::String(txt));
+                    }
+                    if let Some(dj) = params.data_json {
+                        obj.insert("data_json".to_owned(), dj);
+                    }
+                    if let Some(ns) = params.next_state {
+                        obj.insert("next_state".to_owned(), json!(ns));
+                    }
+                    if let Some(u) = params.urgent {
+                        obj.insert("urgent".to_owned(), Value::Bool(u));
+                    }
+                    if let Some(db) = params.delegated_by {
+                        obj.insert("delegated_by".to_owned(), Value::String(db));
+                    }
+                }
+                self.rpc_card_respond(card_params).await
+            }
+            InboxTargetNode::Remote(peer) => {
+                let Some(ssh_host) = resolve_peer_ssh_host(&peer, params.ssh_host.as_deref())
+                else {
+                    return Err(RpcError::new(
+                        error_codes::INVALID_STATE,
+                        format!(
+                            "cannot route inbox.respond to remote peer '{}' ({}): no ssh_host configured on peer (tag peer with 'ssh_host=<host>', pass 'ssh_host', or run `epsilon --ssh <host> card respond ...` directly)",
+                            peer.label, peer.peer_id
+                        ),
+                    ));
+                };
+                let remote_cmd = build_remote_card_respond_ssh_cmd(
+                    &card_id,
+                    swarm_id.as_ref().map(SwarmId::as_str),
+                    &from,
+                    params.delegated_by.as_deref(),
+                    &selected_choices,
+                    action.as_deref(),
+                    text.as_deref(),
+                    params.next_state,
+                    params.data_json.as_ref(),
+                )?;
+                let remote_val = run_remote_ssh_json_command(&ssh_host, &remote_cmd).await?;
+                Ok(json!({
+                    "routed_peer_id": peer.peer_id,
+                    "routed_node_label": peer.label,
+                    "remote_result": remote_val,
+                }))
+            }
+        }
     }
 
     pub(crate) async fn rpc_inbox_approve(
@@ -583,7 +1231,41 @@ impl DaemonState {
         params: Value,
     ) -> Result<Value, RpcError> {
         let params: InboxApproveParams = parse_params(params)?;
+        if params.approval_id.trim().is_empty() {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                "inbox.approve requires non-empty 'approval_id'",
+            ));
+        }
         let mode_str = params.mode.as_deref().unwrap_or("once");
+        if !matches!(mode_str, "once" | "swarm") {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                format!("invalid approval mode '{mode_str}' (expected 'once' or 'swarm')"),
+            ));
+        }
+        if let InboxTargetNode::Remote(peer) = self
+            .resolve_inbox_target_node(params.peer_id.as_deref(), params.node.as_deref())
+            .await?
+        {
+            let Some(ssh_host) = resolve_peer_ssh_host(&peer, params.ssh_host.as_deref()) else {
+                return Err(RpcError::new(
+                    error_codes::INVALID_STATE,
+                    format!(
+                        "cannot route inbox.approve to remote peer '{}' ({}): no ssh_host configured on peer (tag peer with 'ssh_host=<host>', pass 'ssh_host', or run `epsilon --ssh <host> inbox approve {}` directly)",
+                        peer.label, peer.peer_id, params.approval_id
+                    ),
+                ));
+            };
+            let remote_cmd =
+                build_remote_inbox_approve_ssh_cmd(&params.approval_id, mode_str == "swarm");
+            let remote_val = run_remote_ssh_json_command(&ssh_host, &remote_cmd).await?;
+            return Ok(json!({
+                "routed_peer_id": peer.peer_id,
+                "routed_node_label": peer.label,
+                "remote_result": remote_val,
+            }));
+        }
         let decision = match mode_str {
             "once" => ApprovalDecisionKind::ApproveOnce,
             "swarm" => ApprovalDecisionKind::ApproveForSwarm,
@@ -813,11 +1495,39 @@ impl DaemonState {
 
     pub(crate) async fn rpc_inbox_deny(self: &Arc<Self>, params: Value) -> Result<Value, RpcError> {
         let params: InboxDenyParams = parse_params(params)?;
+        if params.approval_id.trim().is_empty() {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                "inbox.deny requires non-empty 'approval_id'",
+            ));
+        }
         let reason = params
             .reason
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "denied by local owner".to_owned());
+
+        if let InboxTargetNode::Remote(peer) = self
+            .resolve_inbox_target_node(params.peer_id.as_deref(), params.node.as_deref())
+            .await?
+        {
+            let Some(ssh_host) = resolve_peer_ssh_host(&peer, params.ssh_host.as_deref()) else {
+                return Err(RpcError::new(
+                    error_codes::INVALID_STATE,
+                    format!(
+                        "cannot route inbox.deny to remote peer '{}' ({}): no ssh_host configured on peer (tag peer with 'ssh_host=<host>', pass 'ssh_host', or run `epsilon --ssh <host> inbox deny {}` directly)",
+                        peer.label, peer.peer_id, params.approval_id
+                    ),
+                ));
+            };
+            let remote_cmd = build_remote_inbox_deny_ssh_cmd(&params.approval_id, Some(&reason));
+            let remote_val = run_remote_ssh_json_command(&ssh_host, &remote_cmd).await?;
+            return Ok(json!({
+                "routed_peer_id": peer.peer_id,
+                "routed_node_label": peer.label,
+                "remote_result": remote_val,
+            }));
+        }
 
         let (decided, ack) = {
             let _guard = self.dispatch_lock().lock().await;
@@ -2859,6 +3569,641 @@ impl DaemonState {
         }
         map.insert(dispatch_id, target);
     }
+
+    async fn resolve_inbox_target_node(
+        &self,
+        peer_id: Option<&str>,
+        node: Option<&str>,
+    ) -> Result<InboxTargetNode, RpcError> {
+        let norm_peer = peer_id.map(str::trim).filter(|s| !s.is_empty());
+        let norm_node = node.map(str::trim).filter(|s| !s.is_empty());
+        let selector = match (norm_peer, norm_node) {
+            (None, None) => return Ok(InboxTargetNode::Local),
+            (Some(p), Some(n)) if p != n => {
+                return Err(RpcError::new(
+                    RpcError::INVALID_PARAMS,
+                    "specify either 'peer_id' or 'node' (or matching values), not conflicting targets",
+                ));
+            }
+            (Some(p), _) => p,
+            (None, Some(n)) => n,
+        };
+
+        let (local_peer_id, local_label) = self.local_inbox_identity().await;
+        if selector.eq_ignore_ascii_case("local")
+            || local_peer_id
+                .as_ref()
+                .is_some_and(|lp| lp.as_str() == selector)
+            || selector == local_label
+        {
+            return Ok(InboxTargetNode::Local);
+        }
+
+        let peer = self.resolve_remote_peer(Some(selector), None).await?;
+        Ok(InboxTargetNode::Remote(Box::new(peer)))
+    }
+
+    async fn find_local_swarm_for_card(&self, card_id: &str) -> Result<SwarmId, RpcError> {
+        let now_ms = self.clock().now_ms();
+        let swarm_arcs: Vec<Arc<AsyncMutex<epsilon_core::SwarmManager>>> =
+            self.swarms_map().lock().await.values().cloned().collect();
+        let mut matches: Vec<SwarmId> = Vec::new();
+        for swarm_arc in swarm_arcs {
+            let swarm = swarm_arc.lock().await;
+            if swarm
+                .project_cards(now_ms)
+                .iter()
+                .any(|c| c.card_id == card_id)
+            {
+                matches.push(swarm.roster().swarm_id.clone());
+            }
+        }
+        match matches.len() {
+            0 => Err(RpcError::new(
+                error_codes::NOT_FOUND,
+                format!("card '{card_id}' not found in any local swarm"),
+            )),
+            1 => Ok(matches.into_iter().next().expect("single match")),
+            n => Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                format!(
+                    "card '{card_id}' matched {n} local swarms ({}); specify 'swarm_id' explicitly",
+                    matches
+                        .iter()
+                        .map(SwarmId::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            )),
+        }
+    }
+
+    async fn fetch_remote_peer_inbox(
+        self: &Arc<Self>,
+        peer: PeerRecord,
+        pending_only: bool,
+        include_snoozed: bool,
+        include_resolved: bool,
+        remote_timeout_ms: u64,
+        now_ms: u64,
+    ) -> RemotePeerInboxFetch {
+        let outer_timeout = Duration::from_millis(remote_timeout_ms.saturating_add(500));
+        let inbox_proxy_params = json!({
+            "peer_id": peer.peer_id,
+            "method": "inbox.list",
+            "params": {
+                "pending_only": pending_only,
+                "include_remote": false,
+                "include_snoozed": include_snoozed,
+                "include_resolved": include_resolved,
+            },
+            "timeout_ms": remote_timeout_ms,
+        });
+
+        let primary = tokio::time::timeout(
+            outer_timeout,
+            self.rpc_mesh_gateway_proxy(inbox_proxy_params),
+        )
+        .await;
+
+        match primary {
+            Ok(Ok(proxy_resp)) => {
+                let remote_val = proxy_resp.get("result").cloned().unwrap_or(Value::Null);
+                parse_remote_inbox_response(
+                    &peer,
+                    &remote_val,
+                    now_ms,
+                    include_snoozed,
+                    include_resolved,
+                )
+            }
+            Ok(Err(rpc_err)) if is_unsupported_proxy_method_error(&rpc_err) => {
+                // PR-02 fallback for older peers (or local allowlist before Wave 2B merge):
+                // proxy `card.list` so open `@user` cards from the remote peer still aggregate!
+                let card_proxy_params = json!({
+                    "peer_id": peer.peer_id,
+                    "method": "card.list",
+                    "params": {
+                        "to": "user",
+                        "open_only": !include_resolved,
+                    },
+                    "timeout_ms": remote_timeout_ms,
+                });
+                match tokio::time::timeout(
+                    outer_timeout,
+                    self.rpc_mesh_gateway_proxy(card_proxy_params),
+                )
+                .await
+                {
+                    Ok(Ok(proxy_resp)) => {
+                        let remote_val = proxy_resp.get("result").cloned().unwrap_or(Value::Null);
+                        parse_remote_card_list_fallback(
+                            &peer,
+                            &remote_val,
+                            now_ms,
+                            include_snoozed,
+                            include_resolved,
+                        )
+                    }
+                    Ok(Err(fallback_err)) => {
+                        RemotePeerInboxFetch::failed(&peer, fallback_err.message)
+                    }
+                    Err(_) => RemotePeerInboxFetch::failed(
+                        &peer,
+                        format!("remote card.list fallback timed out after {remote_timeout_ms}ms"),
+                    ),
+                }
+            }
+            Ok(Err(rpc_err)) => RemotePeerInboxFetch::failed(&peer, rpc_err.message),
+            Err(_) => RemotePeerInboxFetch::failed(
+                &peer,
+                format!("remote inbox.list timed out after {remote_timeout_ms}ms"),
+            ),
+        }
+    }
+}
+
+struct LocalInboxState {
+    now_ms: u64,
+    local_peer_id: Option<PeerId>,
+    local_node_label: String,
+    approvals: Vec<ApprovalRecord>,
+    pending_count: usize,
+    open_decisions_count: usize,
+    open_alerts_count: usize,
+    open_cards: Vec<Card>,
+    items: Vec<InboxItem>,
+    triage_ops: Vec<CardTriageOp>,
+    local_snapshot: InboxProjectionSnapshot,
+}
+
+enum InboxTargetNode {
+    Local,
+    Remote(Box<PeerRecord>),
+}
+
+struct RemotePeerInboxFetch {
+    status: RemoteInboxNodeStatus,
+    snapshot: Option<InboxProjectionSnapshot>,
+    approvals: Vec<ApprovalRecord>,
+    remote_pending_approvals: usize,
+    open_cards: Vec<Card>,
+    legacy_items: Vec<InboxItem>,
+}
+
+impl RemotePeerInboxFetch {
+    fn failed(peer: &PeerRecord, err: String) -> Self {
+        Self {
+            status: RemoteInboxNodeStatus {
+                peer_id: peer.peer_id.clone(),
+                node_label: peer.label.clone(),
+                ok: false,
+                error: Some(err),
+                item_count: 0,
+            },
+            snapshot: None,
+            approvals: Vec::new(),
+            remote_pending_approvals: 0,
+            open_cards: Vec::new(),
+            legacy_items: Vec::new(),
+        }
+    }
+}
+
+fn fallback_local_node_label() -> String {
+    if let Ok(host) = std::env::var("HOSTNAME")
+        && !host.trim().is_empty()
+    {
+        return host.trim().to_owned();
+    }
+    if let Ok(host) = fs::read_to_string("/etc/hostname")
+        && !host.trim().is_empty()
+    {
+        return host.trim().to_owned();
+    }
+    "local".to_owned()
+}
+
+fn card_targets_user(card: &Card) -> bool {
+    card.to.iter().any(|t| {
+        let norm = t.trim().trim_start_matches('@');
+        norm.eq_ignore_ascii_case("user") || norm.eq_ignore_ascii_case("all")
+    })
+}
+
+fn parse_card_or_projection_id(raw: &str) -> (String, Option<SwarmId>) {
+    if let Some(rest) = raw.strip_prefix("card:")
+        && let Some((swarm_part, card_part)) = rest.split_once(':')
+        && !swarm_part.trim().is_empty()
+        && !card_part.trim().is_empty()
+    {
+        return (
+            card_part.trim().to_owned(),
+            Some(SwarmId::from(swarm_part.trim())),
+        );
+    }
+    (raw.trim().to_owned(), None)
+}
+
+fn is_unsupported_proxy_method_error(err: &RpcError) -> bool {
+    if err.code == RpcError::METHOD_NOT_FOUND {
+        return true;
+    }
+    let lower = err.message.to_ascii_lowercase();
+    lower.contains("inbox.list")
+        && (lower.contains("blocked")
+            || lower.contains("allowlist")
+            || lower.contains("unknown")
+            || lower.contains("method not found"))
+}
+
+fn parse_remote_inbox_response(
+    peer: &PeerRecord,
+    remote_val: &Value,
+    now_ms: u64,
+    include_snoozed: bool,
+    include_resolved: bool,
+) -> RemotePeerInboxFetch {
+    let approvals: Vec<ApprovalRecord> = remote_val
+        .get("approvals")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    let remote_pending_approvals = approvals
+        .iter()
+        .filter(|r| r.status == ApprovalStatus::Pending && now_ms < r.expires_at_ms)
+        .count();
+
+    let mut open_cards: Vec<Card> = remote_val
+        .get("open_cards")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    open_cards.retain(|c| !matches!(c.kind, CardKind::Approval { .. }));
+
+    let mut legacy_items: Vec<InboxItem> = remote_val
+        .get("items")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    for item in &mut legacy_items {
+        if item.source_peer.is_none() {
+            item.source_peer = Some(peer.peer_id.clone());
+        }
+        item.metadata
+            .entry("node_label".to_owned())
+            .or_insert_with(|| peer.label.clone());
+    }
+
+    let snapshot = if let Some(proj_val) = remote_val.get("projection")
+        && let Ok(mut snap) = serde_json::from_value::<InboxProjectionSnapshot>(proj_val.clone())
+    {
+        for item in &mut snap.items {
+            item.peer_id = Some(peer.peer_id.clone());
+            item.node_label = Some(peer.label.clone());
+        }
+        snap
+    } else {
+        project_inbox(InboxProjectionInput {
+            approvals: approvals.clone(),
+            cards: open_cards.clone(),
+            open_decisions: Vec::new(),
+            open_alerts: Vec::new(),
+            triage_ops: Vec::new(),
+            swarm_projects: BTreeMap::new(),
+            swarm_scopes: BTreeMap::new(),
+            activity_timestamps: BTreeMap::new(),
+            peer_id: Some(peer.peer_id.clone()),
+            node_label: Some(peer.label.clone()),
+            now_ms,
+            include_snoozed,
+            include_resolved,
+            revision: 0,
+            cursor: None,
+        })
+    };
+
+    let item_count = snapshot.items.len();
+    RemotePeerInboxFetch {
+        status: RemoteInboxNodeStatus {
+            peer_id: peer.peer_id.clone(),
+            node_label: peer.label.clone(),
+            ok: true,
+            error: None,
+            item_count,
+        },
+        snapshot: Some(snapshot),
+        approvals,
+        remote_pending_approvals,
+        open_cards,
+        legacy_items,
+    }
+}
+
+fn parse_remote_card_list_fallback(
+    peer: &PeerRecord,
+    remote_val: &Value,
+    now_ms: u64,
+    include_snoozed: bool,
+    include_resolved: bool,
+) -> RemotePeerInboxFetch {
+    let mut cards: Vec<Card> = remote_val
+        .get("cards")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    // Anti-spoofing ([D68], [D70]): exclude unbacked CardKind::Approval on card.list fallback.
+    cards.retain(|c| !matches!(c.kind, CardKind::Approval { .. }) && card_targets_user(c));
+
+    let open_cards: Vec<Card> = cards
+        .iter()
+        .filter(|c| c.state == CardLifecycleState::Open)
+        .cloned()
+        .collect();
+
+    let mut legacy_items: Vec<InboxItem> = open_cards
+        .iter()
+        .map(|card| {
+            let mut item = project_open_card_inbox_item(card);
+            item.source_peer = Some(peer.peer_id.clone());
+            item.metadata
+                .insert("node_label".to_owned(), peer.label.clone());
+            item
+        })
+        .collect();
+    legacy_items.sort_by(|a, b| a.item_id.cmp(&b.item_id));
+
+    let snapshot = project_inbox(InboxProjectionInput {
+        approvals: Vec::new(),
+        cards,
+        open_decisions: Vec::new(),
+        open_alerts: Vec::new(),
+        triage_ops: Vec::new(),
+        swarm_projects: BTreeMap::new(),
+        swarm_scopes: BTreeMap::new(),
+        activity_timestamps: BTreeMap::new(),
+        peer_id: Some(peer.peer_id.clone()),
+        node_label: Some(peer.label.clone()),
+        now_ms,
+        include_snoozed,
+        include_resolved,
+        revision: 0,
+        cursor: None,
+    });
+
+    let item_count = snapshot.items.len();
+    RemotePeerInboxFetch {
+        status: RemoteInboxNodeStatus {
+            peer_id: peer.peer_id.clone(),
+            node_label: peer.label.clone(),
+            ok: true,
+            error: None,
+            item_count,
+        },
+        snapshot: Some(snapshot),
+        approvals: Vec::new(),
+        remote_pending_approvals: 0,
+        open_cards,
+        legacy_items,
+    }
+}
+
+fn resolve_peer_ssh_host(peer: &PeerRecord, explicit: Option<&str>) -> Option<String> {
+    if let Some(raw) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(raw.to_owned());
+    }
+    for tag in &peer.capabilities.tags {
+        for prefix in ["ssh_host=", "ssh=", "ssh:"] {
+            if let Some(host) = tag.strip_prefix(prefix) {
+                let trimmed = host.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn validate_remote_ssh_host(raw: &str) -> Result<String, RpcError> {
+    let host = raw.trim();
+    if host.is_empty() || host.len() > 255 {
+        return Err(RpcError::new(
+            RpcError::INVALID_PARAMS,
+            "ssh_host must be 1..=255 bytes",
+        ));
+    }
+    if host.starts_with('-') {
+        return Err(RpcError::new(
+            RpcError::INVALID_PARAMS,
+            format!("ssh_host '{host}' must not start with '-'"),
+        ));
+    }
+    if !host.bytes().all(|b| {
+        b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'@' | b':' | b'[' | b']')
+    }) {
+        return Err(RpcError::new(
+            RpcError::INVALID_PARAMS,
+            format!("ssh_host '{host}' contains disallowed characters"),
+        ));
+    }
+    Ok(host.to_owned())
+}
+
+fn posix_single_quote(arg: &str) -> String {
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('\'');
+    for ch in arg.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_remote_card_respond_ssh_cmd(
+    card_id: &str,
+    swarm_id: Option<&str>,
+    from: &str,
+    delegated_by: Option<&str>,
+    selected_choices: &[String],
+    action: Option<&str>,
+    text: Option<&str>,
+    next_state: Option<CardLifecycleState>,
+    data_json: Option<&Value>,
+) -> Result<String, RpcError> {
+    let mut argv: Vec<String> = vec![
+        "epsilon".to_owned(),
+        "--json".to_owned(),
+        "card".to_owned(),
+        "respond".to_owned(),
+    ];
+    if let Some(sw) = swarm_id {
+        argv.push("--swarm".to_owned());
+        argv.push(sw.to_owned());
+    }
+    argv.push("--from".to_owned());
+    argv.push(from.to_owned());
+    if let Some(db) = delegated_by.map(str::trim).filter(|s| !s.is_empty()) {
+        argv.push("--delegated-by".to_owned());
+        argv.push(db.to_owned());
+    }
+    for choice in selected_choices {
+        argv.push("--choice".to_owned());
+        argv.push(choice.clone());
+    }
+    if let Some(act) = action {
+        argv.push("--action".to_owned());
+        argv.push(act.to_owned());
+    }
+    if let Some(st) = next_state {
+        argv.push("--state".to_owned());
+        argv.push(st.as_str().to_owned());
+    }
+    if let Some(dj) = data_json {
+        let encoded = serde_json::to_string(dj).map_err(|err| {
+            RpcError::new(
+                RpcError::INVALID_PARAMS,
+                format!("failed to serialize data_json: {err}"),
+            )
+        })?;
+        argv.push("--data-json".to_owned());
+        argv.push(encoded);
+    }
+    argv.push("--".to_owned());
+    argv.push(card_id.to_owned());
+    if let Some(txt) = text {
+        argv.push(txt.to_owned());
+    }
+    Ok(argv
+        .iter()
+        .map(|a| posix_single_quote(a))
+        .collect::<Vec<_>>()
+        .join(" "))
+}
+
+fn build_remote_card_triage_ssh_cmd(op: &CardTriageOp) -> Result<String, RpcError> {
+    let mut argv: Vec<String> = vec![
+        "epsilon".to_owned(),
+        "--json".to_owned(),
+        "inbox".to_owned(),
+        "triage".to_owned(),
+        "--actor".to_owned(),
+        op.actor.clone(),
+    ];
+    if let Some(until) = op.snoozed_until_ms {
+        argv.push("--snooze-until-ms".to_owned());
+        argv.push(until.to_string());
+    } else {
+        argv.push("--unsnooze".to_owned());
+    }
+    if !op.wake_on_activity {
+        argv.push("--no-wake-on-activity".to_owned());
+    }
+    argv.push("--".to_owned());
+    argv.push(op.card_id.clone());
+    Ok(argv
+        .iter()
+        .map(|a| posix_single_quote(a))
+        .collect::<Vec<_>>()
+        .join(" "))
+}
+
+fn build_remote_inbox_approve_ssh_cmd(approval_id: &str, for_swarm: bool) -> String {
+    let mut argv: Vec<String> = vec![
+        "epsilon".to_owned(),
+        "--json".to_owned(),
+        "inbox".to_owned(),
+        "approve".to_owned(),
+    ];
+    if for_swarm {
+        argv.push("--for-swarm".to_owned());
+    }
+    argv.push("--".to_owned());
+    argv.push(approval_id.to_owned());
+    argv.iter()
+        .map(|a| posix_single_quote(a))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn build_remote_inbox_deny_ssh_cmd(approval_id: &str, reason: Option<&str>) -> String {
+    let mut argv: Vec<String> = vec![
+        "epsilon".to_owned(),
+        "--json".to_owned(),
+        "inbox".to_owned(),
+        "deny".to_owned(),
+    ];
+    if let Some(r) = reason.map(str::trim).filter(|s| !s.is_empty()) {
+        argv.push("--reason".to_owned());
+        argv.push(r.to_owned());
+    }
+    argv.push("--".to_owned());
+    argv.push(approval_id.to_owned());
+    argv.iter()
+        .map(|a| posix_single_quote(a))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+async fn run_remote_ssh_json_command(ssh_host: &str, remote_cmd: &str) -> Result<Value, RpcError> {
+    let host = validate_remote_ssh_host(ssh_host)?;
+    let mut cmd = tokio::process::Command::new("ssh");
+    cmd.kill_on_drop(true)
+        .arg("-o")
+        .arg("BatchMode=yes")
+        .arg("-o")
+        .arg("ConnectTimeout=5")
+        .arg("-o")
+        .arg("StrictHostKeyChecking=accept-new")
+        .arg("--")
+        .arg(&host)
+        .arg(remote_cmd);
+
+    let output = tokio::time::timeout(
+        Duration::from_millis(REMOTE_SSH_COMMAND_TIMEOUT_MS),
+        cmd.output(),
+    )
+    .await
+    .map_err(|_| {
+        RpcError::new(
+            error_codes::INVALID_STATE,
+            format!(
+                "remote ssh command to '{host}' timed out after {REMOTE_SSH_COMMAND_TIMEOUT_MS}ms"
+            ),
+        )
+    })?
+    .map_err(|err| {
+        RpcError::new(
+            error_codes::INVALID_STATE,
+            format!("failed to spawn ssh to '{host}': {err}"),
+        )
+    })?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        return Err(RpcError::new(
+            error_codes::INVALID_STATE,
+            format!(
+                "remote ssh command to '{host}' exited with {}: {detail}",
+                output.status
+            ),
+        ));
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return Ok(json!({ "ok": true }));
+    }
+    serde_json::from_str::<Value>(trimmed).map_err(|err| {
+        RpcError::new(
+            error_codes::INVALID_STATE,
+            format!("remote ssh command to '{host}' returned non-JSON output: {err}"),
+        )
+    })
 }
 
 fn peer_matches_selector(rec: &PeerRecord, selector: &str) -> bool {
@@ -3510,5 +4855,683 @@ mod tests {
                 .expect_err("unknown kind filter must fail closed");
             assert_eq!(err.code, RpcError::INVALID_PARAMS);
         }
+    }
+
+    struct AtomicTestClock(std::sync::atomic::AtomicU64);
+
+    impl AtomicTestClock {
+        fn new(initial_ms: u64) -> Self {
+            Self(std::sync::atomic::AtomicU64::new(initial_ms))
+        }
+
+        fn set(&self, ms: u64) {
+            self.0.store(ms, Ordering::SeqCst);
+        }
+    }
+
+    impl epsilon_core::Clock for AtomicTestClock {
+        fn now_ms(&self) -> u64 {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    fn init_test_git_repo(repo_dir: &Path) {
+        fs::create_dir_all(repo_dir).expect("create repo dir");
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "test@epsilon.local"],
+            vec!["config", "user.name", "Epsilon Test"],
+        ] {
+            let st = std::process::Command::new("git")
+                .args(&args)
+                .current_dir(repo_dir)
+                .status()
+                .expect("git init");
+            assert!(st.success());
+        }
+        fs::write(repo_dir.join("README.md"), "# test\n").expect("write readme");
+        for args in [vec!["add", "README.md"], vec!["commit", "-q", "-m", "init"]] {
+            let st = std::process::Command::new("git")
+                .args(&args)
+                .current_dir(repo_dir)
+                .status()
+                .expect("git commit");
+            assert!(st.success());
+        }
+    }
+
+    async fn call_daemon_rpc(state: &Arc<DaemonState>, method: &str, params: Value) -> Value {
+        let resp = state
+            .handle_request(epsilon_proto::RpcRequest {
+                id: epsilon_proto::RpcId::Number(1),
+                method: method.to_owned(),
+                params,
+            })
+            .await;
+        resp.result()
+            .cloned()
+            .unwrap_or_else(|| panic!("RPC '{method}' failed: {:?}", resp.error()))
+    }
+
+    async fn call_daemon_rpc_result(
+        state: &Arc<DaemonState>,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        let resp = state
+            .handle_request(epsilon_proto::RpcRequest {
+                id: epsilon_proto::RpcId::Number(1),
+                method: method.to_owned(),
+                params,
+            })
+            .await;
+        match (resp.result(), resp.error()) {
+            (Some(val), None) => Ok(val.clone()),
+            (None, Some(err)) => Err(err.clone()),
+            other => panic!("unexpected RPC response shape for '{method}': {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn inbox_list_projection_triage_durability_wake_on_activity_and_respond() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home_dir = tmp.path().join("home");
+        let repo_dir = tmp.path().join("repo");
+        fs::create_dir_all(&home_dir).expect("home_dir");
+        init_test_git_repo(&repo_dir);
+
+        let clock = Arc::new(AtomicTestClock::new(10_000));
+        let cfg = crate::DaemonConfig::for_home_dir(&home_dir)
+            .with_clock(Arc::clone(&clock) as Arc<dyn epsilon_core::Clock>)
+            .with_enable_iroh_inbound_supervisor(false);
+        let (state, _rx) = DaemonState::initialize(cfg).await.expect("init daemon");
+
+        call_daemon_rpc(
+            &state,
+            "swarm.create",
+            json!({
+                "swarm_id": "sw-inbox",
+                "title": "Inbox Test Swarm",
+                "base_repo_path": repo_dir.to_str().unwrap(),
+            }),
+        )
+        .await;
+
+        // Post an Alert card at t=10_000 and a Question card at t=11_000 with delegated_by provenance.
+        let alert_posted = call_daemon_rpc(
+            &state,
+            "card.post",
+            json!({
+                "swarm_id": "sw-inbox",
+                "from": "coordinator",
+                "to": ["user"],
+                "title": "Disk pressure",
+                "kind": {
+                    "card_kind": "alert",
+                    "severity": "warning",
+                    "code": "disk_low",
+                    "summary": "Disk at 85%"
+                }
+            }),
+        )
+        .await;
+        let alert_card_id = alert_posted["card_id"].as_str().unwrap().to_owned();
+
+        clock.set(11_000);
+        let q_posted = call_daemon_rpc(
+            &state,
+            "card.ask",
+            json!({
+                "swarm_id": "sw-inbox",
+                "from": "chief-of-staff",
+                "delegated_by": "user",
+                "to": ["user"],
+                "title": "Ship Wave 2C?",
+                "prompt": "Proceed with Wave 2C release?",
+                "choices": [
+                    { "id": "yes", "label": "Yes" },
+                    { "id": "no", "label": "No" }
+                ]
+            }),
+        )
+        .await;
+        let q_card_id = q_posted["card_id"].as_str().unwrap().to_owned();
+
+        // 1. `inbox.list` returns canonical `projection` alongside legacy fields.
+        clock.set(12_000);
+        let listed = call_daemon_rpc(&state, "inbox.list", json!({})).await;
+        assert_eq!(listed["open_cards_count"].as_u64(), Some(2));
+        assert!(listed["local_node_label"].as_str().is_some());
+        let proj: InboxProjectionSnapshot =
+            serde_json::from_value(listed["projection"].clone()).expect("parse projection");
+        assert_eq!(proj.counts.questions, 1);
+        assert_eq!(proj.counts.alerts_and_updates, 1);
+        // Tier 1 Question MUST rank ahead of Tier 2 Alert despite newer created_at_ms!
+        assert_eq!(proj.items[0].card_id.as_deref(), Some(q_card_id.as_str()));
+        assert_eq!(proj.items[0].tier, epsilon_proto::InboxTier::Questions);
+        assert_eq!(proj.items[0].from.as_deref(), Some("chief-of-staff"));
+        assert_eq!(proj.items[0].delegated_by.as_deref(), Some("user"));
+        assert!(proj.items[0].metadata.contains_key("choices_json"));
+        assert_eq!(
+            proj.items[1].card_id.as_deref(),
+            Some(alert_card_id.as_str())
+        );
+        assert_eq!(
+            proj.items[1].tier,
+            epsilon_proto::InboxTier::AlertsAndUpdates
+        );
+
+        // 2. Snooze the Question card via `card.triage` alias -> persists durably at 0600!
+        clock.set(13_000);
+        let triaged = call_daemon_rpc(
+            &state,
+            "card.triage",
+            json!({
+                "card_id": q_card_id,
+                "snoozed_until_ms": 90_000,
+                "wake_on_activity": true,
+            }),
+        )
+        .await;
+        assert_eq!(triaged["snoozed"], json!(true));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let triage_path = home_dir.join("mesh/card_triage.jsonl");
+            let mode = fs::metadata(&triage_path)
+                .expect("card_triage.jsonl exists")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "card_triage.jsonl must be mode 0600");
+        }
+
+        // Verify empty card_id fails closed on `inbox.triage`.
+        assert!(
+            call_daemon_rpc_result(&state, "inbox.triage", json!({ "card_id": "   " }))
+                .await
+                .is_err()
+        );
+
+        // 3. Reload a fresh DaemonState from disk -> durable snooze survives restart!
+        drop(state);
+        let cfg2 = crate::DaemonConfig::for_home_dir(&home_dir)
+            .with_clock(Arc::clone(&clock) as Arc<dyn epsilon_core::Clock>)
+            .with_enable_iroh_inbound_supervisor(false);
+        let (state2, _rx2) = DaemonState::initialize(cfg2).await.expect("re-init daemon");
+
+        clock.set(14_000);
+        let listed_reloaded = call_daemon_rpc(&state2, "inbox.list", json!({})).await;
+        let proj_reloaded: InboxProjectionSnapshot =
+            serde_json::from_value(listed_reloaded["projection"].clone())
+                .expect("parse reloaded projection");
+        assert_eq!(proj_reloaded.counts.questions, 0);
+        assert_eq!(proj_reloaded.counts.alerts_and_updates, 1);
+        assert_eq!(proj_reloaded.counts.snoozed, 1);
+        assert_eq!(
+            proj_reloaded.items[0].card_id.as_deref(),
+            Some(alert_card_id.as_str())
+        );
+        assert_eq!(
+            proj_reloaded.items[1].card_id.as_deref(),
+            Some(q_card_id.as_str())
+        );
+        assert_eq!(
+            proj_reloaded.items[1].tier,
+            epsilon_proto::InboxTier::Snoozed
+        );
+
+        // 4. Live wake-on-activity: a board reply at t=15_000 (> triage.updated_at_ms=13_000)
+        // automatically wakes the snoozed Question card back to Tier 1 without explicit unsnooze!
+        clock.set(15_000);
+        call_daemon_rpc(
+            &state2,
+            "board.post",
+            json!({
+                "swarm_id": "sw-inbox",
+                "from": "chief-of-staff",
+                "reply_to": q_card_id,
+                "body": "Follow-up context arrived on snoozed question"
+            }),
+        )
+        .await;
+        let listed_woken = call_daemon_rpc(&state2, "inbox.list", json!({})).await;
+        let proj_woken: InboxProjectionSnapshot =
+            serde_json::from_value(listed_woken["projection"].clone()).expect("woken");
+        assert_eq!(proj_woken.counts.questions, 1);
+        assert_eq!(proj_woken.counts.snoozed, 0);
+        assert_eq!(
+            proj_woken.items[0].card_id.as_deref(),
+            Some(q_card_id.as_str())
+        );
+
+        // 5. Respond via `inbox.respond` using canonical `card:<swarm>:<card_id>` projection ID!
+        clock.set(16_000);
+        let responded = call_daemon_rpc(
+            &state2,
+            "inbox.respond",
+            json!({
+                "card_id": format!("card:sw-inbox:{q_card_id}"),
+                "selected_choice": "yes",
+                "answer": "Ship it!",
+                "from": "user",
+            }),
+        )
+        .await;
+        assert_eq!(responded["card"]["state"], json!("responded"));
+
+        // Verify responded card exits active tiers and appears in Tier 4 when include_resolved=true.
+        let listed_resolved =
+            call_daemon_rpc(&state2, "inbox.list", json!({ "include_resolved": true })).await;
+        let proj_res: InboxProjectionSnapshot =
+            serde_json::from_value(listed_resolved["projection"].clone()).expect("resolved proj");
+        assert_eq!(proj_res.counts.questions, 0);
+        assert_eq!(proj_res.counts.resolved, 1);
+        assert_eq!(
+            proj_res.items.last().and_then(|i| i.card_id.as_deref()),
+            Some(q_card_id.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn dispatch_read_only_rpc_proxy_allows_inbox_list_without_recursion_and_telemetry_status()
+    {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home_a = tmp.path().join("home-a");
+        let home_b = tmp.path().join("home-b");
+        fs::create_dir_all(&home_a).unwrap();
+        fs::create_dir_all(&home_b).unwrap();
+
+        let clock = Arc::new(AtomicTestClock::new(1_700_000_000_000));
+        let cfg_a = crate::DaemonConfig::for_home_dir(&home_a)
+            .with_clock(Arc::clone(&clock) as Arc<dyn epsilon_core::Clock>)
+            .with_enable_iroh_inbound_supervisor(false);
+        let cfg_b = crate::DaemonConfig::for_home_dir(&home_b)
+            .with_clock(Arc::clone(&clock) as Arc<dyn epsilon_core::Clock>)
+            .with_enable_iroh_inbound_supervisor(false);
+        let (state_a, _rx_a) = DaemonState::initialize(cfg_a).await.expect("init A");
+        let (state_b, _rx_b) = DaemonState::initialize(cfg_b).await.expect("init B");
+
+        // Pair B into A so A has an active peer in PeerStore.
+        call_daemon_rpc(&state_a, "mesh.init", json!({ "label": "node-a" })).await;
+        let peer_b = call_daemon_rpc(&state_b, "bus.id", json!({})).await["peer_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let inv_b = call_daemon_rpc(
+            &state_a,
+            "mesh.invite",
+            json!({
+                "peer_id": peer_b,
+                "label": "node-b",
+                "trust_tier": "dev_server",
+                "ttl_ms": 3_600_000,
+            }),
+        )
+        .await;
+        call_daemon_rpc(
+            &state_a,
+            "mesh.pair",
+            json!({
+                "cert": inv_b["token"]["issued_cert"],
+                "direct_addrs": [],
+            }),
+        )
+        .await;
+
+        // CRITICAL ANTI-LOOP INVARIANT: `dispatch_read_only_rpc_proxy("inbox.list", ...)` MUST
+        // force `include_remote = false` even when caller passes `include_remote = true`!
+        let proxied_inbox = state_a
+            .dispatch_read_only_rpc_proxy("inbox.list", json!({ "include_remote": true }))
+            .await
+            .expect("proxy inbox.list allowed");
+        assert_eq!(
+            proxied_inbox["remote_nodes"].as_array().unwrap().len(),
+            0,
+            "proxied inbox.list MUST force include_remote=false (zero recursive fan-out)"
+        );
+
+        // `telemetry.status` is allowed on the read-only proxy.
+        let proxied_telemetry = state_a
+            .dispatch_read_only_rpc_proxy("telemetry.status", json!({}))
+            .await
+            .expect("proxy telemetry.status allowed");
+        assert!(proxied_telemetry.is_object());
+
+        // Mutating inbox RPCs MUST remain blocked on the read-only proxy.
+        assert!(
+            state_a
+                .dispatch_read_only_rpc_proxy("inbox.triage", json!({ "card_id": "c1" }))
+                .await
+                .is_err()
+        );
+        assert!(
+            state_a
+                .dispatch_read_only_rpc_proxy("inbox.respond", json!({ "card_id": "c1" }))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn cross_node_multi_peer_inbox_aggregation_fail_soft_and_remote_respond_guard() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home_a = tmp.path().join("home-a");
+        let home_b = tmp.path().join("home-b");
+        let home_c = tmp.path().join("home-c");
+        let repo_a = tmp.path().join("repo-a");
+        let repo_b = tmp.path().join("repo-b");
+        fs::create_dir_all(&home_a).unwrap();
+        fs::create_dir_all(&home_b).unwrap();
+        fs::create_dir_all(&home_c).unwrap();
+        init_test_git_repo(&repo_a);
+        init_test_git_repo(&repo_b);
+
+        let clock = Arc::new(AtomicTestClock::new(1_700_000_000_000));
+        // Enable inbound iroh supervisors on A and B so live RPC proxy calls succeed over loopback!
+        let cfg_a = crate::DaemonConfig::for_home_dir(&home_a)
+            .with_clock(Arc::clone(&clock) as Arc<dyn epsilon_core::Clock>)
+            .with_enable_iroh_inbound_supervisor(true);
+        let cfg_b = crate::DaemonConfig::for_home_dir(&home_b)
+            .with_clock(Arc::clone(&clock) as Arc<dyn epsilon_core::Clock>)
+            .with_enable_iroh_inbound_supervisor(true);
+        let cfg_c = crate::DaemonConfig::for_home_dir(&home_c)
+            .with_clock(Arc::clone(&clock) as Arc<dyn epsilon_core::Clock>)
+            .with_enable_iroh_inbound_supervisor(false);
+
+        let (state_a, _rx_a) = DaemonState::initialize(cfg_a).await.expect("init A");
+        let (state_b, _rx_b) = DaemonState::initialize(cfg_b).await.expect("init B");
+        let (state_c, _rx_c) = DaemonState::initialize(cfg_c).await.expect("init C");
+
+        // Pair B (online) and C (offline) into A's Personal Mesh.
+        let init_a = call_daemon_rpc(&state_a, "mesh.init", json!({ "label": "laptop" })).await;
+        let peer_a = init_a["peer_id"].as_str().unwrap().to_owned();
+        let peer_b = call_daemon_rpc(&state_b, "bus.id", json!({})).await["peer_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let peer_c = call_daemon_rpc(&state_c, "bus.id", json!({})).await["peer_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let inv_b = call_daemon_rpc(
+            &state_a,
+            "mesh.invite",
+            json!({
+                "peer_id": peer_b,
+                "label": "dev-server",
+                "trust_tier": "dev_server",
+                "ttl_ms": 3_600_000,
+            }),
+        )
+        .await;
+        let joined_b =
+            call_daemon_rpc(&state_b, "mesh.join", json!({ "token": inv_b["token"] })).await;
+        call_daemon_rpc(
+            &state_a,
+            "mesh.pair",
+            json!({
+                "cert": inv_b["token"]["issued_cert"],
+                "direct_addrs": joined_b["bound_addrs"],
+            }),
+        )
+        .await;
+
+        let inv_c = call_daemon_rpc(
+            &state_a,
+            "mesh.invite",
+            json!({
+                "peer_id": peer_c,
+                "label": "offline-vm",
+                "trust_tier": "dev_server",
+                "ttl_ms": 3_600_000,
+            }),
+        )
+        .await;
+        call_daemon_rpc(
+            &state_a,
+            "mesh.pair",
+            json!({
+                "cert": inv_c["token"]["issued_cert"],
+                "direct_addrs": [],
+            }),
+        )
+        .await;
+        // Shut down C so it is genuinely offline.
+        drop(state_c);
+
+        // Post local Alert card on A ("laptop") and remote Question card on B ("dev-server").
+        call_daemon_rpc(
+            &state_a,
+            "swarm.create",
+            json!({
+                "swarm_id": "sw-a",
+                "title": "Swarm A",
+                "base_repo_path": repo_a.to_str().unwrap(),
+            }),
+        )
+        .await;
+        let card_a = call_daemon_rpc(
+            &state_a,
+            "card.post",
+            json!({
+                "swarm_id": "sw-a",
+                "from": "coordinator",
+                "to": ["user"],
+                "title": "Local laptop alert",
+                "kind": {
+                    "card_kind": "alert",
+                    "severity": "info",
+                    "code": "local_note",
+                    "summary": "Local alert on laptop"
+                }
+            }),
+        )
+        .await;
+        let card_a_id = card_a["card_id"].as_str().unwrap().to_owned();
+
+        call_daemon_rpc(
+            &state_b,
+            "swarm.create",
+            json!({
+                "swarm_id": "sw-b",
+                "title": "Swarm B",
+                "base_repo_path": repo_b.to_str().unwrap(),
+            }),
+        )
+        .await;
+        let card_b = call_daemon_rpc(
+            &state_b,
+            "card.ask",
+            json!({
+                "swarm_id": "sw-b",
+                "from": "chief-of-staff",
+                "delegated_by": "user",
+                "to": ["user"],
+                "title": "Remote dev-server question",
+                "prompt": "Deploy build on dev-server?",
+                "choices": [{ "id": "go", "label": "Deploy" }]
+            }),
+        )
+        .await;
+        let card_b_id = card_b["card_id"].as_str().unwrap().to_owned();
+
+        // Call `inbox.list` on A with cross-node aggregation enabled!
+        let agg = call_daemon_rpc(
+            &state_a,
+            "inbox.list",
+            json!({
+                "include_remote": true,
+                "remote_timeout_ms": 1500,
+            }),
+        )
+        .await;
+
+        let remote_nodes: Vec<RemoteInboxNodeStatus> =
+            serde_json::from_value(agg["remote_nodes"].clone()).expect("remote_nodes");
+        assert_eq!(remote_nodes.len(), 2);
+
+        let dev_node = remote_nodes
+            .iter()
+            .find(|n| n.node_label == "dev-server")
+            .expect("dev-server in remote_nodes");
+        assert!(
+            dev_node.ok,
+            "online peer dev-server must succeed: {:?}",
+            dev_node.error
+        );
+        assert_eq!(dev_node.item_count, 1);
+
+        let offline_node = remote_nodes
+            .iter()
+            .find(|n| n.node_label == "offline-vm")
+            .expect("offline-vm in remote_nodes");
+        assert!(
+            !offline_node.ok,
+            "offline peer must fail soft with ok=false"
+        );
+        assert!(offline_node.error.is_some());
+
+        // Projection merges both nodes in strict 5-tier order:
+        // Tier 1 Question from `dev-server` BEFORE Tier 2 Alert from `laptop`!
+        let proj: InboxProjectionSnapshot =
+            serde_json::from_value(agg["projection"].clone()).expect("projection");
+        assert_eq!(proj.items.len(), 2);
+        assert_eq!(proj.items[0].card_id.as_deref(), Some(card_b_id.as_str()));
+        assert_eq!(
+            proj.items[0].peer_id.as_ref().map(PeerId::as_str),
+            Some(peer_b.as_str())
+        );
+        assert_eq!(proj.items[0].node_label.as_deref(), Some("dev-server"));
+        assert_eq!(proj.items[0].delegated_by.as_deref(), Some("user"));
+
+        assert_eq!(proj.items[1].card_id.as_deref(), Some(card_a_id.as_str()));
+        assert_eq!(
+            proj.items[1].peer_id.as_ref().map(PeerId::as_str),
+            Some(peer_a.as_str())
+        );
+        assert_eq!(proj.items[1].node_label.as_deref(), Some("laptop"));
+
+        // `inbox.respond` targeting remote peer without ssh_host fails closed cleanly.
+        let remote_err = call_daemon_rpc_result(
+            &state_a,
+            "inbox.respond",
+            json!({
+                "card_id": card_b_id,
+                "swarm_id": "sw-b",
+                "peer_id": peer_b,
+                "selected_choice": "go",
+            }),
+        )
+        .await
+        .expect_err("remote respond without ssh_host must fail closed");
+        assert!(
+            remote_err.message.contains("ssh_host"),
+            "expected actionable ssh_host guidance, got: {}",
+            remote_err.message
+        );
+    }
+
+    #[test]
+    fn remote_inbox_response_parser_and_ssh_command_quoting_security() {
+        let kp = Ed25519KeyPair::generate();
+        let peer_id = kp.peer_id();
+        let claims = epsilon_proto::NodeCertClaims {
+            cert_id: "c1".to_owned(),
+            peer_id: peer_id.clone(),
+            label: "gpu-box".to_owned(),
+            trust_tier: NodeTrustTier::DevServer,
+            can_enroll_ephemeral: false,
+            allowed_projects: Vec::new(),
+            issued_at_ms: 100,
+            expires_at_ms: 999_999,
+            delegation_depth: 0,
+            issuer_cert_id: None,
+        };
+        let cert = epsilon_core::issue_root_node_cert(claims, &kp).expect("cert");
+        let peer = PeerRecord {
+            peer_id: peer_id.clone(),
+            label: "gpu-box".to_owned(),
+            trust_tier: NodeTrustTier::DevServer,
+            can_enroll_ephemeral: false,
+            cert,
+            direct_addrs: Vec::new(),
+            relay_url: None,
+            capabilities: epsilon_proto::NodeCapabilities {
+                tags: vec!["ssh_host=ops@gpu-box.local".to_owned()],
+                ..Default::default()
+            },
+            revoked: false,
+            enrolled_by_cert_id: None,
+            paired_at_ms: 100,
+            last_seen_ms: None,
+        };
+
+        assert_eq!(
+            resolve_peer_ssh_host(&peer, None).as_deref(),
+            Some("ops@gpu-box.local")
+        );
+
+        let appr = sample_approval("appr-rem-1", 1_000, ApprovalStatus::Pending);
+        let remote_proj = project_inbox(InboxProjectionInput {
+            approvals: vec![appr.clone()],
+            now_ms: 2_000,
+            include_snoozed: true,
+            include_resolved: false,
+            ..InboxProjectionInput::default()
+        });
+        let fetched = parse_remote_inbox_response(
+            &peer,
+            &json!({
+                "approvals": [appr],
+                "open_cards": [],
+                "items": [],
+                "projection": remote_proj,
+            }),
+            2_000,
+            true,
+            false,
+        );
+        assert!(fetched.status.ok);
+        assert_eq!(fetched.remote_pending_approvals, 1);
+        let snap = fetched.snapshot.expect("snapshot");
+        assert_eq!(snap.items.len(), 1);
+        assert_eq!(snap.items[0].peer_id.as_ref(), Some(&peer_id));
+        assert_eq!(snap.items[0].node_label.as_deref(), Some("gpu-box"));
+
+        // Validate SSH host strictness.
+        assert!(validate_remote_ssh_host("ops@gpu-box.local").is_ok());
+        for bad in [
+            "",
+            "-oProxyCommand=sh",
+            "host;rm -rf /",
+            "host $(whoami)",
+            "host`id`",
+            "host name",
+        ] {
+            assert!(
+                validate_remote_ssh_host(bad).is_err(),
+                "expected '{bad}' to be rejected"
+            );
+        }
+
+        // Verify POSIX single-quoting prevents shell injection on adversarial arguments.
+        let cmd = build_remote_card_respond_ssh_cmd(
+            "card-$(rm -rf /)",
+            Some("sw-1"),
+            "chief-of-staff",
+            Some("user"),
+            &["opt'a".to_owned()],
+            Some("approve"),
+            Some("hello; echo $(id)"),
+            None,
+            None,
+        )
+        .expect("build ssh cmd");
+        assert!(cmd.contains("'--' 'card-$(rm -rf /)'"));
+        assert!(cmd.contains("'opt'\\''a'"));
+        assert!(cmd.contains("'hello; echo $(id)'"));
     }
 }

@@ -811,6 +811,24 @@ impl DaemonState {
             "session.tree" => self.rpc_session_tree(params).await,
             "task.list" => self.rpc_task_list(params).await,
             "task.status" => self.rpc_task_status(params).await,
+            "inbox.list" => {
+                // CRITICAL ANTI-LOOP INVARIANT (#235, PR-08): remote proxy calls to `inbox.list`
+                // MUST ALWAYS force `include_remote = false` so paired peers never recursively
+                // fan out to each other.
+                let mut map = match params {
+                    Value::Null => serde_json::Map::new(),
+                    Value::Object(map) => map,
+                    _ => {
+                        return Err(RpcError::new(
+                            RpcError::INVALID_PARAMS,
+                            "inbox.list params must be a JSON object or null",
+                        ));
+                    }
+                };
+                map.insert("include_remote".to_owned(), Value::Bool(false));
+                self.rpc_inbox_list_local(Value::Object(map)).await
+            }
+            "telemetry.status" => self.rpc_telemetry_status(params).await,
             other => Err(RpcError::new(
                 error_codes::INVALID_STATE,
                 format!("method '{other}' is blocked on epsilon/rpc-proxy/1"),
@@ -1479,6 +1497,7 @@ impl DaemonState {
             "card.cancel" => Box::pin(self.rpc_card_cancel(params)).await,
             "card.list" => self.rpc_card_list(params).await,
             "card.show" | "card.get" => self.rpc_card_show(params).await,
+            "card.triage" => Box::pin(self.rpc_inbox_triage(params)).await,
             "schedule.create" => self.rpc_schedule_create(params).await,
             "schedule.list" => self.rpc_schedule_list(params).await,
             "schedule.cancel" => self.rpc_schedule_cancel(params).await,
@@ -1543,7 +1562,9 @@ impl DaemonState {
         match method {
             "policy.get" => self.rpc_policy_get(params).await,
             "policy.set" => self.rpc_policy_set(params).await,
-            "inbox.list" => Box::pin(self.rpc_inbox_list(params)).await,
+            "inbox.list" => Box::pin(self.rpc_inbox_list_rpc(params)).await,
+            "inbox.triage" => Box::pin(self.rpc_inbox_triage(params)).await,
+            "inbox.respond" => Box::pin(self.rpc_inbox_respond(params)).await,
             "inbox.approve" => Box::pin(self.rpc_inbox_approve(params)).await,
             "inbox.approve_signed" => Box::pin(self.rpc_inbox_approve_signed(params)).await,
             "inbox.poll_remote" => Box::pin(self.rpc_inbox_poll_remote(params)).await,
