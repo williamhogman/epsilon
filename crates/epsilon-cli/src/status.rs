@@ -1,15 +1,18 @@
-//! Bird's-eye `epsilon status` command and global `--node` read-routing helpers (`[D83]`, `PR-08`).
+//! Bird's-eye `epsilon status` command and global `--node` read-routing helpers (`[D83]`,
+//! `OPP-07`, `OPP-12`, `PR-08`, ADR 0021).
 //!
-//! Composes strictly from existing read-only daemon RPCs (`mesh.gateway.snapshot`, `inbox.list`,
-//! `daemon.info`, `telemetry.synthesize`, and `mesh.gateway.proxy`).
+//! Composes strictly from read-only daemon RPCs (`mesh.gateway.snapshot`, `inbox.list`,
+//! `daemon.info`, `telemetry.status`, and `mesh.gateway.proxy` gated by `ReadOnlyProxyMethod`).
 
 use std::collections::BTreeMap;
 
 use clap::Args;
 use epsilon_daemon::{RpcClient, RpcClientError, error_codes};
+use epsilon_proto::reflection::FlywheelHealthStatus;
 use epsilon_proto::{
-    CrossNodeBudgetSummary, GatewayNodeSnapshot, MemberState, MeshGatewaySnapshot, NodeTrustTier,
-    PeerId, ProjectRecord, ReflectionPolicy, SwarmRoster, SynthesisDigest,
+    CrossNodeBudgetSummary, GatewayNodeSnapshot, InboxProjectionSnapshot, MemberState,
+    MeshGatewaySnapshot, NodeTrustTier, PeerId, ProjectRecord, ReadOnlyProxyMethod,
+    ReflectionPolicy, SwarmRoster, SynthesisDigest,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -17,8 +20,11 @@ use serde_json::{Value, json};
 use crate::agent::AgentCommands;
 use crate::card::CardCommands;
 use crate::commands::{
-    BoardCommands, Cli, CliError, CliResult, Commands, SwarmCommands, print_json,
+    BoardCommands, Cli, CliError, CliResult, Commands, DaemonAction, ProjectCommands,
+    SessionCliCommands, SwarmCommands, TaskCommands, print_json,
 };
+use crate::policy_inbox::InboxCommands;
+use crate::telemetry::TelemetryCommands;
 
 /// Arguments for `epsilon status`.
 #[derive(Debug, Args, Default)]
@@ -46,11 +52,105 @@ pub enum AutoSwarmNodeResolution {
     Ambiguous(Vec<(String, PeerId)>),
 }
 
-/// Validate global `--node <label|peer>` usage fail-closed before opening RPC connections (`PR-08`).
+/// Map a parsed CLI invocation to its canonical [`ReadOnlyProxyMethod`] when it is a single
+/// read-only proxyable command (`OPP-12`, ADR 0021).
+pub fn proxy_method_for_cli(cli: &Cli) -> Option<ReadOnlyProxyMethod> {
+    match &cli.command {
+        Some(Commands::Daemon(d)) if matches!(d.action, Some(DaemonAction::Status(_))) => {
+            Some(ReadOnlyProxyMethod::DaemonInfo)
+        }
+        Some(Commands::Project(p)) => match p.command {
+            ProjectCommands::List => Some(ReadOnlyProxyMethod::ProjectList),
+            ProjectCommands::Show { .. } => Some(ReadOnlyProxyMethod::ProjectGet),
+            _ => None,
+        },
+        Some(Commands::Swarm(sw)) => match sw.command {
+            SwarmCommands::List { .. } => Some(ReadOnlyProxyMethod::SwarmList),
+            SwarmCommands::Status { .. } => Some(ReadOnlyProxyMethod::SwarmStatus),
+            SwarmCommands::Tree { .. } => Some(ReadOnlyProxyMethod::SwarmTree),
+            _ => None,
+        },
+        Some(Commands::Agent(a)) => match a.command {
+            AgentCommands::List { .. } => Some(ReadOnlyProxyMethod::AgentList),
+            AgentCommands::Get { .. } => Some(ReadOnlyProxyMethod::AgentGet),
+            AgentCommands::Tree { .. } => Some(ReadOnlyProxyMethod::AgentTree),
+            AgentCommands::Spawn(_) => None,
+        },
+        Some(Commands::Board(b)) => match &b.command {
+            BoardCommands::Tail {
+                kind,
+                thread,
+                open_only,
+                ..
+            } => {
+                if kind.is_some() || thread.is_some() || *open_only {
+                    Some(ReadOnlyProxyMethod::BoardList)
+                } else {
+                    Some(ReadOnlyProxyMethod::BoardTail)
+                }
+            }
+            BoardCommands::Threads { .. } => Some(ReadOnlyProxyMethod::BoardThreads),
+            BoardCommands::Open { .. } => Some(ReadOnlyProxyMethod::BoardList),
+            _ => None,
+        },
+        Some(Commands::Card(c)) => match c.command {
+            CardCommands::List { .. } => Some(ReadOnlyProxyMethod::CardList),
+            CardCommands::Show { .. } => Some(ReadOnlyProxyMethod::CardShow),
+            _ => None,
+        },
+        Some(Commands::Session(s)) => match &s.command {
+            SessionCliCommands::List => Some(ReadOnlyProxyMethod::SessionList),
+            SessionCliCommands::Open { .. } => Some(ReadOnlyProxyMethod::SessionOpen),
+            SessionCliCommands::Tree { .. } => Some(ReadOnlyProxyMethod::SessionTree),
+            SessionCliCommands::Tools {
+                google_search,
+                no_google_search,
+                url_context,
+                no_url_context,
+                code_execution,
+                no_code_execution,
+                cached_content,
+                clear_cached_content,
+                persistent,
+                no_persistent,
+                ..
+            } => {
+                let has_mutation = *google_search
+                    || *no_google_search
+                    || *url_context
+                    || *no_url_context
+                    || *code_execution
+                    || *no_code_execution
+                    || cached_content.is_some()
+                    || *clear_cached_content
+                    || *persistent
+                    || *no_persistent;
+                (!has_mutation).then_some(ReadOnlyProxyMethod::SessionOpen)
+            }
+            _ => None,
+        },
+        Some(Commands::Task(t)) => match t.command {
+            TaskCommands::List { .. } => Some(ReadOnlyProxyMethod::TaskList),
+            TaskCommands::Status { .. } => Some(ReadOnlyProxyMethod::TaskStatus),
+            _ => None,
+        },
+        Some(Commands::Inbox(i)) => match i.command {
+            InboxCommands::List { .. } => Some(ReadOnlyProxyMethod::InboxList),
+            _ => None,
+        },
+        Some(Commands::Telemetry(t)) => match t.command {
+            TelemetryCommands::Status { .. } => Some(ReadOnlyProxyMethod::TelemetryStatus),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Validate global `--node <label|peer>` usage fail-closed before opening RPC connections
+/// (`OPP-12`, `PR-08`, ADR 0021).
 ///
-/// Global `--node` cannot be combined with `--ssh` and is strictly restricted to read-only
-/// inspection commands (`status`, `swarm {list,status,tree}`, `board {tail,threads,open}`,
-/// `card {list,show}`, `agent {list,get,tree}`).
+/// Global `--node` cannot be combined with `--ssh` and is strictly restricted to `status` and
+/// the 21 exhaustive read-only methods in [`ReadOnlyProxyMethod`].
 pub fn validate_global_node_usage(cli: &Cli) -> CliResult<()> {
     let Some(ref raw_node) = cli.node else {
         return Ok(());
@@ -63,31 +163,19 @@ pub fn validate_global_node_usage(cli: &Cli) -> CliResult<()> {
             "`--node` cannot be combined with `--ssh`; select a single transport target".to_owned(),
         ));
     }
-    let allowed = match &cli.command {
-        Some(Commands::Status(_)) => true,
-        Some(Commands::Swarm(sw)) => matches!(
-            sw.command,
-            SwarmCommands::List { .. } | SwarmCommands::Status { .. } | SwarmCommands::Tree { .. }
-        ),
-        Some(Commands::Board(b)) => matches!(
-            b.command,
-            BoardCommands::Tail { .. } | BoardCommands::Threads { .. } | BoardCommands::Open { .. }
-        ),
-        Some(Commands::Card(c)) => {
-            matches!(
-                c.command,
-                CardCommands::List { .. } | CardCommands::Show { .. }
-            )
-        }
-        Some(Commands::Agent(a)) => matches!(
-            a.command,
-            AgentCommands::List { .. } | AgentCommands::Get { .. } | AgentCommands::Tree { .. }
-        ),
-        _ => false,
-    };
+    let allowed =
+        matches!(cli.command, Some(Commands::Status(_))) || proxy_method_for_cli(cli).is_some();
     if !allowed {
+        return Err(CliError::Usage(format!(
+            "global `--node` is blocked on mutating commands; allowed only for `status` and read-only proxy methods ({})",
+            ReadOnlyProxyMethod::ALL_NAMES.join(", ")
+        )));
+    }
+    if let Some(Commands::Task(t)) = &cli.command
+        && let TaskCommands::Status { tail: Some(_), .. } = t.command
+    {
         return Err(CliError::Usage(
-            "global `--node` is supported only on read-only commands (`status`, `swarm {list,status,tree}`, `board {tail,threads,open}`, `card {list,show}`, `agent {list,get,tree}`)"
+            "`epsilon --node <node> task status --tail` is not supported for remote log paths"
                 .to_owned(),
         ));
     }
@@ -225,26 +313,32 @@ pub async fn fetch_gateway_snapshot(
     serde_json::from_value(val).map_err(CliError::Json)
 }
 
-/// Invoke a read-only RPC on `peer_id` via `mesh.gateway.proxy` and unwrap `.result`.
+/// Invoke a strictly allowlisted [`ReadOnlyProxyMethod`] on `peer_id` via `mesh.gateway.proxy`
+/// and unwrap `.result` (`OPP-12`, `PR-08`, ADR 0021).
 pub async fn call_proxy_rpc(
     client: &RpcClient,
     peer_id: &PeerId,
     method: &str,
     params: Value,
 ) -> CliResult<Value> {
+    let validated = ReadOnlyProxyMethod::from_method_name(method).ok_or_else(|| {
+        CliError::Usage(format!(
+            "rpc proxy method '{method}' is blocked (not in ReadOnlyProxyMethod allowlist)"
+        ))
+    })?;
     let wrapped = client
         .call(
             "mesh.gateway.proxy",
             json!({
                 "peer_id": peer_id,
-                "method": method,
+                "method": validated.as_method_name(),
                 "params": params,
             }),
         )
         .await?;
     wrapped.get("result").cloned().ok_or_else(|| {
         CliError::Usage(format!(
-            "mesh.gateway.proxy response for '{method}' on peer '{peer_id}' missing 'result'"
+            "mesh.gateway.proxy response for '{validated}' on peer '{peer_id}' missing 'result'"
         ))
     })
 }
@@ -327,7 +421,10 @@ impl DaemonInfoSummary {
             pid: val.get("pid").and_then(Value::as_u64).unwrap_or(0),
             default_model: val
                 .get("default_model")
-                .and_then(Value::as_str)
+                .and_then(|v| {
+                    v.as_str()
+                        .or_else(|| v.get("model").and_then(Value::as_str))
+                })
                 .unwrap_or("unknown")
                 .to_owned(),
             model_configured: val
@@ -369,9 +466,22 @@ pub struct AttentionSummary {
     pub open_decisions: usize,
     pub open_alerts: usize,
     pub total_pending: usize,
+    #[serde(default)]
+    pub needs_approval: usize,
+    #[serde(default)]
+    pub questions: usize,
+    #[serde(default)]
+    pub alerts_and_updates: usize,
+    #[serde(default)]
+    pub snoozed: usize,
+    #[serde(default)]
+    pub resolved: usize,
+    #[serde(default)]
+    pub has_projection: bool,
 }
 
 impl AttentionSummary {
+    /// Parse canonical `inbox.list` `projection` (with `PR-02` fallback to legacy counts).
     pub fn from_inbox_value(val: &Value) -> Self {
         let pending_approvals = val
             .get("pending_count")
@@ -389,12 +499,44 @@ impl AttentionSummary {
             .get("open_alerts_count")
             .and_then(Value::as_u64)
             .unwrap_or(0) as usize;
+
+        if let Some(proj) = val
+            .get("projection")
+            .cloned()
+            .and_then(|v| serde_json::from_value::<InboxProjectionSnapshot>(v).ok())
+        {
+            let c = proj.counts;
+            return Self {
+                pending_approvals: if pending_approvals > 0 {
+                    pending_approvals
+                } else {
+                    c.needs_approval
+                },
+                open_cards,
+                open_decisions,
+                open_alerts,
+                total_pending: c.all_open(),
+                needs_approval: c.needs_approval,
+                questions: c.questions,
+                alerts_and_updates: c.alerts_and_updates,
+                snoozed: c.snoozed,
+                resolved: c.resolved,
+                has_projection: true,
+            };
+        }
+
         Self {
             pending_approvals,
             open_cards,
             open_decisions,
             open_alerts,
             total_pending: pending_approvals + open_cards + open_decisions + open_alerts,
+            needs_approval: pending_approvals,
+            questions: open_cards,
+            alerts_and_updates: open_decisions + open_alerts,
+            snoozed: 0,
+            resolved: 0,
+            has_projection: false,
         }
     }
 }
@@ -437,6 +579,14 @@ pub struct ReflectionHealthSummary {
     pub defects_flagged: u32,
 }
 
+/// Per-remote-node flywheel health entry collected via `ReadOnlyProxyMethod::TelemetryStatus`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteFlywheelSummary {
+    pub peer_id: PeerId,
+    pub label: String,
+    pub reflection: ReflectionHealthSummary,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StatusReport {
     pub local_peer_id: PeerId,
@@ -455,6 +605,8 @@ pub struct StatusReport {
     pub swarms: Vec<StatusSwarmSummary>,
     pub budgets: Vec<CrossNodeBudgetSummary>,
     pub reflection: ReflectionHealthSummary,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remote_flywheel: Vec<RemoteFlywheelSummary>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -468,6 +620,10 @@ pub struct RemoteNodeStatusReport {
     pub active_agents_total: usize,
     pub retired_agents_total: usize,
     pub swarms: Vec<StatusSwarmSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attention: Option<AttentionSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reflection: Option<ReflectionHealthSummary>,
 }
 
 fn count_swarm_agents(roster: &SwarmRoster) -> (usize, usize) {
@@ -604,7 +760,48 @@ pub fn build_status_report(
         swarms,
         budgets: snapshot.budgets.clone(),
         reflection,
+        remote_flywheel: Vec::new(),
     }
+}
+
+/// Build a [`ReflectionHealthSummary`] from read-only `telemetry.status` [`FlywheelHealthStatus`].
+pub fn reflection_summary_from_flywheel(
+    status: &FlywheelHealthStatus,
+    enabled_projects: usize,
+    total_projects: usize,
+) -> ReflectionHealthSummary {
+    ReflectionHealthSummary {
+        available: true,
+        enabled_projects,
+        total_projects,
+        sessions_audited: status.total_unique_sessions_audited,
+        anomalous_sessions: status.anomalous_sessions,
+        reflections_total: status.total_reflections,
+        nothing_notable: status.nothing_notable_count,
+        defects_flagged: status.defects_found_count,
+    }
+}
+
+/// Pure deterministic constructor for [`StatusReport`] backed by read-only `telemetry.status`
+/// (`ReadOnlyProxyMethod::TelemetryStatus`) for local and remote nodes (`OPP-12`, ADR 0021).
+pub fn build_status_report_with_flywheel(
+    refreshed_remote: bool,
+    daemon_info: &Value,
+    snapshot: &MeshGatewaySnapshot,
+    inbox_val: &Value,
+    local_flywheel: Option<&FlywheelHealthStatus>,
+    remote_flywheel: Vec<RemoteFlywheelSummary>,
+) -> StatusReport {
+    let mut report = build_status_report(refreshed_remote, daemon_info, snapshot, inbox_val, None);
+    if let Some(st) = local_flywheel {
+        report.reflection = reflection_summary_from_flywheel(
+            st,
+            report.reflection.enabled_projects,
+            report.reflection.total_projects,
+        );
+    }
+    report.remote_flywheel = remote_flywheel;
+    report
 }
 
 /// Pure deterministic constructor for single-node proxied `epsilon --node <label> status` (`PR-01`).
@@ -649,6 +846,8 @@ pub fn build_remote_status_report(
         active_agents_total,
         retired_agents_total,
         swarms,
+        attention: None,
+        reflection: None,
     }
 }
 
@@ -670,14 +869,25 @@ pub fn format_status_report(report: &StatusReport) -> String {
         report.daemon.running_tasks,
         drain_badge
     ));
-    out.push_str(&format!(
-        "Attention: {} open ({} approvals, {} cards, {} decisions, {} alerts)\n",
-        report.attention.total_pending,
-        report.attention.pending_approvals,
-        report.attention.open_cards,
-        report.attention.open_decisions,
-        report.attention.open_alerts
-    ));
+    if report.attention.has_projection {
+        out.push_str(&format!(
+            "Attention: {} open ({} needs_approval, {} questions, {} alerts_and_updates, {} snoozed)\n",
+            report.attention.total_pending,
+            report.attention.needs_approval,
+            report.attention.questions,
+            report.attention.alerts_and_updates,
+            report.attention.snoozed
+        ));
+    } else {
+        out.push_str(&format!(
+            "Attention: {} open ({} approvals, {} cards, {} decisions, {} alerts)\n",
+            report.attention.total_pending,
+            report.attention.pending_approvals,
+            report.attention.open_cards,
+            report.attention.open_decisions,
+            report.attention.open_alerts
+        ));
+    }
     out.push_str(&format!(
         "Mesh: {}/{} nodes online | {} projects | {} swarms | {} active / {} retired agents\n",
         report.nodes_online,
@@ -729,6 +939,23 @@ pub fn format_status_report(report: &StatusReport) -> String {
             report.reflection.enabled_projects, report.reflection.total_projects
         ));
     }
+    if !report.remote_flywheel.is_empty() {
+        out.push_str("Remote Flywheel:\n");
+        for rf in &report.remote_flywheel {
+            if rf.reflection.available {
+                out.push_str(&format!(
+                    "  - {}: audited={} reflections={} (nothing_notable={}, defects={})\n",
+                    rf.label,
+                    rf.reflection.sessions_audited,
+                    rf.reflection.reflections_total,
+                    rf.reflection.nothing_notable,
+                    rf.reflection.defects_flagged
+                ));
+            } else {
+                out.push_str(&format!("  - {}: telemetry unavailable\n", rf.label));
+            }
+        }
+    }
     if !report.budgets.is_empty() {
         out.push_str("Budgets:\n");
         for b in &report.budgets {
@@ -773,6 +1000,27 @@ pub fn format_remote_status_report(report: &RemoteNodeStatusReport) -> String {
         report.retired_agents_total,
         report.daemon.sessions_count
     ));
+    if let Some(ref att) = report.attention {
+        if att.has_projection {
+            out.push_str(&format!(
+                "Attention: {} open ({} needs_approval, {} questions, {} alerts_and_updates, {} snoozed)\n",
+                att.total_pending,
+                att.needs_approval,
+                att.questions,
+                att.alerts_and_updates,
+                att.snoozed
+            ));
+        } else {
+            out.push_str(&format!(
+                "Attention: {} open ({} approvals, {} cards, {} decisions, {} alerts)\n",
+                att.total_pending,
+                att.pending_approvals,
+                att.open_cards,
+                att.open_decisions,
+                att.open_alerts
+            ));
+        }
+    }
     if !report.swarms.is_empty() {
         out.push_str("Swarms:\n");
         for sw in &report.swarms {
@@ -780,6 +1028,24 @@ pub fn format_remote_status_report(report: &RemoteNodeStatusReport) -> String {
             out.push_str(&format!(
                 "  - {} ({}) [project={}] agents={} active / {} retired\n",
                 sw.swarm_id, sw.title, proj, sw.active_agents, sw.retired_agents
+            ));
+        }
+    }
+    if let Some(ref refl) = report.reflection {
+        if refl.available {
+            out.push_str(&format!(
+                "Reflection: {}/{} projects enabled | audited={} reflections={} (nothing_notable={}, defects={})\n",
+                refl.enabled_projects,
+                refl.total_projects,
+                refl.sessions_audited,
+                refl.reflections_total,
+                refl.nothing_notable,
+                refl.defects_flagged
+            ));
+        } else {
+            out.push_str(&format!(
+                "Reflection: {}/{} projects enabled | telemetry unavailable\n",
+                refl.enabled_projects, refl.total_projects
             ));
         }
     }
@@ -797,11 +1063,27 @@ pub async fn run_status_command(
         match resolve_node_target(selector, &snapshot)? {
             ResolvedNodeTarget::Local => {}
             ResolvedNodeTarget::Remote { peer_id, label } => {
-                let daemon_info =
-                    call_proxy_rpc(client, &peer_id, "daemon.info", json!({})).await?;
-                let projects_val =
-                    call_proxy_rpc(client, &peer_id, "project.list", json!({})).await?;
-                let swarms_val = call_proxy_rpc(client, &peer_id, "swarm.list", json!({})).await?;
+                let daemon_info = call_proxy_rpc(
+                    client,
+                    &peer_id,
+                    ReadOnlyProxyMethod::DaemonInfo.as_method_name(),
+                    json!({}),
+                )
+                .await?;
+                let projects_val = call_proxy_rpc(
+                    client,
+                    &peer_id,
+                    ReadOnlyProxyMethod::ProjectList.as_method_name(),
+                    json!({}),
+                )
+                .await?;
+                let swarms_val = call_proxy_rpc(
+                    client,
+                    &peer_id,
+                    ReadOnlyProxyMethod::SwarmList.as_method_name(),
+                    json!({}),
+                )
+                .await?;
 
                 let projects: Vec<ProjectRecord> = projects_val
                     .get("projects")
@@ -814,8 +1096,41 @@ pub async fn run_status_command(
                     .and_then(|v| serde_json::from_value(v).ok())
                     .unwrap_or_default();
 
-                let report =
+                // Best-effort remote inbox.list & telemetry.status (gracefully falls back on older peers).
+                let remote_attention = call_proxy_rpc(
+                    client,
+                    &peer_id,
+                    ReadOnlyProxyMethod::InboxList.as_method_name(),
+                    json!({ "pending_only": true, "include_snoozed": true }),
+                )
+                .await
+                .ok()
+                .map(|val| AttentionSummary::from_inbox_value(&val));
+
+                let remote_flywheel = call_proxy_rpc(
+                    client,
+                    &peer_id,
+                    ReadOnlyProxyMethod::TelemetryStatus.as_method_name(),
+                    json!({}),
+                )
+                .await
+                .ok()
+                .and_then(|val| {
+                    val.get("status")
+                        .cloned()
+                        .and_then(|s| serde_json::from_value::<FlywheelHealthStatus>(s).ok())
+                });
+
+                let mut report =
                     build_remote_status_report(peer_id, label, &daemon_info, &projects, &rosters);
+                report.attention = remote_attention;
+                if let Some(st) = remote_flywheel {
+                    report.reflection = Some(reflection_summary_from_flywheel(
+                        &st,
+                        report.reflection_enabled_projects,
+                        report.projects_total,
+                    ));
+                }
                 if args.json {
                     print_json(&serde_json::to_value(&report)?)?;
                 } else {
@@ -828,24 +1143,76 @@ pub async fn run_status_command(
 
     let snapshot = fetch_gateway_snapshot(client, args.all_nodes).await?;
     let inbox_val = client
-        .call("inbox.list", json!({ "pending_only": true }))
+        .call(
+            ReadOnlyProxyMethod::InboxList.as_method_name(),
+            json!({
+                "pending_only": true,
+                "include_remote": true,
+                "include_snoozed": true,
+            }),
+        )
         .await?;
-    let daemon_info = client.call("daemon.info", json!({})).await?;
-    let synthesis: Option<SynthesisDigest> =
-        match client.call("telemetry.synthesize", json!({})).await {
-            Ok(val) => val
-                .get("digest")
-                .cloned()
-                .and_then(|d| serde_json::from_value::<SynthesisDigest>(d).ok()),
-            Err(_) => None,
-        };
+    let daemon_info = client
+        .call(ReadOnlyProxyMethod::DaemonInfo.as_method_name(), json!({}))
+        .await?;
+    let local_flywheel: Option<FlywheelHealthStatus> = match client
+        .call(
+            ReadOnlyProxyMethod::TelemetryStatus.as_method_name(),
+            json!({}),
+        )
+        .await
+    {
+        Ok(val) => val
+            .get("status")
+            .cloned()
+            .and_then(|s| serde_json::from_value::<FlywheelHealthStatus>(s).ok()),
+        Err(_) => None,
+    };
 
-    let report = build_status_report(
+    let mut remote_flywheel = Vec::new();
+    if args.all_nodes {
+        for node in &snapshot.nodes {
+            if node.is_local || node.peer_id == snapshot.local_peer_id || !node.online {
+                continue;
+            }
+            let enabled_projects = node
+                .projects
+                .iter()
+                .filter(|p| p.reflection_policy != ReflectionPolicy::Off)
+                .count();
+            let total_projects = node.projects.len();
+            if let Ok(val) = call_proxy_rpc(
+                client,
+                &node.peer_id,
+                ReadOnlyProxyMethod::TelemetryStatus.as_method_name(),
+                json!({}),
+            )
+            .await
+                && let Some(st) = val
+                    .get("status")
+                    .cloned()
+                    .and_then(|s| serde_json::from_value::<FlywheelHealthStatus>(s).ok())
+            {
+                remote_flywheel.push(RemoteFlywheelSummary {
+                    peer_id: node.peer_id.clone(),
+                    label: node.label.clone(),
+                    reflection: reflection_summary_from_flywheel(
+                        &st,
+                        enabled_projects,
+                        total_projects,
+                    ),
+                });
+            }
+        }
+    }
+
+    let report = build_status_report_with_flywheel(
         args.all_nodes,
         &daemon_info,
         &snapshot,
         &inbox_val,
-        synthesis.as_ref(),
+        local_flywheel.as_ref(),
+        remote_flywheel,
     );
     if args.json {
         print_json(&serde_json::to_value(&report)?)?;
@@ -1155,5 +1522,26 @@ mod tests {
         assert_eq!(json_val["daemon"]["pid"], 4242);
         assert_eq!(json_val["attention"]["total_pending"], 7);
         assert_eq!(json_val["reflection"]["nothing_notable"], 3);
+    }
+
+    #[test]
+    fn daemon_info_summary_extracts_model_from_model_config_object_and_string() {
+        let obj_info = json!({
+            "pid": 9001,
+            "default_model": ModelConfig::new("gemini-4-neon"),
+            "model_configured": true,
+            "iroh_relay_mode": "public",
+        });
+        let from_obj = DaemonInfoSummary::from_value(&obj_info);
+        assert_eq!(from_obj.default_model, "gemini-4-neon");
+        assert_eq!(from_obj.pid, 9001);
+        assert!(from_obj.model_configured);
+
+        let str_info = json!({
+            "pid": 9002,
+            "default_model": "gemini-3.1-pro-preview",
+        });
+        let from_str = DaemonInfoSummary::from_value(&str_info);
+        assert_eq!(from_str.default_model, "gemini-3.1-pro-preview");
     }
 }

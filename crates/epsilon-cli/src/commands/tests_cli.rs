@@ -855,7 +855,7 @@ fn persistent_flag_parses_across_all_session_and_swarm_commands() {
     .expect("parse session tools --no-persistent");
     match sess_tools.command {
         Some(Commands::Session(args)) => match args.command {
-            SessionCommands::Tools {
+            SessionCliCommands::Tools {
                 persistent,
                 no_persistent,
                 ..
@@ -863,7 +863,7 @@ fn persistent_flag_parses_across_all_session_and_swarm_commands() {
                 assert!(!persistent);
                 assert!(no_persistent);
             }
-            other => panic!("expected SessionCommands::Tools, got {other:?}"),
+            other => panic!("expected SessionCliCommands::Tools, got {other:?}"),
         },
         other => panic!("expected Session, got {other:?}"),
     }
@@ -1791,4 +1791,589 @@ fn board_tail_accepts_tail_alias_for_limit() {
             ..
         }))
     ));
+}
+
+#[test]
+fn parses_agent_spawn_with_skills_five_workspace_modes_and_pin() {
+    use crate::agent::{AgentCommands, build_agent_spawn_params};
+
+    for (raw_mode, expected) in [
+        ("none", CliWorkspaceMode::None),
+        ("isolated", CliWorkspaceMode::Isolated),
+        ("inherit", CliWorkspaceMode::Inherit),
+        ("worktree", CliWorkspaceMode::Worktree),
+        ("fork", CliWorkspaceMode::Fork),
+    ] {
+        let cli = parse_cli_from([
+            "epsilon",
+            "agent",
+            "spawn",
+            "--name",
+            "chief-of-staff",
+            "--skill",
+            "builtin:chief-of-staff",
+            "--skill",
+            "global:review",
+            "--workspace",
+            raw_mode,
+            "--pin",
+            "lovable-dev",
+            "--parent",
+            "mesh",
+            "--project",
+            "epsilon",
+            "--model",
+            "gemini-4-neon",
+            "--brief",
+            "Coordinate Wave 2",
+            "--persistent",
+            "--no-start",
+            "--json",
+        ])
+        .unwrap_or_else(|e| panic!("agent spawn --workspace {raw_mode} failed: {e}"));
+        match cli.command {
+            Some(Commands::Agent(args)) => {
+                assert!(args.json);
+                match args.command {
+                    AgentCommands::Spawn(spawn) => {
+                        assert_eq!(spawn.workspace, expected);
+                        assert_eq!(spawn.name.as_deref(), Some("chief-of-staff"));
+                        assert_eq!(
+                            spawn.skills,
+                            vec!["builtin:chief-of-staff", "global:review"]
+                        );
+                        assert_eq!(spawn.pin.as_deref(), Some("lovable-dev"));
+                        assert_eq!(spawn.parent.as_deref(), Some("mesh"));
+                        assert_eq!(spawn.project.as_deref(), Some("epsilon"));
+                        assert!(spawn.persistent);
+                        assert!(spawn.no_start);
+
+                        let payload = build_agent_spawn_params(&spawn).expect("build payload");
+                        assert_eq!(payload["kind"], "solo");
+                        assert_eq!(payload["workspace_mode"], raw_mode);
+                        assert_eq!(
+                            payload["skills"],
+                            serde_json::json!(["builtin:chief-of-staff", "global:review"])
+                        );
+                        assert_eq!(payload["pinned_node"], "lovable-dev");
+                        assert_eq!(payload["persistent_mode"], true);
+                        assert_eq!(payload["start"], false);
+                    }
+                    other => panic!("expected AgentCommands::Spawn, got {other:?}"),
+                }
+            }
+            other => panic!("expected Agent, got {other:?}"),
+        }
+    }
+
+    // Invalid un-namespaced skill fails closed.
+    let bad_cli = parse_cli_from(["epsilon", "agent", "spawn", "--skill", "chief-of-staff"])
+        .expect("parses before validation");
+    if let Some(Commands::Agent(args)) = bad_cli.command
+        && let AgentCommands::Spawn(spawn) = args.command
+    {
+        assert!(build_agent_spawn_params(&spawn).is_err());
+    }
+
+    // PR-02 compatibility: `swarm spawn --workspace isolated|none` also parses cleanly.
+    let sw = parse_cli_from([
+        "epsilon",
+        "swarm",
+        "spawn",
+        "reflector",
+        "--swarm",
+        "sw-1",
+        "--workspace",
+        "isolated",
+    ])
+    .expect("swarm spawn --workspace isolated");
+    assert!(matches!(
+        sw.command,
+        Some(Commands::Swarm(SwarmArgs {
+            command: SwarmCommands::Add {
+                workspace: CliWorkspaceMode::Isolated,
+                ..
+            },
+            ..
+        }))
+    ));
+}
+
+#[test]
+fn parses_card_snooze_and_remote_card_respond_and_formats_node_label() {
+    use crate::card::{
+        CardCommands, build_card_snooze_params, format_card_detail_with_node,
+        format_card_list_with_node, parse_snooze_until_ms,
+    };
+    use crate::status::validate_global_node_usage;
+    use epsilon_proto::{Card, CardKind, CardLifecycleState, PeerId, SwarmId};
+
+    // Relative duration & absolute epoch ms parsing.
+    let now = 1_700_000_000_000u64;
+    assert_eq!(parse_snooze_until_ms("30m", now).unwrap(), now + 1_800_000);
+    assert_eq!(parse_snooze_until_ms("1h", now).unwrap(), now + 3_600_000);
+    assert_eq!(parse_snooze_until_ms("4h", now).unwrap(), now + 14_400_000);
+    assert_eq!(parse_snooze_until_ms("1d", now).unwrap(), now + 86_400_000);
+    assert_eq!(parse_snooze_until_ms("2d", now).unwrap(), now + 172_800_000);
+    assert_eq!(
+        parse_snooze_until_ms("1700000099999", now).unwrap(),
+        1_700_000_099_999
+    );
+
+    // `epsilon card snooze <id> --until 2h --no-wake-on-activity --node gpu-box`
+    let snooze = parse_cli_from([
+        "epsilon",
+        "card",
+        "snooze",
+        "card-42",
+        "--until",
+        "2h",
+        "--no-wake-on-activity",
+        "--node",
+        "gpu-box",
+        "--json",
+    ])
+    .expect("card snooze");
+    assert!(snooze.node.is_none());
+    assert!(validate_global_node_usage(&snooze).is_ok());
+    match snooze.command {
+        Some(Commands::Card(args)) => {
+            assert!(args.json);
+            match args.command {
+                CardCommands::Snooze {
+                    card_id,
+                    until,
+                    unsnooze,
+                    no_wake_on_activity,
+                    node,
+                } => {
+                    assert_eq!(card_id, "card-42");
+                    assert_eq!(until.as_deref(), Some("2h"));
+                    assert!(!unsnooze);
+                    assert!(no_wake_on_activity);
+                    assert_eq!(node.as_deref(), Some("gpu-box"));
+                    let peer = PeerId::from("peer-gpu");
+                    let payload = build_card_snooze_params(
+                        &card_id,
+                        until.as_deref(),
+                        unsnooze,
+                        no_wake_on_activity,
+                        Some(&peer),
+                        now,
+                    )
+                    .expect("build snooze payload");
+                    assert_eq!(payload["card_id"], "card-42");
+                    assert_eq!(payload["snoozed_until_ms"], now + 7_200_000);
+                    assert_eq!(payload["wake_on_activity"], false);
+                    assert_eq!(payload["actor"], "user");
+                    assert_eq!(payload["peer_id"], "peer-gpu");
+                }
+                other => panic!("expected Snooze, got {other:?}"),
+            }
+        }
+        other => panic!("expected Card, got {other:?}"),
+    }
+
+    // `--unsnooze` clears `snoozed_until_ms` to null with `wake_on_activity = true`.
+    let unsnooze = parse_cli_from(["epsilon", "card", "snooze", "card-42", "--unsnooze"])
+        .expect("card unsnooze");
+    if let Some(Commands::Card(args)) = unsnooze.command
+        && let CardCommands::Snooze {
+            card_id,
+            until,
+            unsnooze,
+            no_wake_on_activity,
+            ..
+        } = args.command
+    {
+        let payload = build_card_snooze_params(
+            &card_id,
+            until.as_deref(),
+            unsnooze,
+            no_wake_on_activity,
+            None,
+            now,
+        )
+        .expect("build unsnooze payload");
+        assert_eq!(payload["snoozed_until_ms"], serde_json::Value::Null);
+        assert_eq!(payload["wake_on_activity"], true);
+    }
+
+    // `epsilon card respond <id> --node gpu-box` binds to CardCommands::Respond.node.
+    let remote_resp = parse_cli_from([
+        "epsilon", "card", "respond", "card-9", "--node", "gpu-box", "Approved",
+    ])
+    .expect("card respond --node");
+    assert!(remote_resp.node.is_none());
+    assert!(validate_global_node_usage(&remote_resp).is_ok());
+    assert!(matches!(
+        remote_resp.command,
+        Some(Commands::Card(crate::card::CardArgs {
+            command: CardCommands::Respond { ref node, .. },
+            ..
+        })) if node.as_deref() == Some("gpu-box")
+    ));
+
+    // Card list/detail render both delegated_by and node_label cleanly.
+    let card = Card {
+        card_id: "card-7".to_owned(),
+        swarm_id: SwarmId::from("sw-1"),
+        seq: 2,
+        from: "chief-of-staff".to_owned(),
+        delegated_by: Some("user".to_owned()),
+        to: vec!["user".to_owned()],
+        parent_card_id: None,
+        thread_id: None,
+        title: Some("Approve deploy".to_owned()),
+        kind: CardKind::Question {
+            prompt: "Ship?".to_owned(),
+            choices: vec![],
+            multi_select: false,
+            allow_freeform: true,
+        },
+        state: CardLifecycleState::Open,
+        created_at_ms: 100,
+        expires_at_ms: None,
+        responses: vec![],
+    };
+    let list_out = format_card_list_with_node(std::slice::from_ref(&card), Some("lovable-dev"));
+    assert!(list_out.contains("[lovable-dev] card-7"));
+    assert!(list_out.contains("chief-of-staff [delegated by user]"));
+    let detail_out = format_card_detail_with_node(&card, &[], Some("lovable-dev"));
+    assert!(detail_out.contains("node=lovable-dev"));
+    assert!(detail_out.contains("chief-of-staff [delegated by user]"));
+}
+
+#[test]
+fn global_node_covers_all_21_read_only_proxy_methods_and_blocks_mutations() {
+    use crate::status::{proxy_method_for_cli, validate_global_node_usage};
+    use epsilon_proto::ReadOnlyProxyMethod;
+    use std::collections::BTreeSet;
+
+    let read_cases: &[(&[&str], ReadOnlyProxyMethod)] = &[
+        (
+            &["epsilon", "--node", "gpu", "daemon", "info"],
+            ReadOnlyProxyMethod::DaemonInfo,
+        ),
+        (
+            &["epsilon", "--node", "gpu", "daemon", "status"],
+            ReadOnlyProxyMethod::DaemonInfo,
+        ),
+        (
+            &["epsilon", "--node", "gpu", "project", "list"],
+            ReadOnlyProxyMethod::ProjectList,
+        ),
+        (
+            &["epsilon", "--node", "gpu", "project", "get", "epsilon"],
+            ReadOnlyProxyMethod::ProjectGet,
+        ),
+        (
+            &["epsilon", "--node", "gpu", "swarm", "list"],
+            ReadOnlyProxyMethod::SwarmList,
+        ),
+        (
+            &[
+                "epsilon", "--node", "gpu", "swarm", "status", "--swarm", "sw-1",
+            ],
+            ReadOnlyProxyMethod::SwarmStatus,
+        ),
+        (
+            &[
+                "epsilon", "--node", "gpu", "swarm", "tree", "--swarm", "sw-1",
+            ],
+            ReadOnlyProxyMethod::SwarmTree,
+        ),
+        (
+            &["epsilon", "--node", "gpu", "agent", "list"],
+            ReadOnlyProxyMethod::AgentList,
+        ),
+        (
+            &["epsilon", "--node", "gpu", "agent", "get", "user-agent"],
+            ReadOnlyProxyMethod::AgentGet,
+        ),
+        (
+            &["epsilon", "--node", "gpu", "agent", "tree"],
+            ReadOnlyProxyMethod::AgentTree,
+        ),
+        (
+            &[
+                "epsilon", "--node", "gpu", "board", "tail", "--swarm", "sw-1",
+            ],
+            ReadOnlyProxyMethod::BoardTail,
+        ),
+        (
+            &[
+                "epsilon", "--node", "gpu", "board", "open", "--swarm", "sw-1",
+            ],
+            ReadOnlyProxyMethod::BoardList,
+        ),
+        (
+            &[
+                "epsilon", "--node", "gpu", "board", "threads", "--swarm", "sw-1",
+            ],
+            ReadOnlyProxyMethod::BoardThreads,
+        ),
+        (
+            &["epsilon", "--node", "gpu", "card", "list"],
+            ReadOnlyProxyMethod::CardList,
+        ),
+        (
+            &["epsilon", "--node", "gpu", "card", "show", "card-1"],
+            ReadOnlyProxyMethod::CardShow,
+        ),
+        (
+            &["epsilon", "--node", "gpu", "session", "list"],
+            ReadOnlyProxyMethod::SessionList,
+        ),
+        (
+            &["epsilon", "--node", "gpu", "session", "open", "sess-1"],
+            ReadOnlyProxyMethod::SessionOpen,
+        ),
+        (
+            &["epsilon", "--node", "gpu", "session", "tree", "sess-1"],
+            ReadOnlyProxyMethod::SessionTree,
+        ),
+        (
+            &["epsilon", "--node", "gpu", "task", "list"],
+            ReadOnlyProxyMethod::TaskList,
+        ),
+        (
+            &["epsilon", "--node", "gpu", "task", "status", "task-1"],
+            ReadOnlyProxyMethod::TaskStatus,
+        ),
+        (
+            &["epsilon", "--node", "gpu", "inbox", "list"],
+            ReadOnlyProxyMethod::InboxList,
+        ),
+        (
+            &["epsilon", "--node", "gpu", "telemetry", "status"],
+            ReadOnlyProxyMethod::TelemetryStatus,
+        ),
+    ];
+
+    let mut covered = BTreeSet::new();
+    for (argv, expected_method) in read_cases {
+        let cli = parse_cli_from(argv.iter().copied())
+            .unwrap_or_else(|e| panic!("failed to parse {argv:?}: {e}"));
+        assert_eq!(cli.node.as_deref(), Some("gpu"), "argv={argv:?}");
+        assert!(
+            validate_global_node_usage(&cli).is_ok(),
+            "expected --node allowed on {argv:?}"
+        );
+        assert_eq!(
+            proxy_method_for_cli(&cli),
+            Some(*expected_method),
+            "method mismatch for {argv:?}"
+        );
+        covered.insert(*expected_method);
+    }
+    assert_eq!(
+        covered.len(),
+        ReadOnlyProxyMethod::ALL.len(),
+        "CLI --node must cover all 21 ReadOnlyProxyMethod variants"
+    );
+
+    // Mutating commands must fail closed with global `--node`.
+    for blocked in [
+        &["epsilon", "--node", "gpu", "agent", "spawn", "--name", "w1"][..],
+        &["epsilon", "--node", "gpu", "card", "snooze", "card-1"][..],
+        &["epsilon", "--node", "gpu", "project", "delete", "epsilon"][..],
+        &[
+            "epsilon",
+            "--node",
+            "gpu",
+            "session",
+            "compact",
+            "--session",
+            "s1",
+        ][..],
+        &[
+            "epsilon",
+            "--node",
+            "gpu",
+            "session",
+            "tools",
+            "--session",
+            "s1",
+            "--google-search",
+        ][..],
+        &["epsilon", "--node", "gpu", "task", "kill", "task-1"][..],
+        &[
+            "epsilon", "--node", "gpu", "task", "status", "task-1", "--tail", "10",
+        ][..],
+        &["epsilon", "--node", "gpu", "inbox", "approve", "appr-1"][..],
+        &["epsilon", "--node", "gpu", "telemetry", "synthesize"][..],
+    ] {
+        let cli = parse_cli_from(blocked.iter().copied())
+            .unwrap_or_else(|e| panic!("parse blocked {blocked:?}: {e}"));
+        assert!(
+            validate_global_node_usage(&cli).is_err(),
+            "expected global --node blocked on {blocked:?}"
+        );
+    }
+}
+
+#[test]
+fn status_report_formats_canonical_inbox_projection_and_local_remote_flywheel() {
+    use crate::status::{
+        RemoteFlywheelSummary, build_status_report_with_flywheel, format_status_report,
+        reflection_summary_from_flywheel,
+    };
+    use epsilon_proto::reflection::FlywheelHealthStatus;
+    use epsilon_proto::{
+        GatewayNodeSnapshot, InboxProjectionItem, InboxProjectionSnapshot, InboxTier,
+        MeshGatewaySnapshot, NodeCapabilities, NodeTrustTier, PeerId, ProjectRecord, ProjectSlug,
+        ReflectionPolicy,
+    };
+
+    let local_peer = PeerId::from("a".repeat(64));
+    let remote_peer = PeerId::from("b".repeat(64));
+    let snapshot = MeshGatewaySnapshot {
+        local_peer_id: local_peer.clone(),
+        nodes: vec![
+            GatewayNodeSnapshot {
+                peer_id: local_peer,
+                label: "home".to_owned(),
+                trust_tier: NodeTrustTier::OwnerDevice,
+                is_local: true,
+                online: true,
+                capabilities: NodeCapabilities::default(),
+                projects: vec![ProjectRecord {
+                    slug: ProjectSlug::from("epsilon"),
+                    title: "epsilon".to_owned(),
+                    repo_path: "/repo".to_owned(),
+                    canonical_git_remote: None,
+                    default_model: None,
+                    token_budget: None,
+                    mcp_config_path: None,
+                    skills_paths: vec![],
+                    reflection_policy: ReflectionPolicy::OnAnomaly,
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                }],
+                swarms: vec![],
+                sessions: vec![],
+                last_refreshed_ms: Some(100),
+            },
+            GatewayNodeSnapshot {
+                peer_id: remote_peer.clone(),
+                label: "lovable-dev".to_owned(),
+                trust_tier: NodeTrustTier::DevServer,
+                is_local: false,
+                online: true,
+                capabilities: NodeCapabilities::default(),
+                projects: vec![],
+                swarms: vec![],
+                sessions: vec![],
+                last_refreshed_ms: Some(100),
+            },
+        ],
+        budgets: vec![],
+        pending_approvals_count: 1,
+    };
+    let proj = InboxProjectionSnapshot::from_items(
+        vec![
+            InboxProjectionItem {
+                id: "a1".to_owned(),
+                tier: InboxTier::NeedsApproval,
+                ..InboxProjectionItem::default()
+            },
+            InboxProjectionItem {
+                id: "q1".to_owned(),
+                tier: InboxTier::Questions,
+                ..InboxProjectionItem::default()
+            },
+            InboxProjectionItem {
+                id: "q2".to_owned(),
+                tier: InboxTier::Questions,
+                ..InboxProjectionItem::default()
+            },
+            InboxProjectionItem {
+                id: "al1".to_owned(),
+                tier: InboxTier::AlertsAndUpdates,
+                ..InboxProjectionItem::default()
+            },
+            InboxProjectionItem {
+                id: "sn1".to_owned(),
+                tier: InboxTier::Snoozed,
+                snoozed_until_ms: Some(9_999),
+                ..InboxProjectionItem::default()
+            },
+        ],
+        1_000,
+        1,
+        None,
+    );
+    let inbox_val = serde_json::json!({ "projection": proj });
+    let daemon_info = serde_json::json!({
+        "pid": 100,
+        "default_model": "gemini-4-neon",
+        "iroh_relay_mode": "public",
+    });
+    let local_fw = FlywheelHealthStatus {
+        total_unique_sessions_audited: 12,
+        anomalous_sessions: 2,
+        total_reflections: 5,
+        nothing_notable_count: 4,
+        nothing_notable_rate: 0.8,
+        defects_found_count: 1,
+        defects_emitted: 1,
+        defects_suppressed_dedup: 0,
+        defects_resolved: 1,
+        defects_verified_non_recurring: 1,
+        defects_recurred: 0,
+        defects_awaiting_verification: 0,
+        project_policies: Default::default(),
+        auto_reflection_enabled: true,
+        in_flight_reflectors: 0,
+        last_synthesis_at_ms: None,
+        last_synthesis_watermark_ms: 0,
+        last_synthesis_outcome: None,
+        next_synthesis_at_ms: None,
+        synthesis_cron_expression: None,
+    };
+    let remote_fw = FlywheelHealthStatus {
+        total_unique_sessions_audited: 7,
+        total_reflections: 3,
+        nothing_notable_count: 2,
+        defects_found_count: 1,
+        ..local_fw.clone()
+    };
+
+    let report = build_status_report_with_flywheel(
+        true,
+        &daemon_info,
+        &snapshot,
+        &inbox_val,
+        Some(&local_fw),
+        vec![RemoteFlywheelSummary {
+            peer_id: remote_peer,
+            label: "lovable-dev".to_owned(),
+            reflection: reflection_summary_from_flywheel(&remote_fw, 1, 1),
+        }],
+    );
+    assert!(report.attention.has_projection);
+    assert_eq!(report.attention.total_pending, 4);
+    assert_eq!(report.attention.needs_approval, 1);
+    assert_eq!(report.attention.questions, 2);
+    assert_eq!(report.attention.alerts_and_updates, 1);
+    assert_eq!(report.attention.snoozed, 1);
+
+    let rendered = format_status_report(&report);
+    assert!(
+        rendered.contains(
+            "Attention: 4 open (1 needs_approval, 2 questions, 1 alerts_and_updates, 1 snoozed)"
+        ),
+        "rendered:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("audited=12 reflections=5 (nothing_notable=4, defects=1)"),
+        "rendered:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("Remote Flywheel:")
+            && rendered
+                .contains("lovable-dev: audited=7 reflections=3 (nothing_notable=2, defects=1)"),
+        "rendered:\n{rendered}"
+    );
 }

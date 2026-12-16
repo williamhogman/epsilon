@@ -1,11 +1,20 @@
-//! Unified Layer-2 `epsilon agent {list,get,tree}` CLI subcommand (`[D73]`, ADR 0020).
+//! Unified Layer-2 `epsilon agent {list,get,tree,spawn}` CLI subcommand (`[D73]`, `OPP-03`,
+//! ADR 0020, ADR 0021).
+
+use std::str::FromStr;
 
 use clap::{Args, Subcommand};
 use epsilon_daemon::{RpcClient, RpcClientError, error_codes};
-use epsilon_proto::{AgentKind, AgentLifecycleState, AgentRecord, AgentTreeNode, WorkspaceMode};
+use epsilon_proto::{
+    AgentKind, AgentLifecycleState, AgentRecord, AgentTreeNode, ProjectSlug, SkillRef,
+    WorkspaceMode,
+};
 use serde_json::{Map, Value, json};
 
-use crate::commands::{CliError, CliResult, print_json};
+use crate::commands::{
+    CliError, CliResult, CliWorkspaceMode, ENV_EPSILON_AGENT, non_empty_env_string, print_json,
+    read_optional_text_or_file,
+};
 
 /// Arguments for `epsilon agent`.
 #[derive(Debug, Args)]
@@ -43,6 +52,140 @@ pub enum AgentCommands {
         #[arg(long, value_name = "ID")]
         swarm: Option<String>,
     },
+    /// Spawn a unified Layer-2 agent with skills, workspace isolation, and placement affinity (`OPP-03`, ADR 0021).
+    Spawn(AgentSpawnArgs),
+}
+
+/// Arguments for `epsilon agent spawn` (`OPP-03`, ADR 0021).
+#[derive(Debug, Args, Clone)]
+pub struct AgentSpawnArgs {
+    /// Agent name slug (e.g. `chief-of-staff`, `maker-1`).
+    #[arg(long, value_name = "NAME")]
+    pub name: Option<String>,
+    /// Optional explicit agent kind (`solo`, `swarm_member`, or `user_agent`; inferred from `--swarm` if omitted).
+    #[arg(long, value_name = "KIND")]
+    pub kind: Option<String>,
+    /// Optional parent scope or agent identifier.
+    #[arg(long, value_name = "ID")]
+    pub parent: Option<String>,
+    /// Optional target swarm ID (implies `swarm_member` unless `--kind` is set).
+    #[arg(long, value_name = "ID")]
+    pub swarm: Option<String>,
+    /// Optional owning project slug.
+    #[arg(long, value_name = "SLUG")]
+    pub project: Option<String>,
+    /// Boot skill reference (`builtin:<name>`, `global:<name>`, or `repo:<name>`); repeatable.
+    #[arg(long = "skill", value_name = "NS:NAME")]
+    pub skills: Vec<String>,
+    /// Workspace isolation mode (`none`, `isolated`, `inherit`, `worktree`, or `fork`).
+    #[arg(long, value_enum, default_value_t = CliWorkspaceMode::Inherit)]
+    pub workspace: CliWorkspaceMode,
+    /// Placement affinity node label or `PeerId` (affinity only; durability lives in `ScopeSyncLog`, ADR 0021).
+    #[arg(long, value_name = "NODE")]
+    pub pin: Option<String>,
+    /// Override model identifier for the spawned agent.
+    #[arg(long, value_name = "MODEL")]
+    pub model: Option<String>,
+    /// Inline assignment brief text.
+    #[arg(long, value_name = "TEXT", conflicts_with = "brief_file")]
+    pub brief: Option<String>,
+    /// Read assignment brief from a file path, or `-` for stdin.
+    #[arg(long, value_name = "PATH|-")]
+    pub brief_file: Option<String>,
+    /// Enable persistent mode on the spawned agent.
+    #[arg(long)]
+    pub persistent: bool,
+    /// Do not immediately start the agent turn even if a brief was provided.
+    #[arg(long)]
+    pub no_start: bool,
+}
+
+/// Validate and build the canonical `agent.spawn` RPC payload deterministically (`PR-01`, `PR-08`).
+pub fn build_agent_spawn_params(args: &AgentSpawnArgs) -> CliResult<Value> {
+    let kind = match args.kind.as_deref() {
+        Some(raw) => serde_json::from_value::<AgentKind>(Value::String(raw.trim().to_owned()))
+            .map_err(|_| {
+                CliError::Usage(format!(
+                    "invalid `--kind` '{raw}' (expected solo, swarm_member, or user_agent)"
+                ))
+            })?,
+        None if args.swarm.is_some() => AgentKind::SwarmMember,
+        None => AgentKind::Solo,
+    };
+
+    if let Some(ref name) = args.name
+        && name.trim().is_empty()
+    {
+        return Err(CliError::Usage("`--name` must not be empty".to_owned()));
+    }
+    if let Some(ref pin) = args.pin
+        && pin.trim().is_empty()
+    {
+        return Err(CliError::Usage("`--pin` must not be empty".to_owned()));
+    }
+    if let Some(ref project) = args.project {
+        ProjectSlug::parse(project).map_err(CliError::Usage)?;
+    }
+
+    let mut canonical_skills = Vec::with_capacity(args.skills.len());
+    for raw_skill in &args.skills {
+        let parsed = SkillRef::from_str(raw_skill.trim()).map_err(CliError::Usage)?;
+        canonical_skills.push(parsed.to_string());
+    }
+
+    let brief_text = read_optional_text_or_file(args.brief.clone(), args.brief_file.as_deref())?;
+    let ws_mode: WorkspaceMode = args.workspace.into();
+
+    let mut params = Map::new();
+    params.insert("kind".to_owned(), json!(kind));
+    params.insert("workspace_mode".to_owned(), json!(ws_mode));
+    params.insert("start".to_owned(), json!(!args.no_start));
+
+    if let Some(ref name) = args.name {
+        params.insert("name".to_owned(), Value::String(name.trim().to_owned()));
+    }
+    if let Some(ref parent) = args.parent {
+        if parent.trim().is_empty() {
+            return Err(CliError::Usage("`--parent` must not be empty".to_owned()));
+        }
+        params.insert("parent".to_owned(), Value::String(parent.trim().to_owned()));
+    }
+    if let Some(ref swarm_id) = args.swarm {
+        if swarm_id.trim().is_empty() {
+            return Err(CliError::Usage("`--swarm` must not be empty".to_owned()));
+        }
+        params.insert(
+            "swarm_id".to_owned(),
+            Value::String(swarm_id.trim().to_owned()),
+        );
+    }
+    if let Some(ref project) = args.project {
+        params.insert("project".to_owned(), Value::String(project.clone()));
+    }
+    if !canonical_skills.is_empty() {
+        params.insert("skills".to_owned(), json!(canonical_skills));
+    }
+    if let Some(ref pin) = args.pin {
+        params.insert(
+            "pinned_node".to_owned(),
+            Value::String(pin.trim().to_owned()),
+        );
+    }
+    if let Some(ref model) = args.model {
+        params.insert("model".to_owned(), Value::String(model.clone()));
+    }
+    if let Some(brief) = brief_text {
+        params.insert("brief".to_owned(), Value::String(brief));
+    }
+    if args.persistent {
+        params.insert("persistent_mode".to_owned(), json!(true));
+    }
+    if kind == AgentKind::SwarmMember {
+        let requester = non_empty_env_string(ENV_EPSILON_AGENT)
+            .unwrap_or_else(|| epsilon_core::COORDINATOR_NAME.to_owned());
+        params.insert("requester".to_owned(), Value::String(requester));
+    }
+    Ok(Value::Object(params))
 }
 
 /// Execute `epsilon agent {list,get,tree}` against the connected daemon RPC client (`[D73]`, ADR 0020).
@@ -159,6 +302,29 @@ pub async fn run_agent_command(
                 } else {
                     print!("{}", format_agent_tree(&roots));
                 }
+            }
+        }
+        AgentCommands::Spawn(spawn_args) => {
+            let mut params = build_agent_spawn_params(&spawn_args)?;
+            if spawn_args.workspace == CliWorkspaceMode::Inherit
+                && params.get("kind").and_then(Value::as_str) == Some("solo")
+                && let Ok(cwd) = std::env::current_dir()
+                && let Some(obj) = params.as_object_mut()
+            {
+                obj.entry("workspace_path".to_owned())
+                    .or_insert_with(|| Value::String(cwd.to_string_lossy().into_owned()));
+            }
+            let val = client.call("agent.spawn", params).await?;
+            if json_out {
+                print_json(&val)?;
+            } else if let Some(agent) = val
+                .get("agent")
+                .cloned()
+                .and_then(|v| serde_json::from_value::<AgentRecord>(v).ok())
+            {
+                print!("{}", format_agent_detail(&agent));
+            } else {
+                print_json(&val)?;
             }
         }
     }

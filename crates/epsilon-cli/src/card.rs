@@ -6,20 +6,27 @@
 //! bounded timeout.
 
 use std::collections::BTreeMap;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::{Args, Subcommand};
 use epsilon_daemon::RpcClient;
 use epsilon_proto::{
-    AlertSeverity, Card, CardChoice, CardKind, CardLifecycleState, DaemonEvent, EventScope, SwarmId,
+    AlertSeverity, Card, CardChoice, CardKind, CardLifecycleState, DaemonEvent, EventScope, PeerId,
+    SwarmId,
 };
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
 use crate::commands::{
-    CliError, CliResult, ENV_EPSILON_AGENT, ENV_EPSILON_SWARM, non_empty_env_string, print_json,
-    resolve_swarm_id,
+    CliError, CliResult, ENV_EPSILON_AGENT, ENV_EPSILON_SWARM, non_empty_env_string,
+    parse_duration_ms, print_json, resolve_swarm_id,
 };
+
+/// Default relative snooze window (1 hour) when `epsilon card snooze <id>` omits `--until`.
+pub const DEFAULT_CARD_SNOOZE_MS: u64 = 60 * 60 * 1000;
+
+/// Threshold distinguishing epoch milliseconds (13+ digits, >= 2001-09-09) from relative ms.
+const EPOCH_MS_THRESHOLD: u64 = 1_000_000_000_000;
 
 /// Default bounded timeout for `epsilon card await` / `--wait` when `--timeout` is omitted.
 pub const DEFAULT_CARD_AWAIT_TIMEOUT: Duration = Duration::from_secs(300);
@@ -151,8 +158,28 @@ pub enum CardCommands {
         /// Optional structured JSON response data.
         #[arg(long, value_name = "JSON")]
         data_json: Option<String>,
+        /// Target remote Personal Mesh peer by `PeerId` or node label (routes via `inbox.respond`, ADR 0021).
+        #[arg(long, value_name = "PEER_ID|LABEL")]
+        node: Option<String>,
         /// Freeform response text.
         text: Vec<String>,
+    },
+    /// Durably snooze or unsnooze a Card via `inbox.triage` (`CardTriageOp`, `OPP-06`, ADR 0021).
+    Snooze {
+        /// Target card ID.
+        card_id: String,
+        /// Relative duration (`30m`, `1h`, `4h`, `1d`, `2d`) or absolute epoch ms (default `1h`).
+        #[arg(long, value_name = "DURATION|MS", conflicts_with = "unsnooze")]
+        until: Option<String>,
+        /// Clear snooze immediately (`snoozed_until_ms = null`).
+        #[arg(long)]
+        unsnooze: bool,
+        /// Do not automatically wake this Card early when new causal activity arrives.
+        #[arg(long)]
+        no_wake_on_activity: bool,
+        /// Target remote Personal Mesh peer by `PeerId` or node label.
+        #[arg(long, value_name = "PEER_ID|LABEL")]
+        node: Option<String>,
     },
     /// Resolve a Card causally on the Board.
     Resolve {
@@ -229,6 +256,73 @@ pub enum CardCommands {
         #[arg(long, value_name = "DUR")]
         timeout: Option<String>,
     },
+}
+
+/// Parse a `--until` snooze argument as either an absolute epoch millisecond timestamp
+/// (`>= 1_000_000_000_000`) or a positive relative duration (`30m`, `1h`, `4h`, `1d`, `2d`, etc.)
+/// added to `now_ms` (`PR-08`, ADR 0021).
+pub fn parse_snooze_until_ms(raw: &str, now_ms: u64) -> CliResult<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CliError::Usage("`--until` must not be empty".to_owned()));
+    }
+    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        let val: u64 = trimmed
+            .parse()
+            .map_err(|_| CliError::Usage(format!("invalid `--until` value '{raw}'")))?;
+        if val == 0 {
+            return Err(CliError::Usage(
+                "`--until` must be greater than 0".to_owned(),
+            ));
+        }
+        if val >= EPOCH_MS_THRESHOLD {
+            return Ok(val);
+        }
+        return now_ms
+            .checked_add(val)
+            .ok_or_else(|| CliError::Usage(format!("`--until` '{raw}' overflows u64 ms")));
+    }
+    let dur_ms = parse_duration_ms(trimmed)?;
+    now_ms
+        .checked_add(dur_ms)
+        .ok_or_else(|| CliError::Usage(format!("`--until` '{raw}' overflows u64 ms")))
+}
+
+/// Deterministically build the `inbox.triage` RPC payload for `epsilon card snooze` (`PR-01`).
+pub fn build_card_snooze_params(
+    card_id: &str,
+    until: Option<&str>,
+    unsnooze: bool,
+    no_wake_on_activity: bool,
+    peer_id: Option<&PeerId>,
+    now_ms: u64,
+) -> CliResult<Value> {
+    let cid = card_id.trim();
+    if cid.is_empty() {
+        return Err(CliError::Usage("card_id must not be empty".to_owned()));
+    }
+    let snoozed_until_ms = if unsnooze {
+        None
+    } else if let Some(raw) = until {
+        Some(parse_snooze_until_ms(raw, now_ms)?)
+    } else {
+        Some(now_ms.saturating_add(DEFAULT_CARD_SNOOZE_MS))
+    };
+    let mut params = json!({
+        "card_id": cid,
+        "snoozed_until_ms": snoozed_until_ms,
+        "wake_on_activity": !no_wake_on_activity,
+        "actor": "user",
+    });
+    if let Some(peer) = peer_id
+        && let Some(obj) = params.as_object_mut()
+    {
+        obj.insert(
+            "peer_id".to_owned(),
+            Value::String(peer.as_str().to_owned()),
+        );
+    }
+    Ok(params)
 }
 
 /// Parse a bounded positive human duration (`500ms`, `30s`, `5m`, `1h`, or bare seconds) (`PR-08`).
@@ -391,6 +485,12 @@ pub async fn await_card_response(
 
 /// Format a deterministic human-readable list of [`Card`]s (`PR-01`).
 pub fn format_card_list(cards: &[Card]) -> String {
+    format_card_list_with_node(cards, None)
+}
+
+/// Format a deterministic human-readable list of [`Card`]s with optional `node_label` origin tag
+/// (`PR-01`, ADR 0021).
+pub fn format_card_list_with_node(cards: &[Card], node_label: Option<&str>) -> String {
     if cards.is_empty() {
         return "no cards".to_owned();
     }
@@ -411,8 +511,10 @@ pub fn format_card_list(cards: &[Card]) -> String {
             .as_deref()
             .map(|d| format!(" [delegated by {d}]"))
             .unwrap_or_default();
+        let origin_prefix = format_card_origin_tag(node_label);
         lines.push(format!(
-            "{} [{}|{}] {}{} -> {} (responses={}): {}",
+            "{}{} [{}|{}] {}{} -> {} (responses={}): {}",
+            origin_prefix,
             card.card_id,
             card.kind.kind_name(),
             card.state,
@@ -428,14 +530,28 @@ pub fn format_card_list(cards: &[Card]) -> String {
 
 /// Format one [`Card`] with its causal responses and nested child cards.
 pub fn format_card_detail(card: &Card, children: &[Card]) -> String {
+    format_card_detail_with_node(card, children, None)
+}
+
+/// Format one [`Card`] with optional `node_label` origin tag, causal responses, and nested children.
+pub fn format_card_detail_with_node(
+    card: &Card,
+    children: &[Card],
+    node_label: Option<&str>,
+) -> String {
     let mut out = Vec::new();
+    let node_suffix = node_label
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| format!(" node={l}"))
+        .unwrap_or_default();
     out.push(format!(
-        "card: {} (swarm={} seq={} kind={} state={})",
+        "card: {} (swarm={} seq={} kind={} state={}{})",
         card.card_id,
         card.swarm_id,
         card.seq,
         card.kind.kind_name(),
-        card.state
+        card.state,
+        node_suffix
     ));
     let card_delegated_suffix = card
         .delegated_by
@@ -704,12 +820,55 @@ pub async fn run_card_command(
             action,
             state,
             data_json,
+            node,
             text,
         } => {
-            let swarm_id = resolve_swarm_id(swarm)?;
             let sender = from
                 .or_else(|| non_empty_env_string(ENV_EPSILON_AGENT))
                 .unwrap_or_else(|| "user".to_owned());
+            let joined = text.join(" ");
+
+            // Remote card response via `--node <peer>` routes through `inbox.respond` (ADR 0021).
+            if let Some(ref node_selector) = node {
+                let snapshot = crate::status::fetch_gateway_snapshot(client, false).await?;
+                if let crate::status::ResolvedNodeTarget::Remote { peer_id, label } =
+                    crate::status::resolve_node_target(node_selector, &snapshot)?
+                {
+                    let resolved_swarm = swarm.or_else(|| non_empty_env_string(ENV_EPSILON_SWARM));
+                    let mut params = json!({
+                        "card_id": card_id,
+                        "peer_id": peer_id,
+                        "from": sender,
+                    });
+                    if let Some(obj) = params.as_object_mut() {
+                        if let Some(sw) = resolved_swarm {
+                            obj.insert("swarm_id".to_owned(), json!(sw));
+                        }
+                        if let Some(first_choice) = choices.first() {
+                            obj.insert("selected_choice".to_owned(), json!(first_choice));
+                        }
+                        if !joined.trim().is_empty() {
+                            obj.insert("answer".to_owned(), json!(joined));
+                            obj.insert("body".to_owned(), json!(joined));
+                        }
+                        if let Some(act) = action {
+                            obj.insert("action".to_owned(), json!(act));
+                        }
+                        if let Some(d) = delegated_by {
+                            obj.insert("delegated_by".to_owned(), json!(d));
+                        }
+                    }
+                    let val = client.call("inbox.respond", params).await?;
+                    if json_out {
+                        print_json(&val)?;
+                    } else {
+                        println!("responded to card {card_id} on node {label}");
+                    }
+                    return Ok(());
+                }
+            }
+
+            let swarm_id = resolve_swarm_id(swarm)?;
             let mut params = json!({
                 "swarm_id": swarm_id,
                 "card_id": card_id,
@@ -720,7 +879,6 @@ pub async fn run_card_command(
                 if let Some(act) = action {
                     obj.insert("action".to_owned(), json!(act));
                 }
-                let joined = text.join(" ");
                 if !joined.trim().is_empty() {
                     obj.insert("text".to_owned(), json!(joined));
                 }
@@ -748,6 +906,55 @@ pub async fn run_card_command(
                     .and_then(Value::as_str)
                     .unwrap_or("responded");
                 println!("responded to card {card_id} (state={st})");
+            }
+        }
+        CardCommands::Snooze {
+            card_id,
+            until,
+            unsnooze,
+            no_wake_on_activity,
+            node,
+        } => {
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let resolved_peer = match node.as_deref() {
+                Some(selector) => {
+                    let snapshot = crate::status::fetch_gateway_snapshot(client, false).await?;
+                    match crate::status::resolve_node_target(selector, &snapshot)? {
+                        crate::status::ResolvedNodeTarget::Local => None,
+                        crate::status::ResolvedNodeTarget::Remote { peer_id, .. } => Some(peer_id),
+                    }
+                }
+                None => None,
+            };
+            let params = build_card_snooze_params(
+                &card_id,
+                until.as_deref(),
+                unsnooze,
+                no_wake_on_activity,
+                resolved_peer.as_ref(),
+                now_ms,
+            )?;
+            let val = client.call("inbox.triage", params).await?;
+            if json_out {
+                print_json(&val)?;
+            } else if unsnooze {
+                println!("unsnoozed card {card_id}");
+            } else {
+                let ts = val
+                    .get("snoozed_until_ms")
+                    .and_then(Value::as_u64)
+                    .or_else(|| {
+                        val.get("triage")
+                            .and_then(|t| t.get("snoozed_until_ms"))
+                            .and_then(Value::as_u64)
+                    });
+                match ts {
+                    Some(until_ms) => println!("snoozed card {card_id} until {until_ms}"),
+                    None => println!("snoozed card {card_id}"),
+                }
             }
         }
         CardCommands::Resolve {
@@ -856,7 +1063,11 @@ pub async fn run_card_command(
                     .cloned()
                     .and_then(|v| serde_json::from_value(v).ok())
                     .unwrap_or_default();
-                println!("{}", format_card_list(&cards));
+                let label = val
+                    .get("node_label")
+                    .and_then(Value::as_str)
+                    .or(node_target);
+                println!("{}", format_card_list_with_node(&cards, label));
             }
         }
         CardCommands::Show { card_id, swarm } => {
@@ -888,7 +1099,11 @@ pub async fn run_card_command(
                     .cloned()
                     .and_then(|v| serde_json::from_value(v).ok())
                     .unwrap_or_default();
-                println!("{}", format_card_detail(&card, &children));
+                let label = val
+                    .get("node_label")
+                    .and_then(Value::as_str)
+                    .or(node_target);
+                println!("{}", format_card_detail_with_node(&card, &children, label));
             }
         }
         CardCommands::Await {
@@ -960,6 +1175,13 @@ async fn finish_await_output(
             )))
         }
     }
+}
+
+fn format_card_origin_tag(node_label: Option<&str>) -> String {
+    if let Some(label) = node_label.filter(|l| !l.trim().is_empty()) {
+        return format!("[{label}] ");
+    }
+    String::new()
 }
 
 fn build_card_kind_from_cli(

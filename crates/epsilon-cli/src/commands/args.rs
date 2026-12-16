@@ -117,13 +117,22 @@ where
     T: Into<OsString> + Clone,
 {
     let normalized = normalize_board_post_args(args);
-    let (saw_global_node, saw_subcommand_node) = classify_swarm_add_node_flags(&normalized);
+    let (saw_global_node, saw_subcommand_node) = classify_subcommand_node_flags(&normalized);
     let mut cli = RawCli::try_parse_from(normalized).map(Cli::from)?;
-    if let Some(Commands::Swarm(SwarmArgs {
-        command: SwarmCommands::Add { ref mut node, .. },
-        ..
-    })) = cli.command
-    {
+    let subcommand_node = match cli.command {
+        Some(Commands::Swarm(SwarmArgs {
+            command: SwarmCommands::Add { ref mut node, .. },
+            ..
+        })) => Some(node),
+        Some(Commands::Card(crate::card::CardArgs {
+            command:
+                crate::card::CardCommands::Respond { ref mut node, .. }
+                | crate::card::CardCommands::Snooze { ref mut node, .. },
+            ..
+        })) => Some(node),
+        _ => None,
+    };
+    if let Some(node) = subcommand_node {
         if saw_subcommand_node && !saw_global_node {
             cli.node = None;
         } else if saw_global_node && !saw_subcommand_node {
@@ -133,12 +142,13 @@ where
     Ok(cli)
 }
 
-/// Distinguish global `--node` (before `swarm add|spawn`) from remote worker dispatch `--node`
-/// (after `swarm add|spawn`, `[D68]`) when Clap propagates the shared `node` arg id.
-fn classify_swarm_add_node_flags(tokens: &[OsString]) -> (bool, bool) {
+/// Distinguish global `--node` (before `swarm add|spawn` or `card respond|snooze`) from explicit
+/// subcommand `--node` (after the subcommand, `[D68]`, ADR 0021) when Clap propagates the shared
+/// `node` arg id.
+fn classify_subcommand_node_flags(tokens: &[OsString]) -> (bool, bool) {
     let mut i = 1;
     let mut saw_global_node = false;
-    let swarm_idx = loop {
+    let (top_idx, expected_subs): (usize, &[&str]) = loop {
         let Some(tok) = tokens.get(i) else {
             return (false, false);
         };
@@ -167,13 +177,16 @@ fn classify_swarm_add_node_flags(tokens: &[OsString]) -> (bool, bool) {
             return (false, false);
         }
         if os_str_eq_ascii(tok, "swarm") {
-            break i;
+            break (i, &["add", "spawn"]);
+        }
+        if os_str_eq_ascii(tok, "card") {
+            break (i, &["respond", "snooze"]);
         }
         return (false, false);
     };
 
-    i = swarm_idx + 1;
-    let add_idx = loop {
+    i = top_idx + 1;
+    let sub_idx = loop {
         let Some(tok) = tokens.get(i) else {
             return (false, false);
         };
@@ -201,14 +214,14 @@ fn classify_swarm_add_node_flags(tokens: &[OsString]) -> (bool, bool) {
         if os_str_starts_with_ascii(tok, "-") {
             return (false, false);
         }
-        if os_str_eq_ascii(tok, "add") || os_str_eq_ascii(tok, "spawn") {
+        if expected_subs.iter().any(|s| os_str_eq_ascii(tok, s)) {
             break i;
         }
         return (false, false);
     };
 
     let mut saw_subcommand_node = false;
-    let mut j = add_idx + 1;
+    let mut j = sub_idx + 1;
     while j < tokens.len() {
         let tok = &tokens[j];
         if os_str_eq_ascii(tok, "--") {
@@ -517,8 +530,8 @@ pub enum Commands {
     Run(RunArgs),
     /// Inspect unified Layer-2 agents across solo sessions, swarm members, and User Agent (`[D73]`, ADR 0020).
     Agent(crate::agent::AgentArgs),
-    /// Inspect or configure session-level Gemini tools and prefix caching.
-    Session(SessionArgs),
+    /// Inspect or configure sessions (list, open, tree, tools, compact, promote).
+    Session(SessionCliArgs),
     /// Create, inspect, and manage first-class `Project` boundaries (ADR 0014, `[D58]`).
     Project(ProjectArgs),
     /// Create, inspect, and manage multi-agent swarms.
@@ -657,6 +670,7 @@ pub struct DaemonArgs {
 #[derive(Debug, Subcommand)]
 pub enum DaemonAction {
     /// Show status of the running local per-user daemon (`daemon.info`).
+    #[command(alias = "info")]
     Status(DaemonStatusArgs),
     /// Stop the running local per-user daemon gracefully via SIGTERM.
     Stop(DaemonStopArgs),
@@ -823,6 +837,100 @@ pub struct RunArgs {
     pub json: bool,
 }
 
+/// Top-level CLI arguments for `epsilon session` supporting both read-only inspection (`list`,
+/// `open`, `tree`, `OPP-12`) and session mutations (`tools`, `compact`, `promote`).
+#[derive(Debug, Args)]
+pub struct SessionCliArgs {
+    /// Emit machine-readable JSON output.
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    #[command(subcommand)]
+    pub command: SessionCliCommands,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SessionCliCommands {
+    /// List daemon sessions (`session.list`).
+    List,
+    /// Inspect one session snapshot (`session.open`).
+    Open {
+        /// Target session ID (defaults to `$EPSILON_SESSION`).
+        session_id: Option<String>,
+    },
+    /// Inspect the full branch tree for a session (`session.tree`).
+    Tree {
+        /// Target session ID (defaults to `$EPSILON_SESSION`).
+        session_id: Option<String>,
+    },
+    /// Inspect or toggle Gemini server-side tools and explicit prefix caching on a session (`[D29]`).
+    Tools {
+        /// Target session ID (defaults to `$EPSILON_SESSION`).
+        #[arg(long, value_name = "ID")]
+        session: Option<String>,
+        /// Enable Google Search grounding.
+        #[arg(long, conflicts_with = "no_google_search")]
+        google_search: bool,
+        /// Disable Google Search grounding.
+        #[arg(long)]
+        no_google_search: bool,
+        /// Enable URL Context tool.
+        #[arg(long, conflicts_with = "no_url_context")]
+        url_context: bool,
+        /// Disable URL Context tool.
+        #[arg(long)]
+        no_url_context: bool,
+        /// Enable Code Execution tool.
+        #[arg(long, conflicts_with = "no_code_execution")]
+        code_execution: bool,
+        /// Disable Code Execution tool.
+        #[arg(long)]
+        no_code_execution: bool,
+        /// Set explicit `CachedContent` resource name.
+        #[arg(long, value_name = "NAME", conflicts_with = "clear_cached_content")]
+        cached_content: Option<String>,
+        /// Clear explicit `CachedContent` prefix from this session.
+        #[arg(long)]
+        clear_cached_content: bool,
+        /// Enable persistent mode on this session.
+        #[arg(long, conflicts_with = "no_persistent")]
+        persistent: bool,
+        /// Disable persistent mode on this session.
+        #[arg(long)]
+        no_persistent: bool,
+    },
+    /// Append a lossless compaction node to a session (safe to self-call during a turn).
+    Compact {
+        /// Target session ID (defaults to `$EPSILON_SESSION`).
+        #[arg(long, value_name = "ID")]
+        session: Option<String>,
+        /// Number of most recent active-branch entries to keep verbatim after compaction.
+        #[arg(long, value_name = "N")]
+        keep_recent: Option<usize>,
+        /// Explicit compaction summary text (synthesized deterministically if omitted).
+        #[arg(long, value_name = "TEXT")]
+        summary: Option<String>,
+        /// Optional focus hint to highlight in the compaction summary.
+        #[arg(long, value_name = "TEXT")]
+        focus: Option<String>,
+    },
+    /// Losslessly promote a solo session into a new swarm's `coordinator` (`[D71]`, `PR-02`).
+    Promote {
+        /// Solo session ID to promote into the new swarm's coordinator.
+        #[arg(value_name = "SESSION_ID")]
+        session_id: String,
+        /// Target swarm ID for the newly created swarm.
+        #[arg(long, value_name = "SWARM_ID")]
+        swarm: String,
+        /// Optional human-readable swarm title.
+        #[arg(long, value_name = "TITLE")]
+        title: Option<String>,
+        /// Optional registered project slug owning the new swarm.
+        #[arg(long, value_name = "SLUG")]
+        project: Option<String>,
+    },
+}
+
 #[derive(Debug, Args)]
 pub struct SessionArgs {
     /// Emit machine-readable JSON output.
@@ -905,6 +1013,8 @@ pub enum SessionCommands {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum CliWorkspaceMode {
+    None,
+    Isolated,
     Inherit,
     Worktree,
     Fork,
@@ -913,6 +1023,8 @@ pub enum CliWorkspaceMode {
 impl From<CliWorkspaceMode> for WorkspaceMode {
     fn from(mode: CliWorkspaceMode) -> Self {
         match mode {
+            CliWorkspaceMode::None => Self::None,
+            CliWorkspaceMode::Isolated => Self::Isolated,
             CliWorkspaceMode::Inherit => Self::Inherit,
             CliWorkspaceMode::Worktree => Self::Worktree,
             CliWorkspaceMode::Fork => Self::Fork,
