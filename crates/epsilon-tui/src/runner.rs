@@ -13,8 +13,10 @@ use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use epsilon_proto::{
-    ApprovalRecord, ApprovalStatus, BoardMessage, EventScope, MeshGatewaySnapshot, ModelConfig,
-    ProjectRecord, ProjectSlug, ServerFrame, SessionEntry, SessionId, SwarmRoster, UserAgentRecord,
+    AgentRecord, AgentTreeNode, ApprovalRecord, ApprovalStatus, BoardMessage, BoardThreadSummary,
+    Card, EventScope, InboxItem, InboxProjectionSnapshot, MeshGatewaySnapshot, ModelConfig,
+    ProjectRecord, ProjectSlug, ResolvedBoardEntry, ServerFrame, SessionEntry, SessionId,
+    SwarmRoster, UserAgentRecord,
 };
 use ratatui::Terminal;
 use ratatui::backend::{Backend, CrosstermBackend};
@@ -25,7 +27,8 @@ use tracing::{debug, warn};
 
 use crate::render::render;
 use crate::state::{
-    AppState, DiscoveredModel, SessionSnapshot, SessionSummary, SwarmSnapshot, TuiAction,
+    AppState, DiscoveredModel, RemoteInboxNodeStatus, SessionSnapshot, SessionSummary,
+    SwarmSnapshot, TuiAction, project_legacy_inbox_snapshot,
 };
 use crate::transport::{ConnectionStatus, TransportError, TransportEvent, TuiTransport};
 
@@ -536,6 +539,25 @@ pub async fn dispatch_action<T: TuiTransport>(
                 if let Ok(val) = transport.call("board.tail", tail_params).await {
                     apply_board_tail_response(state, val);
                 }
+                if let Ok(val) = transport.board_threads(&active_swarm_id, false).await
+                    && let Some(threads) = val
+                        .get("threads")
+                        .cloned()
+                        .and_then(|v| serde_json::from_value::<Vec<BoardThreadSummary>>(v).ok())
+                {
+                    state.swarm_overlay.set_threads(threads);
+                }
+                if let Ok(val) = transport
+                    .card_list(json!({ "swarm_id": active_swarm_id }))
+                    .await
+                    && let Some(cards) = val
+                        .get("cards")
+                        .cloned()
+                        .and_then(|v| serde_json::from_value::<Vec<Card>>(v).ok())
+                {
+                    state.swarm_overlay.cards = cards.clone();
+                    state.cards = cards;
+                }
                 let scope = EventScope::Swarm(active_swarm_id);
                 let after_seq = state.last_seq(&scope);
                 let _ = transport
@@ -665,6 +687,337 @@ pub async fn dispatch_action<T: TuiTransport>(
                 }
             }
         }
+        TuiAction::ListAgents {
+            kind,
+            swarm_id,
+            project,
+        } => {
+            let mut params = serde_json::Map::new();
+            if let Some(k) = kind {
+                params.insert("kind".to_owned(), Value::String(k));
+            }
+            if let Some(sw) = swarm_id {
+                params.insert("swarm_id".to_owned(), json!(sw));
+            }
+            if let Some(p) = project {
+                params.insert("project".to_owned(), Value::String(p.as_str().to_owned()));
+            }
+            match transport.agent_list(Value::Object(params)).await {
+                Ok(val) => {
+                    let agents: Vec<AgentRecord> = val
+                        .get("agents")
+                        .cloned()
+                        .and_then(|v| serde_json::from_value(v).ok())
+                        .unwrap_or_default();
+                    state.apply_agents_list(agents);
+                }
+                Err(err) => {
+                    state.set_status_message(format!("agent.list failed: {err}"));
+                }
+            }
+        }
+        TuiAction::GetAgent { agent_id } => match transport.agent_get(&agent_id).await {
+            Ok(val) => {
+                if let Some(agent) = val
+                    .get("agent")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value::<AgentRecord>(v).ok())
+                    .or_else(|| serde_json::from_value::<AgentRecord>(val).ok())
+                {
+                    state.apply_agent_record(agent, "Agent");
+                } else {
+                    state.set_status_message("agent.get returned malformed payload");
+                }
+            }
+            Err(err) => {
+                state.set_status_message(format!("agent.get failed: {err}"));
+            }
+        },
+        TuiAction::AgentTree { swarm_id } => match transport.agent_tree(swarm_id.as_ref()).await {
+            Ok(val) => {
+                let roots: Vec<AgentTreeNode> = val
+                    .get("roots")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or_default();
+                state.apply_agent_tree(roots);
+            }
+            Err(err) => {
+                state.set_status_message(format!("agent.tree failed: {err}"));
+            }
+        },
+        TuiAction::SpawnAgent {
+            name,
+            kind,
+            swarm_id,
+            project,
+            workspace_mode,
+            skills,
+            model,
+            pin,
+            brief,
+            persistent,
+        } => {
+            let mut params = json!({
+                "kind": kind,
+                "workspace_mode": workspace_mode,
+            });
+            if let Some(obj) = params.as_object_mut() {
+                if let Some(n) = name {
+                    obj.insert("name".to_owned(), Value::String(n));
+                }
+                if let Some(sw) = swarm_id {
+                    obj.insert("swarm_id".to_owned(), json!(sw));
+                }
+                if let Some(p) = project {
+                    obj.insert("project".to_owned(), Value::String(p.as_str().to_owned()));
+                }
+                if !skills.is_empty() {
+                    obj.insert("skills".to_owned(), json!(skills));
+                }
+                if let Some(m) = model {
+                    obj.insert("model".to_owned(), Value::String(m));
+                }
+                if let Some(node) = pin {
+                    obj.insert("pinned_node".to_owned(), Value::String(node));
+                }
+                if let Some(b) = brief {
+                    obj.insert("brief".to_owned(), Value::String(b));
+                }
+                if persistent {
+                    obj.insert("persistent_mode".to_owned(), json!(true));
+                }
+            }
+            match transport.agent_spawn(params).await {
+                Ok(val) => {
+                    if let Some(agent) = val
+                        .get("agent")
+                        .cloned()
+                        .and_then(|v| serde_json::from_value::<AgentRecord>(v).ok())
+                    {
+                        state.apply_agent_record(agent, "Spawned agent");
+                    } else {
+                        state.set_status_message("Spawned agent");
+                    }
+                }
+                Err(err) => {
+                    state.set_status_message(format!("agent.spawn failed: {err}"));
+                }
+            }
+        }
+        TuiAction::ListCards {
+            swarm_id,
+            open_only,
+        } => {
+            let mut params = serde_json::Map::new();
+            if let Some(sw) = swarm_id {
+                params.insert("swarm_id".to_owned(), json!(sw));
+            }
+            if open_only {
+                params.insert("open_only".to_owned(), json!(true));
+            }
+            match transport.card_list(Value::Object(params)).await {
+                Ok(val) => {
+                    let cards: Vec<Card> = val
+                        .get("cards")
+                        .cloned()
+                        .and_then(|v| serde_json::from_value(v).ok())
+                        .unwrap_or_default();
+                    state.apply_cards_list(cards);
+                }
+                Err(err) => {
+                    state.set_status_message(format!("card.list failed: {err}"));
+                }
+            }
+        }
+        TuiAction::ShowCard { card_id, swarm_id } => {
+            match transport.card_show(&card_id, swarm_id.as_ref()).await {
+                Ok(val) => {
+                    if let Some(card) = val
+                        .get("card")
+                        .cloned()
+                        .and_then(|v| serde_json::from_value::<Card>(v).ok())
+                    {
+                        state.apply_card_detail(card);
+                    } else {
+                        state.set_status_message("card.show returned malformed payload");
+                    }
+                }
+                Err(err) => {
+                    state.set_status_message(format!("card.show failed: {err}"));
+                }
+            }
+        }
+        TuiAction::AskCard {
+            swarm_id,
+            prompt,
+            choices,
+            to,
+        } => {
+            let mut params = json!({
+                "swarm_id": swarm_id,
+                "from": "user",
+                "prompt": prompt,
+                "choices": choices,
+            });
+            if !to.is_empty()
+                && let Some(obj) = params.as_object_mut()
+            {
+                obj.insert("to".to_owned(), json!(to));
+            }
+            match transport.card_ask(params).await {
+                Ok(val) => {
+                    let cid = val.get("card_id").and_then(Value::as_str).unwrap_or("");
+                    state.set_status_message(format!("Card '{cid}' posted"));
+                }
+                Err(err) => {
+                    state.set_status_message(format!("card.ask failed: {err}"));
+                }
+            }
+        }
+        TuiAction::RespondCard {
+            card_id,
+            swarm_id,
+            text,
+            selected_choices,
+            action,
+        } => {
+            let mut params = json!({
+                "swarm_id": swarm_id,
+                "card_id": card_id,
+                "from": "user",
+                "selected_choices": selected_choices,
+            });
+            if let Some(obj) = params.as_object_mut() {
+                if let Some(t) = text {
+                    obj.insert("text".to_owned(), Value::String(t));
+                }
+                if let Some(act) = action {
+                    obj.insert("action".to_owned(), Value::String(act));
+                }
+            }
+            match transport.card_respond(params).await {
+                Ok(_) => {
+                    state.set_status_message(format!("Responded to card '{card_id}'"));
+                }
+                Err(err) => {
+                    state.set_status_message(format!("card.respond failed: {err}"));
+                }
+            }
+        }
+        TuiAction::RespondInbox {
+            card_id,
+            swarm_id,
+            peer_id,
+            selected_choice,
+            answer,
+            action,
+            body,
+            from,
+            delegated_by,
+        } => {
+            let mut params = json!({ "card_id": card_id });
+            if let Some(obj) = params.as_object_mut() {
+                if let Some(sw) = swarm_id {
+                    obj.insert("swarm_id".to_owned(), json!(sw));
+                }
+                if let Some(peer) = peer_id {
+                    obj.insert(
+                        "peer_id".to_owned(),
+                        Value::String(peer.as_str().to_owned()),
+                    );
+                }
+                if let Some(choice) = selected_choice {
+                    obj.insert("selected_choice".to_owned(), Value::String(choice));
+                }
+                if let Some(ans) = answer {
+                    obj.insert("answer".to_owned(), Value::String(ans));
+                }
+                if let Some(act) = action {
+                    obj.insert("action".to_owned(), Value::String(act));
+                }
+                if let Some(b) = body {
+                    obj.insert("body".to_owned(), Value::String(b));
+                }
+                if let Some(f) = from {
+                    obj.insert("from".to_owned(), Value::String(f));
+                }
+                if let Some(d) = delegated_by {
+                    obj.insert("delegated_by".to_owned(), Value::String(d));
+                }
+            }
+            match transport.inbox_respond(params).await {
+                Ok(_) => {
+                    state.set_status_message(format!("Responded to inbox card '{card_id}'"));
+                }
+                Err(err) => {
+                    state.set_status_message(format!("inbox.respond failed: {err}"));
+                }
+            }
+        }
+        TuiAction::TriageInbox {
+            card_id,
+            snoozed_until_ms,
+            wake_on_activity,
+            peer_id,
+        } => {
+            match transport
+                .inbox_triage(
+                    &card_id,
+                    snoozed_until_ms,
+                    wake_on_activity,
+                    peer_id.as_ref(),
+                )
+                .await
+            {
+                Ok(_) => {
+                    if let Some(ts) = snoozed_until_ms {
+                        state.set_status_message(format!("Snoozed card '{card_id}' until {ts}"));
+                    } else {
+                        state.set_status_message(format!("Unsnoozed card '{card_id}'"));
+                    }
+                }
+                Err(err) => {
+                    state.set_status_message(format!("inbox.triage failed: {err}"));
+                }
+            }
+        }
+        TuiAction::ListBoardThreads {
+            swarm_id,
+            open_only,
+        } => match transport.board_threads(&swarm_id, open_only).await {
+            Ok(val) => {
+                let threads: Vec<BoardThreadSummary> = val
+                    .get("threads")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or_default();
+                state.apply_board_threads(threads);
+            }
+            Err(err) => {
+                state.set_status_message(format!("board.threads failed: {err}"));
+            }
+        },
+        TuiAction::ListBoardEntries {
+            swarm_id,
+            thread_id,
+            open_only,
+        } => match transport
+            .board_list(&swarm_id, thread_id.as_deref(), open_only)
+            .await
+        {
+            Ok(val) => {
+                let entries: Vec<ResolvedBoardEntry> = val
+                    .get("entries")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or_default();
+                state.apply_board_entries(entries, thread_id);
+            }
+            Err(err) => {
+                state.set_status_message(format!("board.list failed: {err}"));
+            }
+        },
     }
     false
 }
@@ -740,15 +1093,41 @@ fn apply_board_tail_response(state: &mut AppState, val: Value) {
 }
 
 fn apply_inbox_list_response(state: &mut AppState, val: Value) {
-    let approvals: Option<Vec<ApprovalRecord>> = val
+    let canonical_projection: Option<InboxProjectionSnapshot> = val
+        .get("projection")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok());
+    let remote_nodes: Vec<RemoteInboxNodeStatus> = val
+        .get("remote_nodes")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    let approvals_opt: Option<Vec<ApprovalRecord>> = val
         .get("approvals")
         .cloned()
         .and_then(|v| serde_json::from_value(v).ok())
         .or_else(|| serde_json::from_value(val.clone()).ok());
-    let Some(approvals) = approvals else {
+
+    if canonical_projection.is_none() && approvals_opt.is_none() {
         state.set_status_message("inbox.list returned malformed payload");
         return;
-    };
+    }
+
+    let approvals = approvals_opt.unwrap_or_default();
+    let open_cards: Vec<Card> = val
+        .get("open_cards")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    let legacy_items: Vec<InboxItem> = val
+        .get("items")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+
+    let projection = canonical_projection
+        .unwrap_or_else(|| project_legacy_inbox_snapshot(&approvals, &open_cards, &legacy_items));
+
     let derived_pending = approvals
         .iter()
         .filter(|a| a.status == ApprovalStatus::Pending)
@@ -757,7 +1136,8 @@ fn apply_inbox_list_response(state: &mut AppState, val: Value) {
         .get("pending_count")
         .and_then(Value::as_u64)
         .map_or(derived_pending, |n| n as usize);
-    let summary: Vec<String> = approvals
+
+    let approval_summary: Vec<String> = approvals
         .iter()
         .filter(|a| a.status == ApprovalStatus::Pending)
         .take(4)
@@ -768,13 +1148,27 @@ fn apply_inbox_list_response(state: &mut AppState, val: Value) {
             )
         })
         .collect();
-    state.apply_inbox_list(approvals, pending_count);
-    if summary.is_empty() {
-        state.set_status_message("Inbox: 0 pending approvals");
-    } else {
+    let counts = projection.counts;
+    state.apply_inbox_projection(projection, remote_nodes, approvals, pending_count);
+
+    if !approval_summary.is_empty() {
         state.set_status_message(format!(
             "Inbox ({pending_count} pending): {}",
-            summary.join("; ")
+            approval_summary.join("; ")
+        ));
+    } else if counts.all_open() > 0 || counts.snoozed > 0 {
+        state.set_status_message(format!(
+            "Inbox: {} open ({} approvals, {} questions, {} alerts, {} snoozed)",
+            counts.all_open(),
+            counts.needs_approval,
+            counts.questions,
+            counts.alerts_and_updates,
+            counts.snoozed,
+        ));
+    } else {
+        state.set_status_message(format!(
+            "All clear — {} agents active",
+            state.active_agents_count()
         ));
     }
 }

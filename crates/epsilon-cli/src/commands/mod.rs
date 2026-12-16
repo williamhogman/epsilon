@@ -18,9 +18,13 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::Path;
 
-use epsilon_proto::{SessionId, SwarmId};
+use epsilon_proto::reflection::FlywheelHealthStatus;
+use epsilon_proto::{
+    ApprovalRecord, InboxProjectionSnapshot, ModelConfig, ReadOnlyProxyMethod, SessionId, SwarmId,
+    TaskInfo,
+};
 use epsilon_web::WebServerError;
-use serde_json::Value;
+use serde_json::{Value, json};
 use thiserror::Error;
 
 pub use self::args::*;
@@ -128,6 +132,35 @@ pub async fn run_cli(cli: Cli) -> CliResult<()> {
             run_web_command(&endpoints, autostart, args).await
         }
         Some(Commands::Daemon(args)) => {
+            if let Some(target) = node_target
+                && let Some(DaemonAction::Status(status_args)) = args.action
+            {
+                let conn = connect_rpc(ssh_host, ssh_key, &endpoints, autostart).await?;
+                let info = crate::status::call_read_rpc_with_node(
+                    conn.client(),
+                    Some(target),
+                    None,
+                    ReadOnlyProxyMethod::DaemonInfo.as_method_name(),
+                    json!({}),
+                )
+                .await?;
+                if status_args.json {
+                    print_json(&info)?;
+                } else {
+                    let summary = crate::status::DaemonInfoSummary::from_value(&info);
+                    println!(
+                        "daemon [node={target}] pid={} model={} relay={} turns={} tasks={} sessions={} swarms={}",
+                        summary.pid,
+                        summary.default_model,
+                        summary.iroh_relay_mode,
+                        summary.active_turns,
+                        summary.running_tasks,
+                        summary.sessions_count,
+                        summary.swarms_count,
+                    );
+                }
+                return Ok(());
+            }
             reject_ssh_for_local_command(ssh_host, "daemon")?;
             run_daemon_command(&endpoints, args).await
         }
@@ -149,11 +182,11 @@ pub async fn run_cli(cli: Cli) -> CliResult<()> {
         }
         Some(Commands::Session(args)) => {
             let conn = connect_rpc(ssh_host, ssh_key, &endpoints, autostart).await?;
-            run_session_command(conn.client(), args).await
+            run_session_cli_command(conn.client(), node_target, args).await
         }
         Some(Commands::Project(args)) => {
             let conn = connect_rpc(ssh_host, ssh_key, &endpoints, autostart).await?;
-            run_project_command(conn.client(), is_remote, args).await
+            run_project_command(conn.client(), is_remote, node_target, args).await
         }
         Some(Commands::Swarm(args)) => {
             if is_remote && matches!(args.command, SwarmCommands::Create { repo: None, .. }) {
@@ -179,6 +212,9 @@ pub async fn run_cli(cli: Cli) -> CliResult<()> {
         }
         Some(Commands::Task(args)) => {
             let conn = connect_rpc(ssh_host, ssh_key, &endpoints, autostart).await?;
+            if node_target.is_some() {
+                return run_task_read_with_node(conn.client(), node_target, args).await;
+            }
             run_task_command(conn.client(), is_remote, args).await
         }
         Some(Commands::Schedule(args)) => {
@@ -222,11 +258,18 @@ pub async fn run_cli(cli: Cli) -> CliResult<()> {
                 .await
         }
         Some(Commands::Inbox(args)) => {
+            if node_target.is_some() {
+                let conn = connect_rpc(ssh_host, ssh_key, &endpoints, autostart).await?;
+                return run_inbox_list_with_node(conn.client(), node_target, args).await;
+            }
             crate::policy_inbox::run_inbox_command(ssh_host, ssh_key, &endpoints, autostart, args)
                 .await
         }
         Some(Commands::Telemetry(args)) => {
             let conn = connect_rpc(ssh_host, ssh_key, &endpoints, autostart).await?;
+            if node_target.is_some() {
+                return run_telemetry_status_with_node(conn.client(), node_target, args).await;
+            }
             crate::telemetry::run_telemetry_command(conn.client(), args).await
         }
     }
@@ -457,7 +500,447 @@ pub(crate) fn non_empty_env_string(var: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn read_optional_text_or_file(
+async fn run_session_cli_command(
+    client: &epsilon_daemon::RpcClient,
+    node_target: Option<&str>,
+    args: SessionCliArgs,
+) -> CliResult<()> {
+    let json_out = args.json;
+    match args.command {
+        SessionCliCommands::List => {
+            let val = crate::status::call_read_rpc_with_node(
+                client,
+                node_target,
+                None,
+                ReadOnlyProxyMethod::SessionList.as_method_name(),
+                json!({}),
+            )
+            .await?;
+            if json_out {
+                print_json(&val)?;
+            } else {
+                let sessions = val
+                    .get("sessions")
+                    .and_then(Value::as_array)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                if sessions.is_empty() {
+                    println!("no sessions");
+                } else {
+                    for item in sessions {
+                        let meta = item.get("meta").unwrap_or(item);
+                        let sid = meta
+                            .get("session_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("-");
+                        let model = meta
+                            .get("model")
+                            .and_then(|m| m.get("model"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("-");
+                        let state = item.get("state").and_then(Value::as_str).unwrap_or("idle");
+                        let title = meta
+                            .get("title")
+                            .or_else(|| meta.get("agent_name"))
+                            .or_else(|| meta.get("project_key"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("-");
+                        println!("{sid}\t{state}\tmodel={model}\t{title}");
+                    }
+                }
+            }
+            Ok(())
+        }
+        SessionCliCommands::Open { session_id } => {
+            let sid = resolve_session_id(session_id)?;
+            let val = crate::status::call_read_rpc_with_node(
+                client,
+                node_target,
+                None,
+                ReadOnlyProxyMethod::SessionOpen.as_method_name(),
+                json!({ "session_id": sid }),
+            )
+            .await?;
+            if json_out {
+                print_json(&val)?;
+            } else {
+                let meta = val
+                    .get("meta")
+                    .or_else(|| val.get("session"))
+                    .unwrap_or(&val);
+                let model = meta
+                    .get("model")
+                    .and_then(|m| m.get("model"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("-");
+                let state = val.get("state").and_then(Value::as_str).unwrap_or("idle");
+                let entries_count = val
+                    .get("entries")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len);
+                println!("session {sid} state={state} model={model} entries={entries_count}");
+            }
+            Ok(())
+        }
+        SessionCliCommands::Tree { session_id } => {
+            let sid = resolve_session_id(session_id)?;
+            let val = crate::status::call_read_rpc_with_node(
+                client,
+                node_target,
+                None,
+                ReadOnlyProxyMethod::SessionTree.as_method_name(),
+                json!({ "session_id": sid }),
+            )
+            .await?;
+            if json_out {
+                print_json(&val)?;
+            } else {
+                let entries = val
+                    .get("entries")
+                    .and_then(Value::as_array)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                if entries.is_empty() {
+                    println!("session {sid}: no tree entries");
+                } else {
+                    println!("session {sid}: {} tree entry/entries", entries.len());
+                    for entry in entries {
+                        let id = entry.get("id").and_then(Value::as_str).unwrap_or("-");
+                        let parent = entry
+                            .get("parent_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("root");
+                        println!("  {id} (parent={parent})");
+                    }
+                }
+            }
+            Ok(())
+        }
+        SessionCliCommands::Tools {
+            session,
+            google_search,
+            no_google_search,
+            url_context,
+            no_url_context,
+            code_execution,
+            no_code_execution,
+            cached_content,
+            clear_cached_content,
+            persistent,
+            no_persistent,
+        } => {
+            if node_target.is_some() {
+                let sid = resolve_session_id(session)?;
+                let opened = crate::status::call_read_rpc_with_node(
+                    client,
+                    node_target,
+                    None,
+                    ReadOnlyProxyMethod::SessionOpen.as_method_name(),
+                    json!({ "session_id": sid }),
+                )
+                .await?;
+                if json_out {
+                    print_json(&json!({
+                        "session_id": sid,
+                        "model": opened.get("session").or_else(|| opened.get("meta")).and_then(|s| s.get("model")).cloned().unwrap_or(Value::Null),
+                    }))?;
+                } else if let Some(model) = opened
+                    .get("session")
+                    .or_else(|| opened.get("meta"))
+                    .and_then(|s| s.get("model"))
+                    .cloned()
+                    .and_then(|v| serde_json::from_value::<ModelConfig>(v).ok())
+                {
+                    println!(
+                        "session {} model={} search={} url_context={} code_exec={} cache={}",
+                        sid,
+                        model.model,
+                        model.google_search,
+                        model.url_context,
+                        model.code_execution,
+                        model.cached_content.as_deref().unwrap_or("-"),
+                    );
+                } else {
+                    print_json(&opened)?;
+                }
+                return Ok(());
+            }
+            run_session_command(
+                client,
+                SessionArgs {
+                    json: json_out,
+                    command: SessionCommands::Tools {
+                        session,
+                        google_search,
+                        no_google_search,
+                        url_context,
+                        no_url_context,
+                        code_execution,
+                        no_code_execution,
+                        cached_content,
+                        clear_cached_content,
+                        persistent,
+                        no_persistent,
+                    },
+                },
+            )
+            .await
+        }
+        SessionCliCommands::Compact {
+            session,
+            keep_recent,
+            summary,
+            focus,
+        } => {
+            run_session_command(
+                client,
+                SessionArgs {
+                    json: json_out,
+                    command: SessionCommands::Compact {
+                        session,
+                        keep_recent,
+                        summary,
+                        focus,
+                    },
+                },
+            )
+            .await
+        }
+        SessionCliCommands::Promote {
+            session_id,
+            swarm,
+            title,
+            project,
+        } => {
+            run_session_command(
+                client,
+                SessionArgs {
+                    json: json_out,
+                    command: SessionCommands::Promote {
+                        session_id,
+                        swarm,
+                        title,
+                        project,
+                    },
+                },
+            )
+            .await
+        }
+    }
+}
+
+async fn run_task_read_with_node(
+    client: &epsilon_daemon::RpcClient,
+    node_target: Option<&str>,
+    args: TaskArgs,
+) -> CliResult<()> {
+    let json_out = args.json;
+    match args.command {
+        TaskCommands::List { session, running } => {
+            let params = match session {
+                Some(sid) => json!({ "session_id": sid }),
+                None => json!({}),
+            };
+            let mut val = crate::status::call_read_rpc_with_node(
+                client,
+                node_target,
+                None,
+                ReadOnlyProxyMethod::TaskList.as_method_name(),
+                params,
+            )
+            .await?;
+            if running && let Some(arr) = val.get_mut("tasks").and_then(Value::as_array_mut) {
+                arr.retain(|item| {
+                    item.get("state")
+                        .and_then(|s| s.get("state"))
+                        .and_then(Value::as_str)
+                        == Some("running")
+                });
+            }
+            if json_out {
+                print_json(&val)?;
+            } else {
+                let tasks: Vec<TaskInfo> = val
+                    .get("tasks")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or_default();
+                if tasks.is_empty() {
+                    println!("no tasks");
+                } else {
+                    for task in tasks {
+                        println!(
+                            "{}\t{:?}\tsession={}\t{}",
+                            task.id, task.state, task.session_id, task.command
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }
+        TaskCommands::Status { id, .. } => {
+            let val = crate::status::call_read_rpc_with_node(
+                client,
+                node_target,
+                None,
+                ReadOnlyProxyMethod::TaskStatus.as_method_name(),
+                json!({ "task_id": id }),
+            )
+            .await?;
+            if json_out {
+                print_json(&val)?;
+            } else if let Some(task) = val
+                .get("task")
+                .and_then(|v| serde_json::from_value::<TaskInfo>(v.clone()).ok())
+            {
+                println!(
+                    "task {} state={:?} session={} cmd={}",
+                    task.id, task.state, task.session_id, task.command
+                );
+            } else {
+                print_json(&val)?;
+            }
+            Ok(())
+        }
+        _ => Err(CliError::Usage(
+            "global `--node` is only allowed on read-only task commands (`list`, `status`)"
+                .to_owned(),
+        )),
+    }
+}
+
+async fn run_inbox_list_with_node(
+    client: &epsilon_daemon::RpcClient,
+    node_target: Option<&str>,
+    args: crate::policy_inbox::InboxArgs,
+) -> CliResult<()> {
+    let json_out = args.json;
+    match args.command {
+        crate::policy_inbox::InboxCommands::List { all } => {
+            let val = crate::status::call_read_rpc_with_node(
+                client,
+                node_target,
+                None,
+                ReadOnlyProxyMethod::InboxList.as_method_name(),
+                json!({
+                    "pending_only": !all,
+                    "include_snoozed": true,
+                    "include_resolved": all,
+                }),
+            )
+            .await?;
+            if json_out {
+                print_json(&val)?;
+            } else if let Some(proj) = val
+                .get("projection")
+                .cloned()
+                .and_then(|v| serde_json::from_value::<InboxProjectionSnapshot>(v).ok())
+            {
+                if proj.items.is_empty() {
+                    println!("no inbox items");
+                } else {
+                    for item in &proj.items {
+                        let node_tag = item
+                            .node_label
+                            .as_deref()
+                            .or(node_target)
+                            .map(|l| format!("[{l}] "))
+                            .unwrap_or_default();
+                        let delegated = item
+                            .delegated_by
+                            .as_deref()
+                            .map(|d| format!(" (delegated by {d})"))
+                            .unwrap_or_default();
+                        println!(
+                            "{node_tag}{}\t[{}]\t{}{delegated}\t{}",
+                            item.id,
+                            item.tier,
+                            item.from.as_deref().unwrap_or("-"),
+                            item.title,
+                        );
+                    }
+                }
+            } else {
+                let approvals: Vec<ApprovalRecord> = val
+                    .get("approvals")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or_default();
+                if approvals.is_empty() {
+                    println!("no approval requests");
+                } else {
+                    for rec in approvals {
+                        println!(
+                            "{}\t{}\t{}\t{}\t{}\t{}",
+                            rec.approval_id,
+                            rec.status,
+                            rec.requester_label,
+                            rec.project,
+                            rec.swarm_id,
+                            rec.op_summary
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }
+        _ => Err(CliError::Usage(
+            "global `--node` is only allowed on read-only inbox command (`inbox list`)".to_owned(),
+        )),
+    }
+}
+
+async fn run_telemetry_status_with_node(
+    client: &epsilon_daemon::RpcClient,
+    node_target: Option<&str>,
+    args: crate::telemetry::TelemetryArgs,
+) -> CliResult<()> {
+    let json_out = args.json;
+    match args.command {
+        crate::telemetry::TelemetryCommands::Status { project } => {
+            let mut params = json!({});
+            if let Some(obj) = params.as_object_mut()
+                && let Some(p) = project
+            {
+                obj.insert("project".to_owned(), Value::String(p));
+            }
+            let val = crate::status::call_read_rpc_with_node(
+                client,
+                node_target,
+                None,
+                ReadOnlyProxyMethod::TelemetryStatus.as_method_name(),
+                params,
+            )
+            .await?;
+            if json_out {
+                print_json(&val)?;
+            } else if let Some(st) = val
+                .get("status")
+                .cloned()
+                .and_then(|v| serde_json::from_value::<FlywheelHealthStatus>(v).ok())
+            {
+                println!(
+                    "sessions={} anomalous={} reflections={} nothing_notable={} ({:.1}%) defects_found={}",
+                    st.total_unique_sessions_audited,
+                    st.anomalous_sessions,
+                    st.total_reflections,
+                    st.nothing_notable_count,
+                    st.nothing_notable_rate * 100.0,
+                    st.defects_found_count,
+                );
+            } else {
+                print_json(&val)?;
+            }
+            Ok(())
+        }
+        _ => Err(CliError::Usage(
+            "global `--node` is only allowed on read-only telemetry command (`telemetry status`)"
+                .to_owned(),
+        )),
+    }
+}
+
+pub(crate) fn read_optional_text_or_file(
     inline: Option<String>,
     file: Option<&str>,
 ) -> CliResult<Option<String>> {

@@ -3,7 +3,9 @@
 //!
 //! Guaranteed panic-free at every terminal dimension, including `0x0` and `20x6`.
 
-use epsilon_proto::{MemberState, PromptMode, SessionState, SystemNoticeKind, WorkspaceMode};
+use epsilon_proto::{
+    InboxTier, MemberState, PromptMode, SessionState, SystemNoticeKind, WorkspaceMode,
+};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -11,8 +13,8 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, Wrap};
 
 use crate::state::{
-    ActiveView, AppState, AssistantTurnItem, BashBlockItem, ImageMarkerItem, TranscriptItem,
-    member_state_label, session_state_label, thinking_level_label,
+    ActiveView, AppState, AssistantTurnItem, BashBlockItem, ImageMarkerItem, SwarmBoardTab,
+    TranscriptItem, member_state_label, session_state_label, thinking_level_label,
 };
 use crate::transport::ConnectionStatus;
 
@@ -87,6 +89,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState) {
         ActiveView::TreeOverlay => render_tree_overlay(frame, area, state),
         ActiveView::SwarmOverlay => render_swarm_overlay(frame, area, state),
         ActiveView::SessionsOverlay => render_sessions_overlay(frame, area, state),
+        ActiveView::InboxOverlay => render_inbox_overlay(frame, area, state),
     }
 }
 
@@ -692,8 +695,9 @@ fn render_status_bar(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     if !state.mesh_nodes.is_empty() {
         segments.push(format!("mesh:{} nodes", state.mesh_nodes.len()));
     }
-    if state.pending_approvals_count > 0 {
-        segments.push(format!("inbox:{} pending", state.pending_approvals_count));
+    let inbox_open = state.inbox_active_count();
+    if inbox_open > 0 {
+        segments.push(format!("inbox:{inbox_open} pending"));
     }
 
     if let Some(swarm_id) = state.active_swarm_id() {
@@ -984,8 +988,15 @@ fn render_swarm_board(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     if area.width == 0 || area.height == 0 {
         return;
     }
+    let tab = state.swarm_overlay.board_tab;
+    let title = format!(
+        " Durable Board [{}] (t: tab | threads:{} cards:{}) ",
+        tab.label(),
+        state.swarm_overlay.threads.len(),
+        state.swarm_overlay.cards.len(),
+    );
     let block = Block::default()
-        .title(" Durable Board ")
+        .title(title)
         .borders(Borders::TOP)
         .border_style(Style::default().fg(Color::DarkGray));
     let inner = block.inner(area);
@@ -994,35 +1005,147 @@ fn render_swarm_board(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         return;
     }
 
-    if state.swarm_overlay.board.is_empty() {
-        frame.render_widget(
-            Paragraph::new("No board messages yet.").style(Style::default().fg(Color::DarkGray)),
-            inner,
-        );
-        return;
-    }
-
-    let lines: Vec<Line<'static>> = state
-        .swarm_overlay
-        .board
-        .iter()
-        .map(|msg| {
-            let mut spans = vec![
-                Span::styled(
-                    format!("#{} ", msg.seq),
-                    Style::default().fg(Color::DarkGray),
-                ),
-                Span::styled(
-                    format!("{}: ", msg.from),
+    let lines: Vec<Line<'static>> = match tab {
+        SwarmBoardTab::Messages => {
+            if state.swarm_overlay.board.is_empty() {
+                frame.render_widget(
+                    Paragraph::new("No board messages yet.")
+                        .style(Style::default().fg(Color::DarkGray)),
+                    inner,
+                );
+                return;
+            }
+            state
+                .swarm_overlay
+                .board
+                .iter()
+                .map(|msg| {
+                    let mut spans = vec![
+                        Span::styled(
+                            format!("#{} ", msg.seq),
+                            Style::default().fg(Color::DarkGray),
+                        ),
+                        Span::styled(
+                            format!("{}: ", msg.from),
+                            Style::default()
+                                .fg(Color::Green)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                    ];
+                    spans.extend(render_mention_spans(&msg.body));
+                    Line::from(spans)
+                })
+                .collect()
+        }
+        SwarmBoardTab::Threads => {
+            if state.swarm_overlay.threads.is_empty() && state.swarm_overlay.entries.is_empty() {
+                frame.render_widget(
+                    Paragraph::new("No Board v2 threads yet. Press 't' to switch tabs.")
+                        .style(Style::default().fg(Color::DarkGray)),
+                    inner,
+                );
+                return;
+            }
+            let mut out = Vec::new();
+            for (idx, thread) in state.swarm_overlay.threads.iter().enumerate() {
+                let selected = idx == state.swarm_overlay.selected_thread;
+                let marker = if selected { "> " } else { "  " };
+                let state_tag = if thread.resolved {
+                    "resolved".to_owned()
+                } else if thread.open_decision_count > 0 {
+                    format!("open({} decision)", thread.open_decision_count)
+                } else {
+                    "open".to_owned()
+                };
+                let style = if selected {
                     Style::default()
-                        .fg(Color::Green)
-                        .add_modifier(Modifier::BOLD),
-                ),
-            ];
-            spans.extend(render_mention_spans(&msg.body));
-            Line::from(spans)
-        })
-        .collect();
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(Color::White)
+                };
+                out.push(Line::from(Span::styled(
+                    format!(
+                        "{marker}{} [{}|{}] entries={} @{}: {}",
+                        thread.thread_id,
+                        thread.root_kind,
+                        state_tag,
+                        thread.entry_count,
+                        thread.root_from,
+                        thread.root_body_preview
+                    ),
+                    style,
+                )));
+            }
+            if let Some(active_tid) = &state.swarm_overlay.active_thread_id
+                && !state.swarm_overlay.entries.is_empty()
+            {
+                out.push(Line::from(Span::styled(
+                    format!("── Thread {active_tid} entries ──"),
+                    Style::default().fg(Color::Yellow),
+                )));
+                for resolved in &state.swarm_overlay.entries {
+                    let entry = &resolved.entry;
+                    let delegated = entry
+                        .delegated_by
+                        .as_deref()
+                        .map(|d| format!(" (delegated by {d})"))
+                        .unwrap_or_default();
+                    let status = if resolved.is_resolved {
+                        " [RESOLVED]"
+                    } else {
+                        ""
+                    };
+                    out.push(Line::from(Span::styled(
+                        format!(
+                            "  #{} [{}] {}{delegated}{status}: {}",
+                            entry.seq, entry.kind, entry.from, entry.body
+                        ),
+                        Style::default().fg(Color::Gray),
+                    )));
+                }
+            }
+            out
+        }
+        SwarmBoardTab::Cards => {
+            if state.swarm_overlay.cards.is_empty() {
+                frame.render_widget(
+                    Paragraph::new("No Cards yet.").style(Style::default().fg(Color::DarkGray)),
+                    inner,
+                );
+                return;
+            }
+            state
+                .swarm_overlay
+                .cards
+                .iter()
+                .map(|card| {
+                    let delegated = card
+                        .delegated_by
+                        .as_deref()
+                        .map(|d| format!(" (delegated by {d})"))
+                        .unwrap_or_default();
+                    let title = card
+                        .title
+                        .as_deref()
+                        .filter(|t| !t.trim().is_empty())
+                        .unwrap_or_else(|| card.kind.summary_text());
+                    Line::from(Span::styled(
+                        format!(
+                            "{} [{}|{}] {}{delegated} (replies={}): {}",
+                            card.card_id,
+                            card.kind.kind_name(),
+                            card.state,
+                            card.from,
+                            card.responses.len(),
+                            title
+                        ),
+                        Style::default().fg(Color::White),
+                    ))
+                })
+                .collect()
+        }
+    };
 
     let total_visual = count_wrapped_lines(&lines, inner.width);
     let viewport = inner.height as usize;
@@ -1115,6 +1238,190 @@ fn render_sessions_overlay(frame: &mut Frame<'_>, area: Rect, state: &AppState) 
 
     let para = Paragraph::new(Text::from(lines)).scroll((scroll as u16, 0));
     frame.render_widget(para, inner);
+}
+
+fn inbox_tier_heading(tier: InboxTier) -> (&'static str, Color) {
+    match tier {
+        InboxTier::NeedsApproval => ("Needs Approval", Color::Red),
+        InboxTier::Questions => ("Questions", Color::Yellow),
+        InboxTier::AlertsAndUpdates => ("Alerts & Updates", Color::Cyan),
+        InboxTier::Snoozed => ("Snoozed", Color::Magenta),
+        InboxTier::Resolved => ("Resolved", Color::DarkGray),
+    }
+}
+
+fn render_inbox_overlay(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+    let modal = centered_rect(92, 86, area);
+    if modal.width < 4 || modal.height < 3 {
+        return;
+    }
+    frame.render_widget(Clear, modal);
+
+    let block = Block::default()
+        .title(" Attention Inbox — a: approve | d: deny | r/Enter: reply | s: snooze | R: refresh | Esc: close ")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan));
+    let inner = block.inner(modal);
+    frame.render_widget(block, modal);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let counts = state.inbox_overlay.snapshot.counts;
+    let summary_height = u16::from(inner.height >= 3);
+    let reply_height = u16::from(state.inbox_overlay.replying && inner.height >= 4);
+    let mut constraints = Vec::with_capacity(3);
+    if summary_height > 0 {
+        constraints.push(Constraint::Length(summary_height));
+    }
+    constraints.push(Constraint::Min(0));
+    if reply_height > 0 {
+        constraints.push(Constraint::Length(reply_height));
+    }
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints(constraints)
+        .split(inner);
+    let mut idx = 0usize;
+
+    if summary_height > 0 {
+        let remote_suffix = if state.inbox_overlay.remote_nodes.is_empty() {
+            String::new()
+        } else {
+            let ok_nodes = state
+                .inbox_overlay
+                .remote_nodes
+                .iter()
+                .filter(|n| n.ok)
+                .count();
+            format!(
+                " | remote:{}/{}",
+                ok_nodes,
+                state.inbox_overlay.remote_nodes.len()
+            )
+        };
+        let summary_line = format!(
+            "Approvals:{} | Questions:{} | Alerts:{} | Snoozed:{} | Resolved:{}{remote_suffix}",
+            counts.needs_approval,
+            counts.questions,
+            counts.alerts_and_updates,
+            counts.snoozed,
+            counts.resolved,
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                summary_line,
+                Style::default().fg(Color::Gray),
+            ))),
+            chunks[idx],
+        );
+        idx += 1;
+    }
+
+    let list_area = chunks[idx];
+    idx += 1;
+
+    let visible = state.inbox_overlay.visible_items();
+    if visible.is_empty() {
+        let active = state.active_agents_count();
+        let calm = format!("All clear — {active} agents active");
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                calm,
+                Style::default().fg(Color::Green),
+            ))),
+            list_area,
+        );
+    } else if list_area.width > 0 && list_area.height > 0 {
+        let selected_idx = state
+            .inbox_overlay
+            .selected
+            .min(visible.len().saturating_sub(1));
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        let mut selected_visual_line = 0usize;
+        let mut flat_idx = 0usize;
+
+        for &tier in InboxTier::ALL {
+            let tier_items: Vec<_> = visible
+                .iter()
+                .copied()
+                .filter(|item| item.tier == tier)
+                .collect();
+            if tier_items.is_empty() {
+                continue;
+            }
+            let (heading, color) = inbox_tier_heading(tier);
+            lines.push(Line::from(Span::styled(
+                format!("── {heading} ({}) ──", tier_items.len()),
+                Style::default().fg(color).add_modifier(Modifier::BOLD),
+            )));
+            for item in tier_items {
+                let is_selected = flat_idx == selected_idx;
+                if is_selected {
+                    selected_visual_line = lines.len();
+                }
+                let marker = if is_selected { ">" } else { " " };
+                let origin_tag = item
+                    .node_label
+                    .as_deref()
+                    .filter(|l| !l.is_empty())
+                    .map(|l| format!("[{l}] "))
+                    .or_else(|| {
+                        item.peer_id
+                            .as_ref()
+                            .map(|p| format!("[{}] ", state.peer_label(p)))
+                    })
+                    .unwrap_or_default();
+                let actor = item.from.as_deref().unwrap_or("agent");
+                let delegated_badge = item
+                    .delegated_by
+                    .as_deref()
+                    .filter(|d| !d.is_empty())
+                    .map(|d| format!(" (delegated by {d})"))
+                    .unwrap_or_default();
+                let snooze_badge = item
+                    .snoozed_until_ms
+                    .map(|ts| format!(" [snoozed:{ts}]"))
+                    .unwrap_or_default();
+                let label = if !item.title.trim().is_empty() {
+                    item.title.as_str()
+                } else {
+                    item.summary.as_str()
+                };
+                let text =
+                    format!("{marker} {origin_tag}{actor}{delegated_badge}: {label}{snooze_badge}");
+                let style = if is_selected {
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(Color::White)
+                };
+                lines.push(Line::from(Span::styled(text, style)));
+                flat_idx += 1;
+            }
+        }
+
+        let viewport = (list_area.height as usize).max(1);
+        let scroll = selected_visual_line.saturating_sub(viewport.saturating_sub(1));
+        let para = Paragraph::new(Text::from(lines)).scroll((scroll as u16, 0));
+        frame.render_widget(para, list_area);
+    }
+
+    if reply_height > 0 && idx < chunks.len() {
+        let reply_line = format!(
+            "Reply: {}_  (Enter: send | Esc: cancel)",
+            state.inbox_overlay.reply_composer.text()
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                reply_line,
+                Style::default().fg(Color::Yellow),
+            ))),
+            chunks[idx],
+        );
+    }
 }
 
 fn format_token_usage(state: &AppState) -> String {

@@ -204,7 +204,9 @@ pub enum BusRendezvousCommands {
     Discover(BusRendezvousDiscoverArgs),
     /// Encrypt and post a zero-knowledge envelope (`mesh.rendezvous.post`).
     Post(BusRendezvousPostArgs),
-    /// Poll and decrypt zero-knowledge envelopes (`mesh.rendezvous.poll`).
+    /// Fetch and decrypt zero-knowledge envelopes (PR-02 diagnostic subcommand; daemon sync uses
+    /// push/inbound supervisors, `OPP-08`, ADR 0021).
+    #[command(alias = "fetch")]
     Poll(BusRendezvousPollArgs),
 }
 

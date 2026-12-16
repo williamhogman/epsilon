@@ -5,7 +5,9 @@ use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 
-use epsilon_proto::{EventEnvelope, ProjectSlug, RpcError, ServerFrame, SessionId, SwarmId};
+use epsilon_proto::{
+    EventEnvelope, PeerId, ProjectSlug, RpcError, ServerFrame, SessionId, SwarmId,
+};
 use serde_json::{Value, json};
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
@@ -165,9 +167,136 @@ pub trait TuiTransport: Send {
         )
     }
 
-    /// Query `inbox.list` (`[D70]`, ADR 0019).
+    /// Query canonical cross-node `inbox.list` (`OPP-07`, `[D70]`, `[D83]`, ADR 0019, ADR 0021).
     fn inbox_list(&self, pending_only: bool) -> BoxFuture<'_, Result<Value, TransportError>> {
-        self.call("inbox.list", json!({ "pending_only": pending_only }))
+        self.call(
+            "inbox.list",
+            json!({
+                "pending_only": pending_only,
+                "include_remote": true,
+                "include_snoozed": true,
+                "include_resolved": !pending_only,
+            }),
+        )
+    }
+
+    /// Durable Card snooze/unsnooze triage via `inbox.triage` (`OPP-06`, ADR 0021).
+    fn inbox_triage(
+        &self,
+        card_id: &str,
+        snoozed_until_ms: Option<u64>,
+        wake_on_activity: bool,
+        peer_id: Option<&PeerId>,
+    ) -> BoxFuture<'_, Result<Value, TransportError>> {
+        let mut params = json!({
+            "card_id": card_id,
+            "snoozed_until_ms": snoozed_until_ms,
+            "wake_on_activity": wake_on_activity,
+            "actor": "user",
+        });
+        if let Some(peer) = peer_id
+            && let Some(obj) = params.as_object_mut()
+        {
+            obj.insert(
+                "peer_id".to_owned(),
+                Value::String(peer.as_str().to_owned()),
+            );
+        }
+        self.call("inbox.triage", params)
+    }
+
+    /// Respond to a local or cross-node Attention Inbox Card via `inbox.respond` (ADR 0021).
+    fn inbox_respond(&self, params: Value) -> BoxFuture<'_, Result<Value, TransportError>> {
+        self.call("inbox.respond", params)
+    }
+
+    /// List unified Layer-2 agents via `agent.list` (`[D73]`, ADR 0020).
+    fn agent_list(&self, params: Value) -> BoxFuture<'_, Result<Value, TransportError>> {
+        self.call("agent.list", params)
+    }
+
+    /// Inspect one Layer-2 agent via `agent.get` (`[D73]`, ADR 0020).
+    fn agent_get(&self, agent_id: &str) -> BoxFuture<'_, Result<Value, TransportError>> {
+        self.call("agent.get", json!({ "agent_id": agent_id }))
+    }
+
+    /// Query hierarchical Layer-2 agent tree via `agent.tree` (`[D73]`, ADR 0020).
+    fn agent_tree(
+        &self,
+        swarm_id: Option<&SwarmId>,
+    ) -> BoxFuture<'_, Result<Value, TransportError>> {
+        let params = match swarm_id {
+            Some(id) => json!({ "swarm_id": id }),
+            None => json!({}),
+        };
+        self.call("agent.tree", params)
+    }
+
+    /// Spawn a unified Layer-2 agent via `agent.spawn` (`OPP-03`, ADR 0021).
+    fn agent_spawn(&self, params: Value) -> BoxFuture<'_, Result<Value, TransportError>> {
+        self.call("agent.spawn", params)
+    }
+
+    /// List causal Board Cards via `card.list` (`[D78]`, ADR 0020).
+    fn card_list(&self, params: Value) -> BoxFuture<'_, Result<Value, TransportError>> {
+        self.call("card.list", params)
+    }
+
+    /// Show one causal Board Card via `card.show` (`[D78]`, ADR 0020).
+    fn card_show(
+        &self,
+        card_id: &str,
+        swarm_id: Option<&SwarmId>,
+    ) -> BoxFuture<'_, Result<Value, TransportError>> {
+        let mut params = json!({ "card_id": card_id });
+        if let Some(id) = swarm_id
+            && let Some(obj) = params.as_object_mut()
+        {
+            obj.insert("swarm_id".to_owned(), json!(id));
+        }
+        self.call("card.show", params)
+    }
+
+    /// Ask a structured question Card via `card.ask` (`[D78]`, ADR 0020).
+    fn card_ask(&self, params: Value) -> BoxFuture<'_, Result<Value, TransportError>> {
+        self.call("card.ask", params)
+    }
+
+    /// Respond to a local causal Board Card via `card.respond` (`[D78]`, ADR 0020).
+    fn card_respond(&self, params: Value) -> BoxFuture<'_, Result<Value, TransportError>> {
+        self.call("card.respond", params)
+    }
+
+    /// List Board v2 threads via `board.threads` (`[D75]`, ADR 0020).
+    fn board_threads(
+        &self,
+        swarm_id: &SwarmId,
+        open_only: bool,
+    ) -> BoxFuture<'_, Result<Value, TransportError>> {
+        self.call(
+            "board.threads",
+            json!({ "swarm_id": swarm_id, "open_only": open_only }),
+        )
+    }
+
+    /// List canonical Board v2 entries via `board.list` (`[D75]`, ADR 0020).
+    fn board_list(
+        &self,
+        swarm_id: &SwarmId,
+        thread_id: Option<&str>,
+        open_only: bool,
+    ) -> BoxFuture<'_, Result<Value, TransportError>> {
+        let mut params = json!({
+            "swarm_id": swarm_id,
+            "canonical": true,
+            "open_only": open_only,
+        });
+        if let Some(tid) = thread_id
+            && let Some(obj) = params.as_object_mut()
+        {
+            obj.insert("thread_id".to_owned(), Value::String(tid.to_owned()));
+        }
+        self.call("board.list", params)
     }
 
     /// Approve a pending local Attention Inbox item via `inbox.approve` (`[D70]`, ADR 0019).
