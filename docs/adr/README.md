@@ -93,3 +93,4 @@ commit or SHA-256 reviewed, concrete checks tried, and result (`REFUTED` or
 | [0021](0021-five-primitive-consolidation-scopesynclog-and-layer-dag.md) | Five-primitive consolidation, ScopeSyncLog persistence, and downward-only layer DAG | Accepted | Owner [D80], [D84], [D85] |
 | [0022](0022-external-ci-gate-enforcement.md) | Enforce mechanical gates externally via GitHub Actions CI | Accepted | ADR 0015 reviewer (`f005a7d1`) |
 | [0023](0023-verdict-validity-and-freshness.md) | Define mechanical verdict validity and freshness rules | Accepted | ADR 0015 reviewer (`f005a7d1`) |
+| [0024](0024-mesh-first-transport-and-full-node-rpc.md) | Mesh-first unified DaemonTransport and receiver-enforced full-node RPC | Proposed | Pending owner review |
