@@ -83,6 +83,13 @@ pub const DEFAULT_AUTO_COMPACT_PROMPT_TOKENS: u64 = 350_000;
 /// Default number of most recent active-branch entries kept verbatim by between-turn auto-compaction.
 pub const DEFAULT_AUTO_COMPACT_KEEP_RECENT: usize = 24;
 
+/// Proposed default retry cap for transient model transport failures (TBD, measure first).
+pub const MAX_TRANSIENT_TURN_RETRIES: usize = 3;
+
+/// Proposed base exponential backoff in milliseconds (`1s`, `2s`, `4s`) for transient model
+/// transport retries (TBD, measure first).
+pub const DEFAULT_TRANSIENT_RETRY_BASE_BACKOFF_MS: u64 = 1_000;
+
 /// Summary metadata returned by `session.list` and snapshots.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionSummary {
@@ -100,6 +107,8 @@ pub struct SessionSummary {
     pub swarm_id: Option<SwarmId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_name: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_reflector: bool,
     pub created_at_ms: u64,
     pub entries_count: usize,
 }
@@ -203,6 +212,7 @@ pub(crate) struct SessionRecord {
     swarm_id: Option<SwarmId>,
     agent_name: Option<String>,
     control: StdMutex<AgentControlHandle>,
+    cancel_notify: Arc<Notify>,
     event_tx: futures::channel::mpsc::UnboundedSender<DaemonEvent>,
     flush_events_tx: mpsc::UnboundedSender<oneshot::Sender<()>>,
     dispatch: StdMutex<DispatchState>,
@@ -509,12 +519,16 @@ impl DaemonState {
                     }
                 }
             }
+            let is_archived = manager.roster().archived;
             self.register_swarm_workspace_override(swarm_id.clone(), override_slot);
             self.wire_swarm_events(&mut manager, swarm_id.clone());
             self.swarms
                 .lock()
                 .await
                 .insert(swarm_id.clone(), Arc::new(AsyncMutex::new(manager)));
+            if is_archived {
+                self.scheduler.lock().await.remove_stall_monitor(&swarm_id);
+            }
             self.sync_swarm_stall_status(&swarm_id).await;
         }
         Ok(())
@@ -979,13 +993,17 @@ impl DaemonState {
                 self.swarms.lock().await.values().cloned().collect();
             let mut out = Vec::with_capacity(arcs.len());
             for swarm_arc in arcs {
-                out.push(swarm_arc.lock().await.roster().clone());
+                let roster = swarm_arc.lock().await.roster().clone();
+                if !roster.archived {
+                    out.push(roster);
+                }
             }
             out
         };
         let summaries = self.collect_session_summaries(None).await?;
         let sessions: Vec<Value> = summaries
             .into_iter()
+            .filter(|s| !rpc_session::is_background_system_session(s))
             .filter_map(|s| serde_json::to_value(s).ok())
             .collect();
         Ok((projects, swarms, sessions))
@@ -1235,6 +1253,9 @@ impl DaemonState {
                     let swarm_opt = self.swarms.lock().await.get(swarm_id).cloned();
                     if let Some(swarm_arc) = swarm_opt {
                         let mut swarm = swarm_arc.lock().await;
+                        if swarm.roster().archived {
+                            continue;
+                        }
                         let _ = swarm
                             .set_member_state(epsilon_core::COORDINATOR_NAME, MemberState::Working)
                             .await;
@@ -1477,10 +1498,13 @@ impl DaemonState {
             }
             EventScope::Global => {
                 self.flush_scope_events(&EventScope::Global).await;
-                let sessions = self
+                let sessions: Vec<SessionSummary> = self
                     .collect_session_summaries(None)
                     .await
-                    .unwrap_or_default();
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|s| !rpc_session::is_background_system_session(s))
+                    .collect();
                 let mut swarm_board_seqs = BTreeMap::new();
                 let swarms: Vec<SwarmRoster> = {
                     let arcs: Vec<Arc<AsyncMutex<SwarmManager>>> =
@@ -1489,7 +1513,9 @@ impl DaemonState {
                     for swarm_arc in arcs {
                         let swarm = swarm_arc.lock().await;
                         swarm_board_seqs.insert(swarm.swarm_id().clone(), swarm.last_board_seq());
-                        out.push(swarm.roster().clone());
+                        if !swarm.roster().archived {
+                            out.push(swarm.roster().clone());
+                        }
                     }
                     out
                 };
@@ -1684,6 +1710,7 @@ impl DaemonState {
             "swarm.add" => Box::pin(self.rpc_swarm_add(params)).await,
             "swarm.model" | "swarm.set_model" => self.rpc_swarm_model(params).await,
             "swarm.kill" => Box::pin(self.rpc_swarm_kill(params)).await,
+            "swarm.archive" => self.rpc_swarm_archive(params).await,
             "swarm.sync.configure" => self.rpc_swarm_sync_configure(params).await,
             "swarm.sync.push" => Box::pin(self.rpc_swarm_sync_push(params)).await,
             "swarm.sync.pull" => Box::pin(self.rpc_swarm_sync_pull(params)).await,
@@ -1792,6 +1819,7 @@ impl DaemonState {
 
     /// Gracefully flush pending drain state (if draining) and shut down all daemon-owned MCP pools.
     pub async fn shutdown(&self) {
+        self.drain_notify.notify_waiters();
         if self.is_draining() {
             let entries = self.collect_drain_revive_entries().await;
             if let Err(err) = self.write_drain_revive_manifest(&entries) {

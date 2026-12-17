@@ -99,7 +99,7 @@ pub fn proxy_method_for_cli(cli: &Cli) -> Option<ReadOnlyProxyMethod> {
             _ => None,
         },
         Some(Commands::Session(s)) => match &s.command {
-            SessionCliCommands::List => Some(ReadOnlyProxyMethod::SessionList),
+            SessionCliCommands::List { .. } => Some(ReadOnlyProxyMethod::SessionList),
             SessionCliCommands::Open { .. } => Some(ReadOnlyProxyMethod::SessionOpen),
             SessionCliCommands::Tree { .. } => Some(ReadOnlyProxyMethod::SessionTree),
             SessionCliCommands::Tools {
@@ -1266,6 +1266,8 @@ mod tests {
             members,
             stall_timeout_ms: None,
             created_at_ms: 100,
+            archived: false,
+            archived_at_ms: None,
         }
     }
 

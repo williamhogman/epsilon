@@ -1039,6 +1039,8 @@ async fn swarm_schedule_mcp_rpc_dirty_worktree_refusal_and_malformed_frames() {
     );
 
     // Post `@worker-a` on the board and verify wake-up + board.tail (PR-06).
+    // `seq == 1` is the automatic `[daemon completion notice]` emitted when `worker-a` completed
+    // its initial brief without mentioning `@coordinator`, so this post is `seq == 2`.
     let post_resp = client
         .call(
             "board.post",
@@ -1050,7 +1052,7 @@ async fn swarm_schedule_mcp_rpc_dirty_worktree_refusal_and_malformed_frames() {
         )
         .await
         .expect("board.post");
-    assert_eq!(post_resp["message"]["seq"], json!(1));
+    assert_eq!(post_resp["message"]["seq"], json!(2));
     assert_eq!(post_resp["wake_ups"][0]["member"], json!("worker-a"));
 
     let tail_resp = client
@@ -1060,7 +1062,17 @@ async fn swarm_schedule_mcp_rpc_dirty_worktree_refusal_and_malformed_frames() {
         )
         .await
         .expect("board.tail");
-    assert_eq!(tail_resp["messages"].as_array().unwrap().len(), 1);
+    let tail_msgs = tail_resp["messages"].as_array().unwrap();
+    assert_eq!(tail_msgs.len(), 2);
+    assert!(
+        tail_msgs[0]["body"]
+            .as_str()
+            .is_some_and(|b| b.contains("[daemon completion notice]"))
+    );
+    assert_eq!(
+        tail_msgs[1]["body"].as_str(),
+        Some("Hey @worker-a please verify edge cases")
+    );
 
     // Mark worker-a's worktree dirty -> `swarm.kill` without `force: true` MUST fail closed (PR-09)!
     fake_ws.set_dirty("worker-a", vec!["src/lib.rs"]);
@@ -1995,10 +2007,29 @@ async fn regression_must4_swarm_model_writes_single_canonical_model_change_and_s
     let workspace_dir = tmp.path().join("repo");
     std::fs::create_dir_all(&workspace_dir).expect("repo");
 
-    let model = Arc::new(ScriptedModelClient::new(vec![
-        text_turn("worker-brief-done"),
-        text_turn("worker-post-model-change-done"),
-    ]));
+    struct WorkerFocusedModelClient {
+        inner: ScriptedModelClient,
+    }
+    #[async_trait]
+    impl ModelClient for WorkerFocusedModelClient {
+        async fn stream_turn(&self, req: ModelRequest) -> CoreResult<ModelEventStream> {
+            let is_completion_notice_wake = req.contents.iter().any(|c| {
+                c.parts.iter().any(|p| {
+                    matches!(p, epsilon_core::ModelPart::Text { text, .. } if text.contains("[daemon completion notice]"))
+                })
+            });
+            if is_completion_notice_wake {
+                return Ok(Box::pin(stream::iter(text_turn("coordinator-ack"))));
+            }
+            self.inner.stream_turn(req).await
+        }
+    }
+    let model = Arc::new(WorkerFocusedModelClient {
+        inner: ScriptedModelClient::new(vec![
+            text_turn("worker-brief-done"),
+            text_turn("worker-post-model-change-done"),
+        ]),
+    });
     let fake_ws = Arc::new(FakeWorkspaceBackend::new());
 
     let cfg = DaemonConfig::for_home_dir(&home_dir)
@@ -2128,7 +2159,7 @@ async fn regression_must4_swarm_model_writes_single_canonical_model_change_and_s
     })
     .await;
 
-    let reqs = model.requests();
+    let reqs = model.inner.requests();
     assert_eq!(reqs.len(), 2);
     assert_eq!(
         reqs[1].model.model, "gemini-2.5-flash",

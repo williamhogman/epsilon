@@ -147,6 +147,8 @@ fn sample_swarm_snapshot() -> SwarmSnapshot {
             members,
             stall_timeout_ms: Some(300_000),
             created_at_ms: 1_000,
+            archived: false,
+            archived_at_ms: None,
         },
         board: vec![
             BoardMessage {
@@ -2490,6 +2492,8 @@ fn swarm_hierarchical_tree_ordering_collapse_expand_and_visible_row_jump() {
             members,
             stall_timeout_ms: None,
             created_at_ms: 1_000,
+            archived: false,
+            archived_at_ms: None,
         },
         board: vec![],
         last_seq: 1,
@@ -2657,6 +2661,8 @@ fn swarm_tree_cycle_safety_handles_self_and_mutual_parent_cycles() {
             members,
             stall_timeout_ms: None,
             created_at_ms: 1_000,
+            archived: false,
+            archived_at_ms: None,
         },
         board: vec![],
         last_seq: 1,
@@ -3040,6 +3046,8 @@ fn mesh_node_pills_status_bar_counts_and_cross_node_budget_render() {
         members,
         stall_timeout_ms: None,
         created_at_ms: 1_000,
+        archived: false,
+        archived_at_ms: None,
     });
 
     // Status bar shows cross-node budget, mesh node count, and pending inbox count.
@@ -3157,6 +3165,8 @@ async fn tui_slash_inbox_approve_deny_and_promote_dispatch_exact_rpcs() {
         )]),
         stall_timeout_ms: None,
         created_at_ms: 500,
+        archived: false,
+        archived_at_ms: None,
     };
     let promoted_snap = SessionSnapshot {
         meta: sample_meta("sess-solo-9", None, Some("sw-promoted")),

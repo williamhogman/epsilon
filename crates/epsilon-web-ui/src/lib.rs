@@ -642,6 +642,8 @@ mod tests {
             stall_timeout_ms: None,
             project: None,
             created_at_ms: 100,
+            archived: false,
+            archived_at_ms: None,
         };
 
         let mut state = WebUiState::new();
@@ -738,6 +740,8 @@ mod tests {
                 stall_timeout_ms: None,
                 project: None,
                 created_at_ms: 0,
+                archived: false,
+                archived_at_ms: None,
             },
             vec![],
             0,
@@ -784,6 +788,8 @@ mod tests {
                 stall_timeout_ms: None,
                 project: None,
                 created_at_ms: 0,
+                archived: false,
+                archived_at_ms: None,
             },
             vec![],
             0,
@@ -1384,6 +1390,8 @@ mod tests {
             stall_timeout_ms: None,
             project: None,
             created_at_ms: 100,
+            archived: false,
+            archived_at_ms: None,
         };
         let board_a: Vec<BoardMessage> = (1..=50)
             .map(|seq| BoardMessage {
@@ -1690,6 +1698,8 @@ mod tests {
                 members,
                 stall_timeout_ms: None,
                 created_at_ms: 100,
+                archived: false,
+                archived_at_ms: None,
             },
             vec![],
             0,
@@ -1730,6 +1740,8 @@ mod tests {
                 members: BTreeMap::new(),
                 stall_timeout_ms: None,
                 created_at_ms: 100,
+                archived: false,
+                archived_at_ms: None,
             },
             vec![],
             0,
@@ -1747,6 +1759,8 @@ mod tests {
                 members: BTreeMap::new(),
                 stall_timeout_ms: None,
                 created_at_ms: 100,
+                archived: false,
+                archived_at_ms: None,
             },
             vec![],
             0,
@@ -2373,6 +2387,8 @@ mod tests {
                 members,
                 stall_timeout_ms: None,
                 created_at_ms: 100,
+                archived: false,
+                archived_at_ms: None,
             }
         };
 
@@ -2583,6 +2599,8 @@ mod tests {
             members: local_members,
             stall_timeout_ms: None,
             created_at_ms: 100,
+            archived: false,
+            archived_at_ms: None,
         };
 
         let mut remote_members = BTreeMap::new();
@@ -2611,6 +2629,8 @@ mod tests {
             members: remote_members,
             stall_timeout_ms: None,
             created_at_ms: 200,
+            archived: false,
+            archived_at_ms: None,
         };
 
         let snapshot = MeshGatewaySnapshot {
@@ -3049,6 +3069,8 @@ mod tests {
             members,
             stall_timeout_ms: None,
             created_at_ms: 500,
+            archived: false,
+            archived_at_ms: None,
         };
         state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
             promote_reqs[0].id.clone(),
@@ -3588,6 +3610,8 @@ mod tests {
             created_at_ms: 1,
             stall_timeout_ms: None,
             members: local_members,
+            archived: false,
+            archived_at_ms: None,
         };
 
         // Remote node has the LIVE running swarm ALSO named `self-host` under project `epsilon`!
@@ -3634,6 +3658,8 @@ mod tests {
             created_at_ms: 10,
             stall_timeout_ms: None,
             members: remote_members,
+            archived: false,
+            archived_at_ms: None,
         };
 
         let snapshot = MeshGatewaySnapshot {
@@ -3932,6 +3958,8 @@ mod tests {
                 created_at_ms: 1,
                 stall_timeout_ms: None,
                 members: BTreeMap::new(),
+                archived: false,
+                archived_at_ms: None,
             },
             vec![],
             1,

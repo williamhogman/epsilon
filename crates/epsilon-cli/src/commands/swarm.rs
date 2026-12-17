@@ -89,10 +89,16 @@ pub(super) async fn run_swarm_command(
                 print_json(&val)?;
             }
         }
-        SwarmCommands::List { project } => {
+        SwarmCommands::List {
+            project,
+            include_archived,
+        } => {
             let mut params = serde_json::Map::new();
             if let Some(proj) = project {
                 params.insert("project".to_owned(), Value::String(proj));
+            }
+            if include_archived {
+                params.insert("include_archived".to_owned(), json!(true));
             }
             let val = crate::status::call_read_rpc_with_node(
                 client,
@@ -119,8 +125,9 @@ pub(super) async fn run_swarm_command(
                             .as_ref()
                             .map(|p| format!("\tproject={p}"))
                             .unwrap_or_default();
+                        let archived_suffix = if roster.archived { "\t[archived]" } else { "" };
                         println!(
-                            "{}\t{}\tmembers={}\trepo={}{proj_suffix}",
+                            "{}\t{}\tmembers={}\trepo={}{proj_suffix}{archived_suffix}",
                             roster.swarm_id,
                             roster.title,
                             roster.members.len(),
@@ -415,6 +422,30 @@ pub(super) async fn run_swarm_command(
                 );
             } else {
                 print_json(&val)?;
+            }
+        }
+        SwarmCommands::Archive {
+            swarm_id,
+            unarchive,
+            force,
+        } => {
+            let mut params = json!({
+                "swarm_id": swarm_id,
+            });
+            if let Some(obj) = params.as_object_mut() {
+                if unarchive {
+                    obj.insert("unarchive".to_owned(), json!(true));
+                }
+                if force {
+                    obj.insert("force".to_owned(), json!(true));
+                }
+            }
+            let val = client.call("swarm.archive", params).await?;
+            if json_out {
+                print_json(&val)?;
+            } else {
+                let action = if unarchive { "unarchived" } else { "archived" };
+                println!("{action} swarm {swarm_id}");
             }
         }
     }

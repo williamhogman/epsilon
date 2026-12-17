@@ -21,7 +21,8 @@ use crate::transfer::{
 
 use super::{
     DEFAULT_AUTO_COMPACT_KEEP_RECENT, DEFAULT_AUTO_COMPACT_PROMPT_TOKENS, DEFAULT_MODEL_NAME,
-    DEFAULT_SCHEDULER_TICK_MS, MAX_GEMINI_FILE_UPLOAD_BYTES,
+    DEFAULT_SCHEDULER_TICK_MS, DEFAULT_TRANSIENT_RETRY_BASE_BACKOFF_MS,
+    MAX_GEMINI_FILE_UPLOAD_BYTES,
 };
 
 /// Configuration for the per-user Unix-socket daemon (`~/.epsilon/daemon.sock`, ADR 0005).
@@ -40,6 +41,7 @@ pub struct DaemonConfig {
     pub default_model: ModelConfig,
     pub event_ring_capacity: usize,
     pub scheduler_tick_ms: u64,
+    pub transient_retry_base_backoff_ms: u64,
     pub max_file_upload_bytes: usize,
     pub max_transfer_bytes: u64,
     pub max_concurrent_transfers: usize,
@@ -76,6 +78,10 @@ impl fmt::Debug for DaemonConfig {
             .field("default_model", &self.default_model)
             .field("event_ring_capacity", &self.event_ring_capacity)
             .field("scheduler_tick_ms", &self.scheduler_tick_ms)
+            .field(
+                "transient_retry_base_backoff_ms",
+                &self.transient_retry_base_backoff_ms,
+            )
             .field("max_file_upload_bytes", &self.max_file_upload_bytes)
             .field("max_transfer_bytes", &self.max_transfer_bytes)
             .field("max_concurrent_transfers", &self.max_concurrent_transfers)
@@ -128,6 +134,7 @@ impl DaemonConfig {
             default_model: ModelConfig::new(DEFAULT_MODEL_NAME),
             event_ring_capacity: DEFAULT_EVENT_RING_CAPACITY,
             scheduler_tick_ms: DEFAULT_SCHEDULER_TICK_MS,
+            transient_retry_base_backoff_ms: DEFAULT_TRANSIENT_RETRY_BASE_BACKOFF_MS,
             max_file_upload_bytes: MAX_GEMINI_FILE_UPLOAD_BYTES,
             max_transfer_bytes: DEFAULT_MAX_TRANSFER_BYTES,
             max_concurrent_transfers: MAX_CONCURRENT_TRANSFERS,
@@ -178,6 +185,11 @@ impl DaemonConfig {
 
     pub fn with_scheduler_tick_ms(mut self, tick_ms: u64) -> Self {
         self.scheduler_tick_ms = tick_ms;
+        self
+    }
+
+    pub fn with_transient_retry_base_backoff_ms(mut self, backoff_ms: u64) -> Self {
+        self.transient_retry_base_backoff_ms = backoff_ms;
         self
     }
 

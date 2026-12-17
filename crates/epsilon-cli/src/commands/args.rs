@@ -852,7 +852,11 @@ pub struct SessionCliArgs {
 #[derive(Debug, Subcommand)]
 pub enum SessionCliCommands {
     /// List daemon sessions (`session.list`).
-    List,
+    List {
+        /// Include background reflection and system audit sessions (`self-reflect:`, `refl_`).
+        #[arg(long)]
+        include_system: bool,
+    },
     /// Inspect one session snapshot (`session.open`).
     Open {
         /// Target session ID (defaults to `$EPSILON_SESSION`).
@@ -1074,6 +1078,9 @@ pub enum SwarmCommands {
         /// Filter swarms belonging to a specific Project slug.
         #[arg(long, value_name = "SLUG")]
         project: Option<String>,
+        /// Include archived swarms hidden from default listings.
+        #[arg(long)]
+        include_archived: bool,
     },
     /// Show roster status for a swarm.
     Status {
@@ -1197,6 +1204,18 @@ pub enum SwarmCommands {
         /// Requester agent name (defaults to `$EPSILON_AGENT`, else `coordinator`).
         #[arg(long, value_name = "NAME")]
         requester: Option<String>,
+    },
+    /// Archive (or unarchive) a swarm without deleting worktrees or session logs (`PR-09`).
+    Archive {
+        /// Target swarm ID to archive or unarchive.
+        #[arg(value_name = "SWARM_ID")]
+        swarm_id: String,
+        /// Restore an archived swarm back into active listings.
+        #[arg(long)]
+        unarchive: bool,
+        /// Archive even while a member is currently working or has active background tasks.
+        #[arg(long)]
+        force: bool,
     },
 }
 

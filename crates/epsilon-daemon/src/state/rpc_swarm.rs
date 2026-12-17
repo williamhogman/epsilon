@@ -21,10 +21,11 @@ use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 
 use super::driver::fail_pending_work;
 use super::params::{
-    BoardPostParams, BoardTailParams, ModelInput, SwarmAddParams, SwarmCreateParams, SwarmIdParams,
-    SwarmKillParams, SwarmListParams, SwarmModelParams, apply_model_tool_overrides, error_codes,
-    map_core_err, normalize_rpc_cached_content, parse_optional_params, parse_params,
-    resolve_updated_model_config, validate_id_slug, validate_model_config_rpc,
+    BoardPostParams, BoardTailParams, ModelInput, SwarmAddParams, SwarmArchiveParams,
+    SwarmCreateParams, SwarmIdParams, SwarmKillParams, SwarmListParams, SwarmModelParams,
+    apply_model_tool_overrides, error_codes, map_core_err, normalize_rpc_cached_content,
+    parse_optional_params, parse_params, resolve_updated_model_config, validate_id_slug,
+    validate_model_config_rpc,
 };
 use super::rpc_session::build_summary_from_agent;
 use super::{DaemonState, PendingSessionWork, SessionRecord};
@@ -191,6 +192,9 @@ impl DaemonState {
         let mut rosters = Vec::with_capacity(arcs.len());
         for swarm_arc in arcs {
             let roster = swarm_arc.lock().await.roster().clone();
+            if !params.include_archived && roster.archived {
+                continue;
+            }
             if params
                 .project
                 .as_ref()
@@ -200,6 +204,107 @@ impl DaemonState {
             }
         }
         Ok(json!({ "swarms": rosters }))
+    }
+
+    pub(super) async fn rpc_swarm_archive(&self, params: Value) -> Result<Value, RpcError> {
+        let params: SwarmArchiveParams = parse_params(params)?;
+        validate_id_slug("swarm_id", params.swarm_id.as_str())?;
+        let swarm_arc = self.get_swarm(&params.swarm_id).await?;
+
+        // Collect loaded `SessionRecord`s for current members BEFORE acquiring `swarm_arc` for the
+        // atomic guard + persist step so we never nest `swarm_arc -> self.sessions`.
+        let loaded_records: BTreeMap<SessionId, Arc<SessionRecord>> =
+            if !params.unarchive && !params.force {
+                let sids: Vec<SessionId> = {
+                    let swarm = swarm_arc.lock().await;
+                    swarm
+                        .roster()
+                        .members
+                        .values()
+                        .map(|m| m.session_id.clone())
+                        .collect()
+                };
+                let sessions = self.sessions.lock().await;
+                sids.into_iter()
+                    .filter_map(|sid| sessions.get(&sid).cloned().map(|rec| (sid, rec)))
+                    .collect()
+            } else {
+                BTreeMap::new()
+            };
+
+        let roster = {
+            let mut swarm = swarm_arc.lock().await;
+            if !params.unarchive && !params.force {
+                for (name, member) in &swarm.roster().members {
+                    if member.state == MemberState::Killed {
+                        continue;
+                    }
+                    let driver_active = loaded_records.get(&member.session_id).is_some_and(|rec| {
+                        let dispatch = rec
+                            .dispatch
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        dispatch.in_turn || dispatch.running
+                    });
+                    let has_tasks = self.has_running_tasks_for_session(&member.session_id);
+                    let waking = self.is_session_waking(&member.session_id);
+                    if member.state == MemberState::Working || driver_active || has_tasks || waking
+                    {
+                        return Err(RpcError::new(
+                            error_codes::INVALID_STATE,
+                            format!(
+                                "cannot archive swarm '{}' while member '{}' is working or has active tasks (pass force=true to override)",
+                                params.swarm_id, name
+                            ),
+                        ));
+                    }
+                }
+            }
+            swarm
+                .set_archived(!params.unarchive)
+                .await
+                .map_err(map_core_err)?
+        };
+
+        // Stop stall-check timers on archived swarms and restore them on unarchive.
+        {
+            let mut sched = self.scheduler.lock().await;
+            let mut changed = false;
+            if roster.archived {
+                if sched.stall_monitor(&params.swarm_id).is_some() {
+                    sched.remove_stall_monitor(&params.swarm_id);
+                    changed = true;
+                }
+            } else if let Some(timeout_ms) = roster.stall_timeout_ms
+                && let Some(coord) = roster.members.get(epsilon_core::COORDINATOR_NAME)
+                && sched.stall_monitor(&params.swarm_id).is_none()
+            {
+                sched
+                    .register_stall_monitor(
+                        params.swarm_id.clone(),
+                        coord.session_id.clone(),
+                        timeout_ms,
+                    )
+                    .map_err(map_core_err)?;
+                changed = true;
+            }
+            if changed {
+                let path = self.config.scheduler_path.to_string_lossy().into_owned();
+                sched
+                    .save(self.fs.as_ref(), &path)
+                    .await
+                    .map_err(map_core_err)?;
+            }
+        }
+        self.sync_swarm_stall_status(&params.swarm_id).await;
+        self.flush_swarm_events(&params.swarm_id).await;
+
+        Ok(json!({
+            "swarm_id": params.swarm_id,
+            "archived": roster.archived,
+            "archived_at_ms": roster.archived_at_ms,
+            "roster": roster,
+        }))
     }
 
     pub(super) async fn rpc_swarm_status(&self, params: Value) -> Result<Value, RpcError> {
@@ -779,15 +884,18 @@ impl DaemonState {
         let existing_record = self.sessions.lock().await.get(&target_session_id).cloned();
         let cancel_reason = format!("worker '{}' killed", params.member);
         if let Some(ref record) = existing_record {
-            let mut dispatch = record
-                .dispatch
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            dispatch.terminating = true;
-            if dispatch.in_turn {
-                record.control().request_cancel(Some(cancel_reason.clone()));
-                dispatch.pending_cancel_reason = Some(cancel_reason.clone());
+            {
+                let mut dispatch = record
+                    .dispatch
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                dispatch.terminating = true;
+                if dispatch.in_turn {
+                    record.control().request_cancel(Some(cancel_reason.clone()));
+                    dispatch.pending_cancel_reason = Some(cancel_reason.clone());
+                }
             }
+            record.cancel_notify.notify_waiters();
         }
         let _ = self.process.cancel_foreground(&target_session_id).await;
 
@@ -1086,6 +1194,7 @@ impl DaemonState {
                         dispatch.pending_cancel_reason = Some(cancel_reason);
                     }
                 }
+                record.cancel_notify.notify_waiters();
                 let _ = self.process.cancel_foreground(sid).await;
             }
             // Cancel foreground on any target session not currently loaded in `self.sessions`.

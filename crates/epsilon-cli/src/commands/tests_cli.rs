@@ -2692,3 +2692,91 @@ fn cli_parses_inbox_mobile_bridge_subcommands_and_pair_mobile_start_bridge() {
         other => panic!("expected Commands::Inbox, got {other:?}"),
     }
 }
+
+#[test]
+fn cli_parses_swarm_archive_list_include_archived_and_session_list_include_system() {
+    let cli = parse_cli_from(["epsilon", "swarm", "archive", "sw-old", "--json"])
+        .expect("parse swarm archive");
+    match cli.command {
+        Some(Commands::Swarm(sw)) => {
+            assert!(sw.json);
+            match sw.command {
+                SwarmCommands::Archive {
+                    swarm_id,
+                    unarchive,
+                    force,
+                } => {
+                    assert_eq!(swarm_id, "sw-old");
+                    assert!(!unarchive);
+                    assert!(!force);
+                }
+                other => panic!("expected SwarmCommands::Archive, got {other:?}"),
+            }
+        }
+        other => panic!("expected Commands::Swarm, got {other:?}"),
+    }
+
+    let cli = parse_cli_from([
+        "epsilon",
+        "swarm",
+        "archive",
+        "sw-old",
+        "--unarchive",
+        "--force",
+    ])
+    .expect("parse swarm archive --unarchive --force");
+    match cli.command {
+        Some(Commands::Swarm(sw)) => match sw.command {
+            SwarmCommands::Archive {
+                swarm_id,
+                unarchive,
+                force,
+            } => {
+                assert_eq!(swarm_id, "sw-old");
+                assert!(unarchive);
+                assert!(force);
+            }
+            other => panic!("expected SwarmCommands::Archive, got {other:?}"),
+        },
+        other => panic!("expected Commands::Swarm, got {other:?}"),
+    }
+
+    let cli = parse_cli_from(["epsilon", "swarm", "list", "--include-archived"])
+        .expect("parse swarm list --include-archived");
+    match cli.command {
+        Some(Commands::Swarm(sw)) => match sw.command {
+            SwarmCommands::List {
+                project,
+                include_archived,
+            } => {
+                assert!(project.is_none());
+                assert!(include_archived);
+            }
+            other => panic!("expected SwarmCommands::List, got {other:?}"),
+        },
+        other => panic!("expected Commands::Swarm, got {other:?}"),
+    }
+
+    let cli = parse_cli_from(["epsilon", "session", "list", "--include-system"])
+        .expect("parse session list --include-system");
+    match cli.command {
+        Some(Commands::Session(s)) => match s.command {
+            SessionCliCommands::List { include_system } => {
+                assert!(include_system);
+            }
+            other => panic!("expected SessionCliCommands::List, got {other:?}"),
+        },
+        other => panic!("expected Commands::Session, got {other:?}"),
+    }
+
+    let cli = parse_cli_from(["epsilon", "session", "list"]).expect("parse session list default");
+    match cli.command {
+        Some(Commands::Session(s)) => match s.command {
+            SessionCliCommands::List { include_system } => {
+                assert!(!include_system);
+            }
+            other => panic!("expected SessionCliCommands::List, got {other:?}"),
+        },
+        other => panic!("expected Commands::Session, got {other:?}"),
+    }
+}
