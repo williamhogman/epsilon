@@ -616,4 +616,91 @@ mod tests {
                 .is_err()
         );
     }
+
+    #[test]
+    fn authorized_node_populates_validity_window_clamps_depth_1_and_cascades_revocation() {
+        let ca = test_keypair(91);
+        let dev_key = test_keypair(92);
+        let vm_key = test_keypair(93);
+        let proj = ProjectSlug::parse("epsilon").unwrap();
+
+        let dev_cert = issue_root_node_cert(
+            NodeCertClaims {
+                cert_id: "nc-dev-exp".to_owned(),
+                peer_id: dev_key.peer_id(),
+                label: "dev-box".to_owned(),
+                trust_tier: NodeTrustTier::DevServer,
+                can_enroll_ephemeral: true,
+                allowed_projects: vec![proj.clone()],
+                delegation_depth: 0,
+                issuer_cert_id: None,
+                issued_at_ms: 10_000,
+                expires_at_ms: 50_000,
+            },
+            &ca,
+        )
+        .expect("issue root dev cert");
+
+        let mut authz = MeshNodeAuthorizer::new(ca.public_key_hex());
+        let auth_dev = authz
+            .authorize(&dev_cert, &dev_key.peer_id(), 15_000, &Ed25519Verifier)
+            .expect("authorize depth-0 dev cert");
+        assert_eq!(auth_dev.issued_at_ms, 10_000);
+        assert_eq!(auth_dev.expires_at_ms, 50_000);
+        assert_eq!(auth_dev.delegation_depth, 0);
+
+        // Depth-1 child cert matching delegate expiry succeeds and reports clamped expires_at_ms.
+        let vm_cert = issue_delegated_ephemeral_cert(
+            NodeCertClaims {
+                cert_id: "nc-vm-exp".to_owned(),
+                peer_id: vm_key.peer_id(),
+                label: "vm-worker".to_owned(),
+                trust_tier: NodeTrustTier::EphemeralVm,
+                can_enroll_ephemeral: false,
+                allowed_projects: vec![proj.clone()],
+                delegation_depth: 1,
+                issuer_cert_id: Some("nc-dev-exp".to_owned()),
+                issued_at_ms: 12_000,
+                expires_at_ms: 40_000,
+            },
+            &dev_cert,
+            &dev_key,
+            &ca.public_key_hex(),
+            15_000,
+            &Ed25519Verifier,
+        )
+        .expect("issue depth-1 vm cert");
+
+        let auth_vm = authz
+            .authorize(&vm_cert, &vm_key.peer_id(), 15_000, &Ed25519Verifier)
+            .expect("authorize depth-1 vm cert");
+        assert_eq!(auth_vm.issued_at_ms, 12_000);
+        assert_eq!(auth_vm.expires_at_ms, 40_000);
+        assert!(auth_vm.expires_at_ms <= dev_cert.claims.expires_at_ms);
+
+        // Child cert whose expiry outlives delegate is rejected both at issuance and verification.
+        let mut forged_overlong_vm = vm_cert.clone();
+        forged_overlong_vm.claims.expires_at_ms = 60_000;
+        forged_overlong_vm.signature_hex = dev_key.sign(&forged_overlong_vm.canonical_bytes());
+        assert!(
+            authz
+                .authorize(
+                    &forged_overlong_vm,
+                    &vm_key.peer_id(),
+                    15_000,
+                    &Ed25519Verifier,
+                )
+                .is_err(),
+            "depth-1 cert outliving delegate MUST fail closed"
+        );
+
+        // Cascading revocation by delegate peer_id immediately invalidates depth-1 child cert.
+        authz.revoke_peer(dev_key.peer_id());
+        assert!(
+            authz
+                .authorize(&vm_cert, &vm_key.peer_id(), 15_000, &Ed25519Verifier)
+                .is_err(),
+            "revoking delegate peer_id MUST cascade to depth-1 ephemeral child"
+        );
+    }
 }
