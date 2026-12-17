@@ -388,7 +388,12 @@ pub async fn run_inbox_command(
                 );
                 bridge_params.insert("url".to_owned(), Value::String(pair_args.url.clone()));
                 if let Some(ref kf) = original_key_file {
-                    bridge_params.insert("key_file".to_owned(), Value::String(kf.clone()));
+                    let resolved_kf = if ssh_host.is_none() {
+                        absolutize_local_cli_path(kf)?
+                    } else {
+                        kf.clone()
+                    };
+                    bridge_params.insert("key_file".to_owned(), Value::String(resolved_kf));
                 } else {
                     bridge_params.insert("key_hex".to_owned(), Value::String(key_secret.0.clone()));
                 }
@@ -460,10 +465,20 @@ pub async fn run_inbox_command(
                     params.insert("url".to_owned(), Value::String(url));
                 }
                 if let Some(url_file) = start_args.url_file {
-                    params.insert("url_file".to_owned(), Value::String(url_file));
+                    let resolved = if ssh_host.is_none() {
+                        absolutize_local_cli_path(&url_file)?
+                    } else {
+                        url_file
+                    };
+                    params.insert("url_file".to_owned(), Value::String(resolved));
                 }
                 if let Some(key_file) = start_args.key_file {
-                    params.insert("key_file".to_owned(), Value::String(key_file));
+                    let resolved = if ssh_host.is_none() {
+                        absolutize_local_cli_path(&key_file)?
+                    } else {
+                        key_file
+                    };
+                    params.insert("key_file".to_owned(), Value::String(resolved));
                 }
                 let val = client
                     .call("inbox.mobile_bridge.start", Value::Object(params))
@@ -498,6 +513,18 @@ pub async fn run_inbox_command(
         },
     }
     Ok(())
+}
+
+fn absolutize_local_cli_path(raw: &str) -> CliResult<String> {
+    let p = Path::new(raw);
+    if p.is_absolute() {
+        Ok(raw.to_owned())
+    } else {
+        Ok(std::env::current_dir()?
+            .join(p)
+            .to_string_lossy()
+            .into_owned())
+    }
 }
 
 fn print_mobile_bridge_status_human(val: &Value) {

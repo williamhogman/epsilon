@@ -30,12 +30,12 @@ use std::time::Duration;
 
 use epsilon_bus::{
     CHACHA20_POLY1305_NONCE_LEN, ChaCha20Poly1305Cipher, RendezvousClient, SwarmKey,
-    constant_time_eq, hash_swarm_id, open_rendezvous_envelope,
+    constant_time_eq, hash_swarm_id, open_rendezvous_envelope, sha256_hex,
 };
 use epsilon_core::{CoreError, CoreResult};
 use epsilon_proto::{
-    ApprovalRecord, MobileRendezvousMessage, PeerId, RpcError, RpcId, RpcResponse, ServerFrame,
-    SwarmId,
+    ApprovalRecord, CardKind, MobileRendezvousMessage, PeerId, RpcError, RpcId, RpcResponse,
+    ServerFrame, SwarmId,
 };
 use rand::TryRngCore;
 use rand::rngs::OsRng;
@@ -971,11 +971,70 @@ fn read_private_json_zeroized<T: DeserializeOwned>(
     Ok(Some(parsed))
 }
 
-fn rpc_id_dedup_key(id: &RpcId) -> String {
-    match id {
+fn canonicalize_json_value(val: &Value) -> Value {
+    match val {
+        Value::Object(map) => {
+            let mut entries: Vec<(&String, Value)> = map
+                .iter()
+                .map(|(k, v)| (k, canonicalize_json_value(v)))
+                .collect();
+            entries.sort_by_key(|(k, _)| *k);
+            let mut out = serde_json::Map::with_capacity(entries.len());
+            for (k, v) in entries {
+                out.insert(k.clone(), v);
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(canonicalize_json_value).collect()),
+        other => other.clone(),
+    }
+}
+
+fn canonical_params_sha256_hex(params: &Value) -> String {
+    let canonical = canonicalize_json_value(params);
+    let bytes = serde_json::to_vec(&canonical).unwrap_or_default();
+    sha256_hex(&bytes)
+}
+
+/// Compute an injective, fixed-size deduplication key scoped to
+/// `(sender_peer, method, req.id, sha256(canonical_params_json))`.
+///
+/// Scoping prevents iOS app relaunches (which reset `requestCounter` to 0) and secondary paired
+/// devices from having distinct actions silently dropped while still guaranteeing at-most-once
+/// execution for true replays across sequence numbers and daemon restarts.
+fn mutating_request_dedup_key(
+    sender_peer: &PeerId,
+    method: MobileBridgeMethod,
+    id: &RpcId,
+    params: &Value,
+) -> String {
+    let id_tag = match id {
         RpcId::Number(n) => format!("n:{n}"),
         RpcId::String(s) => format!("s:{s}"),
+    };
+    let params_hash = canonical_params_sha256_hex(params);
+    let tuple_json = serde_json::to_vec(&(
+        sender_peer.as_str(),
+        method.as_method_name(),
+        &id_tag,
+        &params_hash,
+    ))
+    .unwrap_or_default();
+    sha256_hex(&tuple_json)
+}
+
+fn parse_bridge_card_or_projection_id(raw: &str) -> (String, Option<SwarmId>) {
+    if let Some(rest) = raw.strip_prefix("card:")
+        && let Some((swarm_part, card_part)) = rest.split_once(':')
+        && !swarm_part.trim().is_empty()
+        && !card_part.trim().is_empty()
+    {
+        return (
+            card_part.trim().to_owned(),
+            Some(SwarmId::from(swarm_part.trim())),
+        );
     }
+    (raw.trim().to_owned(), None)
 }
 
 fn resolve_bridge_credentials(
@@ -1443,6 +1502,115 @@ impl DaemonState {
         }
     }
 
+    /// Fail-closed action guards enforced BEFORE executing mutating card/inbox RPCs over the
+    /// encrypted mobile bridge (`#267`, `[D70]`, `PR-08`):
+    /// - Rejects any caller-supplied `ssh_host` on `inbox.respond`, `inbox.triage`, `card.triage`,
+    ///   and `card.respond` so a mobile envelope cannot direct the daemon to SSH to arbitrary hosts.
+    /// - Rejects unsigned approval actions (`approve_once`, `approve_swarm`, `deny`) and ANY
+    ///   `card.respond` / `inbox.respond` targeting a `CardKind::Approval` card so approvals over
+    ///   the mobile bridge MUST flow exclusively through Ed25519-signed
+    ///   `MobileRendezvousMessage::ApprovalDecision` -> `apply_signed_mobile_approval`.
+    pub(crate) async fn enforce_mobile_bridge_action_guards(
+        &self,
+        method: MobileBridgeMethod,
+        params: &Value,
+    ) -> Result<(), RpcError> {
+        match method {
+            MobileBridgeMethod::InboxRespond
+            | MobileBridgeMethod::CardRespond
+            | MobileBridgeMethod::InboxTriage
+            | MobileBridgeMethod::CardTriage => {
+                if let Some(ssh_val) = params.get("ssh_host")
+                    && !ssh_val.is_null()
+                {
+                    return Err(RpcError::new(
+                        error_codes::INVALID_STATE,
+                        "caller-supplied 'ssh_host' is not permitted over the mobile bridge",
+                    ));
+                }
+            }
+            _ => {}
+        }
+
+        if matches!(
+            method,
+            MobileBridgeMethod::CardRespond | MobileBridgeMethod::InboxRespond
+        ) {
+            if let Some(action) = params.get("action").and_then(Value::as_str) {
+                let normalized = action.trim().to_ascii_lowercase();
+                if matches!(
+                    normalized.as_str(),
+                    "approve_once" | "approve_swarm" | "deny"
+                ) {
+                    return Err(RpcError::new(
+                        error_codes::INVALID_STATE,
+                        "approval actions are not permitted via card.respond/inbox.respond over the mobile bridge; send a signed MobileRendezvousMessage::ApprovalDecision",
+                    ));
+                }
+            }
+            if params.get("signed_decision").is_some_and(|v| !v.is_null())
+                || params
+                    .get("owner_signature_hex")
+                    .is_some_and(|v| !v.is_null())
+            {
+                return Err(RpcError::new(
+                    error_codes::INVALID_STATE,
+                    "approval decisions over the mobile bridge must use MobileRendezvousMessage::ApprovalDecision",
+                ));
+            }
+
+            if let Some(raw_card_id) = params
+                .get("card_id")
+                .or_else(|| params.get("item_id"))
+                .and_then(Value::as_str)
+            {
+                let trimmed = raw_card_id.trim();
+                if trimmed.starts_with("approval:") {
+                    return Err(RpcError::new(
+                        error_codes::INVALID_STATE,
+                        "approval items cannot be responded to via card.respond/inbox.respond over the mobile bridge; send a signed MobileRendezvousMessage::ApprovalDecision",
+                    ));
+                }
+
+                let (card_id, inferred_swarm) = parse_bridge_card_or_projection_id(trimmed);
+                let target_swarm = params
+                    .get("swarm_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(SwarmId::from)
+                    .or(inferred_swarm);
+
+                let now_ms = self.clock().now_ms();
+                let swarms_to_check: Vec<Arc<tokio::sync::Mutex<epsilon_core::SwarmManager>>> = {
+                    let map = self.swarms_map().lock().await;
+                    if let Some(ref sw_id) = target_swarm {
+                        map.get(sw_id).cloned().into_iter().collect()
+                    } else {
+                        map.values().cloned().collect()
+                    }
+                };
+
+                for swarm_arc in swarms_to_check {
+                    let swarm = swarm_arc.lock().await;
+                    if let Some(card) = swarm.project_card(&card_id, now_ms)
+                        && matches!(card.kind, CardKind::Approval { .. })
+                    {
+                        return Err(RpcError::new(
+                            error_codes::INVALID_STATE,
+                            format!(
+                                "approval card '{}' cannot be decided via card.respond/inbox.respond over the mobile bridge; send a signed MobileRendezvousMessage::ApprovalDecision",
+                                card.card_id
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
     async fn start_mobile_bridge_locked(
         self: &Arc<Self>,
         creds: ResolvedBridgeCredentials,
@@ -1451,14 +1619,15 @@ impl DaemonState {
         let local_peer_id = PeerId::from(local_key.public_key_hex());
         drop(local_key);
 
+        // Stop any prior supervisor FIRST so its final cursor + dedup state is flushed to disk
+        // before the replacement supervisor loads `mobile_bridge_cursor.json`.
+        self.stop_active_mobile_bridge_locked(false).await;
+
         let cursor_file = self
             .load_mobile_bridge_cursor()
             .await
             .map_err(map_core_err)?;
         let initial_seq = cursor_file.cursor_for(&creds.swarm_id_hash).last_seq;
-
-        // Cleanly stop any prior supervisor before spawning the replacement.
-        self.stop_active_mobile_bridge_locked(false).await;
 
         let metrics = Arc::new(MobileBridgeMetrics::with_initial_seq(initial_seq));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -1717,7 +1886,8 @@ impl MobileBridgeWorker {
                     cursor_dirty = true;
                 }
                 MobileRendezvousMessage::RpcRequest(req) => {
-                    self.handle_rpc_request(seq, req).await;
+                    self.handle_rpc_request(seq, &item.envelope.sender_peer, req)
+                        .await;
                     cursor_dirty = false; // persisted inside handle_rpc_request
                 }
                 MobileRendezvousMessage::ApprovalDecision(signed) => {
@@ -1745,7 +1915,12 @@ impl MobileBridgeWorker {
         }
     }
 
-    async fn handle_rpc_request(&mut self, seq: u64, req: epsilon_proto::RpcRequest) {
+    async fn handle_rpc_request(
+        &mut self,
+        seq: u64,
+        sender_peer: &PeerId,
+        req: epsilon_proto::RpcRequest,
+    ) {
         let Some(allowed_method) = MobileBridgeMethod::from_method_name(&req.method) else {
             self.metrics.inc_rejected();
             let err_resp = RpcResponse::err(
@@ -1770,7 +1945,8 @@ impl MobileBridgeWorker {
 
         // Crash-safe at-most-once deduplication for mutating owner RPCs.
         if allowed_method.is_mutating() {
-            let dedup_key = rpc_id_dedup_key(&req.id);
+            let dedup_key =
+                mutating_request_dedup_key(sender_peer, allowed_method, &req.id, &req.params);
             if self
                 .cursor_file
                 .has_recent_request_id(&self.creds.swarm_id_hash, &dedup_key)
@@ -2091,5 +2267,54 @@ mod tests {
         assert!(!cursor.has_recent_request_id(&hash, "s:req-87"));
         assert!(cursor.has_recent_request_id(&hash, "s:req-88"));
         assert!(cursor.has_recent_request_id(&hash, "s:req-599"));
+    }
+
+    #[test]
+    fn scoped_mutating_dedup_key_is_canonical_and_distinguishes_sender_method_and_params() {
+        let p1 = PeerId::from("mobile-device-1");
+        let p2 = PeerId::from("mobile-device-2");
+        let id = RpcId::String("mobile-cos-1".to_owned());
+
+        let k_a = mutating_request_dedup_key(
+            &p1,
+            MobileBridgeMethod::UserAgentPrompt,
+            &id,
+            &json!({ "prompt": "hello", "wait": false }),
+        );
+        // Same params with different JSON object key order MUST produce the identical dedup key.
+        let k_a_reordered = mutating_request_dedup_key(
+            &p1,
+            MobileBridgeMethod::UserAgentPrompt,
+            &id,
+            &json!({ "wait": false, "prompt": "hello" }),
+        );
+        assert_eq!(k_a, k_a_reordered);
+
+        // Different params with same request_id (e.g. after iOS relaunch) MUST NOT collide.
+        let k_diff_params = mutating_request_dedup_key(
+            &p1,
+            MobileBridgeMethod::UserAgentPrompt,
+            &id,
+            &json!({ "prompt": "second prompt after relaunch", "wait": false }),
+        );
+        assert_ne!(k_a, k_diff_params);
+
+        // Different sender_peer (second paired device) MUST NOT collide.
+        let k_diff_sender = mutating_request_dedup_key(
+            &p2,
+            MobileBridgeMethod::UserAgentPrompt,
+            &id,
+            &json!({ "prompt": "hello", "wait": false }),
+        );
+        assert_ne!(k_a, k_diff_sender);
+
+        // Different method with same id & params MUST NOT collide.
+        let k_diff_method = mutating_request_dedup_key(
+            &p1,
+            MobileBridgeMethod::InboxTriage,
+            &id,
+            &json!({ "prompt": "hello", "wait": false }),
+        );
+        assert_ne!(k_a, k_diff_method);
     }
 }

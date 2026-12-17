@@ -22,7 +22,7 @@ use epsilon_daemon::{
     RunningDaemon,
 };
 use epsilon_proto::{
-    ALPN_DISPATCH, ApprovalDecisionKind, ApprovalRecord, DispatchAck, DispatchAckStatus,
+    ALPN_DISPATCH, ApprovalDecisionKind, ApprovalRecord, CardKind, DispatchAck, DispatchAckStatus,
     MobileRendezvousMessage, NodeCapabilities, PeerId, RpcId, RpcRequest, ServerFrame,
     SignedMobileApprovalDecision, SignedNodeCert, SwarmId, TokenUsage,
 };
@@ -984,7 +984,130 @@ async fn mobile_bridge_signed_approval_and_proactive_pending_approval_notice() {
         );
     }
 
-    // Approval must STILL be Pending after all 3 forged attempts.
+    // 5b. Admit a REAL receiver-side `CardKind::Approval` card on laptop and prove unsigned
+    //     `card.respond` / `inbox.respond` AND caller-supplied `ssh_host` ALL fail closed over
+    //     the mobile bridge (MUST-FIX #1).
+    let local_appr_swarm = SwarmId::from("sw-laptop-appr-card");
+    rpc_laptop
+        .call(
+            "swarm.create",
+            json!({
+                "swarm_id": local_appr_swarm,
+                "title": "Laptop Approval Card Guard Test",
+                "base_repo_path": laptop.repo_dir.to_string_lossy(),
+                "project": "epsilon",
+            }),
+        )
+        .await
+        .expect("swarm.create on laptop");
+    let appr_card_posted = rpc_laptop
+        .call(
+            "card.post",
+            json!({
+                "swarm_id": local_appr_swarm,
+                "from": "system",
+                "kind": CardKind::Approval {
+                    approval_id: approval_id.clone(),
+                    dispatch_id: dispatch_id.clone(),
+                    payload_sha256: pending.payload_sha256_hex.clone(),
+                    target_peer_id: Some(peer_laptop.clone()),
+                    expires_at_ms: pending.expires_at_ms,
+                    summary: "Receiver-admitted approval card".to_owned(),
+                },
+            }),
+        )
+        .await
+        .expect("admit receiver approval card");
+    let appr_card_id = appr_card_posted["card"]["card_id"]
+        .as_str()
+        .expect("approval card_id")
+        .to_owned();
+
+    for (idx, (method, params)) in [
+        (
+            "card.respond",
+            json!({
+                "swarm_id": local_appr_swarm,
+                "card_id": appr_card_id,
+                "from": "user",
+                "action": "approve_once",
+            }),
+        ),
+        (
+            "inbox.respond",
+            json!({
+                "swarm_id": local_appr_swarm,
+                "card_id": appr_card_id,
+                "from": "user",
+                "action": "approve_once",
+            }),
+        ),
+        (
+            "inbox.respond",
+            json!({
+                "card_id": format!("card:{local_appr_swarm}:{appr_card_id}"),
+                "from": "user",
+                "text": "trying without approval action",
+            }),
+        ),
+        (
+            "inbox.respond",
+            json!({
+                "card_id": appr_card_id,
+                "peer_id": peer_dev,
+                "ssh_host": "attacker.example.invalid",
+                "from": "user",
+                "text": "ssrf attempt",
+            }),
+        ),
+        (
+            "inbox.triage",
+            json!({
+                "card_id": appr_card_id,
+                "snoozed_until_ms": now_ms + 60_000,
+                "peer_id": peer_dev,
+                "ssh_host": "attacker.example.invalid",
+            }),
+        ),
+        (
+            "card.triage",
+            json!({
+                "card_id": appr_card_id,
+                "snoozed_until_ms": now_ms + 60_000,
+                "ssh_host": "attacker.example.invalid",
+            }),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let req_id = format!("req-guard-blocked-{idx}");
+        post_mobile_message(
+            &rv_client,
+            &swarm_id,
+            &mobile_peer,
+            &swarm_key,
+            &MobileRendezvousMessage::RpcRequest(RpcRequest::new(req_id.clone(), method, params)),
+            now_ms,
+        )
+        .await;
+        let (_, raw_guard_err, _) = wait_for_daemon_message(
+            &rv_client,
+            &swarm_id,
+            &swarm_key,
+            &peer_laptop,
+            &mut mobile_after_seq,
+            |raw, _| raw["id"] == json!(req_id),
+        )
+        .await;
+        assert!(
+            raw_guard_err.get("error").is_some(),
+            "guarded mobile bridge call {method} must fail closed: {raw_guard_err}"
+        );
+        assert!(raw_guard_err.get("result").is_none());
+    }
+
+    // Approval must STILL be Pending after all 3 forged decisions + all 6 unsigned/ssh_host attempts.
     let inbox_mid = rpc_laptop
         .call("inbox.list", json!({ "pending_only": true }))
         .await
@@ -1271,13 +1394,104 @@ async fn mobile_bridge_rejects_tampered_wrong_key_self_echo_and_dedups_mutating_
     // Model was called EXACTLY ONCE despite self-echo + duplicate request_id replay!
     assert_eq!(node.model_calls.load(Ordering::SeqCst), 1);
 
+    // 6. Scoped dedup regression (MUST-FIX #2):
+    //    (a) Replaying SAME (sender, method, req.id, params) with reordered JSON keys MUST still dedup.
+    let reordered_replay = MobileRendezvousMessage::RpcRequest(RpcRequest::new(
+        RpcId::String("mut-once-1".to_owned()),
+        "user_agent.prompt",
+        serde_json::from_str(r#"{"wait":true,"prompt":"run exactly once"}"#).expect("json"),
+    ));
+    post_mobile_message(
+        &rv_client,
+        &swarm_id,
+        &mobile_peer,
+        &swarm_key,
+        &reordered_replay,
+        clock.now_ms(),
+    )
+    .await;
+    post_mobile_message(
+        &rv_client,
+        &swarm_id,
+        &mobile_peer,
+        &swarm_key,
+        &MobileRendezvousMessage::RpcRequest(RpcRequest::new(
+            "sentinel-after-reordered",
+            "daemon.info",
+            json!({}),
+        )),
+        clock.now_ms(),
+    )
+    .await;
+    let _ = wait_for_daemon_message(
+        &rv_client,
+        &swarm_id,
+        &swarm_key,
+        &daemon_peer,
+        &mut mobile_after_seq,
+        |raw, _| raw["id"] == json!("sentinel-after-reordered"),
+    )
+    .await;
+    assert_eq!(node.model_calls.load(Ordering::SeqCst), 1);
+
+    //    (b) Simulated iOS app relaunch reusing SAME `req.id` ("mut-once-1") with DIFFERENT params
+    //        MUST execute cleanly!
+    post_mobile_message(
+        &rv_client,
+        &swarm_id,
+        &mobile_peer,
+        &swarm_key,
+        &MobileRendezvousMessage::RpcRequest(RpcRequest::new(
+            RpcId::String("mut-once-1".to_owned()),
+            "user_agent.prompt",
+            json!({ "prompt": "new prompt after ios app relaunch", "wait": true }),
+        )),
+        clock.now_ms(),
+    )
+    .await;
+    let (_, raw_relaunch, _) = wait_for_daemon_message(
+        &rv_client,
+        &swarm_id,
+        &swarm_key,
+        &daemon_peer,
+        &mut mobile_after_seq,
+        |raw, _| raw["id"] == json!("mut-once-1"),
+    )
+    .await;
+    assert!(raw_relaunch.get("result").is_some());
+    assert_eq!(node.model_calls.load(Ordering::SeqCst), 2);
+
+    //    (c) Second paired device (`sender_peer` differs) reusing SAME `req.id` and SAME params
+    //        MUST execute cleanly!
+    let second_mobile_peer = PeerId::from("mobile_peer_second_device");
+    post_mobile_message(
+        &rv_client,
+        &swarm_id,
+        &second_mobile_peer,
+        &swarm_key,
+        &mut_msg,
+        clock.now_ms(),
+    )
+    .await;
+    let (_, raw_second_dev, _) = wait_for_daemon_message(
+        &rv_client,
+        &swarm_id,
+        &swarm_key,
+        &daemon_peer,
+        &mut mobile_after_seq,
+        |raw, _| raw["id"] == json!("mut-once-1"),
+    )
+    .await;
+    assert!(raw_second_dev.get("result").is_some());
+    assert_eq!(node.model_calls.load(Ordering::SeqCst), 3);
+
     let st = wait_for_status(&rpc, |s| {
         s["rejected"].as_u64().unwrap_or(0) >= 2
-            && s["duplicates_skipped"].as_u64().unwrap_or(0) >= 1
+            && s["duplicates_skipped"].as_u64().unwrap_or(0) >= 2
     })
     .await;
     assert!(st["rejected"].as_u64().unwrap() >= 2);
-    assert!(st["duplicates_skipped"].as_u64().unwrap() >= 1);
+    assert!(st["duplicates_skipped"].as_u64().unwrap() >= 2);
 
     node.shutdown().await;
     rendezvous.shutdown().await;
@@ -1548,6 +1762,18 @@ async fn mobile_bridge_security_permissions_redaction_autodiscovery_restart_and_
         node.model_calls.load(Ordering::SeqCst),
         1,
         "replayed mutating request_id must NOT re-execute after daemon restart"
+    );
+
+    // 4b. Hot-restart via `inbox.mobile_bridge.start` while already running preserves latest cursor
+    //     (MUST-FIX #3: old supervisor stopped BEFORE loading cursor for replacement).
+    let hot_restart_st = rpc2
+        .call("inbox.mobile_bridge.start", json!({ "swarm_id": swarm_id }))
+        .await
+        .expect("hot restart mobile bridge");
+    assert_eq!(hot_restart_st["running"], json!(true));
+    assert!(
+        hot_restart_st["last_seq"].as_u64().unwrap()
+            >= st_after_restart["last_seq"].as_u64().unwrap()
     );
 
     // 5. `inbox.mobile_bridge.stop` stops immediately and persists `enabled: false`.

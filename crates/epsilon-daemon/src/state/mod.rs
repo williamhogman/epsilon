@@ -932,6 +932,8 @@ impl DaemonState {
         params: Value,
     ) -> Result<Value, RpcError> {
         use crate::mobile_bridge::MobileBridgeMethod;
+        self.enforce_mobile_bridge_action_guards(method, &params)
+            .await?;
         match method {
             MobileBridgeMethod::InboxList => Box::pin(self.rpc_inbox_list_rpc(params)).await,
             MobileBridgeMethod::MeshGatewaySnapshot => {
