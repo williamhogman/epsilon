@@ -1,24 +1,25 @@
 # Roadmap
 
-Status: Draft v2 (2026-12-13). Phase A, Phase B, Milestone 1, and Post-M1
-Waves 1 and 2 are complete across `[D1]`..`[D64]` and Accepted ADRs `0001`..`0018`
-(ADR 0002 superseded by ADR 0015). Post-M1 Wave 3 is active and Wave 4 is
-planned `[D54]`.
+Status: Draft v3 (2026-12-15). Phase A, Phase B, Milestone 1, and Post-M1
+Waves 1 through 4 (plus Personal Mesh, five-layer primitives, self-reflection,
+and native iOS companion) are implemented across `[D1]`..`[D85]` and ADRs
+`0001`..`0023` (ADR 0002 superseded by ADR 0015). Release readiness is active.
 Scope: ordered milestones and checkable exit criteria (no dates or time
 estimates).
-Sources: [founding interview](../interviews/2026-12-11-founding-interview.md),
-[design interview](../interviews/2026-12-11-design-interview.md),
+Sources: [ADR index](../adr/README.md), [03-semantics.md](03-semantics.md),
+[04-architecture.md](04-architecture.md), [open questions](../open-questions.md),
 [post-M1 interview](../interviews/2026-12-12-post-m1-interview.md),
-[03-semantics.md](03-semantics.md), [04-architecture.md](04-architecture.md),
-[ADR index](../adr/README.md).
+[megacooking primitives interview](../interviews/2026-12-15-megacooking-primitives-mobile-flywheel-inbox-interview.md).
 
 ## Phase A: Detailed owner-led design (complete)
 
 Exit criteria (satisfied):
-- Founding, detailed architectural, and post-Milestone 1 owner design decisions
-  `[D1]` through `[D64]` recorded verbatim in `docs/interviews/`.
-- Accepted ADRs `0001` and `0003` through `0018` (with ADR 0002 superseded by
-  ADR 0015) and domain design docs pass `python3 tools/check_docs.py .`.
+- Founding, detailed architectural, post-M1, Personal Mesh, primitives, and
+  consolidation owner design decisions `[D1]` through `[D85]` recorded verbatim
+  in `docs/interviews/`.
+- Accepted ADRs `0001` and `0003` through `0023` (with ADR 0002 superseded by
+  ADR 0015, and `UserAgentStore` in ADR 0014 superseded by ADR 0021) and domain
+  design docs pass `python3 tools/check_docs.py .`.
 
 ## Phase B: Toolchain, workspace skeleton, and simulation seams (complete)
 
@@ -110,42 +111,69 @@ Exit criteria (satisfied, executing `[D54]` priority 2 plus `[D55]`..`[D58]`
   capability tokens and strict `Origin` CSWSH checks (`PR-01`, `PR-05`,
   `PR-08`).
 
-## Post-M1 Wave 3: Layered BusTransport, iroh QUIC, zero-trust CA, and sync (active)
+## Post-M1 Wave 3: Layered BusTransport, iroh QUIC, Personal Mesh, and sync (complete)
 
-Goal: deliver cross-server P2P swarm connectivity, offline convergence, and
-peer transfer behind deterministic seams (`[D54]` priority 3, ADR 0016):
+Exit criteria (satisfied, executing `[D54]` priority 3 plus `[D66]`..`[D71]`,
+ADR 0016, ADR 0019):
 - **Layered `BusTransport` seam and always-compiled `iroh` (`[D42]`, `[D43]`)**:
-  unify local Unix socket, `epsilon ssh`, and `iroh` QUIC behind one pure
-  `BusTransport` trait in `epsilon-core` backed by `FakeBusTransport` in
-  `epsilon-sim` (`PR-01`, `PR-05`, proposed).
-- **Zero-trust Swarm CA and join certs (`[D39]`, `[D50]`)**: per-swarm Ed25519
-  root CA, TLS 1.3 mTLS, and short-lived capability join certs scoped by
-  `project:<slug>` failing closed on unauthenticated or expired peer frames
-  (`PR-08`).
-- **Offline multi-master sync (`[D40]`)**: converge board and swarm state
-  across partitioned peers via signed causal/CRDT envelopes (proposed).
+  `BusTransport` lives in leaf `epsilon-crypto` (`transport` feature),
+  implemented by `IrohBusTransport` in `epsilon-bus` (strictly independent of
+  `epsilon-core`) and `FakeBusTransport` in `epsilon-sim` (`wave3_bus_sim`,
+  `PR-01`, `PR-05`).
+- **Zero-trust Swarm CA and Personal Mesh (`[D39]`, `[D50]`, `[D66]`..`[D70]`)**:
+  Personal Mesh Root CA (`OwnerDevice`, `DevServer`, delegated `EphemeralVm`),
+  Ed25519 mTLS join certs scoped by `project:<slug>`, receiver-side inbound
+  execution policy (`off|ask|auto`), and owner-signed mobile approvals verified
+  in `mesh_sim`, `mesh_dispatch_sim`, `mesh_gateway_sim`, `mesh_sync_sim`, and
+  `mesh_mobile_sim` (`PR-08`).
+- **Offline multi-master sync (`[D40]`)**: signed causal envelopes converge
+  board, session, memory, triage, and lease state across partitioned peers.
 - **Peer file transfer and git sync (`[D61]`)**: transport-layered chunked file
-  transfer (`epsilon cp`, proposed) and peer-to-peer git sync helper
-  (`git-remote-epsilon`, proposed) while preserving normal autonomous
-  `git push` to upstream remotes.
+  transfer (`epsilon cp`) and peer-to-peer git bundle sync (`epsilon git-sync`)
+  preserve normal autonomous `git push` to upstream remotes.
 
-## Post-M1 Wave 4: Hosted zero-knowledge rendezvous, Nix packaging, and VM bootstrap (planned)
+## Post-M1 Wave 4: Rendezvous, Nix packaging, five-layer primitives, flywheel, CI, and iOS (implemented)
 
-Goal: enable no-terminal owner access, reproducible open-source Nix deployment,
-and owner rollout readiness (`[D54]` priority 4, ADR 0016, ADR 0017, ADR 0018):
-- **Hosted zero-knowledge E2E rendezvous (`[D49]`, `[D52]`)**: user-configured
-  rendezvous service and browser/mobile owner portal reusing `epsilon-web-ui`
-  over `WebTransport` with client-side E2E encryption and zero plaintext keys on
-  the server.
-- **Open-source Nix packaging and configurable VM bootstrap (`[D41]`, `[D50]`,
-  `[D60]`)**: export `packages.<system>.default` and generic
-  `nixosModules.default` (`services.epsilon`, keeping secrets outside
-  `/nix/store`) from `flake.nix`, plus generic `nixos-anywhere` and optional
-  GCP OS Login adapters behind the budgeted `ComputeProvider` seam driven
-  strictly by user-local config and declarative `SKILL.md` (proposed).
-- **Public-release hygiene and rollout gates**: complete the `[D59]`
-  pre-public-release cleanliness scrub checklist, promote core seam and
-  simulation crates into the protected verification set via standalone
-  Reviewer-approved commits, enable Tier 2 external CI enforcement (ADR 0012,
-  `[Q-GATE-ENFORCEMENT]`), and assemble the owner rollout evidence pack before
-  live spend or public release (`[Q-ROLLOUT-SCOPE]`).
+Implemented deliverables (`[D49]`..`[D85]`, ADRs `0016`..`0023`):
+- **Zero-knowledge E2E rendezvous (`[D49]`, `[D52]`)**: self-hosted
+  `epsilon bus serve-rendezvous` and client-side ChaCha20-Poly1305 AEAD in
+  `epsilon-web-ui` and `epsilon-mobile-ffi` with `#fragment`-only key bundles
+  and zero plaintext keys on the server.
+- **Open-source Nix packaging and budgeted compute seam (`[D41]`, `[D50]`,
+  `[D60]`)**: `flake.nix` exports `packages.<system>.default` and generic
+  `nixosModules.default` (`services.epsilon`), alongside
+  `BudgetedComputeManager` and `build_nixos_anywhere_bootstrap_plan` verified
+  in `wave4_compute_sim`.
+- **Five-layer primitives and consolidation (`[D73]`..`[D85]`, ADR 0020,
+  ADR 0021)**: `epsilon-crypto` leaf crate, `ScopeNode`, unified `Agent`,
+  `ScopeSyncLog`, five-kind Board + extensible `Card` (`epsilon card`),
+  canonical five-tier `InboxProjection` (`epsilon inbox`), `ReadOnlyProxyMethod`,
+  and `HyperrepoBackend` aligned to `hr-cli` (`adr0021_persistence_sim`).
+- **Two-speed self-reflection flywheel (`[D79]`, `[D82]`)**: zero-token
+  telemetry plus Board-native post-session reflector subscriptions with
+  `NothingNotable` exit verified in `reflection_sim` and
+  `reflection_integration`.
+- **Native iOS companion (`[D81]`)**: `epsilon-mobile-ffi` (21 panic-safe
+  `extern "C"` functions, zero `iroh`/`tokio`) paired with the SwiftUI iOS 17+
+  app in `mobile/ios/` (Inbox, CoS, Pulse, Keychain storage, QR/`#fragment`
+  pairing).
+- **Tier 2 external CI and verdict rules (ADR 0022, ADR 0023)**: standalone
+  `.github/workflows/ci.yml` enforces `docs-gate`, `verify-full` (plus WASM
+  WebUI, C11 FFI header check, and `nix build .#default --no-link`), and
+  `trailer-check`, closing `[Q-GATE-ENFORCEMENT]` and `[Q-VERDICT-VALIDITY]`.
+
+## Release readiness (remaining unshipped items)
+
+Items still open before first live production spend or public release:
+- Complete and record owner sign-off on the `[D59]` pre-public-release hygiene
+  scrub checklist (`[Q-ROLLOUT-SCOPE]`).
+- Owner enables GitHub remote branch protection rules (`docs-gate`,
+  `verify-full`, `trailer-check`, `CODEOWNERS`) on the public remote `[D3]`.
+- Promote core seam crates (`epsilon-proto`, `epsilon-crypto`, `epsilon-core`
+  seams, `epsilon-sim`, pure-crate `clippy.toml` bans) into the protected
+  verification set via standalone Reviewer-approved commits (proposed).
+- Wire any real external cloud `ComputeProvider` deployment strictly via
+  user-local private config and declarative `SKILL.md` outside the repository
+  `[D8]` `[D59]` `[D60]`.
+- Assemble and approve the owner rollout evidence pack naming an exact release
+  commit (`[Q-ROLLOUT-SCOPE]`).

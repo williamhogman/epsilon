@@ -1,11 +1,13 @@
 # Vision
 
-Status: Draft v1 (2026-12-11). Founding goals and architectural shape are
-Decided `[D1]` through `[D36]` (ADRs 0003 through 0010).
+Status: Draft v2 (2026-12-15). Founding goals and architectural shape are
+Decided `[D1]` through `[D36]` (ADRs 0003 through 0010), with multi-provider
+expansion Decided `[D46]` (ADR 0013).
 Scope: what `epsilon` is, who uses it, core goals, non-goals, and Milestone 1
 Done.
 Sources: [founding interview](../interviews/2026-12-11-founding-interview.md),
 [design interview](../interviews/2026-12-11-design-interview.md),
+[post-M1 interview](../interviews/2026-12-12-post-m1-interview.md),
 cited as `[D#]`; [ADR index](../adr/README.md).
 
 ## Problem and purpose
@@ -54,7 +56,9 @@ treat multi-agent swarms and remote SSH VMs as afterthoughts.
 
 ## Non-goals (Milestone 1)
 
-- Multi-provider LLM adapters beyond Gemini `[D5]`.
+- Multi-provider LLM adapters beyond Gemini (`[D5]`, historical Milestone 1
+  scope; subsequently expanded to multi-provider routing including native
+  OpenAI Responses API via `[D46]` (ADR 0013)).
 - Local OS sandboxing or interactive confirmation prompts (`[D20]`, always yolo
   mode; isolation comes from VMs or owner-chosen environments).
 - General plugin/hook runtime or embedded JS/Lua/Wasm VM (`[D25]` `[D26]`).

@@ -1,49 +1,49 @@
 # epsilon documentation
 
-Status: Draft v6 (2026-12-15). Founding, detailed architectural,
-post-Milestone 1, personal mesh, primitives/hyperrepo, and megacooking
-primitives/mobile/flywheel/inbox design decisions are Decided `[D1]` through
-`[D85]` and Accepted (ADRs 0001 through 0021). Remaining operational and
-post-Milestone 1 items are Proposed.
+Status: Draft v7 (2026-12-17). Owner decisions `[D1]` through `[D85]` are Decided, and ADRs 0001 through 0023 are Accepted (ADR 0002 is superseded by ADR 0015). Remaining operational items are Proposed.
 
-## Reading order
+## Track A: User and operator guides
 
-1. `docs/interviews/` (owner decisions, primary source).
-2. `01-vision.md`, `02-values.md`, `03-semantics.md`.
-3. `04-architecture.md` through `10-roadmap.md`, in order.
-4. The ADRs your task's docs cite.
-
-## Document map
+Start here if you are installing, operating, or extending `epsilon`.
 
 | Path | Purpose |
 | --- | --- |
-| [README.md](../README.md) | What `epsilon` is and honest current status |
-| [AGENTS.md](../AGENTS.md) | Always-on agent rules |
-| [CLAUDE.md](../CLAUDE.md) | Imports AGENTS.md |
-| [tools/check_docs.py](../tools/check_docs.py) | Docs gate |
+| [README.md](../README.md) | Overview, architecture, install, 60-second quickstart, safety model |
+| [docs/guides/quickstart.md](guides/quickstart.md) | Install, providers, TUI/CLI sessions, steering, compaction, tasks, patching |
+| [docs/guides/swarms-and-worktrees.md](guides/swarms-and-worktrees.md) | Multi-agent swarms, `hyperrepo` / `git worktree`, boards, Cards, schedules |
+| [docs/guides/personal-mesh.md](guides/personal-mesh.md) | Personal Mesh CA, `iroh` QUIC pairing, inbound policy, remote dispatch |
+| [docs/guides/surfaces.md](guides/surfaces.md) | TUI, Rust/WASM WebUI, Attention Inbox, Chief of Staff, SSH bridge |
+| [docs/guides/skills-mcp-and-reflection.md](guides/skills-mcp-and-reflection.md) | Skills, CLI-bridged MCP pool, zero-token telemetry flywheel |
+| [docs/guides/architecture.md](guides/architecture.md) | Five-layer primitives, daemon RPC, deterministic simulation |
+| [crates/README.md](../crates/README.md) | 15-crate workspace reference and dependency DAG |
+| [mobile/ios/README.md](../mobile/ios/README.md) | Native SwiftUI iOS companion app and C-ABI FFI bridge |
+
+## Track B: Design authority, ADRs, and history
+
+Read in order when changing architecture or semantics: `docs/interviews/` -> `01-vision.md`..`03-semantics.md` -> `04-architecture.md`..`10-roadmap.md` -> cited ADRs.
+
+| Path | Purpose |
+| --- | --- |
+| [AGENTS.md](../AGENTS.md) / [CLAUDE.md](../CLAUDE.md) | Always-on agent rules and import stub |
+| [tools/check_docs.py](../tools/check_docs.py) | Mechanical docs gate |
 | [docs/glossary.md](glossary.md) | Canonical vocabulary |
-| [docs/open-questions.md](open-questions.md) | Open operational questions, tensions, closed design list |
-| [docs/interviews/2026-12-11-founding-interview.md](interviews/2026-12-11-founding-interview.md) | Founding owner decisions `[D1]`..`[D12]`, verbatim |
-| [docs/interviews/2026-12-11-design-interview.md](interviews/2026-12-11-design-interview.md) | Detailed design decisions `[D13]`..`[D38]`, verbatim |
-| [docs/interviews/2026-12-12-post-m1-interview.md](interviews/2026-12-12-post-m1-interview.md) | Post-Milestone 1 owner decisions `[D39]`..`[D65]`, verbatim |
-| [docs/interviews/2026-12-13-personal-mesh-interview.md](interviews/2026-12-13-personal-mesh-interview.md) | Personal multi-project mesh owner decisions `[D66]`..`[D72]`, verbatim |
-| [docs/interviews/2026-12-14-primitives-and-hyperrepo-interview.md](interviews/2026-12-14-primitives-and-hyperrepo-interview.md) | Primitives, 5-layer architecture, Board v2, `hyperrepo`, UX, Card, and reflection decisions `[D73]`..`[D79]`, verbatim |
-| [docs/interviews/2026-12-15-megacooking-primitives-mobile-flywheel-inbox-interview.md](interviews/2026-12-15-megacooking-primitives-mobile-flywheel-inbox-interview.md) | First-principles primitives, mobile app, reflection flywheel, attention inbox, and ADR 0021 approval `[D80]`..`[D85]`, verbatim |
-| [docs/north-star/01-vision.md](north-star/01-vision.md) | Problem, audience, goals, non-goals, Milestone 1 Done |
-| [docs/north-star/02-values.md](north-star/02-values.md) | Ranked values and tie-breaks |
-| [docs/north-star/03-semantics.md](north-star/03-semantics.md) | System contract; defines properties `PR-01` .. `PR-10` |
-| [docs/north-star/04-architecture.md](north-star/04-architecture.md) | Crate boundaries, I/O seams, trust boundaries |
-| [docs/north-star/05-tools-and-sessions.md](north-star/05-tools-and-sessions.md) | Two-tool core, bash tasks, dual steering, JSONL tree, compaction |
-| [docs/north-star/06-rpc-ssh-and-mcp.md](north-star/06-rpc-ssh-and-mcp.md) | Per-user daemon, RPC replay, `epsilon ssh`, MCP CLI pool, TUI |
-| [docs/north-star/07-swarms-and-gemini.md](north-star/07-swarms-and-gemini.md) | Swarm board, reactive schedules, `hyperrepo` worktrees, Gemini client |
-| [docs/north-star/08-verification.md](north-star/08-verification.md) | Verification pillars, `PR-*` matrix, protected set |
-| [docs/north-star/09-agent-workflow.md](north-star/09-agent-workflow.md) | Roles, owner-led design, risk-tiered review, gates, escalation |
-| [docs/north-star/10-roadmap.md](north-star/10-roadmap.md) | Milestones and checkable exit criteria (no dates) |
-| [docs/adr/README.md](adr/README.md) | ADR rules, statuses, index (ADRs 0001..0023) |
-| [docs/adr/template.md](adr/template.md) | ADR template |
-| [docs/research/2026-12-11-hyperrepo-worktrees.md](research/2026-12-11-hyperrepo-worktrees.md) | Read-only digest of `hyperrepo` mounted worktrees |
-| `docs/adr/verdicts/` | Historical quorum verdicts and operational ADR reviews (ADR 0015) |
-| `docs/merges/` | Long merge evidence records linked from merge commits |
+| [docs/open-questions.md](open-questions.md) | Open operational questions, tensions, closed list |
+| [2026-12-11-founding-interview.md](interviews/2026-12-11-founding-interview.md) | Founding owner decisions `[D1]`..`[D12]` |
+| [2026-12-11-design-interview.md](interviews/2026-12-11-design-interview.md) | Detailed design decisions `[D13]`..`[D38]` |
+| [2026-12-12-post-m1-interview.md](interviews/2026-12-12-post-m1-interview.md) | Post-Milestone 1 decisions `[D39]`..`[D65]` |
+| [2026-12-13-personal-mesh-interview.md](interviews/2026-12-13-personal-mesh-interview.md) | Personal Mesh decisions `[D66]`..`[D72]` |
+| [2026-12-14-primitives-and-hyperrepo-interview.md](interviews/2026-12-14-primitives-and-hyperrepo-interview.md) | Primitives, Board v2, `hyperrepo`, Card, reflection `[D73]`..`[D79]` |
+| [2026-12-15-megacooking-primitives-mobile-flywheel-inbox-interview.md](interviews/2026-12-15-megacooking-primitives-mobile-flywheel-inbox-interview.md) | Five-primitive consolidation, mobile, flywheel, inbox `[D80]`..`[D85]` |
+| [01-vision.md](north-star/01-vision.md) / [02-values.md](north-star/02-values.md) | Problem, goals, non-goals, ranked values |
+| [03-semantics.md](north-star/03-semantics.md) / [04-architecture.md](north-star/04-architecture.md) | System contract (`PR-01`..`PR-10`), crate seams, trust boundaries |
+| [05-tools-and-sessions.md](north-star/05-tools-and-sessions.md) / [06-rpc-ssh-and-mcp.md](north-star/06-rpc-ssh-and-mcp.md) | Two-tool loop, JSONL trees, daemon RPC, SSH, MCP, TUI |
+| [07-swarms-and-gemini.md](north-star/07-swarms-and-gemini.md) / [08-verification.md](north-star/08-verification.md) | Swarms, `hyperrepo`, Gemini client, verification pillars |
+| [09-agent-workflow.md](north-star/09-agent-workflow.md) / [10-roadmap.md](north-star/10-roadmap.md) | Risk-tiered workflow, gates, milestones |
+| [docs/adr/README.md](adr/README.md) / [template.md](adr/template.md) | ADR rules, index (ADRs 0001..0023), template; verdicts in `docs/adr/verdicts/` |
+| [2026-12-11-hyperrepo-worktrees.md](research/2026-12-11-hyperrepo-worktrees.md) | Read-only digest of `hyperrepo` mounted worktrees |
+| [2026-12-15-attention-inbox-and-cos.md](research/2026-12-15-attention-inbox-and-cos.md) | Survey of attention inboxes and Chief-of-Staff agents |
+| [2026-12-15-layered-orthogonality-audit.md](research/2026-12-15-layered-orthogonality-audit.md) | Five-layer orthogonality audit and simplifications |
+| [2026-12-15-persistence-and-primitives-ideation.md](research/2026-12-15-persistence-and-primitives-ideation.md) | Persistence and five-primitive ideation |
 
 ## Status labels
 
@@ -52,20 +52,8 @@ post-Milestone 1 items are Proposed.
 - **Proposed**: derived by agents, not yet accepted (`(proposed)` or `(ADR NNNN, Proposed)`).
 - **Open**: undecided, tracked in [open-questions.md](open-questions.md) (`[Q-...]`).
 
-Any statement citing no `[D#]` and no Accepted ADR is Proposed.
-
 ## Rules for docs
 
-- Hard word budgets: `README.md` 350; `docs/README.md` 600; `glossary.md` 1,500
-  (60 per entry); north-star docs 1,600 (`03-semantics.md` and
-  `08-verification.md` 2,400); ADRs 600 (602 when superseded); verdicts 600;
-  research docs 2,800. `AGENTS.md`: 120 lines.
-- No invented numbers: cite an interview or `docs/research/`, or write
-  `"TBD, measure first"`.
-- Link files by relative path only, never `#heading-anchors`.
-- Interview files are append-only.
-- Prune as well as add. Write each rule once in the doc that owns it.
-- Style: Markdown, one `# ` title, sentence-case headings, plain short sentences,
-  no em or en dashes, no banned marketing words. North-star docs start with
-  `Status:`, `Scope:`, and `Sources:` in the first 12 lines.
-- Run `python3 tools/check_docs.py .` before hand-over and report its verdict.
+- Word budgets: `README.md` 1,200; `docs/README.md` 600; `docs/guides/*.md` 3,000; `crates/README.md` 2,000; `glossary.md` 1,500; north-star 1,600 (`03-semantics.md`, `08-verification.md` 2,400); ADRs 600 (602 superseded); verdicts 600; research 2,800. `AGENTS.md`: 120 lines.
+- No invented numbers; relative links only (no `#anchors`); append-only interviews; one `# ` H1 title; no em/en dashes or banned marketing words.
+- Run `python3 tools/check_docs.py .` before hand-over.

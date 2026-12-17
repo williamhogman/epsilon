@@ -1,10 +1,14 @@
 # Open questions
 
-Status: Draft v2 (2026-12-12). Tracks undecided operational questions with
+Status: Draft v3 (2026-12-15). Tracks undecided operational questions with
 proposed defaults, tensions, and closed design questions. Owner decisions live
 in [2026-12-11-founding-interview.md](interviews/2026-12-11-founding-interview.md),
-[2026-12-11-design-interview.md](interviews/2026-12-11-design-interview.md), and
+[2026-12-11-design-interview.md](interviews/2026-12-11-design-interview.md),
 [2026-12-12-post-m1-interview.md](interviews/2026-12-12-post-m1-interview.md),
+[2026-12-13-personal-mesh-interview.md](interviews/2026-12-13-personal-mesh-interview.md),
+[2026-12-14-primitives-and-hyperrepo-interview.md](interviews/2026-12-14-primitives-and-hyperrepo-interview.md),
+and
+[2026-12-15-megacooking-primitives-mobile-flywheel-inbox-interview.md](interviews/2026-12-15-megacooking-primitives-mobile-flywheel-inbox-interview.md),
 cited as `[D#]`.
 
 ## How an entry closes
@@ -21,24 +25,13 @@ cited as `[D#]`.
 
 None currently escalated from blocked work. All Milestone 1 architectural
 design questions closed in the 2026-12-11 design interview (ADRs 0003 through
-0010), and `[Q-COMPUTE-PROVIDER]` closed in `[D60]` `[D62]`. Production rollout
-approval (`[Q-ROLLOUT-SCOPE]`, including the `[D59]` pre-public-release scrub
-checklist) remains tracked under `## Open`.
+0010), `[Q-COMPUTE-PROVIDER]` closed in `[D60]` `[D62]`, and operational
+questions `[Q-GATE-ENFORCEMENT]` and `[Q-VERDICT-VALIDITY]` closed via Accepted
+ADRs 0022 and 0023. Production rollout approval (`[Q-ROLLOUT-SCOPE]`, including
+the `[D59]` pre-public-release scrub checklist and remote GitHub branch
+protection `[D3]`) remains tracked under `## Open`.
 
 ## Open
-
-### [Q-GATE-ENFORCEMENT] External enforcement of gates, stamps, and protected set
-
-- Context: before CI and branch protection exist, `enforce` binds only agents
-  running `tools/verify`.
-- Proposed default: `tools/verify` runs locally and the Coordinator re-runs it
-  on the exact commit before merge (ADR 0015); add external CI once a remote
-  exists.
-- Status: closed by Accepted [ADR 0022](adr/0022-external-ci-gate-enforcement.md)
-  (ADR 0015 fresh-context NO REFUTATION on `f005a7d1`) + standalone
-  `.github/workflows/ci.yml`; enabling GitHub branch protection on the remote
-  remains owner-only `[D3]`.
-- Closes by: operational ADR review (ADR 0015) accepting ADR 0022.
 
 ### [Q-OWNER-DECISION-OVERRIDE] Whether operational ADR review may override an owner decision
 
@@ -48,17 +41,6 @@ checklist) remains tracked under `## Open`.
   departing from `[D#]` cites it, undergoes review, and stays Proposed until
   the owner answers in a new interview entry.
 - Closes by: owner decision if an override is ever proposed.
-
-### [Q-VERDICT-VALIDITY] What makes a reviewer no-refutation verdict valid
-
-- Context: ADR 0015 (superseding ADR 0002) requires each `NO REFUTATION`
-  verdict to list concrete checks tried.
-- Proposed default: the Coordinator verifies each verdict names the commit or
-  SHA-256 reviewed and lists specific failure modes attempted; a rubber-stamp
-  verdict is void and rerun.
-- Status: closed by Accepted [ADR 0023](adr/0023-verdict-validity-and-freshness.md)
-  (ADR 0015 fresh-context NO REFUTATION on `f005a7d1`).
-- Closes by: operational ADR review (ADR 0015) accepting ADR 0023.
 
 ### [Q-ROLLOUT-SCOPE] Scope of owner-approved production rollout
 
@@ -142,13 +124,14 @@ engineering trade-offs:
 
 - Closed: 2026-12-11 by Owner `[D30]` `[D36]` (ADR 0010). Thin `ratatui` RPC
   client with Pi-style single-column streaming transcript, `/tree` navigator,
-  and toggleable Swarm roster/board/worker view.
+  and toggleable Swarm view.
 
 ### [Q-CLIPPY-BANS] Compile-time determinism lints in core crates
 
 - Closed: 2026-12-12 by 2/3 Quorum (ADR 0011). Crate-local `clippy.toml` files
   ban `HashMap`, `HashSet`, `SystemTime::now`, `Instant::now`, `rand::thread_rng`,
-  and `rand::rng` in `epsilon-proto`, `epsilon-core`, and `epsilon-sim`.
+  and `rand::rng` in `epsilon-proto`, `epsilon-core`, and `epsilon-sim` (later
+  extended to `epsilon-crypto` and `epsilon-web-ui`).
 
 ### [Q-CONCIERGE-PLACEMENT] Distributed placement and role for the persistent User Agent
 
@@ -168,3 +151,19 @@ engineering trade-offs:
   primitives and declarative `SKILL.md` (ADR 0006) for infrequent single-VM
   provisioning. Prioritize hard, fail-closed token and API spend budgets per
   Project/Swarm/Session (`[D8]`, `[D58]`, `[D62]`) ahead of VM autoscaling.
+
+### [Q-GATE-ENFORCEMENT] External enforcement of gates, stamps, and protected set
+
+- Closed: 2026-12-15 by Accepted [ADR 0022](adr/0022-external-ci-gate-enforcement.md)
+  (ADR 0015 fresh-context NO REFUTATION on `f005a7d1`) and standalone
+  `.github/workflows/ci.yml` (`docs-gate`, `verify-full`, `trailer-check`).
+  Enabling GitHub branch protection rules on the remote repository remains
+  owner-only `[D3]`.
+
+### [Q-VERDICT-VALIDITY] What makes a reviewer no-refutation verdict valid
+
+- Closed: 2026-12-15 by Accepted [ADR 0023](adr/0023-verdict-validity-and-freshness.md)
+  (ADR 0015 fresh-context NO REFUTATION on `f005a7d1`). Mechanically binds
+  commit trailer verdicts to `Tree == <commit>^{tree}`, required verification
+  tier, and two-tier protected-set isolation, and binds fresh-context
+  `NO REFUTATION` verdicts to exact commit/tree SHAs or reviewed path blobs.
