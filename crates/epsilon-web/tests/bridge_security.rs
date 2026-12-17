@@ -10,7 +10,10 @@ use epsilon_proto::{
     DaemonEvent, EventEnvelope, EventScope, RpcRequest, RpcResponse, ServerFrame, SessionId,
     SessionState,
 };
-use epsilon_web::{CapabilityToken, WebServer, WebServerConfig, WebServerError};
+use epsilon_web::{
+    BoxedDaemonStream, CapabilityToken, DaemonStreamConnector, WebServer, WebServerConfig,
+    WebServerError,
+};
 use futures::{SinkExt, StreamExt};
 use http::StatusCode;
 use http::header::{AUTHORIZATION, ORIGIN};
@@ -884,5 +887,227 @@ async fn csp_allows_inline_data_images_while_preserving_strict_directives_and_of
         );
     }
 
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn custom_duplex_stream_connector_bridges_rpc_events_and_holds_guard_without_unix_socket() {
+    use std::future::Future;
+    use std::io;
+    use std::pin::Pin;
+    use std::sync::atomic::AtomicBool;
+
+    struct GuardFlag(Arc<AtomicBool>);
+    impl Drop for GuardFlag {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::SeqCst);
+        }
+    }
+
+    struct DuplexConnector {
+        guard_alive: Arc<AtomicBool>,
+        open_count: Arc<AtomicUsize>,
+    }
+
+    impl DaemonStreamConnector for DuplexConnector {
+        fn open_stream(
+            &self,
+        ) -> Pin<Box<dyn Future<Output = io::Result<BoxedDaemonStream>> + Send + '_>> {
+            let guard_alive = Arc::clone(&self.guard_alive);
+            let open_count = Arc::clone(&self.open_count);
+            Box::pin(async move {
+                open_count.fetch_add(1, Ordering::SeqCst);
+                let (client_side, daemon_side) = tokio::io::duplex(64 * 1024);
+
+                tokio::spawn(async move {
+                    let (read_half, mut write_half) = tokio::io::split(daemon_side);
+                    let mut lines = BufReader::new(read_half).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let req: RpcRequest = serde_json::from_str(&line).expect("valid rpc req");
+                        let resp = ServerFrame::Response(RpcResponse::ok(
+                            req.id.clone(),
+                            json!({ "ok": true, "transport": "in_memory_duplex", "method": req.method }),
+                        ));
+                        let mut encoded = serde_json::to_vec(&resp).expect("encode resp");
+                        encoded.push(b'\n');
+                        if write_half.write_all(&encoded).await.is_err() {
+                            break;
+                        }
+                        if req.method == "events.subscribe" {
+                            let ev = ServerFrame::event(EventEnvelope {
+                                seq: 7,
+                                scope: EventScope::Global,
+                                event: DaemonEvent::SessionStateChanged {
+                                    session_id: SessionId::from("sess-mesh-duplex"),
+                                    state: SessionState::Streaming,
+                                },
+                            });
+                            let mut ev_bytes = serde_json::to_vec(&ev).expect("encode ev");
+                            ev_bytes.push(b'\n');
+                            if write_half.write_all(&ev_bytes).await.is_err() {
+                                break;
+                            }
+                        }
+                        let _ = write_half.flush().await;
+                    }
+                });
+
+                guard_alive.store(true, Ordering::SeqCst);
+                let (reader, writer) = tokio::io::split(client_side);
+                Ok(BoxedDaemonStream {
+                    reader: Box::new(reader),
+                    writer: Box::new(writer),
+                    _guard: Some(Box::new(GuardFlag(guard_alive))),
+                })
+            })
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let nonexistent_sock = tmp.path().join("does-not-exist-daemon.sock");
+    let guard_alive = Arc::new(AtomicBool::new(false));
+    let open_count = Arc::new(AtomicUsize::new(0));
+    let connector = Arc::new(DuplexConnector {
+        guard_alive: Arc::clone(&guard_alive),
+        open_count: Arc::clone(&open_count),
+    });
+
+    let cfg = WebServerConfig::loopback(0, &nonexistent_sock)
+        .without_wasm()
+        .with_stream_connector(connector)
+        .with_initial_target_node("orcrist");
+    assert_eq!(cfg.initial_target_node.as_deref(), Some("orcrist"));
+    let dbg_str = format!("{cfg:?}");
+    assert!(
+        !dbg_str.contains(cfg.token.expose_secret()),
+        "WebServerConfig Debug must redact token"
+    );
+
+    let server = WebServer::bind(cfg).await.expect("bind");
+    let origin = format!("http://127.0.0.1:{}", server.port());
+    let req = ws_request(
+        &server.ws_url(),
+        Some(&origin),
+        Some(server.token().expose_secret()),
+    );
+    let (mut ws, _resp) = connect_async(req)
+        .await
+        .expect("WS upgrade via DuplexConnector must succeed without Unix socket");
+
+    assert_eq!(open_count.load(Ordering::SeqCst), 1);
+    assert!(
+        guard_alive.load(Ordering::SeqCst),
+        "BoxedDaemonStream::_guard must remain alive while WS bridge is active"
+    );
+
+    // 1. Unary RPC over in-memory duplex connector.
+    ws.send(Message::Text(
+        serde_json::to_string(&RpcRequest::new("1", "daemon.ping", json!({})))
+            .unwrap()
+            .into(),
+    ))
+    .await
+    .expect("send ping");
+    let reply_msg = tokio::time::timeout(Duration::from_secs(2), ws.next())
+        .await
+        .expect("reply timeout")
+        .expect("ws item")
+        .expect("ws ok");
+    let Message::Text(reply_text) = reply_msg else {
+        panic!("expected text reply, got {reply_msg:?}");
+    };
+    let reply_frame: ServerFrame = serde_json::from_str(reply_text.as_str()).expect("parse frame");
+    match reply_frame {
+        ServerFrame::Response(resp) => {
+            let result = resp.result().expect("ok result");
+            assert_eq!(result["ok"], true);
+            assert_eq!(result["transport"], "in_memory_duplex");
+            assert_eq!(result["method"], "daemon.ping");
+        }
+        other => panic!("expected Response frame, got {other:?}"),
+    }
+
+    // 2. Live event streaming over in-memory duplex connector.
+    ws.send(Message::Text(
+        serde_json::to_string(&RpcRequest::new(
+            "2",
+            "events.subscribe",
+            json!({ "scope": "global", "since_seq": 0 }),
+        ))
+        .unwrap()
+        .into(),
+    ))
+    .await
+    .expect("send subscribe");
+
+    let mut saw_resp = false;
+    let mut saw_event = false;
+    for _ in 0..2 {
+        let msg = tokio::time::timeout(Duration::from_secs(2), ws.next())
+            .await
+            .expect("stream frame timeout")
+            .expect("ws item")
+            .expect("ws ok");
+        let Message::Text(text) = msg else {
+            panic!("expected text frame, got {msg:?}");
+        };
+        match serde_json::from_str::<ServerFrame>(text.as_str()).expect("parse frame") {
+            ServerFrame::Response(r) if r.id == "2".into() => saw_resp = true,
+            ServerFrame::Event(env) if env.seq == 7 => saw_event = true,
+            other => panic!("unexpected frame: {other:?}"),
+        }
+    }
+    assert!(
+        saw_resp && saw_event,
+        "must receive both subscribe response and live event"
+    );
+    assert!(guard_alive.load(Ordering::SeqCst));
+
+    // 3. Closing WebSocket tears down bridge and drops _guard cleanly.
+    let _ = ws.close(None).await;
+    drop(ws);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while guard_alive.load(Ordering::SeqCst) || server.active_connections() > 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("_guard must be dropped promptly on WS disconnect");
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn failing_stream_connector_returns_bad_gateway_fail_closed() {
+    use std::future::Future;
+    use std::io;
+    use std::pin::Pin;
+
+    struct FailingConnector;
+    impl DaemonStreamConnector for FailingConnector {
+        fn open_stream(
+            &self,
+        ) -> Pin<Box<dyn Future<Output = io::Result<BoxedDaemonStream>> + Send + '_>> {
+            Box::pin(async {
+                Err(io::Error::new(
+                    io::ErrorKind::ConnectionRefused,
+                    "peer offline",
+                ))
+            })
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let cfg = WebServerConfig::loopback(0, tmp.path().join("unused.sock"))
+        .without_wasm()
+        .with_stream_connector(Arc::new(FailingConnector));
+    let server = WebServer::bind(cfg).await.expect("bind");
+    let origin = format!("http://127.0.0.1:{}", server.port());
+    let req = ws_request(
+        &server.ws_url(),
+        Some(&origin),
+        Some(server.token().expose_secret()),
+    );
+    assert_ws_rejected_status(req, StatusCode::BAD_GATEWAY).await;
     server.shutdown().await;
 }

@@ -11,11 +11,11 @@ use epsilon_proto::{
     BoardMessage, CoreTool, CrossNodeBudgetSummary, DaemonEvent, EntryId, EntryKind, EventEnvelope,
     EventScope, GatewayNodeSnapshot, InboundPolicyConfig, InboxItemKind, InboxProjectionItem,
     InboxProjectionSnapshot, InboxTier, InboxTierCounts, MemberState, MeshGatewaySnapshot,
-    ModelConfig, NodeTrustTier, PeerId, PeerRecord, ProjectRecord, ProjectSlug, PromptMode, RpcId,
-    RpcOutcome, RpcRequest, RpcResponse, ServerFrame, SessionEntry, SessionId, SessionMeta,
-    SessionState, SignedNodeCert, StreamChannel, SwarmId, SwarmMember, SwarmRoster,
+    ModelConfig, NodeHealthState, NodeTrustTier, PeerId, PeerRecord, ProjectRecord, ProjectSlug,
+    PromptMode, RpcId, RpcOutcome, RpcRequest, RpcResponse, ServerFrame, SessionEntry, SessionId,
+    SessionMeta, SessionState, SignedNodeCert, StreamChannel, SwarmId, SwarmMember, SwarmRoster,
     SystemNoticeKind, TaskId, TaskInfo, TaskState, ThinkingLevel, TokenUsage, ToolCall, ToolResult,
-    UserAgentRecord, ViewImageArgs, WorkspaceMode,
+    TransportPath, UserAgentRecord, ViewImageArgs, WorkspaceMode,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -473,7 +473,10 @@ pub struct TreeNodeRow {
     pub is_fork_point: bool,
 }
 
-/// Context when viewing a read-only remote session fetched via `mesh.gateway.proxy` (`[D71]`).
+/// Context when viewing a remote session fetched via `mesh.gateway.proxy` (`[D71]`, ADR 0024).
+///
+/// Remote sessions are writable when the target peer's trust tier and live health permit
+/// writing (`OwnerDevice` or healthy `DevServer`), and fall back to read-only otherwise.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteSessionContext {
     pub peer_id: PeerId,
@@ -1050,6 +1053,95 @@ impl WebUiState {
         self.local_peer_id.as_ref() != Some(peer_id)
     }
 
+    /// Look up the latest gateway snapshot for `peer_id`, if present.
+    pub fn mesh_node(&self, peer_id: &PeerId) -> Option<&GatewayNodeSnapshot> {
+        self.mesh_nodes.iter().find(|n| &n.peer_id == peer_id)
+    }
+
+    /// Effective health state for a mesh node snapshot, incorporating peer revocation state.
+    pub fn effective_node_health(&self, node: &GatewayNodeSnapshot) -> NodeHealthState {
+        if self
+            .mesh_peers
+            .iter()
+            .any(|p| p.peer_id == node.peer_id && p.revoked)
+            || node.health_state == Some(NodeHealthState::Revoked)
+        {
+            return NodeHealthState::Revoked;
+        }
+        if let Some(hs) = node.health_state {
+            return hs;
+        }
+        if node.online {
+            NodeHealthState::Online
+        } else {
+            NodeHealthState::Offline
+        }
+    }
+
+    /// Capability- and health-aware check for whether a mesh peer accepts remote writes
+    /// via `mesh.gateway.proxy` (ADR 0024).
+    ///
+    /// - Connected local daemon (not a remote peer): always writable.
+    /// - Paired remote peer in `mesh_nodes`: writable when online, not revoked/skewed/denied,
+    ///   and trust tier is `OwnerDevice` or `DevServer` (`EphemeralVm` stays fail-closed read-only).
+    /// - Unknown remote peer absent from `mesh_nodes`: fail-closed read-only.
+    pub fn is_peer_writable(&self, peer_id: &PeerId) -> bool {
+        if !self.is_remote_peer(peer_id) {
+            return true;
+        }
+        if self
+            .mesh_peers
+            .iter()
+            .any(|p| &p.peer_id == peer_id && p.revoked)
+        {
+            return false;
+        }
+        let Some(node) = self.mesh_node(peer_id) else {
+            return false;
+        };
+        if !node.online {
+            return false;
+        }
+        if matches!(
+            node.health_state,
+            Some(
+                NodeHealthState::Offline
+                    | NodeHealthState::Revoked
+                    | NodeHealthState::VersionSkew
+                    | NodeHealthState::AuthDenied
+            )
+        ) {
+            return false;
+        }
+        matches!(
+            node.trust_tier,
+            NodeTrustTier::OwnerDevice | NodeTrustTier::DevServer
+        )
+    }
+
+    /// True ONLY when viewing a remote proxy session whose host peer is not writable.
+    pub fn is_remote_session_read_only(&self) -> bool {
+        self.remote_session_view
+            .as_ref()
+            .is_some_and(|r| !self.is_peer_writable(&r.peer_id))
+    }
+
+    /// True ONLY when viewing a remote proxy swarm whose host peer is not writable.
+    pub fn is_active_swarm_read_only(&self) -> bool {
+        self.active_swarm_key()
+            .and_then(|k| k.host_peer)
+            .is_some_and(|peer| !self.is_peer_writable(&peer))
+    }
+
+    /// Live transport path + RTT telemetry for a remote peer, if known.
+    pub fn peer_transport_telemetry(&self, peer_id: &PeerId) -> (TransportPath, Option<u32>, bool) {
+        if let Some(node) = self.mesh_node(peer_id) {
+            (node.transport_path, node.rtt_ms, node.is_local)
+        } else {
+            (TransportPath::Unknown, None, !self.is_remote_peer(peer_id))
+        }
+    }
+
     /// Look up the cross-node budget summary for `slug` if present.
     pub fn cross_node_budget(&self, slug: &ProjectSlug) -> Option<&CrossNodeBudgetSummary> {
         self.cross_node_budgets.iter().find(|b| &b.project == slug)
@@ -1562,11 +1654,37 @@ impl WebUiState {
                     self.execute_slash_command(trimmed, transport);
                     return;
                 }
-                if let Some(remote) = &self.remote_session_view {
-                    self.status_banner = Some(format!(
-                        "Viewing read-only remote session on {}; switch to a local session to send prompts.",
-                        remote.node_label
-                    ));
+                if let Some(remote) = self.remote_session_view.clone() {
+                    if !self.is_peer_writable(&remote.peer_id) {
+                        self.status_banner = Some(format!(
+                            "Viewing read-only remote session on {}; peer is not writable.",
+                            remote.node_label
+                        ));
+                        return;
+                    }
+                    let effective_mode = if self.is_session_busy() && mode == PromptMode::Normal {
+                        match self.composer_mode {
+                            PromptMode::Steer => PromptMode::Steer,
+                            PromptMode::FollowUp | PromptMode::Normal => PromptMode::FollowUp,
+                        }
+                    } else {
+                        mode
+                    };
+                    self.composer_text.clear();
+                    self.slash_selected_index = 0;
+                    self.status_banner = None;
+                    let _ = self.dispatch_action(
+                        WebAction::ProxyRemoteRpc {
+                            peer_id: remote.peer_id,
+                            method: "session.prompt".to_owned(),
+                            params: json!({
+                                "session_id": remote.session_id,
+                                "text": trimmed,
+                                "mode": effective_mode,
+                            }),
+                        },
+                        transport,
+                    );
                     return;
                 }
                 if let Some(session_id) = self.active_session_id.clone() {
@@ -1600,7 +1718,19 @@ impl WebUiState {
                 }
             }
             UiEvent::CancelTurn => {
-                if let Some(session_id) = self.active_session_id.clone() {
+                if let Some(remote) = self.remote_session_view.clone() {
+                    if self.is_peer_writable(&remote.peer_id) {
+                        self.queued_prompts.clear();
+                        let _ = self.dispatch_action(
+                            WebAction::ProxyRemoteRpc {
+                                peer_id: remote.peer_id,
+                                method: "session.cancel".to_owned(),
+                                params: json!({ "session_id": remote.session_id }),
+                            },
+                            transport,
+                        );
+                    }
+                } else if let Some(session_id) = self.active_session_id.clone() {
                     self.queued_prompts.clear();
                     let _ = self.dispatch_action(WebAction::CancelTurn { session_id }, transport);
                 }
@@ -1829,22 +1959,40 @@ impl WebUiState {
                     return;
                 }
                 if let Some(key) = self.active_swarm_key() {
-                    if let Some(remote_peer) = key.host_peer {
-                        let node_label = self.peer_display_label(&remote_peer);
-                        self.status_banner = Some(format!(
-                            "Remote swarm '{}' on {} is read-only; switch to a local swarm to post.",
-                            key.swarm_id, node_label
-                        ));
-                        return;
-                    }
-                    let swarm_id = key.swarm_id;
                     let sender = if from.trim().is_empty() {
                         self.board_author.clone()
                     } else {
                         from.trim().to_owned()
                     };
-                    self.board_author = sender.clone();
                     let to = extract_mentions(trimmed);
+                    if let Some(remote_peer) = key.host_peer {
+                        if !self.is_peer_writable(&remote_peer) {
+                            let node_label = self.peer_display_label(&remote_peer);
+                            self.status_banner = Some(format!(
+                                "Remote swarm '{}' on {} is read-only; peer is not writable.",
+                                key.swarm_id, node_label
+                            ));
+                            return;
+                        }
+                        self.board_author = sender.clone();
+                        let _ = self.dispatch_action(
+                            WebAction::ProxyRemoteRpc {
+                                peer_id: remote_peer,
+                                method: "board.post".to_owned(),
+                                params: json!({
+                                    "swarm_id": key.swarm_id,
+                                    "from": sender,
+                                    "body": trimmed,
+                                    "to": to,
+                                    "urgent": urgent,
+                                }),
+                            },
+                            transport,
+                        );
+                        return;
+                    }
+                    let swarm_id = key.swarm_id;
+                    self.board_author = sender.clone();
                     let _ = self.dispatch_action(
                         WebAction::PostBoard {
                             swarm_id,
@@ -6091,6 +6239,14 @@ impl WebUiState {
                     "projects": n.projects.len(),
                     "swarms": n.swarms.len(),
                     "last_refreshed_ms": n.last_refreshed_ms,
+                    "health_state": self.effective_node_health(n),
+                    "transport_path": n.transport_path,
+                    "rtt_ms": n.rtt_ms,
+                    "active_addr": n.active_addr,
+                    "daemon_version": n.daemon_version,
+                    "protocol_version": n.protocol_version,
+                    "last_error_code": n.last_error_code,
+                    "last_error": n.last_error,
                 })
             })
             .collect();
