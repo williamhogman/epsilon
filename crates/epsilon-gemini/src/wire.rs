@@ -1,6 +1,6 @@
 //! Native Gemini REST/SSE request and response wire types (ADR 0009, PR-07).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use epsilon_core::{
     CoreError, CoreResult, ModelMessageRole, ModelPart, ModelRequest, ModelStreamEvent,
@@ -184,11 +184,19 @@ impl WirePart {
                 Value::String(task_id.as_str().to_owned()),
             );
         }
+        let parts = match result.image {
+            Some(ref image) => vec![WireFunctionResponsePart::inline_data(
+                image.mime_type.clone(),
+                image.base64_data.clone(),
+            )],
+            None => Vec::new(),
+        };
         Self {
             function_response: Some(WireFunctionResponse {
                 id: wire_call_id(&result.call_id),
                 name: result.tool.as_str().to_owned(),
                 response: Value::Object(response),
+                parts,
             }),
             ..Self::default()
         }
@@ -258,6 +266,28 @@ pub struct WireFunctionResponse {
     pub id: Option<String>,
     pub name: String,
     pub response: Value,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<WireFunctionResponsePart>,
+}
+
+/// Native Gemini `FunctionResponsePart` payload for multimodal tool outputs (e.g., `view_image`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WireFunctionResponsePart {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_data: Option<WireBlob>,
+}
+
+impl WireFunctionResponsePart {
+    /// Construct a multimodal `functionResponse.parts` entry carrying an `inlineData` base64 blob.
+    pub fn inline_data(mime_type: impl Into<String>, data: impl Into<String>) -> Self {
+        Self {
+            inline_data: Some(WireBlob {
+                mime_type: mime_type.into(),
+                data: data.into(),
+            }),
+        }
+    }
 }
 
 /// Native Gemini `Blob` (`inlineData`) payload for base64 multimodal attachments.
@@ -435,52 +465,131 @@ impl GenerateContentRequest {
 
         let mut contents = Vec::with_capacity(req.contents.len());
         for message in &req.contents {
-            let role = match message.role {
-                ModelMessageRole::User | ModelMessageRole::Tool => "user",
-                ModelMessageRole::Model => "model",
-            };
-            let mut parts = Vec::with_capacity(message.parts.len());
-            for part in &message.parts {
-                match part {
-                    ModelPart::Text {
-                        text,
-                        thought_signature,
-                    } => {
-                        parts.push(WirePart::text_with_signature(
-                            text.clone(),
-                            thought_signature.clone(),
-                        ));
-                    }
-                    ModelPart::Thought {
-                        text,
-                        thought_signature,
-                    } => {
-                        parts.push(WirePart::thought(text.clone(), thought_signature.clone()));
-                    }
-                    ModelPart::FunctionCall(call) => {
-                        parts.push(WirePart::function_call(call));
-                    }
-                    ModelPart::FunctionResponse(result) => {
-                        parts.push(WirePart::function_response(result));
-                        if let Some(ref image) = result.image {
-                            parts.push(WirePart::inline_data(
-                                image.mime_type.clone(),
-                                image.base64_data.clone(),
-                            ));
+            match message.role {
+                ModelMessageRole::User | ModelMessageRole::Model => {
+                    let role = match message.role {
+                        ModelMessageRole::User => "user",
+                        ModelMessageRole::Model => "model",
+                        ModelMessageRole::Tool => unreachable!(),
+                    };
+                    let mut parts = Vec::with_capacity(message.parts.len());
+                    for part in &message.parts {
+                        match part {
+                            ModelPart::Text {
+                                text,
+                                thought_signature,
+                            } => {
+                                parts.push(WirePart::text_with_signature(
+                                    text.clone(),
+                                    thought_signature.clone(),
+                                ));
+                            }
+                            ModelPart::Thought {
+                                text,
+                                thought_signature,
+                            } => {
+                                parts.push(WirePart::thought(
+                                    text.clone(),
+                                    thought_signature.clone(),
+                                ));
+                            }
+                            ModelPart::FunctionCall(call) => {
+                                parts.push(WirePart::function_call(call));
+                            }
+                            ModelPart::FunctionResponse(result) => {
+                                parts.push(WirePart::function_response(result));
+                            }
+                            ModelPart::InlineImage(image) => {
+                                parts.push(WirePart::inline_data(
+                                    image.mime_type.clone(),
+                                    image.base64_data.clone(),
+                                ));
+                            }
                         }
                     }
-                    ModelPart::InlineImage(image) => {
-                        parts.push(WirePart::inline_data(
-                            image.mime_type.clone(),
-                            image.base64_data.clone(),
-                        ));
+                    contents.push(WireContent {
+                        role: Some(role.to_owned()),
+                        parts,
+                    });
+                }
+                ModelMessageRole::Tool => {
+                    // Keep all `functionResponse` parts strictly contiguous in a single
+                    // `role: "user"` Content. Multimodal `view_image` attachments are serialized
+                    // inside `functionResponse.parts`, and any paired `ModelPart::InlineImage`
+                    // emitted by `agent_loop` right after `FunctionResponse(result)` is
+                    // deduplicated via an exact `(mime_type, base64_data)` multiset. Any
+                    // unpaired standalone `InlineImage` (or other non-response part) is deferred
+                    // into a separate trailing `role: "user"` Content so Gemini never sees loose
+                    // `inlineData` interleaved with or trailing inside a `functionResponse` turn.
+                    let mut function_response_parts = Vec::with_capacity(message.parts.len());
+                    let mut trailing_user_parts = Vec::new();
+                    let mut emitted_response_images: BTreeMap<(&str, &str), usize> =
+                        BTreeMap::new();
+
+                    for part in &message.parts {
+                        match part {
+                            ModelPart::FunctionResponse(result) => {
+                                function_response_parts.push(WirePart::function_response(result));
+                                if let Some(ref image) = result.image {
+                                    *emitted_response_images
+                                        .entry((
+                                            image.mime_type.as_str(),
+                                            image.base64_data.as_str(),
+                                        ))
+                                        .or_insert(0) += 1;
+                                }
+                            }
+                            ModelPart::InlineImage(image) => {
+                                let key = (image.mime_type.as_str(), image.base64_data.as_str());
+                                if let Some(count) = emitted_response_images.get_mut(&key)
+                                    && *count > 0
+                                {
+                                    *count -= 1;
+                                } else {
+                                    trailing_user_parts.push(WirePart::inline_data(
+                                        image.mime_type.clone(),
+                                        image.base64_data.clone(),
+                                    ));
+                                }
+                            }
+                            ModelPart::Text {
+                                text,
+                                thought_signature,
+                            } => {
+                                trailing_user_parts.push(WirePart::text_with_signature(
+                                    text.clone(),
+                                    thought_signature.clone(),
+                                ));
+                            }
+                            ModelPart::Thought {
+                                text,
+                                thought_signature,
+                            } => {
+                                trailing_user_parts.push(WirePart::thought(
+                                    text.clone(),
+                                    thought_signature.clone(),
+                                ));
+                            }
+                            ModelPart::FunctionCall(call) => {
+                                trailing_user_parts.push(WirePart::function_call(call));
+                            }
+                        }
+                    }
+
+                    if !function_response_parts.is_empty() {
+                        contents.push(WireContent {
+                            role: Some("user".to_owned()),
+                            parts: function_response_parts,
+                        });
+                    }
+                    if !trailing_user_parts.is_empty() {
+                        contents.push(WireContent {
+                            role: Some("user".to_owned()),
+                            parts: trailing_user_parts,
+                        });
                     }
                 }
             }
-            contents.push(WireContent {
-                role: Some(role.to_owned()),
-                parts,
-            });
         }
 
         // Enforce PR-03: functionDeclarations strictly allow only built-in core tools.
@@ -1060,5 +1169,148 @@ mod tests {
             json!("cachedContents/epsilon-prefix-001")
         );
         assert!(json_val.get("cacheControl").is_none());
+    }
+
+    #[test]
+    fn wire_function_response_parts_serde_roundtrip_and_omission() {
+        let with_image = WirePart::function_response(&ToolResult {
+            call_id: "call_img_1".to_owned(),
+            tool: epsilon_proto::CoreTool::ViewImage,
+            output: "Loaded shot.png".to_owned(),
+            is_error: false,
+            skipped: false,
+            exit_code: None,
+            spilled_log_path: None,
+            task_id: None,
+            image: Some(epsilon_proto::ImageAttachment {
+                mime_type: "image/png".to_owned(),
+                base64_data: "iVBORw0KGgo=".to_owned(),
+                path: Some("shot.png".to_owned()),
+            }),
+        });
+        let with_image_json = serde_json::to_value(&with_image).expect("serialize with image");
+        assert_eq!(
+            with_image_json,
+            json!({
+                "functionResponse": {
+                    "id": "call_img_1",
+                    "name": "view_image",
+                    "response": { "output": "Loaded shot.png" },
+                    "parts": [
+                        {
+                            "inlineData": {
+                                "mimeType": "image/png",
+                                "data": "iVBORw0KGgo="
+                            }
+                        }
+                    ]
+                }
+            })
+        );
+        let roundtrip: WirePart =
+            serde_json::from_value(with_image_json).expect("deserialize with image");
+        assert_eq!(roundtrip, with_image);
+
+        let without_image = WirePart::function_response(&ToolResult {
+            call_id: "call_bash_1".to_owned(),
+            tool: epsilon_proto::CoreTool::Bash,
+            output: "ok".to_owned(),
+            is_error: false,
+            skipped: false,
+            exit_code: Some(0),
+            spilled_log_path: None,
+            task_id: None,
+            image: None,
+        });
+        let without_image_json =
+            serde_json::to_value(&without_image).expect("serialize without image");
+        assert!(
+            without_image_json["functionResponse"]
+                .get("parts")
+                .is_none(),
+            "functionResponse without image must omit parts on wire: {without_image_json}"
+        );
+        let roundtrip_no_img: WirePart =
+            serde_json::from_value(without_image_json).expect("deserialize without image");
+        assert_eq!(roundtrip_no_img, without_image);
+    }
+
+    #[test]
+    fn tool_turn_deduplicates_projected_view_image_and_preserves_unpaired_inline_images() {
+        let img_a = epsilon_proto::ImageAttachment {
+            mime_type: "image/png".to_owned(),
+            base64_data: "QUFBQQ==".to_owned(),
+            path: Some("a.png".to_owned()),
+        };
+        let img_b = epsilon_proto::ImageAttachment {
+            mime_type: "image/webp".to_owned(),
+            base64_data: "QkJCQg==".to_owned(),
+            path: Some("b.webp".to_owned()),
+        };
+        let req = ModelRequest {
+            model: ModelConfig::new("gemini-4-neon"),
+            system_instruction: None,
+            contents: vec![ModelMessage {
+                role: ModelMessageRole::Tool,
+                parts: vec![
+                    ModelPart::FunctionResponse(ToolResult {
+                        call_id: "call_1".to_owned(),
+                        tool: epsilon_proto::CoreTool::ViewImage,
+                        output: "Loaded a.png".to_owned(),
+                        is_error: false,
+                        skipped: false,
+                        exit_code: None,
+                        spilled_log_path: None,
+                        task_id: None,
+                        image: Some(img_a.clone()),
+                    }),
+                    // Paired projection from agent_loop: must be deduplicated.
+                    ModelPart::InlineImage(img_a.clone()),
+                    // Unpaired extra image: must be deferred to a separate trailing user Content.
+                    ModelPart::InlineImage(img_b.clone()),
+                    ModelPart::FunctionResponse(ToolResult {
+                        call_id: "call_2".to_owned(),
+                        tool: epsilon_proto::CoreTool::Bash,
+                        output: "done".to_owned(),
+                        is_error: false,
+                        skipped: false,
+                        exit_code: Some(0),
+                        spilled_log_path: None,
+                        task_id: None,
+                        image: None,
+                    }),
+                ],
+            }],
+            tools: Vec::new(),
+        };
+
+        let wire = GenerateContentRequest::from_model_request(&req).expect("convert request");
+        let v = serde_json::to_value(&wire).expect("serialize");
+        let contents = v["contents"].as_array().expect("contents");
+        assert_eq!(
+            contents.len(),
+            2,
+            "expected tool content + trailing user content: {v}"
+        );
+        assert_eq!(contents[0]["role"], "user");
+        assert_eq!(contents[0]["parts"].as_array().expect("parts").len(), 2);
+        assert_eq!(contents[0]["parts"][0]["functionResponse"]["id"], "call_1");
+        assert_eq!(
+            contents[0]["parts"][0]["functionResponse"]["parts"],
+            json!([{ "inlineData": { "mimeType": "image/png", "data": "QUFBQQ==" } }])
+        );
+        assert!(contents[0]["parts"][0].get("inlineData").is_none());
+        assert_eq!(contents[0]["parts"][1]["functionResponse"]["id"], "call_2");
+        assert!(
+            contents[0]["parts"][1]["functionResponse"]
+                .get("parts")
+                .is_none()
+        );
+
+        assert_eq!(contents[1]["role"], "user");
+        assert_eq!(
+            contents[1]["parts"],
+            json!([{ "inlineData": { "mimeType": "image/webp", "data": "QkJCQg==" } }])
+        );
     }
 }

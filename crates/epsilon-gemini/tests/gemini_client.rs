@@ -13,9 +13,9 @@ use epsilon_gemini::{
     ENV_GOOGLE_APPLICATION_CREDENTIALS, ENV_GOOGLE_CLOUD_LOCATION, ENV_GOOGLE_CLOUD_PROJECT,
     ENV_GOOGLE_OAUTH_ACCESS_TOKEN, GcloudAdcTokenProvider, GeminiAuth, GeminiClient,
     GenerateContentRequest, QUOTA_PROJECT_HEADER, RetryPolicy, SYNTHETIC_CALL_ID_PREFIX, SseFrame,
-    SseParser, StaticTokenProvider, StreamChunkConverter, ThinkingConfig, TokenProvider, WirePart,
-    WireThinkingLevel, collect_request_call_ids, is_retryable_status, parse_retry_after,
-    parse_sse_json_chunk,
+    SseParser, StaticTokenProvider, StreamChunkConverter, ThinkingConfig, TokenProvider, WireBlob,
+    WireFunctionResponse, WireFunctionResponsePart, WirePart, WireThinkingLevel,
+    collect_request_call_ids, is_retryable_status, parse_retry_after, parse_sse_json_chunk,
 };
 use epsilon_proto::{
     CoreTool, ImageAttachment, ModelConfig, TaskId, ThinkingLevel, TokenUsage, ToolCall,
@@ -368,7 +368,8 @@ fn golden_request_preserves_thought_signatures_multimodal_caching_and_native_too
         "second parallel functionCall must not fabricate thoughtSignature"
     );
 
-    // Tool turn mapped to role "user", with functionResponse + trailing inlineData for view_image.
+    // Tool turn mapped to role "user", with multimodal view_image nested inside
+    // `functionResponse.parts` and bash omitting `parts` cleanly (zero top-level `inlineData`).
     assert_eq!(contents[2]["role"], "user");
     assert_eq!(
         contents[2]["parts"],
@@ -391,13 +392,15 @@ fn golden_request_preserves_thought_signatures_multimodal_caching_and_native_too
                     "name": "view_image",
                     "response": {
                         "output": "Loaded ui.png"
-                    }
-                }
-            },
-            {
-                "inlineData": {
-                    "mimeType": "image/webp",
-                    "data": "UklGRg=="
+                    },
+                    "parts": [
+                        {
+                            "inlineData": {
+                                "mimeType": "image/webp",
+                                "data": "UklGRg=="
+                            }
+                        }
+                    ]
                 }
             }
         ])
@@ -2540,4 +2543,430 @@ async fn loopback_vertex_adc_401_invalidates_cached_token_and_retries_once() {
     }
     let _ = token_server2.await;
     let _ = vertex_server2.await;
+}
+
+// ---------------------------------------------------------------------------
+// 7. Regression Tests: Gemini Multimodal `functionResponse.parts` & Deduplication
+// ---------------------------------------------------------------------------
+
+fn view_image_result(call_id: &str, output: &str, image: Option<ImageAttachment>) -> ToolResult {
+    ToolResult {
+        call_id: call_id.to_owned(),
+        tool: CoreTool::ViewImage,
+        output: output.to_owned(),
+        is_error: false,
+        skipped: false,
+        exit_code: None,
+        spilled_log_path: None,
+        task_id: None,
+        image,
+    }
+}
+
+fn bash_result(call_id: &str, output: &str) -> ToolResult {
+    ToolResult {
+        call_id: call_id.to_owned(),
+        tool: CoreTool::Bash,
+        output: output.to_owned(),
+        is_error: false,
+        skipped: false,
+        exit_code: Some(0),
+        spilled_log_path: None,
+        task_id: None,
+        image: None,
+    }
+}
+
+#[test]
+fn single_projected_view_image_turn_nests_inline_data_inside_function_response_without_duplication()
+{
+    let img = ImageAttachment {
+        mime_type: "image/png".to_owned(),
+        base64_data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB".to_owned(),
+        path: Some("screenshot.png".to_owned()),
+    };
+
+    // Exact projection emitted by `epsilon_core::agent_loop`:
+    // `[ModelPart::FunctionResponse(result with image), ModelPart::InlineImage(same image)]`.
+    let req = ModelRequest {
+        model: ModelConfig::new("gemini-4-neon"),
+        system_instruction: Some("You are epsilon.".to_owned()),
+        contents: vec![
+            ModelMessage {
+                role: ModelMessageRole::User,
+                parts: vec![ModelPart::Text {
+                    text: "Check screenshot.png".to_owned(),
+                    thought_signature: None,
+                }],
+            },
+            ModelMessage {
+                role: ModelMessageRole::Model,
+                parts: vec![ModelPart::FunctionCall(ToolCall {
+                    id: "call_view_1".to_owned(),
+                    tool: CoreTool::ViewImage,
+                    arguments: json!({ "path": "screenshot.png" }),
+                    thought_signature: Some("sig-neon-1==".to_owned()),
+                })],
+            },
+            ModelMessage {
+                role: ModelMessageRole::Tool,
+                parts: vec![
+                    ModelPart::FunctionResponse(view_image_result(
+                        "call_view_1",
+                        "Loaded screenshot.png (image/png)",
+                        Some(img.clone()),
+                    )),
+                    ModelPart::InlineImage(img.clone()),
+                ],
+            },
+        ],
+        tools: ToolRegistry::tool_definitions(),
+    };
+
+    let wire = GenerateContentRequest::from_model_request(&req).expect("serialize wire request");
+    let raw_json = serde_json::to_string(&wire).expect("serialize json string");
+    assert_eq!(
+        raw_json.matches(&img.base64_data).count(),
+        1,
+        "base64 payload must appear exactly once on the wire (zero duplication): {raw_json}"
+    );
+
+    let json_val: Value = serde_json::to_value(&wire).expect("to_value");
+    let contents = json_val["contents"].as_array().expect("contents array");
+    assert_eq!(contents.len(), 3, "must not emit extra trailing content");
+
+    let last = contents.last().expect("last content");
+    assert_eq!(last["role"], "user");
+    let parts = last["parts"].as_array().expect("last parts array");
+    assert_eq!(parts.len(), 1, "tool turn must have exactly 1 part: {last}");
+    assert!(
+        parts[0].get("inlineData").is_none(),
+        "must not emit top-level inlineData on tool turn: {last}"
+    );
+    assert_eq!(
+        parts[0],
+        json!({
+            "functionResponse": {
+                "id": "call_view_1",
+                "name": "view_image",
+                "response": {
+                    "output": "Loaded screenshot.png (image/png)"
+                },
+                "parts": [
+                    {
+                        "inlineData": {
+                            "mimeType": "image/png",
+                            "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB"
+                        }
+                    }
+                ]
+            }
+        })
+    );
+
+    // Confirm public export and struct equality of WireFunctionResponse + WireFunctionResponsePart.
+    let expected_fr = WireFunctionResponse {
+        id: Some("call_view_1".to_owned()),
+        name: "view_image".to_owned(),
+        response: json!({ "output": "Loaded screenshot.png (image/png)" }),
+        parts: vec![WireFunctionResponsePart {
+            inline_data: Some(WireBlob {
+                mime_type: img.mime_type,
+                data: img.base64_data,
+            }),
+        }],
+    };
+    assert_eq!(
+        wire.contents[2].parts[0].function_response.as_ref(),
+        Some(&expected_fr)
+    );
+}
+
+#[test]
+fn parallel_view_image_and_mixed_tool_turns_keep_function_responses_contiguous_and_deduplicated() {
+    let img_1 = ImageAttachment {
+        mime_type: "image/png".to_owned(),
+        base64_data: "SU1HXzFfQkFTRTY0".to_owned(),
+        path: Some("one.png".to_owned()),
+    };
+    let img_2 = ImageAttachment {
+        mime_type: "image/jpeg".to_owned(),
+        base64_data: "SU1HXzJfQkFTRTY0".to_owned(),
+        path: Some("two.jpg".to_owned()),
+    };
+    let img_3 = ImageAttachment {
+        mime_type: "image/webp".to_owned(),
+        base64_data: "SU1HXzNfQkFTRTY0".to_owned(),
+        path: Some("three.webp".to_owned()),
+    };
+
+    // Case 1: 2 parallel view_image calls (projected by agent_loop as interleaved pairs).
+    let req_two = ModelRequest {
+        model: ModelConfig::new("gemini-4-neon"),
+        system_instruction: None,
+        contents: vec![ModelMessage {
+            role: ModelMessageRole::Tool,
+            parts: vec![
+                ModelPart::FunctionResponse(view_image_result(
+                    "call_1",
+                    "one.png",
+                    Some(img_1.clone()),
+                )),
+                ModelPart::InlineImage(img_1.clone()),
+                ModelPart::FunctionResponse(view_image_result(
+                    "call_2",
+                    "two.jpg",
+                    Some(img_2.clone()),
+                )),
+                ModelPart::InlineImage(img_2.clone()),
+            ],
+        }],
+        tools: ToolRegistry::tool_definitions(),
+    };
+    let wire_two =
+        GenerateContentRequest::from_model_request(&req_two).expect("convert 2 parallel");
+    let raw_two = serde_json::to_string(&wire_two).expect("json 2 parallel");
+    assert_eq!(raw_two.matches(&img_1.base64_data).count(), 1);
+    assert_eq!(raw_two.matches(&img_2.base64_data).count(), 1);
+    let val_two: Value = serde_json::to_value(&wire_two).expect("val 2 parallel");
+    let contents_two = val_two["contents"].as_array().expect("contents");
+    assert_eq!(contents_two.len(), 1);
+    assert_eq!(contents_two[0]["role"], "user");
+    let parts_two = contents_two[0]["parts"].as_array().expect("parts");
+    assert_eq!(parts_two.len(), 2);
+    assert_eq!(parts_two[0]["functionResponse"]["id"], "call_1");
+    assert_eq!(
+        parts_two[0]["functionResponse"]["parts"],
+        json!([{ "inlineData": { "mimeType": "image/png", "data": "SU1HXzFfQkFTRTY0" } }])
+    );
+    assert!(parts_two[0].get("inlineData").is_none());
+    assert_eq!(parts_two[1]["functionResponse"]["id"], "call_2");
+    assert_eq!(
+        parts_two[1]["functionResponse"]["parts"],
+        json!([{ "inlineData": { "mimeType": "image/jpeg", "data": "SU1HXzJfQkFTRTY0" } }])
+    );
+    assert!(parts_two[1].get("inlineData").is_none());
+
+    // Case 2: 3 parallel view_image calls (including two calls reading the exact same image).
+    let req_three = ModelRequest {
+        model: ModelConfig::new("gemini-4-neon"),
+        system_instruction: None,
+        contents: vec![ModelMessage {
+            role: ModelMessageRole::Tool,
+            parts: vec![
+                ModelPart::FunctionResponse(view_image_result(
+                    "call_a",
+                    "one.png",
+                    Some(img_1.clone()),
+                )),
+                ModelPart::InlineImage(img_1.clone()),
+                ModelPart::FunctionResponse(view_image_result(
+                    "call_b",
+                    "one.png again",
+                    Some(img_1.clone()),
+                )),
+                ModelPart::InlineImage(img_1.clone()),
+                ModelPart::FunctionResponse(view_image_result(
+                    "call_c",
+                    "three.webp",
+                    Some(img_3.clone()),
+                )),
+                ModelPart::InlineImage(img_3.clone()),
+            ],
+        }],
+        tools: ToolRegistry::tool_definitions(),
+    };
+    let wire_three =
+        GenerateContentRequest::from_model_request(&req_three).expect("convert 3 parallel");
+    let raw_three = serde_json::to_string(&wire_three).expect("json 3 parallel");
+    // img_1 appears once per functionResponse (2 total, not 4); img_3 appears once (not 2).
+    assert_eq!(raw_three.matches(&img_1.base64_data).count(), 2);
+    assert_eq!(raw_three.matches(&img_3.base64_data).count(), 1);
+    let val_three: Value = serde_json::to_value(&wire_three).expect("val 3 parallel");
+    assert_eq!(val_three["contents"].as_array().expect("contents").len(), 1);
+    let parts_three = val_three["contents"][0]["parts"].as_array().expect("parts");
+    assert_eq!(parts_three.len(), 3);
+    for (idx, expected_id) in ["call_a", "call_b", "call_c"].iter().enumerate() {
+        assert_eq!(parts_three[idx]["functionResponse"]["id"], *expected_id);
+        assert!(parts_three[idx].get("inlineData").is_none());
+        assert_eq!(
+            parts_three[idx]["functionResponse"]["parts"]
+                .as_array()
+                .expect("fr parts")
+                .len(),
+            1
+        );
+    }
+
+    // Case 3: Mixed `view_image + bash` and `bash + view_image`.
+    for (label, tool_parts, expected_order) in [
+        (
+            "view_image + bash",
+            vec![
+                ModelPart::FunctionResponse(view_image_result(
+                    "call_v",
+                    "one.png",
+                    Some(img_1.clone()),
+                )),
+                ModelPart::InlineImage(img_1.clone()),
+                ModelPart::FunctionResponse(bash_result("call_b", "ok\n")),
+            ],
+            ["call_v", "call_b"],
+        ),
+        (
+            "bash + view_image",
+            vec![
+                ModelPart::FunctionResponse(bash_result("call_b", "ok\n")),
+                ModelPart::FunctionResponse(view_image_result(
+                    "call_v",
+                    "one.png",
+                    Some(img_1.clone()),
+                )),
+                ModelPart::InlineImage(img_1.clone()),
+            ],
+            ["call_b", "call_v"],
+        ),
+    ] {
+        let req_mixed = ModelRequest {
+            model: ModelConfig::new("gemini-4-neon"),
+            system_instruction: None,
+            contents: vec![ModelMessage {
+                role: ModelMessageRole::Tool,
+                parts: tool_parts,
+            }],
+            tools: ToolRegistry::tool_definitions(),
+        };
+        let wire_mixed =
+            GenerateContentRequest::from_model_request(&req_mixed).expect("convert mixed");
+        let raw_mixed = serde_json::to_string(&wire_mixed).expect("serialize mixed");
+        assert_eq!(
+            raw_mixed.matches(&img_1.base64_data).count(),
+            1,
+            "{label}: image must not be duplicated"
+        );
+        let val_mixed: Value = serde_json::to_value(&wire_mixed).expect("val mixed");
+        let contents = val_mixed["contents"].as_array().expect("contents");
+        assert_eq!(contents.len(), 1, "{label}: single user content");
+        assert_eq!(contents[0]["role"], "user");
+        let parts = contents[0]["parts"].as_array().expect("parts");
+        assert_eq!(
+            parts.len(),
+            2,
+            "{label}: strictly 2 contiguous functionResponses"
+        );
+        assert_eq!(parts[0]["functionResponse"]["id"], expected_order[0]);
+        assert_eq!(parts[1]["functionResponse"]["id"], expected_order[1]);
+        for part in parts {
+            assert!(
+                part.get("inlineData").is_none(),
+                "{label}: zero top-level inlineData"
+            );
+            let fr = &part["functionResponse"];
+            if fr["name"] == "bash" {
+                assert!(
+                    fr.get("parts").is_none(),
+                    "{label}: bash functionResponse must omit parts field"
+                );
+            } else {
+                assert_eq!(
+                    fr["parts"],
+                    json!([{ "inlineData": { "mimeType": "image/png", "data": "SU1HXzFfQkFTRTY0" } }])
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn user_role_inline_image_remains_top_level_inline_data() {
+    let req = ModelRequest {
+        model: ModelConfig::new("gemini-4-neon"),
+        system_instruction: None,
+        contents: vec![ModelMessage {
+            role: ModelMessageRole::User,
+            parts: vec![
+                ModelPart::Text {
+                    text: "What is in this diagram?".to_owned(),
+                    thought_signature: None,
+                },
+                ModelPart::InlineImage(ImageAttachment {
+                    mime_type: "image/png".to_owned(),
+                    base64_data: "VVNFUl9JTUFHRV9CQU5L".to_owned(),
+                    path: Some("diagram.png".to_owned()),
+                }),
+            ],
+        }],
+        tools: ToolRegistry::tool_definitions(),
+    };
+
+    let wire = GenerateContentRequest::from_model_request(&req).expect("convert user image req");
+    let json_val: Value = serde_json::to_value(&wire).expect("to_value");
+    assert_eq!(json_val["contents"].as_array().expect("contents").len(), 1);
+    assert_eq!(json_val["contents"][0]["role"], "user");
+    assert_eq!(
+        json_val["contents"][0]["parts"],
+        json!([
+            { "text": "What is in this diagram?" },
+            { "inlineData": { "mimeType": "image/png", "data": "VVNFUl9JTUFHRV9CQU5L" } }
+        ])
+    );
+}
+
+#[test]
+fn unpaired_inline_image_in_tool_message_moves_to_separate_trailing_user_content() {
+    let unpaired_img = ImageAttachment {
+        mime_type: "image/png".to_owned(),
+        base64_data: "VU5QQUlSRURfSU1BR0U=".to_owned(),
+        path: Some("manual.png".to_owned()),
+    };
+
+    // Manually constructed Tool message where an unpaired InlineImage sits between two
+    // FunctionResponses (neither of which carries `result.image`).
+    let req = ModelRequest {
+        model: ModelConfig::new("gemini-4-neon"),
+        system_instruction: None,
+        contents: vec![ModelMessage {
+            role: ModelMessageRole::Tool,
+            parts: vec![
+                ModelPart::FunctionResponse(view_image_result("call_1", "Loaded manual.png", None)),
+                ModelPart::InlineImage(unpaired_img.clone()),
+                ModelPart::FunctionResponse(bash_result("call_2", "done")),
+            ],
+        }],
+        tools: ToolRegistry::tool_definitions(),
+    };
+
+    let wire = GenerateContentRequest::from_model_request(&req).expect("convert unpaired tool req");
+    let json_val: Value = serde_json::to_value(&wire).expect("to_value");
+    let contents = json_val["contents"].as_array().expect("contents");
+    assert_eq!(
+        contents.len(),
+        2,
+        "expected contiguous functionResponse content + separate trailing user content: {json_val}"
+    );
+
+    // Content 0: strictly contiguous functionResponse parts with zero interleaved inlineData.
+    assert_eq!(contents[0]["role"], "user");
+    let tool_parts = contents[0]["parts"].as_array().expect("tool parts");
+    assert_eq!(tool_parts.len(), 2);
+    assert_eq!(tool_parts[0]["functionResponse"]["id"], "call_1");
+    assert!(tool_parts[0]["functionResponse"].get("parts").is_none());
+    assert!(tool_parts[0].get("inlineData").is_none());
+    assert_eq!(tool_parts[1]["functionResponse"]["id"], "call_2");
+    assert!(tool_parts[1]["functionResponse"].get("parts").is_none());
+    assert!(tool_parts[1].get("inlineData").is_none());
+
+    // Content 1: separate trailing user Content carrying the unpaired inlineData.
+    assert_eq!(contents[1]["role"], "user");
+    assert_eq!(
+        contents[1]["parts"],
+        json!([
+            {
+                "inlineData": {
+                    "mimeType": "image/png",
+                    "data": "VU5QQUlSRURfSU1BR0U="
+                }
+            }
+        ])
+    );
 }
