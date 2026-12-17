@@ -85,6 +85,7 @@ pub const REGION_TRANSCRIPT: u32 = 8;
 pub const REGION_HEADER: u32 = 9;
 pub const REGION_SHELL_META: u32 = 10;
 pub const REGION_STREAM_ARTICLE: u32 = 11;
+pub const REGION_COMPOSER: u32 = 12;
 
 /// Render a single targeted HTML region (or shell metadata JSON for `REGION_SHELL_META`).
 /// Every dynamic value remains strictly escaped via `escape_html` / `render_markdown`.
@@ -119,6 +120,9 @@ pub fn render_region_html(state: &WebUiState, region: u32) -> String {
         REGION_STREAM_ARTICLE => {
             canvas::render_streaming_tail_article(state, &mut out);
         }
+        REGION_COMPOSER => {
+            canvas::render_composer_dock(state, &mut out);
+        }
         REGION_TRANSCRIPT => {
             canvas::render_transcript_stream_pub(state, &mut out);
         }
@@ -148,6 +152,8 @@ pub fn render_region_html(state: &WebUiState, region: u32) -> String {
                 "active_view": view,
                 "active_session_id": state.active_session_id.as_ref().map(|s| s.as_str()),
                 "transcript_version": state.transcript_version,
+                "composer_text_version": state.composer_text_version,
+                "show_trace": state.show_trace,
                 "has_older_entries": state.has_older_entries,
                 "is_empty": state.transcript.is_empty() && !state.is_session_busy() && !state.session_loading,
             });

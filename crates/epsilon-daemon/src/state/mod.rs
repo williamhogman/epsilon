@@ -262,7 +262,9 @@ pub struct DaemonState {
     workspace_mcp_pools: AsyncMutex<BTreeMap<String, Arc<McpPool>>>,
     events: Arc<EventHub>,
     sessions: AsyncMutex<BTreeMap<SessionId, Arc<SessionRecord>>>,
-    session_load_lock: AsyncMutex<()>,
+    /// Read/write barrier for session loading: concurrent cold per-session loads take read() +
+    /// per-session mutex; cross-session mutations (create/promote/migrate/model rewrite) take write().
+    session_load_lock: tokio::sync::RwLock<()>,
     session_load_locks: StdMutex<BTreeMap<SessionId, Arc<AsyncMutex<()>>>>,
     session_summary_cache: StdMutex<BTreeMap<String, CachedDiskSessionSummary>>,
     project_store: AsyncMutex<ProjectStore<dyn WorkspaceFs>>,
@@ -423,7 +425,7 @@ impl DaemonState {
             workspace_mcp_pools: AsyncMutex::new(BTreeMap::new()),
             events,
             sessions: AsyncMutex::new(BTreeMap::new()),
-            session_load_lock: AsyncMutex::new(()),
+            session_load_lock: tokio::sync::RwLock::new(()),
             session_load_locks: StdMutex::new(BTreeMap::new()),
             session_summary_cache: StdMutex::new(BTreeMap::new()),
             project_store: AsyncMutex::new(project_store),

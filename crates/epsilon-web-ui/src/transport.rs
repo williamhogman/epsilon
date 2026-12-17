@@ -351,7 +351,7 @@ pub enum WebAction {
     },
     Subscribe {
         scope: EventScope,
-        after_seq: u64,
+        after_seq: Option<u64>,
     },
     RefreshGateway {
         #[serde(default)]

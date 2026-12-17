@@ -27,6 +27,7 @@
   const DIRTY_MODAL = 1 << 7;
   const DIRTY_DIAGNOSTICS = 1 << 8;
   const DIRTY_SHELL = 1 << 9;
+  const DIRTY_COMPOSER = 1 << 10;
 
   // Region selector constants matching crates/epsilon-web-ui/src/html/mod.rs
   const REGION_SIDEBAR = 1;
@@ -40,6 +41,7 @@
   const REGION_HEADER = 9;
   const REGION_SHELL_META = 10;
   const REGION_STREAM_ARTICLE = 11;
+  const REGION_COMPOSER = 12;
 
   let wasm = null;
   let ws = null;
@@ -59,6 +61,8 @@
   let lastSyncedSidebar = null;
   let currentSessionId = null;
   let currentTranscriptVersion = 0;
+  let currentShowTrace = false;
+  let currentComposerTextVersion = 0;
   let lastShellMeta = null;
   let pendingOlderAnchor = null;
   let olderScrollIdleTimer = null;
@@ -419,6 +423,8 @@
     lastShellMeta = meta;
     currentSessionId = meta.active_session_id || null;
     currentTranscriptVersion = meta.transcript_version || 0;
+    currentShowTrace = Boolean(meta.show_trace);
+    currentComposerTextVersion = meta.composer_text_version || 0;
     applyShellClasses(meta);
     const scroller = root.querySelector('[data-scroll-key="transcript"]');
     if (scroller) {
@@ -442,47 +448,84 @@
     const mask = wasm.take_dirty_mask();
     if (mask === 0) return;
 
-    // Fast path 1: Active streaming delta — update or append ONLY the single streaming turn!
-    if (mask === DIRTY_STREAM_TAIL) {
+    function patchComposerRegion(syncTextareaFromWasm) {
+      const composerSlot = root.querySelector('[data-region="composer"]');
+      if (!composerSlot) return;
+      const prevTa = composerSlot.querySelector('textarea[name="prompt"]');
+      const hadFocus = Boolean(prevTa && document.activeElement === prevTa);
+      const prevVal = prevTa ? prevTa.value : null;
+      const prevSelStart = hadFocus ? prevTa.selectionStart : null;
+      const prevSelEnd = hadFocus ? prevTa.selectionEnd : null;
+
+      composerSlot.innerHTML = renderRegionStr(REGION_COMPOSER);
+
+      const nextTa = composerSlot.querySelector('textarea[name="prompt"]');
+      if (nextTa) {
+        if (!syncTextareaFromWasm && prevVal !== null) {
+          nextTa.value = prevVal;
+          autoResizeTextarea(nextTa);
+          if (hadFocus) {
+            nextTa.focus({ preventScroll: true });
+            if (prevSelStart !== null && prevSelEnd !== null) {
+              try {
+                nextTa.setSelectionRange(prevSelStart, prevSelEnd);
+              } catch (_) {}
+            }
+          }
+        } else {
+          autoResizeTextarea(nextTa);
+          if (hadFocus) {
+            nextTa.focus({ preventScroll: true });
+            const end = nextTa.value.length;
+            try {
+              nextTa.setSelectionRange(end, end);
+            } catch (_) {}
+          }
+        }
+      }
+    }
+
+    // Fast path 1: Active streaming delta (plus optional composer busy toggle on TurnStarted)
+    if (mask === DIRTY_STREAM_TAIL || mask === (DIRTY_STREAM_TAIL | DIRTY_COMPOSER)) {
       if (currentSessionId) transcriptDomCache.delete(currentSessionId);
+      let patched = false;
       const proseEl = root.querySelector(".eps-assistant.is-streaming .eps-prose");
       if (proseEl) {
         proseEl.innerHTML = renderRegionStr(REGION_STREAM_TAIL);
-        if (stickToBottom) {
-          const scroller = root.querySelector('[data-scroll-key="transcript"]');
-          if (scroller) scroller.scrollTop = scroller.scrollHeight;
-        }
-        return;
-      }
-      const section = root.querySelector(".eps-transcript");
-      if (section) {
-        const articleHtml = renderRegionStr(REGION_STREAM_ARTICLE);
-        if (articleHtml) {
-          const tpl = document.createElement("template");
-          tpl.innerHTML = articleHtml;
-          const newArticle = tpl.content.firstElementChild;
-          const existingStreaming = section.querySelector(".eps-assistant.is-streaming");
-          if (existingStreaming && newArticle) {
-            existingStreaming.replaceWith(newArticle);
-          } else if (newArticle) {
-            section.appendChild(newArticle);
+        patched = true;
+      } else {
+        const section = root.querySelector(".eps-transcript");
+        if (section && !section.querySelector(".eps-empty")) {
+          const articleHtml = renderRegionStr(REGION_STREAM_ARTICLE);
+          if (articleHtml) {
+            const tpl = document.createElement("template");
+            tpl.innerHTML = articleHtml;
+            const newArticle = tpl.content.firstElementChild;
+            const existingStreaming = section.querySelector(".eps-assistant.is-streaming");
+            if (existingStreaming && newArticle) {
+              existingStreaming.replaceWith(newArticle);
+              patched = true;
+            } else if (newArticle) {
+              section.appendChild(newArticle);
+              patched = true;
+            }
           }
-          if (stickToBottom) {
-            const scroller = root.querySelector('[data-scroll-key="transcript"]');
-            if (scroller) scroller.scrollTop = scroller.scrollHeight;
-          }
-          return;
         }
       }
-      const txSlot = root.querySelector('[data-region="transcript"]');
-      if (txSlot) {
-        txSlot.innerHTML = renderRegionStr(REGION_TRANSCRIPT);
-        if (stickToBottom) {
-          const scroller = root.querySelector('[data-scroll-key="transcript"]');
-          if (scroller) scroller.scrollTop = scroller.scrollHeight;
+      if (!patched) {
+        const txSlot = root.querySelector('[data-region="transcript"]');
+        if (txSlot) {
+          txSlot.innerHTML = renderRegionStr(REGION_TRANSCRIPT);
         }
-        return;
       }
+      if (mask & DIRTY_COMPOSER) {
+        patchComposerRegion(false);
+      }
+      if (stickToBottom) {
+        const scroller = root.querySelector('[data-scroll-key="transcript"]');
+        if (scroller) scroller.scrollTop = scroller.scrollHeight;
+      }
+      return;
     }
 
     // Fast path 2: Cmd+K query typing or ArrowUp/Down — patch ONLY .eps-palette-results!
@@ -508,25 +551,33 @@
     const meta = JSON.parse(renderRegionStr(REGION_SHELL_META));
     const prevSessionId = currentSessionId;
     const prevVersion = currentTranscriptVersion;
+    const prevShowTrace = currentShowTrace;
+    const prevComposerTextVersion = currentComposerTextVersion;
     const nextSessionId = meta.active_session_id || null;
     const nextVersion = meta.transcript_version || 0;
+    const nextShowTrace = Boolean(meta.show_trace);
+    const nextComposerTextVersion = meta.composer_text_version || 0;
     const sessionChanged = prevSessionId !== nextSessionId;
-    if (sessionChanged && prevSessionId) {
-      saveCurrentChatViewState();
-      const prevTxSlot = root.querySelector('[data-region="transcript"]');
-      const prevHdrSlot = root.querySelector('[data-region="header"]');
-      const prevSection = prevTxSlot ? prevTxSlot.firstElementChild : null;
-      if (prevSection && !prevSection.querySelector(".eps-transcript-loading")) {
-        putTranscriptDomCache(prevSessionId, {
-          node: prevSection,
-          headerHtml: prevHdrSlot ? prevHdrSlot.innerHTML : null,
-          version: prevVersion,
-        });
+    if (sessionChanged) {
+      pendingOlderAnchor = null;
+      if (prevSessionId) {
+        saveCurrentChatViewState();
+        const prevTxSlot = root.querySelector('[data-region="transcript"]');
+        const prevSection = prevTxSlot ? prevTxSlot.firstElementChild : null;
+        if (prevSection && !prevSection.querySelector(".eps-transcript-loading")) {
+          putTranscriptDomCache(prevSessionId, {
+            node: prevSection,
+            version: prevVersion,
+            showTrace: prevShowTrace,
+          });
+        }
       }
     }
     lastShellMeta = meta;
     currentSessionId = nextSessionId;
     currentTranscriptVersion = nextVersion;
+    currentShowTrace = nextShowTrace;
+    currentComposerTextVersion = nextComposerTextVersion;
 
     if (mask & DIRTY_SHELL) {
       applyShellClasses(meta);
@@ -572,19 +623,16 @@
         }
       }
     } else {
+      const cachedDom = sessionChanged && nextSessionId ? transcriptDomCache.get(nextSessionId) : null;
       const domHit =
-        sessionChanged &&
-        nextSessionId &&
-        transcriptDomCache.get(nextSessionId)?.version === nextVersion
-          ? transcriptDomCache.get(nextSessionId)
+        cachedDom &&
+        cachedDom.version === nextVersion &&
+        cachedDom.showTrace === nextShowTrace
+          ? cachedDom
           : null;
 
       if ((mask & (DIRTY_HEADER | DIRTY_WORKSPACE)) && hdrSlot) {
-        if (domHit && domHit.headerHtml !== null) {
-          hdrSlot.innerHTML = domHit.headerHtml;
-        } else {
-          hdrSlot.innerHTML = renderRegionStr(REGION_HEADER);
-        }
+        hdrSlot.innerHTML = renderRegionStr(REGION_HEADER);
       }
       if ((mask & (DIRTY_TRANSCRIPT | DIRTY_WORKSPACE)) && txSlot) {
         const scroller = root.querySelector('[data-scroll-key="transcript"]');
@@ -604,12 +652,12 @@
         if (scroller) {
           scroller.classList.toggle("is-empty", Boolean(meta.is_empty));
           bindTranscriptScroller(scroller);
-          if (pendingOlderAnchor) {
+          if (sessionChanged) {
+            restoreChatViewStateFor(nextSessionId);
+          } else if (pendingOlderAnchor) {
             const delta = scroller.scrollHeight - pendingOlderAnchor.scrollHeight;
             scroller.scrollTop = pendingOlderAnchor.scrollTop + Math.max(0, delta);
             pendingOlderAnchor = null;
-          } else if (sessionChanged) {
-            restoreChatViewStateFor(nextSessionId);
           } else if (wasNearBottom) {
             stickToBottom = true;
             scroller.scrollTop = scroller.scrollHeight;
@@ -617,6 +665,20 @@
             scroller.scrollTop = prevScrollTop;
           }
           updateJumpLatestButton(scroller);
+        }
+      }
+      if (mask & (DIRTY_COMPOSER | DIRTY_WORKSPACE)) {
+        const syncText =
+          !preserveDrafts ||
+          nextComposerTextVersion !== prevComposerTextVersion;
+        patchComposerRegion(syncText);
+        if (sessionChanged) {
+          const saved = nextSessionId ? chatViewState.get(nextSessionId) : null;
+          const nextTa = root.querySelector('textarea[name="prompt"]');
+          if (nextTa && saved && typeof saved.draft === "string") {
+            nextTa.value = saved.draft;
+            autoResizeTextarea(nextTa);
+          }
         }
       }
     }
@@ -1253,8 +1315,8 @@
           type: "promote_session",
           session_id: sidInput.value.trim(),
           swarm_id: swInput.value.trim(),
-          title: titleInput && titleInput.value.trim() ? titleInput.value : null,
-          project: projInput && projInput.value.trim() ? projInput.value : null,
+          title: titleInput && titleInput.value.trim() ? titleInput.value.trim() : null,
+          project: projInput && projInput.value.trim() ? projInput.value.trim() : null,
         });
       }
     } else if (action === "pair-rendezvous") {

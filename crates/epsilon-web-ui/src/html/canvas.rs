@@ -106,7 +106,9 @@ pub(crate) fn render_workspace(state: &WebUiState, out: &mut String) {
                 icons::ARROW_DOWN
             );
 
+            out.push_str(r#"<div data-region="composer">"#);
             render_composer_dock(state, out);
+            out.push_str("</div>");
         }
     }
 
@@ -1158,7 +1160,7 @@ fn render_model_popover(state: &WebUiState, out: &mut String) {
     out.push_str("</div></div></details>");
 }
 
-fn render_composer_dock(state: &WebUiState, out: &mut String) {
+pub(crate) fn render_composer_dock(state: &WebUiState, out: &mut String) {
     out.push_str(r#"<div class="eps-composer-dock"><div class="eps-composer-wrap">"#);
 
     // Queued Steer / Follow-up chips while streaming

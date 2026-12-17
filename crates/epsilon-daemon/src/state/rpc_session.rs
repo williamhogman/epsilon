@@ -155,7 +155,7 @@ impl DaemonState {
             None
         };
 
-        let _load_guard = self.session_load_lock.lock().await;
+        let _load_guard = self.session_load_lock.write().await;
         if self.sessions.lock().await.contains_key(&session_id) {
             return Err(RpcError::new(
                 error_codes::INVALID_STATE,
@@ -462,7 +462,10 @@ impl DaemonState {
             .read_to_string(&summary.session_path)
             .await
             .map_err(map_core_err)?;
-        let tree = SessionTree::from_jsonl(&raw).map_err(map_core_err)?;
+        let mut tree = SessionTree::from_jsonl(&raw).map_err(map_core_err)?;
+        if let Some(head) = summary.head_id.as_ref() {
+            let _ = tree.switch_branch(head);
+        }
         build_open_payload(summary, &tree, latest_seq)
     }
 
@@ -1028,7 +1031,7 @@ impl DaemonState {
         }
 
         // Serialize against session loading/creation while validating and promoting.
-        let _load_guard = self.session_load_lock.lock().await;
+        let _load_guard = self.session_load_lock.write().await;
 
         let record =
             if let Some(existing) = self.sessions.lock().await.get(&params.session_id).cloned() {
@@ -1743,7 +1746,7 @@ impl DaemonState {
         workspace_path: &str,
         session_path: &str,
     ) -> CoreResult<Arc<SessionRecord>> {
-        let _load_guard = self.session_load_lock.lock().await;
+        let _load_guard = self.session_load_lock.write().await;
         self.load_swarm_member_session_unlocked(swarm_id, member_name, workspace_path, session_path)
             .await
     }
@@ -1777,6 +1780,18 @@ impl DaemonState {
         Ok(self.register_agent_loop(agent).await)
     }
 
+    fn per_session_load_lock(&self, session_id: &SessionId) -> Arc<AsyncMutex<()>> {
+        let mut locks = self
+            .session_load_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Arc::clone(
+            locks
+                .entry(session_id.clone())
+                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+        )
+    }
+
     pub(super) async fn ensure_session_loaded(
         self: &Arc<Self>,
         session_id: &SessionId,
@@ -1785,19 +1800,10 @@ impl DaemonState {
             return Ok(record);
         }
 
-        // Per-session singleflight lock so concurrent cold opens of *different* sessions run
-        // in parallel while preventing split-brain `AgentLoop` instances on the same JSONL file (`BE-4`).
-        let per_session_lock = {
-            let mut locks = self
-                .session_load_locks
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            Arc::clone(
-                locks
-                    .entry(session_id.clone())
-                    .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
-            )
-        };
+        // Shared read barrier against exclusive create/promote/migrate/model-rewrite ops,
+        // plus per-session mutex so distinct cold opens still run concurrently (`BE-4`).
+        let _barrier_guard = self.session_load_lock.read().await;
+        let per_session_lock = self.per_session_load_lock(session_id);
         let _load_guard = per_session_lock.lock().await;
         if let Some(record) = self.sessions.lock().await.get(session_id).cloned() {
             return Ok(record);
@@ -1875,7 +1881,9 @@ impl DaemonState {
         {
             return Ok(record);
         }
-        let _load_guard = self.session_load_lock.lock().await;
+        let _barrier_guard = self.session_load_lock.read().await;
+        let per_session_lock = self.per_session_load_lock(&ua_record.session_id);
+        let _load_guard = per_session_lock.lock().await;
         if let Some(record) = self
             .sessions
             .lock()

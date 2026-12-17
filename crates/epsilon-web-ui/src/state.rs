@@ -345,7 +345,8 @@ pub const DIRTY_SIDEBAR: u32 = 1 << 6;
 pub const DIRTY_MODAL: u32 = 1 << 7;
 pub const DIRTY_DIAGNOSTICS: u32 = 1 << 8;
 pub const DIRTY_SHELL: u32 = 1 << 9;
-pub const DIRTY_ALL: u32 = 0x3FF;
+pub const DIRTY_COMPOSER: u32 = 1 << 10;
+pub const DIRTY_ALL: u32 = 0x7FF;
 
 /// Default initial tail window size for fast cold `session.open` (`BE-2`/`NET-5`).
 pub const SESSION_OPEN_TAIL_LIMIT: usize = 32;
@@ -874,6 +875,9 @@ pub struct WebUiState {
     /// Monotonic version of the active session's rendered transcript for O(1) JS DOM subtree caching.
     pub transcript_version: u64,
     next_transcript_version: u64,
+    /// Monotonic version bumped whenever WASM programmatically mutates `composer_text`
+    /// (e.g. slash completion or submit clear), so `DIRTY_COMPOSER` preserves unsaved typing.
+    pub composer_text_version: u64,
 }
 
 impl Default for WebUiState {
@@ -976,12 +980,17 @@ impl WebUiState {
             dirty_mask: DIRTY_ALL,
             transcript_version: 1,
             next_transcript_version: 2,
+            composer_text_version: 1,
         }
     }
 
     fn bump_transcript_version(&mut self) {
         self.transcript_version = self.next_transcript_version;
         self.next_transcript_version = self.next_transcript_version.wrapping_add(1);
+    }
+
+    fn bump_composer_text_version(&mut self) {
+        self.composer_text_version = self.composer_text_version.wrapping_add(1);
     }
 
     /// Consume and reset the accumulated dirty-region bitmask.
@@ -996,7 +1005,8 @@ impl WebUiState {
         let Some(sid) = self.active_session_id.clone() else {
             return;
         };
-        if self.tree_entries.is_empty() && self.transcript.is_empty() && self.session_loading {
+        if self.session_loading {
+            self.session_cache.remove(&sid);
             return;
         }
         let latest_seq = self.after_seq(&EventScope::Session(sid.clone()));
@@ -1250,10 +1260,11 @@ impl WebUiState {
         let _ = self.dispatch_action(WebAction::RefreshInbox, transport);
         let _ = self.dispatch_action(WebAction::ListMeshPeers, transport);
         let _ = self.dispatch_action(WebAction::ListAgents { swarm_id: None }, transport);
+        let global_after = self.after_seq(&EventScope::Global);
         let _ = self.dispatch_action(
             WebAction::Subscribe {
                 scope: EventScope::Global,
-                after_seq: self.after_seq(&EventScope::Global),
+                after_seq: (global_after > 0).then_some(global_after),
             },
             transport,
         );
@@ -1267,9 +1278,11 @@ impl WebUiState {
             }
             UiEvent::UpdateComposer { .. } | UiEvent::SlashMove { .. } => Some(DIRTY_SLASH_MENU),
             UiEvent::OpenModal { .. } | UiEvent::CloseModal => Some(DIRTY_MODAL),
-            UiEvent::ToggleTheme | UiEvent::SetTheme { .. } => Some(DIRTY_SHELL),
+            UiEvent::ToggleTheme | UiEvent::SetTheme { .. } => {
+                Some(DIRTY_SIDEBAR | DIRTY_HEADER | DIRTY_SHELL)
+            }
             UiEvent::ToggleSidebar | UiEvent::SetSidebarOpen { .. } => {
-                Some(DIRTY_SIDEBAR | DIRTY_SHELL)
+                Some(DIRTY_SIDEBAR | DIRTY_HEADER | DIRTY_SHELL)
             }
             UiEvent::ToggleDiagnostics | UiEvent::OpenDiagnostics | UiEvent::CloseDiagnostics => {
                 Some(DIRTY_DIAGNOSTICS | DIRTY_SHELL | DIRTY_MODAL)
@@ -1283,7 +1296,7 @@ impl WebUiState {
             UiEvent::PrefetchSession { .. } => Some(DIRTY_NONE),
             UiEvent::OpenSession { .. } => {
                 if self.active_view == WebView::Transcript {
-                    Some(DIRTY_TRANSCRIPT | DIRTY_HEADER)
+                    Some(DIRTY_TRANSCRIPT | DIRTY_HEADER | DIRTY_COMPOSER)
                 } else {
                     Some(DIRTY_WORKSPACE | DIRTY_SIDEBAR)
                 }
@@ -1733,9 +1746,11 @@ impl WebUiState {
                 if let Some(spec) = matches.get(idx) {
                     if spec.takes_arg {
                         self.composer_text = format!("{} ", spec.name);
+                        self.bump_composer_text_version();
                         self.slash_selected_index = 0;
                     } else {
                         self.composer_text.clear();
+                        self.bump_composer_text_version();
                         self.slash_selected_index = 0;
                         self.execute_slash_command(spec.name, transport);
                     }
@@ -1758,6 +1773,7 @@ impl WebUiState {
                 }
                 if trimmed.starts_with('/') {
                     self.composer_text.clear();
+                    self.bump_composer_text_version();
                     self.slash_selected_index = 0;
                     self.execute_slash_command(trimmed, transport);
                     return;
@@ -1785,6 +1801,7 @@ impl WebUiState {
                         });
                     }
                     self.composer_text.clear();
+                    self.bump_composer_text_version();
                     self.slash_selected_index = 0;
                     self.status_banner = None;
                     let _ = self.dispatch_action(
@@ -1857,12 +1874,17 @@ impl WebUiState {
                 self.active_view = WebView::Transcript;
                 self.queued_prompts.clear();
                 if let Some(cached_seq) = self.try_hydrate_from_cache(&sid) {
-                    // Frame-0 cache hit: subscribe incrementally with `after_seq` to catch any missed
-                    // events without re-fetching megabytes of transcript (`NET-2`/`UX-1`).
+                    // Frame-0 cache hit: subscribe incrementally with explicit `Some(after_seq)`
+                    // (including `Some(0)`) so events `1..N` emitted after caching are never dropped.
                     let scope = EventScope::Session(sid);
                     let after_seq = cached_seq.max(self.after_seq(&scope));
-                    let _ =
-                        self.dispatch_action(WebAction::Subscribe { scope, after_seq }, transport);
+                    let _ = self.dispatch_action(
+                        WebAction::Subscribe {
+                            scope,
+                            after_seq: Some(after_seq),
+                        },
+                        transport,
+                    );
                 } else {
                     self.active_session_id = Some(sid.clone());
                     self.session_meta = None;
@@ -2083,11 +2105,24 @@ impl WebUiState {
                             let scope = EventScope::Session(session_id);
                             let after_seq = cached_seq.max(self.after_seq(&scope));
                             let _ = self.dispatch_action(
-                                WebAction::Subscribe { scope, after_seq },
+                                WebAction::Subscribe {
+                                    scope,
+                                    after_seq: Some(after_seq),
+                                },
                                 transport,
                             );
                         } else {
+                            self.active_session_id = Some(session_id.clone());
+                            self.session_meta = None;
+                            self.session_state = SessionState::Idle;
+                            self.transcript.clear();
+                            self.tree_entries.clear();
+                            self.rendered_entry_ids.clear();
+                            self.session_total_entries = 0;
+                            self.has_older_entries = false;
+                            self.oldest_entry_id = None;
                             self.session_loading = true;
+                            self.bump_transcript_version();
                             let _ = self
                                 .dispatch_action(WebAction::OpenSession { session_id }, transport);
                         }
@@ -2718,6 +2753,7 @@ impl WebUiState {
                     return;
                 };
                 self.composer_text = brief;
+                self.bump_composer_text_version();
                 self.remote_session_view = None;
                 self.active_view = WebView::Transcript;
                 if let Some(ua) = self.user_agent.clone() {
@@ -3101,13 +3137,13 @@ impl WebUiState {
             }
             WebAction::Subscribe { scope, after_seq } => {
                 let is_session = matches!(scope, EventScope::Session(_));
-                let params = match (is_session, after_seq > 0) {
-                    (true, true) => {
-                        json!({ "scope": scope, "after_seq": after_seq, "replace_session": true })
+                let params = match (is_session, after_seq) {
+                    (true, Some(seq)) => {
+                        json!({ "scope": scope, "after_seq": seq, "replace_session": true })
                     }
-                    (true, false) => json!({ "scope": scope, "replace_session": true }),
-                    (false, true) => json!({ "scope": scope, "after_seq": after_seq }),
-                    (false, false) => json!({ "scope": scope }),
+                    (true, None) => json!({ "scope": scope, "replace_session": true }),
+                    (false, Some(seq)) => json!({ "scope": scope, "after_seq": seq }),
+                    (false, None) => json!({ "scope": scope }),
                 };
                 let req = self.alloc_request(
                     "events.subscribe",
@@ -3411,7 +3447,7 @@ impl WebUiState {
     pub fn resubscribe_after_reconnect<T: WebTransport>(&mut self, transport: &mut T) {
         if let Some(session_id) = self.active_session_id.clone() {
             let scope = EventScope::Session(session_id.clone());
-            let after_seq = self.after_seq(&scope);
+            let after_seq = Some(self.after_seq(&scope));
             let _ = self.dispatch_action(WebAction::Subscribe { scope, after_seq }, transport);
             if self.is_session_busy() {
                 let nav_gen = self.nav_gen;
@@ -3436,14 +3472,14 @@ impl WebUiState {
         }
         if let Some(key) = self.active_swarm_key().filter(|k| k.host_peer.is_none()) {
             let scope = EventScope::Swarm(key.swarm_id);
-            let after_seq = self.after_seq(&scope);
+            let after_seq = Some(self.after_seq(&scope));
             let _ = self.dispatch_action(WebAction::Subscribe { scope, after_seq }, transport);
         }
         let global_after = self.after_seq(&EventScope::Global);
         let _ = self.dispatch_action(
             WebAction::Subscribe {
                 scope: EventScope::Global,
-                after_seq: global_after,
+                after_seq: Some(global_after),
             },
             transport,
         );
@@ -3479,7 +3515,7 @@ impl WebUiState {
                     self.session_state = SessionState::Streaming;
                     let _ = self.ensure_streaming_turn();
                     self.bump_transcript_version();
-                    self.dirty_mask |= DIRTY_STREAM_TAIL;
+                    self.dirty_mask |= DIRTY_STREAM_TAIL | DIRTY_COMPOSER;
                 }
                 return true;
             }
@@ -3543,7 +3579,8 @@ impl WebUiState {
                     }
                     self.clear_active_turn_indicators();
                     self.bump_transcript_version();
-                    self.dirty_mask |= DIRTY_TRANSCRIPT | DIRTY_HEADER | DIRTY_SIDEBAR;
+                    self.dirty_mask |=
+                        DIRTY_TRANSCRIPT | DIRTY_HEADER | DIRTY_SIDEBAR | DIRTY_COMPOSER;
                 }
                 return true;
             }
@@ -3642,13 +3679,7 @@ impl WebUiState {
                 new_head_id,
                 ..
             } => {
-                if self.is_active_session(&session_id) {
-                    if let Some(meta) = &mut self.session_meta {
-                        meta.head_id = Some(new_head_id.clone());
-                    }
-                    self.selected_tree_entry = Some(new_head_id);
-                    self.rebuild_transcript_from_tree();
-                }
+                self.handle_branch_switch_update(session_id, new_head_id);
             }
             DaemonEvent::BoardPosted { message } => {
                 let local_key = SwarmKey::local(message.swarm_id.clone());
@@ -3728,7 +3759,11 @@ impl WebUiState {
                 }
                 match scope {
                     EventScope::Session(sid) => {
-                        self.apply_session_open_payload(sid, &snapshot);
+                        if self.active_session_id.is_none() || self.is_active_session(&sid) {
+                            self.apply_session_open_payload(sid, &snapshot);
+                        } else {
+                            self.cache_session_open_payload(sid, &snapshot, None);
+                        }
                     }
                     EventScope::Swarm(sw) => {
                         self.apply_swarm_status_payload(sw.clone(), &snapshot);
@@ -4711,27 +4746,23 @@ impl WebUiState {
                         } else {
                             self.apply_session_open_payload(session_id, &val);
                             if self.active_view == WebView::Transcript {
-                                self.dirty_mask |= DIRTY_TRANSCRIPT | DIRTY_HEADER;
+                                self.dirty_mask |= DIRTY_TRANSCRIPT | DIRTY_HEADER | DIRTY_COMPOSER;
                                 touched_dirty = false;
                             }
                         }
                     }
-                    Some(PendingRequest::SessionTree(_)) => self.apply_session_tree_payload(&val),
+                    Some(PendingRequest::SessionTree(sid)) => {
+                        self.apply_session_tree_payload(sid, &val);
+                    }
                     Some(PendingRequest::SwitchBranch {
                         session_id,
                         target_id,
                     }) => {
-                        if self.is_active_session(&session_id) {
-                            let new_head = val
-                                .get("new_head_id")
-                                .and_then(|v| serde_json::from_value::<EntryId>(v.clone()).ok())
-                                .unwrap_or(target_id);
-                            if let Some(meta) = &mut self.session_meta {
-                                meta.head_id = Some(new_head.clone());
-                            }
-                            self.selected_tree_entry = Some(new_head);
-                            self.rebuild_transcript_from_tree();
-                        }
+                        let new_head = val
+                            .get("new_head_id")
+                            .and_then(|v| serde_json::from_value::<EntryId>(v.clone()).ok())
+                            .unwrap_or(target_id);
+                        self.handle_branch_switch_update(session_id, new_head);
                     }
                     Some(PendingRequest::SwarmList) => self.apply_swarm_list_payload(&val),
                     Some(PendingRequest::SwarmCreate) => self.apply_swarm_create_payload(&val),
@@ -4978,7 +5009,7 @@ impl WebUiState {
             self.hydrate_session(meta, SessionState::Idle, Vec::new(), 0);
             self.pending_followups.push(WebAction::Subscribe {
                 scope: EventScope::Session(sid),
-                after_seq: 0,
+                after_seq: None,
             });
         }
     }
@@ -5066,6 +5097,17 @@ impl WebUiState {
             .or_else(|| val.get("last_seq"))
             .and_then(Value::as_u64)
             .unwrap_or(0);
+        let scope_seq = self.after_seq(&EventScope::Session(sid.clone()));
+        if latest_seq < scope_seq {
+            return;
+        }
+        if let Some(existing) = self.session_cache.get(&sid)
+            && (existing.latest_seq > latest_seq
+                || (existing.latest_seq == latest_seq
+                    && existing.tree_entries.len() >= entries.len()))
+        {
+            return;
+        }
         let total_entries = val
             .get("total_entries")
             .and_then(Value::as_u64)
@@ -5271,13 +5313,45 @@ impl WebUiState {
         Some(meta)
     }
 
-    fn apply_session_tree_payload(&mut self, val: &Value) {
+    fn handle_branch_switch_update(&mut self, session_id: SessionId, new_head: EntryId) {
+        self.session_cache.remove(&session_id);
+        if !self.is_active_session(&session_id) {
+            return;
+        }
+        if let Some(meta) = &mut self.session_meta {
+            meta.head_id = Some(new_head.clone());
+        }
+        self.selected_tree_entry = Some(new_head.clone());
+        if !self.has_older_entries && self.tree_entries.iter().any(|e| e.id == new_head) {
+            self.rebuild_transcript_from_tree();
+            self.bump_transcript_version();
+        } else {
+            // Tail-paginated session or head outside loaded tail: fetch the new active branch tail
+            // cleanly instead of walking an incomplete `tree_entries` subset.
+            self.has_older_entries = false;
+            self.oldest_entry_id = None;
+            self.loading_older_entries = false;
+            self.session_loading = true;
+            self.bump_transcript_version();
+            self.pending_followups
+                .push(WebAction::OpenSession { session_id });
+        }
+    }
+
+    fn apply_session_tree_payload(&mut self, sid: SessionId, val: &Value) {
+        if !self.is_active_session(&sid) {
+            return;
+        }
         if let Some(entries) = val
             .get("entries")
             .and_then(|v| serde_json::from_value::<Vec<SessionEntry>>(v.clone()).ok())
             .or_else(|| serde_json::from_value::<Vec<SessionEntry>>(val.clone()).ok())
         {
+            self.session_total_entries = entries.len();
             self.tree_entries = entries;
+            self.has_older_entries = false;
+            self.oldest_entry_id = None;
+            self.loading_older_entries = false;
         }
         if let Some(head) = val
             .get("head_id")
@@ -5340,7 +5414,7 @@ impl WebUiState {
             self.inspector_open = false;
             self.pending_followups.push(WebAction::Subscribe {
                 scope: EventScope::Swarm(sw),
-                after_seq: 0,
+                after_seq: None,
             });
         }
     }

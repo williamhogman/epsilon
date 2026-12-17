@@ -5581,7 +5581,7 @@ mod tests {
             WebTranscriptItem::UserMessage { text, .. } if text == "hello B"
         )));
 
-        // Streaming turn start + text delta must ONLY dirty DIRTY_STREAM_TAIL
+        // Streaming turn start dirties stream tail + composer busy controls; deltas ONLY dirty DIRTY_STREAM_TAIL
         let _ = state.take_dirty_mask();
         let scope = EventScope::Session(SessionId::from("sess-b"));
         state.apply_server_frame(event_frame(
@@ -5592,7 +5592,10 @@ mod tests {
                 turn_entry_id: None,
             },
         ));
-        assert_eq!(state.take_dirty_mask(), state::DIRTY_STREAM_TAIL);
+        assert_eq!(
+            state.take_dirty_mask(),
+            state::DIRTY_STREAM_TAIL | state::DIRTY_COMPOSER
+        );
 
         state.apply_server_frame(event_frame(
             52,
@@ -5603,5 +5606,133 @@ mod tests {
             },
         ));
         assert_eq!(state.take_dirty_mask(), state::DIRTY_STREAM_TAIL);
+
+        // ToggleSidebar must dirty DIRTY_HEADER so the reopen button renders when collapsed
+        let _ = state.take_dirty_mask();
+        state.handle_ui_event(UiEvent::ToggleSidebar, &mut transport);
+        assert_ne!(state.take_dirty_mask() & state::DIRTY_HEADER, 0);
+    }
+
+    #[test]
+    fn review_regressions_zero_seq_warm_subscribe_stale_cache_guard_and_tail_branch_switch() {
+        let mut state = WebUiState::new();
+        let mut transport = QueueTransport::default();
+
+        // 1. Prefetch sess-zero with latest_seq == 0 (fresh daemon), then switch to it:
+        //    warm-cache subscribe MUST explicitly serialize `"after_seq": 0`!
+        state.handle_ui_event(
+            UiEvent::PrefetchSession {
+                session_id: "sess-zero".to_owned(),
+                host_peer: None,
+            },
+            &mut transport,
+        );
+        let pre_req = transport
+            .drain_outgoing_requests()
+            .into_iter()
+            .find(|r| r.method == "session.open")
+            .expect("prefetch session.open");
+        let e0 = SessionEntry {
+            id: EntryId::from("e0"),
+            parent_id: None,
+            ts_ms: 10,
+            kind: EntryKind::UserMessage {
+                text: "initial".to_owned(),
+                mode: PromptMode::Normal,
+            },
+        };
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
+            pre_req.id.clone(),
+            json!({
+                "session": sample_meta("sess-zero", Some("e0")),
+                "meta": sample_meta("sess-zero", Some("e0")),
+                "entries": [e0],
+                "total_entries": 50,
+                "has_more": true,
+                "next_before_id": "e0",
+                "latest_seq": 0
+            }),
+        )));
+
+        state.handle_ui_event(
+            UiEvent::OpenSession {
+                session_id: "sess-zero".to_owned(),
+            },
+            &mut transport,
+        );
+        let sub_reqs = transport.drain_outgoing_requests();
+        let sub = sub_reqs
+            .iter()
+            .find(|r| r.method == "events.subscribe")
+            .expect("warm subscribe");
+        assert_eq!(
+            sub.params.get("after_seq"),
+            Some(&json!(0)),
+            "warm-cache subscribe at latest_seq=0 must explicitly send after_seq: 0"
+        );
+
+        // 2. Branch switch on a tail-paginated session where target head is outside tail
+        //    must invalidate cache and enqueue a fresh session.open instead of blanking transcript.
+        let scope = EventScope::Session(SessionId::from("sess-zero"));
+        state.apply_server_frame(event_frame(
+            5,
+            scope,
+            DaemonEvent::BranchSwitched {
+                session_id: SessionId::from("sess-zero"),
+                previous_head_id: Some(EntryId::from("e0")),
+                new_head_id: EntryId::from("e-other-branch"),
+            },
+        ));
+        state.flush_followups(&mut transport);
+        let branch_reqs = transport.drain_outgoing_requests();
+        assert!(
+            branch_reqs.iter().any(|r| r.method == "session.open"),
+            "branch switch outside loaded tail must trigger fresh session.open"
+        );
+
+        // 3. Stale out-of-order prefetch response (latest_seq=2 < observed scope seq=5)
+        //    must NOT overwrite cache for sess-zero.
+        state.handle_ui_event(
+            UiEvent::OpenSession {
+                session_id: "sess-other".to_owned(),
+            },
+            &mut transport,
+        );
+        let _ = transport.drain_outgoing_requests();
+        state.handle_ui_event(
+            UiEvent::PrefetchSession {
+                session_id: "sess-zero".to_owned(),
+                host_peer: None,
+            },
+            &mut transport,
+        );
+        let stale_req = transport
+            .drain_outgoing_requests()
+            .into_iter()
+            .find(|r| r.method == "session.open")
+            .expect("stale prefetch");
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
+            stale_req.id,
+            json!({
+                "session": sample_meta("sess-zero", Some("e0")),
+                "meta": sample_meta("sess-zero", Some("e0")),
+                "entries": [],
+                "total_entries": 1,
+                "has_more": false,
+                "latest_seq": 2
+            }),
+        )));
+        // Switching back to sess-zero must miss cache (not hydrate stale seq=2)!
+        state.handle_ui_event(
+            UiEvent::OpenSession {
+                session_id: "sess-zero".to_owned(),
+            },
+            &mut transport,
+        );
+        let reopen_reqs = transport.drain_outgoing_requests();
+        assert!(
+            reopen_reqs.iter().any(|r| r.method == "session.open"),
+            "stale seq=2 prefetch must be rejected so open fetches fresh state"
+        );
     }
 }
