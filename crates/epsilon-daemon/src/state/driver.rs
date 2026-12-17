@@ -422,6 +422,7 @@ impl DaemonState {
                 }
             }
 
+            let mut retry_aborted_by_drain = false;
             let (mut result, done_tx) = match preflight {
                 Err(preflight_err) => {
                     let done_tx = match next_work {
@@ -439,9 +440,10 @@ impl DaemonState {
                         done_tx,
                     } => {
                         let initial = agent.submit_prompt(text, mode).await;
-                        let res = self
+                        let (res, aborted_by_drain) = self
                             .finish_or_retry_transient_turn(&record, &mut agent, initial)
                             .await;
+                        retry_aborted_by_drain |= aborted_by_drain;
                         (res, done_tx)
                     }
                     PendingSessionWork::Notice { notice, done_tx } => {
@@ -456,8 +458,11 @@ impl DaemonState {
                         {
                             Ok(_) => {
                                 let initial = agent.run_pending().await;
-                                self.finish_or_retry_transient_turn(&record, &mut agent, initial)
-                                    .await
+                                let (res, aborted_by_drain) = self
+                                    .finish_or_retry_transient_turn(&record, &mut agent, initial)
+                                    .await;
+                                retry_aborted_by_drain |= aborted_by_drain;
+                                res
                             }
                             Err(err) => Err(err),
                         };
@@ -487,8 +492,11 @@ impl DaemonState {
                         {
                             Ok(_) => {
                                 let initial = agent.run_pending().await;
-                                self.finish_or_retry_transient_turn(&record, &mut agent, initial)
-                                    .await
+                                let (res, aborted_by_drain) = self
+                                    .finish_or_retry_transient_turn(&record, &mut agent, initial)
+                                    .await;
+                                retry_aborted_by_drain |= aborted_by_drain;
+                                res
                             }
                             Err(err) => Err(err),
                         };
@@ -498,8 +506,11 @@ impl DaemonState {
                         let res = match agent.deliver_task_completed(&task).await {
                             Ok(_) => {
                                 let initial = agent.run_pending().await;
-                                self.finish_or_retry_transient_turn(&record, &mut agent, initial)
-                                    .await
+                                let (res, aborted_by_drain) = self
+                                    .finish_or_retry_transient_turn(&record, &mut agent, initial)
+                                    .await;
+                                retry_aborted_by_drain |= aborted_by_drain;
+                                res
                             }
                             Err(err) => Err(err),
                         };
@@ -523,8 +534,11 @@ impl DaemonState {
                         {
                             Ok(_) => {
                                 let initial = agent.run_pending().await;
-                                self.finish_or_retry_transient_turn(&record, &mut agent, initial)
-                                    .await
+                                let (res, aborted_by_drain) = self
+                                    .finish_or_retry_transient_turn(&record, &mut agent, initial)
+                                    .await;
+                                retry_aborted_by_drain |= aborted_by_drain;
+                                res
                             }
                             Err(err) => Err(err),
                         };
@@ -535,9 +549,10 @@ impl DaemonState {
                     }
                     PendingSessionWork::RunExistingHead => {
                         let initial = agent.run_pending().await;
-                        let res = self
+                        let (res, aborted_by_drain) = self
                             .finish_or_retry_transient_turn(&record, &mut agent, initial)
                             .await;
+                        retry_aborted_by_drain |= aborted_by_drain;
                         (res, None)
                     }
                     PendingSessionWork::ConsumeCancel => {
@@ -601,10 +616,11 @@ impl DaemonState {
                         break;
                     }
                     let extra_initial = agent.run_pending().await;
-                    match self
+                    let (extra_res, extra_aborted_by_drain) = self
                         .finish_or_retry_transient_turn(&record, &mut agent, extra_initial)
-                        .await
-                    {
+                        .await;
+                    retry_aborted_by_drain |= extra_aborted_by_drain;
+                    match extra_res {
                         Ok(extra) => {
                             if extra.total_usage != TokenUsage::default() {
                                 self.record_session_project_usage(&record, extra.total_usage)
@@ -804,7 +820,7 @@ impl DaemonState {
                 && let (Some(swarm_id), Some(member_name)) = (&record.swarm_id, &record.agent_name)
                 && member_name != epsilon_core::COORDINATOR_NAME
             {
-                let should_alert = {
+                let should_alert = !retry_aborted_by_drain && {
                     let dispatch = record
                         .dispatch
                         .lock()
@@ -928,8 +944,9 @@ impl DaemonState {
         record: &SessionRecord,
         agent: &mut AgentLoop,
         mut result: CoreResult<TurnRunSummary>,
-    ) -> CoreResult<TurnRunSummary> {
+    ) -> (CoreResult<TurnRunSummary>, bool) {
         let mut retry_idx: usize = 0;
+        let mut aborted_by_drain = false;
         while let Err(ref err) = result {
             if !is_transient_model_error(err) || retry_idx >= MAX_TRANSIENT_TURN_RETRIES {
                 break;
@@ -956,23 +973,29 @@ impl DaemonState {
                         .pending_cancel_reason
                         .take();
                     let _ = agent.cancel(reason).await;
-                    return Ok(TurnRunSummary {
-                        cancelled: true,
-                        final_state: agent.state(),
-                        ..TurnRunSummary::default()
-                    });
+                    return (
+                        Ok(TurnRunSummary {
+                            cancelled: true,
+                            final_state: agent.state(),
+                            ..TurnRunSummary::default()
+                        }),
+                        false,
+                    );
                 }
                 RetryWaitOutcome::Draining => {
+                    aborted_by_drain = true;
                     break;
                 }
             }
-            self.check_session_project_budget(record).await?;
+            if let Err(budget_err) = self.check_session_project_budget(record).await {
+                return (Err(budget_err), false);
+            }
             retry_idx += 1;
             // Retry directly via `run_pending()` on the existing session head so `UserMessage` /
             // `SystemNotice` entries are NEVER duplicated in JSONL (`#309`).
             result = agent.run_pending().await;
         }
-        result
+        (result, aborted_by_drain)
     }
 
     async fn wait_transient_retry_backoff(
@@ -1012,6 +1035,10 @@ impl DaemonState {
             let drain_notified = self.drain_notify.notified();
             tokio::pin!(cancel_notified);
             tokio::pin!(drain_notified);
+            // Register waiters eagerly BEFORE `check_abort()` so concurrent `notify_waiters()`
+            // calls from `session.cancel`, `swarm.kill`, or `daemon.drain` can never be lost.
+            cancel_notified.as_mut().enable();
+            drain_notified.as_mut().enable();
             if let Some(outcome) = check_abort() {
                 return outcome;
             }
@@ -1019,12 +1046,12 @@ impl DaemonState {
                 () = &mut sleep => {
                     return check_abort().unwrap_or(RetryWaitOutcome::Proceed);
                 }
-                () = cancel_notified => {
+                () = &mut cancel_notified => {
                     if let Some(outcome) = check_abort() {
                         return outcome;
                     }
                 }
-                () = drain_notified => {
+                () = &mut drain_notified => {
                     if let Some(outcome) = check_abort() {
                         return outcome;
                     }
@@ -1140,9 +1167,29 @@ impl DaemonState {
 
         let post_outcome = {
             let mut swarm = swarm_arc.lock().await;
-            if swarm
-                .member(member_name)
-                .is_none_or(|m| m.state != MemberState::Waiting)
+            // Re-verify `still_idle` and `!is_draining()` atomically inside `swarm_arc` (dropping
+            // leaf `record.dispatch` before any `.await`) to close the TOCTOU window against
+            // concurrent prompts, wake-ups, background tasks, or `daemon.drain`.
+            let still_idle_locked = !self.is_draining() && {
+                let dispatch = record
+                    .dispatch
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let ctrl = record.control();
+                !dispatch.running
+                    && !dispatch.killed
+                    && !dispatch.terminating
+                    && dispatch.inbox.is_empty()
+                    && !ctrl.has_pending_steer()
+                    && !ctrl.has_pending_follow_up()
+                    && !self.is_session_killed(&record.session_id)
+                    && !self.is_session_waking(&record.session_id)
+                    && !self.has_running_tasks_for_session(&record.session_id)
+            };
+            if !still_idle_locked
+                || swarm
+                    .member(member_name)
+                    .is_none_or(|m| m.state != MemberState::Waiting)
             {
                 return;
             }

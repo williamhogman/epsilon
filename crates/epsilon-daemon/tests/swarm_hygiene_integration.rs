@@ -10,15 +10,19 @@
 use std::collections::VecDeque;
 use std::path::Path;
 use std::process::Command as StdCommand;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use epsilon_core::{
-    CoreError, CoreResult, ModelClient, ModelEventStream, ModelRequest, ModelStreamEvent,
+    Clock, CoreError, CoreResult, ModelClient, ModelEventStream, ModelRequest, ModelStreamEvent,
     SessionTree,
 };
-use epsilon_daemon::{DaemonConfig, DaemonServer, RpcClient, RpcClientError};
+use epsilon_daemon::{
+    DRAIN_REVIVE_FILENAME, DaemonConfig, DaemonServer, DrainReviveManifest, DrainReviveWork,
+    RpcClient, RpcClientError,
+};
 use epsilon_proto::{
     EntryId, EntryKind, MemberState, ModelConfig, SessionEntry, SessionId, SessionMeta, TokenUsage,
 };
@@ -26,6 +30,24 @@ use futures::stream;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::sync::Notify;
+
+struct ManualClock(AtomicU64);
+
+impl ManualClock {
+    fn new(start_ms: u64) -> Self {
+        Self(AtomicU64::new(start_ms))
+    }
+
+    fn advance(&self, delta_ms: u64) {
+        self.0.fetch_add(delta_ms, Ordering::SeqCst);
+    }
+}
+
+impl Clock for ManualClock {
+    fn now_ms(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
 
 fn init_git_repo(dir: &Path) {
     let run = |args: &[&str]| {
@@ -945,6 +967,146 @@ async fn transient_retry_backoff_aborts_immediately_on_session_cancel() {
     running.shutdown().await.expect("shutdown");
 }
 
+#[tokio::test]
+async fn transient_retry_backoff_aborts_immediately_on_daemon_drain_without_fault_alert() {
+    let home = TempDir::new().expect("home tempdir");
+    let repo = TempDir::new().expect("repo tempdir");
+    init_git_repo(repo.path());
+
+    let model = Arc::new(ScriptedModelClient::new(None));
+    model.push_script(
+        "drain-during-backoff",
+        Err(CoreError::Model(
+            "Gemini API server error (HTTP 503): UNAVAILABLE".to_owned(),
+        )),
+    );
+    model.push_script(
+        "drain-during-backoff",
+        Ok(ok_text_events("should never run after daemon.drain")),
+    );
+
+    // Long 10s base backoff proves `daemon.drain` wakes `drain_notify` and aborts backoff
+    // immediately instead of sleeping or timing out.
+    let cfg = DaemonConfig::for_home_dir(home.path())
+        .with_model(model.clone())
+        .with_transient_retry_base_backoff_ms(10_000);
+    let running = DaemonServer::bind(cfg).await.expect("bind").spawn();
+    let client = RpcClient::connect_unix(running.socket_path())
+        .await
+        .expect("connect");
+
+    let created = client
+        .call(
+            "swarm.create",
+            json!({
+                "title": "Drain Backoff Swarm",
+                "swarm_id": "sw-drain-backoff",
+                "base_repo_path": repo.path().to_string_lossy(),
+            }),
+        )
+        .await
+        .expect("swarm.create");
+    let coord_sid = created["roster"]["members"]["coordinator"]["session_id"]
+        .as_str()
+        .expect("coord sid")
+        .to_owned();
+
+    // Settle coordinator to `Waiting` first so we can verify `daemon.drain` does NOT mutate
+    // coordinator back to `Working` via a spurious fault alert.
+    client
+        .call(
+            "session.prompt",
+            json!({ "session_id": coord_sid, "text": "coord settle", "wait": true }),
+        )
+        .await
+        .expect("coord prompt");
+
+    // Register `turn_completed_notify` eagerly with `.enable()` BEFORE spawning worker so the
+    // notification from attempt 1 failing into backoff can never be missed.
+    let attempt1_done = model.turn_completed_notify.notified();
+    tokio::pin!(attempt1_done);
+    attempt1_done.as_mut().enable();
+
+    client
+        .call(
+            "swarm.add",
+            json!({
+                "swarm_id": "sw-drain-backoff",
+                "name": "worker-backoff",
+                "workspace_mode": "inherit",
+                "brief": "drain-during-backoff",
+                "start": true,
+            }),
+        )
+        .await
+        .expect("swarm.add");
+
+    tokio::time::timeout(Duration::from_secs(5), attempt1_done)
+        .await
+        .expect("worker attempt 1 completed and entered retry backoff");
+    assert_eq!(model.count_requests_containing("drain-during-backoff"), 1);
+
+    let drain_started = Instant::now();
+    let drain_resp = tokio::time::timeout(
+        Duration::from_secs(2),
+        client.call("daemon.drain", json!({ "timeout_ms": 5_000 })),
+    )
+    .await
+    .expect("daemon.drain must abort transient retry backoff immediately without waiting 10s")
+    .expect("daemon.drain ok");
+    assert!(
+        drain_started.elapsed() < Duration::from_secs(2),
+        "daemon.drain took too long: {:?}",
+        drain_started.elapsed()
+    );
+    assert_eq!(drain_resp["drained"], json!(true));
+    assert_eq!(drain_resp["active_turns"], json!(0));
+    assert_eq!(model.count_requests_containing("drain-during-backoff"), 1);
+
+    // Must NOT post a spurious `[daemon fault alert]` on the board during graceful drain!
+    let tail = client
+        .call(
+            "board.tail",
+            json!({ "swarm_id": "sw-drain-backoff", "since_seq": 0 }),
+        )
+        .await
+        .expect("board.tail");
+    let msgs = tail["messages"].as_array().expect("messages");
+    assert!(
+        !msgs.iter().any(|m| {
+            m["body"]
+                .as_str()
+                .is_some_and(|b| b.contains("[daemon fault alert]"))
+        }),
+        "daemon.drain interrupting transient backoff must NOT post spurious [daemon fault alert]: {msgs:?}"
+    );
+
+    // Coordinator must stay `Waiting` and `drain_revive.json` must have NO spurious SwarmMention.
+    let status = client
+        .call("swarm.status", json!({ "swarm_id": "sw-drain-backoff" }))
+        .await
+        .expect("swarm.status");
+    assert_eq!(member_state(&status, "coordinator"), MemberState::Waiting);
+    let revive_path = home.path().join(DRAIN_REVIVE_FILENAME);
+    if revive_path.exists() {
+        let manifest: DrainReviveManifest =
+            serde_json::from_str(&std::fs::read_to_string(&revive_path).expect("read revive"))
+                .expect("parse revive");
+        assert!(
+            !manifest.entries.iter().any(|e| {
+                e.session_id.as_str() == coord_sid
+                    && e.pending_work
+                        .iter()
+                        .any(|w| matches!(w, DrainReviveWork::SwarmMention { .. }))
+            }),
+            "drain_revive.json must not contain spurious coordinator SwarmMention: {:?}",
+            manifest.entries
+        );
+    }
+
+    running.shutdown().await.expect("shutdown");
+}
+
 // =============================================================================
 // 3. First-Class `swarm.archive` & Hide Background `self-reflect:` Sessions
 // =============================================================================
@@ -961,8 +1123,10 @@ async fn swarm_archive_persists_across_restart_hides_from_lists_stops_stalls_and
         "busy-archive-check",
         Ok(ok_text_events("worker-busy finished")),
     );
+    let clock = Arc::new(ManualClock::new(10_000));
 
     let cfg = DaemonConfig::for_home_dir(home.path())
+        .with_clock(clock.clone())
         .with_model(model.clone())
         .with_transient_retry_base_backoff_ms(0);
     let running = DaemonServer::bind(cfg).await.expect("bind 1").spawn();
@@ -1040,11 +1204,16 @@ async fn swarm_archive_persists_across_restart_hides_from_lists_stops_stalls_and
         other => panic!("expected Rpc error, got {other:?}"),
     }
 
-    // Release `worker-busy` and wait until both members settle to `Waiting`.
+    // Release `worker-busy` and wait until its `[daemon completion notice]` has woken `coordinator`
+    // and both members have fully settled back to `Waiting`.
     model.release_notify.notify_one();
     wait_for_condition(Duration::from_secs(10), || {
         let c = RpcClient::connect_unix(running.socket_path());
+        let m = model.clone();
         async move {
+            if m.count_requests_containing("[daemon completion notice]") < 1 {
+                return false;
+            }
             let cli = c.await.expect("connect");
             let st = cli
                 .call("swarm.status", json!({ "swarm_id": "sw-arch-e2e" }))
@@ -1106,8 +1275,9 @@ async fn swarm_archive_persists_across_restart_hides_from_lists_stops_stalls_and
         .collect();
     assert_eq!(gw_swarm_ids, vec!["sw-active-e2e"]);
 
-    // Stall timer MUST be stopped for archived swarm (wait > 50ms timeout + tick).
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    // Stall timer MUST be stopped for archived swarm (advance deterministic ManualClock past
+    // `stall_timeout_ms` and tick scheduler without any wall-clock sleep).
+    clock.advance(500);
     let triggers = running.state().tick_scheduler().await;
     assert!(
         triggers.is_empty(),
@@ -1118,6 +1288,7 @@ async fn swarm_archive_persists_across_restart_hides_from_lists_stops_stalls_and
     running.shutdown().await.expect("shutdown");
 
     let cfg2 = DaemonConfig::for_home_dir(home.path())
+        .with_clock(clock.clone())
         .with_model(model.clone())
         .with_transient_retry_base_backoff_ms(0);
     let running2 = DaemonServer::bind(cfg2).await.expect("bind 2").spawn();
