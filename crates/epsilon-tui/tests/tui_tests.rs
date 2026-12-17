@@ -11,8 +11,8 @@ use epsilon_proto::{
     NodeTrustTier, PeerId, ProjectRecord, ProjectSlug, ProjectSpendReport, PromptMode,
     RemoteDispatchOp, RemoteDispatchRequest, SessionEntry, SessionId, SessionMeta, SessionState,
     StreamChannel, SwarmId, SwarmMember, SwarmRoster, SystemNoticeKind, TaskId, TaskInfo,
-    TaskState, ThinkingLevel, TokenBudget, TokenUsage, ToolCall, ToolResult, UserAgentPlacement,
-    UserAgentRecord, WorkspaceMode,
+    TaskState, ThinkingLevel, TokenBudget, TokenUsage, ToolCall, ToolResult, TransportPath,
+    UserAgentPlacement, UserAgentRecord, WorkspaceMode,
 };
 use epsilon_tui::state::{DEFAULT_MODEL_LABEL, thinking_level_label};
 use epsilon_tui::{
@@ -3789,4 +3789,106 @@ async fn tui_wires_unified_agent_card_and_board_v2_threads_rpcs_and_renders() {
     assert!(seen.iter().any(|(m, _)| m == "board.list"));
     assert!(seen.iter().any(|(m, _)| m == "card.ask"));
     assert!(seen.iter().any(|(m, _)| m == "card.respond"));
+}
+
+#[test]
+fn connection_target_mesh_label_display_status_bar_and_writability() {
+    let direct = ConnectionTarget::Mesh {
+        label: "orcrist".to_owned(),
+        peer_id: PeerId::from("peer-orcrist-1"),
+        transport_path: TransportPath::DirectQuic,
+        rtt_ms: Some(3),
+    };
+    assert_eq!(direct.label(), "mesh:orcrist · direct 3ms");
+    assert_eq!(direct.to_string(), "mesh:orcrist · direct 3ms");
+    assert_eq!(direct.short_label(), "mesh:orcrist");
+
+    let relay = ConnectionTarget::Mesh {
+        label: "orcrist".to_owned(),
+        peer_id: PeerId::from("peer-orcrist-1"),
+        transport_path: TransportPath::Relay,
+        rtt_ms: Some(35),
+    };
+    assert_eq!(relay.label(), "mesh:orcrist · relay 35ms");
+    assert_eq!(relay.to_string(), "mesh:orcrist · relay 35ms");
+
+    let unknown = ConnectionTarget::Mesh {
+        label: "orcrist".to_owned(),
+        peer_id: PeerId::from("peer-orcrist-1"),
+        transport_path: TransportPath::Unknown,
+        rtt_ms: None,
+    };
+    assert_eq!(unknown.label(), "mesh:orcrist");
+    assert_eq!(unknown.to_string(), "mesh:orcrist");
+
+    let fallback_peer = ConnectionTarget::Mesh {
+        label: "   ".to_owned(),
+        peer_id: PeerId::from("peer-raw-id"),
+        transport_path: TransportPath::DirectQuic,
+        rtt_ms: None,
+    };
+    assert_eq!(fallback_peer.label(), "mesh:peer-raw-id · direct");
+
+    assert_eq!(ConnectionTarget::Local.label(), "local");
+    assert_eq!(
+        ConnectionTarget::Ssh("dev-vm".to_owned()).label(),
+        "ssh:dev-vm"
+    );
+
+    // Status bar renders direct QUIC path + RTT cleanly.
+    let mut state = AppState::new(direct.clone());
+    state.apply_session_snapshot(SessionSnapshot {
+        meta: sample_meta("sess-mesh-1", None, None),
+        state: SessionState::Idle,
+        entries: Vec::new(),
+        tree_entries: Vec::new(),
+        running_tasks: Vec::new(),
+        last_seq: 0,
+        prompt_templates: Vec::new(),
+    });
+    let direct_screen = render_to_string(&state, 120, 16);
+    assert!(
+        direct_screen.contains("mesh:orcrist · direct 3ms"),
+        "expected direct QUIC telemetry in status bar:\n{direct_screen}"
+    );
+
+    // Status bar updates to relay path + RTT when path telemetry shifts.
+    state.set_connection_status(ConnectionStatus::connected(relay));
+    let relay_screen = render_to_string(&state, 120, 16);
+    assert!(
+        relay_screen.contains("mesh:orcrist · relay 35ms"),
+        "expected relay telemetry in status bar:\n{relay_screen}"
+    );
+
+    // Reconnecting renders both top reconnecting banner and reconnecting status bar badge.
+    state.set_connection_status(ConnectionStatus::reconnecting(
+        direct.clone(),
+        2,
+        Some("quic idle timeout".to_owned()),
+    ));
+    let reconnecting_screen = render_to_string(&state, 120, 16);
+    assert!(
+        reconnecting_screen
+            .contains("Reconnecting to mesh:orcrist (attempt 2) (quic idle timeout)"),
+        "expected mesh reconnecting banner:\n{reconnecting_screen}"
+    );
+    assert!(
+        reconnecting_screen.contains("mesh:orcrist · reconnecting"),
+        "expected reconnecting badge in status bar:\n{reconnecting_screen}"
+    );
+
+    // Connected remote Mesh session remains fully writable (never hardcoded read-only).
+    state.set_connection_status(ConnectionStatus::connected(direct));
+    for ch in "run mesh deploy".chars() {
+        assert!(state.handle_key(key(KeyCode::Char(ch))).is_empty());
+    }
+    let actions = state.handle_key(key(KeyCode::Enter));
+    assert_eq!(
+        actions,
+        vec![TuiAction::SendPrompt {
+            session_id: Some(SessionId::from("sess-mesh-1")),
+            mode: PromptMode::Normal,
+            text: "run mesh deploy".to_owned(),
+        }]
+    );
 }

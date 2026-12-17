@@ -1,8 +1,24 @@
 //! Fail-closed bidirectional WebSocket <-> daemon Unix socket JSON-RPC bridge (`[D55]`, `PR-08`).
 
-use epsilon_proto::RpcRequest;
+use epsilon_proto::{RpcId, RpcRequest};
+use serde::Deserialize;
+use serde_json::Value;
+
+/// Strict browser -> daemon WebSocket request envelope (`[D55]`, `PR-08`).
+///
+/// While cross-node `epsilon_proto::RpcRequest` allows forward-compatible extra fields
+/// between peers (ADR 0024), the browser-facing WebSocket bridge ships in lockstep with
+/// `epsilon-web-ui` and fails closed on unexpected top-level keys.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BrowserRpcRequest {
+    id: RpcId,
+    method: String,
+    #[serde(default)]
+    params: Value,
+}
 use futures::{SinkExt, StreamExt};
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::watch;
 use tokio_tungstenite::WebSocketStream;
@@ -109,9 +125,34 @@ pub async fn bridge_ws_to_daemon<S>(
     upgraded: S,
     daemon_stream: UnixStream,
     max_frame_bytes: usize,
+    shutdown_rx: watch::Receiver<bool>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let (daemon_read, daemon_write) = daemon_stream.into_split();
+    bridge_ws_to_daemon_io(
+        upgraded,
+        daemon_read,
+        daemon_write,
+        max_frame_bytes,
+        shutdown_rx,
+    )
+    .await;
+}
+
+/// Transport-agnostic bidirectional WebSocket <-> daemon NDJSON RPC/event bridge
+/// supporting local Unix sockets, iroh QUIC `/epsilon/rpc/1` tunnels, SSH stdio bridges,
+/// and in-memory test streams (ADR 0024, `[D55]`, `PR-08`).
+pub async fn bridge_ws_to_daemon_io<S, R, W>(
+    upgraded: S,
+    daemon_read: R,
+    mut daemon_write: W,
+    max_frame_bytes: usize,
     mut shutdown_rx: watch::Receiver<bool>,
 ) where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    S: AsyncRead + AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
 {
     let ws_cfg = WebSocketConfig::default()
         .max_message_size(Some(max_frame_bytes))
@@ -119,8 +160,7 @@ pub async fn bridge_ws_to_daemon<S>(
     let ws = WebSocketStream::from_raw_socket(upgraded, Role::Server, Some(ws_cfg)).await;
 
     let (mut ws_tx, mut ws_rx) = ws.split();
-    let (unix_read, mut unix_write) = daemon_stream.into_split();
-    let mut daemon_reader = BufReader::new(unix_read);
+    let mut daemon_reader = BufReader::new(daemon_read);
     let mut daemon_lines = BoundedLineReader::new(max_frame_bytes);
 
     let close_frame: Option<CloseFrame> = loop {
@@ -153,9 +193,14 @@ pub async fn bridge_ws_to_daemon<S>(
                                 reason: "embedded newline forbidden in JSON-RPC frame".into(),
                             });
                         }
-                        // Fail-closed schema validation against epsilon-proto RpcRequest.
-                        let parsed: RpcRequest = match serde_json::from_str(raw) {
-                            Ok(req) => req,
+                        // Fail-closed schema validation against strict browser JSON-RPC envelope.
+                        let parsed: RpcRequest = match serde_json::from_str::<BrowserRpcRequest>(raw)
+                        {
+                            Ok(req) => RpcRequest {
+                                id: req.id,
+                                method: req.method,
+                                params: req.params,
+                            },
                             Err(err) => {
                                 warn!(error = %err, "rejecting malformed JSON-RPC request frame");
                                 break Some(CloseFrame {
@@ -177,15 +222,15 @@ pub async fn bridge_ws_to_daemon<S>(
                             });
                         }
                         encoded.push(b'\n');
-                        if let Err(err) = unix_write.write_all(&encoded).await {
-                            debug!(error = %err, "daemon socket write failed");
+                        if let Err(err) = daemon_write.write_all(&encoded).await {
+                            debug!(error = %err, "daemon stream write failed");
                             break Some(CloseFrame {
                                 code: CloseCode::Error,
                                 reason: "daemon write failed".into(),
                             });
                         }
-                        if let Err(err) = unix_write.flush().await {
-                            debug!(error = %err, "daemon socket flush failed");
+                        if let Err(err) = daemon_write.flush().await {
+                            debug!(error = %err, "daemon stream flush failed");
                             break Some(CloseFrame {
                                 code: CloseCode::Error,
                                 reason: "daemon flush failed".into(),
@@ -269,7 +314,7 @@ pub async fn bridge_ws_to_daemon<S>(
         let _ = ws_tx.send(Message::Close(Some(frame))).await;
     }
     let _ = ws_tx.close().await;
-    let _ = unix_write.shutdown().await;
+    let _ = daemon_write.shutdown().await;
 }
 
 #[cfg(test)]

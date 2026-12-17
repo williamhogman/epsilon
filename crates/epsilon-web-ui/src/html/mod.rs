@@ -12,7 +12,10 @@ pub mod swarm_inbox;
 
 use std::fmt::Write as _;
 
-use epsilon_proto::{ApprovalStatus, MemberState, NodeTrustTier, SessionState, TokenUsage};
+use epsilon_proto::{
+    ApprovalStatus, MemberState, NodeHealthState, NodeTrustTier, SessionState, TokenUsage,
+    TransportPath,
+};
 
 use crate::commands::build_palette_items;
 use crate::icons;
@@ -579,5 +582,41 @@ pub(crate) fn short_peer_id(peer_id: &str) -> String {
         let head: String = peer_id.chars().take(8).collect();
         let tail: String = peer_id.chars().skip(count.saturating_sub(4)).collect();
         format!("{head}…{tail}")
+    }
+}
+
+/// Concise transport path + RTT chip text (`local`, `direct 3ms`, `relay 35ms`, `unreachable`).
+pub(crate) fn format_transport_chip(
+    path: TransportPath,
+    rtt_ms: Option<u32>,
+    is_local: bool,
+) -> Option<String> {
+    if is_local || path == TransportPath::Local {
+        return Some(match rtt_ms {
+            Some(ms) => format!("local {ms}ms"),
+            None => "local".to_owned(),
+        });
+    }
+    match (path, rtt_ms) {
+        (TransportPath::DirectQuic, Some(ms)) => Some(format!("direct {ms}ms")),
+        (TransportPath::DirectQuic, None) => Some("direct".to_owned()),
+        (TransportPath::Relay, Some(ms)) => Some(format!("relay {ms}ms")),
+        (TransportPath::Relay, None) => Some("relay".to_owned()),
+        (TransportPath::Unreachable, _) => Some("unreachable".to_owned()),
+        (TransportPath::Unknown, Some(ms)) => Some(format!("{ms}ms")),
+        (TransportPath::Unknown, None) => None,
+        (TransportPath::Local, _) => unreachable!(),
+    }
+}
+
+/// CSS badge tone class and display label for a mesh node's [`NodeHealthState`].
+pub(crate) const fn node_health_badge(health: NodeHealthState) -> (&'static str, &'static str) {
+    match health {
+        NodeHealthState::Online => ("eps-diag-badge-ok", "online"),
+        NodeHealthState::Degraded => ("eps-diag-badge-warn", "degraded"),
+        NodeHealthState::Offline => ("eps-diag-badge-local", "offline"),
+        NodeHealthState::Revoked => ("eps-diag-badge-revoked", "Revoked"),
+        NodeHealthState::VersionSkew => ("eps-diag-badge-warn", "version_skew"),
+        NodeHealthState::AuthDenied => ("eps-diag-badge-err", "auth_denied"),
     }
 }

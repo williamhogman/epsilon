@@ -1064,7 +1064,7 @@ impl AppState {
         }
     }
 
-    /// Connection target (`Local` or `Ssh(host)`).
+    /// Connection target (`Local`, `Mesh`, or `Ssh(host)`).
     pub fn target(&self) -> &ConnectionTarget {
         self.connection_status.target()
     }

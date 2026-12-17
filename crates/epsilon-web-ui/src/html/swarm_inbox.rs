@@ -687,16 +687,14 @@ pub(crate) fn render_swarm_board_canvas(state: &WebUiState, out: &mut String) {
     }
 
     if !state.board_cards.is_empty() {
-        let is_remote_board = state
-            .active_swarm_key()
-            .is_some_and(|k| k.host_peer.is_some());
+        let is_remote_board_read_only = state.is_active_swarm_read_only();
         out.push_str(r#"<div class="eps-center-group">"#);
         let _ = write!(
             out,
             r#"<div class="eps-group-head"><span>Cards</span><span class="eps-group-count eps-tabular">{}</span></div>"#,
             state.board_cards.len()
         );
-        render_web_card_list(&state.board_cards, is_remote_board, out);
+        render_web_card_list(&state.board_cards, is_remote_board_read_only, out);
         out.push_str("</div>");
     }
 
@@ -756,8 +754,10 @@ pub(crate) fn render_swarm_board_canvas(state: &WebUiState, out: &mut String) {
     }
     out.push_str("</div></section></main></div>");
 
-    // Docked Board composer (or remote read-only bar)
-    if let Some(remote_peer) = state.active_swarm_key().and_then(|k| k.host_peer) {
+    // Docked Board composer (read-only bar ONLY when viewing a non-writable remote peer)
+    if state.is_active_swarm_read_only()
+        && let Some(remote_peer) = state.active_swarm_key().and_then(|k| k.host_peer)
+    {
         let label = human_remote_node_label(state, &remote_peer).unwrap_or("remote node");
         let _ = write!(
             out,
@@ -775,11 +775,21 @@ pub(crate) fn render_swarm_board_canvas(state: &WebUiState, out: &mut String) {
 fn render_board_composer(state: &WebUiState, out: &mut String) {
     out.push_str(r#"<form class="eps-board-composer" data-action="post-board">"#);
     out.push_str(r#"<div class="eps-board-composer-row eps-board-composer-meta">"#);
-    let _ = write!(
-        out,
-        r#"<span class="eps-board-composer-author">Posting as <strong>{}</strong></span>"#,
-        escape_html(&state.board_author)
-    );
+    if let Some(remote_peer) = state.active_swarm_key().and_then(|k| k.host_peer) {
+        let label = human_remote_node_label(state, &remote_peer).unwrap_or("remote node");
+        let _ = write!(
+            out,
+            r#"<span class="eps-board-composer-author">Posting to <strong>{}</strong> as <strong>{}</strong></span>"#,
+            escape_html(label),
+            escape_html(&state.board_author)
+        );
+    } else {
+        let _ = write!(
+            out,
+            r#"<span class="eps-board-composer-author">Posting as <strong>{}</strong></span>"#,
+            escape_html(&state.board_author)
+        );
+    }
     out.push_str(
         r#"<label class="eps-check-inline"><input type="checkbox" name="urgent" /><span>Urgent</span></label></div>"#,
     );

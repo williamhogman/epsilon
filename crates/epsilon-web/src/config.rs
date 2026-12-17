@@ -1,9 +1,34 @@
 //! Configuration and WASM asset resolution for `epsilon-web` (`[D55]`).
 
+use std::fmt;
+use std::future::Future;
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::Arc;
 
 use crate::auth::CapabilityToken;
+
+/// Boxed bidirectional daemon NDJSON byte stream returned by [`DaemonStreamConnector`] (ADR 0024).
+///
+/// `_guard` (when present) is kept alive for the full lifetime of the bridged WebSocket
+/// session so transport-owned handles (e.g. an iroh tunnel handle or SSH child process)
+/// are cleanly torn down on disconnect.
+pub struct BoxedDaemonStream {
+    pub reader: Box<dyn tokio::io::AsyncRead + Unpin + Send>,
+    pub writer: Box<dyn tokio::io::AsyncWrite + Unpin + Send>,
+    pub _guard: Option<Box<dyn Send + Sync>>,
+}
+
+/// Zero-extra-dependency transport connector seam decoupling `epsilon-web` from local
+/// Unix sockets so `epsilon --node <label> web` and `epsilon --ssh <host> web` can inject
+/// arbitrary full-duplex NDJSON daemon streams (ADR 0024).
+pub trait DaemonStreamConnector: Send + Sync + 'static {
+    fn open_stream(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = io::Result<BoxedDaemonStream>> + Send + '_>>;
+}
 
 /// Maximum JSON-RPC / WebSocket frame size in bytes (16 MiB, `PR-08` parity with `epsilon-daemon`).
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -38,8 +63,8 @@ pub enum WebServerError {
     },
 }
 
-/// Configuration for the fail-closed local HTTP + WebSocket RPC bridge (`[D55]`).
-#[derive(Debug, Clone)]
+/// Configuration for the fail-closed local HTTP + WebSocket RPC bridge (`[D55]`, ADR 0024).
+#[derive(Clone)]
 pub struct WebServerConfig {
     /// Listening address; strictly `127.0.0.1:<port>` by default.
     pub bind_addr: SocketAddr,
@@ -47,12 +72,35 @@ pub struct WebServerConfig {
     pub allow_non_loopback_unsafe: bool,
     /// Path to `epsilon-daemon`'s Unix domain socket (`~/.epsilon/daemon.sock`).
     pub daemon_socket_path: PathBuf,
+    /// Optional transport-agnostic stream connector (iroh QUIC `/epsilon/rpc/1`, SSH stdio,
+    /// or test duplex stream). When `None`, falls back to `daemon_socket_path`.
+    pub stream_connector: Option<Arc<dyn DaemonStreamConnector>>,
+    /// Optional initial target mesh node selector (e.g. from `epsilon --node <label> web`).
+    pub initial_target_node: Option<String>,
     /// Per-launch 256-bit capability token (redacted in `Debug`).
     pub token: CapabilityToken,
     /// Source for `/epsilon_web_ui.wasm`.
     pub wasm_source: WasmAssetSource,
     /// Maximum allowed WebSocket / daemon JSON-RPC frame size (`PR-08`).
     pub max_frame_bytes: usize,
+}
+
+impl fmt::Debug for WebServerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WebServerConfig")
+            .field("bind_addr", &self.bind_addr)
+            .field("allow_non_loopback_unsafe", &self.allow_non_loopback_unsafe)
+            .field("daemon_socket_path", &self.daemon_socket_path)
+            .field(
+                "stream_connector",
+                &self.stream_connector.as_ref().map(|_| "<connector>"),
+            )
+            .field("initial_target_node", &self.initial_target_node)
+            .field("token", &self.token)
+            .field("wasm_source", &self.wasm_source)
+            .field("max_frame_bytes", &self.max_frame_bytes)
+            .finish()
+    }
 }
 
 impl WebServerConfig {
@@ -63,10 +111,25 @@ impl WebServerConfig {
             bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
             allow_non_loopback_unsafe: false,
             daemon_socket_path: daemon_socket_path.into(),
+            stream_connector: None,
+            initial_target_node: None,
             token: CapabilityToken::generate(),
             wasm_source: resolve_default_wasm_source(),
             max_frame_bytes: MAX_FRAME_BYTES,
         }
+    }
+
+    /// Supply a custom transport-agnostic [`DaemonStreamConnector`] (e.g. iroh QUIC tunnel
+    /// or SSH stdio bridge) used instead of connecting directly to `daemon_socket_path`.
+    pub fn with_stream_connector(mut self, connector: Arc<dyn DaemonStreamConnector>) -> Self {
+        self.stream_connector = Some(connector);
+        self
+    }
+
+    /// Record the initial target mesh node selector (e.g. from `epsilon --node <label> web`).
+    pub fn with_initial_target_node(mut self, node: impl Into<String>) -> Self {
+        self.initial_target_node = Some(node.into());
+        self
     }
 
     /// Override the bind address (still validated fail-closed on `WebServer::bind`).

@@ -2786,13 +2786,48 @@ mod tests {
             }),
         )));
 
+        // Online DevServer peer is writable via mesh.gateway.proxy (ADR 0024): no blanket read-only wall!
         let remote_html = state.render_app_html();
-        assert!(remote_html.contains("Viewing remote session on <strong>dev-server</strong>"));
-        assert!(remote_html.contains("read-only"));
+        assert!(remote_html.contains("Connected to remote session on <strong>dev-server</strong>"));
+        assert!(!remote_html.contains("eps-composer is-readonly"));
         assert!(remote_html.contains("Remote GPU benchmark"));
         assert!(!remote_html.contains(r#"style=""#));
 
-        // Submitting a normal prompt on a remote read-only view fails closed without sending local session.prompt.
+        // Submitting a prompt routes session.prompt to peer-dev via mesh.gateway.proxy (never local session.prompt).
+        state.handle_ui_event(
+            UiEvent::SubmitPrompt {
+                text: "run remote gpu step".to_owned(),
+                mode: PromptMode::Normal,
+            },
+            &mut transport,
+        );
+        let prompt_reqs = transport.drain_outgoing_requests();
+        assert_eq!(prompt_reqs.len(), 1);
+        assert_eq!(prompt_reqs[0].method, "mesh.gateway.proxy");
+        assert_eq!(prompt_reqs[0].params["peer_id"], "peer-dev");
+        assert_eq!(prompt_reqs[0].params["method"], "session.prompt");
+        assert_eq!(
+            prompt_reqs[0].params["params"]["session_id"],
+            "sess-remote-gpu"
+        );
+        assert_eq!(
+            prompt_reqs[0].params["params"]["text"],
+            "run remote gpu step"
+        );
+
+        // When the peer is non-writable (e.g. EphemeralVm or offline/revoked), calm read-only badge returns
+        // and SubmitPrompt fails closed without sending any RPC.
+        state
+            .mesh_nodes
+            .iter_mut()
+            .find(|n| n.peer_id == PeerId::from("peer-dev"))
+            .expect("peer-dev")
+            .trust_tier = NodeTrustTier::EphemeralVm;
+        let ro_html = state.render_app_html();
+        assert!(ro_html.contains("Viewing remote session on <strong>dev-server</strong>"));
+        assert!(ro_html.contains("read-only"));
+        assert!(ro_html.contains("eps-composer is-readonly"));
+
         state.handle_ui_event(
             UiEvent::SubmitPrompt {
                 text: "should not send".to_owned(),
@@ -2808,7 +2843,7 @@ mod tests {
                 .is_some_and(|b| b.contains("read-only"))
         );
 
-        // Switching back to a local session clears the read-only banner.
+        // Switching back to a local session clears the remote session banner.
         state.handle_ui_event(
             UiEvent::OpenSession {
                 session_id: "sess-local-coord".to_owned(),
@@ -2818,6 +2853,7 @@ mod tests {
         assert!(state.remote_session_view.is_none());
         let local_html = state.render_app_html();
         assert!(!local_html.contains("Viewing remote session on"));
+        assert!(!local_html.contains("Connected to remote session on"));
     }
 
     #[test]
@@ -3842,6 +3878,41 @@ mod tests {
             created_at_ms: 0,
             updated_at_ms: 0,
         });
+        // Online DevServer remote swarm is writable via mesh.gateway.proxy (ADR 0024).
+        let writable_board_html = state.render_app_html();
+        assert!(writable_board_html.contains("Posting to <strong>dev-server</strong>"));
+        assert!(writable_board_html.contains(r#"data-action="post-board""#));
+        assert!(writable_board_html.contains(r#"data-action="respond-card""#));
+        assert!(!writable_board_html.contains(r#"style=""#));
+
+        state.handle_ui_event(
+            UiEvent::PostBoard {
+                from: "owner".to_owned(),
+                body: "ping @worker on remote".to_owned(),
+                urgent: false,
+            },
+            &mut transport,
+        );
+        let post_reqs = transport.drain_outgoing_requests();
+        assert_eq!(post_reqs.len(), 1);
+        assert_eq!(post_reqs[0].method, "mesh.gateway.proxy");
+        assert_eq!(post_reqs[0].params["peer_id"], remote_peer.as_str());
+        assert_eq!(post_reqs[0].params["method"], "board.post");
+        assert_eq!(post_reqs[0].params["params"]["swarm_id"], "self-host");
+        assert_eq!(
+            post_reqs[0].params["params"]["body"],
+            "ping @worker on remote"
+        );
+
+        // When remote_peer is non-writable (e.g. Revoked), board falls back to calm read-only mode
+        // and PostBoard fails closed without sending any RPC.
+        state
+            .mesh_nodes
+            .iter_mut()
+            .find(|n| n.peer_id == remote_peer)
+            .expect("remote_peer")
+            .health_state = Some(epsilon_proto::NodeHealthState::Revoked);
+
         let remote_board_html = state.render_app_html();
         assert!(remote_board_html.contains("Viewing remote board on <strong>dev-server</strong>"));
         assert!(remote_board_html.contains("read-only"));

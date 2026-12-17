@@ -135,7 +135,7 @@ fn render_connection_banner(frame: &mut Frame<'_>, area: Rect, state: &AppState)
             (
                 format!(
                     " Reconnecting to {} (attempt {}){} — remote turns keep running ",
-                    target.label(),
+                    target.short_label(),
                     attempt,
                     err_suffix
                 ),
@@ -151,7 +151,7 @@ fn render_connection_banner(frame: &mut Frame<'_>, area: Rect, state: &AppState)
                 .map(|r| format!(": {r}"))
                 .unwrap_or_default();
             (
-                format!(" Disconnected from {}{} ", target.label(), suffix),
+                format!(" Disconnected from {}{} ", target.short_label(), suffix),
                 Style::default()
                     .fg(Color::White)
                     .bg(Color::Red)
@@ -655,7 +655,7 @@ fn render_status_bar(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         segments.push(tool_badges);
     }
     segments.push(format_token_usage(state));
-    segments.push(state.target().label());
+    segments.push(format_connection_badge(&state.connection_status));
     segments.push(format!("bg:{}", state.running_task_count()));
 
     if let Some(project) = &state.active_project {
@@ -720,6 +720,18 @@ fn render_status_bar(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     let bar_style = Style::default().fg(Color::White).bg(Color::DarkGray);
     let para = Paragraph::new(Line::from(Span::styled(bar_text, bar_style))).style(bar_style);
     frame.render_widget(para, area);
+}
+
+fn format_connection_badge(status: &ConnectionStatus) -> String {
+    match status {
+        ConnectionStatus::Connected { target } => target.label(),
+        ConnectionStatus::Reconnecting { target, .. } => {
+            format!("{} · reconnecting", target.short_label())
+        }
+        ConnectionStatus::Disconnected { target, .. } => {
+            format!("{} · disconnected", target.short_label())
+        }
+    }
 }
 
 fn render_tree_overlay(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
