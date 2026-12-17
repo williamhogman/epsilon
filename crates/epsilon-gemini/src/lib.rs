@@ -31,7 +31,7 @@ pub use wire::{
     SYNTHETIC_CALL_ID_PREFIX, StreamChunkConverter, ThinkingConfig, WireApiError,
     WireApiErrorEnvelope, WireBlob, WireCandidate, WireCodeExecutionResult, WireContent,
     WireExecutableCode, WireFileData, WireFunctionCall, WireFunctionDeclaration,
-    WireFunctionResponse, WireGroundingChunk, WireGroundingMetadata, WireGroundingWebChunk,
-    WirePart, WirePromptFeedback, WireSearchEntryPoint, WireThinkingLevel, WireTool,
-    WireUsageMetadata, collect_request_call_ids, parse_sse_json_chunk,
+    WireFunctionResponse, WireFunctionResponsePart, WireGroundingChunk, WireGroundingMetadata,
+    WireGroundingWebChunk, WirePart, WirePromptFeedback, WireSearchEntryPoint, WireThinkingLevel,
+    WireTool, WireUsageMetadata, collect_request_call_ids, parse_sse_json_chunk,
 };
