@@ -13,6 +13,7 @@ pub mod encoding;
 pub mod error;
 pub mod keys;
 pub mod rendezvous;
+pub mod rendezvous_v2;
 #[cfg(feature = "transport")]
 pub mod transport;
 
@@ -35,6 +36,13 @@ pub use keys::{
 pub use rendezvous::{
     format_pairing_uri, hash_swarm_id, open_rendezvous_envelope, parse_pairing_uri, rendezvous_aad,
     seal_rendezvous_envelope,
+};
+pub use rendezvous_v2::{
+    MeshRendezvousKey, contact_card_aad, derive_contact_aead_key, derive_contact_slot_id,
+    derive_contact_slot_writer_seed, derive_note_aead_key, derive_note_mailbox_id,
+    offline_note_aad, open_and_verify_contact_card, open_and_verify_offline_note,
+    seal_contact_card, seal_offline_note, sign_contact_card, sign_offline_note,
+    verify_sealed_contact_write_signature,
 };
 #[cfg(feature = "transport")]
 pub use transport::BusTransport;
