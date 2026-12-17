@@ -290,6 +290,8 @@ pub struct DaemonState {
     proxy_response_notify: Arc<Notify>,
     remote_budget_reports: AsyncMutex<BTreeMap<(PeerId, ProjectSlug), ProjectSpendReport>>,
     remote_gateway_snapshots: AsyncMutex<BTreeMap<PeerId, GatewayNodeSnapshot>>,
+    mobile_bridge_lock: AsyncMutex<()>,
+    mobile_bridge: StdMutex<crate::mobile_bridge::MobileBridgeController>,
     legacy_shim_counters: LegacyShimCounters,
 }
 
@@ -451,6 +453,8 @@ impl DaemonState {
             proxy_response_notify: Arc::new(Notify::new()),
             remote_budget_reports: AsyncMutex::new(BTreeMap::new()),
             remote_gateway_snapshots: AsyncMutex::new(BTreeMap::new()),
+            mobile_bridge_lock: AsyncMutex::new(()),
+            mobile_bridge: StdMutex::new(crate::mobile_bridge::MobileBridgeController::default()),
             legacy_shim_counters: LegacyShimCounters::new(),
         });
 
@@ -458,6 +462,7 @@ impl DaemonState {
         state.hydrate_scope_store().await?;
         state.reload_persisted_swarms().await?;
         state.reload_persisted_mesh().await?;
+        state.autostart_mobile_bridge_if_configured().await;
         state.revive_from_drain_manifest().await;
         Ok((state, task_exit_rx))
     }
@@ -549,7 +554,21 @@ impl DaemonState {
             }));
         }
 
-        // 2. Background task exit reactive wake-up supervisor.
+        // 2. Mobile bridge shutdown watcher so shutdown signal halts the bridge immediately.
+        {
+            let state = Arc::clone(self);
+            let mut stop = shutdown_rx.clone();
+            handles.push(tokio::spawn(async move {
+                while !*stop.borrow() {
+                    if stop.changed().await.is_err() {
+                        break;
+                    }
+                }
+                state.shutdown_mobile_bridge().await;
+            }));
+        }
+
+        // 3. Background task exit reactive wake-up supervisor.
         if let Some(mut rx) = task_exit_rx {
             let state = Arc::clone(self);
             let mut stop = shutdown_rx;
@@ -601,6 +620,16 @@ impl DaemonState {
 
     pub(crate) fn dispatch_lock(&self) -> &AsyncMutex<()> {
         &self.dispatch_lock
+    }
+
+    pub(crate) fn mobile_bridge_lock(&self) -> &AsyncMutex<()> {
+        &self.mobile_bridge_lock
+    }
+
+    pub(crate) fn mobile_bridge_controller(
+        &self,
+    ) -> &StdMutex<crate::mobile_bridge::MobileBridgeController> {
+        &self.mobile_bridge
     }
 
     pub(crate) fn telemetry_lock(&self) -> &AsyncMutex<()> {
@@ -887,6 +916,54 @@ impl DaemonState {
                 Box::pin(self.rpc_inbox_list_local(Value::Object(map))).await
             }
             ReadOnlyProxyMethod::TelemetryStatus => self.rpc_telemetry_status(params).await,
+        }
+    }
+
+    /// Execute one strictly allowlisted Mobile-RPC Rendezvous Bridge call (`#267`, `[D70]`,
+    /// `PR-08`).
+    ///
+    /// Matches every [`crate::mobile_bridge::MobileBridgeMethod`] variant exhaustively at compile
+    /// time with zero catch-all arms. Unsigned `inbox.approve` / `inbox.deny`, `swarm.kill`,
+    /// `policy.set`, `session.prompt`, `daemon.drain`, and `inbox.mobile_bridge.*` are structurally
+    /// excluded from [`crate::mobile_bridge::MobileBridgeMethod`].
+    pub(crate) async fn dispatch_mobile_bridge_rpc(
+        self: &Arc<Self>,
+        method: crate::mobile_bridge::MobileBridgeMethod,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        use crate::mobile_bridge::MobileBridgeMethod;
+        match method {
+            MobileBridgeMethod::InboxList => Box::pin(self.rpc_inbox_list_rpc(params)).await,
+            MobileBridgeMethod::MeshGatewaySnapshot => {
+                Box::pin(self.rpc_mesh_gateway_snapshot(params)).await
+            }
+            MobileBridgeMethod::UserAgentStatus => self.rpc_user_agent_status(params).await,
+            MobileBridgeMethod::SessionOpen => Box::pin(self.rpc_session_open(params)).await,
+            MobileBridgeMethod::CardList => self.rpc_card_list(params).await,
+            MobileBridgeMethod::CardShow => self.rpc_card_show(params).await,
+            MobileBridgeMethod::BoardTail => self.rpc_board_tail(params).await,
+            MobileBridgeMethod::SwarmList => self.rpc_swarm_list(params).await,
+            MobileBridgeMethod::SwarmStatus => self.rpc_swarm_status(params).await,
+            MobileBridgeMethod::SwarmTree => self.rpc_swarm_tree(params).await,
+            MobileBridgeMethod::AgentList => self.rpc_agent_list(params).await,
+            MobileBridgeMethod::AgentGet => self.rpc_agent_get(params).await,
+            MobileBridgeMethod::AgentTree => self.rpc_agent_tree(params).await,
+            MobileBridgeMethod::ProjectList => self.rpc_project_list(params).await,
+            MobileBridgeMethod::ProjectGet => self.rpc_project_get(params).await,
+            MobileBridgeMethod::DaemonInfo => self.rpc_daemon_info_with_shims(params).await,
+            MobileBridgeMethod::InboxRespond => Box::pin(self.rpc_inbox_respond(params)).await,
+            MobileBridgeMethod::InboxTriage => Box::pin(self.rpc_inbox_triage(params)).await,
+            MobileBridgeMethod::CardRespond => Box::pin(self.rpc_card_respond(params)).await,
+            MobileBridgeMethod::CardTriage => {
+                if params.get("swarm_id").and_then(Value::as_str).is_some() {
+                    Box::pin(self.rpc_card_triage(params)).await
+                } else {
+                    Box::pin(self.rpc_inbox_triage(params)).await
+                }
+            }
+            MobileBridgeMethod::UserAgentPrompt => {
+                Box::pin(self.rpc_user_agent_prompt(params)).await
+            }
         }
     }
 
@@ -1699,6 +1776,11 @@ impl DaemonState {
             "inbox.approve_signed" => Box::pin(self.rpc_inbox_approve_signed(params)).await,
             "inbox.pairing_uri" => self.rpc_inbox_pairing_uri(params).await,
             "inbox.deny" => Box::pin(self.rpc_inbox_deny(params)).await,
+            "inbox.mobile_bridge.start" => {
+                Box::pin(self.rpc_inbox_mobile_bridge_start(params)).await
+            }
+            "inbox.mobile_bridge.status" => self.rpc_inbox_mobile_bridge_status(params).await,
+            "inbox.mobile_bridge.stop" => Box::pin(self.rpc_inbox_mobile_bridge_stop(params)).await,
             other => Err(RpcError::new(
                 RpcError::METHOD_NOT_FOUND,
                 format!("unknown RPC method '{other}'"),
@@ -1724,6 +1806,7 @@ impl DaemonState {
         for pool in pools {
             pool.shutdown().await;
         }
+        self.shutdown_mobile_bridge().await;
         self.shutdown_iroh_inbound_supervisor().await;
         self.shutdown_sync_supervisors().await;
         let transport = self.iroh_transport.lock().await.take();

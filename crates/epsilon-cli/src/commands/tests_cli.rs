@@ -2207,6 +2207,25 @@ fn global_node_covers_all_21_read_only_proxy_methods_and_blocks_mutations() {
             "epsilon", "--node", "gpu", "task", "status", "task-1", "--tail", "10",
         ][..],
         &["epsilon", "--node", "gpu", "inbox", "approve", "appr-1"][..],
+        &[
+            "epsilon",
+            "--node",
+            "gpu",
+            "inbox",
+            "mobile-bridge",
+            "status",
+        ][..],
+        &[
+            "epsilon",
+            "--node",
+            "gpu",
+            "inbox",
+            "mobile-bridge",
+            "start",
+            "--swarm",
+            "sw-mobile",
+        ][..],
+        &["epsilon", "--node", "gpu", "inbox", "mobile-bridge", "stop"][..],
         &["epsilon", "--node", "gpu", "telemetry", "synthesize"][..],
     ] {
         let cli = parse_cli_from(blocked.iter().copied())
@@ -2517,6 +2536,157 @@ fn remote_ssh_command_shapes_parse_cleanly_with_post_subcommand_json_and_inline_
                     assert_eq!(reason.as_deref(), Some("--injected-flag"));
                 }
                 other => panic!("expected InboxCommands::Deny, got {other:?}"),
+            }
+        }
+        other => panic!("expected Commands::Inbox, got {other:?}"),
+    }
+}
+
+#[test]
+fn cli_parses_inbox_mobile_bridge_subcommands_and_pair_mobile_start_bridge() {
+    use crate::policy_inbox::{InboxCommands, MobileBridgeCommands};
+
+    // 1. `epsilon inbox mobile-bridge start --swarm ... --url ... --key-file ... --json`
+    let cli = parse_cli_from([
+        "epsilon",
+        "inbox",
+        "mobile-bridge",
+        "start",
+        "--swarm",
+        "sw-mobile",
+        "--url",
+        "https://rendezvous.example.invalid",
+        "--key-file",
+        "/tmp/mobile-relay.key",
+        "--json",
+    ])
+    .expect("parse mobile-bridge start with --url");
+    match cli.command {
+        Some(Commands::Inbox(inbox_args)) => {
+            assert!(inbox_args.json);
+            match inbox_args.command {
+                InboxCommands::MobileBridge(mb) => match mb.command {
+                    MobileBridgeCommands::Start(args) => {
+                        assert_eq!(args.swarm, "sw-mobile");
+                        assert_eq!(
+                            args.url.as_deref(),
+                            Some("https://rendezvous.example.invalid")
+                        );
+                        assert!(args.url_file.is_none());
+                        assert_eq!(args.key_file.as_deref(), Some("/tmp/mobile-relay.key"));
+                    }
+                    other => panic!("expected Start, got {other:?}"),
+                },
+                other => panic!("expected MobileBridge, got {other:?}"),
+            }
+        }
+        other => panic!("expected Commands::Inbox, got {other:?}"),
+    }
+
+    // 2. `epsilon inbox mobile-bridge start --swarm ... --url-file ...` (key auto-discovered)
+    let cli = parse_cli_from([
+        "epsilon",
+        "inbox",
+        "mobile-bridge",
+        "start",
+        "--swarm",
+        "sw-mobile",
+        "--url-file",
+        "/tmp/mobile-relay.url",
+    ])
+    .expect("parse mobile-bridge start with --url-file");
+    match cli.command {
+        Some(Commands::Inbox(inbox_args)) => match inbox_args.command {
+            InboxCommands::MobileBridge(mb) => match mb.command {
+                MobileBridgeCommands::Start(args) => {
+                    assert_eq!(args.swarm, "sw-mobile");
+                    assert!(args.url.is_none());
+                    assert_eq!(args.url_file.as_deref(), Some("/tmp/mobile-relay.url"));
+                    assert!(args.key_file.is_none());
+                }
+                other => panic!("expected Start, got {other:?}"),
+            },
+            other => panic!("expected MobileBridge, got {other:?}"),
+        },
+        other => panic!("expected Commands::Inbox, got {other:?}"),
+    }
+
+    // 3. Rejects passing BOTH --url and --url-file at CLI parse time.
+    assert!(
+        parse_cli_from([
+            "epsilon",
+            "inbox",
+            "mobile-bridge",
+            "start",
+            "--swarm",
+            "sw-mobile",
+            "--url",
+            "https://rendezvous.example.invalid",
+            "--url-file",
+            "/tmp/mobile-relay.url",
+        ])
+        .is_err()
+    );
+
+    // 4. `epsilon inbox mobile-bridge status --json`
+    let cli = parse_cli_from(["epsilon", "inbox", "mobile-bridge", "status", "--json"])
+        .expect("parse mobile-bridge status");
+    match cli.command {
+        Some(Commands::Inbox(inbox_args)) => {
+            assert!(inbox_args.json);
+            assert!(matches!(
+                inbox_args.command,
+                InboxCommands::MobileBridge(ref mb) if matches!(mb.command, MobileBridgeCommands::Status)
+            ));
+        }
+        other => panic!("expected Commands::Inbox, got {other:?}"),
+    }
+
+    // 5. `epsilon inbox mobile-bridge stop --json` and `--no-persist`
+    let cli = parse_cli_from([
+        "epsilon",
+        "inbox",
+        "mobile-bridge",
+        "stop",
+        "--no-persist",
+        "--json",
+    ])
+    .expect("parse mobile-bridge stop");
+    match cli.command {
+        Some(Commands::Inbox(inbox_args)) => {
+            assert!(inbox_args.json);
+            assert!(matches!(
+                inbox_args.command,
+                InboxCommands::MobileBridge(ref mb) if matches!(mb.command, MobileBridgeCommands::Stop { no_persist: true })
+            ));
+        }
+        other => panic!("expected Commands::Inbox, got {other:?}"),
+    }
+
+    // 6. `epsilon inbox pair-mobile ... --start-bridge`
+    let cli = parse_cli_from([
+        "epsilon",
+        "inbox",
+        "pair-mobile",
+        "--url",
+        "https://rendezvous.example.invalid",
+        "--swarm",
+        "sw-mobile",
+        "--generate-key",
+        "--start-bridge",
+        "--json",
+    ])
+    .expect("parse pair-mobile --start-bridge");
+    match cli.command {
+        Some(Commands::Inbox(inbox_args)) => {
+            assert!(inbox_args.json);
+            match inbox_args.command {
+                InboxCommands::PairMobile(args) => {
+                    assert!(args.start_bridge);
+                    assert!(args.generate_key);
+                    assert_eq!(args.swarm, "sw-mobile");
+                }
+                other => panic!("expected PairMobile, got {other:?}"),
             }
         }
         other => panic!("expected Commands::Inbox, got {other:?}"),
