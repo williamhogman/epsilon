@@ -19,10 +19,17 @@ pub use epsilon_crypto::{
     open_rendezvous_envelope, rendezvous_aad, seal_rendezvous_envelope, sha256, sha256_hex,
     verify_join_cert, verify_node_cert,
 };
+pub use epsilon_proto::{
+    EPSILON_RPC_ALPN, RPC_PROTOCOL_VERSION_CURRENT, RPC_PROTOCOL_VERSION_MIN, TransportPath,
+};
 pub use iroh_transport::{
     DEFAULT_FRAME_TIMEOUT, DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_MAX_CONCURRENT_STREAMS,
-    DEFAULT_MAX_INBOX_FRAMES, EPSILON_BUS_ALPN, IrohBusConfig, IrohBusTransport, KeySource,
-    MAX_ALPN_LEN, MAX_FRAME_BYTES, MAX_HANDSHAKE_BYTES, RelayConfig, validate_http_relay_url,
+    DEFAULT_MAX_INBOX_FRAMES, DEFAULT_MAX_RPC_STREAMS, EPSILON_BUS_ALPN, InboundRpcStream,
+    IrohBusConfig, IrohBusTransport, KeySource, MAX_ALPN_LEN, MAX_FRAME_BYTES, MAX_HANDSHAKE_BYTES,
+    NegotiatedRpcStreamMeta, OutboundRpcStream, PeerConnectionTelemetry, RelayConfig,
+    RpcStreamHello, RpcStreamWelcome, inspect_connection_telemetry,
+    perform_rpc_stream_client_handshake, perform_rpc_stream_server_handshake,
+    validate_http_relay_url,
 };
 pub use rendezvous::{
     DEFAULT_CLIENT_CONNECT_TIMEOUT, DEFAULT_CLIENT_MAX_RESPONSE_BYTES,
