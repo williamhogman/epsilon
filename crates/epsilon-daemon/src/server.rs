@@ -1,6 +1,7 @@
 //! Per-user Unix domain socket server (`0600`) and generic async stream RPC server
 //! (`serve_stream` for Unix sockets, `epsilon attach --stdio`, and tests; ADR 0005, PR-05, PR-08).
 
+use std::collections::HashMap;
 use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -12,7 +13,7 @@ use epsilon_proto::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use thiserror::Error;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
 use tokio::net::UnixListener;
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
@@ -424,6 +425,16 @@ struct SubscribeParams {
     scope: EventScope,
     #[serde(default)]
     after_seq: Option<u64>,
+    /// When `true` and subscribing to `EventScope::Session(_)`, abort any prior `Session(_)`
+    /// subscription on this connection so background chats don't leak forwarders (`BE-7`/`NET-4`).
+    #[serde(default)]
+    replace_session: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UnsubscribeParams {
+    scope: EventScope,
 }
 
 fn default_event_scope() -> EventScope {
@@ -433,7 +444,7 @@ fn default_event_scope() -> EventScope {
 /// Serve multiplexed newline-delimited JSON-RPC (`RpcRequest` -> `ServerFrame::{Response, Event}`)
 /// over any async stream (`UnixStream`, `epsilon attach --stdio`, or in-memory `tokio::io::duplex`
 /// in tests; ADR 0005, PR-05, PR-08).
-pub async fn serve_stream<R, W>(state: Arc<DaemonState>, reader: R, mut writer: W) -> io::Result<()>
+pub async fn serve_stream<R, W>(state: Arc<DaemonState>, reader: R, writer: W) -> io::Result<()>
 where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
@@ -441,27 +452,33 @@ where
     let (frame_tx, mut frame_rx) = mpsc::unbounded_channel::<ServerFrame>();
 
     let writer_task = tokio::spawn(async move {
-        while let Some(frame) = frame_rx.recv().await {
-            let mut line = match serde_json::to_string(&frame) {
-                Ok(s) => s,
-                Err(err) => {
+        let mut writer = BufWriter::with_capacity(64 * 1024, writer);
+        let mut buf = Vec::with_capacity(4096);
+        while let Some(first_frame) = frame_rx.recv().await {
+            let mut next = Some(first_frame);
+            let mut write_failed = false;
+            while let Some(frame) = next {
+                buf.clear();
+                if let Err(err) = serde_json::to_writer(&mut buf, &frame) {
                     warn!("failed to serialize ServerFrame: {err}");
-                    continue;
+                } else {
+                    buf.push(b'\n');
+                    if writer.write_all(&buf).await.is_err() {
+                        write_failed = true;
+                        break;
+                    }
                 }
-            };
-            line.push('\n');
-            if writer.write_all(line.as_bytes()).await.is_err() {
-                break;
+                next = frame_rx.try_recv().ok();
             }
-            if writer.flush().await.is_err() {
+            if write_failed || writer.flush().await.is_err() {
                 break;
             }
         }
     });
 
-    let mut buf_reader = BufReader::new(reader);
-    let mut line_buf = Vec::new();
-    let mut sub_tasks: Vec<JoinHandle<()>> = Vec::new();
+    let mut buf_reader = BufReader::with_capacity(64 * 1024, reader);
+    let mut line_buf = Vec::with_capacity(4096);
+    let mut sub_tasks: HashMap<EventScope, JoinHandle<()>> = HashMap::new();
     let mut rpc_tasks: Vec<JoinHandle<()>> = Vec::new();
 
     loop {
@@ -507,6 +524,35 @@ where
             }
         };
 
+        if req.method == "events.unsubscribe" {
+            let parsed: Result<UnsubscribeParams, _> = serde_json::from_value(req.params);
+            let resp = match parsed {
+                Ok(unsub) => {
+                    let removed = if let Some(handle) = sub_tasks.remove(&unsub.scope) {
+                        handle.abort();
+                        true
+                    } else {
+                        false
+                    };
+                    RpcResponse::ok(
+                        req.id,
+                        json!({ "unsubscribed": removed, "scope": unsub.scope }),
+                    )
+                }
+                Err(err) => RpcResponse::err(
+                    req.id,
+                    RpcError::new(
+                        RpcError::INVALID_PARAMS,
+                        format!("invalid events.unsubscribe params: {err}"),
+                    ),
+                ),
+            };
+            if frame_tx.send(ServerFrame::Response(resp)).is_err() {
+                break;
+            }
+            continue;
+        }
+
         if req.method == "events.subscribe" {
             let params_val = if req.params.is_null() {
                 json!({})
@@ -516,6 +562,7 @@ where
             let parsed: Result<SubscribeParams, _> = serde_json::from_value(params_val);
             match parsed {
                 Ok(sub_params) => {
+                    let replace_session = sub_params.replace_session;
                     let prepared = state
                         .subscribe_with_snapshot(sub_params.scope, sub_params.after_seq)
                         .await;
@@ -567,7 +614,8 @@ where
                     //    any entries already reflected in the catch-up snapshot.
                     let tx_live = frame_tx.clone();
                     let state_live = Arc::clone(&state);
-                    let scope = prepared.scope;
+                    let scope = prepared.scope.clone();
+                    let sub_scope_key = prepared.scope;
                     let mut rx = prepared.rx;
                     let mut last_sent_seq = prepared.latest_seq;
                     let mut dedup = prepared.dedup;
@@ -610,8 +658,20 @@ where
                             }
                         }
                     });
-                    sub_tasks.retain(|h| !h.is_finished());
-                    sub_tasks.push(handle);
+                    sub_tasks.retain(|_, h| !h.is_finished());
+                    if replace_session && matches!(sub_scope_key, EventScope::Session(_)) {
+                        sub_tasks.retain(|k, h| {
+                            if matches!(k, EventScope::Session(_)) {
+                                h.abort();
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                    }
+                    if let Some(prev) = sub_tasks.insert(sub_scope_key, handle) {
+                        prev.abort();
+                    }
                 }
                 Err(err) => {
                     let resp = RpcResponse::err(
@@ -642,7 +702,7 @@ where
 
     // Client disconnected (or closed write half): stop streaming subscriptions immediately
     // WITHOUT stopping any remote turns, then drain any in-flight RPC responses cleanly.
-    for handle in sub_tasks {
+    for (_, handle) in sub_tasks {
         handle.abort();
     }
     for handle in rpc_tasks {
@@ -656,6 +716,12 @@ where
 
 /// Strictly parse an incoming NDJSON frame as `RpcRequest` (`PR-08`).
 fn parse_rpc_request_frame(raw: &str) -> Result<RpcRequest, RpcResponse> {
+    // Fast path: deserialize `RpcRequest` in a single pass; fall back to `Value` only on error
+    // to distinguish PARSE_ERROR vs INVALID_REQUEST and preserve request `id` (`BE-8`).
+    if let Ok(req) = serde_json::from_str::<RpcRequest>(raw) {
+        return Ok(req);
+    }
+
     let value: Value = match serde_json::from_str(raw) {
         Ok(v) => v,
         Err(err) => {

@@ -10,7 +10,6 @@
   background: var(--bg-overlay);
   display: flex;
   justify-content: flex-end;
-  backdrop-filter: blur(4px);
   animation: eps-diag-fade-in var(--dur-base) var(--ease-out);
 }
 

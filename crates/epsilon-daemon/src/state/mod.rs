@@ -146,6 +146,16 @@ pub(crate) struct PreparedCatchUp {
 #[derive(Debug, Clone)]
 struct SessionSnapshot {
     summary: SessionSummary,
+    /// Populated lazily right before an active turn holds `record.agent` so cold opens pay
+    /// zero eager `SessionTree::clone()` while active-turn reads never block or touch disk.
+    tree: Option<SessionTree>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct CachedDiskSessionSummary {
+    pub(super) file_len: u64,
+    pub(super) modified_ns: u128,
+    pub(super) summary: SessionSummary,
 }
 
 pub(crate) enum PendingSessionWork {
@@ -253,6 +263,8 @@ pub struct DaemonState {
     events: Arc<EventHub>,
     sessions: AsyncMutex<BTreeMap<SessionId, Arc<SessionRecord>>>,
     session_load_lock: AsyncMutex<()>,
+    session_load_locks: StdMutex<BTreeMap<SessionId, Arc<AsyncMutex<()>>>>,
+    session_summary_cache: StdMutex<BTreeMap<String, CachedDiskSessionSummary>>,
     project_store: AsyncMutex<ProjectStore<dyn WorkspaceFs>>,
     user_agent_store: AsyncMutex<UserAgentStore<dyn WorkspaceFs>>,
     scope_store: AsyncMutex<ScopeStore>,
@@ -412,6 +424,8 @@ impl DaemonState {
             events,
             sessions: AsyncMutex::new(BTreeMap::new()),
             session_load_lock: AsyncMutex::new(()),
+            session_load_locks: StdMutex::new(BTreeMap::new()),
+            session_summary_cache: StdMutex::new(BTreeMap::new()),
             project_store: AsyncMutex::new(project_store),
             user_agent_store: AsyncMutex::new(user_agent_store),
             scope_store: AsyncMutex::new(scope_store),
@@ -1325,15 +1339,13 @@ impl DaemonState {
                             SnapshotDedupFilter::default(),
                         )
                     } else {
-                        let summary = record.summary();
-                        let raw = self
-                            .fs
-                            .read_to_string(&summary.session_path)
-                            .await
-                            .unwrap_or_default();
-                        let (entries, active_branch_ids) = match SessionTree::from_jsonl(&raw) {
-                            Ok(tree) => {
-                                let all = collect_tree_entries(&tree);
+                        let (summary, maybe_from_snap) = {
+                            let snap = record
+                                .snapshot
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            let from_snap = snap.tree.as_ref().map(|tree| {
+                                let all = collect_tree_entries(tree);
                                 let branch = tree
                                     .active_branch()
                                     .map(|b| {
@@ -1341,8 +1353,33 @@ impl DaemonState {
                                     })
                                     .unwrap_or_default();
                                 (all, branch)
+                            });
+                            (snap.summary.clone(), from_snap)
+                        };
+                        let (entries, active_branch_ids) = match maybe_from_snap {
+                            Some(pair) => pair,
+                            None => {
+                                let raw = self
+                                    .fs
+                                    .read_to_string(&summary.session_path)
+                                    .await
+                                    .unwrap_or_default();
+                                match SessionTree::from_jsonl(&raw) {
+                                    Ok(tree) => {
+                                        let all = collect_tree_entries(&tree);
+                                        let branch = tree
+                                            .active_branch()
+                                            .map(|b| {
+                                                b.into_iter()
+                                                    .map(|e| e.id.clone())
+                                                    .collect::<Vec<_>>()
+                                            })
+                                            .unwrap_or_default();
+                                        (all, branch)
+                                    }
+                                    Err(_) => (Vec::new(), Vec::new()),
+                                }
                             }
-                            Err(_) => (Vec::new(), Vec::new()),
                         };
                         let entry_ids: HashSet<EntryId> =
                             entries.iter().map(|e| e.id.clone()).collect();

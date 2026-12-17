@@ -333,12 +333,55 @@ pub struct ThoughtBlockState {
     pub collapsed: bool,
 }
 
+/// Dirty-region bitmask flags so the JS host patches ONLY mutated DOM islands (`DOM-1`/`DOM-5`).
+pub const DIRTY_NONE: u32 = 0;
+pub const DIRTY_STREAM_TAIL: u32 = 1 << 0;
+pub const DIRTY_PALETTE_LIST: u32 = 1 << 1;
+pub const DIRTY_SLASH_MENU: u32 = 1 << 2;
+pub const DIRTY_TRANSCRIPT: u32 = 1 << 3;
+pub const DIRTY_HEADER: u32 = 1 << 4;
+pub const DIRTY_WORKSPACE: u32 = 1 << 5;
+pub const DIRTY_SIDEBAR: u32 = 1 << 6;
+pub const DIRTY_MODAL: u32 = 1 << 7;
+pub const DIRTY_DIAGNOSTICS: u32 = 1 << 8;
+pub const DIRTY_SHELL: u32 = 1 << 9;
+pub const DIRTY_ALL: u32 = 0x3FF;
+
+/// Default initial tail window size for fast cold `session.open` (`BE-2`/`NET-5`).
+pub const SESSION_OPEN_TAIL_LIMIT: usize = 32;
+/// Maximum number of session transcripts kept in the in-memory SWR LRU cache (`NET-2`).
+const SESSION_CACHE_CAPACITY: usize = 24;
+/// Maximum concurrent hover/idle prefetches in flight (`NET-3`).
+const MAX_CONCURRENT_PREFETCHES: usize = 2;
+
+/// Cached per-session transcript state for `<16ms` instant Frame-0 warm switches (`NET-2`).
+#[derive(Debug, Clone)]
+pub struct CachedSessionTranscript {
+    pub session_id: SessionId,
+    pub meta: Option<SessionMeta>,
+    pub state: SessionState,
+    pub model_config: ModelConfig,
+    pub total_usage: TokenUsage,
+    pub transcript: Vec<WebTranscriptItem>,
+    pub tree_entries: Vec<SessionEntry>,
+    pub rendered_entry_ids: BTreeSet<EntryId>,
+    pub total_entries: usize,
+    pub has_older_entries: bool,
+    pub oldest_entry_id: Option<EntryId>,
+    pub latest_seq: u64,
+    pub divergent_branch: Option<DivergentBranchNotice>,
+    pub remote_context: Option<RemoteSessionContext>,
+    pub transcript_version: u64,
+}
+
 /// Rendered assistant turn item.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AssistantTurnView {
     pub id: Option<EntryId>,
     pub thought: Option<ThoughtBlockState>,
     pub text: String,
+    /// Pre-rendered XSS-safe Markdown HTML cached once a turn is finalized (`DOM-3`).
+    pub rendered_prose_html: Option<String>,
     pub streaming: bool,
     pub usage: Option<TokenUsage>,
     pub finish_reason: Option<String>,
@@ -605,7 +648,12 @@ pub struct SwarmTreeRow {
 enum PendingRequest {
     SessionList,
     SessionCreate,
-    SessionOpen(SessionId),
+    SessionOpen {
+        session_id: SessionId,
+        nav_gen: u64,
+        is_prefetch: bool,
+        is_prepend: bool,
+    },
     SessionTree(SessionId),
     SwitchBranch {
         session_id: SessionId,
@@ -629,6 +677,7 @@ enum PendingRequest {
         method: String,
         target_session_id: Option<SessionId>,
         target_swarm_id: Option<SwarmId>,
+        nav_gen: u64,
     },
     InboxList,
     InboxApprove,
@@ -674,7 +723,7 @@ impl PendingRequest {
         match self {
             Self::SessionList => "session.list",
             Self::SessionCreate => "session.create",
-            Self::SessionOpen(_) => "session.open",
+            Self::SessionOpen { .. } => "session.open",
             Self::SessionTree(_) => "session.tree",
             Self::SwitchBranch { .. } => "session.switch_branch",
             Self::SwarmList => "swarm.list",
@@ -803,6 +852,28 @@ pub struct WebUiState {
     pending_followups: Vec<WebAction>,
     rendered_entry_ids: BTreeSet<EntryId>,
     initial_remote_gateway_refreshed: bool,
+    /// Total entries reported by the daemon for the active session (even when tail-paginated).
+    pub session_total_entries: usize,
+    /// True when older entries exist before `oldest_entry_id` on the active branch.
+    pub has_older_entries: bool,
+    /// Cursor entry ID for `LoadOlderEntries` backward pagination.
+    pub oldest_entry_id: Option<EntryId>,
+    /// True while an initial cold `session.open` is in flight (prevents empty-hero flash).
+    pub session_loading: bool,
+    /// True while `LoadOlderEntries` is in flight.
+    pub loading_older_entries: bool,
+    /// Monotonic navigation generation counter guarding against stale out-of-order responses (`NET-2`).
+    nav_gen: u64,
+    /// Bounded LRU cache of hydrated session transcripts (`NET-2`).
+    session_cache: BTreeMap<SessionId, CachedSessionTranscript>,
+    session_cache_order: VecDeque<SessionId>,
+    /// In-flight prefetch session IDs (capped at `MAX_CONCURRENT_PREFETCHES`).
+    in_flight_prefetches: BTreeSet<SessionId>,
+    /// Accumulated dirty-region bitmask since last render flush (`DOM-1`).
+    pub dirty_mask: u32,
+    /// Monotonic version of the active session's rendered transcript for O(1) JS DOM subtree caching.
+    pub transcript_version: u64,
+    next_transcript_version: u64,
 }
 
 impl Default for WebUiState {
@@ -893,7 +964,97 @@ impl WebUiState {
             pending_followups: Vec::new(),
             rendered_entry_ids: BTreeSet::new(),
             initial_remote_gateway_refreshed: false,
+            session_total_entries: 0,
+            has_older_entries: false,
+            oldest_entry_id: None,
+            session_loading: false,
+            loading_older_entries: false,
+            nav_gen: 0,
+            session_cache: BTreeMap::new(),
+            session_cache_order: VecDeque::new(),
+            in_flight_prefetches: BTreeSet::new(),
+            dirty_mask: DIRTY_ALL,
+            transcript_version: 1,
+            next_transcript_version: 2,
         }
+    }
+
+    fn bump_transcript_version(&mut self) {
+        self.transcript_version = self.next_transcript_version;
+        self.next_transcript_version = self.next_transcript_version.wrapping_add(1);
+    }
+
+    /// Consume and reset the accumulated dirty-region bitmask.
+    pub fn take_dirty_mask(&mut self) -> u32 {
+        let mask = self.dirty_mask;
+        self.dirty_mask = DIRTY_NONE;
+        mask
+    }
+
+    /// Snapshot the currently active session into the bounded LRU cache so returning to it is instant.
+    fn save_active_session_to_cache(&mut self) {
+        let Some(sid) = self.active_session_id.clone() else {
+            return;
+        };
+        if self.tree_entries.is_empty() && self.transcript.is_empty() && self.session_loading {
+            return;
+        }
+        let latest_seq = self.after_seq(&EventScope::Session(sid.clone()));
+        let entry = CachedSessionTranscript {
+            session_id: sid.clone(),
+            meta: self.session_meta.clone(),
+            state: self.session_state,
+            model_config: self.model_config.clone(),
+            total_usage: self.total_usage,
+            transcript: self.transcript.clone(),
+            tree_entries: self.tree_entries.clone(),
+            rendered_entry_ids: self.rendered_entry_ids.clone(),
+            total_entries: self.session_total_entries.max(self.tree_entries.len()),
+            has_older_entries: self.has_older_entries,
+            oldest_entry_id: self.oldest_entry_id.clone(),
+            latest_seq,
+            divergent_branch: self.divergent_branch.clone(),
+            remote_context: self.remote_session_view.clone(),
+            transcript_version: self.transcript_version,
+        };
+        self.insert_session_cache(entry);
+    }
+
+    fn insert_session_cache(&mut self, cached: CachedSessionTranscript) {
+        let sid = cached.session_id.clone();
+        self.session_cache.insert(sid.clone(), cached);
+        self.session_cache_order.retain(|id| id != &sid);
+        self.session_cache_order.push_back(sid);
+        while self.session_cache_order.len() > SESSION_CACHE_CAPACITY {
+            if let Some(evicted) = self.session_cache_order.pop_front() {
+                self.session_cache.remove(&evicted);
+            }
+        }
+    }
+
+    /// Hydrate active view synchronously from LRU cache on Frame 0 (`<16ms` warm switch).
+    fn try_hydrate_from_cache(&mut self, sid: &SessionId) -> Option<u64> {
+        let cached = self.session_cache.get(sid)?.clone();
+        self.session_cache_order.retain(|id| id != sid);
+        self.session_cache_order.push_back(sid.clone());
+
+        self.active_session_id = Some(cached.session_id);
+        self.session_meta = cached.meta;
+        self.session_state = cached.state;
+        self.model_config = cached.model_config;
+        self.total_usage = cached.total_usage;
+        self.transcript = cached.transcript;
+        self.tree_entries = cached.tree_entries;
+        self.rendered_entry_ids = cached.rendered_entry_ids;
+        self.session_total_entries = cached.total_entries;
+        self.has_older_entries = cached.has_older_entries;
+        self.oldest_entry_id = cached.oldest_entry_id;
+        self.divergent_branch = cached.divergent_branch;
+        self.remote_session_view = cached.remote_context;
+        self.transcript_version = cached.transcript_version;
+        self.session_loading = false;
+        self.loading_older_entries = false;
+        Some(cached.latest_seq)
     }
 
     /// Current highest processed event sequence for `scope` (`0` if none seen yet).
@@ -1100,6 +1261,45 @@ impl WebUiState {
 
     /// Handle one UI/host event, mutating state and emitting any required RPC requests.
     pub fn handle_ui_event<T: WebTransport>(&mut self, event: UiEvent, transport: &mut T) {
+        let fast_dirty: Option<u32> = match &event {
+            UiEvent::UpdatePaletteQuery { .. } | UiEvent::PaletteMove { .. } => {
+                Some(DIRTY_PALETTE_LIST)
+            }
+            UiEvent::UpdateComposer { .. } | UiEvent::SlashMove { .. } => Some(DIRTY_SLASH_MENU),
+            UiEvent::OpenModal { .. } | UiEvent::CloseModal => Some(DIRTY_MODAL),
+            UiEvent::ToggleTheme | UiEvent::SetTheme { .. } => Some(DIRTY_SHELL),
+            UiEvent::ToggleSidebar | UiEvent::SetSidebarOpen { .. } => {
+                Some(DIRTY_SIDEBAR | DIRTY_SHELL)
+            }
+            UiEvent::ToggleDiagnostics | UiEvent::OpenDiagnostics | UiEvent::CloseDiagnostics => {
+                Some(DIRTY_DIAGNOSTICS | DIRTY_SHELL | DIRTY_MODAL)
+            }
+            UiEvent::ToggleBashBlock { .. } | UiEvent::ToggleThought { .. } => {
+                Some(DIRTY_TRANSCRIPT)
+            }
+            UiEvent::ToggleTrace | UiEvent::SetTraceVisible { .. } => {
+                Some(DIRTY_TRANSCRIPT | DIRTY_HEADER)
+            }
+            UiEvent::PrefetchSession { .. } => Some(DIRTY_NONE),
+            UiEvent::OpenSession { .. } => {
+                if self.active_view == WebView::Transcript {
+                    Some(DIRTY_TRANSCRIPT | DIRTY_HEADER)
+                } else {
+                    Some(DIRTY_WORKSPACE | DIRTY_SIDEBAR)
+                }
+            }
+            _ => None,
+        };
+
+        self.handle_ui_event_inner(event, transport);
+        if let Some(mask) = fast_dirty {
+            self.dirty_mask |= mask;
+        } else {
+            self.dirty_mask |= DIRTY_ALL;
+        }
+    }
+
+    fn handle_ui_event_inner<T: WebTransport>(&mut self, event: UiEvent, transport: &mut T) {
         match event {
             UiEvent::SwitchView { view } => match view {
                 WebView::Tree => {
@@ -1614,6 +1814,7 @@ impl WebUiState {
                         block.collapsed = !block.collapsed;
                     }
                 }
+                self.bump_transcript_version();
             }
             UiEvent::ToggleThought { turn_index } => {
                 if let Some(WebTranscriptItem::AssistantTurn(turn)) =
@@ -1622,6 +1823,7 @@ impl WebUiState {
                 {
                     thought.collapsed = !thought.collapsed;
                 }
+                self.bump_transcript_version();
             }
             UiEvent::SelectTreeNode { entry_id } => {
                 self.selected_tree_entry = Some(EntryId::from(entry_id));
@@ -1649,10 +1851,70 @@ impl WebUiState {
             }
             UiEvent::OpenSession { session_id } => {
                 let sid = SessionId::from(session_id);
+                self.save_active_session_to_cache();
+                self.nav_gen = self.nav_gen.wrapping_add(1);
                 self.remote_session_view = None;
                 self.active_view = WebView::Transcript;
                 self.queued_prompts.clear();
-                let _ = self.dispatch_action(WebAction::OpenSession { session_id: sid }, transport);
+                if let Some(cached_seq) = self.try_hydrate_from_cache(&sid) {
+                    // Frame-0 cache hit: subscribe incrementally with `after_seq` to catch any missed
+                    // events without re-fetching megabytes of transcript (`NET-2`/`UX-1`).
+                    let scope = EventScope::Session(sid);
+                    let after_seq = cached_seq.max(self.after_seq(&scope));
+                    let _ =
+                        self.dispatch_action(WebAction::Subscribe { scope, after_seq }, transport);
+                } else {
+                    self.active_session_id = Some(sid.clone());
+                    self.session_meta = None;
+                    self.session_state = SessionState::Idle;
+                    self.transcript.clear();
+                    self.tree_entries.clear();
+                    self.rendered_entry_ids.clear();
+                    self.session_total_entries = 0;
+                    self.has_older_entries = false;
+                    self.oldest_entry_id = None;
+                    self.session_loading = true;
+                    self.bump_transcript_version();
+                    let _ =
+                        self.dispatch_action(WebAction::OpenSession { session_id: sid }, transport);
+                }
+            }
+            UiEvent::PrefetchSession {
+                session_id,
+                host_peer,
+            } => {
+                let sid = SessionId::from(session_id);
+                if host_peer.is_some()
+                    || self.active_session_id.as_ref() == Some(&sid)
+                    || self.session_cache.contains_key(&sid)
+                    || self.in_flight_prefetches.contains(&sid)
+                    || self.in_flight_prefetches.len() >= MAX_CONCURRENT_PREFETCHES
+                {
+                    return;
+                }
+                self.in_flight_prefetches.insert(sid.clone());
+                let _ =
+                    self.dispatch_action(WebAction::PrefetchSession { session_id: sid }, transport);
+            }
+            UiEvent::LoadOlderEntries => {
+                if self.loading_older_entries
+                    || !self.has_older_entries
+                    || self.remote_session_view.is_some()
+                {
+                    return;
+                }
+                if let (Some(sid), Some(before_id)) =
+                    (self.active_session_id.clone(), self.oldest_entry_id.clone())
+                {
+                    self.loading_older_entries = true;
+                    let _ = self.dispatch_action(
+                        WebAction::LoadOlderEntries {
+                            session_id: sid,
+                            before_entry_id: before_id,
+                        },
+                        transport,
+                    );
+                }
             }
             UiEvent::RefreshSessions => {
                 let _ = self.dispatch_action(WebAction::ListSessions, transport);
@@ -1777,29 +2039,27 @@ impl WebUiState {
                             map.remove(&name);
                         }
                         if self.active_swarm_key().as_ref() != Some(&key) {
-                            if key
+                            let target_key = if key
                                 .host_peer
                                 .as_ref()
                                 .is_some_and(|p| self.is_remote_peer(p))
                             {
-                                self.switch_active_swarm_key(key.clone());
-                                self.swarm_roster = self.swarm_rosters.get(&key).cloned();
+                                key.clone()
                             } else {
-                                self.switch_active_swarm_key(SwarmKey::local(key.swarm_id.clone()));
-                                let _ = self.dispatch_action(
-                                    WebAction::OpenSwarm {
-                                        swarm_id: key.swarm_id,
-                                    },
-                                    transport,
-                                );
-                            }
+                                SwarmKey::local(key.swarm_id.clone())
+                            };
+                            self.switch_active_swarm_key(target_key.clone());
+                            self.swarm_roster = self.swarm_rosters.get(&target_key).cloned();
                         }
                     }
+                    self.save_active_session_to_cache();
+                    self.nav_gen = self.nav_gen.wrapping_add(1);
                     self.selected_swarm_member = Some(name);
                     self.active_view = WebView::Transcript;
                     self.queued_prompts.clear();
                     if let Some(peer_id) = remote_peer {
                         let node_label = self.peer_label(&peer_id);
+                        let _ = self.try_hydrate_from_cache(&session_id);
                         self.remote_session_view = Some(RemoteSessionContext {
                             peer_id: peer_id.clone(),
                             node_label,
@@ -1809,14 +2069,28 @@ impl WebUiState {
                             WebAction::ProxyRemoteRpc {
                                 peer_id,
                                 method: "session.open".to_owned(),
-                                params: json!({ "session_id": session_id }),
+                                params: json!({
+                                    "session_id": session_id,
+                                    "tail_limit": SESSION_OPEN_TAIL_LIMIT,
+                                    "include_active_branch": false,
+                                }),
                             },
                             transport,
                         );
                     } else {
                         self.remote_session_view = None;
-                        let _ =
-                            self.dispatch_action(WebAction::OpenSession { session_id }, transport);
+                        if let Some(cached_seq) = self.try_hydrate_from_cache(&session_id) {
+                            let scope = EventScope::Session(session_id);
+                            let after_seq = cached_seq.max(self.after_seq(&scope));
+                            let _ = self.dispatch_action(
+                                WebAction::Subscribe { scope, after_seq },
+                                transport,
+                            );
+                        } else {
+                            self.session_loading = true;
+                            let _ = self
+                                .dispatch_action(WebAction::OpenSession { session_id }, transport);
+                        }
                     }
                 } else {
                     self.status_banner =
@@ -2056,9 +2330,11 @@ impl WebUiState {
             }
             UiEvent::ToggleTrace => {
                 self.show_trace = !self.show_trace;
+                self.bump_transcript_version();
             }
             UiEvent::SetTraceVisible { visible } => {
                 self.show_trace = visible;
+                self.bump_transcript_version();
             }
             UiEvent::RespondCard {
                 card_id,
@@ -2478,9 +2754,7 @@ impl WebUiState {
             UiEvent::ConnectionChanged { status } => {
                 let was_reconnecting = matches!(
                     self.connection,
-                    ConnectionStatus::Reconnecting { .. }
-                        | ConnectionStatus::Disconnected { .. }
-                        | ConnectionStatus::Connecting
+                    ConnectionStatus::Reconnecting { .. } | ConnectionStatus::Disconnected { .. }
                 );
                 match &status {
                     ConnectionStatus::Reconnecting { attempt } => {
@@ -2566,20 +2840,75 @@ impl WebUiState {
                 transport.enqueue_request(req)?;
             }
             WebAction::OpenSession { session_id } => {
+                let nav_gen = self.nav_gen;
                 let open_req = self.alloc_request(
                     "session.open",
-                    json!({ "session_id": session_id }),
-                    PendingRequest::SessionOpen(session_id.clone()),
+                    json!({
+                        "session_id": session_id,
+                        "tail_limit": SESSION_OPEN_TAIL_LIMIT,
+                        "include_active_branch": false,
+                    }),
+                    PendingRequest::SessionOpen {
+                        session_id: session_id.clone(),
+                        nav_gen,
+                        is_prefetch: false,
+                        is_prepend: false,
+                    },
                 );
                 transport.enqueue_request(open_req)?;
                 let scope = EventScope::Session(session_id);
                 let after_seq = self.after_seq(&scope);
+                let sub_params = if after_seq > 0 {
+                    json!({ "scope": scope, "after_seq": after_seq, "replace_session": true })
+                } else {
+                    json!({ "scope": scope, "replace_session": true })
+                };
                 let sub_req = self.alloc_request(
                     "events.subscribe",
-                    json!({ "scope": scope, "after_seq": after_seq }),
+                    sub_params,
                     PendingRequest::Subscribe(scope),
                 );
                 transport.enqueue_request(sub_req)?;
+            }
+            WebAction::PrefetchSession { session_id } => {
+                let nav_gen = self.nav_gen;
+                let open_req = self.alloc_request(
+                    "session.open",
+                    json!({
+                        "session_id": session_id,
+                        "tail_limit": SESSION_OPEN_TAIL_LIMIT,
+                        "include_active_branch": false,
+                    }),
+                    PendingRequest::SessionOpen {
+                        session_id,
+                        nav_gen,
+                        is_prefetch: true,
+                        is_prepend: false,
+                    },
+                );
+                transport.enqueue_request(open_req)?;
+            }
+            WebAction::LoadOlderEntries {
+                session_id,
+                before_entry_id,
+            } => {
+                let nav_gen = self.nav_gen;
+                let open_req = self.alloc_request(
+                    "session.open",
+                    json!({
+                        "session_id": session_id,
+                        "tail_limit": SESSION_OPEN_TAIL_LIMIT,
+                        "before_entry_id": before_entry_id,
+                        "include_active_branch": false,
+                    }),
+                    PendingRequest::SessionOpen {
+                        session_id,
+                        nav_gen,
+                        is_prefetch: false,
+                        is_prepend: true,
+                    },
+                );
+                transport.enqueue_request(open_req)?;
             }
             WebAction::OpenTree { session_id } => {
                 let req = self.alloc_request(
@@ -2771,9 +3100,18 @@ impl WebUiState {
                 transport.enqueue_request(req)?;
             }
             WebAction::Subscribe { scope, after_seq } => {
+                let is_session = matches!(scope, EventScope::Session(_));
+                let params = match (is_session, after_seq > 0) {
+                    (true, true) => {
+                        json!({ "scope": scope, "after_seq": after_seq, "replace_session": true })
+                    }
+                    (true, false) => json!({ "scope": scope, "replace_session": true }),
+                    (false, true) => json!({ "scope": scope, "after_seq": after_seq }),
+                    (false, false) => json!({ "scope": scope }),
+                };
                 let req = self.alloc_request(
                     "events.subscribe",
-                    json!({ "scope": scope, "after_seq": after_seq }),
+                    params,
                     PendingRequest::Subscribe(scope),
                 );
                 transport.enqueue_request(req)?;
@@ -2815,6 +3153,7 @@ impl WebUiState {
                         method,
                         target_session_id,
                         target_swarm_id,
+                        nav_gen: self.nav_gen,
                     },
                 );
                 transport.enqueue_request(req)?;
@@ -3075,10 +3414,20 @@ impl WebUiState {
             let after_seq = self.after_seq(&scope);
             let _ = self.dispatch_action(WebAction::Subscribe { scope, after_seq }, transport);
             if self.is_session_busy() {
+                let nav_gen = self.nav_gen;
                 let open_req = self.alloc_request(
                     "session.open",
-                    json!({ "session_id": session_id }),
-                    PendingRequest::SessionOpen(session_id),
+                    json!({
+                        "session_id": session_id,
+                        "tail_limit": SESSION_OPEN_TAIL_LIMIT,
+                        "include_active_branch": false,
+                    }),
+                    PendingRequest::SessionOpen {
+                        session_id,
+                        nav_gen,
+                        is_prefetch: false,
+                        is_prepend: false,
+                    },
                 );
                 let _ = transport.enqueue_request(open_req);
             }
@@ -3129,7 +3478,10 @@ impl WebUiState {
                 if self.is_active_session(&session_id) {
                     self.session_state = SessionState::Streaming;
                     let _ = self.ensure_streaming_turn();
+                    self.bump_transcript_version();
+                    self.dirty_mask |= DIRTY_STREAM_TAIL;
                 }
+                return true;
             }
             DaemonEvent::ThoughtDelta { session_id, delta } => {
                 if self.is_active_session(&session_id) {
@@ -3143,14 +3495,23 @@ impl WebUiState {
                             collapsed: false,
                         });
                     }
+                    if self.show_trace {
+                        self.bump_transcript_version();
+                        self.dirty_mask |= DIRTY_STREAM_TAIL;
+                    }
                 }
+                return true;
             }
             DaemonEvent::TurnTextDelta { session_id, delta } => {
                 if self.is_active_session(&session_id) {
                     self.session_state = SessionState::Streaming;
                     let turn = self.ensure_streaming_turn();
                     turn.text.push_str(&delta);
+                    turn.rendered_prose_html = None;
+                    self.bump_transcript_version();
+                    self.dirty_mask |= DIRTY_STREAM_TAIL;
                 }
+                return true;
             }
             DaemonEvent::TurnCompleted {
                 session_id,
@@ -3171,13 +3532,20 @@ impl WebUiState {
                             turn.streaming = false;
                             turn.id = Some(entry_id);
                             turn.usage = usage;
+                            if !turn.text.is_empty() {
+                                turn.rendered_prose_html =
+                                    Some(crate::markdown::render_markdown(&turn.text));
+                            }
                             if let Some(thought) = &mut turn.thought {
                                 thought.collapsed = true;
                             }
                         }
                     }
                     self.clear_active_turn_indicators();
+                    self.bump_transcript_version();
+                    self.dirty_mask |= DIRTY_TRANSCRIPT | DIRTY_HEADER | DIRTY_SIDEBAR;
                 }
+                return true;
             }
             DaemonEvent::TurnError {
                 session_id,
@@ -3378,6 +3746,8 @@ impl WebUiState {
             }
             DaemonEvent::ScheduleFired { .. } => {}
         }
+        self.bump_transcript_version();
+        self.dirty_mask |= DIRTY_ALL;
         true
     }
 
@@ -4232,6 +4602,23 @@ impl WebUiState {
                 ) {
                     self.update_diagnostics_loading_flag();
                 }
+                if let Some(PendingRequest::SessionOpen {
+                    ref session_id,
+                    is_prefetch,
+                    is_prepend,
+                    ..
+                }) = pending
+                {
+                    if is_prefetch {
+                        self.in_flight_prefetches.remove(session_id);
+                        return;
+                    }
+                    if is_prepend {
+                        self.loading_older_entries = false;
+                    } else if self.active_session_id.as_ref() == Some(session_id) {
+                        self.session_loading = false;
+                    }
+                }
                 if matches!(pending, Some(PendingRequest::Prompt)) {
                     self.queued_prompts.clear();
                     if self.session_state == SessionState::Waiting {
@@ -4267,9 +4654,14 @@ impl WebUiState {
                             | PendingRequest::MeshStatus
                             | PendingRequest::PolicyGet
                             | PendingRequest::MeshBudgetSummary
+                            | PendingRequest::SessionOpen {
+                                is_prefetch: true,
+                                ..
+                            }
                     )
                 ) {
                     self.status_banner = Some(format!("RPC error ({}): {}", err.code, err.message));
+                    self.dirty_mask |= DIRTY_ALL;
                 }
             }
             RpcOutcome::Ok(val) => {
@@ -4286,15 +4678,43 @@ impl WebUiState {
                             | PendingRequest::MeshStatus
                             | PendingRequest::PolicyGet
                             | PendingRequest::MeshBudgetSummary
+                            | PendingRequest::SessionOpen {
+                                is_prefetch: true,
+                                ..
+                            }
                     )
                 ) {
                     self.status_banner = None;
                 }
+                let mut touched_dirty = true;
                 match pending {
                     Some(PendingRequest::SessionList) => self.apply_session_list_payload(&val),
                     Some(PendingRequest::SessionCreate) => self.apply_session_create_payload(&val),
-                    Some(PendingRequest::SessionOpen(sid)) => {
-                        self.apply_session_open_payload(sid, &val);
+                    Some(PendingRequest::SessionOpen {
+                        session_id,
+                        nav_gen,
+                        is_prefetch,
+                        is_prepend,
+                    }) => {
+                        if is_prefetch {
+                            self.in_flight_prefetches.remove(&session_id);
+                            self.cache_session_open_payload(session_id, &val, None);
+                            touched_dirty = false;
+                        } else if is_prepend {
+                            self.apply_older_entries_payload(session_id, &val);
+                            self.dirty_mask |= DIRTY_TRANSCRIPT | DIRTY_HEADER;
+                            touched_dirty = false;
+                        } else if nav_gen != self.nav_gen {
+                            // Stale out-of-order switch response: cache it, never clobber active view (`NET-2`/`UX-8`).
+                            self.cache_session_open_payload(session_id, &val, None);
+                            touched_dirty = false;
+                        } else {
+                            self.apply_session_open_payload(session_id, &val);
+                            if self.active_view == WebView::Transcript {
+                                self.dirty_mask |= DIRTY_TRANSCRIPT | DIRTY_HEADER;
+                                touched_dirty = false;
+                            }
+                        }
                     }
                     Some(PendingRequest::SessionTree(_)) => self.apply_session_tree_payload(&val),
                     Some(PendingRequest::SwitchBranch {
@@ -4345,6 +4765,7 @@ impl WebUiState {
                                 self.last_seq_by_scope.insert(scope, latest);
                             }
                         }
+                        touched_dirty = false;
                     }
                     Some(PendingRequest::GatewaySnapshot) => {
                         self.apply_gateway_snapshot_payload(&val);
@@ -4357,14 +4778,32 @@ impl WebUiState {
                         method,
                         target_session_id,
                         target_swarm_id,
+                        nav_gen,
                     }) => {
-                        self.apply_proxy_remote_rpc_payload(
-                            peer_id,
-                            &method,
-                            target_session_id,
-                            target_swarm_id,
-                            &val,
-                        );
+                        if method == "session.open" && nav_gen != self.nav_gen {
+                            if let Some(sid) = target_session_id {
+                                let inner = val.get("result").unwrap_or(&val);
+                                let node_label = self.peer_label(&peer_id);
+                                self.cache_session_open_payload(
+                                    sid.clone(),
+                                    inner,
+                                    Some(RemoteSessionContext {
+                                        peer_id,
+                                        node_label,
+                                        session_id: sid,
+                                    }),
+                                );
+                            }
+                            touched_dirty = false;
+                        } else {
+                            self.apply_proxy_remote_rpc_payload(
+                                peer_id,
+                                &method,
+                                target_session_id,
+                                target_swarm_id,
+                                &val,
+                            );
+                        }
                     }
                     Some(PendingRequest::InboxList) => {
                         self.apply_inbox_list_payload(&val);
@@ -4454,8 +4893,13 @@ impl WebUiState {
                         PendingRequest::Prompt
                         | PendingRequest::Compact
                         | PendingRequest::BoardPost,
-                    )
-                    | None => {}
+                    ) => {}
+                    None => {
+                        touched_dirty = false;
+                    }
+                }
+                if touched_dirty {
+                    self.dirty_mask |= DIRTY_ALL;
                 }
             }
         }
@@ -4540,6 +4984,8 @@ impl WebUiState {
     }
 
     fn apply_session_open_payload(&mut self, sid: SessionId, val: &Value) {
+        self.session_loading = false;
+        self.loading_older_entries = false;
         if val.get("found").and_then(Value::as_bool) == Some(false) {
             self.status_banner = Some(format!("Session '{sid}' not found."));
             return;
@@ -4559,6 +5005,26 @@ impl WebUiState {
             .or_else(|| val.get("last_seq"))
             .and_then(Value::as_u64)
             .unwrap_or(0);
+        let total_entries = val
+            .get("total_entries")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+            .unwrap_or(entries.len());
+        let has_more = val
+            .get("has_more")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let next_before_id = val
+            .get("next_before_id")
+            .and_then(Value::as_str)
+            .map(EntryId::from)
+            .or_else(|| {
+                if has_more {
+                    entries.first().map(|e| e.id.clone())
+                } else {
+                    None
+                }
+            });
 
         if let Some(meta) = self.hydrate_session_meta_from_payload(&sid, val, &entries) {
             self.hydrate_session(meta, state, entries, latest_seq);
@@ -4569,7 +5035,136 @@ impl WebUiState {
             self.tree_entries = entries;
             self.rebuild_transcript_from_tree();
         }
+        self.session_total_entries = total_entries.max(self.tree_entries.len());
+        self.has_older_entries = has_more;
+        self.oldest_entry_id = next_before_id;
         self.divergent_branch = parse_divergent_branch_notice(val);
+        self.save_active_session_to_cache();
+    }
+
+    fn cache_session_open_payload(
+        &mut self,
+        sid: SessionId,
+        val: &Value,
+        remote_context: Option<RemoteSessionContext>,
+    ) {
+        if val.get("found").and_then(Value::as_bool) == Some(false) {
+            return;
+        }
+        let entries = val
+            .get("entries")
+            .and_then(|v| serde_json::from_value::<Vec<SessionEntry>>(v.clone()).ok())
+            .unwrap_or_default();
+        let state = val
+            .get("session")
+            .and_then(|s| s.get("state"))
+            .or_else(|| val.get("state"))
+            .and_then(|v| serde_json::from_value::<SessionState>(v.clone()).ok())
+            .unwrap_or_default();
+        let latest_seq = val
+            .get("latest_seq")
+            .or_else(|| val.get("last_seq"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let total_entries = val
+            .get("total_entries")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+            .unwrap_or(entries.len());
+        let has_more = val
+            .get("has_more")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let next_before_id = val
+            .get("next_before_id")
+            .and_then(Value::as_str)
+            .map(EntryId::from)
+            .or_else(|| {
+                if has_more {
+                    entries.first().map(|e| e.id.clone())
+                } else {
+                    None
+                }
+            });
+        let meta = self.hydrate_session_meta_from_payload(&sid, val, &entries);
+        let divergent = parse_divergent_branch_notice(val);
+
+        let mut scratch = WebUiState::new();
+        if let Some(m) = meta {
+            scratch.hydrate_session(m, state, entries, latest_seq);
+        } else {
+            scratch.active_session_id = Some(sid.clone());
+            scratch.session_state = state;
+            scratch.tree_entries = entries;
+            scratch.rebuild_transcript_from_tree();
+        }
+        let scratch_entries_len = scratch.tree_entries.len();
+        let cached = CachedSessionTranscript {
+            session_id: sid.clone(),
+            meta: scratch.session_meta,
+            state: scratch.session_state,
+            model_config: scratch.model_config,
+            total_usage: scratch.total_usage,
+            transcript: scratch.transcript,
+            tree_entries: scratch.tree_entries,
+            rendered_entry_ids: scratch.rendered_entry_ids,
+            total_entries: total_entries.max(scratch_entries_len),
+            has_older_entries: has_more,
+            oldest_entry_id: next_before_id,
+            latest_seq,
+            divergent_branch: divergent,
+            remote_context,
+            transcript_version: {
+                let v = self.next_transcript_version;
+                self.next_transcript_version = self.next_transcript_version.wrapping_add(1);
+                v
+            },
+        };
+        if latest_seq > self.after_seq(&EventScope::Session(sid.clone())) {
+            self.last_seq_by_scope
+                .insert(EventScope::Session(sid), latest_seq);
+        }
+        self.insert_session_cache(cached);
+    }
+
+    fn apply_older_entries_payload(&mut self, sid: SessionId, val: &Value) {
+        self.loading_older_entries = false;
+        if self.active_session_id.as_ref() != Some(&sid) {
+            return;
+        }
+        let older = val
+            .get("entries")
+            .and_then(|v| serde_json::from_value::<Vec<SessionEntry>>(v.clone()).ok())
+            .unwrap_or_default();
+        let has_more = val
+            .get("has_more")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let next_before_id = val
+            .get("next_before_id")
+            .and_then(Value::as_str)
+            .map(EntryId::from)
+            .or_else(|| {
+                if has_more {
+                    older.first().map(|e| e.id.clone())
+                } else {
+                    None
+                }
+            });
+        if !older.is_empty() {
+            let existing_ids: BTreeSet<EntryId> =
+                self.tree_entries.iter().map(|e| e.id.clone()).collect();
+            let mut merged: Vec<SessionEntry> = older
+                .into_iter()
+                .filter(|e| !existing_ids.contains(&e.id))
+                .collect();
+            merged.append(&mut self.tree_entries);
+            self.tree_entries = merged;
+            self.rebuild_transcript_from_tree();
+        }
+        self.has_older_entries = has_more;
+        self.oldest_entry_id = next_before_id;
+        self.save_active_session_to_cache();
     }
 
     fn hydrate_session_meta_from_payload(
@@ -5520,6 +6115,7 @@ impl WebUiState {
                     id: None,
                     thought: None,
                     text: String::new(),
+                    rendered_prose_html: None,
                     streaming: true,
                     usage: None,
                     finish_reason: None,
@@ -5742,6 +6338,7 @@ impl WebUiState {
         self.transcript.clear();
         self.rendered_entry_ids.clear();
         self.total_usage = TokenUsage::default();
+        self.bump_transcript_version();
         if let Some(meta) = &self.session_meta {
             self.model_config = meta.model.clone();
         }
@@ -5816,6 +6413,11 @@ impl WebUiState {
                     }
                 }
                 if !thought_text.is_empty() || !body_text.is_empty() || usage.is_some() {
+                    let rendered_prose_html = if body_text.is_empty() {
+                        None
+                    } else {
+                        Some(crate::markdown::render_markdown(&body_text))
+                    };
                     let finalized = AssistantTurnView {
                         id: Some(entry.id.clone()),
                         thought: if thought_text.is_empty() {
@@ -5827,6 +6429,7 @@ impl WebUiState {
                             })
                         },
                         text: body_text,
+                        rendered_prose_html,
                         streaming: false,
                         usage: *usage,
                         finish_reason: finish_reason.clone(),

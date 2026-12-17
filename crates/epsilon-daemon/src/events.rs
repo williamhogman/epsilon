@@ -6,8 +6,8 @@ use std::sync::Mutex;
 use epsilon_proto::{DaemonEvent, EventEnvelope, EventScope};
 use tokio::sync::broadcast;
 
-/// Proposed default bounded replay ring capacity (north-star default is `"TBD, measure first"`).
-pub const DEFAULT_EVENT_RING_CAPACITY: usize = 1024;
+/// Default bounded replay ring capacity sized to absorb concurrent streaming bursts without lag storms.
+pub const DEFAULT_EVENT_RING_CAPACITY: usize = 8192;
 
 /// Subscription handle returned by [`EventHub::subscribe`].
 pub struct EventSubscription {

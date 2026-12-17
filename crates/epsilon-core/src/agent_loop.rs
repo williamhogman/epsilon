@@ -296,7 +296,17 @@ impl AgentLoop {
     /// for any trailing unmatched `FunctionCall` / `ToolCall`.
     pub async fn load(deps: AgentRuntimeDeps, config: AgentLoopConfig) -> CoreResult<Self> {
         let raw = deps.fs.read_bytes(&config.session_path).await?;
-        let report = parse_jsonl_bytes_with_tail_quarantine(&raw)?;
+        Self::load_from_raw_bytes(deps, config, &raw).await
+    }
+
+    /// Reload an existing durable session JSONL tree from already-read raw bytes, avoiding
+    /// redundant double disk reads + double JSONL parses on cold session open.
+    pub async fn load_from_raw_bytes(
+        deps: AgentRuntimeDeps,
+        config: AgentLoopConfig,
+        raw: &[u8],
+    ) -> CoreResult<Self> {
+        let report = parse_jsonl_bytes_with_tail_quarantine(raw)?;
         let tree = report.tree;
         let branch = tree.active_branch()?;
         let root = branch.first().ok_or_else(|| {
@@ -467,6 +477,10 @@ impl AgentLoop {
             ));
         }
         Ok(())
+    }
+
+    pub fn has_system_instruction(&self) -> bool {
+        self.config.system_instruction.is_some()
     }
 
     pub fn set_system_instruction(&mut self, instruction: Option<String>) {

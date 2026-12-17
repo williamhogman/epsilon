@@ -13,6 +13,10 @@
   position: relative;
 }
 
+.eps-region-slot {
+  display: contents;
+}
+
 /* ============================================================================
    Calm Minimalist Left Sidebar
    ============================================================================ */
@@ -818,8 +822,6 @@
   position: fixed;
   inset: 0;
   background: var(--bg-overlay);
-  -webkit-backdrop-filter: blur(8px);
-  backdrop-filter: blur(8px);
   display: flex;
   align-items: flex-start;
   justify-content: center;

@@ -104,7 +104,7 @@ pub use seams::{
     ModelEventStream, ModelMessage, ModelMessageRole, ModelPart, ModelRequest, ModelStreamEvent,
     ProcessRunner, RngSource, SalvageReport, WorkspaceBackend, WorkspaceFs, WorkspaceHandle,
 };
-pub use session_tree::SessionTree;
+pub use session_tree::{ActiveBranchTail, SessionTree};
 pub use swarm::{
     AddWorkerRequest, AppliedSyncOutcome, BOARD_EVENT_TYPE_TAG, BROADCAST_TARGET_NAME,
     BUILTIN_SCOPE_SKILL_ACTORS, BoardEventPayload, CARD_TRIAGE_TYPE_TAG, COORDINATOR_NAME,

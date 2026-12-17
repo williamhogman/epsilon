@@ -285,8 +285,25 @@ impl WasmHostBridge {
 
     /// Render the current HTML into the internal output buffer and return a slice.
     pub fn render_html_buf(&mut self) -> &str {
+        self.state.take_dirty_mask();
         self.last_html = self.state.render_app_html();
         &self.last_html
+    }
+
+    /// Render a single targeted region into the internal HTML buffer (`DOM-1`/`DOM-5`).
+    pub fn render_region_buf(&mut self, region: u32) -> &str {
+        self.last_html = crate::html::render_region_html(&self.state, region);
+        &self.last_html
+    }
+
+    /// Consume and return the accumulated dirty-region bitmask.
+    pub fn take_dirty_mask(&mut self) -> u32 {
+        self.state.take_dirty_mask()
+    }
+
+    /// True if any outgoing RPC requests are waiting to be flushed.
+    pub fn has_outgoing(&self) -> bool {
+        self.transport.outgoing_len() > 0
     }
 
     /// Drain all queued outgoing JSON-RPC requests as a JSON array of objects
@@ -409,6 +426,24 @@ mod exports {
     #[unsafe(no_mangle)]
     pub extern "C" fn render_html() -> usize {
         with_bridge(|b| b.render_html_buf().len())
+    }
+
+    /// Render one targeted region (`REGION_*`) into the internal buffer and return byte length.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn render_region_html(region: u32) -> usize {
+        with_bridge(|b| b.render_region_buf(region).len())
+    }
+
+    /// Consume and return the accumulated dirty-region bitmask (`DIRTY_*`).
+    #[unsafe(no_mangle)]
+    pub extern "C" fn take_dirty_mask() -> u32 {
+        with_bridge(|b| b.take_dirty_mask())
+    }
+
+    /// Return `1` when outgoing RPC requests are queued, `0` otherwise.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn has_outgoing() -> i32 {
+        with_bridge(|b| i32::from(b.has_outgoing()))
     }
 
     /// Pointer to the UTF-8 HTML bytes produced by the most recent `render_html` call.

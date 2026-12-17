@@ -16,13 +16,70 @@
     sidebar: "eps_sidebar_open",
   };
 
+  // Dirty-region bitmask constants matching crates/epsilon-web-ui/src/state.rs
+  const DIRTY_STREAM_TAIL = 1 << 0;
+  const DIRTY_PALETTE_LIST = 1 << 1;
+  const DIRTY_SLASH_MENU = 1 << 2;
+  const DIRTY_TRANSCRIPT = 1 << 3;
+  const DIRTY_HEADER = 1 << 4;
+  const DIRTY_WORKSPACE = 1 << 5;
+  const DIRTY_SIDEBAR = 1 << 6;
+  const DIRTY_MODAL = 1 << 7;
+  const DIRTY_DIAGNOSTICS = 1 << 8;
+  const DIRTY_SHELL = 1 << 9;
+
+  // Region selector constants matching crates/epsilon-web-ui/src/html/mod.rs
+  const REGION_SIDEBAR = 1;
+  const REGION_WORKSPACE = 2;
+  const REGION_DIAGNOSTICS = 3;
+  const REGION_MODAL = 4;
+  const REGION_PALETTE_LIST = 5;
+  const REGION_SLASH_MENU = 6;
+  const REGION_STREAM_TAIL = 7;
+  const REGION_TRANSCRIPT = 8;
+  const REGION_HEADER = 9;
+  const REGION_SHELL_META = 10;
+  const REGION_STREAM_ARTICLE = 11;
+
   let wasm = null;
   let ws = null;
+  let wsAbort = null;
+  let reconnectTimerId = null;
   let reconnectAttempt = 0;
+  let earlyWsOpen = false;
+  const earlyWsFrames = [];
+
   let rafPending = false;
+  let scrollRafId = 0;
   let stickToBottom = true;
-  let programmaticScroll = false;
   let lastModalActive = false;
+  let priorModalFocus = null;
+  let focusComposerAfterSwitch = false;
+  let lastSyncedTheme = null;
+  let lastSyncedSidebar = null;
+  let currentSessionId = null;
+  let currentTranscriptVersion = 0;
+  let lastShellMeta = null;
+  let pendingOlderAnchor = null;
+  let olderScrollIdleTimer = null;
+  let prefetchTimerId = null;
+  let lastPrefetchHoverSid = null;
+
+  // Per-chat scroll & composer draft memory (UX-2)
+  const chatViewState = new Map();
+  // Live detached DOM subtree LRU cache for O(1) <1ms cached chat switches (DOM-1/UX-1)
+  const DOM_CACHE_MAX = 12;
+  const transcriptDomCache = new Map();
+
+  function putTranscriptDomCache(sid, entry) {
+    if (!sid || !entry || !entry.node) return;
+    transcriptDomCache.delete(sid);
+    transcriptDomCache.set(sid, entry);
+    if (transcriptDomCache.size > DOM_CACHE_MAX) {
+      const oldestKey = transcriptDomCache.keys().next().value;
+      transcriptDomCache.delete(oldestKey);
+    }
+  }
 
   function storageGet(key) {
     try {
@@ -53,9 +110,27 @@
   }
 
   // Apply persisted or OS-preferred theme immediately before WASM boot to prevent flash.
-  document.documentElement.dataset.theme = resolvePreferredTheme();
+  const initialTheme = resolvePreferredTheme();
+  document.documentElement.dataset.theme = initialTheme;
+  lastSyncedTheme = initialTheme;
 
+  // Non-secret string transfer into WASM (skips unnecessary zero-fill on large JSON frames, NET-9).
   function callWithString(fn, str) {
+    const bytes = enc.encode(str);
+    const ptr = wasm.wasm_alloc(bytes.length) >>> 0;
+    if (bytes.length > 0 && ptr === 0) {
+      throw new Error("WASM allocation failed");
+    }
+    new Uint8Array(wasm.memory.buffer, ptr >>> 0, bytes.length >>> 0).set(bytes);
+    try {
+      return fn(ptr, bytes.length);
+    } finally {
+      wasm.wasm_free(ptr, bytes.length);
+    }
+  }
+
+  // Secret-bearing string transfer into WASM with explicit linear-memory zeroization.
+  function callWithSecretString(fn, str) {
     const bytes = enc.encode(str);
     const ptr = wasm.wasm_alloc(bytes.length) >>> 0;
     if (bytes.length > 0 && ptr === 0) {
@@ -90,6 +165,12 @@
     }
   }
 
+  function renderRegionStr(regionId) {
+    const len = wasm.render_region_html(regionId);
+    const ptr = wasm.last_html_ptr();
+    return readBuffer(ptr, len);
+  }
+
   function pushFreshEntropyNonce() {
     if (!wasm || typeof wasm.push_entropy_nonce !== "function") {
       throw new Error("WASM push_entropy_nonce export unavailable");
@@ -111,7 +192,8 @@
       throw new Error("WASM seal_mobile_approval_decision export unavailable");
     }
     pushFreshEntropyNonce();
-    const len = callWithString(wasm.seal_mobile_approval_decision, JSON.stringify(payloadObj)) >>> 0;
+    const len =
+      callWithSecretString(wasm.seal_mobile_approval_decision, JSON.stringify(payloadObj)) >>> 0;
     if (len === 0) {
       throw new Error("WASM failed to seal mobile approval decision");
     }
@@ -125,6 +207,10 @@
 
   function autoResizeTextarea(ta) {
     if (!ta) return;
+    if (ta.value === "") {
+      if (ta.style.height !== "") ta.style.height = "";
+      return;
+    }
     ta.style.height = "auto";
     ta.style.height = `${Math.min(ta.scrollHeight, 220)}px`;
   }
@@ -144,171 +230,428 @@
     }
   }
 
-  function updateJumpLatestButton() {
-    const scroller = root.querySelector('[data-scroll-key="transcript"]');
+  function scrollSelectedIntoView(selector) {
+    const el = root.querySelector(selector);
+    if (el && typeof el.scrollIntoView === "function") {
+      el.scrollIntoView({ block: "nearest" });
+    }
+  }
+
+  function updateJumpLatestButton(scrollerEl, knownDist) {
+    const scroller = scrollerEl || root.querySelector('[data-scroll-key="transcript"]');
     const btn = root.querySelector('[data-action="jump-latest"]');
     if (!scroller || !btn) return;
-    const distanceFromBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
-    btn.hidden = stickToBottom || distanceFromBottom <= 48;
-  }
-
-  function captureDomSnapshot() {
-    const snap = {
-      scrolls: {},
-      nearBottom: stickToBottom,
-      activeName: null,
-      activeTag: null,
-      activeValue: null,
-      selStart: null,
-      selEnd: null,
-      composerDraft: null,
-      boardDraft: null,
-      modalFields: {},
-    };
-
-    root.querySelectorAll("[data-scroll-key]").forEach((el) => {
-      snap.scrolls[el.dataset.scrollKey] = el.scrollTop;
-      if (el.dataset.scrollKey === "transcript") {
-        const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
-        snap.nearBottom = dist <= 72;
-      }
-    });
-
-    const ta = root.querySelector('textarea[name="prompt"]');
-    if (ta) snap.composerDraft = ta.value;
-
-    const boardInput = root.querySelector('form[data-action="post-board"] input[name="body"]');
-    if (boardInput && boardInput.value) snap.boardDraft = boardInput.value;
-
-    root.querySelectorAll(".eps-modal-form [name]").forEach((el) => {
-      if ("value" in el && el.type !== "password") snap.modalFields[el.name] = el.value;
-    });
-
-    const active = document.activeElement;
-    if (active && root.contains(active) && active.name) {
-      snap.activeName = active.name;
-      snap.activeTag = active.tagName;
-      if ("value" in active) snap.activeValue = active.value;
-      if (typeof active.selectionStart === "number") {
-        snap.selStart = active.selectionStart;
-        snap.selEnd = active.selectionEnd;
-      }
+    const dist =
+      typeof knownDist === "number"
+        ? knownDist
+        : scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+    const shouldHide = stickToBottom || dist <= 64;
+    if (btn.hidden !== shouldHide) {
+      btn.hidden = shouldHide;
     }
-    return snap;
   }
 
-  function restoreDomSnapshot(snap, preserveDrafts) {
-    // Restore composer / board drafts when server streaming updates DOM mid-typing.
-    if (preserveDrafts) {
-      const ta = root.querySelector('textarea[name="prompt"]');
-      if (ta && snap.composerDraft !== null && ta.value === "" && snap.composerDraft !== "") {
-        ta.value = snap.composerDraft;
-      }
-      const boardInput = root.querySelector('form[data-action="post-board"] input[name="body"]');
-      if (boardInput && snap.boardDraft !== null && boardInput.value === "") {
-        boardInput.value = snap.boardDraft;
-      }
-      root.querySelectorAll(".eps-modal-form [name]").forEach((el) => {
-        if (Object.prototype.hasOwnProperty.call(snap.modalFields, el.name)) {
-          el.value = snap.modalFields[el.name];
+  function bindTranscriptScroller(scroller) {
+    if (!scroller || scroller._epsBound) return;
+    scroller._epsBound = true;
+
+    // Detect explicit upward user scroll intent immediately so streaming never fights the user (UX-3).
+    scroller.addEventListener(
+      "wheel",
+      (ev) => {
+        if (ev.deltaY < 0) {
+          stickToBottom = false;
         }
-      });
-    }
+      },
+      { passive: true }
+    );
+    scroller.addEventListener(
+      "touchmove",
+      () => {
+        const dist = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+        if (dist > 64) stickToBottom = false;
+      },
+      { passive: true }
+    );
 
-    // Restore focus and selection range.
-    const modalOpen = Boolean(root.querySelector(".eps-modal"));
+    scroller.addEventListener(
+      "scroll",
+      () => {
+        if (scrollRafId) return;
+        scrollRafId = window.requestAnimationFrame(() => {
+          scrollRafId = 0;
+          if (!scroller.isConnected) return;
+          const dist = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+          stickToBottom = dist <= 64;
+          updateJumpLatestButton(scroller, dist);
+          if (olderScrollIdleTimer !== null) {
+            window.clearTimeout(olderScrollIdleTimer);
+            olderScrollIdleTimer = null;
+          }
+          if (
+            scroller.scrollTop < 180 &&
+            lastShellMeta &&
+            lastShellMeta.has_older_entries &&
+            !pendingOlderAnchor
+          ) {
+            olderScrollIdleTimer = window.setTimeout(() => {
+              olderScrollIdleTimer = null;
+              if (
+                scroller.isConnected &&
+                scroller.scrollTop < 180 &&
+                lastShellMeta &&
+                lastShellMeta.has_older_entries &&
+                !pendingOlderAnchor
+              ) {
+                triggerLoadOlderEntries(scroller);
+              }
+            }, 140);
+          }
+        });
+      },
+      { passive: true }
+    );
+  }
+
+  function triggerLoadOlderEntries(scroller) {
+    if (!wasm) return;
+    if (scroller) {
+      pendingOlderAnchor = {
+        scrollHeight: scroller.scrollHeight,
+        scrollTop: scroller.scrollTop,
+      };
+    }
+    dispatchUiEvent({ type: "load_older_entries" }, true);
+  }
+
+  function saveCurrentChatViewState() {
+    if (!currentSessionId) return;
+    const scroller = root.querySelector('[data-scroll-key="transcript"]');
+    const ta = root.querySelector('textarea[name="prompt"]');
+    const prev = chatViewState.get(currentSessionId) || {};
+    chatViewState.set(currentSessionId, {
+      scrollTop: scroller ? scroller.scrollTop : prev.scrollTop ?? null,
+      stickToBottom,
+      draft: ta ? ta.value : prev.draft ?? "",
+    });
+  }
+
+  function restoreChatViewStateFor(nextSid) {
+    const saved = nextSid ? chatViewState.get(nextSid) : null;
+    const scroller = root.querySelector('[data-scroll-key="transcript"]');
+    const ta = root.querySelector('textarea[name="prompt"]');
+    if (ta) {
+      const nextDraft = saved ? saved.draft || "" : "";
+      if (ta.value !== nextDraft) {
+        ta.value = nextDraft;
+        autoResizeTextarea(ta);
+      }
+    }
+    if (scroller) {
+      if (saved && saved.stickToBottom === false && typeof saved.scrollTop === "number") {
+        stickToBottom = false;
+        scroller.scrollTop = saved.scrollTop;
+      } else {
+        stickToBottom = true;
+        scroller.scrollTop = scroller.scrollHeight;
+      }
+      updateJumpLatestButton(scroller);
+    }
+  }
+
+  function applyShellClasses(meta) {
+    const shell = root.querySelector(".eps-shell");
+    if (!shell || !meta) return;
+    const isLight = meta.theme === "light";
+    shell.classList.toggle("theme-light", isLight);
+    shell.classList.toggle("theme-dark", !isLight);
+    shell.classList.toggle("has-sidebar", Boolean(meta.sidebar_open));
+    shell.classList.toggle("is-sidebar-collapsed", !meta.sidebar_open);
+    shell.classList.toggle("has-diagnostics", Boolean(meta.diagnostics_open));
+    shell.dataset.theme = meta.theme;
+    shell.dataset.diagnosticsOpen = meta.diagnostics_open ? "1" : "0";
+
+    if (lastSyncedTheme !== meta.theme) {
+      lastSyncedTheme = meta.theme;
+      document.documentElement.dataset.theme = meta.theme;
+      storageSet(STORAGE_KEYS.theme, meta.theme);
+    }
+    const sbVal = meta.sidebar_open ? "1" : "0";
+    if (lastSyncedSidebar !== sbVal) {
+      lastSyncedSidebar = sbVal;
+      storageSet(STORAGE_KEYS.sidebar, sbVal);
+    }
+  }
+
+  function syncModalFocus(modalSlot) {
+    const modalOpen = Boolean(modalSlot && modalSlot.querySelector(".eps-modal"));
     if (modalOpen && !lastModalActive) {
+      if (document.activeElement && root.contains(document.activeElement)) {
+        priorModalFocus = document.activeElement;
+      }
       const autoFocusTarget =
-        root.querySelector('.eps-palette-input') ||
-        root.querySelector('.eps-modal input[type="text"]');
+        modalSlot.querySelector(".eps-palette-input") ||
+        modalSlot.querySelector('.eps-modal input[type="text"]');
       if (autoFocusTarget) {
         autoFocusTarget.focus();
         if (typeof autoFocusTarget.select === "function" && autoFocusTarget.value) {
           autoFocusTarget.select();
         }
       }
-    } else if (snap.activeName) {
-      const next = Array.from(root.querySelectorAll(snap.activeTag.toLowerCase())).find(
-        (el) => el.name === snap.activeName
-      );
-      if (next) {
-        if (preserveDrafts && snap.activeValue !== null && next.value !== snap.activeValue) {
-          next.value = snap.activeValue;
-        }
-        next.focus();
-        if (
-          snap.selStart !== null &&
-          typeof next.setSelectionRange === "function" &&
-          (next.tagName === "TEXTAREA" || next.type === "text")
-        ) {
-          const maxLen = next.value.length;
-          next.setSelectionRange(Math.min(snap.selStart, maxLen), Math.min(snap.selEnd, maxLen));
-        }
+    } else if (!modalOpen && lastModalActive) {
+      if (focusComposerAfterSwitch) {
+        focusComposerAfterSwitch = false;
+        const ta = root.querySelector('textarea[name="prompt"]');
+        if (ta) ta.focus();
+      } else if (priorModalFocus && priorModalFocus.isConnected) {
+        priorModalFocus.focus();
       }
+      priorModalFocus = null;
     }
     lastModalActive = modalOpen;
-
-    autoResizeTextarea(root.querySelector('textarea[name="prompt"]'));
-
-    // Restore scroll positions + smooth smart bottom-stick for transcript (#242).
-    const shouldPinBottom = stickToBottom || snap.nearBottom;
-    programmaticScroll = true;
-    root.querySelectorAll("[data-scroll-key]").forEach((el) => {
-      const key = el.dataset.scrollKey;
-      if (key === "transcript") {
-        if (shouldPinBottom) {
-          stickToBottom = true;
-          el.scrollTop = el.scrollHeight;
-        } else if (typeof snap.scrolls[key] === "number") {
-          el.scrollTop = snap.scrolls[key];
-        }
-      } else if (typeof snap.scrolls[key] === "number") {
-        el.scrollTop = snap.scrolls[key];
-      }
-    });
-    window.requestAnimationFrame(() => {
-      programmaticScroll = false;
-    });
-
-    const scroller = root.querySelector('[data-scroll-key="transcript"]');
-    if (scroller) {
-      scroller.addEventListener("scroll", () => {
-        if (programmaticScroll) return;
-        const dist = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
-        stickToBottom = dist <= 72;
-        updateJumpLatestButton();
-      });
-    }
-    updateJumpLatestButton();
   }
 
-  function render(preserveDrafts) {
-    rafPending = false;
-    const snap = captureDomSnapshot();
+  function mountFullShell() {
     const len = wasm.render_html();
     const ptr = wasm.last_html_ptr();
     root.innerHTML = readBuffer(ptr, len);
-    restoreDomSnapshot(snap, preserveDrafts);
-    syncPersistedPrefsFromDom();
+    const meta = JSON.parse(renderRegionStr(REGION_SHELL_META));
+    lastShellMeta = meta;
+    currentSessionId = meta.active_session_id || null;
+    currentTranscriptVersion = meta.transcript_version || 0;
+    applyShellClasses(meta);
+    const scroller = root.querySelector('[data-scroll-key="transcript"]');
+    if (scroller) {
+      bindTranscriptScroller(scroller);
+      if (stickToBottom) scroller.scrollTop = scroller.scrollHeight;
+      updateJumpLatestButton(scroller);
+    }
+    syncModalFocus(root.querySelector('[data-region="modal"]'));
+  }
+
+  function applyDirtyRegions(preserveDrafts) {
+    rafPending = false;
+    if (!wasm) return;
+
+    const shell = root.querySelector(".eps-shell");
+    if (!shell) {
+      mountFullShell();
+      return;
+    }
+
+    const mask = wasm.take_dirty_mask();
+    if (mask === 0) return;
+
+    // Fast path 1: Active streaming delta — update or append ONLY the single streaming turn!
+    if (mask === DIRTY_STREAM_TAIL) {
+      if (currentSessionId) transcriptDomCache.delete(currentSessionId);
+      const proseEl = root.querySelector(".eps-assistant.is-streaming .eps-prose");
+      if (proseEl) {
+        proseEl.innerHTML = renderRegionStr(REGION_STREAM_TAIL);
+        if (stickToBottom) {
+          const scroller = root.querySelector('[data-scroll-key="transcript"]');
+          if (scroller) scroller.scrollTop = scroller.scrollHeight;
+        }
+        return;
+      }
+      const section = root.querySelector(".eps-transcript");
+      if (section) {
+        const articleHtml = renderRegionStr(REGION_STREAM_ARTICLE);
+        if (articleHtml) {
+          const tpl = document.createElement("template");
+          tpl.innerHTML = articleHtml;
+          const newArticle = tpl.content.firstElementChild;
+          const existingStreaming = section.querySelector(".eps-assistant.is-streaming");
+          if (existingStreaming && newArticle) {
+            existingStreaming.replaceWith(newArticle);
+          } else if (newArticle) {
+            section.appendChild(newArticle);
+          }
+          if (stickToBottom) {
+            const scroller = root.querySelector('[data-scroll-key="transcript"]');
+            if (scroller) scroller.scrollTop = scroller.scrollHeight;
+          }
+          return;
+        }
+      }
+      const txSlot = root.querySelector('[data-region="transcript"]');
+      if (txSlot) {
+        txSlot.innerHTML = renderRegionStr(REGION_TRANSCRIPT);
+        if (stickToBottom) {
+          const scroller = root.querySelector('[data-scroll-key="transcript"]');
+          if (scroller) scroller.scrollTop = scroller.scrollHeight;
+        }
+        return;
+      }
+    }
+
+    // Fast path 2: Cmd+K query typing or ArrowUp/Down — patch ONLY .eps-palette-results!
+    if (mask === DIRTY_PALETTE_LIST) {
+      const listSlot = root.querySelector('[data-region="palette-list"]');
+      if (listSlot) {
+        listSlot.innerHTML = renderRegionStr(REGION_PALETTE_LIST);
+        scrollSelectedIntoView(".eps-palette-item.is-selected");
+        return;
+      }
+    }
+
+    // Fast path 3: Composer /slash autocomplete — patch ONLY slash menu slot!
+    if (mask === DIRTY_SLASH_MENU) {
+      const slashSlot = root.querySelector('[data-region="slash-menu"]');
+      if (slashSlot) {
+        slashSlot.innerHTML = renderRegionStr(REGION_SLASH_MENU);
+        scrollSelectedIntoView(".eps-slash-item.is-selected");
+        return;
+      }
+    }
+
+    const meta = JSON.parse(renderRegionStr(REGION_SHELL_META));
+    const prevSessionId = currentSessionId;
+    const prevVersion = currentTranscriptVersion;
+    const nextSessionId = meta.active_session_id || null;
+    const nextVersion = meta.transcript_version || 0;
+    const sessionChanged = prevSessionId !== nextSessionId;
+    if (sessionChanged && prevSessionId) {
+      saveCurrentChatViewState();
+      const prevTxSlot = root.querySelector('[data-region="transcript"]');
+      const prevHdrSlot = root.querySelector('[data-region="header"]');
+      const prevSection = prevTxSlot ? prevTxSlot.firstElementChild : null;
+      if (prevSection && !prevSection.querySelector(".eps-transcript-loading")) {
+        putTranscriptDomCache(prevSessionId, {
+          node: prevSection,
+          headerHtml: prevHdrSlot ? prevHdrSlot.innerHTML : null,
+          version: prevVersion,
+        });
+      }
+    }
+    lastShellMeta = meta;
+    currentSessionId = nextSessionId;
+    currentTranscriptVersion = nextVersion;
+
+    if (mask & DIRTY_SHELL) {
+      applyShellClasses(meta);
+    }
+
+    if (mask & DIRTY_SIDEBAR) {
+      const sbSlot = root.querySelector('[data-region="sidebar"]');
+      if (sbSlot) {
+        const prevSbScroll = sbSlot.querySelector(".eps-sidebar-scroll")?.scrollTop ?? 0;
+        sbSlot.innerHTML = renderRegionStr(REGION_SIDEBAR);
+        const nextSbScroll = sbSlot.querySelector(".eps-sidebar-scroll");
+        if (nextSbScroll && prevSbScroll > 0) nextSbScroll.scrollTop = prevSbScroll;
+      }
+    }
+
+    const txSlot = root.querySelector('[data-region="transcript"]');
+    const hdrSlot = root.querySelector('[data-region="header"]');
+    const stayInTranscript = Boolean(txSlot && hdrSlot && meta.active_view === "transcript");
+
+    if (mask & DIRTY_WORKSPACE && !stayInTranscript) {
+      const wsSlot = root.querySelector('[data-region="workspace"]');
+      if (wsSlot) {
+        const prevTaVal = preserveDrafts
+          ? wsSlot.querySelector('textarea[name="prompt"]')?.value ?? null
+          : null;
+        wsSlot.innerHTML = renderRegionStr(REGION_WORKSPACE);
+        const scroller = wsSlot.querySelector('[data-scroll-key="transcript"]');
+        if (scroller) {
+          bindTranscriptScroller(scroller);
+          if (sessionChanged) {
+            restoreChatViewStateFor(nextSessionId);
+          } else if (stickToBottom) {
+            scroller.scrollTop = scroller.scrollHeight;
+            updateJumpLatestButton(scroller);
+          }
+        }
+        if (prevTaVal !== null && !sessionChanged) {
+          const nextTa = wsSlot.querySelector('textarea[name="prompt"]');
+          if (nextTa && nextTa.value === "" && prevTaVal !== "") {
+            nextTa.value = prevTaVal;
+            autoResizeTextarea(nextTa);
+          }
+        }
+      }
+    } else {
+      const domHit =
+        sessionChanged &&
+        nextSessionId &&
+        transcriptDomCache.get(nextSessionId)?.version === nextVersion
+          ? transcriptDomCache.get(nextSessionId)
+          : null;
+
+      if ((mask & (DIRTY_HEADER | DIRTY_WORKSPACE)) && hdrSlot) {
+        if (domHit && domHit.headerHtml !== null) {
+          hdrSlot.innerHTML = domHit.headerHtml;
+        } else {
+          hdrSlot.innerHTML = renderRegionStr(REGION_HEADER);
+        }
+      }
+      if ((mask & (DIRTY_TRANSCRIPT | DIRTY_WORKSPACE)) && txSlot) {
+        const scroller = root.querySelector('[data-scroll-key="transcript"]');
+        const prevScrollTop = scroller ? scroller.scrollTop : 0;
+        const prevDistFromBottom = scroller
+          ? scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight
+          : 0;
+        const wasNearBottom = stickToBottom || prevDistFromBottom <= 64;
+
+        if (domHit && domHit.node) {
+          // O(1) pointer swap of live detached DOM subtree — zero HTML parsing!
+          txSlot.replaceChildren(domHit.node);
+        } else {
+          txSlot.innerHTML = renderRegionStr(REGION_TRANSCRIPT);
+        }
+
+        if (scroller) {
+          scroller.classList.toggle("is-empty", Boolean(meta.is_empty));
+          bindTranscriptScroller(scroller);
+          if (pendingOlderAnchor) {
+            const delta = scroller.scrollHeight - pendingOlderAnchor.scrollHeight;
+            scroller.scrollTop = pendingOlderAnchor.scrollTop + Math.max(0, delta);
+            pendingOlderAnchor = null;
+          } else if (sessionChanged) {
+            restoreChatViewStateFor(nextSessionId);
+          } else if (wasNearBottom) {
+            stickToBottom = true;
+            scroller.scrollTop = scroller.scrollHeight;
+          } else {
+            scroller.scrollTop = prevScrollTop;
+          }
+          updateJumpLatestButton(scroller);
+        }
+      }
+    }
+
+    if (mask & DIRTY_DIAGNOSTICS) {
+      const diagSlot = root.querySelector('[data-region="diagnostics"]');
+      if (diagSlot) {
+        diagSlot.innerHTML = renderRegionStr(REGION_DIAGNOSTICS);
+      }
+    }
+
+    if (mask & DIRTY_MODAL) {
+      const modalSlot = root.querySelector('[data-region="modal"]');
+      if (modalSlot) {
+        modalSlot.innerHTML = renderRegionStr(REGION_MODAL);
+        syncModalFocus(modalSlot);
+      }
+    }
+
+    if (focusComposerAfterSwitch && !lastModalActive) {
+      focusComposerAfterSwitch = false;
+      const ta = root.querySelector('textarea[name="prompt"]');
+      if (ta) ta.focus();
+    }
   }
 
   function scheduleRender() {
     if (rafPending) return;
     rafPending = true;
-    window.requestAnimationFrame(() => render(true));
-  }
-
-  function syncPersistedPrefsFromDom() {
-    const shell = root.querySelector(".eps-shell");
-    if (!shell) return;
-    const theme = shell.classList.contains("theme-light") ? "light" : "dark";
-    document.documentElement.dataset.theme = theme;
-    storageSet(STORAGE_KEYS.theme, theme);
-    storageSet(STORAGE_KEYS.sidebar, shell.classList.contains("has-sidebar") ? "1" : "0");
+    window.requestAnimationFrame(() => applyDirtyRegions(true));
   }
 
   function flushOutgoing() {
-    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    if (!wasm || !ws || ws.readyState !== WebSocket.OPEN) return;
+    if (typeof wasm.has_outgoing === "function" && wasm.has_outgoing() === 0) return;
     const len = wasm.take_outgoing_json();
     const ptr = wasm.last_outgoing_ptr();
     const requests = JSON.parse(readBuffer(ptr, len));
@@ -318,12 +661,35 @@
   }
 
   function dispatchUiEvent(evt, preserveDrafts = false) {
+    if (!wasm) return;
     const rc = callWithString(wasm.handle_ui_event, JSON.stringify(evt));
     if (rc < 0) {
       console.error("epsilon WASM handle_ui_event failed", rc, evt);
     }
-    render(preserveDrafts);
+    // Send outgoing RPCs BEFORE touching the DOM so network latency overlaps rendering (NET-1/UX-1).
     flushOutgoing();
+    applyDirtyRegions(preserveDrafts);
+  }
+
+  function dispatchSilentPrefetch(sessionId) {
+    if (!wasm || !sessionId || sessionId === currentSessionId) return;
+    callWithString(
+      wasm.handle_ui_event,
+      JSON.stringify({ type: "prefetch_session", session_id: sessionId, host_peer: null })
+    );
+    flushOutgoing();
+  }
+
+  function optimisticHighlightSidebarSession(sessionId) {
+    const sb = root.querySelector('[data-region="sidebar"]');
+    if (!sb) return;
+    sb.querySelectorAll('[data-action="open-session"].is-active').forEach((el) => {
+      el.classList.remove("is-active");
+    });
+    const target = sb.querySelector(
+      `[data-action="open-session"][data-session-id="${CSS.escape(sessionId)}"]`
+    );
+    if (target) target.classList.add("is-active");
   }
 
   function copyTextForButton(btn) {
@@ -347,11 +713,13 @@
     if (!text) return;
 
     const showCopied = () => {
+      if (!btn.isConnected) return;
       const labelEl = btn.querySelector("span") || btn;
       const orig = labelEl.textContent;
       labelEl.textContent = "Copied";
       btn.classList.add("is-copied");
       window.setTimeout(() => {
+        if (!btn.isConnected) return;
         labelEl.textContent = orig;
         btn.classList.remove("is-copied");
       }, 1200);
@@ -362,39 +730,146 @@
     }
   }
 
+  function handleIncomingWsText(data) {
+    if (!wasm) {
+      earlyWsFrames.push(data);
+      return;
+    }
+    const rc = callWithString(wasm.handle_server_frame, data);
+    if (rc < 0) {
+      console.error("epsilon WASM handle_server_frame failed", rc);
+    }
+    flushOutgoing();
+    scheduleRender();
+  }
+
+  function scheduleReconnect(immediate) {
+    if (reconnectTimerId !== null) {
+      if (!immediate) return;
+      window.clearTimeout(reconnectTimerId);
+      reconnectTimerId = null;
+    }
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+      return;
+    }
+    const delayMs = immediate
+      ? 50
+      : Math.min(1000 * Math.pow(2, Math.max(0, reconnectAttempt - 1)), 10000);
+    reconnectTimerId = window.setTimeout(() => {
+      reconnectTimerId = null;
+      connectWs();
+    }, delayMs);
+  }
+
   function connectWs() {
+    if (reconnectTimerId !== null) {
+      window.clearTimeout(reconnectTimerId);
+      reconnectTimerId = null;
+    }
+    if (wsAbort) {
+      wsAbort.abort();
+      wsAbort = null;
+    }
+    if (ws && ws.readyState !== WebSocket.CLOSED) {
+      try {
+        ws.close();
+      } catch (_) {}
+    }
+
     const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
     const url = `${proto}//${window.location.host}/ws?token=${encodeURIComponent(token)}`;
-    ws = new WebSocket(url);
+    const sock = new WebSocket(url);
+    const ac = new AbortController();
+    ws = sock;
+    wsAbort = ac;
 
-    ws.addEventListener("open", () => {
-      reconnectAttempt = 0;
-      dispatchUiEvent({ type: "connection_changed", status: { state: "connected" } }, true);
-    });
+    sock.addEventListener(
+      "open",
+      () => {
+        reconnectAttempt = 0;
+        if (!wasm) {
+          earlyWsOpen = true;
+          return;
+        }
+        dispatchUiEvent({ type: "connection_changed", status: { state: "connected" } }, true);
+      },
+      { signal: ac.signal }
+    );
 
-    ws.addEventListener("message", (ev) => {
-      if (typeof ev.data !== "string") return;
-      const rc = callWithString(wasm.handle_server_frame, ev.data);
-      if (rc < 0) {
-        console.error("epsilon WASM handle_server_frame failed", rc);
-      }
-      scheduleRender();
-      flushOutgoing();
-    });
+    sock.addEventListener(
+      "message",
+      (ev) => {
+        if (typeof ev.data !== "string") return;
+        handleIncomingWsText(ev.data);
+      },
+      { signal: ac.signal }
+    );
 
-    ws.addEventListener("close", () => {
-      reconnectAttempt += 1;
-      dispatchUiEvent(
-        {
-          type: "connection_changed",
-          status: { state: "reconnecting", attempt: reconnectAttempt },
-        },
-        true
-      );
-      const delayMs = Math.min(1000 * Math.pow(2, reconnectAttempt - 1), 10000);
-      window.setTimeout(connectWs, delayMs);
-    });
+    sock.addEventListener(
+      "close",
+      () => {
+        if (ws !== sock) return;
+        reconnectAttempt += 1;
+        if (wasm) {
+          dispatchUiEvent(
+            {
+              type: "connection_changed",
+              status: { state: "reconnecting", attempt: reconnectAttempt },
+            },
+            true
+          );
+        }
+        scheduleReconnect(false);
+      },
+      { signal: ac.signal }
+    );
   }
+
+  window.addEventListener("online", () => scheduleReconnect(true));
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") scheduleReconnect(true);
+  });
+  window.addEventListener("pagehide", () => {
+    if (reconnectTimerId !== null) window.clearTimeout(reconnectTimerId);
+    if (wsAbort) wsAbort.abort();
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      try {
+        ws.close();
+      } catch (_) {}
+    }
+  });
+
+  // Hover-intent & pointerdown prefetch for instant cold switches (NET-3)
+  root.addEventListener("pointerover", (ev) => {
+    const btn = ev.target.closest('[data-action="open-session"]');
+    if (!btn) return;
+    const sid = btn.dataset.sessionId;
+    if (!sid || sid === currentSessionId || sid === lastPrefetchHoverSid) return;
+    lastPrefetchHoverSid = sid;
+    if (prefetchTimerId !== null) window.clearTimeout(prefetchTimerId);
+    prefetchTimerId = window.setTimeout(() => {
+      prefetchTimerId = null;
+      dispatchSilentPrefetch(sid);
+    }, 55);
+  });
+
+  root.addEventListener("pointerout", (ev) => {
+    const btn = ev.target.closest('[data-action="open-session"]');
+    if (!btn) return;
+    if (prefetchTimerId !== null) {
+      window.clearTimeout(prefetchTimerId);
+      prefetchTimerId = null;
+    }
+    lastPrefetchHoverSid = null;
+  });
+
+  root.addEventListener("pointerdown", (ev) => {
+    if (ev.button !== 0) return;
+    const btn = ev.target.closest('[data-action="open-session"]');
+    if (!btn) return;
+    const sid = btn.dataset.sessionId;
+    if (sid) dispatchSilentPrefetch(sid);
+  });
 
   // Click delegation
   root.addEventListener("click", (ev) => {
@@ -417,8 +892,13 @@
     if (action === "jump-latest") {
       stickToBottom = true;
       const scroller = root.querySelector('[data-scroll-key="transcript"]');
-      if (scroller) scroller.scrollTo({ top: scroller.scrollHeight, behavior: "smooth" });
-      updateJumpLatestButton();
+      if (scroller) scroller.scrollTop = scroller.scrollHeight;
+      updateJumpLatestButton(scroller, 0);
+      return;
+    }
+    if (action === "load-older-entries") {
+      const scroller = root.querySelector('[data-scroll-key="transcript"]');
+      triggerLoadOlderEntries(scroller);
       return;
     }
     if (action === "use-starter") {
@@ -465,7 +945,7 @@
       );
     }
     else if (action === "open-user-agent") {
-      stickToBottom = true;
+      saveCurrentChatViewState();
       dispatchUiEvent({ type: "open_user_agent" });
     }
     else if (action === "refresh-projects") dispatchUiEvent({ type: "refresh_projects" }, true);
@@ -585,7 +1065,10 @@
       );
     }
     else if (action === "disconnect-rendezvous") dispatchUiEvent({ type: "disconnect_rendezvous" }, true);
-    else if (action === "palette-select") dispatchUiEvent({ type: "palette_select", index: Number(btn.dataset.index) });
+    else if (action === "palette-select") {
+      focusComposerAfterSwitch = true;
+      dispatchUiEvent({ type: "palette_select", index: Number(btn.dataset.index) });
+    }
     else if (action === "slash-select") dispatchUiEvent({ type: "slash_select", index: Number(btn.dataset.index) });
     else if (action === "dismiss-banner") dispatchUiEvent({ type: "dismiss_banner" }, true);
     else if (action === "toggle-bash") dispatchUiEvent({ type: "toggle_bash_block", call_id: btn.dataset.callId }, true);
@@ -594,8 +1077,10 @@
     else if (action === "switch-branch") dispatchUiEvent({ type: "switch_branch", target_id: btn.dataset.entryId }, true);
     else if (action === "refresh-tree") dispatchUiEvent({ type: "refresh_tree" }, true);
     else if (action === "open-session") {
-      stickToBottom = true;
-      dispatchUiEvent({ type: "open_session", session_id: btn.dataset.sessionId });
+      const sid = btn.dataset.sessionId;
+      saveCurrentChatViewState();
+      if (sid) optimisticHighlightSidebarSession(sid);
+      dispatchUiEvent({ type: "open_session", session_id: sid });
     }
     else if (action === "refresh-sessions") dispatchUiEvent({ type: "refresh_sessions" }, true);
     else if (action === "open-swarm") {
@@ -611,7 +1096,7 @@
     else if (action === "refresh-swarm") dispatchUiEvent({ type: "refresh_swarm" }, true);
     else if (action === "select-swarm-member") dispatchUiEvent({ type: "select_swarm_member", name: btn.dataset.member }, true);
     else if (action === "jump-worker") {
-      stickToBottom = true;
+      saveCurrentChatViewState();
       dispatchUiEvent({
         type: "jump_to_worker",
         name: btn.dataset.member,
@@ -625,7 +1110,10 @@
       const ta = root.querySelector('textarea[name="prompt"]');
       if (ta && ta.value.trim()) {
         stickToBottom = true;
-        dispatchUiEvent({ type: "submit_prompt", text: ta.value, mode });
+        const text = ta.value;
+        ta.value = "";
+        autoResizeTextarea(ta);
+        dispatchUiEvent({ type: "submit_prompt", text, mode });
       } else {
         dispatchUiEvent({ type: "set_prompt_mode", mode }, true);
       }
@@ -651,10 +1139,10 @@
       const val = target.value;
       const slashOpen = Boolean(root.querySelector(".eps-slash-menu"));
       if (val.trimStart().startsWith("/") || slashOpen) {
-        dispatchUiEvent({ type: "update_composer", text: val });
+        dispatchUiEvent({ type: "update_composer", text: val }, true);
       }
     } else if (target.name === "palette_query") {
-      dispatchUiEvent({ type: "update_palette_query", query: target.value });
+      dispatchUiEvent({ type: "update_palette_query", query: target.value }, true);
     }
   });
 
@@ -668,7 +1156,10 @@
       const ta = form.querySelector('textarea[name="prompt"]');
       if (ta && ta.value.trim()) {
         stickToBottom = true;
-        dispatchUiEvent({ type: "submit_prompt", text: ta.value, mode: "normal" });
+        const text = ta.value;
+        ta.value = "";
+        autoResizeTextarea(ta);
+        dispatchUiEvent({ type: "submit_prompt", text, mode: "normal" });
       }
     } else if (action === "respond-card-form") {
       const replyInput = form.querySelector('input[name="card_reply"]');
@@ -762,8 +1253,8 @@
           type: "promote_session",
           session_id: sidInput.value.trim(),
           swarm_id: swInput.value.trim(),
-          title: titleInput && titleInput.value.trim() ? titleInput.value.trim() : null,
-          project: projInput && projInput.value.trim() ? projInput.value.trim() : null,
+          title: titleInput && titleInput.value.trim() ? titleInput.value : null,
+          project: projInput && projInput.value.trim() ? projInput.value : null,
         });
       }
     } else if (action === "pair-rendezvous") {
@@ -783,16 +1274,19 @@
         };
         if (uriInput) uriInput.value = "";
         if (keyInput) keyInput.value = "";
-        const rc = callWithString(wasm.configure_rendezvous_pairing, JSON.stringify(payload));
+        const rc = callWithSecretString(
+          wasm.configure_rendezvous_pairing,
+          JSON.stringify(payload)
+        );
         if (rc === 0) {
           pushFreshEntropyNonce();
         }
-        render(false);
+        applyDirtyRegions(false);
       }
     }
   });
 
-  // Keyboard ergonomics: Cmd/Ctrl+K, Cmd/Ctrl+B, Cmd/Ctrl+., Escape, Slash & Palette nav, Composer Enter/Cmd+Enter
+  // Keyboard ergonomics: Cmd/Ctrl+K, Cmd/Ctrl+B, Cmd/Ctrl+., Alt+Up/Down, Escape, Slash & Palette nav, Composer Enter/Cmd+Enter
   window.addEventListener("keydown", (ev) => {
     if (!wasm) return;
     const mod = ev.metaKey || ev.ctrlKey;
@@ -831,6 +1325,24 @@
       return;
     }
 
+    // Direct chat cycle chord: Alt+ArrowUp / Alt+ArrowDown (UX-7)
+    if (ev.altKey && !mod && (ev.key === "ArrowUp" || ev.key === "ArrowDown")) {
+      const items = Array.from(root.querySelectorAll('[data-action="open-session"]'));
+      if (items.length > 1) {
+        ev.preventDefault();
+        const curIdx = items.findIndex((b) => b.dataset.sessionId === currentSessionId);
+        const delta = ev.key === "ArrowDown" ? 1 : -1;
+        const nextIdx = curIdx < 0 ? 0 : (curIdx + delta + items.length) % items.length;
+        const nextSid = items[nextIdx]?.dataset.sessionId;
+        if (nextSid) {
+          saveCurrentChatViewState();
+          optimisticHighlightSidebarSession(nextSid);
+          dispatchUiEvent({ type: "open_session", session_id: nextSid });
+        }
+      }
+      return;
+    }
+
     if (ev.key === "Escape" && root.querySelector(".eps-modal")) {
       ev.preventDefault();
       dispatchUiEvent({ type: "close_modal" }, true);
@@ -847,12 +1359,13 @@
     if (ev.target && ev.target.name === "palette_query") {
       if (ev.key === "ArrowDown") {
         ev.preventDefault();
-        dispatchUiEvent({ type: "palette_move", delta: 1 });
+        dispatchUiEvent({ type: "palette_move", delta: 1 }, true);
       } else if (ev.key === "ArrowUp") {
         ev.preventDefault();
-        dispatchUiEvent({ type: "palette_move", delta: -1 });
+        dispatchUiEvent({ type: "palette_move", delta: -1 }, true);
       } else if (ev.key === "Enter") {
         ev.preventDefault();
+        focusComposerAfterSwitch = true;
         dispatchUiEvent({ type: "palette_select", index: null });
       }
       return;
@@ -864,17 +1377,17 @@
       if (slashMenu) {
         if (ev.key === "ArrowDown") {
           ev.preventDefault();
-          dispatchUiEvent({ type: "slash_move", delta: 1 });
+          dispatchUiEvent({ type: "slash_move", delta: 1 }, true);
           return;
         }
         if (ev.key === "ArrowUp") {
           ev.preventDefault();
-          dispatchUiEvent({ type: "slash_move", delta: -1 });
+          dispatchUiEvent({ type: "slash_move", delta: -1 }, true);
           return;
         }
         if ((ev.key === "Tab" || (ev.key === "Enter" && !ev.shiftKey)) && !mod) {
           ev.preventDefault();
-          dispatchUiEvent({ type: "slash_select", index: null });
+          dispatchUiEvent({ type: "slash_select", index: null }, true);
           return;
         }
       }
@@ -883,7 +1396,10 @@
         ev.preventDefault();
         if (ev.target.value.trim()) {
           stickToBottom = true;
-          dispatchUiEvent({ type: "submit_prompt", text: ev.target.value, mode: "steer" });
+          const text = ev.target.value;
+          ev.target.value = "";
+          autoResizeTextarea(ev.target);
+          dispatchUiEvent({ type: "submit_prompt", text, mode: "steer" });
         }
         return;
       }
@@ -892,25 +1408,35 @@
         ev.preventDefault();
         if (ev.target.value.trim()) {
           stickToBottom = true;
-          dispatchUiEvent({ type: "submit_prompt", text: ev.target.value, mode: "normal" });
+          const text = ev.target.value;
+          ev.target.value = "";
+          autoResizeTextarea(ev.target);
+          dispatchUiEvent({ type: "submit_prompt", text, mode: "normal" });
         }
       }
       return;
     }
 
-    // Keyboard-first Attention Inbox card triage ([D83])
-    const inboxPanel = root.querySelector(".eps-inbox-canvas, .eps-panel.eps-inbox");
-    const overlayOpen = Boolean(
-      root.querySelector(".eps-modal") || root.querySelector(".eps-diagnostics-drawer")
-    );
+    // Keyboard-first Attention Inbox card triage ([D83]); hoist cheap key checks above DOM queries (DOM-5).
     if (
-      inboxPanel &&
-      !overlayOpen &&
       !ev.metaKey &&
       !ev.ctrlKey &&
       !ev.altKey &&
+      (ev.key === "j" ||
+        ev.key === "k" ||
+        ev.key === "Enter" ||
+        ev.key === "a" ||
+        ev.key === "d" ||
+        ev.key === "s") &&
       !isEditableTarget(ev.target)
     ) {
+      const inboxPanel = root.querySelector(".eps-inbox-canvas, .eps-panel.eps-inbox");
+      if (!inboxPanel) return;
+      const overlayOpen = Boolean(
+        root.querySelector(".eps-modal") || root.querySelector(".eps-diagnostics-drawer")
+      );
+      if (overlayOpen) return;
+
       if (ev.key === "j") {
         ev.preventDefault();
         dispatchUiEvent({ type: "inbox_move", delta: 1 }, true);
@@ -964,19 +1490,40 @@
     }
   }
 
-  async function boot() {
-    const resp = await fetch("/epsilon_web_ui.wasm", { cache: "no-store" });
+  async function instantiateWasm() {
+    const fetchPromise = fetch("/epsilon_web_ui.wasm");
+    if (typeof WebAssembly.instantiateStreaming === "function") {
+      try {
+        const mod = await WebAssembly.instantiateStreaming(fetchPromise, {});
+        return mod.instance.exports;
+      } catch (_) {
+        // Fall through to arrayBuffer path if MIME or status requires inspection.
+      }
+    }
+    const resp = await fetch("/epsilon_web_ui.wasm");
     if (!resp.ok) {
-      root.textContent = `WASM module unavailable (${resp.status}): ${await resp.text()}`;
-      return;
+      throw new Error(`WASM module unavailable (${resp.status}): ${await resp.text()}`);
     }
     const bytes = await resp.arrayBuffer();
     const mod = await WebAssembly.instantiate(bytes, {});
-    wasm = mod.instance.exports;
+    return mod.instance.exports;
+  }
+
+  async function boot() {
+    // Overlap WebSocket handshake with WASM streaming compilation (DOM-9 / UX-9).
+    connectWs();
+    wasm = await instantiateWasm();
     wasm.init_state();
     hydratePersistedPrefs();
-    render(false);
-    connectWs();
+    mountFullShell();
+
+    if (earlyWsOpen || (ws && ws.readyState === WebSocket.OPEN)) {
+      earlyWsOpen = false;
+      dispatchUiEvent({ type: "connection_changed", status: { state: "connected" } }, true);
+    }
+    while (earlyWsFrames.length > 0) {
+      handleIncomingWsText(earlyWsFrames.shift());
+    }
   }
 
   boot().catch((err) => {

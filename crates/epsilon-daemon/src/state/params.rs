@@ -236,6 +236,22 @@ pub(super) struct SessionIdParams {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(super) struct SessionOpenParams {
+    pub(super) session_id: SessionId,
+    /// Optional maximum number of tail entries on the active branch to return (`O(tail_limit)`).
+    #[serde(default)]
+    pub(super) tail_limit: Option<usize>,
+    /// Optional cursor entry ID: return up to `tail_limit` entries strictly older than this entry.
+    #[serde(default)]
+    pub(super) before_entry_id: Option<EntryId>,
+    /// When explicitly `false`, omit the duplicate `active_branch` array (halves payload size).
+    /// Defaults to `true` for full backwards compatibility with legacy CLI/TUI callers.
+    #[serde(default)]
+    pub(super) include_active_branch: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct OptionalSessionIdParams {
     #[serde(default)]
     pub(super) session_id: Option<SessionId>,

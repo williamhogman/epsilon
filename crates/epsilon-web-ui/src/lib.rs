@@ -1210,9 +1210,14 @@ mod tests {
                     "swarm_id": "sw-1",
                     "host_peer": null
                 }),
-                "open_inbox" | "open_branches_modal" | "open_tasks_modal" | "refresh_agents" => {
+                "open_inbox"
+                | "open_branches_modal"
+                | "open_tasks_modal"
+                | "refresh_agents"
+                | "load_older_entries" => {
                     json!({ "type": tag })
                 }
+                "prefetch_session" => json!({ "type": tag, "session_id": "sess-1" }),
                 "switch_swarm_tab" => json!({ "type": tag, "tab": "board" }),
                 "fork_branch" => json!({ "type": tag, "target_id": "e1" }),
                 "reconcile_branch" => json!({ "type": tag, "strategy": "keep_separate" }),
@@ -5445,5 +5450,158 @@ mod tests {
         );
         let expanded_html = render_app_html(&state);
         assert!(expanded_html.contains("Collapse card"));
+    }
+
+    #[test]
+    fn warm_cache_switch_and_prefetch_avoid_redundant_session_open_and_stream_delta_is_surgical() {
+        let mut state = WebUiState::new();
+        let mut transport = QueueTransport::default();
+
+        // Open sess-a cold -> requests session.open with tail_limit & include_active_branch: false
+        state.handle_ui_event(
+            UiEvent::OpenSession {
+                session_id: "sess-a".to_owned(),
+            },
+            &mut transport,
+        );
+        let sent = transport.drain_outgoing_requests();
+        let open_a_req = sent
+            .iter()
+            .find(|req| req.method == "session.open")
+            .expect("cold open sends session.open")
+            .clone();
+        assert_eq!(open_a_req.params["include_active_branch"], json!(false));
+        assert!(open_a_req.params["tail_limit"].as_u64().unwrap_or(0) > 0);
+
+        let e_a1 = SessionEntry {
+            id: EntryId::from("ea1"),
+            parent_id: None,
+            ts_ms: 100,
+            kind: EntryKind::UserMessage {
+                text: "hello A".to_owned(),
+                mode: PromptMode::Normal,
+            },
+        };
+        let e_a2 = SessionEntry {
+            id: EntryId::from("ea2"),
+            parent_id: Some(EntryId::from("ea1")),
+            ts_ms: 101,
+            kind: EntryKind::AssistantTurn {
+                parts: vec![AssistantPart::Text {
+                    text: "reply A".to_owned(),
+                    thought_signature: None,
+                }],
+                usage: None,
+                finish_reason: None,
+            },
+        };
+        let resp_a = RpcResponse::ok(
+            open_a_req.id.clone(),
+            json!({
+                "session": sample_meta("sess-a", Some("ea2")),
+                "meta": sample_meta("sess-a", Some("ea2")),
+                "entries": [e_a1, e_a2],
+                "total_entries": 100,
+                "has_more": true,
+                "next_before_id": "ea1",
+                "latest_seq": 42
+            }),
+        );
+        state.apply_server_frame(ServerFrame::Response(resp_a));
+        assert!(state.has_older_entries);
+        assert_eq!(
+            state.oldest_entry_id.as_ref().map(|e| e.as_str()),
+            Some("ea1")
+        );
+
+        // Prefetch sess-b while sess-a remains active
+        state.handle_ui_event(
+            UiEvent::PrefetchSession {
+                session_id: "sess-b".to_owned(),
+                host_peer: None,
+            },
+            &mut transport,
+        );
+        let prefetch_reqs = transport.drain_outgoing_requests();
+        let prefetch_b = prefetch_reqs
+            .iter()
+            .find(|req| req.method == "session.open")
+            .expect("prefetch sends session.open")
+            .clone();
+        let e_b1 = SessionEntry {
+            id: EntryId::from("eb1"),
+            parent_id: None,
+            ts_ms: 200,
+            kind: EntryKind::UserMessage {
+                text: "hello B".to_owned(),
+                mode: PromptMode::Normal,
+            },
+        };
+        let resp_b = RpcResponse::ok(
+            prefetch_b.id.clone(),
+            json!({
+                "session": sample_meta("sess-b", Some("eb1")),
+                "meta": sample_meta("sess-b", Some("eb1")),
+                "entries": [e_b1],
+                "total_entries": 1,
+                "has_more": false,
+                "latest_seq": 50
+            }),
+        );
+        state.apply_server_frame(ServerFrame::Response(resp_b));
+        assert_eq!(
+            state.active_session_id.as_ref().map(|s| s.as_str()),
+            Some("sess-a")
+        );
+
+        // Switch to sess-b -> MUST hit LRU cache with ZERO session.open RPCs!
+        state.handle_ui_event(
+            UiEvent::OpenSession {
+                session_id: "sess-b".to_owned(),
+            },
+            &mut transport,
+        );
+        let switch_reqs = transport.drain_outgoing_requests();
+        assert!(
+            !switch_reqs.iter().any(|r| r.method == "session.open"),
+            "warm/prefetched switch must not re-fetch session.open"
+        );
+        assert!(
+            switch_reqs
+                .iter()
+                .any(|r| r.method == "events.subscribe" && r.params["after_seq"] == json!(50)),
+            "warm switch must subscribe incrementally with after_seq"
+        );
+        assert_eq!(
+            state.active_session_id.as_ref().map(|s| s.as_str()),
+            Some("sess-b")
+        );
+        assert!(state.transcript.iter().any(|item| matches!(
+            item,
+            WebTranscriptItem::UserMessage { text, .. } if text == "hello B"
+        )));
+
+        // Streaming turn start + text delta must ONLY dirty DIRTY_STREAM_TAIL
+        let _ = state.take_dirty_mask();
+        let scope = EventScope::Session(SessionId::from("sess-b"));
+        state.apply_server_frame(event_frame(
+            51,
+            scope.clone(),
+            DaemonEvent::TurnStarted {
+                session_id: SessionId::from("sess-b"),
+                turn_entry_id: None,
+            },
+        ));
+        assert_eq!(state.take_dirty_mask(), state::DIRTY_STREAM_TAIL);
+
+        state.apply_server_frame(event_frame(
+            52,
+            scope,
+            DaemonEvent::TurnTextDelta {
+                session_id: SessionId::from("sess-b"),
+                delta: "streaming token".to_owned(),
+            },
+        ));
+        assert_eq!(state.take_dirty_mask(), state::DIRTY_STREAM_TAIL);
     }
 }
