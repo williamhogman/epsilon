@@ -27,6 +27,18 @@ pub const ALPN_DISPATCH: &str = "epsilon/dispatch/1";
 /// Canonical ALPN identifier for cross-node proxied RPC frames (`[D66]` `[D71]`, ADR 0019).
 pub const ALPN_RPC_PROXY: &str = "epsilon/rpc-proxy/1";
 
+/// Dedicated iroh QUIC ALPN for full-duplex multiplexed NDJSON RPC + Event streams (ADR 0024).
+pub const EPSILON_RPC_ALPN: &[u8] = b"/epsilon/rpc/1";
+
+/// Canonical sub-ALPN identifier for full-duplex NDJSON RPC streams (`mesh.tunnel.open`, ADR 0024).
+pub const ALPN_RPC_STREAM: &str = "epsilon/rpc-stream/1";
+
+/// Minimum supported RPC wire protocol version for cross-node negotiation (ADR 0024).
+pub const RPC_PROTOCOL_VERSION_MIN: u32 = 1;
+
+/// Current RPC wire protocol version advertised during cross-node negotiation (ADR 0024).
+pub const RPC_PROTOCOL_VERSION_CURRENT: u32 = 2;
+
 /// Validated opaque peer identity (for example a hex or base32 Ed25519 EndpointId).
 ///
 /// Must be 1..=128 ASCII bytes containing strictly alphanumeric characters, `-`, or `_` (`PR-08`).

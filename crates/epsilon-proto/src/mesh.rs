@@ -210,8 +210,12 @@ pub struct MeshInviteToken {
     pub expires_at_ms: u64,
 }
 
-/// Cryptographically signed read-only RPC proxy request exchanged over `ALPN_RPC_PROXY`
-/// (`epsilon/rpc-proxy/1`, `[D68]`, `[D71]`, `PR-08`, ADR 0019).
+fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
+}
+
+/// Cryptographically signed RPC proxy request exchanged over `ALPN_RPC_PROXY`
+/// (`epsilon/rpc-proxy/1`, `[D68]`, `[D71]`, `PR-08`, ADR 0019, ADR 0024).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RpcProxyRequest {
     pub request_id: String,
@@ -222,6 +226,8 @@ pub struct RpcProxyRequest {
     pub params: Value,
     pub issued_at_ms: u64,
     pub expires_at_ms: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub hop_count: u8,
     pub signature_hex: String,
 }
 
@@ -230,6 +236,10 @@ impl RpcProxyRequest {
     ///
     /// Uses a distinct domain tag (`epsilon-rpc-proxy-req-v1\0`) and canonical sorted JSON
     /// encoding for `params` so payloads are injective and never collide with other mesh frames.
+    ///
+    /// When `hop_count == 0` the canonical bytes remain byte-compatible with v1 signatures; any
+    /// non-zero `hop_count` appends a distinct sentinel + hop byte so hop tampering invalidates
+    /// the Ed25519 signature (`SEC-10`, ADR 0024).
     pub fn canonical_bytes(&self) -> Vec<u8> {
         let mut buf = Vec::with_capacity(256);
         buf.extend_from_slice(b"epsilon-rpc-proxy-req-v1\0");
@@ -240,6 +250,10 @@ impl RpcProxyRequest {
         write_canonical_json_value(&mut buf, &self.params);
         buf.extend_from_slice(&self.issued_at_ms.to_be_bytes());
         buf.extend_from_slice(&self.expires_at_ms.to_be_bytes());
+        if self.hop_count > 0 {
+            buf.push(0xFF);
+            buf.push(self.hop_count);
+        }
         buf
     }
 }
@@ -503,7 +517,1175 @@ pub struct CrossNodeBudgetSummary {
     pub per_node: Vec<ProjectSpendReport>,
 }
 
-/// Read-only Mesh Gateway snapshot for one node (local or paired peer) (`[D71]`, ADR 0019).
+/// Six-tier zero-trust security access class for every daemon RPC method (`SEC-01..SEC-06`,
+/// `[D68]`, ADR 0019, ADR 0024).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RpcAccessClass {
+    /// Strictly local Unix socket only; unconditionally denied over remote iroh QUIC for all tiers.
+    LocalOnly,
+    /// Privileged node/owner administrative operations; remote `OwnerDevice` only.
+    OwnerAdmin,
+    /// Project-scoped mutations; `OwnerDevice` (scoped if `allowed_projects` set) or policy-gated
+    /// `DevServer` (`Auto` in `inbound-policy.json`); hard-denied for `EphemeralVm`.
+    ProjectMutate,
+    /// Project-scoped read/inspection operations with strict precheck and response post-filtering.
+    ScopedRead,
+    /// Node-level non-mutating metadata and summary reads.
+    NodeRead,
+    /// Full-duplex live event subscription (`events.subscribe`).
+    EventStream,
+}
+
+impl RpcAccessClass {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::LocalOnly => "local_only",
+            Self::OwnerAdmin => "owner_admin",
+            Self::ProjectMutate => "project_mutate",
+            Self::ScopedRead => "scoped_read",
+            Self::NodeRead => "node_read",
+            Self::EventStream => "event_stream",
+        }
+    }
+}
+
+impl fmt::Display for RpcAccessClass {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Exhaustive compile-time catalog of every daemon JSON-RPC method with zero catch-alls
+/// (`SEC-01`, `SEC-03`, `[D68]`, ADR 0019, ADR 0024).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum DaemonRpcMethod {
+    // --- LocalOnly (27) ---
+    #[serde(rename = "mesh.init")]
+    MeshInit,
+    #[serde(rename = "mesh.join")]
+    MeshJoin,
+    #[serde(rename = "mesh.pair")]
+    MeshPair,
+    #[serde(rename = "mesh.invite")]
+    MeshInvite,
+    #[serde(rename = "mesh.revoke")]
+    MeshRevoke,
+    #[serde(rename = "mesh.ca.export")]
+    MeshCaExport,
+    #[serde(rename = "mesh.cert.issue")]
+    MeshCertIssue,
+    #[serde(rename = "mesh.cert.verify")]
+    MeshCertVerify,
+    #[serde(rename = "bus.cert.issue")]
+    BusCertIssue,
+    #[serde(rename = "bus.cert.verify")]
+    BusCertVerify,
+    #[serde(rename = "inbox.pairing_uri")]
+    InboxPairingUri,
+    #[serde(rename = "inbox.mobile_bridge.start")]
+    InboxMobileBridgeStart,
+    #[serde(rename = "inbox.mobile_bridge.status")]
+    InboxMobileBridgeStatus,
+    #[serde(rename = "inbox.mobile_bridge.stop")]
+    InboxMobileBridgeStop,
+    #[serde(rename = "policy.set")]
+    PolicySet,
+    #[serde(rename = "mesh.gateway.proxy")]
+    MeshGatewayProxy,
+    #[serde(rename = "mesh.tunnel.open")]
+    MeshTunnelOpen,
+    #[serde(rename = "bus.rendezvous.announce")]
+    BusRendezvousAnnounce,
+    #[serde(rename = "bus.rendezvous.discover")]
+    BusRendezvousDiscover,
+    #[serde(rename = "bus.rendezvous.post")]
+    BusRendezvousPost,
+    #[serde(rename = "mesh.rendezvous.announce")]
+    MeshRendezvousAnnounce,
+    #[serde(rename = "mesh.rendezvous.discover")]
+    MeshRendezvousDiscover,
+    #[serde(rename = "mesh.rendezvous.post")]
+    MeshRendezvousPost,
+    #[serde(rename = "mesh.rendezvous.poll")]
+    MeshRendezvousPoll,
+    #[serde(rename = "swarm.sync.configure")]
+    SwarmSyncConfigure,
+    #[serde(rename = "swarm.sync.push")]
+    SwarmSyncPush,
+    #[serde(rename = "swarm.sync.pull")]
+    SwarmSyncPull,
+
+    // --- OwnerAdmin (42) ---
+    #[serde(rename = "daemon.drain")]
+    DaemonDrain,
+    #[serde(rename = "project.create")]
+    ProjectCreate,
+    #[serde(rename = "project.update")]
+    ProjectUpdate,
+    #[serde(rename = "project.delete")]
+    ProjectDelete,
+    #[serde(rename = "project.resolve_slug")]
+    ProjectResolveSlug,
+    #[serde(rename = "user_agent.init")]
+    UserAgentInit,
+    #[serde(rename = "user_agent.status")]
+    UserAgentStatus,
+    #[serde(rename = "user_agent.migrate")]
+    UserAgentMigrate,
+    #[serde(rename = "user_agent.prompt")]
+    UserAgentPrompt,
+    #[serde(rename = "user_agent.fence")]
+    UserAgentFence,
+    #[serde(rename = "user_agent.backup.export")]
+    UserAgentBackupExport,
+    #[serde(rename = "user_agent.backup.apply")]
+    UserAgentBackupApply,
+    #[serde(rename = "inbox.approve")]
+    InboxApprove,
+    #[serde(rename = "inbox.approve_signed")]
+    InboxApproveSigned,
+    #[serde(rename = "inbox.deny")]
+    InboxDeny,
+    #[serde(rename = "inbox.respond")]
+    InboxRespond,
+    #[serde(rename = "inbox.triage")]
+    InboxTriage,
+    #[serde(rename = "mesh.gateway.snapshot")]
+    MeshGatewaySnapshot,
+    #[serde(rename = "models.cache.create")]
+    ModelsCacheCreate,
+    #[serde(rename = "models.cache.get")]
+    ModelsCacheGet,
+    #[serde(rename = "models.cache.list")]
+    ModelsCacheList,
+    #[serde(rename = "models.cache.update_ttl")]
+    ModelsCacheUpdateTtl,
+    #[serde(rename = "models.cache.delete")]
+    ModelsCacheDelete,
+    #[serde(rename = "models.files.upload")]
+    ModelsFilesUpload,
+    #[serde(rename = "models.files.get")]
+    ModelsFilesGet,
+    #[serde(rename = "models.files.list")]
+    ModelsFilesList,
+    #[serde(rename = "models.files.delete")]
+    ModelsFilesDelete,
+    #[serde(rename = "gemini.cache.create")]
+    GeminiCacheCreate,
+    #[serde(rename = "gemini.cache.get")]
+    GeminiCacheGet,
+    #[serde(rename = "gemini.cache.list")]
+    GeminiCacheList,
+    #[serde(rename = "gemini.cache.update_ttl")]
+    GeminiCacheUpdateTtl,
+    #[serde(rename = "gemini.cache.delete")]
+    GeminiCacheDelete,
+    #[serde(rename = "gemini.file.upload")]
+    GeminiFileUpload,
+    #[serde(rename = "gemini.file.get")]
+    GeminiFileGet,
+    #[serde(rename = "gemini.file.list")]
+    GeminiFileList,
+    #[serde(rename = "gemini.file.delete")]
+    GeminiFileDelete,
+    #[serde(rename = "telemetry.record_reflection")]
+    TelemetryRecordReflection,
+    #[serde(rename = "telemetry.synthesize")]
+    TelemetrySynthesize,
+    #[serde(rename = "telemetry.mark_resolved")]
+    TelemetryMarkResolved,
+    #[serde(rename = "telemetry.verify_outcomes")]
+    TelemetryVerifyOutcomes,
+    #[serde(rename = "telemetry.schedule_synthesis")]
+    TelemetryScheduleSynthesis,
+    #[serde(rename = "telemetry.calibrate")]
+    TelemetryCalibrate,
+
+    // --- ProjectMutate (35) ---
+    #[serde(rename = "swarm.create")]
+    SwarmCreate,
+    #[serde(rename = "swarm.add")]
+    SwarmAdd,
+    #[serde(rename = "swarm.kill")]
+    SwarmKill,
+    #[serde(rename = "swarm.model")]
+    SwarmModel,
+    #[serde(rename = "swarm.set_model")]
+    SwarmSetModel,
+    #[serde(rename = "board.post")]
+    BoardPost,
+    #[serde(rename = "board.resolve")]
+    BoardResolve,
+    #[serde(rename = "card.ask")]
+    CardAsk,
+    #[serde(rename = "card.post")]
+    CardPost,
+    #[serde(rename = "card.respond")]
+    CardRespond,
+    #[serde(rename = "card.resolve")]
+    CardResolve,
+    #[serde(rename = "card.cancel")]
+    CardCancel,
+    #[serde(rename = "card.triage")]
+    CardTriage,
+    #[serde(rename = "session.create")]
+    SessionCreate,
+    #[serde(rename = "session.prompt")]
+    SessionPrompt,
+    #[serde(rename = "session.cancel")]
+    SessionCancel,
+    #[serde(rename = "session.switch_branch")]
+    SessionSwitchBranch,
+    #[serde(rename = "session.compact")]
+    SessionCompact,
+    #[serde(rename = "session.promote")]
+    SessionPromote,
+    #[serde(rename = "session.set_model")]
+    SessionSetModel,
+    #[serde(rename = "session.set_tools")]
+    SessionSetTools,
+    #[serde(rename = "agent.spawn")]
+    AgentSpawn,
+    #[serde(rename = "task.input")]
+    TaskInput,
+    #[serde(rename = "task.kill")]
+    TaskKill,
+    #[serde(rename = "schedule.create")]
+    ScheduleCreate,
+    #[serde(rename = "schedule.cancel")]
+    ScheduleCancel,
+    #[serde(rename = "mcp.call")]
+    McpCall,
+    #[serde(rename = "mcp.restart")]
+    McpRestart,
+    #[serde(rename = "transfer.begin")]
+    TransferBegin,
+    #[serde(rename = "transfer.chunk")]
+    TransferChunk,
+    #[serde(rename = "transfer.get")]
+    TransferGet,
+    #[serde(rename = "transfer.abort")]
+    TransferAbort,
+    #[serde(rename = "git.bundle_apply")]
+    GitBundleApply,
+    #[serde(rename = "git.bundle_create")]
+    GitBundleCreate,
+    #[serde(rename = "git.bundle_cleanup")]
+    GitBundleCleanup,
+
+    // --- ScopedRead (25) ---
+    #[serde(rename = "project.list")]
+    ProjectList,
+    #[serde(rename = "project.get")]
+    ProjectGet,
+    #[serde(rename = "swarm.list")]
+    SwarmList,
+    #[serde(rename = "swarm.status")]
+    SwarmStatus,
+    #[serde(rename = "swarm.tree")]
+    SwarmTree,
+    #[serde(rename = "swarm.sync.status")]
+    SwarmSyncStatus,
+    #[serde(rename = "agent.list")]
+    AgentList,
+    #[serde(rename = "agent.get")]
+    AgentGet,
+    #[serde(rename = "agent.tree")]
+    AgentTree,
+    #[serde(rename = "board.tail")]
+    BoardTail,
+    #[serde(rename = "board.list")]
+    BoardList,
+    #[serde(rename = "board.threads")]
+    BoardThreads,
+    #[serde(rename = "card.list")]
+    CardList,
+    #[serde(rename = "card.show")]
+    CardShow,
+    #[serde(rename = "card.get")]
+    CardGet,
+    #[serde(rename = "session.open")]
+    SessionOpen,
+    #[serde(rename = "session.tree")]
+    SessionTree,
+    #[serde(rename = "task.status")]
+    TaskStatus,
+    #[serde(rename = "inbox.list")]
+    InboxList,
+    #[serde(rename = "telemetry.status")]
+    TelemetryStatus,
+    #[serde(rename = "telemetry.sessions")]
+    TelemetrySessions,
+    #[serde(rename = "telemetry.reflections")]
+    TelemetryReflections,
+    #[serde(rename = "mesh.budget.summary")]
+    MeshBudgetSummary,
+    #[serde(rename = "mcp.servers")]
+    McpServers,
+    #[serde(rename = "mcp.tools")]
+    McpTools,
+
+    // --- NodeRead (13) ---
+    #[serde(rename = "daemon.ping")]
+    DaemonPing,
+    #[serde(rename = "daemon.info")]
+    DaemonInfo,
+    #[serde(rename = "layers.info")]
+    LayersInfo,
+    #[serde(rename = "models.list")]
+    ModelsList,
+    #[serde(rename = "session.list")]
+    SessionList,
+    #[serde(rename = "task.list")]
+    TaskList,
+    #[serde(rename = "schedule.list")]
+    ScheduleList,
+    #[serde(rename = "mesh.status")]
+    MeshStatus,
+    #[serde(rename = "mesh.list")]
+    MeshList,
+    #[serde(rename = "mesh.bus.id")]
+    MeshBusId,
+    #[serde(rename = "mesh.node.summary")]
+    MeshNodeSummary,
+    #[serde(rename = "bus.id")]
+    BusId,
+    #[serde(rename = "policy.get")]
+    PolicyGet,
+
+    // --- EventStream (1) ---
+    #[serde(rename = "events.subscribe")]
+    EventsSubscribe,
+}
+
+impl DaemonRpcMethod {
+    /// All 143 catalogued daemon RPC methods in canonical tier order.
+    pub const ALL: &'static [Self] = &[
+        // LocalOnly (27)
+        Self::MeshInit,
+        Self::MeshJoin,
+        Self::MeshPair,
+        Self::MeshInvite,
+        Self::MeshRevoke,
+        Self::MeshCaExport,
+        Self::MeshCertIssue,
+        Self::MeshCertVerify,
+        Self::BusCertIssue,
+        Self::BusCertVerify,
+        Self::InboxPairingUri,
+        Self::InboxMobileBridgeStart,
+        Self::InboxMobileBridgeStatus,
+        Self::InboxMobileBridgeStop,
+        Self::PolicySet,
+        Self::MeshGatewayProxy,
+        Self::MeshTunnelOpen,
+        Self::BusRendezvousAnnounce,
+        Self::BusRendezvousDiscover,
+        Self::BusRendezvousPost,
+        Self::MeshRendezvousAnnounce,
+        Self::MeshRendezvousDiscover,
+        Self::MeshRendezvousPost,
+        Self::MeshRendezvousPoll,
+        Self::SwarmSyncConfigure,
+        Self::SwarmSyncPush,
+        Self::SwarmSyncPull,
+        // OwnerAdmin (42)
+        Self::DaemonDrain,
+        Self::ProjectCreate,
+        Self::ProjectUpdate,
+        Self::ProjectDelete,
+        Self::ProjectResolveSlug,
+        Self::UserAgentInit,
+        Self::UserAgentStatus,
+        Self::UserAgentMigrate,
+        Self::UserAgentPrompt,
+        Self::UserAgentFence,
+        Self::UserAgentBackupExport,
+        Self::UserAgentBackupApply,
+        Self::InboxApprove,
+        Self::InboxApproveSigned,
+        Self::InboxDeny,
+        Self::InboxRespond,
+        Self::InboxTriage,
+        Self::MeshGatewaySnapshot,
+        Self::ModelsCacheCreate,
+        Self::ModelsCacheGet,
+        Self::ModelsCacheList,
+        Self::ModelsCacheUpdateTtl,
+        Self::ModelsCacheDelete,
+        Self::ModelsFilesUpload,
+        Self::ModelsFilesGet,
+        Self::ModelsFilesList,
+        Self::ModelsFilesDelete,
+        Self::GeminiCacheCreate,
+        Self::GeminiCacheGet,
+        Self::GeminiCacheList,
+        Self::GeminiCacheUpdateTtl,
+        Self::GeminiCacheDelete,
+        Self::GeminiFileUpload,
+        Self::GeminiFileGet,
+        Self::GeminiFileList,
+        Self::GeminiFileDelete,
+        Self::TelemetryRecordReflection,
+        Self::TelemetrySynthesize,
+        Self::TelemetryMarkResolved,
+        Self::TelemetryVerifyOutcomes,
+        Self::TelemetryScheduleSynthesis,
+        Self::TelemetryCalibrate,
+        // ProjectMutate (35)
+        Self::SwarmCreate,
+        Self::SwarmAdd,
+        Self::SwarmKill,
+        Self::SwarmModel,
+        Self::SwarmSetModel,
+        Self::BoardPost,
+        Self::BoardResolve,
+        Self::CardAsk,
+        Self::CardPost,
+        Self::CardRespond,
+        Self::CardResolve,
+        Self::CardCancel,
+        Self::CardTriage,
+        Self::SessionCreate,
+        Self::SessionPrompt,
+        Self::SessionCancel,
+        Self::SessionSwitchBranch,
+        Self::SessionCompact,
+        Self::SessionPromote,
+        Self::SessionSetModel,
+        Self::SessionSetTools,
+        Self::AgentSpawn,
+        Self::TaskInput,
+        Self::TaskKill,
+        Self::ScheduleCreate,
+        Self::ScheduleCancel,
+        Self::McpCall,
+        Self::McpRestart,
+        Self::TransferBegin,
+        Self::TransferChunk,
+        Self::TransferGet,
+        Self::TransferAbort,
+        Self::GitBundleApply,
+        Self::GitBundleCreate,
+        Self::GitBundleCleanup,
+        // ScopedRead (25)
+        Self::ProjectList,
+        Self::ProjectGet,
+        Self::SwarmList,
+        Self::SwarmStatus,
+        Self::SwarmTree,
+        Self::SwarmSyncStatus,
+        Self::AgentList,
+        Self::AgentGet,
+        Self::AgentTree,
+        Self::BoardTail,
+        Self::BoardList,
+        Self::BoardThreads,
+        Self::CardList,
+        Self::CardShow,
+        Self::CardGet,
+        Self::SessionOpen,
+        Self::SessionTree,
+        Self::TaskStatus,
+        Self::InboxList,
+        Self::TelemetryStatus,
+        Self::TelemetrySessions,
+        Self::TelemetryReflections,
+        Self::MeshBudgetSummary,
+        Self::McpServers,
+        Self::McpTools,
+        // NodeRead (13)
+        Self::DaemonPing,
+        Self::DaemonInfo,
+        Self::LayersInfo,
+        Self::ModelsList,
+        Self::SessionList,
+        Self::TaskList,
+        Self::ScheduleList,
+        Self::MeshStatus,
+        Self::MeshList,
+        Self::MeshBusId,
+        Self::MeshNodeSummary,
+        Self::BusId,
+        Self::PolicyGet,
+        // EventStream (1)
+        Self::EventsSubscribe,
+    ];
+
+    /// Return the exact JSON-RPC wire method name.
+    pub const fn as_method_name(&self) -> &'static str {
+        match self {
+            // LocalOnly
+            Self::MeshInit => "mesh.init",
+            Self::MeshJoin => "mesh.join",
+            Self::MeshPair => "mesh.pair",
+            Self::MeshInvite => "mesh.invite",
+            Self::MeshRevoke => "mesh.revoke",
+            Self::MeshCaExport => "mesh.ca.export",
+            Self::MeshCertIssue => "mesh.cert.issue",
+            Self::MeshCertVerify => "mesh.cert.verify",
+            Self::BusCertIssue => "bus.cert.issue",
+            Self::BusCertVerify => "bus.cert.verify",
+            Self::InboxPairingUri => "inbox.pairing_uri",
+            Self::InboxMobileBridgeStart => "inbox.mobile_bridge.start",
+            Self::InboxMobileBridgeStatus => "inbox.mobile_bridge.status",
+            Self::InboxMobileBridgeStop => "inbox.mobile_bridge.stop",
+            Self::PolicySet => "policy.set",
+            Self::MeshGatewayProxy => "mesh.gateway.proxy",
+            Self::MeshTunnelOpen => "mesh.tunnel.open",
+            Self::BusRendezvousAnnounce => "bus.rendezvous.announce",
+            Self::BusRendezvousDiscover => "bus.rendezvous.discover",
+            Self::BusRendezvousPost => "bus.rendezvous.post",
+            Self::MeshRendezvousAnnounce => "mesh.rendezvous.announce",
+            Self::MeshRendezvousDiscover => "mesh.rendezvous.discover",
+            Self::MeshRendezvousPost => "mesh.rendezvous.post",
+            Self::MeshRendezvousPoll => "mesh.rendezvous.poll",
+            Self::SwarmSyncConfigure => "swarm.sync.configure",
+            Self::SwarmSyncPush => "swarm.sync.push",
+            Self::SwarmSyncPull => "swarm.sync.pull",
+            // OwnerAdmin
+            Self::DaemonDrain => "daemon.drain",
+            Self::ProjectCreate => "project.create",
+            Self::ProjectUpdate => "project.update",
+            Self::ProjectDelete => "project.delete",
+            Self::ProjectResolveSlug => "project.resolve_slug",
+            Self::UserAgentInit => "user_agent.init",
+            Self::UserAgentStatus => "user_agent.status",
+            Self::UserAgentMigrate => "user_agent.migrate",
+            Self::UserAgentPrompt => "user_agent.prompt",
+            Self::UserAgentFence => "user_agent.fence",
+            Self::UserAgentBackupExport => "user_agent.backup.export",
+            Self::UserAgentBackupApply => "user_agent.backup.apply",
+            Self::InboxApprove => "inbox.approve",
+            Self::InboxApproveSigned => "inbox.approve_signed",
+            Self::InboxDeny => "inbox.deny",
+            Self::InboxRespond => "inbox.respond",
+            Self::InboxTriage => "inbox.triage",
+            Self::MeshGatewaySnapshot => "mesh.gateway.snapshot",
+            Self::ModelsCacheCreate => "models.cache.create",
+            Self::ModelsCacheGet => "models.cache.get",
+            Self::ModelsCacheList => "models.cache.list",
+            Self::ModelsCacheUpdateTtl => "models.cache.update_ttl",
+            Self::ModelsCacheDelete => "models.cache.delete",
+            Self::ModelsFilesUpload => "models.files.upload",
+            Self::ModelsFilesGet => "models.files.get",
+            Self::ModelsFilesList => "models.files.list",
+            Self::ModelsFilesDelete => "models.files.delete",
+            Self::GeminiCacheCreate => "gemini.cache.create",
+            Self::GeminiCacheGet => "gemini.cache.get",
+            Self::GeminiCacheList => "gemini.cache.list",
+            Self::GeminiCacheUpdateTtl => "gemini.cache.update_ttl",
+            Self::GeminiCacheDelete => "gemini.cache.delete",
+            Self::GeminiFileUpload => "gemini.file.upload",
+            Self::GeminiFileGet => "gemini.file.get",
+            Self::GeminiFileList => "gemini.file.list",
+            Self::GeminiFileDelete => "gemini.file.delete",
+            Self::TelemetryRecordReflection => "telemetry.record_reflection",
+            Self::TelemetrySynthesize => "telemetry.synthesize",
+            Self::TelemetryMarkResolved => "telemetry.mark_resolved",
+            Self::TelemetryVerifyOutcomes => "telemetry.verify_outcomes",
+            Self::TelemetryScheduleSynthesis => "telemetry.schedule_synthesis",
+            Self::TelemetryCalibrate => "telemetry.calibrate",
+            // ProjectMutate
+            Self::SwarmCreate => "swarm.create",
+            Self::SwarmAdd => "swarm.add",
+            Self::SwarmKill => "swarm.kill",
+            Self::SwarmModel => "swarm.model",
+            Self::SwarmSetModel => "swarm.set_model",
+            Self::BoardPost => "board.post",
+            Self::BoardResolve => "board.resolve",
+            Self::CardAsk => "card.ask",
+            Self::CardPost => "card.post",
+            Self::CardRespond => "card.respond",
+            Self::CardResolve => "card.resolve",
+            Self::CardCancel => "card.cancel",
+            Self::CardTriage => "card.triage",
+            Self::SessionCreate => "session.create",
+            Self::SessionPrompt => "session.prompt",
+            Self::SessionCancel => "session.cancel",
+            Self::SessionSwitchBranch => "session.switch_branch",
+            Self::SessionCompact => "session.compact",
+            Self::SessionPromote => "session.promote",
+            Self::SessionSetModel => "session.set_model",
+            Self::SessionSetTools => "session.set_tools",
+            Self::AgentSpawn => "agent.spawn",
+            Self::TaskInput => "task.input",
+            Self::TaskKill => "task.kill",
+            Self::ScheduleCreate => "schedule.create",
+            Self::ScheduleCancel => "schedule.cancel",
+            Self::McpCall => "mcp.call",
+            Self::McpRestart => "mcp.restart",
+            Self::TransferBegin => "transfer.begin",
+            Self::TransferChunk => "transfer.chunk",
+            Self::TransferGet => "transfer.get",
+            Self::TransferAbort => "transfer.abort",
+            Self::GitBundleApply => "git.bundle_apply",
+            Self::GitBundleCreate => "git.bundle_create",
+            Self::GitBundleCleanup => "git.bundle_cleanup",
+            // ScopedRead
+            Self::ProjectList => "project.list",
+            Self::ProjectGet => "project.get",
+            Self::SwarmList => "swarm.list",
+            Self::SwarmStatus => "swarm.status",
+            Self::SwarmTree => "swarm.tree",
+            Self::SwarmSyncStatus => "swarm.sync.status",
+            Self::AgentList => "agent.list",
+            Self::AgentGet => "agent.get",
+            Self::AgentTree => "agent.tree",
+            Self::BoardTail => "board.tail",
+            Self::BoardList => "board.list",
+            Self::BoardThreads => "board.threads",
+            Self::CardList => "card.list",
+            Self::CardShow => "card.show",
+            Self::CardGet => "card.get",
+            Self::SessionOpen => "session.open",
+            Self::SessionTree => "session.tree",
+            Self::TaskStatus => "task.status",
+            Self::InboxList => "inbox.list",
+            Self::TelemetryStatus => "telemetry.status",
+            Self::TelemetrySessions => "telemetry.sessions",
+            Self::TelemetryReflections => "telemetry.reflections",
+            Self::MeshBudgetSummary => "mesh.budget.summary",
+            Self::McpServers => "mcp.servers",
+            Self::McpTools => "mcp.tools",
+            // NodeRead
+            Self::DaemonPing => "daemon.ping",
+            Self::DaemonInfo => "daemon.info",
+            Self::LayersInfo => "layers.info",
+            Self::ModelsList => "models.list",
+            Self::SessionList => "session.list",
+            Self::TaskList => "task.list",
+            Self::ScheduleList => "schedule.list",
+            Self::MeshStatus => "mesh.status",
+            Self::MeshList => "mesh.list",
+            Self::MeshBusId => "mesh.bus.id",
+            Self::MeshNodeSummary => "mesh.node.summary",
+            Self::BusId => "bus.id",
+            Self::PolicyGet => "policy.get",
+            // EventStream
+            Self::EventsSubscribe => "events.subscribe",
+        }
+    }
+
+    /// Strict, fail-closed parse from an exact wire method name (`SEC-01`).
+    pub fn from_method_name(method: &str) -> Option<Self> {
+        match method {
+            // LocalOnly
+            "mesh.init" => Some(Self::MeshInit),
+            "mesh.join" => Some(Self::MeshJoin),
+            "mesh.pair" => Some(Self::MeshPair),
+            "mesh.invite" => Some(Self::MeshInvite),
+            "mesh.revoke" => Some(Self::MeshRevoke),
+            "mesh.ca.export" => Some(Self::MeshCaExport),
+            "mesh.cert.issue" => Some(Self::MeshCertIssue),
+            "mesh.cert.verify" => Some(Self::MeshCertVerify),
+            "bus.cert.issue" => Some(Self::BusCertIssue),
+            "bus.cert.verify" => Some(Self::BusCertVerify),
+            "inbox.pairing_uri" => Some(Self::InboxPairingUri),
+            "inbox.mobile_bridge.start" => Some(Self::InboxMobileBridgeStart),
+            "inbox.mobile_bridge.status" => Some(Self::InboxMobileBridgeStatus),
+            "inbox.mobile_bridge.stop" => Some(Self::InboxMobileBridgeStop),
+            "policy.set" => Some(Self::PolicySet),
+            "mesh.gateway.proxy" => Some(Self::MeshGatewayProxy),
+            "mesh.tunnel.open" => Some(Self::MeshTunnelOpen),
+            "bus.rendezvous.announce" => Some(Self::BusRendezvousAnnounce),
+            "bus.rendezvous.discover" => Some(Self::BusRendezvousDiscover),
+            "bus.rendezvous.post" => Some(Self::BusRendezvousPost),
+            "mesh.rendezvous.announce" => Some(Self::MeshRendezvousAnnounce),
+            "mesh.rendezvous.discover" => Some(Self::MeshRendezvousDiscover),
+            "mesh.rendezvous.post" => Some(Self::MeshRendezvousPost),
+            "mesh.rendezvous.poll" => Some(Self::MeshRendezvousPoll),
+            "swarm.sync.configure" => Some(Self::SwarmSyncConfigure),
+            "swarm.sync.push" => Some(Self::SwarmSyncPush),
+            "swarm.sync.pull" => Some(Self::SwarmSyncPull),
+            // OwnerAdmin
+            "daemon.drain" => Some(Self::DaemonDrain),
+            "project.create" => Some(Self::ProjectCreate),
+            "project.update" => Some(Self::ProjectUpdate),
+            "project.delete" => Some(Self::ProjectDelete),
+            "project.resolve_slug" => Some(Self::ProjectResolveSlug),
+            "user_agent.init" => Some(Self::UserAgentInit),
+            "user_agent.status" => Some(Self::UserAgentStatus),
+            "user_agent.migrate" => Some(Self::UserAgentMigrate),
+            "user_agent.prompt" => Some(Self::UserAgentPrompt),
+            "user_agent.fence" => Some(Self::UserAgentFence),
+            "user_agent.backup.export" => Some(Self::UserAgentBackupExport),
+            "user_agent.backup.apply" => Some(Self::UserAgentBackupApply),
+            "inbox.approve" => Some(Self::InboxApprove),
+            "inbox.approve_signed" => Some(Self::InboxApproveSigned),
+            "inbox.deny" => Some(Self::InboxDeny),
+            "inbox.respond" => Some(Self::InboxRespond),
+            "inbox.triage" => Some(Self::InboxTriage),
+            "mesh.gateway.snapshot" => Some(Self::MeshGatewaySnapshot),
+            "models.cache.create" => Some(Self::ModelsCacheCreate),
+            "models.cache.get" => Some(Self::ModelsCacheGet),
+            "models.cache.list" => Some(Self::ModelsCacheList),
+            "models.cache.update_ttl" => Some(Self::ModelsCacheUpdateTtl),
+            "models.cache.delete" => Some(Self::ModelsCacheDelete),
+            "models.files.upload" => Some(Self::ModelsFilesUpload),
+            "models.files.get" => Some(Self::ModelsFilesGet),
+            "models.files.list" => Some(Self::ModelsFilesList),
+            "models.files.delete" => Some(Self::ModelsFilesDelete),
+            "gemini.cache.create" => Some(Self::GeminiCacheCreate),
+            "gemini.cache.get" => Some(Self::GeminiCacheGet),
+            "gemini.cache.list" => Some(Self::GeminiCacheList),
+            "gemini.cache.update_ttl" => Some(Self::GeminiCacheUpdateTtl),
+            "gemini.cache.delete" => Some(Self::GeminiCacheDelete),
+            "gemini.file.upload" => Some(Self::GeminiFileUpload),
+            "gemini.file.get" => Some(Self::GeminiFileGet),
+            "gemini.file.list" => Some(Self::GeminiFileList),
+            "gemini.file.delete" => Some(Self::GeminiFileDelete),
+            "telemetry.record_reflection" => Some(Self::TelemetryRecordReflection),
+            "telemetry.synthesize" => Some(Self::TelemetrySynthesize),
+            "telemetry.mark_resolved" => Some(Self::TelemetryMarkResolved),
+            "telemetry.verify_outcomes" => Some(Self::TelemetryVerifyOutcomes),
+            "telemetry.schedule_synthesis" => Some(Self::TelemetryScheduleSynthesis),
+            "telemetry.calibrate" => Some(Self::TelemetryCalibrate),
+            // ProjectMutate
+            "swarm.create" => Some(Self::SwarmCreate),
+            "swarm.add" => Some(Self::SwarmAdd),
+            "swarm.kill" => Some(Self::SwarmKill),
+            "swarm.model" => Some(Self::SwarmModel),
+            "swarm.set_model" => Some(Self::SwarmSetModel),
+            "board.post" => Some(Self::BoardPost),
+            "board.resolve" => Some(Self::BoardResolve),
+            "card.ask" => Some(Self::CardAsk),
+            "card.post" => Some(Self::CardPost),
+            "card.respond" => Some(Self::CardRespond),
+            "card.resolve" => Some(Self::CardResolve),
+            "card.cancel" => Some(Self::CardCancel),
+            "card.triage" => Some(Self::CardTriage),
+            "session.create" => Some(Self::SessionCreate),
+            "session.prompt" => Some(Self::SessionPrompt),
+            "session.cancel" => Some(Self::SessionCancel),
+            "session.switch_branch" => Some(Self::SessionSwitchBranch),
+            "session.compact" => Some(Self::SessionCompact),
+            "session.promote" => Some(Self::SessionPromote),
+            "session.set_model" => Some(Self::SessionSetModel),
+            "session.set_tools" => Some(Self::SessionSetTools),
+            "agent.spawn" => Some(Self::AgentSpawn),
+            "task.input" => Some(Self::TaskInput),
+            "task.kill" => Some(Self::TaskKill),
+            "schedule.create" => Some(Self::ScheduleCreate),
+            "schedule.cancel" => Some(Self::ScheduleCancel),
+            "mcp.call" => Some(Self::McpCall),
+            "mcp.restart" => Some(Self::McpRestart),
+            "transfer.begin" => Some(Self::TransferBegin),
+            "transfer.chunk" => Some(Self::TransferChunk),
+            "transfer.get" => Some(Self::TransferGet),
+            "transfer.abort" => Some(Self::TransferAbort),
+            "git.bundle_apply" => Some(Self::GitBundleApply),
+            "git.bundle_create" => Some(Self::GitBundleCreate),
+            "git.bundle_cleanup" => Some(Self::GitBundleCleanup),
+            // ScopedRead
+            "project.list" => Some(Self::ProjectList),
+            "project.get" => Some(Self::ProjectGet),
+            "swarm.list" => Some(Self::SwarmList),
+            "swarm.status" => Some(Self::SwarmStatus),
+            "swarm.tree" => Some(Self::SwarmTree),
+            "swarm.sync.status" => Some(Self::SwarmSyncStatus),
+            "agent.list" => Some(Self::AgentList),
+            "agent.get" => Some(Self::AgentGet),
+            "agent.tree" => Some(Self::AgentTree),
+            "board.tail" => Some(Self::BoardTail),
+            "board.list" => Some(Self::BoardList),
+            "board.threads" => Some(Self::BoardThreads),
+            "card.list" => Some(Self::CardList),
+            "card.show" => Some(Self::CardShow),
+            "card.get" => Some(Self::CardGet),
+            "session.open" => Some(Self::SessionOpen),
+            "session.tree" => Some(Self::SessionTree),
+            "task.status" => Some(Self::TaskStatus),
+            "inbox.list" => Some(Self::InboxList),
+            "telemetry.status" => Some(Self::TelemetryStatus),
+            "telemetry.sessions" => Some(Self::TelemetrySessions),
+            "telemetry.reflections" => Some(Self::TelemetryReflections),
+            "mesh.budget.summary" => Some(Self::MeshBudgetSummary),
+            "mcp.servers" => Some(Self::McpServers),
+            "mcp.tools" => Some(Self::McpTools),
+            // NodeRead
+            "daemon.ping" => Some(Self::DaemonPing),
+            "daemon.info" => Some(Self::DaemonInfo),
+            "layers.info" => Some(Self::LayersInfo),
+            "models.list" => Some(Self::ModelsList),
+            "session.list" => Some(Self::SessionList),
+            "task.list" => Some(Self::TaskList),
+            "schedule.list" => Some(Self::ScheduleList),
+            "mesh.status" => Some(Self::MeshStatus),
+            "mesh.list" => Some(Self::MeshList),
+            "mesh.bus.id" => Some(Self::MeshBusId),
+            "mesh.node.summary" => Some(Self::MeshNodeSummary),
+            "bus.id" => Some(Self::BusId),
+            "policy.get" => Some(Self::PolicyGet),
+            // EventStream
+            "events.subscribe" => Some(Self::EventsSubscribe),
+            _ => None,
+        }
+    }
+
+    /// Return the zero-trust [`RpcAccessClass`] for this daemon RPC method (`SEC-01..SEC-06`).
+    pub const fn access_class(&self) -> RpcAccessClass {
+        match self {
+            Self::MeshInit
+            | Self::MeshJoin
+            | Self::MeshPair
+            | Self::MeshInvite
+            | Self::MeshRevoke
+            | Self::MeshCaExport
+            | Self::MeshCertIssue
+            | Self::MeshCertVerify
+            | Self::BusCertIssue
+            | Self::BusCertVerify
+            | Self::InboxPairingUri
+            | Self::InboxMobileBridgeStart
+            | Self::InboxMobileBridgeStatus
+            | Self::InboxMobileBridgeStop
+            | Self::PolicySet
+            | Self::MeshGatewayProxy
+            | Self::MeshTunnelOpen
+            | Self::BusRendezvousAnnounce
+            | Self::BusRendezvousDiscover
+            | Self::BusRendezvousPost
+            | Self::MeshRendezvousAnnounce
+            | Self::MeshRendezvousDiscover
+            | Self::MeshRendezvousPost
+            | Self::MeshRendezvousPoll
+            | Self::SwarmSyncConfigure
+            | Self::SwarmSyncPush
+            | Self::SwarmSyncPull => RpcAccessClass::LocalOnly,
+
+            Self::DaemonDrain
+            | Self::ProjectCreate
+            | Self::ProjectUpdate
+            | Self::ProjectDelete
+            | Self::ProjectResolveSlug
+            | Self::UserAgentInit
+            | Self::UserAgentStatus
+            | Self::UserAgentMigrate
+            | Self::UserAgentPrompt
+            | Self::UserAgentFence
+            | Self::UserAgentBackupExport
+            | Self::UserAgentBackupApply
+            | Self::InboxApprove
+            | Self::InboxApproveSigned
+            | Self::InboxDeny
+            | Self::InboxRespond
+            | Self::InboxTriage
+            | Self::MeshGatewaySnapshot
+            | Self::ModelsCacheCreate
+            | Self::ModelsCacheGet
+            | Self::ModelsCacheList
+            | Self::ModelsCacheUpdateTtl
+            | Self::ModelsCacheDelete
+            | Self::ModelsFilesUpload
+            | Self::ModelsFilesGet
+            | Self::ModelsFilesList
+            | Self::ModelsFilesDelete
+            | Self::GeminiCacheCreate
+            | Self::GeminiCacheGet
+            | Self::GeminiCacheList
+            | Self::GeminiCacheUpdateTtl
+            | Self::GeminiCacheDelete
+            | Self::GeminiFileUpload
+            | Self::GeminiFileGet
+            | Self::GeminiFileList
+            | Self::GeminiFileDelete
+            | Self::TelemetryRecordReflection
+            | Self::TelemetrySynthesize
+            | Self::TelemetryMarkResolved
+            | Self::TelemetryVerifyOutcomes
+            | Self::TelemetryScheduleSynthesis
+            | Self::TelemetryCalibrate => RpcAccessClass::OwnerAdmin,
+
+            Self::SwarmCreate
+            | Self::SwarmAdd
+            | Self::SwarmKill
+            | Self::SwarmModel
+            | Self::SwarmSetModel
+            | Self::BoardPost
+            | Self::BoardResolve
+            | Self::CardAsk
+            | Self::CardPost
+            | Self::CardRespond
+            | Self::CardResolve
+            | Self::CardCancel
+            | Self::CardTriage
+            | Self::SessionCreate
+            | Self::SessionPrompt
+            | Self::SessionCancel
+            | Self::SessionSwitchBranch
+            | Self::SessionCompact
+            | Self::SessionPromote
+            | Self::SessionSetModel
+            | Self::SessionSetTools
+            | Self::AgentSpawn
+            | Self::TaskInput
+            | Self::TaskKill
+            | Self::ScheduleCreate
+            | Self::ScheduleCancel
+            | Self::McpCall
+            | Self::McpRestart
+            | Self::TransferBegin
+            | Self::TransferChunk
+            | Self::TransferGet
+            | Self::TransferAbort
+            | Self::GitBundleApply
+            | Self::GitBundleCreate
+            | Self::GitBundleCleanup => RpcAccessClass::ProjectMutate,
+
+            Self::ProjectList
+            | Self::ProjectGet
+            | Self::SwarmList
+            | Self::SwarmStatus
+            | Self::SwarmTree
+            | Self::SwarmSyncStatus
+            | Self::AgentList
+            | Self::AgentGet
+            | Self::AgentTree
+            | Self::BoardTail
+            | Self::BoardList
+            | Self::BoardThreads
+            | Self::CardList
+            | Self::CardShow
+            | Self::CardGet
+            | Self::SessionOpen
+            | Self::SessionTree
+            | Self::TaskStatus
+            | Self::InboxList
+            | Self::TelemetryStatus
+            | Self::TelemetrySessions
+            | Self::TelemetryReflections
+            | Self::MeshBudgetSummary
+            | Self::McpServers
+            | Self::McpTools => RpcAccessClass::ScopedRead,
+
+            Self::DaemonPing
+            | Self::DaemonInfo
+            | Self::LayersInfo
+            | Self::ModelsList
+            | Self::SessionList
+            | Self::TaskList
+            | Self::ScheduleList
+            | Self::MeshStatus
+            | Self::MeshList
+            | Self::MeshBusId
+            | Self::MeshNodeSummary
+            | Self::BusId
+            | Self::PolicyGet => RpcAccessClass::NodeRead,
+
+            Self::EventsSubscribe => RpcAccessClass::EventStream,
+        }
+    }
+
+    /// Return `true` iff this method mutates state or performs privileged administrative side
+    /// effects requiring anti-replay enforcement on unary RPC proxy frames (`SEC-09`).
+    pub const fn is_mutating(&self) -> bool {
+        matches!(
+            self.access_class(),
+            RpcAccessClass::LocalOnly | RpcAccessClass::OwnerAdmin | RpcAccessClass::ProjectMutate
+        )
+    }
+}
+
+impl fmt::Display for DaemonRpcMethod {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_method_name())
+    }
+}
+
+impl FromStr for DaemonRpcMethod {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::from_method_name(s).ok_or_else(|| format!("unknown daemon RPC method '{s}'"))
+    }
+}
+
+/// Active transport path observed for a mesh peer connection (ADR 0024).
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum TransportPath {
+    Local,
+    DirectQuic,
+    Relay,
+    Unreachable,
+    #[default]
+    Unknown,
+}
+
+impl TransportPath {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::DirectQuic => "direct_quic",
+            Self::Relay => "relay",
+            Self::Unreachable => "unreachable",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+impl fmt::Display for TransportPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Fine-grained reachability and compatibility state for a mesh node (ADR 0024).
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeHealthState {
+    Online,
+    Degraded,
+    #[default]
+    Offline,
+    Revoked,
+    VersionSkew,
+    AuthDenied,
+}
+
+impl NodeHealthState {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Online => "online",
+            Self::Degraded => "degraded",
+            Self::Offline => "offline",
+            Self::Revoked => "revoked",
+            Self::VersionSkew => "version_skew",
+            Self::AuthDenied => "auth_denied",
+        }
+    }
+}
+
+impl fmt::Display for NodeHealthState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Structured machine-readable mesh transport and authorization error code (ADR 0024).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MeshErrorKind {
+    PeerUnknown,
+    PeerAmbiguous,
+    PeerOffline,
+    PeerRevoked,
+    VersionSkew,
+    AuthDenied,
+    PolicyDenied,
+    LocalMeshDisabled,
+    ProxyHopLimit,
+    CertExpired,
+}
+
+impl MeshErrorKind {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::PeerUnknown => "peer_unknown",
+            Self::PeerAmbiguous => "peer_ambiguous",
+            Self::PeerOffline => "peer_offline",
+            Self::PeerRevoked => "peer_revoked",
+            Self::VersionSkew => "version_skew",
+            Self::AuthDenied => "auth_denied",
+            Self::PolicyDenied => "policy_denied",
+            Self::LocalMeshDisabled => "local_mesh_disabled",
+            Self::ProxyHopLimit => "proxy_hop_limit",
+            Self::CertExpired => "cert_expired",
+        }
+    }
+
+    /// Structured JSON-RPC server error code (`-32040..-32049`, ADR 0024).
+    pub const fn rpc_error_code(&self) -> i32 {
+        match self {
+            Self::PeerUnknown => -32040,
+            Self::PeerAmbiguous => -32041,
+            Self::PeerOffline => -32042,
+            Self::PeerRevoked => -32043,
+            Self::VersionSkew => -32044,
+            Self::AuthDenied => -32045,
+            Self::PolicyDenied => -32046,
+            Self::LocalMeshDisabled => -32047,
+            Self::ProxyHopLimit => -32048,
+            Self::CertExpired => -32049,
+        }
+    }
+}
+
+impl fmt::Display for MeshErrorKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Upgrade response returned by local-only `mesh.tunnel.open` before splicing raw NDJSON frames
+/// onto the authenticated `/epsilon/rpc/1` QUIC stream (ADR 0024).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TunnelOpenResponse {
+    pub attached: bool,
+    pub mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_id: Option<PeerId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub transport_path: TransportPath,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_addr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_version: Option<u32>,
+    #[serde(default)]
+    pub writable: bool,
+}
+
+/// Cryptographically signed peer endpoint announcement for Layer-C self-healing address gossip
+/// (`ALPN_MESH_CTRL`, ADR 0024, `PR-08`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedPeerEndpointRecord {
+    pub peer_id: PeerId,
+    pub endpoint_epoch_ms: u64,
+    #[serde(default)]
+    pub direct_addrs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_url: Option<String>,
+    pub signature_hex: String,
+}
+
+impl SignedPeerEndpointRecord {
+    /// Deterministic, domain-separated, length-prefixed canonical signing payload (`PR-08`).
+    ///
+    /// Uses domain tag `epsilon-peer-endpoint-v1\0` so signatures can never collide with
+    /// certificates, proxy requests, or sync envelopes.
+    pub fn canonical_bytes(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(256);
+        buf.extend_from_slice(b"epsilon-peer-endpoint-v1\0");
+        write_len_prefixed_str(&mut buf, self.peer_id.as_str());
+        buf.extend_from_slice(&self.endpoint_epoch_ms.to_be_bytes());
+        buf.extend_from_slice(&(self.direct_addrs.len() as u64).to_be_bytes());
+        for addr in &self.direct_addrs {
+            write_len_prefixed_str(&mut buf, addr);
+        }
+        match &self.relay_url {
+            None => buf.push(0),
+            Some(url) => {
+                buf.push(1);
+                write_len_prefixed_str(&mut buf, url);
+            }
+        }
+        buf
+    }
+}
+
+/// Mesh Gateway snapshot for one node (local or paired peer) (`[D71]`, ADR 0019, ADR 0024).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GatewayNodeSnapshot {
     pub peer_id: PeerId,
@@ -521,6 +1703,24 @@ pub struct GatewayNodeSnapshot {
     pub sessions: Vec<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_refreshed_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_state: Option<NodeHealthState>,
+    #[serde(default)]
+    pub transport_path: TransportPath,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_addr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_expires_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error_code: Option<MeshErrorKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
 }
 
 /// Aggregated Mesh Gateway snapshot returned by `mesh.gateway.snapshot` (`[D71]`, ADR 0019).
@@ -668,6 +1868,7 @@ mod tests {
             params: serde_json::json!({ "b": 2, "a": 1 }),
             issued_at_ms: 100,
             expires_at_ms: 60_100,
+            hop_count: 0,
             signature_hex: String::new(),
         };
         let mut req_b = req_a.clone();
@@ -763,5 +1964,196 @@ mod tests {
             let quoted = serde_json::to_string(blocked).unwrap();
             assert!(serde_json::from_str::<ReadOnlyProxyMethod>(&quoted).is_err());
         }
+    }
+
+    #[test]
+    fn daemon_rpc_method_bijection_access_classes_and_fail_closed() {
+        assert_eq!(DaemonRpcMethod::ALL.len(), 143);
+
+        let mut seen = std::collections::BTreeSet::new();
+        let mut counts = std::collections::BTreeMap::new();
+        for &method in DaemonRpcMethod::ALL {
+            let name = method.as_method_name();
+            assert!(seen.insert(name), "duplicate daemon rpc method '{name}'");
+            assert_eq!(DaemonRpcMethod::from_method_name(name), Some(method));
+            assert_eq!(method.to_string(), name);
+            assert_eq!(name.parse::<DaemonRpcMethod>().unwrap(), method);
+
+            let wire = serde_json::to_string(&method).expect("serialize DaemonRpcMethod");
+            assert_eq!(wire, format!("\"{name}\""));
+            let back: DaemonRpcMethod =
+                serde_json::from_str(&wire).expect("deserialize DaemonRpcMethod");
+            assert_eq!(back, method);
+
+            *counts.entry(method.access_class()).or_insert(0usize) += 1;
+            match method.access_class() {
+                RpcAccessClass::LocalOnly
+                | RpcAccessClass::OwnerAdmin
+                | RpcAccessClass::ProjectMutate => assert!(method.is_mutating()),
+                RpcAccessClass::ScopedRead
+                | RpcAccessClass::NodeRead
+                | RpcAccessClass::EventStream => assert!(!method.is_mutating()),
+            }
+        }
+
+        assert_eq!(counts[&RpcAccessClass::LocalOnly], 27);
+        assert_eq!(counts[&RpcAccessClass::OwnerAdmin], 42);
+        assert_eq!(counts[&RpcAccessClass::ProjectMutate], 35);
+        assert_eq!(counts[&RpcAccessClass::ScopedRead], 25);
+        assert_eq!(counts[&RpcAccessClass::NodeRead], 13);
+        assert_eq!(counts[&RpcAccessClass::EventStream], 1);
+
+        // Every ReadOnlyProxyMethod must exist in DaemonRpcMethod and be non-mutating.
+        for &ro in ReadOnlyProxyMethod::ALL {
+            let parsed = DaemonRpcMethod::from_method_name(ro.as_method_name())
+                .expect("every ReadOnlyProxyMethod must exist in DaemonRpcMethod");
+            assert!(
+                !parsed.is_mutating(),
+                "read-only proxy method '{ro}' must not be mutating"
+            );
+        }
+
+        // Spot-check key security tiers.
+        assert_eq!(
+            DaemonRpcMethod::MeshTunnelOpen.access_class(),
+            RpcAccessClass::LocalOnly
+        );
+        assert_eq!(
+            DaemonRpcMethod::MeshGatewayProxy.access_class(),
+            RpcAccessClass::LocalOnly
+        );
+        assert_eq!(
+            DaemonRpcMethod::PolicySet.access_class(),
+            RpcAccessClass::LocalOnly
+        );
+        assert_eq!(
+            DaemonRpcMethod::MeshNodeSummary.access_class(),
+            RpcAccessClass::NodeRead
+        );
+        assert_eq!(
+            DaemonRpcMethod::EventsSubscribe.access_class(),
+            RpcAccessClass::EventStream
+        );
+
+        // Unknown, whitespace, and case-mismatched methods MUST fail closed.
+        for bad in [
+            "",
+            "unknown.method",
+            "DAEMON.PING",
+            " daemon.ping",
+            "daemon.ping ",
+            "mesh.tunnel.open.extra",
+        ] {
+            assert_eq!(DaemonRpcMethod::from_method_name(bad), None);
+            assert!(bad.parse::<DaemonRpcMethod>().is_err());
+        }
+    }
+
+    #[test]
+    fn rpc_proxy_request_hop_count_v1_compat_and_signature_binding() {
+        let req_v1_json = serde_json::json!({
+            "request_id": "req-1",
+            "requester_peer": "peer-a",
+            "target_peer": "peer-b",
+            "method": "daemon.info",
+            "params": {},
+            "issued_at_ms": 1000,
+            "expires_at_ms": 61000,
+            "signature_hex": "aa"
+        });
+        let parsed: RpcProxyRequest =
+            serde_json::from_value(req_v1_json).expect("v1 request deserializes with hop_count=0");
+        assert_eq!(parsed.hop_count, 0);
+
+        let serialized = serde_json::to_value(&parsed).expect("serialize hop_count=0");
+        assert!(
+            serialized.get("hop_count").is_none(),
+            "hop_count == 0 must be omitted on the wire for v1 compatibility"
+        );
+
+        let mut hop1 = parsed.clone();
+        hop1.hop_count = 1;
+        let mut hop2 = parsed.clone();
+        hop2.hop_count = 2;
+        assert_ne!(parsed.canonical_bytes(), hop1.canonical_bytes());
+        assert_ne!(hop1.canonical_bytes(), hop2.canonical_bytes());
+
+        let hop1_json = serde_json::to_value(&hop1).expect("serialize hop_count=1");
+        assert_eq!(hop1_json["hop_count"], 1);
+    }
+
+    #[test]
+    fn gateway_node_snapshot_deserializes_legacy_v1_json_with_defaults() {
+        let legacy = serde_json::json!({
+            "peer_id": "peer-legacy",
+            "label": "orcrist",
+            "trust_tier": "dev_server",
+            "is_local": false,
+            "online": true
+        });
+        let snap: GatewayNodeSnapshot =
+            serde_json::from_value(legacy).expect("legacy GatewayNodeSnapshot deserializes");
+        assert_eq!(snap.health_state, None);
+        assert_eq!(snap.transport_path, TransportPath::Unknown);
+        assert_eq!(snap.rtt_ms, None);
+        assert_eq!(snap.active_addr, None);
+        assert_eq!(snap.daemon_version, None);
+        assert_eq!(snap.protocol_version, None);
+        assert_eq!(snap.cert_expires_at_ms, None);
+        assert_eq!(snap.last_error_code, None);
+        assert_eq!(snap.last_error, None);
+    }
+
+    #[test]
+    fn signed_peer_endpoint_record_canonical_bytes_domain_separated_and_injective() {
+        let rec_a = SignedPeerEndpointRecord {
+            peer_id: PeerId::from("peer-a"),
+            endpoint_epoch_ms: 1_700_000_000_000,
+            direct_addrs: vec!["10.0.0.1:4433".to_owned(), "10.0.0.2:4433".to_owned()],
+            relay_url: Some("https://relay.example.com".to_owned()),
+            signature_hex: String::new(),
+        };
+        let mut rec_b = rec_a.clone();
+        rec_b.direct_addrs = vec!["10.0.0.1:443310.0.0.2:4433".to_owned()];
+        assert_ne!(rec_a.canonical_bytes(), rec_b.canonical_bytes());
+
+        let mut rec_epoch = rec_a.clone();
+        rec_epoch.endpoint_epoch_ms += 1;
+        assert_ne!(rec_a.canonical_bytes(), rec_epoch.canonical_bytes());
+
+        let mut rec_no_relay = rec_a.clone();
+        rec_no_relay.relay_url = None;
+        assert_ne!(rec_a.canonical_bytes(), rec_no_relay.canonical_bytes());
+
+        assert!(
+            rec_a
+                .canonical_bytes()
+                .starts_with(b"epsilon-peer-endpoint-v1\0")
+        );
+    }
+
+    #[test]
+    fn tunnel_open_response_and_mesh_error_kind_round_trip() {
+        let resp = TunnelOpenResponse {
+            attached: true,
+            mode: "iroh_quic".to_owned(),
+            peer_id: Some(PeerId::from("peer-orcrist")),
+            label: Some("orcrist".to_owned()),
+            transport_path: TransportPath::DirectQuic,
+            rtt_ms: Some(3),
+            active_addr: Some("10.0.0.5:49152".to_owned()),
+            daemon_version: Some("0.1.0".to_owned()),
+            protocol_version: Some(2),
+            writable: true,
+        };
+        let wire = serde_json::to_string(&resp).expect("serialize TunnelOpenResponse");
+        let back: TunnelOpenResponse =
+            serde_json::from_str(&wire).expect("deserialize TunnelOpenResponse");
+        assert_eq!(back, resp);
+
+        assert_eq!(MeshErrorKind::VersionSkew.rpc_error_code(), -32044);
+        assert_eq!(MeshErrorKind::ProxyHopLimit.rpc_error_code(), -32048);
+        assert_eq!(NodeHealthState::default(), NodeHealthState::Offline);
+        assert_eq!(TransportPath::default(), TransportPath::Unknown);
     }
 }

@@ -652,6 +652,7 @@ async fn live_rpc_proxy_allowlist_ephemeral_scoping_spoofing_snapshot_and_budget
         params: json!({ "default_dev_server": "auto" }),
         issued_at_ms: now_ms,
         expires_at_ms: now_ms + 10_000,
+        hop_count: 0,
         signature_hex: String::new(),
     };
     raw_forbidden.signature_hex = laptop_key.sign(&raw_forbidden.canonical_bytes());
@@ -1033,6 +1034,7 @@ async fn live_rpc_proxy_allowlist_ephemeral_scoping_spoofing_snapshot_and_budget
         params: json!({}),
         issued_at_ms: now_ms,
         expires_at_ms: now_ms + 10_000,
+        hop_count: 0,
         signature_hex: String::new(),
     };
     let vm_key =

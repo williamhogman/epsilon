@@ -235,6 +235,15 @@ impl DaemonState {
             swarms: local_swarms,
             sessions: local_sessions,
             last_refreshed_ms: Some(now_ms),
+            health_state: None,
+            transport_path: Default::default(),
+            rtt_ms: None,
+            active_addr: None,
+            daemon_version: None,
+            protocol_version: None,
+            cert_expires_at_ms: None,
+            last_error_code: None,
+            last_error: None,
         };
 
         let mut nodes = vec![local_snapshot];
@@ -1079,6 +1088,7 @@ impl DaemonState {
                 params,
                 issued_at_ms: now_ms,
                 expires_at_ms: now_ms.saturating_add(DEFAULT_MAX_RPC_PROXY_TTL_MS),
+                hop_count: 0,
                 signature_hex: String::new(),
             },
             &local_key,
@@ -1261,6 +1271,15 @@ impl DaemonState {
             swarms,
             sessions,
             last_refreshed_ms: Some(now_ms),
+            health_state: None,
+            transport_path: Default::default(),
+            rtt_ms: None,
+            active_addr: None,
+            daemon_version: None,
+            protocol_version: None,
+            cert_expires_at_ms: None,
+            last_error_code: None,
+            last_error: None,
         };
 
         let mut cache = self.remote_gateway_snapshots().lock().await;
@@ -1299,6 +1318,15 @@ impl DaemonState {
             swarms: Vec::new(),
             sessions: Vec::new(),
             last_refreshed_ms: peer.last_seen_ms,
+            health_state: None,
+            transport_path: Default::default(),
+            rtt_ms: None,
+            active_addr: None,
+            daemon_version: None,
+            protocol_version: None,
+            cert_expires_at_ms: None,
+            last_error_code: None,
+            last_error: None,
         }
     }
 

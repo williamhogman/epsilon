@@ -1992,6 +1992,7 @@ impl AppState {
                 self.tree_overlay.rebuild(&self.tree_entries, head);
             }
             DaemonEvent::SnapshotCatchUp { .. } => unreachable!("handled above"),
+            DaemonEvent::Unknown { .. } => {}
         }
 
         true
@@ -3368,6 +3369,7 @@ impl AppState {
                 .as_ref()
                 .is_some_and(|r| &r.swarm_id == swarm_id),
             DaemonEvent::SnapshotCatchUp { .. } => true,
+            DaemonEvent::Unknown { .. } => false,
         }
     }
 

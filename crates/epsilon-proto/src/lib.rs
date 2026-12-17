@@ -29,9 +29,10 @@ pub use agent::{
 };
 pub use bus::{
     ALPN_DISPATCH, ALPN_FILE_TRANSFER, ALPN_MESH_CTRL, ALPN_RENDEZVOUS, ALPN_RPC_PROXY,
-    ALPN_SWARM_SYNC, CausalClock, FileTransferChunk, FileTransferHeader, JoinCertClaims,
-    MAX_PEER_ID_LEN, PeerId, PeerRole, RendezvousEnvelope, SignedJoinCert, SyncEnvelope,
-    SyncOpKind, TransportLayer,
+    ALPN_RPC_STREAM, ALPN_SWARM_SYNC, CausalClock, EPSILON_RPC_ALPN, FileTransferChunk,
+    FileTransferHeader, JoinCertClaims, MAX_PEER_ID_LEN, PeerId, PeerRole,
+    RPC_PROTOCOL_VERSION_CURRENT, RPC_PROTOCOL_VERSION_MIN, RendezvousEnvelope, SignedJoinCert,
+    SyncEnvelope, SyncOpKind, TransportLayer,
 };
 pub use card::{
     Card, CardChoice, CardKind, CardLifecycleState, CardPayload, CardResponse, CardResponsePayload,
@@ -51,10 +52,12 @@ pub use event::{DaemonEvent, StreamChannel};
 pub use inbox::{InboxProjectionItem, InboxProjectionSnapshot, InboxTier, InboxTierCounts};
 pub use mcp::{McpCallResult, McpServerHealth, McpServerInfo, McpToolInfo, McpTransportKind};
 pub use mesh::{
-    CrossNodeBudgetSummary, GatewayNodeSnapshot, MAX_NODE_LABEL_LEN, MESH_INVITE_TOKEN_VERSION,
-    MeshGatewaySnapshot, MeshInviteToken, NodeCapabilities, NodeCertClaims, NodeTrustTier,
-    PeerRecord, ProjectSpendReport, ReadOnlyProxyMethod, RpcProxyRequest, RpcProxyResponse,
-    RpcProxyWireFrame, SignedNodeCert, StreamScope,
+    CrossNodeBudgetSummary, DaemonRpcMethod, GatewayNodeSnapshot, MAX_NODE_LABEL_LEN,
+    MESH_INVITE_TOKEN_VERSION, MeshErrorKind, MeshGatewaySnapshot, MeshInviteToken,
+    NodeCapabilities, NodeCertClaims, NodeHealthState, NodeTrustTier, PeerRecord,
+    ProjectSpendReport, ReadOnlyProxyMethod, RpcAccessClass, RpcProxyRequest, RpcProxyResponse,
+    RpcProxyWireFrame, SignedNodeCert, SignedPeerEndpointRecord, StreamScope, TransportPath,
+    TunnelOpenResponse,
 };
 pub use model::{ModelConfig, PromptMode, ThinkingLevel, TokenUsage};
 pub use project::{
