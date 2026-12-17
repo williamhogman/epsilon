@@ -363,10 +363,13 @@ impl DaemonState {
     pub(super) async fn rpc_session_list(&self, params: Value) -> Result<Value, RpcError> {
         let params: SessionListParams = parse_optional_params(params)?;
         let ws_filter = params.workspace_path.as_deref().map(normalize_posix_path);
-        let sessions = self
+        let mut sessions = self
             .collect_session_summaries(ws_filter.as_deref())
             .await
             .map_err(map_core_err)?;
+        if !params.include_system {
+            sessions.retain(|s| !is_background_system_session(s));
+        }
         Ok(json!({ "sessions": sessions }))
     }
 
@@ -532,6 +535,9 @@ impl DaemonState {
                 false
             }
         };
+        if armed_in_turn {
+            record.cancel_notify.notify_waiters();
+        }
 
         let killed_fg = self
             .process
@@ -1555,6 +1561,7 @@ impl DaemonState {
             swarm_id,
             agent_name,
             control: StdMutex::new(control),
+            cancel_notify: Arc::new(tokio::sync::Notify::new()),
             event_tx: ev_tx,
             flush_events_tx: flush_tx,
             dispatch: StdMutex::new(dispatch_state),
@@ -1932,6 +1939,7 @@ impl DaemonState {
                             head_id: tree.head_id().cloned(),
                             swarm_id: meta.swarm_id.clone(),
                             agent_name: meta.agent_name.clone(),
+                            is_reflector: meta.is_reflector,
                             created_at_ms: meta.created_at_ms,
                             entries_count: tree.len(),
                         },
@@ -1995,9 +2003,33 @@ pub(super) fn build_summary_from_agent(agent: &AgentLoop) -> SessionSummary {
         head_id: agent.tree().head_id().cloned(),
         swarm_id: agent.config().swarm_id.clone(),
         agent_name: Some(agent.config().agent_name.clone()),
+        is_reflector: meta.is_some_and(|m| m.is_reflector),
         created_at_ms: meta.map(|m| m.created_at_ms).unwrap_or(0),
         entries_count: agent.tree().len(),
     }
+}
+
+/// Returns `true` iff a session is a background reflection or system audit session that should be
+/// hidden from default `session.list` and gateway sidebar snapshots (`#309`).
+///
+/// Matches persisted `is_reflector == true`, session IDs starting with `"refl_"`, or titles
+/// starting with `"self-reflect:"` (including legacy pre-Wave-2 audit sessions on disk).
+pub(crate) fn is_background_system_session_parts(
+    session_id: &str,
+    title: Option<&str>,
+    is_reflector: bool,
+) -> bool {
+    is_reflector
+        || session_id.starts_with("refl_")
+        || title.is_some_and(|t| t.starts_with("self-reflect:"))
+}
+
+pub(crate) fn is_background_system_session(summary: &SessionSummary) -> bool {
+    is_background_system_session_parts(
+        summary.session_id.as_str(),
+        summary.title.as_deref(),
+        summary.is_reflector,
+    )
 }
 
 pub(super) fn collect_tree_entries(tree: &SessionTree) -> Vec<SessionEntry> {

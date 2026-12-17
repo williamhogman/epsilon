@@ -3,19 +3,26 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
+use std::time::Duration;
 
-use epsilon_core::{CoreError, CoreResult, QueuedSystemNotice, TurnRunSummary};
+use epsilon_core::{
+    AgentLoop, CoreError, CoreResult, QueuedSystemNotice, SwarmManager, TurnRunSummary,
+};
 use epsilon_proto::{
-    BoardMessage, CausalProvenance, DaemonEvent, EntryKind, EventScope, MemberState, PromptMode,
-    SessionEntry, SessionId, SessionMeta, SessionOutcome, SessionState, SwarmId, SystemNoticeKind,
-    TaskInfo, TokenUsage,
+    BoardMessage, BoardPayload, CausalProvenance, DaemonEvent, EntryKind, EventScope, MemberState,
+    PromptMode, SessionEntry, SessionId, SessionMeta, SessionOutcome, SessionState, SwarmId,
+    SystemNoticeKind, TaskInfo, TokenUsage,
 };
 use tokio::sync::oneshot;
 use tracing::{info, warn};
 
 use super::compaction::last_assistant_prompt_tokens;
-use super::rpc_session::collect_tree_entries;
-use super::{DaemonState, PendingSessionWork, SessionRecord, clone_core_error};
+use super::rpc_session::{
+    collect_tree_entries, is_background_system_session, is_background_system_session_parts,
+};
+use super::{
+    DaemonState, MAX_TRANSIENT_TURN_RETRIES, PendingSessionWork, SessionRecord, clone_core_error,
+};
 
 /// Panic-safe RAII guard ensuring every `run_session_driver` exit path (normal return,
 /// cancellation, or panic) clears dispatch flags when needed, decrements `active_drivers`,
@@ -251,6 +258,7 @@ impl DaemonState {
     ) {
         let mut final_waiters: Option<FinalTurnWaiters> = None;
         let mut final_telemetry: Option<PostTurnTelemetrySnapshot> = None;
+        let mut completion_candidate: Option<CompletionNoticeCandidate> = None;
 
         loop {
             let next_work = {
@@ -394,6 +402,7 @@ impl DaemonState {
             };
 
             let mut budget_blocked_control = preflight.is_err() && was_run_existing_head;
+            let mut board_seq_before_turn: Option<u64> = None;
 
             if preflight.is_ok()
                 && !matches!(next_work, PendingSessionWork::ConsumeCancel)
@@ -401,6 +410,9 @@ impl DaemonState {
                 && let Some(swarm_arc) = self.swarms.lock().await.get(swarm_id).cloned()
             {
                 let mut swarm = swarm_arc.lock().await;
+                if member_name != epsilon_core::COORDINATOR_NAME {
+                    board_seq_before_turn = Some(swarm.last_board_seq());
+                }
                 if swarm.member(member_name).is_some_and(|m| {
                     m.state != MemberState::Working && m.state != MemberState::Killed
                 }) {
@@ -410,6 +422,7 @@ impl DaemonState {
                 }
             }
 
+            let mut retry_aborted_by_drain = false;
             let (mut result, done_tx) = match preflight {
                 Err(preflight_err) => {
                     let done_tx = match next_work {
@@ -425,7 +438,14 @@ impl DaemonState {
                         mode,
                         expected_epoch: _,
                         done_tx,
-                    } => (agent.submit_prompt(text, mode).await, done_tx),
+                    } => {
+                        let initial = agent.submit_prompt(text, mode).await;
+                        let (res, aborted_by_drain) = self
+                            .finish_or_retry_transient_turn(&record, &mut agent, initial)
+                            .await;
+                        retry_aborted_by_drain |= aborted_by_drain;
+                        (res, done_tx)
+                    }
                     PendingSessionWork::Notice { notice, done_tx } => {
                         let res = match agent
                             .deliver_system_notice(
@@ -436,7 +456,14 @@ impl DaemonState {
                             )
                             .await
                         {
-                            Ok(_) => agent.run_pending().await,
+                            Ok(_) => {
+                                let initial = agent.run_pending().await;
+                                let (res, aborted_by_drain) = self
+                                    .finish_or_retry_transient_turn(&record, &mut agent, initial)
+                                    .await;
+                                retry_aborted_by_drain |= aborted_by_drain;
+                                res
+                            }
                             Err(err) => Err(err),
                         };
                         (res, done_tx)
@@ -463,14 +490,28 @@ impl DaemonState {
                             )
                             .await
                         {
-                            Ok(_) => agent.run_pending().await,
+                            Ok(_) => {
+                                let initial = agent.run_pending().await;
+                                let (res, aborted_by_drain) = self
+                                    .finish_or_retry_transient_turn(&record, &mut agent, initial)
+                                    .await;
+                                retry_aborted_by_drain |= aborted_by_drain;
+                                res
+                            }
                             Err(err) => Err(err),
                         };
                         (res, None)
                     }
                     PendingSessionWork::TaskCompleted(task) => {
                         let res = match agent.deliver_task_completed(&task).await {
-                            Ok(_) => agent.run_pending().await,
+                            Ok(_) => {
+                                let initial = agent.run_pending().await;
+                                let (res, aborted_by_drain) = self
+                                    .finish_or_retry_transient_turn(&record, &mut agent, initial)
+                                    .await;
+                                retry_aborted_by_drain |= aborted_by_drain;
+                                res
+                            }
                             Err(err) => Err(err),
                         };
                         (res, None)
@@ -491,7 +532,14 @@ impl DaemonState {
                             )
                             .await
                         {
-                            Ok(_) => agent.run_pending().await,
+                            Ok(_) => {
+                                let initial = agent.run_pending().await;
+                                let (res, aborted_by_drain) = self
+                                    .finish_or_retry_transient_turn(&record, &mut agent, initial)
+                                    .await;
+                                retry_aborted_by_drain |= aborted_by_drain;
+                                res
+                            }
                             Err(err) => Err(err),
                         };
                         (res, None)
@@ -499,7 +547,14 @@ impl DaemonState {
                     PendingSessionWork::Compact { .. } => {
                         unreachable!("PendingSessionWork::Compact handled before turn dispatch")
                     }
-                    PendingSessionWork::RunExistingHead => (agent.run_pending().await, None),
+                    PendingSessionWork::RunExistingHead => {
+                        let initial = agent.run_pending().await;
+                        let (res, aborted_by_drain) = self
+                            .finish_or_retry_transient_turn(&record, &mut agent, initial)
+                            .await;
+                        retry_aborted_by_drain |= aborted_by_drain;
+                        (res, None)
+                    }
                     PendingSessionWork::ConsumeCancel => {
                         let reason = record
                             .dispatch
@@ -560,7 +615,12 @@ impl DaemonState {
                         dispatch.pending_cancel_reason = None;
                         break;
                     }
-                    match agent.run_pending().await {
+                    let extra_initial = agent.run_pending().await;
+                    let (extra_res, extra_aborted_by_drain) = self
+                        .finish_or_retry_transient_turn(&record, &mut agent, extra_initial)
+                        .await;
+                    retry_aborted_by_drain |= extra_aborted_by_drain;
+                    match extra_res {
                         Ok(extra) => {
                             if extra.total_usage != TokenUsage::default() {
                                 self.record_session_project_usage(&record, extra.total_usage)
@@ -685,15 +745,44 @@ impl DaemonState {
 
             // Snapshot transcript for zero-token `[D79]` post-session telemetry while holding
             // `agent` (hard `PR-08` zero-recursion check: immediately skip reflector sessions!).
-            let post_turn_telemetry: Option<PostTurnTelemetrySnapshot> = if was_consume_cancel {
+            let meta_opt = if was_consume_cancel {
                 None
             } else {
-                let meta_opt = agent.tree().active_branch().ok().and_then(|b| {
+                agent.tree().active_branch().ok().and_then(|b| {
                     b.first().and_then(|e| match &e.kind {
                         EntryKind::SessionMeta(m) => Some(m.clone()),
                         _ => None,
                     })
+                })
+            };
+            if let Some(seq_before) = board_seq_before_turn {
+                let excluded = match &meta_opt {
+                    Some(meta) => {
+                        meta.is_reflector
+                            || self.is_session_causally_excluded(meta)
+                            || is_background_system_session_parts(
+                                meta.session_id.as_str(),
+                                meta.title.as_deref(),
+                                meta.is_reflector,
+                            )
+                    }
+                    None => is_background_system_session(&record.summary()),
+                } || turn_provenance
+                    .as_ref()
+                    .is_some_and(|p| p.no_recurse_inherited);
+                let clean_completion = !was_consume_cancel
+                    && matches!(&result, Ok(summary) if !summary.cancelled && summary.model_turns > 0);
+                completion_candidate = Some(CompletionNoticeCandidate {
+                    board_seq_before_turn: seq_before,
+                    excluded,
+                    clean_completion,
                 });
+            } else {
+                completion_candidate = None;
+            }
+            let post_turn_telemetry: Option<PostTurnTelemetrySnapshot> = if was_consume_cancel {
+                None
+            } else {
                 match meta_opt {
                     Some(meta) if !self.is_session_causally_excluded(&meta) => {
                         let entries = collect_tree_entries(agent.tree());
@@ -731,7 +820,7 @@ impl DaemonState {
                 && let (Some(swarm_id), Some(member_name)) = (&record.swarm_id, &record.agent_name)
                 && member_name != epsilon_core::COORDINATOR_NAME
             {
-                let should_alert = {
+                let should_alert = !retry_aborted_by_drain && {
                     let dispatch = record
                         .dispatch
                         .lock()
@@ -832,12 +921,142 @@ impl DaemonState {
         // Driver exited (`dispatch.running == false`). Transition non-killed swarm member from
         // `Working` -> `Waiting` ONLY if no new work, running background tasks, or concurrent
         // board/stall wake-up arrived (P0.3).
-        self.maybe_transition_swarm_member_to_waiting(&record).await;
+        let transitioned = self.maybe_transition_swarm_member_to_waiting(&record).await;
+        if transitioned
+            && !self.is_draining()
+            && let Some(cand) = completion_candidate
+            && cand.clean_completion
+            && !cand.excluded
+        {
+            self.maybe_post_worker_completion_notice(&record, cand.board_seq_before_turn)
+                .await;
+        }
         // Drop `driver_guard` BEFORE resolving final waiters so both `daemon.drain` waiters
         // and `session.prompt(wait: true)` callers observe `active_drivers == 0` immediately.
         drop(driver_guard);
         if let Some(waiters) = final_waiters {
             resolve_turn_waiters(waiters.control_waiters, waiters.done_tx, waiters.result);
+        }
+    }
+
+    async fn finish_or_retry_transient_turn(
+        &self,
+        record: &SessionRecord,
+        agent: &mut AgentLoop,
+        mut result: CoreResult<TurnRunSummary>,
+    ) -> (CoreResult<TurnRunSummary>, bool) {
+        let mut retry_idx: usize = 0;
+        let mut aborted_by_drain = false;
+        while let Err(ref err) = result {
+            if !is_transient_model_error(err) || retry_idx >= MAX_TRANSIENT_TURN_RETRIES {
+                break;
+            }
+            let backoff_ms = self
+                .config
+                .transient_retry_base_backoff_ms
+                .saturating_mul(1u64 << retry_idx);
+            warn!(
+                "session '{}' transient model error (retry {}/{}, backoff={}ms): {}",
+                record.session_id,
+                retry_idx + 1,
+                MAX_TRANSIENT_TURN_RETRIES,
+                backoff_ms,
+                err
+            );
+            match self.wait_transient_retry_backoff(record, backoff_ms).await {
+                RetryWaitOutcome::Proceed => {}
+                RetryWaitOutcome::Cancelled => {
+                    let reason = record
+                        .dispatch
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .pending_cancel_reason
+                        .take();
+                    let _ = agent.cancel(reason).await;
+                    return (
+                        Ok(TurnRunSummary {
+                            cancelled: true,
+                            final_state: agent.state(),
+                            ..TurnRunSummary::default()
+                        }),
+                        false,
+                    );
+                }
+                RetryWaitOutcome::Draining => {
+                    aborted_by_drain = true;
+                    break;
+                }
+            }
+            if let Err(budget_err) = self.check_session_project_budget(record).await {
+                return (Err(budget_err), false);
+            }
+            retry_idx += 1;
+            // Retry directly via `run_pending()` on the existing session head so `UserMessage` /
+            // `SystemNotice` entries are NEVER duplicated in JSONL (`#309`).
+            result = agent.run_pending().await;
+        }
+        (result, aborted_by_drain)
+    }
+
+    async fn wait_transient_retry_backoff(
+        &self,
+        record: &SessionRecord,
+        backoff_ms: u64,
+    ) -> RetryWaitOutcome {
+        let check_abort = || -> Option<RetryWaitOutcome> {
+            if record.control().is_cancel_requested() {
+                return Some(RetryWaitOutcome::Cancelled);
+            }
+            let dispatch = record
+                .dispatch
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if dispatch.killed || dispatch.terminating || self.is_session_killed(&record.session_id)
+            {
+                return Some(RetryWaitOutcome::Cancelled);
+            }
+            if self.is_draining() {
+                return Some(RetryWaitOutcome::Draining);
+            }
+            None
+        };
+
+        if let Some(outcome) = check_abort() {
+            return outcome;
+        }
+        if backoff_ms == 0 {
+            return RetryWaitOutcome::Proceed;
+        }
+
+        let sleep = tokio::time::sleep(Duration::from_millis(backoff_ms));
+        tokio::pin!(sleep);
+        loop {
+            let cancel_notified = record.cancel_notify.notified();
+            let drain_notified = self.drain_notify.notified();
+            tokio::pin!(cancel_notified);
+            tokio::pin!(drain_notified);
+            // Register waiters eagerly BEFORE `check_abort()` so concurrent `notify_waiters()`
+            // calls from `session.cancel`, `swarm.kill`, or `daemon.drain` can never be lost.
+            cancel_notified.as_mut().enable();
+            drain_notified.as_mut().enable();
+            if let Some(outcome) = check_abort() {
+                return outcome;
+            }
+            tokio::select! {
+                () = &mut sleep => {
+                    return check_abort().unwrap_or(RetryWaitOutcome::Proceed);
+                }
+                () = &mut cancel_notified => {
+                    if let Some(outcome) = check_abort() {
+                        return outcome;
+                    }
+                }
+                () = &mut drain_notified => {
+                    if let Some(outcome) = check_abort() {
+                        return outcome;
+                    }
+                }
+            }
         }
     }
 
@@ -853,13 +1072,16 @@ impl DaemonState {
         };
 
         let sanitized = sanitize_fault_alert_text(err_text, 400);
-        let body = format!(
-            "[daemon fault alert] @coordinator worker '{member_name}' (session '{session_id}') hit an unrecoverable turn error: {sanitized}"
-        );
-        let explicit_to = vec![epsilon_core::COORDINATOR_NAME.to_owned()];
 
         let post_outcome = {
             let mut swarm = swarm_arc.lock().await;
+            let Some(parent_target) = resolve_worker_parent_target(&swarm, member_name) else {
+                return;
+            };
+            let body = format!(
+                "[daemon fault alert] @{parent_target} worker '{member_name}' (session '{session_id}') hit an unrecoverable turn error: {sanitized}"
+            );
+            let explicit_to = vec![parent_target.clone()];
             let res = swarm
                 .post_board(member_name, body, &explicit_to, false)
                 .await;
@@ -879,20 +1101,20 @@ impl DaemonState {
                             );
                         }
                     }
-                    Ok((msg, wakes, meta, guards))
+                    Ok((parent_target, msg, wakes, meta, guards))
                 }
                 Err(err) => Err(err),
             }
         };
 
         match post_outcome {
-            Ok((msg, wakes, meta, guards)) => {
+            Ok((parent_target, msg, wakes, meta, guards)) => {
                 if let Err(err) = self
                     .deliver_board_wakeups(swarm_id, member_name, msg.seq, &wakes, &meta)
                     .await
                 {
                     warn!(
-                        "failed to wake coordinator for worker '{member_name}' turn error in swarm '{swarm_id}': {err}"
+                        "failed to wake parent '{parent_target}' for worker '{member_name}' turn error in swarm '{swarm_id}': {err}"
                     );
                 }
                 drop(guards);
@@ -908,7 +1130,143 @@ impl DaemonState {
         }
     }
 
-    pub(super) async fn maybe_transition_swarm_member_to_waiting(&self, record: &SessionRecord) {
+    pub(super) async fn maybe_post_worker_completion_notice(
+        self: &Arc<Self>,
+        record: &SessionRecord,
+        board_seq_before_turn: u64,
+    ) {
+        let (Some(swarm_id), Some(member_name)) = (&record.swarm_id, &record.agent_name) else {
+            return;
+        };
+        if member_name == epsilon_core::COORDINATOR_NAME || self.is_draining() {
+            return;
+        }
+        let still_idle = {
+            let dispatch = record
+                .dispatch
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let ctrl = record.control();
+            !dispatch.running
+                && !dispatch.killed
+                && !dispatch.terminating
+                && dispatch.inbox.is_empty()
+                && !ctrl.has_pending_steer()
+                && !ctrl.has_pending_follow_up()
+                && !self.is_session_killed(&record.session_id)
+                && !self.is_session_waking(&record.session_id)
+                && !self.has_running_tasks_for_session(&record.session_id)
+        };
+        if !still_idle {
+            return;
+        }
+
+        let Some(swarm_arc) = self.swarms.lock().await.get(swarm_id).cloned() else {
+            return;
+        };
+
+        let post_outcome = {
+            let mut swarm = swarm_arc.lock().await;
+            // Re-verify `still_idle` and `!is_draining()` atomically inside `swarm_arc` (dropping
+            // leaf `record.dispatch` before any `.await`) to close the TOCTOU window against
+            // concurrent prompts, wake-ups, background tasks, or `daemon.drain`.
+            let still_idle_locked = !self.is_draining() && {
+                let dispatch = record
+                    .dispatch
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let ctrl = record.control();
+                !dispatch.running
+                    && !dispatch.killed
+                    && !dispatch.terminating
+                    && dispatch.inbox.is_empty()
+                    && !ctrl.has_pending_steer()
+                    && !ctrl.has_pending_follow_up()
+                    && !self.is_session_killed(&record.session_id)
+                    && !self.is_session_waking(&record.session_id)
+                    && !self.has_running_tasks_for_session(&record.session_id)
+            };
+            if !still_idle_locked
+                || swarm
+                    .member(member_name)
+                    .is_none_or(|m| m.state != MemberState::Waiting)
+            {
+                return;
+            }
+            let Some(parent_target) = resolve_worker_parent_target(&swarm, member_name) else {
+                return;
+            };
+            if worker_addressed_parent_since(
+                &swarm,
+                member_name,
+                &parent_target,
+                board_seq_before_turn,
+            ) {
+                return;
+            }
+            let body = format!(
+                "[daemon completion notice] @{parent_target} worker '{member_name}' (session '{}') finished its turn and returned to waiting without mentioning @{parent_target}. Check its output or retire it if done.",
+                record.session_id
+            );
+            let explicit_to = vec![parent_target.clone()];
+            let res = swarm
+                .post_board(epsilon_core::SYSTEM_ACTOR_NAME, body, &explicit_to, false)
+                .await;
+            match res {
+                Ok((msg, wakes)) => {
+                    let mut meta = BTreeMap::new();
+                    let mut guards = Vec::with_capacity(wakes.len());
+                    for w in &wakes {
+                        guards.push(self.begin_session_wakeup(&w.session_id));
+                        if let Some(m) = swarm.member(&w.member) {
+                            meta.insert(
+                                w.member.clone(),
+                                (
+                                    m.workspace_path.clone(),
+                                    swarm.member_session_path(&w.member),
+                                ),
+                            );
+                        }
+                    }
+                    Ok((parent_target, msg, wakes, meta, guards))
+                }
+                Err(err) => Err(err),
+            }
+        };
+
+        match post_outcome {
+            Ok((parent_target, msg, wakes, meta, guards)) => {
+                if let Err(err) = self
+                    .deliver_board_wakeups(
+                        swarm_id,
+                        epsilon_core::SYSTEM_ACTOR_NAME,
+                        msg.seq,
+                        &wakes,
+                        &meta,
+                    )
+                    .await
+                {
+                    warn!(
+                        "failed to wake parent '{parent_target}' for worker '{member_name}' completion in swarm '{swarm_id}': {err}"
+                    );
+                }
+                drop(guards);
+                self.flush_swarm_events(swarm_id).await;
+                self.notify_swarm_activity(swarm_id).await;
+                self.sync_swarm_stall_status(swarm_id).await;
+            }
+            Err(err) => {
+                warn!(
+                    "failed to post worker completion notice for '{member_name}' in swarm '{swarm_id}': {err}"
+                );
+            }
+        }
+    }
+
+    pub(super) async fn maybe_transition_swarm_member_to_waiting(
+        &self,
+        record: &SessionRecord,
+    ) -> bool {
         if let (Some(swarm_id), Some(member_name)) = (&record.swarm_id, &record.agent_name) {
             let swarm_opt = self.swarms.lock().await.get(swarm_id).cloned();
             if let Some(swarm_arc) = swarm_opt {
@@ -947,10 +1305,227 @@ impl DaemonState {
                         self.notify_swarm_activity(swarm_id).await;
                     }
                     self.sync_swarm_stall_status(swarm_id).await;
+                    return true;
                 }
             }
         }
+        false
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CompletionNoticeCandidate {
+    board_seq_before_turn: u64,
+    excluded: bool,
+    clean_completion: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RetryWaitOutcome {
+    Proceed,
+    Cancelled,
+    Draining,
+}
+
+/// Fail-closed classifier identifying transient model transport/provider failures eligible for
+/// bounded exponential backoff retry (`#309`).
+///
+/// Strictly returns `false` for non-`CoreError::Model` errors (`Cancelled`, `InvalidState`,
+/// validation/budget errors) and for client/auth errors (`HTTP 400/401/403/404/422`,
+/// `INVALID_ARGUMENT`, `UNAUTHENTICATED`, `PERMISSION_DENIED`).
+pub fn is_transient_model_error(err: &CoreError) -> bool {
+    let CoreError::Model(msg) = err else {
+        return false;
+    };
+    let lower = msg.to_ascii_lowercase();
+
+    // Fail-closed deny-list: never retry client/auth/validation/policy/budget failures.
+    if has_http_status_code(&lower, 400)
+        || has_http_status_code(&lower, 401)
+        || has_http_status_code(&lower, 403)
+        || has_http_status_code(&lower, 404)
+        || has_http_status_code(&lower, 422)
+        || lower.contains("invalid_argument")
+        || lower.contains("unauthenticated")
+        || lower.contains("permission_denied")
+        || lower.contains("bad request")
+        || lower.contains("unauthorized")
+        || lower.contains("forbidden")
+        || lower.contains("blocked prompt")
+        || lower.contains("configuration error")
+        || lower.contains("not configured")
+        || lower.contains("not logged in")
+        || lower.contains("exceeded max_turn_iterations")
+        || lower.contains("budget exhausted")
+        || lower.contains("budget exceeded")
+    {
+        return false;
+    }
+
+    // Transient HTTP status codes.
+    if has_http_status_code(&lower, 429)
+        || has_http_status_code(&lower, 500)
+        || has_http_status_code(&lower, 502)
+        || has_http_status_code(&lower, 503)
+        || has_http_status_code(&lower, 504)
+    {
+        return true;
+    }
+
+    // Transient provider / gRPC status tokens.
+    if lower.contains("resource_exhausted")
+        || lower.contains("unavailable")
+        || lower.contains("deadline_exceeded")
+        || has_uppercase_token(msg, "INTERNAL")
+        || lower.contains("internal server error")
+        || lower.contains("internal error")
+        || lower.contains("server error")
+        || lower.contains("rate limited")
+        || lower.contains("too many requests")
+        || lower.contains("bad gateway")
+        || lower.contains("gateway timeout")
+        || lower.contains("overloaded")
+    {
+        return true;
+    }
+
+    // Transient transport / mid-stream drops.
+    lower.contains("connection reset")
+        || lower.contains("connection refused")
+        || lower.contains("connection closed")
+        || lower.contains("connection aborted")
+        || lower.contains("broken pipe")
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("unexpected eof")
+        || lower.contains("early eof")
+        || lower.contains("eof while")
+        || lower.contains("stream drop")
+        || lower.contains("stream dropped")
+        || lower.contains("dropped mid-stream")
+        || lower.contains("stream closed")
+        || lower.contains("stream reset")
+        || lower.contains("error decoding response body")
+        || lower.contains("error reading a body")
+        || lower.contains("incomplete message")
+        || lower.contains("body error")
+        || lower.contains("dns error")
+        || lower.contains("failed to lookup address")
+        || lower.contains("network unreachable")
+        || lower.contains("try again")
+}
+
+fn has_http_status_code(lower: &str, code: u16) -> bool {
+    let code_str = code.to_string();
+    let patterns = [
+        format!("http {code_str}"),
+        format!("http/1.1 {code_str}"),
+        format!("http/2 {code_str}"),
+        format!("status {code_str}"),
+        format!("status: {code_str}"),
+        format!("status={code_str}"),
+        format!("code {code_str}"),
+        format!("code: {code_str}"),
+        format!("code\": {code_str}"),
+        format!("code\":{code_str}"),
+    ];
+    patterns.iter().any(|pat| contains_token(lower, pat))
+}
+
+fn contains_token(haystack: &str, needle: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let mut start = 0;
+    while let Some(offset) = haystack[start..].find(needle) {
+        let idx = start + offset;
+        let end = idx + needle.len();
+        let before_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let after_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+fn has_uppercase_token(raw: &str, token: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let mut start = 0;
+    while let Some(offset) = raw[start..].find(token) {
+        let idx = start + offset;
+        let end = idx + token.len();
+        let before_ok =
+            idx == 0 || !(bytes[idx - 1].is_ascii_alphanumeric() || bytes[idx - 1] == b'_');
+        let after_ok =
+            end == bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+        if before_ok && after_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+/// Resolve the active parent lead for a non-coordinator swarm worker (`#309`).
+///
+/// Prefers `spawned_by` (falling back to `parent`), then falls back to `coordinator` when the
+/// immediate parent is missing or killed. Returns `None` for `coordinator`, killed/missing
+/// workers, archived swarms, or when no live target exists.
+pub(super) fn resolve_worker_parent_target(
+    swarm: &SwarmManager,
+    member_name: &str,
+) -> Option<String> {
+    if member_name == epsilon_core::COORDINATOR_NAME || swarm.roster().archived {
+        return None;
+    }
+    let member = swarm.member(member_name)?;
+    if member.state == MemberState::Killed {
+        return None;
+    }
+    if let Some(parent_name) = member.spawned_by.as_deref().or(member.parent.as_deref())
+        && parent_name != member_name
+        && swarm
+            .member(parent_name)
+            .is_some_and(|p| p.state != MemberState::Killed)
+    {
+        return Some(parent_name.to_owned());
+    }
+    if swarm
+        .member(epsilon_core::COORDINATOR_NAME)
+        .is_some_and(|c| c.state != MemberState::Killed)
+    {
+        return Some(epsilon_core::COORDINATOR_NAME.to_owned());
+    }
+    None
+}
+
+fn worker_addressed_parent_since(
+    swarm: &SwarmManager,
+    member_name: &str,
+    parent_name: &str,
+    since_seq: u64,
+) -> bool {
+    swarm.board_entries(since_seq).iter().any(|entry| {
+        if entry.from != member_name {
+            return false;
+        }
+        let mentioned = entry.mentions.iter().any(|m| {
+            let clean = m.trim_start_matches('@');
+            clean == parent_name || clean == epsilon_core::BROADCAST_TARGET_NAME
+        });
+        if mentioned {
+            return true;
+        }
+        if let Some(BoardPayload::Card(card)) = &entry.payload
+            && card.to.iter().any(|t| {
+                let clean = t.trim_start_matches('@');
+                clean == parent_name || clean == epsilon_core::BROADCAST_TARGET_NAME
+            })
+        {
+            return true;
+        }
+        false
+    })
 }
 
 /// Coalesce consecutive queued `TaskCompleted` or `SwarmMention` follow-up items for the same
@@ -1190,5 +1765,68 @@ pub(super) fn fail_pending_work(work: PendingSessionWork, err: CoreError) {
             let _ = tx.send(Err(err));
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transient_model_error_classifier_is_strictly_fail_closed() {
+        // Positive transient cases
+        for msg in [
+            "Gemini API rate limited (HTTP 429): RESOURCE_EXHAUSTED",
+            "Gemini API server error (HTTP 500): INTERNAL",
+            "OpenAI API server error (HTTP 502): bad gateway",
+            "Gemini API server error (HTTP 503): UNAVAILABLE",
+            "OpenAI API server error (HTTP 504): DEADLINE_EXCEEDED",
+            "OpenAI SSE stream error: connection reset by peer",
+            "connection refused connecting to upstream",
+            "connection closed before message completed",
+            "request timed out awaiting response",
+            "unexpected EOF while reading SSE stream",
+            "stream dropped mid-stream",
+            "gRPC status: INTERNAL error from provider",
+            "HTTP 503 service unavailable",
+        ] {
+            assert!(
+                is_transient_model_error(&CoreError::Model(msg.to_owned())),
+                "expected transient=true for: {msg}"
+            );
+        }
+
+        // Strict non-transient model errors
+        for msg in [
+            "Gemini API bad request (HTTP 400): INVALID_ARGUMENT: bad tool schema",
+            "Gemini API bad request (HTTP 400): request timeout field must be positive",
+            "Gemini API unauthorized (HTTP 401): UNAUTHENTICATED",
+            "Gemini API forbidden (HTTP 403): PERMISSION_DENIED: service unavailable for key",
+            "OpenAI API not found (HTTP 404): model does not exist",
+            "OpenAI API HTTP error (HTTP 422): invalid input",
+            "Gemini blocked prompt: SAFETY",
+            "model configuration error: missing API key",
+            "simulated ENOSPC / upstream failure mentioning @all",
+            "no scripted turn queued in FakeModelClient",
+            "exceeded max_turn_iterations (100)",
+            "project budget exhausted",
+        ] {
+            assert!(
+                !is_transient_model_error(&CoreError::Model(msg.to_owned())),
+                "expected transient=false for: {msg}"
+            );
+        }
+
+        // Non-Model CoreError variants MUST ALWAYS return false.
+        assert!(!is_transient_model_error(&CoreError::Cancelled));
+        assert!(!is_transient_model_error(&CoreError::InvalidState(
+            "HTTP 503 budget exceeded".to_owned()
+        )));
+        assert!(!is_transient_model_error(&CoreError::Io(
+            "connection reset".to_owned()
+        )));
+        assert!(!is_transient_model_error(&CoreError::InvalidEntry(
+            "HTTP 500".to_owned()
+        )));
     }
 }

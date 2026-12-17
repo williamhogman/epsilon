@@ -1817,6 +1817,8 @@ mod tests {
             members,
             stall_timeout_ms: None,
             created_at_ms: 1,
+            archived: false,
+            archived_at_ms: None,
         };
         let board = vec![BoardMessage {
             seq: 1,

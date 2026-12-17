@@ -226,6 +226,8 @@ pub(super) struct SessionCreateParams {
 pub(super) struct SessionListParams {
     #[serde(default)]
     pub(super) workspace_path: Option<String>,
+    #[serde(default)]
+    pub(super) include_system: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -481,6 +483,18 @@ pub(super) struct UserAgentBackupApplyParams {
 pub(super) struct SwarmListParams {
     #[serde(default)]
     pub(super) project: Option<ProjectSlug>,
+    #[serde(default)]
+    pub(super) include_archived: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SwarmArchiveParams {
+    pub(super) swarm_id: SwarmId,
+    #[serde(default)]
+    pub(super) unarchive: bool,
+    #[serde(default)]
+    pub(super) force: bool,
 }
 
 #[derive(Debug, Deserialize)]

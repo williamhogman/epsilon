@@ -507,13 +507,17 @@ async fn run_session_cli_command(
 ) -> CliResult<()> {
     let json_out = args.json;
     match args.command {
-        SessionCliCommands::List => {
+        SessionCliCommands::List { include_system } => {
+            let mut params = serde_json::Map::new();
+            if include_system {
+                params.insert("include_system".to_owned(), json!(true));
+            }
             let val = crate::status::call_read_rpc_with_node(
                 client,
                 node_target,
                 None,
                 ReadOnlyProxyMethod::SessionList.as_method_name(),
-                json!({}),
+                Value::Object(params),
             )
             .await?;
             if json_out {

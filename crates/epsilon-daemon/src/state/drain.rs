@@ -163,6 +163,7 @@ impl DaemonState {
         }
 
         self.draining.store(true, Ordering::SeqCst);
+        self.drain_notify.notify_waiters();
         let timeout_ms = params.timeout_ms.unwrap_or(DEFAULT_DRAIN_TIMEOUT_MS);
         let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
 

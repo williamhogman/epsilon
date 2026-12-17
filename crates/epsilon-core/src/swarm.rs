@@ -796,6 +796,8 @@ impl SwarmManager {
             members,
             stall_timeout_ms: config.stall_timeout_ms,
             created_at_ms: now_ms,
+            archived: false,
+            archived_at_ms: None,
         };
 
         // Initialize coordinator's durable root session log.
@@ -953,6 +955,8 @@ impl SwarmManager {
             members,
             stall_timeout_ms: config.stall_timeout_ms,
             created_at_ms: now_ms,
+            archived: false,
+            archived_at_ms: None,
         };
 
         let sync = OfflineSwarmSync::new(roster.swarm_id.clone());
@@ -1273,6 +1277,9 @@ impl SwarmManager {
     /// Single-source-of-truth `(all_waiting, has_active_workers)` readiness calculation shared
     /// between `SwarmManager::check_stall` and `DaemonState::sync_swarm_stall_status` (`OPP-13`).
     pub fn stall_readiness(&self) -> (bool, bool) {
+        if self.roster.archived {
+            return (false, false);
+        }
         let mut has_active_workers = false;
         let mut all_waiting = true;
         for (name, member) in &self.roster.members {
@@ -3792,8 +3799,36 @@ impl SwarmManager {
     /// while open work exists using the unified [`StallMonitorEntry`] state machine; when
     /// triggered, emits a typed `BoardEventKind::StallDetected` Board Event, wakes `coordinator`,
     /// and returns a `SwarmStallAlert` (`OPP-13`, `PR-06`, ADR 0007, ADR 0021).
+    /// Mark this swarm archived or unarchived and durably persist `roster.json` (`PR-06`, `PR-09`).
+    ///
+    /// Never removes worktrees or session logs; archiving only updates roster metadata and disarms
+    /// stall-monitor readiness cleanly.
+    pub async fn set_archived(&mut self, archived: bool) -> CoreResult<SwarmRoster> {
+        if archived {
+            self.roster.archived = true;
+            if self.roster.archived_at_ms.is_none() {
+                self.roster.archived_at_ms = Some(self.deps.clock.now_ms());
+            }
+        } else {
+            self.roster.archived = false;
+            self.roster.archived_at_ms = None;
+        }
+        let (all_waiting, has_active_workers) = self.stall_readiness();
+        let now_ms = self.deps.clock.now_ms();
+        if let Some(ref mut mon) = self.stall_monitor {
+            mon.notify_activity();
+            mon.report_waiting(
+                all_waiting,
+                has_active_workers && self.has_open_work,
+                now_ms,
+            );
+        }
+        self.persist_roster().await?;
+        Ok(self.roster.clone())
+    }
+
     pub async fn check_stall(&mut self) -> CoreResult<Option<SwarmStallAlert>> {
-        if !self.has_open_work {
+        if !self.has_open_work || self.roster.archived {
             return Ok(None);
         }
         let now_ms = self.deps.clock.now_ms();
@@ -6700,5 +6735,73 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn set_archived_persists_across_reload_and_suppresses_stall_checks() {
+        futures::executor::block_on(async {
+            let clock = Arc::new(TestAtomicClock(std::sync::atomic::AtomicU64::new(1_000)));
+            let fs = Arc::new(TestFs::default());
+            let deps = SwarmDeps {
+                clock: clock.clone(),
+                rng: Arc::new(TestRng(std::sync::atomic::AtomicU64::new(1))),
+                fs: fs.clone(),
+                workspace: Arc::new(TestWorkspace),
+            };
+            let mut sw = SwarmManager::create(
+                deps.clone(),
+                CreateSwarmConfig {
+                    swarm_id: Some(SwarmId::from("sw-arch")),
+                    title: "Archivable".to_owned(),
+                    base_repo_path: "/repo".to_owned(),
+                    swarm_dir: "/sw-arch".to_owned(),
+                    coordinator_model: ModelConfig::new("gemini-4-neon"),
+                    stall_timeout_ms: Some(5_000),
+                    project: None,
+                },
+            )
+            .await
+            .expect("create swarm");
+            sw.add_worker(AddWorkerRequest {
+                requester: COORDINATOR_NAME.to_owned(),
+                name: "w1".to_owned(),
+                workspace_mode: WorkspaceMode::Inherit,
+                fork_from_member: None,
+                model: None,
+                shards: None,
+                brief: "work".to_owned(),
+            })
+            .await
+            .expect("add w1");
+            sw.set_member_state(COORDINATOR_NAME, MemberState::Waiting)
+                .await
+                .unwrap();
+            sw.set_member_state("w1", MemberState::Waiting)
+                .await
+                .unwrap();
+            assert_eq!(sw.stall_readiness(), (true, true));
+
+            clock.0.store(2_000, std::sync::atomic::Ordering::SeqCst);
+            let archived = sw.set_archived(true).await.expect("archive");
+            assert!(archived.archived);
+            assert_eq!(archived.archived_at_ms, Some(2_000));
+            assert_eq!(sw.stall_readiness(), (false, false));
+
+            clock.0.store(20_000, std::sync::atomic::Ordering::SeqCst);
+            assert!(sw.check_stall().await.unwrap().is_none());
+
+            // Reload from disk preserves archived state.
+            let mut reloaded = SwarmManager::load(deps, "/sw-arch").await.expect("reload");
+            assert!(reloaded.roster().archived);
+            assert_eq!(reloaded.roster().archived_at_ms, Some(2_000));
+            assert_eq!(reloaded.stall_readiness(), (false, false));
+            assert!(reloaded.check_stall().await.unwrap().is_none());
+
+            // Unarchive restores readiness cleanly.
+            let unarchived = reloaded.set_archived(false).await.expect("unarchive");
+            assert!(!unarchived.archived);
+            assert!(unarchived.archived_at_ms.is_none());
+            assert_eq!(reloaded.stall_readiness(), (true, true));
+        });
     }
 }

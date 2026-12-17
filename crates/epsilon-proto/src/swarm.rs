@@ -147,6 +147,10 @@ pub struct SwarmRoster {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stall_timeout_ms: Option<u64>,
     pub created_at_ms: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub archived: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at_ms: Option<u64>,
 }
 
 /// Hierarchical agent tree node exposed by `swarm.tree` and rendered in CLI/TUI/WebUI (ADR 0014, `[D45]`).
@@ -819,6 +823,21 @@ mod tests {
         }"#;
         let roster: SwarmRoster = serde_json::from_str(legacy).expect("legacy roster parses");
         assert!(roster.project.is_none());
+        assert!(!roster.archived);
+        assert!(roster.archived_at_ms.is_none());
+        let roster_wire = serde_json::to_string(&roster).expect("serialize roster");
+        assert!(!roster_wire.contains("archived"));
+        let mut archived_roster = roster.clone();
+        archived_roster.archived = true;
+        archived_roster.archived_at_ms = Some(999);
+        let archived_wire = serde_json::to_string(&archived_roster).expect("serialize archived");
+        assert!(archived_wire.contains("\"archived\":true"));
+        assert!(archived_wire.contains("\"archived_at_ms\":999"));
+        let roundtrip: SwarmRoster =
+            serde_json::from_str(&archived_wire).expect("deserialize archived roster");
+        assert!(roundtrip.archived);
+        assert_eq!(roundtrip.archived_at_ms, Some(999));
+
         let coord = roster.members.get("coordinator").expect("coordinator");
         assert!(coord.parent.is_none());
         assert_eq!(coord.depth, 0);

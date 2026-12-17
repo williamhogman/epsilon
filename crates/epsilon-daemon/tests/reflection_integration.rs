@@ -459,7 +459,7 @@ async fn hard_zero_recursion_invariant_holds_under_always_and_across_restart() {
 
     // Verify the auto-spawned reflector persisted `is_reflector: true` in its on-disk SessionMeta.
     let all_sessions = client
-        .call("session.list", json!({}))
+        .call("session.list", json!({ "include_system": true }))
         .await
         .expect("session.list");
     let refl_id = all_sessions["sessions"]
@@ -984,7 +984,7 @@ async fn multi_turn_watermark_prevents_sticky_anomaly_flood_and_enforces_hard_ca
 
     let count_reflector_sessions = |client: RpcClient| async move {
         let all = client
-            .call("session.list", json!({}))
+            .call("session.list", json!({ "include_system": true }))
             .await
             .expect("session.list");
         all["sessions"]
@@ -1202,7 +1202,7 @@ async fn coordinator_woken_by_self_reflect_never_retriggers_auto_reflection() {
     );
 
     let all_sessions = client
-        .call("session.list", json!({}))
+        .call("session.list", json!({ "include_system": true }))
         .await
         .expect("session.list");
     let refl_count = all_sessions["sessions"]
@@ -1235,7 +1235,7 @@ async fn reflection_watermark_persists_across_daemon_restart_without_duplicate_s
 
     let count_reflector_sessions = |client: RpcClient| async move {
         let all = client
-            .call("session.list", json!({}))
+            .call("session.list", json!({ "include_system": true }))
             .await
             .expect("session.list");
         all["sessions"]
@@ -2008,7 +2008,7 @@ async fn zero_token_scheduled_synthesis_gate_silent_when_clean_and_spawns_once_o
 
     // Verify the spawned synthesis reflector persisted `is_reflector: true` on disk (`PR-08`).
     let all_sessions = client
-        .call("session.list", json!({}))
+        .call("session.list", json!({ "include_system": true }))
         .await
         .expect("session.list");
     let synth_sessions: Vec<Value> = all_sessions["sessions"]
@@ -2293,16 +2293,40 @@ async fn reflector_resolves_durable_workspace_when_worker_worktree_deleted() {
     init_git_repo(&repo_dir);
 
     let clock = Arc::new(ManualClock::new(400_000));
-    let model = Arc::new(ScriptedModelClient::new(vec![
-        // Worker turn 1: triggers sleep anomaly so post-session reflector spawns!
-        bash_call_turn("w-sl-1", "sleep 0", 500, 100),
-        // Worker turn 2: completes worker turn
-        text_turn_with_usage("worker finished", 500, 100, 30),
-        // Reflector turn 1: execute `bash` tool (`pwd && echo reflector_ok`) in resolved durable workspace!
-        bash_call_turn("refl-pwd-1", "pwd && echo reflector_ok", 500, 100),
-        // Reflector turn 2: final summary
-        text_turn_with_usage("reflector bash succeeded", 500, 100, 30),
-    ]));
+    struct CompletionNoticeAwareModel {
+        inner: ScriptedModelClient,
+    }
+    #[async_trait]
+    impl ModelClient for CompletionNoticeAwareModel {
+        async fn stream_turn(&self, req: ModelRequest) -> CoreResult<ModelEventStream> {
+            let is_completion_notice_wake = req.contents.iter().any(|c| {
+                c.parts.iter().any(|p| {
+                    matches!(p, epsilon_core::ModelPart::Text { text, .. } if text.contains("[daemon completion notice]"))
+                })
+            });
+            if is_completion_notice_wake {
+                return Ok(Box::pin(stream::iter(text_turn_with_usage(
+                    "coordinator-ack",
+                    100,
+                    50,
+                    10,
+                ))));
+            }
+            self.inner.stream_turn(req).await
+        }
+    }
+    let model = Arc::new(CompletionNoticeAwareModel {
+        inner: ScriptedModelClient::new(vec![
+            // Worker turn 1: triggers sleep anomaly so post-session reflector spawns!
+            bash_call_turn("w-sl-1", "sleep 0", 500, 100),
+            // Worker turn 2: completes worker turn
+            text_turn_with_usage("worker finished", 500, 100, 30),
+            // Reflector turn 1: execute `bash` tool (`pwd && echo reflector_ok`) in resolved durable workspace!
+            bash_call_turn("refl-pwd-1", "pwd && echo reflector_ok", 500, 100),
+            // Reflector turn 2: final summary
+            text_turn_with_usage("reflector bash succeeded", 500, 100, 30),
+        ]),
+    });
 
     let config = DaemonConfig::for_home_dir(&home_dir)
         .with_clock(Arc::clone(&clock) as Arc<dyn Clock>)
@@ -2385,7 +2409,7 @@ async fn reflector_resolves_durable_workspace_when_worker_worktree_deleted() {
     .expect("reflector completes cleanly");
 
     assert_eq!(
-        model.calls(),
+        model.inner.calls(),
         4,
         "worker (2 calls) + reflector bash & completion (2 calls)"
     );
@@ -2394,7 +2418,7 @@ async fn reflector_resolves_durable_workspace_when_worker_worktree_deleted() {
     // 1) its workspace_path resolved to durable `repo_dir` (NOT the ephemeral worker worktree), AND
     // 2) its `bash` tool call exited with code 0 and output `reflector_ok`!
     let all_sessions = client
-        .call("session.list", json!({}))
+        .call("session.list", json!({ "include_system": true }))
         .await
         .expect("session.list");
     let refl_sess = all_sessions["sessions"]
@@ -2589,7 +2613,7 @@ async fn scheduled_synthesis_finding_never_self_triggers_next_cron_tick() {
         "PR-08: synthesis-authored finding must NEVER self-trigger synthesis on next cron tick"
     );
     let all_sessions = client
-        .call("session.list", json!({}))
+        .call("session.list", json!({ "include_system": true }))
         .await
         .expect("session.list");
     let refl_count = all_sessions["sessions"]
@@ -3161,7 +3185,7 @@ async fn auto_reflection_never_fires_mid_session_on_queued_task_completed_contin
     );
 
     let mid_sessions = client
-        .call("session.list", json!({}))
+        .call("session.list", json!({ "include_system": true }))
         .await
         .expect("session.list mid-session");
     let mid_refl_count = mid_sessions["sessions"]
