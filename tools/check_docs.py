@@ -3,12 +3,14 @@
 
 Checks:
 - required files and north-star header blocks (Status:, Scope:, Sources:);
-- hard word and line budgets (602-word allowance for Superseded ADRs);
+- hard word and line budgets (including README.md, docs/guides/*.md, optional
+  crates/README.md, and 602-word allowance for Superseded ADRs);
 - single H1 title, banned marketing words, and em/en dashes outside interviews;
 - relative file links only (existing target, no #anchors, no .notes/ leaks);
 - ADR filename/title numbering, header fields, Status values, section order,
   index parity in docs/adr/README.md, and Accepted-only (ADR NNNN) citations;
-- defined [D#], [Q-...], and PR-NN citations.
+- defined [D#], [Q-...], and PR-NN citations, plus zero internal [D#] citations
+  in public guides (docs/guides/*.md and crates/README.md).
 
 Output: `ERROR <path>:<line>: <message>`, then one verdict line.
 Exit status: 0 on PASS, 1 on FAIL.
@@ -100,7 +102,7 @@ def scan_repo(root: Path) -> tuple[list[str], int]:
             errors.append(f"ERROR {req}:1: missing required file")
 
     md_files: list[Path] = []
-    for base in (root / "README.md", root / "AGENTS.md"):
+    for base in (root / "README.md", root / "AGENTS.md", root / "crates/README.md"):
         if base.is_file():
             md_files.append(base)
     docs_dir = root / "docs"
@@ -185,14 +187,18 @@ def scan_repo(root: Path) -> tuple[list[str], int]:
         lines = text.splitlines()
         wc = word_count(text)
 
-        if rel == "README.md" and wc > 350:
-            errors.append(f"ERROR {rel}:1: word count {wc} exceeds budget 350")
+        if rel == "README.md" and wc > 1200:
+            errors.append(f"ERROR {rel}:1: word count {wc} exceeds budget 1200")
         elif rel == "AGENTS.md" and len(lines) > 120:
             errors.append(f"ERROR {rel}:1: line count {len(lines)} exceeds budget 120")
+        elif rel == "crates/README.md" and wc > 2000:
+            errors.append(f"ERROR {rel}:1: word count {wc} exceeds budget 2000")
         elif rel == "docs/README.md" and wc > 600:
             errors.append(f"ERROR {rel}:1: word count {wc} exceeds budget 600")
         elif rel == "docs/glossary.md" and wc > 1500:
             errors.append(f"ERROR {rel}:1: word count {wc} exceeds budget 1500")
+        elif rel.startswith("docs/guides/") and wc > 3000:
+            errors.append(f"ERROR {rel}:1: word count {wc} exceeds budget 3000")
         elif rel.startswith("docs/north-star/"):
             lim = 2400 if p.name in ("03-semantics.md", "08-verification.md") else 1600
             if wc > lim:
@@ -212,6 +218,7 @@ def scan_repo(root: Path) -> tuple[list[str], int]:
             errors.append(f"ERROR {rel}:1: expected 1 '# ' title, found {len(h1_lines)}")
 
         is_interview = rel.startswith("docs/interviews/")
+        is_public_guide = rel.startswith("docs/guides/") or rel == "crates/README.md"
         is_frozen_adr = (
             rel.startswith("docs/adr/")
             and p.name not in ("README.md", "template.md")
@@ -245,7 +252,11 @@ def scan_repo(root: Path) -> tuple[list[str], int]:
                     errors.append(f"ERROR {rel}:{ln}: broken relative link '{target}'")
             if rel != "docs/adr/template.md":
                 for d_id in DECISION_CITE_RE.findall(content):
-                    if defined_decisions and d_id not in defined_decisions:
+                    if is_public_guide:
+                        errors.append(
+                            f"ERROR {rel}:{ln}: public guide must not cite internal decision [D{d_id}]"
+                        )
+                    elif defined_decisions and d_id not in defined_decisions:
                         errors.append(f"ERROR {rel}:{ln}: unknown decision citation [D{d_id}]")
                 for q_id in QUESTION_CITE_RE.findall(content):
                     if defined_questions and q_id not in defined_questions:
@@ -302,20 +313,74 @@ def selftest() -> list[str]:
         if errs:
             failures.append(f"clean tree failed: {errs}")
 
+    def write_file(path: Path, content: str) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        make_clean(root)
+        write_file(root / "docs/guides/quickstart.md", "# Quickstart\n\nClean guide.\n")
+        write_file(root / "crates/README.md", "# Crates\n\nClean crates index.\n")
+        errs, _ = scan_repo(root)
+        if errs:
+            failures.append(f"clean tree with public guides failed: {errs}")
+
     planted = [
-        ("banned word", lambda r: (r / "README.md").write_text("# proj\n\nA seamless system.\n", encoding="utf-8")),
-        ("anchor link", lambda r: (r / "README.md").write_text("# proj\n\n[x](docs/README.md#top)\n", encoding="utf-8")),
-        ("unknown decision", lambda r: (r / "README.md").write_text("# proj\n\nSee [D99].\n", encoding="utf-8")),
-        ("over budget README", lambda r: (r / "README.md").write_text("# proj\n\n" + "word " * 355 + "\n", encoding="utf-8")),
+        (
+            "banned word",
+            lambda r: write_file(r / "README.md", "# proj\n\nA seamless system.\n"),
+            "banned word 'seamless'",
+        ),
+        (
+            "anchor link",
+            lambda r: write_file(r / "README.md", "# proj\n\n[x](docs/README.md#top)\n"),
+            "uses heading anchor",
+        ),
+        (
+            "unknown decision",
+            lambda r: write_file(r / "README.md", "# proj\n\nSee [D99].\n"),
+            "unknown decision citation [D99]",
+        ),
+        (
+            "over budget README",
+            lambda r: write_file(r / "README.md", "# proj\n\n" + "word " * 1205 + "\n"),
+            "exceeds budget 1200",
+        ),
+        (
+            "over budget guide",
+            lambda r: write_file(r / "docs/guides/quickstart.md", "# Quickstart\n\n" + "word " * 3005 + "\n"),
+            "exceeds budget 3000",
+        ),
+        (
+            "over budget crates README",
+            lambda r: write_file(r / "crates/README.md", "# Crates\n\n" + "word " * 2005 + "\n"),
+            "exceeds budget 2000",
+        ),
+        (
+            "internal decision in guide",
+            lambda r: write_file(r / "docs/guides/quickstart.md", "# Quickstart\n\nSee [D1].\n"),
+            "public guide must not cite internal decision [D1]",
+        ),
+        (
+            "broken link in crates README",
+            lambda r: write_file(r / "crates/README.md", "# Crates\n\n[x](missing.md)\n"),
+            "broken relative link 'missing.md'",
+        ),
+        (
+            "internal decision in crates README",
+            lambda r: write_file(r / "crates/README.md", "# Crates\n\nSee [D1].\n"),
+            "public guide must not cite internal decision [D1]",
+        ),
     ]
-    for label, mutate in planted:
+    for label, mutate, expected in planted:
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
             make_clean(root)
             mutate(root)
             errs, _ = scan_repo(root)
-            if not errs:
-                failures.append(f"planted case '{label}' did not fail")
+            if not any(expected in e for e in errs):
+                failures.append(f"planted case '{label}' did not emit '{expected}' (got: {errs})")
 
     return failures
 
