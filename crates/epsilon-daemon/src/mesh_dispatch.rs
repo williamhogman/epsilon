@@ -1780,7 +1780,7 @@ impl DaemonState {
         Ok(authorized_pubkeys)
     }
 
-    async fn apply_signed_mobile_approval(
+    pub(crate) async fn apply_signed_mobile_approval(
         self: &Arc<Self>,
         decision: &SignedMobileApprovalDecision,
     ) -> Result<(ApprovalRecord, DispatchAck), RpcError> {
@@ -2502,6 +2502,7 @@ impl DaemonState {
                         .await?;
                     self.tighten_private_jsonl_mode(&self.approvals_jsonl_path())
                         .await?;
+                    self.notify_mobile_bridge_pending_approval(rec.clone());
                     sign_dispatch_ack(
                         DispatchAck {
                             dispatch_id: req.dispatch_id.clone(),
@@ -4277,7 +4278,7 @@ fn decode_lower_hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-fn parse_strict_swarm_key_hex(key_hex: &str) -> Result<SwarmKey, RpcError> {
+pub(crate) fn parse_strict_swarm_key_hex(key_hex: &str) -> Result<SwarmKey, RpcError> {
     let bytes = key_hex.as_bytes();
     if bytes.len() != CHACHA20_POLY1305_KEY_LEN * 2 {
         return Err(RpcError::new(
