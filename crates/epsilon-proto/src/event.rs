@@ -1,5 +1,6 @@
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde::de;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::{Map, Value};
 
 use crate::model::TokenUsage;
 use crate::rpc::EventScope;
@@ -16,13 +17,34 @@ pub enum StreamChannel {
     Stderr,
 }
 
-/// Typed real-time events streamed by the daemon over RPC (ADR 0005, ADR 0010).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+/// Wire `"type"` tags for all known [`DaemonEvent`] variants.
+///
+/// Known tags still deserialize strictly (failing closed on malformed/missing required fields);
+/// unrecognized future tags fall back cleanly to [`DaemonEvent::Unknown`] (ADR 0024).
+const KNOWN_DAEMON_EVENT_TYPES: &[&str] = &[
+    "turn_started",
+    "turn_text_delta",
+    "thought_delta",
+    "turn_completed",
+    "turn_error",
+    "tool_started",
+    "bash_output_chunk",
+    "tool_completed",
+    "task_exited",
+    "schedule_fired",
+    "board_posted",
+    "member_state_changed",
+    "branch_switched",
+    "session_state_changed",
+    "session_entry_appended",
+    "snapshot_catch_up",
+];
+
+/// Typed real-time events streamed by the daemon over RPC (ADR 0005, ADR 0010, ADR 0024).
+#[derive(Debug, Clone, PartialEq)]
 pub enum DaemonEvent {
     TurnStarted {
         session_id: SessionId,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         turn_entry_id: Option<EntryId>,
     },
     TurnTextDelta {
@@ -36,7 +58,6 @@ pub enum DaemonEvent {
     TurnCompleted {
         session_id: SessionId,
         entry_id: EntryId,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         usage: Option<TokenUsage>,
     },
     TurnError {
@@ -50,7 +71,6 @@ pub enum DaemonEvent {
     BashOutputChunk {
         session_id: SessionId,
         call_id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         task_id: Option<TaskId>,
         channel: StreamChannel,
         chunk: String,
@@ -77,7 +97,6 @@ pub enum DaemonEvent {
     },
     BranchSwitched {
         session_id: SessionId,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         previous_head_id: Option<EntryId>,
         new_head_id: EntryId,
     },
@@ -94,6 +113,424 @@ pub enum DaemonEvent {
         latest_seq: u64,
         snapshot: Value,
     },
+    /// Forward-compatible fallback for unrecognized future daemon event variants (ADR 0024).
+    Unknown {
+        event_type: String,
+        payload: Value,
+    },
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum KnownDaemonEventRef<'a> {
+    TurnStarted {
+        session_id: &'a SessionId,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        turn_entry_id: &'a Option<EntryId>,
+    },
+    TurnTextDelta {
+        session_id: &'a SessionId,
+        delta: &'a String,
+    },
+    ThoughtDelta {
+        session_id: &'a SessionId,
+        delta: &'a String,
+    },
+    TurnCompleted {
+        session_id: &'a SessionId,
+        entry_id: &'a EntryId,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        usage: &'a Option<TokenUsage>,
+    },
+    TurnError {
+        session_id: &'a SessionId,
+        message: &'a String,
+    },
+    ToolStarted {
+        session_id: &'a SessionId,
+        call: &'a ToolCall,
+    },
+    BashOutputChunk {
+        session_id: &'a SessionId,
+        call_id: &'a String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        task_id: &'a Option<TaskId>,
+        channel: &'a StreamChannel,
+        chunk: &'a String,
+    },
+    ToolCompleted {
+        session_id: &'a SessionId,
+        result: &'a ToolResult,
+    },
+    TaskExited {
+        task: &'a TaskInfo,
+    },
+    ScheduleFired {
+        schedule_id: &'a ScheduleId,
+        session_id: &'a SessionId,
+        prompt: &'a String,
+    },
+    BoardPosted {
+        message: &'a BoardMessage,
+    },
+    MemberStateChanged {
+        swarm_id: &'a SwarmId,
+        member: &'a String,
+        state: &'a MemberState,
+    },
+    BranchSwitched {
+        session_id: &'a SessionId,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        previous_head_id: &'a Option<EntryId>,
+        new_head_id: &'a EntryId,
+    },
+    SessionStateChanged {
+        session_id: &'a SessionId,
+        state: &'a SessionState,
+    },
+    SessionEntryAppended {
+        session_id: &'a SessionId,
+        entry: &'a SessionEntry,
+    },
+    SnapshotCatchUp {
+        scope: &'a EventScope,
+        latest_seq: &'a u64,
+        snapshot: &'a Value,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum KnownDaemonEvent {
+    TurnStarted {
+        session_id: SessionId,
+        #[serde(default)]
+        turn_entry_id: Option<EntryId>,
+    },
+    TurnTextDelta {
+        session_id: SessionId,
+        delta: String,
+    },
+    ThoughtDelta {
+        session_id: SessionId,
+        delta: String,
+    },
+    TurnCompleted {
+        session_id: SessionId,
+        entry_id: EntryId,
+        #[serde(default)]
+        usage: Option<TokenUsage>,
+    },
+    TurnError {
+        session_id: SessionId,
+        message: String,
+    },
+    ToolStarted {
+        session_id: SessionId,
+        call: ToolCall,
+    },
+    BashOutputChunk {
+        session_id: SessionId,
+        call_id: String,
+        #[serde(default)]
+        task_id: Option<TaskId>,
+        channel: StreamChannel,
+        chunk: String,
+    },
+    ToolCompleted {
+        session_id: SessionId,
+        result: ToolResult,
+    },
+    TaskExited {
+        task: TaskInfo,
+    },
+    ScheduleFired {
+        schedule_id: ScheduleId,
+        session_id: SessionId,
+        prompt: String,
+    },
+    BoardPosted {
+        message: BoardMessage,
+    },
+    MemberStateChanged {
+        swarm_id: SwarmId,
+        member: String,
+        state: MemberState,
+    },
+    BranchSwitched {
+        session_id: SessionId,
+        #[serde(default)]
+        previous_head_id: Option<EntryId>,
+        new_head_id: EntryId,
+    },
+    SessionStateChanged {
+        session_id: SessionId,
+        state: SessionState,
+    },
+    SessionEntryAppended {
+        session_id: SessionId,
+        entry: SessionEntry,
+    },
+    SnapshotCatchUp {
+        scope: EventScope,
+        latest_seq: u64,
+        snapshot: Value,
+    },
+}
+
+impl From<KnownDaemonEvent> for DaemonEvent {
+    fn from(known: KnownDaemonEvent) -> Self {
+        match known {
+            KnownDaemonEvent::TurnStarted {
+                session_id,
+                turn_entry_id,
+            } => Self::TurnStarted {
+                session_id,
+                turn_entry_id,
+            },
+            KnownDaemonEvent::TurnTextDelta { session_id, delta } => {
+                Self::TurnTextDelta { session_id, delta }
+            }
+            KnownDaemonEvent::ThoughtDelta { session_id, delta } => {
+                Self::ThoughtDelta { session_id, delta }
+            }
+            KnownDaemonEvent::TurnCompleted {
+                session_id,
+                entry_id,
+                usage,
+            } => Self::TurnCompleted {
+                session_id,
+                entry_id,
+                usage,
+            },
+            KnownDaemonEvent::TurnError {
+                session_id,
+                message,
+            } => Self::TurnError {
+                session_id,
+                message,
+            },
+            KnownDaemonEvent::ToolStarted { session_id, call } => {
+                Self::ToolStarted { session_id, call }
+            }
+            KnownDaemonEvent::BashOutputChunk {
+                session_id,
+                call_id,
+                task_id,
+                channel,
+                chunk,
+            } => Self::BashOutputChunk {
+                session_id,
+                call_id,
+                task_id,
+                channel,
+                chunk,
+            },
+            KnownDaemonEvent::ToolCompleted { session_id, result } => {
+                Self::ToolCompleted { session_id, result }
+            }
+            KnownDaemonEvent::TaskExited { task } => Self::TaskExited { task },
+            KnownDaemonEvent::ScheduleFired {
+                schedule_id,
+                session_id,
+                prompt,
+            } => Self::ScheduleFired {
+                schedule_id,
+                session_id,
+                prompt,
+            },
+            KnownDaemonEvent::BoardPosted { message } => Self::BoardPosted { message },
+            KnownDaemonEvent::MemberStateChanged {
+                swarm_id,
+                member,
+                state,
+            } => Self::MemberStateChanged {
+                swarm_id,
+                member,
+                state,
+            },
+            KnownDaemonEvent::BranchSwitched {
+                session_id,
+                previous_head_id,
+                new_head_id,
+            } => Self::BranchSwitched {
+                session_id,
+                previous_head_id,
+                new_head_id,
+            },
+            KnownDaemonEvent::SessionStateChanged { session_id, state } => {
+                Self::SessionStateChanged { session_id, state }
+            }
+            KnownDaemonEvent::SessionEntryAppended { session_id, entry } => {
+                Self::SessionEntryAppended { session_id, entry }
+            }
+            KnownDaemonEvent::SnapshotCatchUp {
+                scope,
+                latest_seq,
+                snapshot,
+            } => Self::SnapshotCatchUp {
+                scope,
+                latest_seq,
+                snapshot,
+            },
+        }
+    }
+}
+
+impl Serialize for DaemonEvent {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match self {
+            Self::TurnStarted {
+                session_id,
+                turn_entry_id,
+            } => KnownDaemonEventRef::TurnStarted {
+                session_id,
+                turn_entry_id,
+            }
+            .serialize(serializer),
+            Self::TurnTextDelta { session_id, delta } => {
+                KnownDaemonEventRef::TurnTextDelta { session_id, delta }.serialize(serializer)
+            }
+            Self::ThoughtDelta { session_id, delta } => {
+                KnownDaemonEventRef::ThoughtDelta { session_id, delta }.serialize(serializer)
+            }
+            Self::TurnCompleted {
+                session_id,
+                entry_id,
+                usage,
+            } => KnownDaemonEventRef::TurnCompleted {
+                session_id,
+                entry_id,
+                usage,
+            }
+            .serialize(serializer),
+            Self::TurnError {
+                session_id,
+                message,
+            } => KnownDaemonEventRef::TurnError {
+                session_id,
+                message,
+            }
+            .serialize(serializer),
+            Self::ToolStarted { session_id, call } => {
+                KnownDaemonEventRef::ToolStarted { session_id, call }.serialize(serializer)
+            }
+            Self::BashOutputChunk {
+                session_id,
+                call_id,
+                task_id,
+                channel,
+                chunk,
+            } => KnownDaemonEventRef::BashOutputChunk {
+                session_id,
+                call_id,
+                task_id,
+                channel,
+                chunk,
+            }
+            .serialize(serializer),
+            Self::ToolCompleted { session_id, result } => {
+                KnownDaemonEventRef::ToolCompleted { session_id, result }.serialize(serializer)
+            }
+            Self::TaskExited { task } => {
+                KnownDaemonEventRef::TaskExited { task }.serialize(serializer)
+            }
+            Self::ScheduleFired {
+                schedule_id,
+                session_id,
+                prompt,
+            } => KnownDaemonEventRef::ScheduleFired {
+                schedule_id,
+                session_id,
+                prompt,
+            }
+            .serialize(serializer),
+            Self::BoardPosted { message } => {
+                KnownDaemonEventRef::BoardPosted { message }.serialize(serializer)
+            }
+            Self::MemberStateChanged {
+                swarm_id,
+                member,
+                state,
+            } => KnownDaemonEventRef::MemberStateChanged {
+                swarm_id,
+                member,
+                state,
+            }
+            .serialize(serializer),
+            Self::BranchSwitched {
+                session_id,
+                previous_head_id,
+                new_head_id,
+            } => KnownDaemonEventRef::BranchSwitched {
+                session_id,
+                previous_head_id,
+                new_head_id,
+            }
+            .serialize(serializer),
+            Self::SessionStateChanged { session_id, state } => {
+                KnownDaemonEventRef::SessionStateChanged { session_id, state }.serialize(serializer)
+            }
+            Self::SessionEntryAppended { session_id, entry } => {
+                KnownDaemonEventRef::SessionEntryAppended { session_id, entry }
+                    .serialize(serializer)
+            }
+            Self::SnapshotCatchUp {
+                scope,
+                latest_seq,
+                snapshot,
+            } => KnownDaemonEventRef::SnapshotCatchUp {
+                scope,
+                latest_seq,
+                snapshot,
+            }
+            .serialize(serializer),
+            Self::Unknown {
+                event_type,
+                payload,
+            } => {
+                let mut obj = match payload {
+                    Value::Object(map) => map.clone(),
+                    other => {
+                        let mut map = Map::new();
+                        map.insert("payload".to_owned(), other.clone());
+                        map
+                    }
+                };
+                obj.insert("type".to_owned(), Value::String(event_type.clone()));
+                Value::Object(obj).serialize(serializer)
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for DaemonEvent {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = Value::deserialize(deserializer)?;
+        let Some(obj) = raw.as_object() else {
+            return Err(de::Error::custom(
+                "daemon event must be a JSON object with a 'type' field",
+            ));
+        };
+        let Some(event_type) = obj.get("type").and_then(Value::as_str) else {
+            return Err(de::Error::missing_field("type"));
+        };
+        if KNOWN_DAEMON_EVENT_TYPES.contains(&event_type) {
+            let known: KnownDaemonEvent = serde_json::from_value(raw).map_err(de::Error::custom)?;
+            Ok(known.into())
+        } else {
+            Ok(Self::Unknown {
+                event_type: event_type.to_owned(),
+                payload: raw,
+            })
+        }
+    }
 }
 
 #[cfg(test)]
@@ -115,5 +552,33 @@ mod tests {
         );
         let decoded: DaemonEvent = serde_json::from_value(encoded).expect("deserialize TurnError");
         assert_eq!(decoded, ev);
+    }
+
+    #[test]
+    fn unknown_future_event_variant_deserializes_forward_compatibly_and_known_fails_closed() {
+        let future = serde_json::json!({
+            "type": "peer_telemetry_updated_v3",
+            "peer_id": "abc",
+            "rtt_ms": 7
+        });
+        let decoded: DaemonEvent =
+            serde_json::from_value(future.clone()).expect("decode unknown event");
+        assert_eq!(
+            decoded,
+            DaemonEvent::Unknown {
+                event_type: "peer_telemetry_updated_v3".to_owned(),
+                payload: future.clone(),
+            }
+        );
+        let reencoded = serde_json::to_value(&decoded).expect("re-encode unknown event");
+        assert_eq!(reencoded, future);
+
+        // Missing 'type' tag must still fail closed.
+        assert!(serde_json::from_value::<DaemonEvent>(serde_json::json!({"foo": 1})).is_err());
+        // Known variant missing required fields must still fail closed.
+        assert!(
+            serde_json::from_value::<DaemonEvent>(serde_json::json!({"type": "turn_error"}))
+                .is_err()
+        );
     }
 }

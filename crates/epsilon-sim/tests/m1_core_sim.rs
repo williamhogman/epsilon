@@ -880,6 +880,13 @@ async fn pr03_bash_env_tail_spilling_and_background_wakeup() {
         invs[0].env.get("EPSILON_SWARM").map(String::as_str),
         Some("swarm-9")
     );
+    assert_eq!(
+        invs[0]
+            .env
+            .get(epsilon_core::ENV_EPSILON_NODE)
+            .map(String::as_str),
+        Some("")
+    );
 
     // Verify spilled full log file was written via WorkspaceFs and bounded tail returned.
     let spill_path = "/state/spilled/sess-pr03-call-big.log";

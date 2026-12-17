@@ -30,6 +30,13 @@ pub const DEFAULT_VIEW_IMAGE_MAX_BYTES: usize = 10 * 1024 * 1024;
 /// Proposed default upper bound on consecutive model+tool turn iterations per invocation.
 pub const DEFAULT_MAX_TURN_ITERATIONS: usize = 128;
 
+/// Environment variable naming an ambient remote Personal Mesh node selector (ADR 0024).
+///
+/// Always cleared in spawned agent `bash` child environments so in-session CLI invocations
+/// (`epsilon board post`, `epsilon swarm status`, etc.) target the local daemon rather than
+/// accidentally misrouting to a remote peer.
+pub const ENV_EPSILON_NODE: &str = "EPSILON_NODE";
+
 /// Compute the deterministic 80% soft budget warning iteration threshold for `max_turn_iterations`.
 ///
 /// Returns `None` when `max_turn_iterations < 5`.
@@ -1013,6 +1020,7 @@ impl AgentLoop {
             "EPSILON_SESSION".to_owned(),
             self.session_id.as_str().to_owned(),
         );
+        env.insert(ENV_EPSILON_NODE.to_owned(), String::new());
         if let Some(swarm_id) = &self.config.swarm_id {
             env.insert("EPSILON_SWARM".to_owned(), swarm_id.as_str().to_owned());
         }

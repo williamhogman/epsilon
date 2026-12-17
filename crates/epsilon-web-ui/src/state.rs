@@ -3377,6 +3377,7 @@ impl WebUiState {
                 }
             }
             DaemonEvent::ScheduleFired { .. } => {}
+            DaemonEvent::Unknown { .. } => {}
         }
         true
     }
