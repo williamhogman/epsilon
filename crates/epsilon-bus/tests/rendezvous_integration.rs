@@ -1139,3 +1139,214 @@ async fn server_times_out_stalled_slow_reader_response_write_and_reclaims_connec
 
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn zero_knowledge_contact_card_beacons_and_offline_notes_round_trip_with_zero_plaintext_leakage()
+ {
+    use epsilon_bus::{
+        OfflineNote, SignedOfflineNote, mesh_contact_bucket_hash, mesh_offline_inbox_bucket_hash,
+        open_contact_card, open_offline_note, seal_contact_card, seal_offline_note,
+        sign_contact_card,
+    };
+
+    let server = RendezvousServer::bind_loopback()
+        .await
+        .expect("bind loopback rendezvous");
+    let client = RendezvousClient::new(&server.base_url()).expect("create client");
+
+    let ca = Ed25519KeyPair::generate();
+    let ca_pubkey_hex = ca.public_key_hex();
+    let peer_a = Ed25519KeyPair::generate();
+    let peer_b = Ed25519KeyPair::generate();
+    let mesh_key = SwarmKey::from_bytes([0x5a; 32]);
+    let wrong_key = SwarmKey::from_bytes([0x99; 32]);
+
+    // Distinct opaque bucket hashes for contact cards vs per-peer offline inboxes.
+    let contact_bucket = mesh_contact_bucket_hash(&ca_pubkey_hex);
+    let inbox_b = mesh_offline_inbox_bucket_hash(&ca_pubkey_hex, &peer_b.peer_id());
+    let inbox_a = mesh_offline_inbox_bucket_hash(&ca_pubkey_hex, &peer_a.peer_id());
+    assert_eq!(contact_bucket.len(), 64);
+    assert_eq!(inbox_b.len(), 64);
+    assert_ne!(contact_bucket, inbox_b);
+    assert_ne!(inbox_a, inbox_b);
+
+    // 1. Publish signed encrypted ContactCard beacon.
+    let card = sign_contact_card(
+        &peer_a,
+        1_750_000_001_000,
+        vec![
+            "198.51.100.42:49152".to_owned(),
+            "203.0.113.7:49153".to_owned(),
+        ],
+        Some("https://secret-relay.example.net/".to_owned()),
+    )
+    .expect("sign contact card");
+    let seq_card = client
+        .publish_contact_card(&ca_pubkey_hex, &mesh_key, &card, &[1u8; 12])
+        .await
+        .expect("publish contact card");
+    assert_eq!(seq_card, 1);
+
+    // 2. Drop all 3 OfflineNote variants into sleeping peer_b's opaque inbox bucket.
+    let note_wakeup = SignedOfflineNote::sign(
+        OfflineNote::SyncWakeup {
+            swarm_id: "secret-swarm-99".to_owned(),
+            from_peer: peer_a.peer_id(),
+            ts_ms: 1_750_000_002_000,
+        },
+        &peer_a,
+    )
+    .expect("sign SyncWakeup");
+    let note_approval = SignedOfflineNote::sign(
+        OfflineNote::SignedApprovalDecision {
+            approval_json: serde_json::json!({
+                "request_id": "approve-secret-token",
+                "decision": "approved"
+            }),
+            from_peer: peer_a.peer_id(),
+            ts_ms: 1_750_000_003_000,
+        },
+        &peer_a,
+    )
+    .expect("sign SignedApprovalDecision");
+    let note_intent = SignedOfflineNote::sign(
+        OfflineNote::PendingIntent {
+            intent_id: "intent-secret-42".to_owned(),
+            summary: "deploy-secret-intent-payload".to_owned(),
+            target_project: Some("secret-project".to_owned()),
+            from_peer: peer_a.peer_id(),
+            ts_ms: 1_750_000_004_000,
+        },
+        &peer_a,
+    )
+    .expect("sign PendingIntent");
+
+    let s1 = client
+        .drop_offline_note(
+            &ca_pubkey_hex,
+            &peer_b.peer_id(),
+            &mesh_key,
+            &note_wakeup,
+            &[2u8; 12],
+        )
+        .await
+        .expect("drop wakeup");
+    let s2 = client
+        .drop_offline_note(
+            &ca_pubkey_hex,
+            &peer_b.peer_id(),
+            &mesh_key,
+            &note_approval,
+            &[3u8; 12],
+        )
+        .await
+        .expect("drop approval");
+    let s3 = client
+        .drop_offline_note(
+            &ca_pubkey_hex,
+            &peer_b.peer_id(),
+            &mesh_key,
+            &note_intent,
+            &[4u8; 12],
+        )
+        .await
+        .expect("drop intent");
+    assert_eq!((s1, s2, s3), (1, 2, 3));
+
+    // 3. ZERO PLAINTEXT IN SERVER STORAGE ([D52]): inspect EVERY raw byte held in server RAM!
+    let raw_server_bytes = server.inspect_raw_storage_bytes();
+    for forbidden in [
+        ca_pubkey_hex.as_bytes(),
+        peer_a.peer_id().as_str().as_bytes(),
+        peer_b.peer_id().as_str().as_bytes(),
+        b"198.51.100.42",
+        b"49152",
+        b"203.0.113.7",
+        b"secret-relay.example.net",
+        b"secret-swarm-99",
+        b"approve-secret-token",
+        b"intent-secret-42",
+        b"deploy-secret-intent-payload",
+        b"secret-project",
+    ] {
+        assert!(
+            !raw_server_bytes
+                .windows(forbidden.len())
+                .any(|w| w == forbidden),
+            "LEAK DETECTED: plaintext '{}' appeared in RendezvousServer raw storage!",
+            String::from_utf8_lossy(forbidden)
+        );
+    }
+
+    // 4. Round-trip fetch ContactCards and drain OfflineNotes cleanly.
+    let fetched_cards = client
+        .fetch_contact_cards(&ca_pubkey_hex, &mesh_key, 0)
+        .await
+        .expect("fetch contact cards");
+    assert_eq!(fetched_cards.len(), 1);
+    assert_eq!(fetched_cards[0].0, 1);
+    assert_eq!(fetched_cards[0].1, card);
+
+    let drained = client
+        .drain_offline_notes(&ca_pubkey_hex, &peer_b.peer_id(), &mesh_key, 0)
+        .await
+        .expect("drain offline notes");
+    assert_eq!(drained.len(), 3);
+    assert_eq!(drained[0], (1, note_wakeup.clone()));
+    assert_eq!(drained[1], (2, note_approval));
+    assert_eq!(drained[2], (3, note_intent));
+
+    // Incremental cursor drain returns empty once caught up.
+    assert!(
+        client
+            .drain_offline_notes(&ca_pubkey_hex, &peer_b.peer_id(), &mesh_key, 3)
+            .await
+            .expect("incremental drain")
+            .is_empty()
+    );
+
+    // 5. Fail-closed checks: wrong key, cross-bucket replay, and forged signature!
+    let sealed_card = seal_contact_card(&mesh_key, &ca_pubkey_hex, &card, &[5u8; 12]).unwrap();
+    assert!(open_contact_card(&wrong_key, &ca_pubkey_hex, &sealed_card).is_err());
+    assert!(open_contact_card(&mesh_key, "deadbeef", &sealed_card).is_err());
+
+    let mut forged_card = card.clone();
+    forged_card.direct_addrs = vec!["198.51.100.99:9999".to_owned()];
+    assert!(
+        seal_contact_card(&mesh_key, &ca_pubkey_hex, &forged_card, &[6u8; 12]).is_err(),
+        "forged contact card signature must fail closed"
+    );
+
+    let sealed_note = seal_offline_note(
+        &mesh_key,
+        &ca_pubkey_hex,
+        &peer_b.peer_id(),
+        &note_wakeup,
+        &[7u8; 12],
+    )
+    .unwrap();
+    assert!(
+        open_offline_note(&wrong_key, &ca_pubkey_hex, &peer_b.peer_id(), &sealed_note).is_err()
+    );
+    assert!(
+        open_offline_note(&mesh_key, &ca_pubkey_hex, &peer_a.peer_id(), &sealed_note).is_err(),
+        "cross-peer inbox bucket replay must fail closed"
+    );
+
+    let mut forged_note = note_wakeup;
+    forged_note.signature_hex = "00".repeat(64);
+    assert!(forged_note.verify().is_err());
+    assert!(
+        seal_offline_note(
+            &mesh_key,
+            &ca_pubkey_hex,
+            &peer_b.peer_id(),
+            &forged_note,
+            &[8u8; 12],
+        )
+        .is_err(),
+        "forged offline note signature must fail closed"
+    );
+
+    server.shutdown().await;
+}
