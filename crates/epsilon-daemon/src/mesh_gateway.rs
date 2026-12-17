@@ -261,15 +261,20 @@ impl DaemonState {
             }
 
             let has_transport = self.iroh_transport().await.is_some();
-            for peer in active_peers {
-                let node_snap = if refresh_remote && has_transport {
-                    self.refresh_remote_gateway_node(&peer, per_call_timeout_ms)
-                        .await
-                } else {
-                    self.cached_or_offline_node_snapshot(&peer).await
-                };
-                nodes.push(node_snap);
-            }
+            // Fan out across all active remote peers concurrently instead of serially (`BE-6`/`NET-8`).
+            let peer_futs = active_peers.into_iter().map(|peer| {
+                let state = Arc::clone(self);
+                async move {
+                    if refresh_remote && has_transport {
+                        state
+                            .refresh_remote_gateway_node(&peer, per_call_timeout_ms)
+                            .await
+                    } else {
+                        state.cached_or_offline_node_snapshot(&peer).await
+                    }
+                }
+            });
+            nodes.extend(futures::future::join_all(peer_futs).await);
         }
 
         let remote_reports = self.active_remote_budget_reports(&active_peer_ids).await;
@@ -1161,9 +1166,12 @@ impl DaemonState {
         timeout_ms: u64,
     ) -> GatewayNodeSnapshot {
         let now_ms = self.clock().now_ms();
-        let projects_res = self
-            .send_rpc_proxy_call(&peer.peer_id, "project.list", json!({}), timeout_ms)
-            .await;
+        // Execute `project.list`, `swarm.list`, and `session.list` concurrently (`BE-6`/`NET-8`).
+        let (projects_res, swarms_res, sessions_res) = tokio::join!(
+            self.send_rpc_proxy_call(&peer.peer_id, "project.list", json!({}), timeout_ms),
+            self.send_rpc_proxy_call(&peer.peer_id, "swarm.list", json!({}), timeout_ms),
+            self.send_rpc_proxy_call(&peer.peer_id, "session.list", json!({}), timeout_ms),
+        );
 
         let Ok(projects_val) = projects_res else {
             return self.cached_or_offline_node_snapshot(peer).await;
@@ -1198,11 +1206,7 @@ impl DaemonState {
         self.ingest_remote_budget_reports(&peer.peer_id, &reports)
             .await;
 
-        // Query `swarm.list` and refresh each swarm roster via `swarm.status`.
-        let mut swarms: Vec<SwarmRoster> = match self
-            .send_rpc_proxy_call(&peer.peer_id, "swarm.list", json!({}), timeout_ms)
-            .await
-        {
+        let mut swarms: Vec<SwarmRoster> = match swarms_res {
             Ok(val) => val
                 .get("swarms")
                 .cloned()
@@ -1219,29 +1223,35 @@ impl DaemonState {
             });
         }
 
-        for roster in &mut swarms {
-            if let Ok(status_val) = self
-                .send_rpc_proxy_call(
-                    &peer.peer_id,
-                    "swarm.status",
-                    json!({ "swarm_id": roster.swarm_id }),
-                    timeout_ms,
-                )
-                .await
-                && let Some(fresh_roster) = status_val
-                    .get("roster")
-                    .cloned()
-                    .and_then(|v| serde_json::from_value::<SwarmRoster>(v).ok())
-            {
-                *roster = fresh_roster;
+        // Refresh swarm rosters concurrently rather than N+1 serially.
+        if !swarms.is_empty() {
+            let status_futs = swarms.iter().map(|roster| {
+                let state = Arc::clone(self);
+                let peer_id = peer.peer_id.clone();
+                let swarm_id = roster.swarm_id.clone();
+                async move {
+                    state
+                        .send_rpc_proxy_call(
+                            &peer_id,
+                            "swarm.status",
+                            json!({ "swarm_id": swarm_id }),
+                            timeout_ms,
+                        )
+                        .await
+                        .ok()
+                        .and_then(|v| v.get("roster").cloned())
+                        .and_then(|v| serde_json::from_value::<SwarmRoster>(v).ok())
+                }
+            });
+            let refreshed = futures::future::join_all(status_futs).await;
+            for (roster, maybe_fresh) in swarms.iter_mut().zip(refreshed) {
+                if let Some(fresh_roster) = maybe_fresh {
+                    *roster = fresh_roster;
+                }
             }
         }
 
-        // Query `session.list` (degrading cleanly to empty if scoped/denied).
-        let sessions: Vec<Value> = match self
-            .send_rpc_proxy_call(&peer.peer_id, "session.list", json!({}), timeout_ms)
-            .await
-        {
+        let sessions: Vec<Value> = match sessions_res {
             Ok(val) => val
                 .get("sessions")
                 .and_then(Value::as_array)

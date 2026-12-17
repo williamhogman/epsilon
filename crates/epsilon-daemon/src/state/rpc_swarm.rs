@@ -604,7 +604,7 @@ impl DaemonState {
                 } else {
                     // Hold `session_load_lock` so no concurrent RPC can load this session while
                     // `SwarmManager::set_member_model` updates its JSONL on disk.
-                    let _load_guard = self.session_load_lock.lock().await;
+                    let _load_guard = self.session_load_lock.write().await;
                     if let Some(rec) = self.sessions.lock().await.get(sid).cloned() {
                         Some(rec)
                     } else {

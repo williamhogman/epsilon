@@ -2,14 +2,14 @@
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 
 use bytes::Bytes;
 use http::header::{
-    CACHE_CONTROL, CONNECTION, CONTENT_SECURITY_POLICY, CONTENT_TYPE, REFERRER_POLICY,
-    SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_VERSION, UPGRADE, WWW_AUTHENTICATE,
-    X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
+    CACHE_CONTROL, CONNECTION, CONTENT_SECURITY_POLICY, CONTENT_TYPE, ETAG, IF_NONE_MATCH,
+    REFERRER_POLICY, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_VERSION, UPGRADE,
+    WWW_AUTHENTICATE, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
 };
 use http::{HeaderValue, Method, Request, Response, StatusCode};
 use http_body_util::Full;
@@ -47,11 +47,31 @@ const WASM_MISSING_DIAGNOSTIC: &str = concat!(
     "and configure WebServerConfig::with_wasm_path(...) or place epsilon_web_ui.wasm next to the binary."
 );
 
+#[derive(Clone)]
+struct CachedWasm {
+    file_len: u64,
+    modified_ns: u128,
+    bytes: Bytes,
+    etag: String,
+}
+
 struct SharedState {
     config: WebServerConfig,
     bound_addr: SocketAddr,
     active_connections: AtomicUsize,
     shutdown_tx: watch::Sender<bool>,
+    wasm_cache: StdMutex<Option<CachedWasm>>,
+    app_js_etag: String,
+    style_css_etag: String,
+}
+
+fn fnv1a_etag(bytes: &[u8]) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("\"{h:016x}-{}\"", bytes.len())
 }
 
 /// Handle to a running [`WebServer`] instance.
@@ -134,11 +154,27 @@ impl WebServer {
             })?;
 
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let initial_wasm = match &config.wasm_source {
+            WasmAssetSource::Embedded(b) if b.len() >= 4 && b[..4] == WASM_MAGIC => {
+                let bytes = Bytes::copy_from_slice(b);
+                let etag = fnv1a_etag(&bytes);
+                Some(CachedWasm {
+                    file_len: bytes.len() as u64,
+                    modified_ns: 0,
+                    bytes,
+                    etag,
+                })
+            }
+            _ => None,
+        };
         let state = Arc::new(SharedState {
             config,
             bound_addr,
             active_connections: AtomicUsize::new(0),
             shutdown_tx,
+            wasm_cache: StdMutex::new(initial_wasm),
+            app_js_etag: fnv1a_etag(APP_JS.as_bytes()),
+            style_css_etag: fnv1a_etag(STYLE_CSS.as_bytes()),
         });
 
         let task_state = Arc::clone(&state);
@@ -207,36 +243,125 @@ async fn handle_request(req: Request<Incoming>, state: Arc<SharedState>) -> Resp
                 port,
             )
         }
-        "/app.js" => static_response(
-            StatusCode::OK,
+        "/app.js" => cacheable_static_response(
+            req.headers(),
             "application/javascript; charset=utf-8",
             Bytes::from_static(APP_JS.as_bytes()),
+            &state.app_js_etag,
             port,
         ),
-        "/style.css" => static_response(
-            StatusCode::OK,
+        "/style.css" => cacheable_static_response(
+            req.headers(),
             "text/css; charset=utf-8",
             Bytes::from_static(STYLE_CSS.as_bytes()),
+            &state.style_css_etag,
             port,
         ),
-        "/epsilon_web_ui.wasm" => handle_wasm_asset(&state, port).await,
+        "/epsilon_web_ui.wasm" => handle_wasm_asset(req.headers(), &state, port).await,
         "/ws" => handle_ws_upgrade(req, state).await,
         _ => text_response(StatusCode::NOT_FOUND, "not found", port),
     }
 }
 
-async fn handle_wasm_asset(state: &SharedState, port: u16) -> Response<Full<Bytes>> {
-    let bytes = match &state.config.wasm_source {
-        WasmAssetSource::Embedded(b) => Some(b.clone()),
-        WasmAssetSource::FilePath(path) => tokio::fs::read(path).await.ok(),
+fn cacheable_static_response(
+    req_headers: &http::HeaderMap,
+    content_type: &'static str,
+    body: Bytes,
+    etag: &str,
+    port: u16,
+) -> Response<Full<Bytes>> {
+    let not_modified = req_headers
+        .get(IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim() == etag);
+    let mut resp = if not_modified {
+        let mut r = Response::new(Full::new(Bytes::new()));
+        *r.status_mut() = StatusCode::NOT_MODIFIED;
+        r
+    } else {
+        let mut r = Response::new(Full::new(body));
+        *r.status_mut() = StatusCode::OK;
+        r.headers_mut()
+            .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+        r
+    };
+    let headers = resp.headers_mut();
+    apply_security_headers(headers, port);
+    headers.insert(
+        CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=0, must-revalidate"),
+    );
+    if let Ok(val) = HeaderValue::from_str(etag) {
+        headers.insert(ETAG, val);
+    }
+    resp
+}
+
+async fn handle_wasm_asset(
+    req_headers: &http::HeaderMap,
+    state: &SharedState,
+    port: u16,
+) -> Response<Full<Bytes>> {
+    let cached: Option<CachedWasm> = match &state.config.wasm_source {
+        WasmAssetSource::Embedded(_) => state
+            .wasm_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone(),
+        WasmAssetSource::FilePath(path) => {
+            let stat = tokio::fs::metadata(path).await.ok().map(|m| {
+                let mtime = m
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                (m.len(), mtime)
+            });
+            if let Some((file_len, modified_ns)) = stat {
+                let hit = state
+                    .wasm_cache
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .as_ref()
+                    .filter(|c| c.file_len == file_len && c.modified_ns == modified_ns)
+                    .cloned();
+                if let Some(hit) = hit {
+                    Some(hit)
+                } else if let Ok(data) = tokio::fs::read(path).await
+                    && data.len() >= 4
+                    && data[..4] == WASM_MAGIC
+                {
+                    let bytes = Bytes::from(data);
+                    let etag = fnv1a_etag(&bytes);
+                    let entry = CachedWasm {
+                        file_len,
+                        modified_ns,
+                        bytes,
+                        etag,
+                    };
+                    *state.wasm_cache.lock().unwrap_or_else(|p| p.into_inner()) =
+                        Some(entry.clone());
+                    Some(entry)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
         WasmAssetSource::Unavailable => None,
     };
 
-    match bytes {
-        Some(data) if data.len() >= 4 && data[..4] == WASM_MAGIC => {
-            static_response(StatusCode::OK, "application/wasm", Bytes::from(data), port)
-        }
-        _ => text_response(
+    match cached {
+        Some(entry) => cacheable_static_response(
+            req_headers,
+            "application/wasm",
+            entry.bytes,
+            &entry.etag,
+            port,
+        ),
+        None => text_response(
             StatusCode::SERVICE_UNAVAILABLE,
             WASM_MISSING_DIAGNOSTIC,
             port,

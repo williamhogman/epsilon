@@ -25,14 +25,16 @@ use super::driver::{SessionDriverGuard, fail_pending_work};
 use super::params::{
     ModelInput, OptionalSessionIdParams, ScheduleCancelParams, ScheduleCreateParams,
     SessionCancelParams, SessionCompactParams, SessionCreateParams, SessionIdParams,
-    SessionListParams, SessionPromoteParams, SessionPromptParams, SessionSetModelParams,
-    SessionSetToolsParams, SessionSwitchBranchParams, TaskIdParams, TaskInputParams,
-    apply_model_tool_overrides, error_codes, map_core_err, map_serde_err, parse_optional_params,
-    parse_params, resolve_updated_model_config, validate_id_slug, validate_model_config_rpc,
+    SessionListParams, SessionOpenParams, SessionPromoteParams, SessionPromptParams,
+    SessionSetModelParams, SessionSetToolsParams, SessionSwitchBranchParams, TaskIdParams,
+    TaskInputParams, apply_model_tool_overrides, error_codes, map_core_err, map_serde_err,
+    parse_optional_params, parse_params, resolve_updated_model_config, validate_id_slug,
+    validate_model_config_rpc,
 };
 use super::{
-    DEFAULT_COMPACT_KEEP_RECENT, DaemonState, DispatchState, PendingSessionWork, SessionRecord,
-    SessionSnapshot, SessionSummary, project_key_for_workspace, sanitize_id_component,
+    CachedDiskSessionSummary, DEFAULT_COMPACT_KEEP_RECENT, DaemonState, DispatchState,
+    PendingSessionWork, SessionRecord, SessionSnapshot, SessionSummary, project_key_for_workspace,
+    sanitize_id_component,
 };
 
 impl DaemonState {
@@ -153,7 +155,7 @@ impl DaemonState {
             None
         };
 
-        let _load_guard = self.session_load_lock.lock().await;
+        let _load_guard = self.session_load_lock.write().await;
         if self.sessions.lock().await.contains_key(&session_id) {
             return Err(RpcError::new(
                 error_codes::INVALID_STATE,
@@ -377,36 +379,97 @@ impl DaemonState {
         self: &Arc<Self>,
         params: Value,
     ) -> Result<Value, RpcError> {
-        let params: SessionIdParams = parse_params(params)?;
+        let params: SessionOpenParams = parse_params(params)?;
         validate_id_slug("session_id", params.session_id.as_str())?;
         let record = self
             .ensure_session_loaded(&params.session_id)
             .await
             .map_err(map_core_err)?;
-        let summary = record.summary();
-        let (entries, active_branch, meta) = {
-            let agent = record.agent.lock().await;
-            let entries = collect_tree_entries(agent.tree());
-            let active_branch: Vec<SessionEntry> = agent
-                .tree()
-                .active_branch()
-                .map_err(map_core_err)?
-                .into_iter()
-                .cloned()
-                .collect();
-            let meta = active_branch.first().and_then(|e| match &e.kind {
-                EntryKind::SessionMeta(m) => Some(m.clone()),
-                _ => None,
-            });
-            (entries, active_branch, meta)
+
+        let include_active_branch = params.include_active_branch.unwrap_or(true);
+        let tail_limit = params.tail_limit;
+        let before_entry_id = params.before_entry_id.as_ref();
+
+        let build_open_payload = |summary: SessionSummary,
+                                  tree: &SessionTree,
+                                  latest_seq: u64|
+         -> Result<Value, RpcError> {
+            let total_entries = tree.len();
+            let meta = tree.root_meta();
+            let mut payload = serde_json::Map::with_capacity(8);
+            payload.insert(
+                "session".to_owned(),
+                serde_json::to_value(summary).map_err(map_serde_err)?,
+            );
+            payload.insert(
+                "meta".to_owned(),
+                serde_json::to_value(meta).map_err(map_serde_err)?,
+            );
+            if let Some(limit) = tail_limit {
+                let tail = tree
+                    .active_branch_tail(before_entry_id, limit)
+                    .map_err(map_core_err)?;
+                // Serialize directly from `&SessionEntry` references without deep cloning.
+                let entries_val = serde_json::to_value(&tail.entries).map_err(map_serde_err)?;
+                if include_active_branch {
+                    payload.insert("active_branch".to_owned(), entries_val.clone());
+                }
+                payload.insert("entries".to_owned(), entries_val);
+                payload.insert("total_entries".to_owned(), json!(total_entries));
+                payload.insert("has_more".to_owned(), json!(tail.has_more));
+                if let Some(next_before) = tail.next_before_id {
+                    payload.insert("next_before_id".to_owned(), json!(next_before));
+                }
+            } else {
+                let entries: Vec<&SessionEntry> = tree
+                    .entry_ids()
+                    .iter()
+                    .filter_map(|id| tree.get(id))
+                    .collect();
+                payload.insert(
+                    "entries".to_owned(),
+                    serde_json::to_value(&entries).map_err(map_serde_err)?,
+                );
+                if include_active_branch {
+                    let branch = tree.active_branch().map_err(map_core_err)?;
+                    payload.insert(
+                        "active_branch".to_owned(),
+                        serde_json::to_value(&branch).map_err(map_serde_err)?,
+                    );
+                }
+                payload.insert("total_entries".to_owned(), json!(total_entries));
+                payload.insert("has_more".to_owned(), json!(false));
+            }
+            payload.insert("latest_seq".to_owned(), json!(latest_seq));
+            Ok(Value::Object(payload))
         };
-        Ok(json!({
-            "session": summary,
-            "meta": meta,
-            "entries": entries,
-            "active_branch": active_branch,
-            "latest_seq": self.events.latest_seq(),
-        }))
+
+        // Never stall chat switches behind an active LLM/tool turn holding `record.agent` (`BE-1`).
+        let latest_seq = self.events.latest_seq();
+        if let Ok(agent) = record.agent.try_lock() {
+            let summary = build_summary_from_agent(&agent);
+            return build_open_payload(summary, agent.tree(), latest_seq);
+        }
+        {
+            let snap = record
+                .snapshot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(ref tree) = snap.tree {
+                return build_open_payload(snap.summary.clone(), tree, latest_seq);
+            }
+        }
+        let summary = record.summary();
+        let raw = self
+            .fs
+            .read_to_string(&summary.session_path)
+            .await
+            .map_err(map_core_err)?;
+        let mut tree = SessionTree::from_jsonl(&raw).map_err(map_core_err)?;
+        if let Some(head) = summary.head_id.as_ref() {
+            let _ = tree.switch_branch(head);
+        }
+        build_open_payload(summary, &tree, latest_seq)
     }
 
     pub(super) async fn rpc_session_prompt(
@@ -581,22 +644,50 @@ impl DaemonState {
                 .collect();
             (head, entries, branch_ids)
         } else {
-            let summary = record.summary();
-            let raw = self
-                .fs
-                .read_to_string(&summary.session_path)
-                .await
-                .map_err(map_core_err)?;
-            let tree = SessionTree::from_jsonl(&raw).map_err(map_core_err)?;
-            let head = summary.head_id.or_else(|| tree.head_id().cloned());
-            let entries = collect_tree_entries(&tree);
-            let branch_ids: Vec<EntryId> = tree
-                .active_branch()
-                .map_err(map_core_err)?
-                .into_iter()
-                .map(|e| e.id.clone())
-                .collect();
-            (head, entries, branch_ids)
+            let maybe_from_snap = {
+                let snap = record
+                    .snapshot
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(ref tree) = snap.tree {
+                    let head = snap
+                        .summary
+                        .head_id
+                        .clone()
+                        .or_else(|| tree.head_id().cloned());
+                    let entries = collect_tree_entries(tree);
+                    let branch_ids: Vec<EntryId> = tree
+                        .active_branch()
+                        .map_err(map_core_err)?
+                        .into_iter()
+                        .map(|e| e.id.clone())
+                        .collect();
+                    Some((head, entries, branch_ids))
+                } else {
+                    None
+                }
+            };
+            match maybe_from_snap {
+                Some(tuple) => tuple,
+                None => {
+                    let summary = record.summary();
+                    let raw = self
+                        .fs
+                        .read_to_string(&summary.session_path)
+                        .await
+                        .map_err(map_core_err)?;
+                    let tree = SessionTree::from_jsonl(&raw).map_err(map_core_err)?;
+                    let head = summary.head_id.or_else(|| tree.head_id().cloned());
+                    let entries = collect_tree_entries(&tree);
+                    let branch_ids: Vec<EntryId> = tree
+                        .active_branch()
+                        .map_err(map_core_err)?
+                        .into_iter()
+                        .map(|e| e.id.clone())
+                        .collect();
+                    (head, entries, branch_ids)
+                }
+            }
         };
 
         Ok(json!({
@@ -946,7 +1037,7 @@ impl DaemonState {
         }
 
         // Serialize against session loading/creation while validating and promoting.
-        let _load_guard = self.session_load_lock.lock().await;
+        let _load_guard = self.session_load_lock.write().await;
 
         let record =
             if let Some(existing) = self.sessions.lock().await.get(&params.session_id).cloned() {
@@ -1565,7 +1656,10 @@ impl DaemonState {
             event_tx: ev_tx,
             flush_events_tx: flush_tx,
             dispatch: StdMutex::new(dispatch_state),
-            snapshot: StdMutex::new(SessionSnapshot { summary }),
+            snapshot: StdMutex::new(SessionSnapshot {
+                summary,
+                tree: None,
+            }),
             agent: AsyncMutex::new(agent),
         });
 
@@ -1585,14 +1679,22 @@ impl DaemonState {
                             snap.summary.state = *st;
                         }
                         DaemonEvent::SessionEntryAppended { entry, .. } => {
+                            if let Some(ref mut tree) = snap.tree {
+                                let _ = tree.append(entry.clone());
+                                snap.summary.entries_count = tree.len();
+                            } else {
+                                snap.summary.entries_count =
+                                    snap.summary.entries_count.saturating_add(1);
+                            }
                             snap.summary.head_id = Some(entry.id.clone());
-                            snap.summary.entries_count =
-                                snap.summary.entries_count.saturating_add(1);
                             if let EntryKind::ModelChange { model } = &entry.kind {
                                 snap.summary.model = model.clone();
                             }
                         }
                         DaemonEvent::BranchSwitched { new_head_id, .. } => {
+                            if let Some(ref mut tree) = snap.tree {
+                                let _ = tree.switch_branch(new_head_id);
+                            }
                             snap.summary.head_id = Some(new_head_id.clone());
                         }
                         DaemonEvent::ToolCompleted { result, .. } => {
@@ -1651,7 +1753,7 @@ impl DaemonState {
         workspace_path: &str,
         session_path: &str,
     ) -> CoreResult<Arc<SessionRecord>> {
-        let _load_guard = self.session_load_lock.lock().await;
+        let _load_guard = self.session_load_lock.write().await;
         self.load_swarm_member_session_unlocked(swarm_id, member_name, workspace_path, session_path)
             .await
     }
@@ -1685,6 +1787,18 @@ impl DaemonState {
         Ok(self.register_agent_loop(agent).await)
     }
 
+    fn per_session_load_lock(&self, session_id: &SessionId) -> Arc<AsyncMutex<()>> {
+        let mut locks = self
+            .session_load_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Arc::clone(
+            locks
+                .entry(session_id.clone())
+                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+        )
+    }
+
     pub(super) async fn ensure_session_loaded(
         self: &Arc<Self>,
         session_id: &SessionId,
@@ -1693,9 +1807,11 @@ impl DaemonState {
             return Ok(record);
         }
 
-        // Serialize loading of unloaded sessions so concurrent RPCs never create split-brain
-        // `AgentLoop` instances over the same JSONL file.
-        let _load_guard = self.session_load_lock.lock().await;
+        // Shared read barrier against exclusive create/promote/migrate/model-rewrite ops,
+        // plus per-session mutex so distinct cold opens still run concurrently (`BE-4`).
+        let _barrier_guard = self.session_load_lock.read().await;
+        let per_session_lock = self.per_session_load_lock(session_id);
+        let _load_guard = per_session_lock.lock().await;
         if let Some(record) = self.sessions.lock().await.get(session_id).cloned() {
             return Ok(record);
         }
@@ -1772,7 +1888,9 @@ impl DaemonState {
         {
             return Ok(record);
         }
-        let _load_guard = self.session_load_lock.lock().await;
+        let _barrier_guard = self.session_load_lock.read().await;
+        let per_session_lock = self.per_session_load_lock(&ua_record.session_id);
+        let _load_guard = per_session_lock.lock().await;
         if let Some(record) = self
             .sessions
             .lock()
@@ -1819,11 +1937,26 @@ impl DaemonState {
         self: &Arc<Self>,
         session_path: &str,
     ) -> CoreResult<Arc<SessionRecord>> {
-        let raw = self.fs.read_to_string(session_path).await?;
-        let tree = SessionTree::from_jsonl(&raw)?;
-        let branch = tree.active_branch()?;
-        let meta = match branch.first().map(|e| &e.kind) {
-            Some(EntryKind::SessionMeta(meta)) => meta.clone(),
+        // Read raw bytes ONCE and parse ONLY line 1 for SessionMeta; defer workspace/MCP
+        // system-prompt discovery lazily until first `session.prompt` (`BE-4`).
+        let raw_bytes = self.fs.read_bytes(session_path).await?;
+        let first_line_end = raw_bytes
+            .iter()
+            .position(|&b| b == b'\n')
+            .unwrap_or(raw_bytes.len());
+        let first_line = std::str::from_utf8(&raw_bytes[..first_line_end])
+            .map_err(|err| CoreError::CorruptSessionLog {
+                line: 1,
+                message: err.to_string(),
+            })?
+            .trim();
+        let root_entry: SessionEntry =
+            serde_json::from_str(first_line).map_err(|err| CoreError::CorruptSessionLog {
+                line: 1,
+                message: err.to_string(),
+            })?;
+        let meta = match root_entry.kind {
+            EntryKind::SessionMeta(meta) => meta,
             _ => {
                 return Err(CoreError::InvalidState(format!(
                     "session '{session_path}' missing SessionMeta root"
@@ -1832,15 +1965,6 @@ impl DaemonState {
         };
 
         let agent_name = meta.agent_name.clone().unwrap_or_else(|| "solo".to_owned());
-        let system_instruction = self
-            .build_session_system_prompt(
-                &meta.workspace_path,
-                meta.swarm_id.as_ref(),
-                &agent_name,
-                None,
-            )
-            .await;
-
         let mut loop_cfg = AgentLoopConfig::new(
             session_path,
             &meta.workspace_path,
@@ -1849,10 +1973,10 @@ impl DaemonState {
         );
         loop_cfg.agent_name = agent_name;
         loop_cfg.swarm_id = meta.swarm_id;
-        loop_cfg.system_instruction = Some(system_instruction);
+        loop_cfg.system_instruction = None;
         loop_cfg.is_reflector = meta.is_reflector;
 
-        let agent = AgentLoop::load(self.agent_deps(), loop_cfg).await?;
+        let agent = AgentLoop::load_from_raw_bytes(self.agent_deps(), loop_cfg, &raw_bytes).await?;
         Ok(self.register_agent_loop(agent).await)
     }
 
@@ -1898,10 +2022,48 @@ impl DaemonState {
                 let proj_dir = join_posix_path(&sessions_root, &proj);
                 let files = self.fs.list_dir(&proj_dir).await.unwrap_or_default();
                 for file in files {
-                    if !file.ends_with(".jsonl") {
+                    let Some(stem) = file.strip_suffix(".jsonl") else {
+                        continue;
+                    };
+                    // Skip files whose SessionId is already loaded in memory BEFORE touching disk (`BE-3`).
+                    if by_id.contains_key(&SessionId::from(stem)) {
                         continue;
                     }
                     let path = join_posix_path(&proj_dir, &file);
+
+                    // On real OS filesystems, serve cached summary when (len, mtime_ns) is unchanged (`BE-3`).
+                    let os_stat: Option<(u64, u128)> = std::fs::metadata(&path).ok().map(|m| {
+                        let mtime = m
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| d.as_nanos())
+                            .unwrap_or(0);
+                        (m.len(), mtime)
+                    });
+                    if let Some((file_len, modified_ns)) = os_stat {
+                        let cached = self
+                            .session_summary_cache
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .get(&path)
+                            .and_then(|entry| {
+                                if entry.file_len == file_len && entry.modified_ns == modified_ns {
+                                    Some(entry.summary.clone())
+                                } else {
+                                    None
+                                }
+                            });
+                        if let Some(summary) = cached {
+                            if !by_id.contains_key(&summary.session_id)
+                                && workspace_filter.is_none_or(|w| summary.workspace_path == w)
+                            {
+                                by_id.insert(summary.session_id.clone(), summary);
+                            }
+                            continue;
+                        }
+                    }
+
                     let Ok(raw) = self.fs.read_to_string(&path).await else {
                         continue;
                     };
@@ -1914,36 +2076,47 @@ impl DaemonState {
                     let Some(EntryKind::SessionMeta(meta)) = branch.first().map(|e| &e.kind) else {
                         continue;
                     };
-                    if by_id.contains_key(&meta.session_id) {
-                        continue;
-                    }
-                    if workspace_filter.is_some_and(|w| meta.workspace_path != w) {
-                        continue;
-                    }
                     let mut active_model = meta.model.clone();
                     for entry in &branch {
                         if let EntryKind::ModelChange { model } = &entry.kind {
                             active_model = model.clone();
                         }
                     }
-                    by_id.insert(
-                        meta.session_id.clone(),
-                        SessionSummary {
-                            session_id: meta.session_id.clone(),
-                            project_key: meta.project_key.clone(),
-                            workspace_path: meta.workspace_path.clone(),
-                            session_path: path,
-                            title: meta.title.clone(),
-                            model: active_model,
-                            state: SessionState::Idle,
-                            head_id: tree.head_id().cloned(),
-                            swarm_id: meta.swarm_id.clone(),
-                            agent_name: meta.agent_name.clone(),
-                            is_reflector: meta.is_reflector,
-                            created_at_ms: meta.created_at_ms,
-                            entries_count: tree.len(),
-                        },
-                    );
+                    let summary = SessionSummary {
+                        session_id: meta.session_id.clone(),
+                        project_key: meta.project_key.clone(),
+                        workspace_path: meta.workspace_path.clone(),
+                        session_path: path.clone(),
+                        title: meta.title.clone(),
+                        model: active_model,
+                        state: SessionState::Idle,
+                        head_id: tree.head_id().cloned(),
+                        swarm_id: meta.swarm_id.clone(),
+                        agent_name: meta.agent_name.clone(),
+                        is_reflector: meta.is_reflector,
+                        created_at_ms: meta.created_at_ms,
+                        entries_count: tree.len(),
+                    };
+                    if let Some((file_len, modified_ns)) = os_stat {
+                        self.session_summary_cache
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .insert(
+                                path,
+                                CachedDiskSessionSummary {
+                                    file_len,
+                                    modified_ns,
+                                    summary: summary.clone(),
+                                },
+                            );
+                    }
+                    if by_id.contains_key(&summary.session_id) {
+                        continue;
+                    }
+                    if workspace_filter.is_some_and(|w| summary.workspace_path != w) {
+                        continue;
+                    }
+                    by_id.insert(summary.session_id.clone(), summary);
                 }
             }
         }

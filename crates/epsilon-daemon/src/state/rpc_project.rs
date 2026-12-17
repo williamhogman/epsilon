@@ -297,7 +297,7 @@ impl DaemonState {
         // Hold `session_load_lock` across checking `self.sessions` and migrating `user_agent_store`
         // so a concurrent `ensure_user_agent_session_loaded` can never load a stale pre-migration
         // epoch system prompt. Lock hierarchy: `session_load_lock` -> `record.agent` -> `user_agent_store`.
-        let _load_guard = self.session_load_lock.lock().await;
+        let _load_guard = self.session_load_lock.write().await;
 
         // Check if the User Agent session is currently loaded so we can serialize with any active
         // turn and refresh its system instruction atomically on migration.
@@ -533,7 +533,7 @@ impl DaemonState {
     ) -> Result<Value, RpcError> {
         let local_peer = self.load_or_generate_bus_identity_key().await?.peer_id();
 
-        let _load_guard = self.session_load_lock.lock().await;
+        let _load_guard = self.session_load_lock.write().await;
         let current_record = self
             .user_agent_store
             .lock()

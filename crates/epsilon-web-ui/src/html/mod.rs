@@ -49,55 +49,147 @@ pub fn render_app_html(state: &WebUiState) -> String {
         r#"<div class="eps-shell {theme_class}{sidebar_cls}{diag_cls}" data-theme="{theme_attr}" data-diagnostics-open="{diag_open_attr}">"#
     );
 
+    html.push_str(r#"<div class="eps-region-slot" data-region="sidebar">"#);
     if state.sidebar_open {
         sidebar::render_sidebar(state, &mut html);
     }
+    html.push_str("</div>");
 
+    html.push_str(r#"<div class="eps-region-slot" data-region="workspace">"#);
     canvas::render_workspace(state, &mut html);
+    html.push_str("</div>");
 
+    html.push_str(r#"<div class="eps-region-slot" data-region="diagnostics">"#);
     if state.diagnostics_open {
         diagnostics::render_diagnostics_drawer(state, &mut html);
     }
+    html.push_str("</div>");
 
-    match state.active_modal {
-        ActiveModal::None => {}
-        ActiveModal::CommandPalette => render_command_palette(state, &mut html),
-        ActiveModal::NewSession => render_new_session_modal(state, &mut html),
-        ActiveModal::NewSwarm => render_new_swarm_modal(state, &mut html),
-        ActiveModal::PromoteSession => render_promote_session_modal(state, &mut html),
-        ActiveModal::PairMobile => render_pair_mobile_modal(state, &mut html),
-        ActiveModal::Branches => swarm_inbox::render_branches_modal(state, &mut html),
-        ActiveModal::Tasks => swarm_inbox::render_tasks_modal(state, &mut html),
-        ActiveModal::SpawnAgent => render_spawn_agent_modal(state, &mut html),
-        ActiveModal::ReconcileBranch => render_reconcile_branch_modal(state, &mut html),
-    }
+    html.push_str(r#"<div class="eps-region-slot" data-region="modal">"#);
+    render_active_modal(state, &mut html);
+    html.push_str("</div>");
 
     html.push_str("</div>");
     html
+}
+
+/// Region selector constants for targeted incremental DOM patching (`DOM-1`/`DOM-5`).
+pub const REGION_SIDEBAR: u32 = 1;
+pub const REGION_WORKSPACE: u32 = 2;
+pub const REGION_DIAGNOSTICS: u32 = 3;
+pub const REGION_MODAL: u32 = 4;
+pub const REGION_PALETTE_LIST: u32 = 5;
+pub const REGION_SLASH_MENU: u32 = 6;
+pub const REGION_STREAM_TAIL: u32 = 7;
+pub const REGION_TRANSCRIPT: u32 = 8;
+pub const REGION_HEADER: u32 = 9;
+pub const REGION_SHELL_META: u32 = 10;
+pub const REGION_STREAM_ARTICLE: u32 = 11;
+pub const REGION_COMPOSER: u32 = 12;
+
+/// Render a single targeted HTML region (or shell metadata JSON for `REGION_SHELL_META`).
+/// Every dynamic value remains strictly escaped via `escape_html` / `render_markdown`.
+pub fn render_region_html(state: &WebUiState, region: u32) -> String {
+    let mut out = String::with_capacity(2048);
+    match region {
+        REGION_SIDEBAR => {
+            if state.sidebar_open {
+                sidebar::render_sidebar(state, &mut out);
+            }
+        }
+        REGION_WORKSPACE => {
+            canvas::render_workspace(state, &mut out);
+        }
+        REGION_DIAGNOSTICS => {
+            if state.diagnostics_open {
+                diagnostics::render_diagnostics_drawer(state, &mut out);
+            }
+        }
+        REGION_MODAL => {
+            render_active_modal(state, &mut out);
+        }
+        REGION_PALETTE_LIST => {
+            render_palette_list_inner(state, &mut out);
+        }
+        REGION_SLASH_MENU => {
+            canvas::render_slash_menu_inner(state, &mut out);
+        }
+        REGION_STREAM_TAIL => {
+            canvas::render_streaming_tail_prose(state, &mut out);
+        }
+        REGION_STREAM_ARTICLE => {
+            canvas::render_streaming_tail_article(state, &mut out);
+        }
+        REGION_COMPOSER => {
+            canvas::render_composer_dock(state, &mut out);
+        }
+        REGION_TRANSCRIPT => {
+            canvas::render_transcript_stream_pub(state, &mut out);
+        }
+        REGION_HEADER => {
+            canvas::render_header_and_banners(state, &mut out);
+        }
+        REGION_SHELL_META => {
+            let theme = match state.theme {
+                ThemeMode::Dark => "dark",
+                ThemeMode::Light => "light",
+            };
+            let view = match state.active_view {
+                crate::transport::WebView::Transcript => "transcript",
+                crate::transport::WebView::Inbox => "inbox",
+                crate::transport::WebView::Swarm => match state.swarm_tab {
+                    crate::transport::SwarmTab::Chat => "transcript",
+                    crate::transport::SwarmTab::Board => "board",
+                    crate::transport::SwarmTab::Agents => "agents",
+                },
+                crate::transport::WebView::Sessions => "sessions",
+                crate::transport::WebView::Tree => "tree",
+            };
+            let meta = serde_json::json!({
+                "theme": theme,
+                "sidebar_open": state.sidebar_open,
+                "diagnostics_open": state.diagnostics_open,
+                "active_view": view,
+                "active_session_id": state.active_session_id.as_ref().map(|s| s.as_str()),
+                "transcript_version": state.transcript_version,
+                "composer_text_version": state.composer_text_version,
+                "show_trace": state.show_trace,
+                "has_older_entries": state.has_older_entries,
+                "is_empty": state.transcript.is_empty() && !state.is_session_busy() && !state.session_loading,
+            });
+            out = meta.to_string();
+        }
+        _ => {}
+    }
+    out
+}
+
+fn render_active_modal(state: &WebUiState, out: &mut String) {
+    match state.active_modal {
+        ActiveModal::None => {}
+        ActiveModal::CommandPalette => render_command_palette(state, out),
+        ActiveModal::NewSession => render_new_session_modal(state, out),
+        ActiveModal::NewSwarm => render_new_swarm_modal(state, out),
+        ActiveModal::PromoteSession => render_promote_session_modal(state, out),
+        ActiveModal::PairMobile => render_pair_mobile_modal(state, out),
+        ActiveModal::Branches => swarm_inbox::render_branches_modal(state, out),
+        ActiveModal::Tasks => swarm_inbox::render_tasks_modal(state, out),
+        ActiveModal::SpawnAgent => render_spawn_agent_modal(state, out),
+        ActiveModal::ReconcileBranch => render_reconcile_branch_modal(state, out),
+    }
 }
 
 // -----------------------------------------------------------------------------
 // Modals: Command Palette, New Session, New Swarm, Promote Session, Pair Mobile
 // -----------------------------------------------------------------------------
 
-fn render_command_palette(state: &WebUiState, out: &mut String) {
+fn render_palette_list_inner(state: &WebUiState, out: &mut String) {
     let items = build_palette_items(state, &state.palette_query);
     let sel = if items.is_empty() {
         0
     } else {
         state.palette_selected_index.min(items.len() - 1)
     };
-
-    out.push_str(
-        r#"<div class="eps-modal-backdrop" data-action="close-modal" role="dialog" aria-modal="true" aria-label="Command Palette">"#,
-    );
-    out.push_str(r#"<div class="eps-modal eps-palette" data-stop-propagation="true">"#);
-    let _ = write!(
-        out,
-        r#"<div class="eps-palette-search">{}<input type="text" name="palette_query" class="eps-palette-input" value="{}" placeholder="Jump to User Agent, project, swarm, worker, session, or action..." autocomplete="off" /><kbd>ESC</kbd></div>"#,
-        icons::SEARCH,
-        escape_html(&state.palette_query)
-    );
     if items.is_empty() {
         out.push_str(r#"<div class="eps-palette-empty">No matching items.</div>"#);
     } else {
@@ -122,7 +214,22 @@ fn render_command_palette(state: &WebUiState, out: &mut String) {
         }
         out.push_str("</ul>");
     }
-    out.push_str("</div></div>");
+}
+
+fn render_command_palette(state: &WebUiState, out: &mut String) {
+    out.push_str(
+        r#"<div class="eps-modal-backdrop" data-action="close-modal" role="dialog" aria-modal="true" aria-label="Command Palette">"#,
+    );
+    out.push_str(r#"<div class="eps-modal eps-palette" data-stop-propagation="true">"#);
+    let _ = write!(
+        out,
+        r#"<div class="eps-palette-search">{}<input type="text" name="palette_query" class="eps-palette-input" value="{}" placeholder="Jump to User Agent, project, swarm, worker, session, or action..." autocomplete="off" /><kbd>ESC</kbd></div>"#,
+        icons::SEARCH,
+        escape_html(&state.palette_query)
+    );
+    out.push_str(r#"<div class="eps-palette-results" data-region="palette-list">"#);
+    render_palette_list_inner(state, out);
+    out.push_str("</div></div></div>");
 }
 
 fn render_new_session_modal(state: &WebUiState, out: &mut String) {

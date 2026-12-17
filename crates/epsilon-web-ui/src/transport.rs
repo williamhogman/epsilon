@@ -277,6 +277,13 @@ pub enum WebAction {
     OpenSession {
         session_id: SessionId,
     },
+    PrefetchSession {
+        session_id: SessionId,
+    },
+    LoadOlderEntries {
+        session_id: SessionId,
+        before_entry_id: EntryId,
+    },
     OpenTree {
         session_id: SessionId,
     },
@@ -344,7 +351,7 @@ pub enum WebAction {
     },
     Subscribe {
         scope: EventScope,
-        after_seq: u64,
+        after_seq: Option<u64>,
     },
     RefreshGateway {
         #[serde(default)]
@@ -703,6 +710,12 @@ pub enum UiEvent {
         #[serde(default)]
         host_peer: Option<PeerId>,
     },
+    PrefetchSession {
+        session_id: String,
+        #[serde(default)]
+        host_peer: Option<PeerId>,
+    },
+    LoadOlderEntries,
     DisconnectRendezvous,
     ConnectionChanged {
         status: ConnectionStatus,

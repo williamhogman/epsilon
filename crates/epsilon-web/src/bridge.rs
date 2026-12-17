@@ -76,7 +76,11 @@ impl BoundedLineReader {
                 }
                 self.buf.extend_from_slice(&available[..chunk_len]);
                 reader.consume(chunk_len);
-                return Ok(Some(std::mem::take(&mut self.buf)));
+                let out = std::mem::replace(
+                    &mut self.buf,
+                    Vec::with_capacity(8192.min(self.max_frame_bytes)),
+                );
+                return Ok(Some(out));
             }
 
             let chunk_len = available.len();
@@ -120,8 +124,9 @@ pub async fn bridge_ws_to_daemon<S>(
 
     let (mut ws_tx, mut ws_rx) = ws.split();
     let (unix_read, mut unix_write) = daemon_stream.into_split();
-    let mut daemon_reader = BufReader::new(unix_read);
+    let mut daemon_reader = BufReader::with_capacity(64 * 1024, unix_read);
     let mut daemon_lines = BoundedLineReader::new(max_frame_bytes);
+    let mut write_scratch = Vec::with_capacity(4096);
 
     let close_frame: Option<CloseFrame> = loop {
         tokio::select! {
@@ -153,31 +158,20 @@ pub async fn bridge_ws_to_daemon<S>(
                                 reason: "embedded newline forbidden in JSON-RPC frame".into(),
                             });
                         }
-                        // Fail-closed schema validation against epsilon-proto RpcRequest.
-                        let parsed: RpcRequest = match serde_json::from_str(raw) {
-                            Ok(req) => req,
-                            Err(err) => {
-                                warn!(error = %err, "rejecting malformed JSON-RPC request frame");
-                                break Some(CloseFrame {
-                                    code: CloseCode::Policy,
-                                    reason: "malformed JSON-RPC request".into(),
-                                });
-                            }
-                        };
-                        let Ok(mut encoded) = serde_json::to_vec(&parsed) else {
+                        // Fail-closed schema validation against epsilon-proto RpcRequest;
+                        // forward the validated raw single-line UTF-8 bytes directly without re-encoding (`BE-8`).
+                        if let Err(err) = serde_json::from_str::<RpcRequest>(raw) {
+                            warn!(error = %err, "rejecting malformed JSON-RPC request frame");
                             break Some(CloseFrame {
-                                code: CloseCode::Error,
-                                reason: "failed to encode JSON-RPC request".into(),
-                            });
-                        };
-                        if encoded.len() > max_frame_bytes {
-                            break Some(CloseFrame {
-                                code: CloseCode::Size,
-                                reason: "frame exceeds maximum allowed size".into(),
+                                code: CloseCode::Policy,
+                                reason: "malformed JSON-RPC request".into(),
                             });
                         }
-                        encoded.push(b'\n');
-                        if let Err(err) = unix_write.write_all(&encoded).await {
+                        write_scratch.clear();
+                        write_scratch.reserve(raw.len() + 1);
+                        write_scratch.extend_from_slice(raw.as_bytes());
+                        write_scratch.push(b'\n');
+                        if let Err(err) = unix_write.write_all(&write_scratch).await {
                             debug!(error = %err, "daemon socket write failed");
                             break Some(CloseFrame {
                                 code: CloseCode::Error,

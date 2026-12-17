@@ -445,6 +445,8 @@
   flex: 1;
   overflow-y: auto;
   scroll-behavior: auto;
+  overflow-anchor: auto;
+  contain: layout style;
   padding: 28px 24px 44px;
 }
 
@@ -462,9 +464,57 @@
 }
 
 .eps-transcript {
+  display: block;
+}
+
+.eps-transcript > * + * {
+  margin-top: 22px;
+}
+
+.eps-transcript > .eps-item:not(:nth-last-child(-n+8)) {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 240px;
+}
+
+.eps-load-older-bar {
   display: flex;
-  flex-direction: column;
-  gap: 22px;
+  justify-content: center;
+  padding: 4px 0 8px;
+}
+
+.eps-load-older-btn {
+  padding: 6px 14px;
+  border-radius: var(--radius-full, 999px);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out);
+}
+
+.eps-load-older-btn:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-default);
+  color: var(--text-primary);
+}
+
+.eps-transcript-loading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 48px 16px;
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+.eps-code-pre,
+.eps-bash-out {
+  text-rendering: optimizeSpeed;
 }
 
 /* Inviting Prompt-First Empty State */
@@ -556,6 +606,7 @@
 /* Soft Warm-Tinted User Message Pill */
 .eps-user {
   align-self: flex-end;
+  margin-left: auto;
   max-width: min(84%, 600px);
   width: fit-content;
   padding: 11px 16px;
@@ -867,13 +918,13 @@
 
 .eps-diff-add {
   background: color-mix(in srgb, var(--status-online) 13%, transparent);
-  box-shadow: inset 2px 0 0 var(--status-online);
+  border-left: 2px solid var(--status-online);
   color: var(--text-primary);
 }
 
 .eps-diff-del {
   background: color-mix(in srgb, var(--status-error) 13%, transparent);
-  box-shadow: inset 2px 0 0 var(--status-error);
+  border-left: 2px solid var(--status-error);
   color: var(--text-primary);
 }
 

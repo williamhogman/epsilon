@@ -205,7 +205,7 @@ body {
   font-feature-settings: "cv02", "cv03", "cv04", "cv11";
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
-  text-rendering: optimizeLegibility;
+  text-rendering: auto;
   scrollbar-width: thin;
   scrollbar-color: var(--border-default) transparent;
   transition: background-color var(--dur-base) var(--ease-out),
@@ -423,7 +423,7 @@ kbd {
 .dot-working,
 .dot-pulse {
   background: var(--accent);
-  box-shadow: 0 0 0 0 var(--accent-pulse);
+  will-change: transform, opacity;
   animation: eps-pulse 2s var(--ease-out) infinite;
 }
 
@@ -443,15 +443,15 @@ kbd {
 
 @keyframes eps-pulse {
   0% {
-    box-shadow: 0 0 0 0 var(--accent-pulse);
+    transform: scale(1);
     opacity: 1;
   }
-  65% {
-    box-shadow: 0 0 0 5px transparent;
-    opacity: 0.78;
+  50% {
+    transform: scale(1.22);
+    opacity: 0.55;
   }
   100% {
-    box-shadow: 0 0 0 0 transparent;
+    transform: scale(1);
     opacity: 1;
   }
 }

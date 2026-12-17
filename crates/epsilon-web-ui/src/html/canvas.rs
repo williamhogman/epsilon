@@ -18,10 +18,58 @@ use crate::state::{
 };
 use crate::transport::{ConnectionStatus, SwarmTab, ThemeMode, WebView};
 
-pub(crate) fn render_workspace(state: &WebUiState, out: &mut String) {
-    out.push_str(r#"<div class="eps-workspace">"#);
+pub(crate) fn render_header_and_banners(state: &WebUiState, out: &mut String) {
     render_header(state, out);
     render_banners(state, out);
+}
+
+pub(crate) fn render_transcript_stream_pub(state: &WebUiState, out: &mut String) {
+    render_transcript_stream(state, out);
+}
+
+pub(crate) fn render_streaming_tail_prose(state: &WebUiState, out: &mut String) {
+    if let Some(WebTranscriptItem::AssistantTurn(turn)) = state.transcript.last()
+        && turn.streaming
+        && !turn.text.is_empty()
+    {
+        out.push_str(&render_markdown(&turn.text));
+    }
+}
+
+pub(crate) fn render_streaming_tail_article(state: &WebUiState, out: &mut String) {
+    if let Some((idx, item)) = state.transcript.iter().enumerate().next_back()
+        && matches!(item, WebTranscriptItem::AssistantTurn(t) if t.streaming)
+    {
+        render_transcript_item(idx, item, state.show_trace, out);
+    }
+}
+
+pub(crate) fn render_slash_menu_inner(state: &WebUiState, out: &mut String) {
+    let slash_matches = filter_slash_commands(&state.composer_text);
+    if !slash_matches.is_empty() {
+        let sel = state
+            .slash_selected_index
+            .min(slash_matches.len().saturating_sub(1));
+        out.push_str(r#"<div class="eps-slash-menu" role="listbox" aria-label="Slash commands">"#);
+        for (idx, spec) in slash_matches.iter().enumerate() {
+            let active = if idx == sel { " is-selected" } else { "" };
+            let _ = write!(
+                out,
+                r#"<button type="button" class="eps-slash-item{active}" role="option" data-action="slash-select" data-index="{idx}"><span class="eps-slash-cmd">{}</span><span class="eps-slash-desc">{}</span></button>"#,
+                escape_html(spec.usage),
+                escape_html(spec.description)
+            );
+        }
+        out.push_str("</div>");
+    }
+}
+
+pub(crate) fn render_workspace(state: &WebUiState, out: &mut String) {
+    out.push_str(r#"<div class="eps-workspace">"#);
+    out.push_str(r#"<div class="eps-region-slot" data-region="header">"#);
+    render_header(state, out);
+    render_banners(state, out);
+    out.push_str("</div>");
 
     match state.active_view {
         WebView::Inbox => {
@@ -35,7 +83,10 @@ pub(crate) fn render_workspace(state: &WebUiState, out: &mut String) {
         }
         _ => {
             // Scrollable single-column conversation stream
-            let empty_cls = if state.transcript.is_empty() && !state.is_session_busy() {
+            let empty_cls = if state.transcript.is_empty()
+                && !state.is_session_busy()
+                && !state.session_loading
+            {
                 " is-empty"
             } else {
                 ""
@@ -44,7 +95,7 @@ pub(crate) fn render_workspace(state: &WebUiState, out: &mut String) {
                 out,
                 r#"<div class="eps-scroll-area{empty_cls}" data-scroll-key="transcript">"#
             );
-            out.push_str(r#"<main class="eps-stream">"#);
+            out.push_str(r#"<main class="eps-stream" data-region="transcript">"#);
             render_transcript_stream(state, out);
             out.push_str("</main></div>");
 
@@ -55,7 +106,9 @@ pub(crate) fn render_workspace(state: &WebUiState, out: &mut String) {
                 icons::ARROW_DOWN
             );
 
+            out.push_str(r#"<div data-region="composer">"#);
             render_composer_dock(state, out);
+            out.push_str("</div>");
         }
     }
 
@@ -316,7 +369,7 @@ fn render_header(state: &WebUiState, out: &mut String) {
     let is_transcript_view = state.active_view != WebView::Inbox
         && !(state.active_view == WebView::Swarm && state.swarm_tab != SwarmTab::Chat);
     if is_transcript_view && state.active_session_id.is_some() {
-        let tree_count = state.tree_entries.len();
+        let tree_count = state.session_total_entries.max(state.tree_entries.len());
         let count_html = if tree_count > 0 {
             format!(r#"<span class="eps-pill-count eps-tabular">{tree_count}</span>"#)
         } else {
@@ -558,7 +611,28 @@ fn render_transcript_stream(state: &WebUiState, out: &mut String) {
         out,
         r#"<section class="eps-transcript" data-trace-visible="{trace_attr}" aria-label="Conversation transcript">"#
     );
-    if state.transcript.is_empty() && !state.is_session_busy() {
+    if state.has_older_entries {
+        let remaining = state
+            .session_total_entries
+            .saturating_sub(state.tree_entries.len());
+        let label = if state.loading_older_entries {
+            "Loading earlier messages…".to_owned()
+        } else if remaining > 0 {
+            format!("Load earlier messages ({remaining} older entries)")
+        } else {
+            "Load earlier messages".to_owned()
+        };
+        let _ = write!(
+            out,
+            r#"<div class="eps-load-older-bar"><button type="button" class="eps-load-older-btn" data-action="load-older-entries">{}</button></div>"#,
+            escape_html(&label)
+        );
+    }
+    if state.transcript.is_empty() && state.session_loading {
+        out.push_str(
+            r#"<div class="eps-transcript-loading" aria-live="polite"><span class="eps-dot dot-pulse"></span><span>Loading conversation…</span></div>"#,
+        );
+    } else if state.transcript.is_empty() && !state.is_session_busy() {
         render_empty_transcript(out);
     } else if state.show_trace {
         for (idx, item) in state.transcript.iter().enumerate() {
@@ -771,7 +845,11 @@ fn render_transcript_item(
 
             if !turn.text.is_empty() {
                 out.push_str(r#"<div class="eps-prose">"#);
-                out.push_str(&render_markdown(&turn.text));
+                if let Some(cached) = &turn.rendered_prose_html {
+                    out.push_str(cached);
+                } else {
+                    out.push_str(&render_markdown(&turn.text));
+                }
                 out.push_str("</div>");
                 if !turn.streaming {
                     let _ = write!(
@@ -1082,7 +1160,7 @@ fn render_model_popover(state: &WebUiState, out: &mut String) {
     out.push_str("</div></div></details>");
 }
 
-fn render_composer_dock(state: &WebUiState, out: &mut String) {
+pub(crate) fn render_composer_dock(state: &WebUiState, out: &mut String) {
     out.push_str(r#"<div class="eps-composer-dock"><div class="eps-composer-wrap">"#);
 
     // Queued Steer / Follow-up chips while streaming
@@ -1102,24 +1180,10 @@ fn render_composer_dock(state: &WebUiState, out: &mut String) {
         out.push_str("</div>");
     }
 
-    // Slash-command autocomplete popover
-    let slash_matches = filter_slash_commands(&state.composer_text);
-    if !slash_matches.is_empty() {
-        let sel = state
-            .slash_selected_index
-            .min(slash_matches.len().saturating_sub(1));
-        out.push_str(r#"<div class="eps-slash-menu" role="listbox" aria-label="Slash commands">"#);
-        for (idx, spec) in slash_matches.iter().enumerate() {
-            let active = if idx == sel { " is-selected" } else { "" };
-            let _ = write!(
-                out,
-                r#"<button type="button" class="eps-slash-item{active}" role="option" data-action="slash-select" data-index="{idx}"><span class="eps-slash-cmd">{}</span><span class="eps-slash-desc">{}</span></button>"#,
-                escape_html(spec.usage),
-                escape_html(spec.description)
-            );
-        }
-        out.push_str("</div>");
-    }
+    // Slash-command autocomplete popover (persistent slot for zero-reflow incremental patching)
+    out.push_str(r#"<div class="eps-region-slot" data-region="slash-menu">"#);
+    render_slash_menu_inner(state, out);
+    out.push_str("</div>");
 
     let is_busy = state.is_session_busy();
     let is_remote_readonly = state.remote_session_view.is_some();

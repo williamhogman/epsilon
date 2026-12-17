@@ -367,8 +367,32 @@ impl DaemonState {
                 continue;
             }
 
+            // Seed snapshot tree mirror right before holding `agent` across a multi-second turn (`BE-1`).
+            {
+                let mut snap = record
+                    .snapshot
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if snap.tree.is_none() {
+                    snap.tree = Some(agent.tree().clone());
+                }
+            }
             let was_run_existing_head = matches!(next_work, PendingSessionWork::RunExistingHead);
             let was_consume_cancel = matches!(next_work, PendingSessionWork::ConsumeCancel);
+            // Lazily build workspace/MCP system prompt right before running a turn if deferred at cold open (`BE-4`).
+            if !was_consume_cancel && !agent.has_system_instruction() {
+                let summary = record.summary();
+                let agent_name = summary.agent_name.as_deref().unwrap_or("solo");
+                let prompt = self
+                    .build_session_system_prompt(
+                        &summary.workspace_path,
+                        summary.swarm_id.as_ref(),
+                        agent_name,
+                        None,
+                    )
+                    .await;
+                agent.set_system_instruction(Some(prompt));
+            }
             // Daemon-enforced `CausalProvenance` propagation (`OPP-09`, `PR-08`): inherit
             // server-side provenance for reactive turns woken by `"self-reflect"` or any
             // causally-tracked sender so indirect `A -> B -> A` loops are blocked fail-closed.
