@@ -15,6 +15,7 @@ pub mod mesh;
 pub mod model;
 pub mod project;
 pub mod reflection;
+pub mod rendezvous_v2;
 pub mod rpc;
 pub mod scope;
 pub mod session;
@@ -70,6 +71,15 @@ pub use reflection::{
     MAX_REFLECTION_SUMMARY_BYTES, MAX_TELEMETRY_QUERY_LIMIT, ReflectionFinding, ReflectionPolicy,
     ReflectionRecord, ReflectionStatus, ReflectionTarget, SessionMetrics, SessionOutcome,
     SynthesisDigest,
+};
+pub use rendezvous_v2::{
+    ApprovalWakeupHint, ContactCard, MAX_CONTACT_BODY_BYTES, MAX_CONTACT_CARD_TTL_MS,
+    MAX_CONTACT_CIPHERTEXT_BYTES, MAX_CONTACT_CLOCK_SKEW_MS, MAX_CONTACT_DIRECT_ADDRS,
+    MAX_OFFLINE_CARD_BODY_BYTES, MAX_OFFLINE_NOTE_BODY_BYTES, MAX_OFFLINE_NOTE_CIPHERTEXT_BYTES,
+    MAX_OFFLINE_NOTE_PLAINTEXT_BYTES, MAX_OFFLINE_NOTE_TTL_MS, MAX_OFFLINE_NOTES_PER_MAILBOX,
+    MAX_OFFLINE_NOTES_POLL_RESPONSE_BYTES, MAX_OFFLINE_PROMPT_BYTES, OfflineNote,
+    OfflineNotePayload, PendingIntentKind, PendingIntentNote, RENDEZVOUS_V2_VERSION,
+    SealedContactCard, SealedOfflineNote, SequencedOfflineNote, SyncWakeupNote, SyncWakeupReason,
 };
 pub use rpc::{
     EventEnvelope, EventScope, RpcError, RpcId, RpcOutcome, RpcRequest, RpcResponse, ServerFrame,
