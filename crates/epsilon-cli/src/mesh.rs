@@ -11,8 +11,8 @@ use clap::{ArgGroup, Args, Subcommand, ValueEnum};
 use epsilon_bus::validate_http_relay_url;
 use epsilon_daemon::{DEFAULT_ROOT_NODE_CERT_TTL_MS, MAX_NODE_CERT_TTL_MS};
 use epsilon_proto::{
-    MAX_NODE_LABEL_LEN, MeshInviteToken, NodeTrustTier, PeerId, ProjectSlug, ReadOnlyProxyMethod,
-    SignedNodeCert,
+    DirenvMode, MAX_NODE_LABEL_LEN, MeshInviteToken, NodeTrustTier, PeerId, ProjectSlug,
+    ReadOnlyProxyMethod, SignedNodeCert,
 };
 use rand::TryRngCore;
 use rand::rngs::OsRng;
@@ -28,8 +28,8 @@ use crate::commands::service::{
     install_daemon_service, read_validated_secret_env_file, validate_unit_model,
 };
 use crate::commands::{
-    CliError, CliResult, DaemonInstallArgs, DaemonServiceScope, connect_rpc, parse_duration_ms,
-    parse_iroh_relay_arg, print_json,
+    CliError, CliResult, DaemonInstallArgs, DaemonServiceScope, connect_rpc, parse_direnv_mode_arg,
+    parse_duration_ms, parse_iroh_relay_arg, parse_nonzero_port_arg, print_json,
 };
 use crate::connect::{DaemonEndpoints, connect_local_daemon};
 use crate::ssh::{
@@ -153,6 +153,14 @@ pub struct MeshBootstrapArgs {
     /// `iroh` relay mode configured for the bootstrapped daemon (`public`, `local`, or `http(s)://...`).
     #[arg(long, value_name = "public|local|URL")]
     pub iroh_relay: Option<String>,
+
+    /// Fixed UDP port (`1..=65535`) for the live `iroh` peer bus configured for the bootstrapped daemon.
+    #[arg(long = "iroh-port", value_name = "PORT", value_parser = parse_nonzero_port_arg)]
+    pub iroh_port: Option<u16>,
+
+    /// Daemon-wide `direnv` mode (`auto`, `on`, or `off`) configured for the bootstrapped daemon.
+    #[arg(long = "direnv", value_name = "auto|on|off", value_parser = parse_direnv_mode_arg)]
+    pub direnv: Option<DirenvMode>,
 
     /// Local mode-`0600`/`0400` runtime environment file (outside `/nix/store`) installed onto the target daemon.
     #[arg(long, value_name = "PATH", conflicts_with = "env_stdin")]
@@ -1160,15 +1168,23 @@ fn posix_single_quote(raw: &str) -> String {
 ///
 /// Never places secret environment file contents in argv; secret bytes are streamed strictly via
 /// SSH stdin when `has_env_stdin` is `true` (`PR-08`).
+#[allow(clippy::too_many_arguments)]
 pub fn build_remote_daemon_install_command(
     service: DaemonServiceScope,
     no_linger: bool,
     strict_linger: bool,
     model: Option<&str>,
     iroh_relay: Option<&str>,
+    iroh_port: Option<u16>,
+    direnv_mode: Option<DirenvMode>,
     has_env_stdin: bool,
     force_env: bool,
 ) -> CliResult<String> {
+    if iroh_port == Some(0) {
+        return Err(CliError::Usage(
+            "iroh port must be in 1..=65535 (0 is not allowed)".to_owned(),
+        ));
+    }
     let mut cmd = String::from(
         r#"PATH="$HOME/.nix-profile/bin:/nix/var/nix/profiles/default/bin:$HOME/.local/bin:$PATH" exec epsilon daemon install --service "#,
     );
@@ -1192,6 +1208,14 @@ pub fn build_remote_daemon_install_command(
         parse_iroh_relay_arg(r)?;
         cmd.push_str(" --iroh-relay ");
         cmd.push_str(&posix_single_quote(r));
+    }
+    if let Some(port) = iroh_port {
+        cmd.push_str(" --iroh-port ");
+        cmd.push_str(&port.to_string());
+    }
+    if let Some(mode) = direnv_mode {
+        cmd.push_str(" --direnv ");
+        cmd.push_str(mode.as_str());
     }
     if has_env_stdin {
         cmd.push_str(" --env-stdin");
@@ -1348,6 +1372,8 @@ async fn run_mesh_bootstrap_local(
         binary: cmd.binary,
         model: cmd.model,
         iroh_relay: cmd.iroh_relay,
+        iroh_port: cmd.iroh_port,
+        direnv: cmd.direnv,
         env_file: cmd.env_file,
         env_stdin: cmd.env_stdin,
         force_env: cmd.force_env,
@@ -1523,6 +1549,8 @@ async fn run_mesh_bootstrap_remote(
         cmd.strict_linger,
         cmd.model.as_deref(),
         cmd.iroh_relay.as_deref(),
+        cmd.iroh_port,
+        cmd.direnv,
         env_bytes.is_some(),
         cmd.force_env,
     )?;
@@ -2085,6 +2113,8 @@ mod tests {
             true,
             Some("gemini-4-neon"),
             Some("public"),
+            Some(11204),
+            Some(DirenvMode::On),
             true,
             true,
         )
@@ -2095,6 +2125,8 @@ mod tests {
         );
         assert!(cmd.contains("--model 'gemini-4-neon'"));
         assert!(cmd.contains("--iroh-relay 'public'"));
+        assert!(cmd.contains("--iroh-port 11204"));
+        assert!(cmd.contains("--direnv on"));
         assert!(cmd.contains("--env-stdin"));
         assert!(cmd.contains("--force-env"));
         assert!(cmd.ends_with("--json"));
@@ -2106,10 +2138,28 @@ mod tests {
                 false,
                 None,
                 Some("ftp://bad.example"),
+                None,
+                None,
                 false,
                 false,
             )
             .is_err()
+        );
+
+        assert!(
+            build_remote_daemon_install_command(
+                DaemonServiceScope::User,
+                false,
+                false,
+                None,
+                None,
+                Some(0),
+                None,
+                false,
+                false,
+            )
+            .is_err(),
+            "iroh_port=0 must fail closed"
         );
 
         // Reject leading '-' and whitespace in `--model`.
@@ -2119,6 +2169,8 @@ mod tests {
                 false,
                 false,
                 Some("--force-env"),
+                None,
+                None,
                 None,
                 false,
                 false,
@@ -2131,6 +2183,8 @@ mod tests {
                 false,
                 false,
                 Some("gemini 4"),
+                None,
+                None,
                 None,
                 false,
                 false,

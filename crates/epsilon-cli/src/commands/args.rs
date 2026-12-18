@@ -7,8 +7,25 @@ use std::path::PathBuf;
 use clap::{
     ArgMatches, Args, Command, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum,
 };
-use epsilon_proto::{PromptMode, WorkspaceMode};
+use epsilon_proto::{DirenvMode, PromptMode, WorkspaceMode};
 use serde_json::{Value, json};
+
+/// Parse `--direnv <auto|on|off>` fail-closed via `epsilon_proto::DirenvMode::parse`.
+pub fn parse_direnv_mode_arg(raw: &str) -> Result<DirenvMode, String> {
+    DirenvMode::parse(raw)
+}
+
+/// Parse `--iroh-port <PORT>` fail-closed (`1..=65535`, rejecting `0`).
+pub fn parse_nonzero_port_arg(raw: &str) -> Result<u16, String> {
+    let trimmed = raw.trim();
+    let port: u16 = trimmed
+        .parse()
+        .map_err(|_| format!("invalid port '{raw}': expected an integer in 1..=65535"))?;
+    if port == 0 {
+        return Err("port must be in 1..=65535 (0 is not allowed)".to_owned());
+    }
+    Ok(port)
+}
 
 /// Native Rust coding-agent harness (`epsilon`).
 #[derive(Debug)]
@@ -651,6 +668,9 @@ pub struct TuiArgs {
     /// Enable persistent mode on this session.
     #[arg(long)]
     pub persistent: bool,
+    /// Automatic `direnv` environment loading mode for spawned `bash` calls (`auto`, `on`, or `off`).
+    #[arg(long = "direnv", value_name = "auto|on|off", value_parser = parse_direnv_mode_arg)]
+    pub direnv: Option<DirenvMode>,
 }
 
 #[derive(Debug, Args)]
@@ -662,6 +682,14 @@ pub struct DaemonArgs {
     /// `iroh` relay mode for the live peer bus (`public`, `local`, or `http(s)://...`; overrides `$EPSILON_IROH_RELAY`, default: `public`, `[D39]`).
     #[arg(long, value_name = "public|local|URL")]
     pub iroh_relay: Option<String>,
+
+    /// Fixed UDP port (`1..=65535`) for the live `iroh` peer bus (overrides `$EPSILON_IROH_PORT`).
+    #[arg(long = "iroh-port", value_name = "PORT", value_parser = parse_nonzero_port_arg)]
+    pub iroh_port: Option<u16>,
+
+    /// Daemon-wide automatic `direnv` mode (`auto`, `on`, or `off`; overrides `$EPSILON_DIRENV`, default: `auto`).
+    #[arg(long = "direnv", value_name = "auto|on|off", value_parser = parse_direnv_mode_arg)]
+    pub direnv: Option<DirenvMode>,
 
     #[command(subcommand)]
     pub action: Option<DaemonAction>,
@@ -719,6 +747,14 @@ pub struct DaemonInstallArgs {
     /// `iroh` relay mode (`public`, `local`, or `http(s)://...`, validated fail-closed).
     #[arg(long, value_name = "public|local|URL")]
     pub iroh_relay: Option<String>,
+
+    /// Fixed UDP port (`1..=65535`) for the live `iroh` peer bus baked into the service ExecStart.
+    #[arg(long = "iroh-port", value_name = "PORT", value_parser = parse_nonzero_port_arg)]
+    pub iroh_port: Option<u16>,
+
+    /// Daemon-wide `direnv` mode (`auto`, `on`, or `off`) baked into the service ExecStart.
+    #[arg(long = "direnv", value_name = "auto|on|off", value_parser = parse_direnv_mode_arg)]
+    pub direnv: Option<DirenvMode>,
 
     /// Runtime environment file (mode `0600`/`0400`, outside `/nix/store`) to copy into the managed daemon env file.
     #[arg(long, value_name = "PATH", conflicts_with = "env_stdin")]
@@ -817,6 +853,12 @@ pub struct DaemonUpgradeArgs {
     /// Override `iroh` relay mode (`public`, `local`, or `http(s)://...`; otherwise checks `$EPSILON_IROH_RELAY` or preserves running daemon's `iroh_relay_mode`).
     #[arg(long, value_name = "public|local|URL")]
     pub iroh_relay: Option<String>,
+    /// Override `iroh` UDP bind port (`1..=65535`; otherwise checks `$EPSILON_IROH_PORT` or preserves running daemon's `iroh_bind_port`).
+    #[arg(long = "iroh-port", value_name = "PORT", value_parser = parse_nonzero_port_arg)]
+    pub iroh_port: Option<u16>,
+    /// Override daemon-wide `direnv` mode (`auto`, `on`, or `off`; otherwise checks `$EPSILON_DIRENV` or preserves running daemon's `direnv_mode`).
+    #[arg(long = "direnv", value_name = "auto|on|off", value_parser = parse_direnv_mode_arg)]
+    pub direnv: Option<DirenvMode>,
     /// Spawn a detached upgrader outside the caller's process group and return immediately.
     #[arg(long)]
     pub detached: bool,
@@ -851,6 +893,12 @@ pub struct DaemonUpgradeWorkerArgs {
     /// Optional `iroh` relay mode override for the restarted daemon (`public`, `local`, or `http(s)://...`).
     #[arg(long, value_name = "public|local|URL")]
     pub iroh_relay: Option<String>,
+    /// Optional `iroh` UDP bind port override for the restarted daemon (`1..=65535`).
+    #[arg(long = "iroh-port", value_name = "PORT", value_parser = parse_nonzero_port_arg)]
+    pub iroh_port: Option<u16>,
+    /// Optional daemon-wide `direnv` mode override for the restarted daemon (`auto`, `on`, or `off`).
+    #[arg(long = "direnv", value_name = "auto|on|off", value_parser = parse_direnv_mode_arg)]
+    pub direnv: Option<DirenvMode>,
     /// Optional session ID to wake after readiness verification.
     #[arg(long, value_name = "ID")]
     pub revive_session: Option<String>,
@@ -890,6 +938,9 @@ pub struct SshArgs {
     /// Enable persistent mode on this session.
     #[arg(long)]
     pub persistent: bool,
+    /// Automatic `direnv` environment loading mode for spawned `bash` calls (`auto`, `on`, or `off`).
+    #[arg(long = "direnv", value_name = "auto|on|off", value_parser = parse_direnv_mode_arg)]
+    pub direnv: Option<DirenvMode>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -928,6 +979,9 @@ pub struct RunArgs {
     /// Enable persistent mode on this session.
     #[arg(long)]
     pub persistent: bool,
+    /// Automatic `direnv` environment loading mode for spawned `bash` calls (`auto`, `on`, or `off`).
+    #[arg(long = "direnv", value_name = "auto|on|off", value_parser = parse_direnv_mode_arg)]
+    pub direnv: Option<DirenvMode>,
     /// Turn submission mode (`normal`, `steer`, or `follow-up`).
     #[arg(long, value_enum, default_value_t = CliPromptMode::Normal)]
     pub mode: CliPromptMode,
@@ -1171,6 +1225,9 @@ pub enum SwarmCommands {
         /// Optional stall monitor timeout in milliseconds.
         #[arg(long, value_name = "MS")]
         stall_timeout_ms: Option<u64>,
+        /// Automatic `direnv` environment loading mode for swarm sessions (`auto`, `on`, or `off`).
+        #[arg(long = "direnv", value_name = "auto|on|off", value_parser = parse_direnv_mode_arg)]
+        direnv: Option<DirenvMode>,
     },
     /// List all swarms managed by the daemon (optionally filtered by `--project`).
     List {
@@ -1364,8 +1421,11 @@ pub enum ProjectCommands {
         /// Post-session self-reflection policy (`off`, `on-anomaly`, or `always`; default `on-anomaly`, `[D79]`).
         #[arg(long, value_name = "POLICY")]
         reflect: Option<String>,
+        /// Project-scoped automatic `direnv` mode (`auto`, `on`, or `off`).
+        #[arg(long = "direnv", value_name = "auto|on|off", value_parser = parse_direnv_mode_arg)]
+        direnv: Option<DirenvMode>,
     },
-    /// Update fields (including `--reflect` policy) on an existing Project record (`[D58]`, `[D79]`).
+    /// Update fields (including `--reflect` and `--direnv`) on an existing Project record (`[D58]`, `[D79]`).
     Update {
         /// Lowercase ASCII project slug.
         slug: String,
@@ -1384,6 +1444,17 @@ pub enum ProjectCommands {
         /// Post-session self-reflection policy (`off`, `on-anomaly`, or `always`, `[D79]`).
         #[arg(long, value_name = "POLICY")]
         reflect: Option<String>,
+        /// Project-scoped automatic `direnv` mode (`auto`, `on`, or `off`).
+        #[arg(
+            long = "direnv",
+            value_name = "auto|on|off",
+            value_parser = parse_direnv_mode_arg,
+            conflicts_with = "clear_direnv"
+        )]
+        direnv: Option<DirenvMode>,
+        /// Clear any project-scoped `direnv` mode override so sessions inherit the daemon default.
+        #[arg(long, conflicts_with = "direnv")]
+        clear_direnv: bool,
     },
     /// List all persisted projects in deterministic slug order.
     List,

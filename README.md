@@ -54,7 +54,9 @@ git clone <repo-url> && cd epsilon
 nix profile install .
 ```
 
-Installs both `bin/epsilon` and `$out/share/epsilon/epsilon_web_ui.wasm`. For NixOS hosts, the flake also exports `nixosModules.default` (`services.epsilon`) with runtime-only secret files (`environmentFile`, `joinCertFile`) outside `/nix/store`.
+Installs both `bin/epsilon` and `$out/share/epsilon/epsilon_web_ui.wasm`. The flake also exports `overlays.default`, `nixosModules.default` (NixOS), `darwinModules.default` (macOS `nix-darwin`), and `homeManagerModules.default` (Linux systemd user service / macOS launchd agent), all enforcing runtime-only secret files outside `/nix/store`.
+
+To provision a fresh Linux VM with Nix in one command, run `nix run <flake>#bootstrap -- --model <model> --env-file /path/to/0600.env` on the VM or push-bootstrap and pair from your workstation with `epsilon --ssh user@host mesh bootstrap --flake <flake> --label dev-vm --tier dev-server`.
 
 ### Cargo
 

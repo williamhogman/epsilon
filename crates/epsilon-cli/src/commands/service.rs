@@ -11,6 +11,7 @@ use std::process::Command as StdCommand;
 use std::time::{Duration, Instant};
 
 use epsilon_daemon::RpcClient;
+use epsilon_proto::DirenvMode;
 use rand::TryRngCore;
 use rand::rngs::OsRng;
 use serde::Serialize;
@@ -78,6 +79,8 @@ pub struct SystemdUnitSpec {
     pub socket_path: Option<PathBuf>,
     pub model: Option<String>,
     pub iroh_relay: Option<String>,
+    pub iroh_port: Option<u16>,
+    pub direnv_mode: Option<DirenvMode>,
     pub env_file: PathBuf,
     pub service_user: Option<String>,
     pub service_group: Option<String>,
@@ -355,6 +358,11 @@ pub fn render_systemd_unit(spec: &SystemdUnitSpec) -> CliResult<String> {
     if let Some(ref relay) = spec.iroh_relay {
         parse_iroh_relay_arg(relay)?;
     }
+    if spec.iroh_port == Some(0) {
+        return Err(CliError::Usage(
+            "iroh port must be in 1..=65535 (0 is not allowed)".to_owned(),
+        ));
+    }
 
     let mut exec_parts: Vec<String> = vec![
         escape_systemd_exec_arg(&binary)?,
@@ -373,6 +381,14 @@ pub fn render_systemd_unit(spec: &SystemdUnitSpec) -> CliResult<String> {
     if let Some(ref relay) = spec.iroh_relay {
         exec_parts.push(escape_systemd_exec_arg("--iroh-relay")?);
         exec_parts.push(escape_systemd_exec_arg(relay)?);
+    }
+    if let Some(port) = spec.iroh_port {
+        exec_parts.push(escape_systemd_exec_arg("--iroh-port")?);
+        exec_parts.push(escape_systemd_exec_arg(&port.to_string())?);
+    }
+    if let Some(mode) = spec.direnv_mode {
+        exec_parts.push(escape_systemd_exec_arg("--direnv")?);
+        exec_parts.push(escape_systemd_exec_arg(mode.as_str())?);
     }
     let exec_start = exec_parts.join(" ");
 
@@ -1294,6 +1310,8 @@ pub async fn install_daemon_service(
         socket_path: sock_opt,
         model: args.model.clone(),
         iroh_relay: args.iroh_relay.clone(),
+        iroh_port: args.iroh_port,
+        direnv_mode: args.direnv,
         env_file: env_file.clone(),
         service_user: args.user.clone(),
         service_group: args.group.clone(),
@@ -1639,6 +1657,8 @@ mod tests {
             socket_path: Some(PathBuf::from("/home/ops/.epsilon/daemon.sock")),
             model: Some("gemini-4-neon".to_owned()),
             iroh_relay: Some("public".to_owned()),
+            iroh_port: None,
+            direnv_mode: None,
             env_file: PathBuf::from("/home/ops/.epsilon/daemon.env"),
             service_user: None,
             service_group: None,
@@ -1673,6 +1693,8 @@ mod tests {
             socket_path: None,
             model: None,
             iroh_relay: Some("local".to_owned()),
+            iroh_port: None,
+            direnv_mode: None,
             env_file: PathBuf::from("/etc/epsilon/epsilon.env"),
             service_user: Some("epsilon".to_owned()),
             service_group: Some("epsilon".to_owned()),
@@ -1751,6 +1773,8 @@ mod tests {
             socket_path: None,
             model: None,
             iroh_relay: None,
+            iroh_port: None,
+            direnv_mode: None,
             env_file: PathBuf::from("/home/ops/.epsilon/daemon.env"),
             service_user: None,
             service_group: None,
@@ -1905,6 +1929,8 @@ mod tests {
                 binary: Some(PathBuf::from("/usr/local/bin/epsilon")),
                 model: Some("gemini-4-neon".to_owned()),
                 iroh_relay: Some("local".to_owned()),
+                iroh_port: None,
+                direnv: None,
                 env_file: None,
                 env_stdin: false,
                 force_env: false,
@@ -1956,6 +1982,8 @@ mod tests {
             socket_path: None,
             model: None,
             iroh_relay: None,
+            iroh_port: None,
+            direnv_mode: None,
             env_file: PathBuf::from("/etc/epsilon/100%safe.env"),
             service_user: Some("epsilon".to_owned()),
             service_group: Some("epsilon".to_owned()),
@@ -2025,5 +2053,38 @@ mod tests {
             .expect_err("chown_no_follow must refuse symlinks");
         assert!(err.to_string().contains("symlink"));
         chown_no_follow(&real, uid, gid, "test dir").expect("chown own dir succeeds");
+    }
+
+    #[test]
+    fn render_systemd_unit_emits_direnv_and_iroh_port_and_rejects_port_zero() {
+        let mut spec = SystemdUnitSpec {
+            scope: DaemonServiceScope::User,
+            binary: PathBuf::from("/home/ops/.nix-profile/bin/epsilon"),
+            home_dir: PathBuf::from("/home/ops/.epsilon"),
+            socket_path: Some(PathBuf::from("/home/ops/.epsilon/daemon.sock")),
+            model: Some("gemini-4-neon".to_owned()),
+            iroh_relay: Some("public".to_owned()),
+            iroh_port: Some(11204),
+            direnv_mode: Some(DirenvMode::On),
+            env_file: PathBuf::from("/home/ops/.epsilon/daemon.env"),
+            service_user: None,
+            service_group: None,
+            user_home_dir: Some(PathBuf::from("/home/ops")),
+        };
+        let unit = render_systemd_unit(&spec).expect("render user unit with direnv and iroh-port");
+        assert!(
+            unit.contains(
+                "ExecStart=/home/ops/.nix-profile/bin/epsilon --home /home/ops/.epsilon --sock /home/ops/.epsilon/daemon.sock daemon --model gemini-4-neon --iroh-relay public --iroh-port 11204 --direnv on"
+            ),
+            "unexpected ExecStart:\n{unit}"
+        );
+
+        spec.direnv_mode = Some(DirenvMode::Off);
+        let unit_off = render_systemd_unit(&spec).expect("render with direnv off");
+        assert!(unit_off.contains("--iroh-port 11204 --direnv off"));
+
+        spec.iroh_port = Some(0);
+        let err = render_systemd_unit(&spec).expect_err("port 0 must fail closed");
+        assert!(err.to_string().contains("1..=65535"));
     }
 }

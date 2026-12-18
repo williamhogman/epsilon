@@ -186,6 +186,14 @@ epsilon swarm status --swarm auth-refactor --json
 
 Both backends expose identical branch naming (`epsilon/<worker-name>`), dirty-state checks, and salvage guarantees.
 
+### Inheriting an allowed `.envrc` in linked worktrees
+
+Isolated worker worktrees created by `git worktree` or `hyperrepo` live at a fresh path outside the main checkout, so plain `direnv` would otherwise block every worker until someone manually ran `direnv allow` inside each worktree. When `direnv` is enabled (`--direnv auto` or `--direnv on`), `epsilon` solves this safely without ever auto-allowing untrusted code:
+
+1. **Pure-filesystem worktree verification**: `epsilon` resolves `<worktree>/.git` (`gitdir:` + `commondir`) directly on disk and verifies bidirectional linkage back to the main repository root, failing closed on spoofed `.git` files, symlink escapes, or broken worktree metadata.
+2. **SHA-256 identity check**: if the worktree's `.envrc` matches the exact SHA-256 digest of the main repository's already-allowed `.envrc` (and neither is blocked or missing an allow entry), `epsilon` evaluates `direnv export json` in the trusted main repository root and applies the resulting environment delta to the worker's `bash` process.
+3. **Fail-closed on modifications**: if a worker modifies `.envrc` inside its worktree (changing its SHA-256 digest) or adds a closer `.envrc` in a subdirectory, inheritance stops immediately and fails closed until explicitly reviewed and allowed by a human.
+
 ## Teardown safety and uncommitted-work salvage
 
 Killing a worker never silently drops uncommitted code. Before removing an isolated worktree, `epsilon swarm kill` checks for modified tracked files, untracked files, and unmerged commits:
