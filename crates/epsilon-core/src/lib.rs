@@ -12,6 +12,7 @@ pub mod dispatch;
 pub mod error;
 pub mod inbox;
 pub mod liveness;
+pub mod loop_detector;
 pub mod mesh;
 pub mod project;
 pub mod reflection;
@@ -27,6 +28,7 @@ pub mod subprocess_watchdog;
 pub mod swarm;
 pub mod tools;
 pub mod user_agent;
+pub mod wfg;
 
 pub use agent_loop::{
     AgentControlHandle, AgentLoop, AgentLoopConfig, AgentRuntimeDeps, CancelFuture,
@@ -75,6 +77,15 @@ pub use liveness::{
     LivenessClassifier, LivenessConfig, LivenessVerdict, LockHolderState, PipeEndpoint,
     PressureSample, PressureScope, ProcessIdentity, ProcessNodeSample, ProcessTreeSample,
     ResourceStarvationCause, SocketEndpoint, ThreadRunState, ThreadSample,
+};
+pub use loop_detector::{
+    CommandOutcomeClass, CompactionObservation, CounterfactualObservation, InterventionAction,
+    InterventionStage, LoopDetector, LoopDetectorConfig, LoopEvaluation, LoopSignalKind,
+    ProgressEntropy, ReadIntent, RewindWorkspacePolicy, TurnObservation, TurnToolObservation,
+    WorkspaceDigest, classify_command_outcome, compute_error_fingerprint, compute_ratio_milli,
+    compute_reclamation_milli, contains_inline_interpreter_sleep_poll,
+    contains_shell_sleep_command, extract_cmd_family, extract_primary_binary,
+    normalize_command_hash, parse_read_intent, parse_test_counts, strip_volatile_tokens,
 };
 pub use mesh::{
     AuthorizedNode, DEFAULT_MAX_RPC_PROXY_TTL_MS, DaemonRpcMethod, MAX_ENDPOINT_ADDR_LEN,
@@ -159,4 +170,8 @@ pub use user_agent::{
     sign_backup_snapshot, sign_epoch_fence, user_agent_from_agent_record,
     user_agent_to_agent_record, user_agent_to_scope_node, validate_server_id,
     verify_backup_snapshot, verify_epoch_fence,
+};
+pub use wfg::{
+    CardId, DeadlockAnalysis, DeadlockBreakDecision, JoinCondition, LeaseAuthority, MemberKey,
+    SinkKind, VictimSelectionError, WaitEdgeKind, WaitForGraph, WfgEdge, WfgNode, WfgNodeState,
 };

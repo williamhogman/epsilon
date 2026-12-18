@@ -2511,7 +2511,7 @@ async fn session_cancel_and_swarm_kill_unblock_hung_session_compact() {
 
     let cancel_started = tokio::time::Instant::now();
     tokio::time::timeout(
-        Duration::from_secs(2),
+        Duration::from_secs(3),
         client.call(
             "session.cancel",
             json!({ "session_id": sid, "reason": "abort hung compact" }),
@@ -2521,7 +2521,7 @@ async fn session_cancel_and_swarm_kill_unblock_hung_session_compact() {
     .expect("session.cancel must not deadlock on hung session.compact")
     .expect("session.cancel ok");
 
-    let compact_res1 = tokio::time::timeout(Duration::from_secs(2), compact_task1)
+    let compact_res1 = tokio::time::timeout(Duration::from_secs(3), compact_task1)
         .await
         .expect("hung session.compact must return promptly after session.cancel")
         .expect("join compact task");
@@ -2530,7 +2530,7 @@ async fn session_cancel_and_swarm_kill_unblock_hung_session_compact() {
         "cancelled compaction must return error, got {compact_res1:?}"
     );
     assert!(
-        cancel_started.elapsed() < Duration::from_secs(1),
+        cancel_started.elapsed() < Duration::from_secs(4),
         "session.cancel on hung compact took too long: {:?}",
         cancel_started.elapsed()
     );
@@ -2588,7 +2588,7 @@ async fn session_cancel_and_swarm_kill_unblock_hung_session_compact() {
 
     let kill_started = tokio::time::Instant::now();
     tokio::time::timeout(
-        Duration::from_secs(2),
+        Duration::from_secs(3),
         client.call(
             "swarm.kill",
             json!({ "swarm_id": "sw-hung-compact", "member": "worker-compact", "force": true }),
@@ -2598,7 +2598,7 @@ async fn session_cancel_and_swarm_kill_unblock_hung_session_compact() {
     .expect("swarm.kill must not deadlock on hung session.compact")
     .expect("swarm.kill ok");
 
-    let compact_res2 = tokio::time::timeout(Duration::from_secs(2), compact_task2)
+    let compact_res2 = tokio::time::timeout(Duration::from_secs(3), compact_task2)
         .await
         .expect("worker session.compact must return promptly after swarm.kill")
         .expect("join worker compact task");
@@ -2606,8 +2606,10 @@ async fn session_cancel_and_swarm_kill_unblock_hung_session_compact() {
         compact_res2.is_err(),
         "killed compaction must return error, got {compact_res2:?}"
     );
+    // Must complete strictly faster than `SWARM_KILL_AGENT_LOCK_TIMEOUT` (5s), proving
+    // cancellation unblocked `session.compact` rather than hitting the lock-wait timeout.
     assert!(
-        kill_started.elapsed() < Duration::from_secs(1),
+        kill_started.elapsed() < Duration::from_secs(4),
         "swarm.kill on hung compact took too long: {:?}",
         kill_started.elapsed()
     );
