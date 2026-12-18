@@ -1280,7 +1280,7 @@ async fn review_fix_round1_authz_containment_projection_and_antiloop_regressions
     )
     .await;
 
-    let _peer_scoped_owner = pair_node(
+    let peer_scoped_owner = pair_node(
         &rpc_target,
         &init,
         &rpc_scoped_owner,
@@ -1844,6 +1844,88 @@ async fn review_fix_round1_authz_containment_projection_and_antiloop_regressions
         &err_selector_bare,
         MeshErrorKind::ProxyHopLimit,
         "swarm.add bare node_selector <caller_tag>",
+    );
+
+    // =========================================================================
+    // Round-2 MUST: `agent.spawn` `pinned_node` anti-loop (OwnerDevice) & SEC-10 chaining ban (DevServer)!
+    // =========================================================================
+    let err_spawn_pinned_loop = unscoped_owner_to_target
+        .call(
+            "agent.spawn",
+            json!({
+                "kind": "swarm_member",
+                "swarm_id": "sw-alpha",
+                "name": "w-loop",
+                "workspace_mode": "worktree",
+                "pinned_node": padded_peer,
+            }),
+        )
+        .await
+        .expect_err("agent.spawn with whitespace-padded caller pinned_node must fail closed");
+    assert_rpc_code(
+        &err_spawn_pinned_loop,
+        MeshErrorKind::ProxyHopLimit,
+        "agent.spawn whitespace-padded caller pinned_node",
+    );
+
+    let err_spawn_both_loop = unscoped_owner_to_target
+        .call(
+            "agent.spawn",
+            json!({
+                "kind": "swarm_member",
+                "swarm_id": "sw-alpha",
+                "name": "w-loop-both",
+                "workspace_mode": "worktree",
+                "node": peer_scoped_owner.as_str(),
+                "pinned_node": peer_unscoped_owner.as_str(),
+            }),
+        )
+        .await
+        .expect_err("agent.spawn with non-loop node + self-loop pinned_node must fail closed");
+    assert_rpc_code(
+        &err_spawn_both_loop,
+        MeshErrorKind::ProxyHopLimit,
+        "agent.spawn both node and self-loop pinned_node",
+    );
+
+    let err_spawn_pinned_non_string = unscoped_owner_to_target
+        .call(
+            "agent.spawn",
+            json!({
+                "kind": "swarm_member",
+                "swarm_id": "sw-alpha",
+                "name": "w-bad-pinned",
+                "workspace_mode": "worktree",
+                "pinned_node": 42,
+            }),
+        )
+        .await
+        .expect_err("agent.spawn with non-string pinned_node must fail closed");
+    assert!(
+        matches!(
+            err_spawn_pinned_non_string,
+            RpcClientError::Rpc { code, .. } if code == RpcError::INVALID_PARAMS
+        ),
+        "expected INVALID_PARAMS for non-string pinned_node, got {err_spawn_pinned_non_string:?}"
+    );
+
+    let err_dev_spawn_pinned_chain = dev_to_target
+        .call(
+            "agent.spawn",
+            json!({
+                "kind": "swarm_member",
+                "swarm_id": "sw-alpha",
+                "name": "w-chain",
+                "workspace_mode": "worktree",
+                "pinned_node": peer_unscoped_owner.as_str(),
+            }),
+        )
+        .await
+        .expect_err("DevServer agent.spawn with pinned_node must fail closed with AuthDenied");
+    assert_rpc_code(
+        &err_dev_spawn_pinned_chain,
+        MeshErrorKind::AuthDenied,
+        "DevServer agent.spawn pinned_node remote chaining ban",
     );
 
     drop(vm_to_target);

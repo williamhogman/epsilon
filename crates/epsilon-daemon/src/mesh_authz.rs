@@ -521,11 +521,12 @@ impl DaemonState {
                                     parsed,
                                     DaemonRpcMethod::SwarmAdd | DaemonRpcMethod::AgentSpawn
                                 ) && (params.get("node").is_some_and(|v| !v.is_null())
+                                    || params.get("pinned_node").is_some_and(|v| !v.is_null())
                                     || params.get("node_selector").is_some_and(|v| !v.is_null()))
                                 {
                                     return Err(mesh_rpc_error(
                                         MeshErrorKind::AuthDenied,
-                                        "dev_server peers are forbidden from invoking remote swarm.add with 'node' or 'node_selector'",
+                                        "dev_server peers are forbidden from invoking remote swarm.add or agent.spawn with 'node', 'pinned_node', or 'node_selector'",
                                     ));
                                 }
 
@@ -871,6 +872,16 @@ impl DaemonState {
                 ));
             }
         };
+        let pinned_node = match params.get("pinned_node") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.as_str()),
+            Some(_) => {
+                return Err(RpcError::new(
+                    RpcError::INVALID_PARAMS,
+                    "agent.spawn 'pinned_node' must be a string",
+                ));
+            }
+        };
         let node_selector = match params.get("node_selector") {
             None | Some(Value::Null) => None,
             Some(Value::String(s)) => Some(s.as_str()),
@@ -881,44 +892,61 @@ impl DaemonState {
                 ));
             }
         };
-        if node.is_none() && node_selector.is_none() {
+        if node.is_none() && pinned_node.is_none() && node_selector.is_none() {
             return Ok(());
         }
 
-        if let Some(raw_node) = node {
+        let peer_store = if node.is_some() || pinned_node.is_some() {
+            self.load_persisted_peer_store().await.ok().flatten()
+        } else {
+            None
+        };
+
+        for (field, raw_target) in [("node", node), ("pinned_node", pinned_node)] {
+            let Some(raw_node) = raw_target else {
+                continue;
+            };
             let trimmed = raw_node.trim();
             if trimmed == caller_peer.as_str() {
                 return Err(mesh_rpc_error(
                     MeshErrorKind::ProxyHopLimit,
                     format!(
-                        "swarm.add node '{trimmed}' equals requester peer '{caller_peer}' (anti-loop)"
+                        "remote placement {field} '{trimmed}' equals requester peer '{caller_peer}' (anti-loop)"
                     ),
                 ));
             }
-            if let Ok(Some(peer_store)) = self.load_persisted_peer_store().await
-                && let Some(rec) = peer_store.peers().get(caller_peer)
+            if let Some(ref store) = peer_store
+                && let Some(rec) = store.peers().get(caller_peer)
                 && rec.label.eq_ignore_ascii_case(trimmed)
             {
                 return Err(mesh_rpc_error(
                     MeshErrorKind::ProxyHopLimit,
                     format!(
-                        "swarm.add node '{trimmed}' resolves to requester peer '{caller_peer}' (anti-loop)"
+                        "remote placement {field} '{trimmed}' resolves to requester peer '{caller_peer}' (anti-loop)"
+                    ),
+                ));
+            }
+            if let Ok(resolved) = self.resolve_remote_peer(Some(raw_node), None).await
+                && resolved.peer_id == *caller_peer
+            {
+                return Err(mesh_rpc_error(
+                    MeshErrorKind::ProxyHopLimit,
+                    format!(
+                        "remote placement {field} '{trimmed}' resolves to requester peer '{caller_peer}' (anti-loop)"
                     ),
                 ));
             }
         }
 
-        if let Ok(resolved) = self.resolve_remote_peer(node, node_selector).await
+        if let Some(raw_selector) = node_selector
+            && let Ok(resolved) = self.resolve_remote_peer(None, Some(raw_selector)).await
             && resolved.peer_id == *caller_peer
         {
-            let target_desc = node
-                .map(|n| format!("node '{}'", n.trim()))
-                .or_else(|| node_selector.map(|s| format!("node_selector '{}'", s.trim())))
-                .unwrap_or_default();
             return Err(mesh_rpc_error(
                 MeshErrorKind::ProxyHopLimit,
                 format!(
-                    "swarm.add {target_desc} resolves to requester peer '{caller_peer}' (anti-loop)"
+                    "remote placement node_selector '{}' resolves to requester peer '{caller_peer}' (anti-loop)",
+                    raw_selector.trim()
                 ),
             ));
         }
