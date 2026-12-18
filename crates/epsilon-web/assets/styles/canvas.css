@@ -147,6 +147,7 @@
 
 .eps-banner-error {
   background: color-mix(in srgb, var(--status-error) 12%, var(--bg-canvas));
+  border-bottom-color: color-mix(in srgb, var(--status-error) 30%, var(--border-subtle));
   color: var(--status-error);
 }
 

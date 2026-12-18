@@ -5580,4 +5580,299 @@ mod tests {
         let expanded_html = render_app_html(&state);
         assert!(expanded_html.contains("Collapse card"));
     }
+
+    #[test]
+    fn failed_inbox_rpcs_render_inline_and_banner_errors_and_survive_background_refreshes() {
+        use epsilon_proto::{
+            InboxItemKind, InboxProjectionItem, InboxProjectionSnapshot, InboxTier,
+        };
+        use std::collections::BTreeMap;
+
+        let mut state = WebUiState::new();
+        let mut transport = QueueTransport::default();
+        state.local_peer_id = Some(PeerId::from("peer-local"));
+
+        let mut q_meta = BTreeMap::new();
+        q_meta.insert(
+            "choices_json".to_owned(),
+            r#"[{"id":"yes","label":"Yes"}]"#.to_owned(),
+        );
+        state.inbox_projection = InboxProjectionSnapshot::from_items(
+            vec![
+                InboxProjectionItem {
+                    id: "card:sw-1:card-remote-q1".to_owned(),
+                    card_id: Some("card-remote-q1".to_owned()),
+                    tier: InboxTier::Questions,
+                    item_kind: Some(InboxItemKind::Card),
+                    card_kind: Some("question".to_owned()),
+                    swarm_id: Some(SwarmId::from("sw-1")),
+                    peer_id: Some(PeerId::from("peer-dev-box")),
+                    node_label: Some("dev-box".to_owned()),
+                    title: "Deploy release?".to_owned(),
+                    summary: "Choose rollout strategy.".to_owned(),
+                    status: "open".to_owned(),
+                    metadata: q_meta,
+                    ..InboxProjectionItem::default()
+                },
+                InboxProjectionItem {
+                    id: "card:sw-1:card-local-q2".to_owned(),
+                    card_id: Some("card-local-q2".to_owned()),
+                    tier: InboxTier::Questions,
+                    item_kind: Some(InboxItemKind::Card),
+                    card_kind: Some("question".to_owned()),
+                    swarm_id: Some(SwarmId::from("sw-1")),
+                    title: "Local follow-up".to_owned(),
+                    summary: "Confirm cleanup.".to_owned(),
+                    status: "open".to_owned(),
+                    ..InboxProjectionItem::default()
+                },
+                InboxProjectionItem {
+                    id: "appr:appr-remote-3".to_owned(),
+                    approval_id: Some("appr-remote-3".to_owned()),
+                    tier: InboxTier::NeedsApproval,
+                    item_kind: Some(InboxItemKind::Approval),
+                    card_kind: Some("approval".to_owned()),
+                    swarm_id: Some(SwarmId::from("sw-1")),
+                    peer_id: Some(PeerId::from("peer-dev-box")),
+                    node_label: Some("dev-box".to_owned()),
+                    title: "Approve remote dispatch".to_owned(),
+                    status: "pending".to_owned(),
+                    ..InboxProjectionItem::default()
+                },
+            ],
+            10_000,
+            1,
+            None,
+        );
+        state.inbox_cards.push(WebCardView {
+            card_id: "card-local-q2".to_owned(),
+            parent_card_id: None,
+            thread_id: None,
+            swarm_id: Some(SwarmId::from("sw-1")),
+            peer_id: None,
+            node_label: None,
+            author: "coordinator".to_owned(),
+            delegated_by: None,
+            title: "Local follow-up".to_owned(),
+            status: WebCardStatus::Open,
+            kind: WebCardKind::Question {
+                prompt: "Confirm cleanup.".to_owned(),
+                choices: vec![WebCardChoice::new("ok", "OK")],
+                multi_select: false,
+                allow_freeform: false,
+            },
+            response_summary: None,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        });
+        state.active_view = WebView::Inbox;
+
+        // 1. Failed `inbox.respond` with untrusted error text renders BOTH inline `role="alert"`
+        //    on the affected card AND an `eps-banner-error` banner, fully HTML-escaped.
+        state.handle_ui_event(
+            UiEvent::RespondCard {
+                card_id: "card-remote-q1".to_owned(),
+                swarm_id: Some("sw-1".to_owned()),
+                peer_id: Some(PeerId::from("peer-dev-box")),
+                choice: Some("yes".to_owned()),
+                action: None,
+                text: None,
+            },
+            &mut transport,
+        );
+        let respond_reqs = transport.drain_outgoing_requests();
+        assert_eq!(respond_reqs.len(), 1);
+        assert_eq!(respond_reqs[0].method, "inbox.respond");
+
+        let xss_msg = r#"iroh dial failed: <script>alert('xss')</script> & "reset""#;
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::err(
+            respond_reqs[0].id.clone(),
+            RpcError::new(-32000, xss_msg),
+        )));
+
+        assert!(state.status_banner_is_error);
+        assert!(
+            state
+                .inbox_card_errors
+                .get("card-remote-q1")
+                .is_some_and(|e| e.contains("Failed (-32000):"))
+        );
+
+        let err_html = render_app_html(&state);
+        assert!(err_html.contains(r#"<div class="eps-banner eps-banner-error" role="alert">"#));
+        assert!(err_html.contains(r#"<div class="eps-card-error" role="alert">Failed (-32000):"#));
+        assert!(!err_html.contains("<script>"));
+        assert!(err_html.contains("&lt;script&gt;alert(&#39;xss&#39;)&lt;/script&gt;"));
+        assert!(err_html.contains("&amp; &quot;reset&quot;"));
+        assert!(!err_html.contains(r#"style=""#));
+
+        // 2. Subsequent background refresh `Ok` responses (`SwarmList`, `SessionList`, `TaskList`,
+        //    `InboxList`, `GatewaySnapshot`) MUST NOT wipe the error banner or inline card error.
+        let _ = state.dispatch_action(WebAction::ListSwarms, &mut transport);
+        let _ = state.dispatch_action(WebAction::ListSessions, &mut transport);
+        let _ = state.dispatch_action(WebAction::ListTasks { session_id: None }, &mut transport);
+        let _ = state.dispatch_action(WebAction::RefreshInbox, &mut transport);
+        let _ = state.dispatch_action(
+            WebAction::RefreshGateway {
+                refresh_remote: false,
+            },
+            &mut transport,
+        );
+        let current_projection =
+            serde_json::to_value(&state.inbox_projection).expect("serialize projection");
+        let bg_reqs = transport.drain_outgoing_requests();
+        assert_eq!(bg_reqs.len(), 5);
+        for req in bg_reqs {
+            let payload = if req.method == "inbox.list" {
+                json!({ "projection": current_projection })
+            } else {
+                json!({})
+            };
+            state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(req.id, payload)));
+        }
+
+        assert!(state.status_banner_is_error);
+        assert!(
+            state
+                .status_banner
+                .as_deref()
+                .is_some_and(|b| b.contains("RPC error (-32000):"))
+        );
+        assert!(state.inbox_card_errors.contains_key("card-remote-q1"));
+        let post_bg_html = render_app_html(&state);
+        assert!(post_bg_html.contains(r#"<div class="eps-banner eps-banner-error" role="alert">"#));
+        assert!(
+            post_bg_html.contains(r#"<div class="eps-card-error" role="alert">Failed (-32000):"#)
+        );
+
+        // 3. Subsequent successful `inbox.respond` clears BOTH inline card error and error banner.
+        state.handle_ui_event(
+            UiEvent::RespondCard {
+                card_id: "card-remote-q1".to_owned(),
+                swarm_id: Some("sw-1".to_owned()),
+                peer_id: Some(PeerId::from("peer-dev-box")),
+                choice: Some("yes".to_owned()),
+                action: None,
+                text: None,
+            },
+            &mut transport,
+        );
+        // Submitting a retry immediately clears the stale per-card error.
+        assert!(!state.inbox_card_errors.contains_key("card-remote-q1"));
+        let retry_reqs = transport.drain_outgoing_requests();
+        assert_eq!(retry_reqs.len(), 1);
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
+            retry_reqs[0].id.clone(),
+            json!({ "status": "responded", "choice": "yes" }),
+        )));
+        assert!(!state.status_banner_is_error);
+        assert!(!state.inbox_card_errors.contains_key("card-remote-q1"));
+        let recovered_html = render_app_html(&state);
+        assert!(
+            recovered_html.contains(r#"<div class="eps-banner eps-banner-info" role="status">"#)
+        );
+        assert!(!recovered_html.contains(r#"<div class="eps-banner eps-banner-error""#));
+        assert!(!recovered_html.contains(r#"<div class="eps-card-error""#));
+
+        // 4. Failed `inbox.triage` renders inline `role="alert"` on rich `WebCardView` + error banner,
+        //    survives background refreshes, and clears cleanly on `DismissBanner` + triage success.
+        state.handle_ui_event(
+            UiEvent::SnoozeCard {
+                card_id: "card-local-q2".to_owned(),
+                duration_ms: Some(3_600_000),
+                now_ms: Some(10_000),
+                peer_id: None,
+            },
+            &mut transport,
+        );
+        let triage_reqs = transport.drain_outgoing_requests();
+        assert_eq!(triage_reqs.len(), 1);
+        assert_eq!(triage_reqs[0].method, "inbox.triage");
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::err(
+            triage_reqs[0].id.clone(),
+            RpcError::new(-32001, "triage rejected <img onerror=1>"),
+        )));
+        assert!(state.status_banner_is_error);
+        assert!(state.inbox_card_errors.contains_key("card-local-q2"));
+
+        let _ = state.dispatch_action(WebAction::ListSwarms, &mut transport);
+        let _ = state.dispatch_action(WebAction::ListSessions, &mut transport);
+        for req in transport.drain_outgoing_requests() {
+            state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(req.id, json!({}))));
+        }
+        let triage_err_html = render_app_html(&state);
+        assert!(
+            triage_err_html.contains(r#"<div class="eps-banner eps-banner-error" role="alert">"#)
+        );
+        assert!(triage_err_html.contains(r#"<div class="eps-card-error" role="alert">Failed (-32001): triage rejected &lt;img onerror=1&gt;</div>"#));
+
+        state.handle_ui_event(UiEvent::DismissBanner, &mut transport);
+        assert!(state.status_banner.is_none());
+        assert!(!state.status_banner_is_error);
+        // Inline card error remains until user retries/resolves the card.
+        assert!(state.inbox_card_errors.contains_key("card-local-q2"));
+
+        state.handle_ui_event(
+            UiEvent::SnoozeCard {
+                card_id: "card-local-q2".to_owned(),
+                duration_ms: Some(3_600_000),
+                now_ms: Some(10_000),
+                peer_id: None,
+            },
+            &mut transport,
+        );
+        let triage_retry = transport.drain_outgoing_requests();
+        assert_eq!(triage_retry.len(), 1);
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
+            triage_retry[0].id.clone(),
+            json!({ "snoozed": true, "snoozed_until_ms": 3_610_000 }),
+        )));
+        assert!(!state.inbox_card_errors.contains_key("card-local-q2"));
+        assert!(!state.status_banner_is_error);
+
+        // 5. Failed `inbox.approve` renders inline error on approval card + error banner and clears on success.
+        state.handle_ui_event(
+            UiEvent::ApproveInbox {
+                approval_id: "appr-remote-3".to_owned(),
+                for_swarm: false,
+                peer_id: Some(PeerId::from("peer-dev-box")),
+                card_id: None,
+            },
+            &mut transport,
+        );
+        let appr_reqs = transport.drain_outgoing_requests();
+        assert_eq!(appr_reqs.len(), 1);
+        assert_eq!(appr_reqs[0].method, "inbox.approve");
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::err(
+            appr_reqs[0].id.clone(),
+            RpcError::new(-32002, "peer offline"),
+        )));
+        assert!(state.status_banner_is_error);
+        assert!(state.inbox_card_errors.contains_key("appr-remote-3"));
+        let appr_err_html = render_app_html(&state);
+        assert!(appr_err_html.contains(
+            r#"<div class="eps-card-error" role="alert">Failed (-32002): peer offline</div>"#
+        ));
+        assert!(
+            appr_err_html.contains(r#"<div class="eps-banner eps-banner-error" role="alert">"#)
+        );
+
+        state.handle_ui_event(
+            UiEvent::ApproveInbox {
+                approval_id: "appr-remote-3".to_owned(),
+                for_swarm: false,
+                peer_id: Some(PeerId::from("peer-dev-box")),
+                card_id: None,
+            },
+            &mut transport,
+        );
+        let appr_retry = transport.drain_outgoing_requests();
+        assert_eq!(appr_retry.len(), 1);
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
+            appr_retry[0].id.clone(),
+            json!({ "approved": true }),
+        )));
+        assert!(!state.inbox_card_errors.contains_key("appr-remote-3"));
+        assert!(!state.status_banner_is_error);
+    }
 }

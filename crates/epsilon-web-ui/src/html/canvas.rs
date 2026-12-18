@@ -421,9 +421,14 @@ fn render_banners(state: &WebUiState, out: &mut String) {
     }
 
     if let Some(msg) = &state.status_banner {
+        let (cls, role) = if state.status_banner_is_error {
+            ("eps-banner eps-banner-error", "alert")
+        } else {
+            ("eps-banner eps-banner-info", "status")
+        };
         let _ = write!(
             out,
-            r#"<div class="eps-banner eps-banner-info" role="status"><span>{}</span><button type="button" class="eps-icon-btn eps-icon-btn-xs" data-action="dismiss-banner" aria-label="Dismiss">{}</button></div>"#,
+            r#"<div class="{cls}" role="{role}"><span>{}</span><button type="button" class="eps-icon-btn eps-icon-btn-xs" data-action="dismiss-banner" aria-label="Dismiss">{}</button></div>"#,
             escape_html(msg),
             icons::CLOSE
         );

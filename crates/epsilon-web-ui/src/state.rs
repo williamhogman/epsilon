@@ -634,8 +634,12 @@ enum PendingRequest {
         target_swarm_id: Option<SwarmId>,
     },
     InboxList,
-    InboxApprove,
-    InboxDeny,
+    InboxApprove {
+        approval_id: String,
+    },
+    InboxDeny {
+        approval_id: String,
+    },
     PromoteSession {
         session_id: SessionId,
         swarm_id: SwarmId,
@@ -695,8 +699,8 @@ impl PendingRequest {
             Self::MeshList => "mesh.list",
             Self::ProxyRemoteRpc { .. } => "mesh.gateway.proxy",
             Self::InboxList => "inbox.list",
-            Self::InboxApprove => "inbox.approve",
-            Self::InboxDeny => "inbox.deny",
+            Self::InboxApprove { .. } => "inbox.approve",
+            Self::InboxDeny { .. } => "inbox.deny",
             Self::PromoteSession { .. } => "session.promote",
             Self::Prompt => "session.prompt",
             Self::Cancel => "session.cancel",
@@ -719,6 +723,70 @@ impl PendingRequest {
             Self::AgentSpawn { .. } => "agent.spawn",
         }
     }
+
+    fn is_user_mutating(&self) -> bool {
+        match self {
+            Self::SessionCreate
+            | Self::SwitchBranch { .. }
+            | Self::SwarmCreate
+            | Self::UserAgentInit
+            | Self::TaskKill(_)
+            | Self::InboxApprove { .. }
+            | Self::InboxDeny { .. }
+            | Self::PromoteSession { .. }
+            | Self::Prompt
+            | Self::Cancel
+            | Self::Compact
+            | Self::SetModel
+            | Self::SetTools
+            | Self::BoardPost
+            | Self::RespondCard { .. }
+            | Self::TriageInbox { .. }
+            | Self::AgentSpawn { .. } => true,
+            Self::ProxyRemoteRpc { method, .. } => !matches!(
+                method.as_str(),
+                "session.open"
+                    | "session.list"
+                    | "session.tree"
+                    | "swarm.list"
+                    | "swarm.status"
+                    | "board.tail"
+                    | "board.list"
+                    | "card.list"
+                    | "task.list"
+                    | "project.list"
+                    | "models.list"
+                    | "inbox.list"
+                    | "agent.list"
+                    | "agent.tree"
+                    | "daemon.info"
+                    | "mesh.status"
+                    | "mesh.list"
+                    | "policy.get"
+                    | "mesh.budget.summary"
+            ),
+            Self::SessionList
+            | Self::SessionOpen(_)
+            | Self::SessionTree(_)
+            | Self::SwarmList
+            | Self::SwarmStatus(_)
+            | Self::BoardTail(_)
+            | Self::ProjectList
+            | Self::UserAgentStatus
+            | Self::ModelsList
+            | Self::TaskList
+            | Self::Subscribe(_)
+            | Self::GatewaySnapshot
+            | Self::MeshList
+            | Self::InboxList
+            | Self::DaemonInfo
+            | Self::MeshStatus
+            | Self::PolicyGet
+            | Self::MeshBudgetSummary
+            | Self::AgentList
+            | Self::AgentTree => false,
+        }
+    }
 }
 
 /// Pure, deterministic WebUI application state (`PR-01`, `PR-05`, `[D45]`, `[D55]`, `[D65]`).
@@ -737,6 +805,7 @@ pub struct WebUiState {
     pub slash_selected_index: usize,
     pub connection: ConnectionStatus,
     pub status_banner: Option<String>,
+    pub status_banner_is_error: bool,
     pub active_session_id: Option<SessionId>,
     pub session_meta: Option<SessionMeta>,
     pub session_state: SessionState,
@@ -783,6 +852,7 @@ pub struct WebUiState {
     pub inbox_filter: InboxFilter,
     pub inbox_selected_index: usize,
     pub inbox_expanded_ids: BTreeSet<String>,
+    pub inbox_card_errors: BTreeMap<String, String>,
     pub show_retired_workers: BTreeSet<SwarmKey>,
     pub agents: Vec<AgentRecord>,
     pub agent_tree: Vec<AgentTreeNode>,
@@ -830,6 +900,7 @@ impl WebUiState {
             slash_selected_index: 0,
             connection: ConnectionStatus::Connecting,
             status_banner: None,
+            status_banner_is_error: false,
             active_session_id: None,
             session_meta: None,
             session_state: SessionState::Idle,
@@ -873,6 +944,7 @@ impl WebUiState {
             inbox_filter: InboxFilter::AllOpen,
             inbox_selected_index: 0,
             inbox_expanded_ids: BTreeSet::new(),
+            inbox_card_errors: BTreeMap::new(),
             show_retired_workers: BTreeSet::new(),
             agents: Vec::new(),
             agent_tree: Vec::new(),
@@ -897,6 +969,21 @@ impl WebUiState {
             rendered_entry_ids: BTreeSet::new(),
             initial_remote_gateway_refreshed: false,
         }
+    }
+
+    pub(crate) fn set_info_banner(&mut self, msg: impl Into<String>) {
+        self.status_banner = Some(msg.into());
+        self.status_banner_is_error = false;
+    }
+
+    pub(crate) fn set_error_banner(&mut self, msg: impl Into<String>) {
+        self.status_banner = Some(msg.into());
+        self.status_banner_is_error = true;
+    }
+
+    pub(crate) fn clear_banner(&mut self) {
+        self.status_banner = None;
+        self.status_banner_is_error = false;
     }
 
     /// Current highest processed event sequence for `scope` (`0` if none seen yet).
@@ -1339,7 +1426,7 @@ impl WebUiState {
                         transport,
                     );
                 } else {
-                    self.status_banner = Some("No active session selected.".to_owned());
+                    self.set_info_banner("No active session selected.");
                 }
             }
             UiEvent::OpenTasksModal => {
@@ -1469,7 +1556,7 @@ impl WebUiState {
                         transport,
                     );
                 } else {
-                    self.status_banner = Some("No active session selected.".to_owned());
+                    self.set_info_banner("No active session selected.");
                 }
             }
             UiEvent::OpenModal { modal } => {
@@ -1513,7 +1600,7 @@ impl WebUiState {
             } => {
                 let ws = workspace_path.trim();
                 if ws.is_empty() {
-                    self.status_banner = Some("Workspace path is required.".to_owned());
+                    self.set_info_banner("Workspace path is required.");
                     return;
                 }
                 self.active_modal = ActiveModal::None;
@@ -1558,8 +1645,7 @@ impl WebUiState {
                 let clean_title = title.trim();
                 let clean_repo = base_repo_path.trim();
                 if clean_title.is_empty() || clean_repo.is_empty() {
-                    self.status_banner =
-                        Some("Swarm title and repository path are required.".to_owned());
+                    self.set_info_banner("Swarm title and repository path are required.");
                     return;
                 }
                 self.active_modal = ActiveModal::None;
@@ -1634,7 +1720,7 @@ impl WebUiState {
                 }
             }
             UiEvent::DismissBanner => {
-                self.status_banner = None;
+                self.clear_banner();
             }
             UiEvent::UpdateComposer { text } => {
                 self.composer_text = text;
@@ -1656,7 +1742,7 @@ impl WebUiState {
                 }
                 if let Some(remote) = self.remote_session_view.clone() {
                     if !self.is_peer_writable(&remote.peer_id) {
-                        self.status_banner = Some(format!(
+                        self.set_info_banner(format!(
                             "Viewing read-only remote session on {}; peer is not writable.",
                             remote.node_label
                         ));
@@ -1672,7 +1758,7 @@ impl WebUiState {
                     };
                     self.composer_text.clear();
                     self.slash_selected_index = 0;
-                    self.status_banner = None;
+                    self.clear_banner();
                     let _ = self.dispatch_action(
                         WebAction::ProxyRemoteRpc {
                             peer_id: remote.peer_id,
@@ -1704,7 +1790,7 @@ impl WebUiState {
                     }
                     self.composer_text.clear();
                     self.slash_selected_index = 0;
-                    self.status_banner = None;
+                    self.clear_banner();
                     let _ = self.dispatch_action(
                         WebAction::SendPrompt {
                             session_id,
@@ -1714,7 +1800,7 @@ impl WebUiState {
                         transport,
                     );
                 } else {
-                    self.status_banner = Some("No active session selected.".to_owned());
+                    self.set_info_banner("No active session selected.");
                 }
             }
             UiEvent::CancelTurn => {
@@ -1769,7 +1855,7 @@ impl WebUiState {
                         transport,
                     );
                 } else {
-                    self.status_banner = Some("No active session selected.".to_owned());
+                    self.set_info_banner("No active session selected.");
                 }
             }
             UiEvent::RefreshTree => {
@@ -1949,8 +2035,7 @@ impl WebUiState {
                             self.dispatch_action(WebAction::OpenSession { session_id }, transport);
                     }
                 } else {
-                    self.status_banner =
-                        Some(format!("Swarm member '{name}' not found in roster."));
+                    self.set_info_banner(format!("Swarm member '{name}' not found in roster."));
                 }
             }
             UiEvent::PostBoard { from, body, urgent } => {
@@ -1968,7 +2053,7 @@ impl WebUiState {
                     if let Some(remote_peer) = key.host_peer {
                         if !self.is_peer_writable(&remote_peer) {
                             let node_label = self.peer_display_label(&remote_peer);
-                            self.status_banner = Some(format!(
+                            self.set_info_banner(format!(
                                 "Remote swarm '{}' on {} is read-only; peer is not writable.",
                                 key.swarm_id, node_label
                             ));
@@ -2004,7 +2089,7 @@ impl WebUiState {
                         transport,
                     );
                 } else {
-                    self.status_banner = Some("No active swarm selected.".to_owned());
+                    self.set_info_banner("No active swarm selected.");
                 }
             }
             UiEvent::RefreshGateway { refresh_remote } => {
@@ -2037,8 +2122,11 @@ impl WebUiState {
             } => {
                 let trimmed = approval_id.trim();
                 if trimmed.is_empty() {
-                    self.status_banner = Some("Approval ID is required.".to_owned());
+                    self.set_info_banner("Approval ID is required.");
                     return;
+                }
+                if let Some(cid) = card_id.as_deref() {
+                    self.inbox_card_errors.remove(cid);
                 }
                 let resolved_peer = peer_id.or_else(|| {
                     self.inbox_projection
@@ -2071,8 +2159,11 @@ impl WebUiState {
             } => {
                 let trimmed = approval_id.trim();
                 if trimmed.is_empty() {
-                    self.status_banner = Some("Approval ID is required.".to_owned());
+                    self.set_info_banner("Approval ID is required.");
                     return;
+                }
+                if let Some(cid) = card_id.as_deref() {
+                    self.inbox_card_errors.remove(cid);
                 }
                 let clean_reason = reason.and_then(|r| {
                     let t = r.trim();
@@ -2136,8 +2227,7 @@ impl WebUiState {
                 let sid = session_id.as_str().trim();
                 let sw = swarm_id.as_str().trim();
                 if sid.is_empty() || sw.is_empty() {
-                    self.status_banner =
-                        Some("Session ID and Swarm ID are required to promote.".to_owned());
+                    self.set_info_banner("Session ID and Swarm ID are required to promote.");
                     return;
                 }
                 self.active_modal = ActiveModal::None;
@@ -2197,7 +2287,7 @@ impl WebUiState {
                 let _ = self.dispatch_action(WebAction::FetchDiagnostics, transport);
             }
             UiEvent::CopyDiagnosticSnapshot => {
-                self.status_banner = Some("Diagnostic snapshot copied to clipboard.".to_owned());
+                self.set_info_banner("Diagnostic snapshot copied to clipboard.");
             }
             UiEvent::ClearDiagnosticErrors => {
                 self.recent_rpc_errors.clear();
@@ -2314,8 +2404,7 @@ impl WebUiState {
                         transport,
                     );
                 } else {
-                    self.status_banner =
-                        Some("Quick approve (a) applies only to pending approvals.".to_owned());
+                    self.set_info_banner("Quick approve (a) applies only to pending approvals.");
                 }
             }
             UiEvent::InboxQuickDeny => {
@@ -2473,7 +2562,7 @@ impl WebUiState {
             } => {
                 let ws = workspace_path.trim();
                 if ws.is_empty() && kind == AgentKind::Solo {
-                    self.status_banner = Some("Workspace path is required.".to_owned());
+                    self.set_info_banner("Workspace path is required.");
                     return;
                 }
                 let clean_skills = normalize_skill_tags(&skills);
@@ -2544,8 +2633,8 @@ impl WebUiState {
                             );
                             self.divergent_branch = None;
                         } else {
-                            self.status_banner = Some(
-                                "Offline branch head ID unavailable to switch directly.".to_owned(),
+                            self.set_info_banner(
+                                "Offline branch head ID unavailable to switch directly.",
                             );
                         }
                     }
@@ -2574,7 +2663,7 @@ impl WebUiState {
                     _ => {
                         // "keep_separate"
                         self.divergent_branch = None;
-                        self.status_banner = Some(format!(
+                        self.set_info_banner(format!(
                             "Kept offline branch on {} separate.",
                             notice.node_label
                         ));
@@ -2586,7 +2675,7 @@ impl WebUiState {
                 is_approval,
             } => {
                 let Some(brief) = self.format_cos_handoff_brief(&card_id, is_approval) else {
-                    self.status_banner = Some(format!("Inbox item '{card_id}' not found."));
+                    self.set_info_banner(format!("Inbox item '{card_id}' not found."));
                     return;
                 };
                 self.composer_text = brief;
@@ -2621,7 +2710,7 @@ impl WebUiState {
             UiEvent::DisconnectRendezvous => {
                 self.rendezvous_pairing = None;
                 self.active_modal = ActiveModal::None;
-                self.status_banner = Some("Zero-Knowledge Rendezvous pairing cleared.".to_owned());
+                self.set_info_banner("Zero-Knowledge Rendezvous pairing cleared.");
             }
             UiEvent::ConnectionChanged { status } => {
                 let was_reconnecting = matches!(
@@ -2985,6 +3074,7 @@ impl WebUiState {
                 for_swarm,
                 peer_id,
             } => {
+                self.inbox_card_errors.remove(&approval_id);
                 let mode = if for_swarm { "swarm" } else { "once" };
                 let mut params = json!({
                     "approval_id": approval_id,
@@ -2998,7 +3088,11 @@ impl WebUiState {
                         Value::String(peer.as_str().to_owned()),
                     );
                 }
-                let req = self.alloc_request("inbox.approve", params, PendingRequest::InboxApprove);
+                let req = self.alloc_request(
+                    "inbox.approve",
+                    params,
+                    PendingRequest::InboxApprove { approval_id },
+                );
                 transport.enqueue_request(req)?;
             }
             WebAction::DenyInbox {
@@ -3006,6 +3100,7 @@ impl WebUiState {
                 reason,
                 peer_id,
             } => {
+                self.inbox_card_errors.remove(&approval_id);
                 let mut params = json!({ "approval_id": approval_id });
                 if let Some(obj) = params.as_object_mut() {
                     if let Some(r) = reason {
@@ -3018,7 +3113,11 @@ impl WebUiState {
                         );
                     }
                 }
-                let req = self.alloc_request("inbox.deny", params, PendingRequest::InboxDeny);
+                let req = self.alloc_request(
+                    "inbox.deny",
+                    params,
+                    PendingRequest::InboxDeny { approval_id },
+                );
                 transport.enqueue_request(req)?;
             }
             WebAction::PromoteSession {
@@ -3077,6 +3176,7 @@ impl WebUiState {
                 text,
                 delegated_by,
             } => {
+                self.inbox_card_errors.remove(&card_id);
                 let mut params = json!({
                     "card_id": card_id,
                     "from": "user",
@@ -3122,6 +3222,7 @@ impl WebUiState {
                 wake_on_activity,
                 peer_id,
             } => {
+                self.inbox_card_errors.remove(&card_id);
                 let mut params = json!({
                     "card_id": card_id,
                     "snoozed_until_ms": snoozed_until_ms,
@@ -3334,7 +3435,7 @@ impl WebUiState {
                 if self.is_active_session(&session_id) {
                     self.clear_active_turn_indicators();
                     self.auto_collapse_previous_successful_bash_blocks();
-                    self.status_banner = Some(message.clone());
+                    self.set_error_banner(message.clone());
                     self.transcript
                         .push(WebTranscriptItem::TurnError { message });
                 }
@@ -4153,7 +4254,7 @@ impl WebUiState {
         match cmd_lower.as_str() {
             "/model" => {
                 if rest.is_empty() {
-                    self.status_banner = Some(format!(
+                    self.set_info_banner(format!(
                         "Active model: {} ({}). Usage: /model <name>",
                         self.model_config.model,
                         thinking_level_label(self.model_config.thinking_level)
@@ -4171,8 +4272,9 @@ impl WebUiState {
                 if let Some(level) = parse_thinking_level(rest) {
                     self.handle_ui_event(UiEvent::SetThinkingLevel { level }, transport);
                 } else {
-                    self.status_banner =
-                        Some("Usage: /thinking <off|minimal|low|medium|high|xhigh|max>".to_owned());
+                    self.set_info_banner(
+                        "Usage: /thinking <off|minimal|low|medium|high|xhigh|max>",
+                    );
                 }
             }
             "/search" => {
@@ -4265,7 +4367,7 @@ impl WebUiState {
                 if let Some(target) = parse_toggle_arg(rest, self.show_trace) {
                     self.handle_ui_event(UiEvent::SetTraceVisible { visible: target }, transport);
                 } else {
-                    self.status_banner = Some("Usage: /trace [on|off]".to_owned());
+                    self.set_info_banner("Usage: /trace [on|off]");
                 }
             }
             "/promote" => {
@@ -4299,11 +4401,11 @@ impl WebUiState {
                         transport,
                     );
                 } else {
-                    self.status_banner = Some("No active solo session to promote.".to_owned());
+                    self.set_info_banner("No active solo session to promote.");
                 }
             }
             _ => {
-                self.status_banner = Some(format!(
+                self.set_info_banner(format!(
                     "Unknown slash command '{cmd}'. Type / to see available commands."
                 ));
             }
@@ -4318,7 +4420,7 @@ impl WebUiState {
         transport: &mut T,
     ) {
         let Some(target) = parse_toggle_arg(arg, current) else {
-            self.status_banner = Some(format!("Usage: /{tool} [on|off]"));
+            self.set_info_banner(format!("Usage: /{tool} [on|off]"));
             return;
         };
         if target != current {
@@ -4401,6 +4503,29 @@ impl WebUiState {
                     });
                     return;
                 }
+                // Surface failed inbox mutations inline on the affected card/approval so they
+                // can never fail silently.
+                match &pending {
+                    Some(
+                        PendingRequest::RespondCard { card_id, .. }
+                        | PendingRequest::TriageInbox { card_id, .. },
+                    ) => {
+                        self.inbox_card_errors.insert(
+                            card_id.clone(),
+                            format!("Failed ({}): {}", err.code, err.message),
+                        );
+                    }
+                    Some(
+                        PendingRequest::InboxApprove { approval_id }
+                        | PendingRequest::InboxDeny { approval_id },
+                    ) => {
+                        self.inbox_card_errors.insert(
+                            approval_id.clone(),
+                            format!("Failed ({}): {}", err.code, err.message),
+                        );
+                    }
+                    _ => {}
+                }
                 // Background/optional RPCs fail quietly into the diagnostics log instead of
                 // spamming the primary workspace banner.
                 if !matches!(
@@ -4418,26 +4543,18 @@ impl WebUiState {
                             | PendingRequest::MeshBudgetSummary
                     )
                 ) {
-                    self.status_banner = Some(format!("RPC error ({}): {}", err.code, err.message));
+                    self.set_error_banner(format!("RPC error ({}): {}", err.code, err.message));
                 }
             }
             RpcOutcome::Ok(val) => {
-                if !matches!(
-                    pending,
-                    Some(
-                        PendingRequest::ModelsList
-                            | PendingRequest::GatewaySnapshot
-                            | PendingRequest::MeshList
-                            | PendingRequest::InboxList
-                            | PendingRequest::AgentList
-                            | PendingRequest::AgentTree
-                            | PendingRequest::DaemonInfo
-                            | PendingRequest::MeshStatus
-                            | PendingRequest::PolicyGet
-                            | PendingRequest::MeshBudgetSummary
-                    )
-                ) {
-                    self.status_banner = None;
+                // Only user-initiated mutating RPCs clear the status banner; background refreshes
+                // (`SwarmList`, `SessionList`, `BoardTail`, `InboxList`, etc.) must never wipe an
+                // active error banner.
+                if pending
+                    .as_ref()
+                    .is_some_and(PendingRequest::is_user_mutating)
+                {
+                    self.clear_banner();
                 }
                 match pending {
                     Some(PendingRequest::SessionList) => self.apply_session_list_payload(&val),
@@ -4518,11 +4635,11 @@ impl WebUiState {
                     Some(PendingRequest::InboxList) => {
                         self.apply_inbox_list_payload(&val);
                     }
-                    Some(PendingRequest::InboxApprove) => {
-                        self.apply_inbox_decision_payload(&val, true);
+                    Some(PendingRequest::InboxApprove { approval_id }) => {
+                        self.apply_inbox_decision_payload(&approval_id, &val, true);
                     }
-                    Some(PendingRequest::InboxDeny) => {
-                        self.apply_inbox_decision_payload(&val, false);
+                    Some(PendingRequest::InboxDeny { approval_id }) => {
+                        self.apply_inbox_decision_payload(&approval_id, &val, false);
                     }
                     Some(PendingRequest::PromoteSession {
                         session_id,
@@ -4690,7 +4807,7 @@ impl WebUiState {
 
     fn apply_session_open_payload(&mut self, sid: SessionId, val: &Value) {
         if val.get("found").and_then(Value::as_bool) == Some(false) {
-            self.status_banner = Some(format!("Session '{sid}' not found."));
+            self.set_info_banner(format!("Session '{sid}' not found."));
             return;
         }
         let entries = val
@@ -5250,11 +5367,19 @@ impl WebUiState {
             .and_then(Value::as_bool)
             .unwrap_or(requested_wake);
 
+        self.inbox_card_errors.remove(card_id);
         for item in &mut self.inbox_projection.items {
             if item.id == card_id
                 || item.card_id.as_deref() == Some(card_id)
                 || item.approval_id.as_deref() == Some(card_id)
             {
+                self.inbox_card_errors.remove(&item.id);
+                if let Some(cid) = item.card_id.as_deref() {
+                    self.inbox_card_errors.remove(cid);
+                }
+                if let Some(aid) = item.approval_id.as_deref() {
+                    self.inbox_card_errors.remove(aid);
+                }
                 item.snoozed_until_ms = snoozed_until_ms;
                 item.wake_on_activity = wake_on_activity;
                 if item.tier != InboxTier::Resolved {
@@ -5271,7 +5396,7 @@ impl WebUiState {
             .sort_by(|a, b| a.canonical_sort_key().cmp(&b.canonical_sort_key()));
         self.recompute_inbox_pending_count();
         self.clamp_inbox_selection();
-        self.status_banner = Some(if snoozed {
+        self.set_info_banner(if snoozed {
             format!("Snoozed '{card_id}' (will wake on new activity).")
         } else {
             format!("Unsnoozed '{card_id}'.")
@@ -5344,11 +5469,19 @@ impl WebUiState {
                 }
             }
         }
+        self.inbox_card_errors.remove(card_id);
         for item in &mut self.inbox_projection.items {
             if item.id == card_id
                 || item.card_id.as_deref() == Some(card_id)
                 || item.approval_id.as_deref() == Some(card_id)
             {
+                self.inbox_card_errors.remove(&item.id);
+                if let Some(cid) = item.card_id.as_deref() {
+                    self.inbox_card_errors.remove(cid);
+                }
+                if let Some(aid) = item.approval_id.as_deref() {
+                    self.inbox_card_errors.remove(aid);
+                }
                 item.status = match next_status {
                     WebCardStatus::Open => "open",
                     WebCardStatus::Responded => "responded",
@@ -5369,11 +5502,12 @@ impl WebUiState {
         }
         self.recompute_inbox_pending_count();
         self.clamp_inbox_selection();
-        self.status_banner = Some(format!("Response sent for card '{card_id}'."));
+        self.set_info_banner(format!("Response sent for card '{card_id}'."));
         self.pending_followups.push(WebAction::RefreshInbox);
     }
 
-    fn apply_inbox_decision_payload(&mut self, val: &Value, approved: bool) {
+    fn apply_inbox_decision_payload(&mut self, approval_id: &str, val: &Value, approved: bool) {
+        self.inbox_card_errors.remove(approval_id);
         let mut decided_id: Option<String> = None;
         let mut decided_status: Option<String> = None;
         if let Some(rec) = val
@@ -5393,17 +5527,29 @@ impl WebUiState {
             } else {
                 self.inbox_approvals.insert(0, rec);
             }
-            self.status_banner = Some(format!("Approval '{id}' {status_str}."));
+            self.set_info_banner(format!("Approval '{id}' {status_str}."));
         } else {
-            self.status_banner = Some(if approved {
-                "Approval granted.".to_owned()
+            self.set_info_banner(if approved {
+                "Approval granted."
             } else {
-                "Approval denied.".to_owned()
+                "Approval denied."
             });
         }
-        if let Some(id) = decided_id {
-            for item in &mut self.inbox_projection.items {
-                if item.id == id || item.approval_id.as_deref() == Some(id.as_str()) {
+        let target_id = decided_id.as_deref().unwrap_or(approval_id);
+        self.inbox_card_errors.remove(target_id);
+        for item in &mut self.inbox_projection.items {
+            if item.id == target_id
+                || item.approval_id.as_deref() == Some(target_id)
+                || item.card_id.as_deref() == Some(target_id)
+            {
+                self.inbox_card_errors.remove(&item.id);
+                if let Some(cid) = item.card_id.as_deref() {
+                    self.inbox_card_errors.remove(cid);
+                }
+                if let Some(aid) = item.approval_id.as_deref() {
+                    self.inbox_card_errors.remove(aid);
+                }
+                if decided_id.is_some() {
                     item.tier = InboxTier::Resolved;
                     item.snoozed_until_ms = None;
                     if let Some(st) = &decided_status {
@@ -5450,7 +5596,7 @@ impl WebUiState {
             .and_then(|v| serde_json::from_value::<AgentRecord>(v.clone()).ok())
         {
             let sid = agent.session_id.clone();
-            self.status_banner = Some(format!("Spawned agent '{}' ({sid}).", agent.name));
+            self.set_info_banner(format!("Spawned agent '{}' ({sid}).", agent.name));
             self.agents.retain(|a| a.agent_id != agent.agent_id);
             self.agents.push(agent);
             self.pending_followups
@@ -5509,7 +5655,7 @@ impl WebUiState {
         self.swarm_tab = SwarmTab::Board;
         self.inspector_open = false;
         self.active_view = WebView::Swarm;
-        self.status_banner = Some(format!(
+        self.set_info_banner(format!(
             "Promoted session '{}' into swarm '{}'.",
             retired_session_id, sw_id
         ));
