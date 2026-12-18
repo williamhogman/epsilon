@@ -12,6 +12,8 @@ use epsilon_proto::{
 use super::{DaemonState, SessionRecord};
 
 const MAX_LOSSLESS_COMPACTION_SUMMARY_BYTES: usize = 6_000;
+const MAX_PRIOR_COMPACTION_PREVIEW_BYTES: usize = 900;
+const MAX_FOCUS_BYTES: usize = 240;
 const MAX_BASH_PREVIEW_BYTES: usize = 60;
 const MAX_TOOL_SUMMARY_BYTES: usize = 320;
 
@@ -259,7 +261,10 @@ pub(super) fn synthesize_lossless_compaction_summary(
         entries.len()
     );
     if let Some(focus_text) = focus.map(str::trim).filter(|s| !s.is_empty()) {
-        out.push_str(&format!("\nFocus: {focus_text}"));
+        out.push_str(&format!(
+            "\nFocus: {}",
+            truncate_utf8_chars(focus_text, MAX_FOCUS_BYTES)
+        ));
     }
 
     let mut lines = Vec::new();
@@ -271,7 +276,7 @@ pub(super) fn synthesize_lossless_compaction_summary(
             )),
             EntryKind::Compaction { summary, .. } => Some(format!(
                 "- [prior-compaction] {}",
-                truncate_utf8_chars(summary, 1_500)
+                truncate_utf8_chars(summary, MAX_PRIOR_COMPACTION_PREVIEW_BYTES)
             )),
             EntryKind::UserMessage { text, .. } => {
                 Some(format!("- [user] {}", truncate_utf8_chars(text, 240)))
@@ -327,7 +332,7 @@ pub(super) fn synthesize_lossless_compaction_summary(
             EntryKind::ModelChange { model } => Some(format!("- [model-change] {}", model.model)),
             EntryKind::Cancelled { reason } => Some(format!(
                 "- [cancelled] {}",
-                reason.as_deref().unwrap_or("cancelled")
+                truncate_utf8_chars(reason.as_deref().unwrap_or("cancelled"), 200)
             )),
         };
         if let Some(line) = item {
@@ -369,7 +374,7 @@ pub(super) fn synthesize_lossless_compaction_summary(
             }
 
             let tail_budget = content_budget.saturating_sub(head_used);
-            let mut tail_rev: Vec<&str> = Vec::new();
+            let mut tail_rev: Vec<String> = Vec::new();
             let mut tail_used = 0usize;
             for line in lines[head_count..].iter().rev() {
                 let cost = line.len() + 1;
@@ -377,7 +382,16 @@ pub(super) fn synthesize_lossless_compaction_summary(
                     break;
                 }
                 tail_used += cost;
-                tail_rev.push(line.as_str());
+                tail_rev.push(line.clone());
+            }
+            // Guarantee that the very newest entry right before `replaces_through_id` is never
+            // completely dropped even if it is unusually long.
+            if tail_rev.is_empty()
+                && head_count < lines.len()
+                && tail_budget > 4
+                && let Some(newest) = lines.last()
+            {
+                tail_rev.push(truncate_utf8_chars(newest, tail_budget.saturating_sub(4)));
             }
             tail_rev.reverse();
 
@@ -395,14 +409,16 @@ pub(super) fn synthesize_lossless_compaction_summary(
                     out.push('\n');
                 }
             }
-            for line in tail_rev {
+            for line in &tail_rev {
                 out.push_str(line);
                 out.push('\n');
             }
         }
     }
 
-    out.trim_end().to_owned()
+    let trimmed = out.trim_end().to_owned();
+    debug_assert!(trimmed.len() <= MAX_LOSSLESS_COMPACTION_SUMMARY_BYTES);
+    trimmed
 }
 
 fn format_tool_call_preview(call: &ToolCall) -> String {
@@ -591,5 +607,105 @@ mod tests {
         assert!(summary.contains("- [meta] workspace=/work/small model=gemini-4-neon"));
         assert!(summary.contains("- [user] check git status"));
         assert!(summary.contains("- [assistant] invoked tools: Bash(`git status -sb`)"));
+    }
+
+    #[test]
+    fn synthesize_summary_425_entries_preserves_prior_compaction_head_and_newest_entries() {
+        let mut entries = Vec::with_capacity(430);
+        entries.push(make_entry(
+            "ent-meta",
+            EntryKind::SessionMeta(SessionMeta {
+                session_id: SessionId::from("sess-425"),
+                project_key: "epsilon".to_owned(),
+                workspace_path: "/work/epsilon".to_owned(),
+                title: None,
+                model: ModelConfig::new("gemini-4-neon"),
+                created_at_ms: 1_000,
+                head_id: None,
+                swarm_id: None,
+                agent_name: None,
+                is_reflector: false,
+            }),
+        ));
+        // A large prior compaction summary (~2,400 bytes) that previously exceeded `head_budget`
+        // (1,500+ bytes) and got silently dropped from the head.
+        entries.push(make_entry(
+            "ent-prior-comp",
+            EntryKind::Compaction {
+                summary: format!(
+                    "PRIOR_COMPACTION_ANCHOR_KEEP_ME {}",
+                    "historical context token ".repeat(100)
+                ),
+                replaces_through_id: EntryId::from("ent-old"),
+            },
+        ));
+
+        for idx in 0..423usize {
+            let kind = if idx % 2 == 0 {
+                EntryKind::AssistantTurn {
+                    parts: vec![AssistantPart::ToolCall(ToolCall {
+                        id: format!("c-{idx:04}"),
+                        tool: CoreTool::Bash,
+                        arguments: json!({
+                            "command": format!("cargo nextest run step_{idx:04}")
+                        }),
+                        thought_signature: None,
+                    })],
+                    usage: None,
+                    finish_reason: Some("STOP".to_owned()),
+                }
+            } else {
+                EntryKind::ToolResult(ToolResult {
+                    call_id: format!("c-{:04}", idx - 1),
+                    tool: CoreTool::Bash,
+                    output: format!("result_marker_for_entry_{idx:04}: ok"),
+                    is_error: false,
+                    skipped: false,
+                    exit_code: Some(0),
+                    spilled_log_path: None,
+                    task_id: None,
+                    image: None,
+                })
+            };
+            entries.push(make_entry(&format!("ent-{idx:04}"), kind));
+        }
+        assert_eq!(entries.len(), 425);
+
+        let refs: Vec<&SessionEntry> = entries.iter().collect();
+        let last_id = entries.last().unwrap().id.clone();
+        let summary = synthesize_lossless_compaction_summary(&refs, &last_id, None);
+
+        assert!(
+            summary.len() <= MAX_LOSSLESS_COMPACTION_SUMMARY_BYTES,
+            "summary exceeded budget: {} > {}",
+            summary.len(),
+            MAX_LOSSLESS_COMPACTION_SUMMARY_BYTES
+        );
+        let meta_pos = summary
+            .find("- [meta] workspace=/work/epsilon model=gemini-4-neon")
+            .expect("SessionMeta must survive in head");
+        let prior_pos = summary
+            .find("- [prior-compaction] PRIOR_COMPACTION_ANCHOR_KEEP_ME")
+            .expect("prior-compaction must fit and survive in head");
+        let omit_pos = summary
+            .find("- [omitted ")
+            .expect("middle omission marker must appear");
+
+        // The newest entries right before `replaces_through_id` MUST be preserved!
+        let recent_410_pos = summary
+            .find("step_0410")
+            .expect("recent step_0410 must be preserved in newest-first tail");
+        let newest_cmd_pos = summary
+            .find("step_0422")
+            .expect("newest command entry_0422 must be preserved");
+        let newest_res_pos = summary
+            .find("result_marker_for_entry_0421: ok")
+            .expect("newest tool result entry_0421 must be preserved");
+
+        assert!(meta_pos < prior_pos);
+        assert!(prior_pos < omit_pos);
+        assert!(omit_pos < recent_410_pos);
+        assert!(recent_410_pos < newest_res_pos);
+        assert!(newest_res_pos < newest_cmd_pos);
     }
 }

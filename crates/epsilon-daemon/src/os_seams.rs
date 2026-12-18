@@ -534,9 +534,51 @@ impl WorkspaceFs for OsWorkspaceFs {
     }
 }
 
-/// Shared output capture buffer + optional spilled log file for a running `bash` child.
+/// Extract `(exit_code, signal)` from a process [`ExitStatus`].
+///
+/// Normal exits yield `(Some(code), None)`. On Unix, signal terminations yield
+/// `(Some(128 + sig), Some(sig))` per POSIX convention so callers never confuse signal death
+/// with exit code `0`.
+pub(crate) fn exit_status_code_and_signal(status: &ExitStatus) -> (Option<i32>, Option<i32>) {
+    if let Some(code) = status.code() {
+        return (Some(code), None);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(sig) = status.signal() {
+            return (Some(128 + sig), Some(sig));
+        }
+    }
+    (None, None)
+}
+
+/// Map common POSIX signal numbers to canonical symbolic names for diagnostic footers.
+pub(crate) fn signal_name(sig: i32) -> &'static str {
+    match sig {
+        1 => "SIGHUP",
+        2 => "SIGINT",
+        3 => "SIGQUIT",
+        4 => "SIGILL",
+        6 => "SIGABRT",
+        8 => "SIGFPE",
+        9 => "SIGKILL",
+        11 => "SIGSEGV",
+        13 => "SIGPIPE",
+        14 => "SIGALRM",
+        15 => "SIGTERM",
+        _ => "SIG?",
+    }
+}
+
+/// Shared bounded head+tail output capture buffer + optional spilled log file for a running
+/// `bash` child. Keeps RAM strictly `O(tail_max_bytes)` even on multi-gigabyte stdout streams.
 struct OutputCapture {
-    combined: String,
+    head_buf: String,
+    head_max_bytes: usize,
+    head_full: bool,
+    tail_buf: String,
+    total_bytes: usize,
     log_path: Option<String>,
     log_file: Option<File>,
     spilled: bool,
@@ -548,8 +590,13 @@ struct OutputCapture {
 impl OutputCapture {
     fn new(tail_max_bytes: usize, log_path: Option<String>, log_file: Option<File>) -> Self {
         let spilled = log_file.is_some();
+        let head_max_bytes = tail_max_bytes / 4;
         Self {
-            combined: String::new(),
+            head_buf: String::new(),
+            head_max_bytes,
+            head_full: head_max_bytes == 0,
+            tail_buf: String::new(),
+            total_bytes: 0,
             log_path,
             log_file,
             spilled,
@@ -560,7 +607,24 @@ impl OutputCapture {
     }
 
     async fn append_chunk(&mut self, chunk: &str) {
-        self.combined.push_str(chunk);
+        self.total_bytes = self.total_bytes.saturating_add(chunk.len());
+
+        if !self.head_full && !chunk.is_empty() {
+            let remaining = self.head_max_bytes.saturating_sub(self.head_buf.len());
+            if chunk.len() <= remaining {
+                self.head_buf.push_str(chunk);
+                if self.head_buf.len() >= self.head_max_bytes {
+                    self.head_full = true;
+                }
+            } else {
+                let mut take = remaining;
+                while take > 0 && !chunk.is_char_boundary(take) {
+                    take -= 1;
+                }
+                self.head_buf.push_str(&chunk[..take]);
+                self.head_full = true;
+            }
+        }
 
         if let Some(file) = self.log_file.as_mut() {
             let write_ok =
@@ -571,11 +635,19 @@ impl OutputCapture {
                 self.spill_failed = true;
                 self.truncated = true;
             }
-            self.keep_bounded_tail();
+            if chunk.len() >= self.tail_max_bytes {
+                let (tail, _) = truncate_tail_utf8(chunk, self.tail_max_bytes);
+                self.tail_buf = tail.to_owned();
+                self.truncated = true;
+            } else {
+                self.tail_buf.push_str(chunk);
+                self.keep_bounded_tail();
+            }
             return;
         }
 
-        if self.combined.len() > self.tail_max_bytes {
+        self.tail_buf.push_str(chunk);
+        if self.tail_buf.len() > self.tail_max_bytes {
             if !self.spill_failed
                 && let Some(path) = self.log_path.clone()
                 && !self.activate_log_file(&path).await
@@ -603,8 +675,8 @@ impl OutputCapture {
         else {
             return false;
         };
-        if !self.combined.is_empty()
-            && (file.write_all(self.combined.as_bytes()).await.is_err()
+        if !self.tail_buf.is_empty()
+            && (file.write_all(self.tail_buf.as_bytes()).await.is_err()
                 || file.flush().await.is_err())
         {
             return false;
@@ -616,22 +688,145 @@ impl OutputCapture {
 
     fn keep_bounded_tail(&mut self) {
         let retain = self.tail_max_bytes.saturating_mul(2).max(4096);
-        if self.combined.len() > retain {
-            let (tail, _) = truncate_tail_utf8(&self.combined, self.tail_max_bytes);
-            self.combined = tail.to_owned();
+        if self.tail_buf.len() > retain {
+            let (tail, _) = truncate_tail_utf8(&self.tail_buf, self.tail_max_bytes);
+            self.tail_buf = tail.to_owned();
             self.truncated = true;
         }
     }
 
     fn tail_and_spill(&self) -> (String, bool, Option<String>) {
-        let (tail, exceeded) = truncate_tail_utf8(&self.combined, self.tail_max_bytes);
-        let truncated = self.truncated || self.spilled || exceeded;
+        self.tail_and_spill_with_suffix(None)
+    }
+
+    /// Return the bounded output strictly within `self.tail_max_bytes`, reserving space up front
+    /// for an optional diagnostic `suffix` (e.g. POSIX signal footer) so appending the footer
+    /// NEVER exceeds `tail_max_bytes` or triggers double-truncation in `AgentLoop::execute_bash`.
+    fn tail_and_spill_with_suffix(&self, suffix: Option<&str>) -> (String, bool, Option<String>) {
         let log_path = if self.spilled {
             self.log_path.clone()
         } else {
             None
         };
-        (tail.to_owned(), truncated, log_path)
+        let suffix_str = suffix.unwrap_or("");
+        let append_suffix = |buf: &mut String| {
+            if !suffix_str.is_empty() {
+                if !buf.is_empty() && !buf.ends_with('\n') {
+                    buf.push('\n');
+                }
+                buf.push_str(suffix_str);
+            }
+        };
+
+        let sep_len = usize::from(
+            !suffix_str.is_empty() && !self.tail_buf.is_empty() && !self.tail_buf.ends_with('\n'),
+        );
+        let untruncated_len = self
+            .tail_buf
+            .len()
+            .saturating_add(sep_len)
+            .saturating_add(suffix_str.len());
+
+        if self.total_bytes <= self.tail_max_bytes
+            && !self.truncated
+            && untruncated_len <= self.tail_max_bytes
+        {
+            let mut out = self.tail_buf.clone();
+            append_suffix(&mut out);
+            debug_assert!(out.len() <= self.tail_max_bytes);
+            return (out, false, log_path);
+        }
+
+        if suffix_str.len() >= self.tail_max_bytes {
+            let (bounded_suffix, _) = truncate_tail_utf8(suffix_str, self.tail_max_bytes);
+            return (bounded_suffix.to_owned(), true, log_path);
+        }
+
+        // Reserve suffix + worst-case 1-byte newline separator inside `self.tail_max_bytes`.
+        let reserved_suffix = if suffix_str.is_empty() {
+            0
+        } else {
+            suffix_str.len().saturating_add(1)
+        };
+        let body_max_bytes = self.tail_max_bytes.saturating_sub(reserved_suffix);
+
+        let format_marker = |omitted: usize| -> String {
+            match log_path.as_deref() {
+                Some(path) => format!("\n... [{omitted} bytes omitted; full log: {path}] ...\n"),
+                None => format!("\n... [{omitted} bytes omitted] ...\n"),
+            }
+        };
+
+        let max_marker_len = format_marker(self.total_bytes).len();
+        if body_max_bytes <= max_marker_len {
+            let (tail, _) = truncate_tail_utf8(&self.tail_buf, body_max_bytes);
+            let mut out = tail.to_owned();
+            append_suffix(&mut out);
+            debug_assert!(out.len() <= self.tail_max_bytes);
+            return (out, true, log_path);
+        }
+
+        let content_budget = body_max_bytes - max_marker_len;
+        let head_budget = (content_budget / 4).min(self.head_buf.len());
+        let tail_budget = content_budget - head_budget;
+
+        let mut head_end = head_budget;
+        while head_end > 0 && !self.head_buf.is_char_boundary(head_end) {
+            head_end -= 1;
+        }
+        let head_floor = head_end.saturating_sub(head_budget / 4);
+        if let Some(rel) = self.head_buf.as_bytes()[head_floor..head_end]
+            .iter()
+            .rposition(|&b| b == b'\n')
+        {
+            let snapped = head_floor + rel;
+            if snapped > 0 {
+                head_end = snapped;
+            }
+        }
+
+        let mut tail_start = self.tail_buf.len().saturating_sub(tail_budget);
+        while tail_start < self.tail_buf.len() && !self.tail_buf.is_char_boundary(tail_start) {
+            tail_start += 1;
+        }
+        let at_line_start = tail_start > 0 && self.tail_buf.as_bytes()[tail_start - 1] == b'\n';
+        if !at_line_start {
+            let tail_snap_limit = tail_start
+                .saturating_add(tail_budget / 4)
+                .min(self.tail_buf.len());
+            if let Some(rel) = self.tail_buf.as_bytes()[tail_start..tail_snap_limit]
+                .iter()
+                .position(|&b| b == b'\n')
+            {
+                let snapped = tail_start + rel + 1;
+                if snapped < self.tail_buf.len() {
+                    tail_start = snapped;
+                }
+            }
+        }
+
+        let kept_tail_len = self.tail_buf.len().saturating_sub(tail_start);
+        if head_end == 0
+            || kept_tail_len == 0
+            || head_end.saturating_add(kept_tail_len) >= self.total_bytes
+        {
+            let (tail, _) = truncate_tail_utf8(&self.tail_buf, body_max_bytes);
+            let mut out = tail.to_owned();
+            append_suffix(&mut out);
+            debug_assert!(out.len() <= self.tail_max_bytes);
+            return (out, true, log_path);
+        }
+
+        let omitted = self.total_bytes - head_end - kept_tail_len;
+        let marker = format_marker(omitted);
+        let mut out =
+            String::with_capacity(head_end + marker.len() + kept_tail_len + reserved_suffix);
+        out.push_str(&self.head_buf[..head_end]);
+        out.push_str(&marker);
+        out.push_str(&self.tail_buf[tail_start..]);
+        append_suffix(&mut out);
+        debug_assert!(out.len() <= self.tail_max_bytes);
+        (out, true, log_path)
     }
 }
 
@@ -655,6 +850,7 @@ struct BackgroundTaskHandle {
 /// completion notifications (ADR 0003, PR-03).
 pub struct OsProcessRunner {
     log_dir: PathBuf,
+    tmp_root: Option<PathBuf>,
     clock: Arc<dyn Clock>,
     rng: Arc<dyn RngSource>,
     default_wait_ms: u64,
@@ -675,6 +871,7 @@ impl OsProcessRunner {
     ) -> Self {
         Self {
             log_dir: log_dir.into(),
+            tmp_root: None,
             clock,
             rng,
             default_wait_ms: DEFAULT_BASH_WAIT_MS,
@@ -686,6 +883,80 @@ impl OsProcessRunner {
             exit_subscribers: Arc::new(StdMutex::new(Vec::new())),
             pending_exit_deliveries: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    /// Configure a root directory for per-session private `TMPDIR` provisioning (`0700`,
+    /// symlink-rejecting).
+    pub fn with_tmp_root(mut self, tmp_root: impl Into<PathBuf>) -> Self {
+        let path = tmp_root.into();
+        self.tmp_root = if path.as_os_str().is_empty() {
+            None
+        } else {
+            Some(path)
+        };
+        self
+    }
+
+    /// Provision (or verify) the private `0700` per-session temporary directory
+    /// `<tmp_root>/<safe_session_id>`, failing closed if any component is a symlink or non-dir.
+    pub fn ensure_session_tmp_dir(&self, session_id: &SessionId) -> CoreResult<Option<PathBuf>> {
+        let Some(root) = &self.tmp_root else {
+            return Ok(None);
+        };
+        if let Some(parent) = root.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|err| {
+                CoreError::Io(format!(
+                    "create parent for tmp_root '{}': {err}",
+                    root.display()
+                ))
+            })?;
+        }
+        ensure_private_dir_0700_no_follow(root)?;
+
+        let safe = sanitize_session_tmp_component(session_id);
+        let target = root.join(&safe);
+        if target.parent() != Some(root.as_path()) || target.file_name() != Some(OsStr::new(&safe))
+        {
+            return Err(CoreError::Io(format!(
+                "invalid per-session TMPDIR path '{}'",
+                target.display()
+            )));
+        }
+        ensure_private_dir_0700_no_follow(&target)?;
+        Ok(Some(target))
+    }
+
+    /// Best-effort cleanup of `<tmp_root>/<safe_session_id>` after a worker session is killed.
+    ///
+    /// Verifies that both `tmp_root` and the target directory are non-symlink directories and
+    /// that the target is strictly a direct child of `tmp_root`. Ignores `NotFound`.
+    pub fn cleanup_session_tmp(&self, session_id: &SessionId) {
+        let Some(root) = &self.tmp_root else {
+            return;
+        };
+        let Ok(root_meta) = std::fs::symlink_metadata(root) else {
+            return;
+        };
+        if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
+            return;
+        }
+        let safe = sanitize_session_tmp_component(session_id);
+        let target = root.join(&safe);
+        if target.parent() != Some(root.as_path()) || target.file_name() != Some(OsStr::new(&safe))
+        {
+            return;
+        }
+        let target_meta = match std::fs::symlink_metadata(&target) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == ErrorKind::NotFound => return,
+            Err(_) => return,
+        };
+        if target_meta.file_type().is_symlink() || !target_meta.file_type().is_dir() {
+            return;
+        }
+        let _ = std::fs::remove_dir_all(&target);
     }
 
     pub fn with_default_wait_ms(mut self, wait_ms: u64) -> Self {
@@ -788,11 +1059,21 @@ impl OsProcessRunner {
         cmd.arg("-c")
             .arg(&req.command)
             .current_dir(&req.cwd)
-            .envs(&req.env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(false);
+
+        if self.tmp_root.is_some()
+            && !req.env.contains_key("TMPDIR")
+            && let Some(tmp_dir) = self.ensure_session_tmp_dir(&req.session_id)?
+        {
+            cmd.env("TMPDIR", &tmp_dir);
+            cmd.env("TEMP", &tmp_dir);
+            cmd.env("TMP", &tmp_dir);
+        }
+
+        cmd.envs(&req.env);
 
         let req_path = req.env.get("PATH").map(String::as_str);
         let inherited_path = if req_path.is_none() {
@@ -947,9 +1228,12 @@ fn finalize_reaped_task_state(
         TaskState::Killed
     } else {
         match status {
-            Ok(exit_status) => TaskState::Exited {
-                exit_code: exit_status.code().unwrap_or(-1),
-            },
+            Ok(exit_status) => {
+                let (code, _sig) = exit_status_code_and_signal(exit_status);
+                TaskState::Exited {
+                    exit_code: code.unwrap_or(-1),
+                }
+            }
             Err(err) => TaskState::Failed {
                 message: err.to_string(),
             },
@@ -1056,6 +1340,114 @@ fn sanitize_filename(raw: &str) -> String {
     } else {
         out
     }
+}
+
+fn sanitize_session_tmp_component(session_id: &SessionId) -> String {
+    let raw = session_id.as_str();
+    let out: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if out.is_empty() || out == "." || out == ".." {
+        "session".to_owned()
+    } else {
+        out
+    }
+}
+
+fn ensure_private_dir_0700_no_follow(path: &Path) -> CoreResult<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(CoreError::Io(format!(
+                    "refusing to follow symlink for private directory '{}'",
+                    path.display()
+                )));
+            }
+            if !meta.file_type().is_dir() {
+                return Err(CoreError::Io(format!(
+                    "expected directory at '{}', found non-directory",
+                    path.display()
+                )));
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(path) {
+                Ok(()) => {}
+                Err(create_err) if create_err.kind() == ErrorKind::AlreadyExists => {}
+                Err(create_err) => {
+                    return Err(CoreError::Io(format!(
+                        "create private directory '{}': {create_err}",
+                        path.display()
+                    )));
+                }
+            }
+        }
+        Err(err) => {
+            return Err(CoreError::Io(format!(
+                "symlink_metadata '{}': {err}",
+                path.display()
+            )));
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+            CoreError::Io(format!(
+                "directory path '{}' contains interior NUL byte",
+                path.display()
+            ))
+        })?;
+        // SAFETY: `c_path` is a valid NUL-terminated path; `O_NOFOLLOW | O_DIRECTORY` fails closed
+        // with `ELOOP` / `ENOTDIR` if a symlink or non-directory was swapped in concurrently.
+        let fd = unsafe {
+            libc::open(
+                c_path.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(CoreError::Io(format!(
+                "open private directory '{}' without following symlinks: {err}",
+                path.display()
+            )));
+        }
+        // SAFETY: `fd` is a live open directory descriptor owned by this scope.
+        let chmod_rc = unsafe { libc::fchmod(fd, 0o700) };
+        let chmod_err = if chmod_rc != 0 {
+            Some(std::io::Error::last_os_error())
+        } else {
+            None
+        };
+        // SAFETY: closing owned `fd` exactly once.
+        unsafe {
+            libc::close(fd);
+        }
+        if let Some(err) = chmod_err {
+            return Err(CoreError::Io(format!(
+                "chmod 0700 private directory '{}': {err}",
+                path.display()
+            )));
+        }
+    }
+
+    Ok(())
 }
 
 /// Send `SIGTERM` to the entire Unix process group `-pgid`, wait up to `grace_ms` for every
@@ -1207,16 +1599,25 @@ impl ProcessRunner for OsProcessRunner {
                     .take();
 
                 let was_cancelled = cancelled.load(Ordering::SeqCst);
-                let exit_code = status_res
-                    .map_err(|err| CoreError::Process(format!("wait bash child: {err}")))?
-                    .code();
+                let exit_status = status_res
+                    .map_err(|err| CoreError::Process(format!("wait bash child: {err}")))?;
+                let (code, sig_opt) = exit_status_code_and_signal(&exit_status);
+                let footer = if !was_cancelled && let Some(sig) = sig_opt {
+                    let exit_code_val = code.unwrap_or(128 + sig);
+                    let name = signal_name(sig);
+                    Some(format!(
+                        "[process terminated by signal {sig} ({name}); exit_code={exit_code_val}]"
+                    ))
+                } else {
+                    None
+                };
                 let (tail_output, truncated, spilled_log_path) = {
                     let cap = capture.lock().await;
-                    cap.tail_and_spill()
+                    cap.tail_and_spill_with_suffix(footer.as_deref())
                 };
 
                 Ok(BashRunResult {
-                    exit_code: if was_cancelled { None } else { exit_code },
+                    exit_code: if was_cancelled { None } else { code },
                     tail_output,
                     truncated,
                     spilled_log_path,
@@ -2122,5 +2523,301 @@ mod tests {
             .await
             .expect_err("missing manifest must return NotFound");
         assert!(matches!(err, CoreError::NotFound(_)), "err={err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exit_status_code_and_signal_maps_normal_and_posix_signal_exits() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let ok = ExitStatus::from_raw(0);
+        assert_eq!(exit_status_code_and_signal(&ok), (Some(0), None));
+
+        let code42 = ExitStatus::from_raw(42 << 8);
+        assert_eq!(exit_status_code_and_signal(&code42), (Some(42), None));
+
+        let sigkill = ExitStatus::from_raw(9);
+        assert_eq!(exit_status_code_and_signal(&sigkill), (Some(137), Some(9)));
+        assert_eq!(signal_name(9), "SIGKILL");
+
+        let sigterm = ExitStatus::from_raw(15);
+        assert_eq!(exit_status_code_and_signal(&sigterm), (Some(143), Some(15)));
+        assert_eq!(signal_name(15), "SIGTERM");
+        assert_eq!(signal_name(11), "SIGSEGV");
+        assert_eq!(signal_name(999), "SIG?");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn os_process_runner_reports_128_plus_sig_for_foreground_and_background_signal_death() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runner = OsProcessRunner::new(
+            dir.path().join("logs"),
+            Arc::new(SystemClock),
+            Arc::new(SystemRng),
+        )
+        .with_default_wait_ms(10_000);
+
+        // Foreground SIGKILL (`kill -9 $$`) -> exit_code = Some(137) + diagnostic footer.
+        let fg_kill = runner
+            .run_bash(
+                BashRunRequest {
+                    session_id: SessionId::from("sess-sig-fg-kill"),
+                    call_id: "call-kill".to_owned(),
+                    command: "echo before_kill; kill -9 $$".to_owned(),
+                    cwd: dir.path().to_string_lossy().into_owned(),
+                    env: BTreeMap::new(),
+                    wait_ms: Some(5_000),
+                    background: false,
+                },
+                None,
+            )
+            .await
+            .expect("foreground sigkill run");
+        assert!(!fg_kill.cancelled);
+        assert_eq!(fg_kill.exit_code, Some(137));
+        assert!(
+            fg_kill
+                .tail_output
+                .contains("[process terminated by signal 9 (SIGKILL); exit_code=137]"),
+            "missing SIGKILL diagnostic footer: {:?}",
+            fg_kill.tail_output
+        );
+
+        // Foreground SIGTERM (`kill -15 $$`) -> exit_code = Some(143) + diagnostic footer.
+        let fg_term = runner
+            .run_bash(
+                BashRunRequest {
+                    session_id: SessionId::from("sess-sig-fg-term"),
+                    call_id: "call-term".to_owned(),
+                    command: "kill -15 $$".to_owned(),
+                    cwd: dir.path().to_string_lossy().into_owned(),
+                    env: BTreeMap::new(),
+                    wait_ms: Some(5_000),
+                    background: false,
+                },
+                None,
+            )
+            .await
+            .expect("foreground sigterm run");
+        assert_eq!(fg_term.exit_code, Some(143));
+        assert!(
+            fg_term
+                .tail_output
+                .contains("[process terminated by signal 15 (SIGTERM); exit_code=143]"),
+            "missing SIGTERM diagnostic footer: {:?}",
+            fg_term.tail_output
+        );
+
+        // Background SIGKILL -> TaskState::Exited { exit_code: 137 } (NOT -1!).
+        let mut exit_rx = runner.on_task_exit();
+        let bg_task = runner
+            .spawn_background(BashRunRequest {
+                session_id: SessionId::from("sess-sig-bg"),
+                call_id: "call-bg-kill".to_owned(),
+                command: "kill -9 $$".to_owned(),
+                cwd: dir.path().to_string_lossy().into_owned(),
+                env: BTreeMap::new(),
+                wait_ms: None,
+                background: true,
+            })
+            .await
+            .expect("spawn bg sigkill");
+
+        let exited = tokio::time::timeout(Duration::from_secs(5), exit_rx.recv())
+            .await
+            .expect("bg exit recv timeout")
+            .expect("bg exit info");
+        runner.ack_task_exit_handled();
+        assert_eq!(exited.id, bg_task.id);
+        assert_eq!(exited.state, TaskState::Exited { exit_code: 137 });
+    }
+
+    #[tokio::test]
+    async fn output_capture_bounds_head_and_tail_ram_while_spilling_full_log() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log_path = dir.path().join("big.log").to_string_lossy().into_owned();
+        let tail_max = 512usize;
+        let mut cap = OutputCapture::new(tail_max, Some(log_path.clone()), None);
+
+        cap.append_chunk("HEAD_LINE_001_START\nHEAD_LINE_002_INFO\n")
+            .await;
+        let mid_chunk = "middle_noise_line_0123456789abcdef\n".repeat(100);
+        for _ in 0..200 {
+            cap.append_chunk(&mid_chunk).await;
+        }
+        cap.append_chunk("TAIL_LINE_998_NEAR_END\nTAIL_LINE_999_FINAL_RESULT\n")
+            .await;
+
+        assert!(cap.total_bytes > 500_000);
+        assert!(
+            cap.head_buf.len() <= tail_max / 4,
+            "head_buf exceeded cap: {}",
+            cap.head_buf.len()
+        );
+        assert!(
+            cap.tail_buf.len() <= tail_max.saturating_mul(2).max(4096),
+            "tail_buf exceeded rolling cap: {}",
+            cap.tail_buf.len()
+        );
+
+        let (summary, truncated, spilled_path) = cap.tail_and_spill();
+        assert!(truncated);
+        assert_eq!(spilled_path.as_deref(), Some(log_path.as_str()));
+        assert!(
+            summary.len() <= tail_max,
+            "summary len {} > tail_max {tail_max}",
+            summary.len()
+        );
+        assert!(
+            summary.starts_with("HEAD_LINE_001_START"),
+            "missing head: {summary:?}"
+        );
+        assert!(
+            summary.contains(&format!("bytes omitted; full log: {log_path}] ...")),
+            "missing omission marker: {summary:?}"
+        );
+        assert!(
+            summary.ends_with("TAIL_LINE_999_FINAL_RESULT\n"),
+            "missing tail: {summary:?}"
+        );
+
+        let spilled_meta = std::fs::metadata(&log_path).expect("spilled log exists");
+        assert_eq!(spilled_meta.len() as usize, cap.total_bytes);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn per_session_tmpdir_provisions_0700_rejects_symlinks_exports_env_and_cleans_up() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tmp_root = dir.path().join("tmp");
+        let runner = OsProcessRunner::new(
+            dir.path().join("logs"),
+            Arc::new(SystemClock),
+            Arc::new(SystemRng),
+        )
+        .with_tmp_root(&tmp_root);
+
+        let sid = SessionId::from("sess-private-1");
+        let provisioned = runner
+            .ensure_session_tmp_dir(&sid)
+            .expect("provision session tmpdir")
+            .expect("tmp_root configured");
+        assert_eq!(provisioned, tmp_root.join("sess-private-1"));
+        let mode = std::fs::symlink_metadata(&provisioned)
+            .expect("stat tmpdir")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700, "session tmpdir must be mode 0700");
+
+        // Spawned bash sees TMPDIR, TEMP, and TMP pointing to the private dir.
+        let res = runner
+            .run_bash(
+                BashRunRequest {
+                    session_id: sid.clone(),
+                    call_id: "call-env".to_owned(),
+                    command: "printf '%s|%s|%s' \"$TMPDIR\" \"$TEMP\" \"$TMP\"".to_owned(),
+                    cwd: dir.path().to_string_lossy().into_owned(),
+                    env: BTreeMap::new(),
+                    wait_ms: Some(5_000),
+                    background: false,
+                },
+                None,
+            )
+            .await
+            .expect("run bash with tmpdir");
+        assert_eq!(res.exit_code, Some(0));
+        let expected = provisioned.to_string_lossy().into_owned();
+        assert_eq!(res.tail_output, format!("{expected}|{expected}|{expected}"));
+
+        // Traversal session ID is sanitized into a single direct child component.
+        let hostile_sid = SessionId::from("../escape/../../evil");
+        let safe_dir = runner
+            .ensure_session_tmp_dir(&hostile_sid)
+            .expect("sanitized tmpdir")
+            .expect("some");
+        assert_eq!(safe_dir.parent(), Some(tmp_root.as_path()));
+
+        // Planted symlink at <tmp_root>/<sid> must fail closed and never be deleted by cleanup.
+        let outside = dir.path().join("outside-secret");
+        std::fs::create_dir_all(&outside).expect("outside dir");
+        std::fs::write(outside.join("keep.txt"), "precious").expect("write keep");
+        let link_sid = SessionId::from("sess-symlink-trap");
+        symlink(&outside, tmp_root.join("sess-symlink-trap")).expect("plant symlink");
+        let err = runner
+            .ensure_session_tmp_dir(&link_sid)
+            .expect_err("symlink tmpdir must fail closed");
+        assert!(err.to_string().contains("symlink"), "err={err}");
+        runner.cleanup_session_tmp(&link_sid);
+        assert!(
+            outside.join("keep.txt").exists(),
+            "cleanup must not follow symlink"
+        );
+
+        // Normal cleanup removes the private directory cleanly and ignores NotFound on repeat.
+        runner.cleanup_session_tmp(&sid);
+        assert!(!provisioned.exists());
+        runner.cleanup_session_tmp(&sid);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn large_output_plus_sigkill_stays_within_tail_max_bytes_with_single_marker_and_footer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tail_max = DEFAULT_BASH_TAIL_MAX_BYTES; // 16 KiB
+        let runner = OsProcessRunner::new(
+            dir.path().join("logs"),
+            Arc::new(SystemClock),
+            Arc::new(SystemRng),
+        )
+        .with_tail_max_bytes(tail_max)
+        .with_default_wait_ms(10_000);
+
+        // Emit >20 KiB of structured lines and then die by SIGKILL.
+        let res = runner
+            .run_bash(
+                BashRunRequest {
+                    session_id: SessionId::from("sess-large-sigkill"),
+                    call_id: "call-20k-sigkill".to_owned(),
+                    command: "printf 'HEAD_BEGIN_MARKER\\n'; i=0; while [ $i -lt 600 ]; do printf 'line_%04d_padding_0123456789abcdef0123456789\\n' \"$i\"; i=$((i + 1)); done; printf 'TAIL_BEFORE_DEATH\\n'; kill -9 $$".to_owned(),
+                    cwd: dir.path().to_string_lossy().into_owned(),
+                    env: BTreeMap::new(),
+                    wait_ms: Some(10_000),
+                    background: false,
+                },
+                None,
+            )
+            .await
+            .expect("run >20KiB + sigkill");
+
+        assert!(!res.cancelled);
+        assert_eq!(res.exit_code, Some(137));
+        assert!(res.truncated);
+        assert!(res.spilled_log_path.is_some());
+        assert!(
+            res.tail_output.len() <= tail_max,
+            "MUST-5: tail_output len {} exceeded tail_max_bytes {tail_max}",
+            res.tail_output.len()
+        );
+        assert_eq!(
+            res.tail_output.matches(" bytes omitted").count(),
+            1,
+            "MUST-5: expected exactly ONE omission marker, got: {:?}",
+            res.tail_output
+        );
+        assert!(
+            res.tail_output.starts_with("HEAD_BEGIN_MARKER"),
+            "expected head preserved: {:?}",
+            &res.tail_output[..res.tail_output.len().min(120)]
+        );
+        assert!(
+            res.tail_output
+                .ends_with("[process terminated by signal 9 (SIGKILL); exit_code=137]"),
+            "MUST-5: signal footer must remain intact at the end: {:?}",
+            &res.tail_output[res.tail_output.len().saturating_sub(140)..]
+        );
     }
 }

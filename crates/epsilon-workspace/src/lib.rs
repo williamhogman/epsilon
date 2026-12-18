@@ -2,6 +2,7 @@
 //! `CompositeWorkspaceBackend`, ADR 0008, ADR 0020 `[D76]`).
 
 pub mod git;
+pub mod hydrate;
 pub mod hyperrepo;
 
 use std::io::ErrorKind;
@@ -15,6 +16,11 @@ use epsilon_core::{
 use epsilon_proto::{ScopeId, WorkspaceMode};
 
 pub use git::{GitWorktreeBackend, WorktreeRoot};
+pub use hydrate::{
+    HydrationReport, NON_COW_DIR_COPY_CAP_BYTES, SETUP_COMMAND_TIMEOUT_SECS, WORKTREE_INCLUDE_FILE,
+    WORKTREE_JSON_REL_PATH, WORKTREE_TOML_REL_PATH, WorktreeHydrationConfig, hydrate_worktree,
+    parse_worktree_toml, validate_hydration_rel_path,
+};
 pub use hyperrepo::{
     HrDoctorFinding, HrDoctorReport, HrErrorEnvelope, HrHealthReply, HrHelloReply, HrRemoveReply,
     HrSalvageReply, HrSeverity, HrStatusReport, HrTier, HrWorktreeInfo, HyperrepoBackend,
