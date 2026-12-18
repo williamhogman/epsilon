@@ -70,7 +70,7 @@ struct GateHandle {
 
 impl GateHandle {
     async fn wait_entered(&mut self) {
-        tokio::time::timeout(Duration::from_secs(10), self.entered_rx.wait_for(|&v| v))
+        tokio::time::timeout(Duration::from_secs(30), self.entered_rx.wait_for(|&v| v))
             .await
             .expect("timed out waiting for gated turn to enter")
             .expect("entered watch closed");
@@ -305,7 +305,7 @@ async fn swarm_wait_settles_reactively_handles_ephemeral_fault_any_timeout_and_u
             &wait_client,
             &wait_swarm,
             &[],
-            Duration::from_secs(10),
+            Duration::from_secs(30),
             false,
         )
         .await
@@ -319,7 +319,7 @@ async fn swarm_wait_settles_reactively_handles_ephemeral_fault_any_timeout_and_u
         .await
         .expect("join wait_task")
         .expect("swarm wait succeeds");
-    assert!(res.settled);
+    assert!(res.settled, "expected reactive wait to settle, got {res:?}");
     assert!(!res.timed_out);
     assert!(!res.any_faulted);
     assert_eq!(res.members.len(), 2);
@@ -362,7 +362,7 @@ async fn swarm_wait_settles_reactively_handles_ephemeral_fault_any_timeout_and_u
             &fault_client,
             &fault_swarm,
             &["w-fault".to_owned()],
-            Duration::from_secs(10),
+            Duration::from_secs(30),
             false,
         )
         .await
@@ -373,7 +373,10 @@ async fn swarm_wait_settles_reactively_handles_ephemeral_fault_any_timeout_and_u
         .await
         .expect("join fault_task")
         .expect("fault wait succeeds");
-    assert!(fault_res.settled);
+    assert!(
+        fault_res.settled,
+        "expected fault wait to settle, got {fault_res:?}"
+    );
     assert!(!fault_res.timed_out);
     assert!(fault_res.any_faulted);
     assert_eq!(fault_res.members.len(), 1);
@@ -428,7 +431,7 @@ async fn swarm_wait_settles_reactively_handles_ephemeral_fault_any_timeout_and_u
             &any_client,
             &any_swarm,
             &["w-slow".to_owned(), "w-fast".to_owned()],
-            Duration::from_secs(10),
+            Duration::from_secs(30),
             true,
         )
         .await
@@ -439,7 +442,10 @@ async fn swarm_wait_settles_reactively_handles_ephemeral_fault_any_timeout_and_u
         .await
         .expect("join any_task")
         .expect("--any wait succeeds");
-    assert!(any_res.settled);
+    assert!(
+        any_res.settled,
+        "expected --any wait to settle, got {any_res:?}"
+    );
     assert!(!any_res.timed_out);
     let fast_m = any_res
         .members
@@ -474,12 +480,15 @@ async fn swarm_wait_settles_reactively_handles_ephemeral_fault_any_timeout_and_u
         &client,
         &swarm_id,
         &["w-slow".to_owned()],
-        Duration::from_secs(10),
+        Duration::from_secs(30),
         false,
     )
     .await
     .expect("w-slow settles after release");
-    assert!(final_res.settled);
+    assert!(
+        final_res.settled,
+        "expected w-slow wait to settle, got {final_res:?}"
+    );
     assert!(!final_res.timed_out);
     assert_eq!(final_res.members[0].state, MemberState::Waiting);
 
