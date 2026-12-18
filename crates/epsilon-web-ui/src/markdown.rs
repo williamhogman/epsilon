@@ -13,6 +13,9 @@
 //! - Bounded linear-time block/inline scanning prevents quadratic backtracking
 //!   and stack-overflow recursion on adversarial inputs.
 
+use std::cell::RefCell;
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
 
 /// Maximum base64 byte length allowed for an inline `view_image` preview (4 MiB).
@@ -32,12 +35,148 @@ const MAX_HIGHLIGHT_BYTES: usize = 64 * 1024;
 /// pathological payloads (remaining tail is rendered as an escaped `<pre>`).
 const MAX_MARKDOWN_LINES: usize = 4096;
 
+/// Maximum number of cached Markdown renders held per thread (`WUI-P0-04`/`WUI-P0-15`).
+const MARKDOWN_CACHE_CAPACITY: usize = 512;
+
+/// Skip memoizing pathological giant inputs so WASM linear memory stays bounded.
+const MAX_CACHED_MARKDOWN_INPUT_BYTES: usize = 128 * 1024;
+
+#[derive(Default)]
+struct MarkdownCache {
+    map: BTreeMap<(usize, u64), (String, String)>,
+    order: VecDeque<(usize, u64)>,
+}
+
+impl MarkdownCache {
+    fn get(&self, key: (usize, u64), input: &str) -> Option<&str> {
+        self.map
+            .get(&key)
+            .filter(|(cached_input, _)| cached_input == input)
+            .map(|(_, html)| html.as_str())
+    }
+
+    fn insert(&mut self, key: (usize, u64), input: String, html: String) {
+        if let Entry::Occupied(mut occ) = self.map.entry(key) {
+            occ.insert((input, html));
+            return;
+        }
+        while self.map.len() >= MARKDOWN_CACHE_CAPACITY {
+            if let Some(evicted) = self.order.pop_front() {
+                self.map.remove(&evicted);
+            } else {
+                self.map.clear();
+                break;
+            }
+        }
+        self.order.push_back(key);
+        self.map.insert(key, (input, html));
+    }
+}
+
+thread_local! {
+    static MARKDOWN_CACHE: RefCell<MarkdownCache> = RefCell::new(MarkdownCache::default());
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
 /// Escape HTML special characters for safe interpolation into text nodes and
 /// double-quoted HTML attributes.
 pub fn escape_html(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     push_escaped(&mut out, input);
     out
+}
+
+/// Escape HTML special characters AND control newlines (`\n` -> `&#10;`, `\r` -> `&#13;`)
+/// for safe interpolation into HTML attributes such as `data-copy-text` (`WUI-P0-12`).
+pub fn escape_html_attr(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            '\n' => out.push_str("&#10;"),
+            '\r' => out.push_str("&#13;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Strip ANSI CSI (`\x1b[...<final>`), OSC (`\x1b]...(\x07|\x1b\\)`), string
+/// (`DCS`/`SOS`/`PM`/`APC`), charset, and lone ESC control sequences (`WUI-P0-15`).
+pub fn strip_ansi(input: &str) -> String {
+    let bytes = input.as_bytes();
+    if !bytes.contains(&0x1b) {
+        return input.to_owned();
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != 0x1b {
+            out.push(bytes[i]);
+            i += 1;
+            continue;
+        }
+        // Found ESC (0x1b)
+        if i + 1 >= bytes.len() {
+            // Lone trailing ESC
+            break;
+        }
+        match bytes[i + 1] {
+            // CSI: ESC '[' parameter bytes (0x30..=0x3f), intermediate (0x20..=0x2f), final (0x40..=0x7e)
+            b'[' => {
+                i += 2;
+                while i < bytes.len() && (0x20..=0x3f).contains(&bytes[i]) {
+                    i += 1;
+                }
+                if i < bytes.len() && (0x40..=0x7e).contains(&bytes[i]) {
+                    i += 1;
+                }
+            }
+            // OSC: ESC ']' ... (BEL 0x07 | ST ESC '\')
+            // DCS / SOS / PM / APC: ESC ('P'|'X'|'^'|'_') ... (ST ESC '\' | BEL 0x07)
+            b']' | b'P' | b'X' | b'^' | b'_' => {
+                i += 2;
+                while i < bytes.len() {
+                    if bytes[i] == 0x07 {
+                        i += 1;
+                        break;
+                    }
+                    if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            // Charset designation sequences like ESC '(' B, ESC ')' 0
+            b'(' | b')' | b'*' | b'+' | b'-' | b'.' | b'/' => {
+                i = (i + 3).min(bytes.len());
+            }
+            // 2-byte Fe / Fp / Fs ESC sequence (0x30..=0x7e)
+            0x30..=0x7e => {
+                i += 2;
+            }
+            // Lone ESC followed by non-sequence byte: drop only ESC
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    // SAFETY: We only skipped ASCII ESC control sequences (bytes < 0x80) and preserved all
+    // non-ASCII UTF-8 byte sequences intact from valid UTF-8 `input`.
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
 /// Append HTML-escaped text directly into `out`.
@@ -140,11 +279,30 @@ pub fn build_safe_image_data_uri(mime_type: &str, base64_data: &str) -> Option<S
     Some(format!("data:{safe_mime};base64,{clean_b64}"))
 }
 
-/// Render untrusted Markdown into strictly XSS-safe HTML.
+/// Render untrusted Markdown into strictly XSS-safe HTML (with bounded per-thread memoization).
 pub fn render_markdown(input: &str) -> String {
     if input.is_empty() {
         return String::new();
     }
+    if input.len() <= MAX_CACHED_MARKDOWN_INPUT_BYTES {
+        let key = (input.len(), fnv1a_64(input.as_bytes()));
+        if let Some(cached) =
+            MARKDOWN_CACHE.with(|cache| cache.borrow().get(key, input).map(str::to_owned))
+        {
+            return cached;
+        }
+        let rendered = render_markdown_uncached(input);
+        MARKDOWN_CACHE.with(|cache| {
+            cache
+                .borrow_mut()
+                .insert(key, input.to_owned(), rendered.clone());
+        });
+        return rendered;
+    }
+    render_markdown_uncached(input)
+}
+
+fn render_markdown_uncached(input: &str) -> String {
     let lines: Vec<&str> = input.lines().collect();
     let mut out = String::with_capacity(input.len() + 128);
     if lines.len() <= MAX_MARKDOWN_LINES {
@@ -1157,5 +1315,52 @@ mod tests {
         assert!(!html.contains("<script>"));
         assert!(!html.contains("<img "));
         assert!(!html.contains("style="));
+    }
+
+    #[test]
+    fn strip_ansi_removes_csi_osc_charset_and_lone_esc_cleanly() {
+        assert_eq!(strip_ansi("plain text 123"), "plain text 123");
+        assert_eq!(
+            strip_ansi("\x1b[1m\x1b[92mPASS\x1b[0m: cargo test \x1b[38;5;208mok\x1b[m"),
+            "PASS: cargo test ok"
+        );
+        // OSC with BEL and with ST (ESC \)
+        assert_eq!(
+            strip_ansi(
+                "\x1b]0;Window Title\x07hello \x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\"
+            ),
+            "hello link"
+        );
+        // Charset designation + lone trailing ESC + UTF-8 preserved
+        assert_eq!(strip_ansi("\x1b(B✓ café \x1b[2Kdone\x1b"), "✓ café done");
+        assert!(!strip_ansi("\x1b[31merr\x1b[0m").contains('\x1b'));
+    }
+
+    #[test]
+    fn escape_html_attr_preserves_newlines_and_escapes_quotes() {
+        let raw = "line 1 \"quoted\" & <tag>\r\nline 2 'single'";
+        assert_eq!(
+            escape_html_attr(raw),
+            "line 1 &quot;quoted&quot; &amp; &lt;tag&gt;&#13;&#10;line 2 &#39;single&#39;"
+        );
+    }
+
+    #[test]
+    fn render_markdown_memoization_returns_exact_html_and_bounds_cache() {
+        let sample = "## Board Report\n\n- **item**: `cargo test`\n";
+        let first = render_markdown(sample);
+        let second = render_markdown(sample);
+        assert_eq!(first, second);
+        assert!(first.contains(r#"<h2 class="eps-md-h eps-md-h2">Board Report</h2>"#));
+
+        // Exercise >512 distinct inputs to verify bounded eviction never panics or misreturns.
+        for i in 0..600 {
+            let input = format!("Post #{i} with `code_{i}`");
+            let rendered = render_markdown(&input);
+            assert!(rendered.contains(&format!("Post #{i}")));
+            assert!(
+                rendered.contains(&format!(r#"<code class="eps-inline-code">code_{i}</code>"#))
+            );
+        }
     }
 }
