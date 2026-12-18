@@ -716,6 +716,59 @@ impl DaemonState {
         }))
     }
 
+    /// Fail closed without blocking when a session is killed, terminating, or actively executing a
+    /// turn, then acquire `record.agent` via non-blocking `try_lock()`. Prevents re-entrant
+    /// self-deadlocks when an agent's own `bash` child invokes mutating session/swarm RPCs
+    /// (`session.switch_branch`, `session.set_model`, `session.set_tools`, `swarm.model`) on
+    /// itself while the active turn holds `record.agent.lock()`.
+    pub(super) fn try_acquire_idle_agent<'a>(
+        &self,
+        record: &'a SessionRecord,
+        op_name: &str,
+    ) -> Result<tokio::sync::MutexGuard<'a, AgentLoop>, RpcError> {
+        let mut dispatch = record
+            .dispatch
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if dispatch.killed || self.is_session_killed(&record.session_id) {
+            dispatch.killed = true;
+            return Err(RpcError::new(
+                error_codes::INVALID_STATE,
+                format!(
+                    "session '{}' is killed and cannot {op_name}",
+                    record.session_id
+                ),
+            ));
+        }
+        if dispatch.terminating {
+            return Err(RpcError::new(
+                error_codes::INVALID_STATE,
+                format!(
+                    "session '{}' is terminating and cannot {op_name}",
+                    record.session_id
+                ),
+            ));
+        }
+        if dispatch.in_turn || dispatch.running {
+            return Err(RpcError::new(
+                error_codes::INVALID_STATE,
+                format!(
+                    "session '{}' has an active turn and cannot {op_name}; retry once idle or cancel the turn first",
+                    record.session_id
+                ),
+            ));
+        }
+        record.agent.try_lock().map_err(|_| {
+            RpcError::new(
+                error_codes::INVALID_STATE,
+                format!(
+                    "session '{}' agent is currently busy and cannot {op_name}; retry once idle",
+                    record.session_id
+                ),
+            )
+        })
+    }
+
     pub(super) async fn rpc_session_switch_branch(
         self: &Arc<Self>,
         params: Value,
@@ -727,7 +780,7 @@ impl DaemonState {
             .await
             .map_err(map_core_err)?;
 
-        let mut agent = record.agent.lock().await;
+        let mut agent = self.try_acquire_idle_agent(&record, "switch branch")?;
         let previous = agent
             .switch_branch(&params.target_id, params.summary)
             .await
@@ -1379,7 +1432,7 @@ impl DaemonState {
             .await
             .map_err(map_core_err)?;
 
-        let mut agent = record.agent.lock().await;
+        let mut agent = self.try_acquire_idle_agent(&record, "update model")?;
         let model = resolve_updated_model_config(
             agent.model_config(),
             params.model,
@@ -1431,7 +1484,7 @@ impl DaemonState {
             .await
             .map_err(map_core_err)?;
 
-        let mut agent = record.agent.lock().await;
+        let mut agent = self.try_acquire_idle_agent(&record, "update tools")?;
         let model = resolve_updated_model_config(
             agent.model_config(),
             None,
@@ -1822,7 +1875,7 @@ impl DaemonState {
         Ok(self.register_agent_loop(agent).await)
     }
 
-    fn per_session_load_lock(&self, session_id: &SessionId) -> Arc<AsyncMutex<()>> {
+    pub(super) fn per_session_load_lock(&self, session_id: &SessionId) -> Arc<AsyncMutex<()>> {
         let mut locks = self
             .session_load_locks
             .lock()
@@ -2076,15 +2129,16 @@ impl DaemonState {
                     let path = join_posix_path(&proj_dir, &file);
 
                     // On real OS filesystems, serve cached summary when (len, mtime_ns) is unchanged (`BE-3`).
-                    let os_stat: Option<(u64, u128)> = std::fs::metadata(&path).ok().map(|m| {
-                        let mtime = m
-                            .modified()
-                            .ok()
-                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                            .map(|d| d.as_nanos())
-                            .unwrap_or(0);
-                        (m.len(), mtime)
-                    });
+                    let os_stat: Option<(u64, u128)> =
+                        tokio::fs::metadata(&path).await.ok().map(|m| {
+                            let mtime = m
+                                .modified()
+                                .ok()
+                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                .map(|d| d.as_nanos())
+                                .unwrap_or(0);
+                            (m.len(), mtime)
+                        });
                     if let Some((file_len, modified_ns)) = os_stat {
                         let cached = self
                             .session_summary_cache

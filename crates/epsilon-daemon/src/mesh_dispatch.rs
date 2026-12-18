@@ -2310,13 +2310,26 @@ impl DaemonState {
                             .await;
                     }
                     (OutboundDispatchKind::Spawn, DispatchAckStatus::PendingApproval { .. }) => {
-                        let _ = swarm
-                            .update_remote_proxy_member(
-                                &target.member_name,
-                                None,
-                                MemberState::Waiting,
-                            )
-                            .await;
+                        // Do not regress an already-finalized proxy member state if an offloaded
+                        // non-final `PendingApproval` ACK finishes after a final ACK.
+                        let already_final_state =
+                            swarm.member(&target.member_name).is_some_and(|m| {
+                                matches!(
+                                    m.state,
+                                    MemberState::Working
+                                        | MemberState::Stopped
+                                        | MemberState::Killed
+                                )
+                            });
+                        if !already_final_state {
+                            let _ = swarm
+                                .update_remote_proxy_member(
+                                    &target.member_name,
+                                    None,
+                                    MemberState::Waiting,
+                                )
+                                .await;
+                        }
                     }
                     (
                         OutboundDispatchKind::Spawn,
@@ -2346,13 +2359,19 @@ impl DaemonState {
         {
             let mut cache = self.received_dispatch_acks().lock().await;
             let ack_key = (from_peer.clone(), ack.dispatch_id.clone());
-            if cache.len() >= MAX_CACHED_INBOUND_ACKS
-                && !cache.contains_key(&ack_key)
-                && let Some(oldest_key) = cache.keys().next().cloned()
-            {
-                cache.remove(&oldest_key);
+            // Never let a late offloaded non-final ACK overwrite an already-cached final ACK.
+            let already_final = cache
+                .get(&ack_key)
+                .is_some_and(|existing| existing.status.is_final());
+            if !already_final || ack.status.is_final() {
+                if cache.len() >= MAX_CACHED_INBOUND_ACKS
+                    && !cache.contains_key(&ack_key)
+                    && let Some(oldest_key) = cache.keys().next().cloned()
+                {
+                    cache.remove(&oldest_key);
+                }
+                cache.insert(ack_key, ack);
             }
-            cache.insert(ack_key, ack);
         }
         self.dispatch_ack_notify().notify_waiters();
         Ok(())
