@@ -556,6 +556,8 @@ pub enum Commands {
     Models(ModelsArgs),
     /// Apply deterministic atomic search/replace edits cleanly from `bash`.
     Patch(PatchArgs),
+    /// Inspect code and text files with line ranges, hashlines, structural outlines, and enclosing blocks.
+    Read(crate::read::ReadArgs),
     /// Copy files to or from a daemon workspace via verified chunked transfer (`[D61]`, ADR 0016).
     Cp(CpArgs),
     /// Sync git commits to or from a daemon workspace via verified git bundles (`[D61]`, ADR 0016).

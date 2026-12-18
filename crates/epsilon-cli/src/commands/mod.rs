@@ -44,6 +44,7 @@ use self::tui_web::{
 };
 use crate::connect::{ConnectError, DaemonEndpoints, connect_local_daemon};
 use crate::patch::PatchError;
+use crate::read::ReadError;
 use crate::ssh::{ConnectedClient, SshError, connect_ssh_client_with_key};
 
 /// Environment variable overriding the default Gemini model for `epsilon daemon` (`[D37]`).
@@ -81,6 +82,9 @@ pub enum CliError {
 
     #[error("{0}")]
     Patch(#[from] PatchError),
+
+    #[error("{0}")]
+    Read(#[from] ReadError),
 
     #[error("{0}")]
     Core(#[from] epsilon_core::CoreError),
@@ -240,6 +244,11 @@ pub async fn run_cli(cli: Cli) -> CliResult<()> {
         Some(Commands::Patch(args)) => {
             reject_ssh_for_local_command(ssh_host, "patch")?;
             run_patch_command(args)
+        }
+        Some(Commands::Read(args)) => {
+            reject_ssh_for_local_command(ssh_host, "read")?;
+            crate::read::run_read_command(args)?;
+            Ok(())
         }
         Some(Commands::Cp(args)) => {
             run_cp_command(ssh_host, ssh_key, &endpoints, autostart, args).await
