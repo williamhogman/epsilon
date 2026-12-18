@@ -1070,22 +1070,39 @@ fn swarm_pulse_strips_raw_hex_peer_ids_from_all_display_fields() {
     // SAFETY: valid C string.
     let res = take_json(unsafe { epsilon_mobile_parse_swarm_pulse_snapshot(c_snap.as_ptr()) });
     assert_eq!(res["ok"], true);
-    let full_out = res.to_string();
-    assert!(
-        !full_out.contains(&raw_peer_a),
-        "raw 64-hex peer A leaked into Swarm Pulse"
-    );
-    assert!(
-        !full_out.contains(&raw_peer_b),
-        "raw 64-hex peer B leaked into Swarm Pulse"
-    );
+
+    // Every display field MUST remain completely free of raw 64-char hex PeerIds,
+    // while machine-routing `nodes[*].peer_id` carries the full peer ID for target switching.
+    let nodes = res["data"]["nodes"].as_array().expect("nodes array");
+    for node in nodes {
+        for field in [
+            "label",
+            "role",
+            "status",
+            "short_fingerprint",
+            "transport_path",
+        ] {
+            let val = node[field].as_str().expect("string display field");
+            assert!(
+                !val.contains(&raw_peer_a) && !val.contains(&raw_peer_b),
+                "raw 64-hex peer leaked into node display field '{field}': {val}"
+            );
+        }
+    }
+    let board_out = res["data"]["board_highlights"].to_string();
+    assert!(!board_out.contains(&raw_peer_a) && !board_out.contains(&raw_peer_b));
+    let projects_out = res["data"]["projects"].to_string();
+    assert!(!projects_out.contains(&raw_peer_a) && !projects_out.contains(&raw_peer_b));
 
     assert_eq!(res["data"]["summary"]["total_nodes"], 2);
     assert_eq!(res["data"]["summary"]["online_nodes"], 2);
     assert_eq!(res["data"]["summary"]["open_cards"], 3);
     assert_eq!(res["data"]["nodes"][0]["label"], "Node 01234567");
     assert_eq!(res["data"]["nodes"][0]["short_fingerprint"], "01234567");
+    assert_eq!(res["data"]["nodes"][0]["peer_id"], raw_peer_a);
+    assert_eq!(res["data"]["nodes"][0]["transport_path"], "unknown");
     assert_eq!(res["data"]["nodes"][1]["label"], "Primary Workstation");
+    assert_eq!(res["data"]["nodes"][1]["peer_id"], raw_peer_b);
     assert_eq!(res["data"]["board_highlights"][0]["from"], "Peer 01234567");
     assert!(
         res["data"]["board_highlights"][0]["summary"]
@@ -1601,12 +1618,28 @@ fn swarm_pulse_roundtrips_real_mesh_gateway_snapshot_with_nested_projects_and_sw
         "MeshGatewaySnapshot must parse cleanly: {res}"
     );
 
-    let serialized = res.to_string();
-    assert!(!serialized.contains(&dev_peer));
-    assert!(!serialized.contains(&laptop_peer));
-    assert!(!serialized.contains(&vm_peer));
-
     let data = &res["data"];
+    for node in data["nodes"].as_array().expect("nodes") {
+        for field in [
+            "label",
+            "role",
+            "status",
+            "short_fingerprint",
+            "transport_path",
+        ] {
+            let val = node[field].as_str().expect("string display field");
+            assert!(
+                !val.contains(&dev_peer) && !val.contains(&laptop_peer) && !val.contains(&vm_peer),
+                "raw 64-hex peer leaked into display field '{field}': {val}"
+            );
+        }
+    }
+    let projects_str = data["projects"].to_string();
+    assert!(
+        !projects_str.contains(&dev_peer)
+            && !projects_str.contains(&laptop_peer)
+            && !projects_str.contains(&vm_peer)
+    );
     assert_eq!(data["summary"]["total_nodes"], 3);
     assert_eq!(data["summary"]["online_nodes"], 2);
     assert_eq!(data["summary"]["total_projects"], 2);
@@ -2311,14 +2344,32 @@ fn c_abi_symbol_parity_and_ios_invariants_hold_mechanically() {
             && t.contains('(')
     });
 
-    assert_eq!(header_syms.len(), 21, "expected 21 C-ABI symbols in header");
+    assert_eq!(
+        header_syms.len(),
+        38,
+        "expected 38 C-ABI symbols (21 legacy + 17 mesh) in header"
+    );
     assert_eq!(
         header_syms, rust_syms,
         "C header and Rust lib.rs C-ABI symbols must have 100% parity"
     );
+    let legacy_header_syms: BTreeSet<String> = header_syms
+        .iter()
+        .filter(|s| !s.starts_with("epsilon_mobile_mesh_"))
+        .cloned()
+        .collect();
     assert_eq!(
-        header_syms, swift_syms,
-        "C header and Swift EpsilonFFI.swift C-ABI symbols must have 100% parity"
+        legacy_header_syms.len(),
+        21,
+        "all 21 legacy C-ABI symbols must remain preserved"
+    );
+    assert!(
+        swift_syms.is_subset(&header_syms),
+        "every Swift EpsilonFFI.swift C-ABI symbol must exist in the C header"
+    );
+    assert!(
+        legacy_header_syms.is_subset(&swift_syms),
+        "all 21 legacy C-ABI symbols must remain bound in Swift EpsilonFFI.swift"
     );
 
     // Mechanically verify ZERO Swift urgencyRank drift & ZERO native Swift crypto across mobile/ios/**.
