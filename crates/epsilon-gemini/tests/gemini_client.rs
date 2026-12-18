@@ -1261,6 +1261,159 @@ async fn loopback_corrupt_midstream_sse_fails_closed() {
     let _ = server_task.await;
 }
 
+#[tokio::test]
+async fn loopback_truncated_eof_without_finish_reason_fails_closed() {
+    // Clean HTTP/SSE EOF after a partial text delta with NO finishReason MUST return Err,
+    // NEVER Ok(ModelStreamEvent::Done { finish_reason: None }) (PR-07, PR-08, S0.2).
+    let sse_body = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"half-finished\"}]}}]}\r\n\r\n"
+        .to_owned();
+
+    let (base_url, _hits, server_task) = spawn_mock_server(vec![MockHttpResponse {
+        status_line: "200 OK",
+        headers: vec![("Content-Type", "text/event-stream")],
+        body: sse_body,
+    }])
+    .await;
+
+    let client = GeminiClient::new(GeminiAuth::api_key_with_base_url("test-key", base_url))
+        .expect("build client")
+        .with_retry_policy(RetryPolicy::no_retries());
+
+    let stream = client
+        .stream_turn(sample_model_request())
+        .await
+        .expect("stream starts");
+    let results: Vec<_> = stream.collect().await;
+    assert_eq!(results.len(), 2);
+    assert_eq!(
+        results[0].as_ref().expect("partial text delta"),
+        &ModelStreamEvent::TextDelta {
+            text: "half-finished".to_owned(),
+            thought_signature: None,
+        }
+    );
+    assert!(
+        matches!(
+            results[1],
+            Err(CoreError::Model(ref msg)) if msg.contains("finishReason")
+        ),
+        "expected truncated-EOF fail-closed error, got {:?}",
+        results[1]
+    );
+    assert!(
+        !results
+            .iter()
+            .any(|item| matches!(item, Ok(ModelStreamEvent::Done { .. }))),
+        "truncated stream must NEVER yield Ok(ModelStreamEvent::Done)"
+    );
+
+    // Even an explicit `[DONE]` sentinel without a prior `finishReason` must fail closed.
+    let sse_done_without_reason = concat!(
+        "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"partial\"}]}}]}\r\n\r\n",
+        "data: [DONE]\r\n\r\n"
+    )
+    .to_owned();
+    let (base_url2, _hits2, server_task2) = spawn_mock_server(vec![MockHttpResponse {
+        status_line: "200 OK",
+        headers: vec![("Content-Type", "text/event-stream")],
+        body: sse_done_without_reason,
+    }])
+    .await;
+    let client2 = GeminiClient::new(GeminiAuth::api_key_with_base_url("test-key", base_url2))
+        .expect("build client2")
+        .with_retry_policy(RetryPolicy::no_retries());
+    let results2: Vec<_> = client2
+        .stream_turn(sample_model_request())
+        .await
+        .expect("stream2 starts")
+        .collect()
+        .await;
+    assert!(matches!(
+        results2.last(),
+        Some(Err(CoreError::Model(msg))) if msg.contains("finishReason")
+    ));
+
+    let _ = server_task.await;
+    let _ = server_task2.await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn gcloud_adc_token_provider_kills_hung_command_on_timeout_and_drop() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    async fn wait_for_pid_file(path: &std::path::Path) -> String {
+        for _ in 0..100 {
+            if let Ok(raw) = std::fs::read_to_string(path) {
+                let trimmed = raw.trim().to_owned();
+                if !trimmed.is_empty() {
+                    return trimmed;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("timed out waiting for child pid file {}", path.display());
+    }
+
+    async fn assert_pid_terminated(pid: &str) {
+        for _ in 0..100 {
+            let alive = std::process::Command::new("kill")
+                .args(["-0", pid])
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !alive {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let _ = std::process::Command::new("kill")
+            .args(["-9", pid])
+            .status();
+        panic!("hung child pid {pid} survived kill_on_drop/timeout");
+    }
+
+    let base_dir = std::env::temp_dir().join(format!(
+        "epsilon-gcloud-test-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&base_dir).expect("create temp test dir");
+
+    // 1. Timeout path: hung command must time out and be killed via kill_on_drop(true).
+    let timeout_pid_file = base_dir.join("timeout.pid");
+    let timeout_cmd = format!("echo $$ > '{}'; exec sleep 60", timeout_pid_file.display());
+    let timeout_provider = GcloudAdcTokenProvider::with_command("/bin/sh", ["-c", &timeout_cmd])
+        .with_timeout(Duration::from_millis(200));
+
+    let err = timeout_provider
+        .access_token()
+        .await
+        .expect_err("hung gcloud command must fail with timeout");
+    assert!(
+        matches!(err, CoreError::Model(ref msg) if msg.contains("timed out")),
+        "expected timeout error, got {err:?}"
+    );
+    let timeout_pid = wait_for_pid_file(&timeout_pid_file).await;
+    assert_pid_terminated(&timeout_pid).await;
+
+    // 2. Drop/cancellation path: dropping the in-flight future must kill the child immediately.
+    let drop_pid_file = base_dir.join("drop.pid");
+    let drop_cmd = format!("echo $$ > '{}'; exec sleep 60", drop_pid_file.display());
+    let drop_provider = GcloudAdcTokenProvider::with_command("/bin/sh", ["-c", &drop_cmd])
+        .with_timeout(Duration::from_secs(30));
+
+    let task = tokio::spawn(async move { drop_provider.access_token().await });
+    let drop_pid = wait_for_pid_file(&drop_pid_file).await;
+    task.abort();
+    let _ = task.await;
+    assert_pid_terminated(&drop_pid).await;
+
+    let _ = std::fs::remove_dir_all(&base_dir);
+}
+
 // ---------------------------------------------------------------------------
 // 5. FunctionCall ID Uniqueness, Wire Omission, and Security Hardening Tests
 // ---------------------------------------------------------------------------

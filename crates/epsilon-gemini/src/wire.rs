@@ -1064,16 +1064,23 @@ impl StreamChunkConverter {
         Ok(events)
     }
 
-    /// Finalize the stream, emitting the terminal `ModelStreamEvent::Done` or failing closed if empty.
+    /// Finalize the stream, emitting the terminal `ModelStreamEvent::Done` or failing closed if
+    /// empty or truncated before a terminal `finishReason` (`PR-07`, `PR-08`).
     pub fn finish(&self) -> CoreResult<ModelStreamEvent> {
         if !self.seen_any_chunk {
             return Err(CoreError::Model(
                 "Gemini SSE stream ended without any response chunks".to_owned(),
             ));
         }
+        let Some(ref finish_reason) = self.latest_finish_reason else {
+            return Err(CoreError::Model(
+                "Gemini SSE stream ended prematurely without a finishReason (truncated stream)"
+                    .to_owned(),
+            ));
+        };
         Ok(ModelStreamEvent::Done {
             usage: self.latest_usage,
-            finish_reason: self.latest_finish_reason.clone(),
+            finish_reason: Some(finish_reason.clone()),
         })
     }
 }
