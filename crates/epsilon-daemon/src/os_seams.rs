@@ -1295,14 +1295,18 @@ impl OsProcessRunner {
             // signaling completes. If `child.wait()` wins first (natural exit), NEVER call
             // `terminate_process_group(pgid)` post-reap.
             let status = if killed.load(Ordering::SeqCst) {
-                let _ = stdin_slot.lock().await.take();
+                if let Ok(mut guard) = stdin_slot.try_lock() {
+                    let _ = guard.take();
+                }
                 terminate_process_group(pgid, kill_grace_ms).await;
                 child.wait().await
             } else {
                 tokio::select! {
                     biased;
                     () = &mut kill_wait => {
-                        let _ = stdin_slot.lock().await.take();
+                        if let Ok(mut guard) = stdin_slot.try_lock() {
+                            let _ = guard.take();
+                        }
                         terminate_process_group(pgid, kill_grace_ms).await;
                         child.wait().await
                     }
@@ -3109,5 +3113,84 @@ mod tests {
             fg_child_dead,
             "foreground grandchild pid {fg_child_pid} must be killed before root reap"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn kill_task_does_not_deadlock_with_blocked_send_input() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runner = Arc::new(make_test_runner(&dir.path().join("logs")));
+
+        // Spawn a background process that never reads stdin so a multi-MiB `send_input`
+        // fills the OS pipe buffer and blocks inside `stdin.write_all` while holding `stdin_slot`.
+        let pid_file = dir.path().join("unread_stdin.pid");
+        let mut bg_req = make_test_req(
+            format!("echo $$ > '{}'; exec sleep 30", pid_file.display()),
+            dir.path(),
+        );
+        bg_req.background = true;
+        let task = runner.spawn_background(bg_req).await.expect("spawn bg");
+
+        let mut pid = None;
+        for _ in 0..100 {
+            if let Ok(raw) = std::fs::read_to_string(&pid_file)
+                && let Ok(parsed) = raw.trim().parse::<i32>()
+                && parsed > 0
+            {
+                pid = Some(parsed);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let pid = pid.expect("background pid recorded");
+
+        // 4 MiB exceeds OS pipe buffer capacity, guaranteeing `send_input` blocks holding `stdin_slot`.
+        let runner_for_input = Arc::clone(&runner);
+        let task_id_for_input = task.id.clone();
+        let send_handle = tokio::spawn(async move {
+            let payload = "x".repeat(4 * 1024 * 1024);
+            runner_for_input
+                .send_input(&task_id_for_input, &payload)
+                .await
+        });
+
+        // Give `send_input` time to acquire `stdin_slot`, fill the kernel pipe buffer, and block.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !send_handle.is_finished(),
+            "send_input should be blocked on full unread stdin pipe"
+        );
+
+        // `kill_task` MUST NOT deadlock waiting for `stdin_slot` before signaling `-pgid`.
+        tokio::time::timeout(Duration::from_secs(5), runner.kill_task(&task.id))
+            .await
+            .expect("kill_task must complete promptly without deadlocking on stdin_slot")
+            .expect("kill_task ok");
+
+        // Killing the child closes the read end of stdin, unwinding `send_input` with an error (EPIPE).
+        let send_res = tokio::time::timeout(Duration::from_secs(5), send_handle)
+            .await
+            .expect("send_input must unwind promptly once child is killed")
+            .expect("send_input task join");
+        assert!(
+            send_res.is_err(),
+            "blocked send_input must fail with pipe error after kill_task, got {send_res:?}"
+        );
+
+        assert_eq!(
+            runner.task_status(&task.id).await.unwrap().state,
+            TaskState::Killed
+        );
+
+        let mut dead = false;
+        for _ in 0..50 {
+            // SAFETY: probe liveness with signal 0.
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                dead = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(dead, "background pid {pid} must be terminated");
     }
 }
