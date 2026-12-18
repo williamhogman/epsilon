@@ -21,8 +21,8 @@ use serde_json::{Map, Value, json};
 
 const MAX_PAIR_KEY_FILE_BYTES: u64 = 256;
 
-use crate::commands::{CliError, CliResult, connect_rpc, parse_duration_ms, print_json};
-use crate::connect::DaemonEndpoints;
+use crate::commands::{CliError, CliResult, parse_duration_ms, print_json};
+use crate::transport::DaemonTransport;
 
 // -----------------------------------------------------------------------------
 // `epsilon policy` CLI Argument Types
@@ -190,16 +190,13 @@ impl fmt::Debug for PairMobileArgs {
 // Command Execution
 // -----------------------------------------------------------------------------
 
-pub async fn run_policy_command(
-    ssh_host: Option<&str>,
-    ssh_key: Option<&std::path::Path>,
-    endpoints: &DaemonEndpoints,
-    autostart: bool,
-    args: PolicyArgs,
-) -> CliResult<()> {
+pub async fn run_policy_command(transport: &DaemonTransport, args: PolicyArgs) -> CliResult<()> {
     let json_out = args.json;
-    let connected = connect_rpc(ssh_host, ssh_key, endpoints, autostart).await?;
-    let client = &connected.client;
+    if matches!(args.command, PolicyCommands::Set(_)) {
+        transport.reject_mesh_for_policy_set()?;
+    }
+    let connected = transport.connect().await?;
+    let client = connected.client();
 
     match args.command {
         PolicyCommands::Show => {
@@ -223,21 +220,23 @@ pub async fn run_policy_command(
     Ok(())
 }
 
-pub async fn run_inbox_command(
-    ssh_host: Option<&str>,
-    ssh_key: Option<&std::path::Path>,
-    endpoints: &DaemonEndpoints,
-    autostart: bool,
-    args: InboxArgs,
-) -> CliResult<()> {
+pub async fn run_inbox_command(transport: &DaemonTransport, args: InboxArgs) -> CliResult<()> {
     let json_out = args.json;
-    let connected = connect_rpc(ssh_host, ssh_key, endpoints, autostart).await?;
-    let client = &connected.client;
+    let connected = transport.connect().await?;
+    let client = connected.client();
+    let remote_label = connected.remote_label();
 
     match args.command {
         InboxCommands::List { all } => {
             let val = client
-                .call("inbox.list", json!({ "pending_only": !all }))
+                .call(
+                    "inbox.list",
+                    json!({
+                        "pending_only": !all,
+                        "include_snoozed": true,
+                        "include_resolved": all,
+                    }),
+                )
                 .await?;
             if json_out {
                 print_json(&val)?;
@@ -247,9 +246,7 @@ pub async fn run_inbox_command(
                     .cloned()
                     .and_then(|v| serde_json::from_value(v).ok())
                     .unwrap_or_default();
-                if approvals.is_empty() {
-                    println!("no approval requests");
-                } else {
+                if !approvals.is_empty() {
                     for rec in approvals {
                         println!(
                             "{}\t{}\t{}\t{}\t{}\t{}",
@@ -261,6 +258,32 @@ pub async fn run_inbox_command(
                             rec.op_summary
                         );
                     }
+                } else if let Some(proj) = val.get("projection").cloned().and_then(|v| {
+                    serde_json::from_value::<epsilon_proto::InboxProjectionSnapshot>(v).ok()
+                }) && !proj.items.is_empty()
+                {
+                    for item in &proj.items {
+                        let node_tag = item
+                            .node_label
+                            .as_deref()
+                            .or(remote_label)
+                            .map(|l| format!("[{l}] "))
+                            .unwrap_or_default();
+                        let delegated = item
+                            .delegated_by
+                            .as_deref()
+                            .map(|d| format!(" (delegated by {d})"))
+                            .unwrap_or_default();
+                        println!(
+                            "{node_tag}{}\t[{}]\t{}{delegated}\t{}",
+                            item.id,
+                            item.tier,
+                            item.from.as_deref().unwrap_or("-"),
+                            item.title,
+                        );
+                    }
+                } else {
+                    println!("no approval requests");
                 }
             }
         }

@@ -11,8 +11,8 @@ use clap::{ArgGroup, Args, Subcommand, ValueEnum};
 use epsilon_bus::validate_http_relay_url;
 use epsilon_daemon::{DEFAULT_ROOT_NODE_CERT_TTL_MS, MAX_NODE_CERT_TTL_MS};
 use epsilon_proto::{
-    MAX_NODE_LABEL_LEN, MeshInviteToken, NodeTrustTier, PeerId, ProjectSlug, ReadOnlyProxyMethod,
-    SignedNodeCert,
+    MAX_NODE_LABEL_LEN, MeshInviteToken, NodeHealthState, NodeTrustTier, PeerId, ProjectSlug,
+    SignedNodeCert, TransportPath,
 };
 use rand::TryRngCore;
 use rand::rngs::OsRng;
@@ -21,12 +21,15 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::commands::{CliError, CliResult, connect_rpc, parse_duration_ms, print_json};
+use crate::commands::{CliError, CliResult, parse_duration_ms, print_json};
 use crate::connect::{DaemonEndpoints, connect_local_daemon};
 use crate::ssh::{
     connect_ssh_client_with_options, validate_ssh_host, validate_ssh_port, validate_ssh_user,
 };
+use crate::status::format_transport_cell;
+use crate::transport::DaemonTransport;
 
 /// Default TTL for non-ephemeral node invite certificates when `--ttl` is omitted (30 days).
 const DEFAULT_NODE_INVITE_TTL_MS: u64 = 30 * 24 * 60 * 60 * 1000;
@@ -254,17 +257,16 @@ pub struct MeshRevokeArgs {
 // -----------------------------------------------------------------------------
 
 pub async fn run_mesh(
-    ssh_host: Option<&str>,
-    ssh_key: Option<&Path>,
+    transport: &DaemonTransport,
     endpoints: &DaemonEndpoints,
     autostart: bool,
     args: MeshArgs,
 ) -> CliResult<()> {
     if let MeshCommands::Pair(cmd) = args.command {
-        return route_mesh_pair(ssh_host, ssh_key, endpoints, autostart, cmd).await;
+        return route_mesh_pair(transport, endpoints, autostart, cmd).await;
     }
 
-    let conn = connect_rpc(ssh_host, ssh_key, endpoints, autostart).await?;
+    let conn = transport.connect().await?;
     let client = conn.client();
 
     match args.command {
@@ -279,20 +281,26 @@ pub async fn run_mesh(
 }
 
 async fn route_mesh_pair(
-    ssh_host: Option<&str>,
-    ssh_key: Option<&Path>,
+    transport: &DaemonTransport,
     endpoints: &DaemonEndpoints,
     autostart: bool,
     cmd: MeshPairArgs,
 ) -> CliResult<()> {
     if cmd.cert.is_some() || cmd.cert_file.is_some() {
         reject_ssh_pairing_only_flags(&cmd)?;
-        let conn = connect_rpc(ssh_host, ssh_key, endpoints, autostart).await?;
+        let conn = transport.connect().await?;
         return run_mesh_pair(conn.client(), cmd).await;
     }
 
-    if let Some(host) = ssh_host {
-        return run_mesh_pair_ssh(host, ssh_key, endpoints, autostart, cmd).await;
+    match transport {
+        DaemonTransport::SshFallback { host, identity_key } => {
+            return run_mesh_pair_ssh(host, identity_key.as_deref(), endpoints, autostart, cmd)
+                .await;
+        }
+        DaemonTransport::IrohMesh { .. } => {
+            transport.require_local("mesh pair")?;
+        }
+        DaemonTransport::LocalSocket { .. } => {}
     }
 
     Err(CliError::Usage(
@@ -390,11 +398,10 @@ async fn run_mesh_status(
     if let Some(ca) = result["mesh_ca_public_key_hex"].as_str() {
         println!("ca_public_key_hex: {ca}");
     }
-    println!(
-        "iroh_listening: {}",
-        result["iroh_listening"].as_bool().unwrap_or(false)
-    );
-    if let Some(mode) = result["iroh_relay_mode"].as_str() {
+    let iroh_listening = result["iroh_listening"].as_bool().unwrap_or(false);
+    println!("iroh_listening: {iroh_listening}");
+    let relay_mode = result["iroh_relay_mode"].as_str();
+    if let Some(mode) = relay_mode {
         println!("iroh_relay_mode: {mode}");
     }
     println!(
@@ -407,7 +414,117 @@ async fn run_mesh_status(
         result["peer_count"].as_u64().unwrap_or(0),
         result["revoked_count"].as_u64().unwrap_or(0)
     );
+    if relay_mode == Some("local") {
+        println!(
+            "WARNING: local relay mode ('local') disables inbound QUIC relay discovery; restart daemon with '--iroh-relay=public' (or custom relay URL) for remote WAN mesh access."
+        );
+    }
+    if let Some(entries) = result["peer_telemetry"].as_array()
+        && !entries.is_empty()
+    {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        println!("peer_health:");
+        let rows: Vec<[String; 6]> = entries
+            .iter()
+            .map(|item| {
+                let label = item["label"].as_str().unwrap_or("-").to_owned();
+                let tier = item["trust_tier"].as_str().unwrap_or("-").to_owned();
+                let health: NodeHealthState = serde_json::from_value(item["health_state"].clone())
+                    .unwrap_or(NodeHealthState::Offline);
+                let path: TransportPath = serde_json::from_value(item["transport_path"].clone())
+                    .unwrap_or(TransportPath::Unknown);
+                let rtt_ms = item["rtt_ms"].as_u64().map(|v| v as u32);
+                let transport = format_transport_cell(
+                    path,
+                    rtt_ms,
+                    matches!(health, NodeHealthState::Online | NodeHealthState::Degraded),
+                );
+                let cert_expiry = format_cert_expiry(item["cert_expires_at_ms"].as_u64(), now_ms);
+                let version = item["daemon_version"].as_str().unwrap_or("-").to_owned();
+                [
+                    label,
+                    tier,
+                    health.as_str().to_owned(),
+                    transport,
+                    cert_expiry,
+                    version,
+                ]
+            })
+            .collect();
+        let headers = [
+            "NODE",
+            "TIER",
+            "STATUS",
+            "TRANSPORT",
+            "CERT_EXPIRY",
+            "VERSION",
+        ];
+        let mut widths = [
+            headers[0].len(),
+            headers[1].len(),
+            headers[2].len(),
+            headers[3].len(),
+            headers[4].len(),
+        ];
+        for row in &rows {
+            for idx in 0..5 {
+                widths[idx] = widths[idx].max(row[idx].len());
+            }
+        }
+        println!(
+            "  {:<w0$}  {:<w1$}  {:<w2$}  {:<w3$}  {:<w4$}  {}",
+            headers[0],
+            headers[1],
+            headers[2],
+            headers[3],
+            headers[4],
+            headers[5],
+            w0 = widths[0],
+            w1 = widths[1],
+            w2 = widths[2],
+            w3 = widths[3],
+            w4 = widths[4],
+        );
+        for row in &rows {
+            println!(
+                "  {:<w0$}  {:<w1$}  {:<w2$}  {:<w3$}  {:<w4$}  {}",
+                row[0],
+                row[1],
+                row[2],
+                row[3],
+                row[4],
+                row[5],
+                w0 = widths[0],
+                w1 = widths[1],
+                w2 = widths[2],
+                w3 = widths[3],
+                w4 = widths[4],
+            );
+        }
+    }
     Ok(())
+}
+
+fn format_cert_expiry(expires_at_ms: Option<u64>, now_ms: u64) -> String {
+    let Some(exp) = expires_at_ms else {
+        return "-".to_owned();
+    };
+    if exp <= now_ms {
+        return "expired".to_owned();
+    }
+    let rem_secs = (exp - now_ms) / 1_000;
+    if rem_secs >= 86_400 {
+        format!("in {}d", rem_secs / 86_400)
+    } else if rem_secs >= 3_600 {
+        format!("in {}h", rem_secs / 3_600)
+    } else if rem_secs >= 60 {
+        format!("in {}m", rem_secs / 60)
+    } else {
+        format!("in {rem_secs}s")
+    }
 }
 
 async fn run_mesh_invite(
@@ -516,12 +633,18 @@ async fn run_mesh_pair(client: &epsilon_daemon::RpcClient, args: MeshPairArgs) -
     }
 
     let peer = &result["peer"];
+    let peer_label = peer["label"].as_str().unwrap_or("");
     println!(
         "Paired peer {} ({}, tier={})",
-        peer["label"].as_str().unwrap_or(""),
+        peer_label,
         peer["peer_id"].as_str().unwrap_or(""),
         peer["trust_tier"].as_str().unwrap_or(""),
     );
+    if !peer_label.is_empty() {
+        println!(
+            "Next steps:\n  epsilon --node {peer_label} status\n  export EPSILON_NODE={peer_label}"
+        );
+    }
     Ok(())
 }
 
@@ -811,6 +934,7 @@ async fn run_mesh_pair_ssh(
     if let Some(ref err) = verify_error {
         println!("  verify_warning: {err}");
     }
+    println!("Next steps:\n  epsilon --node {label} status\n  export EPSILON_NODE={label}");
     Ok(())
 }
 
@@ -826,7 +950,7 @@ async fn verify_mutual_mtls_connectivity(
             "mesh.gateway.proxy",
             json!({
                 "peer_id": remote_peer_id,
-                "method": ReadOnlyProxyMethod::DaemonInfo.as_method_name(),
+                "method": "daemon.info",
                 "params": {},
                 "timeout_ms": timeout_ms,
             }),

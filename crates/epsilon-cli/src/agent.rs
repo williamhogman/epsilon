@@ -188,10 +188,10 @@ pub fn build_agent_spawn_params(args: &AgentSpawnArgs) -> CliResult<Value> {
     Ok(Value::Object(params))
 }
 
-/// Execute `epsilon agent {list,get,tree}` against the connected daemon RPC client (`[D73]`, ADR 0020).
+/// Execute `epsilon agent {list,get,tree,spawn}` against the connected daemon RPC client (`[D73]`, ADR 0020, ADR 0024).
 pub async fn run_agent_command(
     client: &RpcClient,
-    node_target: Option<&str>,
+    is_remote: bool,
     args: AgentArgs,
 ) -> CliResult<()> {
     let json_out = args.json;
@@ -211,14 +211,7 @@ pub async fn run_agent_command(
             if let Some(project) = project {
                 params.insert("project".to_owned(), Value::String(project));
             }
-            let val = crate::status::call_read_rpc_with_node(
-                client,
-                node_target,
-                swarm.as_deref(),
-                "agent.list",
-                Value::Object(params),
-            )
-            .await?;
+            let val = client.call("agent.list", Value::Object(params)).await?;
             if json_out {
                 print_json(&val)?;
             } else {
@@ -232,42 +225,20 @@ pub async fn run_agent_command(
             if agent_id.trim().is_empty() {
                 return Err(CliError::Usage("agent_id must not be empty".to_owned()));
             }
-            let val = match crate::status::call_read_rpc_with_node(
-                client,
-                node_target,
-                None,
-                "agent.get",
-                json!({ "agent_id": agent_id }),
-            )
-            .await
+            let val = match client
+                .call("agent.get", json!({ "agent_id": agent_id }))
+                .await
             {
                 Ok(val) => val,
-                Err(CliError::Rpc(RpcClientError::Rpc {
+                Err(RpcClientError::Rpc {
                     code: error_codes::NOT_FOUND,
                     ..
-                })) => {
-                    crate::status::call_read_rpc_with_node(
-                        client,
-                        node_target,
-                        None,
-                        "agent.get",
-                        json!({ "session_id": agent_id }),
-                    )
-                    .await?
+                }) => {
+                    client
+                        .call("agent.get", json!({ "session_id": agent_id }))
+                        .await?
                 }
-                Err(CliError::Rpc(RpcClientError::Rpc { ref message, .. }))
-                    if node_target.is_some() && message.contains("not found") =>
-                {
-                    crate::status::call_read_rpc_with_node(
-                        client,
-                        node_target,
-                        None,
-                        "agent.get",
-                        json!({ "session_id": agent_id }),
-                    )
-                    .await?
-                }
-                Err(err) => return Err(err),
+                Err(err) => return Err(err.into()),
             };
             if json_out {
                 print_json(&val)?;
@@ -284,14 +255,7 @@ pub async fn run_agent_command(
             if let Some(ref swarm_id) = swarm {
                 params.insert("swarm_id".to_owned(), Value::String(swarm_id.clone()));
             }
-            let val = crate::status::call_read_rpc_with_node(
-                client,
-                node_target,
-                swarm.as_deref(),
-                "agent.tree",
-                Value::Object(params),
-            )
-            .await?;
+            let val = client.call("agent.tree", Value::Object(params)).await?;
             if json_out {
                 print_json(&val)?;
             } else {
@@ -306,7 +270,8 @@ pub async fn run_agent_command(
         }
         AgentCommands::Spawn(spawn_args) => {
             let mut params = build_agent_spawn_params(&spawn_args)?;
-            if spawn_args.workspace == CliWorkspaceMode::Inherit
+            if !is_remote
+                && spawn_args.workspace == CliWorkspaceMode::Inherit
                 && params.get("kind").and_then(Value::as_str) == Some("solo")
                 && let Ok(cwd) = std::env::current_dir()
                 && let Some(obj) = params.as_object_mut()

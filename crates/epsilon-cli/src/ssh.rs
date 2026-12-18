@@ -75,6 +75,9 @@ pub enum SshError {
     #[error("local daemon connection failed: {0}")]
     Local(#[from] ConnectError),
 
+    #[error("{0}")]
+    Mesh(String),
+
     #[error("RPC error: {0}")]
     Rpc(#[from] RpcClientError),
 }
@@ -398,6 +401,7 @@ pub struct ConnectedClient {
     pub client: RpcClient,
     ssh_handle: Option<SshProcessHandle>,
     custom_guard: Option<Box<dyn Send + Sync>>,
+    resolved_target: Option<ConnectionTarget>,
 }
 
 impl ConnectedClient {
@@ -407,6 +411,7 @@ impl ConnectedClient {
             client,
             ssh_handle: None,
             custom_guard: None,
+            resolved_target: None,
         }
     }
 
@@ -416,7 +421,19 @@ impl ConnectedClient {
             client,
             ssh_handle: None,
             custom_guard: Some(Box::new(guard)),
+            resolved_target: None,
         }
+    }
+
+    /// Attach a live resolved [`ConnectionTarget`] (e.g. mesh path + RTT from `mesh.tunnel.open`).
+    pub fn with_target(mut self, target: ConnectionTarget) -> Self {
+        self.resolved_target = Some(target);
+        self
+    }
+
+    /// Return the live resolved [`ConnectionTarget`] if populated during connect.
+    pub fn resolved_target(&self) -> Option<&ConnectionTarget> {
+        self.resolved_target.as_ref()
     }
 
     /// Borrow the underlying multiplexed [`RpcClient`].
@@ -456,14 +473,18 @@ pub async fn connect_ssh_client_with_key(
     connect_ssh_client_with_options(host, explicit_key, None, None).await
 }
 
-/// Spawn fail-closed `ssh` with optional explicit identity key, TCP port (`-p`), and remote user
-/// (`-l`), emitting all options strictly before `-- <host>` (ADR 0005, ADR 0018, ADR 0019, PR-08).
-pub async fn connect_ssh_client_with_options(
+/// Spawn fail-closed `ssh` attached to remote `epsilon attach --stdio --autostart` and return raw
+/// `(stdout, stdin, SshProcessHandle)` pipes for transport-agnostic bridging (ADR 0005, ADR 0024).
+pub async fn open_ssh_stdio_stream(
     host: &str,
     explicit_key: Option<&Path>,
     port: Option<u16>,
     user: Option<&str>,
-) -> SshResult<ConnectedClient> {
+) -> SshResult<(
+    tokio::process::ChildStdout,
+    tokio::process::ChildStdin,
+    SshProcessHandle,
+)> {
     let binary = ssh_binary();
     let identity_key = resolve_ssh_key(explicit_key);
     let batch_mode = identity_key.is_some() || is_real_ssh_binary(&binary);
@@ -533,16 +554,33 @@ pub async fn connect_ssh_client_with_options(
         })
     });
 
-    let client = RpcClient::connect_io(stdout, stdin);
-    let mut connected = ConnectedClient {
-        client,
-        ssh_handle: Some(SshProcessHandle {
+    Ok((
+        stdout,
+        stdin,
+        SshProcessHandle {
             host: host.to_owned(),
             child,
             stderr_buf,
             stderr_task,
-        }),
+        },
+    ))
+}
+
+/// Spawn fail-closed `ssh` with optional explicit identity key, TCP port (`-p`), and remote user
+/// (`-l`), emitting all options strictly before `-- <host>` (ADR 0005, ADR 0018, ADR 0019, PR-08).
+pub async fn connect_ssh_client_with_options(
+    host: &str,
+    explicit_key: Option<&Path>,
+    port: Option<u16>,
+    user: Option<&str>,
+) -> SshResult<ConnectedClient> {
+    let (stdout, stdin, ssh_handle) = open_ssh_stdio_stream(host, explicit_key, port, user).await?;
+    let client = RpcClient::connect_io(stdout, stdin);
+    let mut connected = ConnectedClient {
+        client,
+        ssh_handle: Some(ssh_handle),
         custom_guard: None,
+        resolved_target: Some(ConnectionTarget::Ssh(host.to_owned())),
     };
 
     // Confirm remote daemon attachment is live before returning so invalid hosts or missing
@@ -656,8 +694,11 @@ impl ReconnectingTransport {
         connector: C,
         policy: ReconnectPolicy,
     ) -> SshResult<(ChannelTransport, Self)> {
-        let target = connector.target();
         let initial = connector.connect().await?;
+        let target = initial
+            .resolved_target()
+            .cloned()
+            .unwrap_or_else(|| connector.target());
         let (transport, handle) =
             ChannelTransport::pair(ConnectionStatus::connected(target.clone()));
 
@@ -715,7 +756,7 @@ impl Drop for ReconnectingTransport {
 
 async fn run_reconnecting_bridge<C: TransportConnector>(
     connector: Arc<C>,
-    target: ConnectionTarget,
+    mut target: ConnectionTarget,
     policy: ReconnectPolicy,
     initial: ConnectedClient,
     mut handle: ChannelTransportHandle,
@@ -790,6 +831,9 @@ async fn run_reconnecting_bridge<C: TransportConnector>(
 
         match res {
             Ok(new_conn) => {
+                if let Some(resolved) = new_conn.resolved_target().cloned() {
+                    target = resolved;
+                }
                 debug!(target = %target, attempt, "RPC transport reconnected");
                 // Register event stream BEFORE signaling `Connected` so the TUI's automatic
                 // `events.subscribe(after_seq)` replay never races past `event_rx` (`PR-05`).

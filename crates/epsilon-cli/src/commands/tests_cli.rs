@@ -1490,15 +1490,26 @@ fn patch_help_renders_flag_syntax_and_stdin_json_schema() {
 }
 
 #[test]
-fn parses_status_global_node_read_routing_and_delegated_by_flags() {
+fn parses_status_global_node_mesh_first_routing_and_delegated_by_flags() {
     use crate::agent::AgentCommands;
     use crate::card::CardCommands;
-    use crate::status::validate_global_node_usage;
+    use crate::connect::DaemonEndpoints;
+    use crate::transport::{DaemonTransport, TargetSource};
+
+    let ep = DaemonEndpoints::resolve_from(
+        Some(std::path::Path::new("/tmp/test-home")),
+        None,
+        Some(std::path::Path::new("/tmp/test-home/daemon.sock")),
+        None,
+    );
 
     // 1. `epsilon status [--all-nodes] [--json]` + global `--node`.
     let st = parse_cli_from(["epsilon", "status", "--all-nodes", "--json"]).expect("status");
     assert!(st.node.is_none());
-    assert!(validate_global_node_usage(&st).is_ok());
+    assert!(matches!(
+        DaemonTransport::resolve_from(&st, None, ep.clone(), true).unwrap(),
+        DaemonTransport::LocalSocket { .. }
+    ));
     match st.command {
         Some(Commands::Status(args)) => {
             assert!(args.all_nodes);
@@ -1510,9 +1521,16 @@ fn parses_status_global_node_read_routing_and_delegated_by_flags() {
     let st_node = parse_cli_from(["epsilon", "--node", "gpu-box", "status", "--json"])
         .expect("status with --node");
     assert_eq!(st_node.node.as_deref(), Some("gpu-box"));
-    assert!(validate_global_node_usage(&st_node).is_ok());
+    assert!(matches!(
+        DaemonTransport::resolve_from(&st_node, None, ep.clone(), true).unwrap(),
+        DaemonTransport::IrohMesh {
+            ref node_selector,
+            source: TargetSource::CliFlag,
+            ..
+        } if node_selector == "gpu-box"
+    ));
 
-    // 2. Global `--node` allowed on all read-only commands.
+    // 2. Global `--node` resolves cleanly to `IrohMesh` across BOTH read AND mutating commands (ADR 0024).
     for argv in [
         &["epsilon", "--node", "gpu", "swarm", "list"][..],
         &[
@@ -1544,37 +1562,6 @@ fn parses_status_global_node_read_routing_and_delegated_by_flags() {
         &[
             "epsilon", "board", "tail", "--swarm", "sw-1", "--node", "gpu",
         ][..],
-    ] {
-        let cli = parse_cli_from(argv.iter().copied()).expect("read command with --node");
-        assert_eq!(cli.node.as_deref(), Some("gpu"), "argv={argv:?}");
-        assert!(
-            validate_global_node_usage(&cli).is_ok(),
-            "expected read command to allow --node: {argv:?}"
-        );
-    }
-
-    // Verify `agent list` parsed cleanly with global `--node`.
-    let ag = parse_cli_from([
-        "epsilon", "--node", "gpu", "agent", "list", "--swarm", "sw-1",
-    ])
-    .expect("agent list");
-    assert!(matches!(
-        ag.command,
-        Some(Commands::Agent(crate::agent::AgentArgs {
-            command: AgentCommands::List { .. },
-            ..
-        }))
-    ));
-
-    // 3. Global `--node` rejected fail-closed with `--ssh` or on mutating commands.
-    let ssh_conflict = parse_cli_from(["epsilon", "--ssh", "vm1", "--node", "gpu", "status"])
-        .expect("parses before validation");
-    let err = validate_global_node_usage(&ssh_conflict)
-        .expect_err("--node + --ssh must fail closed")
-        .to_string();
-    assert!(err.contains("--ssh"));
-
-    for mutating in [
         &[
             "epsilon", "--node", "gpu", "board", "post", "--swarm", "sw-1", "hi",
         ][..],
@@ -1614,17 +1601,53 @@ fn parses_status_global_node_read_routing_and_delegated_by_flags() {
         &[
             "epsilon", "--node", "gpu", "swarm", "add", "worker-1", "--swarm", "sw-1",
         ][..],
+        &["epsilon", "--node", "gpu", "tui"][..],
+        &["epsilon", "--node", "gpu", "web"][..],
+        &["epsilon", "--node", "gpu", "user-agent", "status"][..],
     ] {
-        let cli = parse_cli_from(mutating.iter().copied()).expect("parse mutating");
+        let cli = parse_cli_from(argv.iter().copied()).expect("command with --node");
+        assert_eq!(cli.node.as_deref(), Some("gpu"), "argv={argv:?}");
         assert!(
-            validate_global_node_usage(&cli).is_err(),
-            "global --node on mutating command must fail closed: {mutating:?}"
+            matches!(
+                DaemonTransport::resolve_from(&cli, None, ep.clone(), true).unwrap(),
+                DaemonTransport::IrohMesh {
+                    ref node_selector,
+                    source: TargetSource::CliFlag,
+                    ..
+                } if node_selector == "gpu"
+            ),
+            "expected IrohMesh transport for {argv:?}"
         );
     }
 
-    // 4. `epsilon swarm add --node <peer> worker-1` preserves remote worker dispatch ([D68])
-    //    without triggering the global `--node` mutating guard!
-    let add_remote = parse_cli_from([
+    // Verify `agent list` parsed cleanly with global `--node`.
+    let ag = parse_cli_from([
+        "epsilon", "--node", "gpu", "agent", "list", "--swarm", "sw-1",
+    ])
+    .expect("agent list");
+    assert!(matches!(
+        ag.command,
+        Some(Commands::Agent(crate::agent::AgentArgs {
+            command: AgentCommands::List { .. },
+            ..
+        }))
+    ));
+
+    // 3. Global `--node` rejected fail-closed with `--ssh` or `--local`.
+    let ssh_conflict = parse_cli_from(["epsilon", "--ssh", "vm1", "--node", "gpu", "status"])
+        .expect("parses before validation");
+    let err = DaemonTransport::resolve_from(&ssh_conflict, None, ep.clone(), true)
+        .expect_err("--node + --ssh must fail closed")
+        .to_string();
+    assert!(err.contains("--ssh"));
+
+    let local_conflict = parse_cli_from(["epsilon", "--local", "--node", "gpu", "status"])
+        .expect("parses before validation");
+    assert!(DaemonTransport::resolve_from(&local_conflict, None, ep.clone(), true).is_err());
+
+    // 4. `swarm add` worker placement works via `--on`, `--placement`, AND legacy `--node`
+    //    WITHOUT clobbering global `--node`!
+    let add_legacy = parse_cli_from([
         "epsilon",
         "swarm",
         "add",
@@ -1638,14 +1661,10 @@ fn parses_status_global_node_read_routing_and_delegated_by_flags() {
     ])
     .expect("swarm add --node");
     assert!(
-        add_remote.node.is_none(),
+        add_legacy.node.is_none(),
         "swarm add --node must bind to SwarmCommands::Add.node, not global Cli.node"
     );
-    assert!(
-        validate_global_node_usage(&add_remote).is_ok(),
-        "swarm add --node must pass global node usage validation"
-    );
-    match add_remote.command {
+    match add_legacy.command {
         Some(Commands::Swarm(SwarmArgs {
             command:
                 SwarmCommands::Add {
@@ -1661,6 +1680,50 @@ fn parses_status_global_node_read_routing_and_delegated_by_flags() {
             assert!(node_selector.is_none());
         }
         other => panic!("unexpected swarm add parse: {other:?}"),
+    }
+
+    for both_argv in [
+        &[
+            "epsilon", "--node", "orcrist", "swarm", "add", "w1", "--swarm", "s1", "--on",
+            "gpu-box",
+        ][..],
+        &[
+            "epsilon",
+            "--node",
+            "orcrist",
+            "swarm",
+            "add",
+            "w1",
+            "--swarm",
+            "s1",
+            "--placement",
+            "gpu-box",
+        ][..],
+        &[
+            "epsilon", "--node", "orcrist", "swarm", "add", "w1", "--swarm", "s1", "--node",
+            "gpu-box",
+        ][..],
+    ] {
+        let parsed = parse_cli_from(both_argv.iter().copied()).expect("global + worker node");
+        assert_eq!(
+            parsed.node.as_deref(),
+            Some("orcrist"),
+            "global --node must be preserved for {both_argv:?}"
+        );
+        match parsed.command {
+            Some(Commands::Swarm(SwarmArgs {
+                command: SwarmCommands::Add { name, node, .. },
+                ..
+            })) => {
+                assert_eq!(name, "w1");
+                assert_eq!(
+                    node.as_deref(),
+                    Some("gpu-box"),
+                    "worker placement must be preserved for {both_argv:?}"
+                );
+            }
+            other => panic!("unexpected parse for {both_argv:?}: {other:?}"),
+        }
     }
 
     // 5. `--delegated-by` parses on `board post` (including hyphenated prose!) and `card {ask,post,respond}`.
@@ -1910,7 +1973,6 @@ fn parses_card_snooze_and_remote_card_respond_and_formats_node_label() {
         CardCommands, build_card_snooze_params, format_card_detail_with_node,
         format_card_list_with_node, parse_snooze_until_ms,
     };
-    use crate::status::validate_global_node_usage;
     use epsilon_proto::{Card, CardKind, CardLifecycleState, PeerId, SwarmId};
 
     // Relative duration & absolute epoch ms parsing.
@@ -1940,7 +2002,6 @@ fn parses_card_snooze_and_remote_card_respond_and_formats_node_label() {
     ])
     .expect("card snooze");
     assert!(snooze.node.is_none());
-    assert!(validate_global_node_usage(&snooze).is_ok());
     match snooze.command {
         Some(Commands::Card(args)) => {
             assert!(args.json);
@@ -2010,7 +2071,6 @@ fn parses_card_snooze_and_remote_card_respond_and_formats_node_label() {
     ])
     .expect("card respond --node");
     assert!(remote_resp.node.is_none());
-    assert!(validate_global_node_usage(&remote_resp).is_ok());
     assert!(matches!(
         remote_resp.command,
         Some(Commands::Card(crate::card::CardArgs {
@@ -2050,136 +2110,19 @@ fn parses_card_snooze_and_remote_card_respond_and_formats_node_label() {
 }
 
 #[test]
-fn global_node_covers_all_21_read_only_proxy_methods_and_blocks_mutations() {
-    use crate::status::{proxy_method_for_cli, validate_global_node_usage};
-    use epsilon_proto::ReadOnlyProxyMethod;
-    use std::collections::BTreeSet;
+fn mesh_first_transport_allows_mutating_commands_enforces_policy_d68_and_env_precedence() {
+    use crate::connect::{DETACHED_CHILD_STRIP_ENV_VARS, DaemonEndpoints, ENV_EPSILON_NODE};
+    use crate::transport::{DaemonTransport, TargetSource};
 
-    let read_cases: &[(&[&str], ReadOnlyProxyMethod)] = &[
-        (
-            &["epsilon", "--node", "gpu", "daemon", "info"],
-            ReadOnlyProxyMethod::DaemonInfo,
-        ),
-        (
-            &["epsilon", "--node", "gpu", "daemon", "status"],
-            ReadOnlyProxyMethod::DaemonInfo,
-        ),
-        (
-            &["epsilon", "--node", "gpu", "project", "list"],
-            ReadOnlyProxyMethod::ProjectList,
-        ),
-        (
-            &["epsilon", "--node", "gpu", "project", "get", "epsilon"],
-            ReadOnlyProxyMethod::ProjectGet,
-        ),
-        (
-            &["epsilon", "--node", "gpu", "swarm", "list"],
-            ReadOnlyProxyMethod::SwarmList,
-        ),
-        (
-            &[
-                "epsilon", "--node", "gpu", "swarm", "status", "--swarm", "sw-1",
-            ],
-            ReadOnlyProxyMethod::SwarmStatus,
-        ),
-        (
-            &[
-                "epsilon", "--node", "gpu", "swarm", "tree", "--swarm", "sw-1",
-            ],
-            ReadOnlyProxyMethod::SwarmTree,
-        ),
-        (
-            &["epsilon", "--node", "gpu", "agent", "list"],
-            ReadOnlyProxyMethod::AgentList,
-        ),
-        (
-            &["epsilon", "--node", "gpu", "agent", "get", "user-agent"],
-            ReadOnlyProxyMethod::AgentGet,
-        ),
-        (
-            &["epsilon", "--node", "gpu", "agent", "tree"],
-            ReadOnlyProxyMethod::AgentTree,
-        ),
-        (
-            &[
-                "epsilon", "--node", "gpu", "board", "tail", "--swarm", "sw-1",
-            ],
-            ReadOnlyProxyMethod::BoardTail,
-        ),
-        (
-            &[
-                "epsilon", "--node", "gpu", "board", "open", "--swarm", "sw-1",
-            ],
-            ReadOnlyProxyMethod::BoardList,
-        ),
-        (
-            &[
-                "epsilon", "--node", "gpu", "board", "threads", "--swarm", "sw-1",
-            ],
-            ReadOnlyProxyMethod::BoardThreads,
-        ),
-        (
-            &["epsilon", "--node", "gpu", "card", "list"],
-            ReadOnlyProxyMethod::CardList,
-        ),
-        (
-            &["epsilon", "--node", "gpu", "card", "show", "card-1"],
-            ReadOnlyProxyMethod::CardShow,
-        ),
-        (
-            &["epsilon", "--node", "gpu", "session", "list"],
-            ReadOnlyProxyMethod::SessionList,
-        ),
-        (
-            &["epsilon", "--node", "gpu", "session", "open", "sess-1"],
-            ReadOnlyProxyMethod::SessionOpen,
-        ),
-        (
-            &["epsilon", "--node", "gpu", "session", "tree", "sess-1"],
-            ReadOnlyProxyMethod::SessionTree,
-        ),
-        (
-            &["epsilon", "--node", "gpu", "task", "list"],
-            ReadOnlyProxyMethod::TaskList,
-        ),
-        (
-            &["epsilon", "--node", "gpu", "task", "status", "task-1"],
-            ReadOnlyProxyMethod::TaskStatus,
-        ),
-        (
-            &["epsilon", "--node", "gpu", "inbox", "list"],
-            ReadOnlyProxyMethod::InboxList,
-        ),
-        (
-            &["epsilon", "--node", "gpu", "telemetry", "status"],
-            ReadOnlyProxyMethod::TelemetryStatus,
-        ),
-    ];
-
-    let mut covered = BTreeSet::new();
-    for (argv, expected_method) in read_cases {
-        let cli = parse_cli_from(argv.iter().copied())
-            .unwrap_or_else(|e| panic!("failed to parse {argv:?}: {e}"));
-        assert_eq!(cli.node.as_deref(), Some("gpu"), "argv={argv:?}");
-        assert!(
-            validate_global_node_usage(&cli).is_ok(),
-            "expected --node allowed on {argv:?}"
-        );
-        assert_eq!(
-            proxy_method_for_cli(&cli),
-            Some(*expected_method),
-            "method mismatch for {argv:?}"
-        );
-        covered.insert(*expected_method);
-    }
-    assert_eq!(
-        covered.len(),
-        ReadOnlyProxyMethod::ALL.len(),
-        "CLI --node must cover all 21 ReadOnlyProxyMethod variants"
+    let ep = DaemonEndpoints::resolve_from(
+        Some(std::path::Path::new("/tmp/test-home")),
+        None,
+        Some(std::path::Path::new("/tmp/test-home/daemon.sock")),
+        None,
     );
 
-    // Mutating commands must fail closed with global `--node`.
-    for blocked in [
+    // 1. Mutating & streaming commands all resolve cleanly to `IrohMesh` over `--node`.
+    for allowed in [
         &["epsilon", "--node", "gpu", "agent", "spawn", "--name", "w1"][..],
         &["epsilon", "--node", "gpu", "card", "snooze", "card-1"][..],
         &["epsilon", "--node", "gpu", "project", "delete", "epsilon"][..],
@@ -2203,19 +2146,76 @@ fn global_node_covers_all_21_read_only_proxy_methods_and_blocks_mutations() {
             "--google-search",
         ][..],
         &["epsilon", "--node", "gpu", "task", "kill", "task-1"][..],
-        &[
-            "epsilon", "--node", "gpu", "task", "status", "task-1", "--tail", "10",
-        ][..],
         &["epsilon", "--node", "gpu", "inbox", "approve", "appr-1"][..],
         &["epsilon", "--node", "gpu", "telemetry", "synthesize"][..],
+        &["epsilon", "--node", "gpu", "policy", "show"][..],
+        &["epsilon", "--node", "gpu", "daemon", "status"][..],
+        &["epsilon", "--node", "gpu", "mesh", "status"][..],
     ] {
-        let cli = parse_cli_from(blocked.iter().copied())
-            .unwrap_or_else(|e| panic!("parse blocked {blocked:?}: {e}"));
+        let cli = parse_cli_from(allowed.iter().copied())
+            .unwrap_or_else(|e| panic!("parse allowed {allowed:?}: {e}"));
+        let tr = DaemonTransport::resolve_from(&cli, None, ep.clone(), true)
+            .unwrap_or_else(|e| panic!("resolve {allowed:?}: {e}"));
         assert!(
-            validate_global_node_usage(&cli).is_err(),
-            "expected global --node blocked on {blocked:?}"
+            matches!(
+                tr,
+                DaemonTransport::IrohMesh {
+                    ref node_selector,
+                    source: TargetSource::CliFlag,
+                    ..
+                } if node_selector == "gpu"
+            ),
+            "expected IrohMesh for {allowed:?}, got {tr:?}"
         );
     }
+
+    // 2. `policy set` remains mesh-immutable ([D68]) over `--node` and `$EPSILON_NODE`.
+    let policy_set_cli = parse_cli_from([
+        "epsilon",
+        "--node",
+        "orcrist",
+        "policy",
+        "set",
+        "--dev-server",
+        "auto",
+    ])
+    .expect("parse policy set");
+    let tr_policy = DaemonTransport::resolve_from(&policy_set_cli, None, ep.clone(), true).unwrap();
+    let d68_err = tr_policy
+        .reject_mesh_for_policy_set()
+        .expect_err("policy set over --node must fail closed")
+        .to_string();
+    assert!(d68_err.contains("[D68]"));
+    assert!(d68_err.contains("orcrist"));
+
+    // 3. `--local` and `--ssh` both cleanly override `$EPSILON_NODE`.
+    let local_override =
+        parse_cli_from(["epsilon", "--local", "swarm", "list"]).expect("parse --local");
+    assert!(matches!(
+        DaemonTransport::resolve_from(&local_override, Some("orcrist"), ep.clone(), true).unwrap(),
+        DaemonTransport::LocalSocket { .. }
+    ));
+
+    let ssh_override =
+        parse_cli_from(["epsilon", "--ssh", "backup-vm", "swarm", "list"]).expect("parse --ssh");
+    assert!(matches!(
+        DaemonTransport::resolve_from(&ssh_override, Some("orcrist"), ep.clone(), true).unwrap(),
+        DaemonTransport::SshFallback { ref host, .. } if host == "backup-vm"
+    ));
+
+    // 4. `--iroh-port` parses on `epsilon daemon`.
+    let daemon_port = parse_cli_from(["epsilon", "daemon", "--iroh-port", "41234"])
+        .expect("parse daemon --iroh-port");
+    match daemon_port.command {
+        Some(Commands::Daemon(d)) => assert_eq!(d.iroh_port, Some(41234)),
+        other => panic!("unexpected daemon parse: {other:?}"),
+    }
+
+    // 5. `EPSILON_NODE` is stripped from detached child env.
+    assert!(
+        DETACHED_CHILD_STRIP_ENV_VARS.contains(&ENV_EPSILON_NODE),
+        "EPSILON_NODE must be stripped from detached child daemon env"
+    );
 }
 
 #[test]

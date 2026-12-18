@@ -3,7 +3,8 @@
 
 use std::fs;
 use std::io::{self, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use epsilon_daemon::RpcClient;
 use epsilon_proto::{DaemonEvent, EventScope, PromptMode, SessionId, StreamChannel};
@@ -15,10 +16,12 @@ use super::{
     AttachArgs, CliError, CliResult, ENV_EPSILON_SESSION, GeminiToolFlags, RunArgs, SshArgs,
     TuiArgs, WebArgs, non_empty_env_string, resolve_local_workspace,
 };
-use crate::connect::{DaemonEndpoints, attach_stdio, connect_local_daemon};
+use crate::connect::{DaemonEndpoints, attach_stdio};
 use crate::ssh::{
-    ReconnectingTransport, daemon_open_to_tui_snapshot, validate_ssh_host, validate_ssh_key_path,
+    ReconnectPolicy, ReconnectingTransport, daemon_open_to_tui_snapshot, validate_ssh_host,
+    validate_ssh_key_path,
 };
+use crate::transport::{CliStreamConnector, DaemonTransport, DaemonTransportConnector};
 
 pub(super) async fn run_attach_command(
     endpoints: &DaemonEndpoints,
@@ -121,20 +124,19 @@ fn open_url_in_browser(url: &str) {
     }
 }
 
-pub(super) async fn run_web_command(
-    endpoints: &DaemonEndpoints,
-    autostart: bool,
-    args: WebArgs,
-) -> CliResult<()> {
+pub(super) async fn run_web_command(transport: &DaemonTransport, args: WebArgs) -> CliResult<()> {
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf));
     let (wasm_source, wasm_loaded) =
         resolve_web_wasm_source(args.wasm.as_deref(), exe_dir.as_deref())?;
 
-    // Ensure the local daemon Unix socket is running and reachable before binding HTTP/WS.
-    let probe_client = connect_local_daemon(endpoints, autostart).await?;
-    drop(probe_client);
+    // Ensure the target daemon (local, iroh mesh node, or SSH fallback) is reachable before
+    // binding the local loopback HTTP/WS bridge.
+    let probe_conn = transport.connect().await?;
+    let probe_target = probe_conn.target().clone();
+    let probe_is_remote = probe_conn.is_remote();
+    drop(probe_conn);
 
     // Install SIGTERM handler before binding / announcing readiness so a rapid SIGTERM
     // immediately after stdout readiness never races with default signal termination.
@@ -142,7 +144,15 @@ pub(super) async fn run_web_command(
     let mut sigterm =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
 
-    let mut config = WebServerConfig::loopback(args.port, &endpoints.socket_path);
+    let daemon_socket_path = transport
+        .local_socket_path()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("remote"));
+    let mut config = WebServerConfig::loopback(args.port, &daemon_socket_path)
+        .with_stream_connector(Arc::new(CliStreamConnector::new(transport.clone())));
+    if let Some(node_sel) = transport.mesh_node_selector() {
+        config = config.with_initial_target_node(node_sel);
+    }
     config.wasm_source = wasm_source;
     let handle = WebServer::bind(config).await?;
 
@@ -152,6 +162,9 @@ pub(super) async fn run_web_command(
     if !wasm_loaded {
         eprintln!("hint: epsilon_web_ui.wasm not found; build it with: {WEB_WASM_BUILD_HINT}");
     }
+    if probe_is_remote && !args.json {
+        eprintln!("target: {probe_target}");
+    }
 
     {
         let mut out = io::stdout().lock();
@@ -159,7 +172,8 @@ pub(super) async fn run_web_command(
             let payload = json!({
                 "url": url,
                 "port": port,
-                "daemon_socket": endpoints.socket_path.display().to_string(),
+                "target": probe_target.label(),
+                "daemon_socket": daemon_socket_path.display().to_string(),
                 "wasm_loaded": wasm_loaded,
             });
             writeln!(out, "{payload}")?;
@@ -198,66 +212,66 @@ pub(super) async fn run_web_command(
 }
 
 // -----------------------------------------------------------------------------
-// Interactive TUI (local and SSH)
+// Interactive TUI (local, iroh mesh, and SSH fallback via unified DaemonTransport)
 // -----------------------------------------------------------------------------
 
-pub(super) async fn run_tui_command(
-    ssh_host: Option<&str>,
-    ssh_key: Option<&Path>,
-    endpoints: &DaemonEndpoints,
-    autostart: bool,
-    args: TuiArgs,
-) -> CliResult<()> {
-    if let Some(host) = ssh_host {
-        let ssh_args = SshArgs {
-            host: host.to_owned(),
-            path: args.path.map(|p| p.to_string_lossy().into_owned()),
-            session: args.session,
-            model: args.model,
-            gemini_tools: args.gemini_tools,
-            persistent: args.persistent,
-        };
-        return run_ssh_tui_command(ssh_args, ssh_key).await;
+pub(super) async fn run_tui_command(transport: DaemonTransport, args: TuiArgs) -> CliResult<()> {
+    if let DaemonTransport::SshFallback {
+        ref host,
+        ref identity_key,
+    } = transport
+    {
+        validate_ssh_host(host)?;
+        if let Some(key) = identity_key {
+            validate_ssh_key_path(key)?;
+        }
     }
 
-    let workspace_path = resolve_local_workspace(args.path.as_deref())?;
-    let (transport, _bridge) =
-        ReconnectingTransport::connect_local(endpoints.clone(), autostart).await?;
+    let is_remote = transport.is_remote_target();
+    let workspace_path = if is_remote {
+        args.path.map(|p| p.to_string_lossy().into_owned())
+    } else {
+        Some(resolve_local_workspace(args.path.as_deref())?)
+    };
+
+    let connector = DaemonTransportConnector::new(transport);
+    let (tui_transport, _bridge) =
+        ReconnectingTransport::connect(connector, ReconnectPolicy::default()).await?;
+    let resolved_target = tui_transport.status().target().clone();
+    let effective_workspace =
+        if matches!(resolved_target, ConnectionTarget::Local) && workspace_path.is_none() {
+            Some(resolve_local_workspace(None)?)
+        } else {
+            workspace_path
+        };
+
     let initial_state = hydrate_tui_state(
-        &transport,
-        ConnectionTarget::Local,
-        Some(workspace_path),
+        &tui_transport,
+        resolved_target,
+        effective_workspace,
         args.session.as_deref(),
         args.model.as_deref(),
         &args.gemini_tools,
         args.persistent,
     )
     .await?;
-    run_tui(transport, initial_state).await?;
+    run_tui(tui_transport, initial_state).await?;
     Ok(())
 }
 
 pub(super) async fn run_ssh_tui_command(args: SshArgs, ssh_key: Option<&Path>) -> CliResult<()> {
-    validate_ssh_host(&args.host)?;
-    if let Some(key) = ssh_key {
-        validate_ssh_key_path(key)?;
-    }
-    let target = ConnectionTarget::Ssh(args.host.clone());
-    let (transport, _bridge) =
-        ReconnectingTransport::connect_ssh_with_key(&args.host, ssh_key.map(Path::to_path_buf))
-            .await?;
-    let initial_state = hydrate_tui_state(
-        &transport,
-        target,
-        args.path,
-        args.session.as_deref(),
-        args.model.as_deref(),
-        &args.gemini_tools,
-        args.persistent,
-    )
-    .await?;
-    run_tui(transport, initial_state).await?;
-    Ok(())
+    let transport = DaemonTransport::SshFallback {
+        host: args.host,
+        identity_key: ssh_key.map(Path::to_path_buf),
+    };
+    let tui_args = TuiArgs {
+        path: args.path.map(PathBuf::from),
+        session: args.session,
+        model: args.model,
+        gemini_tools: args.gemini_tools,
+        persistent: args.persistent,
+    };
+    run_tui_command(transport, tui_args).await
 }
 
 pub(super) async fn hydrate_tui_state<T: TuiTransport>(
