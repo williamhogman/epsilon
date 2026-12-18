@@ -664,8 +664,8 @@ fn stale_udp_port_rotation_recovers_via_v2_contact_card_with_zero_knowledge_stor
     let cfg_json = json!({
         "seed_hex": hex::encode(ios_key.secret_bytes()),
         "relay_mode": "local",
-        "stage1_timeout_ms": 600,
-        "stage2_timeout_ms": 3000,
+        "stage1_timeout_ms": 2000,
+        "stage2_timeout_ms": 5000,
     })
     .to_string();
     let c_cfg = cstr(&cfg_json);

@@ -2436,18 +2436,62 @@ fn c_abi_symbol_parity_and_ios_invariants_hold_mechanically() {
         }
     }
 
-    // Mechanically verify CompanionStore.swift handles real daemon MobileRendezvousMessage kinds
-    // (`"pending_approval_notice"` and `"server_frame"`) so live responses/notices are never dropped.
+    // Mechanically verify iOS-on-Iroh `/epsilon/rpc/1` + thin `/v2` Rendezvous invariants:
+    // - CompanionStore routes live `.daemonEvent` / `.offlineNotesDrained` via MeshConnectionManager + ChatThreadStore
+    // - Zero retired `/v1/envelopes` live-RPC dead-drop polling remains
+    // - KeychainStore v2 credentials use `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`
+    // - EpsilonFFI guards `epsilon_mobile_mesh_handle_free` with `inFlightCount` and unwraps `EventEnvelope["event"]`
+    // - Info.plist declares `NSLocalNetworkUsageDescription` for direct LAN QUIC dials
     let store_path =
         repo_root.join("mobile/ios/Sources/EpsilonCompanion/Store/CompanionStore.swift");
     let store_swift = std::fs::read_to_string(&store_path)
         .unwrap_or_else(|e| panic!("read {}: {e}", store_path.display()));
     assert!(
-        store_swift.contains("case \"pending_approval_notice\":"),
-        "CompanionStore.swift must handle pending_approval_notice frames"
+        store_swift.contains("MeshConnectionManager"),
+        "CompanionStore.swift must coordinate live iroh connections via MeshConnectionManager"
     );
     assert!(
-        store_swift.contains("case \"server_frame\""),
-        "CompanionStore.swift must handle server_frame daemon RPC responses"
+        store_swift.contains("ChatThreadStore"),
+        "CompanionStore.swift must isolate streaming threads via ChatThreadStore"
+    );
+    assert!(
+        store_swift.contains("case .daemonEvent("),
+        "CompanionStore.swift must handle live streamed .daemonEvent frames"
+    );
+    assert!(
+        !store_swift.contains("/v1/envelopes"),
+        "CompanionStore.swift must not contain retired /v1/envelopes dead-drop polling"
+    );
+    assert!(
+        swift_ffi.contains("inFlightCount") && swift_ffi.contains("NSCondition"),
+        "EpsilonFFI.swift must guard handle free against concurrent FFI calls via NSCondition/inFlightCount"
+    );
+    assert!(
+        swift_ffi.contains("raw[\"event\"]?.objectValue"),
+        "EpsilonFFI.swift must unwrap EventEnvelope[\"event\"] in DaemonEventPayload.decode"
+    );
+    let keychain_path =
+        repo_root.join("mobile/ios/Sources/EpsilonCompanion/Security/KeychainStore.swift");
+    let keychain_swift = std::fs::read_to_string(&keychain_path)
+        .unwrap_or_else(|e| panic!("read {}: {e}", keychain_path.display()));
+    assert!(
+        keychain_swift.contains("mesh_owner_credentials_v2")
+            && keychain_swift.contains("kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly"),
+        "KeychainStore.swift must persist mesh_owner_credentials_v2 with ThisDeviceOnly accessibility"
+    );
+    let rv_path =
+        repo_root.join("mobile/ios/Sources/EpsilonCompanion/Network/RendezvousClient.swift");
+    let rv_swift = std::fs::read_to_string(&rv_path)
+        .unwrap_or_else(|e| panic!("read {}: {e}", rv_path.display()));
+    assert!(
+        rv_swift.contains("5 * 60 * 1000") && !rv_swift.contains("URLSession"),
+        "RendezvousClient.swift must enforce 300s approval TTL and retire URLSession dead-drop mailbox"
+    );
+    let plist_path = repo_root.join("mobile/ios/Resources/Info.plist");
+    let plist_xml = std::fs::read_to_string(&plist_path)
+        .unwrap_or_else(|e| panic!("read {}: {e}", plist_path.display()));
+    assert!(
+        plist_xml.contains("NSLocalNetworkUsageDescription"),
+        "Info.plist must declare NSLocalNetworkUsageDescription for direct LAN QUIC dials"
     );
 }
