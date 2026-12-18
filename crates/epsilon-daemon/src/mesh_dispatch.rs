@@ -1501,7 +1501,8 @@ impl DaemonState {
                     ),
                 ));
             }
-            if authorized.trust_tier == NodeTrustTier::EphemeralVm
+            if (authorized.trust_tier == NodeTrustTier::EphemeralVm
+                || !authorized.allowed_projects.is_empty())
                 && !authorized
                     .allowed_projects
                     .iter()
@@ -1510,8 +1511,8 @@ impl DaemonState {
                 return Err(RpcError::new(
                     error_codes::INVALID_STATE,
                     format!(
-                        "ephemeral_vm peer '{}' is not authorized for project '{}'",
-                        existing.requester_peer, req.project
+                        "{} peer '{}' is not authorized for project '{}'",
+                        authorized.trust_tier, existing.requester_peer, req.project
                     ),
                 ));
             }
@@ -1851,13 +1852,16 @@ impl DaemonState {
     }
 
     /// Compute the fail-closed set of authorized owner Ed25519 public keys (`PR-08`):
-    /// `{ Mesh Root CA pubkey } ∪ { active non-revoked enrolled OwnerDevice peers }`.
-    /// Strictly excludes `DevServer` and `EphemeralVm` peers.
+    /// `{ Mesh Root CA pubkey } ∪ { active non-revoked enrolled OwnerDevice peers authorized for
+    /// target_project }`.
+    /// Strictly excludes `DevServer` and `EphemeralVm` peers, and enforces `allowed_projects`
+    /// fail-closed for project-scoped `OwnerDevice` certificates (both peer certs and local cert).
     async fn compute_authorized_owner_pubkeys(
         &self,
         peer_store: &PeerStore,
         ca_hex: &str,
         local_peer_id: &PeerId,
+        target_project: Option<&str>,
         now_ms: u64,
     ) -> Result<BTreeSet<String>, RpcError> {
         if !is_strict_64_lower_hex(ca_hex) {
@@ -1880,6 +1884,7 @@ impl DaemonState {
             if let Ok(authorized) =
                 authz.authorize(&rec.cert, &rec.peer_id, now_ms, &Ed25519Verifier)
                 && authorized.trust_tier == NodeTrustTier::OwnerDevice
+                && owner_cert_allows_project(&authorized.allowed_projects, target_project)
                 && is_strict_64_lower_hex(rec.peer_id.as_str())
             {
                 authorized_pubkeys.insert(rec.peer_id.as_str().to_owned());
@@ -1891,6 +1896,7 @@ impl DaemonState {
             && let Ok(authorized) =
                 authz.authorize(&local_cert, local_peer_id, now_ms, &Ed25519Verifier)
             && authorized.trust_tier == NodeTrustTier::OwnerDevice
+            && owner_cert_allows_project(&authorized.allowed_projects, target_project)
             && is_strict_64_lower_hex(local_peer_id.as_str())
         {
             authorized_pubkeys.insert(local_peer_id.as_str().to_owned());
@@ -1938,10 +1944,6 @@ impl DaemonState {
                     )
                 })?;
 
-            let authorized_owner_pubkeys = self
-                .compute_authorized_owner_pubkeys(&peer_store, &ca_hex, &local_peer_id, now_ms)
-                .await?;
-
             let mut approvals = self.load_approval_store().await.map_err(map_core_err)?;
             let mut dedup = self.load_dispatch_dedup_log().await.map_err(map_core_err)?;
 
@@ -1954,6 +1956,28 @@ impl DaemonState {
                     )))
                 })?
                 .clone();
+
+            if existing.project != existing.request.project {
+                return Err(RpcError::new(
+                    error_codes::INVALID_STATE,
+                    format!(
+                        "approval '{}' has inconsistent project '{}' vs request project '{}'",
+                        existing.approval_id, existing.project, existing.request.project
+                    ),
+                ));
+            }
+            let target_project = ProjectSlug::is_valid(existing.project.as_str())
+                .then_some(existing.project.as_str());
+
+            let authorized_owner_pubkeys = self
+                .compute_authorized_owner_pubkeys(
+                    &peer_store,
+                    &ca_hex,
+                    &local_peer_id,
+                    target_project,
+                    now_ms,
+                )
+                .await?;
 
             verify_mobile_approval_decision(
                 decision,
@@ -2056,7 +2080,8 @@ impl DaemonState {
                         ),
                     ));
                 }
-                if authorized.trust_tier == NodeTrustTier::EphemeralVm
+                if (authorized.trust_tier == NodeTrustTier::EphemeralVm
+                    || !authorized.allowed_projects.is_empty())
                     && !authorized
                         .allowed_projects
                         .iter()
@@ -2065,8 +2090,8 @@ impl DaemonState {
                     return Err(RpcError::new(
                         error_codes::INVALID_STATE,
                         format!(
-                            "ephemeral_vm peer '{}' is not authorized for project '{}'",
-                            existing.requester_peer, req.project
+                            "{} peer '{}' is not authorized for project '{}'",
+                            authorized.trust_tier, existing.requester_peer, req.project
                         ),
                     ));
                 }
@@ -2566,7 +2591,25 @@ impl DaemonState {
                 has_swarm_approval,
             };
 
-            match engine.evaluate(&ctx) {
+            let decision = match engine.evaluate(&ctx) {
+                InboundDecision::Admit | InboundDecision::Ask
+                    if requester_info.as_ref().is_some_and(|info| {
+                        !info.allowed_projects.is_empty()
+                            && !info.allowed_projects.iter().any(|p| p == &req.project)
+                    }) =>
+                {
+                    let info = requester_info.as_ref().expect("checked Some");
+                    InboundDecision::Deny {
+                        reason: format!(
+                            "{} peer '{}' is not authorized for project '{}'",
+                            info.trust_tier, req.requester_peer, req.project
+                        ),
+                    }
+                }
+                other => other,
+            };
+
+            match decision {
                 InboundDecision::Expired { reason } => {
                     let signed = sign_dispatch_ack(
                         DispatchAck {
@@ -4367,6 +4410,29 @@ fn peer_matches_selector(rec: &PeerRecord, selector: &str) -> bool {
         || (selector == "gui" && rec.capabilities.has_gui)
 }
 
+/// Return `true` iff an `OwnerDevice` certificate's `allowed_projects` permits `target_project`
+/// fail-closed (`[D67]`, `PR-08`).
+///
+/// - Empty `allowed_projects` denotes an unrestricted `OwnerDevice` -> accepted for any target.
+/// - Non-empty `allowed_projects` denotes a project-scoped `OwnerDevice` -> accepted ONLY when
+///   `target_project` is `Some(project)` with a valid `ProjectSlug` matching an entry in
+///   `allowed_projects` exactly. Absent (`None`) or invalid target project fails closed (`false`).
+fn owner_cert_allows_project(
+    allowed_projects: &[ProjectSlug],
+    target_project: Option<&str>,
+) -> bool {
+    if allowed_projects.is_empty() {
+        return true;
+    }
+    target_project
+        .filter(|project| ProjectSlug::is_valid(project))
+        .is_some_and(|project| {
+            allowed_projects
+                .iter()
+                .any(|allowed| allowed.as_str() == project)
+        })
+}
+
 fn is_strict_64_lower_hex(raw: &str) -> bool {
     raw.len() == 64 && raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
@@ -4739,6 +4805,7 @@ pub fn build_unified_inbox_items(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use epsilon_bus::Ed25519KeyPairExt;
     use epsilon_proto::BoardEntryKind;
 
     fn sample_approval(id: &str, created_at_ms: u64, status: ApprovalStatus) -> ApprovalRecord {
@@ -5781,5 +5848,637 @@ mod tests {
             "unexpected error message: {}",
             err.message
         );
+    }
+
+    #[test]
+    fn owner_cert_allows_project_enforces_exact_match_and_fail_closed_none() {
+        // Unrestricted cert (`allowed_projects = []`) permits any project and absent project.
+        assert!(owner_cert_allows_project(&[], Some("proj-x")));
+        assert!(owner_cert_allows_project(&[], Some("proj-y")));
+        assert!(owner_cert_allows_project(&[], None));
+
+        // Project-scoped cert (`allowed_projects = ["proj-x"]`) requires exact match.
+        let scoped = vec![ProjectSlug::from("proj-x")];
+        assert!(owner_cert_allows_project(&scoped, Some("proj-x")));
+        assert!(!owner_cert_allows_project(&scoped, Some("proj-y")));
+        assert!(!owner_cert_allows_project(&scoped, Some("proj-x-2")));
+        assert!(!owner_cert_allows_project(&scoped, Some("proj")));
+        assert!(!owner_cert_allows_project(&scoped, None));
+        assert!(!owner_cert_allows_project(&scoped, Some("")));
+        assert!(!owner_cert_allows_project(&scoped, Some("PROJ-X")));
+    }
+
+    #[tokio::test]
+    async fn compute_authorized_owner_pubkeys_enforces_allowed_projects_for_peers_and_local_cert() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home_dir = tmp.path().join("home");
+        fs::create_dir_all(&home_dir).expect("home_dir");
+
+        let now_ms = 1_700_000_000_000;
+        let clock = Arc::new(AtomicTestClock::new(now_ms));
+        let cfg = crate::DaemonConfig::for_home_dir(&home_dir)
+            .with_clock(Arc::clone(&clock) as Arc<dyn epsilon_core::Clock>)
+            .with_enable_iroh_inbound_supervisor(false);
+        let (state, _rx) = DaemonState::initialize(cfg).await.expect("init daemon");
+
+        call_daemon_rpc(&state, "mesh.init", json!({ "label": "laptop-local" })).await;
+        let local_key = state
+            .load_or_generate_bus_identity_key()
+            .await
+            .expect("local bus key");
+        let local_peer_id = PeerId::from(local_key.public_key_hex());
+        let ca_key = Ed25519KeyPair::load_from_file(&home_dir.join("mesh").join("ca.key"))
+            .expect("load ca.key");
+        let ca_hex = ca_key.public_key_hex();
+
+        // Re-issue local node.cert.json as a project-scoped OwnerDevice (`["proj-x"]`) so we
+        // explicitly test the `local_cert` branch in `compute_authorized_owner_pubkeys()`.
+        let scoped_local_cert = epsilon_core::issue_root_node_cert(
+            epsilon_proto::NodeCertClaims {
+                cert_id: "local-scoped-owner-cert".to_owned(),
+                peer_id: local_peer_id.clone(),
+                label: "laptop-local-scoped".to_owned(),
+                trust_tier: NodeTrustTier::OwnerDevice,
+                can_enroll_ephemeral: false,
+                allowed_projects: vec![ProjectSlug::from("proj-x")],
+                issued_at_ms: now_ms,
+                expires_at_ms: now_ms + 3_600_000,
+                delegation_depth: 0,
+                issuer_cert_id: None,
+            },
+            &ca_key,
+        )
+        .expect("issue scoped local cert");
+        let local_cert_path = home_dir.join("mesh").join("node.cert.json");
+        fs::write(
+            &local_cert_path,
+            serde_json::to_vec_pretty(&scoped_local_cert).expect("serialize local cert"),
+        )
+        .expect("write scoped local cert");
+
+        // Pair 4 distinct peers:
+        // 1. scoped OwnerDevice (`allowed_projects = ["proj-x"]`)
+        // 2. unrestricted OwnerDevice (`allowed_projects = []`)
+        // 3. DevServer (`allowed_projects = ["proj-x"]`)
+        // 4. EphemeralVm (`allowed_projects = ["proj-x"]`)
+        let scoped_owner_kp = Ed25519KeyPair::generate();
+        let unrestricted_owner_kp = Ed25519KeyPair::generate();
+        let dev_server_kp = Ed25519KeyPair::generate();
+        let ephemeral_vm_kp = Ed25519KeyPair::generate();
+
+        for (kp, label, tier, projects) in [
+            (
+                &scoped_owner_kp,
+                "phone-proj-x",
+                "owner_device",
+                json!(["proj-x"]),
+            ),
+            (
+                &unrestricted_owner_kp,
+                "tablet-all",
+                "owner_device",
+                json!([]),
+            ),
+            (
+                &dev_server_kp,
+                "dev-proj-x",
+                "dev_server",
+                json!(["proj-x"]),
+            ),
+            (
+                &ephemeral_vm_kp,
+                "vm-proj-x",
+                "ephemeral_vm",
+                json!(["proj-x"]),
+            ),
+        ] {
+            let inv = call_daemon_rpc(
+                &state,
+                "mesh.invite",
+                json!({
+                    "peer_id": kp.public_key_hex(),
+                    "label": label,
+                    "trust_tier": tier,
+                    "allowed_projects": projects,
+                    "ttl_ms": 3_600_000,
+                }),
+            )
+            .await;
+            call_daemon_rpc(
+                &state,
+                "mesh.pair",
+                json!({
+                    "cert": inv["token"]["issued_cert"],
+                    "direct_addrs": [],
+                }),
+            )
+            .await;
+        }
+
+        let peer_store = state
+            .load_persisted_peer_store()
+            .await
+            .expect("load peer store")
+            .expect("peer store initialized");
+
+        // For target project `Some("proj-x")`: CA, unrestricted OwnerDevice, scoped peer
+        // OwnerDevice, AND scoped local OwnerDevice are all authorized; non-OwnerDevice peers
+        // remain strictly excluded.
+        let for_x = state
+            .compute_authorized_owner_pubkeys(
+                &peer_store,
+                &ca_hex,
+                &local_peer_id,
+                Some("proj-x"),
+                now_ms,
+            )
+            .await
+            .expect("pubkeys for proj-x");
+        assert!(for_x.contains(&ca_hex));
+        assert!(for_x.contains(&unrestricted_owner_kp.public_key_hex()));
+        assert!(for_x.contains(&scoped_owner_kp.public_key_hex()));
+        assert!(for_x.contains(local_peer_id.as_str()));
+        assert!(!for_x.contains(&dev_server_kp.public_key_hex()));
+        assert!(!for_x.contains(&ephemeral_vm_kp.public_key_hex()));
+
+        // For target project `Some("proj-y")`: ONLY CA and unrestricted OwnerDevice are
+        // authorized; BOTH scoped peer OwnerDevice AND scoped local OwnerDevice are REJECTED.
+        let for_y = state
+            .compute_authorized_owner_pubkeys(
+                &peer_store,
+                &ca_hex,
+                &local_peer_id,
+                Some("proj-y"),
+                now_ms,
+            )
+            .await
+            .expect("pubkeys for proj-y");
+        assert!(for_y.contains(&ca_hex));
+        assert!(for_y.contains(&unrestricted_owner_kp.public_key_hex()));
+        assert!(!for_y.contains(&scoped_owner_kp.public_key_hex()));
+        assert!(!for_y.contains(local_peer_id.as_str()));
+        assert!(!for_y.contains(&dev_server_kp.public_key_hex()));
+        assert!(!for_y.contains(&ephemeral_vm_kp.public_key_hex()));
+
+        // For target project `None`: BOTH scoped peer OwnerDevice AND scoped local OwnerDevice
+        // MUST be rejected fail-closed; CA and unrestricted OwnerDevice remain authorized.
+        let for_none = state
+            .compute_authorized_owner_pubkeys(&peer_store, &ca_hex, &local_peer_id, None, now_ms)
+            .await
+            .expect("pubkeys for None");
+        assert!(for_none.contains(&ca_hex));
+        assert!(for_none.contains(&unrestricted_owner_kp.public_key_hex()));
+        assert!(!for_none.contains(&scoped_owner_kp.public_key_hex()));
+        assert!(!for_none.contains(local_peer_id.as_str()));
+        assert!(!for_none.contains(&dev_server_kp.public_key_hex()));
+        assert!(!for_none.contains(&ephemeral_vm_kp.public_key_hex()));
+    }
+
+    #[tokio::test]
+    async fn signed_mobile_approval_enforces_owner_device_allowed_projects_fail_closed() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home_dir = tmp.path().join("home");
+        let repo_x = tmp.path().join("repo-x");
+        let repo_y = tmp.path().join("repo-y");
+        fs::create_dir_all(&home_dir).expect("home_dir");
+        init_test_git_repo(&repo_x);
+        init_test_git_repo(&repo_y);
+
+        let now_ms = 1_700_000_000_000;
+        let clock = Arc::new(AtomicTestClock::new(now_ms));
+        let cfg = crate::DaemonConfig::for_home_dir(&home_dir)
+            .with_clock(Arc::clone(&clock) as Arc<dyn epsilon_core::Clock>)
+            .with_enable_iroh_inbound_supervisor(false);
+        let (state, _rx) = DaemonState::initialize(cfg).await.expect("init daemon");
+
+        call_daemon_rpc(&state, "mesh.init", json!({ "label": "laptop" })).await;
+        call_daemon_rpc(
+            &state,
+            "project.create",
+            json!({
+                "slug": "proj-x",
+                "title": "Project X",
+                "repo_path": repo_x.to_str().unwrap(),
+            }),
+        )
+        .await;
+        call_daemon_rpc(
+            &state,
+            "project.create",
+            json!({
+                "slug": "proj-y",
+                "title": "Project Y",
+                "repo_path": repo_y.to_str().unwrap(),
+            }),
+        )
+        .await;
+
+        let local_key = state
+            .load_or_generate_bus_identity_key()
+            .await
+            .expect("local key");
+        let local_peer_id = PeerId::from(local_key.public_key_hex());
+        let ca_key = Ed25519KeyPair::load_from_file(&home_dir.join("mesh").join("ca.key"))
+            .expect("load ca.key");
+
+        let dev_requester_kp = Ed25519KeyPair::generate();
+        let scoped_owner_kp = Ed25519KeyPair::generate();
+        let unrestricted_owner_kp = Ed25519KeyPair::generate();
+
+        for (kp, label, tier, projects) in [
+            (&dev_requester_kp, "dev-requester", "dev_server", json!([])),
+            (
+                &scoped_owner_kp,
+                "phone-proj-x",
+                "owner_device",
+                json!(["proj-x"]),
+            ),
+            (
+                &unrestricted_owner_kp,
+                "tablet-all",
+                "owner_device",
+                json!([]),
+            ),
+        ] {
+            let inv = call_daemon_rpc(
+                &state,
+                "mesh.invite",
+                json!({
+                    "peer_id": kp.public_key_hex(),
+                    "label": label,
+                    "trust_tier": tier,
+                    "allowed_projects": projects,
+                    "ttl_ms": 3_600_000,
+                }),
+            )
+            .await;
+            call_daemon_rpc(
+                &state,
+                "mesh.pair",
+                json!({
+                    "cert": inv["token"]["issued_cert"],
+                    "direct_addrs": [],
+                }),
+            )
+            .await;
+        }
+
+        let enqueue_pending = |approval_id: &str, dispatch_id: &str, project: &str| {
+            let state = Arc::clone(&state);
+            let local_peer_id = local_peer_id.clone();
+            let requester_peer = PeerId::from(dev_requester_kp.public_key_hex());
+            let req = sign_dispatch_request(
+                RemoteDispatchRequest {
+                    dispatch_id: dispatch_id.to_owned(),
+                    requester_peer,
+                    target_peer: local_peer_id,
+                    swarm_id: SwarmId::from(format!("sw-{project}")),
+                    project: ProjectSlug::from(project),
+                    op: RemoteDispatchOp::KillMember {
+                        swarm_id: SwarmId::from(format!("sw-{project}")),
+                        member_name: "ghost-worker".to_owned(),
+                        force: false,
+                        recursive: false,
+                    },
+                    issued_at_ms: now_ms,
+                    expires_at_ms: now_ms + 300_000,
+                    payload_sha256_hex: String::new(),
+                    signature_hex: String::new(),
+                },
+                &dev_requester_kp,
+            )
+            .expect("sign dispatch request");
+            let approval_id = approval_id.to_owned();
+            async move {
+                let mut store = state.load_approval_store().await.expect("load approvals");
+                store
+                    .enqueue_pending(
+                        state.fs().as_ref(),
+                        approval_id,
+                        "dev-requester",
+                        NodeTrustTier::DevServer,
+                        req,
+                        now_ms,
+                    )
+                    .await
+                    .expect("enqueue pending approval")
+            }
+        };
+
+        let sign_decision =
+            |rec: &ApprovalRecord, kind: ApprovalDecisionKind, signer: &Ed25519KeyPair| {
+                epsilon_core::sign_mobile_approval_decision(
+                    SignedMobileApprovalDecision {
+                        approval_id: rec.approval_id.clone(),
+                        dispatch_id: rec.dispatch_id.clone(),
+                        payload_sha256_hex: rec.payload_sha256_hex.clone(),
+                        target_peer_id: local_peer_id.clone(),
+                        decision: kind,
+                        reason: Some("test-decision".to_owned()),
+                        issued_at_ms: now_ms,
+                        expires_at_ms: now_ms + 60_000,
+                        owner_public_key_hex: signer.public_key_hex(),
+                        signature_hex: String::new(),
+                    },
+                    signer,
+                )
+                .expect("sign mobile approval decision")
+            };
+
+        // 1. Project-scoped OwnerDevice (`["proj-x"]`) MUST be REJECTED when signing ApproveOnce
+        //    OR Deny for an approval targeting `"proj-y"`.
+        let appr_y_1 = enqueue_pending("appr-y-1", "disp-y-1", "proj-y").await;
+        for kind in [
+            ApprovalDecisionKind::ApproveOnce,
+            ApprovalDecisionKind::Deny,
+        ] {
+            let forged = sign_decision(&appr_y_1, kind, &scoped_owner_kp);
+            let err = state
+                .apply_signed_mobile_approval(&forged)
+                .await
+                .expect_err("proj-x scoped OwnerDevice must be rejected for proj-y");
+            assert!(
+                err.message.contains("not an authorized"),
+                "expected unauthorized error, got: {}",
+                err.message
+            );
+        }
+        // Pending approval for `"proj-y"` MUST remain untouched (`Pending`).
+        let still_pending = state
+            .load_approval_store()
+            .await
+            .expect("reload approvals")
+            .get("appr-y-1")
+            .expect("appr-y-1 exists")
+            .status;
+        assert_eq!(still_pending, ApprovalStatus::Pending);
+
+        // 2. Same project-scoped OwnerDevice (`["proj-x"]`) SUCCEEDS for `"proj-x"`.
+        let appr_x_1 = enqueue_pending("appr-x-1", "disp-x-1", "proj-x").await;
+        let valid_x = sign_decision(
+            &appr_x_1,
+            ApprovalDecisionKind::ApproveOnce,
+            &scoped_owner_kp,
+        );
+        let (decided_x, _ack_x) = state
+            .apply_signed_mobile_approval(&valid_x)
+            .await
+            .expect("proj-x scoped OwnerDevice must succeed for proj-x");
+        assert_eq!(decided_x.status, ApprovalStatus::ApprovedOnce);
+
+        // 3. Unrestricted OwnerDevice (`allowed_projects = []`) SUCCEEDS for `"proj-y"`.
+        let valid_y_unrestricted = sign_decision(
+            &appr_y_1,
+            ApprovalDecisionKind::ApproveOnce,
+            &unrestricted_owner_kp,
+        );
+        let (decided_y_1, _ack_y_1) = state
+            .apply_signed_mobile_approval(&valid_y_unrestricted)
+            .await
+            .expect("unrestricted OwnerDevice must succeed for proj-y");
+        assert_eq!(decided_y_1.status, ApprovalStatus::ApprovedOnce);
+
+        // 4. Mesh Root CA key SUCCEEDS for `"proj-y"`.
+        let appr_y_2 = enqueue_pending("appr-y-2", "disp-y-2", "proj-y").await;
+        let valid_y_ca = sign_decision(&appr_y_2, ApprovalDecisionKind::ApproveOnce, &ca_key);
+        let (decided_y_2, _ack_y_2) = state
+            .apply_signed_mobile_approval(&valid_y_ca)
+            .await
+            .expect("Mesh Root CA must succeed for proj-y");
+        assert_eq!(decided_y_2.status, ApprovalStatus::ApprovedOnce);
+
+        // 5. Re-issue local node cert as project-scoped (`["proj-x"]`): local bus key MUST be
+        //    REJECTED for `"proj-y"` and SUCCEED for `"proj-x"`.
+        let scoped_local_cert = epsilon_core::issue_root_node_cert(
+            epsilon_proto::NodeCertClaims {
+                cert_id: "local-scoped-cert".to_owned(),
+                peer_id: local_peer_id.clone(),
+                label: "laptop-scoped".to_owned(),
+                trust_tier: NodeTrustTier::OwnerDevice,
+                can_enroll_ephemeral: false,
+                allowed_projects: vec![ProjectSlug::from("proj-x")],
+                issued_at_ms: now_ms,
+                expires_at_ms: now_ms + 3_600_000,
+                delegation_depth: 0,
+                issuer_cert_id: None,
+            },
+            &ca_key,
+        )
+        .expect("issue scoped local cert");
+        fs::write(
+            home_dir.join("mesh").join("node.cert.json"),
+            serde_json::to_vec_pretty(&scoped_local_cert).expect("serialize local cert"),
+        )
+        .expect("write local cert");
+
+        let appr_y_3 = enqueue_pending("appr-y-3", "disp-y-3", "proj-y").await;
+        let local_for_y = sign_decision(&appr_y_3, ApprovalDecisionKind::Deny, &local_key);
+        assert!(
+            state
+                .apply_signed_mobile_approval(&local_for_y)
+                .await
+                .is_err(),
+            "scoped local OwnerDevice cert must be rejected for proj-y"
+        );
+
+        let appr_x_2 = enqueue_pending("appr-x-2", "disp-x-2", "proj-x").await;
+        let local_for_x = sign_decision(&appr_x_2, ApprovalDecisionKind::Deny, &local_key);
+        let (decided_x_2, _) = state
+            .apply_signed_mobile_approval(&local_for_x)
+            .await
+            .expect("scoped local OwnerDevice cert must succeed for proj-x");
+        assert_eq!(decided_x_2.status, ApprovalStatus::Denied);
+
+        // 6. Corrupted approval records:
+        //    (a) Inconsistent `record.project != record.request.project` -> fail closed for ALL
+        //        signers (including scoped OwnerDevice and Root CA).
+        //    (b) Absent/empty project (`""`) -> scoped OwnerDevice MUST be rejected fail-closed,
+        //        while Root CA can still deny it.
+        let mut mismatch_rec = appr_y_3.clone();
+        mismatch_rec.approval_id = "appr-mismatch".to_owned();
+        mismatch_rec.dispatch_id = "disp-mismatch".to_owned();
+        mismatch_rec.request.dispatch_id = "disp-mismatch".to_owned();
+        mismatch_rec.project = ProjectSlug::from("proj-x");
+        mismatch_rec.request.project = ProjectSlug::from("proj-y");
+
+        let mut unscoped_rec = appr_y_3.clone();
+        unscoped_rec.approval_id = "appr-unscoped".to_owned();
+        unscoped_rec.dispatch_id = "disp-unscoped".to_owned();
+        unscoped_rec.request.dispatch_id = "disp-unscoped".to_owned();
+        unscoped_rec.project = ProjectSlug::from("");
+        unscoped_rec.request.project = ProjectSlug::from("");
+
+        let approvals_path = home_dir.join("mesh").join("approvals.jsonl");
+        let mut raw = fs::read_to_string(&approvals_path).expect("read approvals.jsonl");
+        for corrupt in [&mismatch_rec, &unscoped_rec] {
+            let mut val = serde_json::to_value(corrupt).expect("corrupt approval to value");
+            val.as_object_mut()
+                .expect("approval JSON object")
+                .insert("kind".to_owned(), json!("enqueued"));
+            let line = serde_json::to_string(&val).expect("serialize corrupt entry");
+            raw.push_str(&line);
+            raw.push('\n');
+        }
+        fs::write(&approvals_path, raw).expect("write corrupt entries");
+
+        let mismatch_err = state
+            .apply_signed_mobile_approval(&sign_decision(
+                &mismatch_rec,
+                ApprovalDecisionKind::Deny,
+                &scoped_owner_kp,
+            ))
+            .await
+            .expect_err("inconsistent approval project must fail closed");
+        assert!(
+            mismatch_err.message.contains("inconsistent project"),
+            "unexpected error: {}",
+            mismatch_err.message
+        );
+
+        let unscoped_scoped_err = state
+            .apply_signed_mobile_approval(&sign_decision(
+                &unscoped_rec,
+                ApprovalDecisionKind::Deny,
+                &scoped_owner_kp,
+            ))
+            .await
+            .expect_err(
+                "scoped OwnerDevice must fail closed when target project is absent/invalid",
+            );
+        assert!(
+            unscoped_scoped_err.message.contains("not an authorized"),
+            "unexpected error: {}",
+            unscoped_scoped_err.message
+        );
+
+        // Root CA remains authorized to deny the unscoped record.
+        let (denied_unscoped, _) = state
+            .apply_signed_mobile_approval(&sign_decision(
+                &unscoped_rec,
+                ApprovalDecisionKind::Deny,
+                &ca_key,
+            ))
+            .await
+            .expect("Root CA must remain authorized even when target project is absent");
+        assert_eq!(denied_unscoped.status, ApprovalStatus::Denied);
+    }
+
+    #[tokio::test]
+    async fn scoped_owner_device_requester_blocked_from_cross_project_dispatch() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home_dir = tmp.path().join("home");
+        let repo_x = tmp.path().join("repo-x");
+        let repo_y = tmp.path().join("repo-y");
+        fs::create_dir_all(&home_dir).expect("home_dir");
+        init_test_git_repo(&repo_x);
+        init_test_git_repo(&repo_y);
+
+        let now_ms = 1_700_000_000_000;
+        let clock = Arc::new(AtomicTestClock::new(now_ms));
+        let cfg = crate::DaemonConfig::for_home_dir(&home_dir)
+            .with_clock(Arc::clone(&clock) as Arc<dyn epsilon_core::Clock>)
+            .with_enable_iroh_inbound_supervisor(false);
+        let (state, _rx) = DaemonState::initialize(cfg).await.expect("init daemon");
+
+        call_daemon_rpc(&state, "mesh.init", json!({ "label": "dev-box" })).await;
+        call_daemon_rpc(
+            &state,
+            "project.create",
+            json!({
+                "slug": "proj-x",
+                "title": "Project X",
+                "repo_path": repo_x.to_str().unwrap(),
+            }),
+        )
+        .await;
+        call_daemon_rpc(
+            &state,
+            "project.create",
+            json!({
+                "slug": "proj-y",
+                "title": "Project Y",
+                "repo_path": repo_y.to_str().unwrap(),
+            }),
+        )
+        .await;
+
+        let local_key = state
+            .load_or_generate_bus_identity_key()
+            .await
+            .expect("local key");
+        let local_peer_id = PeerId::from(local_key.public_key_hex());
+
+        let scoped_owner_kp = Ed25519KeyPair::generate();
+        // Explicitly allow this peer with `auto` policy — proving `allowed_projects`
+        // still blocks cross-project dispatch fail-closed!
+        call_daemon_rpc(
+            &state,
+            "policy.set",
+            json!({
+                "peer": {
+                    "peer_id": scoped_owner_kp.public_key_hex(),
+                    "mode": "auto",
+                }
+            }),
+        )
+        .await;
+        let inv = call_daemon_rpc(
+            &state,
+            "mesh.invite",
+            json!({
+                "peer_id": scoped_owner_kp.public_key_hex(),
+                "label": "scoped-owner",
+                "trust_tier": "owner_device",
+                "allowed_projects": ["proj-x"],
+                "ttl_ms": 3_600_000,
+            }),
+        )
+        .await;
+        call_daemon_rpc(
+            &state,
+            "mesh.pair",
+            json!({
+                "cert": inv["token"]["issued_cert"],
+                "direct_addrs": [],
+            }),
+        )
+        .await;
+
+        let requester_peer = PeerId::from(scoped_owner_kp.public_key_hex());
+        let cross_project_req = sign_dispatch_request(
+            RemoteDispatchRequest {
+                dispatch_id: "disp-cross-proj".to_owned(),
+                requester_peer: requester_peer.clone(),
+                target_peer: local_peer_id,
+                swarm_id: SwarmId::from("sw-y"),
+                project: ProjectSlug::from("proj-y"),
+                op: RemoteDispatchOp::KillMember {
+                    swarm_id: SwarmId::from("sw-y"),
+                    member_name: "worker-1".to_owned(),
+                    force: false,
+                    recursive: false,
+                },
+                issued_at_ms: now_ms,
+                expires_at_ms: now_ms + 300_000,
+                payload_sha256_hex: String::new(),
+                signature_hex: String::new(),
+            },
+            &scoped_owner_kp,
+        )
+        .expect("sign cross-project request");
+
+        let ack = state
+            .handle_inbound_dispatch_request(&requester_peer, cross_project_req)
+            .await
+            .expect("handle_inbound_dispatch_request");
+        match ack.status {
+            DispatchAckStatus::Denied { reason } => {
+                assert!(
+                    reason.contains("not authorized for project 'proj-y'"),
+                    "unexpected deny reason: {reason}"
+                );
+            }
+            other => panic!("expected Denied for cross-project scoped OwnerDevice, got {other:?}"),
+        }
     }
 }
