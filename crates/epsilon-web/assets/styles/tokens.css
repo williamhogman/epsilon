@@ -28,10 +28,10 @@ html[data-theme="dark"],
   --border-default: rgba(255, 255, 255, 0.12);
   --border-strong: rgba(255, 255, 255, 0.20);
 
-  /* Luminous calm typography */
+  /* Luminous calm typography (WCAG AA >= 5.2:1 on all dark surfaces) */
   --text-primary: #ECEEF2;
   --text-secondary: #A1A7B3;
-  --text-muted: #6E7482;
+  --text-muted: #8A91A0;
 
   /* Calm luminous blue accent */
   --accent: #6C9CFF;
@@ -46,19 +46,22 @@ html[data-theme="dark"],
   --status-online-soft: rgba(52, 211, 153, 0.14);
   --status-warn: #FBBF24;
   --status-warn-soft: rgba(251, 191, 36, 0.14);
+  --status-warn-text: #FCD34D;
   --status-error: #F87171;
+  --status-err: #F87171;
   --status-error-soft: rgba(248, 113, 113, 0.14);
-  --status-offline: #525866;
+  --status-error-text: #FCA5A5;
+  --status-offline: #788091;
 
   /* Elevation shadows */
   --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.28), 0 0 0 1px rgba(255, 255, 255, 0.03);
   --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.36), 0 2px 6px rgba(0, 0, 0, 0.22);
   --shadow-lg: 0 20px 48px rgba(0, 0, 0, 0.54), 0 4px 12px rgba(0, 0, 0, 0.28);
 
-  /* Syntax highlighting (dark) */
+  /* Syntax highlighting (dark, WCAG AA >= 4.8:1) */
   --tok-kw: #8BB2FF;
   --tok-str: #7BD8A4;
-  --tok-comment: #6E7482;
+  --tok-comment: #858C9B;
   --tok-num: #F2BE6B;
   --tok-type: #C4A7FF;
   --tok-key: #7BC8F6;
@@ -89,10 +92,10 @@ html[data-theme="light"],
   --border-default: rgba(28, 25, 23, 0.13);
   --border-strong: rgba(28, 25, 23, 0.22);
 
-  /* Warm ink typography */
+  /* Warm ink typography (WCAG AA >= 5.1:1 on all light surfaces) */
   --text-primary: #1C1917;
   --text-secondary: #57534E;
-  --text-muted: #8A847D;
+  --text-muted: #6B655E;
 
   /* Restrained crisp indigo accent */
   --accent: #3B5BDB;
@@ -102,14 +105,17 @@ html[data-theme="light"],
   --accent-ring: rgba(59, 91, 219, 0.34);
   --accent-pulse: rgba(59, 91, 219, 0.36);
 
-  /* Semantic status */
+  /* Semantic status (WCAG AA >= 6.0:1 banner text on light surfaces) */
   --status-online: #16A34A;
   --status-online-soft: rgba(22, 163, 74, 0.10);
   --status-warn: #D97706;
   --status-warn-soft: rgba(217, 119, 6, 0.11);
+  --status-warn-text: #92400E;
   --status-error: #DC2626;
+  --status-err: #DC2626;
   --status-error-soft: rgba(220, 38, 38, 0.10);
-  --status-offline: #A8A29E;
+  --status-error-text: #991B1B;
+  --status-offline: #78716C;
 
   /* Soft realistic paper shadows */
   --shadow-sm: 0 1px 2px rgba(28, 25, 23, 0.05), 0 1px 1px rgba(28, 25, 23, 0.03);
@@ -119,10 +125,64 @@ html[data-theme="light"],
   /* Syntax highlighting (light warm paper) */
   --tok-kw: #3B5BDB;
   --tok-str: #1A7F4B;
-  --tok-comment: #8A847D;
+  --tok-comment: #6B655E;
   --tok-num: #B45309;
   --tok-type: #6D28D9;
   --tok-key: #0369A1;
+}
+
+/* OS Light Preference Fallback when data-theme is not explicitly set (WUI-P1-17) */
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme="dark"]) {
+    color-scheme: light;
+
+    --bg-canvas: #FAF9F7;
+    --bg-sidebar: #F4F2ED;
+    --bg-surface: #FFFFFF;
+    --bg-elevated: #FFFFFF;
+    --bg-subtle: #F3F1EC;
+    --bg-hover: rgba(28, 25, 23, 0.045);
+    --bg-active: rgba(28, 25, 23, 0.08);
+    --bg-code: #F5F3EE;
+    --bg-overlay: rgba(24, 22, 18, 0.34);
+
+    --border-subtle: rgba(28, 25, 23, 0.08);
+    --border-default: rgba(28, 25, 23, 0.13);
+    --border-strong: rgba(28, 25, 23, 0.22);
+
+    --text-primary: #1C1917;
+    --text-secondary: #57534E;
+    --text-muted: #6B655E;
+
+    --accent: #3B5BDB;
+    --accent-soft: rgba(59, 91, 219, 0.10);
+    --accent-text: #FFFFFF;
+    --accent-solid: #3B5BDB;
+    --accent-ring: rgba(59, 91, 219, 0.34);
+    --accent-pulse: rgba(59, 91, 219, 0.36);
+
+    --status-online: #16A34A;
+    --status-online-soft: rgba(22, 163, 74, 0.10);
+    --status-warn: #D97706;
+    --status-warn-soft: rgba(217, 119, 6, 0.11);
+    --status-warn-text: #92400E;
+    --status-error: #DC2626;
+    --status-err: #DC2626;
+    --status-error-soft: rgba(220, 38, 38, 0.10);
+    --status-error-text: #991B1B;
+    --status-offline: #78716C;
+
+    --shadow-sm: 0 1px 2px rgba(28, 25, 23, 0.05), 0 1px 1px rgba(28, 25, 23, 0.03);
+    --shadow-md: 0 8px 24px rgba(28, 25, 23, 0.07), 0 2px 6px rgba(28, 25, 23, 0.04);
+    --shadow-lg: 0 20px 48px rgba(28, 25, 23, 0.12), 0 4px 12px rgba(28, 25, 23, 0.05);
+
+    --tok-kw: #3B5BDB;
+    --tok-str: #1A7F4B;
+    --tok-comment: #6B655E;
+    --tok-num: #B45309;
+    --tok-type: #6D28D9;
+    --tok-key: #0369A1;
+  }
 }
 
 /* ----------------------------------------------------------------------------
@@ -150,7 +210,7 @@ html[data-theme="light"],
   --dur-base: 150ms;
 
   /* Spatial layout */
-  --sidebar-width: 268px;
+  --sidebar-width: 288px;
   --inspector-width: 348px;
   --canvas-max-width: 760px;
 
@@ -182,6 +242,18 @@ html[data-theme="light"],
   --ease: var(--dur-base) var(--ease-out);
 }
 
+@media (min-width: 1440px) {
+  :root,
+  html[data-theme="dark"],
+  .theme-dark,
+  .eps-shell.theme-dark,
+  html[data-theme="light"],
+  .theme-light,
+  .eps-shell.theme-light {
+    --sidebar-width: 300px;
+  }
+}
+
 /* ============================================================================
    Reset & Optical Base Typography
    ============================================================================ */
@@ -206,8 +278,6 @@ body {
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   text-rendering: auto;
-  scrollbar-width: thin;
-  scrollbar-color: var(--border-default) transparent;
   transition: background-color var(--dur-base) var(--ease-out),
     color var(--dur-base) var(--ease-out);
 }
@@ -283,7 +353,7 @@ a {
 }
 
 /* ============================================================================
-   Focus Rings
+   Focus Rings & Skip Link (WUI-P1-19)
    ============================================================================ */
 
 :focus-visible {
@@ -298,13 +368,54 @@ select:focus-visible,
 a:focus-visible,
 [tabindex]:focus-visible {
   outline: 2px solid var(--accent);
-  outline-offset: 1px;
-  box-shadow: 0 0 0 4px var(--accent-soft);
+  outline-offset: 2px;
+}
+
+.eps-composer-input:focus-visible,
+.eps-palette-input:focus-visible {
+  outline: none;
+  box-shadow: none;
+}
+
+.eps-skip-link {
+  position: fixed;
+  top: -100px;
+  left: 10px;
+  z-index: 200;
+  padding: 8px 14px;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  color: var(--accent-text);
+  font-size: 13px;
+  font-weight: 600;
+  text-decoration: none;
+  box-shadow: var(--shadow-md);
+  transition: top var(--dur-fast) var(--ease-out);
+}
+
+.eps-skip-link:focus-visible {
+  top: 10px;
+  outline: 2px solid var(--text-primary);
+  outline-offset: 2px;
 }
 
 /* ============================================================================
-   Subtle Refined Scrollbars
+   Subtle Refined Scrollbars (WUI-P1-04)
    ============================================================================ */
+
+@supports not selector(::-webkit-scrollbar) {
+  html,
+  body,
+  .eps-sidebar-scroll,
+  .eps-scroll-area,
+  .eps-center-scroll,
+  .eps-modal-scroll,
+  .eps-modal-body,
+  .eps-modal-form {
+    scrollbar-width: thin;
+    scrollbar-color: var(--border-default) transparent;
+  }
+}
 
 ::-webkit-scrollbar {
   width: 6px;
@@ -388,6 +499,69 @@ a:focus-visible,
   clip: rect(0, 0, 0, 0);
   white-space: nowrap;
   border: 0;
+}
+
+/* Timestamps (WUI-P1-15) */
+.eps-ts {
+  font-size: 11px;
+  line-height: 1.3;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+/* Calm Loading Skeletons (WUI-P0-07) */
+.eps-loading-state {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 20px 4px;
+  width: 100%;
+  max-width: var(--canvas-max-width, 760px);
+  margin: 0 auto;
+}
+
+.eps-skeleton {
+  display: block;
+  border-radius: var(--radius-sm);
+  background: linear-gradient(
+    90deg,
+    var(--bg-subtle) 0%,
+    var(--bg-hover) 50%,
+    var(--bg-subtle) 100%
+  );
+  background-size: 200% 100%;
+  animation: eps-skeleton-shimmer 1.6s var(--ease-out) infinite;
+}
+
+.eps-skeleton-title {
+  height: 18px;
+  width: 42%;
+}
+
+.eps-skeleton-line {
+  height: 13px;
+  width: 100%;
+}
+
+.eps-skeleton-line.is-short {
+  width: 68%;
+}
+
+.eps-skeleton-card {
+  height: 84px;
+  width: 100%;
+  border-radius: var(--radius-md);
+}
+
+@keyframes eps-skeleton-shimmer {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
 }
 
 kbd {

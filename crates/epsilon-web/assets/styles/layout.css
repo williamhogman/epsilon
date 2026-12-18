@@ -4,6 +4,7 @@
 
 .eps-shell {
   height: 100vh;
+  height: 100dvh;
   width: 100%;
   display: flex;
   overflow: hidden;
@@ -18,8 +19,12 @@
 }
 
 /* ============================================================================
-   Calm Minimalist Left Sidebar
+   Calm Minimalist Left Sidebar (WUI-P0-02, WUI-P1-04, WUI-P1-05)
    ============================================================================ */
+
+.eps-sidebar-backdrop {
+  display: none;
+}
 
 .eps-sidebar {
   width: var(--sidebar-width);
@@ -31,6 +36,17 @@
   overflow: hidden;
   transition: width var(--dur-base) var(--ease-out),
     transform var(--dur-base) var(--ease-out);
+}
+
+@media (min-width: 1025px) {
+  .eps-shell.is-sidebar-collapsed .eps-sidebar {
+    width: 0;
+    min-width: 0;
+    border-right: none;
+    overflow: hidden;
+    transform: translateX(-100%);
+    pointer-events: none;
+  }
 }
 
 .eps-sidebar-top {
@@ -92,18 +108,38 @@
 
 .eps-sidebar-scroll {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
+  scrollbar-gutter: stable;
   padding: 14px 10px 20px;
   display: flex;
   flex-direction: column;
   gap: 18px;
 }
 
-/* Primary Cluster: User Agent + Attention Inbox */
+/* Primary Cluster: User Agent + Attention Inbox — pinned above scroll (WUI-P1-05) */
 .eps-sidebar-primary {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  flex-shrink: 0;
+}
+
+.eps-sidebar > .eps-sidebar-primary {
+  padding: 10px 10px 10px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-sidebar);
+  z-index: 2;
+}
+
+.eps-sidebar-scroll > .eps-sidebar-primary {
+  position: sticky;
+  top: -14px;
+  z-index: 3;
+  background: var(--bg-sidebar);
+  padding: 10px 0 10px;
+  margin-top: -10px;
+  border-bottom: 1px solid var(--border-subtle);
 }
 
 .eps-ua-wrap {
@@ -181,12 +217,6 @@
   color: var(--text-primary);
 }
 
-.eps-sidebar .eps-inbox-shortcut.is-active {
-  background: var(--bg-active);
-  border-color: var(--border-subtle);
-  color: var(--text-primary);
-}
-
 .eps-sidebar .eps-inbox-shortcut.has-pending {
   background: color-mix(in srgb, var(--status-warn) 10%, var(--bg-surface));
   border-color: color-mix(in srgb, var(--status-warn) 34%, transparent);
@@ -196,6 +226,20 @@
 .eps-sidebar .eps-inbox-shortcut.has-pending:hover {
   background: color-mix(in srgb, var(--status-warn) 15%, var(--bg-surface));
   border-color: color-mix(in srgb, var(--status-warn) 48%, transparent);
+}
+
+/* WUI-P1-01: Active Inbox clearly wins over has-pending */
+.eps-sidebar .eps-inbox-shortcut.is-active,
+.eps-sidebar .eps-inbox-shortcut.has-pending.is-active {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 46%, transparent);
+  color: var(--text-primary);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+
+.eps-sidebar .eps-inbox-shortcut.is-active .eps-inbox-ico,
+.eps-sidebar .eps-inbox-shortcut.has-pending.is-active .eps-inbox-ico {
+  color: var(--accent);
 }
 
 .eps-sidebar .eps-inbox-ico {
@@ -288,13 +332,28 @@
   display: flex;
   align-items: center;
   gap: 2px;
-  opacity: 0.65;
+  opacity: 0.85;
   transition: opacity var(--dur-fast) var(--ease-out);
+}
+
+.eps-section-actions .eps-icon-btn-xs {
+  min-width: 26px;
+  height: 26px;
 }
 
 .eps-sidebar-section:hover .eps-section-actions,
 .eps-sidebar-section:focus-within .eps-section-actions {
   opacity: 1;
+}
+
+.eps-icon-btn.is-spinning .eps-ico {
+  animation: eps-spin 700ms linear infinite;
+}
+
+@keyframes eps-spin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 .eps-sidebar-empty {
@@ -639,7 +698,8 @@
   font-size: 11px;
   font-weight: 500;
   cursor: pointer;
-  opacity: 0.6;
+  opacity: 0;
+  pointer-events: none;
   transition: opacity var(--dur-fast) var(--ease-out),
     background var(--dur-fast) var(--ease-out),
     border-color var(--dur-fast) var(--ease-out),
@@ -647,13 +707,54 @@
 }
 
 .eps-sidebar .eps-session-li:hover .eps-promote-btn,
+.eps-sidebar .eps-session-li:focus-within .eps-promote-btn,
 .eps-sidebar .eps-promote-btn:focus-visible {
   opacity: 1;
+  pointer-events: auto;
 }
 
 .eps-sidebar .eps-promote-btn:hover {
   background: var(--bg-hover);
   border-color: var(--border-subtle);
+  color: var(--text-primary);
+}
+
+@media (hover: none), (max-width: 780px) {
+  .eps-sidebar .eps-promote-btn {
+    opacity: 0.85;
+    pointer-events: auto;
+  }
+}
+
+/* Collapsed Background Reflections Toggle (WUI-P0-08) */
+.eps-reflections-wrap {
+  padding: 4px 2px 2px;
+}
+
+.eps-reflections-toggle {
+  width: 100%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: transparent;
+  color: var(--text-muted);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  text-align: left;
+  transition: background var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
+}
+
+.eps-reflections-toggle:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-default);
   color: var(--text-primary);
 }
 
@@ -813,19 +914,8 @@
 }
 
 /* ============================================================================
-   Modals & Command Palette
+   Modals & Command Palette (WUI-P0-01: always opacity 1; WUI-P0-10: no clipping)
    ============================================================================ */
-
-@keyframes eps-modal-in {
-  from {
-    opacity: 0;
-    transform: translateY(6px) scale(0.99);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0) scale(1);
-  }
-}
 
 .eps-modal-backdrop {
   position: fixed;
@@ -834,14 +924,15 @@
   display: flex;
   align-items: flex-start;
   justify-content: center;
-  padding: 11vh 16px 24px;
+  padding: 8vh 16px 24px;
   z-index: 50;
+  opacity: 1;
 }
 
 .eps-modal {
   width: 100%;
   max-width: 496px;
-  max-height: 78vh;
+  max-height: min(86dvh, 86vh);
   display: flex;
   flex-direction: column;
   border-radius: var(--radius-lg);
@@ -850,7 +941,12 @@
   color: var(--text-primary);
   box-shadow: var(--shadow-lg);
   overflow: hidden;
-  animation: eps-modal-in var(--dur-base) var(--ease-out);
+  opacity: 1;
+}
+
+.eps-modal.eps-modal-wide {
+  width: min(720px, 94vw);
+  max-width: min(720px, 94vw);
 }
 
 .eps-palette {
@@ -877,13 +973,18 @@
 
 .eps-modal-body {
   overflow-y: auto;
+  flex: 1 1 auto;
+  min-height: 0;
 }
 
 .eps-modal-form {
-  padding: 18px 20px 20px;
+  padding: 18px 20px 0;
   display: flex;
   flex-direction: column;
   gap: 14px;
+  overflow-y: auto;
+  flex: 1 1 auto;
+  min-height: 0;
 }
 
 .eps-field {
@@ -895,9 +996,13 @@
   color: var(--text-secondary);
 }
 
-.eps-modal .eps-input {
+.eps-modal .eps-input,
+.eps-modal select.eps-input {
   width: 100%;
-  padding: 9px 12px;
+  height: auto;
+  min-height: 38px;
+  padding: 8px 12px;
+  line-height: 1.35;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-default);
   background: var(--bg-surface);
@@ -908,17 +1013,36 @@
     box-shadow var(--dur-fast) var(--ease-out);
 }
 
-.eps-modal .eps-input:focus {
+.eps-modal .eps-input:focus,
+.eps-modal select.eps-input:focus {
   outline: none;
   border-color: var(--accent);
   box-shadow: 0 0 0 3px var(--accent-soft);
 }
 
 .eps-modal-actions {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
   display: flex;
   justify-content: flex-end;
   gap: 8px;
-  margin-top: 6px;
+  margin-top: 4px;
+  padding: 12px 0 18px;
+  background: var(--bg-elevated);
+  border-top: 1px solid var(--border-subtle);
+  flex-shrink: 0;
+}
+
+.eps-modal-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 12px 20px 16px;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  flex-shrink: 0;
 }
 
 .eps-palette-search {
@@ -928,6 +1052,11 @@
   padding: 14px 18px;
   border-bottom: 1px solid var(--border-subtle);
   color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.eps-palette-search:focus-within {
+  border-bottom-color: color-mix(in srgb, var(--accent) 55%, var(--border-subtle));
 }
 
 .eps-palette-search kbd {
@@ -1114,26 +1243,57 @@
 }
 
 /* ============================================================================
-   Responsive Narrow / Mobile Viewports
+   Responsive Tablet & Mobile Overlay Sidebar Drawer (WUI-P0-02, WUI-P1-18)
    ============================================================================ */
 
-@media (max-width: 780px) {
+@media (max-width: 1024px) {
   .eps-sidebar {
     position: fixed;
-    top: 0;
-    left: 0;
-    bottom: 0;
-    width: min(86vw, var(--sidebar-width));
+    inset: 0 auto 0 0;
     z-index: 35;
-    box-shadow: var(--shadow-lg);
+    width: min(300px, 84vw);
+    transform: translateX(-100%);
+    transition: transform 180ms ease;
+    box-shadow: none;
+    pointer-events: none;
   }
 
+  .eps-shell.has-sidebar .eps-sidebar {
+    transform: translateX(0);
+    box-shadow: var(--shadow-lg);
+    pointer-events: auto;
+  }
+
+  .eps-shell.has-sidebar .eps-sidebar-backdrop {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 34;
+    background: rgba(0, 0, 0, 0.48);
+    backdrop-filter: blur(2px);
+    cursor: pointer;
+  }
+
+  .eps-shell.is-sidebar-collapsed .eps-sidebar-backdrop {
+    display: none;
+  }
+}
+
+@media (max-width: 780px) {
   .eps-modal-backdrop {
-    padding: 8vh 12px 16px;
+    padding: 4vh 10px 14px;
+    align-items: center;
   }
 
   .eps-modal {
-    max-height: 84vh;
+    max-height: min(90dvh, 90vh);
+  }
+
+  .eps-modal .eps-input,
+  .eps-modal select.eps-input,
+  .eps-palette-input {
+    font-size: 16px;
+    min-height: 40px;
   }
 
   .eps-pair-status {
@@ -1141,16 +1301,7 @@
     align-items: center;
   }
 
-  .eps-scroll-area {
-    padding: 16px 12px 28px;
-  }
-
-  .eps-composer-dock {
-    padding: 8px 12px 12px;
-  }
-
-  .eps-conn-text,
-  .eps-composer-hints {
+  .eps-conn-text {
     display: none;
   }
 }
