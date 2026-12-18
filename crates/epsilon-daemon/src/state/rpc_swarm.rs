@@ -1648,6 +1648,28 @@ impl DaemonState {
                         "ERR_SUBTREE_CHANGED: subtree under '{root_member}' changed concurrently during non-force kill; retry once quiescent or pass --force"
                     ))));
                 }
+                // `MF-4`: Detect any initially-unloaded target that got loaded or started a
+                // running task concurrently before dirty checks.
+                let newly_loaded = {
+                    let sessions = self.sessions.lock().await;
+                    fresh_targets.iter().any(|(_, sid, _)| {
+                        sessions.contains_key(sid) && !frozen_records.contains_key(sid)
+                    })
+                };
+                let newly_active_task = fresh_targets
+                    .iter()
+                    .any(|(_, sid, _)| self.has_running_tasks_for_session(sid));
+                if newly_loaded || newly_active_task {
+                    drop(swarm);
+                    let to_resume =
+                        Self::prepare_rollback_paused_records(&frozen_records, self.is_draining());
+                    for rec in to_resume {
+                        self.spawn_session_driver(rec);
+                    }
+                    return Err(map_core_err(CoreError::InvalidState(format!(
+                        "ERR_SUBTREE_ACTIVE: subtree under '{root_member}' became active concurrently during non-force kill (newly_loaded={newly_loaded}, newly_active_task={newly_active_task}); stop or cancel first, or pass --force"
+                    ))));
+                }
             }
 
             // Step 3c: Read-only `is_dirty_with_merged_refs()` across ALL targets; if ANY is
@@ -1765,6 +1787,29 @@ impl DaemonState {
                 }
                 return Err(map_core_err(CoreError::InvalidState(format!(
                     "ERR_SUBTREE_CHANGED: subtree under '{root_member}' changed concurrently during non-force kill; retry once quiescent or pass --force"
+                ))));
+            }
+            // `MF-4`: Re-verify under `swarm_arc` + `agent_guards` that no initially-unloaded
+            // target was concurrently loaded into `self.sessions` or started a running task!
+            let newly_loaded = {
+                let sessions = self.sessions.lock().await;
+                fresh_targets.iter().any(|(_, sid, _)| {
+                    sessions.contains_key(sid) && !frozen_records.contains_key(sid)
+                })
+            };
+            let newly_active_task = fresh_targets
+                .iter()
+                .any(|(_, sid, _)| self.has_running_tasks_for_session(sid));
+            if newly_loaded || newly_active_task {
+                drop(swarm);
+                let to_resume =
+                    Self::prepare_rollback_paused_records(&frozen_records, self.is_draining());
+                drop(agent_guards);
+                for rec in to_resume {
+                    self.spawn_session_driver(rec);
+                }
+                return Err(map_core_err(CoreError::InvalidState(format!(
+                    "ERR_SUBTREE_ACTIVE: subtree under '{root_member}' became active concurrently during non-force kill (newly_loaded={newly_loaded}, newly_active_task={newly_active_task}); stop or cancel first, or pass --force"
                 ))));
             }
 

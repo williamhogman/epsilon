@@ -15,17 +15,18 @@
 //!
 //! Zero live API calls (`[D8]`); 100% generic fixtures (`[D59]`).
 
-use std::collections::VecDeque;
-use std::path::Path;
+use std::collections::{BTreeMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use epsilon_core::{
-    ActiveWriterLease, BarrierStatus, CoreError, CoreResult, DisarmReason, ModelClient,
-    ModelEventStream, ModelMessageRole, ModelRequest, ModelStreamEvent, ScopeSyncLog,
-    ScopeSyncOpKind, SubprocessWatchdogConfig,
+    ActiveWriterLease, BarrierStatus, BashOutputEvent, BashRunRequest, BashRunResult, CoreError,
+    CoreResult, DirtyStatus, DisarmReason, ModelClient, ModelEventStream, ModelMessageRole,
+    ModelRequest, ModelStreamEvent, ProcessRunner, SalvageReport, ScopeSyncLog, ScopeSyncOpKind,
+    SubprocessWatchdogConfig, WorkspaceBackend, WorkspaceHandle,
 };
 use epsilon_daemon::{
     DRAIN_REVIVE_FILENAME, DaemonConfig, DaemonServer, DrainReviveEntry, DrainReviveManifest,
@@ -34,8 +35,9 @@ use epsilon_daemon::{
 };
 use epsilon_proto::{
     AgentDisposition, BlockReason, CardLifecycleState, CoreTool, DrainInterruptPhase, DrainPhase,
-    DrainPolicy, EntryKind, LivenessTier, MemberState, PeerId, PromptMode, ScopeId, SessionEntry,
-    SessionId, SwarmId, TokenUsage, ToolCall,
+    DrainPolicy, EntryId, EntryKind, LivenessTier, MemberState, PeerId, PromptMode, ScopeId,
+    SessionEntry, SessionId, SwarmId, TaskId, TaskInfo, TaskState, TokenUsage, ToolCall,
+    WorkspaceMode,
 };
 use futures::stream;
 use serde_json::{Value, json};
@@ -1995,4 +1997,799 @@ async fn e2e_drain_evict_stuck_then_interrupt_active_wedged_and_healthy_workers(
         "0 duplicate revives on post-restart manifest replay"
     );
     running3.shutdown().await.expect("shutdown #3");
+}
+
+// ============================================================================
+// ADR 0015 Review Fix-Round Regressions (MF-1, MF-2, MF-3, MF-4)
+// ============================================================================
+
+/// `ProcessRunner` simulating an unkillable D-state background task whose `kill_task` returns
+/// `Ok(())` while its `TaskState` stays `Running`, proving MF-1 (`begin_or_await_for_shutdown`
+/// MUST NOT overwrite an already-persisted Phase-3 `drain_revive.json` or wipe `salvage_refs`).
+struct DStateStragglerProcessRunner {
+    tasks: Mutex<BTreeMap<TaskId, TaskInfo>>,
+}
+
+impl DStateStragglerProcessRunner {
+    fn new() -> Self {
+        Self {
+            tasks: Mutex::new(BTreeMap::new()),
+        }
+    }
+}
+
+#[async_trait]
+impl ProcessRunner for DStateStragglerProcessRunner {
+    async fn run_bash(
+        &self,
+        req: BashRunRequest,
+        _output_tx: Option<futures::channel::mpsc::UnboundedSender<BashOutputEvent>>,
+    ) -> CoreResult<BashRunResult> {
+        if req.background {
+            let info = self.spawn_background(req).await?;
+            return Ok(BashRunResult {
+                exit_code: None,
+                tail_output: String::new(),
+                truncated: false,
+                spilled_log_path: info.log_path.clone(),
+                backgrounded_task: Some(info),
+                cancelled: false,
+                direnv_notice: None,
+            });
+        }
+        Ok(BashRunResult {
+            exit_code: Some(0),
+            tail_output: "ok".to_string(),
+            truncated: false,
+            spilled_log_path: None,
+            backgrounded_task: None,
+            cancelled: false,
+            direnv_notice: None,
+        })
+    }
+
+    async fn spawn_background(&self, req: BashRunRequest) -> CoreResult<TaskInfo> {
+        let task_id = TaskId::from("task-dstate-straggler");
+        let info = TaskInfo {
+            id: task_id.clone(),
+            session_id: req.session_id,
+            command: req.command,
+            cwd: req.cwd,
+            state: TaskState::Running,
+            started_at_ms: 1,
+            finished_at_ms: None,
+            log_path: Some("/tmp/dstate-straggler.log".to_string()),
+        };
+        self.tasks.lock().unwrap().insert(task_id, info.clone());
+        Ok(info)
+    }
+
+    async fn task_status(&self, task_id: &TaskId) -> CoreResult<TaskInfo> {
+        self.tasks
+            .lock()
+            .unwrap()
+            .get(task_id)
+            .cloned()
+            .ok_or_else(|| CoreError::NotFound(format!("task '{task_id}' not found")))
+    }
+
+    async fn send_input(&self, _task_id: &TaskId, _input: &str) -> CoreResult<()> {
+        Ok(())
+    }
+
+    async fn kill_task(&self, _task_id: &TaskId) -> CoreResult<()> {
+        // Deliberately leave `TaskState::Running` to simulate an unkillable D-state survivor.
+        Ok(())
+    }
+
+    async fn cancel_foreground(&self, _session_id: &SessionId) -> CoreResult<bool> {
+        Ok(false)
+    }
+}
+
+/// Regression MF-1: `begin_or_await_for_shutdown` MUST return the completed Phase-3 snapshot
+/// verbatim without re-running drain or overwriting `drain_revive.json` / `salvage_refs` even
+/// when a D-state/straggler survivor leaves `running_tasks > 0`.
+#[tokio::test]
+async fn reg_mf1_shutdown_preserves_phase3_manifest_and_salvage_on_straggler() {
+    let home = TempDir::new().expect("home tempdir");
+    let repo = TempDir::new().expect("repo tempdir");
+    init_git_repo(repo.path());
+
+    let model = Arc::new(GatedModelClient::new(Some("gated-mf1-turn")));
+    model.push_script(
+        "spawn-dstate-bg",
+        Ok(tool_call_events(
+            "call-dstate-bg",
+            json!({ "command": "dstate-io", "background": true }),
+        )),
+    );
+    model.push_script("spawn-dstate-bg", Ok(ok_text_events("bg spawned")));
+
+    let straggler_runner = Arc::new(DStateStragglerProcessRunner::new());
+    let cfg = DaemonConfig::for_home_dir(home.path())
+        .with_model(model.clone())
+        .with_process(straggler_runner);
+    let running = DaemonServer::bind(cfg).await.expect("bind").spawn();
+    let client = RpcClient::connect_unix(running.socket_path())
+        .await
+        .expect("connect");
+
+    client
+        .call(
+            "swarm.create",
+            json!({
+                "title": "mf1",
+                "swarm_id": "sw-mf1",
+                "base_repo_path": repo.path().display().to_string(),
+            }),
+        )
+        .await
+        .expect("create swarm");
+    let spawned = client
+        .call(
+            "swarm.add",
+            json!({
+                "swarm_id": "sw-mf1",
+                "requester": "coordinator",
+                "name": "worker-1",
+                "workspace_mode": "worktree",
+                "start": false,
+            }),
+        )
+        .await
+        .expect("add worker-1");
+    let worker_sid = spawned["members"][0]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let wt_path = PathBuf::from(spawned["members"][0]["workspace_path"].as_str().unwrap());
+
+    // First turn spawns the unkillable D-state background task.
+    client
+        .call(
+            "session.prompt",
+            json!({
+                "session_id": worker_sid,
+                "text": "spawn-dstate-bg",
+            }),
+        )
+        .await
+        .expect("send bg spawn turn");
+    wait_for_condition(Duration::from_secs(5), || {
+        let c = &client;
+        async move {
+            let info = c.call("daemon.info", json!({})).await.ok();
+            info.as_ref().and_then(|v| v["active_turns"].as_u64()) == Some(0)
+                && info
+                    .as_ref()
+                    .and_then(|v| v["running_tasks"].as_u64())
+                    .unwrap_or(0)
+                    >= 1
+        }
+    })
+    .await;
+
+    // Dirty the worktree and start a gated active turn so Phase 2 interrupts + salvages it!
+    std::fs::write(wt_path.join("wip_mf1.txt"), "precious-wip\n").expect("write dirty file");
+    let entered = model.entered_notify.notified();
+    tokio::pin!(entered);
+    entered.as_mut().enable();
+    client
+        .call(
+            "session.prompt",
+            json!({
+                "session_id": worker_sid,
+                "text": "gated-mf1-turn",
+            }),
+        )
+        .await
+        .expect("send gated turn");
+    entered.await;
+
+    let drain_resp = client
+        .call(
+            "daemon.drain",
+            json!({
+                "policy": "evict_stuck_then_interrupt_active",
+                "timeout_ms": 50,
+            }),
+        )
+        .await
+        .expect("drain phase 3");
+    let state = running.state();
+    let orig_drain_id = drain_resp["drain_id"].as_u64().unwrap();
+    let orig_revive_count = drain_resp["revive_count"].as_u64().unwrap();
+    let orig_salvage_refs = state.drain_controller().salvage_refs_snapshot();
+    assert!(orig_revive_count >= 1, "expected >=1 revive entry");
+    assert!(
+        !orig_salvage_refs.is_empty(),
+        "expected [D35] salvage ref from Phase 2"
+    );
+    assert!(
+        drain_resp["running_tasks"].as_u64().unwrap_or(0) >= 1,
+        "expected D-state straggler task to remain Running after Phase 3"
+    );
+
+    let revive_path = home.path().join(DRAIN_REVIVE_FILENAME);
+    let manifest_bytes_before = std::fs::read(&revive_path).expect("read Phase-3 manifest");
+
+    // Trigger SIGTERM shutdown coordination AFTER Phase 3 completed with `running_tasks >= 1`!
+    let shutdown_snap = state
+        .drain_controller()
+        .begin_or_await_for_shutdown(
+            Arc::clone(&state),
+            DrainPolicy::EvictStuckThenInterruptActive,
+            250,
+        )
+        .await;
+
+    assert_eq!(
+        shutdown_snap.drain_id, orig_drain_id,
+        "MF-1: shutdown MUST NOT start a second drain after Phase 3 already completed"
+    );
+    assert_eq!(
+        shutdown_snap.revive_count as u64, orig_revive_count,
+        "MF-1: revive_count must be preserved"
+    );
+    let after_salvage_refs = state.drain_controller().salvage_refs_snapshot();
+    assert_eq!(
+        after_salvage_refs, orig_salvage_refs,
+        "MF-1: salvage_refs must NOT be wiped"
+    );
+    let manifest_bytes_after = std::fs::read(&revive_path).expect("manifest still present");
+    assert_eq!(
+        manifest_bytes_before, manifest_bytes_after,
+        "MF-1: drain_revive.json must remain byte-identical"
+    );
+
+    model.release_notify.notify_waiters();
+    drop(client);
+    running.shutdown().await.expect("shutdown");
+}
+
+/// Regression MF-2: `cancel_drain` awaits the in-flight drain task in `task_slot` before
+/// unlinking `drain_revive.json` (and `StrictWait` re-checks cancellation before writing),
+/// and a subsequent `start_or_attach` acquires `task_slot` before mutating `inner`.
+#[tokio::test]
+async fn reg_mf2_cancel_drain_awaits_task_slot_and_blocks_late_manifest_write() {
+    let home = tempfile::tempdir().expect("home tempdir");
+    let ws = tempfile::tempdir().expect("ws tempdir");
+
+    let model = Arc::new(GatedModelClient::new(Some("in-flight turn for MF-2")));
+    let cfg = DaemonConfig::for_home_dir(home.path()).with_model(model.clone());
+    let running = DaemonServer::bind(cfg).await.expect("bind").spawn();
+    let client1 = RpcClient::connect_unix(running.socket_path())
+        .await
+        .expect("connect #1");
+    let client2 = RpcClient::connect_unix(running.socket_path())
+        .await
+        .expect("connect #2");
+
+    let created = client1
+        .call(
+            "session.create",
+            json!({ "workspace_path": ws.path().display().to_string() }),
+        )
+        .await
+        .expect("create session");
+    let sid = created["session_id"].as_str().unwrap().to_string();
+
+    let entered = model.entered_notify.notified();
+    tokio::pin!(entered);
+    entered.as_mut().enable();
+    client1
+        .call(
+            "session.prompt",
+            json!({ "session_id": sid, "text": "in-flight turn for MF-2" }),
+        )
+        .await
+        .expect("send turn");
+    entered.await;
+
+    // Start StrictWait drain (waiting in Phase 1).
+    let sock = running.socket_path().to_path_buf();
+    let drain1_task = tokio::spawn(async move {
+        let c = RpcClient::connect_unix(&sock).await.expect("c");
+        c.call(
+            "daemon.drain",
+            json!({ "policy": "strict_wait", "timeout_ms": 10_000 }),
+        )
+        .await
+    });
+
+    wait_for_condition(Duration::from_secs(3), || {
+        let st = running.state();
+        async move { st.drain_controller().snapshot().phase == DrainPhase::Phase1Cooperative }
+    })
+    .await;
+
+    // Release the turn AND cancel drain #1 simultaneously (the exact MF-2 race window!).
+    model.release_notify.notify_waiters();
+    let cancel_resp = client2
+        .call(
+            "daemon.drain",
+            json!({ "cancel_drain": true, "drain_id": 1 }),
+        )
+        .await
+        .expect("cancel_drain");
+    assert_eq!(cancel_resp["cancelled"].as_bool(), Some(true));
+
+    let drain1_snap = drain1_task.await.expect("join drain1").expect("drain1 rpc");
+    assert_eq!(drain1_snap["phase"].as_str(), Some("cancelled"));
+
+    // Even after letting any stray scheduled tasks run, `drain_revive.json` MUST NOT exist!
+    tokio::task::yield_now().await;
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(
+        !home.path().join("drain_revive.json").exists(),
+        "MF-2: cancelled StrictWait task must never write a late drain_revive.json"
+    );
+
+    // Immediately starting drain #2 must cleanly succeed with `drain_id == 2`.
+    let drain2_snap = client2
+        .call(
+            "daemon.drain",
+            json!({ "policy": "strict_wait", "timeout_ms": 2_000 }),
+        )
+        .await
+        .expect("drain #2");
+    assert_eq!(drain2_snap["drain_id"].as_u64(), Some(2));
+    assert_eq!(drain2_snap["phase"].as_str(), Some("complete"));
+
+    drop(client1);
+    drop(client2);
+    running.shutdown().await.expect("shutdown");
+}
+
+/// Regression MF-3: Once scope anti-entropy completes, `Blocked(SyncPending)` MUST be cleared to
+/// `Idle { implicit: true, .. }` in BOTH `session_dispositions` AND persisted `swarm.json` member
+/// disposition — both when discarded for a remote lease holder AND when local CAS is a no-op!
+#[tokio::test]
+async fn reg_mf3_anti_entropy_clears_sync_pending_on_discard_and_local_noop() {
+    let home = TempDir::new().expect("home tempdir");
+    let repo = TempDir::new().expect("repo tempdir");
+    init_git_repo(repo.path());
+
+    // Boot #1: create swarm with two members and commit a completed turn on `m-local-noop` so
+    // its stale `expected_head_id` will be a CAS no-op on boot #2.
+    let model1 = Arc::new(GatedModelClient::new(None));
+    let cfg1 = DaemonConfig::for_home_dir(home.path()).with_model(model1);
+    let running1 = DaemonServer::bind(cfg1).await.expect("bind #1").spawn();
+    let client1 = RpcClient::connect_unix(running1.socket_path())
+        .await
+        .expect("connect #1");
+
+    client1
+        .call(
+            "swarm.create",
+            json!({
+                "title": "mf3",
+                "swarm_id": "sw-mf3",
+                "base_repo_path": repo.path().display().to_string(),
+            }),
+        )
+        .await
+        .expect("create swarm");
+    let s_remote = client1
+        .call(
+            "swarm.add",
+            json!({
+                "swarm_id": "sw-mf3",
+                "requester": "coordinator",
+                "name": "m-remote",
+                "workspace_mode": "worktree",
+                "start": false,
+            }),
+        )
+        .await
+        .expect("add m-remote");
+    let sid_remote = SessionId::from(s_remote["members"][0]["session_id"].as_str().unwrap());
+
+    let s_noop = client1
+        .call(
+            "swarm.add",
+            json!({
+                "swarm_id": "sw-mf3",
+                "requester": "coordinator",
+                "name": "m-local-noop",
+                "workspace_mode": "worktree",
+                "start": false,
+            }),
+        )
+        .await
+        .expect("add m-local-noop");
+    let sid_noop = SessionId::from(s_noop["members"][0]["session_id"].as_str().unwrap());
+
+    client1
+        .call(
+            "session.prompt",
+            json!({ "session_id": sid_noop, "text": "already finished turn" }),
+        )
+        .await
+        .expect("send m-local-noop");
+    wait_for_condition(Duration::from_secs(5), || {
+        let c = &client1;
+        async move {
+            c.call("daemon.info", json!({}))
+                .await
+                .ok()
+                .and_then(|v| v["active_turns"].as_u64())
+                == Some(0)
+        }
+    })
+    .await;
+
+    drop(client1);
+    running1.shutdown().await.expect("shutdown #1");
+
+    // Persist a mesh-replicated `drain_revive.json` with BOTH members.
+    let scope_remote = ScopeId::new("scope-mf3-remote").unwrap();
+    let scope_local = ScopeId::new("scope-mf3-local").unwrap();
+    let manifest = DrainReviveManifest {
+        version: 2,
+        created_at_ms: 1_700_000_000_000,
+        entries: vec![
+            DrainReviveEntry {
+                session_id: sid_remote.clone(),
+                swarm_id: Some(SwarmId::from("sw-mf3")),
+                member: Some("m-remote".to_string()),
+                member_state: Some(MemberState::Working),
+                mesh_replicated: true,
+                scope_id: Some(scope_remote.clone()),
+                queued_prompts: Vec::new(),
+                pending_work: vec![DrainReviveWork::Prompt {
+                    revive_op_id: "mf3-remote-op-1".to_string(),
+                    text: "would run on remote lease holder".to_string(),
+                    mode: PromptMode::FollowUp,
+                    expected_epoch: None,
+                }],
+            },
+            DrainReviveEntry {
+                session_id: sid_noop.clone(),
+                swarm_id: Some(SwarmId::from("sw-mf3")),
+                member: Some("m-local-noop".to_string()),
+                member_state: Some(MemberState::Working),
+                mesh_replicated: true,
+                scope_id: Some(scope_local.clone()),
+                queued_prompts: Vec::new(),
+                pending_work: vec![DrainReviveWork::RunExistingHead {
+                    // Superseded head id -> CAS will cleanly skip dispatch!
+                    expected_head_id: Some(EntryId::from("ent-superseded-head")),
+                    revive_op_id: "mf3-local-noop-op-1".to_string(),
+                }],
+            },
+        ],
+    };
+    std::fs::write(
+        home.path().join("drain_revive.json"),
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .expect("write manifest");
+
+    // Boot #2: `DaemonServer::bind` runs `apply_drain_revive_manifest()` -> both members held in
+    // `Blocked(SyncPending)`.
+    let model2 = Arc::new(GatedModelClient::new(None));
+    let cfg2 = DaemonConfig::for_home_dir(home.path()).with_model(model2);
+    let running2 = DaemonServer::bind(cfg2).await.expect("bind #2").spawn();
+    let state2 = running2.state();
+
+    assert_eq!(
+        state2.session_disposition(&sid_remote),
+        Some(AgentDisposition::Blocked {
+            reason: BlockReason::SyncPending
+        })
+    );
+    assert_eq!(
+        state2.session_disposition(&sid_noop),
+        Some(AgentDisposition::Blocked {
+            reason: BlockReason::SyncPending
+        })
+    );
+
+    let local_peer = PeerId::parse("peer-local-mf3").unwrap();
+    let remote_peer = PeerId::parse("peer-remote-mf3").unwrap();
+
+    // 1. Remote lease holder -> discarded, BOTH session + persisted swarm disposition cleared!
+    let mut remote_lease = ActiveWriterLease::new_default(1, remote_peer.clone(), 100).unwrap();
+    remote_lease.enter_sync_pending();
+    remote_lease.mark_sync_ready();
+    let out_remote = state2
+        .complete_scope_anti_entropy_and_revive(&scope_remote, remote_lease, &local_peer)
+        .await
+        .expect("complete remote scope");
+    assert_eq!(
+        out_remote,
+        ScopeSyncReviveOutcome::DiscardedRemoteLeaseHolder {
+            holder_peer: remote_peer,
+            discarded_count: 1,
+        }
+    );
+    assert!(
+        matches!(
+            state2.session_disposition(&sid_remote),
+            Some(AgentDisposition::Idle { implicit: true, .. })
+        ),
+        "MF-3: session disposition must clear SyncPending on remote discard, got {:?}",
+        state2.session_disposition(&sid_remote)
+    );
+
+    // 2. Local lease holder with CAS no-op -> skipped, BOTH session + persisted swarm disposition cleared!
+    let mut local_lease = ActiveWriterLease::new_default(1, local_peer.clone(), 100).unwrap();
+    local_lease.enter_sync_pending();
+    local_lease.mark_sync_ready();
+    let out_local = state2
+        .complete_scope_anti_entropy_and_revive(&scope_local, local_lease, &local_peer)
+        .await
+        .expect("complete local scope");
+    assert_eq!(
+        out_local,
+        ScopeSyncReviveOutcome::AppliedLocalLeaseHolder {
+            applied_count: 0,
+            skipped_count: 1,
+        }
+    );
+    assert!(
+        matches!(
+            state2.session_disposition(&sid_noop),
+            Some(AgentDisposition::Idle { implicit: true, .. })
+        ),
+        "MF-3: session disposition must clear SyncPending on CAS no-op, got {:?}",
+        state2.session_disposition(&sid_noop)
+    );
+
+    // Verify persisted `roster.json` on disk ALSO cleared BOTH members out of `Blocked(SyncPending)`!
+    let roster_json: Value = serde_json::from_str(
+        &std::fs::read_to_string(
+            home.path()
+                .join("swarms")
+                .join("sw-mf3")
+                .join("roster.json"),
+        )
+        .expect("read roster.json"),
+    )
+    .expect("parse roster.json");
+    for member_name in ["m-remote", "m-local-noop"] {
+        let disp = &roster_json["members"][member_name]["disposition"];
+        assert_eq!(
+            disp["disposition"].as_str(),
+            Some("idle"),
+            "MF-3: persisted roster.json disposition for '{member_name}' must be cleared to idle, got {disp}"
+        );
+    }
+
+    running2.shutdown().await.expect("shutdown #2");
+}
+
+/// Deterministic `WorkspaceBackend` wrapper that invokes a one-shot hook inside
+/// `is_dirty_with_merged_refs` (Step 3c of `rpc_swarm_kill_recursive(force=false)`) to simulate
+/// an initially-unloaded descendant session being concurrently loaded before Step 3d (`MF-4`).
+type AsyncHook =
+    Box<dyn FnOnce() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send>;
+
+struct HookWorkspaceBackend {
+    inner: Arc<dyn WorkspaceBackend>,
+    on_dirty_check: Arc<Mutex<Option<AsyncHook>>>,
+}
+
+#[async_trait]
+impl WorkspaceBackend for HookWorkspaceBackend {
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+    async fn detect(&self, repo_path: &str) -> CoreResult<bool> {
+        self.inner.detect(repo_path).await
+    }
+    async fn create(
+        &self,
+        repo_path: &str,
+        name: &str,
+        mode: WorkspaceMode,
+    ) -> CoreResult<WorkspaceHandle> {
+        self.inner.create(repo_path, name, mode).await
+    }
+    async fn fork(&self, source: &WorkspaceHandle, new_name: &str) -> CoreResult<WorkspaceHandle> {
+        self.inner.fork(source, new_name).await
+    }
+    async fn is_dirty(&self, handle: &WorkspaceHandle) -> CoreResult<DirtyStatus> {
+        self.inner.is_dirty(handle).await
+    }
+    async fn is_dirty_with_merged_refs(
+        &self,
+        handle: &WorkspaceHandle,
+        extra_merged_refs: &[String],
+    ) -> CoreResult<DirtyStatus> {
+        let cb = self
+            .on_dirty_check
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some(f) = cb {
+            f().await;
+        }
+        self.inner
+            .is_dirty_with_merged_refs(handle, extra_merged_refs)
+            .await
+    }
+    async fn remove(&self, handle: &WorkspaceHandle, force: bool) -> CoreResult<()> {
+        self.inner.remove(handle, force).await
+    }
+    async fn remove_with_merged_refs(
+        &self,
+        handle: &WorkspaceHandle,
+        force: bool,
+        extra_merged_refs: &[String],
+    ) -> CoreResult<()> {
+        self.inner
+            .remove_with_merged_refs(handle, force, extra_merged_refs)
+            .await
+    }
+    async fn salvage(&self, handle: &WorkspaceHandle) -> CoreResult<SalvageReport> {
+        self.inner.salvage(handle).await
+    }
+}
+
+/// Regression MF-4: `swarm.kill(recursive=true, force=false)` MUST fail closed with
+/// `ERR_SUBTREE_ACTIVE` (and roll back `terminating = false` on already-frozen targets) if an
+/// initially-unloaded descendant session is concurrently loaded into `self.sessions` between
+/// Step 2 and Step 3d.
+#[tokio::test]
+async fn reg_mf4_recursive_kill_force_false_rejects_concurrently_loaded_unloaded_target() {
+    let home = TempDir::new().expect("home tempdir");
+    let repo = TempDir::new().expect("repo tempdir");
+    init_git_repo(repo.path());
+
+    // Boot #1: create `sw-mf4` with `lead` -> `child-unloaded`, then shut down so NEITHER is in
+    // `self.sessions` on boot #2.
+    {
+        let model1 = Arc::new(GatedModelClient::new(None));
+        let cfg1 = DaemonConfig::for_home_dir(home.path()).with_model(model1);
+        let running1 = DaemonServer::bind(cfg1).await.expect("bind #1").spawn();
+        let c1 = RpcClient::connect_unix(running1.socket_path())
+            .await
+            .expect("connect #1");
+        c1.call(
+            "swarm.create",
+            json!({
+                "title": "mf4",
+                "swarm_id": "sw-mf4",
+                "base_repo_path": repo.path().display().to_string(),
+            }),
+        )
+        .await
+        .expect("create swarm");
+        c1.call(
+            "swarm.add",
+            json!({
+                "swarm_id": "sw-mf4",
+                "requester": "coordinator",
+                "name": "lead",
+                "workspace_mode": "worktree",
+                "start": false,
+            }),
+        )
+        .await
+        .expect("add lead");
+        c1.call(
+            "swarm.add",
+            json!({
+                "swarm_id": "sw-mf4",
+                "requester": "lead",
+                "name": "child-unloaded",
+                "workspace_mode": "fork",
+                "start": false,
+            }),
+        )
+        .await
+        .expect("add child-unloaded");
+        drop(c1);
+        running1.shutdown().await.expect("shutdown #1");
+    }
+
+    // Boot #2 with `HookWorkspaceBackend`: load ONLY `lead` (leaving `child-unloaded` unloaded!),
+    // and arm the Step-3c dirty-check hook to concurrently load `child-unloaded` via `swarm.send`!
+    let hook_slot: Arc<Mutex<Option<AsyncHook>>> = Arc::new(Mutex::new(None));
+    let hook_ws = Arc::new(HookWorkspaceBackend {
+        inner: Arc::new(epsilon_workspace::GitWorktreeBackend::new()),
+        on_dirty_check: Arc::clone(&hook_slot),
+    });
+
+    let model2 = Arc::new(GatedModelClient::new(Some(
+        "concurrent wake during kill pre-gate",
+    )));
+    let cfg2 = DaemonConfig::for_home_dir(home.path())
+        .with_model(model2.clone())
+        .with_workspace(hook_ws);
+    let running2 = DaemonServer::bind(cfg2).await.expect("bind #2").spawn();
+    let client = RpcClient::connect_unix(running2.socket_path())
+        .await
+        .expect("connect #2");
+
+    // Discover `child-unloaded`'s session_id from `swarm.status` WITHOUT loading it into `sessions`.
+    let info_before = client
+        .call("swarm.status", json!({ "swarm_id": "sw-mf4" }))
+        .await
+        .expect("swarm.status");
+    let child_sid = info_before["roster"]["members"]["child-unloaded"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Arm Step-3c hook: right after Step 3a freezes loaded targets (`child-unloaded` is NOT yet in
+    // `sessions`), concurrently prompt `child-unloaded` so it loads into `self.sessions`!
+    let sock_for_hook = running2.socket_path().to_path_buf();
+    let entered_for_hook = Arc::clone(&model2.entered_notify);
+    *hook_slot.lock().unwrap() = Some(Box::new(move || {
+        Box::pin(async move {
+            let entered = entered_for_hook.notified();
+            tokio::pin!(entered);
+            entered.as_mut().enable();
+            let c = RpcClient::connect_unix(&sock_for_hook)
+                .await
+                .expect("hook connect");
+            c.call(
+                "session.prompt",
+                json!({
+                    "session_id": child_sid,
+                    "text": "concurrent wake during kill pre-gate",
+                }),
+            )
+            .await
+            .expect("hook session.prompt");
+            entered.await;
+        })
+    }));
+
+    // Attempt non-force recursive kill of `lead` -> MUST fail closed with `ERR_SUBTREE_ACTIVE`!
+    let kill_err = client
+        .call(
+            "swarm.kill",
+            json!({
+                "swarm_id": "sw-mf4",
+                "member": "lead",
+                "requester": "coordinator",
+                "recursive": true,
+                "force": false,
+            }),
+        )
+        .await
+        .expect_err("MF-4: non-force kill must reject concurrently loaded unloaded target");
+    assert!(
+        kill_err.to_string().contains("ERR_SUBTREE_ACTIVE"),
+        "expected ERR_SUBTREE_ACTIVE, got: {kill_err}"
+    );
+
+    // Release the concurrent turn and verify BOTH `lead` and `child-unloaded` remain alive & usable!
+    model2.release_notify.notify_waiters();
+    wait_for_condition(Duration::from_secs(5), || {
+        let c = &client;
+        async move {
+            c.call("daemon.info", json!({}))
+                .await
+                .ok()
+                .and_then(|v| v["active_turns"].as_u64())
+                == Some(0)
+        }
+    })
+    .await;
+
+    let status = client
+        .call("swarm.status", json!({ "swarm_id": "sw-mf4" }))
+        .await
+        .expect("swarm.status");
+    for name in ["lead", "child-unloaded"] {
+        let m = &status["roster"]["members"][name];
+        assert!(
+            !matches!(m["state"].as_str(), Some("killed") | Some("stopped")),
+            "MF-4: '{name}' must remain alive after rollback, got state {:?}",
+            m["state"]
+        );
+        assert!(
+            PathBuf::from(m["workspace_path"].as_str().unwrap()).exists(),
+            "MF-4: '{name}' worktree must remain intact"
+        );
+    }
+
+    drop(client);
+    running2.shutdown().await.expect("shutdown #2");
 }

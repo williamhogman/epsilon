@@ -316,6 +316,14 @@ impl DrainController {
             .clone()
     }
 
+    pub fn salvage_refs_snapshot(&self) -> BTreeMap<SessionId, String> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .salvage_refs
+            .clone()
+    }
+
     /// Arm a deterministic Phase-2 barrier for integration testing (`INT-F2-05`, `INT-F2-06`).
     /// Returns `(phase2_entered, release_phase2)`.
     pub fn arm_phase2_hold(&self) -> (Arc<Notify>, Arc<Notify>) {
@@ -408,11 +416,13 @@ impl DrainController {
             Start(u64),
         }
 
-        let action = {
-            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        // Fast-path: if a drain is already in-flight, attach or reject without contending on
+        // `task_slot`.
+        let fast_attach = {
+            let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             if inner.is_in_flight() {
                 if attach_wait {
-                    Action::Attach(inner.drain_id, self.snapshot_tx.subscribe())
+                    Some(Action::Attach(inner.drain_id, self.snapshot_tx.subscribe()))
                 } else {
                     return Err(RpcError::new(
                         error_codes::ALREADY_DRAINING,
@@ -430,22 +440,107 @@ impl DrainController {
                     })));
                 }
             } else {
-                let drain_id = inner.next_drain_id;
-                inner.next_drain_id = inner.next_drain_id.saturating_add(1);
-                inner.drain_id = drain_id;
-                inner.phase = DrainPhase::Phase0Quiesce;
-                inner.policy = Some(policy);
-                inner.entered_point_of_no_return = false;
-                inner.phase3_manifest_written = false;
-                inner.timed_out = false;
-                inner.revive_count = 0;
-                inner.salvage_refs.clear();
-                inner.phase2_revives.clear();
-                inner.evicted_sessions.clear();
-                inner.last_phase3_entries.clear();
-                state.draining.store(true, Ordering::SeqCst);
-                self.publish_snapshot_locked(&inner);
-                Action::Start(drain_id)
+                None
+            }
+        };
+
+        // Start path (`MF-2`): acquire `task_slot` BEFORE transitioning `inner` to
+        // `Phase0Quiesce`, re-check `inner.is_in_flight()`, and unconditionally `.await` any
+        // prior `JoinHandle` from `slot.take()` before spawning the new `run_drain_task`.
+        let action = if let Some(action) = fast_attach {
+            action
+        } else {
+            let mut slot = self.task_slot.lock().await;
+            let race_attach = {
+                let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                if inner.is_in_flight() {
+                    if attach_wait {
+                        Some(Action::Attach(inner.drain_id, self.snapshot_tx.subscribe()))
+                    } else {
+                        return Err(RpcError::new(
+                            error_codes::ALREADY_DRAINING,
+                            format!(
+                                "ALREADY_DRAINING: drain {} is already active in phase {:?}",
+                                inner.drain_id, inner.phase
+                            ),
+                        )
+                        .with_data(json!({
+                            "code": "ALREADY_DRAINING",
+                            "drain_id": inner.drain_id,
+                            "phase": inner.phase,
+                            "active_turns": inner.active_turns,
+                            "running_tasks": inner.running_tasks,
+                        })));
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(action) = race_attach {
+                drop(slot);
+                action
+            } else {
+                if let Some(prev) = slot.take() {
+                    let _ = prev.await;
+                }
+                let start_or_attach = {
+                    let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                    if inner.is_in_flight() {
+                        if attach_wait {
+                            Action::Attach(inner.drain_id, self.snapshot_tx.subscribe())
+                        } else {
+                            return Err(RpcError::new(
+                                error_codes::ALREADY_DRAINING,
+                                format!(
+                                    "ALREADY_DRAINING: drain {} is already active in phase {:?}",
+                                    inner.drain_id, inner.phase
+                                ),
+                            )
+                            .with_data(json!({
+                                "code": "ALREADY_DRAINING",
+                                "drain_id": inner.drain_id,
+                                "phase": inner.phase,
+                                "active_turns": inner.active_turns,
+                                "running_tasks": inner.running_tasks,
+                            })));
+                        }
+                    } else {
+                        let drain_id = inner.next_drain_id;
+                        inner.next_drain_id = inner.next_drain_id.saturating_add(1);
+                        inner.drain_id = drain_id;
+                        inner.phase = DrainPhase::Phase0Quiesce;
+                        inner.policy = Some(policy);
+                        inner.entered_point_of_no_return = false;
+                        inner.phase3_manifest_written = false;
+                        inner.timed_out = false;
+                        inner.revive_count = 0;
+                        inner.salvage_refs.clear();
+                        inner.phase2_revives.clear();
+                        inner.evicted_sessions.clear();
+                        inner.last_phase3_entries.clear();
+                        state.draining.store(true, Ordering::SeqCst);
+                        self.publish_snapshot_locked(&inner);
+                        Action::Start(drain_id)
+                    }
+                };
+                match start_or_attach {
+                    Action::Attach(active_id, rx) => {
+                        drop(slot);
+                        Action::Attach(active_id, rx)
+                    }
+                    Action::Start(drain_id) => {
+                        let rx = self.snapshot_tx.subscribe();
+                        let controller = Arc::clone(self);
+                        let state_for_task = Arc::clone(&state);
+                        *slot = Some(tokio::spawn(async move {
+                            controller
+                                .run_drain_task(state_for_task, drain_id, policy, timeout_ms, false)
+                                .await
+                        }));
+                        drop(slot);
+                        Action::Attach(drain_id, rx)
+                    }
+                }
             }
         };
 
@@ -459,31 +554,7 @@ impl DrainController {
                     .await;
                 Ok(rx.borrow().clone())
             }
-            Action::Start(drain_id) => {
-                let mut rx = self.snapshot_tx.subscribe();
-                {
-                    let mut slot = self.task_slot.lock().await;
-                    if let Some(prev) = slot.take()
-                        && prev.is_finished()
-                    {
-                        let _ = prev.await;
-                    }
-                    let controller = Arc::clone(self);
-                    let state_for_task = Arc::clone(&state);
-                    *slot = Some(tokio::spawn(async move {
-                        controller
-                            .run_drain_task(state_for_task, drain_id, policy, timeout_ms, false)
-                            .await
-                    }));
-                }
-                let _ = rx
-                    .wait_for(|s| {
-                        s.drain_id == drain_id
-                            && matches!(s.phase, DrainPhase::Complete | DrainPhase::Cancelled)
-                    })
-                    .await;
-                Ok(rx.borrow().clone())
-            }
+            Action::Start(_) => unreachable!("Start path converts to Attach after spawning"),
         }
     }
 
@@ -558,6 +629,13 @@ impl DrainController {
 
         state.drain_notify.notify_waiters();
 
+        // Wait for any in-flight drain task owned in `task_slot` to exit BEFORE unlinking
+        // `drain_revive.json` and resuming paused sessions (`MF-2`).
+        let prev_handle = self.task_slot.lock().await.take();
+        if let Some(handle) = prev_handle {
+            let _ = handle.await;
+        }
+
         // Remove partial `drain_revive.json` (ignoring NotFound).
         let revive_path = state.drain_revive_path();
         if let Err(err) = tokio::fs::remove_file(&revive_path).await
@@ -603,13 +681,16 @@ impl DrainController {
         policy: DrainPolicy,
         shutdown_drain_budget_ms: u64,
     ) -> DrainSnapshot {
+        // Hold `task_slot` across shutdown drain coordination (`MF-2`) so no concurrent RPC
+        // `start_or_attach` can race between Step 1, Step 2, and Step 3.
+        let mut slot = self.task_slot.lock().await;
+
         // 1. If a drain task is currently owned in `task_slot`, await it cleanly first!
         //    - If it is `EvictStuckThenInterruptActive` OR already in Phase 2/3, ALWAYS await
         //      it through Phase 3 completion (NEVER abort active salvage/reap!).
         //    - If it is a `StrictWait` still in Phase 0/1, await up to `shutdown_drain_budget_ms`
         //      before upgrading cleanly into bounded Phase 2+3 shutdown drain.
-        let existing_handle = self.task_slot.lock().await.take();
-        if let Some(mut handle) = existing_handle {
+        if let Some(mut handle) = slot.take() {
             let (is_strict_wait, past_p2) = {
                 let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
                 (
@@ -633,16 +714,15 @@ impl DrainController {
             }
         }
 
-        // 2. Check whether Phase 3 already completed with zero remaining active work.
-        let active_turns = state.active_drivers_count().await;
-        let running_tasks = state.running_tasks_count().await;
+        // 2. Check whether Phase 3 already completed while still draining (`MF-1`):
+        //    NEVER overwrite an already-persisted Phase-3 `drain_revive.json` or wipe
+        //    `phase2_revives`/`salvage_refs` even if a D-state/straggler survivor left
+        //    `active_turns > 0` or `running_tasks > 0`.
         {
             let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             if inner.phase == DrainPhase::Complete
                 && inner.phase3_manifest_written
                 && state.is_draining()
-                && active_turns == 0
-                && running_tasks == 0
             {
                 return inner.to_snapshot();
             }
@@ -682,15 +762,7 @@ impl DrainController {
                 )
                 .await
         });
-        {
-            let mut slot = self.task_slot.lock().await;
-            *slot = Some(handle);
-        }
-        let owned = self.task_slot.lock().await.take();
-        match owned {
-            Some(h) => h.await.unwrap_or_else(|_| self.snapshot()),
-            None => self.snapshot(),
-        }
+        handle.await.unwrap_or_else(|_| self.snapshot())
     }
 
     /// Execute the single-flight drain state machine (`Phase0 -> Phase1 -> [Phase2] -> Phase3`).
@@ -779,6 +851,10 @@ impl DrainController {
             let running_tasks = state.running_tasks_count().await;
             let entries = state.collect_drain_revive_entries_for_drain(drain_id).await;
             let revive_count = entries.len();
+            // Re-check cancellation immediately before persisting `drain_revive.json` (`MF-2`).
+            if self.is_cancelled_for(drain_id) || !state.is_draining() {
+                return self.snapshot();
+            }
             if let Err(err) = state
                 .write_drain_revive_manifest_async(entries.clone())
                 .await
@@ -1927,24 +2003,13 @@ impl DaemonState {
 
         if lease.holder_peer() != local_peer {
             let discarded_count = entries.len();
+            let summary = Some(format!(
+                "discarded local revive: lease held by remote peer '{}'",
+                lease.holder_peer()
+            ));
             for entry in &entries {
-                if matches!(
-                    self.session_disposition(&entry.session_id),
-                    Some(AgentDisposition::Blocked {
-                        reason: BlockReason::SyncPending
-                    })
-                ) {
-                    self.set_session_disposition(
-                        &entry.session_id,
-                        AgentDisposition::Idle {
-                            implicit: true,
-                            summary: Some(format!(
-                                "discarded local revive: lease held by remote peer '{}'",
-                                lease.holder_peer()
-                            )),
-                        },
-                    );
-                }
+                self.clear_sync_pending_disposition(entry, summary.clone())
+                    .await;
             }
             self.sync_or_unlink_drain_revive_manifest().await;
             return Ok(ScopeSyncReviveOutcome::DiscardedRemoteLeaseHolder {
@@ -1971,6 +2036,57 @@ impl DaemonState {
             applied_count,
             skipped_count,
         })
+    }
+
+    /// Clear a temporary `AgentDisposition::Blocked { reason: BlockReason::SyncPending }` hold
+    /// back to `AgentDisposition::Idle { implicit: true, summary }` in BOTH
+    /// `self.session_dispositions` and persisted swarm member state (when `swarm_id`/`member`
+    /// exists and is non-terminal), preventing permanent `SyncPending` leaks after anti-entropy
+    /// completes (`MF-3`).
+    async fn clear_sync_pending_disposition(
+        &self,
+        entry: &DrainReviveEntry,
+        summary: Option<String>,
+    ) {
+        if matches!(
+            self.session_disposition(&entry.session_id),
+            Some(AgentDisposition::Blocked {
+                reason: BlockReason::SyncPending
+            })
+        ) {
+            self.set_session_disposition(
+                &entry.session_id,
+                AgentDisposition::Idle {
+                    implicit: true,
+                    summary: summary.clone(),
+                },
+            );
+        }
+
+        if let (Some(swarm_id), Some(member_name)) = (&entry.swarm_id, &entry.member)
+            && let Some(swarm_arc) = self.swarms.lock().await.get(swarm_id).cloned()
+        {
+            let mut swarm = swarm_arc.lock().await;
+            let should_clear = swarm.member(member_name).is_some_and(|m| {
+                matches!(
+                    m.disposition,
+                    Some(AgentDisposition::Blocked {
+                        reason: BlockReason::SyncPending
+                    })
+                ) && !matches!(m.state, MemberState::Stopped | MemberState::Killed)
+            });
+            if should_clear {
+                let _ = swarm
+                    .set_member_disposition(
+                        member_name,
+                        AgentDisposition::Idle {
+                            implicit: true,
+                            summary,
+                        },
+                    )
+                    .await;
+            }
+        }
     }
 
     async fn is_entry_member_terminal(&self, entry: &DrainReviveEntry) -> bool {
@@ -2006,7 +2122,7 @@ impl DaemonState {
     /// Returns `true` iff at least one work item was dispatched (or newly committed).
     async fn apply_single_drain_revive_entry(
         self: &Arc<Self>,
-        entry: DrainReviveEntry,
+        mut entry: DrainReviveEntry,
         mesh_scope_id: Option<&ScopeId>,
         mesh_local_peer: Option<&PeerId>,
     ) -> bool {
@@ -2076,16 +2192,24 @@ impl DaemonState {
                     "skipping drain revive for session '{}': failed to load session: {err}",
                     entry.session_id
                 );
+                if mesh_scope_id.is_some() {
+                    self.clear_sync_pending_disposition(
+                        &entry,
+                        Some(format!(
+                            "anti-entropy complete: failed to load session: {err}"
+                        )),
+                    )
+                    .await;
+                }
                 return false;
             }
         };
 
         // Normalize legacy `queued_prompts` or empty `pending_work` into typed `DrainReviveWork`.
         let work_items: Vec<DrainReviveWork> = if !entry.pending_work.is_empty() {
-            entry.pending_work
+            std::mem::take(&mut entry.pending_work)
         } else if !entry.queued_prompts.is_empty() {
-            entry
-                .queued_prompts
+            std::mem::take(&mut entry.queued_prompts)
                 .into_iter()
                 .enumerate()
                 .map(|(idx, text)| DrainReviveWork::Prompt {
@@ -2396,16 +2520,26 @@ impl DaemonState {
 
         let will_dispatch = run_head_cas.is_some() || !pending_compacts.is_empty();
         let mut wakeup_guard = None;
-        if will_dispatch && let Some((swarm_arc, member_name)) = swarm_member_ref {
-            let mut swarm = swarm_arc.lock().await;
-            wakeup_guard = Some(self.begin_session_wakeup(&entry.session_id));
-            let _ = swarm
-                .set_member_state(&member_name, MemberState::Working)
-                .await;
-            let _ = swarm
-                .set_member_disposition(&member_name, AgentDisposition::Working)
-                .await;
+        if will_dispatch {
+            if let Some((swarm_arc, member_name)) = swarm_member_ref {
+                let mut swarm = swarm_arc.lock().await;
+                wakeup_guard = Some(self.begin_session_wakeup(&entry.session_id));
+                let _ = swarm
+                    .set_member_state(&member_name, MemberState::Working)
+                    .await;
+                let _ = swarm
+                    .set_member_disposition(&member_name, AgentDisposition::Working)
+                    .await;
+            }
             self.set_session_disposition(&entry.session_id, AgentDisposition::Working);
+        } else if mesh_scope_id.is_some() {
+            // `MF-3`: CAS/idempotency skipped dispatch for a non-terminal mesh entry; clear its
+            // temporary `Blocked(SyncPending)` hold in both session & swarm state.
+            self.clear_sync_pending_disposition(
+                &entry,
+                Some("anti-entropy complete: revive entry already satisfied".to_string()),
+            )
+            .await;
         }
 
         let mut dispatched = false;
