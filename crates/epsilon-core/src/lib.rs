@@ -15,11 +15,13 @@ pub mod liveness;
 pub mod mesh;
 pub mod project;
 pub mod reflection;
+pub mod retry;
 pub mod safety;
 pub mod scheduler;
 pub mod scope;
 pub mod seams;
 pub mod session_tree;
+pub mod stream_watchdog;
 pub mod stuck_recovery;
 pub mod subprocess_watchdog;
 pub mod swarm;
@@ -106,6 +108,10 @@ pub use reflection::{
     is_synthesis_trigger_id, legacy_no_recurse_provenance, match_and_advance_subscription,
     should_reflect, synthesis_schedule_trigger_id,
 };
+pub use retry::{
+    RetryConfig, RetryDecision, RetryEngine, RetryFaultClass, SideEffectCommitPhase,
+    classify_provider_error, compute_equal_jitter_delay_ms,
+};
 pub use safety::{BoundedSlotTable, PanicRollbackGuard, SlotTableError};
 pub use scheduler::{CronExpr, Scheduler, SchedulerTrigger, StallMonitorEntry};
 pub use scope::{
@@ -121,9 +127,14 @@ pub use seams::{
     WorkspaceHandle,
 };
 pub use session_tree::{ActiveBranchTail, SessionTree};
+pub use stream_watchdog::{
+    ModelStreamTelemetryRecord, StreamWatchdog, StreamWatchdogConfig, StreamWatchdogDecision,
+    WatchdogEnforcement, estimate_prompt_tokens,
+};
 pub use stuck_recovery::{
-    MobileInterventionKind, PlaybookGuardViolation, PlaybookOpMeta, RetryDecision,
-    StuckRecoveryConfig, StuckRecoveryEngine, project_agent_status_badge,
+    MobileInterventionKind, PlaybookGuardViolation, PlaybookOpMeta,
+    RetryDecision as PlaybookRetryDecision, StuckRecoveryConfig, StuckRecoveryEngine,
+    project_agent_status_badge,
 };
 pub use subprocess_watchdog::{
     OutputActivityTracker, SubprocessWatchdogConfig, SubprocessWatchdogFsm, WatchdogAction,

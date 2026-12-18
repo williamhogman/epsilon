@@ -804,7 +804,8 @@ impl AgentLoop {
                     ModelStreamEvent::Done { .. } => break,
                     ModelStreamEvent::ThoughtDelta { .. }
                     | ModelStreamEvent::ToolCall(_)
-                    | ModelStreamEvent::Usage(_) => {}
+                    | ModelStreamEvent::Usage(_)
+                    | ModelStreamEvent::StreamProgress { .. } => {}
                 }
             }
 
@@ -1038,6 +1039,7 @@ impl AgentLoop {
                     ModelStreamEvent::Usage(u) => {
                         usage = Some(u);
                     }
+                    ModelStreamEvent::StreamProgress { .. } => {}
                     ModelStreamEvent::Done {
                         usage: done_usage,
                         finish_reason: done_reason,

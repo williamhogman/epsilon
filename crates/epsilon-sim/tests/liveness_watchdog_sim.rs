@@ -8,11 +8,12 @@ use std::sync::Arc;
 use epsilon_core::{
     ExplicitWaitHint, ExternalUnixIpc, ExternalWaitReason, FileLockWait, LivenessClassifier,
     LivenessConfig, LivenessVerdict, LockHolderState, MobileInterventionKind, PipeEndpoint,
-    PipeLeakCheckOutcome, PlaybookGuardViolation, PressureSample, PressureScope, ProcessIdentity,
-    ProcessInspector, ProcessNodeSample, ProcessTelemetrySampler, ProcessTreeSample, RetryDecision,
-    SalvageReport, SignalDeliveryOutcome, SocketEndpoint, StuckRecoveryConfig, StuckRecoveryEngine,
-    SubprocessWatchdogConfig, SubprocessWatchdogFsm, ThreadRunState, ThreadSample, WatchdogAction,
-    WatchdogState, format_subprocess_stuck_report, project_agent_status_badge,
+    PipeLeakCheckOutcome, PlaybookGuardViolation, PlaybookRetryDecision as RetryDecision,
+    PressureSample, PressureScope, ProcessIdentity, ProcessInspector, ProcessNodeSample,
+    ProcessTelemetrySampler, ProcessTreeSample, SalvageReport, SignalDeliveryOutcome,
+    SocketEndpoint, StuckRecoveryConfig, StuckRecoveryEngine, SubprocessWatchdogConfig,
+    SubprocessWatchdogFsm, ThreadRunState, ThreadSample, WatchdogAction, WatchdogState,
+    format_subprocess_stuck_report, project_agent_status_badge,
 };
 use epsilon_proto::{
     AgentHealthSnapshot, BadgeTone, DaemonEvent, EscalationLevel, FaultClass, ForensicBundle,

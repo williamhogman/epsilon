@@ -67,7 +67,9 @@ pub use mesh::{
     RpcProxyWireFrame, SignedNodeCert, SignedPeerEndpointRecord, StreamScope, TransportPath,
     TunnelOpenResponse,
 };
-pub use model::{ModelConfig, PromptMode, ThinkingLevel, TokenUsage};
+pub use model::{
+    ModelConfig, PromptMode, ProviderErrorMeta, StreamWatchdogPhase, ThinkingLevel, TokenUsage,
+};
 pub use project::{
     DirenvMode, MAX_PROJECT_SLUG_LEN, ProjectRecord, ProjectSlug, ProjectSlugResolution,
     RemoteProjectSummary, TokenBudget,

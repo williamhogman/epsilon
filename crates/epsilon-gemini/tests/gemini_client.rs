@@ -548,6 +548,7 @@ fn run_sse_fixture_with_splits(raw: &[u8], chunk_sizes: &[usize]) -> Vec<ModelSt
                     let chunk = parse_sse_json_chunk(&data, "").expect("parse chunk");
                     out.extend(converter.push_chunk(chunk).expect("convert chunk"));
                 }
+                SseFrame::Comment(_) => {}
                 SseFrame::Done => {
                     out.push(converter.finish().expect("finish converter"));
                     done_seen = true;
@@ -563,6 +564,7 @@ fn run_sse_fixture_with_splits(raw: &[u8], chunk_sizes: &[usize]) -> Vec<ModelSt
                 let chunk = parse_sse_json_chunk(&data, "").expect("parse tail chunk");
                 out.extend(converter.push_chunk(chunk).expect("convert tail chunk"));
             }
+            SseFrame::Comment(_) => {}
             SseFrame::Done => {
                 out.push(converter.finish().expect("finish converter tail"));
                 done_seen = true;
@@ -927,8 +929,23 @@ async fn loopback_429_and_503_retry_recovery_and_api_key_header() {
         .collect();
 
     assert_eq!(hits.load(Ordering::SeqCst), 3);
+    assert!(
+        events.iter().any(|ev| matches!(
+            ev,
+            ModelStreamEvent::StreamProgress {
+                phase: epsilon_proto::StreamWatchdogPhase::AwaitingDone,
+                is_comment_only: false,
+                ..
+            }
+        )),
+        "expected AwaitingDone StreamProgress after finishReason chunk, got: {events:?}"
+    );
+    let semantic_events: Vec<ModelStreamEvent> = events
+        .into_iter()
+        .filter(|ev| !matches!(ev, ModelStreamEvent::StreamProgress { .. }))
+        .collect();
     assert_eq!(
-        events,
+        semantic_events,
         vec![
             ModelStreamEvent::ThoughtDelta {
                 text: "brief thought".to_owned(),
@@ -1056,9 +1073,13 @@ async fn loopback_vertex_ai_sends_bearer_header_and_vertex_endpoint_path() {
         .collect();
 
     assert_eq!(hits.load(Ordering::SeqCst), 1);
-    assert_eq!(events.len(), 3);
+    let semantic_events: Vec<ModelStreamEvent> = events
+        .into_iter()
+        .filter(|ev| !matches!(ev, ModelStreamEvent::StreamProgress { .. }))
+        .collect();
+    assert_eq!(semantic_events.len(), 3);
     assert_eq!(
-        events[0],
+        semantic_events[0],
         ModelStreamEvent::ToolCall(ToolCall {
             id: "v-call-1".to_owned(),
             tool: CoreTool::Bash,
@@ -3121,5 +3142,172 @@ fn unpaired_inline_image_in_tool_message_moves_to_separate_trailing_user_content
                 }
             }
         ])
+    );
+}
+
+#[tokio::test]
+async fn gemini_sse_comments_and_server_tool_grounding_emit_stream_progress() {
+    use epsilon_gemini::client::HttpTransportConfig;
+    use epsilon_proto::StreamWatchdogPhase;
+
+    let sse_body = concat!(
+        ": proxy-keepalive\n",
+        "data: {\"candidates\":[{\"groundingMetadata\":{\"webSearchQueries\":[\"rust h2 ping\"]}}]}\n\n",
+        ": post-search-keepalive\n",
+        "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Done.\"}]},\"finishReason\":\"STOP\"}]}\n\n"
+    )
+    .to_owned();
+
+    let (base_url, _hits, _server) = spawn_mock_server(vec![MockHttpResponse {
+        status_line: "200 OK",
+        headers: vec![("Content-Type", "text/event-stream")],
+        body: sse_body,
+    }])
+    .await;
+
+    let cfg = HttpTransportConfig {
+        progress_emit_interval: Duration::ZERO,
+        ..HttpTransportConfig::default()
+    };
+    let auth = GeminiAuth::api_key_with_base_url("test-key-progress", base_url);
+    let client = GeminiClient::with_transport_config(auth, cfg)
+        .expect("build client with transport config")
+        .with_retry_policy(RetryPolicy::no_retries());
+
+    let events: Vec<ModelStreamEvent> = client
+        .stream_turn(sample_model_request())
+        .await
+        .expect("open stream")
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .map(|item| item.expect("ok event"))
+        .collect();
+
+    assert!(
+        events.iter().any(|ev| matches!(
+            ev,
+            ModelStreamEvent::StreamProgress {
+                phase: StreamWatchdogPhase::AwaitingFirstByte,
+                is_comment_only: true,
+                wire_bytes_received,
+            } if *wire_bytes_received > 0
+        )),
+        "expected initial comment-only StreamProgress, got: {events:?}"
+    );
+    assert!(
+        events.iter().any(|ev| matches!(
+            ev,
+            ModelStreamEvent::StreamProgress {
+                phase: StreamWatchdogPhase::ServerToolInProgress,
+                is_comment_only: false,
+                wire_bytes_received,
+            } if *wire_bytes_received > 0
+        )),
+        "expected ServerToolInProgress StreamProgress, got: {events:?}"
+    );
+    assert!(
+        events.iter().any(|ev| matches!(
+            ev,
+            ModelStreamEvent::StreamProgress {
+                phase: StreamWatchdogPhase::ServerToolInProgress,
+                is_comment_only: true,
+                ..
+            }
+        )),
+        "expected post-search comment StreamProgress, got: {events:?}"
+    );
+    assert!(
+        events.iter().any(|ev| matches!(
+            ev,
+            ModelStreamEvent::TextDelta { text, .. } if text == "Done."
+        )),
+        "expected semantic TextDelta, got: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|ev| matches!(ev, ModelStreamEvent::Done { .. })),
+        "expected terminal Done, got: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn gemini_executable_code_and_finish_reason_emit_divergent_stream_progress() {
+    use epsilon_gemini::client::HttpTransportConfig;
+    use epsilon_proto::StreamWatchdogPhase;
+
+    let sse_body = concat!(
+        "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"executableCode\":{\"language\":\"PYTHON\",\"code\":\"print(6*7)\"}}]}}]}\n\n",
+        "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"codeExecutionResult\":{\"outcome\":\"OUTCOME_OK\",\"output\":\"42\\n\"}}]}}]}\n\n",
+        "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"The answer is 42.\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":10,\"candidatesTokenCount\":5,\"totalTokenCount\":15}}\n\n"
+    )
+    .to_owned();
+
+    let (base_url, _hits, _server) = spawn_mock_server(vec![MockHttpResponse {
+        status_line: "200 OK",
+        headers: vec![("Content-Type", "text/event-stream")],
+        body: sse_body,
+    }])
+    .await;
+
+    let auth = GeminiAuth::api_key_with_base_url("test-key-exec", base_url);
+    let client = GeminiClient::with_transport_config(auth, HttpTransportConfig::default())
+        .expect("build client")
+        .with_retry_policy(RetryPolicy::no_retries());
+
+    let events: Vec<ModelStreamEvent> = client
+        .stream_turn(sample_model_request())
+        .await
+        .expect("open stream")
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .map(|item| item.expect("ok event"))
+        .collect();
+
+    // executable_code and code_execution_result emit TextDelta followed immediately by
+    // StreamProgress { phase: ServerToolInProgress } so StreamWatchdog uses the 120s server-tool
+    // idle budget instead of the 45s content budget.
+    let server_tool_progress_count = events
+        .iter()
+        .filter(|ev| {
+            matches!(
+                ev,
+                ModelStreamEvent::StreamProgress {
+                    phase: StreamWatchdogPhase::ServerToolInProgress,
+                    is_comment_only: false,
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(
+        server_tool_progress_count, 2,
+        "expected ServerToolInProgress StreamProgress after both executableCode and codeExecutionResult chunks, got: {events:?}"
+    );
+
+    // Final chunk with TextDelta + Usage + finishReason emits StreamProgress { phase: AwaitingDone }
+    // right before Done.
+    let awaiting_done_pos = events
+        .iter()
+        .position(|ev| {
+            matches!(
+                ev,
+                ModelStreamEvent::StreamProgress {
+                    phase: StreamWatchdogPhase::AwaitingDone,
+                    is_comment_only: false,
+                    ..
+                }
+            )
+        })
+        .expect("expected AwaitingDone StreamProgress after finishReason chunk");
+    let done_pos = events
+        .iter()
+        .position(|ev| matches!(ev, ModelStreamEvent::Done { .. }))
+        .expect("expected terminal Done");
+    assert!(
+        awaiting_done_pos < done_pos,
+        "AwaitingDone StreamProgress must precede Done: {events:?}"
     );
 }

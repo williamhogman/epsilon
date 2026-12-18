@@ -16,8 +16,10 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use epsilon_core::{CoreError, CoreResult, ModelClient, ModelEventStream, ModelRequest};
-use epsilon_gemini::{GeminiAuth, GeminiClient};
-use epsilon_openai::{ENV_OPENAI_API_KEY, OpenAiAuth, OpenAiClient};
+use epsilon_gemini::{GeminiAuth, GeminiClient, RetryPolicy as GeminiRetryPolicy};
+use epsilon_openai::{
+    ENV_OPENAI_API_KEY, OpenAiAuth, OpenAiClient, RetryPolicy as OpenAiRetryPolicy,
+};
 
 /// Native model provider selected for a `ModelRequest` (`ADR 0013`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -171,16 +173,27 @@ impl MultiProviderModelClient {
         Self::from_env_inner(Some(home_dir.join("openai_background_responses.json")))
     }
 
-    fn from_env_inner(pending_responses_path: Option<PathBuf>) -> MultiProviderEnvInit {
-        let (gemini_client, gemini_error) = match GeminiAuth::from_env().and_then(GeminiClient::new)
-        {
-            Ok(client) => (Some(Arc::new(client)), None),
+    /// Initialize daemon-managed Gemini and OpenAI clients from resolved auth values with
+    /// provider-level `RetryPolicy::no_retries()` so retries happen strictly at ONE layer
+    /// (eliminating the 4x4 = 16x retry storm, Proposed ADR 0025 / ADR 0026).
+    pub fn from_auth_for_daemon(
+        gemini_auth: CoreResult<GeminiAuth>,
+        openai_auth: CoreResult<OpenAiAuth>,
+        pending_responses_path: Option<PathBuf>,
+    ) -> MultiProviderEnvInit {
+        let (gemini_client, gemini_error) = match gemini_auth.and_then(GeminiClient::new) {
+            Ok(client) => (
+                Some(Arc::new(
+                    client.with_retry_policy(GeminiRetryPolicy::no_retries()),
+                )),
+                None,
+            ),
             Err(err) => (None, Some(err.to_string())),
         };
 
-        let (openai_client, openai_error) = match OpenAiAuth::from_env().and_then(OpenAiClient::new)
-        {
+        let (openai_client, openai_error) = match openai_auth.and_then(OpenAiClient::new) {
             Ok(client) => {
+                let client = client.with_retry_policy(OpenAiRetryPolicy::no_retries());
                 let client = match pending_responses_path {
                     Some(path) => client.with_pending_responses_path(path),
                     None => client,
@@ -211,6 +224,14 @@ impl MultiProviderModelClient {
             gemini_error,
             openai_error,
         }
+    }
+
+    fn from_env_inner(pending_responses_path: Option<PathBuf>) -> MultiProviderEnvInit {
+        Self::from_auth_for_daemon(
+            GeminiAuth::from_env(),
+            OpenAiAuth::from_env(),
+            pending_responses_path,
+        )
     }
 
     /// Returns `true` if the given provider backend is configured.
@@ -494,5 +515,68 @@ mod tests {
             .expect("empty model must fail closed")
             .to_string();
         assert!(empty_err.contains("must not be empty"));
+    }
+
+    #[tokio::test]
+    async fn daemon_provider_clients_disable_provider_retries_killing_16x_storm() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let hits_bg = Arc::clone(&hits);
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.expect("accept");
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let body = r#"{"error":{"message":"transient overload","code":503}}"#;
+                let resp = format!(
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let base_url = format!("http://{addr}");
+        let init = MultiProviderModelClient::from_auth_for_daemon(
+            Ok(GeminiAuth::api_key_with_base_url(
+                "test-gemini-key",
+                &base_url,
+            )),
+            OpenAiAuth::with_base_url("test-openai-key", &base_url),
+            None,
+        );
+
+        let g_client = init.gemini_client.as_ref().expect("gemini configured");
+        let o_client = init.openai_client.as_ref().expect("openai configured");
+        assert_eq!(g_client.retry_policy().max_retries, 0);
+        assert_eq!(o_client.retry_policy().max_retries, 0);
+
+        // One stream_turn per provider on HTTP 503 must hit the backend strictly ONCE each
+        // (0 provider-layer retries -> single-layer retry ownership in core/daemon).
+        assert!(
+            init.router
+                .stream_turn(sample_request("gemini-4-neon"))
+                .await
+                .is_err()
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        assert!(
+            init.router
+                .stream_turn(sample_request("gpt-6.3-astra"))
+                .await
+                .is_err()
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        server.await.expect("server join");
     }
 }

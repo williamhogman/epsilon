@@ -4,8 +4,8 @@ use std::pin::Pin;
 use async_trait::async_trait;
 use epsilon_proto::{
     AssistantPart, DirenvMode, ImageAttachment, McpCallResult, McpServerInfo, McpToolInfo,
-    ModelConfig, SessionId, StreamChannel, TaskId, TaskInfo, TokenUsage, ToolCall, ToolDefinition,
-    ToolResult, WorkspaceMode,
+    ModelConfig, SessionId, StreamChannel, StreamWatchdogPhase, TaskId, TaskInfo, TokenUsage,
+    ToolCall, ToolDefinition, ToolResult, WorkspaceMode,
 };
 use futures::Stream;
 use futures::channel::mpsc::UnboundedSender;
@@ -188,6 +188,15 @@ pub enum ModelStreamEvent {
     },
     ToolCall(ToolCall),
     Usage(TokenUsage),
+    /// Wire-liveness and phase progress update emitted by streaming providers when buffered
+    /// deltas, server-tool phases, or SSE `:` keepalive comments arrive without emitting a
+    /// semantic content delta (Proposed ADR 0026).
+    StreamProgress {
+        phase: StreamWatchdogPhase,
+        wire_bytes_received: u64,
+        #[serde(default)]
+        is_comment_only: bool,
+    },
     Done {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         usage: Option<TokenUsage>,
