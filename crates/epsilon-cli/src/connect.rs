@@ -43,6 +43,7 @@ pub const ENV_EPSILON_IROH_PORT: &str = "EPSILON_IROH_PORT";
 /// Environment variable overriding the daemon-wide `direnv` mode (`auto`, `on`, or `off`) for
 /// `epsilon daemon`, detached autostart, and `epsilon daemon upgrade`.
 pub const ENV_EPSILON_DIRENV: &str = "EPSILON_DIRENV";
+pub const ENV_EPSILON_PROC_TAG: &str = "EPSILON_PROC_TAG";
 
 /// Optional launch overrides forwarded when spawning a detached local `epsilon daemon`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -62,6 +63,7 @@ pub const DETACHED_CHILD_STRIP_ENV_VARS: &[&str] = &[
     ENV_EPSILON_SOCK,
     ENV_EPSILON_HOME,
     ENV_EPSILON_NODE,
+    ENV_EPSILON_PROC_TAG,
 ];
 
 /// Proposed default initial readiness poll backoff after spawning a detached local daemon.
@@ -597,18 +599,39 @@ pub fn spawn_detached_helper(
 
         let mut cmd = build_detached_helper_command(exe, args, log_path, strip_env_vars);
 
-        // SAFETY: `libc::setsid()` is async-signal-safe and runs between `fork` and `exec` in the
-        // intermediate `/bin/sh` child to start a fresh session with no controlling terminal.
-        // `/bin/sh` forks the detached grandchild via `&` + `exec` and exits immediately so
-        // `cmd.status()` reaps it right away and the grandchild is reparented to PID 1 with zero zombies.
+        // F1-C3: If invoked from inside a supervised `epsilon-cmd-*` cgroup, pre-build a NUL-terminated
+        // path to `<parent>/daemon/cgroup.procs` so the detached helper & replacement daemon migrate
+        // out of `epsilon-cmd-*` using strictly async-signal-safe `open`/`write`/`close` in `pre_exec`.
+        #[cfg(target_os = "linux")]
+        let daemon_cgroup_procs_cstr: Option<std::ffi::CString> =
+            detect_parent_daemon_cgroup_procs_cstr();
+        #[cfg(target_os = "linux")]
+        let daemon_cgroup_procs_ptr: usize = daemon_cgroup_procs_cstr
+            .as_ref()
+            .map_or(0, |c| c.as_ptr() as usize);
+
+        // SAFETY: `libc::setsid()` and raw `open`/`write`/`close` are async-signal-safe and run
+        // between `fork` and `exec` in the intermediate `/bin/sh` child. `daemon_cgroup_procs_cstr`
+        // remains alive across `cmd.status()`.
         unsafe {
-            cmd.pre_exec(|| {
+            cmd.pre_exec(move || {
                 if libc::setsid() == -1 {
                     return Err(io::Error::last_os_error());
+                }
+                #[cfg(target_os = "linux")]
+                if daemon_cgroup_procs_ptr != 0 {
+                    let ptr = daemon_cgroup_procs_ptr as *const libc::c_char;
+                    let fd = libc::open(ptr, libc::O_WRONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW);
+                    if fd >= 0 {
+                        let _ = libc::write(fd, b"0\n".as_ptr().cast::<libc::c_void>(), 2);
+                        libc::close(fd);
+                    }
                 }
                 Ok(())
             });
         }
+        #[cfg(target_os = "linux")]
+        let _keep_cgroup_cstr_alive = daemon_cgroup_procs_cstr;
 
         let status = cmd.status()?;
         if !status.success() {
@@ -637,6 +660,24 @@ pub fn spawn_detached_helper(
         let _child = cmd.spawn()?;
         Ok(())
     }
+}
+
+/// If the current Linux process runs inside an `<delegate_root>/epsilon-cmd-*` cgroup, return a
+/// pre-built NUL-terminated `CString` for `<delegate_root>/daemon/cgroup.procs` (`F1-C3`).
+#[cfg(target_os = "linux")]
+pub(crate) fn detect_parent_daemon_cgroup_procs_cstr() -> Option<std::ffi::CString> {
+    let raw = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let rel = raw.lines().find_map(|l| l.strip_prefix("0::"))?.trim();
+    let cur = PathBuf::from("/sys/fs/cgroup").join(rel.trim_start_matches('/'));
+    let leaf = cur.file_name()?.to_str()?;
+    if !leaf.starts_with("epsilon-cmd-") {
+        return None;
+    }
+    let procs = cur.parent()?.join("daemon").join("cgroup.procs");
+    if !procs.exists() {
+        return None;
+    }
+    std::ffi::CString::new(procs.to_str()?).ok()
 }
 
 fn detached_daemon_spawn_spec(

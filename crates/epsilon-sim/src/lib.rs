@@ -18,7 +18,8 @@ pub use clock::{SeededRng, SleepGapEvent, VirtualClock};
 pub use compute::FakeComputeProvider;
 pub use fs::FakeFs;
 pub use liveness::{
-    FakeProcessInspector, FakeProcessTelemetrySampler, RecordedSignalCall, SampleCallRecord,
+    FakeProcessInspector, FakeProcessTelemetrySampler, FakeWorktreeLivenessInspector,
+    RecordedSignalCall, SampleCallRecord,
 };
 pub use mcp::FakeMcpClient;
 pub use model::FakeModelClient;

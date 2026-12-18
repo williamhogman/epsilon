@@ -1107,6 +1107,29 @@ impl DaemonState {
                 }
                 Ok(())
             }
+            DaemonRpcMethod::AgentNudge
+            | DaemonRpcMethod::AgentUnstick
+            | DaemonRpcMethod::AgentSalvage => {
+                reject_remote_forwarding_params(method, params)?;
+                let sid_str = params
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        RpcError::new(
+                            RpcError::INVALID_PARAMS,
+                            format!("{} requires string 'session_id'", method.as_method_name()),
+                        )
+                    })?;
+                validate_id_slug("session_id", sid_str)?;
+                let sid = SessionId::from(sid_str);
+                if !self.is_session_in_allowed_projects(&sid, allowed).await {
+                    return Err(mesh_rpc_error(
+                        MeshErrorKind::AuthDenied,
+                        format!("scoped owner_device is not authorized for session '{sid}'"),
+                    ));
+                }
+                Ok(())
+            }
             DaemonRpcMethod::TelemetrySynthesize
             | DaemonRpcMethod::TelemetryMarkResolved
             | DaemonRpcMethod::TelemetryVerifyOutcomes
@@ -1258,7 +1281,8 @@ impl DaemonState {
             | DaemonRpcMethod::SessionCompact
             | DaemonRpcMethod::SessionSetModel
             | DaemonRpcMethod::SessionSetTools
-            | DaemonRpcMethod::ScheduleCreate => {
+            | DaemonRpcMethod::ScheduleCreate
+            | DaemonRpcMethod::AgentSnoozeGrace => {
                 self.require_session_project_param(params, tier).await?
             }
             DaemonRpcMethod::SessionPromote => {
@@ -1707,7 +1731,10 @@ impl DaemonState {
             return Ok(());
         };
         match method {
-            DaemonRpcMethod::SessionOpen | DaemonRpcMethod::SessionTree => {
+            DaemonRpcMethod::SessionOpen
+            | DaemonRpcMethod::SessionTree
+            | DaemonRpcMethod::AgentHealth
+            | DaemonRpcMethod::AgentForensics => {
                 if params.get("session_id").and_then(Value::as_str) == Some(ua_sid.as_str()) {
                     return Err(mesh_rpc_error(
                         MeshErrorKind::AuthDenied,
@@ -1956,7 +1983,9 @@ impl DaemonState {
                 }
                 Ok(())
             }
-            DaemonRpcMethod::SessionOpen | DaemonRpcMethod::SessionTree => {
+            DaemonRpcMethod::SessionOpen
+            | DaemonRpcMethod::SessionTree
+            | DaemonRpcMethod::AgentForensics => {
                 let session_id_str = params
                     .get("session_id")
                     .and_then(Value::as_str)
@@ -1975,6 +2004,21 @@ impl DaemonState {
                     return Err(deny(format!(
                         "{tier} peer is not authorized to read session '{session_id}'"
                     )));
+                }
+                Ok(())
+            }
+            DaemonRpcMethod::AgentHealth => {
+                if let Some(session_id_str) = params.get("session_id").and_then(Value::as_str) {
+                    validate_id_slug("session_id", session_id_str)?;
+                    let session_id = SessionId::from(session_id_str);
+                    if !self
+                        .is_session_in_allowed_projects(&session_id, allowed)
+                        .await
+                    {
+                        return Err(deny(format!(
+                            "{tier} peer is not authorized to read health for session '{session_id}'"
+                        )));
+                    }
                 }
                 Ok(())
             }
@@ -2079,6 +2123,24 @@ impl DaemonState {
                         obj.insert("count".to_owned(), json!(count));
                         obj.insert("open_count".to_owned(), json!(open_count));
                     }
+                }
+            }
+            DaemonRpcMethod::AgentHealth => {
+                if let Some(arr) = value.get_mut("sessions").and_then(Value::as_array_mut) {
+                    let mut kept = Vec::with_capacity(arr.len());
+                    for item in std::mem::take(arr) {
+                        let ok = match item.get("session_id").and_then(Value::as_str) {
+                            Some(sid) => {
+                                self.is_session_in_allowed_projects(&SessionId::from(sid), allowed)
+                                    .await
+                            }
+                            None => false,
+                        };
+                        if ok {
+                            kept.push(item);
+                        }
+                    }
+                    *arr = kept;
                 }
             }
             DaemonRpcMethod::AgentList => {

@@ -6,9 +6,9 @@
 use std::collections::VecDeque;
 
 use epsilon_proto::{
-    AgentHealthSnapshot, EscalationLevel, FaultClass, ForensicBundle, ForensicCaptureStatus,
-    GraceSnooze, LivenessTier, SessionId, SignalCompleteness, SubprocessStuckCause,
-    SubprocessStuckReport, TaskId, WatchdogMode,
+    AgentHealthSnapshot, EnforcementMode, EscalationLevel, FaultClass, ForensicBundle,
+    ForensicCaptureStatus, GraceSnooze, LivenessTier, SessionId, SignalCompleteness,
+    SubprocessStuckCause, SubprocessStuckReport, TaskId, WatchdogMode,
 };
 use serde::{Deserialize, Serialize};
 
@@ -280,6 +280,9 @@ impl OutputActivityTracker {
 pub struct SubprocessWatchdogConfig {
     /// Rollout mode; defaults strictly to [`WatchdogMode::Observe`].
     pub watchdog_mode: WatchdogMode,
+    /// Canonical 5-state enforcement mode; defaults strictly to [`EnforcementMode::Observe`].
+    #[serde(default)]
+    pub enforcement_mode: EnforcementMode,
     /// Upper clamp on foreground `BashArgs.wait_ms` before auto-backgrounding (TBD, measure first).
     pub max_foreground_wait_ms: u64,
     /// Grace window between `SoftWarn` + forensic capture and `SIGTERM` (TBD, measure first).
@@ -292,6 +295,9 @@ pub struct SubprocessWatchdogConfig {
     pub stdin_eof_grace_ms: u64,
     /// Bounded rescan passes during `SIGKILL` teardown (TBD, measure first).
     pub max_sigkill_rescan_passes: u32,
+    /// Maximum operator grace-snooze extensions per tool execution (`F1-H5`, TBD, measure first).
+    #[serde(default = "default_max_snooze_extensions")]
+    pub max_snooze_extensions: u32,
     /// Maximum tail bytes embedded in [`SubprocessStuckReport::deduplicated_tail`] (TBD, measure first).
     pub report_tail_max_bytes: usize,
     /// Maximum lines retained in the bounded ring buffer (TBD, measure first).
@@ -300,10 +306,15 @@ pub struct SubprocessWatchdogConfig {
     pub liveness: LivenessConfig,
 }
 
+const fn default_max_snooze_extensions() -> u32 {
+    3
+}
+
 impl Default for SubprocessWatchdogConfig {
     fn default() -> Self {
         Self {
             watchdog_mode: WatchdogMode::Observe,
+            enforcement_mode: EnforcementMode::Observe,
             // All values below are "TBD, measure first" placeholders for Observe mode.
             max_foreground_wait_ms: 120_000,
             soft_warn_to_sigterm_ms: 10_000,
@@ -311,6 +322,7 @@ impl Default for SubprocessWatchdogConfig {
             pipe_leak_grace_ms: 2_000,
             stdin_eof_grace_ms: 2_000,
             max_sigkill_rescan_passes: 3,
+            max_snooze_extensions: default_max_snooze_extensions(),
             report_tail_max_bytes: 8_192,
             output_ring_max_lines: 1_024,
             liveness: LivenessConfig::default(),
@@ -399,6 +411,8 @@ pub struct SubprocessWatchdogFsm {
     output: OutputActivityTracker,
     state: WatchdogState,
     grace_snooze: Option<GraceSnooze>,
+    snooze_extensions_used: u32,
+    wall_soft_warned: bool,
     forensic_bundle: Option<ForensicBundle>,
     last_classification: Option<LivenessClassification>,
     last_targets: Vec<SignalTarget>,
@@ -429,6 +443,8 @@ impl SubprocessWatchdogFsm {
                 last_progress_at_ms: started_at_ms,
             },
             grace_snooze: None,
+            snooze_extensions_used: 0,
+            wall_soft_warned: false,
             forensic_bundle: None,
             last_classification: None,
             last_targets: Vec::new(),
@@ -476,6 +492,50 @@ impl SubprocessWatchdogFsm {
     /// Set or clear an active operator `GraceSnooze` (`INV-S4`).
     pub fn set_grace_snooze(&mut self, snooze: Option<GraceSnooze>) {
         self.grace_snooze = snooze;
+    }
+
+    /// Apply a bounded operator `GraceSnooze` extension (`F1-H5`, `agent.snooze_grace`).
+    pub fn apply_grace_snooze(
+        &mut self,
+        duration_ms: Option<u64>,
+        until_tool_exit: bool,
+        reason: Option<String>,
+        now_ms: u64,
+    ) -> Result<GraceSnooze, String> {
+        if self.snooze_extensions_used >= self.config.max_snooze_extensions {
+            return Err(format!(
+                "grace snooze extension cap ({}) exhausted for this tool call",
+                self.config.max_snooze_extensions
+            ));
+        }
+        let snooze_until_ms = if until_tool_exit {
+            None
+        } else {
+            let delta = duration_ms.unwrap_or(60_000);
+            let base = self
+                .grace_snooze
+                .as_ref()
+                .and_then(|s| s.snooze_until_ms)
+                .map_or(now_ms, |prev| prev.max(now_ms));
+            Some(base.saturating_add(delta))
+        };
+        let snooze = GraceSnooze {
+            snooze_until_ms,
+            until_tool_exit,
+            reason,
+        };
+        self.snooze_extensions_used = self.snooze_extensions_used.saturating_add(1);
+        self.grace_snooze = Some(snooze.clone());
+        Ok(snooze)
+    }
+
+    pub fn snooze_extensions_used(&self) -> u32 {
+        self.snooze_extensions_used
+    }
+
+    fn effective_enforcing(&self) -> bool {
+        self.config.watchdog_mode == WatchdogMode::Enforce
+            || self.config.enforcement_mode.is_enforcing()
     }
 
     /// Record a live stdout/stderr chunk through the wrapper-heartbeat filter.
@@ -620,6 +680,9 @@ impl SubprocessWatchdogFsm {
             Some("bash".to_owned()),
         );
         health.latest_forensic_id = self.forensic_bundle.as_ref().map(|b| b.bundle_id.clone());
+        health.task_id = self.task_id.clone();
+        health.max_wall_ms = self.config.liveness.max_wall_ms;
+        health.enforcement_track = cls.enforcement_track;
 
         // If we are already in Escalating (SIGTERM/SIGKILL), advance timers deterministically.
         if let WatchdogState::Escalating {
@@ -670,6 +733,28 @@ impl SubprocessWatchdogFsm {
         }
 
         actions.push(WatchdogAction::EmitHealth(Box::new(health)));
+
+        // F1-H5: Soft warning when approaching snoozeable `max_wall_ms` ceiling
+        // (fixed-point integer math: `elapsed_ms >= (max_wall_ms * ratio_milli) / 1000`).
+        if let Some(max_wall_ms) = self.config.liveness.max_wall_ms
+            && !self.wall_soft_warned
+            && !snooze_active
+            && cls.tier != LivenessTier::ConfirmedWedged
+        {
+            let warn_at = max_wall_ms
+                .saturating_mul(u64::from(self.config.liveness.wall_soft_warn_ratio_milli))
+                / 1_000;
+            if cls.elapsed_ms >= warn_at && warn_at > 0 {
+                self.wall_soft_warned = true;
+                actions.push(WatchdogAction::SoftWarn {
+                    cause: SubprocessStuckCause::WallClockCeiling,
+                    message: format!(
+                        "subprocess approaching max_wall_ms ceiling ({}ms / {}ms); call agent.snooze_grace to extend",
+                        cls.elapsed_ms, max_wall_ms
+                    ),
+                });
+            }
+        }
 
         match cls.tier {
             LivenessTier::Active => {
@@ -735,14 +820,17 @@ impl SubprocessWatchdogFsm {
                         ..
                     } => {
                         // Never auto-kill in Observe mode, under GraceSnooze, or under Partial
-                        // completeness (except explicit snoozeable max_wall_ms).
+                        // completeness (except deterministic Track-A physical faults:
+                        // max_wall_ms, StoppedProcess, verified foreground StdinBlocked).
                         let partial_blocked = sample.completeness == SignalCompleteness::Partial
-                            && cause != SubprocessStuckCause::WallClockCeiling
+                            && !matches!(
+                                cause,
+                                SubprocessStuckCause::WallClockCeiling
+                                    | SubprocessStuckCause::StoppedProcess
+                                    | SubprocessStuckCause::StdinBlocked
+                            )
                             && !self.config.liveness.allow_partial_auto_confirm;
-                        if self.config.watchdog_mode == WatchdogMode::Observe
-                            || snooze_active
-                            || partial_blocked
-                        {
+                        if !self.effective_enforcing() || snooze_active || partial_blocked {
                             return actions;
                         }
 
@@ -883,6 +971,8 @@ impl SubprocessWatchdogFsm {
             deduplicated_tail,
             suggested_next_step,
             worktree_preserved: true,
+            enforcement_track: Some(cause.enforcement_track()),
+            retryable: cause.to_fault_class().is_retryable(),
         }
     }
 }

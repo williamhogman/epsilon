@@ -359,8 +359,10 @@ impl DaemonState {
             let runner = Arc::new(
                 OsProcessRunner::new(&config.logs_dir, Arc::clone(&clock), Arc::clone(&rng))
                     .with_direnv_mode(config.direnv_mode)
-                    .with_tmp_root(config.home_dir.join("tmp")),
+                    .with_tmp_root(config.home_dir.join("tmp"))
+                    .with_home_dir(config.home_dir.clone()),
             );
+            let _ = runner.reap_orphaned_tasks_on_boot().await;
             let rx = runner.on_task_exit();
             let dyn_runner: Arc<dyn ProcessRunner> = runner.clone();
             (dyn_runner, Some(runner), Some(rx))
@@ -657,6 +659,25 @@ impl DaemonState {
 
     pub(crate) fn clock(&self) -> &Arc<dyn Clock> {
         &self.clock
+    }
+
+    pub(crate) fn os_process(&self) -> Option<&Arc<OsProcessRunner>> {
+        self.os_process.as_ref()
+    }
+
+    pub(crate) fn workspace_backend(&self) -> &Arc<dyn WorkspaceBackend> {
+        &self.workspace
+    }
+
+    pub(crate) fn events_hub(&self) -> &Arc<EventHub> {
+        &self.events
+    }
+
+    pub(crate) async fn session_workspace_path(&self, session_id: &SessionId) -> Option<String> {
+        let guard = self.sessions.lock().await;
+        guard
+            .get(session_id)
+            .map(|rec| rec.summary().workspace_path)
     }
 
     pub(crate) fn bus_key_lock(&self) -> &AsyncMutex<()> {
@@ -1750,6 +1771,12 @@ impl DaemonState {
                 | DaemonRpcMethod::AgentList
                 | DaemonRpcMethod::AgentGet
                 | DaemonRpcMethod::AgentTree
+                | DaemonRpcMethod::AgentHealth
+                | DaemonRpcMethod::AgentForensics
+                | DaemonRpcMethod::AgentSnoozeGrace
+                | DaemonRpcMethod::AgentNudge
+                | DaemonRpcMethod::AgentUnstick
+                | DaemonRpcMethod::AgentSalvage
                 | DaemonRpcMethod::ProjectCreate
                 | DaemonRpcMethod::ProjectList
                 | DaemonRpcMethod::ProjectGet
@@ -1946,6 +1973,10 @@ impl DaemonState {
             "agent.get" => self.rpc_agent_get(params).await,
             "agent.tree" => self.rpc_agent_tree(params).await,
             "agent.spawn" => Box::pin(self.rpc_agent_spawn(params)).await,
+            "agent.health" | "agent.forensics" | "agent.snooze_grace" | "agent.nudge"
+            | "agent.unstick" | "agent.salvage" => {
+                crate::liveness::rpc::dispatch_liveness_rpc(self, method, params).await
+            }
             "models.list" => self.rpc_models_list(params).await,
             "models.cache.create" => self.rpc_models_cache_create(params).await,
             "models.cache.get" => self.rpc_models_cache_get(params).await,
@@ -2140,9 +2171,7 @@ impl DaemonState {
             }
         }
         if let Some(os_runner) = &self.os_process {
-            os_runner
-                .terminate_all_process_groups(os_runner.kill_grace_ms())
-                .await;
+            os_runner.terminate_all_active_tasks_on_shutdown().await;
         }
         if let Some(pool) = &self.global_mcp_pool {
             pool.shutdown().await;

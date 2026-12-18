@@ -21,11 +21,41 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+pub use epsilon_proto::ExplicitWaitHint;
 use epsilon_proto::{
-    AgentHealthSnapshot, FaultClass, GraceSnooze, LivenessConfidence, LivenessTier, Sampled,
-    SessionId, SignalCompleteness, SubprocessStuckCause, WatchdogMode,
+    AgentHealthSnapshot, EnforcementMode, FaultClass, FaultEnforcementTrack, ForensicBundle,
+    GraceSnooze, LivenessConfidence, LivenessTier, Sampled, SessionId, SignalCompleteness,
+    SubprocessStuckCause, UnavailableReason, WatchdogMode, WorktreeLivenessCheck,
 };
 use serde::{Deserialize, Serialize};
+
+use crate::bus::sha256_hex;
+use crate::error::CoreResult;
+
+/// Canonical compact JSON bytes for a [`ForensicBundle`] (`#11 §1.4`, `F4-H1`).
+///
+/// Field order + `BTreeMap` fields make `serde_json::to_vec` deterministic across both
+/// `epsilon-daemon` and `epsilon-mobile-ffi` so `forensics_sha256_hex` matches byte-for-byte.
+pub fn canonical_forensic_json_bytes(bundle: &ForensicBundle) -> Vec<u8> {
+    serde_json::to_vec(bundle).unwrap_or_default()
+}
+
+/// Compute lowercase hex SHA-256 over [`canonical_forensic_json_bytes`].
+pub fn forensic_bundle_sha256_hex(bundle: &ForensicBundle) -> String {
+    sha256_hex(&canonical_forensic_json_bytes(bundle))
+}
+
+/// Unified fail-closed worktree liveness inspector seam (`#11 §1.2`, `#6 §6.2`).
+///
+/// Dispatched onto `DedicatedSamplerThread` in `epsilon-daemon` (zero Tokio blocking).
+/// Phase 3B `--workspace restore` fails closed on both `InUse` and `Indeterminate`.
+pub trait WorktreeLivenessInspector: Send + Sync {
+    fn check_worktree_in_use(
+        &self,
+        worktree_root: &str,
+        session_id: &SessionId,
+    ) -> CoreResult<WorktreeLivenessCheck>;
+}
 
 /// Stable process identity anchor preventing PID-reuse mistakes (`[D4]`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -186,12 +216,15 @@ impl ThreadSample {
             Some(
                 "ep_poll"
                     | "do_poll"
+                    | "do_sys_poll"
                     | "do_select"
                     | "tcp_recvmsg"
                     | "sk_wait_data"
+                    | "wait_woken"
                     | "inet_csk_accept"
                     | "unix_stream_read_generic"
                     | "unix_dgram_recvmsg"
+                    | "io_uring_enter"
             )
         )
     }
@@ -234,6 +267,10 @@ pub struct ProcessNodeSample {
     pub file_locks: Sampled<Vec<FileLockWait>>,
     #[serde(default)]
     pub holds_stdio_pipe: bool,
+    /// True when this leaf is blocked reading a pipe whose write-end has 0 live writers
+    /// among readable peers (`DeadPipeRead`, Track A; downgraded if an opaque sibling exists).
+    #[serde(default)]
+    pub has_dead_pipe_read: bool,
 }
 
 impl ProcessNodeSample {
@@ -268,19 +305,43 @@ impl ProcessNodeSample {
     }
 
     fn is_opaque_leaf(&self) -> bool {
-        self.cpu_user_us.is_permission_denied()
-            || self.cpu_system_us.is_permission_denied()
-            || self.disk_read_bytes.is_permission_denied()
-            || self.disk_write_bytes.is_permission_denied()
-            || self.threads.is_permission_denied()
-            || self.tracer_pid.is_permission_denied()
-            || self.sockets.is_permission_denied()
-            || self.external_unix_ipc.is_permission_denied()
-            || self.file_locks.is_permission_denied()
+        fn is_opaque_sample<T>(s: &Sampled<T>) -> bool {
+            matches!(
+                s,
+                Sampled::Unavailable(
+                    UnavailableReason::Eacces
+                        | UnavailableReason::Eperm
+                        | UnavailableReason::Truncated
+                )
+            )
+        }
+        is_opaque_sample(&self.cpu_user_us)
+            || is_opaque_sample(&self.cpu_system_us)
+            || is_opaque_sample(&self.disk_read_bytes)
+            || is_opaque_sample(&self.disk_write_bytes)
+            || is_opaque_sample(&self.threads)
+            || is_opaque_sample(&self.tracer_pid)
+            || is_opaque_sample(&self.sockets)
+            || is_opaque_sample(&self.external_unix_ipc)
+            || is_opaque_sample(&self.file_locks)
             || self
                 .threads
                 .as_available()
-                .is_some_and(|ts| ts.iter().any(|t| t.wchan.is_permission_denied()))
+                .is_some_and(|ts| ts.iter().any(|t| is_opaque_sample(&t.wchan)))
+    }
+
+    fn has_opaque_fds(&self) -> bool {
+        matches!(
+            self.sockets,
+            Sampled::Unavailable(
+                UnavailableReason::Eacces | UnavailableReason::Eperm | UnavailableReason::Truncated
+            )
+        ) || matches!(
+            self.external_unix_ipc,
+            Sampled::Unavailable(
+                UnavailableReason::Eacces | UnavailableReason::Eperm | UnavailableReason::Truncated
+            )
+        )
     }
 }
 
@@ -324,15 +385,6 @@ impl Default for PressureSample {
     }
 }
 
-/// Explicit harness/operator wait hint exempted unconditionally by Rule 0.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ExplicitWaitHint {
-    SwarmYieldWait,
-    InboxCardBlocked,
-    GraceSnoozeActive,
-}
-
 /// Complete immutable snapshot of a supervised process tree at `sampled_at_ms`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProcessTreeSample {
@@ -345,6 +397,11 @@ pub struct ProcessTreeSample {
     pub tree_truncated: bool,
     #[serde(default)]
     pub foreground_non_interactive: bool,
+    /// Optional requested foreground `wait_ms` used to distinguish short interactive probes
+    /// (`wait_ms <= fg_stdin_probe_ms` -> `AwaitingTaskInput`) from long foreground hangs
+    /// (`F1-C6`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreground_wait_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_stdin_pipe: Option<PipeEndpoint>,
     #[serde(default)]
@@ -369,8 +426,14 @@ pub struct ProcessTreeSample {
 pub struct LivenessConfig {
     /// Rollout mode; defaults strictly to [`WatchdogMode::Observe`].
     pub watchdog_mode: WatchdogMode,
+    /// Canonical 5-state enforcement mode; defaults strictly to [`EnforcementMode::Observe`].
+    #[serde(default)]
+    pub enforcement_mode: EnforcementMode,
     /// Minimum per-leaf CPU delta (µs/window) above idle Tokio/Go/JVM timer noise (`ε_cpu`, TBD, measure first).
     pub min_cpu_us_delta: u64,
+    /// Minimum non-leaf parent CPU delta (µs/window) proving real parent work (`F1-C1`, TBD, measure first).
+    #[serde(default = "default_min_parent_cpu_us_delta")]
+    pub min_parent_cpu_us_delta: u64,
     /// Minimum per-leaf physical disk I/O delta (bytes/window, TBD, measure first).
     pub min_disk_io_bytes_delta: u64,
     /// Optional calibrated floor for per-leaf syscall `rchar+wchar` delta (TBD, measure first).
@@ -411,14 +474,31 @@ pub struct LivenessConfig {
     /// Optional snoozeable hard wall-clock ceiling (ms) catching 100% CPU infinite spinlocks (**F1-H5**).
     /// Defaults to `None` (TBD, measure first).
     pub max_wall_ms: Option<u64>,
+    /// Fixed-point ratio in permille (`800` = 80%) of `max_wall_ms` at which SoftWarn fires (`F1-H5`, TBD, measure first).
+    #[serde(default = "default_wall_soft_warn_ratio_milli")]
+    pub wall_soft_warn_ratio_milli: u32,
+    /// Foreground `wait_ms` threshold at or below which stdin reads classify as `AwaitingTaskInput`
+    /// so auto-backgrounded `task.input` workflows are preserved (`F1-C6`, TBD, measure first).
+    #[serde(default)]
+    pub fg_stdin_probe_ms: u64,
+}
+
+const fn default_min_parent_cpu_us_delta() -> u64 {
+    20_000
+}
+
+const fn default_wall_soft_warn_ratio_milli() -> u32 {
+    800
 }
 
 impl Default for LivenessConfig {
     fn default() -> Self {
         Self {
             watchdog_mode: WatchdogMode::Observe,
+            enforcement_mode: EnforcementMode::Observe,
             // All values below are "TBD, measure first" uncalibrated defaults for Observe mode.
             min_cpu_us_delta: 2_000,
+            min_parent_cpu_us_delta: default_min_parent_cpu_us_delta(),
             min_disk_io_bytes_delta: 4_096,
             min_syscall_io_bytes_delta: None,
             min_syscall_io_ops_delta: None,
@@ -437,6 +517,8 @@ impl Default for LivenessConfig {
             majflt_threshold: 8,
             cfs_throttle_threshold_usec: 250_000,
             max_wall_ms: None,
+            wall_soft_warn_ratio_milli: default_wall_soft_warn_ratio_milli(),
+            fg_stdin_probe_ms: 0,
         }
     }
 }
@@ -467,6 +549,8 @@ pub enum ExternalWaitReason {
     OpaqueExternalLock {
         path: Option<String>,
     },
+    /// Background task or short foreground probe awaiting `task.input` (`F1-C6`).
+    AwaitingTaskInput,
 }
 
 /// Specific cause for a `ResourceStarved` classification.
@@ -520,6 +604,7 @@ pub struct LivenessClassification {
     pub psi_summary: Option<String>,
     pub stuck_cause: Option<SubprocessStuckCause>,
     pub fault_class: Option<FaultClass>,
+    pub enforcement_track: Option<FaultEnforcementTrack>,
     pub lock_holder_summary: Option<String>,
 }
 
@@ -559,6 +644,7 @@ impl LivenessClassification {
                 None => "external lock".to_owned(),
             },
             ExternalWaitReason::OpaqueExternalLock { .. } => "external lock".to_owned(),
+            ExternalWaitReason::AwaitingTaskInput => "awaiting input".to_owned(),
         });
 
         let is_blocked_human_or_cap = matches!(
@@ -592,6 +678,10 @@ impl LivenessClassification {
             is_faulted: false,
             salvaged: false,
             tool_or_phase,
+            task_id: None,
+            containment: None,
+            max_wall_ms: None,
+            enforcement_track: self.enforcement_track,
         }
     }
 }
@@ -810,7 +900,7 @@ impl LivenessClassifier {
                 None,
                 None,
                 Some(SubprocessStuckCause::WallClockCeiling),
-                Some(FaultClass::ToolSubprocessWedged),
+                Some(FaultClass::ToolWallCeilingExceeded),
                 None,
                 None,
                 None,
@@ -936,7 +1026,29 @@ impl LivenessClassifier {
             }
         }
 
-        if delta_meaningful_out > 0 || tree_changed || any_leaf_active {
+        // F1-C1: Non-leaf parent real work (`Δcpu_us >= min_parent_cpu_us_delta || Δdisk_io > 0`),
+        // NEVER raw `rchar`/`wchar` so `cargo-nextest` `SLOW [> 60s]` lines do NOT clear quiescence.
+        let parent_real_work = sample.nodes.values().filter(|n| !n.is_leaf).any(|parent| {
+            let prev_parent = prev.as_ref().and_then(|p| p.nodes.get(&parent.identity));
+            let cpu_delta = match (
+                parent.total_cpu_us(),
+                prev_parent.and_then(|p| p.total_cpu_us()),
+            ) {
+                (Some(curr), Some(prev_c)) => curr.saturating_sub(prev_c),
+                _ => 0,
+            };
+            let disk_delta = match (
+                parent.total_disk_io_bytes(),
+                prev_parent.and_then(|p| p.total_disk_io_bytes()),
+            ) {
+                (Some(curr), Some(prev_d)) => curr.saturating_sub(prev_d),
+                _ => 0,
+            };
+            cpu_delta >= self.config.min_parent_cpu_us_delta
+                || disk_delta >= self.config.min_disk_io_bytes_delta
+        });
+
+        if delta_meaningful_out > 0 || tree_changed || any_leaf_active || parent_real_work {
             self.reset_quiescence();
             self.external_wait_since_ms = None;
             let quiet_ms = now.saturating_sub(self.last_meaningful_output_at_ms.unwrap_or(started));
@@ -1062,9 +1174,36 @@ impl LivenessClassifier {
         // ------------------------------------------------------------------
         // Rule 4: StdinPipeStarvation (STRICTLY AFTER Rules 1–3 per F1-C6!)
         // ------------------------------------------------------------------
-        if let Some(stdin_leaf) =
-            detect_foreground_stdin_starvation(sample, &leaves, &in_tree_endpoints)
+        if let Some((stdin_leaf, is_foreground_starvation)) =
+            detect_stdin_pipe_wait(sample, &leaves, &in_tree_endpoints, &self.config)
         {
+            if !is_foreground_starvation {
+                // Background task or short foreground wait_ms probe -> WaitingExternal(AwaitingTaskInput)
+                // preserving interactive `task.input` workflows (`daemon_integration.rs:1396`, F1-C6).
+                self.reset_quiescence();
+                self.external_wait_since_ms.get_or_insert(now);
+                self.last_sample = Some(sample.clone());
+                return LivenessVerdict::Classified(Box::new(base_classification(
+                    LivenessTier::WaitingExternal,
+                    LivenessConfidence::High,
+                    sample.completeness,
+                    4,
+                    elapsed_ms,
+                    0,
+                    0,
+                    Some(stdin_leaf),
+                    Some(ExternalWaitReason::AwaitingTaskInput),
+                    false,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )));
+            }
+
             // Rule 6 Key-3: Rule 4 uses dedicated stdin counters and resets Rule 6 counters!
             self.reset_rule6_quiescence();
             self.reset_timer_sleep();
@@ -1105,12 +1244,22 @@ impl LivenessClassifier {
         }
 
         // ------------------------------------------------------------------
-        // Rule 5: OpaqueDescendant (Scoped Per-Leaf per F1-H3!)
+        // Rule 5: OpaqueDescendant (Strictly Per-Leaf per F1-H3!)
+        //
+        // Partition leaves into readable vs opaque. An opaque sibling (`PR_SET_DUMPABLE=0`,
+        // `EACCES`, `Truncated`) caps ONLY that leaf — never blinding a readable deadlocked
+        // sibling leaf — EXCEPT for `DeadPipeRead`, where an opaque sibling triggers a
+        // fail-closed downgrade to `SuspectedQuiescent(Low)` in Step D below!
         // ------------------------------------------------------------------
-        let any_candidate_leaf_opaque = leaves.iter().any(|leaf| leaf.is_opaque_leaf());
+        let readable_leaves: Vec<&ProcessNodeSample> = leaves
+            .iter()
+            .copied()
+            .filter(|leaf| !leaf.is_opaque_leaf())
+            .collect();
+        let has_opaque_fd_sibling = leaves.iter().any(|leaf| leaf.has_opaque_fds());
         if sample.tree_truncated
             || sample.completeness == SignalCompleteness::Opaque
-            || any_candidate_leaf_opaque
+            || readable_leaves.is_empty()
         {
             // Rule 6 Key-3: Rule 5 resets Rule 6 confirmation counters so degraded windows
             // can NEVER accumulate toward ConfirmedWedged!
@@ -1143,7 +1292,7 @@ impl LivenessClassifier {
 
         // Special tag: explicit `sleep` in `hrtimer_nanosleep` routes to Soft Nudge,
         // never falsely promoted to `DeadlockFutex` and never accumulating toward Rule 6!
-        if let Some(sleep_leaf) = detect_timer_sleep_leaf(&leaves) {
+        if let Some(sleep_leaf) = detect_timer_sleep_leaf(&readable_leaves) {
             self.reset_rule6_quiescence();
             let sleep_since = *self
                 .timer_sleep_since_ms
@@ -1196,9 +1345,9 @@ impl LivenessClassifier {
         // Key 1: sustained quiescence
         let key1_sustained =
             self.quiescent_windows >= eff_confirm_windows && quiescent_ms >= eff_confirm_ms;
-        // Key 2: forensic corroboration on a quiescent leaf
+        // Key 2: forensic corroboration on a readable quiescent leaf
         let corroboration = find_forensic_corroboration(
-            &leaves,
+            &readable_leaves,
             delta_raw_out > 0 && delta_meaningful_out == 0,
             &in_tree_endpoints,
         );
@@ -1206,15 +1355,46 @@ impl LivenessClassifier {
         // Key 4: unchanged `(root_pid, root_start_token)` anchor.
         let key4_anchor_intact = self.anchor == Some(sample.root);
 
-        // F1-H4: macOS Partial completeness hard-caps at SuspectedQuiescent unless
-        // allow_partial_auto_confirm is explicitly enabled.
-        let partial_cap_blocks_confirm = sample.completeness == SignalCompleteness::Partial
-            && !self.config.allow_partial_auto_confirm;
+        // Step D (F1-H3): Fail-closed `DeadPipeRead` check when an opaque sibling could hold
+        // the pipe write-end -> downgrade to `SuspectedQuiescent(Low)`.
+        if let Some((dead_pipe_leaf, SubprocessStuckCause::DeadPipeRead)) = corroboration
+            && has_opaque_fd_sibling
+        {
+            self.last_sample = Some(sample.clone());
+            return LivenessVerdict::Classified(Box::new(base_classification(
+                LivenessTier::SuspectedQuiescent,
+                LivenessConfidence::Low,
+                sample.completeness,
+                5,
+                elapsed_ms,
+                quiescent_ms,
+                self.quiescent_windows,
+                Some(dead_pipe_leaf),
+                None,
+                false,
+                None,
+                None,
+                Some(SubprocessStuckCause::DeadPipeRead),
+                None,
+                None,
+                None,
+                None,
+            )));
+        }
+
+        // F1-H4: On macOS `SignalCompleteness::Partial`, ONLY deterministic Track-A
+        // `StoppedProcess` (`STAT T`, `TracerPid == 0`) may confirm; all Track-B heuristics
+        // hard-cap at `SuspectedQuiescent(Low)` unless `allow_partial_auto_confirm` is set.
+        let partial_cap_blocks_confirm = |cause: SubprocessStuckCause| {
+            sample.completeness == SignalCompleteness::Partial
+                && cause != SubprocessStuckCause::StoppedProcess
+                && !self.config.allow_partial_auto_confirm
+        };
 
         if key1_sustained
             && key4_anchor_intact
-            && !partial_cap_blocks_confirm
             && let Some((wedged_leaf, cause)) = corroboration
+            && !partial_cap_blocks_confirm(cause)
         {
             self.last_sample = Some(sample.clone());
             return LivenessVerdict::Classified(Box::new(base_classification(
@@ -1607,18 +1787,19 @@ fn has_any_external_socket_or_ipc(
     false
 }
 
-/// Rule 4 (**F1-C6**): Foreground non-interactive stdin pipe starvation.
+/// Rule 4 (**F1-C6**): Stdin pipe wait detection.
 ///
-/// Requires ALL non-idle threads across all candidate leaves to be blocked on a
-/// verified non-zero daemon stdin pipe endpoint AND zero external sockets/IPC.
-fn detect_foreground_stdin_starvation<'a>(
+/// Requires ALL non-idle threads across all candidate leaves to be blocked on a verified
+/// non-zero daemon stdin pipe endpoint AND zero external sockets/IPC.
+///
+/// Returns `Some((leaf, true))` for foreground non-interactive starvation (`wait_ms > fg_stdin_probe_ms`)
+/// and `Some((leaf, false))` for background tasks or short foreground probes (`AwaitingTaskInput`).
+fn detect_stdin_pipe_wait<'a>(
     sample: &ProcessTreeSample,
     leaves: &[&'a ProcessNodeSample],
     in_tree_endpoints: &BTreeSet<(String, u16)>,
-) -> Option<&'a ProcessNodeSample> {
-    if !sample.foreground_non_interactive {
-        return None;
-    }
+    config: &LivenessConfig,
+) -> Option<(&'a ProcessNodeSample, bool)> {
     let daemon_stdin = sample.daemon_stdin_pipe.as_ref()?;
     if daemon_stdin.id == 0 {
         return None;
@@ -1648,11 +1829,15 @@ fn detect_foreground_stdin_starvation<'a>(
         }
     }
 
-    if total_non_idle_threads > 0 {
-        stdin_blocked_leaf
-    } else {
-        None
+    if total_non_idle_threads == 0 {
+        return None;
     }
+    let leaf = stdin_blocked_leaf?;
+    let is_short_probe = sample
+        .foreground_wait_ms
+        .is_some_and(|wait_ms| wait_ms <= config.fg_stdin_probe_ms);
+    let is_foreground_starvation = sample.foreground_non_interactive && !is_short_probe;
+    Some((leaf, is_foreground_starvation))
 }
 
 fn detect_timer_sleep_leaf<'a>(leaves: &[&'a ProcessNodeSample]) -> Option<&'a ProcessNodeSample> {
@@ -1723,10 +1908,17 @@ fn find_forensic_corroboration<'a>(
             return Some((leaf, SubprocessStuckCause::LockContention));
         }
 
-        // Dead/quiescent internal pipe producer (`pipe_read`).
+        // Dead/quiescent internal pipe producer (`pipe_read` / Linux 6.18+ `anon_pipe_read`).
+        if leaf.has_dead_pipe_read
+            && non_idle
+                .iter()
+                .any(|t| matches!(t.wchan_str(), Some("pipe_read" | "anon_pipe_read")))
+        {
+            return Some((leaf, SubprocessStuckCause::DeadPipeRead));
+        }
         if non_idle
             .iter()
-            .any(|t| matches!(t.wchan_str(), Some("pipe_read")))
+            .any(|t| matches!(t.wchan_str(), Some("pipe_read" | "anon_pipe_read")))
         {
             return Some((leaf, SubprocessStuckCause::DeadlockFutex));
         }
@@ -1736,7 +1928,16 @@ fn find_forensic_corroboration<'a>(
             && non_idle.iter().any(|t| {
                 matches!(
                     t.wchan_str(),
-                    Some("ep_poll" | "do_poll" | "do_select" | "tcp_recvmsg" | "sk_wait_data")
+                    Some(
+                        "ep_poll"
+                            | "do_poll"
+                            | "do_sys_poll"
+                            | "do_select"
+                            | "tcp_recvmsg"
+                            | "sk_wait_data"
+                            | "wait_woken"
+                            | "io_uring_enter"
+                    )
                 )
             })
         {
@@ -1814,6 +2015,7 @@ fn base_classification(
         psi_summary,
         stuck_cause,
         fault_class,
+        enforcement_track: stuck_cause.map(|c| c.enforcement_track()),
         lock_holder_summary,
     }
 }

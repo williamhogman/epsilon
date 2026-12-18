@@ -8,7 +8,14 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::bus::PeerId;
+use crate::project::ProjectSlug;
 use crate::session::SessionId;
+use crate::task::TaskId;
+
+const fn default_true() -> bool {
+    true
+}
 
 /// Six-tier live health classification for an in-flight agent or subprocess.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -58,8 +65,69 @@ pub enum UnavailableReason {
     Eperm,
     UnsupportedOs,
     KernelHidden,
+    StatDSkipped,
     Truncated,
     NotFound,
+}
+
+/// Two-track enforcement split shared between liveness classification and calibration
+/// (`#11 §1`, `#6 §2.1`, Proposed Rev-2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FaultEnforcementTrack {
+    /// Track A: Deterministic physical faults (`StoppedProcess`, verified foreground
+    /// `StdinBlocked`, verified `DeadPipeRead`, explicit `max_wall_ms` policy ceiling).
+    DeterministicPhysical,
+    /// Track B: Statistical quiescence heuristics (`DeadlockFutex`, `NextestWrapperStall`,
+    /// `ZeroSocketPoll`) gated by calibration + holdout + auto-demotion breaker.
+    StatisticalHeuristic,
+}
+
+/// Canonical 5-state enforcement mode (`#11 §1`, Proposed Rev-2).
+///
+/// Defaults strictly to [`EnforcementMode::Observe`] — zero auto-kills until explicitly armed.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum EnforcementMode {
+    /// Counterfactual silent observer (zero user-facing alerts, zero auto-kills).
+    ShadowSilent,
+    /// Observe, classify, emit health events, and capture forensics with zero auto-kills.
+    #[default]
+    Observe,
+    /// Canary enforcement on an explicitly opted-in subset.
+    CanaryEnforce,
+    /// Full enforcement after calibration interlocks pass.
+    Enforce,
+    /// Automatically demoted from `CanaryEnforce`/`Enforce` back to observe-only by the
+    /// continuous error-budget breaker; requires explicit manual `watchdog.rearm`.
+    DemotedObserve,
+}
+
+impl EnforcementMode {
+    /// True iff this mode is armed to execute destructive Stage-5 kills.
+    pub const fn is_enforcing(self) -> bool {
+        matches!(self, Self::CanaryEnforce | Self::Enforce)
+    }
+}
+
+impl From<WatchdogMode> for EnforcementMode {
+    fn from(mode: WatchdogMode) -> Self {
+        match mode {
+            WatchdogMode::Observe => Self::Observe,
+            WatchdogMode::Enforce => Self::Enforce,
+        }
+    }
+}
+
+/// Explicit harness or operator wait hint that suppresses deadlock confirmation (Rule 0).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExplicitWaitHint {
+    SwarmYieldWait,
+    InboxCardBlocked,
+    GraceSnoozeActive,
 }
 
 /// Fail-safe wrapper around any permission-sensitive OS signal (`[D4]`).
@@ -126,6 +194,7 @@ pub enum FaultClass {
     ToolStdinBlocked,
     ToolUnkillableDState,
     ToolResourceStarved,
+    ToolWallCeilingExceeded,
     SwarmWaitDeadlock,
     SwarmCoordinatorStalled,
     DaemonLockOrIpcStuck,
@@ -163,6 +232,7 @@ impl FaultClass {
             Self::ToolStdinBlocked => "stdin_blocked",
             Self::ToolUnkillableDState => "unkillable_d_state",
             Self::ToolResourceStarved => "resource_starved",
+            Self::ToolWallCeilingExceeded => "wall_ceiling",
             Self::SwarmWaitDeadlock => "swarm_deadlock",
             Self::SwarmCoordinatorStalled => "coord_stalled",
             Self::DaemonLockOrIpcStuck => "daemon_lock_stuck",
@@ -207,13 +277,24 @@ pub struct DescendantForensicRow {
 }
 
 /// Pre-interrupt immutable forensic bundle captured before Stage-5 mutation (`INV-S1`).
+///
+/// Field order and `BTreeMap` usage make `serde_json::to_vec` canonical for `forensics_sha256`
+/// (`#11 §1.4`, `F4-H1`). Identity fields use `#[serde(default)]` for `PR-02` compatibility.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ForensicBundle {
     pub bundle_id: String,
     pub session_id: SessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_peer_id: Option<PeerId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_slug: Option<ProjectSlug>,
+    #[serde(default)]
+    pub incident_epoch: u64,
     pub captured_at_ms: u64,
     pub status: ForensicCaptureStatus,
     pub fault_class: FaultClass,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enforcement_track: Option<FaultEnforcementTrack>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bundle_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -239,6 +320,7 @@ pub struct ForensicBundle {
 pub enum SubprocessStuckCause {
     DeadlockFutex,
     StdinBlocked,
+    DeadPipeRead,
     LockContention,
     PipeLeak,
     ResourceStarved,
@@ -257,14 +339,33 @@ impl SubprocessStuckCause {
             Self::StdinBlocked => FaultClass::ToolStdinBlocked,
             Self::ResourceStarved => FaultClass::ToolResourceStarved,
             Self::UnkillableDState => FaultClass::ToolUnkillableDState,
+            Self::WallClockCeiling => FaultClass::ToolWallCeilingExceeded,
             Self::DeadlockFutex
+            | Self::DeadPipeRead
             | Self::LockContention
             | Self::PipeLeak
             | Self::NextestWrapperStall
             | Self::StoppedProcess
-            | Self::WallClockCeiling
             | Self::TimerSleep
             | Self::UnknownQuiescent => FaultClass::ToolSubprocessWedged,
+        }
+    }
+
+    /// Map subprocess root cause to its canonical [`FaultEnforcementTrack`] (`#6 §2.1`).
+    pub const fn enforcement_track(&self) -> FaultEnforcementTrack {
+        match self {
+            Self::StoppedProcess
+            | Self::StdinBlocked
+            | Self::DeadPipeRead
+            | Self::WallClockCeiling
+            | Self::PipeLeak
+            | Self::UnkillableDState => FaultEnforcementTrack::DeterministicPhysical,
+            Self::DeadlockFutex
+            | Self::LockContention
+            | Self::ResourceStarved
+            | Self::NextestWrapperStall
+            | Self::TimerSleep
+            | Self::UnknownQuiescent => FaultEnforcementTrack::StatisticalHeuristic,
         }
     }
 
@@ -273,6 +374,7 @@ impl SubprocessStuckCause {
         match self {
             Self::DeadlockFutex => "deadlock_futex",
             Self::StdinBlocked => "stdin_blocked",
+            Self::DeadPipeRead => "dead_pipe_read",
             Self::LockContention => "lock_contention",
             Self::PipeLeak => "pipe_leak",
             Self::ResourceStarved => "resource_starved",
@@ -338,6 +440,59 @@ pub struct SubprocessStuckReport {
     pub deduplicated_tail: String,
     pub suggested_next_step: String,
     pub worktree_preserved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enforcement_track: Option<FaultEnforcementTrack>,
+    #[serde(default = "default_true")]
+    pub retryable: bool,
+}
+
+/// Reason a live process is holding a worktree directory open (`#11 §1.2`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WorktreeHoldKind {
+    DaemonTask { task_id: String },
+    CgroupMember,
+    Cwd,
+    OpenFd,
+}
+
+/// Single live process holding a worktree path (`#11 §1.2`, `#6 §6.2`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessWorktreeHold {
+    pub pid: u32,
+    pub start_token: u64,
+    pub comm: String,
+    pub hold_kind: WorktreeHoldKind,
+    pub matched_path: String,
+}
+
+/// Result of a fail-closed worktree liveness pre-check before disk restore (`#11 §1.2`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum WorktreeLivenessCheck {
+    /// Proven zero own-UID processes or tracked tasks hold `cwd`/FDs under `worktree_root`.
+    Clear,
+    /// At least one live process or daemon task is using `worktree_root`.
+    InUse { holders: Vec<ProcessWorktreeHold> },
+    /// Fail-closed: inspection hit `EACCES`/`EPERM`/`Truncated` on one or more own-UID PIDs.
+    Indeterminate {
+        opaque_pids: Vec<u32>,
+        reason: String,
+    },
+}
+
+/// Outcome of evicting a stuck/active subprocess during `daemon.drain` (`#6 §6.1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DrainEvictOutcome {
+    pub session_id: SessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<TaskId>,
+    pub evicted: bool,
+    pub teardown_outcome: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forensic: Option<ForensicBundle>,
+    #[serde(default)]
+    pub d_state_survivor_pids: Vec<u32>,
 }
 
 /// The 8 canonical stages of the unified graduated stuck-recovery playbook (`#12`).
@@ -453,6 +608,14 @@ pub struct AgentHealthSnapshot {
     pub salvaged: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_or_phase: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<TaskId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub containment: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_wall_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enforcement_track: Option<FaultEnforcementTrack>,
 }
 
 /// Canonical 9-state surface visual tone shared across TUI, WebUI, and iOS.
@@ -486,6 +649,41 @@ mod tests {
     #[test]
     fn watchdog_mode_defaults_to_observe() {
         assert_eq!(WatchdogMode::default(), WatchdogMode::Observe);
+        assert_eq!(EnforcementMode::default(), EnforcementMode::Observe);
+        assert!(!EnforcementMode::Observe.is_enforcing());
+        assert!(!EnforcementMode::ShadowSilent.is_enforcing());
+        assert!(!EnforcementMode::DemotedObserve.is_enforcing());
+        assert!(EnforcementMode::CanaryEnforce.is_enforcing());
+        assert!(EnforcementMode::Enforce.is_enforcing());
+    }
+
+    #[test]
+    fn track_a_and_track_b_classification_and_wall_ceiling_fault_class() {
+        assert_eq!(
+            SubprocessStuckCause::WallClockCeiling.to_fault_class(),
+            FaultClass::ToolWallCeilingExceeded
+        );
+        assert_eq!(
+            SubprocessStuckCause::StoppedProcess.enforcement_track(),
+            FaultEnforcementTrack::DeterministicPhysical
+        );
+        assert_eq!(
+            SubprocessStuckCause::StdinBlocked.enforcement_track(),
+            FaultEnforcementTrack::DeterministicPhysical
+        );
+        assert_eq!(
+            SubprocessStuckCause::DeadPipeRead.enforcement_track(),
+            FaultEnforcementTrack::DeterministicPhysical
+        );
+        assert_eq!(
+            SubprocessStuckCause::WallClockCeiling.enforcement_track(),
+            FaultEnforcementTrack::DeterministicPhysical
+        );
+        assert_eq!(
+            SubprocessStuckCause::DeadlockFutex.enforcement_track(),
+            FaultEnforcementTrack::StatisticalHeuristic
+        );
+        assert!(FaultClass::ToolWallCeilingExceeded.is_retryable());
     }
 
     #[test]

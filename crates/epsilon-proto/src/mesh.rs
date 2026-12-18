@@ -703,8 +703,14 @@ pub enum DaemonRpcMethod {
     TelemetryScheduleSynthesis,
     #[serde(rename = "telemetry.calibrate")]
     TelemetryCalibrate,
+    #[serde(rename = "agent.nudge")]
+    AgentNudge,
+    #[serde(rename = "agent.unstick")]
+    AgentUnstick,
+    #[serde(rename = "agent.salvage")]
+    AgentSalvage,
 
-    // --- ProjectMutate (35) ---
+    // --- ProjectMutate (37) ---
     #[serde(rename = "swarm.create")]
     SwarmCreate,
     #[serde(rename = "swarm.add")]
@@ -777,8 +783,10 @@ pub enum DaemonRpcMethod {
     GitBundleCreate,
     #[serde(rename = "git.bundle_cleanup")]
     GitBundleCleanup,
+    #[serde(rename = "agent.snooze_grace")]
+    AgentSnoozeGrace,
 
-    // --- ScopedRead (25) ---
+    // --- ScopedRead (27) ---
     #[serde(rename = "project.list")]
     ProjectList,
     #[serde(rename = "project.get")]
@@ -829,6 +837,10 @@ pub enum DaemonRpcMethod {
     McpServers,
     #[serde(rename = "mcp.tools")]
     McpTools,
+    #[serde(rename = "agent.health")]
+    AgentHealth,
+    #[serde(rename = "agent.forensics")]
+    AgentForensics,
 
     // --- NodeRead (13) ---
     #[serde(rename = "daemon.ping")]
@@ -938,7 +950,10 @@ impl DaemonRpcMethod {
         Self::TelemetryVerifyOutcomes,
         Self::TelemetryScheduleSynthesis,
         Self::TelemetryCalibrate,
-        // ProjectMutate (35)
+        Self::AgentNudge,
+        Self::AgentUnstick,
+        Self::AgentSalvage,
+        // ProjectMutate (37)
         Self::SwarmCreate,
         Self::SwarmAdd,
         Self::SwarmKill,
@@ -975,7 +990,8 @@ impl DaemonRpcMethod {
         Self::GitBundleApply,
         Self::GitBundleCreate,
         Self::GitBundleCleanup,
-        // ScopedRead (25)
+        Self::AgentSnoozeGrace,
+        // ScopedRead (27)
         Self::ProjectList,
         Self::ProjectGet,
         Self::SwarmList,
@@ -1001,6 +1017,8 @@ impl DaemonRpcMethod {
         Self::MeshBudgetSummary,
         Self::McpServers,
         Self::McpTools,
+        Self::AgentHealth,
+        Self::AgentForensics,
         // NodeRead (13)
         Self::DaemonPing,
         Self::DaemonInfo,
@@ -1094,6 +1112,9 @@ impl DaemonRpcMethod {
             Self::TelemetryVerifyOutcomes => "telemetry.verify_outcomes",
             Self::TelemetryScheduleSynthesis => "telemetry.schedule_synthesis",
             Self::TelemetryCalibrate => "telemetry.calibrate",
+            Self::AgentNudge => "agent.nudge",
+            Self::AgentUnstick => "agent.unstick",
+            Self::AgentSalvage => "agent.salvage",
             // ProjectMutate
             Self::SwarmCreate => "swarm.create",
             Self::SwarmAdd => "swarm.add",
@@ -1131,6 +1152,7 @@ impl DaemonRpcMethod {
             Self::GitBundleApply => "git.bundle_apply",
             Self::GitBundleCreate => "git.bundle_create",
             Self::GitBundleCleanup => "git.bundle_cleanup",
+            Self::AgentSnoozeGrace => "agent.snooze_grace",
             // ScopedRead
             Self::ProjectList => "project.list",
             Self::ProjectGet => "project.get",
@@ -1157,6 +1179,8 @@ impl DaemonRpcMethod {
             Self::MeshBudgetSummary => "mesh.budget.summary",
             Self::McpServers => "mcp.servers",
             Self::McpTools => "mcp.tools",
+            Self::AgentHealth => "agent.health",
+            Self::AgentForensics => "agent.forensics",
             // NodeRead
             Self::DaemonPing => "daemon.ping",
             Self::DaemonInfo => "daemon.info",
@@ -1251,6 +1275,9 @@ impl DaemonRpcMethod {
             "telemetry.verify_outcomes" => Some(Self::TelemetryVerifyOutcomes),
             "telemetry.schedule_synthesis" => Some(Self::TelemetryScheduleSynthesis),
             "telemetry.calibrate" => Some(Self::TelemetryCalibrate),
+            "agent.nudge" => Some(Self::AgentNudge),
+            "agent.unstick" => Some(Self::AgentUnstick),
+            "agent.salvage" => Some(Self::AgentSalvage),
             // ProjectMutate
             "swarm.create" => Some(Self::SwarmCreate),
             "swarm.add" => Some(Self::SwarmAdd),
@@ -1288,6 +1315,7 @@ impl DaemonRpcMethod {
             "git.bundle_apply" => Some(Self::GitBundleApply),
             "git.bundle_create" => Some(Self::GitBundleCreate),
             "git.bundle_cleanup" => Some(Self::GitBundleCleanup),
+            "agent.snooze_grace" => Some(Self::AgentSnoozeGrace),
             // ScopedRead
             "project.list" => Some(Self::ProjectList),
             "project.get" => Some(Self::ProjectGet),
@@ -1314,6 +1342,8 @@ impl DaemonRpcMethod {
             "mesh.budget.summary" => Some(Self::MeshBudgetSummary),
             "mcp.servers" => Some(Self::McpServers),
             "mcp.tools" => Some(Self::McpTools),
+            "agent.health" => Some(Self::AgentHealth),
+            "agent.forensics" => Some(Self::AgentForensics),
             // NodeRead
             "daemon.ping" => Some(Self::DaemonPing),
             "daemon.info" => Some(Self::DaemonInfo),
@@ -1407,7 +1437,10 @@ impl DaemonRpcMethod {
             | Self::TelemetryMarkResolved
             | Self::TelemetryVerifyOutcomes
             | Self::TelemetryScheduleSynthesis
-            | Self::TelemetryCalibrate => RpcAccessClass::OwnerAdmin,
+            | Self::TelemetryCalibrate
+            | Self::AgentNudge
+            | Self::AgentUnstick
+            | Self::AgentSalvage => RpcAccessClass::OwnerAdmin,
 
             Self::SwarmCreate
             | Self::SwarmAdd
@@ -1444,7 +1477,8 @@ impl DaemonRpcMethod {
             | Self::TransferAbort
             | Self::GitBundleApply
             | Self::GitBundleCreate
-            | Self::GitBundleCleanup => RpcAccessClass::ProjectMutate,
+            | Self::GitBundleCleanup
+            | Self::AgentSnoozeGrace => RpcAccessClass::ProjectMutate,
 
             Self::ProjectList
             | Self::ProjectGet
@@ -1470,7 +1504,9 @@ impl DaemonRpcMethod {
             | Self::TelemetryReflections
             | Self::MeshBudgetSummary
             | Self::McpServers
-            | Self::McpTools => RpcAccessClass::ScopedRead,
+            | Self::McpTools
+            | Self::AgentHealth
+            | Self::AgentForensics => RpcAccessClass::ScopedRead,
 
             Self::DaemonPing
             | Self::DaemonInfo
@@ -1980,7 +2016,7 @@ mod tests {
 
     #[test]
     fn daemon_rpc_method_bijection_access_classes_and_fail_closed() {
-        assert_eq!(DaemonRpcMethod::ALL.len(), 145);
+        assert_eq!(DaemonRpcMethod::ALL.len(), 151);
 
         let mut seen = std::collections::BTreeSet::new();
         let mut counts = std::collections::BTreeMap::new();
@@ -2009,9 +2045,9 @@ mod tests {
         }
 
         assert_eq!(counts[&RpcAccessClass::LocalOnly], 28);
-        assert_eq!(counts[&RpcAccessClass::OwnerAdmin], 42);
-        assert_eq!(counts[&RpcAccessClass::ProjectMutate], 36);
-        assert_eq!(counts[&RpcAccessClass::ScopedRead], 25);
+        assert_eq!(counts[&RpcAccessClass::OwnerAdmin], 45);
+        assert_eq!(counts[&RpcAccessClass::ProjectMutate], 37);
+        assert_eq!(counts[&RpcAccessClass::ScopedRead], 27);
         assert_eq!(counts[&RpcAccessClass::NodeRead], 13);
         assert_eq!(counts[&RpcAccessClass::EventStream], 1);
 
