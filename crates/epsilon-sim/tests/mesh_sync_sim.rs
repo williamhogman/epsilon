@@ -128,6 +128,7 @@ async fn make_node(
             model: None,
             shards: None,
             brief: String::new(),
+            ephemeral: false,
         })
         .await
         .expect("add local worker");

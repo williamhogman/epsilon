@@ -28,7 +28,10 @@ use serde_json::{Value, json};
 use thiserror::Error;
 
 pub use self::args::*;
-pub use self::swarm::format_swarm_tree;
+pub use self::swarm::{
+    DEFAULT_SWARM_WAIT_TIMEOUT_MS, SwarmWaitMemberStatus, SwarmWaitResult, await_swarm_members,
+    format_swarm_tree, format_swarm_wait_result,
+};
 pub use crate::connect::{
     ENV_EPSILON_AGENT, ENV_EPSILON_IROH_RELAY, ENV_EPSILON_SESSION, ENV_EPSILON_SWARM,
 };

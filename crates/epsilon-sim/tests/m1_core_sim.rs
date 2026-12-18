@@ -504,6 +504,7 @@ async fn run_swarm_scenario(seed: u64) -> (String, String, String, Vec<Scheduler
             model: None,
             shards: Some(2),
             brief: "Implement assigned module.".to_owned(),
+            ephemeral: false,
         })
         .await
         .unwrap();
@@ -519,6 +520,7 @@ async fn run_swarm_scenario(seed: u64) -> (String, String, String, Vec<Scheduler
             model: None,
             shards: None,
             brief: "Verify maker-1 changes.".to_owned(),
+            ephemeral: false,
         })
         .await
         .unwrap();
@@ -1124,6 +1126,7 @@ async fn pr06_swarm_board_mentions_sharding_fork_and_ownership() {
             model: None,
             shards: Some(3),
             brief: "Shard task".to_owned(),
+            ephemeral: false,
         })
         .await
         .unwrap();
@@ -1144,6 +1147,7 @@ async fn pr06_swarm_board_mentions_sharding_fork_and_ownership() {
             model: None,
             shards: None,
             brief: "Check edge case.".to_owned(),
+            ephemeral: false,
         })
         .await
         .unwrap();
@@ -1460,6 +1464,7 @@ async fn pr09_swarm_kill_refuses_dirty_worktree_unless_forced() {
             model: None,
             shards: None,
             brief: "Edit files".to_owned(),
+            ephemeral: false,
         })
         .await
         .unwrap();
@@ -1832,6 +1837,7 @@ async fn must1_inherit_workspace_uses_spawning_parent_workspace_path() {
             model: None,
             shards: Some(1),
             brief: "Implement feature".to_owned(),
+            ephemeral: false,
         })
         .await
         .unwrap();
@@ -1852,6 +1858,7 @@ async fn must1_inherit_workspace_uses_spawning_parent_workspace_path() {
             model: None,
             shards: None,
             brief: "Verify maker-1 worktree".to_owned(),
+            ephemeral: false,
         })
         .await
         .unwrap();
@@ -2413,6 +2420,7 @@ async fn must6_model_change_persists_across_set_member_model_and_fork_override()
             model: None,
             shards: None,
             brief: "Start work".to_owned(),
+            ephemeral: false,
         })
         .await
         .unwrap();
@@ -2471,6 +2479,7 @@ async fn must6_model_change_persists_across_set_member_model_and_fork_override()
             model: Some(exp_model.clone()),
             shards: None,
             brief: "Audit with exp model".to_owned(),
+            ephemeral: false,
         })
         .await
         .unwrap();
@@ -2514,6 +2523,7 @@ async fn must6_model_change_persists_across_set_member_model_and_fork_override()
             model: Some(orig_pro.clone()),
             shards: None,
             brief: "Audit with pro".to_owned(),
+            ephemeral: false,
         })
         .await
         .unwrap();
@@ -2688,6 +2698,7 @@ async fn should2_and_should4_sanitized_spilled_log_and_force_kill_skips_is_dirty
             model: None,
             shards: None,
             brief: "Work".to_owned(),
+            ephemeral: false,
         })
         .await
         .unwrap();
@@ -3231,6 +3242,7 @@ async fn run_board_filtering_scenario(
             model: None,
             shards: Some(3),
             brief: "Run assigned task.".to_owned(),
+            ephemeral: false,
         })
         .await
         .unwrap();
@@ -3473,6 +3485,7 @@ async fn run_post_board_preserves_sender_unread_scenario(
             model: None,
             shards: Some(3),
             brief: "Execute assigned slice.".to_owned(),
+            ephemeral: false,
         })
         .await
         .unwrap();

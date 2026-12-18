@@ -993,6 +993,7 @@ async fn sim_remote_pr09_dirty_worktree_guard_and_proxy_member_invariants() {
             model: None,
             shards: None,
             brief: "edit files".to_owned(),
+            ephemeral: false,
         })
         .await
         .expect("spawn isolated worker");

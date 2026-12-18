@@ -1255,6 +1255,7 @@ mod tests {
                     depth: 0,
                     last_board_seq: 0,
                     host_peer: None,
+                    ephemeral: false,
                 },
             );
         }
