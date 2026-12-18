@@ -357,7 +357,8 @@ impl DaemonState {
         } else {
             let runner = Arc::new(
                 OsProcessRunner::new(&config.logs_dir, Arc::clone(&clock), Arc::clone(&rng))
-                    .with_direnv_mode(config.direnv_mode),
+                    .with_direnv_mode(config.direnv_mode)
+                    .with_tmp_root(config.home_dir.join("tmp")),
             );
             let rx = runner.on_task_exit();
             let dyn_runner: Arc<dyn ProcessRunner> = runner.clone();
@@ -2265,6 +2266,12 @@ impl DaemonState {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(session_id.clone());
+    }
+
+    pub(crate) fn cleanup_session_tmp(&self, session_id: &SessionId) {
+        if let Some(os_process) = &self.os_process {
+            os_process.cleanup_session_tmp(session_id);
+        }
     }
 
     fn is_session_killed(&self, session_id: &SessionId) -> bool {

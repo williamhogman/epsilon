@@ -12,16 +12,20 @@ async fn main() -> ExitCode {
     // Long-lived server/interactive surfaces (`daemon`, `web`, `tui`, `attach`, `ssh`, and bare
     // `epsilon` which launches TUI) MUST retain Rust's default `SIG_IGN` so closed client
     // sockets/pipes return `EPIPE` instead of terminating the process.
-    let is_long_lived_surface = matches!(
-        cli.command,
-        None | Some(Commands::Daemon(_))
-            | Some(Commands::Web(_))
-            | Some(Commands::Tui(_))
-            | Some(Commands::Attach(_))
-            | Some(Commands::Ssh(_))
-    );
+    let retain_sigpipe_ign = cli.ssh.is_some()
+        || matches!(
+            cli.command,
+            None | Some(Commands::Daemon(_))
+                | Some(Commands::Web(_))
+                | Some(Commands::Tui(_))
+                | Some(Commands::Attach(_))
+                | Some(Commands::Ssh(_))
+                | Some(Commands::Mesh(_))
+                | Some(Commands::Cp(_))
+                | Some(Commands::GitSync(_))
+        );
     #[cfg(unix)]
-    if !is_long_lived_surface {
+    if !retain_sigpipe_ign {
         // SAFETY: Setting `SIGPIPE` to `SIG_DFL` is async-signal-safe and restricted to
         // short-lived CLI commands after argument parsing.
         unsafe {

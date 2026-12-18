@@ -634,6 +634,10 @@ pub struct AddWorkerRequest {
     pub shards: Option<u32>,
     /// Initial assignment brief appended to the worker's session tree.
     pub brief: String,
+    /// Auto-retire (`force = false`) after completing a clean turn with no queued work or live
+    /// descendants (`PR-09`: dirty isolated worktrees are protected and stay `Waiting`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ephemeral: bool,
 }
 
 /// How a board `@mention` wake-up should be delivered to the target member's `AgentLoop`.
@@ -786,6 +790,7 @@ impl SwarmManager {
             depth: 0,
             last_board_seq: 0,
             host_peer: None,
+            ephemeral: false,
         };
 
         let mut members = BTreeMap::new();
@@ -947,6 +952,7 @@ impl SwarmManager {
             depth: 0,
             last_board_seq: 0,
             host_peer: None,
+            ephemeral: false,
         };
 
         let mut members = BTreeMap::new();
@@ -1394,6 +1400,21 @@ impl SwarmManager {
         Ok(nodes)
     }
 
+    /// Return `true` iff `name` has at least one strict descendant in the swarm roster whose
+    /// state is not `MemberState::Killed`.
+    pub fn has_live_descendants(&self, name: &str) -> bool {
+        self.descendants_postorder(name)
+            .map(|descs| {
+                descs.into_iter().any(|desc_name| {
+                    self.roster
+                        .members
+                        .get(&desc_name)
+                        .is_some_and(|m| m.state != MemberState::Killed)
+                })
+            })
+            .unwrap_or(false)
+    }
+
     /// Return `true` iff `ancestor` is a strict ancestor of `member` in the delegation tree
     /// (cycle-safe via visited `BTreeSet`).
     pub fn is_strict_ancestor(&self, ancestor: &str, member: &str) -> bool {
@@ -1501,6 +1522,11 @@ impl SwarmManager {
         };
 
         let mut model = req.model.unwrap_or(requester_member.model);
+        if req.ephemeral && model.persistent_mode {
+            return Err(CoreError::InvalidState(
+                "ephemeral and persistent_mode are mutually exclusive".to_owned(),
+            ));
+        }
         model.cached_content = normalize_optional_cached_content(model.cached_content)?;
         match cached_content_override {
             Some(Some(explicit)) => {
@@ -1615,6 +1641,7 @@ impl SwarmManager {
                 depth: requester_member.depth.saturating_add(1),
                 last_board_seq: self.last_seq,
                 host_peer: None,
+                ephemeral: req.ephemeral,
             };
 
             if req.workspace_mode != WorkspaceMode::Inherit {
@@ -1704,6 +1731,7 @@ impl SwarmManager {
             depth: requester_member.depth.saturating_add(1),
             last_board_seq: self.last_seq,
             host_peer: Some(host_peer),
+            ephemeral: false,
         };
 
         self.roster
@@ -1854,6 +1882,11 @@ impl SwarmManager {
         {
             return Err(CoreError::InvalidState(format!(
                 "worker '{requester}' may only update model for itself or helpers it added"
+            )));
+        }
+        if target_member.ephemeral && model.persistent_mode {
+            return Err(CoreError::InvalidState(format!(
+                "ephemeral worker '{target}' cannot enable persistent_mode"
             )));
         }
 
@@ -5097,6 +5130,7 @@ mod tests {
                 model: None,
                 shards: None,
                 brief: "stand by".to_owned(),
+                ephemeral: false,
             })
             .await
             .expect("add worker-1 a");
@@ -5132,6 +5166,7 @@ mod tests {
                 model: None,
                 shards: None,
                 brief: "stand by".to_owned(),
+                ephemeral: false,
             })
             .await
             .expect("add worker-1 b");
@@ -5246,6 +5281,7 @@ mod tests {
                 model: None,
                 shards: None,
                 brief: "direct ui".to_owned(),
+                ephemeral: false,
             })
             .await
             .expect("add ui-director");
@@ -5257,6 +5293,7 @@ mod tests {
                 model: None,
                 shards: None,
                 brief: "build ui".to_owned(),
+                ephemeral: false,
             })
             .await
             .expect("add ui-maker");
@@ -5355,6 +5392,7 @@ mod tests {
                 model: None,
                 shards: None,
                 brief: "stand by".to_owned(),
+                ephemeral: false,
             })
             .await
             .expect("add worker-1 a");
@@ -5390,6 +5428,7 @@ mod tests {
                 model: None,
                 shards: None,
                 brief: "stand by".to_owned(),
+                ephemeral: false,
             })
             .await
             .expect("add worker-1 b");
@@ -5580,6 +5619,7 @@ mod tests {
                 model: None,
                 shards: None,
                 brief: "direct ui".to_owned(),
+                ephemeral: false,
             })
             .await
             .expect("add ui-director");
@@ -5591,6 +5631,7 @@ mod tests {
                 model: None,
                 shards: None,
                 brief: "build ui".to_owned(),
+                ephemeral: false,
             })
             .await
             .expect("add ui-maker");
@@ -6558,6 +6599,7 @@ mod tests {
                 model: None,
                 shards: None,
                 brief: "work".to_owned(),
+                ephemeral: false,
             })
             .await
             .expect("add w1");
@@ -6790,6 +6832,7 @@ mod tests {
                 model: None,
                 shards: None,
                 brief: "work".to_owned(),
+                ephemeral: false,
             })
             .await
             .expect("add w1");

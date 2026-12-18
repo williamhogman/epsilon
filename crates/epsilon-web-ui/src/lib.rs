@@ -598,6 +598,7 @@ mod tests {
                 parent: None,
                 depth: 0,
                 host_peer: None,
+                ephemeral: false,
             },
         );
         members.insert(
@@ -615,6 +616,7 @@ mod tests {
                 parent: None,
                 depth: 0,
                 host_peer: None,
+                ephemeral: false,
             },
         );
         members.insert(
@@ -632,6 +634,7 @@ mod tests {
                 parent: None,
                 depth: 0,
                 host_peer: None,
+                ephemeral: false,
             },
         );
 
@@ -728,6 +731,7 @@ mod tests {
                     parent: None,
                     depth: 0,
                     host_peer: None,
+                    ephemeral: false,
                 },
             );
         }
@@ -777,6 +781,7 @@ mod tests {
                 parent: None,
                 depth: 0,
                 host_peer: None,
+                ephemeral: false,
             },
         );
         let mut state = WebUiState::new();
@@ -1386,6 +1391,7 @@ mod tests {
                 parent: None,
                 depth: 0,
                 host_peer: None,
+                ephemeral: false,
             },
         );
         let roster_a = SwarmRoster {
@@ -1638,6 +1644,7 @@ mod tests {
                 depth: 0,
                 last_board_seq: 0,
                 host_peer: None,
+                ephemeral: false,
             },
         );
         members.insert(
@@ -1655,6 +1662,7 @@ mod tests {
                 depth: 1,
                 last_board_seq: 0,
                 host_peer: None,
+                ephemeral: false,
             },
         );
         // `parent` explicitly differs from `spawned_by`: `parent` MUST win.
@@ -1673,6 +1681,7 @@ mod tests {
                 depth: 2,
                 last_board_seq: 0,
                 host_peer: None,
+                ephemeral: false,
             },
         );
         // Legacy member without `parent`: MUST fall back to `spawned_by`.
@@ -1691,6 +1700,7 @@ mod tests {
                 depth: 0,
                 last_board_seq: 0,
                 host_peer: None,
+                ephemeral: false,
             },
         );
 
@@ -2384,6 +2394,7 @@ mod tests {
                     last_board_seq: 0,
                     depth: 0,
                     host_peer: None,
+                    ephemeral: false,
                 },
             );
             SwarmRoster {
@@ -2579,6 +2590,7 @@ mod tests {
                 depth: 0,
                 last_board_seq: 1,
                 host_peer: None,
+                ephemeral: false,
             },
         );
         local_members.insert(
@@ -2596,6 +2608,7 @@ mod tests {
                 depth: 1,
                 last_board_seq: 1,
                 host_peer: Some(PeerId::from("peer-dev")),
+                ephemeral: false,
             },
         );
         let local_swarm = SwarmRoster {
@@ -2626,6 +2639,7 @@ mod tests {
                 depth: 0,
                 last_board_seq: 0,
                 host_peer: None,
+                ephemeral: false,
             },
         );
         let remote_swarm = SwarmRoster {
@@ -3122,6 +3136,7 @@ mod tests {
                 depth: 0,
                 last_board_seq: 0,
                 host_peer: None,
+                ephemeral: false,
             },
         );
         let roster = SwarmRoster {
@@ -3670,6 +3685,7 @@ mod tests {
                 spawned_by: None,
                 parent: None,
                 host_peer: None,
+                ephemeral: false,
                 depth: 0,
                 last_board_seq: 0,
             },
@@ -3701,6 +3717,7 @@ mod tests {
                 spawned_by: None,
                 parent: None,
                 host_peer: Some(remote_peer.clone()),
+                ephemeral: false,
                 depth: 0,
                 last_board_seq: 0,
             },
@@ -3718,6 +3735,7 @@ mod tests {
                 spawned_by: Some("coordinator".to_owned()),
                 parent: Some("coordinator".to_owned()),
                 host_peer: Some(remote_peer.clone()),
+                ephemeral: false,
                 depth: 1,
                 last_board_seq: 0,
             },

@@ -659,6 +659,8 @@ pub enum Commands {
     Models(ModelsArgs),
     /// Apply deterministic atomic search/replace edits cleanly from `bash`.
     Patch(PatchArgs),
+    /// Inspect code and text files with line ranges, hashlines, structural outlines, and enclosing blocks.
+    Read(crate::read::ReadArgs),
     /// Copy files to or from a daemon workspace via verified chunked transfer (`[D61]`, ADR 0016).
     Cp(CpArgs),
     /// Sync git commits to or from a daemon workspace via verified git bundles (`[D61]`, ADR 0016).
@@ -1364,6 +1366,9 @@ pub enum SwarmCommands {
         /// Enable persistent mode on the spawned worker session(s).
         #[arg(long)]
         persistent: bool,
+        /// Auto-retire (`force = false`) after completing a clean turn (`PR-09` preserves dirty worktrees).
+        #[arg(long, conflicts_with = "persistent")]
+        ephemeral: bool,
         /// Spawn `<name>-1` .. `<name>-<n>` sharded workers.
         #[arg(long, value_name = "N")]
         shard: Option<u32>,
@@ -1464,6 +1469,21 @@ pub enum SwarmCommands {
         /// Archive even while a member is currently working or has active background tasks.
         #[arg(long)]
         force: bool,
+    },
+    /// Wait reactively via `events.subscribe` (zero busy-polling) for swarm members to settle.
+    Wait {
+        /// Target swarm ID (defaults to `$EPSILON_SWARM`).
+        #[arg(long, value_name = "ID")]
+        swarm: Option<String>,
+        /// Member name(s) to watch (comma-separated or repeatable; defaults to all non-coordinator non-killed members).
+        #[arg(long, value_name = "NAMES", value_delimiter = ',')]
+        members: Vec<String>,
+        /// Bounded timeout in milliseconds (default: 300000; must be >= 1).
+        #[arg(long, value_name = "MS")]
+        timeout_ms: Option<u64>,
+        /// Return as soon as ANY watched member reaches a settled state (`waiting`, `stopped`, or `killed`).
+        #[arg(long)]
+        any: bool,
     },
 }
 
@@ -2001,9 +2021,21 @@ Examples:
     }
     >>>>>>> REPLACE
     PATCH
-    (Repeat blocks for multi-edit/multi-file patches; optional `replace_all: true` header before a block.)
+    (Repeat blocks for multi-edit/multi-file patches; optional `LINES: A-B`, `STRICT: true`, and `replace_all: true` headers apply to the next block.)
 
-  Flag mode (single exact edit):
+  Hashline anchor stdin mode (zero transcription, matching `epsilon read --hashline`):
+    epsilon patch --stdin <<'PATCH'
+    FILE: src/lib.rs
+    REPLACE 10:a4..12:f0
+    replacement lines
+    END
+    INSERT_AFTER 20:3b
+    inserted line
+    END
+    DELETE 30:7c
+    PATCH
+
+  Flag mode (single edit):
     epsilon patch --file src/lib.rs --old 'old text' --new 'new text'
     epsilon patch --file src/lib.rs --old-file old.txt --new-file new.txt --replace-all
 
@@ -2047,6 +2079,12 @@ pub struct PatchArgs {
     /// Read raw SEARCH/REPLACE blocks (recommended for multi-line edits) or JSON from stdin.
     #[arg(long)]
     pub stdin: bool,
+    /// Restrict matching strictly to Tier 1 byte-exact matching (disable Tiers 2-5 normalization).
+    #[arg(long)]
+    pub strict: bool,
+    /// Validate all hunks and print the patch report without modifying any files on disk.
+    #[arg(long)]
+    pub dry_run: bool,
     /// Emit machine-readable JSON report.
     #[arg(long)]
     pub json: bool,

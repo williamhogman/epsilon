@@ -1832,6 +1832,7 @@ mod tests {
             spawned_by: parent.map(str::to_owned),
             parent: parent.map(str::to_owned),
             host_peer,
+            ephemeral: false,
         }
     }
 

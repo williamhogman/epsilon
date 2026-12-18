@@ -102,6 +102,7 @@ fn sample_swarm_snapshot() -> SwarmSnapshot {
             depth: 0,
             last_board_seq: 2,
             host_peer: None,
+            ephemeral: false,
         },
     );
     members.insert(
@@ -119,6 +120,7 @@ fn sample_swarm_snapshot() -> SwarmSnapshot {
             depth: 1,
             last_board_seq: 2,
             host_peer: None,
+            ephemeral: false,
         },
     );
     members.insert(
@@ -136,6 +138,7 @@ fn sample_swarm_snapshot() -> SwarmSnapshot {
             depth: 1,
             last_board_seq: 1,
             host_peer: None,
+            ephemeral: false,
         },
     );
 
@@ -2377,6 +2380,7 @@ fn sample_member(
         depth,
         last_board_seq: 0,
         host_peer: None,
+        ephemeral: false,
     }
 }
 

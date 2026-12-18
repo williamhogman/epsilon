@@ -25,7 +25,10 @@ use serde_json::{Value, json};
 use thiserror::Error;
 
 pub use self::args::*;
-pub use self::swarm::format_swarm_tree;
+pub use self::swarm::{
+    DEFAULT_SWARM_WAIT_TIMEOUT_MS, SwarmWaitMemberStatus, SwarmWaitResult, await_swarm_members,
+    format_swarm_tree, format_swarm_wait_result,
+};
 pub use crate::connect::{
     ENV_EPSILON_AGENT, ENV_EPSILON_DIRENV, ENV_EPSILON_IROH_PORT, ENV_EPSILON_IROH_RELAY,
     ENV_EPSILON_NODE, ENV_EPSILON_SESSION, ENV_EPSILON_SWARM,
@@ -42,6 +45,7 @@ use self::tui_web::{
 };
 use crate::connect::{ConnectError, DaemonEndpoints};
 use crate::patch::PatchError;
+use crate::read::ReadError;
 use crate::ssh::SshError;
 use crate::transport::{DaemonTransport, format_rpc_client_error};
 
@@ -83,6 +87,9 @@ pub enum CliError {
 
     #[error("{0}")]
     Patch(#[from] PatchError),
+
+    #[error("{0}")]
+    Read(#[from] ReadError),
 
     #[error("{0}")]
     Core(#[from] epsilon_core::CoreError),
@@ -253,6 +260,11 @@ pub async fn run_cli(cli: Cli) -> CliResult<()> {
         Some(Commands::Patch(args)) => {
             transport.require_local("patch")?;
             run_patch_command(args)
+        }
+        Some(Commands::Read(args)) => {
+            transport.require_local("read")?;
+            crate::read::run_read_command(args)?;
+            Ok(())
         }
         Some(Commands::Cp(args)) => run_cp_command(&transport, args).await,
         Some(Commands::GitSync(args)) => run_git_sync_command(&transport, args).await,
