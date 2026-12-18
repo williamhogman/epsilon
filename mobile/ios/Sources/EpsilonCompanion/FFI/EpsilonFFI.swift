@@ -3,15 +3,18 @@ import Foundation
 
 // MARK: - Typed FFI Errors (Zero-Secret-Echo)
 
-/// Typed error surface returned by `EpsilonFFI`.
+/// Typed error surface returned by `EpsilonFFI` and `EpsilonMeshFFI`.
 ///
-/// Error messages are sanitized and never echo secret keys, seeds, or `#fragment` URIs (`PR-08`).
-enum EpsilonFFIError: Error, LocalizedError, Equatable {
+/// Error messages are sanitized and never echo secret keys, seeds, `rendezvous_key_hex`,
+/// or `#fragment` URIs (`PR-08`).
+enum EpsilonFFIError: Error, LocalizedError, Equatable, Sendable {
     case nullPointer(function: String)
     case invalidUTF8(function: String)
     case encodingFailed(String)
     case decodingFailed(function: String)
+    case handleClosed
     case ffiError(code: String, message: String)
+    case rpcError(MeshRpcError)
 
     var errorDescription: String? {
         switch self {
@@ -23,20 +26,63 @@ enum EpsilonFFIError: Error, LocalizedError, Equatable {
             return "Unable to serialize \(context)."
         case .decodingFailed(let fn):
             return "Unable to decode native response (\(fn))."
+        case .handleClosed:
+            return "Mesh client handle has been closed."
         case .ffiError(let code, let message):
             if code.contains("pairing") {
                 return "Invalid pairing URI — check the #fragment format."
             }
             return message.isEmpty ? "Operation failed (\(code))." : message
+        case .rpcError(let rpc):
+            return rpc.localizedDescription
         }
+    }
+
+    var isRevokedError: Bool {
+        switch self {
+        case .ffiError(let code, _):
+            return code == "revoked"
+        case .rpcError(let rpc):
+            return rpc.code == "revoked"
+        default:
+            return false
+        }
+    }
+
+    var isTransportOrOfflineError: Bool {
+        switch self {
+        case .ffiError(let code, _):
+            return code == "not_connected" || code == "timeout" || code == "transport_error"
+        case .rpcError(let rpc):
+            return rpc.code == "not_connected" || rpc.code == "timeout" || rpc.code == "transport_error"
+        default:
+            return false
+        }
+    }
+}
+
+/// Structured daemon JSON-RPC error preserved faithfully across the C-ABI boundary.
+///
+/// Mirrors `FfiError::RpcError` (`code`, `rpc_code`, `message`, `data`) in
+/// `crates/epsilon-mobile-ffi/src/ffi_util.rs`.
+struct MeshRpcError: Error, LocalizedError, Equatable, Sendable {
+    let code: String
+    let rpcCode: Int32?
+    let message: String
+    let data: JSONValue?
+
+    var errorDescription: String? {
+        if let rpcCode {
+            return "\(message) (RPC \(rpcCode))"
+        }
+        return message.isEmpty ? "RPC failed (\(code))." : message
     }
 }
 
 // MARK: - Lossless JSON Value Codec
 
-/// Lossless `Codable` JSON tree used to forward Rust-constructed wire payloads
-/// (`MobileRendezvousMessage`, `RpcRequest`, `SignedMobileApprovalDecision`, `CardResponsePayload`)
-/// without duplicating wire serialization logic in Swift.
+/// Lossless `Codable` JSON tree used to forward Rust-constructed wire payloads and daemon RPC
+/// parameters/results without duplicating wire serialization logic in Swift.
 enum JSONValue: Codable, Sendable, Equatable {
     case null
     case bool(Bool)
@@ -121,42 +167,45 @@ enum JSONValue: Codable, Sendable, Equatable {
             return u
         case .int(let i) where i >= 0:
             return UInt64(i)
-        case .double(let d) where d.isFinite && d >= 0 && d < Double(UInt64.max):
+        case .double(let d) where d >= 0 && d.isFinite:
             return UInt64(d)
         default:
             return nil
         }
     }
 
-    func toJSONString() throws -> String {
+    func jsonString() throws -> String {
         let data = try JSONEncoder().encode(self)
         guard let str = String(data: data, encoding: .utf8) else {
-            throw EpsilonFFIError.encodingFailed("JSON payload")
+            throw EpsilonFFIError.encodingFailed("JSONValue")
         }
         return str
     }
 }
 
-// MARK: - Rust FFI Wire Models (Exact snake_case CodingKeys)
+// MARK: - Uniform C-ABI Envelope
 
-private struct FFIErrorPayload: Decodable {
+private struct FFIErrorBody: Decodable {
     let code: String
     let message: String
+    let rpcCode: Int32?
+    let data: JSONValue?
+
+    enum CodingKeys: String, CodingKey {
+        case code
+        case message
+        case rpcCode = "rpc_code"
+        case data
+    }
 }
 
 private struct FFIEnvelope<T: Decodable>: Decodable {
     let ok: Bool
     let data: T?
-    let error: FFIErrorPayload?
+    let error: FFIErrorBody?
 }
 
-private struct ExportSeedResponse: Decodable {
-    let seedHex: String
-
-    enum CodingKeys: String, CodingKey {
-        case seedHex = "seed_hex"
-    }
-}
+// MARK: - Identity & Legacy Pairing Models
 
 struct OwnerIdentity: Codable, Sendable, Equatable {
     let ownerPublicKeyHex: String
@@ -170,23 +219,25 @@ struct OwnerIdentity: Codable, Sendable, Equatable {
     }
 }
 
-struct PairingInfo: Codable, Sendable, Equatable {
-    let version: UInt32
-    let rendezvousUrl: String
-    let rendezvousHost: String
-    let swarmId: String
-    let swarmIdHash: String
-    let targetPeerId: String
-    let targetShortFingerprint: String
+private struct ExportSeedResponse: Decodable {
+    let seedHex: String
 
     enum CodingKeys: String, CodingKey {
-        case version
-        case rendezvousUrl = "rendezvous_url"
-        case rendezvousHost = "rendezvous_host"
+        case seedHex = "seed_hex"
+    }
+}
+
+struct PairingInfo: Codable, Sendable, Equatable {
+    let url: String
+    let host: String
+    let swarmId: String
+    let shortSwarmFingerprint: String
+
+    enum CodingKeys: String, CodingKey {
+        case url
+        case host
         case swarmId = "swarm_id"
-        case swarmIdHash = "swarm_id_hash"
-        case targetPeerId = "target_peer_id"
-        case targetShortFingerprint = "target_short_fingerprint"
+        case shortSwarmFingerprint = "short_swarm_fingerprint"
     }
 }
 
@@ -195,20 +246,22 @@ struct ClearPairingResponse: Codable, Sendable, Equatable {
 }
 
 struct RendezvousEnvelope: Codable, Sendable, Equatable {
+    let version: UInt32
     let swarmIdHash: String
-    let senderPeer: String
-    let nonceB64: String
+    let nonceHex: String
     let ciphertextB64: String
     let createdAtMs: UInt64
 
     enum CodingKeys: String, CodingKey {
+        case version
         case swarmIdHash = "swarm_id_hash"
-        case senderPeer = "sender_peer"
-        case nonceB64 = "nonce_b64"
+        case nonceHex = "nonce_hex"
         case ciphertextB64 = "ciphertext_b64"
         case createdAtMs = "created_at_ms"
     }
 }
+
+// MARK: - Owner-Signed Approval Models (`[D70]`)
 
 enum ApprovalDecisionKind: String, Codable, Sendable, Equatable {
     case approveOnce = "approve_once"
@@ -345,8 +398,6 @@ struct MobileCardMeta: Codable, Sendable, Equatable, Hashable {
     }
 }
 
-/// Canonical five-tier Attention Inbox counts mirroring `epsilon_proto::InboxTierCounts`
-/// (`OPP-07`, `[D83]`, ADR 0021).
 struct InboxTierCounts: Codable, Sendable, Equatable {
     let needsApproval: Int
     let questions: Int
@@ -379,7 +430,6 @@ struct InboxTierCounts: Codable, Sendable, Equatable {
     )
 }
 
-/// Canonical 5-tier Attention Inbox item projected strictly by Rust FFI (`OPP-07`, `[D83]`, ADR 0021).
 struct MobileInboxItem: Codable, Sendable, Equatable, Identifiable, Hashable {
     let id: String
     let itemKind: String
@@ -391,15 +441,11 @@ struct MobileInboxItem: Codable, Sendable, Equatable, Identifiable, Hashable {
     let nodeLabel: String?
     let peerId: String?
     let from: String?
-    /// Non-impersonating delegation principal (`--from <acting_agent> --delegated-by <principal>`).
     let delegatedBy: String?
     let state: String
     let isOpen: Bool
     let isExpired: Bool
     let isSnoozed: Bool
-    /// Canonical 5-tier priority rank (`0..=4`, matching `epsilon_proto::InboxTier::rank()`):
-    /// `0` = `needs_approval`, `1` = `questions`, `2` = `alerts_and_updates`,
-    /// `3` = `snoozed`, `4` = `resolved`.
     let tier: UInt8
     let tierName: String
     let snoozedUntilMs: UInt64?
@@ -529,7 +575,6 @@ struct MobileInboxItem: Codable, Sendable, Equatable, Identifiable, Hashable {
         return swarmId.isEmpty ? "inbox" : swarmId
     }
 
-    /// Non-impersonating delegation badge (`--from <acting_agent> --delegated-by <principal>`).
     var delegationBadgeLabel: String? {
         guard let delegatedBy, !delegatedBy.isEmpty else { return nil }
         if let from, !from.isEmpty {
@@ -669,7 +714,6 @@ struct BuiltCardResponse: Codable, Sendable, Equatable {
     }
 }
 
-/// Request payload for `epsilon_mobile_build_inbox_triage_request` (`inbox.triage`, `OPP-06`).
 struct BuildInboxTriageRequest: Encodable, Sendable, Equatable {
     let requestId: String?
     let cardId: String
@@ -713,7 +757,7 @@ struct BuiltInboxTriageRequest: Codable, Sendable, Equatable {
     }
 }
 
-// MARK: - Swarm Pulse Models
+// MARK: - Swarm Pulse & Swarm Tree Models
 
 struct SwarmPulseSummary: Codable, Sendable, Equatable {
     let totalNodes: Int
@@ -742,27 +786,73 @@ struct SwarmPulseSummary: Codable, Sendable, Equatable {
     )
 }
 
-struct PulseNodeView: Codable, Sendable, Equatable, Identifiable {
+struct PulseNodeView: Codable, Sendable, Equatable, Identifiable, Hashable {
     let label: String
     let role: String
     let status: String
     let shortFingerprint: String
+    let peerId: String
+    let transportPath: String
+    let rttMs: UInt64?
+    let activeAddr: String?
     let activeSwarms: Int
     let activeWorkers: Int
 
-    var id: String { "\(label)-\(shortFingerprint)" }
+    var id: String { peerId.isEmpty ? "\(label)-\(shortFingerprint)" : peerId }
 
     enum CodingKeys: String, CodingKey {
         case label
         case role
         case status
         case shortFingerprint = "short_fingerprint"
+        case peerId = "peer_id"
+        case transportPath = "transport_path"
+        case rttMs = "rtt_ms"
+        case activeAddr = "active_addr"
         case activeSwarms = "active_swarms"
         case activeWorkers = "active_workers"
     }
+
+    init(
+        label: String,
+        role: String,
+        status: String,
+        shortFingerprint: String,
+        peerId: String = "",
+        transportPath: String = "unknown",
+        rttMs: UInt64? = nil,
+        activeAddr: String? = nil,
+        activeSwarms: Int,
+        activeWorkers: Int
+    ) {
+        self.label = label
+        self.role = role
+        self.status = status
+        self.shortFingerprint = shortFingerprint
+        self.peerId = peerId
+        self.transportPath = transportPath
+        self.rttMs = rttMs
+        self.activeAddr = activeAddr
+        self.activeSwarms = activeSwarms
+        self.activeWorkers = activeWorkers
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        label = try container.decode(String.self, forKey: .label)
+        role = try container.decode(String.self, forKey: .role)
+        status = try container.decode(String.self, forKey: .status)
+        shortFingerprint = try container.decode(String.self, forKey: .shortFingerprint)
+        peerId = try container.decodeIfPresent(String.self, forKey: .peerId) ?? ""
+        transportPath = try container.decodeIfPresent(String.self, forKey: .transportPath) ?? "unknown"
+        rttMs = try container.decodeIfPresent(UInt64.self, forKey: .rttMs)
+        activeAddr = try container.decodeIfPresent(String.self, forKey: .activeAddr)
+        activeSwarms = try container.decode(Int.self, forKey: .activeSwarms)
+        activeWorkers = try container.decode(Int.self, forKey: .activeWorkers)
+    }
 }
 
-struct PulseProjectView: Codable, Sendable, Equatable, Identifiable {
+struct PulseProjectView: Codable, Sendable, Equatable, Identifiable, Hashable {
     let slug: String
     let label: String
     let status: String
@@ -782,10 +872,12 @@ struct PulseProjectView: Codable, Sendable, Equatable, Identifiable {
     }
 }
 
-struct PulseSwarmView: Codable, Sendable, Equatable, Identifiable {
+struct PulseSwarmView: Codable, Sendable, Equatable, Identifiable, Hashable {
     let swarmId: String
     let label: String
     let projectSlug: String?
+    let nodePeerId: String?
+    let coordinatorSessionId: String?
     let status: String
     let memberCount: Int
     let activeWorkers: Int
@@ -798,15 +890,55 @@ struct PulseSwarmView: Codable, Sendable, Equatable, Identifiable {
         case swarmId = "swarm_id"
         case label
         case projectSlug = "project_slug"
+        case nodePeerId = "node_peer_id"
+        case coordinatorSessionId = "coordinator_session_id"
         case status
         case memberCount = "member_count"
         case activeWorkers = "active_workers"
         case openCards = "open_cards"
         case stalledCount = "stalled_count"
     }
+
+    init(
+        swarmId: String,
+        label: String,
+        projectSlug: String? = nil,
+        nodePeerId: String? = nil,
+        coordinatorSessionId: String? = nil,
+        status: String,
+        memberCount: Int,
+        activeWorkers: Int,
+        openCards: Int,
+        stalledCount: Int
+    ) {
+        self.swarmId = swarmId
+        self.label = label
+        self.projectSlug = projectSlug
+        self.nodePeerId = nodePeerId
+        self.coordinatorSessionId = coordinatorSessionId
+        self.status = status
+        self.memberCount = memberCount
+        self.activeWorkers = activeWorkers
+        self.openCards = openCards
+        self.stalledCount = stalledCount
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        swarmId = try container.decode(String.self, forKey: .swarmId)
+        label = try container.decode(String.self, forKey: .label)
+        projectSlug = try container.decodeIfPresent(String.self, forKey: .projectSlug)
+        nodePeerId = try container.decodeIfPresent(String.self, forKey: .nodePeerId)
+        coordinatorSessionId = try container.decodeIfPresent(String.self, forKey: .coordinatorSessionId)
+        status = try container.decode(String.self, forKey: .status)
+        memberCount = try container.decode(Int.self, forKey: .memberCount)
+        activeWorkers = try container.decode(Int.self, forKey: .activeWorkers)
+        openCards = try container.decode(Int.self, forKey: .openCards)
+        stalledCount = try container.decode(Int.self, forKey: .stalledCount)
+    }
 }
 
-struct PulseBoardHighlightView: Codable, Sendable, Equatable, Identifiable {
+struct PulseBoardHighlightView: Codable, Sendable, Equatable, Identifiable, Hashable {
     let id: String
     let swarmId: String
     let from: String
@@ -846,6 +978,95 @@ struct SwarmPulseProjection: Codable, Sendable, Equatable {
         swarms: [],
         boardHighlights: []
     )
+}
+
+/// Hierarchical swarm member tree returned by `swarm.tree` (`epsilon_proto::SwarmTreeNode`).
+struct SwarmTreeNode: Codable, Sendable, Equatable, Identifiable, Hashable {
+    let name: String
+    let parent: String?
+    let depth: UInt32
+    let state: String
+    let model: String
+    let workspaceMode: String
+    let branch: String?
+    let sessionId: String
+    let children: [SwarmTreeNode]
+
+    var id: String { "\(name)-\(sessionId)" }
+
+    enum CodingKeys: String, CodingKey {
+        case name
+        case parent
+        case depth
+        case state
+        case model
+        case workspaceMode = "workspace_mode"
+        case branch
+        case sessionId = "session_id"
+        case children
+    }
+
+    init(
+        name: String,
+        parent: String? = nil,
+        depth: UInt32 = 0,
+        state: String,
+        model: String,
+        workspaceMode: String = "inherit",
+        branch: String? = nil,
+        sessionId: String,
+        children: [SwarmTreeNode] = []
+    ) {
+        self.name = name
+        self.parent = parent
+        self.depth = depth
+        self.state = state
+        self.model = model
+        self.workspaceMode = workspaceMode
+        self.branch = branch
+        self.sessionId = sessionId
+        self.children = children
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        name = try container.decode(String.self, forKey: .name)
+        parent = try container.decodeIfPresent(String.self, forKey: .parent)
+        depth = try container.decodeIfPresent(UInt32.self, forKey: .depth) ?? 0
+        state = try container.decodeIfPresent(String.self, forKey: .state) ?? "idle"
+        model = try container.decodeIfPresent(String.self, forKey: .model) ?? ""
+        workspaceMode = try container.decodeIfPresent(String.self, forKey: .workspaceMode) ?? "inherit"
+        branch = try container.decodeIfPresent(String.self, forKey: .branch)
+        sessionId = try container.decode(String.self, forKey: .sessionId)
+        children = try container.decodeIfPresent([SwarmTreeNode].self, forKey: .children) ?? []
+    }
+
+    /// Flattens this node and all descendants in pre-order traversal for mention chips & lists.
+    func flattened() -> [SwarmTreeNode] {
+        [self] + children.flatMap { $0.flattened() }
+    }
+}
+
+struct SwarmTreeResponse: Codable, Sendable, Equatable {
+    let swarmId: String
+    let tree: [SwarmTreeNode]
+
+    enum CodingKeys: String, CodingKey {
+        case swarmId = "swarm_id"
+        case tree
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        swarmId = try container.decode(String.self, forKey: .swarmId)
+        if let nodes = try? container.decode([SwarmTreeNode].self, forKey: .tree) {
+            tree = nodes
+        } else if let single = try? container.decode(SwarmTreeNode.self, forKey: .tree) {
+            tree = [single]
+        } else {
+            tree = []
+        }
+    }
 }
 
 // MARK: - Chief of Staff Models (`[D77]`)
@@ -911,44 +1132,44 @@ struct CosChatMessage: Codable, Sendable, Equatable, Identifiable {
 }
 
 struct CosMessagesProjection: Codable, Sendable, Equatable {
-    let includeTrace: Bool
-    let activityPill: String?
-    let hiddenStepCount: Int
     let messages: [CosChatMessage]
+    let activityPill: String?
+    let hiddenEventCount: Int
     let trailingTrace: [CosTraceEntry]
 
     enum CodingKeys: String, CodingKey {
-        case includeTrace = "include_trace"
-        case activityPill = "activity_pill"
-        case hiddenStepCount = "hidden_step_count"
         case messages
+        case activityPill = "activity_pill"
+        case hiddenEventCount = "hidden_event_count"
         case trailingTrace = "trailing_trace"
     }
 
     init(
-        includeTrace: Bool = false,
+        messages: [CosChatMessage],
         activityPill: String? = nil,
-        hiddenStepCount: Int = 0,
-        messages: [CosChatMessage] = [],
+        hiddenEventCount: Int = 0,
         trailingTrace: [CosTraceEntry] = []
     ) {
-        self.includeTrace = includeTrace
-        self.activityPill = activityPill
-        self.hiddenStepCount = hiddenStepCount
         self.messages = messages
+        self.activityPill = activityPill
+        self.hiddenEventCount = hiddenEventCount
         self.trailingTrace = trailingTrace
     }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        includeTrace = try container.decodeIfPresent(Bool.self, forKey: .includeTrace) ?? false
-        activityPill = try container.decodeIfPresent(String.self, forKey: .activityPill)
-        hiddenStepCount = try container.decodeIfPresent(Int.self, forKey: .hiddenStepCount) ?? 0
         messages = try container.decodeIfPresent([CosChatMessage].self, forKey: .messages) ?? []
+        activityPill = try container.decodeIfPresent(String.self, forKey: .activityPill)
+        hiddenEventCount = try container.decodeIfPresent(Int.self, forKey: .hiddenEventCount) ?? 0
         trailingTrace = try container.decodeIfPresent([CosTraceEntry].self, forKey: .trailingTrace) ?? []
     }
 
-    static let empty = CosMessagesProjection()
+    static let empty = CosMessagesProjection(
+        messages: [],
+        activityPill: nil,
+        hiddenEventCount: 0,
+        trailingTrace: []
+    )
 }
 
 struct BuildCosCardHandoffRequest: Encodable, Sendable, Equatable {
@@ -999,19 +1220,1243 @@ struct BuiltCosCardHandoff: Codable, Sendable, Equatable {
     }
 }
 
-// MARK: - Safe Swift Bridge over All 21 `EpsilonMobileFFI` C-ABI Symbols
+// MARK: - Embedded Iroh `/epsilon/rpc/1` & `/v2` Rendezvous Models
 
-/// Safe, thread-safe Swift wrapper around the Rust `EpsilonMobileClient` opaque handle
-/// and pure projection functions in `crates/epsilon-mobile-ffi`.
+struct MeshClientConfigPayload: Encodable, Sendable {
+    let seedHex: String?
+    let relayMode: String
+    let stage1TimeoutMs: UInt64?
+    let stage2TimeoutMs: UInt64?
+    let stage3TimeoutMs: UInt64?
+    let handshakeTimeoutMs: UInt64?
+    let suspendDrainTimeoutMs: UInt64?
+
+    enum CodingKeys: String, CodingKey {
+        case seedHex = "seed_hex"
+        case relayMode = "relay_mode"
+        case stage1TimeoutMs = "stage1_timeout_ms"
+        case stage2TimeoutMs = "stage2_timeout_ms"
+        case stage3TimeoutMs = "stage3_timeout_ms"
+        case handshakeTimeoutMs = "handshake_timeout_ms"
+        case suspendDrainTimeoutMs = "suspend_drain_timeout_ms"
+    }
+}
+
+struct MeshOwnerIdentity: Codable, Sendable, Equatable {
+    let peerId: String
+    let publicKeyHex: String
+    let shortFingerprint: String
+
+    enum CodingKeys: String, CodingKey {
+        case peerId = "peer_id"
+        case publicKeyHex = "public_key_hex"
+        case shortFingerprint = "short_fingerprint"
+    }
+
+    var asLegacyOwnerIdentity: OwnerIdentity {
+        OwnerIdentity(
+            ownerPublicKeyHex: publicKeyHex,
+            ownerPeerId: peerId,
+            shortFingerprint: shortFingerprint
+        )
+    }
+}
+
+private struct MeshCreateResponse: Decodable {
+    let ownerIdentity: MeshOwnerIdentity
+
+    enum CodingKeys: String, CodingKey {
+        case ownerIdentity = "owner_identity"
+    }
+}
+
+struct MeshPeerSummary: Codable, Sendable, Equatable, Identifiable, Hashable {
+    let peerId: String
+    let shortFingerprint: String
+    let label: String
+    let trustTier: String
+    let directAddrs: [String]
+    let relayUrl: String?
+    let endpointEpochMs: UInt64
+    let certExpiresAtMs: UInt64
+
+    var id: String { peerId }
+
+    enum CodingKeys: String, CodingKey {
+        case peerId = "peer_id"
+        case shortFingerprint = "short_fingerprint"
+        case label
+        case trustTier = "trust_tier"
+        case directAddrs = "direct_addrs"
+        case relayUrl = "relay_url"
+        case endpointEpochMs = "endpoint_epoch_ms"
+        case certExpiresAtMs = "cert_expires_at_ms"
+    }
+}
+
+struct MeshIdentitySummary: Codable, Sendable, Equatable {
+    let ownerPeerId: String
+    let ownerPublicKeyHex: String
+    let shortFingerprint: String
+    let certExpiresAtMs: UInt64
+    let peerCount: Int
+    let rendezvousConfigured: Bool
+    let rendezvousHost: String?
+    let knownPeers: [MeshPeerSummary]
+
+    enum CodingKeys: String, CodingKey {
+        case ownerPeerId = "owner_peer_id"
+        case ownerPublicKeyHex = "owner_public_key_hex"
+        case shortFingerprint = "short_fingerprint"
+        case certExpiresAtMs = "cert_expires_at_ms"
+        case peerCount = "peer_count"
+        case rendezvousConfigured = "rendezvous_configured"
+        case rendezvousHost = "rendezvous_host"
+        case knownPeers = "known_peers"
+    }
+}
+
+struct MeshPairingV2Preview: Codable, Sendable, Equatable {
+    let version: UInt32
+    let meshCaPublicKeyHex: String
+    let ownerPeerId: String
+    let ownerLabel: String
+    let certExpiresAtMs: UInt64
+    let rendezvousConfigured: Bool
+    let rendezvousUrl: String?
+    let rendezvousHost: String?
+    let peerCount: Int
+    let knownPeers: [MeshPeerSummary]
+
+    enum CodingKeys: String, CodingKey {
+        case version
+        case meshCaPublicKeyHex = "mesh_ca_public_key_hex"
+        case ownerPeerId = "owner_peer_id"
+        case ownerLabel = "owner_label"
+        case certExpiresAtMs = "cert_expires_at_ms"
+        case rendezvousConfigured = "rendezvous_configured"
+        case rendezvousUrl = "rendezvous_url"
+        case rendezvousHost = "rendezvous_host"
+        case peerCount = "peer_count"
+        case knownPeers = "known_peers"
+    }
+}
+
+struct PeerConnectionInfo: Codable, Sendable, Equatable {
+    let peerId: String
+    let transportPath: String
+    let rttMs: UInt64?
+    let activeAddr: String?
+    let protocolVersion: UInt32
+    let daemonVersion: String
+    let certExpiresAtMs: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case peerId = "peer_id"
+        case transportPath = "transport_path"
+        case rttMs = "rtt_ms"
+        case activeAddr = "active_addr"
+        case protocolVersion = "protocol_version"
+        case daemonVersion = "daemon_version"
+        case certExpiresAtMs = "cert_expires_at_ms"
+    }
+}
+
+struct PeerTelemetrySnapshot: Codable, Sendable, Equatable {
+    let peerId: String
+    let state: String
+    let transportPath: String
+    let rttMs: UInt64?
+    let activeAddr: String?
+    let lastSeenSeq: UInt64?
+    let subscribed: Bool
+    let endpointEpochMs: UInt64
+    let directAddrs: [String]
+    let relayUrl: String?
+    let certExpiresAtMs: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case peerId = "peer_id"
+        case state
+        case transportPath = "transport_path"
+        case rttMs = "rtt_ms"
+        case activeAddr = "active_addr"
+        case lastSeenSeq = "last_seen_seq"
+        case subscribed
+        case endpointEpochMs = "endpoint_epoch_ms"
+        case directAddrs = "direct_addrs"
+        case relayUrl = "relay_url"
+        case certExpiresAtMs = "cert_expires_at_ms"
+    }
+}
+
+struct RefreshContactCardResponse: Codable, Sendable, Equatable {
+    let peerId: String
+    let directAddrs: [String]
+    let relayUrl: String?
+    let endpointEpochMs: UInt64
+    let expiresAtMs: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case peerId = "peer_id"
+        case directAddrs = "direct_addrs"
+        case relayUrl = "relay_url"
+        case endpointEpochMs = "endpoint_epoch_ms"
+        case expiresAtMs = "expires_at_ms"
+    }
+}
+
+struct SendOfflineNoteResponse: Codable, Sendable, Equatable {
+    let seq: UInt64
+    let noteId: String
+
+    enum CodingKeys: String, CodingKey {
+        case seq
+        case noteId = "note_id"
+    }
+}
+
+struct DrainedOfflineNote: Codable, Sendable, Equatable {
+    let seq: UInt64
+    let note: JSONValue
+}
+
+struct DrainOfflineNotesResponse: Codable, Sendable, Equatable {
+    let notes: [DrainedOfflineNote]
+    let nextSeq: UInt64
+    let rejectedCount: Int
+
+    enum CodingKeys: String, CodingKey {
+        case notes
+        case nextSeq = "next_seq"
+        case rejectedCount = "rejected_count"
+    }
+}
+
+struct MeshLifecycleResponse: Codable, Sendable, Equatable {
+    let running: Bool
+}
+
+struct NetworkChangeResponse: Codable, Sendable, Equatable {
+    let notified: Bool
+}
+
+struct DisconnectPeerResponse: Codable, Sendable, Equatable {
+    let peerId: String
+    let disconnected: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case peerId = "peer_id"
+        case disconnected
+    }
+}
+
+struct UnsubscribeEventsResponse: Codable, Sendable, Equatable {
+    let peerId: String
+    let unsubscribed: Bool
+    let lastSeenSeq: UInt64?
+
+    enum CodingKeys: String, CodingKey {
+        case peerId = "peer_id"
+        case unsubscribed
+        case lastSeenSeq = "last_seen_seq"
+    }
+}
+
+// MARK: - EventScope, PromptMode, & OfflineNotePayload Builders
+
+/// Mirrors `epsilon_proto::EventScope` (`#[serde(tag = "kind", content = "id", rename_all = "snake_case")]`).
+enum EventScopePayload: Equatable, Hashable, Sendable, Encodable {
+    case global
+    case session(String)
+    case swarm(String)
+
+    private enum CodingKeys: String, CodingKey {
+        case kind
+        case id
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case .global:
+            try container.encode("global", forKey: .kind)
+        case .session(let id):
+            try container.encode("session", forKey: .kind)
+            try container.encode(id, forKey: .id)
+        case .swarm(let id):
+            try container.encode("swarm", forKey: .kind)
+            try container.encode(id, forKey: .id)
+        }
+    }
+}
+
+/// Mirrors `epsilon_proto::PromptMode` (`normal` | `steer` | `follow_up`).
+enum PromptModePayload: String, Codable, Sendable, Equatable {
+    case normal = "normal"
+    case steer = "steer"
+    case followUp = "follow_up"
+}
+
+/// Builders producing exact `epsilon_proto::OfflineNotePayload` JSON objects for
+/// `epsilon_mobile_mesh_send_offline_note`.
+enum OfflineNotePayloadBuilder {
+    static func pendingIntentUserAgentPrompt(
+        intentId: String,
+        project: String? = nil,
+        prompt: String
+    ) -> JSONValue {
+        var obj: [String: JSONValue] = [
+            "kind": .string("pending_intent"),
+            "intent_id": .string(intentId),
+            "action": .object([
+                "action": .string("user_agent_prompt"),
+                "prompt": .string(prompt)
+            ])
+        ]
+        if let project, !project.isEmpty {
+            obj["project"] = .string(project)
+        }
+        return .object(obj)
+    }
+
+    static func pendingIntentAgentPrompt(
+        intentId: String,
+        project: String? = nil,
+        swarmId: String,
+        memberName: String?,
+        sessionId: String?,
+        prompt: String
+    ) -> JSONValue {
+        var action: [String: JSONValue] = [
+            "action": .string("agent_prompt"),
+            "swarm_id": .string(swarmId),
+            "prompt": .string(prompt)
+        ]
+        if let memberName, !memberName.isEmpty {
+            action["member_name"] = .string(memberName)
+        }
+        if let sessionId, !sessionId.isEmpty {
+            action["session_id"] = .string(sessionId)
+        }
+        var obj: [String: JSONValue] = [
+            "kind": .string("pending_intent"),
+            "intent_id": .string(intentId),
+            "action": .object(action)
+        ]
+        if let project, !project.isEmpty {
+            obj["project"] = .string(project)
+        }
+        return .object(obj)
+    }
+
+    static func pendingIntentBoardPost(
+        intentId: String,
+        project: String? = nil,
+        swarmId: String,
+        mentions: [String],
+        body: String
+    ) -> JSONValue {
+        var obj: [String: JSONValue] = [
+            "kind": .string("pending_intent"),
+            "intent_id": .string(intentId),
+            "action": .object([
+                "action": .string("board_post"),
+                "swarm_id": .string(swarmId),
+                "mentions": .array(mentions.map { .string($0) }),
+                "body": .string(body)
+            ])
+        ]
+        if let project, !project.isEmpty {
+            obj["project"] = .string(project)
+        }
+        return .object(obj)
+    }
+
+    static func pendingIntentCardRespond(
+        intentId: String,
+        project: String? = nil,
+        cardId: String,
+        swarmId: String?,
+        cardAction: String,
+        body: String?
+    ) -> JSONValue {
+        var action: [String: JSONValue] = [
+            "action": .string("card_respond"),
+            "card_id": .string(cardId),
+            "card_action": .string(cardAction)
+        ]
+        if let swarmId, !swarmId.isEmpty {
+            action["swarm_id"] = .string(swarmId)
+        }
+        if let body, !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            action["body"] = .string(body)
+        }
+        var obj: [String: JSONValue] = [
+            "kind": .string("pending_intent"),
+            "intent_id": .string(intentId),
+            "action": .object(action)
+        ]
+        if let project, !project.isEmpty {
+            obj["project"] = .string(project)
+        }
+        return .object(obj)
+    }
+
+    /// Merges `"kind": "signed_approval_decision"` into a Rust-signed `SignedMobileApprovalDecision`
+    /// object (`#[serde(tag = "kind", rename_all = "snake_case")]`).
+    static func signedApprovalDecision(from decision: JSONValue) throws -> JSONValue {
+        guard var obj = decision.objectValue else {
+            throw EpsilonFFIError.encodingFailed("signed approval decision")
+        }
+        obj["kind"] = .string("signed_approval_decision")
+        return .object(obj)
+    }
+}
+
+// MARK: - MeshCallbackEvent & Typed DaemonEvent
+
+/// Strongly typed events emitted serially by `EpsilonMeshClient` over `EpsilonMeshEventCallback`.
 ///
-/// Memory safety guarantees:
-/// - Every non-secret `char *` returned by C is freed via `epsilon_mobile_string_free` in `defer`.
-/// - The secret `char *` returned by `epsilon_mobile_client_export_seed_hex` is freed via
-///   `epsilon_mobile_secret_string_free` in `defer` (volatile-zeroized in place before free).
-/// - The opaque `EpsilonMobileClient *` handle is freed exactly once in `deinit` via
-///   `epsilon_mobile_handle_free`.
-/// - `EpsilonMobileClient` is internally synchronized (`Send + Sync` in Rust), and `handle`
-///   never escapes `self`, so ARC prevents `deinit` from racing any in-flight call.
+/// Mirrors `MeshCallbackEvent` in `crates/epsilon-mobile-ffi/src/mesh_client.rs`.
+enum MeshCallbackEvent: Sendable, Equatable {
+    case connectionState(
+        peerId: String,
+        state: String,
+        phase: String?,
+        transportPath: String,
+        rttMs: UInt64?,
+        activeAddr: String?,
+        certExpiresAtMs: UInt64?,
+        error: String?
+    )
+    case daemonEvent(
+        peerId: String,
+        seq: UInt64,
+        eventType: String,
+        eventJson: String,
+        parsed: DaemonEventPayload
+    )
+    case peerEndpointsUpdated(
+        peerId: String,
+        directAddrs: [String],
+        relayUrl: String?,
+        endpointEpochMs: UInt64
+    )
+    case offlineNotesDrained(
+        notesJson: String,
+        nextSeq: UInt64
+    )
+}
+
+/// Forward-compatible Swift representation of `epsilon_proto::DaemonEvent` (ADR 0024).
+enum DaemonEventPayload: Sendable, Equatable {
+    case turnStarted(sessionId: String, turnEntryId: String?)
+    case turnTextDelta(sessionId: String, delta: String)
+    case thoughtDelta(sessionId: String, delta: String)
+    case toolStarted(sessionId: String, callId: String, toolName: String, summary: String)
+    case bashOutputChunk(sessionId: String, callId: String, channel: String, chunk: String)
+    case toolCompleted(sessionId: String, callId: String, toolName: String, isError: Bool, summary: String)
+    case turnCompleted(sessionId: String, entryId: String)
+    case turnError(sessionId: String, message: String)
+    case boardPosted(swarmId: String, seq: UInt64, from: String, body: String, mentions: [String], tsMs: UInt64)
+    case memberStateChanged(swarmId: String, member: String, state: String)
+    case sessionStateChanged(sessionId: String, state: String)
+    case sessionEntryAppended(sessionId: String, entryId: String, role: String, text: String, tsMs: UInt64)
+    case snapshotCatchUp(scopeKind: String, scopeId: String?, latestSeq: UInt64, snapshot: JSONValue)
+    case unknown(eventType: String, payload: JSONValue)
+
+    static func decode(eventType: String, eventJson: String) -> DaemonEventPayload {
+        guard let data = eventJson.data(using: .utf8),
+              let raw = try? JSONDecoder().decode(JSONValue.self, from: data),
+              let obj = raw.objectValue
+        else {
+            return .unknown(eventType: eventType, payload: .null)
+        }
+
+        let resolvedType = obj["type"]?.stringValue ?? eventType
+        switch resolvedType {
+        case "turn_started":
+            let sid = obj["session_id"]?.stringValue ?? ""
+            let entryId = obj["turn_entry_id"]?.stringValue
+            return .turnStarted(sessionId: sid, turnEntryId: entryId)
+
+        case "turn_text_delta":
+            let sid = obj["session_id"]?.stringValue ?? ""
+            let delta = obj["delta"]?.stringValue ?? ""
+            return .turnTextDelta(sessionId: sid, delta: delta)
+
+        case "thought_delta":
+            let sid = obj["session_id"]?.stringValue ?? ""
+            let delta = obj["delta"]?.stringValue ?? ""
+            return .thoughtDelta(sessionId: sid, delta: delta)
+
+        case "tool_started":
+            let sid = obj["session_id"]?.stringValue ?? ""
+            let call = obj["call"]?.objectValue ?? [:]
+            let callId = call["id"]?.stringValue ?? UUID().uuidString
+            let toolName = call["name"]?.stringValue ?? "tool"
+            let summary = Self.summarizeToolInput(toolName: toolName, input: call["input"])
+            return .toolStarted(sessionId: sid, callId: callId, toolName: toolName, summary: summary)
+
+        case "bash_output_chunk":
+            let sid = obj["session_id"]?.stringValue ?? ""
+            let callId = obj["call_id"]?.stringValue ?? ""
+            let channel = obj["channel"]?.stringValue ?? "stdout"
+            let chunk = obj["chunk"]?.stringValue ?? ""
+            return .bashOutputChunk(sessionId: sid, callId: callId, channel: channel, chunk: chunk)
+
+        case "tool_completed":
+            let sid = obj["session_id"]?.stringValue ?? ""
+            let result = obj["result"]?.objectValue ?? [:]
+            let callId = result["call_id"]?.stringValue ?? ""
+            let toolName = result["name"]?.stringValue ?? "tool"
+            let isError = result["is_error"]?.boolValue ?? false
+            let content = result["content"]?.stringValue ?? ""
+            let summary = String(content.trimmingCharacters(in: .whitespacesAndNewlines).prefix(220))
+            return .toolCompleted(
+                sessionId: sid,
+                callId: callId,
+                toolName: toolName,
+                isError: isError,
+                summary: summary
+            )
+
+        case "turn_completed":
+            let sid = obj["session_id"]?.stringValue ?? ""
+            let entryId = obj["entry_id"]?.stringValue ?? UUID().uuidString
+            return .turnCompleted(sessionId: sid, entryId: entryId)
+
+        case "turn_error":
+            let sid = obj["session_id"]?.stringValue ?? ""
+            let message = obj["message"]?.stringValue ?? "Turn failed"
+            return .turnError(sessionId: sid, message: message)
+
+        case "board_posted":
+            let msg = obj["message"]?.objectValue ?? obj
+            let swarmId = msg["swarm_id"]?.stringValue ?? ""
+            let seq = msg["seq"]?.uint64Value ?? 0
+            let from = msg["from"]?.stringValue ?? "agent"
+            let body = msg["body"]?.stringValue ?? ""
+            let mentions = msg["mentions"]?.arrayValue?.compactMap(\.stringValue) ?? []
+            let tsMs = msg["ts_ms"]?.uint64Value ?? UInt64(Date().timeIntervalSince1970 * 1000)
+            return .boardPosted(
+                swarmId: swarmId,
+                seq: seq,
+                from: from,
+                body: body,
+                mentions: mentions,
+                tsMs: tsMs
+            )
+
+        case "member_state_changed":
+            let swarmId = obj["swarm_id"]?.stringValue ?? ""
+            let member = obj["member"]?.stringValue ?? ""
+            let state = obj["state"]?.stringValue ?? "idle"
+            return .memberStateChanged(swarmId: swarmId, member: member, state: state)
+
+        case "session_state_changed":
+            let sid = obj["session_id"]?.stringValue ?? ""
+            let state = obj["state"]?.stringValue ?? "idle"
+            return .sessionStateChanged(sessionId: sid, state: state)
+
+        case "session_entry_appended":
+            let sid = obj["session_id"]?.stringValue ?? ""
+            let entry = obj["entry"]?.objectValue ?? [:]
+            let entryId = entry["id"]?.stringValue ?? UUID().uuidString
+            let tsMs = entry["ts_ms"]?.uint64Value ?? UInt64(Date().timeIntervalSince1970 * 1000)
+            let (role, text) = Self.extractSessionEntryContent(entry)
+            return .sessionEntryAppended(
+                sessionId: sid,
+                entryId: entryId,
+                role: role,
+                text: text,
+                tsMs: tsMs
+            )
+
+        case "snapshot_catch_up":
+            let scope = obj["scope"]?.objectValue ?? [:]
+            let scopeKind = scope["kind"]?.stringValue ?? "global"
+            let scopeId = scope["id"]?.stringValue
+            let latestSeq = obj["latest_seq"]?.uint64Value ?? 0
+            let snapshot = obj["snapshot"] ?? .null
+            return .snapshotCatchUp(
+                scopeKind: scopeKind,
+                scopeId: scopeId,
+                latestSeq: latestSeq,
+                snapshot: snapshot
+            )
+
+        default:
+            return .unknown(eventType: resolvedType, payload: raw)
+        }
+    }
+
+    private static func summarizeToolInput(toolName: String, input: JSONValue?) -> String {
+        guard let obj = input?.objectValue else {
+            return toolName
+        }
+        if let cmd = obj["command"]?.stringValue {
+            let trimmed = cmd.trimmingCharacters(in: .whitespacesAndNewlines)
+            return String(trimmed.prefix(120))
+        }
+        if let path = obj["path"]?.stringValue {
+            return path
+        }
+        return toolName
+    }
+
+    private static func extractSessionEntryContent(_ entry: [String: JSONValue]) -> (role: String, text: String) {
+        let kindObj = entry["kind"]?.objectValue ?? entry
+        let role = kindObj["role"]?.stringValue
+            ?? entry["role"]?.stringValue
+            ?? kindObj["type"]?.stringValue
+            ?? "assistant"
+
+        if let text = kindObj["text"]?.stringValue, !text.isEmpty {
+            return (role, text)
+        }
+        if let content = kindObj["content"]?.stringValue, !content.isEmpty {
+            return (role, content)
+        }
+        if let message = kindObj["message"]?.objectValue {
+            let msgRole = message["role"]?.stringValue ?? role
+            if let text = message["text"]?.stringValue {
+                return (msgRole, text)
+            }
+            if let blocks = message["content"]?.arrayValue {
+                let joined = blocks.compactMap { $0.objectValue?["text"]?.stringValue }.joined(separator: "\n")
+                return (msgRole, joined)
+            }
+        }
+        if let blocks = kindObj["content"]?.arrayValue {
+            let joined = blocks.compactMap { $0.objectValue?["text"]?.stringValue }.joined(separator: "\n")
+            return (role, joined)
+        }
+        return (role, "")
+    }
+}
+
+private struct RawMeshCallbackEvent: Decodable {
+    let type: String
+    // connection_state
+    let peerId: String?
+    let state: String?
+    let phase: String?
+    let transportPath: String?
+    let rttMs: UInt64?
+    let activeAddr: String?
+    let certExpiresAtMs: UInt64?
+    let error: String?
+    // daemon_event
+    let seq: UInt64?
+    let eventType: String?
+    let eventJson: String?
+    // peer_endpoints_updated
+    let directAddrs: [String]?
+    let relayUrl: String?
+    let endpointEpochMs: UInt64?
+    // offline_notes_drained
+    let notesJson: String?
+    let nextSeq: UInt64?
+
+    enum CodingKeys: String, CodingKey {
+        case type
+        case peerId = "peer_id"
+        case state
+        case phase
+        case transportPath = "transport_path"
+        case rttMs = "rtt_ms"
+        case activeAddr = "active_addr"
+        case certExpiresAtMs = "cert_expires_at_ms"
+        case error
+        case seq
+        case eventType = "event_type"
+        case eventJson = "event_json"
+        case directAddrs = "direct_addrs"
+        case relayUrl = "relay_url"
+        case endpointEpochMs = "endpoint_epoch_ms"
+        case notesJson = "notes_json"
+        case nextSeq = "next_seq"
+    }
+
+    func toTypedEvent() -> MeshCallbackEvent? {
+        switch type {
+        case "connection_state":
+            return .connectionState(
+                peerId: peerId ?? "",
+                state: state ?? "disconnected",
+                phase: phase,
+                transportPath: transportPath ?? "unknown",
+                rttMs: rttMs,
+                activeAddr: activeAddr,
+                certExpiresAtMs: certExpiresAtMs,
+                error: error
+            )
+        case "daemon_event":
+            let evType = eventType ?? "unknown"
+            let evJson = eventJson ?? "{}"
+            let parsed = DaemonEventPayload.decode(eventType: evType, eventJson: evJson)
+            return .daemonEvent(
+                peerId: peerId ?? "",
+                seq: seq ?? 0,
+                eventType: evType,
+                eventJson: evJson,
+                parsed: parsed
+            )
+        case "peer_endpoints_updated":
+            return .peerEndpointsUpdated(
+                peerId: peerId ?? "",
+                directAddrs: directAddrs ?? [],
+                relayUrl: relayUrl,
+                endpointEpochMs: endpointEpochMs ?? 0
+            )
+        case "offline_notes_drained":
+            return .offlineNotesDrained(
+                notesJson: notesJson ?? "[]",
+                nextSeq: nextSeq ?? 0
+            )
+        default:
+            return nil
+        }
+    }
+}
+
+// MARK: - Pairing URI v2 Extraction Helper (Zero-Secret-Echo)
+
+/// Decodes the base64url `#fragment` of an already Rust-validated `epsilon-pair://v2#<base64url>`
+/// URI into raw UTF-8 `MeshOwnerCredentialsV2` JSON strictly for Keychain persistence &
+/// `applyCredentials(_:)`.
+enum MeshPairingV2Codec {
+    static func extractCredentialsJSON(from uri: String) throws -> String {
+        let trimmed = uri.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let hashIndex = trimmed.firstIndex(of: "#") else {
+            throw EpsilonFFIError.ffiError(
+                code: "invalid_pairing_uri",
+                message: "Pairing URI must place credentials strictly in '#fragment'."
+            )
+        }
+        let prefix = String(trimmed[..<hashIndex])
+        guard prefix == "epsilon-pair://v2", !prefix.contains("?") else {
+            throw EpsilonFFIError.ffiError(
+                code: "invalid_pairing_uri",
+                message: "Expected an epsilon-pair://v2# pairing URI without query parameters."
+            )
+        }
+        let fragment = String(trimmed[trimmed.index(after: hashIndex)...])
+        guard !fragment.isEmpty, !fragment.contains("#"), !fragment.contains("?") else {
+            throw EpsilonFFIError.ffiError(
+                code: "invalid_pairing_uri",
+                message: "Invalid pairing URI fragment."
+            )
+        }
+
+        // Convert base64url to standard base64 with padding.
+        var standard = fragment
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        let remainder = standard.count % 4
+        if remainder > 0 {
+            standard.append(String(repeating: "=", count: 4 - remainder))
+        }
+        guard var decoded = Data(base64Encoded: standard) else {
+            throw EpsilonFFIError.ffiError(
+                code: "invalid_pairing_uri",
+                message: "Invalid base64url encoding in v2 pairing URI."
+            )
+        }
+        defer {
+            decoded.resetBytes(in: 0..<decoded.count)
+        }
+        guard let json = String(data: decoded, encoding: .utf8), !json.isEmpty else {
+            throw EpsilonFFIError.ffiError(
+                code: "invalid_pairing_uri",
+                message: "Pairing URI payload is not valid UTF-8."
+            )
+        }
+        return json
+    }
+
+    /// Updates cached `direct_addrs`, `relay_url`, and `endpoint_epoch_ms` for a peer inside
+    /// `MeshOwnerCredentialsV2` JSON while preserving all certs and keys verbatim.
+    static func updatingPeerEndpoints(
+        in credsJSON: String,
+        peerId: String,
+        directAddrs: [String],
+        relayUrl: String?,
+        endpointEpochMs: UInt64
+    ) -> String? {
+        guard var data = credsJSON.data(using: .utf8) else { return nil }
+        defer { data.resetBytes(in: 0..<data.count) }
+        guard var root = try? JSONDecoder().decode(JSONValue.self, from: data),
+              var rootObj = root.objectValue,
+              var peers = rootObj["known_peers"]?.arrayValue
+        else {
+            return nil
+        }
+
+        var changed = false
+        for idx in peers.indices {
+            guard var peerObj = peers[idx].objectValue,
+                  peerObj["peer_id"]?.stringValue == peerId
+            else {
+                continue
+            }
+            let currentEpoch = peerObj["endpoint_epoch_ms"]?.uint64Value ?? 0
+            if endpointEpochMs >= currentEpoch {
+                peerObj["direct_addrs"] = .array(directAddrs.map { .string($0) })
+                if let relayUrl, !relayUrl.isEmpty {
+                    peerObj["relay_url"] = .string(relayUrl)
+                }
+                peerObj["endpoint_epoch_ms"] = .uint(endpointEpochMs)
+                peers[idx] = .object(peerObj)
+                changed = true
+            }
+        }
+        guard changed else { return nil }
+        rootObj["known_peers"] = .array(peers)
+        root = .object(rootObj)
+        guard var encoded = try? JSONEncoder().encode(root) else { return nil }
+        defer { encoded.resetBytes(in: 0..<encoded.count) }
+        return String(data: encoded, encoding: .utf8)
+    }
+}
+
+// MARK: - Safe Callback Box for `EpsilonMeshFFI`
+
+private final class MeshCallbackBox: @unchecked Sendable {
+    let continuation: AsyncStream<MeshCallbackEvent>.Continuation
+
+    init(continuation: AsyncStream<MeshCallbackEvent>.Continuation) {
+        self.continuation = continuation
+    }
+
+    func handleEventJSON(_ cString: UnsafePointer<CChar>) {
+        guard let json = String(validatingUTF8: cString),
+              let data = json.data(using: .utf8),
+              let raw = try? JSONDecoder().decode(RawMeshCallbackEvent.self, from: data),
+              let event = raw.toTypedEvent()
+        else {
+            return
+        }
+        continuation.yield(event)
+    }
+}
+
+private func epsilonMeshEventTrampoline(
+    _ ctx: UnsafeMutableRawPointer?,
+    _ eventJSON: UnsafePointer<CChar>?
+) {
+    guard let ctx, let eventJSON else { return }
+    let box = Unmanaged<MeshCallbackBox>.fromOpaque(ctx).takeUnretainedValue()
+    box.handleEventJSON(eventJSON)
+}
+
+// MARK: - Safe Swift Bridge over Embedded Iroh `/epsilon/rpc/1` (`EpsilonMeshClient`)
+
+/// Thread-safe, `Sendable` Swift wrapper around the embedded `iroh 1.7` `EpsilonMeshClient*`
+/// C-ABI handle in `crates/epsilon-mobile-ffi/src/mesh_client.rs`.
+///
+/// Memory & Concurrency Invariants:
+/// - Blocking Rust calls are dispatched onto a dedicated concurrent background `DispatchQueue`
+///   (`dev.epsilon.companion.mesh-ffi`) so `@MainActor` remains 60fps.
+/// - Every returned C string is freed via `defer { epsilon_mobile_string_free(ptr) }`.
+/// - `close()` / `deinit` calls `epsilon_mobile_mesh_handle_free(handle)` FIRST (Rust joins the
+///   callback dispatcher thread and guarantees zero callbacks can fire afterward), and ONLY AFTER
+///   `handle_free` returns releases the retained `Unmanaged<MeshCallbackBox>` pointer.
+final class EpsilonMeshFFI: @unchecked Sendable {
+    let ownerIdentity: MeshOwnerIdentity
+    let events: AsyncStream<MeshCallbackEvent>
+
+    private let lifecycleLock = NSLock()
+    private var handle: OpaquePointer?
+    private var callbackBoxPtr: UnsafeMutableRawPointer?
+    private let ffiQueue = DispatchQueue(
+        label: "dev.epsilon.companion.mesh-ffi",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
+
+    private init(
+        handle: OpaquePointer,
+        callbackBoxPtr: UnsafeMutableRawPointer,
+        ownerIdentity: MeshOwnerIdentity,
+        events: AsyncStream<MeshCallbackEvent>
+    ) {
+        self.handle = handle
+        self.callbackBoxPtr = callbackBoxPtr
+        self.ownerIdentity = ownerIdentity
+        self.events = events
+    }
+
+    deinit {
+        closeSync()
+    }
+
+    /// Deterministically shuts down the Rust `iroh` endpoint and Tokio runtime, joins the callback
+    /// dispatcher thread, and releases the retained callback box AFTER `handle_free` returns.
+    func close() async {
+        await withCheckedContinuation { continuation in
+            ffiQueue.async {
+                self.closeSync()
+                continuation.resume()
+            }
+        }
+    }
+
+    private func closeSync() {
+        let takenHandle: OpaquePointer?
+        let takenBoxPtr: UnsafeMutableRawPointer?
+        lifecycleLock.lock()
+        takenHandle = handle
+        takenBoxPtr = callbackBoxPtr
+        handle = nil
+        callbackBoxPtr = nil
+        lifecycleLock.unlock()
+
+        // CRITICAL: Free Rust handle FIRST. Rust guarantees zero callbacks invoke `callbackBoxPtr`
+        // after `epsilon_mobile_mesh_handle_free` returns.
+        if let takenHandle {
+            epsilon_mobile_mesh_handle_free(takenHandle)
+        }
+
+        // ONLY AFTER `handle_free` returns, finish stream and release the retained box.
+        if let takenBoxPtr {
+            let box = Unmanaged<MeshCallbackBox>.fromOpaque(takenBoxPtr).takeRetainedValue()
+            box.continuation.finish()
+        }
+    }
+
+    // MARK: - Construction & Pairing URI v2 Preview
+
+    static func create(
+        seedHex: String? = nil,
+        relayMode: String = "public"
+    ) async throws -> EpsilonMeshFFI {
+        try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    let config = MeshClientConfigPayload(
+                        seedHex: seedHex,
+                        relayMode: relayMode,
+                        stage1TimeoutMs: nil,
+                        stage2TimeoutMs: nil,
+                        stage3TimeoutMs: nil,
+                        handshakeTimeoutMs: nil,
+                        suspendDrainTimeoutMs: nil
+                    )
+                    let configJSON = try Self.encodeJSONString(config, context: "mesh client config")
+
+                    var streamContinuation: AsyncStream<MeshCallbackEvent>.Continuation?
+                    let stream = AsyncStream<MeshCallbackEvent>(bufferingPolicy: .bufferingNewest(512)) { cont in
+                        streamContinuation = cont
+                    }
+                    guard let cont = streamContinuation else {
+                        throw EpsilonFFIError.encodingFailed("event stream continuation")
+                    }
+
+                    let box = MeshCallbackBox(continuation: cont)
+                    let retainedBoxPtr = Unmanaged.passRetained(box).toOpaque()
+
+                    var rawHandle: OpaquePointer?
+                    let ptr = configJSON.withCString { cConfig in
+                        epsilon_mobile_mesh_create(
+                            cConfig,
+                            epsilonMeshEventTrampoline,
+                            retainedBoxPtr,
+                            &rawHandle
+                        )
+                    }
+
+                    do {
+                        let response: MeshCreateResponse = try Self.consumeJSON(
+                            ptr,
+                            function: "epsilon_mobile_mesh_create"
+                        )
+                        guard let validHandle = rawHandle else {
+                            throw EpsilonFFIError.nullPointer(function: "epsilon_mobile_mesh_create")
+                        }
+                        let client = EpsilonMeshFFI(
+                            handle: validHandle,
+                            callbackBoxPtr: retainedBoxPtr,
+                            ownerIdentity: response.ownerIdentity,
+                            events: stream
+                        )
+                        continuation.resume(returning: client)
+                    } catch {
+                        if let leakedHandle = rawHandle {
+                            epsilon_mobile_mesh_handle_free(leakedHandle)
+                        }
+                        let releasedBox = Unmanaged<MeshCallbackBox>.fromOpaque(retainedBoxPtr).takeRetainedValue()
+                        releasedBox.continuation.finish()
+                        throw error
+                    }
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    static func parsePairingUriV2(_ uri: String) async throws -> MeshPairingV2Preview {
+        try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    let ptr = uri.withCString { cURI in
+                        epsilon_mobile_mesh_parse_pairing_uri_v2(cURI)
+                    }
+                    let preview: MeshPairingV2Preview = try Self.consumeJSON(
+                        ptr,
+                        function: "epsilon_mobile_mesh_parse_pairing_uri_v2"
+                    )
+                    continuation.resume(returning: preview)
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    // MARK: - Credentials & Lifecycle
+
+    func applyCredentials(_ credsJSON: String) async throws -> MeshIdentitySummary {
+        try await runWithHandle("epsilon_mobile_mesh_apply_credentials") { h in
+            credsJSON.withCString { cCreds in
+                epsilon_mobile_mesh_apply_credentials(h, cCreds)
+            }
+        }
+    }
+
+    @discardableResult
+    func resume() async throws -> MeshLifecycleResponse {
+        try await runWithHandle("epsilon_mobile_mesh_resume") { h in
+            epsilon_mobile_mesh_resume(h)
+        }
+    }
+
+    @discardableResult
+    func suspend() async throws -> MeshLifecycleResponse {
+        try await runWithHandle("epsilon_mobile_mesh_suspend") { h in
+            epsilon_mobile_mesh_suspend(h)
+        }
+    }
+
+    @discardableResult
+    func notifyNetworkChange() async throws -> NetworkChangeResponse {
+        try await runWithHandle("epsilon_mobile_mesh_notify_network_change") { h in
+            epsilon_mobile_mesh_notify_network_change(h)
+        }
+    }
+
+    // MARK: - Peer Connectivity & Telemetry
+
+    func connectPeer(_ peerId: String) async throws -> PeerConnectionInfo {
+        try await runWithHandle("epsilon_mobile_mesh_connect_peer") { h in
+            peerId.withCString { cPeer in
+                epsilon_mobile_mesh_connect_peer(h, cPeer)
+            }
+        }
+    }
+
+    @discardableResult
+    func disconnectPeer(_ peerId: String) async throws -> DisconnectPeerResponse {
+        try await runWithHandle("epsilon_mobile_mesh_disconnect_peer") { h in
+            peerId.withCString { cPeer in
+                epsilon_mobile_mesh_disconnect_peer(h, cPeer)
+            }
+        }
+    }
+
+    func peerTelemetry(_ peerId: String) async throws -> PeerTelemetrySnapshot {
+        try await runWithHandle("epsilon_mobile_mesh_peer_telemetry") { h in
+            peerId.withCString { cPeer in
+                epsilon_mobile_mesh_peer_telemetry(h, cPeer)
+            }
+        }
+    }
+
+    // MARK: - Correlated `/epsilon/rpc/1` RPC & Event Subscriptions
+
+    func rpcCall(
+        peerId: String,
+        method: String,
+        params: JSONValue = .object([:]),
+        timeoutMs: UInt64 = 0
+    ) async throws -> JSONValue {
+        let paramsJSON = try params.jsonString()
+        return try await runWithHandle("epsilon_mobile_mesh_rpc_call") { h in
+            peerId.withCString { cPeer in
+                method.withCString { cMethod in
+                    paramsJSON.withCString { cParams in
+                        epsilon_mobile_mesh_rpc_call(h, cPeer, cMethod, cParams, timeoutMs)
+                    }
+                }
+            }
+        }
+    }
+
+    @discardableResult
+    func subscribeEvents(
+        peerId: String,
+        scope: EventScopePayload,
+        afterSeq: Int64 = -1
+    ) async throws -> JSONValue {
+        let scopeJSON = try Self.encodeJSONString(scope, context: "EventScope")
+        return try await runWithHandle("epsilon_mobile_mesh_subscribe_events") { h in
+            peerId.withCString { cPeer in
+                scopeJSON.withCString { cScope in
+                    epsilon_mobile_mesh_subscribe_events(h, cPeer, cScope, afterSeq)
+                }
+            }
+        }
+    }
+
+    @discardableResult
+    func unsubscribeEvents(peerId: String) async throws -> UnsubscribeEventsResponse {
+        try await runWithHandle("epsilon_mobile_mesh_unsubscribe_events") { h in
+            peerId.withCString { cPeer in
+                epsilon_mobile_mesh_unsubscribe_events(h, cPeer)
+            }
+        }
+    }
+
+    // MARK: - Thin `/v2` Rendezvous (ContactCards & OfflineNotes)
+
+    func refreshContactCard(peerId: String) async throws -> RefreshContactCardResponse {
+        try await runWithHandle("epsilon_mobile_mesh_refresh_contact_card") { h in
+            peerId.withCString { cPeer in
+                epsilon_mobile_mesh_refresh_contact_card(h, cPeer)
+            }
+        }
+    }
+
+    func sendOfflineNote(
+        targetPeerId: String,
+        payload: JSONValue,
+        ttlMs: UInt64
+    ) async throws -> SendOfflineNoteResponse {
+        let payloadJSON = try payload.jsonString()
+        return try await runWithHandle("epsilon_mobile_mesh_send_offline_note") { h in
+            targetPeerId.withCString { cTarget in
+                payloadJSON.withCString { cPayload in
+                    epsilon_mobile_mesh_send_offline_note(h, cTarget, cPayload, ttlMs)
+                }
+            }
+        }
+    }
+
+    func drainOfflineNotes(afterSeq: UInt64) async throws -> DrainOfflineNotesResponse {
+        try await runWithHandle("epsilon_mobile_mesh_drain_offline_notes") { h in
+            epsilon_mobile_mesh_drain_offline_notes(h, afterSeq)
+        }
+    }
+
+    // MARK: - Owner-Signed Approvals (`[D70]`)
+
+    func signApproval(requestJson: String) async throws -> SignApprovalResponse {
+        try await runWithHandle("epsilon_mobile_mesh_sign_approval") { h in
+            requestJson.withCString { cReq in
+                epsilon_mobile_mesh_sign_approval(h, cReq)
+            }
+        }
+    }
+
+    func signApproval(_ request: SignApprovalRequest) async throws -> SignApprovalResponse {
+        let json = try Self.encodeJSONString(request, context: "approval sign request")
+        return try await signApproval(requestJson: json)
+    }
+
+    // MARK: - Internal Helpers
+
+    private func runWithHandle<T: Decodable & Sendable>(
+        _ function: String,
+        _ invoke: @escaping @Sendable (OpaquePointer) -> UnsafeMutablePointer<CChar>?
+    ) async throws -> T {
+        try await withCheckedThrowingContinuation { continuation in
+            ffiQueue.async {
+                let activeHandle: OpaquePointer?
+                self.lifecycleLock.lock()
+                activeHandle = self.handle
+                self.lifecycleLock.unlock()
+
+                guard let activeHandle else {
+                    continuation.resume(throwing: EpsilonFFIError.handleClosed)
+                    return
+                }
+                do {
+                    let ptr = invoke(activeHandle)
+                    let value: T = try Self.consumeJSON(ptr, function: function)
+                    continuation.resume(returning: value)
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    private static func encodeJSONString<T: Encodable>(_ value: T, context: String) throws -> String {
+        guard let data = try? JSONEncoder().encode(value),
+              let string = String(data: data, encoding: .utf8)
+        else {
+            throw EpsilonFFIError.encodingFailed(context)
+        }
+        return string
+    }
+
+    private static func consumeJSON<T: Decodable>(
+        _ ptr: UnsafeMutablePointer<CChar>?,
+        function: String
+    ) throws -> T {
+        guard let ptr else {
+            throw EpsilonFFIError.nullPointer(function: function)
+        }
+        defer {
+            epsilon_mobile_string_free(ptr)
+        }
+        guard let rawString = String(validatingUTF8: ptr),
+              var data = rawString.data(using: .utf8)
+        else {
+            throw EpsilonFFIError.invalidUTF8(function: function)
+        }
+        defer {
+            data.resetBytes(in: 0..<data.count)
+        }
+
+        let envelope: FFIEnvelope<T>
+        do {
+            envelope = try JSONDecoder().decode(FFIEnvelope<T>.self, from: data)
+        } catch {
+            throw EpsilonFFIError.decodingFailed(function: function)
+        }
+
+        if envelope.ok {
+            guard let unwrapped = envelope.data else {
+                throw EpsilonFFIError.decodingFailed(function: function)
+            }
+            return unwrapped
+        }
+
+        let err = envelope.error
+        let code = err?.code ?? "unknown_error"
+        let message = err?.message ?? "Native operation failed."
+        if code == "rpc_error" || err?.rpcCode != nil {
+            throw EpsilonFFIError.rpcError(
+                MeshRpcError(
+                    code: code,
+                    rpcCode: err?.rpcCode,
+                    message: message,
+                    data: err?.data
+                )
+            )
+        }
+        throw EpsilonFFIError.ffiError(code: code, message: message)
+    }
+}
+
+// MARK: - Safe Swift Bridge over Pure Projections & Legacy Identity (`EpsilonMobileClient`)
+
+/// Safe, thread-safe Swift wrapper around the pure deterministic projection functions and
+/// Keychain seed generation helpers in `crates/epsilon-mobile-ffi`.
 final class EpsilonFFI: @unchecked Sendable {
     private let handle: OpaquePointer
 
@@ -1084,7 +2529,7 @@ final class EpsilonFFI: @unchecked Sendable {
         return try Self.consumeJSON(ptr, function: "epsilon_mobile_client_owner_identity")
     }
 
-    // MARK: - #fragment-Only Zero-Knowledge Pairing
+    // MARK: - Legacy #fragment Pairing Helpers (Retained for Compatibility)
 
     static func parsePairingURI(_ uri: String) throws -> PairingInfo {
         let ptr = uri.withCString { cURI in
@@ -1111,8 +2556,6 @@ final class EpsilonFFI: @unchecked Sendable {
         return try Self.consumeJSON(ptr, function: "epsilon_mobile_client_clear_pairing")
     }
 
-    // MARK: - Zero-Knowledge ChaCha20-Poly1305 AEAD Rendezvous Codec
-
     func sealEnvelope(messageJSON: String, createdAtMs: UInt64) throws -> RendezvousEnvelope {
         let ptr = messageJSON.withCString { cMessage in
             epsilon_mobile_client_seal_envelope(handle, cMessage, createdAtMs)
@@ -1131,8 +2574,6 @@ final class EpsilonFFI: @unchecked Sendable {
         let jsonString = try Self.encodeJSONString(envelope, context: "rendezvous envelope")
         return try openEnvelope(envelopeJSON: jsonString)
     }
-
-    // MARK: - Owner-Signed Mobile Approvals
 
     func signApproval(_ request: SignApprovalRequest) throws -> SignApprovalResponse {
         let requestJSON = try Self.encodeJSONString(request, context: "approval sign request")
@@ -1297,6 +2738,16 @@ final class EpsilonFFI: @unchecked Sendable {
         }
         let code = envelope.error?.code ?? "unknown_error"
         let message = envelope.error?.message ?? "Native operation failed."
+        if code == "rpc_error" || envelope.error?.rpcCode != nil {
+            throw EpsilonFFIError.rpcError(
+                MeshRpcError(
+                    code: code,
+                    rpcCode: envelope.error?.rpcCode,
+                    message: message,
+                    data: envelope.error?.data
+                )
+            )
+        }
         throw EpsilonFFIError.ffiError(code: code, message: message)
     }
 }

@@ -1,18 +1,26 @@
 # Epsilon iOS Companion (`dev.epsilon.companion`)
 
-Tiny native SwiftUI companion app for iOS 17+, focused exclusively on three
-calm, high-signal views:
+Native SwiftUI companion app for iOS 17+ acting as a first-class `owner_device`
+Personal Mesh peer over embedded `iroh 1.7` QUIC (`/epsilon/rpc/1`) with a thin
+`/v2` Rendezvous fallback for sleeping nodes. Strictly three calm, high-signal
+tabs (`[D72]`, `[D81]`):
 
-1. **Inbox**: triage Attention Inbox cards and sign owner Ed25519 approval
-   decisions directly on device.
-2. **CoS**: outcome-first Chief-of-Staff chat with execution trace hidden
-   behind an opt-in activity pill and one-tap card handoff.
-3. **Pulse**: glanceable mesh nodes, active projects and swarms, and recent
-   board highlights without raw hex walls.
+1. **Inbox**: live 5-tier Attention Inbox (`[D78]`) with on-device Ed25519
+   approval signing (`[D70]`), durable snooze, swarm/agent context handoff, and
+   automatic `/v2` `SignedApprovalDecision` offline-note fallback when a node is
+   asleep.
+2. **Chat**: multi-target 60fps streaming chat defaulting to Chief of Staff and
+   switchable via the Target Picker Pill to any Swarm Board or Agent session,
+   with mid-turn `Steer now` / `Queue next` + `Stop`, collapsed `[D77]`
+   execution trace, and seamless `/v2` `PendingIntent` offline notes when asleep.
+3. **Pulse**: interactive mesh nodes (with real Direct/Relay QUIC & RTT
+   telemetry), active swarms drilling into live `SwarmTree` agent hierarchies,
+   and tappable board highlights without raw hex PeerId walls.
 
-Built strictly with Apple system frameworks (`SwiftUI`, `Foundation`,
-`Security`, `AVFoundation`, `PhotosUI`, `CoreImage`, `UIKit`) and zero
-third-party Swift packages.
+Built strictly with Apple system frameworks (`SwiftUI`, `Foundation`, `Network`,
+`Security`, `AVFoundation`, `PhotosUI`, `CoreImage`, `CoreFoundation`,
+`SystemConfiguration`, `CFNetwork`, `UIKit`, `libresolv`) and zero third-party
+Swift packages.
 
 ## Prerequisites (macOS)
 
@@ -31,8 +39,9 @@ third-party Swift packages.
    ./mobile/ios/scripts/build-ios.sh
    ```
    Use `--debug` for faster local iteration or `--check` to verify paths before
-   compiling. This builds `crates/epsilon-mobile-ffi` for `aarch64-apple-ios`
-   and `aarch64-apple-ios-sim` and packages
+   compiling. This builds `crates/epsilon-mobile-ffi` (including the embedded
+   client-only `iroh 1.7` `/epsilon/rpc/1` mesh peer and thin `/v2` Rendezvous
+   client) for `aarch64-apple-ios` and `aarch64-apple-ios-sim` and packages
    `mobile/ios/Frameworks/EpsilonMobileFFI.xcframework`.
 
 2. **Generate the Xcode project**:
@@ -52,83 +61,57 @@ third-party Swift packages.
      `iphonesimulator*` to match the `aarch64-apple-ios-sim` XCFramework
      slice).
 
-## End-to-End Pairing & Owner-Device Enrollment
+## End-to-End `owner_device` Pairing (`epsilon-pair://v2#...`)
 
-Pairing connects the iOS app to your daemon over a zero-knowledge rendezvous
-relay and binds the device's Ed25519 identity so owner-signed approvals verify
-on your mesh nodes:
+Pairing enrolls the iPhone as a depth-0 `owner_device` peer in your Personal
+Mesh Root CA so it can dial your nodes directly over LAN/relay QUIC
+(`/epsilon/rpc/1`) and leave sealed `/v2` offline notes when nodes sleep:
 
-1. **Run a zero-knowledge Rendezvous endpoint** (self-hosted or behind HTTPS):
-   ```bash
-   epsilon bus serve-rendezvous --bind 127.0.0.1:8787
-   ```
-   For physical iOS devices outside loopback, expose the endpoint over HTTPS.
-
-2. **Mint a `#fragment` pairing bundle** from your host daemon:
-   ```bash
-   epsilon inbox pair-mobile \
-     --url https://rendezvous.example.invalid \
-     --swarm <swarm-id> \
-     --generate-key \
-     --out /tmp/epsilon-pair.uri
-   ```
-   The CLI writes the `epsilon-pair://v1#...` URI atomically with `0600`
-   permissions. Because the symmetric ChaCha20-Poly1305 swarm key lives solely
-   in the URI `#fragment`, the rendezvous server never sees plaintext payloads
-   or keys.
-
-3. **Import the pairing bundle in the iOS app**:
-   Open the connection status dot in the top-right toolbar (or use the
-   first-run pairing sheet):
-   - **Scan QR Code**: uses live `AVFoundation` camera capture on device, or
-     falls back cleanly on Simulator or denied camera permission to a
-     `PhotosPicker` QR image import (`CIDetector`).
-   - **Paste Pairing URI**: masked `SecureField` accepting `#fragment`-only
-     `epsilon-pair://v1#...` bundles. The input field is scrubbed immediately
-     upon submission.
-
-4. **Enroll the iPhone's Ed25519 public key as an `owner-device`**:
-   Copy the device's Ed25519 `PeerId` from the iOS app's pairing view and
-   enroll it in your Personal Mesh Root CA with `--tier owner-device`:
+1. **Copy the iPhone's Ed25519 `owner_peer_id`** from the pairing sheet (or tap
+   **Copy Invite Cmd**).
+2. **Mint a `#fragment`-only `epsilon-pair://v2#...` invite** on your host node:
    ```bash
    epsilon mesh invite \
      --peer <iphone-peer-id> \
-     --label my-iphone \
+     --label iphone \
      --tier owner-device
    ```
-   With `--tier owner-device` registered on your mesh, receiver daemons verify
-   Ed25519 signatures minted on the iPhone for `CardKind::Approval` decisions
-   bound to `(dispatch_id, payload_sha256, target_peer_id, expires_at_ms)`.
+   Credentials live strictly in the URI `#fragment` (never `?query` parameters).
+3. **Import the v2 bundle in the iOS app**:
+   Open the top-right connection telemetry button:
+   - **Scan v2 Pairing QR Code**: live `AVFoundation` camera capture on device,
+     or `PhotosPicker` + `CIDetector` fallback on Simulator / denied camera.
+   - **Paste `epsilon-pair://v2#` URI**: masked `SecureField` scrubbed
+     immediately on submit (`rawUri = ""`).
 
 ## Security & Architecture
 
-- **Lean `epsilon-mobile-ffi` boundary**: `crates/epsilon-mobile-ffi` depends
-  strictly on `epsilon-crypto` and `epsilon-proto`, exporting 21 panic-safe
-  `extern "C"` functions with zero `iroh` or `tokio` runtime linked into the
-  iOS XCFramework. Swift owns networking (`URLSession`) and UI state while Rust
-  owns all cryptography and schema projections.
-- **Zero duplicated crypto in Swift**: all Ed25519 identity and signing,
-  ChaCha20-Poly1305 AEAD envelope sealing and opening, `#fragment` pairing URI
-  validation, and deterministic UI projections are delegated strictly to
-  `crates/epsilon-mobile-ffi` through
-  `Sources/EpsilonCompanion/FFI/EpsilonFFI.swift`.
+- **Embedded `iroh 1.7` `/epsilon/rpc/1` C-ABI**: `crates/epsilon-mobile-ffi`
+  exports 38 panic-safe `extern "C"` functions, including 17
+  `epsilon_mobile_mesh_*` symbols powering client-only QUIC
+  (`PortmapperConfig::Disabled`), mutual `SignedNodeCert` handshake, correlated
+  full-duplex RPC, sequenced `events.subscribe` streaming, and thin `/v2`
+  `ContactCard` / `OfflineNote` networking.
+- **60fps isolated streaming store**:
+  - `Store/MeshConnectionManager.swift` owns the `EpsilonMeshFFI` handle,
+    `NWPathMonitor` (300ms debounced `notifyNetworkChange()`), `scenePhase`
+    lifecycle (`.inactive` preserves live QUIC streams; `.background` acquires a
+    background task, drains, and suspends while preserving `after_seq` cursors),
+    and Keychain endpoint refresh persistence.
+  - `Store/ChatThreadStore.swift` caches up to 16 multi-target threads (LRU)
+    with pre-parsed `AttributedString` on commit and an isolated 30Hz (33ms)
+    `StreamingTurnBuffer` observed solely by the active streaming bubble and
+    collapsed `[D77]` live activity pill.
 - **Keychain-only secret storage**:
-  `Sources/EpsilonCompanion/Security/KeychainStore.swift` stores only the
-  Ed25519 owner seed (`owner_ed25519_seed_hex`) and active pairing URI
-  (`active_pairing_uri`) with `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`
-  under service `dev.epsilon.companion.keychain`. No secrets are written to
+  `Security/KeychainStore.swift` persists only `owner_ed25519_seed_hex` and
+  `mesh_owner_credentials_v2` under `dev.epsilon.companion.keychain` with
+  `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`. Zero secrets ever touch
   `UserDefaults`, `@AppStorage`, logs, or UI error banners.
-- **Explicit C-ABI memory discipline**: every non-secret C string returned by
-  `epsilon-mobile-ffi` is freed in `defer` via `epsilon_mobile_string_free`;
-  exported seed JSON is freed via `epsilon_mobile_secret_string_free`
-  (volatile-zeroized in place before free); the opaque client handle is freed
-  once in `deinit` via `epsilon_mobile_handle_free`.
-- **Zero-knowledge transport**:
-  `Sources/EpsilonCompanion/Network/RendezvousClient.swift` communicates with
-  `/v1/health`, `/v1/envelopes`, and
-  `/v1/envelopes/{swarm_id_hash}?after_seq=` over strict HTTPS (loopback HTTP
-  allowed for local development) with a 15-second request timeout and 4 MiB
-  response cap.
+- **Deterministic C-ABI memory safety**: `EpsilonMeshFFI` dispatches blocking
+  FFI calls off `@MainActor`, frees every returned C string in `defer`, and in
+  `close()`/`deinit` invokes `epsilon_mobile_mesh_handle_free(handle)` BEFORE
+  releasing its retained `Unmanaged` callback box so zero callbacks can ever
+  fire after teardown.
 
 ## Further Reading
 
