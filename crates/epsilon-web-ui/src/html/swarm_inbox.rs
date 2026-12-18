@@ -419,6 +419,18 @@ fn render_projection_item(
         .map(|p| format!(r#" data-peer-id="{}""#, escape_html(p.as_str())))
         .unwrap_or_default();
 
+    let card_error = item
+        .card_id
+        .as_deref()
+        .and_then(|id| state.inbox_card_errors.get(id))
+        .or_else(|| {
+            item.approval_id
+                .as_deref()
+                .and_then(|id| state.inbox_card_errors.get(id))
+        })
+        .or_else(|| state.inbox_card_errors.get(&item.id))
+        .map(String::as_str);
+
     let opts = CardRenderOpts {
         read_only: false,
         in_inbox: true,
@@ -430,6 +442,7 @@ fn render_projection_item(
         peer_id: item.peer_id.as_ref(),
         delegated_by: item.delegated_by.as_deref(),
         wake_on_activity: item.wake_on_activity,
+        card_error,
     };
 
     // If we have a rich ApprovalRecord detail cache for this approval, render it enriched with node & provenance
@@ -609,6 +622,8 @@ fn render_projection_item(
         );
     }
 
+    render_card_error(card_error, out);
+
     render_snooze_footer(
         card_id,
         &peer_attr,
@@ -694,7 +709,12 @@ pub(crate) fn render_swarm_board_canvas(state: &WebUiState, out: &mut String) {
             r#"<div class="eps-group-head"><span>Cards</span><span class="eps-group-count eps-tabular">{}</span></div>"#,
             state.board_cards.len()
         );
-        render_web_card_list(&state.board_cards, is_remote_board_read_only, out);
+        render_web_card_list(
+            &state.board_cards,
+            &state.inbox_card_errors,
+            is_remote_board_read_only,
+            out,
+        );
         out.push_str("</div>");
     }
 
@@ -1211,6 +1231,19 @@ struct CardRenderOpts<'a> {
     peer_id: Option<&'a PeerId>,
     delegated_by: Option<&'a str>,
     wake_on_activity: bool,
+    card_error: Option<&'a str>,
+}
+
+fn render_card_error(err: Option<&str>, out: &mut String) {
+    if let Some(msg) = err
+        && !msg.trim().is_empty()
+    {
+        let _ = write!(
+            out,
+            r#"<div class="eps-card-error" role="alert">{}</div>"#,
+            escape_html(msg)
+        );
+    }
 }
 
 fn extract_projection_choices(
@@ -1324,21 +1357,47 @@ fn card_status_chip(status: WebCardStatus) -> (&'static str, &'static str) {
     }
 }
 
-fn render_web_card_list(cards: &[WebCardView], read_only: bool, out: &mut String) {
+fn lookup_web_card_error<'a>(
+    card: &WebCardView,
+    card_errors: &'a std::collections::BTreeMap<String, String>,
+) -> Option<&'a str> {
+    card_errors
+        .get(&card.card_id)
+        .or_else(|| match &card.kind {
+            WebCardKind::Approval { approval_id, .. } => card_errors.get(approval_id),
+            _ => None,
+        })
+        .map(String::as_str)
+}
+
+fn render_web_card_list(
+    cards: &[WebCardView],
+    card_errors: &std::collections::BTreeMap<String, String>,
+    read_only: bool,
+    out: &mut String,
+) {
     out.push_str(r#"<ul class="eps-card-list">"#);
-    let opts = CardRenderOpts {
+    let base_opts = CardRenderOpts {
         read_only,
         ..CardRenderOpts::default()
     };
     let mut rendered = std::collections::BTreeSet::new();
     for card in cards {
         if card.parent_card_id.is_none() && rendered.insert(card.card_id.as_str()) {
+            let opts = CardRenderOpts {
+                card_error: lookup_web_card_error(card, card_errors),
+                ..base_opts
+            };
             render_web_card(card, 0, opts, out);
             for child in cards {
                 if child.parent_card_id.as_deref() == Some(card.card_id.as_str())
                     && rendered.insert(child.card_id.as_str())
                 {
-                    render_web_card(child, 1, opts, out);
+                    let child_opts = CardRenderOpts {
+                        card_error: lookup_web_card_error(child, card_errors),
+                        ..base_opts
+                    };
+                    render_web_card(child, 1, child_opts, out);
                 }
             }
         }
@@ -1346,6 +1405,10 @@ fn render_web_card_list(cards: &[WebCardView], read_only: bool, out: &mut String
     for card in cards {
         if rendered.insert(card.card_id.as_str()) {
             let depth = usize::from(card.parent_card_id.is_some());
+            let opts = CardRenderOpts {
+                card_error: lookup_web_card_error(card, card_errors),
+                ..base_opts
+            };
             render_web_card(card, depth, opts, out);
         }
     }
@@ -1623,6 +1686,8 @@ fn render_web_card(card: &WebCardView, depth: usize, opts: CardRenderOpts<'_>, o
         );
     }
 
+    render_card_error(opts.card_error, out);
+
     if opts.in_inbox {
         let is_approval = matches!(card.kind, WebCardKind::Approval { .. });
         let is_resolved = card.status != WebCardStatus::Open;
@@ -1716,6 +1781,8 @@ fn render_approval_card(rec: &ApprovalRecord, opts: CardRenderOpts<'_>, out: &mu
             r#"<div class="eps-approval-actions"><button type="button" class="eps-btn eps-btn-primary eps-btn-xs" data-action="approve-inbox" data-approval-id="{aid}" data-for-swarm="false"{peer_attr}>Approve Once</button><button type="button" class="eps-btn eps-btn-xs" data-action="approve-inbox" data-approval-id="{aid}" data-for-swarm="true"{peer_attr}>Approve for Swarm</button><button type="button" class="eps-btn eps-btn-danger eps-btn-xs" data-action="deny-inbox" data-approval-id="{aid}"{peer_attr}>Deny</button></div>"#
         );
     }
+
+    render_card_error(opts.card_error, out);
 
     if opts.in_inbox {
         render_snooze_footer(
