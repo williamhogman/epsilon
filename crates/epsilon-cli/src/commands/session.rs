@@ -204,7 +204,7 @@ pub(super) async fn run_task_command(
                     task.session_id,
                     task.cwd,
                     task.log_path.as_deref().unwrap_or("-"),
-                    task.command
+                    epsilon_core::truncate_command_summary(&task.command, 200)
                 );
                 if let Some(lines) = tail_lines {
                     println!("--- log tail ({} lines) ---", lines.len());

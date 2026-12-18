@@ -3218,3 +3218,238 @@ fn daemon_direnv_and_iroh_port_resolution_and_status_formatting() {
         "{without_port}"
     );
 }
+
+#[test]
+fn read_cli_parses_all_flags_short_forms_and_tail_range() {
+    // 1. Multi-path + inline ranges + short flags `-r`, `-H`, `--json`
+    let cli = parse_cli_from([
+        "epsilon",
+        "read",
+        "-r",
+        "1:10",
+        "-r",
+        "-20:",
+        "-H",
+        "--max-lines",
+        "150",
+        "--max-bytes",
+        "8192",
+        "--json",
+        "src/lib.rs:1-40,210-260",
+        "src/main.rs",
+    ])
+    .expect("parse epsilon read with short flags and tail range");
+    match cli.command {
+        Some(Commands::Read(args)) => {
+            assert_eq!(args.lines, vec!["1:10", "-20:"]);
+            assert!(args.hashline);
+            assert!(!args.outline);
+            assert_eq!(args.around, None);
+            assert_eq!(args.max_lines, Some(150));
+            assert_eq!(args.max_bytes, Some(8192));
+            assert!(!args.raw);
+            assert!(args.json);
+            assert_eq!(args.paths, vec!["src/lib.rs:1-40,210-260", "src/main.rs"]);
+        }
+        other => panic!("expected Commands::Read, got {other:?}"),
+    }
+
+    // 2. `-O` / `--outline`
+    let cli = parse_cli_from(["epsilon", "read", "-O", "src/lib.rs"]).expect("parse -O");
+    match cli.command {
+        Some(Commands::Read(args)) => {
+            assert!(args.outline);
+            assert_eq!(args.paths, vec!["src/lib.rs"]);
+        }
+        other => panic!("expected Commands::Read, got {other:?}"),
+    }
+
+    // 3. `--around <LINE>` + `--hashline`
+    let cli = parse_cli_from([
+        "epsilon",
+        "read",
+        "--around",
+        "42",
+        "--hashline",
+        "src/lib.rs",
+    ])
+    .expect("parse --around");
+    match cli.command {
+        Some(Commands::Read(args)) => {
+            assert_eq!(args.around, Some(42));
+            assert!(args.hashline);
+        }
+        other => panic!("expected Commands::Read, got {other:?}"),
+    }
+
+    // 4. `--raw`
+    let cli = parse_cli_from(["epsilon", "read", "--raw", "data.json"]).expect("parse --raw");
+    match cli.command {
+        Some(Commands::Read(args)) => {
+            assert!(args.raw);
+            assert_eq!(args.paths, vec!["data.json"]);
+        }
+        other => panic!("expected Commands::Read, got {other:?}"),
+    }
+
+    // 5. Missing paths fails clap validation.
+    assert!(parse_cli_from(["epsilon", "read"]).is_err());
+
+    // 6. Help text advertises key modes.
+    let mut root = Cli::command();
+    let read_cmd = root
+        .find_subcommand_mut("read")
+        .expect("read subcommand must exist");
+    let help = read_cmd.render_long_help().to_string();
+    for expected in [
+        "--lines",
+        "--hashline",
+        "--outline",
+        "--around",
+        "--raw",
+        "--json",
+    ] {
+        assert!(
+            help.contains(expected),
+            "epsilon read help missing '{expected}':\n{help}"
+        );
+    }
+}
+
+#[test]
+fn cli_parses_swarm_spawn_alias_ephemeral_and_wait_flags() {
+    // 1. `epsilon swarm spawn ...` aliases `SwarmCommands::Add`
+    let spawned = Cli::try_parse_from([
+        "epsilon",
+        "swarm",
+        "spawn",
+        "worker-1",
+        "--swarm",
+        "sw-1",
+        "--ephemeral",
+        "--brief",
+        "run checks",
+    ])
+    .expect("parse swarm spawn --ephemeral");
+    match spawned.command {
+        Some(Commands::Swarm(args)) => match args.command {
+            SwarmCommands::Add {
+                name,
+                swarm,
+                ephemeral,
+                persistent,
+                brief,
+                ..
+            } => {
+                assert_eq!(name, "worker-1");
+                assert_eq!(swarm.as_deref(), Some("sw-1"));
+                assert!(ephemeral);
+                assert!(!persistent);
+                assert_eq!(brief.as_deref(), Some("run checks"));
+            }
+            other => panic!("expected SwarmCommands::Add, got {other:?}"),
+        },
+        other => panic!("expected Commands::Swarm, got {other:?}"),
+    }
+
+    // 2. `epsilon swarm add --ephemeral` parses cleanly
+    let add_eph = Cli::try_parse_from(["epsilon", "swarm", "add", "researcher", "--ephemeral"])
+        .expect("parse swarm add --ephemeral");
+    match add_eph.command {
+        Some(Commands::Swarm(args)) => match args.command {
+            SwarmCommands::Add {
+                name,
+                ephemeral,
+                persistent,
+                ..
+            } => {
+                assert_eq!(name, "researcher");
+                assert!(ephemeral);
+                assert!(!persistent);
+            }
+            other => panic!("expected SwarmCommands::Add, got {other:?}"),
+        },
+        other => panic!("expected Commands::Swarm, got {other:?}"),
+    }
+
+    // 3. `--ephemeral` and `--persistent` are mutually exclusive in clap
+    let conflict = Cli::try_parse_from([
+        "epsilon",
+        "swarm",
+        "add",
+        "worker-conflict",
+        "--ephemeral",
+        "--persistent",
+    ]);
+    assert!(
+        conflict.is_err(),
+        "`--ephemeral` and `--persistent` must conflict in CLI parsing"
+    );
+
+    // 4. `epsilon swarm wait --swarm sw-1 --members a,b --timeout-ms 5000 --any --json`
+    let wait_cli = Cli::try_parse_from([
+        "epsilon",
+        "swarm",
+        "wait",
+        "--swarm",
+        "sw-1",
+        "--members",
+        "a,b",
+        "--timeout-ms",
+        "5000",
+        "--any",
+        "--json",
+    ])
+    .expect("parse swarm wait");
+    match wait_cli.command {
+        Some(Commands::Swarm(args)) => {
+            assert!(args.json);
+            match args.command {
+                SwarmCommands::Wait {
+                    swarm,
+                    members,
+                    timeout_ms,
+                    any,
+                } => {
+                    assert_eq!(swarm.as_deref(), Some("sw-1"));
+                    assert_eq!(members, vec!["a".to_owned(), "b".to_owned()]);
+                    assert_eq!(timeout_ms, Some(5000));
+                    assert!(any);
+                }
+                other => panic!("expected SwarmCommands::Wait, got {other:?}"),
+            }
+        }
+        other => panic!("expected Commands::Swarm, got {other:?}"),
+    }
+
+    // 5. Repeated `--members` flags also accumulate cleanly
+    let wait_rep = Cli::try_parse_from([
+        "epsilon",
+        "swarm",
+        "wait",
+        "--members",
+        "w1",
+        "--members",
+        "w2,w3",
+    ])
+    .expect("parse swarm wait repeated --members");
+    match wait_rep.command {
+        Some(Commands::Swarm(args)) => match args.command {
+            SwarmCommands::Wait {
+                members,
+                timeout_ms,
+                any,
+                ..
+            } => {
+                assert_eq!(
+                    members,
+                    vec!["w1".to_owned(), "w2".to_owned(), "w3".to_owned()]
+                );
+                assert_eq!(timeout_ms, None);
+                assert!(!any);
+            }
+            other => panic!("expected SwarmCommands::Wait, got {other:?}"),
+        },
+        other => panic!("expected Commands::Swarm, got {other:?}"),
+    }
+}

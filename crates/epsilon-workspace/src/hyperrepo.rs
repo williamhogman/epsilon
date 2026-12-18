@@ -454,6 +454,9 @@ impl HyperrepoBackend {
                     "failed to cache hyperrepo worktree id in linked gitdir"
                 );
             }
+            if is_inside_work_tree(&self.git_bin, root).await? {
+                crate::hydrate::hydrate_worktree(&self.git_bin, root, &wt_path, name).await?;
+            }
         }
 
         let detected_branch = detect_git_branch(&self.git_bin, &wt_path)
@@ -548,6 +551,10 @@ impl HyperrepoBackend {
                     error = %err,
                     "failed to cache hyperrepo worktree id in linked gitdir"
                 );
+            }
+            if is_inside_work_tree(&self.git_bin, &hr_cwd).await? {
+                crate::hydrate::hydrate_worktree(&self.git_bin, &hr_cwd, &wt_path, new_name)
+                    .await?;
             }
         }
 
@@ -661,11 +668,25 @@ impl HyperrepoBackend {
             )));
         }
 
-        // Merge any porcelain v2 dirty entries reported by `hr status` into `uncommitted_files`.
+        // Merge any porcelain v2 dirty entries reported by `hr status` into `uncommitted_files`,
+        // ignoring untracked (`? `) entries that correspond to verified live hydrated symlinks.
+        let hydrated_symlinks =
+            crate::hydrate::read_hydrated_symlinks(&self.git_bin, wt_path).await;
         let mut merged_files: BTreeSet<String> = status.uncommitted_files.iter().cloned().collect();
         let mut hr_has_dirty_entries = false;
+        let mut hr_ignored_hydrated_symlinks = false;
         for entry in &report.entries {
             if let Some(rel) = parse_porcelain_v2_path(entry) {
+                if entry.starts_with("? ")
+                    && crate::hydrate::is_recorded_live_hydrated_symlink(
+                        wt_path,
+                        &rel,
+                        &hydrated_symlinks,
+                    )
+                {
+                    hr_ignored_hydrated_symlinks = true;
+                    continue;
+                }
                 hr_has_dirty_entries = true;
                 if validate_relative_path(&rel).is_ok() {
                     merged_files.insert(rel);
@@ -676,7 +697,11 @@ impl HyperrepoBackend {
         }
         status.uncommitted_files = merged_files.into_iter().collect();
 
-        let hr_dirty = !report.clean || hr_has_dirty_entries || raw.exit_code == Some(1);
+        let hr_dirty = if hr_ignored_hydrated_symlinks && !hr_has_dirty_entries {
+            false
+        } else {
+            !report.clean || hr_has_dirty_entries || raw.exit_code == Some(1)
+        };
         status.is_dirty = hr_dirty || status.has_uncommitted_work();
 
         Ok(status)
@@ -721,6 +746,9 @@ impl HyperrepoBackend {
         }
 
         let wt_path = Path::new(&handle.path);
+        if wt_path.is_dir() {
+            crate::hydrate::unlink_recorded_hydrated_symlinks(&self.git_bin, wt_path).await?;
+        }
         let hr_cwd = resolve_hr_command_cwd(&self.git_bin, wt_path).await;
         let cfg = self.effective_config_path(&hr_cwd);
 

@@ -7,21 +7,27 @@
 //! - `epsilon mesh list`
 //! - `epsilon mesh revoke`
 
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use clap::{ArgGroup, Args, Subcommand, ValueEnum};
-use epsilon_bus::validate_http_relay_url;
+use epsilon_bus::{Ed25519Verifier, MeshNodeAuthorizer, validate_http_relay_url};
 use epsilon_daemon::{DEFAULT_ROOT_NODE_CERT_TTL_MS, MAX_NODE_CERT_TTL_MS};
 use epsilon_proto::{
-    DirenvMode, MAX_NODE_LABEL_LEN, MeshInviteToken, NodeHealthState, NodeTrustTier, PeerId,
-    ProjectSlug, SignedNodeCert, TransportPath,
+    DirenvMode, MAX_CONTACT_DIRECT_ADDRS, MAX_NODE_LABEL_LEN, MeshInviteToken, NodeHealthState,
+    NodeTrustTier, PeerId, PeerRecord, ProjectSlug, SignedNodeCert, TransportPath,
 };
 use rand::TryRngCore;
 use rand::rngs::OsRng;
+use serde::Serialize;
 use serde_json::{Map, Value, json};
+use std::collections::BTreeSet;
 use std::ffi::OsString;
+use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{Ordering, compiler_fence};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::commands::service::{
@@ -47,6 +53,22 @@ const DEFAULT_EPHEMERAL_INVITE_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// Strict upper bound when reading an invite token or node certificate JSON input (`PR-08`).
 const MAX_MESH_INPUT_BYTES: usize = 256 * 1024;
+
+/// Strictly `#fragment`-only v2 pairing URI prefix consumed by `epsilon-mobile-ffi` (`ADR 0017`, `PR-08`).
+const PAIRING_URI_V2_PREFIX: &str = "epsilon-pair://v2#";
+
+/// Schema version for `MeshOwnerCredentialsV2` payloads embedded in `#fragment`.
+const PAIRING_CREDENTIALS_V2_VERSION: u32 = 2;
+
+/// Maximum `known_peers` entries accepted by `epsilon_mobile_ffi::parse_mesh_pairing_uri_v2`.
+const MAX_PAIRING_KNOWN_PEERS: usize = 64;
+
+/// Maximum UTF-8 byte length accepted by `epsilon_mobile_mesh_parse_pairing_uri_v2` C-ABI (`PR-08`).
+const MAX_PAIRING_URI_V2_BYTES: usize = 64 * 1024;
+
+/// Bounded tolerance for positive remote-daemon clock skew when validating a freshly minted
+/// `issued_cert` during `--ssh` / `--node` remote `mesh.invite` (`PR-08`).
+const MAX_PAIRING_CLOCK_SKEW_MS: u64 = 5_000;
 
 /// Bounded timeout for post-pairing live mutual mTLS QUIC verification via `mesh.gateway.proxy`.
 const DEFAULT_PAIR_VERIFY_TIMEOUT_MS: u64 = 5_000;
@@ -310,7 +332,11 @@ pub struct MeshInviteArgs {
     #[arg(long, value_name = "URL")]
     pub relay_url: Option<String>,
 
-    /// Atomically write the serialized `MeshInviteToken` JSON (`0600`) to this file path.
+    /// Emit a `#fragment`-only `epsilon-pair://v2#<base64url>` credentials URI for the iOS Companion (`owner-device` tier only).
+    #[arg(long = "pairing-uri-v2")]
+    pub pairing_uri_v2: bool,
+
+    /// Atomically write the serialized invite token JSON (or `--pairing-uri-v2` URI) (`0600`) to this file path.
     #[arg(long, value_name = "PATH")]
     pub out: Option<PathBuf>,
 
@@ -711,6 +737,14 @@ async fn run_mesh_invite(
     }
 
     let tier: NodeTrustTier = args.tier.into();
+    if args.pairing_uri_v2 {
+        validate_pairing_uri_v2_invite_args(tier, args.can_enroll_ephemeral)?;
+    }
+    if let Some(ref relay_url) = args.relay_url {
+        validate_http_relay_url(relay_url)
+            .map_err(|err| CliError::Usage(format!("invalid `--relay-url`: {err}")))?;
+    }
+
     let ttl_ms = match args.ttl {
         Some(ref raw) => parse_node_ttl_ms(raw)?,
         None => match tier {
@@ -735,6 +769,28 @@ async fn run_mesh_invite(
 
     let result = client.call("mesh.invite", Value::Object(payload)).await?;
 
+    if args.pairing_uri_v2 {
+        let token: MeshInviteToken =
+            serde_json::from_value(result["token"].clone()).map_err(|err| {
+                CliError::Usage(format!(
+                    "daemon `mesh.invite` returned invalid MeshInviteToken: {err}"
+                ))
+            })?;
+        let list_result = client.call("mesh.list", json!({})).await?;
+        let list_snapshot = parse_mesh_list_for_pairing(&list_result)?;
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let (uri, meta) = build_pairing_uri_v2(&token, &list_snapshot, now_ms)?;
+        let mut rendered =
+            write_and_render_pairing_uri_v2(&uri, &meta, args.out.as_deref(), args.json)?;
+        println!("{rendered}");
+        zeroize_string(&mut rendered);
+        drop(uri);
+        return Ok(());
+    }
+
     if let Some(ref out_path) = args.out {
         let token_pretty = serde_json::to_string_pretty(&result["token"])?;
         write_private_file_atomic(out_path, format!("{token_pretty}\n").as_bytes())?;
@@ -750,6 +806,516 @@ async fn run_mesh_invite(
         println!("{}", serde_json::to_string_pretty(&result["token"])?);
     }
     Ok(())
+}
+
+/// Wire-compatible serializer for `epsilon_mobile_ffi::PairedPeerEntry`.
+#[derive(Clone, Serialize)]
+struct PairingKnownPeerV2 {
+    peer_id: PeerId,
+    label: String,
+    trust_tier: NodeTrustTier,
+    direct_addrs: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    relay_url: Option<String>,
+    cert: SignedNodeCert,
+    endpoint_epoch_ms: u64,
+}
+
+/// Wire-compatible serializer for `epsilon_mobile_ffi::MeshOwnerCredentialsV2`.
+#[derive(Clone, Serialize)]
+struct PairingCredentialsV2 {
+    version: u32,
+    mesh_ca_public_key_hex: String,
+    owner_node_cert: SignedNodeCert,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rendezvous_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rendezvous_key_hex: Option<String>,
+    known_peers: Vec<PairingKnownPeerV2>,
+}
+
+impl fmt::Debug for PairingCredentialsV2 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PairingCredentialsV2")
+            .field("version", &self.version)
+            .field("mesh_ca_public_key_hex", &self.mesh_ca_public_key_hex)
+            .field("owner_node_cert", &self.owner_node_cert.claims.cert_id)
+            .field("rendezvous_configured", &self.rendezvous_url.is_some())
+            .field("known_peers_len", &self.known_peers.len())
+            .finish()
+    }
+}
+
+/// Zeroizing, redacted wrapper around an `epsilon-pair://v2#<base64url>` URI.
+struct RedactedPairingUriV2(String);
+
+impl RedactedPairingUriV2 {
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for RedactedPairingUriV2 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("RedactedPairingUriV2(<redacted>)")
+    }
+}
+
+impl Drop for RedactedPairingUriV2 {
+    fn drop(&mut self) {
+        zeroize_string(&mut self.0);
+    }
+}
+
+/// Non-secret metadata describing a generated v2 pairing URI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PairingUriV2Metadata {
+    peer_id: String,
+    label: String,
+    trust_tier: NodeTrustTier,
+    cert_expires_at_ms: u64,
+    known_peer_count: usize,
+}
+
+#[derive(Debug, Default)]
+struct MeshListSnapshot {
+    peers: Vec<PeerRecord>,
+    revoked_peers: BTreeSet<PeerId>,
+    revoked_cert_ids: BTreeSet<String>,
+}
+
+fn validate_pairing_uri_v2_invite_args(
+    tier: NodeTrustTier,
+    can_enroll_ephemeral: bool,
+) -> CliResult<()> {
+    if tier != NodeTrustTier::OwnerDevice {
+        return Err(CliError::Usage(format!(
+            "`--pairing-uri-v2` requires `--tier owner-device` (got `{tier}`)"
+        )));
+    }
+    if can_enroll_ephemeral {
+        return Err(CliError::Usage(
+            "`--can-enroll-ephemeral` cannot be combined with `--pairing-uri-v2` (`owner-device` tier)"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn parse_mesh_list_for_pairing(list_result: &Value) -> CliResult<MeshListSnapshot> {
+    let raw_peers = list_result["peers"].as_array().ok_or_else(|| {
+        CliError::Usage("daemon `mesh.list` response missing 'peers' array".to_owned())
+    })?;
+    let mut peers = Vec::with_capacity(raw_peers.len());
+    for item in raw_peers {
+        let rec: PeerRecord = serde_json::from_value(item.clone()).map_err(|err| {
+            CliError::Usage(format!(
+                "daemon `mesh.list` returned invalid PeerRecord: {err}"
+            ))
+        })?;
+        peers.push(rec);
+    }
+
+    let mut revoked_peers = BTreeSet::new();
+    if let Some(raw_revoked_peers) = list_result.get("revoked_peers")
+        && !raw_revoked_peers.is_null()
+    {
+        let items = raw_revoked_peers.as_array().ok_or_else(|| {
+            CliError::Usage("daemon `mesh.list` response has non-array 'revoked_peers'".to_owned())
+        })?;
+        for item in items {
+            let s = item.as_str().ok_or_else(|| {
+                CliError::Usage(
+                    "daemon `mesh.list` response has non-string entry in 'revoked_peers'"
+                        .to_owned(),
+                )
+            })?;
+            let peer_id = PeerId::parse(s).map_err(|err| {
+                CliError::Usage(format!(
+                    "daemon `mesh.list` returned invalid revoked peer_id: {err}"
+                ))
+            })?;
+            revoked_peers.insert(peer_id);
+        }
+    }
+
+    let mut revoked_cert_ids = BTreeSet::new();
+    if let Some(raw_revoked_cert_ids) = list_result.get("revoked_cert_ids")
+        && !raw_revoked_cert_ids.is_null()
+    {
+        let items = raw_revoked_cert_ids.as_array().ok_or_else(|| {
+            CliError::Usage(
+                "daemon `mesh.list` response has non-array 'revoked_cert_ids'".to_owned(),
+            )
+        })?;
+        for item in items {
+            let s = item.as_str().ok_or_else(|| {
+                CliError::Usage(
+                    "daemon `mesh.list` response has non-string entry in 'revoked_cert_ids'"
+                        .to_owned(),
+                )
+            })?;
+            if s.is_empty() {
+                return Err(CliError::Usage(
+                    "daemon `mesh.list` response has empty entry in 'revoked_cert_ids'".to_owned(),
+                ));
+            }
+            revoked_cert_ids.insert(s.to_owned());
+        }
+    }
+
+    Ok(MeshListSnapshot {
+        peers,
+        revoked_peers,
+        revoked_cert_ids,
+    })
+}
+
+fn is_strict_64_lower_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn sanitize_pairing_direct_addrs(raw: &[String]) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut clean = Vec::new();
+    for addr in raw {
+        if clean.len() >= MAX_CONTACT_DIRECT_ADDRS {
+            break;
+        }
+        let Ok(parsed) = addr.parse::<SocketAddr>() else {
+            continue;
+        };
+        if parsed.ip().is_unspecified() {
+            continue;
+        }
+        let canonical = parsed.to_string();
+        if seen.insert(canonical.clone()) {
+            clean.push(canonical);
+        }
+    }
+    clean
+}
+
+/// Resolve the verification timestamp for a freshly minted `owner_node_cert`, tolerating up to
+/// [`MAX_PAIRING_CLOCK_SKEW_MS`] of positive remote-daemon NTP skew while failing closed on
+/// expired certs, inverted windows, or excessive forward skew (`PR-08`).
+fn resolve_pairing_verify_now_ms(
+    local_now_ms: u64,
+    issued_at_ms: u64,
+    expires_at_ms: u64,
+) -> CliResult<u64> {
+    if issued_at_ms >= expires_at_ms {
+        return Err(CliError::Usage(format!(
+            "issued owner_node_cert has invalid validity window [{issued_at_ms}, {expires_at_ms})"
+        )));
+    }
+    if local_now_ms >= expires_at_ms {
+        return Err(CliError::Usage(
+            "issued owner_node_cert is already expired".to_owned(),
+        ));
+    }
+    if issued_at_ms > local_now_ms {
+        let skew_ms = issued_at_ms - local_now_ms;
+        if skew_ms > MAX_PAIRING_CLOCK_SKEW_MS {
+            return Err(CliError::Usage(format!(
+                "issued owner_node_cert issued_at_ms is {skew_ms}ms ahead of local clock (max allowed skew {MAX_PAIRING_CLOCK_SKEW_MS}ms); synchronize host clocks via NTP and retry"
+            )));
+        }
+        return Ok(issued_at_ms);
+    }
+    Ok(local_now_ms)
+}
+
+/// Compute the exact encoded byte length of `epsilon-pair://v2#<URL_SAFE_NO_PAD(json)>` while
+/// volatile-zeroizing the temporary serialized JSON buffer.
+fn encoded_pairing_uri_v2_len(creds: &PairingCredentialsV2) -> CliResult<usize> {
+    let mut json_bytes = serde_json::to_vec(creds)?;
+    let n = json_bytes.len();
+    zeroize_bytes(&mut json_bytes);
+    let rem = match n % 3 {
+        0 => 0,
+        1 => 2,
+        _ => 3,
+    };
+    Ok(PAIRING_URI_V2_PREFIX.len() + (n / 3) * 4 + rem)
+}
+
+fn build_pairing_uri_v2(
+    token: &MeshInviteToken,
+    list: &MeshListSnapshot,
+    now_ms: u64,
+) -> CliResult<(RedactedPairingUriV2, PairingUriV2Metadata)> {
+    if !is_strict_64_lower_hex(&token.mesh_ca_public_key_hex) {
+        return Err(CliError::Usage(
+            "invalid mesh_ca_public_key_hex in invite token: expected 64 lowercase hex characters"
+                .to_owned(),
+        ));
+    }
+
+    let verify_now_ms = resolve_pairing_verify_now_ms(
+        now_ms,
+        token.issued_cert.claims.issued_at_ms,
+        token.issued_cert.claims.expires_at_ms,
+    )?;
+
+    let mut authorizer = MeshNodeAuthorizer::new(token.mesh_ca_public_key_hex.clone());
+    for peer_id in &list.revoked_peers {
+        authorizer.revoke_peer(peer_id.clone());
+    }
+    for cert_id in &list.revoked_cert_ids {
+        authorizer.revoke_cert(cert_id.clone());
+    }
+
+    let owner_peer_id = token.issued_cert.claims.peer_id.clone();
+    let owner_auth = authorizer
+        .authorize(
+            &token.issued_cert,
+            &owner_peer_id,
+            verify_now_ms,
+            &Ed25519Verifier,
+        )
+        .map_err(|err| {
+            CliError::Usage(format!(
+                "issued owner_node_cert failed authorization for v2 pairing URI: {err}"
+            ))
+        })?;
+    if owner_auth.trust_tier != NodeTrustTier::OwnerDevice {
+        return Err(CliError::Usage(format!(
+            "`--pairing-uri-v2` requires an `owner_device` certificate (got `{}`)",
+            owner_auth.trust_tier
+        )));
+    }
+    if owner_auth.delegation_depth != 0 {
+        return Err(CliError::Usage(format!(
+            "`--pairing-uri-v2` requires a Root CA depth-0 certificate (got depth {})",
+            owner_auth.delegation_depth
+        )));
+    }
+    if verify_now_ms >= owner_auth.expires_at_ms {
+        return Err(CliError::Usage(
+            "issued owner_node_cert is already expired".to_owned(),
+        ));
+    }
+
+    let mut seen_peers = BTreeSet::new();
+    // Never include the newly invited owner device peer itself in its own `known_peers`.
+    seen_peers.insert(owner_peer_id.clone());
+
+    let mut creds = PairingCredentialsV2 {
+        version: PAIRING_CREDENTIALS_V2_VERSION,
+        mesh_ca_public_key_hex: token.mesh_ca_public_key_hex.clone(),
+        owner_node_cert: token.issued_cert.clone(),
+        rendezvous_url: None,
+        rendezvous_key_hex: None,
+        known_peers: Vec::new(),
+    };
+
+    // 1. Always add the local (inviter) node first with live direct_addrs and relay_url from the
+    //    invite token, failing closed if even the minimal owner + inviter URI exceeds the C-ABI cap.
+    if !seen_peers.contains(&token.inviter_peer_id) {
+        if token.inviter_cert.claims.peer_id != token.inviter_peer_id {
+            return Err(CliError::Usage(
+                "local inviter node certificate peer_id mismatch".to_owned(),
+            ));
+        }
+        let inviter_auth = authorizer
+            .authorize(
+                &token.inviter_cert,
+                &token.inviter_peer_id,
+                verify_now_ms,
+                &Ed25519Verifier,
+            )
+            .map_err(|err| {
+                CliError::Usage(format!(
+                    "local inviter node certificate failed authorization: {err}"
+                ))
+            })?;
+        if verify_now_ms >= inviter_auth.expires_at_ms {
+            return Err(CliError::Usage(
+                "local inviter node certificate is expired".to_owned(),
+            ));
+        }
+        let inviter_relay_url = match token.inviter_relay_url.as_deref() {
+            Some(url) => {
+                validate_http_relay_url(url)
+                    .map_err(|err| CliError::Usage(format!("invalid local relay URL: {err}")))?;
+                Some(url.to_owned())
+            }
+            None => None,
+        };
+        creds.known_peers.push(PairingKnownPeerV2 {
+            peer_id: token.inviter_peer_id.clone(),
+            label: token.inviter_label.clone(),
+            trust_tier: inviter_auth.trust_tier,
+            direct_addrs: sanitize_pairing_direct_addrs(&token.inviter_direct_addrs),
+            relay_url: inviter_relay_url,
+            cert: token.inviter_cert.clone(),
+            endpoint_epoch_ms: 0,
+        });
+        seen_peers.insert(token.inviter_peer_id.clone());
+    }
+
+    let base_len = encoded_pairing_uri_v2_len(&creds)?;
+    if base_len > MAX_PAIRING_URI_V2_BYTES {
+        return Err(CliError::Usage(format!(
+            "minimal v2 pairing URI ({base_len} bytes) exceeds C-ABI limit ({MAX_PAIRING_URI_V2_BYTES} bytes)"
+        )));
+    }
+
+    // 2. Deterministically append active, non-revoked, cryptographically valid paired peers by
+    //    PeerId ONLY while staying within both `MAX_PAIRING_KNOWN_PEERS` and `MAX_PAIRING_URI_V2_BYTES`.
+    let mut sorted_peers: Vec<&PeerRecord> = list.peers.iter().collect();
+    sorted_peers.sort_by(|a, b| a.peer_id.cmp(&b.peer_id));
+
+    for rec in sorted_peers {
+        if creds.known_peers.len() >= MAX_PAIRING_KNOWN_PEERS {
+            break;
+        }
+        if rec.revoked
+            || seen_peers.contains(&rec.peer_id)
+            || list.revoked_peers.contains(&rec.peer_id)
+            || list.revoked_cert_ids.contains(&rec.cert.claims.cert_id)
+            || rec.cert.claims.peer_id != rec.peer_id
+        {
+            continue;
+        }
+        let Ok(peer_auth) =
+            authorizer.authorize(&rec.cert, &rec.peer_id, verify_now_ms, &Ed25519Verifier)
+        else {
+            continue;
+        };
+        if peer_auth.trust_tier != rec.trust_tier || verify_now_ms >= peer_auth.expires_at_ms {
+            continue;
+        }
+        let relay_url = rec
+            .relay_url
+            .as_deref()
+            .filter(|url| validate_http_relay_url(url).is_ok())
+            .map(str::to_owned);
+        creds.known_peers.push(PairingKnownPeerV2 {
+            peer_id: rec.peer_id.clone(),
+            label: rec.label.clone(),
+            trust_tier: rec.trust_tier,
+            direct_addrs: sanitize_pairing_direct_addrs(&rec.direct_addrs),
+            relay_url,
+            cert: rec.cert.clone(),
+            endpoint_epoch_ms: 0,
+        });
+        if encoded_pairing_uri_v2_len(&creds)? > MAX_PAIRING_URI_V2_BYTES {
+            creds.known_peers.pop();
+            continue;
+        }
+        seen_peers.insert(rec.peer_id.clone());
+    }
+
+    let known_peer_count = creds.known_peers.len();
+
+    let mut json_bytes = serde_json::to_vec(&creds)?;
+    let mut encoded = URL_SAFE_NO_PAD.encode(&json_bytes);
+    zeroize_bytes(&mut json_bytes);
+
+    let mut raw_uri = String::with_capacity(PAIRING_URI_V2_PREFIX.len() + encoded.len());
+    raw_uri.push_str(PAIRING_URI_V2_PREFIX);
+    raw_uri.push_str(&encoded);
+    zeroize_string(&mut encoded);
+
+    let uri = RedactedPairingUriV2(raw_uri);
+    if uri.as_str().len() > MAX_PAIRING_URI_V2_BYTES {
+        return Err(CliError::Usage(format!(
+            "encoded v2 pairing URI ({} bytes) exceeds C-ABI limit ({MAX_PAIRING_URI_V2_BYTES} bytes)",
+            uri.as_str().len()
+        )));
+    }
+    let fragment = uri
+        .as_str()
+        .strip_prefix(PAIRING_URI_V2_PREFIX)
+        .unwrap_or("");
+    if fragment.is_empty()
+        || uri.as_str().contains('?')
+        || fragment.contains('#')
+        || uri.as_str().bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err(CliError::Usage(
+            "failed to encode valid '#fragment'-only v2 pairing URI".to_owned(),
+        ));
+    }
+
+    let meta = PairingUriV2Metadata {
+        peer_id: owner_peer_id.as_str().to_owned(),
+        label: token.issued_cert.claims.label.clone(),
+        trust_tier: owner_auth.trust_tier,
+        cert_expires_at_ms: owner_auth.expires_at_ms,
+        known_peer_count,
+    };
+    Ok((uri, meta))
+}
+
+fn write_and_render_pairing_uri_v2(
+    uri: &RedactedPairingUriV2,
+    meta: &PairingUriV2Metadata,
+    out_path: Option<&Path>,
+    as_json: bool,
+) -> CliResult<String> {
+    if let Some(path) = out_path {
+        let mut file_buf = String::with_capacity(uri.as_str().len() + 1);
+        file_buf.push_str(uri.as_str());
+        file_buf.push('\n');
+        let write_res = write_private_file_atomic(path, file_buf.as_bytes());
+        zeroize_string(&mut file_buf);
+        write_res?;
+
+        if as_json {
+            let summary = json!({
+                "format": "pairing_uri_v2",
+                "version": PAIRING_CREDENTIALS_V2_VERSION,
+                "peer_id": meta.peer_id,
+                "label": meta.label,
+                "trust_tier": meta.trust_tier,
+                "cert_expires_at_ms": meta.cert_expires_at_ms,
+                "known_peer_count": meta.known_peer_count,
+                "out_path": path.display().to_string(),
+            });
+            return Ok(serde_json::to_string_pretty(&summary)?);
+        }
+
+        return Ok(format!(
+            "Wrote v2 pairing URI to {} (peer_id={}, label={}, known_peers={})",
+            path.display(),
+            meta.peer_id,
+            meta.label,
+            meta.known_peer_count
+        ));
+    }
+
+    if as_json {
+        let payload = json!({
+            "format": "pairing_uri_v2",
+            "version": PAIRING_CREDENTIALS_V2_VERSION,
+            "peer_id": meta.peer_id,
+            "label": meta.label,
+            "trust_tier": meta.trust_tier,
+            "cert_expires_at_ms": meta.cert_expires_at_ms,
+            "known_peer_count": meta.known_peer_count,
+            "pairing_uri_v2": uri.as_str(),
+        });
+        return Ok(serde_json::to_string_pretty(&payload)?);
+    }
+
+    Ok(uri.as_str().to_owned())
+}
+
+fn zeroize_bytes(buf: &mut [u8]) {
+    for byte in buf.iter_mut() {
+        // SAFETY: `byte` is a valid, aligned mutable reference to a `u8` inside `buf`.
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
+fn zeroize_string(s: &mut String) {
+    // SAFETY: zeroing every byte produces valid all-NUL UTF-8 before clearing.
+    unsafe { zeroize_bytes(s.as_bytes_mut()) };
+    s.clear();
 }
 
 async fn run_mesh_join(client: &epsilon_daemon::RpcClient, args: MeshJoinArgs) -> CliResult<()> {
@@ -2356,5 +2922,764 @@ mod tests {
         assert!(validate_local_bootstrap_stdin_sources(true, None, Some("-")).is_err());
         assert!(validate_local_bootstrap_stdin_sources(false, Some("-"), Some("-")).is_err());
         assert!(validate_local_bootstrap_stdin_sources(true, Some("-"), Some("-")).is_err());
+    }
+
+    fn test_now_ms() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock after epoch")
+            .as_millis() as u64
+    }
+
+    fn mint_test_cert(
+        ca: &epsilon_bus::Ed25519KeyPair,
+        cert_id: &str,
+        peer_id: PeerId,
+        label: &str,
+        trust_tier: NodeTrustTier,
+        can_enroll_ephemeral: bool,
+        validity_ms: (u64, u64),
+    ) -> SignedNodeCert {
+        epsilon_core::issue_root_node_cert(
+            epsilon_proto::NodeCertClaims {
+                cert_id: cert_id.to_owned(),
+                peer_id,
+                label: label.to_owned(),
+                trust_tier,
+                can_enroll_ephemeral,
+                allowed_projects: Vec::new(),
+                issued_at_ms: validity_ms.0,
+                expires_at_ms: validity_ms.1,
+                delegation_depth: 0,
+                issuer_cert_id: None,
+            },
+            ca,
+        )
+        .expect("mint root node cert")
+    }
+
+    #[test]
+    fn pairing_uri_v2_round_trips_through_mobile_ffi_parser() {
+        let now_ms = test_now_ms();
+        let ttl_ms = 24 * 60 * 60 * 1000;
+
+        let ca = epsilon_bus::Ed25519KeyPair::generate();
+        let host_key = epsilon_bus::Ed25519KeyPair::generate();
+        let iphone_key = epsilon_bus::Ed25519KeyPair::generate();
+        let active_dev_key = epsilon_bus::Ed25519KeyPair::generate();
+        let revoked_flag_key = epsilon_bus::Ed25519KeyPair::generate();
+        let revoked_set_key = epsilon_bus::Ed25519KeyPair::generate();
+        let revoked_cert_key = epsilon_bus::Ed25519KeyPair::generate();
+        let revoked_delegate_key = epsilon_bus::Ed25519KeyPair::generate();
+        let ephemeral_child_key = epsilon_bus::Ed25519KeyPair::generate();
+        let expired_dev_key = epsilon_bus::Ed25519KeyPair::generate();
+
+        let host_cert = mint_test_cert(
+            &ca,
+            "cert-host",
+            host_key.peer_id(),
+            "workstation",
+            NodeTrustTier::OwnerDevice,
+            false,
+            (now_ms - 1_000, now_ms + ttl_ms),
+        );
+        let iphone_cert = mint_test_cert(
+            &ca,
+            "cert-iphone",
+            iphone_key.peer_id(),
+            "iphone",
+            NodeTrustTier::OwnerDevice,
+            false,
+            (now_ms - 1_000, now_ms + ttl_ms),
+        );
+        let active_dev_cert = mint_test_cert(
+            &ca,
+            "cert-dev-active",
+            active_dev_key.peer_id(),
+            "orcrist",
+            NodeTrustTier::DevServer,
+            false,
+            (now_ms - 1_000, now_ms + ttl_ms),
+        );
+        let revoked_flag_cert = mint_test_cert(
+            &ca,
+            "cert-dev-revoked-flag",
+            revoked_flag_key.peer_id(),
+            "revoked-flag",
+            NodeTrustTier::DevServer,
+            false,
+            (now_ms - 1_000, now_ms + ttl_ms),
+        );
+        let revoked_set_cert = mint_test_cert(
+            &ca,
+            "cert-dev-revoked-set",
+            revoked_set_key.peer_id(),
+            "revoked-set",
+            NodeTrustTier::DevServer,
+            false,
+            (now_ms - 1_000, now_ms + ttl_ms),
+        );
+        let revoked_cert_cert = mint_test_cert(
+            &ca,
+            "cert-dev-revoked-id",
+            revoked_cert_key.peer_id(),
+            "revoked-cert-id",
+            NodeTrustTier::DevServer,
+            false,
+            (now_ms - 1_000, now_ms + ttl_ms),
+        );
+        let revoked_delegate_cert = mint_test_cert(
+            &ca,
+            "cert-delegate-revoked",
+            revoked_delegate_key.peer_id(),
+            "delegate-revoked",
+            NodeTrustTier::DevServer,
+            true,
+            (now_ms - 1_000, now_ms + ttl_ms),
+        );
+        let ephemeral_child_cert = epsilon_core::issue_delegated_ephemeral_cert(
+            epsilon_proto::NodeCertClaims {
+                cert_id: "cert-ephemeral-child".to_owned(),
+                peer_id: ephemeral_child_key.peer_id(),
+                label: "ephemeral-child".to_owned(),
+                trust_tier: NodeTrustTier::EphemeralVm,
+                can_enroll_ephemeral: false,
+                allowed_projects: vec![ProjectSlug::parse("epsilon").unwrap()],
+                issued_at_ms: now_ms - 500,
+                expires_at_ms: now_ms + ttl_ms,
+                delegation_depth: 1,
+                issuer_cert_id: Some("cert-delegate-revoked".to_owned()),
+            },
+            &revoked_delegate_cert,
+            &revoked_delegate_key,
+            &ca.public_key_hex(),
+            now_ms,
+            &Ed25519Verifier,
+        )
+        .expect("mint delegated ephemeral cert");
+        let expired_dev_cert = mint_test_cert(
+            &ca,
+            "cert-dev-expired",
+            expired_dev_key.peer_id(),
+            "expired-dev",
+            NodeTrustTier::DevServer,
+            false,
+            (now_ms.saturating_sub(10_000), now_ms.saturating_sub(1_000)),
+        );
+
+        let token = MeshInviteToken {
+            version: epsilon_proto::MESH_INVITE_TOKEN_VERSION,
+            mesh_ca_public_key_hex: ca.public_key_hex(),
+            inviter_peer_id: host_key.peer_id(),
+            inviter_label: "workstation".to_owned(),
+            inviter_direct_addrs: vec![
+                "0.0.0.0:11204".to_owned(),
+                "192.168.1.10:11204".to_owned(),
+                "192.168.1.10:11204".to_owned(),
+                "not-an-addr".to_owned(),
+            ],
+            inviter_relay_url: Some("https://relay.example.invalid".to_owned()),
+            inviter_cert: host_cert.clone(),
+            issued_cert: iphone_cert.clone(),
+            expires_at_ms: iphone_cert.claims.expires_at_ms,
+        };
+
+        let make_peer_json = |rec: PeerRecord| {
+            let mut val = serde_json::to_value(rec).unwrap();
+            let obj = val.as_object_mut().unwrap();
+            // Simulate extra telemetry fields merged by `rpc_mesh_list`.
+            obj.insert("transport_path".to_owned(), json!("direct"));
+            obj.insert("rtt_ms".to_owned(), json!(12));
+            obj.insert("health_state".to_owned(), json!("online"));
+            obj.insert("daemon_version".to_owned(), json!("0.1.0"));
+            obj.insert("cert_expires_at_ms".to_owned(), json!(now_ms + ttl_ms));
+            val
+        };
+
+        let peer_record = |cert: SignedNodeCert,
+                           direct_addrs: Vec<String>,
+                           relay_url: Option<String>,
+                           revoked: bool| PeerRecord {
+            peer_id: cert.claims.peer_id.clone(),
+            label: cert.claims.label.clone(),
+            trust_tier: cert.claims.trust_tier,
+            can_enroll_ephemeral: cert.claims.can_enroll_ephemeral,
+            enrolled_by_cert_id: cert.claims.issuer_cert_id.clone(),
+            cert,
+            direct_addrs,
+            relay_url,
+            capabilities: epsilon_proto::NodeCapabilities::default(),
+            revoked,
+            paired_at_ms: now_ms - 1_000,
+            last_seen_ms: Some(now_ms),
+        };
+
+        let list_json = json!({
+            "peers": [
+                // Pre-registered newly invited owner device (must be excluded!)
+                make_peer_json(peer_record(iphone_cert.clone(), vec![], None, false)),
+                // Duplicate local host (must be deduplicated, keeping live inviter addrs!)
+                make_peer_json(peer_record(host_cert.clone(), vec!["10.0.0.1:9999".to_owned()], None, false)),
+                // Active non-revoked DevServer (must be included!)
+                make_peer_json(peer_record(
+                    active_dev_cert.clone(),
+                    vec!["192.168.1.25:11204".to_owned()],
+                    Some("https://dev-relay.example.invalid".to_owned()),
+                    false,
+                )),
+                // Revoked via record.revoked == true (must be excluded!)
+                make_peer_json(peer_record(revoked_flag_cert, vec!["192.168.1.26:11204".to_owned()], None, true)),
+                // Revoked via revoked_peers set (must be excluded!)
+                make_peer_json(peer_record(revoked_set_cert, vec!["192.168.1.27:11204".to_owned()], None, false)),
+                // Revoked via revoked_cert_ids set (must be excluded!)
+                make_peer_json(peer_record(revoked_cert_cert, vec!["192.168.1.28:11204".to_owned()], None, false)),
+                // Delegated child whose enrolling delegate cert is revoked (must be excluded!)
+                make_peer_json(peer_record(ephemeral_child_cert, vec!["192.168.1.29:11204".to_owned()], None, false)),
+                // Expired peer (must be excluded so it cannot invalidate the v2 URI!)
+                make_peer_json(peer_record(expired_dev_cert, vec!["192.168.1.30:11204".to_owned()], None, false)),
+            ],
+            "revoked_peers": [revoked_set_key.peer_id().as_str()],
+            "revoked_cert_ids": ["cert-dev-revoked-id", "cert-delegate-revoked"],
+        });
+
+        let snapshot = parse_mesh_list_for_pairing(&list_json).expect("parse mesh.list");
+        let (uri, meta) =
+            build_pairing_uri_v2(&token, &snapshot, now_ms).expect("build v2 pairing URI");
+
+        assert!(uri.as_str().starts_with("epsilon-pair://v2#"));
+        assert!(!uri.as_str().contains('?'));
+        assert!(!uri.as_str().contains('='));
+        assert_eq!(meta.peer_id, iphone_key.peer_id().as_str());
+        assert_eq!(meta.label, "iphone");
+        assert_eq!(meta.trust_tier, NodeTrustTier::OwnerDevice);
+        assert_eq!(meta.known_peer_count, 2);
+
+        // Round-trip through the real `epsilon-mobile-ffi` parser!
+        let preview = epsilon_mobile_ffi::parse_mesh_pairing_uri_v2(uri.as_str())
+            .expect("epsilon-mobile-ffi must accept generated v2 pairing URI");
+        assert_eq!(preview.version, 2);
+        assert_eq!(preview.mesh_ca_public_key_hex, ca.public_key_hex());
+        assert_eq!(preview.owner_peer_id, iphone_key.peer_id().as_str());
+        assert_eq!(preview.owner_label, "iphone");
+        assert!(!preview.rendezvous_configured);
+        assert_eq!(preview.peer_count, 2);
+        assert_eq!(preview.known_peers.len(), 2);
+
+        assert_eq!(preview.known_peers[0].peer_id, host_key.peer_id().as_str());
+        assert_eq!(preview.known_peers[0].label, "workstation");
+        assert_eq!(
+            preview.known_peers[0].trust_tier,
+            NodeTrustTier::OwnerDevice
+        );
+        assert_eq!(
+            preview.known_peers[0].direct_addrs,
+            vec!["192.168.1.10:11204".to_owned()]
+        );
+        assert_eq!(
+            preview.known_peers[0].relay_url.as_deref(),
+            Some("https://relay.example.invalid")
+        );
+
+        assert_eq!(
+            preview.known_peers[1].peer_id,
+            active_dev_key.peer_id().as_str()
+        );
+        assert_eq!(preview.known_peers[1].label, "orcrist");
+        assert_eq!(preview.known_peers[1].trust_tier, NodeTrustTier::DevServer);
+        assert_eq!(
+            preview.known_peers[1].direct_addrs,
+            vec!["192.168.1.25:11204".to_owned()]
+        );
+        assert_eq!(
+            preview.known_peers[1].relay_url.as_deref(),
+            Some("https://dev-relay.example.invalid")
+        );
+
+        // Also deserialize raw fragment directly into `epsilon_mobile_ffi::MeshOwnerCredentialsV2`.
+        let fragment = uri.as_str().strip_prefix("epsilon-pair://v2#").unwrap();
+        let decoded = URL_SAFE_NO_PAD.decode(fragment).expect("decode base64url");
+        let creds: epsilon_mobile_ffi::MeshOwnerCredentialsV2 =
+            serde_json::from_slice(&decoded).expect("deserialize MeshOwnerCredentialsV2");
+        assert_eq!(creds.version, 2);
+        assert_eq!(creds.mesh_ca_public_key_hex, ca.public_key_hex());
+        assert_eq!(creds.owner_node_cert.claims.peer_id, iphone_key.peer_id());
+        assert!(creds.rendezvous_url.is_none());
+        assert!(creds.rendezvous_key_hex.is_none());
+        assert_eq!(creds.known_peers.len(), 2);
+        assert_eq!(creds.known_peers[0].cert.claims.cert_id, "cert-host");
+        assert_eq!(creds.known_peers[1].cert.claims.cert_id, "cert-dev-active");
+    }
+
+    #[test]
+    fn pairing_uri_v2_rejects_non_owner_device_tier_fail_closed() {
+        assert!(validate_pairing_uri_v2_invite_args(NodeTrustTier::OwnerDevice, false).is_ok());
+        assert!(validate_pairing_uri_v2_invite_args(NodeTrustTier::DevServer, false).is_err());
+        assert!(validate_pairing_uri_v2_invite_args(NodeTrustTier::EphemeralVm, false).is_err());
+        assert!(validate_pairing_uri_v2_invite_args(NodeTrustTier::OwnerDevice, true).is_err());
+
+        // Even if `build_pairing_uri_v2` receives a DevServer issued cert directly, it fails closed.
+        let now_ms = test_now_ms();
+        let ttl_ms = 60 * 60 * 1000;
+        let ca = epsilon_bus::Ed25519KeyPair::generate();
+        let host_key = epsilon_bus::Ed25519KeyPair::generate();
+        let dev_key = epsilon_bus::Ed25519KeyPair::generate();
+        let host_cert = mint_test_cert(
+            &ca,
+            "cert-host",
+            host_key.peer_id(),
+            "host",
+            NodeTrustTier::OwnerDevice,
+            false,
+            (now_ms - 1_000, now_ms + ttl_ms),
+        );
+        let dev_cert = mint_test_cert(
+            &ca,
+            "cert-dev",
+            dev_key.peer_id(),
+            "dev",
+            NodeTrustTier::DevServer,
+            false,
+            (now_ms - 1_000, now_ms + ttl_ms),
+        );
+        let token = MeshInviteToken {
+            version: epsilon_proto::MESH_INVITE_TOKEN_VERSION,
+            mesh_ca_public_key_hex: ca.public_key_hex(),
+            inviter_peer_id: host_key.peer_id(),
+            inviter_label: "host".to_owned(),
+            inviter_direct_addrs: vec!["127.0.0.1:11204".to_owned()],
+            inviter_relay_url: None,
+            inviter_cert: host_cert,
+            issued_cert: dev_cert.clone(),
+            expires_at_ms: dev_cert.claims.expires_at_ms,
+        };
+        let err = build_pairing_uri_v2(&token, &MeshListSnapshot::default(), now_ms)
+            .expect_err("non-owner-device issued cert MUST fail closed");
+        assert!(err.to_string().contains("owner_device"));
+    }
+
+    #[test]
+    fn pairing_uri_v2_out_file_writes_0600_and_never_echoes_uri() {
+        let now_ms = test_now_ms();
+        let ttl_ms = 60 * 60 * 1000;
+        let ca = epsilon_bus::Ed25519KeyPair::generate();
+        let host_key = epsilon_bus::Ed25519KeyPair::generate();
+        let iphone_key = epsilon_bus::Ed25519KeyPair::generate();
+        let host_cert = mint_test_cert(
+            &ca,
+            "cert-host",
+            host_key.peer_id(),
+            "host",
+            NodeTrustTier::OwnerDevice,
+            false,
+            (now_ms - 1_000, now_ms + ttl_ms),
+        );
+        let iphone_cert = mint_test_cert(
+            &ca,
+            "cert-iphone",
+            iphone_key.peer_id(),
+            "iphone",
+            NodeTrustTier::OwnerDevice,
+            false,
+            (now_ms - 1_000, now_ms + ttl_ms),
+        );
+        let token = MeshInviteToken {
+            version: epsilon_proto::MESH_INVITE_TOKEN_VERSION,
+            mesh_ca_public_key_hex: ca.public_key_hex(),
+            inviter_peer_id: host_key.peer_id(),
+            inviter_label: "host".to_owned(),
+            inviter_direct_addrs: vec!["127.0.0.1:11204".to_owned()],
+            inviter_relay_url: None,
+            inviter_cert: host_cert,
+            issued_cert: iphone_cert.clone(),
+            expires_at_ms: iphone_cert.claims.expires_at_ms,
+        };
+        let (uri, meta) =
+            build_pairing_uri_v2(&token, &MeshListSnapshot::default(), now_ms).expect("build URI");
+        let fragment = uri.as_str().strip_prefix("epsilon-pair://v2#").unwrap();
+
+        // Debug representation MUST NEVER leak the URI or fragment.
+        let dbg = format!("{uri:?}");
+        assert!(!dbg.contains("epsilon-pair://v2#"));
+        assert!(!dbg.contains(fragment));
+
+        let tmp_dir = tempfile::tempdir().expect("tempdir");
+
+        // 1. `--out <path>` text mode: 0600 file, zero URI echo in stdout summary.
+        let text_out_path = tmp_dir.path().join("pairing-text.uri");
+        let rendered_text =
+            write_and_render_pairing_uri_v2(&uri, &meta, Some(&text_out_path), false)
+                .expect("write text out");
+        assert!(!rendered_text.contains("epsilon-pair://v2#"));
+        assert!(!rendered_text.contains(fragment));
+        assert!(rendered_text.contains(&text_out_path.display().to_string()));
+        let file_text = fs::read_to_string(&text_out_path).expect("read out file");
+        assert_eq!(file_text.trim(), uri.as_str());
+        assert!(epsilon_mobile_ffi::parse_mesh_pairing_uri_v2(file_text.trim()).is_ok());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&text_out_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "pairing URI file must have 0600 permissions");
+        }
+
+        // 2. `--out <path> --json`: 0600 file, safe redacted JSON metadata with zero URI echo.
+        let json_out_path = tmp_dir.path().join("pairing-json.uri");
+        let rendered_json_out =
+            write_and_render_pairing_uri_v2(&uri, &meta, Some(&json_out_path), true)
+                .expect("write json out");
+        assert!(!rendered_json_out.contains("epsilon-pair://v2#"));
+        assert!(!rendered_json_out.contains(fragment));
+        let parsed_out: Value =
+            serde_json::from_str(&rendered_json_out).expect("parse redacted JSON");
+        assert_eq!(parsed_out["format"], "pairing_uri_v2");
+        assert_eq!(parsed_out["out_path"], json_out_path.display().to_string());
+        assert_eq!(parsed_out["peer_id"], iphone_key.peer_id().as_str());
+        assert_eq!(parsed_out["label"], "iphone");
+        assert!(parsed_out.get("pairing_uri_v2").is_none());
+        let file_json_uri = fs::read_to_string(&json_out_path).expect("read json out file");
+        assert_eq!(file_json_uri.trim(), uri.as_str());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&json_out_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "pairing URI file must have 0600 permissions");
+        }
+
+        // 3. No `--out`, text mode: prints exact URI cleanly.
+        let rendered_stdout =
+            write_and_render_pairing_uri_v2(&uri, &meta, None, false).expect("render stdout");
+        assert_eq!(rendered_stdout, uri.as_str());
+
+        // 4. No `--out`, `--json` mode: prints JSON with `pairing_uri_v2`.
+        let rendered_json =
+            write_and_render_pairing_uri_v2(&uri, &meta, None, true).expect("render json");
+        let parsed: Value = serde_json::from_str(&rendered_json).expect("parse json");
+        assert_eq!(parsed["format"], "pairing_uri_v2");
+        assert_eq!(parsed["pairing_uri_v2"], uri.as_str());
+        assert!(
+            epsilon_mobile_ffi::parse_mesh_pairing_uri_v2(
+                parsed["pairing_uri_v2"].as_str().unwrap()
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn pairing_uri_v2_sanitizes_and_caps_direct_addrs() {
+        let mut raw = vec![
+            "0.0.0.0:11204".to_owned(),
+            "[::]:11204".to_owned(),
+            "not-a-socket".to_owned(),
+            "192.168.1.1:11204".to_owned(),
+            "192.168.1.1:11204".to_owned(),
+        ];
+        for i in 2..=30u16 {
+            raw.push(format!("192.168.1.{i}:11204"));
+        }
+        let cleaned = sanitize_pairing_direct_addrs(&raw);
+        assert_eq!(cleaned.len(), MAX_CONTACT_DIRECT_ADDRS);
+        assert_eq!(cleaned[0], "192.168.1.1:11204");
+        assert_eq!(cleaned[1], "192.168.1.2:11204");
+        assert!(!cleaned.iter().any(|a| a.starts_with("0.0.0.0")));
+        assert!(!cleaned.iter().any(|a| a.starts_with("[::]")));
+    }
+
+    #[test]
+    fn clap_parses_mesh_invite_pairing_uri_v2_flag() {
+        use clap::Parser;
+        let peer_id = epsilon_bus::Ed25519KeyPair::generate().peer_id();
+        let cli = crate::commands::Cli::try_parse_from([
+            "epsilon",
+            "mesh",
+            "invite",
+            "--peer",
+            peer_id.as_str(),
+            "--label",
+            "iphone",
+            "--tier",
+            "owner-device",
+            "--pairing-uri-v2",
+            "--out",
+            "/tmp/iphone.uri",
+            "--json",
+        ])
+        .expect("clap parses --pairing-uri-v2");
+        match cli.command {
+            Some(crate::commands::Commands::Mesh(MeshArgs {
+                command: MeshCommands::Invite(invite),
+            })) => {
+                assert!(invite.pairing_uri_v2);
+                assert!(invite.json);
+                assert_eq!(invite.peer, peer_id.as_str());
+                assert_eq!(invite.label, "iphone");
+                assert_eq!(NodeTrustTier::from(invite.tier), NodeTrustTier::OwnerDevice);
+                assert_eq!(invite.out.as_deref(), Some(Path::new("/tmp/iphone.uri")));
+            }
+            other => panic!("unexpected parsed command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pairing_uri_v2_enforces_64kib_c_abi_cap_with_64_heavy_peers() {
+        let now_ms = test_now_ms();
+        let ttl_ms = 24 * 60 * 60 * 1000;
+
+        let ca = epsilon_bus::Ed25519KeyPair::generate();
+        let host_key = epsilon_bus::Ed25519KeyPair::generate();
+        let iphone_key = epsilon_bus::Ed25519KeyPair::generate();
+        let delegate_key = epsilon_bus::Ed25519KeyPair::generate();
+
+        let host_cert = mint_test_cert(
+            &ca,
+            "cert-host",
+            host_key.peer_id(),
+            "workstation-primary",
+            NodeTrustTier::OwnerDevice,
+            false,
+            (now_ms - 1_000, now_ms + ttl_ms),
+        );
+        let iphone_cert = mint_test_cert(
+            &ca,
+            "cert-iphone",
+            iphone_key.peer_id(),
+            "iphone",
+            NodeTrustTier::OwnerDevice,
+            false,
+            (now_ms - 1_000, now_ms + ttl_ms),
+        );
+        let delegate_cert = mint_test_cert(
+            &ca,
+            "cert-delegate-heavy",
+            delegate_key.peer_id(),
+            "delegate-heavy-dev-server",
+            NodeTrustTier::DevServer,
+            true,
+            (now_ms - 1_000, now_ms + ttl_ms),
+        );
+
+        let token = MeshInviteToken {
+            version: epsilon_proto::MESH_INVITE_TOKEN_VERSION,
+            mesh_ca_public_key_hex: ca.public_key_hex(),
+            inviter_peer_id: host_key.peer_id(),
+            inviter_label: "workstation-primary".to_owned(),
+            inviter_direct_addrs: vec!["192.168.1.10:11204".to_owned()],
+            inviter_relay_url: Some("https://relay.example.invalid".to_owned()),
+            inviter_cert: host_cert,
+            issued_cert: iphone_cert.clone(),
+            expires_at_ms: iphone_cert.claims.expires_at_ms,
+        };
+
+        // Build 64 heavy peers (multi-addr delegated EphemeralVms + DevServers) whose naive
+        // combined URI easily exceeds 64 KiB (`MAX_PAIRING_URI_V2_BYTES`).
+        let mut peers = Vec::with_capacity(64);
+        for idx in 0..64usize {
+            let key = epsilon_bus::Ed25519KeyPair::generate();
+            let direct_addrs: Vec<String> = (0..MAX_CONTACT_DIRECT_ADDRS)
+                .map(|a| format!("[2001:db8:{idx:x}::{a:x}]:{}", 11200 + a))
+                .collect();
+            let relay_url = Some(format!("https://relay-{idx:02}.mesh.example.invalid"));
+            let cert = if idx % 2 == 0 {
+                epsilon_core::issue_delegated_ephemeral_cert(
+                    epsilon_proto::NodeCertClaims {
+                        cert_id: format!("cert-eph-heavy-{idx:02}"),
+                        peer_id: key.peer_id(),
+                        label: format!("ephemeral-heavy-worker-node-{idx:02}"),
+                        trust_tier: NodeTrustTier::EphemeralVm,
+                        can_enroll_ephemeral: false,
+                        allowed_projects: vec![
+                            ProjectSlug::parse("epsilon").unwrap(),
+                            ProjectSlug::parse("hyperrepo").unwrap(),
+                        ],
+                        issued_at_ms: now_ms - 500,
+                        expires_at_ms: now_ms + ttl_ms,
+                        delegation_depth: 1,
+                        issuer_cert_id: Some("cert-delegate-heavy".to_owned()),
+                    },
+                    &delegate_cert,
+                    &delegate_key,
+                    &ca.public_key_hex(),
+                    now_ms,
+                    &Ed25519Verifier,
+                )
+                .expect("mint delegated ephemeral cert")
+            } else {
+                mint_test_cert(
+                    &ca,
+                    &format!("cert-dev-heavy-{idx:02}"),
+                    key.peer_id(),
+                    &format!("dev-server-heavy-node-{idx:02}"),
+                    NodeTrustTier::DevServer,
+                    false,
+                    (now_ms - 1_000, now_ms + ttl_ms),
+                )
+            };
+            peers.push(PeerRecord {
+                peer_id: cert.claims.peer_id.clone(),
+                label: cert.claims.label.clone(),
+                trust_tier: cert.claims.trust_tier,
+                can_enroll_ephemeral: cert.claims.can_enroll_ephemeral,
+                enrolled_by_cert_id: cert.claims.issuer_cert_id.clone(),
+                cert,
+                direct_addrs,
+                relay_url,
+                capabilities: epsilon_proto::NodeCapabilities::default(),
+                revoked: false,
+                paired_at_ms: now_ms - 1_000,
+                last_seen_ms: Some(now_ms),
+            });
+        }
+
+        let snapshot = MeshListSnapshot {
+            peers,
+            revoked_peers: BTreeSet::new(),
+            revoked_cert_ids: BTreeSet::new(),
+        };
+
+        let (uri, meta) =
+            build_pairing_uri_v2(&token, &snapshot, now_ms).expect("build bounded v2 URI");
+
+        assert!(
+            uri.as_str().len() <= MAX_PAIRING_URI_V2_BYTES,
+            "URI length {} must not exceed C-ABI limit {MAX_PAIRING_URI_V2_BYTES}",
+            uri.as_str().len()
+        );
+        assert!(
+            meta.known_peer_count >= 1 && meta.known_peer_count < 64,
+            "expected byte-budget truncation below 64 heavy peers (got {})",
+            meta.known_peer_count
+        );
+
+        // 1. Validate via Rust API.
+        let preview = epsilon_mobile_ffi::parse_mesh_pairing_uri_v2(uri.as_str())
+            .expect("Rust parse_mesh_pairing_uri_v2 must accept bounded URI");
+        assert_eq!(preview.peer_count, meta.known_peer_count);
+        assert_eq!(
+            preview.known_peers[0].peer_id,
+            host_key.peer_id().as_str(),
+            "local inviter node must always be preserved first"
+        );
+
+        // 2. Validate directly across the real C-ABI boundary (`MAX_PAIRING_URI_V2_BYTES` enforced).
+        let c_uri = std::ffi::CString::new(uri.as_str()).expect("NUL-free URI");
+        // SAFETY: `c_uri` is a valid NUL-terminated C string; returned pointer is freed below.
+        let raw_resp =
+            unsafe { epsilon_mobile_ffi::epsilon_mobile_mesh_parse_pairing_uri_v2(c_uri.as_ptr()) };
+        assert!(!raw_resp.is_null());
+        // SAFETY: `raw_resp` is a non-NULL NUL-terminated JSON string allocated by `epsilon-mobile-ffi`.
+        let resp_str = unsafe { std::ffi::CStr::from_ptr(raw_resp) }
+            .to_str()
+            .expect("valid UTF-8 C-ABI JSON")
+            .to_owned();
+        // SAFETY: `raw_resp` was returned by `epsilon_mobile_mesh_parse_pairing_uri_v2`.
+        unsafe { epsilon_mobile_ffi::epsilon_mobile_string_free(raw_resp) };
+
+        let resp_json: Value = serde_json::from_str(&resp_str).expect("parse C-ABI envelope");
+        assert_eq!(resp_json["ok"], true, "C-ABI rejected URI: {resp_json}");
+        assert_eq!(resp_json["data"]["version"], 2);
+        assert_eq!(resp_json["data"]["peer_count"], meta.known_peer_count);
+    }
+
+    #[test]
+    fn pairing_uri_v2_tolerates_bounded_positive_daemon_clock_skew_and_rejects_excess() {
+        let now_ms = test_now_ms();
+        let ttl_ms = 24 * 60 * 60 * 1000;
+        let ca = epsilon_bus::Ed25519KeyPair::generate();
+        let host_key = epsilon_bus::Ed25519KeyPair::generate();
+        let iphone_key = epsilon_bus::Ed25519KeyPair::generate();
+
+        let host_cert = mint_test_cert(
+            &ca,
+            "cert-host",
+            host_key.peer_id(),
+            "host",
+            NodeTrustTier::OwnerDevice,
+            false,
+            (now_ms - 10_000, now_ms + ttl_ms),
+        );
+
+        let make_token = |issued_at_ms: u64, expires_at_ms: u64| {
+            let iphone_cert = mint_test_cert(
+                &ca,
+                "cert-iphone-skew",
+                iphone_key.peer_id(),
+                "iphone",
+                NodeTrustTier::OwnerDevice,
+                false,
+                (issued_at_ms, expires_at_ms),
+            );
+            MeshInviteToken {
+                version: epsilon_proto::MESH_INVITE_TOKEN_VERSION,
+                mesh_ca_public_key_hex: ca.public_key_hex(),
+                inviter_peer_id: host_key.peer_id(),
+                inviter_label: "host".to_owned(),
+                inviter_direct_addrs: vec!["127.0.0.1:11204".to_owned()],
+                inviter_relay_url: None,
+                inviter_cert: host_cert.clone(),
+                issued_cert: iphone_cert,
+                expires_at_ms,
+            }
+        };
+
+        // +500ms positive remote-daemon clock skew succeeds.
+        let tok_500ms = make_token(now_ms + 500, now_ms + 500 + ttl_ms);
+        let (uri_500ms, _) = build_pairing_uri_v2(&tok_500ms, &MeshListSnapshot::default(), now_ms)
+            .expect("+500ms daemon clock skew must be tolerated");
+        assert!(uri_500ms.as_str().starts_with("epsilon-pair://v2#"));
+
+        // Exact +MAX_PAIRING_CLOCK_SKEW_MS boundary succeeds.
+        let tok_boundary = make_token(
+            now_ms + MAX_PAIRING_CLOCK_SKEW_MS,
+            now_ms + MAX_PAIRING_CLOCK_SKEW_MS + ttl_ms,
+        );
+        assert!(build_pairing_uri_v2(&tok_boundary, &MeshListSnapshot::default(), now_ms).is_ok());
+
+        // +5001ms exceeds tolerance -> fails closed.
+        let tok_over = make_token(
+            now_ms + MAX_PAIRING_CLOCK_SKEW_MS + 1,
+            now_ms + MAX_PAIRING_CLOCK_SKEW_MS + 1 + ttl_ms,
+        );
+        let err_over = build_pairing_uri_v2(&tok_over, &MeshListSnapshot::default(), now_ms)
+            .expect_err("skew > MAX_PAIRING_CLOCK_SKEW_MS must fail closed");
+        assert!(err_over.to_string().contains("ahead of local clock"));
+
+        // +60_000ms exceeds tolerance -> fails closed.
+        let tok_60s = make_token(now_ms + 60_000, now_ms + 60_000 + ttl_ms);
+        let err_60s = build_pairing_uri_v2(&tok_60s, &MeshListSnapshot::default(), now_ms)
+            .expect_err("+60s daemon clock skew must fail closed");
+        assert!(err_60s.to_string().contains("ahead of local clock"));
+
+        // Invalid window (issued_at_ms >= expires_at_ms) fails closed even within skew window.
+        assert!(resolve_pairing_verify_now_ms(now_ms, now_ms + 500, now_ms + 500).is_err());
+        // Already expired fails closed.
+        assert!(resolve_pairing_verify_now_ms(now_ms, now_ms - 5_000, now_ms - 1).is_err());
+    }
+
+    #[test]
+    fn parse_mesh_list_for_pairing_fails_closed_on_malformed_revocation_fields() {
+        for bad in [
+            json!({ "peers": [], "revoked_peers": "not-an-array" }),
+            json!({ "peers": [], "revoked_peers": [123] }),
+            json!({ "peers": [], "revoked_peers": ["bad peer id"] }),
+            json!({ "peers": [], "revoked_peers": [""] }),
+            json!({ "peers": [], "revoked_cert_ids": { "bad": true } }),
+            json!({ "peers": [], "revoked_cert_ids": [42] }),
+            json!({ "peers": [], "revoked_cert_ids": [""] }),
+        ] {
+            assert!(
+                parse_mesh_list_for_pairing(&bad).is_err(),
+                "malformed mesh.list response must fail closed: {bad}"
+            );
+        }
+
+        // Absent or null revocation fields remain valid empty sets.
+        assert!(parse_mesh_list_for_pairing(&json!({ "peers": [] })).is_ok());
+        assert!(
+            parse_mesh_list_for_pairing(&json!({
+                "peers": [],
+                "revoked_peers": null,
+                "revoked_cert_ids": null
+            }))
+            .is_ok()
+        );
     }
 }

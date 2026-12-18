@@ -132,7 +132,10 @@ impl ConnectedDaemon {
 /// `$EPSILON_NODE` (while still failing closed on explicit CLI `--node`, ADR 0024).
 pub fn is_strictly_local_command(command: Option<&Commands>) -> bool {
     match command {
-        Some(Commands::Patch(_)) | Some(Commands::Attach(_)) | Some(Commands::Ssh(_)) => true,
+        Some(Commands::Patch(_))
+        | Some(Commands::Read(_))
+        | Some(Commands::Attach(_))
+        | Some(Commands::Ssh(_)) => true,
         Some(Commands::Daemon(args)) => matches!(
             args.action,
             None | Some(DaemonAction::Upgrade(_))

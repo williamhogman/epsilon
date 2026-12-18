@@ -7,11 +7,12 @@ use std::time::Duration;
 
 use epsilon_core::{
     AgentLoop, CoreError, CoreResult, QueuedSystemNotice, SwarmManager, TurnRunSummary,
+    WorkspaceHandle,
 };
 use epsilon_proto::{
     BoardMessage, BoardPayload, CausalProvenance, DaemonEvent, EntryKind, EventScope, MemberState,
-    PromptMode, SessionEntry, SessionId, SessionMeta, SessionOutcome, SessionState, SwarmId,
-    SystemNoticeKind, TaskInfo, TokenUsage,
+    PromptMode, ScheduleId, SessionEntry, SessionId, SessionMeta, SessionOutcome, SessionState,
+    SwarmId, SystemNoticeKind, TaskInfo, TokenUsage, WorkspaceMode,
 };
 use tokio::sync::oneshot;
 use tracing::{info, warn};
@@ -942,18 +943,30 @@ impl DaemonState {
             .await;
         }
 
-        // Driver exited (`dispatch.running == false`). Transition non-killed swarm member from
-        // `Working` -> `Waiting` ONLY if no new work, running background tasks, or concurrent
-        // board/stall wake-up arrived (P0.3).
-        let transitioned = self.maybe_transition_swarm_member_to_waiting(&record).await;
-        if transitioned
-            && !self.is_draining()
-            && let Some(cand) = completion_candidate
-            && cand.clean_completion
-            && !cand.excluded
-        {
-            self.maybe_post_worker_completion_notice(&record, cand.board_seq_before_turn)
-                .await;
+        // Driver exited (`dispatch.running == false`). For clean turn completions of `--ephemeral`
+        // workers, attempt safe non-forced auto-retire (`PR-09`) BEFORE transitioning to `Waiting`
+        // so `MemberStateChanged(Killed)` is emitted cleanly without a spurious `Waiting` race.
+        let turn_succeeded = final_waiters
+            .as_ref()
+            .is_some_and(|w| matches!(&w.result, Ok(summary) if !summary.cancelled));
+        let auto_retired = if turn_succeeded {
+            self.maybe_auto_retire_ephemeral_member(&record).await
+        } else {
+            false
+        };
+        if !auto_retired {
+            // Transition non-killed swarm member from `Working` -> `Waiting` ONLY if no new work,
+            // running background tasks, or concurrent board/stall wake-up arrived (P0.3).
+            let transitioned = self.maybe_transition_swarm_member_to_waiting(&record).await;
+            if transitioned
+                && !self.is_draining()
+                && let Some(cand) = completion_candidate
+                && cand.clean_completion
+                && !cand.excluded
+            {
+                self.maybe_post_worker_completion_notice(&record, cand.board_seq_before_turn)
+                    .await;
+            }
         }
         // Drop `driver_guard` BEFORE resolving final waiters so both `daemon.drain` waiters
         // and `session.prompt(wait: true)` callers observe `active_drivers == 0` immediately.
@@ -1285,6 +1298,260 @@ impl DaemonState {
                 );
             }
         }
+    }
+
+    /// Safely auto-retire (`force = false`) an `--ephemeral` non-coordinator worker after a clean
+    /// turn completion when it is idle, has no live descendants, and the daemon is not draining.
+    ///
+    /// Strictly enforces `PR-09`: if an isolated worktree/fork has uncommitted changes or unmerged
+    /// commits, returns `false` without removing the worktree or marking the member killed so the
+    /// caller leaves the member safely in `MemberState::Waiting`.
+    pub(super) async fn maybe_auto_retire_ephemeral_member(
+        self: &Arc<Self>,
+        record: &Arc<SessionRecord>,
+    ) -> bool {
+        let (Some(swarm_id), Some(member_name)) = (&record.swarm_id, &record.agent_name) else {
+            return false;
+        };
+        if member_name == epsilon_core::COORDINATOR_NAME || self.is_draining() {
+            return false;
+        }
+        let Some(swarm_arc) = self.swarms.lock().await.get(swarm_id).cloned() else {
+            return false;
+        };
+
+        // 1. Check ephemeral flag, state, live descendants, and workspace handle under `swarm_arc`
+        //    BEFORE taking `record.dispatch` / `record.agent` (matches `rpc_swarm_kill` lock order).
+        let isolated_check = {
+            let swarm = swarm_arc.lock().await;
+            let Some(member) = swarm.member(member_name) else {
+                return false;
+            };
+            if !member.ephemeral
+                || member.state == MemberState::Killed
+                || member.host_peer.is_some()
+                || swarm.has_live_descendants(member_name)
+            {
+                return false;
+            }
+            if member.workspace_mode != WorkspaceMode::Inherit {
+                let handle = swarm
+                    .workspace_handle(member_name)
+                    .cloned()
+                    .unwrap_or_else(|| WorkspaceHandle {
+                        name: member_name.clone(),
+                        path: member.workspace_path.clone(),
+                        branch: member.branch.clone(),
+                        mode: member.workspace_mode,
+                        backend: self.workspace.name().to_owned(),
+                    });
+                let extra_refs = swarm.parent_merged_refs(member_name);
+                Some((handle, extra_refs))
+            } else {
+                None
+            }
+        };
+
+        // 2. Fast PR-09 dirty check outside locks so dirty worktrees are left untouched in Waiting.
+        if let Some((ref handle, ref extra_refs)) = isolated_check {
+            match self
+                .workspace
+                .is_dirty_with_merged_refs(handle, extra_refs)
+                .await
+            {
+                Ok(dirty) if dirty.has_uncommitted_work() => {
+                    warn!(
+                        "ephemeral worker '{}' in swarm '{}' has uncommitted/unmerged work in '{}' ({} uncommitted file(s), {} unmerged commit(s)); skipping auto-retire to protect work (PR-09)",
+                        member_name,
+                        swarm_id,
+                        handle.path,
+                        dirty.uncommitted_files.len(),
+                        dirty.unmerged_commits
+                    );
+                    return false;
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    warn!(
+                        "ephemeral worker '{}' in swarm '{}' failed dirty check ({err}); skipping auto-retire fail-closed",
+                        member_name, swarm_id
+                    );
+                    return false;
+                }
+            }
+        }
+
+        // 3. Atomically verify `still_idle` and pause new dispatch (`terminating = true`).
+        let acquired_terminating = {
+            let mut dispatch = record
+                .dispatch
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let ctrl = record.control();
+            let still_idle = !dispatch.running
+                && !dispatch.killed
+                && !dispatch.terminating
+                && dispatch.inbox.is_empty()
+                && !ctrl.has_pending_steer()
+                && !ctrl.has_pending_follow_up()
+                && !self.is_session_waking(&record.session_id)
+                && !self.has_running_tasks_for_session(&record.session_id)
+                && !self.is_draining();
+            if still_idle {
+                dispatch.terminating = true;
+                true
+            } else {
+                false
+            }
+        };
+        if !acquired_terminating {
+            return false;
+        }
+
+        // 4. Acquire `record.agent` before `swarm_arc` (exact `rpc_swarm_kill` lock order).
+        let agent_guard = record.agent.lock().await;
+
+        // 5. Final atomic validation + non-forced `kill_worker(COORDINATOR_NAME, member_name, false)`.
+        let kill_outcome: Option<CoreResult<epsilon_proto::SwarmMember>> = {
+            let mut swarm = swarm_arc.lock().await;
+            let still_eligible = {
+                let dispatch = record
+                    .dispatch
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let ctrl = record.control();
+                !dispatch.running
+                    && !dispatch.killed
+                    && dispatch.inbox.is_empty()
+                    && !ctrl.has_pending_steer()
+                    && !ctrl.has_pending_follow_up()
+                    && !self.is_session_waking(&record.session_id)
+                    && !self.has_running_tasks_for_session(&record.session_id)
+                    && !self.is_draining()
+            };
+            let member_ok = swarm.member(member_name).is_some_and(|m| {
+                m.ephemeral
+                    && m.state != MemberState::Killed
+                    && m.host_peer.is_none()
+                    && !swarm.has_live_descendants(member_name)
+            });
+            if still_eligible && member_ok {
+                Some(
+                    swarm
+                        .kill_worker(epsilon_core::COORDINATOR_NAME, member_name, false)
+                        .await,
+                )
+            } else {
+                None
+            }
+        };
+
+        let killed = match kill_outcome {
+            Some(Ok(killed)) => killed,
+            Some(Err(err)) => {
+                warn!(
+                    "ephemeral worker '{}' in swarm '{}' failed safe auto-retire (leaving in waiting): {err}",
+                    member_name, swarm_id
+                );
+                let should_resume = {
+                    let mut dispatch = record
+                        .dispatch
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    dispatch.terminating = false;
+                    if !dispatch.running
+                        && !dispatch.inbox.is_empty()
+                        && !dispatch.killed
+                        && !self.is_draining()
+                    {
+                        dispatch.begin_driver();
+                        true
+                    } else {
+                        false
+                    }
+                };
+                drop(agent_guard);
+                if should_resume {
+                    self.spawn_session_driver(Arc::clone(record));
+                }
+                return false;
+            }
+            None => {
+                let should_resume = {
+                    let mut dispatch = record
+                        .dispatch
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    dispatch.terminating = false;
+                    if !dispatch.running
+                        && !dispatch.inbox.is_empty()
+                        && !dispatch.killed
+                        && !self.is_draining()
+                    {
+                        dispatch.begin_driver();
+                        true
+                    } else {
+                        false
+                    }
+                };
+                drop(agent_guard);
+                if should_resume {
+                    self.spawn_session_driver(Arc::clone(record));
+                }
+                return false;
+            }
+        };
+
+        // 6. Permanently mark session killed and drain any late work/waiters cleanly.
+        let retire_reason = format!("ephemeral worker '{member_name}' auto-retired");
+        self.mark_session_killed(&killed.session_id);
+        let (drained_inbox, drained_waiters) = {
+            let mut dispatch = record
+                .dispatch
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            dispatch.killed = true;
+            dispatch.terminating = false;
+            (
+                std::mem::take(&mut dispatch.inbox),
+                std::mem::take(&mut dispatch.control_waiters),
+            )
+        };
+        for item in drained_inbox {
+            fail_pending_work(item, CoreError::InvalidState(retire_reason.clone()));
+        }
+        for tx in drained_waiters {
+            let _ = tx.send(Err(CoreError::InvalidState(retire_reason.clone())));
+        }
+        drop(agent_guard);
+        self.cleanup_session_tmp(&killed.session_id);
+
+        // 7. Cancel any active schedules owned by the retired worker.
+        {
+            let mut sched = self.scheduler.lock().await;
+            let active_ids: Vec<ScheduleId> = sched
+                .list(Some(&killed.session_id))
+                .into_iter()
+                .filter(|s| s.active)
+                .map(|s| s.id)
+                .collect();
+            if !active_ids.is_empty() {
+                for id in active_ids {
+                    let _ = sched.cancel(&id);
+                }
+                let path = self.config.scheduler_path.to_string_lossy().into_owned();
+                let _ = sched.save(self.fs.as_ref(), &path).await;
+            }
+        }
+
+        self.flush_swarm_events(swarm_id).await;
+        self.notify_swarm_activity(swarm_id).await;
+        self.sync_swarm_stall_status(swarm_id).await;
+        info!(
+            "auto-retired ephemeral worker '{}' (session '{}') in swarm '{}'",
+            member_name, killed.session_id, swarm_id
+        );
+        true
     }
 
     pub(super) async fn maybe_transition_swarm_member_to_waiting(

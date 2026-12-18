@@ -951,15 +951,19 @@ dependencies = [
 name = "epsilon-cli"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
+ "base64 0.22.1",
  "clap",
  "crossterm",
  "dirs",
  "epsilon-bus",
  "epsilon-core",
  "epsilon-daemon",
+ "epsilon-mobile-ffi",
  "epsilon-proto",
  "epsilon-tui",
  "epsilon-web",
+ "futures",
  "libc",
  "rand 0.9.5",
  "ratatui",
@@ -1177,6 +1181,8 @@ dependencies = [
  "epsilon-core",
  "epsilon-proto",
  "libc",
+ "serde",
+ "serde_json",
  "tokio",
  "tracing",
 ]

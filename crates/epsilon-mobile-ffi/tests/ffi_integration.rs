@@ -1467,6 +1467,7 @@ fn make_test_member(name: &str, state: MemberState) -> SwarmMember {
         depth: 0,
         last_board_seq: 0,
         host_peer: None,
+        ephemeral: false,
     }
 }
 

@@ -12,7 +12,9 @@ use super::{
     CacheArgs, CacheCommands, CliError, CliResult, FileArgs, FileCommands, ModelsArgs, PatchArgs,
     print_json, read_stdin_to_string,
 };
-use crate::patch::{FileEdit, JsonPatchSpec, apply_edits, apply_single_edit};
+use crate::patch::{
+    FileEdit, JsonPatchSpec, PatchOptions, apply_edits_with_options, apply_single_edit_with_options,
+};
 
 /// Cumulative inline/file/stdin byte cap for `epsilon cache create` so JSON-escaped RPC frames
 /// remain safely below the daemon's 16 MiB `MAX_FRAME_BYTES` limit (`PR-08`).
@@ -514,11 +516,15 @@ pub(super) async fn run_models_command(client: &RpcClient, args: ModelsArgs) -> 
 // -----------------------------------------------------------------------------
 
 pub(super) fn run_patch_command(args: PatchArgs) -> CliResult<()> {
+    let options = PatchOptions {
+        strict: args.strict,
+        dry_run: args.dry_run,
+    };
     let reports = match (args.stdin, args.file) {
         (true, _) | (false, None) => {
             let raw = read_stdin_to_string()?;
             let edits = JsonPatchSpec::parse_json(&raw)?;
-            apply_edits(&edits)?
+            apply_edits_with_options(&edits, options)?
         }
         (false, Some(file)) => {
             let old = match (args.old, args.old_file) {
@@ -541,25 +547,51 @@ pub(super) fn run_patch_command(args: PatchArgs) -> CliResult<()> {
                     ));
                 }
             };
-            let report = apply_single_edit(&FileEdit {
-                file,
-                old,
-                new,
-                replace_all: args.replace_all,
-            })?;
+            let report = apply_single_edit_with_options(
+                &FileEdit {
+                    file,
+                    old,
+                    new,
+                    replace_all: args.replace_all,
+                    line_range: None,
+                    strict: args.strict,
+                    hashline: None,
+                },
+                options,
+            )?;
             vec![report]
         }
     };
 
     if args.json {
-        print_json(&json!({ "patched": reports }))?;
+        if args.dry_run {
+            print_json(&json!({ "dry_run": true, "patched": reports }))?;
+        } else {
+            print_json(&json!({ "patched": reports }))?;
+        }
     } else {
+        let verb = if args.dry_run {
+            "would patch"
+        } else {
+            "patched"
+        };
         for r in reports {
+            let tiers = r
+                .match_tiers
+                .iter()
+                .map(|t| t.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
             println!(
-                "patched {} ({} replacement{})",
+                "{verb} {} ({} replacement{}{})",
                 r.file.display(),
                 r.replacements,
-                if r.replacements == 1 { "" } else { "s" }
+                if r.replacements == 1 { "" } else { "s" },
+                if tiers.is_empty() {
+                    String::new()
+                } else {
+                    format!(", tiers: {tiers}")
+                }
             );
         }
     }

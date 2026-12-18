@@ -1744,8 +1744,36 @@ impl BoardEventSubscription {
     }
 }
 
-/// Durable per-subscription delivery cursor tracking `delivered_op_ids` across offline sync merges
-/// and daemon restarts (`OPP-09`, `PR-01`, `PR-02`, `PR-08`).
+/// Monotonic per-`origin_peer` compacted delivery watermark `(lamport_ts, op_id)` (`PR-01`, `PR-02`).
+///
+/// Matches the canonical ordering `(lamport_ts, origin_peer, op_id)` of [`ReflectionBoardEvent`]:
+/// once an origin's oldest delivered entries are compacted out of the bounded exact
+/// `delivered_op_ids` window, this watermark advances monotonically so historical events from that
+/// origin are never replayed on restart/reconnect without suppressing unseen events from other peers.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct OriginWatermark {
+    pub lamport_ts: u64,
+    #[serde(default)]
+    pub op_id: String,
+}
+
+impl OriginWatermark {
+    /// Returns `true` iff `(lamport_ts, op_id)` is at or below this compacted watermark.
+    pub fn covers(&self, lamport_ts: u64, op_id: &str) -> bool {
+        (lamport_ts, op_id) <= (self.lamport_ts, self.op_id.as_str())
+    }
+}
+
+/// Active metadata for an entry in [`SubscriptionDeliveryCursor::delivered_op_ids`], enabling
+/// deterministic per-origin watermark compaction while keeping an exact out-of-order window.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DeliveredOpMeta {
+    pub origin_peer: String,
+    pub lamport_ts: u64,
+}
+
+/// Durable per-subscription delivery cursor tracking `delivered_op_ids` and per-origin monotonic
+/// watermarks across offline sync merges and daemon restarts (`OPP-09`, `PR-01`, `PR-02`, `PR-08`).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct SubscriptionDeliveryCursor {
     pub subscription_id: String,
@@ -1755,6 +1783,12 @@ pub struct SubscriptionDeliveryCursor {
     pub delivered_order: Vec<String>,
     #[serde(default)]
     pub max_lamport_ts: u64,
+    /// Per-`origin_peer` compacted watermarks `(lamport_ts, op_id)`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub origin_watermarks: BTreeMap<String, OriginWatermark>,
+    /// Per-op `(origin_peer, lamport_ts)` metadata for entries currently in `delivered_op_ids`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub delivered_op_meta: BTreeMap<String, DeliveredOpMeta>,
 }
 
 impl SubscriptionDeliveryCursor {
@@ -1764,27 +1798,80 @@ impl SubscriptionDeliveryCursor {
             delivered_op_ids: BTreeSet::new(),
             delivered_order: Vec::new(),
             max_lamport_ts: 0,
+            origin_watermarks: BTreeMap::new(),
+            delivered_op_meta: BTreeMap::new(),
         }
     }
 
-    /// Normalize `delivered_order` and `delivered_op_ids` after deserialization (`PR-02`).
+    /// Normalize `delivered_order`, `delivered_op_ids`, `delivered_op_meta`, and
+    /// `origin_watermarks` after deserialization (`PR-02`).
     pub fn normalize(&mut self) {
+        let mut seen = BTreeSet::new();
         self.delivered_order
-            .retain(|op| self.delivered_op_ids.contains(op));
-        let in_order: BTreeSet<String> = self.delivered_order.iter().cloned().collect();
+            .retain(|op| self.delivered_op_ids.contains(op) && seen.insert(op.clone()));
         for op in &self.delivered_op_ids {
-            if !in_order.contains(op) {
+            if seen.insert(op.clone()) {
                 self.delivered_order.push(op.clone());
             }
+        }
+        self.delivered_op_meta
+            .retain(|op, _| self.delivered_op_ids.contains(op));
+
+        // Prune active entries already covered by `origin_watermarks[meta.origin_peer]` so
+        // redundant persisted entries never waste exact-window capacity.
+        let mut covered_ops = BTreeSet::new();
+        for (op_id, meta) in &self.delivered_op_meta {
+            if self.is_covered_by_watermark(&meta.origin_peer, meta.lamport_ts, op_id) {
+                covered_ops.insert(op_id.clone());
+            }
+        }
+        if !covered_ops.is_empty() {
+            for op_id in &covered_ops {
+                self.delivered_op_ids.remove(op_id);
+                self.delivered_op_meta.remove(op_id);
+            }
+            self.delivered_order.retain(|op| !covered_ops.contains(op));
+        }
+
+        for wm in self.origin_watermarks.values() {
+            self.max_lamport_ts = self.max_lamport_ts.max(wm.lamport_ts);
+        }
+        for meta in self.delivered_op_meta.values() {
+            self.max_lamport_ts = self.max_lamport_ts.max(meta.lamport_ts);
         }
         self.enforce_cap();
     }
 
+    /// Returns `true` iff `op_id` is present in the active exact `delivered_op_ids` window.
+    /// Prefer [`Self::contains_event`] or [`Self::is_delivered`] when checking full watermark
+    /// coverage across compacted history.
     pub fn contains(&self, op_id: &str) -> bool {
         self.delivered_op_ids.contains(op_id)
     }
 
-    /// Record `op_id` as delivered idempotently. Returns `true` iff `op_id` was newly added.
+    /// Returns `true` iff `(origin_peer, lamport_ts, op_id)` is covered by the compacted
+    /// per-origin watermark.
+    pub fn is_covered_by_watermark(&self, origin_peer: &str, lamport_ts: u64, op_id: &str) -> bool {
+        self.origin_watermarks
+            .get(origin_peer)
+            .is_some_and(|wm| wm.covers(lamport_ts, op_id))
+    }
+
+    /// Returns `true` iff `(origin_peer, lamport_ts, op_id)` was already delivered, either in
+    /// the exact recent `delivered_op_ids` window or covered by `origin_watermarks[origin_peer]`.
+    pub fn is_delivered(&self, origin_peer: &str, lamport_ts: u64, op_id: &str) -> bool {
+        self.delivered_op_ids.contains(op_id)
+            || self.is_covered_by_watermark(origin_peer, lamport_ts, op_id)
+    }
+
+    /// Returns `true` iff `event` was already delivered (exact window or per-origin watermark).
+    pub fn contains_event(&self, event: &ReflectionBoardEvent) -> bool {
+        self.is_delivered(&event.origin_peer, event.lamport_ts, &event.op_id)
+    }
+
+    /// Legacy API: record `op_id` without `origin_peer` metadata. Prefer
+    /// [`Self::mark_delivered_event`] or [`Self::mark_delivered_with_origin`] so compaction
+    /// advances per-origin watermarks deterministically without ever losing replay protection.
     pub fn mark_delivered(&mut self, op_id: impl Into<String>, lamport_ts: u64) -> bool {
         let op_id = op_id.into();
         self.max_lamport_ts = self.max_lamport_ts.max(lamport_ts);
@@ -1796,11 +1883,144 @@ impl SubscriptionDeliveryCursor {
         true
     }
 
+    /// Record `(op_id, origin_peer, lamport_ts)` as delivered idempotently. Returns `true` iff
+    /// the event was newly recorded (neither in `delivered_op_ids` nor covered by
+    /// `origin_watermarks[origin_peer]`).
+    pub fn mark_delivered_with_origin(
+        &mut self,
+        op_id: impl Into<String>,
+        origin_peer: impl Into<String>,
+        lamport_ts: u64,
+    ) -> bool {
+        let op_id = op_id.into();
+        let origin_peer = origin_peer.into();
+        self.max_lamport_ts = self.max_lamport_ts.max(lamport_ts);
+        if self.is_delivered(&origin_peer, lamport_ts, &op_id) {
+            return false;
+        }
+        self.delivered_op_ids.insert(op_id.clone());
+        self.delivered_order.push(op_id.clone());
+        self.delivered_op_meta.insert(
+            op_id,
+            DeliveredOpMeta {
+                origin_peer,
+                lamport_ts,
+            },
+        );
+        self.enforce_cap();
+        true
+    }
+
+    /// Record `event` as delivered idempotently using its `(origin_peer, lamport_ts, op_id)`.
+    pub fn mark_delivered_event(&mut self, event: &ReflectionBoardEvent) -> bool {
+        self.mark_delivered_with_origin(
+            event.op_id.clone(),
+            event.origin_peer.clone(),
+            event.lamport_ts,
+        )
+    }
+
+    fn advance_origin_watermark(&mut self, origin_peer: &str, lamport_ts: u64, op_id: &str) {
+        self.max_lamport_ts = self.max_lamport_ts.max(lamport_ts);
+        let entry = self
+            .origin_watermarks
+            .entry(origin_peer.to_owned())
+            .or_insert_with(|| OriginWatermark {
+                lamport_ts,
+                op_id: op_id.to_owned(),
+            });
+        if (lamport_ts, op_id) > (entry.lamport_ts, entry.op_id.as_str()) {
+            entry.lamport_ts = lamport_ts;
+            entry.op_id = op_id.to_owned();
+        }
+    }
+
     fn enforce_cap(&mut self) {
         while self.delivered_op_ids.len() > MAX_DELIVERED_EVENT_CURSORS {
-            if let Some(oldest) = self.delivered_order.first().cloned() {
-                self.delivered_order.remove(0);
-                self.delivered_op_ids.remove(&oldest);
+            let overflow = self.delivered_op_ids.len() - MAX_DELIVERED_EVENT_CURSORS;
+
+            // Count active metadata-bearing entries vs legacy metadata-less entries.
+            let mut by_origin: BTreeMap<String, Vec<(u64, String)>> = BTreeMap::new();
+            let mut meta_active_count = 0usize;
+            for (op_id, meta) in &self.delivered_op_meta {
+                if self.delivered_op_ids.contains(op_id) {
+                    meta_active_count += 1;
+                    by_origin
+                        .entry(meta.origin_peer.clone())
+                        .or_default()
+                        .push((meta.lamport_ts, op_id.clone()));
+                }
+            }
+            let legacy_count = self
+                .delivered_op_ids
+                .len()
+                .saturating_sub(meta_active_count);
+
+            // Drain oldest metadata-less legacy entries FIRST before compacting any origin with
+            // metadata so upgrading a full 4,096-entry pre-watermark cursor never pins legacy IDs
+            // forever or starves newly arriving origins down to a 0-entry exact out-of-order window.
+            if legacy_count > 0 {
+                let mut to_evict = BTreeSet::new();
+                for op_id in &self.delivered_order {
+                    if to_evict.len() >= overflow {
+                        break;
+                    }
+                    if !self.delivered_op_meta.contains_key(op_id)
+                        && self.delivered_op_ids.contains(op_id)
+                    {
+                        to_evict.insert(op_id.clone());
+                    }
+                }
+                if to_evict.len() < overflow {
+                    for op_id in &self.delivered_op_ids {
+                        if to_evict.len() >= overflow {
+                            break;
+                        }
+                        if !self.delivered_op_meta.contains_key(op_id) {
+                            to_evict.insert(op_id.clone());
+                        }
+                    }
+                }
+                if !to_evict.is_empty() {
+                    for op_id in &to_evict {
+                        self.delivered_op_ids.remove(op_id);
+                    }
+                    self.delivered_order.retain(|id| !to_evict.contains(id));
+                    continue;
+                }
+            }
+
+            for entries in by_origin.values_mut() {
+                entries.sort();
+            }
+
+            // Compact from the origin with the largest active window (tie-breaking deterministically
+            // by smallest `(lamport_ts, origin_peer, op_id)`), preserving out-of-order windows for
+            // all active peers (`PR-01`).
+            let chosen_origin = by_origin
+                .iter()
+                .max_by(|(origin_a, list_a), (origin_b, list_b)| {
+                    list_a.len().cmp(&list_b.len()).then_with(|| {
+                        let min_a = (&list_a[0].0, origin_a.as_str(), list_a[0].1.as_str());
+                        let min_b = (&list_b[0].0, origin_b.as_str(), list_b[0].1.as_str());
+                        min_b.cmp(&min_a)
+                    })
+                })
+                .map(|(origin, _)| origin.clone());
+
+            if let Some(origin) = chosen_origin {
+                let entries = by_origin.remove(&origin).unwrap_or_default();
+                let batch = overflow
+                    .max((entries.len() / 16).min(256))
+                    .min(entries.len());
+                let mut evicted = BTreeSet::new();
+                for (ts, op_id) in entries.into_iter().take(batch) {
+                    self.advance_origin_watermark(&origin, ts, &op_id);
+                    self.delivered_op_ids.remove(&op_id);
+                    self.delivered_op_meta.remove(&op_id);
+                    evicted.insert(op_id);
+                }
+                self.delivered_order.retain(|id| !evicted.contains(id));
             } else {
                 break;
             }
@@ -1838,7 +2058,7 @@ pub fn match_and_advance_subscription(
     if !subscription.matches_filter(event) {
         return SubscriptionMatchOutcome::FilterMismatch;
     }
-    if cursor.contains(&event.op_id) {
+    if cursor.contains_event(event) {
         return SubscriptionMatchOutcome::AlreadyDelivered {
             op_id: event.op_id.clone(),
         };
@@ -1862,7 +2082,7 @@ pub fn match_and_advance_subscription(
         subscription.max_wake_depth,
     ) {
         Ok(child_provenance) => {
-            cursor.mark_delivered(event.op_id.clone(), event.lamport_ts);
+            cursor.mark_delivered_event(event);
             SubscriptionMatchOutcome::Deliver {
                 subscription_id: subscription.subscription_id.clone(),
                 op_id: event.op_id.clone(),
@@ -1871,7 +2091,7 @@ pub fn match_and_advance_subscription(
             }
         }
         Err(rejection) => {
-            cursor.mark_delivered(event.op_id.clone(), event.lamport_ts);
+            cursor.mark_delivered_event(event);
             SubscriptionMatchOutcome::CausalBlocked {
                 op_id: event.op_id.clone(),
                 rejection,
@@ -3258,6 +3478,311 @@ mod tests {
                 op_id: "op-1".to_owned()
             }
         );
+    }
+
+    fn make_reflection_event(
+        op_id: impl Into<String>,
+        origin_peer: impl Into<String>,
+        lamport_ts: u64,
+        kind: BoardEventKind,
+    ) -> ReflectionBoardEvent {
+        ReflectionBoardEvent {
+            op_id: op_id.into(),
+            lamport_ts,
+            origin_peer: origin_peer.into(),
+            emitted_at_ms: 1_000 + lamport_ts,
+            kind,
+            project: Some(ProjectSlug::from("epsilon")),
+            swarm_id: None,
+            source_session_id: Some(SessionId::from(format!("s-{lamport_ts}"))),
+            schedule_id: None,
+            reasons: vec![],
+            metrics: None,
+            provenance: CausalProvenance::default(),
+        }
+    }
+
+    #[test]
+    fn subscription_cursor_prevents_replay_storm_beyond_4096_events_across_restart() {
+        let sub = BoardEventSubscription::builtin_self_reflect();
+        let mut cursor = SubscriptionDeliveryCursor::new(BUILTIN_SELF_REFLECT_SUBSCRIPTION_ID);
+        let mut log = ReflectionBoardLog::new();
+
+        const TOTAL_EVENTS: u64 = 5_000;
+        for i in 1..=TOTAL_EVENTS {
+            let ts = log.next_lamport_ts();
+            assert!(log.insert(make_reflection_event(
+                format!("op-a-{i:05}"),
+                "peer-a",
+                ts,
+                BoardEventKind::SessionCompleted,
+            )));
+        }
+
+        let delivered = drain_subscription_events(&sub, &mut cursor, &log);
+        assert_eq!(delivered.len(), TOTAL_EVENTS as usize);
+        assert!(
+            cursor.delivered_op_ids.len() <= MAX_DELIVERED_EVENT_CURSORS,
+            "active delivered_op_ids must remain bounded at <= {MAX_DELIVERED_EVENT_CURSORS}"
+        );
+        assert!(
+            cursor.origin_watermarks.contains_key("peer-a"),
+            "compaction must advance peer-a monotonic watermark"
+        );
+
+        // Serialize, reload across simulated daemon restart, normalize, and re-scan ALL 5,000 events.
+        let json = serde_json::to_string(&cursor).expect("serialize cursor");
+        let mut reloaded: SubscriptionDeliveryCursor =
+            serde_json::from_str(&json).expect("deserialize cursor");
+        reloaded.normalize();
+
+        let replayed = drain_subscription_events(&sub, &mut reloaded, &log);
+        assert!(
+            replayed.is_empty(),
+            "re-scanning all {TOTAL_EVENTS} historical events after restart must yield ZERO replays, got {}",
+            replayed.len()
+        );
+
+        // Verify every single event (both watermark-compacted and active-window) returns AlreadyDelivered.
+        for ev in log.canonical_events() {
+            assert_eq!(
+                match_and_advance_subscription(&sub, &mut reloaded, &ev),
+                SubscriptionMatchOutcome::AlreadyDelivered {
+                    op_id: ev.op_id.clone()
+                },
+                "historical event '{}' must report AlreadyDelivered",
+                ev.op_id
+            );
+        }
+    }
+
+    #[test]
+    fn subscription_cursor_delivers_offline_merged_lower_lamport_peer_after_compaction() {
+        let sub = BoardEventSubscription::builtin_self_reflect();
+        let mut cursor = SubscriptionDeliveryCursor::new(BUILTIN_SELF_REFLECT_SUBSCRIPTION_ID);
+        let mut log_a = ReflectionBoardLog::new();
+        let mut log_b = ReflectionBoardLog::new();
+
+        // Peer A delivers 5,000 events locally (>4096 cap), advancing peer-a's watermark.
+        for i in 1..=5_000u64 {
+            let ts = log_a.next_lamport_ts();
+            log_a.insert(make_reflection_event(
+                format!("op-a-{i:05}"),
+                "peer-a",
+                ts,
+                BoardEventKind::SessionCompleted,
+            ));
+        }
+        assert_eq!(
+            drain_subscription_events(&sub, &mut cursor, &log_a).len(),
+            5_000
+        );
+
+        // Persist & reload cursor across restart.
+        let json = serde_json::to_string(&cursor).expect("serialize cursor");
+        let mut cursor: SubscriptionDeliveryCursor =
+            serde_json::from_str(&json).expect("deserialize cursor");
+        cursor.normalize();
+
+        // Offline Peer B produced 25 events with much LOWER lamport_ts (1..=25)!
+        for i in 1..=25u64 {
+            let ts = log_b.next_lamport_ts();
+            log_b.insert(make_reflection_event(
+                format!("op-b-{i:05}"),
+                "peer-b",
+                ts,
+                BoardEventKind::AnomalyDetected,
+            ));
+        }
+
+        // Partition heals: merge Peer B's lower-lamport events into Peer A's log.
+        log_a.merge(log_b.canonical_events());
+
+        let newly_delivered = drain_subscription_events(&sub, &mut cursor, &log_a);
+        assert_eq!(
+            newly_delivered.len(),
+            25,
+            "all 25 offline-merged events from peer-b must be delivered despite lower lamport_ts"
+        );
+        assert!(
+            newly_delivered
+                .iter()
+                .all(|(ev, _)| ev.origin_peer == "peer-b"),
+            "zero peer-a historical events may replay during peer-b merge"
+        );
+
+        // Persist & reload again, re-drain entire 5,025-event log -> strictly zero replays.
+        let json2 = serde_json::to_string(&cursor).expect("serialize cursor 2");
+        let mut cursor2: SubscriptionDeliveryCursor =
+            serde_json::from_str(&json2).expect("deserialize cursor 2");
+        cursor2.normalize();
+        assert!(drain_subscription_events(&sub, &mut cursor2, &log_a).is_empty());
+    }
+
+    #[test]
+    fn subscription_cursor_handles_out_of_order_same_lamport_ties_and_legacy_json() {
+        let sub = BoardEventSubscription::builtin_self_reflect();
+        let mut cursor = SubscriptionDeliveryCursor::new(BUILTIN_SELF_REFLECT_SUBSCRIPTION_ID);
+
+        // 1. Fill peer-a past 4096 so peer-a compacts, then deliver peer-b out-of-order (ts=10 before ts=5).
+        for i in 1..=5_000u64 {
+            let ev = make_reflection_event(
+                format!("op-a-{i:05}"),
+                "peer-a",
+                i,
+                BoardEventKind::SessionCompleted,
+            );
+            assert!(matches!(
+                match_and_advance_subscription(&sub, &mut cursor, &ev),
+                SubscriptionMatchOutcome::Deliver { .. }
+            ));
+        }
+
+        let b_10 = make_reflection_event("op-b-10", "peer-b", 10, BoardEventKind::AnomalyDetected);
+        let b_5 = make_reflection_event("op-b-05", "peer-b", 5, BoardEventKind::AnomalyDetected);
+        assert!(matches!(
+            match_and_advance_subscription(&sub, &mut cursor, &b_10),
+            SubscriptionMatchOutcome::Deliver { .. }
+        ));
+        assert!(
+            matches!(
+                match_and_advance_subscription(&sub, &mut cursor, &b_5),
+                SubscriptionMatchOutcome::Deliver { .. }
+            ),
+            "out-of-order peer-b event at ts=5 must not be falsely suppressed by peer-b ts=10"
+        );
+        assert_eq!(
+            match_and_advance_subscription(&sub, &mut cursor, &b_10),
+            SubscriptionMatchOutcome::AlreadyDelivered {
+                op_id: "op-b-10".to_owned()
+            }
+        );
+        assert_eq!(
+            match_and_advance_subscription(&sub, &mut cursor, &b_5),
+            SubscriptionMatchOutcome::AlreadyDelivered {
+                op_id: "op-b-05".to_owned()
+            }
+        );
+
+        // 2. Concurrent tie at watermark boundary: same (origin_peer, lamport_ts) with distinct op_ids.
+        let wm_a = cursor
+            .origin_watermarks
+            .get("peer-a")
+            .expect("peer-a watermark present")
+            .clone();
+        let tie_after = make_reflection_event(
+            format!("{}~tie-after", wm_a.op_id),
+            "peer-a",
+            wm_a.lamport_ts,
+            BoardEventKind::SessionCompleted,
+        );
+        assert!(
+            matches!(
+                match_and_advance_subscription(&sub, &mut cursor, &tie_after),
+                SubscriptionMatchOutcome::Deliver { .. }
+            ),
+            "unseen event with same lamport_ts and lexicographically greater op_id must still deliver"
+        );
+        assert_eq!(
+            match_and_advance_subscription(&sub, &mut cursor, &tie_after),
+            SubscriptionMatchOutcome::AlreadyDelivered {
+                op_id: tie_after.op_id.clone()
+            }
+        );
+
+        // 3. Backward-compatible deserialization of legacy cursor JSON lacking new watermark fields.
+        let legacy_json = r#"{
+            "subscription_id": "builtin:self-reflect",
+            "delivered_op_ids": ["legacy-op-1", "legacy-op-2"],
+            "delivered_order": ["legacy-op-1", "legacy-op-2"],
+            "max_lamport_ts": 2
+        }"#;
+        let mut legacy: SubscriptionDeliveryCursor =
+            serde_json::from_str(legacy_json).expect("deserialize legacy cursor");
+        legacy.normalize();
+        assert!(legacy.contains("legacy-op-1"));
+        assert!(legacy.origin_watermarks.is_empty());
+        let ev_legacy = make_reflection_event(
+            "legacy-op-1",
+            "peer-legacy",
+            1,
+            BoardEventKind::SessionCompleted,
+        );
+        assert_eq!(
+            match_and_advance_subscription(&sub, &mut legacy, &ev_legacy),
+            SubscriptionMatchOutcome::AlreadyDelivered {
+                op_id: "legacy-op-1".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn subscription_cursor_upgrading_full_legacy_4096_preserves_new_origin_out_of_order_window() {
+        let sub = BoardEventSubscription::builtin_self_reflect();
+
+        // Simulate a pre-upgrade cursor at the full 4,096-entry legacy cap (`delivered_op_meta` empty).
+        let mut cursor = SubscriptionDeliveryCursor::new(BUILTIN_SELF_REFLECT_SUBSCRIPTION_ID);
+        for i in 1..=MAX_DELIVERED_EVENT_CURSORS {
+            assert!(cursor.mark_delivered(format!("legacy-op-{i:04}"), i as u64));
+        }
+        assert_eq!(cursor.delivered_op_ids.len(), MAX_DELIVERED_EVENT_CURSORS);
+        assert!(cursor.delivered_op_meta.is_empty());
+        assert!(cursor.origin_watermarks.is_empty());
+
+        // Deliver peer-b ts=10, then out-of-order peer-b ts=5.
+        // Legacy metadata-less entries must drain FIRST so peer-b's exact window is NEVER starved!
+        let b_10 = make_reflection_event("op-b-10", "peer-b", 10, BoardEventKind::AnomalyDetected);
+        let b_5 = make_reflection_event("op-b-05", "peer-b", 5, BoardEventKind::AnomalyDetected);
+
+        assert!(matches!(
+            match_and_advance_subscription(&sub, &mut cursor, &b_10),
+            SubscriptionMatchOutcome::Deliver { .. }
+        ));
+        assert!(
+            cursor.origin_watermarks.is_empty(),
+            "delivering 1 new event onto a full legacy cursor must evict legacy entry, not compact the new origin"
+        );
+        assert!(!cursor.contains("legacy-op-0001"));
+        assert!(cursor.contains("op-b-10"));
+
+        assert!(
+            matches!(
+                match_and_advance_subscription(&sub, &mut cursor, &b_5),
+                SubscriptionMatchOutcome::Deliver { .. }
+            ),
+            "out-of-order peer-b event at ts=5 must deliver cleanly and NOT be falsely suppressed"
+        );
+        assert!(cursor.origin_watermarks.is_empty());
+        assert!(!cursor.contains("legacy-op-0002"));
+        assert!(cursor.contains("op-b-05"));
+
+        // Replaying either returns AlreadyDelivered.
+        assert_eq!(
+            match_and_advance_subscription(&sub, &mut cursor, &b_10),
+            SubscriptionMatchOutcome::AlreadyDelivered {
+                op_id: "op-b-10".to_owned()
+            }
+        );
+        assert_eq!(
+            match_and_advance_subscription(&sub, &mut cursor, &b_5),
+            SubscriptionMatchOutcome::AlreadyDelivered {
+                op_id: "op-b-05".to_owned()
+            }
+        );
+
+        // Also verify `normalize()` prunes redundant active entries already covered by `origin_watermarks`.
+        cursor.origin_watermarks.insert(
+            "peer-b".to_owned(),
+            OriginWatermark {
+                lamport_ts: 10,
+                op_id: "op-b-10".to_owned(),
+            },
+        );
+        cursor.normalize();
+        assert!(!cursor.contains("op-b-10"));
+        assert!(!cursor.contains("op-b-05"));
+        assert!(cursor.contains_event(&b_10));
+        assert!(cursor.contains_event(&b_5));
     }
 
     #[test]
