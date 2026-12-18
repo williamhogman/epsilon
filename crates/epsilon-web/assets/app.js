@@ -8,13 +8,22 @@
   const params = new URLSearchParams(window.location.search);
   const token = params.get("token") || "";
   if (token && window.history && window.history.replaceState) {
-    window.history.replaceState(null, "", window.location.pathname);
+    window.history.replaceState(
+      null,
+      "",
+      window.location.pathname + window.location.hash
+    );
   }
 
   const STORAGE_KEYS = {
     theme: "eps_theme",
     sidebar: "eps_sidebar_open",
   };
+
+  const COMPACT_BREAKPOINT_PX = 1024;
+  const AUTH_WS_CLOSE_CODES = new Set([1008, 1009, 4001, 4401]);
+  const FOCUSABLE_SELECTOR =
+    'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), textarea:not([disabled]), select:not([disabled]), summary, [tabindex]:not([tabindex="-1"])';
 
   // Dirty-region bitmask constants matching crates/epsilon-web-ui/src/state.rs
   const DIRTY_STREAM_TAIL = 1 << 0;
@@ -48,32 +57,65 @@
   let wsAbort = null;
   let reconnectTimerId = null;
   let reconnectAttempt = 0;
+  let wsAuthBlocked = false;
+  let wsAuthErrorReason = "";
   let earlyWsOpen = false;
   const earlyWsFrames = [];
 
   let rafPending = false;
   let scrollRafId = 0;
+  let boardScrollRafId = 0;
   let stickToBottom = true;
-  let lastModalActive = false;
+  let boardStickToBottom = true;
+  let lastOverlayActive = false;
   let priorModalFocus = null;
   let focusComposerAfterSwitch = false;
   let lastSyncedTheme = null;
-  let lastSyncedSidebar = null;
+  let modelPopoverOpen = false;
   let currentSessionId = null;
+  let currentView = null;
+  let currentBoardKey = null;
   let currentTranscriptVersion = 0;
   let currentShowTrace = false;
   let currentComposerTextVersion = 0;
   let lastShellMeta = null;
   let pendingOlderAnchor = null;
+  let pendingBoardLoadMoreAnchor = null;
+  let pendingTraceAnchor = null;
   let olderScrollIdleTimer = null;
   let prefetchTimerId = null;
   let lastPrefetchHoverSid = null;
+  let offlineNoticeTimerId = null;
 
-  // Per-chat scroll & composer draft memory (UX-2)
+  // History / Hash navigation state (WUI-P0-05)
+  let initialBootHash = window.location.hash || "";
+  let initialHashApplied = false;
+  let isApplyingPopstate = false;
+  let hasSyncedInitialHash = false;
+  let lastPushedHash = "";
+
+  // Per-region last-rendered HTML map to skip no-op innerHTML wipes (WUI-P0-01)
+  const lastRegionHtml = new Map();
+
+  // Per-chat scroll & composer draft memory (UX-2 / WUI-P1-12)
   const chatViewState = new Map();
+  // Per-swarm board scroll & draft memory keyed by "${host_peer || 'local'}:${swarm_id}" (WUI-P0-04 / WUI-P1-10)
+  const boardScrollState = new Map();
+  const boardDraftState = new Map();
+
+  // Per-button copy reset timer map to prevent double-click "Copied" lock (WUI-P0-12)
+  const copyResetTimers = new WeakMap();
+
   // Live detached DOM subtree LRU cache for O(1) <1ms cached chat switches (DOM-1/UX-1)
   const DOM_CACHE_MAX = 12;
   const transcriptDomCache = new Map();
+
+  // Lightweight Board @mention autocomplete state (WUI-P1-10)
+  let mentionMenuState = null; // { targetEl, startOffset, query, candidates, selectedIndex, menuEl }
+
+  function isCompactViewport() {
+    return window.innerWidth <= COMPACT_BREAKPOINT_PX;
+  }
 
   function putTranscriptDomCache(sid, entry) {
     if (!sid || !entry || !entry.node) return;
@@ -113,10 +155,32 @@
     return "dark";
   }
 
-  // Apply persisted or OS-preferred theme immediately before WASM boot to prevent flash.
+  // Apply persisted or OS-preferred theme immediately before WASM boot without clobbering localStorage (WUI-P1-17).
   const initialTheme = resolvePreferredTheme();
   document.documentElement.dataset.theme = initialTheme;
   lastSyncedTheme = initialTheme;
+
+  // Track live OS theme changes when user has not explicitly pinned eps_theme (WUI-P1-17).
+  const lightColorSchemeQuery = window.matchMedia
+    ? window.matchMedia("(prefers-color-scheme: light)")
+    : null;
+  if (lightColorSchemeQuery) {
+    const onOsColorSchemeChange = (ev) => {
+      const saved = storageGet(STORAGE_KEYS.theme);
+      if (saved === "light" || saved === "dark") return;
+      const nextTheme = ev.matches ? "light" : "dark";
+      document.documentElement.dataset.theme = nextTheme;
+      lastSyncedTheme = nextTheme;
+      if (wasm) {
+        dispatchUiEvent({ type: "set_theme", theme: nextTheme }, true);
+      }
+    };
+    if (typeof lightColorSchemeQuery.addEventListener === "function") {
+      lightColorSchemeQuery.addEventListener("change", onOsColorSchemeChange);
+    } else if (typeof lightColorSchemeQuery.addListener === "function") {
+      lightColorSchemeQuery.addListener(onOsColorSchemeChange);
+    }
+  }
 
   // Non-secret string transfer into WASM (skips unnecessary zero-fill on large JSON frames, NET-9).
   function callWithString(fn, str) {
@@ -175,6 +239,14 @@
     return readBuffer(ptr, len);
   }
 
+  function invalidateWorkspaceInnerCache() {
+    lastRegionHtml.delete(REGION_HEADER);
+    lastRegionHtml.delete(REGION_TRANSCRIPT);
+    lastRegionHtml.delete(REGION_COMPOSER);
+    lastRegionHtml.delete(REGION_STREAM_TAIL);
+    lastRegionHtml.delete(REGION_SLASH_MENU);
+  }
+
   function pushFreshEntropyNonce() {
     if (!wasm || typeof wasm.push_entropy_nonce !== "function") {
       throw new Error("WASM push_entropy_nonce export unavailable");
@@ -197,7 +269,10 @@
     }
     pushFreshEntropyNonce();
     const len =
-      callWithSecretString(wasm.seal_mobile_approval_decision, JSON.stringify(payloadObj)) >>> 0;
+      callWithSecretString(
+        wasm.seal_mobile_approval_decision,
+        JSON.stringify(payloadObj)
+      ) >>> 0;
     if (len === 0) {
       throw new Error("WASM failed to seal mobile approval decision");
     }
@@ -210,7 +285,7 @@
   };
 
   function autoResizeTextarea(ta) {
-    if (!ta) return;
+    if (!ta || ta.tagName !== "TEXTAREA") return;
     if (ta.value === "") {
       if (ta.style.height !== "") ta.style.height = "";
       return;
@@ -227,6 +302,28 @@
     return Boolean(el.closest('[contenteditable="true"], [contenteditable=""]'));
   }
 
+  function supportsTextSelection(el) {
+    if (!el) return false;
+    if (el.tagName === "TEXTAREA") return true;
+    if (el.tagName !== "INPUT") return false;
+    const t = (el.type || "text").toLowerCase();
+    return (
+      t === "text" ||
+      t === "search" ||
+      t === "password" ||
+      t === "url" ||
+      t === "tel"
+    );
+  }
+
+  function normalizePromptMode(raw) {
+    const m = String(raw || "normal").toLowerCase();
+    if (m === "steer") return "steer";
+    if (m === "followup" || m === "follow_up") return "follow_up";
+    if (m === "send" || m === "normal") return "normal";
+    return "normal";
+  }
+
   function scrollFocusedTriageIntoView() {
     const focused = root.querySelector(".eps-triage-focused");
     if (focused && typeof focused.scrollIntoView === "function") {
@@ -241,15 +338,583 @@
     }
   }
 
+  function isWsConnected() {
+    return Boolean(ws && ws.readyState === WebSocket.OPEN && !wsAuthBlocked);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Offline & Re-authentication Banners (WUI-P1-20)
+  // ---------------------------------------------------------------------------
+
+  function clearTransientBanner(className) {
+    const existing = root.querySelector(`.${className}`);
+    if (existing) existing.remove();
+  }
+
+  function insertWorkspaceBanner(className, variantClass, message, actionBtnSpec) {
+    clearTransientBanner(className);
+    const wsSlot = root.querySelector('[data-region="workspace"]');
+    const host =
+      (wsSlot && wsSlot.querySelector(".eps-workspace")) || wsSlot || root;
+    if (!host) return;
+
+    const banner = document.createElement("div");
+    banner.className = `eps-banner ${variantClass} ${className}`;
+    banner.setAttribute("role", "alert");
+
+    const textSpan = document.createElement("span");
+    textSpan.textContent = message;
+    banner.appendChild(textSpan);
+
+    if (actionBtnSpec) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "eps-banner-link";
+      btn.dataset.action = actionBtnSpec.action;
+      btn.textContent = actionBtnSpec.label;
+      banner.appendChild(btn);
+    }
+
+    const headerRegion = host.querySelector('[data-region="header"]');
+    if (headerRegion && headerRegion.parentNode === host) {
+      headerRegion.insertAdjacentElement("afterend", banner);
+    } else {
+      host.prepend(banner);
+    }
+  }
+
+  function renderAuthBanner(reason) {
+    insertWorkspaceBanner(
+      "eps-js-auth-banner",
+      "eps-banner-error",
+      reason ||
+        "Session authentication failed or expired. Re-open epsilon from your terminal URL to sign in again.",
+      { action: "reload-page", label: "Reload page" }
+    );
+  }
+
+  function showOfflineNotice(message) {
+    if (offlineNoticeTimerId !== null) {
+      window.clearTimeout(offlineNoticeTimerId);
+      offlineNoticeTimerId = null;
+    }
+    insertWorkspaceBanner(
+      "eps-js-offline-banner",
+      "eps-banner-warn",
+      message ||
+        "Disconnected from daemon — message not sent; your draft is preserved.",
+      { action: "dismiss-js-offline", label: "Dismiss" }
+    );
+    offlineNoticeTimerId = window.setTimeout(() => {
+      offlineNoticeTimerId = null;
+      clearTransientBanner("eps-js-offline-banner");
+    }, 6000);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Focus Snapshot & Restore Across Region Patches (WUI-P0-01)
+  // ---------------------------------------------------------------------------
+
+  const ENTITY_FOCUS_ATTRS = [
+    "data-session-id",
+    "data-swarm-id",
+    "data-host-peer",
+    "data-item-id",
+    "data-card-id",
+    "data-approval-id",
+    "data-entry-id",
+    "data-call-id",
+    "data-task-id",
+    "data-tab",
+    "data-view",
+    "data-filter",
+    "data-status",
+    "data-member",
+    "data-mode",
+    "data-modal",
+    "data-tool",
+    "data-turn-index",
+  ];
+
+  function captureFocusDescriptor(container) {
+    const active = document.activeElement;
+    if (!container || !active || !container.contains(active) || active === document.body) {
+      return null;
+    }
+
+    const desc = {
+      id: active.id || null,
+      tag: active.tagName,
+      action: active.getAttribute("data-action") || null,
+      name: active.getAttribute("name") || null,
+      attrs: [],
+      formAction: null,
+      formCardId: null,
+      isModelSummary: Boolean(
+        active.tagName === "SUMMARY" && active.closest("details.eps-model-popover")
+      ),
+      selStart: null,
+      selEnd: null,
+      selDir: null,
+    };
+
+    for (const attr of ENTITY_FOCUS_ATTRS) {
+      const v = active.getAttribute(attr);
+      if (v !== null) desc.attrs.push([attr, v]);
+    }
+
+    const form = active.closest && active.closest("form[data-action]");
+    if (form) {
+      desc.formAction = form.getAttribute("data-action");
+      desc.formCardId = form.getAttribute("data-card-id");
+    }
+
+    if (supportsTextSelection(active)) {
+      try {
+        desc.selStart = active.selectionStart;
+        desc.selEnd = active.selectionEnd;
+        desc.selDir = active.selectionDirection || "none";
+      } catch (_) {}
+    }
+
+    return desc;
+  }
+
+  function restoreFocusDescriptor(container, desc) {
+    if (!container || !desc) return false;
+    let target = null;
+
+    if (desc.id) {
+      target = container.querySelector(`#${CSS.escape(desc.id)}`);
+    }
+    if (!target && desc.isModelSummary) {
+      target = container.querySelector("details.eps-model-popover > summary");
+    }
+    if (!target && desc.action) {
+      let sel = `[data-action="${CSS.escape(desc.action)}"]`;
+      for (const [k, v] of desc.attrs) {
+        sel += `[${k}="${CSS.escape(v)}"]`;
+      }
+      target = container.querySelector(sel);
+    }
+    if (!target && desc.name) {
+      let scope = container;
+      if (desc.formAction) {
+        let formSel = `form[data-action="${CSS.escape(desc.formAction)}"]`;
+        if (desc.formCardId) {
+          formSel += `[data-card-id="${CSS.escape(desc.formCardId)}"]`;
+        }
+        scope = container.querySelector(formSel) || container;
+      }
+      target = scope.querySelector(
+        `${desc.tag.toLowerCase()}[name="${CSS.escape(desc.name)}"]`
+      );
+      if (!target) {
+        target = scope.querySelector(`[name="${CSS.escape(desc.name)}"]`);
+      }
+    }
+
+    if (!target || target.disabled) return false;
+    try {
+      target.focus({ preventScroll: true });
+    } catch (_) {
+      return false;
+    }
+    if (
+      supportsTextSelection(target) &&
+      typeof desc.selStart === "number" &&
+      typeof desc.selEnd === "number"
+    ) {
+      try {
+        const max = target.value.length;
+        target.setSelectionRange(
+          Math.min(desc.selStart, max),
+          Math.min(desc.selEnd, max),
+          desc.selDir || "none"
+        );
+      } catch (_) {}
+    }
+    return true;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Bash Output Scroll Preservation & Trace Anchor (WUI-P0-01 / WUI-P0-15)
+  // ---------------------------------------------------------------------------
+
+  function getBashItemKey(preEl, fallbackIdx) {
+    const item = preEl.closest("[data-item-id]");
+    if (item && item.dataset.itemId) {
+      const pres = Array.from(item.querySelectorAll("pre.eps-bash-out"));
+      return `item:${item.dataset.itemId}:${pres.indexOf(preEl)}`;
+    }
+    const card = preEl.closest(".eps-bash");
+    if (card) {
+      const callEl = card.querySelector("[data-call-id]");
+      const callId = card.dataset.callId || (callEl && callEl.dataset.callId);
+      if (callId) {
+        const pres = Array.from(card.querySelectorAll("pre.eps-bash-out"));
+        return `call:${callId}:${pres.indexOf(preEl)}`;
+      }
+    }
+    return `idx:${fallbackIdx}`;
+  }
+
+  function captureBashOutputScrolls(container) {
+    const map = new Map();
+    if (!container) return map;
+    const pres = container.querySelectorAll("pre.eps-bash-out");
+    for (let i = 0; i < pres.length; i++) {
+      const pre = pres[i];
+      if (pre.scrollTop > 0) {
+        map.set(getBashItemKey(pre, i), pre.scrollTop);
+      }
+    }
+    return map;
+  }
+
+  function restoreBashOutputScrolls(container, map) {
+    if (!container || !map || map.size === 0) return;
+    const pres = container.querySelectorAll("pre.eps-bash-out");
+    for (let i = 0; i < pres.length; i++) {
+      const pre = pres[i];
+      const saved = map.get(getBashItemKey(pre, i));
+      if (typeof saved === "number" && saved > 0) {
+        pre.scrollTop = saved;
+      }
+    }
+  }
+
+  function captureTraceViewportAnchor() {
+    const scroller = root.querySelector('[data-scroll-key="transcript"]');
+    if (!scroller) return null;
+    const distFromBottom =
+      scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+    const hasOverflow = scroller.scrollHeight > scroller.clientHeight + 4;
+    if (!hasOverflow || distFromBottom <= 64) {
+      return { wasNearBottom: true };
+    }
+
+    const scrollerRect = scroller.getBoundingClientRect();
+    const candidates = scroller.querySelectorAll("[data-item-id], article.eps-item");
+    for (const el of candidates) {
+      const rect = el.getBoundingClientRect();
+      if (rect.bottom > scrollerRect.top + 8) {
+        const itemId = el.getAttribute("data-item-id");
+        const callId =
+          el.getAttribute("data-call-id") ||
+          el.querySelector("[data-call-id]")?.getAttribute("data-call-id") ||
+          null;
+        const turnIdx =
+          el.querySelector("[data-turn-index]")?.getAttribute("data-turn-index") ||
+          null;
+        const snippet = (el.textContent || "").trim().slice(0, 80);
+        return {
+          wasNearBottom: false,
+          itemId,
+          callId,
+          turnIdx,
+          snippet,
+          offsetFromTop: rect.top - scrollerRect.top,
+          fallbackScrollTop: scroller.scrollTop,
+        };
+      }
+    }
+    return { wasNearBottom: false, fallbackScrollTop: scroller.scrollTop };
+  }
+
+  function applyTraceViewportAnchor(scroller, anchor) {
+    if (!scroller || !anchor) return;
+    if (anchor.wasNearBottom) {
+      stickToBottom = true;
+      scroller.scrollTop = scroller.scrollHeight;
+      return;
+    }
+
+    let match = null;
+    if (anchor.itemId) {
+      match = scroller.querySelector(
+        `[data-item-id="${CSS.escape(anchor.itemId)}"]`
+      );
+    }
+    if (!match && anchor.callId) {
+      const inner = scroller.querySelector(
+        `[data-call-id="${CSS.escape(anchor.callId)}"]`
+      );
+      match = inner ? inner.closest("article.eps-item") || inner : null;
+    }
+    if (!match && anchor.turnIdx) {
+      const inner = scroller.querySelector(
+        `[data-turn-index="${CSS.escape(anchor.turnIdx)}"]`
+      );
+      match = inner ? inner.closest("article.eps-item") || inner : null;
+    }
+    if (!match && anchor.snippet) {
+      const articles = scroller.querySelectorAll("article.eps-item");
+      for (const art of articles) {
+        if ((art.textContent || "").trim().slice(0, 80) === anchor.snippet) {
+          match = art;
+          break;
+        }
+      }
+    }
+
+    if (match) {
+      const scrollerRect = scroller.getBoundingClientRect();
+      const matchRect = match.getBoundingClientRect();
+      const currentOffset = matchRect.top - scrollerRect.top;
+      scroller.scrollTop = Math.max(
+        0,
+        scroller.scrollTop + (currentOffset - anchor.offsetFromTop)
+      );
+      const dist =
+        scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+      stickToBottom = dist <= 64;
+    } else if (typeof anchor.fallbackScrollTop === "number") {
+      scroller.scrollTop = anchor.fallbackScrollTop;
+      stickToBottom = false;
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Board Key, Drafts, & @mention Autocomplete (WUI-P0-04 / WUI-P1-10)
+  // ---------------------------------------------------------------------------
+
+  function getBoardBodyField(container) {
+    if (!container) return null;
+    return container.querySelector(
+      'textarea[name="board_text"], textarea[name="body"], input[name="body"]'
+    );
+  }
+
+  function resolveCurrentBoardKey(meta, scope) {
+    if (meta && meta.active_swarm_key) return String(meta.active_swarm_key);
+    if (meta && meta.active_swarm_id) {
+      return `${meta.active_swarm_host_peer || "local"}:${meta.active_swarm_id}`;
+    }
+    const container = scope || root;
+    const keyHolder = container.querySelector("[data-board-swarm-key]");
+    if (keyHolder && keyHolder.dataset.boardSwarmKey) {
+      return keyHolder.dataset.boardSwarmKey;
+    }
+    const activeSwarmBtn = root.querySelector(
+      '[data-action="open-swarm"].is-active'
+    );
+    if (activeSwarmBtn && activeSwarmBtn.dataset.swarmId) {
+      return `${activeSwarmBtn.dataset.hostPeer || "local"}:${activeSwarmBtn.dataset.swarmId}`;
+    }
+    const slugEl = container.querySelector(".eps-swarm-slug");
+    if (slugEl && slugEl.textContent) {
+      return `local:${slugEl.textContent.trim()}`;
+    }
+    return currentBoardKey || "local:default";
+  }
+
+  function saveBoardDraftFrom(scope, key) {
+    const k = key || currentBoardKey;
+    if (!k) return;
+    const field = getBoardBodyField(scope || root);
+    const urgent = (scope || root).querySelector('input[name="urgent"]');
+    if (!field && !urgent) return;
+    const prev = boardDraftState.get(k) || { text: "", urgent: false };
+    boardDraftState.set(k, {
+      text: field ? field.value : prev.text,
+      urgent: urgent ? Boolean(urgent.checked) : prev.urgent,
+    });
+  }
+
+  function restoreBoardDraftInto(scope, key, preserveDrafts) {
+    if (!key) return;
+    const saved = boardDraftState.get(key);
+    const field = getBoardBodyField(scope);
+    const urgent = scope.querySelector('input[name="urgent"]');
+    if (field && saved && typeof saved.text === "string" && preserveDrafts !== false) {
+      if (field.value !== saved.text) {
+        field.value = saved.text;
+        autoResizeTextarea(field);
+      }
+    }
+    if (urgent && saved && typeof saved.urgent === "boolean" && preserveDrafts !== false) {
+      if (urgent.checked !== saved.urgent) {
+        urgent.checked = saved.urgent;
+      }
+    }
+  }
+
+  function collectSwarmMentionCandidates() {
+    const names = new Set();
+    const activeSwarmBtn = root.querySelector(
+      '[data-action="open-swarm"].is-active'
+    );
+    const activeSwarmId = activeSwarmBtn?.dataset.swarmId || null;
+    const activeHostPeer = activeSwarmBtn?.dataset.hostPeer || "";
+
+    root.querySelectorAll('[data-action="jump-worker"][data-member]').forEach((el) => {
+      if (activeSwarmId && el.dataset.swarmId && el.dataset.swarmId !== activeSwarmId) {
+        return;
+      }
+      if (activeSwarmId && (el.dataset.hostPeer || "") !== activeHostPeer) {
+        return;
+      }
+      const m = (el.dataset.member || "").trim();
+      if (m) names.add(m);
+    });
+
+    root.querySelectorAll("[data-mention-name]").forEach((el) => {
+      const m = (el.dataset.mentionName || "").trim();
+      if (m) names.add(m);
+    });
+
+    root.querySelectorAll(".eps-board-author").forEach((el) => {
+      const m = (el.textContent || "").trim();
+      if (m && m !== "operator" && !/\s/.test(m)) names.add(m);
+    });
+
+    return Array.from(names).sort((a, b) => a.localeCompare(b));
+  }
+
+  function closeMentionMenu() {
+    if (mentionMenuState && mentionMenuState.menuEl) {
+      mentionMenuState.menuEl.remove();
+    }
+    mentionMenuState = null;
+  }
+
+  function renderMentionMenu() {
+    if (!mentionMenuState) return;
+    const { targetEl, candidates, selectedIndex } = mentionMenuState;
+    const form = targetEl.closest("form.eps-board-composer");
+    if (!form || !targetEl.isConnected || candidates.length === 0) {
+      closeMentionMenu();
+      return;
+    }
+
+    let menu = mentionMenuState.menuEl;
+    if (!menu || !menu.isConnected) {
+      menu = document.createElement("div");
+      menu.className = "eps-slash-menu eps-mention-menu";
+      menu.setAttribute("role", "listbox");
+      menu.setAttribute("aria-label", "Mention agent");
+      form.prepend(menu);
+      mentionMenuState.menuEl = menu;
+    }
+
+    menu.textContent = "";
+    candidates.forEach((name, idx) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `eps-slash-item${idx === selectedIndex ? " is-selected" : ""}`;
+      btn.setAttribute("role", "option");
+      btn.setAttribute("aria-selected", idx === selectedIndex ? "true" : "false");
+      btn.dataset.action = "select-mention";
+      btn.dataset.mentionName = name;
+      btn.textContent = `@${name}`;
+      menu.appendChild(btn);
+    });
+  }
+
+  function updateMentionMenuFor(targetEl) {
+    if (!targetEl || !supportsTextSelection(targetEl)) {
+      closeMentionMenu();
+      return;
+    }
+    const pos = targetEl.selectionStart;
+    if (typeof pos !== "number") {
+      closeMentionMenu();
+      return;
+    }
+    const before = targetEl.value.slice(0, pos);
+    const match = before.match(/(^|[\s([{-])@([a-zA-Z0-9_-]*)$/);
+    if (!match) {
+      closeMentionMenu();
+      return;
+    }
+    const query = match[2].toLowerCase();
+    const startOffset = pos - match[2].length - 1;
+    const all = collectSwarmMentionCandidates();
+    const filtered = all
+      .filter((name) => name.toLowerCase().includes(query))
+      .slice(0, 8);
+    if (filtered.length === 0) {
+      closeMentionMenu();
+      return;
+    }
+    const prevIdx =
+      mentionMenuState && mentionMenuState.targetEl === targetEl
+        ? mentionMenuState.selectedIndex
+        : 0;
+    mentionMenuState = {
+      targetEl,
+      startOffset,
+      query,
+      candidates: filtered,
+      selectedIndex: Math.min(prevIdx, filtered.length - 1),
+      menuEl: mentionMenuState ? mentionMenuState.menuEl : null,
+    };
+    renderMentionMenu();
+  }
+
+  function applyMentionCandidate(name) {
+    if (!mentionMenuState || !name) return;
+    const { targetEl, startOffset } = mentionMenuState;
+    if (!targetEl || !targetEl.isConnected) {
+      closeMentionMenu();
+      return;
+    }
+    const cursor = targetEl.selectionStart ?? targetEl.value.length;
+    const prefix = targetEl.value.slice(0, startOffset);
+    const suffix = targetEl.value.slice(cursor);
+    const insertion = `@${name} `;
+    targetEl.value = prefix + insertion + suffix;
+    const nextPos = prefix.length + insertion.length;
+    targetEl.focus({ preventScroll: true });
+    try {
+      targetEl.setSelectionRange(nextPos, nextPos);
+    } catch (_) {}
+    autoResizeTextarea(targetEl);
+    saveBoardDraftFrom(targetEl.closest(".eps-board-dock") || root, currentBoardKey);
+    closeMentionMenu();
+  }
+
+  function insertMentionIntoBoardComposer(name) {
+    const field = getBoardBodyField(root);
+    if (!field || !name) return;
+    const tokenText = `@${name} `;
+    const start = field.selectionStart ?? field.value.length;
+    const end = field.selectionEnd ?? field.value.length;
+    const needsLeadingSpace = start > 0 && !/\s$/.test(field.value.slice(0, start));
+    const inserted = (needsLeadingSpace ? " " : "") + tokenText;
+    field.value = field.value.slice(0, start) + inserted + field.value.slice(end);
+    const nextPos = start + inserted.length;
+    field.focus({ preventScroll: true });
+    try {
+      field.setSelectionRange(nextPos, nextPos);
+    } catch (_) {}
+    autoResizeTextarea(field);
+    saveBoardDraftFrom(root, currentBoardKey);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Scroll Tracking: Transcript & Board (WUI-P0-04 / WUI-P1-12)
+  // ---------------------------------------------------------------------------
+
+  function getActiveScroller() {
+    return (
+      root.querySelector('[data-scroll-key="transcript"]') ||
+      root.querySelector('[data-scroll-key="board"]')
+    );
+  }
+
   function updateJumpLatestButton(scrollerEl, knownDist) {
-    const scroller = scrollerEl || root.querySelector('[data-scroll-key="transcript"]');
+    const scroller = scrollerEl || getActiveScroller();
     const btn = root.querySelector('[data-action="jump-latest"]');
     if (!scroller || !btn) return;
+    const isBoard = scroller.dataset.scrollKey === "board";
+    const pinned = isBoard ? boardStickToBottom : stickToBottom;
     const dist =
       typeof knownDist === "number"
         ? knownDist
         : scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
-    const shouldHide = stickToBottom || dist <= 64;
+    const shouldHide = pinned || dist <= 64;
     if (btn.hidden !== shouldHide) {
       btn.hidden = shouldHide;
     }
@@ -317,6 +982,50 @@
     );
   }
 
+  function bindBoardScroller(scroller) {
+    if (!scroller || scroller._epsBound) return;
+    scroller._epsBound = true;
+
+    scroller.addEventListener(
+      "wheel",
+      (ev) => {
+        if (ev.deltaY < 0) {
+          boardStickToBottom = false;
+        }
+      },
+      { passive: true }
+    );
+    scroller.addEventListener(
+      "touchmove",
+      () => {
+        const dist = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+        if (dist > 64) boardStickToBottom = false;
+      },
+      { passive: true }
+    );
+
+    scroller.addEventListener(
+      "scroll",
+      () => {
+        if (boardScrollRafId) return;
+        boardScrollRafId = window.requestAnimationFrame(() => {
+          boardScrollRafId = 0;
+          if (!scroller.isConnected) return;
+          const dist = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+          boardStickToBottom = dist <= 64;
+          if (currentBoardKey) {
+            boardScrollState.set(currentBoardKey, {
+              scrollTop: scroller.scrollTop,
+              stickToBottom: boardStickToBottom,
+            });
+          }
+          updateJumpLatestButton(scroller, dist);
+        });
+      },
+      { passive: true }
+    );
+  }
+
   function triggerLoadOlderEntries(scroller) {
     if (!wasm) return;
     if (scroller) {
@@ -333,9 +1042,15 @@
     const scroller = root.querySelector('[data-scroll-key="transcript"]');
     const ta = root.querySelector('textarea[name="prompt"]');
     const prev = chatViewState.get(currentSessionId) || {};
+    let isPinned = stickToBottom;
+    if (scroller) {
+      const dist = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+      const hasOverflow = scroller.scrollHeight > scroller.clientHeight + 4;
+      isPinned = !hasOverflow || dist <= 64;
+    }
     chatViewState.set(currentSessionId, {
       scrollTop: scroller ? scroller.scrollTop : prev.scrollTop ?? null,
-      stickToBottom,
+      stickToBottom: isPinned,
       draft: ta ? ta.value : prev.draft ?? "",
     });
   }
@@ -360,8 +1075,443 @@
         scroller.scrollTop = scroller.scrollHeight;
       }
       updateJumpLatestButton(scroller);
+    } else {
+      stickToBottom = true;
     }
   }
+
+  // Re-pin bottom on lazy inline image load when pinned to bottom (WUI-P1-12)
+  root.addEventListener(
+    "load",
+    (ev) => {
+      if (!ev.target || ev.target.tagName !== "IMG") return;
+      const scroller = ev.target.closest(
+        '[data-scroll-key="transcript"], [data-scroll-key="board"]'
+      );
+      if (!scroller) return;
+      const isBoard = scroller.dataset.scrollKey === "board";
+      if (isBoard ? boardStickToBottom : stickToBottom) {
+        scroller.scrollTop = scroller.scrollHeight;
+        updateJumpLatestButton(scroller, 0);
+      }
+    },
+    true
+  );
+
+  // ---------------------------------------------------------------------------
+  // Modal / Drawer / Mobile Sidebar Overlay, Inert & Focus Trap (WUI-P0-02, WUI-P0-09, WUI-P1-19)
+  // ---------------------------------------------------------------------------
+
+  function getFocusableElements(container) {
+    if (!container) return [];
+    const list = Array.from(container.querySelectorAll(FOCUSABLE_SELECTOR));
+    return list.filter((el) => {
+      if (el.hidden || el.closest("[hidden], [inert]")) return false;
+      const rects = el.getClientRects();
+      return rects.length > 0;
+    });
+  }
+
+  function getActiveOverlayElement() {
+    const modalSlot = root.querySelector('[data-region="modal"]');
+    const modal = modalSlot && modalSlot.querySelector(".eps-modal");
+    if (modal) return modal;
+
+    const diagSlot = root.querySelector('[data-region="diagnostics"]');
+    const diag = diagSlot && diagSlot.querySelector(".eps-diagnostics-drawer");
+    if (diag) return diag;
+
+    const shell = root.querySelector(".eps-shell");
+    if (isCompactViewport() && shell && shell.classList.contains("has-sidebar")) {
+      const sbSlot = root.querySelector('[data-region="sidebar"]');
+      const aside = sbSlot && sbSlot.querySelector("aside, .eps-sidebar");
+      if (aside) return aside;
+    }
+
+    return null;
+  }
+
+  function syncInertAndOverlayFocus() {
+    const shell = root.querySelector(".eps-shell");
+    const sbSlot = root.querySelector('[data-region="sidebar"]');
+    const wsSlot = root.querySelector('[data-region="workspace"]');
+    const diagSlot = root.querySelector('[data-region="diagnostics"]');
+    const modalSlot = root.querySelector('[data-region="modal"]');
+
+    const modalOpen = Boolean(
+      modalSlot && modalSlot.querySelector(".eps-modal, .eps-modal-backdrop")
+    );
+    const diagOpen = Boolean(
+      diagSlot &&
+        diagSlot.querySelector(".eps-diagnostics-drawer, .eps-diag-backdrop")
+    );
+    const mobileSidebarOpen = Boolean(
+      isCompactViewport() && shell && shell.classList.contains("has-sidebar")
+    );
+
+    if (sbSlot) sbSlot.inert = modalOpen || diagOpen;
+    if (wsSlot) wsSlot.inert = modalOpen || diagOpen || mobileSidebarOpen;
+    if (diagSlot) diagSlot.inert = modalOpen;
+
+    const overlay = modalOpen
+      ? modalSlot.querySelector(".eps-modal") || modalSlot
+      : diagOpen
+        ? diagSlot.querySelector(".eps-diagnostics-drawer") || diagSlot
+        : null;
+    const overlayOpen = Boolean(overlay);
+
+    if (overlayOpen && !lastOverlayActive) {
+      if (
+        document.activeElement &&
+        root.contains(document.activeElement) &&
+        !overlay.contains(document.activeElement)
+      ) {
+        priorModalFocus = document.activeElement;
+      }
+      const autoFocusTarget =
+        overlay.querySelector("[autofocus]") ||
+        overlay.querySelector(".eps-palette-input") ||
+        overlay.querySelector(
+          'input:not([type="hidden"]):not([disabled]), textarea:not([disabled]), select:not([disabled])'
+        ) ||
+        getFocusableElements(overlay)[0];
+      if (autoFocusTarget) {
+        autoFocusTarget.focus();
+        if (
+          supportsTextSelection(autoFocusTarget) &&
+          typeof autoFocusTarget.select === "function" &&
+          autoFocusTarget.value
+        ) {
+          autoFocusTarget.select();
+        }
+      } else {
+        if (!overlay.hasAttribute("tabindex")) overlay.setAttribute("tabindex", "-1");
+        overlay.focus();
+      }
+    } else if (!overlayOpen && lastOverlayActive) {
+      if (focusComposerAfterSwitch) {
+        focusComposerAfterSwitch = false;
+        const ta = root.querySelector('textarea[name="prompt"]');
+        if (ta) ta.focus();
+      } else if (priorModalFocus && priorModalFocus.isConnected && !priorModalFocus.closest("[inert]")) {
+        priorModalFocus.focus();
+      } else {
+        const fallback =
+          root.querySelector('textarea[name="prompt"]') ||
+          root.querySelector('[data-action="toggle-sidebar"]');
+        if (fallback) fallback.focus();
+      }
+      priorModalFocus = null;
+    }
+
+    lastOverlayActive = overlayOpen;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Modal & Diagnostics Same-Kind Preservation Helpers (WUI-P0-01)
+  // ---------------------------------------------------------------------------
+
+  function extractModalKind(container) {
+    if (!container) return null;
+    const modal = container.querySelector(".eps-modal");
+    if (!modal) return null;
+    if (modal.dataset.modalKind) return `kind:${modal.dataset.modalKind}`;
+    if (modal.classList.contains("eps-palette")) return "command_palette";
+    const form = modal.querySelector("form[data-action]");
+    if (form && form.dataset.action) return `form:${form.dataset.action}`;
+    const heading = modal.querySelector("h2, h3, .eps-modal-title");
+    if (heading && heading.textContent) return `title:${heading.textContent.trim()}`;
+    return "generic_modal";
+  }
+
+  function extractModalKindFromHtml(html) {
+    if (!html || !html.trim()) return null;
+    const tpl = document.createElement("template");
+    tpl.innerHTML = html;
+    return extractModalKind(tpl.content);
+  }
+
+  function captureFormInputs(container) {
+    const entries = [];
+    if (!container) return entries;
+    const fields = container.querySelectorAll("input, textarea, select");
+    fields.forEach((el, idx) => {
+      const key = `${el.tagName}:${el.name || ""}:${el.type || ""}:${idx}`;
+      if (el.type === "checkbox" || el.type === "radio") {
+        entries.push({ key, name: el.name || "", idx, kind: "check", checked: el.checked });
+      } else {
+        entries.push({ key, name: el.name || "", idx, kind: "val", value: el.value });
+      }
+    });
+    return entries;
+  }
+
+  function restoreFormInputs(container, entries) {
+    if (!container || !entries || entries.length === 0) return;
+    const fields = container.querySelectorAll("input, textarea, select");
+    entries.forEach((entry) => {
+      const el =
+        (entry.name &&
+          container.querySelector(`[name="${CSS.escape(entry.name)}"]`)) ||
+        fields[entry.idx];
+      if (!el) return;
+      if (entry.kind === "check") {
+        el.checked = entry.checked;
+      } else if (el.value !== entry.value) {
+        el.value = entry.value;
+        if (el.tagName === "TEXTAREA") autoResizeTextarea(el);
+      }
+    });
+  }
+
+  function captureScrollPositions(container, selectors) {
+    const saved = [];
+    if (!container) return saved;
+    for (const sel of selectors) {
+      const els = container.querySelectorAll(sel);
+      els.forEach((el, idx) => {
+        if (el.scrollTop > 0) saved.push({ sel, idx, scrollTop: el.scrollTop });
+      });
+    }
+    return saved;
+  }
+
+  function restoreScrollPositions(container, saved) {
+    if (!container || !saved || saved.length === 0) return;
+    for (const item of saved) {
+      const els = container.querySelectorAll(item.sel);
+      const target = els[item.idx];
+      if (target) target.scrollTop = item.scrollTop;
+    }
+  }
+
+  function patchModalRegion(preserveDrafts) {
+    const modalSlot = root.querySelector('[data-region="modal"]');
+    if (!modalSlot) return;
+    const nextHtml = renderRegionStr(REGION_MODAL);
+    if (lastRegionHtml.get(REGION_MODAL) === nextHtml) {
+      syncInertAndOverlayFocus();
+      return;
+    }
+
+    const prevKind = extractModalKind(modalSlot);
+    const nextKind = extractModalKindFromHtml(nextHtml);
+    const sameModalOpen = Boolean(prevKind && nextKind && prevKind === nextKind);
+
+    const savedFocus = sameModalOpen ? captureFocusDescriptor(modalSlot) : null;
+    const savedInputs =
+      sameModalOpen && preserveDrafts !== false ? captureFormInputs(modalSlot) : null;
+    const savedScrolls = sameModalOpen
+      ? captureScrollPositions(modalSlot, [
+          ".eps-modal-body",
+          ".eps-modal-form",
+          ".eps-palette-results",
+          ".eps-modal",
+          "[data-scroll-key]",
+        ])
+      : null;
+
+    modalSlot.innerHTML = nextHtml;
+    lastRegionHtml.set(REGION_MODAL, nextHtml);
+    lastRegionHtml.delete(REGION_PALETTE_LIST);
+
+    if (sameModalOpen) {
+      if (savedInputs) restoreFormInputs(modalSlot, savedInputs);
+      if (savedScrolls) restoreScrollPositions(modalSlot, savedScrolls);
+      if (savedFocus) restoreFocusDescriptor(modalSlot, savedFocus);
+    }
+
+    syncInertAndOverlayFocus();
+  }
+
+  function patchDiagnosticsRegion() {
+    const diagSlot = root.querySelector('[data-region="diagnostics"]');
+    if (!diagSlot) return;
+    const nextHtml = renderRegionStr(REGION_DIAGNOSTICS);
+    if (lastRegionHtml.get(REGION_DIAGNOSTICS) === nextHtml) {
+      syncInertAndOverlayFocus();
+      return;
+    }
+
+    const wasOpen = Boolean(diagSlot.querySelector(".eps-diagnostics-drawer"));
+    const willOpen = Boolean(nextHtml && nextHtml.includes("eps-diagnostics-drawer"));
+    const stayOpen = wasOpen && willOpen;
+
+    const savedFocus = stayOpen ? captureFocusDescriptor(diagSlot) : null;
+    const savedScrolls = stayOpen
+      ? captureScrollPositions(diagSlot, [".eps-diag-body", "[data-scroll-key]"])
+      : null;
+    const openDetailsIndices = stayOpen
+      ? Array.from(diagSlot.querySelectorAll("details")).map((d) => d.open)
+      : null;
+
+    diagSlot.innerHTML = nextHtml;
+    lastRegionHtml.set(REGION_DIAGNOSTICS, nextHtml);
+
+    if (stayOpen) {
+      if (openDetailsIndices) {
+        const nextDetails = diagSlot.querySelectorAll("details");
+        openDetailsIndices.forEach((isOpen, idx) => {
+          if (nextDetails[idx]) nextDetails[idx].open = isOpen;
+        });
+      }
+      if (savedScrolls) restoreScrollPositions(diagSlot, savedScrolls);
+      if (savedFocus) restoreFocusDescriptor(diagSlot, savedFocus);
+    }
+
+    syncInertAndOverlayFocus();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Hash / History View Sync & Back/Forward Navigation (WUI-P0-05)
+  // ---------------------------------------------------------------------------
+
+  function computeViewHash(meta) {
+    if (!meta) return "";
+    if (meta.active_view === "inbox") return "#inbox";
+    if (meta.active_view === "board" || meta.active_view === "agents") {
+      const boardKey = resolveCurrentBoardKey(meta, root);
+      const colonIdx = boardKey.indexOf(":");
+      const hostPeer = colonIdx >= 0 ? boardKey.slice(0, colonIdx) : "local";
+      const swarmId = colonIdx >= 0 ? boardKey.slice(colonIdx + 1) : boardKey;
+      if (!swarmId || swarmId === "default") return "";
+      const peerSeg =
+        hostPeer && hostPeer !== "local" ? `/${encodeURIComponent(hostPeer)}` : "";
+      return `#swarm/${encodeURIComponent(swarmId)}/${meta.active_view}${peerSeg}`;
+    }
+    if (meta.active_view === "transcript") {
+      const cosActive = Boolean(
+        meta.is_cos ||
+          root.querySelector('[data-action="open-user-agent"].is-active, [data-action="open-cos"].is-active')
+      );
+      if (cosActive) return "#cos";
+      if (meta.active_session_id) {
+        return `#session/${encodeURIComponent(meta.active_session_id)}`;
+      }
+    }
+    return "";
+  }
+
+  function syncHistoryHash(meta) {
+    if (isApplyingPopstate || !window.history) return;
+    if (initialBootHash && !initialHashApplied) return;
+    const nextHash = computeViewHash(meta);
+    if (!nextHash) return;
+    if (nextHash === lastPushedHash || nextHash === window.location.hash) {
+      lastPushedHash = nextHash;
+      return;
+    }
+    lastPushedHash = nextHash;
+    if (!hasSyncedInitialHash) {
+      hasSyncedInitialHash = true;
+      if (window.history.replaceState) {
+        window.history.replaceState(
+          { epsHash: nextHash },
+          "",
+          window.location.pathname + nextHash
+        );
+      }
+    } else if (window.history.pushState) {
+      window.history.pushState(
+        { epsHash: nextHash },
+        "",
+        window.location.pathname + nextHash
+      );
+    }
+  }
+
+  function parseHashRoute(hash) {
+    const clean = String(hash || "").replace(/^#/, "").trim();
+    if (!clean) return null;
+    if (clean === "inbox") return { kind: "inbox" };
+    if (clean === "cos") return { kind: "cos" };
+    const parts = clean.split("/").map((seg) => {
+      try {
+        return decodeURIComponent(seg);
+      } catch (_) {
+        return seg;
+      }
+    });
+    if (parts[0] === "session" && parts[1]) {
+      return { kind: "session", sessionId: parts[1] };
+    }
+    if (parts[0] === "swarm" && parts[1]) {
+      const tab =
+        parts[2] === "board" || parts[2] === "agents" || parts[2] === "chat"
+          ? parts[2]
+          : "board";
+      const hostPeer = parts[3] || null;
+      return { kind: "swarm", swarmId: parts[1], tab, hostPeer };
+    }
+    return null;
+  }
+
+  function applyHashRoute(hash) {
+    if (!wasm) return false;
+    const route = parseHashRoute(hash);
+    if (!route) return false;
+    isApplyingPopstate = true;
+    try {
+      if (route.kind === "inbox") {
+        dispatchUiEvent({ type: "open_inbox" }, true);
+      } else if (route.kind === "cos") {
+        saveCurrentChatViewState();
+        dispatchUiEvent({ type: "open_user_agent" }, true);
+      } else if (route.kind === "session") {
+        saveCurrentChatViewState();
+        optimisticHighlightSidebarSession(route.sessionId);
+        dispatchUiEvent({ type: "open_session", session_id: route.sessionId });
+      } else if (route.kind === "swarm") {
+        dispatchUiEvent(
+          {
+            type: "open_swarm",
+            swarm_id: route.swarmId,
+            host_peer: route.hostPeer,
+          },
+          true
+        );
+        if (route.tab && route.tab !== "board") {
+          dispatchUiEvent({ type: "switch_swarm_tab", tab: route.tab }, true);
+        }
+      }
+      lastPushedHash = hash;
+      hasSyncedInitialHash = true;
+      return true;
+    } finally {
+      isApplyingPopstate = false;
+    }
+  }
+
+  function maybeApplyInitialBootHash() {
+    if (initialHashApplied) return;
+    if (!initialBootHash) {
+      initialHashApplied = true;
+      return;
+    }
+    if (!wasm) return;
+    initialHashApplied = true;
+    applyHashRoute(initialBootHash);
+  }
+
+  window.addEventListener("popstate", () => {
+    if (window.location.hash && window.location.hash !== lastPushedHash) {
+      applyHashRoute(window.location.hash);
+    }
+  });
+
+  window.addEventListener("hashchange", () => {
+    if (
+      !isApplyingPopstate &&
+      window.location.hash &&
+      window.location.hash !== lastPushedHash
+    ) {
+      applyHashRoute(window.location.hash);
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Shell Mount & Targeted Region Patching (WUI-P0-01, WUI-P0-02, WUI-P0-04, WUI-P1-12)
+  // ---------------------------------------------------------------------------
 
   function applyShellClasses(meta) {
     const shell = root.querySelector(".eps-shell");
@@ -375,64 +1525,51 @@
     shell.dataset.theme = meta.theme;
     shell.dataset.diagnosticsOpen = meta.diagnostics_open ? "1" : "0";
 
+    // Apply DOM theme attribute without writing localStorage.eps_theme on cold load (WUI-P1-17)
     if (lastSyncedTheme !== meta.theme) {
       lastSyncedTheme = meta.theme;
       document.documentElement.dataset.theme = meta.theme;
-      storageSet(STORAGE_KEYS.theme, meta.theme);
     }
-    const sbVal = meta.sidebar_open ? "1" : "0";
-    if (lastSyncedSidebar !== sbVal) {
-      lastSyncedSidebar = sbVal;
-      storageSet(STORAGE_KEYS.sidebar, sbVal);
-    }
-  }
 
-  function syncModalFocus(modalSlot) {
-    const modalOpen = Boolean(modalSlot && modalSlot.querySelector(".eps-modal"));
-    if (modalOpen && !lastModalActive) {
-      if (document.activeElement && root.contains(document.activeElement)) {
-        priorModalFocus = document.activeElement;
-      }
-      const autoFocusTarget =
-        modalSlot.querySelector(".eps-palette-input") ||
-        modalSlot.querySelector('.eps-modal input[type="text"]');
-      if (autoFocusTarget) {
-        autoFocusTarget.focus();
-        if (typeof autoFocusTarget.select === "function" && autoFocusTarget.value) {
-          autoFocusTarget.select();
-        }
-      }
-    } else if (!modalOpen && lastModalActive) {
-      if (focusComposerAfterSwitch) {
-        focusComposerAfterSwitch = false;
-        const ta = root.querySelector('textarea[name="prompt"]');
-        if (ta) ta.focus();
-      } else if (priorModalFocus && priorModalFocus.isConnected) {
-        priorModalFocus.focus();
-      }
-      priorModalFocus = null;
-    }
-    lastModalActive = modalOpen;
+    // Do NOT overwrite localStorage.eps_sidebar_open here (WUI-P0-02):
+    // desktop toggle explicitly persists it.
+    syncInertAndOverlayFocus();
   }
 
   function mountFullShell() {
+    lastRegionHtml.clear();
     const len = wasm.render_html();
     const ptr = wasm.last_html_ptr();
     root.innerHTML = readBuffer(ptr, len);
     const meta = JSON.parse(renderRegionStr(REGION_SHELL_META));
     lastShellMeta = meta;
     currentSessionId = meta.active_session_id || null;
+    currentView = meta.active_view || null;
+    currentBoardKey =
+      currentView === "board" ? resolveCurrentBoardKey(meta, root) : null;
     currentTranscriptVersion = meta.transcript_version || 0;
     currentShowTrace = Boolean(meta.show_trace);
     currentComposerTextVersion = meta.composer_text_version || 0;
     applyShellClasses(meta);
-    const scroller = root.querySelector('[data-scroll-key="transcript"]');
-    if (scroller) {
-      bindTranscriptScroller(scroller);
-      if (stickToBottom) scroller.scrollTop = scroller.scrollHeight;
-      updateJumpLatestButton(scroller);
+
+    const txScroller = root.querySelector('[data-scroll-key="transcript"]');
+    if (txScroller) {
+      bindTranscriptScroller(txScroller);
+      if (stickToBottom) txScroller.scrollTop = txScroller.scrollHeight;
+      updateJumpLatestButton(txScroller);
     }
-    syncModalFocus(root.querySelector('[data-region="modal"]'));
+    const boardScroller = root.querySelector('[data-scroll-key="board"]');
+    if (boardScroller) {
+      bindBoardScroller(boardScroller);
+      boardStickToBottom = true;
+      boardScroller.scrollTop = boardScroller.scrollHeight;
+      updateJumpLatestButton(boardScroller, 0);
+    }
+
+    syncInertAndOverlayFocus();
+    if (wsAuthBlocked && wsAuthErrorReason) {
+      renderAuthBanner(wsAuthErrorReason);
+    }
   }
 
   function applyDirtyRegions(preserveDrafts) {
@@ -451,13 +1588,33 @@
     function patchComposerRegion(syncTextareaFromWasm) {
       const composerSlot = root.querySelector('[data-region="composer"]');
       if (!composerSlot) return;
+      const nextHtml = renderRegionStr(REGION_COMPOSER);
+      if (lastRegionHtml.get(REGION_COMPOSER) === nextHtml && !syncTextareaFromWasm) {
+        return;
+      }
+
       const prevTa = composerSlot.querySelector('textarea[name="prompt"]');
       const hadFocus = Boolean(prevTa && document.activeElement === prevTa);
       const prevVal = prevTa ? prevTa.value : null;
       const prevSelStart = hadFocus ? prevTa.selectionStart : null;
       const prevSelEnd = hadFocus ? prevTa.selectionEnd : null;
+      const prevPopover = composerSlot.querySelector("details.eps-model-popover");
+      const wasPopoverOpen = Boolean(
+        (prevPopover && prevPopover.open) || modelPopoverOpen
+      );
+      const savedOtherFocus = !hadFocus
+        ? captureFocusDescriptor(composerSlot)
+        : null;
 
-      composerSlot.innerHTML = renderRegionStr(REGION_COMPOSER);
+      composerSlot.innerHTML = nextHtml;
+      lastRegionHtml.set(REGION_COMPOSER, nextHtml);
+      lastRegionHtml.delete(REGION_SLASH_MENU);
+
+      const nextPopover = composerSlot.querySelector("details.eps-model-popover");
+      if (nextPopover && wasPopoverOpen) {
+        nextPopover.open = true;
+        modelPopoverOpen = true;
+      }
 
       const nextTa = composerSlot.querySelector('textarea[name="prompt"]');
       if (nextTa) {
@@ -483,15 +1640,35 @@
           }
         }
       }
+      if (!hadFocus && savedOtherFocus) {
+        restoreFocusDescriptor(composerSlot, savedOtherFocus);
+      }
     }
 
     // Fast path 1: Active streaming delta (plus optional composer busy toggle on TurnStarted)
     if (mask === DIRTY_STREAM_TAIL || mask === (DIRTY_STREAM_TAIL | DIRTY_COMPOSER)) {
       if (currentSessionId) transcriptDomCache.delete(currentSessionId);
+      const scroller = root.querySelector('[data-scroll-key="transcript"]');
+      const prevDist = scroller
+        ? scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight
+        : 0;
+      const hasOverflow = scroller
+        ? scroller.scrollHeight > scroller.clientHeight + 4
+        : false;
+      const wasNearBottom = scroller
+        ? !hasOverflow || prevDist <= 64
+        : stickToBottom;
+      if (!wasNearBottom) stickToBottom = false;
+
       let patched = false;
       const proseEl = root.querySelector(".eps-assistant.is-streaming .eps-prose");
       if (proseEl) {
-        proseEl.innerHTML = renderRegionStr(REGION_STREAM_TAIL);
+        const tailHtml = renderRegionStr(REGION_STREAM_TAIL);
+        if (lastRegionHtml.get(REGION_STREAM_TAIL) !== tailHtml) {
+          proseEl.innerHTML = tailHtml;
+          lastRegionHtml.set(REGION_STREAM_TAIL, tailHtml);
+          lastRegionHtml.delete(REGION_TRANSCRIPT);
+        }
         patched = true;
       } else {
         const section = root.querySelector(".eps-transcript");
@@ -501,12 +1678,16 @@
             const tpl = document.createElement("template");
             tpl.innerHTML = articleHtml;
             const newArticle = tpl.content.firstElementChild;
-            const existingStreaming = section.querySelector(".eps-assistant.is-streaming");
+            const existingStreaming = section.querySelector(
+              ".eps-assistant.is-streaming"
+            );
             if (existingStreaming && newArticle) {
               existingStreaming.replaceWith(newArticle);
+              lastRegionHtml.delete(REGION_TRANSCRIPT);
               patched = true;
             } else if (newArticle) {
               section.appendChild(newArticle);
+              lastRegionHtml.delete(REGION_TRANSCRIPT);
               patched = true;
             }
           }
@@ -515,15 +1696,23 @@
       if (!patched) {
         const txSlot = root.querySelector('[data-region="transcript"]');
         if (txSlot) {
-          txSlot.innerHTML = renderRegionStr(REGION_TRANSCRIPT);
+          const txHtml = renderRegionStr(REGION_TRANSCRIPT);
+          if (lastRegionHtml.get(REGION_TRANSCRIPT) !== txHtml) {
+            const savedBash = captureBashOutputScrolls(txSlot);
+            txSlot.innerHTML = txHtml;
+            lastRegionHtml.set(REGION_TRANSCRIPT, txHtml);
+            restoreBashOutputScrolls(txSlot, savedBash);
+          }
         }
       }
       if (mask & DIRTY_COMPOSER) {
         patchComposerRegion(false);
       }
-      if (stickToBottom) {
-        const scroller = root.querySelector('[data-scroll-key="transcript"]');
-        if (scroller) scroller.scrollTop = scroller.scrollHeight;
+      if (scroller && wasNearBottom && stickToBottom) {
+        scroller.scrollTop = scroller.scrollHeight;
+        updateJumpLatestButton(scroller, 0);
+      } else if (scroller) {
+        updateJumpLatestButton(scroller);
       }
       return;
     }
@@ -532,7 +1721,11 @@
     if (mask === DIRTY_PALETTE_LIST) {
       const listSlot = root.querySelector('[data-region="palette-list"]');
       if (listSlot) {
-        listSlot.innerHTML = renderRegionStr(REGION_PALETTE_LIST);
+        const nextHtml = renderRegionStr(REGION_PALETTE_LIST);
+        if (lastRegionHtml.get(REGION_PALETTE_LIST) !== nextHtml) {
+          listSlot.innerHTML = nextHtml;
+          lastRegionHtml.set(REGION_PALETTE_LIST, nextHtml);
+        }
         scrollSelectedIntoView(".eps-palette-item.is-selected");
         return;
       }
@@ -542,26 +1735,39 @@
     if (mask === DIRTY_SLASH_MENU) {
       const slashSlot = root.querySelector('[data-region="slash-menu"]');
       if (slashSlot) {
-        slashSlot.innerHTML = renderRegionStr(REGION_SLASH_MENU);
+        const nextHtml = renderRegionStr(REGION_SLASH_MENU);
+        if (lastRegionHtml.get(REGION_SLASH_MENU) !== nextHtml) {
+          slashSlot.innerHTML = nextHtml;
+          lastRegionHtml.set(REGION_SLASH_MENU, nextHtml);
+        }
         scrollSelectedIntoView(".eps-slash-item.is-selected");
         return;
       }
     }
 
     const meta = JSON.parse(renderRegionStr(REGION_SHELL_META));
+    const prevView = currentView;
+    const prevBoardKey = currentBoardKey;
     const prevSessionId = currentSessionId;
     const prevVersion = currentTranscriptVersion;
     const prevShowTrace = currentShowTrace;
     const prevComposerTextVersion = currentComposerTextVersion;
     const nextSessionId = meta.active_session_id || null;
+    const nextView = meta.active_view || null;
     const nextVersion = meta.transcript_version || 0;
     const nextShowTrace = Boolean(meta.show_trace);
     const nextComposerTextVersion = meta.composer_text_version || 0;
     const sessionChanged = prevSessionId !== nextSessionId;
-    if (sessionChanged) {
-      pendingOlderAnchor = null;
-      if (prevSessionId) {
-        saveCurrentChatViewState();
+    const viewChanged = prevView !== nextView;
+
+    // Save chat view state when switching sessions OR navigating away from transcript (WUI-P1-12)
+    if (
+      (sessionChanged || (prevView === "transcript" && nextView !== "transcript")) &&
+      prevSessionId
+    ) {
+      saveCurrentChatViewState();
+      if (sessionChanged) {
+        pendingOlderAnchor = null;
         const prevTxSlot = root.querySelector('[data-region="transcript"]');
         const prevSection = prevTxSlot ? prevTxSlot.firstElementChild : null;
         if (prevSection && !prevSection.querySelector(".eps-transcript-loading")) {
@@ -573,8 +1779,28 @@
         }
       }
     }
+
+    // Save board draft & scroll before leaving or re-rendering Board
+    if (prevView === "board" && prevBoardKey) {
+      saveBoardDraftFrom(root, prevBoardKey);
+      const prevBoardScroller = root.querySelector('[data-scroll-key="board"]');
+      if (prevBoardScroller) {
+        const dist =
+          prevBoardScroller.scrollHeight -
+          prevBoardScroller.scrollTop -
+          prevBoardScroller.clientHeight;
+        const hasOverflow =
+          prevBoardScroller.scrollHeight > prevBoardScroller.clientHeight + 4;
+        boardScrollState.set(prevBoardKey, {
+          scrollTop: prevBoardScroller.scrollTop,
+          stickToBottom: !hasOverflow || dist <= 64,
+        });
+      }
+    }
+
     lastShellMeta = meta;
     currentSessionId = nextSessionId;
+    currentView = nextView;
     currentTranscriptVersion = nextVersion;
     currentShowTrace = nextShowTrace;
     currentComposerTextVersion = nextComposerTextVersion;
@@ -586,44 +1812,220 @@
     if (mask & DIRTY_SIDEBAR) {
       const sbSlot = root.querySelector('[data-region="sidebar"]');
       if (sbSlot) {
-        const prevSbScroll = sbSlot.querySelector(".eps-sidebar-scroll")?.scrollTop ?? 0;
-        sbSlot.innerHTML = renderRegionStr(REGION_SIDEBAR);
-        const nextSbScroll = sbSlot.querySelector(".eps-sidebar-scroll");
-        if (nextSbScroll && prevSbScroll > 0) nextSbScroll.scrollTop = prevSbScroll;
+        const nextSbHtml = renderRegionStr(REGION_SIDEBAR);
+        if (lastRegionHtml.get(REGION_SIDEBAR) !== nextSbHtml) {
+          const prevSbScroll =
+            sbSlot.querySelector(".eps-sidebar-scroll")?.scrollTop ?? 0;
+          const savedSbFocus = captureFocusDescriptor(sbSlot);
+          sbSlot.innerHTML = nextSbHtml;
+          lastRegionHtml.set(REGION_SIDEBAR, nextSbHtml);
+          const nextSbScroll = sbSlot.querySelector(".eps-sidebar-scroll");
+          if (nextSbScroll && prevSbScroll > 0) nextSbScroll.scrollTop = prevSbScroll;
+          if (savedSbFocus) restoreFocusDescriptor(sbSlot, savedSbFocus);
+        }
       }
     }
 
     const txSlot = root.querySelector('[data-region="transcript"]');
     const hdrSlot = root.querySelector('[data-region="header"]');
-    const stayInTranscript = Boolean(txSlot && hdrSlot && meta.active_view === "transcript");
+    const stayInTranscript = Boolean(txSlot && hdrSlot && nextView === "transcript");
 
     if (mask & DIRTY_WORKSPACE && !stayInTranscript) {
       const wsSlot = root.querySelector('[data-region="workspace"]');
       if (wsSlot) {
-        const prevTaVal = preserveDrafts
-          ? wsSlot.querySelector('textarea[name="prompt"]')?.value ?? null
-          : null;
-        wsSlot.innerHTML = renderRegionStr(REGION_WORKSPACE);
-        const scroller = wsSlot.querySelector('[data-scroll-key="transcript"]');
-        if (scroller) {
-          bindTranscriptScroller(scroller);
-          if (sessionChanged) {
-            restoreChatViewStateFor(nextSessionId);
-          } else if (stickToBottom) {
-            scroller.scrollTop = scroller.scrollHeight;
-            updateJumpLatestButton(scroller);
+        const nextWsHtml = renderRegionStr(REGION_WORKSPACE);
+        if (lastRegionHtml.get(REGION_WORKSPACE) !== nextWsHtml) {
+          // Capture all live workspace UI state before patching (WUI-P0-01)
+          const savedWsFocus = !viewChanged ? captureFocusDescriptor(wsSlot) : null;
+          const prevTaVal = preserveDrafts
+            ? wsSlot.querySelector('textarea[name="prompt"]')?.value ?? null
+            : null;
+          const prevPopover = wsSlot.querySelector("details.eps-model-popover");
+          const wasPopoverOpen = Boolean(
+            (prevPopover && prevPopover.open) || modelPopoverOpen
+          );
+          const prevBashScrolls = captureBashOutputScrolls(wsSlot);
+
+          // Agents filter input snapshot
+          const prevAgentsFilterEl = wsSlot.querySelector(
+            'input[data-action="agents-filter"]'
+          );
+          const savedAgentsFilter =
+            prevAgentsFilterEl && preserveDrafts !== false
+              ? prevAgentsFilterEl.value
+              : null;
+
+          // Inbox reply & deny-reason inputs keyed by card/item ID
+          const savedInboxInputs = new Map();
+          if (preserveDrafts !== false) {
+            wsSlot
+              .querySelectorAll(
+                'form[data-action="respond-card-form"] input[name="card_reply"], input[name="deny_reason"]'
+              )
+              .forEach((inp) => {
+                const form = inp.closest("form[data-card-id]");
+                const card = inp.closest("[data-card-id], [data-item-id]");
+                const id =
+                  (form && form.dataset.cardId) ||
+                  (card && (card.dataset.cardId || card.dataset.itemId));
+                if (id && inp.value) {
+                  savedInboxInputs.set(`${inp.name}:${id}`, inp.value);
+                }
+              });
           }
-        }
-        if (prevTaVal !== null && !sessionChanged) {
-          const nextTa = wsSlot.querySelector('textarea[name="prompt"]');
-          if (nextTa && nextTa.value === "" && prevTaVal !== "") {
-            nextTa.value = prevTaVal;
-            autoResizeTextarea(nextTa);
+
+          // Previous scroll positions
+          const prevBoardScroller = wsSlot.querySelector('[data-scroll-key="board"]');
+          const prevBoardScrollTop = prevBoardScroller ? prevBoardScroller.scrollTop : 0;
+          const prevBoardDist = prevBoardScroller
+            ? prevBoardScroller.scrollHeight -
+              prevBoardScroller.scrollTop -
+              prevBoardScroller.clientHeight
+            : 0;
+          const prevBoardHasOverflow = prevBoardScroller
+            ? prevBoardScroller.scrollHeight > prevBoardScroller.clientHeight + 4
+            : false;
+          const prevBoardWasNearBottom = prevBoardScroller
+            ? !prevBoardHasOverflow || prevBoardDist <= 64
+            : true;
+
+          const prevGenericScroll = wsSlot.querySelector(".eps-center-scroll");
+          const prevGenericScrollTop = prevGenericScroll
+            ? prevGenericScroll.scrollTop
+            : 0;
+
+          closeMentionMenu();
+          wsSlot.innerHTML = nextWsHtml;
+          lastRegionHtml.set(REGION_WORKSPACE, nextWsHtml);
+          invalidateWorkspaceInnerCache();
+
+          const nextPopover = wsSlot.querySelector("details.eps-model-popover");
+          if (nextPopover && wasPopoverOpen) {
+            nextPopover.open = true;
+            modelPopoverOpen = true;
+          }
+
+          // Restore Transcript if now in transcript view
+          const nextTxScroller = wsSlot.querySelector('[data-scroll-key="transcript"]');
+          if (nextTxScroller) {
+            bindTranscriptScroller(nextTxScroller);
+            restoreBashOutputScrolls(wsSlot, prevBashScrolls);
+            if (pendingTraceAnchor) {
+              applyTraceViewportAnchor(nextTxScroller, pendingTraceAnchor);
+              pendingTraceAnchor = null;
+            } else if (sessionChanged || viewChanged) {
+              restoreChatViewStateFor(nextSessionId);
+            } else if (stickToBottom) {
+              nextTxScroller.scrollTop = nextTxScroller.scrollHeight;
+            }
+            updateJumpLatestButton(nextTxScroller);
+          }
+
+          if (prevTaVal !== null && !sessionChanged && !viewChanged) {
+            const nextTa = wsSlot.querySelector('textarea[name="prompt"]');
+            if (nextTa && nextTa.value === "" && prevTaVal !== "") {
+              nextTa.value = prevTaVal;
+              autoResizeTextarea(nextTa);
+            }
+          }
+
+          // Restore Board scroll & per-swarm drafts (WUI-P0-04 / WUI-P1-10)
+          const nextBoardScroller = wsSlot.querySelector('[data-scroll-key="board"]');
+          if (nextBoardScroller) {
+            const nextBoardKey = resolveCurrentBoardKey(meta, wsSlot);
+            const boardSwarmChanged =
+              prevView !== "board" || prevBoardKey !== nextBoardKey;
+            currentBoardKey = nextBoardKey;
+            bindBoardScroller(nextBoardScroller);
+            restoreBoardDraftInto(wsSlot, nextBoardKey, preserveDrafts);
+
+            if (pendingBoardLoadMoreAnchor) {
+              const delta =
+                nextBoardScroller.scrollHeight -
+                pendingBoardLoadMoreAnchor.scrollHeight;
+              nextBoardScroller.scrollTop =
+                pendingBoardLoadMoreAnchor.scrollTop + Math.max(0, delta);
+              boardStickToBottom = false;
+              pendingBoardLoadMoreAnchor = null;
+            } else if (boardSwarmChanged) {
+              const savedScroll = boardScrollState.get(nextBoardKey);
+              if (
+                (prevView === "agents" || prevView === "transcript") &&
+                savedScroll &&
+                savedScroll.stickToBottom === false &&
+                typeof savedScroll.scrollTop === "number"
+              ) {
+                boardStickToBottom = false;
+                nextBoardScroller.scrollTop = savedScroll.scrollTop;
+              } else {
+                // Every Swarm Board opens pinned at the bottom (latest post)!
+                boardStickToBottom = true;
+                nextBoardScroller.scrollTop = nextBoardScroller.scrollHeight;
+              }
+            } else if (prevBoardWasNearBottom) {
+              boardStickToBottom = true;
+              nextBoardScroller.scrollTop = nextBoardScroller.scrollHeight;
+            } else {
+              boardStickToBottom = false;
+              nextBoardScroller.scrollTop = prevBoardScrollTop;
+            }
+            updateJumpLatestButton(nextBoardScroller);
+          } else {
+            currentBoardKey = null;
+            pendingBoardLoadMoreAnchor = null;
+          }
+
+          // Restore Agents filter input (WUI-P0-01)
+          if (savedAgentsFilter !== null) {
+            const nextAgentsFilter = wsSlot.querySelector(
+              'input[data-action="agents-filter"]'
+            );
+            if (nextAgentsFilter && nextAgentsFilter.value !== savedAgentsFilter) {
+              nextAgentsFilter.value = savedAgentsFilter;
+            }
+          }
+
+          // Restore Inbox reply & deny-reason inputs (WUI-P0-01)
+          if (savedInboxInputs.size > 0) {
+            wsSlot
+              .querySelectorAll(
+                'form[data-action="respond-card-form"] input[name="card_reply"], input[name="deny_reason"]'
+              )
+              .forEach((inp) => {
+                const form = inp.closest("form[data-card-id]");
+                const card = inp.closest("[data-card-id], [data-item-id]");
+                const id =
+                  (form && form.dataset.cardId) ||
+                  (card && (card.dataset.cardId || card.dataset.itemId));
+                if (id) {
+                  const val = savedInboxInputs.get(`${inp.name}:${id}`);
+                  if (typeof val === "string" && inp.value !== val) {
+                    inp.value = val;
+                  }
+                }
+              });
+          }
+
+          // Restore scrollTop on Agents/Inbox non-board center scroll
+          if (!nextBoardScroller && !nextTxScroller && !viewChanged && prevGenericScrollTop > 0) {
+            const nextGenericScroll = wsSlot.querySelector(".eps-center-scroll");
+            if (nextGenericScroll) nextGenericScroll.scrollTop = prevGenericScrollTop;
+          }
+
+          if (savedWsFocus) {
+            restoreFocusDescriptor(wsSlot, savedWsFocus);
+          }
+          if (wsAuthBlocked && wsAuthErrorReason) {
+            renderAuthBanner(wsAuthErrorReason);
           }
         }
       }
     } else {
-      const cachedDom = sessionChanged && nextSessionId ? transcriptDomCache.get(nextSessionId) : null;
+      currentBoardKey = null;
+      const cachedDom =
+        sessionChanged && nextSessionId
+          ? transcriptDomCache.get(nextSessionId)
+          : null;
       const domHit =
         cachedDom &&
         cachedDom.version === nextVersion &&
@@ -632,27 +2034,62 @@
           : null;
 
       if ((mask & (DIRTY_HEADER | DIRTY_WORKSPACE)) && hdrSlot) {
-        hdrSlot.innerHTML = renderRegionStr(REGION_HEADER);
+        const nextHdrHtml = renderRegionStr(REGION_HEADER);
+        if (lastRegionHtml.get(REGION_HEADER) !== nextHdrHtml) {
+          const savedHdrFocus = captureFocusDescriptor(hdrSlot);
+          hdrSlot.innerHTML = nextHdrHtml;
+          lastRegionHtml.set(REGION_HEADER, nextHdrHtml);
+          if (savedHdrFocus) restoreFocusDescriptor(hdrSlot, savedHdrFocus);
+        }
       }
+
       if ((mask & (DIRTY_TRANSCRIPT | DIRTY_WORKSPACE)) && txSlot) {
         const scroller = root.querySelector('[data-scroll-key="transcript"]');
         const prevScrollTop = scroller ? scroller.scrollTop : 0;
         const prevDistFromBottom = scroller
           ? scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight
           : 0;
-        const wasNearBottom = stickToBottom || prevDistFromBottom <= 64;
+        const hasOverflow = scroller
+          ? scroller.scrollHeight > scroller.clientHeight + 4
+          : false;
+        // Strict actual-position check prevents WS updates from yanking scrolled-up users (WUI-P1-12)
+        const wasNearBottom = scroller
+          ? !hasOverflow || prevDistFromBottom <= 64
+          : stickToBottom;
+        if (!wasNearBottom) stickToBottom = false;
 
+        let didMutateTranscript = false;
         if (domHit && domHit.node) {
           // O(1) pointer swap of live detached DOM subtree — zero HTML parsing!
           txSlot.replaceChildren(domHit.node);
+          lastRegionHtml.delete(REGION_TRANSCRIPT);
+          lastRegionHtml.delete(REGION_STREAM_TAIL);
+          didMutateTranscript = true;
         } else {
-          txSlot.innerHTML = renderRegionStr(REGION_TRANSCRIPT);
+          const nextTxHtml = renderRegionStr(REGION_TRANSCRIPT);
+          if (lastRegionHtml.get(REGION_TRANSCRIPT) !== nextTxHtml || sessionChanged) {
+            const savedBashScrolls = !sessionChanged
+              ? captureBashOutputScrolls(txSlot)
+              : null;
+            const savedTxFocus = !sessionChanged
+              ? captureFocusDescriptor(txSlot)
+              : null;
+            txSlot.innerHTML = nextTxHtml;
+            lastRegionHtml.set(REGION_TRANSCRIPT, nextTxHtml);
+            lastRegionHtml.delete(REGION_STREAM_TAIL);
+            if (savedBashScrolls) restoreBashOutputScrolls(txSlot, savedBashScrolls);
+            if (savedTxFocus) restoreFocusDescriptor(txSlot, savedTxFocus);
+            didMutateTranscript = true;
+          }
         }
 
-        if (scroller) {
+        if (scroller && (didMutateTranscript || sessionChanged || pendingTraceAnchor || pendingOlderAnchor)) {
           scroller.classList.toggle("is-empty", Boolean(meta.is_empty));
           bindTranscriptScroller(scroller);
-          if (sessionChanged) {
+          if (pendingTraceAnchor) {
+            applyTraceViewportAnchor(scroller, pendingTraceAnchor);
+            pendingTraceAnchor = null;
+          } else if (sessionChanged) {
             restoreChatViewStateFor(nextSessionId);
           } else if (pendingOlderAnchor) {
             const delta = scroller.scrollHeight - pendingOlderAnchor.scrollHeight;
@@ -667,38 +2104,39 @@
           updateJumpLatestButton(scroller);
         }
       }
+
       if (mask & (DIRTY_COMPOSER | DIRTY_WORKSPACE)) {
         const syncText =
+          sessionChanged ||
           !preserveDrafts ||
           nextComposerTextVersion !== prevComposerTextVersion;
         patchComposerRegion(syncText);
         if (sessionChanged) {
           const saved = nextSessionId ? chatViewState.get(nextSessionId) : null;
           const nextTa = root.querySelector('textarea[name="prompt"]');
-          if (nextTa && saved && typeof saved.draft === "string") {
-            nextTa.value = saved.draft;
-            autoResizeTextarea(nextTa);
+          if (nextTa) {
+            const nextDraft = saved && typeof saved.draft === "string" ? saved.draft : "";
+            if (nextTa.value !== nextDraft) {
+              nextTa.value = nextDraft;
+              autoResizeTextarea(nextTa);
+            }
           }
         }
       }
     }
 
     if (mask & DIRTY_DIAGNOSTICS) {
-      const diagSlot = root.querySelector('[data-region="diagnostics"]');
-      if (diagSlot) {
-        diagSlot.innerHTML = renderRegionStr(REGION_DIAGNOSTICS);
-      }
+      patchDiagnosticsRegion();
     }
 
     if (mask & DIRTY_MODAL) {
-      const modalSlot = root.querySelector('[data-region="modal"]');
-      if (modalSlot) {
-        modalSlot.innerHTML = renderRegionStr(REGION_MODAL);
-        syncModalFocus(modalSlot);
-      }
+      patchModalRegion(preserveDrafts);
     }
 
-    if (focusComposerAfterSwitch && !lastModalActive) {
+    syncInertAndOverlayFocus();
+    syncHistoryHash(meta);
+
+    if (focusComposerAfterSwitch && !lastOverlayActive) {
       focusComposerAfterSwitch = false;
       const ta = root.querySelector('textarea[name="prompt"]');
       if (ta) ta.focus();
@@ -733,11 +2171,21 @@
     applyDirtyRegions(preserveDrafts);
   }
 
+  function autoCloseCompactSidebar() {
+    if (isCompactViewport() && lastShellMeta && lastShellMeta.sidebar_open) {
+      dispatchUiEvent({ type: "set_sidebar_open", open: false }, true);
+    }
+  }
+
   function dispatchSilentPrefetch(sessionId) {
     if (!wasm || !sessionId || sessionId === currentSessionId) return;
     callWithString(
       wasm.handle_ui_event,
-      JSON.stringify({ type: "prefetch_session", session_id: sessionId, host_peer: null })
+      JSON.stringify({
+        type: "prefetch_session",
+        session_id: sessionId,
+        host_peer: null,
+      })
     );
     flushOutgoing();
   }
@@ -754,43 +2202,192 @@
     if (target) target.classList.add("is-active");
   }
 
+  // ---------------------------------------------------------------------------
+  // Clean Copy + Double-Click Fix + Non-Secure Fallback (WUI-P0-12)
+  // ---------------------------------------------------------------------------
+
+  const BLOCK_TAGS = new Set([
+    "P",
+    "DIV",
+    "SECTION",
+    "ARTICLE",
+    "H1",
+    "H2",
+    "H3",
+    "H4",
+    "H5",
+    "H6",
+    "UL",
+    "OL",
+    "BLOCKQUOTE",
+    "TABLE",
+    "HR",
+    "PRE",
+  ]);
+
+  function serializeCleanNode(node, inPre) {
+    if (!node) return "";
+    if (node.nodeType === Node.TEXT_NODE) {
+      return node.nodeValue || "";
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) return "";
+    const tag = node.tagName;
+    if (tag === "BR") return "\n";
+    if (tag === "HR") return "\n---\n";
+    if (tag === "PRE") {
+      const code = node.querySelector("code");
+      const raw = (code ? code.textContent : node.textContent) || "";
+      return `\n\n${raw.replace(/^\n+|\n+$/g, "")}\n\n`;
+    }
+    if (tag === "TR") {
+      const cells = Array.from(node.children).map((c) =>
+        serializeCleanNode(c, false).replace(/\s+/g, " ").trim()
+      );
+      return `${cells.join("\t")}\n`;
+    }
+    if (tag === "LI") {
+      const inner = Array.from(node.childNodes)
+        .map((c) => serializeCleanNode(c, false))
+        .join("")
+        .trim();
+      return `- ${inner}\n`;
+    }
+
+    let out = "";
+    for (const child of node.childNodes) {
+      out += serializeCleanNode(child, inPre);
+    }
+
+    if (BLOCK_TAGS.has(tag)) {
+      return `\n\n${out.trim()}\n\n`;
+    }
+    return out;
+  }
+
+  function extractCleanProseText(containerEl) {
+    if (!containerEl) return "";
+    const clone = containerEl.cloneNode(true);
+    clone
+      .querySelectorAll(
+        ".eps-codeblock-head, .eps-msg-actions, .eps-assistant-actions, .eps-copy-btn, .eps-msg-copy-btn, button"
+      )
+      .forEach((el) => el.remove());
+    const raw = serializeCleanNode(clone, false);
+    return raw.replace(/\n{3,}/g, "\n\n").trim();
+  }
+
+  function fallbackExecCommandCopy(text) {
+    return new Promise((resolve, reject) => {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.top = "-9999px";
+      ta.style.left = "-9999px";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      try {
+        const ok = document.execCommand("copy");
+        if (ok) resolve();
+        else reject(new Error("execCommand copy failed"));
+      } catch (err) {
+        reject(err);
+      } finally {
+        ta.remove();
+      }
+    });
+  }
+
+  function writeClipboardText(text) {
+    if (
+      navigator.clipboard &&
+      typeof navigator.clipboard.writeText === "function" &&
+      window.isSecureContext
+    ) {
+      return navigator.clipboard
+        .writeText(text)
+        .catch(() => fallbackExecCommandCopy(text));
+    }
+    return fallbackExecCommandCopy(text);
+  }
+
   function copyTextForButton(btn) {
     let text = "";
-    const target = btn.dataset.copyTarget;
-    if (target === "code") {
-      const code = btn.closest(".eps-codeblock")?.querySelector("code.eps-code");
+    const target = btn.dataset.copyTarget || "";
+
+    if (typeof btn.dataset.copyText === "string" && btn.dataset.copyText.length > 0) {
+      text = btn.dataset.copyText;
+    } else if (target === "code") {
+      const code = btn
+        .closest(".eps-codeblock")
+        ?.querySelector("pre code, code.eps-code");
       if (code) text = code.textContent || "";
     } else if (target === "bash") {
       const card = btn.closest(".eps-bash");
+      const cmdFull = card?.querySelector(".eps-bash-cmd-full");
       const out = card?.querySelector(".eps-bash-out");
       const cmd = card?.querySelector(".eps-bash-cmd");
-      text = out ? out.textContent || "" : cmd ? (cmd.textContent || "").replace(/^\$\s*/, "") : "";
+      if (btn.dataset.copyScope === "cmd") {
+        text = cmdFull
+          ? cmdFull.textContent || ""
+          : cmd
+            ? (cmd.textContent || "").replace(/^\$\s*/, "")
+            : "";
+      } else {
+        text = out
+          ? out.textContent || ""
+          : cmdFull
+            ? cmdFull.textContent || ""
+            : cmd
+              ? (cmd.textContent || "").replace(/^\$\s*/, "")
+              : "";
+      }
     } else if (target === "assistant") {
       const prose = btn.closest(".eps-assistant")?.querySelector(".eps-prose");
-      if (prose) text = prose.textContent || "";
+      if (prose) text = extractCleanProseText(prose);
+    } else if (target === "user") {
+      const body = btn
+        .closest(".eps-user")
+        ?.querySelector(".eps-user-body, .eps-item-body");
+      if (body) text = extractCleanProseText(body);
+    } else if (target === "board") {
+      const body = btn.closest(".eps-board-msg")?.querySelector(".eps-board-body");
+      if (body) text = extractCleanProseText(body);
     } else if (target === "diagnostics") {
       const src = root.querySelector(".eps-diag-snapshot-source");
       if (src) text = src.textContent || "";
     }
+
     if (!text) return;
+
+    const resetLabel =
+      btn.dataset.copyLabel ||
+      (target === "diagnostics" ? "Copy Diagnostic Snapshot" : "Copy");
 
     const showCopied = () => {
       if (!btn.isConnected) return;
+      const prevTimer = copyResetTimers.get(btn);
+      if (prevTimer) window.clearTimeout(prevTimer);
       const labelEl = btn.querySelector("span") || btn;
-      const orig = labelEl.textContent;
       labelEl.textContent = "Copied";
       btn.classList.add("is-copied");
-      window.setTimeout(() => {
+      const tid = window.setTimeout(() => {
+        copyResetTimers.delete(btn);
         if (!btn.isConnected) return;
-        labelEl.textContent = orig;
+        labelEl.textContent = resetLabel;
         btn.classList.remove("is-copied");
       }, 1200);
+      copyResetTimers.set(btn, tid);
     };
 
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(text).then(showCopied).catch(() => {});
-    }
+    writeClipboardText(text).then(showCopied).catch(() => {});
   }
+
+  // ---------------------------------------------------------------------------
+  // WebSocket Connection, Cookie Auth & Close-Code Handling (WUI-P0-05, WUI-P1-20)
+  // ---------------------------------------------------------------------------
 
   function handleIncomingWsText(data) {
     if (!wasm) {
@@ -806,12 +2403,16 @@
   }
 
   function scheduleReconnect(immediate) {
+    if (wsAuthBlocked) return;
     if (reconnectTimerId !== null) {
       if (!immediate) return;
       window.clearTimeout(reconnectTimerId);
       reconnectTimerId = null;
     }
-    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+    if (
+      ws &&
+      (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)
+    ) {
       return;
     }
     const delayMs = immediate
@@ -824,6 +2425,7 @@
   }
 
   function connectWs() {
+    if (wsAuthBlocked) return;
     if (reconnectTimerId !== null) {
       window.clearTimeout(reconnectTimerId);
       reconnectTimerId = null;
@@ -839,7 +2441,9 @@
     }
 
     const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const url = `${proto}//${window.location.host}/ws?token=${encodeURIComponent(token)}`;
+    // On F5 reload (token === ""), connect cleanly to /ws so browser attaches HttpOnly epsilon_session cookie (WUI-P0-05)
+    const wsPath = token ? `/ws?token=${encodeURIComponent(token)}` : "/ws";
+    const url = `${proto}//${window.location.host}${wsPath}`;
     const sock = new WebSocket(url);
     const ac = new AbortController();
     ws = sock;
@@ -849,11 +2453,19 @@
       "open",
       () => {
         reconnectAttempt = 0;
+        wsAuthBlocked = false;
+        wsAuthErrorReason = "";
+        clearTransientBanner("eps-js-auth-banner");
+        clearTransientBanner("eps-js-offline-banner");
         if (!wasm) {
           earlyWsOpen = true;
           return;
         }
-        dispatchUiEvent({ type: "connection_changed", status: { state: "connected" } }, true);
+        dispatchUiEvent(
+          { type: "connection_changed", status: { state: "connected" } },
+          true
+        );
+        maybeApplyInitialBootHash();
       },
       { signal: ac.signal }
     );
@@ -869,8 +2481,26 @@
 
     sock.addEventListener(
       "close",
-      () => {
+      (ev) => {
         if (ws !== sock) return;
+        if (AUTH_WS_CLOSE_CODES.has(ev.code)) {
+          wsAuthBlocked = true;
+          wsAuthErrorReason =
+            ev.reason ||
+            `Authentication rejected or expired (close ${ev.code}). Re-open epsilon from your terminal URL to re-authenticate.`;
+          if (wasm) {
+            dispatchUiEvent(
+              {
+                type: "connection_changed",
+                status: { state: "disconnected", reason: wsAuthErrorReason },
+              },
+              true
+            );
+          }
+          renderAuthBanner(wsAuthErrorReason);
+          return;
+        }
+
         reconnectAttempt += 1;
         if (wasm) {
           dispatchUiEvent(
@@ -891,6 +2521,9 @@
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") scheduleReconnect(true);
   });
+  window.addEventListener("resize", () => {
+    syncInertAndOverlayFocus();
+  });
   window.addEventListener("pagehide", () => {
     if (reconnectTimerId !== null) window.clearTimeout(reconnectTimerId);
     if (wsAbort) wsAbort.abort();
@@ -898,6 +2531,61 @@
       try {
         ws.close();
       } catch (_) {}
+    }
+  });
+
+  // Skip-to-content link smooth focus fallback (WUI-P1-19)
+  const skipLink = document.querySelector(".eps-skip-link");
+  if (skipLink) {
+    skipLink.addEventListener("click", (ev) => {
+      const target =
+        document.getElementById("eps-main-content") ||
+        root.querySelector('[data-region="workspace"] main') ||
+        root.querySelector('[data-region="workspace"] [data-scroll-key]') ||
+        root.querySelector('[data-region="workspace"]');
+      if (target) {
+        ev.preventDefault();
+        if (!target.hasAttribute("tabindex")) target.setAttribute("tabindex", "-1");
+        target.focus();
+      }
+    });
+  }
+
+  // Close Model Popover on outside click (WUI-P1-13) & track toggle state (WUI-P0-01)
+  root.addEventListener(
+    "toggle",
+    (ev) => {
+      const details = ev.target;
+      if (!details || !details.matches || !details.matches("details.eps-model-popover")) {
+        return;
+      }
+      modelPopoverOpen = Boolean(details.open);
+      if (wasm) {
+        dispatchUiEvent(
+          { type: "set_model_popover_open", open: modelPopoverOpen },
+          true
+        );
+      }
+    },
+    true
+  );
+
+  document.addEventListener("click", (ev) => {
+    const openPopover = root.querySelector("details.eps-model-popover[open]");
+    if (openPopover && !openPopover.contains(ev.target)) {
+      openPopover.open = false;
+      modelPopoverOpen = false;
+      if (wasm) {
+        dispatchUiEvent({ type: "set_model_popover_open", open: false }, true);
+      }
+    }
+    if (
+      mentionMenuState &&
+      mentionMenuState.menuEl &&
+      !mentionMenuState.menuEl.contains(ev.target) &&
+      ev.target !== mentionMenuState.targetEl
+    ) {
+      closeMentionMenu();
     }
   });
 
@@ -933,7 +2621,10 @@
     if (sid) dispatchSilentPrefetch(sid);
   });
 
-  // Click delegation
+  // ---------------------------------------------------------------------------
+  // Click Delegation
+  // ---------------------------------------------------------------------------
+
   root.addEventListener("click", (ev) => {
     const stopEl = ev.target.closest("[data-stop-propagation]");
     const btn = ev.target.closest("[data-action]");
@@ -947,20 +2638,51 @@
     }
 
     const action = btn.dataset.action;
+    if (action === "reload-page") {
+      window.location.reload();
+      return;
+    }
+    if (action === "dismiss-js-offline") {
+      clearTransientBanner("eps-js-offline-banner");
+      return;
+    }
+    if (action === "select-mention") {
+      applyMentionCandidate(btn.dataset.mentionName);
+      return;
+    }
+    if (action === "insert-mention") {
+      insertMentionIntoBoardComposer(btn.dataset.mentionName || btn.dataset.member);
+      return;
+    }
     if (action === "copy-text") {
       copyTextForButton(btn);
       return;
     }
     if (action === "jump-latest") {
-      stickToBottom = true;
-      const scroller = root.querySelector('[data-scroll-key="transcript"]');
-      if (scroller) scroller.scrollTop = scroller.scrollHeight;
-      updateJumpLatestButton(scroller, 0);
+      const scroller = getActiveScroller();
+      if (scroller) {
+        const isBoard = scroller.dataset.scrollKey === "board";
+        if (isBoard) boardStickToBottom = true;
+        else stickToBottom = true;
+        scroller.scrollTop = scroller.scrollHeight;
+        updateJumpLatestButton(scroller, 0);
+      }
       return;
     }
     if (action === "load-older-entries") {
       const scroller = root.querySelector('[data-scroll-key="transcript"]');
       triggerLoadOlderEntries(scroller);
+      return;
+    }
+    if (action === "load-more-board") {
+      const scroller = root.querySelector('[data-scroll-key="board"]');
+      if (scroller) {
+        pendingBoardLoadMoreAnchor = {
+          scrollHeight: scroller.scrollHeight,
+          scrollTop: scroller.scrollTop,
+        };
+      }
+      dispatchUiEvent({ type: "load_more_board" }, true);
       return;
     }
     if (action === "use-starter") {
@@ -973,14 +2695,37 @@
       return;
     }
 
-    if (action === "switch-view") dispatchUiEvent({ type: "switch_view", view: btn.dataset.view }, true);
-    else if (action === "open-inbox") dispatchUiEvent({ type: "open_inbox" }, true);
-    else if (action === "switch-swarm-tab") dispatchUiEvent({ type: "switch_swarm_tab", tab: btn.dataset.tab }, true);
-    else if (action === "open-branches-modal") dispatchUiEvent({ type: "open_branches_modal" }, true);
-    else if (action === "fork-branch") dispatchUiEvent({ type: "fork_branch", target_id: btn.dataset.entryId }, true);
-    else if (action === "open-tasks-modal") dispatchUiEvent({ type: "open_tasks_modal" }, true);
-    else if (action === "reconcile-branch") dispatchUiEvent({ type: "reconcile_branch", strategy: btn.dataset.strategy }, true);
-    else if (action === "append-skill") {
+    if (action === "switch-view") {
+      dispatchUiEvent({ type: "switch_view", view: btn.dataset.view }, true);
+    } else if (action === "open-inbox") {
+      dispatchUiEvent({ type: "open_inbox" }, true);
+      autoCloseCompactSidebar();
+    } else if (action === "switch-swarm-tab") {
+      dispatchUiEvent({ type: "switch_swarm_tab", tab: btn.dataset.tab }, true);
+    } else if (action === "open-branches-modal") {
+      dispatchUiEvent({ type: "open_branches_modal" }, true);
+    } else if (action === "fork-branch") {
+      dispatchUiEvent({ type: "fork_branch", target_id: btn.dataset.entryId }, true);
+    } else if (action === "open-tasks-modal") {
+      dispatchUiEvent({ type: "open_tasks_modal" }, true);
+    } else if (action === "dismiss-completed-tasks") {
+      dispatchUiEvent({ type: "dismiss_completed_tasks" }, true);
+    } else if (action === "tasks-filter") {
+      dispatchUiEvent(
+        { type: "set_tasks_filter", filter: btn.dataset.filter || "all" },
+        true
+      );
+    } else if (action === "toggle-task-log") {
+      dispatchUiEvent(
+        { type: "toggle_task_log", task_id: btn.dataset.taskId },
+        true
+      );
+    } else if (action === "reconcile-branch") {
+      dispatchUiEvent(
+        { type: "reconcile_branch", strategy: btn.dataset.strategy },
+        true
+      );
+    } else if (action === "append-skill") {
       const form = btn.closest("form");
       const input = form ? form.querySelector('input[name="skills"]') : null;
       const skill = btn.dataset.skill || "";
@@ -991,12 +2736,32 @@
         input.focus();
       }
       return;
-    }
-    else if (action === "toggle-theme") dispatchUiEvent({ type: "toggle_theme" }, true);
-    else if (action === "toggle-sidebar") dispatchUiEvent({ type: "toggle_sidebar" }, true);
-    else if (action === "toggle-inspector") dispatchUiEvent({ type: "toggle_inspector" }, true);
-    else if (action === "switch-inspector-tab") dispatchUiEvent({ type: "switch_inspector_tab", tab: btn.dataset.tab }, true);
-    else if (action === "toggle-swarm-group") {
+    } else if (action === "toggle-theme") {
+      dispatchUiEvent({ type: "toggle_theme" }, true);
+      if (lastShellMeta && (lastShellMeta.theme === "light" || lastShellMeta.theme === "dark")) {
+        storageSet(STORAGE_KEYS.theme, lastShellMeta.theme);
+      }
+    } else if (action === "toggle-sidebar") {
+      dispatchUiEvent({ type: "toggle_sidebar" }, true);
+      if (!isCompactViewport() && lastShellMeta) {
+        storageSet(STORAGE_KEYS.sidebar, lastShellMeta.sidebar_open ? "1" : "0");
+      }
+    } else if (action === "close-sidebar") {
+      dispatchUiEvent({ type: "set_sidebar_open", open: false }, true);
+    } else if (action === "toggle-reflections") {
+      dispatchUiEvent({ type: "toggle_reflections" }, true);
+    } else if (action === "toggle-agents-retired") {
+      dispatchUiEvent({ type: "toggle_agents_retired" }, true);
+    } else if (action === "agents-status-filter") {
+      dispatchUiEvent(
+        { type: "set_agents_status_filter", status: btn.dataset.status || "all" },
+        true
+      );
+    } else if (action === "toggle-inspector") {
+      dispatchUiEvent({ type: "toggle_inspector" }, true);
+    } else if (action === "switch-inspector-tab") {
+      dispatchUiEvent({ type: "switch_inspector_tab", tab: btn.dataset.tab }, true);
+    } else if (action === "toggle-swarm-group") {
       dispatchUiEvent(
         {
           type: "toggle_swarm_group",
@@ -1005,16 +2770,25 @@
         },
         true
       );
-    }
-    else if (action === "open-user-agent") {
+    } else if (action === "open-user-agent" || action === "open-cos") {
       saveCurrentChatViewState();
       dispatchUiEvent({ type: "open_user_agent" });
-    }
-    else if (action === "refresh-projects") dispatchUiEvent({ type: "refresh_projects" }, true);
-    else if (action === "refresh-tasks") dispatchUiEvent({ type: "refresh_tasks" }, true);
-    else if (action === "refresh-gateway") dispatchUiEvent({ type: "refresh_gateway", refresh_remote: btn.dataset.refreshRemote === "true" }, true);
-    else if (action === "refresh-inbox") dispatchUiEvent({ type: "refresh_inbox" }, true);
-    else if (action === "approve-inbox") {
+      autoCloseCompactSidebar();
+    } else if (action === "refresh-projects") {
+      dispatchUiEvent({ type: "refresh_projects" }, true);
+    } else if (action === "refresh-tasks") {
+      dispatchUiEvent({ type: "refresh_tasks" }, true);
+    } else if (action === "refresh-gateway") {
+      dispatchUiEvent(
+        {
+          type: "refresh_gateway",
+          refresh_remote: btn.dataset.refreshRemote === "true",
+        },
+        true
+      );
+    } else if (action === "refresh-inbox") {
+      dispatchUiEvent({ type: "refresh_inbox" }, true);
+    } else if (action === "approve-inbox") {
       dispatchUiEvent(
         {
           type: "approve_inbox",
@@ -1025,32 +2799,50 @@
         },
         true
       );
-    }
-    else if (action === "deny-inbox") {
+    } else if (action === "deny-inbox") {
+      const card = btn.closest(".eps-card, .eps-inbox-card, li");
+      const reasonInput = card ? card.querySelector('input[name="deny_reason"]') : null;
+      const reason =
+        reasonInput && reasonInput.value.trim() ? reasonInput.value.trim() : null;
       dispatchUiEvent(
         {
           type: "deny_inbox",
           approval_id: btn.dataset.approvalId,
-          reason: null,
+          reason,
           peer_id: btn.dataset.peerId || null,
           card_id: btn.dataset.cardId || null,
         },
         true
       );
-    }
-    else if (action === "open-promote-modal") dispatchUiEvent({ type: "open_promote_modal", session_id: btn.dataset.sessionId || null }, true);
-    else if (action === "kill-task") dispatchUiEvent({ type: "kill_task", task_id: btn.dataset.taskId }, true);
-    else if (action === "toggle-tool") dispatchUiEvent({ type: "toggle_tool_flag", tool: btn.dataset.tool }, true);
-    else if (action === "compact-session") dispatchUiEvent({ type: "compact_session", focus: null }, true);
-    else if (action === "open-modal") dispatchUiEvent({ type: "open_modal", modal: btn.dataset.modal }, true);
-    else if (action === "close-modal") dispatchUiEvent({ type: "close_modal" }, true);
-    else if (action === "toggle-diagnostics") dispatchUiEvent({ type: "toggle_diagnostics" }, true);
-    else if (action === "open-diagnostics") dispatchUiEvent({ type: "open_diagnostics" }, true);
-    else if (action === "close-diagnostics") dispatchUiEvent({ type: "close_diagnostics" }, true);
-    else if (action === "refresh-diagnostics") dispatchUiEvent({ type: "refresh_diagnostics" }, true);
-    else if (action === "clear-diagnostic-errors") dispatchUiEvent({ type: "clear_diagnostic_errors" }, true);
-    else if (action === "toggle-trace") dispatchUiEvent({ type: "toggle_trace" }, true);
-    else if (action === "respond-card") {
+    } else if (action === "open-promote-modal") {
+      dispatchUiEvent(
+        { type: "open_promote_modal", session_id: btn.dataset.sessionId || null },
+        true
+      );
+    } else if (action === "kill-task") {
+      dispatchUiEvent({ type: "kill_task", task_id: btn.dataset.taskId }, true);
+    } else if (action === "toggle-tool") {
+      dispatchUiEvent({ type: "toggle_tool_flag", tool: btn.dataset.tool }, true);
+    } else if (action === "compact-session") {
+      dispatchUiEvent({ type: "compact_session", focus: null }, true);
+    } else if (action === "open-modal") {
+      dispatchUiEvent({ type: "open_modal", modal: btn.dataset.modal }, true);
+    } else if (action === "close-modal") {
+      dispatchUiEvent({ type: "close_modal" }, true);
+    } else if (action === "toggle-diagnostics") {
+      dispatchUiEvent({ type: "toggle_diagnostics" }, true);
+    } else if (action === "open-diagnostics") {
+      dispatchUiEvent({ type: "open_diagnostics" }, true);
+    } else if (action === "close-diagnostics") {
+      dispatchUiEvent({ type: "close_diagnostics" }, true);
+    } else if (action === "refresh-diagnostics") {
+      dispatchUiEvent({ type: "refresh_diagnostics" }, true);
+    } else if (action === "clear-diagnostic-errors") {
+      dispatchUiEvent({ type: "clear_diagnostic_errors" }, true);
+    } else if (action === "toggle-trace") {
+      pendingTraceAnchor = captureTraceViewportAnchor();
+      dispatchUiEvent({ type: "toggle_trace" }, true);
+    } else if (action === "respond-card") {
       dispatchUiEvent(
         {
           type: "respond_card",
@@ -1063,17 +2855,14 @@
         },
         true
       );
-    }
-    else if (action === "set-inbox-filter") {
+    } else if (action === "set-inbox-filter") {
       dispatchUiEvent({ type: "set_inbox_filter", filter: btn.dataset.filter }, true);
-    }
-    else if (action === "inbox-toggle-expand") {
+    } else if (action === "inbox-toggle-expand") {
       dispatchUiEvent(
         { type: "inbox_toggle_expand", item_id: btn.dataset.itemId || null },
         true
       );
-    }
-    else if (action === "snooze-card") {
+    } else if (action === "snooze-card") {
       const dur = btn.dataset.durationMs ? Number(btn.dataset.durationMs) : null;
       dispatchUiEvent(
         {
@@ -1085,8 +2874,7 @@
         },
         true
       );
-    }
-    else if (action === "unsnooze-card") {
+    } else if (action === "unsnooze-card") {
       dispatchUiEvent(
         {
           type: "unsnooze_card",
@@ -1095,8 +2883,7 @@
         },
         true
       );
-    }
-    else if (action === "discuss-with-cos") {
+    } else if (action === "discuss-with-cos") {
       stickToBottom = true;
       dispatchUiEvent(
         {
@@ -1115,8 +2902,7 @@
         }
         autoResizeTextarea(ta);
       }
-    }
-    else if (action === "toggle-retired-workers") {
+    } else if (action === "toggle-retired-workers") {
       dispatchUiEvent(
         {
           type: "toggle_retired_workers",
@@ -1125,27 +2911,40 @@
         },
         true
       );
-    }
-    else if (action === "disconnect-rendezvous") dispatchUiEvent({ type: "disconnect_rendezvous" }, true);
-    else if (action === "palette-select") {
+    } else if (action === "disconnect-rendezvous") {
+      dispatchUiEvent({ type: "disconnect_rendezvous" }, true);
+    } else if (action === "palette-select") {
       focusComposerAfterSwitch = true;
       dispatchUiEvent({ type: "palette_select", index: Number(btn.dataset.index) });
-    }
-    else if (action === "slash-select") dispatchUiEvent({ type: "slash_select", index: Number(btn.dataset.index) });
-    else if (action === "dismiss-banner") dispatchUiEvent({ type: "dismiss_banner" }, true);
-    else if (action === "toggle-bash") dispatchUiEvent({ type: "toggle_bash_block", call_id: btn.dataset.callId }, true);
-    else if (action === "toggle-thought") dispatchUiEvent({ type: "toggle_thought", turn_index: Number(btn.dataset.turnIndex) }, true);
-    else if (action === "select-tree-node") dispatchUiEvent({ type: "select_tree_node", entry_id: btn.dataset.entryId }, true);
-    else if (action === "switch-branch") dispatchUiEvent({ type: "switch_branch", target_id: btn.dataset.entryId }, true);
-    else if (action === "refresh-tree") dispatchUiEvent({ type: "refresh_tree" }, true);
-    else if (action === "open-session") {
+    } else if (action === "slash-select") {
+      dispatchUiEvent({ type: "slash_select", index: Number(btn.dataset.index) });
+    } else if (action === "dismiss-banner") {
+      dispatchUiEvent({ type: "dismiss_banner" }, true);
+    } else if (action === "toggle-bash") {
+      dispatchUiEvent({ type: "toggle_bash_block", call_id: btn.dataset.callId }, true);
+    } else if (action === "toggle-thought") {
+      dispatchUiEvent(
+        { type: "toggle_thought", turn_index: Number(btn.dataset.turnIndex) },
+        true
+      );
+    } else if (action === "select-tree-node") {
+      dispatchUiEvent({ type: "select_tree_node", entry_id: btn.dataset.entryId }, true);
+    } else if (action === "switch-branch") {
+      dispatchUiEvent({ type: "switch_branch", target_id: btn.dataset.entryId }, true);
+    } else if (action === "refresh-tree") {
+      dispatchUiEvent({ type: "refresh_tree" }, true);
+    } else if (action === "open-session") {
       const sid = btn.dataset.sessionId;
       saveCurrentChatViewState();
       if (sid) optimisticHighlightSidebarSession(sid);
       dispatchUiEvent({ type: "open_session", session_id: sid });
-    }
-    else if (action === "refresh-sessions") dispatchUiEvent({ type: "refresh_sessions" }, true);
-    else if (action === "open-swarm") {
+      autoCloseCompactSidebar();
+    } else if (action === "refresh-sessions") {
+      dispatchUiEvent({ type: "refresh_sessions" }, true);
+    } else if (action === "open-swarm") {
+      const targetBoardKey = `${btn.dataset.hostPeer || "local"}:${btn.dataset.swarmId || ""}`;
+      boardScrollState.delete(targetBoardKey);
+      boardStickToBottom = true;
       dispatchUiEvent(
         {
           type: "open_swarm",
@@ -1154,10 +2953,12 @@
         },
         true
       );
-    }
-    else if (action === "refresh-swarm") dispatchUiEvent({ type: "refresh_swarm" }, true);
-    else if (action === "select-swarm-member") dispatchUiEvent({ type: "select_swarm_member", name: btn.dataset.member }, true);
-    else if (action === "jump-worker") {
+      autoCloseCompactSidebar();
+    } else if (action === "refresh-swarm") {
+      dispatchUiEvent({ type: "refresh_swarm" }, true);
+    } else if (action === "select-swarm-member") {
+      dispatchUiEvent({ type: "select_swarm_member", name: btn.dataset.member }, true);
+    } else if (action === "jump-worker") {
       saveCurrentChatViewState();
       dispatchUiEvent({
         type: "jump_to_worker",
@@ -1165,26 +2966,32 @@
         swarm_id: btn.dataset.swarmId || null,
         host_peer: btn.dataset.hostPeer || null,
       });
-    }
-    else if (action === "cancel-turn") dispatchUiEvent({ type: "cancel_turn" }, true);
-    else if (action === "submit-prompt-mode") {
-      const mode = btn.dataset.mode || "normal";
+      autoCloseCompactSidebar();
+    } else if (action === "cancel-turn") {
+      dispatchUiEvent({ type: "cancel_turn" }, true);
+    } else if (action === "set-prompt-mode" || action === "submit-prompt-mode") {
+      // Toggle pending prompt mode without auto-submitting unfinished drafts (WUI-P1-13)
+      const mode = normalizePromptMode(btn.dataset.mode);
+      dispatchUiEvent({ type: "set_prompt_mode", mode }, true);
       const ta = root.querySelector('textarea[name="prompt"]');
-      if (ta && ta.value.trim()) {
-        stickToBottom = true;
-        const text = ta.value;
-        ta.value = "";
-        autoResizeTextarea(ta);
-        dispatchUiEvent({ type: "submit_prompt", text, mode });
-      } else {
-        dispatchUiEvent({ type: "set_prompt_mode", mode }, true);
-      }
+      if (ta && ta.value) ta.focus({ preventScroll: true });
     }
   });
 
-  // Select changes (Model / Thinking dropdowns)
+  // Select & checkbox changes (Model / Thinking / Board Urgent)
   root.addEventListener("change", (ev) => {
-    const sel = ev.target.closest("select[data-action]");
+    const target = ev.target;
+    if (!target) return;
+
+    if (target.matches && target.matches('input[name="urgent"]')) {
+      saveBoardDraftFrom(target.closest(".eps-board-dock") || root, currentBoardKey);
+      if (target.dataset.action === "toggle-board-urgent") {
+        dispatchUiEvent({ type: "set_board_urgent", urgent: target.checked }, true);
+      }
+      return;
+    }
+
+    const sel = target.closest("select[data-action]");
     if (!sel) return;
     if (sel.dataset.action === "set-model") {
       dispatchUiEvent({ type: "set_model_name", model: sel.value }, true);
@@ -1193,9 +3000,10 @@
     }
   });
 
-  // Live input handling (composer auto-resize + / slash menu + Command Palette search)
+  // Live input handling (composer auto-resize, / slash menu, Command Palette, Board drafts/@mention, Agents filter)
   root.addEventListener("input", (ev) => {
     const target = ev.target;
+    if (!target) return;
     if (target.name === "prompt" && target.tagName === "TEXTAREA") {
       autoResizeTextarea(target);
       const val = target.value;
@@ -1205,10 +3013,69 @@
       }
     } else if (target.name === "palette_query") {
       dispatchUiEvent({ type: "update_palette_query", query: target.value }, true);
+    } else if (target.dataset && target.dataset.action === "agents-filter") {
+      dispatchUiEvent({ type: "set_agents_filter", query: target.value }, true);
+    } else if (
+      target.name === "board_text" ||
+      (target.name === "body" && target.closest('form[data-action="post-board"]'))
+    ) {
+      if (target.tagName === "TEXTAREA") autoResizeTextarea(target);
+      saveBoardDraftFrom(target.closest(".eps-board-dock") || root, currentBoardKey);
+      updateMentionMenuFor(target);
     }
   });
 
-  // Form submissions (composer, board, new session, new swarm)
+  // Submit helpers (with offline guard for WUI-P1-20)
+  function submitPromptFromTextarea(ta, mode) {
+    if (!ta || !ta.value.trim()) return;
+    if (!isWsConnected()) {
+      showOfflineNotice(
+        "Disconnected from daemon — prompt not sent; your draft is preserved."
+      );
+      return;
+    }
+    stickToBottom = true;
+    const text = ta.value;
+    ta.value = "";
+    autoResizeTextarea(ta);
+    if (currentSessionId) {
+      const prev = chatViewState.get(currentSessionId) || {};
+      chatViewState.set(currentSessionId, { ...prev, draft: "" });
+    }
+    dispatchUiEvent({
+      type: "submit_prompt",
+      text,
+      mode: normalizePromptMode(mode),
+    });
+  }
+
+  function submitBoardForm(form) {
+    const from = form.querySelector('input[name="from"]');
+    const body = getBoardBodyField(form);
+    const urgent = form.querySelector('input[name="urgent"]');
+    if (!body || !body.value.trim()) return;
+    if (!isWsConnected()) {
+      showOfflineNotice(
+        "Disconnected from daemon — board post not sent; your draft is preserved."
+      );
+      return;
+    }
+    const text = body.value;
+    const isUrgent = Boolean(urgent && urgent.checked);
+    body.value = "";
+    if (body.tagName === "TEXTAREA") autoResizeTextarea(body);
+    if (currentBoardKey) boardDraftState.delete(currentBoardKey);
+    closeMentionMenu();
+    boardStickToBottom = true;
+    dispatchUiEvent({
+      type: "post_board",
+      from: from ? from.value : "",
+      body: text,
+      urgent: isUrgent,
+    });
+  }
+
+  // Form submissions (composer, board, new session, new swarm, etc.)
   root.addEventListener("submit", (ev) => {
     const form = ev.target.closest("form[data-action]");
     if (!form) return;
@@ -1216,13 +3083,7 @@
     const action = form.dataset.action;
     if (action === "submit-prompt") {
       const ta = form.querySelector('textarea[name="prompt"]');
-      if (ta && ta.value.trim()) {
-        stickToBottom = true;
-        const text = ta.value;
-        ta.value = "";
-        autoResizeTextarea(ta);
-        dispatchUiEvent({ type: "submit_prompt", text, mode: "normal" });
-      }
+      submitPromptFromTextarea(ta, "normal");
     } else if (action === "respond-card-form") {
       const replyInput = form.querySelector('input[name="card_reply"]');
       if (replyInput && replyInput.value.trim()) {
@@ -1240,17 +3101,7 @@
         );
       }
     } else if (action === "post-board") {
-      const from = form.querySelector('input[name="from"]');
-      const body = form.querySelector('input[name="body"]');
-      const urgent = form.querySelector('input[name="urgent"]');
-      if (body && body.value.trim()) {
-        dispatchUiEvent({
-          type: "post_board",
-          from: from ? from.value : "",
-          body: body.value,
-          urgent: Boolean(urgent && urgent.checked),
-        });
-      }
+      submitBoardForm(form);
     } else if (action === "create-session") {
       const wsInput = form.querySelector('input[name="workspace_path"]');
       const titleInput = form.querySelector('input[name="title"]');
@@ -1315,8 +3166,8 @@
           type: "promote_session",
           session_id: sidInput.value.trim(),
           swarm_id: swInput.value.trim(),
-          title: titleInput && titleInput.value.trim() ? titleInput.value.trim() : null,
-          project: projInput && projInput.value.trim() ? projInput.value.trim() : null,
+          title: titleInput && titleInput.value.trim() ? titleInput.value : null,
+          project: projInput && projInput.value.trim() ? projInput.value : null,
         });
       }
     } else if (action === "pair-rendezvous") {
@@ -1348,10 +3199,76 @@
     }
   });
 
-  // Keyboard ergonomics: Cmd/Ctrl+K, Cmd/Ctrl+B, Cmd/Ctrl+., Alt+Up/Down, Escape, Slash & Palette nav, Composer Enter/Cmd+Enter
+  // ---------------------------------------------------------------------------
+  // Keyboard Ergonomics, Focus Trap, Roving Tabs & IME Guards
+  // ---------------------------------------------------------------------------
+
   window.addEventListener("keydown", (ev) => {
     if (!wasm) return;
     const mod = ev.metaKey || ev.ctrlKey;
+
+    // Tab / Shift+Tab focus trap inside active Modal / Diagnostics / Mobile Sidebar (WUI-P0-09)
+    if (ev.key === "Tab") {
+      const overlay = getActiveOverlayElement();
+      if (overlay) {
+        const focusables = getFocusableElements(overlay);
+        if (focusables.length === 0) {
+          ev.preventDefault();
+          return;
+        }
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (!overlay.contains(document.activeElement)) {
+          ev.preventDefault();
+          (ev.shiftKey ? last : first).focus();
+          return;
+        }
+        if (ev.shiftKey && document.activeElement === first) {
+          ev.preventDefault();
+          last.focus();
+          return;
+        }
+        if (!ev.shiftKey && document.activeElement === last) {
+          ev.preventDefault();
+          first.focus();
+          return;
+        }
+      }
+    }
+
+    // ArrowLeft / ArrowRight / Home / End roving keyboard navigation on [role="tablist"] (WUI-P1-19)
+    if (
+      !mod &&
+      !ev.altKey &&
+      (ev.key === "ArrowLeft" ||
+        ev.key === "ArrowRight" ||
+        ev.key === "Home" ||
+        ev.key === "End")
+    ) {
+      const tab = ev.target && ev.target.closest && ev.target.closest('[role="tab"]');
+      const tablist = tab && tab.closest('[role="tablist"]');
+      if (tab && tablist) {
+        const tabs = Array.from(
+          tablist.querySelectorAll('[role="tab"]:not([disabled])')
+        );
+        const curIdx = tabs.indexOf(tab);
+        if (tabs.length > 1 && curIdx >= 0) {
+          ev.preventDefault();
+          let nextIdx = curIdx;
+          if (ev.key === "ArrowRight") nextIdx = (curIdx + 1) % tabs.length;
+          else if (ev.key === "ArrowLeft")
+            nextIdx = (curIdx - 1 + tabs.length) % tabs.length;
+          else if (ev.key === "Home") nextIdx = 0;
+          else if (ev.key === "End") nextIdx = tabs.length - 1;
+          const nextTab = tabs[nextIdx];
+          if (nextTab) {
+            nextTab.focus();
+            nextTab.click();
+          }
+          return;
+        }
+      }
+    }
 
     if (mod && ev.key.toLowerCase() === "k") {
       ev.preventDefault();
@@ -1366,6 +3283,9 @@
     if (mod && ev.key.toLowerCase() === "b") {
       ev.preventDefault();
       dispatchUiEvent({ type: "toggle_sidebar" }, true);
+      if (!isCompactViewport() && lastShellMeta) {
+        storageSet(STORAGE_KEYS.sidebar, lastShellMeta.sidebar_open ? "1" : "0");
+      }
       return;
     }
 
@@ -1389,12 +3309,17 @@
 
     // Direct chat cycle chord: Alt+ArrowUp / Alt+ArrowDown (UX-7)
     if (ev.altKey && !mod && (ev.key === "ArrowUp" || ev.key === "ArrowDown")) {
-      const items = Array.from(root.querySelectorAll('[data-action="open-session"]'));
+      const items = Array.from(
+        root.querySelectorAll('[data-action="open-session"]')
+      );
       if (items.length > 1) {
         ev.preventDefault();
-        const curIdx = items.findIndex((b) => b.dataset.sessionId === currentSessionId);
+        const curIdx = items.findIndex(
+          (b) => b.dataset.sessionId === currentSessionId
+        );
         const delta = ev.key === "ArrowDown" ? 1 : -1;
-        const nextIdx = curIdx < 0 ? 0 : (curIdx + delta + items.length) % items.length;
+        const nextIdx =
+          curIdx < 0 ? 0 : (curIdx + delta + items.length) % items.length;
         const nextSid = items[nextIdx]?.dataset.sessionId;
         if (nextSid) {
           saveCurrentChatViewState();
@@ -1405,26 +3330,55 @@
       return;
     }
 
-    if (ev.key === "Escape" && root.querySelector(".eps-modal")) {
-      ev.preventDefault();
-      dispatchUiEvent({ type: "close_modal" }, true);
-      return;
+    if (ev.key === "Escape") {
+      // 1. Close Board @mention autocomplete menu
+      if (mentionMenuState) {
+        ev.preventDefault();
+        closeMentionMenu();
+        return;
+      }
+      // 2. Close Model popover (WUI-P1-13)
+      const openPopover = root.querySelector("details.eps-model-popover[open]");
+      if (openPopover) {
+        ev.preventDefault();
+        openPopover.open = false;
+        modelPopoverOpen = false;
+        dispatchUiEvent({ type: "set_model_popover_open", open: false }, true);
+        const summary = openPopover.querySelector("summary");
+        if (summary) summary.focus();
+        return;
+      }
+      // 3. Close active Modal
+      if (root.querySelector(".eps-modal")) {
+        ev.preventDefault();
+        dispatchUiEvent({ type: "close_modal" }, true);
+        return;
+      }
+      // 4. Close Diagnostics drawer
+      if (root.querySelector(".eps-diagnostics-drawer")) {
+        ev.preventDefault();
+        dispatchUiEvent({ type: "close_diagnostics" }, true);
+        return;
+      }
+      // 5. Close compact/mobile sidebar overlay (WUI-P0-02)
+      if (isCompactViewport() && lastShellMeta && lastShellMeta.sidebar_open) {
+        ev.preventDefault();
+        dispatchUiEvent({ type: "set_sidebar_open", open: false }, true);
+        return;
+      }
     }
 
-    if (ev.key === "Escape" && root.querySelector(".eps-diagnostics-drawer")) {
-      ev.preventDefault();
-      dispatchUiEvent({ type: "close_diagnostics" }, true);
-      return;
-    }
-
-    // Palette keyboard navigation
+    // Palette keyboard navigation (WUI-P0-08)
     if (ev.target && ev.target.name === "palette_query") {
+      if (ev.isComposing || ev.keyCode === 229) return;
       if (ev.key === "ArrowDown") {
         ev.preventDefault();
         dispatchUiEvent({ type: "palette_move", delta: 1 }, true);
+        scrollSelectedIntoView(".eps-palette-item.is-selected");
       } else if (ev.key === "ArrowUp") {
         ev.preventDefault();
         dispatchUiEvent({ type: "palette_move", delta: -1 }, true);
+        scrollSelectedIntoView(".eps-palette-item.is-selected");
       } else if (ev.key === "Enter") {
         ev.preventDefault();
         focusComposerAfterSwitch = true;
@@ -1433,9 +3387,62 @@
       return;
     }
 
-    // Composer keyboard ergonomics
-    if (ev.target && ev.target.name === "prompt" && ev.target.tagName === "TEXTAREA") {
-      const slashMenu = root.querySelector(".eps-slash-menu");
+    // Board composer keyboard ergonomics: @mention menu, Enter submit, Shift+Enter newline, IME guard (WUI-P1-10, WUI-P1-13)
+    if (
+      ev.target &&
+      (ev.target.name === "board_text" ||
+        (ev.target.name === "body" &&
+          ev.target.closest('form[data-action="post-board"]')))
+    ) {
+      if (ev.isComposing || ev.keyCode === 229) return;
+      if (mentionMenuState && mentionMenuState.targetEl === ev.target) {
+        if (ev.key === "ArrowDown") {
+          ev.preventDefault();
+          mentionMenuState.selectedIndex =
+            (mentionMenuState.selectedIndex + 1) %
+            mentionMenuState.candidates.length;
+          renderMentionMenu();
+          return;
+        }
+        if (ev.key === "ArrowUp") {
+          ev.preventDefault();
+          mentionMenuState.selectedIndex =
+            (mentionMenuState.selectedIndex - 1 + mentionMenuState.candidates.length) %
+            mentionMenuState.candidates.length;
+          renderMentionMenu();
+          return;
+        }
+        if (ev.key === "Tab" || (ev.key === "Enter" && !ev.shiftKey)) {
+          ev.preventDefault();
+          applyMentionCandidate(
+            mentionMenuState.candidates[mentionMenuState.selectedIndex]
+          );
+          return;
+        }
+      }
+
+      if (
+        ev.target.tagName === "TEXTAREA" &&
+        ev.key === "Enter" &&
+        !ev.shiftKey &&
+        !ev.altKey
+      ) {
+        ev.preventDefault();
+        const form = ev.target.closest('form[data-action="post-board"]');
+        if (form) submitBoardForm(form);
+        return;
+      }
+      return;
+    }
+
+    // Composer keyboard ergonomics + IME guard (WUI-P1-13)
+    if (
+      ev.target &&
+      ev.target.name === "prompt" &&
+      ev.target.tagName === "TEXTAREA"
+    ) {
+      if (ev.isComposing || ev.keyCode === 229) return;
+      const slashMenu = root.querySelector(".eps-slash-menu:not(.eps-mention-menu)");
       if (slashMenu) {
         if (ev.key === "ArrowDown") {
           ev.preventDefault();
@@ -1456,25 +3463,13 @@
 
       if (ev.key === "Enter" && mod) {
         ev.preventDefault();
-        if (ev.target.value.trim()) {
-          stickToBottom = true;
-          const text = ev.target.value;
-          ev.target.value = "";
-          autoResizeTextarea(ev.target);
-          dispatchUiEvent({ type: "submit_prompt", text, mode: "steer" });
-        }
+        submitPromptFromTextarea(ev.target, "steer");
         return;
       }
 
       if (ev.key === "Enter" && !ev.shiftKey && !ev.altKey) {
         ev.preventDefault();
-        if (ev.target.value.trim()) {
-          stickToBottom = true;
-          const text = ev.target.value;
-          ev.target.value = "";
-          autoResizeTextarea(ev.target);
-          dispatchUiEvent({ type: "submit_prompt", text, mode: "normal" });
-        }
+        submitPromptFromTextarea(ev.target, "normal");
       }
       return;
     }
@@ -1495,7 +3490,8 @@
       const inboxPanel = root.querySelector(".eps-inbox-canvas, .eps-panel.eps-inbox");
       if (!inboxPanel) return;
       const overlayOpen = Boolean(
-        root.querySelector(".eps-modal") || root.querySelector(".eps-diagnostics-drawer")
+        root.querySelector(".eps-modal") ||
+          root.querySelector(".eps-diagnostics-drawer")
       );
       if (overlayOpen) return;
 
@@ -1509,7 +3505,11 @@
         scrollFocusedTriageIntoView();
       } else if (
         ev.key === "Enter" &&
-        !(ev.target && ev.target.closest && ev.target.closest("button, a[href], summary"))
+        !(
+          ev.target &&
+          ev.target.closest &&
+          ev.target.closest("button, a[href], summary")
+        )
       ) {
         ev.preventDefault();
         dispatchUiEvent({ type: "inbox_toggle_expand", item_id: null }, true);
@@ -1537,17 +3537,28 @@
     }
   });
 
+  // ---------------------------------------------------------------------------
+  // Boot & Hydration (WUI-P0-02, WUI-P0-05, WUI-P1-17)
+  // ---------------------------------------------------------------------------
+
   function hydratePersistedPrefs() {
     const preferredTheme = resolvePreferredTheme();
     callWithString(
       wasm.handle_ui_event,
       JSON.stringify({ type: "set_theme", theme: preferredTheme })
     );
-    const savedSidebar = storageGet(STORAGE_KEYS.sidebar);
-    if (savedSidebar === "0" || savedSidebar === "1") {
+    // Mobile/tablet (<= 1024px) defaults sidebar closed without clobbering desktop localStorage (WUI-P0-02)
+    if (isCompactViewport()) {
       callWithString(
         wasm.handle_ui_event,
-        JSON.stringify({ type: "set_sidebar_open", open: savedSidebar === "1" })
+        JSON.stringify({ type: "set_sidebar_open", open: false })
+      );
+    } else {
+      const savedSidebar = storageGet(STORAGE_KEYS.sidebar);
+      const desktopOpen = savedSidebar === "0" ? false : true;
+      callWithString(
+        wasm.handle_ui_event,
+        JSON.stringify({ type: "set_sidebar_open", open: desktopOpen })
       );
     }
   }
@@ -1581,10 +3592,24 @@
 
     if (earlyWsOpen || (ws && ws.readyState === WebSocket.OPEN)) {
       earlyWsOpen = false;
-      dispatchUiEvent({ type: "connection_changed", status: { state: "connected" } }, true);
+      dispatchUiEvent(
+        { type: "connection_changed", status: { state: "connected" } },
+        true
+      );
+      maybeApplyInitialBootHash();
     }
     while (earlyWsFrames.length > 0) {
       handleIncomingWsText(earlyWsFrames.shift());
+    }
+    if (wsAuthBlocked && wsAuthErrorReason) {
+      dispatchUiEvent(
+        {
+          type: "connection_changed",
+          status: { state: "disconnected", reason: wsAuthErrorReason },
+        },
+        true
+      );
+      renderAuthBanner(wsAuthErrorReason);
     }
   }
 
