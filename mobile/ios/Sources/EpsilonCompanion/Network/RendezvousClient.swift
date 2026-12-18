@@ -11,8 +11,9 @@ enum RendezvousV2Defaults: Sendable {
     /// Default TTL for `/v2` `PendingIntent` offline notes (24 hours; bounded by `MAX_OFFLINE_NOTE_TTL_MS`).
     static let pendingIntentTTLMs: UInt64 = 24 * 60 * 60 * 1000
 
-    /// Default TTL for `/v2` `SignedApprovalDecision` offline notes (15 minutes).
-    static let signedApprovalTTLMs: UInt64 = 15 * 60 * 1000
+    /// Default and maximum TTL for `/v2` `SignedApprovalDecision` offline notes (5 minutes;
+    /// matches `MAX_MOBILE_APPROVAL_TTL_MS = 300_000` in `crates/epsilon-proto/src/dispatch.rs`).
+    static let signedApprovalTTLMs: UInt64 = 5 * 60 * 1000
 
     /// Threshold below which the UI surfaces a calm `owner_device` cert expiry warning (7 days).
     static let certExpiryWarningWindowMs: UInt64 = 7 * 24 * 60 * 60 * 1000

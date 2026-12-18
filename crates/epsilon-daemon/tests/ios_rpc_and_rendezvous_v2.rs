@@ -738,6 +738,7 @@ async fn remote_rpc_fail_closed_authz_live_revocation_and_mid_stream_expiry() {
     // --- D. Mid-stream cert expiry enforcement ---
     let exp_key = Ed25519KeyPair::generate();
     let exp_now = clock.now_ms();
+    let exp_expires_at_ms = exp_now + 1_500;
     let exp_cert = issue_root_node_cert(
         NodeCertClaims {
             cert_id: "nc-owner-short-ttl".to_owned(),
@@ -749,7 +750,7 @@ async fn remote_rpc_fail_closed_authz_live_revocation_and_mid_stream_expiry() {
             delegation_depth: 0,
             issuer_cert_id: None,
             issued_at_ms: exp_now.saturating_sub(100),
-            expires_at_ms: exp_now + 350,
+            expires_at_ms: exp_expires_at_ms,
         },
         &ca_key,
     )
@@ -775,8 +776,9 @@ async fn remote_rpc_fail_closed_authz_live_revocation_and_mid_stream_expiry() {
         .call_ok("events.subscribe", json!({ "scope": EventScope::Global }))
         .await;
 
-    // Wait past cert expiry (350ms TTL), then publish an event and assert stream closed with zero post-expiry frames!
-    tokio::time::sleep(Duration::from_millis(450)).await;
+    // Wait past cert expiry, then publish an event and assert stream closed with zero post-expiry frames!
+    let wait_ms = exp_expires_at_ms.saturating_sub(clock.now_ms()) + 150;
+    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
     daemon.state.events().publish(
         EventScope::Global,
         DaemonEvent::SessionStateChanged {
@@ -1368,4 +1370,539 @@ async fn rendezvous_v2_contact_card_beacons_offline_notes_isolation_and_idempote
     iphone.shutdown().await;
     laptop.shutdown().await;
     server.shutdown().await;
+}
+
+fn init_git_repo(dir: &std::path::Path) {
+    std::fs::create_dir_all(dir).expect("create repo dir");
+    for args in [
+        vec!["init", "-q"],
+        vec!["config", "user.email", "test@epsilon.local"],
+        vec!["config", "user.name", "Epsilon Test"],
+    ] {
+        let status = std::process::Command::new("git")
+            .args(&args)
+            .current_dir(dir)
+            .status()
+            .expect("git setup");
+        assert!(status.success(), "git {args:?} failed");
+    }
+    std::fs::write(dir.join("README.md"), "# test repo\n").expect("write readme");
+    for args in [
+        vec!["add", "README.md"],
+        vec!["commit", "-q", "-m", "initial commit"],
+    ] {
+        let status = std::process::Command::new("git")
+            .args(&args)
+            .current_dir(dir)
+            .status()
+            .expect("git commit");
+        assert!(status.success(), "git {args:?} failed");
+    }
+}
+
+// =============================================================================
+// Test 4 (Security Regression 3a): ScopedRead denies inbox.list, MCP for VM, &
+// unfiltered global list bypasses over `/epsilon/rpc/1`
+// =============================================================================
+
+#[tokio::test]
+async fn remote_rpc_scoped_read_denies_inbox_list_mcp_and_unfiltered_global_lists() {
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let daemon = TestDaemon::start(Arc::clone(&clock), "scoped read security").await;
+
+    let sandbox_dir = daemon._tmp.path().join("sandbox-repo");
+    let prod_dir = daemon._tmp.path().join("prod-repo");
+    init_git_repo(&sandbox_dir);
+    init_git_repo(&prod_dir);
+
+    let init_val = daemon
+        .call_ok("mesh.init", json!({ "label": "owner-host" }))
+        .await;
+    let server_peer_id = PeerId::from(init_val["peer_id"].as_str().unwrap().to_owned());
+    let ca_pub_hex = init_val["mesh_ca_public_key_hex"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let server_addrs = daemon
+        .state
+        .iroh_transport()
+        .await
+        .unwrap()
+        .current_direct_addrs();
+
+    daemon
+        .call_ok(
+            "project.create",
+            json!({ "slug": "sandbox", "repo_path": sandbox_dir.to_string_lossy() }),
+        )
+        .await;
+    daemon
+        .call_ok(
+            "project.create",
+            json!({ "slug": "prod", "repo_path": prod_dir.to_string_lossy() }),
+        )
+        .await;
+
+    let sandbox_swarm = daemon
+        .call_ok(
+            "swarm.create",
+            json!({
+                "title": "sandbox-swarm",
+                "base_repo_path": sandbox_dir.to_string_lossy(),
+                "project": "sandbox",
+            }),
+        )
+        .await;
+    let sandbox_swarm_id = SwarmId::from(
+        sandbox_swarm["roster"]["swarm_id"]
+            .as_str()
+            .unwrap()
+            .to_owned(),
+    );
+
+    let prod_swarm = daemon
+        .call_ok(
+            "swarm.create",
+            json!({
+                "title": "prod-swarm",
+                "base_repo_path": prod_dir.to_string_lossy(),
+                "project": "prod",
+            }),
+        )
+        .await;
+    let prod_swarm_id = SwarmId::from(
+        prod_swarm["roster"]["swarm_id"]
+            .as_str()
+            .unwrap()
+            .to_owned(),
+    );
+
+    // Local `inbox.list` MUST reject unknown fields (`#[serde(deny_unknown_fields)]`).
+    let bad_local_inbox = daemon
+        .state
+        .handle_request(RpcRequest::new(
+            RpcId::Number(99),
+            "inbox.list",
+            json!({ "project": "sandbox" }),
+        ))
+        .await;
+    assert!(
+        bad_local_inbox.error().is_some(),
+        "inbox.list MUST reject unknown parameter 'project' via deny_unknown_fields"
+    );
+
+    let ca_key = daemon.load_ca_key();
+    let now_ms = clock.now_ms();
+
+    let dev_key = Ed25519KeyPair::generate();
+    let dev_cert = issue_root_node_cert(
+        NodeCertClaims {
+            cert_id: "nc-dev-scoped".to_owned(),
+            peer_id: dev_key.peer_id(),
+            label: "dev-scoped".to_owned(),
+            trust_tier: NodeTrustTier::DevServer,
+            can_enroll_ephemeral: true,
+            allowed_projects: vec![ProjectSlug::from("sandbox")],
+            delegation_depth: 0,
+            issuer_cert_id: None,
+            issued_at_ms: now_ms.saturating_sub(1_000),
+            expires_at_ms: now_ms + 300_000,
+        },
+        &ca_key,
+    )
+    .expect("issue scoped dev cert");
+
+    let vm_key = Ed25519KeyPair::generate();
+    let vm_cert = issue_delegated_ephemeral_cert(
+        NodeCertClaims {
+            cert_id: "nc-vm-scoped".to_owned(),
+            peer_id: vm_key.peer_id(),
+            label: "vm-scoped".to_owned(),
+            trust_tier: NodeTrustTier::EphemeralVm,
+            can_enroll_ephemeral: false,
+            allowed_projects: vec![ProjectSlug::from("sandbox")],
+            delegation_depth: 1,
+            issuer_cert_id: Some("nc-dev-scoped".to_owned()),
+            issued_at_ms: now_ms.saturating_sub(500),
+            expires_at_ms: now_ms + 120_000,
+        },
+        &dev_cert,
+        &dev_key,
+        &ca_pub_hex,
+        now_ms,
+        &Ed25519Verifier,
+    )
+    .expect("issue scoped vm cert");
+
+    let vm_transport = bind_remote_peer_transport(
+        vm_key,
+        vm_cert,
+        &ca_pub_hex,
+        &server_peer_id,
+        &server_addrs,
+        Arc::clone(&clock),
+    )
+    .await;
+    let mut vm_rpc = remote_rpc_client_from_stream(
+        vm_transport
+            .open_rpc_stream(&server_peer_id)
+            .await
+            .expect("vm stream"),
+    );
+
+    let dev_transport = bind_remote_peer_transport(
+        dev_key,
+        dev_cert,
+        &ca_pub_hex,
+        &server_peer_id,
+        &server_addrs,
+        Arc::clone(&clock),
+    )
+    .await;
+    let mut dev_rpc = remote_rpc_client_from_stream(
+        dev_transport
+            .open_rpc_stream(&server_peer_id)
+            .await
+            .expect("dev stream"),
+    );
+
+    // 1. Both EphemeralVm AND scoped DevServer MUST be DENIED on `inbox.list` (`{}` AND
+    //    `{"project": "sandbox"}`), `project.list`, and unfiltered global list calls!
+    let denied_for_both = [
+        ("inbox.list", json!({})),
+        ("inbox.list", json!({ "project": "sandbox" })),
+        ("project.list", json!({})),
+        ("swarm.list", json!({})),
+        ("swarm.list", json!({ "project": "prod" })),
+        ("card.list", json!({})),
+        ("card.list", json!({ "project": "sandbox" })),
+        ("card.list", json!({ "swarm_id": prod_swarm_id })),
+        (
+            "card.list",
+            json!({ "swarm_id": prod_swarm_id, "project": "sandbox" }),
+        ),
+        ("agent.list", json!({})),
+        ("agent.tree", json!({})),
+        ("agent.tree", json!({ "project": "sandbox" })),
+        ("telemetry.status", json!({})),
+        ("telemetry.sessions", json!({})),
+        ("telemetry.reflections", json!({})),
+        ("mesh.budget.summary", json!({})),
+    ];
+
+    for (method, params) in &denied_for_both {
+        let vm_resp = vm_rpc.call(method, params.clone()).await;
+        let vm_err = vm_resp
+            .error()
+            .unwrap_or_else(|| panic!("EphemeralVm MUST be denied on '{method}' with {params}"));
+        assert_eq!(vm_err.code, MeshErrorKind::AuthDenied.rpc_error_code());
+
+        let dev_resp = dev_rpc.call(method, params.clone()).await;
+        let dev_err = dev_resp.error().unwrap_or_else(|| {
+            panic!("scoped DevServer MUST be denied on '{method}' with {params}")
+        });
+        assert_eq!(dev_err.code, MeshErrorKind::AuthDenied.rpc_error_code());
+    }
+
+    // 2. EphemeralVm MUST be hard-denied on `mcp.servers` and `mcp.tools` even with in-scope path!
+    for (method, params) in [
+        ("mcp.servers", json!({})),
+        (
+            "mcp.servers",
+            json!({ "workspace_path": sandbox_dir.to_string_lossy() }),
+        ),
+        (
+            "mcp.tools",
+            json!({ "server": "test", "workspace_path": sandbox_dir.to_string_lossy() }),
+        ),
+    ] {
+        let vm_resp = vm_rpc.call(method, params.clone()).await;
+        let vm_err = vm_resp
+            .error()
+            .unwrap_or_else(|| panic!("EphemeralVm MUST be denied on '{method}' with {params}"));
+        assert_eq!(vm_err.code, MeshErrorKind::AuthDenied.rpc_error_code());
+    }
+
+    // 3. Positive controls: explicit in-scope `swarm.list` and `card.list` succeed and return only
+    //    `sandbox` records!
+    let vm_swarms = vm_rpc
+        .call_ok("swarm.list", json!({ "project": "sandbox" }))
+        .await;
+    let swarms_arr = vm_swarms["swarms"].as_array().expect("swarms array");
+    assert_eq!(swarms_arr.len(), 1);
+    assert_eq!(swarms_arr[0]["swarm_id"], sandbox_swarm_id.as_str());
+
+    let dev_cards = dev_rpc
+        .call_ok("card.list", json!({ "swarm_id": sandbox_swarm_id }))
+        .await;
+    assert!(dev_cards["cards"].is_array());
+
+    drop(vm_rpc);
+    drop(dev_rpc);
+    vm_transport.shutdown().await.expect("shutdown vm");
+    dev_transport.shutdown().await.expect("shutdown dev");
+    daemon.shutdown().await;
+}
+
+// =============================================================================
+// Test 5 (Security Regression 3b): Parameter confusion & path-escape bypass on
+// `session.create`, `swarm.create`, and `session.promote`
+// =============================================================================
+
+#[tokio::test]
+async fn remote_rpc_dev_server_parameter_confusion_and_path_escape_denied() {
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let daemon = TestDaemon::start(Arc::clone(&clock), "param confusion").await;
+
+    let sandbox_dir = daemon._tmp.path().join("sandbox-repo");
+    let prod_dir = daemon._tmp.path().join("prod-repo");
+    let outside_dir = daemon._tmp.path().join("outside-unregistered");
+    init_git_repo(&sandbox_dir);
+    init_git_repo(&prod_dir);
+    std::fs::create_dir_all(&outside_dir).expect("create outside dir");
+
+    #[cfg(unix)]
+    let escape_symlink = {
+        let link = sandbox_dir.join("escape-to-prod");
+        std::os::unix::fs::symlink(&prod_dir, &link).expect("create symlink");
+        link
+    };
+
+    let init_val = daemon
+        .call_ok("mesh.init", json!({ "label": "owner-host" }))
+        .await;
+    let server_peer_id = PeerId::from(init_val["peer_id"].as_str().unwrap().to_owned());
+    let ca_pub_hex = init_val["mesh_ca_public_key_hex"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let server_addrs = daemon
+        .state
+        .iroh_transport()
+        .await
+        .unwrap()
+        .current_direct_addrs();
+
+    daemon
+        .call_ok(
+            "project.create",
+            json!({ "slug": "sandbox", "repo_path": sandbox_dir.to_string_lossy() }),
+        )
+        .await;
+    daemon
+        .call_ok(
+            "project.create",
+            json!({ "slug": "prod", "repo_path": prod_dir.to_string_lossy() }),
+        )
+        .await;
+
+    // Configure inbound-policy.json: `sandbox = Auto`, `prod = Off`, `default_dev_server = Ask`.
+    daemon
+        .call_ok(
+            "policy.set",
+            json!({
+                "default_dev_server": "ask",
+                "project": { "slug": "sandbox", "mode": "auto" },
+            }),
+        )
+        .await;
+    daemon
+        .call_ok(
+            "policy.set",
+            json!({
+                "project": { "slug": "prod", "mode": "off" },
+            }),
+        )
+        .await;
+
+    // Seed a `prod` session and a `sandbox` session locally.
+    let prod_sess = daemon
+        .call_ok(
+            "session.create",
+            json!({ "workspace_path": prod_dir.to_string_lossy() }),
+        )
+        .await;
+    let prod_session_id = SessionId::from(prod_sess["session_id"].as_str().unwrap().to_owned());
+
+    let sandbox_sess = daemon
+        .call_ok(
+            "session.create",
+            json!({ "workspace_path": sandbox_dir.to_string_lossy() }),
+        )
+        .await;
+    let sandbox_session_id =
+        SessionId::from(sandbox_sess["session_id"].as_str().unwrap().to_owned());
+
+    let ca_key = daemon.load_ca_key();
+    let now_ms = clock.now_ms();
+
+    // Test BOTH a project-scoped DevServer (`allowed_projects = ["sandbox"]`) AND an unscoped
+    // DevServer (`allowed_projects = []`, governed by `inbound-policy.json`!).
+    for (idx, allowed_projects) in [vec![ProjectSlug::from("sandbox")], Vec::new()]
+        .into_iter()
+        .enumerate()
+    {
+        let dev_key = Ed25519KeyPair::generate();
+        let dev_cert = issue_root_node_cert(
+            NodeCertClaims {
+                cert_id: format!("nc-dev-bypass-{idx}"),
+                peer_id: dev_key.peer_id(),
+                label: format!("dev-bypass-{idx}"),
+                trust_tier: NodeTrustTier::DevServer,
+                can_enroll_ephemeral: false,
+                allowed_projects,
+                delegation_depth: 0,
+                issuer_cert_id: None,
+                issued_at_ms: now_ms.saturating_sub(1_000),
+                expires_at_ms: now_ms + 300_000,
+            },
+            &ca_key,
+        )
+        .expect("issue dev cert");
+
+        let dev_transport = bind_remote_peer_transport(
+            dev_key,
+            dev_cert,
+            &ca_pub_hex,
+            &server_peer_id,
+            &server_addrs,
+            Arc::clone(&clock),
+        )
+        .await;
+        let mut dev_rpc = remote_rpc_client_from_stream(
+            dev_transport
+                .open_rpc_stream(&server_peer_id)
+                .await
+                .expect("dev stream"),
+        );
+
+        let traversal_path = format!("{}/../prod-repo", sandbox_dir.to_string_lossy());
+        let mut bypass_cases = vec![
+            (
+                "session.create",
+                json!({
+                    "workspace_path": prod_dir.to_string_lossy(),
+                    "project": "sandbox",
+                }),
+            ),
+            (
+                "swarm.create",
+                json!({
+                    "title": "evil-swarm",
+                    "base_repo_path": prod_dir.to_string_lossy(),
+                    "project": "sandbox",
+                }),
+            ),
+            (
+                "session.promote",
+                json!({
+                    "session_id": prod_session_id,
+                    "swarm_id": format!("sw-evil-promote-{idx}"),
+                    "project": "sandbox",
+                }),
+            ),
+            (
+                "session.create",
+                json!({
+                    "workspace_path": traversal_path,
+                    "project": "sandbox",
+                }),
+            ),
+            (
+                "session.create",
+                json!({
+                    "workspace_path": outside_dir.to_string_lossy(),
+                    "project": "sandbox",
+                }),
+            ),
+            (
+                "swarm.create",
+                json!({
+                    "title": "evil-unreg",
+                    "base_repo_path": outside_dir.to_string_lossy(),
+                    "project": "sandbox",
+                }),
+            ),
+        ];
+        #[cfg(unix)]
+        bypass_cases.push((
+            "session.create",
+            json!({
+                "workspace_path": escape_symlink.to_string_lossy(),
+                "project": "sandbox",
+            }),
+        ));
+
+        for (method, params) in bypass_cases {
+            let resp = dev_rpc.call(method, params.clone()).await;
+            let err = resp.error().unwrap_or_else(|| {
+                panic!("case {idx}: DevServer bypass MUST be denied on '{method}' with {params}")
+            });
+            assert_eq!(
+                err.code,
+                MeshErrorKind::AuthDenied.rpc_error_code(),
+                "case {idx}: '{method}' expected AuthDenied, got {err:?}"
+            );
+        }
+
+        // Direct `prod` path without spoofed `"project"` MUST ALSO be denied (AuthDenied for
+        // scoped cert, PolicyDenied for unscoped cert under `per_project["prod"] = Off`).
+        let direct_prod = dev_rpc
+            .call(
+                "session.create",
+                json!({ "workspace_path": prod_dir.to_string_lossy() }),
+            )
+            .await;
+        let prod_err = direct_prod
+            .error()
+            .expect("direct prod session.create MUST be denied");
+        assert!(
+            prod_err.code == MeshErrorKind::AuthDenied.rpc_error_code()
+                || prod_err.code == MeshErrorKind::PolicyDenied.rpc_error_code(),
+            "unexpected error code for direct prod call: {prod_err:?}"
+        );
+
+        // Positive controls: legitimate in-scope `"sandbox"` mutations succeed!
+        let ok_sess = dev_rpc
+            .call_ok(
+                "session.create",
+                json!({
+                    "workspace_path": sandbox_dir.to_string_lossy(),
+                    "project": "sandbox",
+                }),
+            )
+            .await;
+        assert!(ok_sess["session_id"].is_string());
+
+        let ok_swarm = dev_rpc
+            .call_ok(
+                "swarm.create",
+                json!({
+                    "title": format!("ok-sandbox-swarm-{idx}"),
+                    "base_repo_path": sandbox_dir.to_string_lossy(),
+                    "project": "sandbox",
+                }),
+            )
+            .await;
+        assert!(ok_swarm["roster"]["swarm_id"].is_string());
+
+        if idx == 0 {
+            let ok_promote = dev_rpc
+                .call_ok(
+                    "session.promote",
+                    json!({
+                        "session_id": sandbox_session_id,
+                        "swarm_id": "sw-ok-sandbox-promote",
+                        "project": "sandbox",
+                    }),
+                )
+                .await;
+            assert_eq!(ok_promote["roster"]["swarm_id"], "sw-ok-sandbox-promote");
+        }
+
+        drop(dev_rpc);
+        dev_transport.shutdown().await.expect("shutdown dev");
+    }
+
+    daemon.shutdown().await;
 }

@@ -1666,15 +1666,56 @@ enum DaemonEventPayload: Sendable, Equatable {
     case snapshotCatchUp(scopeKind: String, scopeId: String?, latestSeq: UInt64, snapshot: JSONValue)
     case unknown(eventType: String, payload: JSONValue)
 
+    var wireEventType: String {
+        switch self {
+        case .turnStarted:
+            return "turn_started"
+        case .turnTextDelta:
+            return "turn_text_delta"
+        case .thoughtDelta:
+            return "thought_delta"
+        case .toolStarted:
+            return "tool_started"
+        case .bashOutputChunk:
+            return "bash_output_chunk"
+        case .toolCompleted:
+            return "tool_completed"
+        case .turnCompleted:
+            return "turn_completed"
+        case .turnError:
+            return "turn_error"
+        case .boardPosted:
+            return "board_posted"
+        case .memberStateChanged:
+            return "member_state_changed"
+        case .sessionStateChanged:
+            return "session_state_changed"
+        case .sessionEntryAppended:
+            return "session_entry_appended"
+        case .snapshotCatchUp:
+            return "snapshot_catch_up"
+        case .unknown(let eventType, _):
+            return eventType.isEmpty ? "unknown" : eventType
+        }
+    }
+
     static func decode(eventType: String, eventJson: String) -> DaemonEventPayload {
         guard let data = eventJson.data(using: .utf8),
               let raw = try? JSONDecoder().decode(JSONValue.self, from: data),
-              let obj = raw.objectValue
+              // Rust `mesh_client.rs` serializes full `EventEnvelope { seq, scope, event }`;
+              // unwrap `"event"` while remaining compatible with bare `DaemonEvent` JSON.
+              let obj = raw["event"]?.objectValue ?? raw.objectValue
         else {
             return .unknown(eventType: eventType, payload: .null)
         }
 
-        let resolvedType = obj["type"]?.stringValue ?? eventType
+        let resolvedType: String = {
+            if let tagged = obj["type"]?.stringValue, !tagged.isEmpty {
+                return tagged
+            }
+            return eventType
+        }()
+
         switch resolvedType {
         case "turn_started":
             let sid = obj["session_id"]?.stringValue ?? ""
@@ -1695,8 +1736,11 @@ enum DaemonEventPayload: Sendable, Equatable {
             let sid = obj["session_id"]?.stringValue ?? ""
             let call = obj["call"]?.objectValue ?? [:]
             let callId = call["id"]?.stringValue ?? UUID().uuidString
-            let toolName = call["name"]?.stringValue ?? "tool"
-            let summary = Self.summarizeToolInput(toolName: toolName, input: call["input"])
+            let toolName = call["tool"]?.stringValue ?? call["name"]?.stringValue ?? "tool"
+            let summary = Self.summarizeToolInput(
+                toolName: toolName,
+                input: call["arguments"] ?? call["input"]
+            )
             return .toolStarted(sessionId: sid, callId: callId, toolName: toolName, summary: summary)
 
         case "bash_output_chunk":
@@ -1710,10 +1754,10 @@ enum DaemonEventPayload: Sendable, Equatable {
             let sid = obj["session_id"]?.stringValue ?? ""
             let result = obj["result"]?.objectValue ?? [:]
             let callId = result["call_id"]?.stringValue ?? ""
-            let toolName = result["name"]?.stringValue ?? "tool"
+            let toolName = result["tool"]?.stringValue ?? result["name"]?.stringValue ?? "tool"
             let isError = result["is_error"]?.boolValue ?? false
-            let content = result["content"]?.stringValue ?? ""
-            let summary = String(content.trimmingCharacters(in: .whitespacesAndNewlines).prefix(220))
+            let output = result["output"]?.stringValue ?? result["content"]?.stringValue ?? ""
+            let summary = String(output.trimmingCharacters(in: .whitespacesAndNewlines).prefix(220))
             return .toolCompleted(
                 sessionId: sid,
                 callId: callId,
@@ -1788,7 +1832,7 @@ enum DaemonEventPayload: Sendable, Equatable {
             )
 
         default:
-            return .unknown(eventType: resolvedType, payload: raw)
+            return .unknown(eventType: resolvedType, payload: raw["event"] ?? raw)
         }
     }
 
@@ -1808,9 +1852,37 @@ enum DaemonEventPayload: Sendable, Equatable {
 
     private static func extractSessionEntryContent(_ entry: [String: JSONValue]) -> (role: String, text: String) {
         let kindObj = entry["kind"]?.objectValue ?? entry
+        let kindType = kindObj["type"]?.stringValue
+
+        switch kindType {
+        case "user_message":
+            return ("user", kindObj["text"]?.stringValue ?? "")
+        case "assistant_turn":
+            if let parts = kindObj["parts"]?.arrayValue {
+                let textParts = parts.compactMap { part -> String? in
+                    guard let partObj = part.objectValue,
+                          partObj["kind"]?.stringValue == "text",
+                          let text = partObj["text"]?.stringValue,
+                          !text.isEmpty
+                    else {
+                        return nil
+                    }
+                    return text
+                }
+                return ("assistant", textParts.joined(separator: "\n"))
+            }
+            return ("assistant", kindObj["text"]?.stringValue ?? "")
+        case "system_notice":
+            return ("system", kindObj["body"]?.stringValue ?? "")
+        case "compaction", "branch_summary":
+            return ("system", kindObj["summary"]?.stringValue ?? "")
+        default:
+            break
+        }
+
         let role = kindObj["role"]?.stringValue
             ?? entry["role"]?.stringValue
-            ?? kindObj["type"]?.stringValue
+            ?? kindType
             ?? "assistant"
 
         if let text = kindObj["text"]?.stringValue, !text.isEmpty {
@@ -1894,13 +1966,14 @@ private struct RawMeshCallbackEvent: Decodable {
                 error: error
             )
         case "daemon_event":
-            let evType = eventType ?? "unknown"
+            let rawEvType = (eventType?.isEmpty == false) ? eventType! : ""
             let evJson = eventJson ?? "{}"
-            let parsed = DaemonEventPayload.decode(eventType: evType, eventJson: evJson)
+            let parsed = DaemonEventPayload.decode(eventType: rawEvType, eventJson: evJson)
+            let resolvedEvType = rawEvType.isEmpty ? parsed.wireEventType : rawEvType
             return .daemonEvent(
                 peerId: peerId ?? "",
                 seq: seq ?? 0,
-                eventType: evType,
+                eventType: resolvedEvType,
                 eventJson: evJson,
                 parsed: parsed
             )
@@ -2060,17 +2133,23 @@ private func epsilonMeshEventTrampoline(
 /// Memory & Concurrency Invariants:
 /// - Blocking Rust calls are dispatched onto a dedicated concurrent background `DispatchQueue`
 ///   (`dev.epsilon.companion.mesh-ffi`) so `@MainActor` remains 60fps.
+/// - Every active C-ABI borrow increments `inFlightCount` under `lifecycleCondition` and decrements
+///   it in a `defer` block (broadcasting when `inFlightCount == 0 && isClosing`).
+/// - `close()` / `deinit` marks `isClosing = true` under `lifecycleCondition`, waits until
+///   `inFlightCount == 0` before taking `handle` and `callbackBoxPtr`, then calls
+///   `epsilon_mobile_mesh_handle_free(handle)` FIRST (Rust joins the callback dispatcher thread and
+///   guarantees zero callbacks can fire afterward), and ONLY AFTER `handle_free` returns releases
+///   the retained `Unmanaged<MeshCallbackBox>` pointer.
 /// - Every returned C string is freed via `defer { epsilon_mobile_string_free(ptr) }`.
-/// - `close()` / `deinit` calls `epsilon_mobile_mesh_handle_free(handle)` FIRST (Rust joins the
-///   callback dispatcher thread and guarantees zero callbacks can fire afterward), and ONLY AFTER
-///   `handle_free` returns releases the retained `Unmanaged<MeshCallbackBox>` pointer.
 final class EpsilonMeshFFI: @unchecked Sendable {
     let ownerIdentity: MeshOwnerIdentity
     let events: AsyncStream<MeshCallbackEvent>
 
-    private let lifecycleLock = NSLock()
+    private let lifecycleCondition = NSCondition()
     private var handle: OpaquePointer?
     private var callbackBoxPtr: UnsafeMutableRawPointer?
+    private var inFlightCount: Int = 0
+    private var isClosing: Bool = false
     private let ffiQueue = DispatchQueue(
         label: "dev.epsilon.companion.mesh-ffi",
         qos: .userInitiated,
@@ -2093,8 +2172,9 @@ final class EpsilonMeshFFI: @unchecked Sendable {
         closeSync()
     }
 
-    /// Deterministically shuts down the Rust `iroh` endpoint and Tokio runtime, joins the callback
-    /// dispatcher thread, and releases the retained callback box AFTER `handle_free` returns.
+    /// Deterministically drains all in-flight C-ABI borrows, shuts down the Rust `iroh` endpoint
+    /// and Tokio runtime, joins the callback dispatcher thread, and releases the retained callback
+    /// box AFTER `handle_free` returns.
     func close() async {
         await withCheckedContinuation { continuation in
             ffiQueue.async {
@@ -2107,12 +2187,17 @@ final class EpsilonMeshFFI: @unchecked Sendable {
     private func closeSync() {
         let takenHandle: OpaquePointer?
         let takenBoxPtr: UnsafeMutableRawPointer?
-        lifecycleLock.lock()
+
+        lifecycleCondition.lock()
+        isClosing = true
+        while inFlightCount > 0 {
+            lifecycleCondition.wait()
+        }
         takenHandle = handle
         takenBoxPtr = callbackBoxPtr
         handle = nil
         callbackBoxPtr = nil
-        lifecycleLock.unlock()
+        lifecycleCondition.unlock()
 
         // CRITICAL: Free Rust handle FIRST. Rust guarantees zero callbacks invoke `callbackBoxPtr`
         // after `epsilon_mobile_mesh_handle_free` returns.
@@ -2374,15 +2459,24 @@ final class EpsilonMeshFFI: @unchecked Sendable {
     ) async throws -> T {
         try await withCheckedThrowingContinuation { continuation in
             ffiQueue.async {
-                let activeHandle: OpaquePointer?
-                self.lifecycleLock.lock()
-                activeHandle = self.handle
-                self.lifecycleLock.unlock()
-
-                guard let activeHandle else {
+                self.lifecycleCondition.lock()
+                guard !self.isClosing, let activeHandle = self.handle else {
+                    self.lifecycleCondition.unlock()
                     continuation.resume(throwing: EpsilonFFIError.handleClosed)
                     return
                 }
+                self.inFlightCount += 1
+                self.lifecycleCondition.unlock()
+
+                defer {
+                    self.lifecycleCondition.lock()
+                    self.inFlightCount -= 1
+                    if self.inFlightCount == 0 && self.isClosing {
+                        self.lifecycleCondition.broadcast()
+                    }
+                    self.lifecycleCondition.unlock()
+                }
+
                 do {
                     let ptr = invoke(activeHandle)
                     let value: T = try Self.consumeJSON(ptr, function: function)
