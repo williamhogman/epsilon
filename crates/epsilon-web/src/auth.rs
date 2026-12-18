@@ -2,10 +2,34 @@
 
 use std::fmt;
 
-use http::header::{AUTHORIZATION, ORIGIN};
+use http::header::{AUTHORIZATION, COOKIE, ORIGIN};
 use http::{HeaderMap, Uri};
 use rand::RngCore;
 use subtle::ConstantTimeEq;
+
+/// Name of the `HttpOnly` session cookie carrying the per-launch capability token (`[D55]`).
+pub const SESSION_COOKIE_NAME: &str = "epsilon_session";
+
+/// Format the `Set-Cookie` header value for an authenticated WebUI session (`[D55]`).
+///
+/// Uses `HttpOnly; SameSite=Strict; Path=/`. Omits `Secure` on plain HTTP loopback
+/// (`http://127.0.0.1:<port>`, `http://localhost:<port>`, or LAN/Tailscale HTTP)
+/// because browsers reject `Secure` cookies over non-HTTPS non-localhost origins;
+/// appends `; Secure` only when `is_https` is true (HTTPS scheme or
+/// `X-Forwarded-Proto: https`).
+pub fn session_set_cookie_value(token: &CapabilityToken, is_https: bool) -> String {
+    if is_https {
+        format!(
+            "{SESSION_COOKIE_NAME}={}; HttpOnly; SameSite=Strict; Path=/; Secure",
+            token.expose_secret()
+        )
+    } else {
+        format!(
+            "{SESSION_COOKIE_NAME}={}; HttpOnly; SameSite=Strict; Path=/",
+            token.expose_secret()
+        )
+    }
+}
 
 /// Cryptographically random per-launch 256-bit capability token (`[D55]`).
 ///
@@ -87,26 +111,71 @@ pub enum OriginError {
     OriginNotAllowed(String),
 }
 
-/// Validate a request's capability token from `Authorization: Bearer <token>` or `?token=<token>`.
+fn extract_session_cookie(headers: &HeaderMap) -> Result<Option<String>, AuthError> {
+    let mut found: Option<String> = None;
+    for raw in headers.get_all(COOKIE) {
+        let header_str = raw.to_str().map_err(|_| AuthError::MalformedToken)?;
+        for segment in header_str.split(';') {
+            let pair = segment.trim();
+            if pair.is_empty() {
+                continue;
+            }
+            let Some((raw_name, raw_value)) = pair.split_once('=') else {
+                if pair == SESSION_COOKIE_NAME {
+                    return Err(AuthError::MalformedToken);
+                }
+                continue;
+            };
+            let trimmed_name = raw_name.trim();
+            if trimmed_name != SESSION_COOKIE_NAME {
+                continue;
+            }
+            // Reject control characters anywhere in the session cookie segment or whitespace
+            // between cookie name and '='.
+            if segment.bytes().any(|b| b.is_ascii_control()) || raw_name != SESSION_COOKIE_NAME {
+                return Err(AuthError::MalformedToken);
+            }
+            // Reject duplicate `epsilon_session` cookies fail-closed.
+            if found.is_some() {
+                return Err(AuthError::MalformedToken);
+            }
+            // Reject empty values, whitespace, control characters, or non-ASCII bytes.
+            if raw_value.is_empty() || !raw_value.bytes().all(|b| b.is_ascii_graphic()) {
+                return Err(AuthError::MalformedToken);
+            }
+            found = Some(raw_value.to_owned());
+        }
+    }
+    Ok(found)
+}
+
+/// Validate a request's capability token from `Authorization: Bearer <token>`,
+/// `?token=<token>`, or the `epsilon_session` cookie (`[D55]`).
 ///
-/// Fails closed if:
-/// - neither credential is supplied,
-/// - `Authorization` header is present but not valid UTF-8 or not `Bearer <token>`,
-/// - multiple `?token=` query parameters appear,
-/// - both header and query token are present and either fails verification, or
-/// - constant-time token comparison fails.
+/// Strict fail-closed precedence:
+/// - If `Authorization` is present (and/or `?token=` is present), validate ONLY those
+///   explicit credentials and NEVER fall back to `Cookie`. If both `Authorization` and
+///   `?token=` are supplied, both must be well-formed and match `expected`.
+/// - Otherwise, if `Cookie` contains `epsilon_session=<token>`, parse the cookie list
+///   fail-closed (exact name match, no duplicates, no whitespace/control chars) and
+///   verify with constant-time equality.
+/// - Otherwise, return [`AuthError::MissingToken`].
 pub fn verify_request_token(
     headers: &HeaderMap,
     uri: &Uri,
     expected: &CapabilityToken,
 ) -> Result<(), AuthError> {
-    let header_token = match headers.get(AUTHORIZATION) {
+    let mut auth_headers = headers.get_all(AUTHORIZATION).iter();
+    let header_token = match auth_headers.next() {
         Some(raw) => {
+            if auth_headers.next().is_some() {
+                return Err(AuthError::MalformedToken);
+            }
             let value = raw.to_str().map_err(|_| AuthError::MalformedToken)?;
             let bearer = value
                 .strip_prefix("Bearer ")
                 .ok_or(AuthError::MalformedToken)?;
-            if bearer.is_empty() || bearer.bytes().any(|b| b.is_ascii_whitespace()) {
+            if bearer.is_empty() || !bearer.bytes().all(|b| b.is_ascii_graphic()) {
                 return Err(AuthError::MalformedToken);
             }
             Some(bearer.to_owned())
@@ -121,7 +190,7 @@ pub fn verify_request_token(
                 if query_token.is_some() {
                     return Err(AuthError::MalformedToken);
                 }
-                if v.is_empty() {
+                if v.is_empty() || !v.bytes().all(|b| b.is_ascii_graphic()) {
                     return Err(AuthError::MalformedToken);
                 }
                 query_token = Some(v.into_owned());
@@ -130,7 +199,6 @@ pub fn verify_request_token(
     }
 
     match (header_token, query_token) {
-        (None, None) => Err(AuthError::MissingToken),
         (Some(h), None) => {
             if expected.verify(&h) {
                 Ok(())
@@ -152,6 +220,16 @@ pub fn verify_request_token(
                 Err(AuthError::InvalidToken)
             }
         }
+        (None, None) => match extract_session_cookie(headers)? {
+            Some(c) => {
+                if expected.verify(&c) {
+                    Ok(())
+                } else {
+                    Err(AuthError::InvalidToken)
+                }
+            }
+            None => Err(AuthError::MissingToken),
+        },
     }
 }
 
@@ -262,6 +340,141 @@ mod tests {
         assert_eq!(
             verify_request_token(&bearer, &"/ws?token=wrong".parse().unwrap(), &tok),
             Err(AuthError::InvalidToken)
+        );
+    }
+
+    #[test]
+    fn verify_request_token_accepts_session_cookie_and_enforces_strict_precedence() {
+        let tok = CapabilityToken::from_secret("deadbeef01234567").unwrap();
+        let make_cookie = |val: &str| {
+            let mut h = HeaderMap::new();
+            h.insert(COOKIE, HeaderValue::from_str(val).unwrap());
+            h
+        };
+
+        // Valid single cookie -> ok
+        let valid_cookie = make_cookie("epsilon_session=deadbeef01234567");
+        assert!(verify_request_token(&valid_cookie, &"/".parse().unwrap(), &tok).is_ok());
+
+        // Valid cookie among unrelated cookies -> ok
+        let multi_unrelated = make_cookie("theme=dark; epsilon_session=deadbeef01234567; pref=1;");
+        assert!(verify_request_token(&multi_unrelated, &"/ws".parse().unwrap(), &tok).is_ok());
+
+        // Unrelated cookies only (including substring name collisions) -> MissingToken
+        let unrelated =
+            make_cookie("my_epsilon_session=deadbeef01234567; epsilon_session_v2=deadbeef01234567");
+        assert_eq!(
+            verify_request_token(&unrelated, &"/".parse().unwrap(), &tok),
+            Err(AuthError::MissingToken)
+        );
+
+        // Wrong cookie value -> InvalidToken
+        assert_eq!(
+            verify_request_token(
+                &make_cookie("epsilon_session=wrong"),
+                &"/".parse().unwrap(),
+                &tok
+            ),
+            Err(AuthError::InvalidToken)
+        );
+
+        // Duplicate epsilon_session in single Cookie header -> MalformedToken
+        assert_eq!(
+            verify_request_token(
+                &make_cookie("epsilon_session=deadbeef01234567; epsilon_session=deadbeef01234567"),
+                &"/".parse().unwrap(),
+                &tok
+            ),
+            Err(AuthError::MalformedToken)
+        );
+
+        // Duplicate epsilon_session across multiple Cookie headers -> MalformedToken
+        let mut dup_headers = HeaderMap::new();
+        dup_headers.append(
+            COOKIE,
+            HeaderValue::from_static("epsilon_session=deadbeef01234567"),
+        );
+        dup_headers.append(
+            COOKIE,
+            HeaderValue::from_static("epsilon_session=deadbeef01234567"),
+        );
+        assert_eq!(
+            verify_request_token(&dup_headers, &"/".parse().unwrap(), &tok),
+            Err(AuthError::MalformedToken)
+        );
+
+        // Empty / missing '=' / whitespace / control char cookie values -> MalformedToken
+        for bad in [
+            "epsilon_session=",
+            "epsilon_session",
+            "epsilon_session =deadbeef01234567",
+            "epsilon_session= deadbeef01234567",
+            "epsilon_session=dead beef",
+            "epsilon_session=deadbeef01234567\t",
+            "epsilon_session=dead\tbeef",
+        ] {
+            assert_eq!(
+                verify_request_token(&make_cookie(bad), &"/".parse().unwrap(), &tok),
+                Err(AuthError::MalformedToken),
+                "expected MalformedToken for Cookie: {bad:?}"
+            );
+        }
+
+        // Strict precedence: wrong or empty ?token= with valid Cookie MUST fail closed (no fallback)
+        assert_eq!(
+            verify_request_token(&valid_cookie, &"/?token=wrong".parse().unwrap(), &tok),
+            Err(AuthError::InvalidToken)
+        );
+        assert_eq!(
+            verify_request_token(&valid_cookie, &"/?token=".parse().unwrap(), &tok),
+            Err(AuthError::MalformedToken)
+        );
+
+        // Strict precedence: wrong or malformed Authorization with valid Cookie MUST fail closed
+        let mut bad_auth_good_cookie = valid_cookie.clone();
+        bad_auth_good_cookie.insert(AUTHORIZATION, HeaderValue::from_static("Bearer wrong"));
+        assert_eq!(
+            verify_request_token(&bad_auth_good_cookie, &"/".parse().unwrap(), &tok),
+            Err(AuthError::InvalidToken)
+        );
+
+        let mut malformed_auth_good_cookie = valid_cookie.clone();
+        malformed_auth_good_cookie.insert(AUTHORIZATION, HeaderValue::from_static("Basic abc"));
+        assert_eq!(
+            verify_request_token(&malformed_auth_good_cookie, &"/".parse().unwrap(), &tok),
+            Err(AuthError::MalformedToken)
+        );
+
+        // Valid ?token= or Authorization overrides stale cookie (e.g. after server restart on same port)
+        let stale_cookie = make_cookie("epsilon_session=old_previous_launch_token");
+        assert!(
+            verify_request_token(
+                &stale_cookie,
+                &"/?token=deadbeef01234567".parse().unwrap(),
+                &tok
+            )
+            .is_ok()
+        );
+        let mut good_auth_stale_cookie = stale_cookie;
+        good_auth_stale_cookie.insert(
+            AUTHORIZATION,
+            HeaderValue::from_static("Bearer deadbeef01234567"),
+        );
+        assert!(verify_request_token(&good_auth_stale_cookie, &"/".parse().unwrap(), &tok).is_ok());
+    }
+
+    #[test]
+    fn session_set_cookie_value_sets_security_attributes_and_conditional_secure_flag() {
+        let tok = CapabilityToken::from_secret("deadbeef01234567").unwrap();
+        let http_cookie = session_set_cookie_value(&tok, false);
+        assert_eq!(
+            http_cookie,
+            "epsilon_session=deadbeef01234567; HttpOnly; SameSite=Strict; Path=/"
+        );
+        let https_cookie = session_set_cookie_value(&tok, true);
+        assert_eq!(
+            https_cookie,
+            "epsilon_session=deadbeef01234567; HttpOnly; SameSite=Strict; Path=/; Secure"
         );
     }
 }
