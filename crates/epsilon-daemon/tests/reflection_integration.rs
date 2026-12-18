@@ -3382,7 +3382,7 @@ async fn board_native_reflection_events_cursor_and_causal_provenance_flag_stripp
     let prov_reg: epsilon_core::reflection::CausalProvenanceRegistry =
         serde_json::from_str(&prov_raw).expect("parse CausalProvenanceRegistry");
     let (refl_sid, refl_prov) = prov_reg
-        .entries
+        .active_sessions
         .iter()
         .find(|(sid, _)| sid.as_str().starts_with("refl_sess"))
         .expect("reflector provenance persisted");

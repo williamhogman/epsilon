@@ -168,6 +168,16 @@ impl DaemonState {
         req: RpcRequest,
     ) -> RpcResponse {
         let id = req.id;
+        if matches!(caller, RpcCallerContext::LocalUnix)
+            && let Some(res) = self
+                .try_dispatch_local_s2b_rpc(&req.method, req.params.clone())
+                .await
+        {
+            return match res {
+                Ok(val) => RpcResponse::ok(id, val),
+                Err(err) => RpcResponse::err(id, err),
+            };
+        }
         match self
             .authorize_and_dispatch_rpc(caller, &req.method, req.params)
             .await
@@ -1107,6 +1117,74 @@ impl DaemonState {
                 }
                 Ok(())
             }
+            DaemonRpcMethod::AgentNudge
+            | DaemonRpcMethod::AgentUnstick
+            | DaemonRpcMethod::AgentSalvage => {
+                reject_remote_forwarding_params(method, params)?;
+                let sid_str = params
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        RpcError::new(
+                            RpcError::INVALID_PARAMS,
+                            format!("{} requires string 'session_id'", method.as_method_name()),
+                        )
+                    })?;
+                validate_id_slug("session_id", sid_str)?;
+                let sid = SessionId::from(sid_str);
+                if !self.is_session_in_allowed_projects(&sid, allowed).await {
+                    return Err(mesh_rpc_error(
+                        MeshErrorKind::AuthDenied,
+                        format!("scoped owner_device is not authorized for session '{sid}'"),
+                    ));
+                }
+                // MF-7: Never allow caller-supplied `worktree_path` to escape the session's
+                // authorized workspace root.
+                if method == DaemonRpcMethod::AgentSalvage
+                    && let Some(wt_val) = params.get("worktree_path")
+                    && !wt_val.is_null()
+                {
+                    let raw_wt = wt_val.as_str().ok_or_else(|| {
+                        RpcError::new(
+                            RpcError::INVALID_PARAMS,
+                            "agent.salvage 'worktree_path' must be a string",
+                        )
+                    })?;
+                    let session_ws = self.session_workspace_path(&sid).await.ok_or_else(|| {
+                        mesh_rpc_error(
+                            MeshErrorKind::AuthDenied,
+                            format!(
+                                "agent.salvage denied: session '{sid}' has no bound workspace root"
+                            ),
+                        )
+                    })?;
+                    let canon_ws = std::fs::canonicalize(&session_ws).map_err(|_| {
+                        mesh_rpc_error(
+                            MeshErrorKind::AuthDenied,
+                            format!(
+                                "agent.salvage denied: workspace root for session '{sid}' is invalid"
+                            ),
+                        )
+                    })?;
+                    let canon_req = std::fs::canonicalize(raw_wt).map_err(|_| {
+                        mesh_rpc_error(
+                            MeshErrorKind::AuthDenied,
+                            format!(
+                                "agent.salvage denied: worktree_path '{raw_wt}' cannot be resolved"
+                            ),
+                        )
+                    })?;
+                    if !canon_req.starts_with(&canon_ws) {
+                        return Err(mesh_rpc_error(
+                            MeshErrorKind::AuthDenied,
+                            format!(
+                                "agent.salvage denied: worktree_path '{raw_wt}' escapes session '{sid}' workspace"
+                            ),
+                        ));
+                    }
+                }
+                Ok(())
+            }
             DaemonRpcMethod::TelemetrySynthesize
             | DaemonRpcMethod::TelemetryMarkResolved
             | DaemonRpcMethod::TelemetryVerifyOutcomes
@@ -1258,7 +1336,8 @@ impl DaemonState {
             | DaemonRpcMethod::SessionCompact
             | DaemonRpcMethod::SessionSetModel
             | DaemonRpcMethod::SessionSetTools
-            | DaemonRpcMethod::ScheduleCreate => {
+            | DaemonRpcMethod::ScheduleCreate
+            | DaemonRpcMethod::AgentSnoozeGrace => {
                 self.require_session_project_param(params, tier).await?
             }
             DaemonRpcMethod::SessionPromote => {
@@ -1707,7 +1786,10 @@ impl DaemonState {
             return Ok(());
         };
         match method {
-            DaemonRpcMethod::SessionOpen | DaemonRpcMethod::SessionTree => {
+            DaemonRpcMethod::SessionOpen
+            | DaemonRpcMethod::SessionTree
+            | DaemonRpcMethod::AgentHealth
+            | DaemonRpcMethod::AgentForensics => {
                 if params.get("session_id").and_then(Value::as_str) == Some(ua_sid.as_str()) {
                     return Err(mesh_rpc_error(
                         MeshErrorKind::AuthDenied,
@@ -1747,7 +1829,9 @@ impl DaemonState {
         };
         let ua_str = ua_sid.as_str();
         match method {
-            DaemonRpcMethod::SessionList | DaemonRpcMethod::MeshNodeSummary => {
+            DaemonRpcMethod::SessionList
+            | DaemonRpcMethod::MeshNodeSummary
+            | DaemonRpcMethod::AgentHealth => {
                 if let Some(arr) = value.get_mut("sessions").and_then(Value::as_array_mut) {
                     arr.retain(|item| {
                         item.get("session_id").and_then(Value::as_str) != Some(ua_str)
@@ -1796,6 +1880,13 @@ impl DaemonState {
                     if let Some(obj) = value.as_object_mut() {
                         obj.insert("total".to_owned(), json!(total));
                     }
+                }
+            }
+            DaemonRpcMethod::AgentHealth => {
+                if let Some(arr) = value.get_mut("sessions").and_then(Value::as_array_mut) {
+                    arr.retain(|item| {
+                        item.get("session_id").and_then(Value::as_str) != Some(ua_str)
+                    });
                 }
             }
             _ => {}
@@ -1956,7 +2047,9 @@ impl DaemonState {
                 }
                 Ok(())
             }
-            DaemonRpcMethod::SessionOpen | DaemonRpcMethod::SessionTree => {
+            DaemonRpcMethod::SessionOpen
+            | DaemonRpcMethod::SessionTree
+            | DaemonRpcMethod::AgentForensics => {
                 let session_id_str = params
                     .get("session_id")
                     .and_then(Value::as_str)
@@ -1975,6 +2068,21 @@ impl DaemonState {
                     return Err(deny(format!(
                         "{tier} peer is not authorized to read session '{session_id}'"
                     )));
+                }
+                Ok(())
+            }
+            DaemonRpcMethod::AgentHealth => {
+                if let Some(session_id_str) = params.get("session_id").and_then(Value::as_str) {
+                    validate_id_slug("session_id", session_id_str)?;
+                    let session_id = SessionId::from(session_id_str);
+                    if !self
+                        .is_session_in_allowed_projects(&session_id, allowed)
+                        .await
+                    {
+                        return Err(deny(format!(
+                            "{tier} peer is not authorized to read health for session '{session_id}'"
+                        )));
+                    }
                 }
                 Ok(())
             }
@@ -2079,6 +2187,24 @@ impl DaemonState {
                         obj.insert("count".to_owned(), json!(count));
                         obj.insert("open_count".to_owned(), json!(open_count));
                     }
+                }
+            }
+            DaemonRpcMethod::AgentHealth => {
+                if let Some(arr) = value.get_mut("sessions").and_then(Value::as_array_mut) {
+                    let mut kept = Vec::with_capacity(arr.len());
+                    for item in std::mem::take(arr) {
+                        let ok = match item.get("session_id").and_then(Value::as_str) {
+                            Some(sid) => {
+                                self.is_session_in_allowed_projects(&SessionId::from(sid), allowed)
+                                    .await
+                            }
+                            None => false,
+                        };
+                        if ok {
+                            kept.push(item);
+                        }
+                    }
+                    *arr = kept;
                 }
             }
             DaemonRpcMethod::AgentList => {
@@ -2600,5 +2726,126 @@ pub(crate) fn classify_bus_dial_error(err: &CoreError) -> MeshErrorKind {
         MeshErrorKind::AuthDenied
     } else {
         MeshErrorKind::PeerOffline
+    }
+}
+
+#[cfg(test)]
+mod mf7_authz_tests {
+    use super::*;
+    use crate::DaemonConfig;
+
+    #[tokio::test]
+    async fn mf7_agent_health_redacts_pinned_user_agent_and_salvage_rejects_escaped_worktree() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let proj_a = tmp.path().join("project-a");
+        let proj_b = tmp.path().join("project-b");
+        std::fs::create_dir_all(&proj_a).expect("mkdir proj_a");
+        std::fs::create_dir_all(&proj_b).expect("mkdir proj_b");
+
+        let cfg = DaemonConfig::for_home_dir(tmp.path());
+        let (state, _rx) = DaemonState::initialize(cfg).await.expect("init daemon");
+
+        // 1. SEC-11: `redact_user_agent_from_scoped_read` MUST drop pinned UserAgent from
+        //    `agent.health` responses while keeping ordinary sessions.
+        let _ = state
+            .handle_request(epsilon_proto::RpcRequest {
+                id: epsilon_proto::RpcId::Number(100),
+                method: "user_agent.init".to_owned(),
+                params: json!({
+                    "server_id": "srv-a",
+                    "model": "gemini-4-neon",
+                }),
+            })
+            .await;
+        let ua_sid = state
+            .user_agent_session_id()
+            .await
+            .expect("pinned user agent session");
+        let mut health_payload = json!({
+            "watchdog_mode": "observe",
+            "enforcement_mode": "observe",
+            "sessions": [
+                { "session_id": ua_sid.as_str(), "tier": "active" },
+                { "session_id": "sess-normal-1", "tier": "active" }
+            ]
+        });
+        state
+            .redact_user_agent_from_scoped_read(DaemonRpcMethod::AgentHealth, &mut health_payload)
+            .await;
+        let sessions = health_payload["sessions"]
+            .as_array()
+            .expect("sessions array");
+        assert_eq!(
+            sessions.len(),
+            1,
+            "MF-7: pinned UserAgent must be redacted from agent.health"
+        );
+        assert_eq!(sessions[0]["session_id"], json!("sess-normal-1"));
+
+        // 2. Cross-project `agent.salvage` scope escape: register project-a + session bound to
+        //    project-a, then verify `enforce_owner_device_project_scope` allows `proj_a` and
+        //    denies `proj_b`!
+        let reg_resp = state
+            .handle_request(epsilon_proto::RpcRequest {
+                id: epsilon_proto::RpcId::Number(1),
+                method: "project.create".to_owned(),
+                params: json!({
+                    "slug": "project-a",
+                    "repo_path": proj_a.to_str().unwrap(),
+                }),
+            })
+            .await;
+        assert!(
+            matches!(reg_resp.outcome, epsilon_proto::RpcOutcome::Ok(_)),
+            "project.create failed: {:?}",
+            reg_resp.outcome
+        );
+        let created = state
+            .handle_request(epsilon_proto::RpcRequest {
+                id: epsilon_proto::RpcId::Number(2),
+                method: "session.create".to_owned(),
+                params: json!({
+                    "workspace_path": proj_a.to_str().unwrap(),
+                    "title": "proj-a-sess",
+                }),
+            })
+            .await;
+        let sid_str = match created.outcome {
+            epsilon_proto::RpcOutcome::Ok(v) => v["session_id"].as_str().unwrap().to_owned(),
+            epsilon_proto::RpcOutcome::Err(e) => panic!("session.create failed: {e:?}"),
+        };
+
+        let mut allowed = BTreeSet::new();
+        allowed.insert(ProjectSlug::parse("project-a").expect("slug"));
+
+        let ok_params = json!({
+            "session_id": sid_str,
+            "worktree_path": proj_a.to_str().unwrap(),
+        });
+        assert!(
+            state
+                .enforce_scoped_owner_admin(DaemonRpcMethod::AgentSalvage, &ok_params, &allowed,)
+                .await
+                .is_ok(),
+            "MF-7: worktree_path inside session workspace must be allowed"
+        );
+
+        let escape_params = json!({
+            "session_id": sid_str,
+            "worktree_path": proj_b.to_str().unwrap(),
+        });
+        assert!(
+            state
+                .enforce_scoped_owner_admin(
+                    DaemonRpcMethod::AgentSalvage,
+                    &escape_params,
+                    &allowed,
+                )
+                .await
+                .is_err(),
+            "MF-7: cross-project worktree_path outside session workspace MUST be denied"
+        );
+
+        state.shutdown().await;
     }
 }

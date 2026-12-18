@@ -5,7 +5,10 @@
 
 pub mod agent_loop;
 pub mod base64;
+pub mod board_events;
+pub mod bubble;
 pub mod bus;
+pub mod circuit_breaker;
 pub mod compute;
 pub mod discovery;
 pub mod dispatch;
@@ -40,6 +43,23 @@ pub use agent_loop::{
     truncate_tail_utf8,
 };
 pub use base64::{decode_base64, encode_base64};
+pub use board_events::{
+    BarrierEvaluation, BarrierOutcome, BarrierProjection, BarrierStatus, BranchKey, BranchLatch,
+    BubbleSyncOp, CanonicalOpRef, CausalSnapshot, DedupFoldResult, DirectChildSnapshot,
+    DisarmReason, JoinPredicate, PartialFailurePolicy, ProjectedBarrier, ReadyBarrierWake,
+    ReplicatedWakeCommitRequest, ReplicatedWakeCommitResult, ScopeBoardEventPayload,
+    SubscriptionSyncOp, TurnExitContext, TurnExitDecision, classify_turn_exit,
+    commit_replicated_wake, compute_wake_op_id, fold_canonical_dedup_key, op_dedup_key,
+    project_barriers_and_wakes,
+};
+pub use bubble::{
+    CoordinatorStallGuard, CoordinatorStallVerdict, DEFAULT_MAX_PER_CHILD_RECOVERIES,
+    DEFAULT_MAX_SCOPE_FAULT_RECOVERIES, DEFAULT_MAX_SCOPE_SPAWNS_PER_WINDOW,
+    DEFAULT_RECOVERY_BUDGET_WINDOW_MS, FaultDeliveryAction, MAX_HARD_BUBBLE_HOPS, MemberFaultView,
+    PendingChildFault, ScopeRecoveryBudgetConfig, ScopeRecoveryBudgetState,
+    derive_pending_unsubscribed_faults, loop_guard_alert_dedup_key,
+    plan_unsubscribed_fault_delivery, validate_reactive_hop,
+};
 pub use bus::{
     ActiveWriterLease, ActiveWriterLeasePolicy, BusTransport,
     CardTriageState as ScopeCardTriageState, DEFAULT_LEASE_HEARTBEAT_MS,
@@ -49,6 +69,11 @@ pub use bus::{
     SessionDagProjection, SignatureSigner, SignatureVerifier, chunk_file_for_transfer,
     constant_time_eq, hash_swarm_id, issue_join_cert, open_rendezvous_envelope,
     seal_rendezvous_envelope, sha256, sha256_hex, validate_transfer_rel_path,
+};
+pub use circuit_breaker::{
+    BreakerState, DEFAULT_BREAKER_COOLDOWN_MS, DEFAULT_BREAKER_FAILURE_THRESHOLD,
+    ParkedProbeCandidate, ProviderBreakerConfig, ProviderBreakerEntry, ProviderBreakerKey,
+    ProviderCircuitBreaker, is_breaker_trip_eligible,
 };
 pub use compute::{
     BudgetedComputeManager, ComputeProvider, build_nixos_anywhere_bootstrap_plan, validate_vm_spec,
@@ -79,6 +104,7 @@ pub use liveness::{
     LivenessClassifier, LivenessConfig, LivenessVerdict, LockHolderState, PipeEndpoint,
     PressureSample, PressureScope, ProcessIdentity, ProcessNodeSample, ProcessTreeSample,
     ResourceStarvationCause, SocketEndpoint, ThreadRunState, ThreadSample,
+    WorktreeLivenessInspector, canonical_forensic_json_bytes, forensic_bundle_sha256_hex,
 };
 pub use loop_detector::{
     CommandOutcomeClass, CompactionObservation, CounterfactualObservation, InterventionAction,
@@ -112,8 +138,8 @@ pub use reflection::{
     DEFAULT_ANOMALY_LOW_CACHE_HIT_RATIO, DEFAULT_ANOMALY_MIN_PROMPT_TOKENS_FOR_CACHE,
     DEFAULT_ANOMALY_MIN_TURNS_FOR_CACHE, DEFAULT_ANOMALY_TOOL_ERROR_THRESHOLD,
     DEFAULT_CALIBRATION_MIN_SAMPLES, DEFAULT_MAX_CAUSAL_WAKE_DEPTH, DurationQuantiles,
-    MAX_DELIVERED_EVENT_CURSORS, MAX_TRACKED_PROVENANCE_SESSIONS, ReflectionBoardEvent,
-    ReflectionBoardLog, ReflectionDecision, SCHEDULE_FIRED_SYNTHESIS_TARGET,
+    MAX_DELIVERED_EVENT_CURSORS, MAX_OUT_OF_ORDER_GAP_PER_PEER, MAX_TRACKED_PROVENANCE_SESSIONS,
+    ReflectionBoardEvent, ReflectionBoardLog, ReflectionDecision, SCHEDULE_FIRED_SYNTHESIS_TARGET,
     SCHEDULE_FIRED_SYNTHESIS_TRIGGER_PREFIX, SubscriptionDeliveryCursor, SubscriptionMatchOutcome,
     TBD_MEASURE_FIRST, TelemetryCalibrationReport, ToolErrorRateQuantiles, build_synthesis_digest,
     calibrate_telemetry, drain_subscription_events, evaluate_causal_wake, extract_session_metrics,
@@ -174,6 +200,9 @@ pub use user_agent::{
     verify_backup_snapshot, verify_epoch_fence,
 };
 pub use wfg::{
-    CardId, DeadlockAnalysis, DeadlockBreakDecision, JoinCondition, LeaseAuthority, MemberKey,
-    SinkKind, VictimSelectionError, WaitEdgeKind, WaitForGraph, WfgEdge, WfgNode, WfgNodeState,
+    CardId, DeadlockAnalysis, DeadlockBreakDecision, DiagnosticEdge, JoinCondition, LeaseAuthority,
+    MemberKey, NonHumanWaitTimeoutPolicy, RequirementVictimDecision, SinkKind, VictimRank,
+    VictimSelectionError, WaitEdgeKind, WaitForGraph, WaitRequirement, WfgEdge, WfgNode,
+    WfgNodeState, detect_deadlocked_nodes, select_deadlock_victim_from_reqs,
+    sweep_deadlocks_until_free, validate_non_human_wait_timeout,
 };

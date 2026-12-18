@@ -1497,9 +1497,7 @@ impl DaemonState {
             }
         };
 
-        self.spawn_iroh_inbound_supervisor(Arc::clone(&transport));
-        self.spawn_iroh_rpc_stream_acceptor(Arc::clone(&transport));
-        self.spawn_iroh_endpoint_refresh_tasks(Arc::clone(&transport));
+        self.ensure_iroh_supervisors_running().await;
         Ok(transport)
     }
 

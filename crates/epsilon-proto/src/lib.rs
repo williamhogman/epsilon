@@ -27,7 +27,9 @@ pub mod tool;
 pub mod user_agent;
 
 pub use agent::{
-    AgentKind, AgentLifecycleState, AgentRecord, AgentTreeNode, InboxItem, InboxItemKind,
+    AgentDisposition, AgentKind, AgentLifecycleState, AgentRecord, AgentTreeNode, BlockReason,
+    DrainInterruptPhase, DrainPhase, DrainPolicy, DrainSnapshot, InboxItem, InboxItemKind,
+    SideEffectSafety, TerminalKind, WaitReason,
 };
 pub use bus::{
     ALPN_DISPATCH, ALPN_FILE_TRANSFER, ALPN_MESH_CTRL, ALPN_RENDEZVOUS, ALPN_RPC_PROXY,
@@ -52,10 +54,12 @@ pub use dispatch::{
 };
 pub use event::{DaemonEvent, StreamChannel};
 pub use health::{
-    AgentHealthSnapshot, AgentStatusBadge, BadgeTone, DescendantForensicRow, EscalationLevel,
-    FaultClass, ForensicBundle, ForensicCaptureStatus, GraceSnooze, LivenessConfidence,
-    LivenessTier, Sampled, SignalCompleteness, StuckRecoveryStage, SubprocessStuckCause,
-    SubprocessStuckReport, UnavailableReason, WatchdogMode,
+    AgentHealthSnapshot, AgentStatusBadge, BadgeTone, DescendantForensicRow, DrainEvictOutcome,
+    EnforcementMode, EscalationLevel, ExplicitWaitHint, FaultClass, FaultEnforcementTrack,
+    ForensicBundle, ForensicCaptureStatus, GraceSnooze, LivenessConfidence, LivenessTier,
+    ProcessWorktreeHold, Sampled, SignalCompleteness, StuckRecoveryStage, SubprocessStuckCause,
+    SubprocessStuckReport, UnavailableReason, WatchdogMode, WorktreeHoldKind,
+    WorktreeLivenessCheck,
 };
 pub use inbox::{InboxProjectionItem, InboxProjectionSnapshot, InboxTier, InboxTierCounts};
 pub use mcp::{McpCallResult, McpServerHealth, McpServerInfo, McpToolInfo, McpTransportKind};
@@ -95,16 +99,18 @@ pub use rpc::{
 };
 pub use scope::{MAX_SCOPE_ID_LEN, ScopeId, ScopeKind, ScopeNode, ScopePolicy};
 pub use session::{
-    AssistantPart, EntryId, EntryKind, SessionEntry, SessionId, SessionMeta, SessionState,
-    SystemNoticeKind,
+    AssistantPart, BranchOutcome, EntryId, EntryKind, SessionEntry, SessionId, SessionMeta,
+    SessionState, SystemNoticeKind,
 };
 pub use skill::{
     BootSkillSnapshot, CausalProvenance, MAX_SKILL_NAME_LEN, SkillNamespace, SkillRef,
+    StructuralHopKey,
 };
 pub use swarm::{
     AlertSeverity, BoardEntry, BoardEntryKind, BoardEventKind, BoardMessage, BoardPayload,
-    BoardResolution, BoardResolutionStatus, BoardThreadSummary, MemberState, ResolvedBoardEntry,
-    ReviewOutcome, SwarmId, SwarmMember, SwarmRoster, SwarmTreeNode, WorkspaceMode,
+    BoardResolution, BoardResolutionStatus, BoardThreadSummary, MemberFaultCounters, MemberState,
+    ResolvedBoardEntry, ReviewOutcome, SwarmId, SwarmMember, SwarmRoster, SwarmTreeNode,
+    WorkspaceMode,
 };
 pub use task::{ScheduleId, ScheduleInfo, ScheduleKind, TaskId, TaskInfo, TaskState};
 pub use tool::{

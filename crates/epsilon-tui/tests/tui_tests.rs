@@ -103,6 +103,9 @@ fn sample_swarm_snapshot() -> SwarmSnapshot {
             last_board_seq: 2,
             host_peer: None,
             ephemeral: false,
+            dispatch_epoch: 0,
+            fault_counters: Default::default(),
+            disposition: None,
         },
     );
     members.insert(
@@ -121,6 +124,9 @@ fn sample_swarm_snapshot() -> SwarmSnapshot {
             last_board_seq: 2,
             host_peer: None,
             ephemeral: false,
+            dispatch_epoch: 0,
+            fault_counters: Default::default(),
+            disposition: None,
         },
     );
     members.insert(
@@ -139,6 +145,9 @@ fn sample_swarm_snapshot() -> SwarmSnapshot {
             last_board_seq: 1,
             host_peer: None,
             ephemeral: false,
+            dispatch_epoch: 0,
+            fault_counters: Default::default(),
+            disposition: None,
         },
     );
 
@@ -224,6 +233,7 @@ fn streaming_turn_bash_chunks_thoughts_toggle_and_no_double_count() {
                         text: "Run cargo test".to_owned(),
                         mode: PromptMode::Normal,
                     },
+                    idempotency_key: None,
                 },
             },
         },
@@ -379,6 +389,7 @@ fn streaming_turn_bash_chunks_thoughts_toggle_and_no_double_count() {
                         }),
                         finish_reason: Some("STOP".to_owned()),
                     },
+                    idempotency_key: None,
                 },
             },
         },
@@ -511,6 +522,7 @@ fn reconnect_replay_deduplicates_seq_and_shows_reconnecting_banner() {
                 text: "caught up after long sleep".to_owned(),
                 mode: PromptMode::Normal,
             },
+            idempotency_key: None,
         }],
         tree_entries: vec![],
         running_tasks: vec![],
@@ -709,6 +721,7 @@ fn tree_overlay_navigation_branch_switch_and_render() {
                 text: "Initial goal".to_owned(),
                 mode: PromptMode::Normal,
             },
+            idempotency_key: None,
         },
         SessionEntry {
             id: EntryId::from("e1"),
@@ -722,6 +735,7 @@ fn tree_overlay_navigation_branch_switch_and_render() {
                 usage: None,
                 finish_reason: None,
             },
+            idempotency_key: None,
         },
         SessionEntry {
             id: EntryId::from("e2a"),
@@ -731,6 +745,7 @@ fn tree_overlay_navigation_branch_switch_and_render() {
                 text: "Try approach A".to_owned(),
                 mode: PromptMode::Normal,
             },
+            idempotency_key: None,
         },
         SessionEntry {
             id: EntryId::from("e2b"),
@@ -740,6 +755,7 @@ fn tree_overlay_navigation_branch_switch_and_render() {
                 text: "Try approach B".to_owned(),
                 mode: PromptMode::Normal,
             },
+            idempotency_key: None,
         },
         SessionEntry {
             id: EntryId::from("e3b"),
@@ -749,6 +765,7 @@ fn tree_overlay_navigation_branch_switch_and_render() {
                 summary: "Compacted B".to_owned(),
                 replaces_through_id: EntryId::from("e2b"),
             },
+            idempotency_key: None,
         },
     ];
 
@@ -990,6 +1007,7 @@ fn zero_panics_on_tiny_and_degenerate_terminal_dimensions() {
                     text: "A very long prompt line that wraps across narrow terminals".to_owned(),
                     mode: PromptMode::Steer,
                 },
+                idempotency_key: None,
             },
             SessionEntry {
                 id: EntryId::from("e2"),
@@ -998,6 +1016,7 @@ fn zero_panics_on_tiny_and_degenerate_terminal_dimensions() {
                 kind: EntryKind::Cancelled {
                     reason: Some("user pressed esc".to_owned()),
                 },
+                idempotency_key: None,
             },
             SessionEntry {
                 id: EntryId::from("e3"),
@@ -1009,6 +1028,7 @@ fn zero_panics_on_tiny_and_degenerate_terminal_dimensions() {
                     body: "@coordinator ping".to_owned(),
                     metadata: BTreeMap::new(),
                 },
+                idempotency_key: None,
             },
         ],
         tree_entries: vec![],
@@ -1150,6 +1170,7 @@ fn authoritative_snapshots_and_catchup_reset_seq_after_daemon_restart() {
                 text: "persisted before restart".to_owned(),
                 mode: PromptMode::Normal,
             },
+            idempotency_key: None,
         }],
         tree_entries: vec![],
         running_tasks: vec![],
@@ -1240,6 +1261,7 @@ fn cross_session_and_swarm_cursor_isolation_and_fail_closed_catchup() {
                 text: "session A prompt".to_owned(),
                 mode: PromptMode::Normal,
             },
+            idempotency_key: None,
         }],
         tree_entries: vec![],
         running_tasks: vec![],
@@ -1409,6 +1431,7 @@ async fn switch_session_fails_closed_on_malformed_session_open_payload() {
                 text: "keep session A intact".to_owned(),
                 mode: PromptMode::Normal,
             },
+            idempotency_key: None,
         }],
         tree_entries: vec![],
         running_tasks: vec![],
@@ -1594,6 +1617,7 @@ fn reconcile_unidentified_streaming_turn_after_tool_calls_without_duplication() 
                         usage: Some(usage1),
                         finish_reason: Some("TOOL_CALL".to_owned()),
                     },
+                    idempotency_key: None,
                 },
             },
         },
@@ -1707,6 +1731,7 @@ fn reconcile_unidentified_streaming_turn_after_tool_calls_without_duplication() 
                         usage: Some(usage2),
                         finish_reason: Some("STOP".to_owned()),
                     },
+                    idempotency_key: None,
                 },
             },
         },
@@ -1742,6 +1767,7 @@ fn branch_switched_with_unknown_head_id_preserves_transcript_without_merging_bra
                 text: "Root".to_owned(),
                 mode: PromptMode::Normal,
             },
+            idempotency_key: None,
         },
         SessionEntry {
             id: EntryId::from("e1a"),
@@ -1751,6 +1777,7 @@ fn branch_switched_with_unknown_head_id_preserves_transcript_without_merging_bra
                 text: "Branch A".to_owned(),
                 mode: PromptMode::Normal,
             },
+            idempotency_key: None,
         },
         SessionEntry {
             id: EntryId::from("e1b"),
@@ -1760,6 +1787,7 @@ fn branch_switched_with_unknown_head_id_preserves_transcript_without_merging_bra
                 text: "Branch B".to_owned(),
                 mode: PromptMode::Normal,
             },
+            idempotency_key: None,
         },
     ];
 
@@ -2309,6 +2337,7 @@ fn slash_persistent_toggles_preserves_model_fields_and_renders_badge() {
                 parent_id: None,
                 ts_ms: 1_700_000_000_000,
                 kind: EntryKind::ModelChange { model: updated },
+                idempotency_key: None,
             },
         },
     });
@@ -2381,6 +2410,9 @@ fn sample_member(
         last_board_seq: 0,
         host_peer: None,
         ephemeral: false,
+        dispatch_epoch: 0,
+        fault_counters: Default::default(),
+        disposition: None,
     }
 }
 

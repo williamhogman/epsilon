@@ -6,13 +6,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use epsilon_core::{
-    AgentLoop, CoreError, CoreResult, QueuedSystemNotice, SwarmManager, TurnRunSummary,
-    WorkspaceHandle,
+    AgentLoop, CoreError, CoreResult, DirectChildSnapshot, QueuedSystemNotice, SwarmManager,
+    TurnExitContext, TurnExitDecision, TurnRunSummary, WorkspaceHandle, classify_turn_exit,
 };
 use epsilon_proto::{
-    BoardMessage, BoardPayload, CausalProvenance, DaemonEvent, EntryKind, EventScope, MemberState,
-    PromptMode, ScheduleId, SessionEntry, SessionId, SessionMeta, SessionOutcome, SessionState,
-    SwarmId, SystemNoticeKind, TaskInfo, TokenUsage, WorkspaceMode,
+    AgentDisposition, BoardMessage, BoardPayload, CausalProvenance, DaemonEvent, EntryKind,
+    EventScope, MemberState, PromptMode, ScheduleId, SessionEntry, SessionId, SessionMeta,
+    SessionOutcome, SessionState, SwarmId, SystemNoticeKind, TaskInfo, TokenUsage, WorkspaceMode,
 };
 use tokio::sync::oneshot;
 use tracing::{info, warn};
@@ -81,6 +81,33 @@ impl DaemonState {
         work: PendingSessionWork,
         urgent: bool,
     ) -> bool {
+        // T12 / F2-H2: Human `PromptMode::Steer` interrupts a session holding armed one-shot
+        // barriers -> transition armed barriers to `BarrierStatus::SuspendedBySteer` so the agent
+        // never silently re-sleeps on stale barrier state.
+        let mut work = work;
+        if let PendingSessionWork::Prompt {
+            ref mut text,
+            mode: PromptMode::Steer,
+            ..
+        } = work
+        {
+            let suspended =
+                self.suspend_barriers_for_steer(&record.session_id, self.clock.now_ms());
+            if !suspended.is_empty() {
+                let mut notice = String::from(
+                    "\n[System Notice: Suspended armed one-shot barrier(s) due to urgent steer — explicitly call wait.resume or wait.cancel:\n",
+                );
+                for (sub_id, remaining) in suspended {
+                    notice.push_str(&format!(
+                        "- barrier '{sub_id}' remaining branches: [{}]\n",
+                        remaining.join(", ")
+                    ));
+                }
+                notice.push(']');
+                text.push_str(&notice);
+            }
+        }
+
         let draining = self.is_draining();
         let should_spawn = {
             let mut dispatch = record
@@ -204,7 +231,8 @@ impl DaemonState {
                             focus,
                         });
                     }
-                    PendingSessionWork::RunExistingHead | PendingSessionWork::ConsumeCancel => {}
+                    PendingSessionWork::RunExistingHead { .. }
+                    | PendingSessionWork::ConsumeCancel => {}
                 }
                 return true;
             } else if dispatch.terminating || draining {
@@ -278,7 +306,9 @@ impl DaemonState {
                     None => {
                         let ctrl = record.control();
                         if ctrl.has_pending_steer() || ctrl.has_pending_follow_up() {
-                            PendingSessionWork::RunExistingHead
+                            PendingSessionWork::RunExistingHead {
+                                expected_head_id: None,
+                            }
                         } else if ctrl.is_cancel_requested() {
                             PendingSessionWork::ConsumeCancel
                         } else {
@@ -379,7 +409,8 @@ impl DaemonState {
                     snap.tree = Some(agent.tree().clone());
                 }
             }
-            let was_run_existing_head = matches!(next_work, PendingSessionWork::RunExistingHead);
+            let was_run_existing_head =
+                matches!(next_work, PendingSessionWork::RunExistingHead { .. });
             let was_consume_cancel = matches!(next_work, PendingSessionWork::ConsumeCancel);
             // Lazily build workspace/MCP system prompt right before running a turn if deferred at cold open (`BE-4`).
             if !was_consume_cancel && !agent.has_system_instruction() {
@@ -586,23 +617,46 @@ impl DaemonState {
                     PendingSessionWork::Compact { .. } => {
                         unreachable!("PendingSessionWork::Compact handled before turn dispatch")
                     }
-                    PendingSessionWork::RunExistingHead => {
-                        let mut summary = TurnRunSummary::default();
-                        let initial = agent.run_pending_into(&mut summary).await;
-                        let (res, aborted_by_drain) = self
-                            .finish_or_retry_transient_turn(&record, &mut agent, summary, initial)
-                            .await;
-                        retry_aborted_by_drain |= aborted_by_drain;
-                        (res, None)
+                    PendingSessionWork::RunExistingHead { expected_head_id } => {
+                        // F2-C8 Trace A & D: Atomic CAS guard against `session.tree().head_id()`
+                        // prevents duplicate turns if `AssistantTurn` already committed.
+                        let cas_ok = match expected_head_id {
+                            Some(ref expected) => agent.tree().head_id() == Some(expected),
+                            None => true,
+                        };
+                        if !cas_ok {
+                            (
+                                Ok(TurnRunSummary {
+                                    final_state: agent.state(),
+                                    ..TurnRunSummary::default()
+                                }),
+                                None,
+                            )
+                        } else {
+                            let mut summary = TurnRunSummary::default();
+                            let initial = agent.run_pending_into(&mut summary).await;
+                            let (res, aborted_by_drain) = self
+                                .finish_or_retry_transient_turn(
+                                    &record, &mut agent, summary, initial,
+                                )
+                                .await;
+                            retry_aborted_by_drain |= aborted_by_drain;
+                            (res, None)
+                        }
                     }
                     PendingSessionWork::ConsumeCancel => {
+                        let is_drain_cancel = record.control().is_drain_interrupt_requested();
                         let reason = record
                             .dispatch
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner())
                             .pending_cancel_reason
                             .take();
-                        let _ = agent.cancel(reason).await;
+                        if is_drain_cancel {
+                            agent.cancel_for_drain_without_entry().await;
+                        } else {
+                            let _ = agent.cancel(reason).await;
+                        }
                         (
                             Ok(TurnRunSummary {
                                 cancelled: true,
@@ -858,6 +912,42 @@ impl DaemonState {
                 }
             };
 
+            // F2-C8 Trace D: Preserve exact drain interrupt classification BEFORE dropping `agent`
+            // so `PurePreTool`/`CommittedPrevToolOnly` push `RunExistingHead { expected_head_id }`
+            // (with ZERO `EntryKind::Cancelled` written) and `MidToolInterrupted` records a
+            // `DrainResumed` wake carrying the `[D35]` salvage ref.
+            if let Ok(ref summary) = result
+                && let Some(phase) = summary.drain_interrupt_phase
+            {
+                match phase {
+                    epsilon_proto::DrainInterruptPhase::PurePreTool
+                    | epsilon_proto::DrainInterruptPhase::CommittedPrevToolOnly => {
+                        let expected_head_id = agent.tree().head_id().cloned();
+                        let mut dispatch = record
+                            .dispatch
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if !dispatch.killed
+                            && !dispatch.terminating
+                            && !matches!(
+                                dispatch.inbox.front(),
+                                Some(PendingSessionWork::RunExistingHead { .. })
+                            )
+                        {
+                            dispatch
+                                .inbox
+                                .push_front(PendingSessionWork::RunExistingHead {
+                                    expected_head_id,
+                                });
+                        }
+                    }
+                    epsilon_proto::DrainInterruptPhase::MidToolInterrupted => {
+                        self.drain
+                            .record_mid_tool_interrupt(&record.session_id, phase);
+                    }
+                }
+            }
+
             drop(agent);
 
             // P0.4: Surface unrecoverable non-coordinator worker turn errors to `@coordinator`
@@ -1038,9 +1128,10 @@ impl DaemonState {
                     return (Ok(summary), false);
                 }
                 RetryWaitOutcome::Draining => {
-                    // F2-C7: Queue `RunExistingHead` onto `dispatch.inbox` so the interrupted
-                    // retry is captured in `drain_revive.json` (and resumed on restart or
-                    // `cancel_drain`) instead of silently dropping the turn.
+                    // F2-C7 / Live Bug LB-4: Queue `RunExistingHead { expected_head_id }` to the
+                    // FRONT of `dispatch.inbox` BEFORE driver exits so `collect_drain_revive_entries`
+                    // captures the exact CAS head in `drain_revive.json` instead of dropping the turn.
+                    let expected_head_id = agent.tree().head_id().cloned();
                     {
                         let mut dispatch = record
                             .dispatch
@@ -1050,12 +1141,14 @@ impl DaemonState {
                             && !dispatch.terminating
                             && !matches!(
                                 dispatch.inbox.front(),
-                                Some(PendingSessionWork::RunExistingHead)
+                                Some(PendingSessionWork::RunExistingHead { .. })
                             )
                         {
                             dispatch
                                 .inbox
-                                .push_front(PendingSessionWork::RunExistingHead);
+                                .push_front(PendingSessionWork::RunExistingHead {
+                                    expected_head_id,
+                                });
                         }
                     }
                     aborted_by_drain = true;
@@ -1093,6 +1186,9 @@ impl DaemonState {
         backoff_ms: u64,
     ) -> RetryWaitOutcome {
         let check_abort = || -> Option<RetryWaitOutcome> {
+            if record.control().is_drain_interrupt_requested() {
+                return Some(RetryWaitOutcome::Draining);
+            }
             if record.control().is_cancel_requested() {
                 return Some(RetryWaitOutcome::Cancelled);
             }
@@ -1608,10 +1704,144 @@ impl DaemonState {
         true
     }
 
+    /// Commit a replicated wake `SessionEntry` carrying `idempotency_key = Some(wake_op_id)`
+    /// to `session.jsonl` (fsynced BEFORE turn start!) and, ONLY if newly committed, enqueue
+    /// `PendingSessionWork::RunExistingHead` (`#7 §1.3`, `F2-C3`, `INT-F2-01`).
+    ///
+    /// Returns `Ok(true)` iff the wake was newly committed and dispatched, or `Ok(false)` if
+    /// `wake_op_id` was already committed in `session.jsonl` (idempotent no-op).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn commit_and_dispatch_replicated_wake(
+        self: &Arc<Self>,
+        session_id: &SessionId,
+        wake_op_id: &str,
+        notice_kind: SystemNoticeKind,
+        source: impl Into<String>,
+        body: impl Into<String>,
+        metadata: BTreeMap<String, String>,
+        dispatch_turn: bool,
+    ) -> CoreResult<bool> {
+        let record = self.ensure_session_loaded(session_id).await?;
+        let committed_entry = {
+            let mut agent = record.agent.lock().await;
+            agent
+                .append_idempotent_system_notice(notice_kind, source, body, metadata, wake_op_id)
+                .await?
+        };
+        let newly_committed = committed_entry.is_some();
+        if let Some(entry) = committed_entry
+            && dispatch_turn
+        {
+            self.enqueue_session_work(
+                record,
+                PendingSessionWork::RunExistingHead {
+                    expected_head_id: Some(entry.id),
+                },
+                false,
+            );
+        }
+        Ok(newly_committed)
+    }
+
+    /// Evaluate Turn-Exit Classification Precedence #1..#11 (`#7 §1.4`, `F2-H1`, `F2-H2`) for
+    /// `record`, enforcing:
+    /// - Precedence #5: unacknowledged direct-child faults (`fault_acked_epoch < fault_epoch`)
+    ///   keep the parent `Working` and flush a coalesced batch (Wave-2 hold released!).
+    /// - Precedence #7: ONLY `BarrierStatus::Armed` (never `SuspendedBySteer`) enters `Waiting`.
+    /// - Precedence #10: `WorkingChildrenImplicit` counts strictly `AgentDisposition::Working`
+    ///   children (never `Blocked`/`Faulted`/`Waiting`/`Idle`/`Stopped`/`Killed`).
+    pub(crate) async fn evaluate_session_turn_exit(
+        &self,
+        record: &SessionRecord,
+    ) -> TurnExitDecision {
+        let current = self
+            .session_disposition(&record.session_id)
+            .unwrap_or(AgentDisposition::Working);
+        let barriers = self.active_barriers_snapshot();
+        let armed_barrier_wait = barriers.values().find_map(|b| {
+            if b.owner_session_id == record.session_id && b.once && b.status.is_armed() {
+                let only_human_cards = match b.predicate.evaluate(&b.latches, &b.human_card_ids) {
+                    epsilon_core::BarrierEvaluation::Pending {
+                        only_human_cards_remaining,
+                        ..
+                    } => only_human_cards_remaining,
+                    epsilon_core::BarrierEvaluation::Ready { .. } => false,
+                };
+                Some((b.wait_reason.clone(), only_human_cards))
+            } else {
+                None
+            }
+        });
+
+        let mut direct_children = Vec::new();
+        if let (Some(swarm_id), Some(member_name)) = (&record.swarm_id, &record.agent_name)
+            && let Some(swarm_arc) = self.swarms.lock().await.get(swarm_id).cloned()
+        {
+            let swarm = swarm_arc.lock().await;
+            for child in swarm.roster().members.values() {
+                if child.parent.as_deref() != Some(member_name.as_str()) {
+                    continue;
+                }
+                let disp = child
+                    .disposition
+                    .clone()
+                    .or_else(|| self.session_disposition(&child.session_id))
+                    .unwrap_or(match child.state {
+                        MemberState::Working => AgentDisposition::Working,
+                        MemberState::Waiting => AgentDisposition::Idle {
+                            implicit: true,
+                            summary: None,
+                        },
+                        MemberState::Stopped => AgentDisposition::Stopped {
+                            reason: "stopped".to_owned(),
+                        },
+                        MemberState::Killed => AgentDisposition::Killed {
+                            reason: "killed".to_owned(),
+                        },
+                    });
+                let covered = barriers.values().any(|b| {
+                    b.owner_session_id == record.session_id
+                        && b.status.is_armed()
+                        && b.predicate.covers_child(&child.name, child.dispatch_epoch)
+                });
+                direct_children.push(DirectChildSnapshot {
+                    member: child.name.clone(),
+                    disposition: disp,
+                    fault_counters: child.fault_counters,
+                    covered_by_active_barrier: covered,
+                });
+            }
+        }
+
+        let ctx = TurnExitContext {
+            current_disposition: current,
+            unrecovered_fault: None,
+            prev_fault_epoch: 0,
+            sync_pending_hold: false,
+            cooldown_scheduled: false,
+            direct_children,
+            explicit_blocked: None,
+            open_human_card_block: None,
+            armed_barrier_wait,
+            active_escalated_bubble: false,
+            has_running_background_tasks: self.has_running_tasks_for_session(&record.session_id),
+            explicit_done: false,
+            summary: None,
+        };
+        let decision = classify_turn_exit(&ctx);
+        self.set_session_disposition(&record.session_id, decision.next_disposition.clone());
+        decision
+    }
+
     pub(super) async fn maybe_transition_swarm_member_to_waiting(
         &self,
         record: &SessionRecord,
     ) -> bool {
+        let exit_decision = self.evaluate_session_turn_exit(record).await;
+        if !exit_decision.flush_unacked_children.is_empty() {
+            // Precedence #5: DO NOT SLEEP while unacked child faults exist!
+            return false;
+        }
         if let (Some(swarm_id), Some(member_name)) = (&record.swarm_id, &record.agent_name) {
             let swarm_opt = self.swarms.lock().await.get(swarm_id).cloned();
             if let Some(swarm_arc) = swarm_opt {

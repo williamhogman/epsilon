@@ -1140,6 +1140,7 @@ async fn run_suite1_convergence_scenario(seed: u64) -> (String, Vec<String>, usi
             is_reflector: false,
             direnv_mode: None,
         }),
+        idempotency_key: None,
     };
     let root_env = rep_dev.create_signed_scope_op(
         "op-root-0".to_owned(),
@@ -1188,6 +1189,7 @@ async fn run_suite1_convergence_scenario(seed: u64) -> (String, Vec<String>, usi
                 text: format!("dev-server turn {i} (seed {seed})"),
                 mode: PromptMode::Normal,
             },
+            idempotency_key: None,
         };
         let env = rep_dev.create_signed_scope_op(
             format!("op-dev-turn-{i}"),
@@ -1222,6 +1224,7 @@ async fn run_suite1_convergence_scenario(seed: u64) -> (String, Vec<String>, usi
                 text: format!("laptop offline draft turn {i} (seed {seed})"),
                 mode: PromptMode::Normal,
             },
+            idempotency_key: None,
         };
         let env = rep_laptop.create_signed_scope_op(
             format!("op-laptop-turn-{i}"),
@@ -1521,6 +1524,7 @@ async fn run_suite1_convergence_scenario(seed: u64) -> (String, Vec<String>, usi
             summary: format!("Folded laptop offline draft ({laptop_parent}) losslessly"),
             abandoned_head_id: laptop_parent.clone(),
         },
+        idempotency_key: None,
     };
     let reconcile_env = rep_dev.create_signed_scope_op(
         "op-reconcile-branch".to_owned(),
@@ -1812,6 +1816,7 @@ async fn suite3_mid_turn_crash_repair_torn_tail_and_interior_corruption() {
                 is_reflector: false,
                 direnv_mode: None,
             }),
+            idempotency_key: None,
         })
         .expect("append root");
 
@@ -1825,6 +1830,7 @@ async fn suite3_mid_turn_crash_repair_torn_tail_and_interior_corruption() {
                 text: "Run cargo test and check git status".to_owned(),
                 mode: PromptMode::Normal,
             },
+            idempotency_key: None,
         })
         .expect("append user message");
 
@@ -1855,6 +1861,7 @@ async fn suite3_mid_turn_crash_repair_torn_tail_and_interior_corruption() {
                 usage: None,
                 finish_reason: Some("tool_calls".to_owned()),
             },
+            idempotency_key: None,
         })
         .expect("append unmatched AssistantTurn");
 
@@ -1871,6 +1878,7 @@ async fn suite3_mid_turn_crash_repair_torn_tail_and_interior_corruption() {
             kind: EntryKind::Cancelled {
                 reason: Some("torn-write-simulation".to_owned()),
             },
+            idempotency_key: None,
         };
         let extra_line = serde_json::to_string(&extra_entry).expect("serialize extra");
         let cut = 1 + (rng.next_u64() as usize % (extra_line.len() - 2));
@@ -2159,6 +2167,7 @@ async fn suite4_vm_destruction_break_glass_takeover_and_tombstone_revocation() {
                         mode: PromptMode::Normal,
                     }
                 },
+                idempotency_key: None,
             };
             let env = replica.create_signed_scope_op(
                 format!("op-dead-e-{step}"),
@@ -2282,6 +2291,7 @@ async fn suite4_vm_destruction_break_glass_takeover_and_tombstone_revocation() {
                     text: format!("resumed turn {step} on freshly enrolled VM"),
                     mode: PromptMode::Normal,
                 },
+                idempotency_key: None,
             };
             let env = replica.create_signed_scope_op(
                 format!("op-fresh-e-{step}"),
@@ -2336,6 +2346,7 @@ async fn suite4_vm_destruction_break_glass_takeover_and_tombstone_revocation() {
                         text: "zombie post after revocation".to_owned(),
                         mode: PromptMode::Normal,
                     },
+                    idempotency_key: None,
                 }),
             },
         );
@@ -2716,6 +2727,8 @@ async fn suite5_hostile_repo_skill_isolation_and_causal_recursion_bomb_preventio
             causation_chain: Vec::new(),
             wake_depth: 0,
             no_recurse_inherited: false,
+            structural_chain: Vec::new(),
+            bubble_hops: 0,
         };
         // Step 1: A -> B succeeds (depth 1).
         let prov_b = authorize_causal_spawn(&root_prov, "skill:cyclic-b", false, max_depth, true)
@@ -2914,6 +2927,7 @@ async fn adr0021_native_scopesynclog_convergence_tombstone_break_glass_and_lease
                 text: "root turn".to_owned(),
                 mode: PromptMode::Normal,
             },
+            idempotency_key: None,
         };
         let op_e0 = log_a.create_signed_envelope(
             "op-e0",
@@ -2946,6 +2960,7 @@ async fn adr0021_native_scopesynclog_convergence_tombstone_break_glass_and_lease
                         text: "branch A".to_owned(),
                         mode: PromptMode::Normal,
                     },
+                    idempotency_key: None,
                 },
             },
             &peer_a,
@@ -2983,6 +2998,7 @@ async fn adr0021_native_scopesynclog_convergence_tombstone_break_glass_and_lease
                         text: "branch B".to_owned(),
                         mode: PromptMode::Normal,
                     },
+                    idempotency_key: None,
                 },
             },
             &peer_b,
@@ -3189,6 +3205,7 @@ async fn adr0021_native_scopesynclog_convergence_tombstone_break_glass_and_lease
                         text: "post-revoke".to_owned(),
                         mode: PromptMode::Normal,
                     },
+                    idempotency_key: None,
                 },
             },
             &peer_b,

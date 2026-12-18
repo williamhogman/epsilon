@@ -407,7 +407,7 @@ async fn daemon_drain_pauses_new_turns_waits_for_inflight_and_persists_revive_ma
     let manifest: DrainReviveManifest =
         serde_json::from_str(&std::fs::read_to_string(&revive_path).expect("read revive"))
             .expect("parse drain_revive.json");
-    assert_eq!(manifest.version, 1);
+    assert_eq!(manifest.version, 2);
     assert_eq!(manifest.entries.len(), 2);
     assert!(
         manifest
@@ -573,9 +573,13 @@ async fn daemon_drain_timeout_fails_closed_and_cancel_drain_resumes() {
         "s2 must stay paused while draining"
     );
 
-    // Cancel drain -> s2 must resume immediately and execute its queued turn!
+    // Cancel drain (supplying active drain_id) -> s2 must resume immediately and execute its queued turn!
+    let drain_id = drain_resp["drain_id"].as_u64().expect("drain_id");
     let cancel_resp = client
-        .call("daemon.drain", json!({ "cancel_drain": true }))
+        .call(
+            "daemon.drain",
+            json!({ "cancel_drain": true, "drain_id": drain_id }),
+        )
         .await
         .expect("cancel_drain");
     assert_eq!(cancel_resp["draining"], json!(false));
@@ -1281,7 +1285,7 @@ async fn daemon_drain_waits_for_running_background_task() {
     assert!(
         manifest.entries[0].pending_work.iter().any(|w| matches!(
             w,
-            DrainReviveWork::TaskCompleted { task }
+            DrainReviveWork::TaskCompleted { task, .. }
                 if task.session_id.as_str() == sid
                     && matches!(task.state, TaskState::Exited { exit_code: 0 })
         )),
@@ -1362,7 +1366,7 @@ async fn daemon_drain_and_shutdown_never_drop_fast_background_task_exits() {
             manifest.entries.iter().any(|e| {
                 e.session_id.as_str() == sid
                     && e.pending_work.iter().any(|w| {
-                        matches!(w, DrainReviveWork::TaskCompleted { task: t } if t.id == task.id)
+                        matches!(w, DrainReviveWork::TaskCompleted { task: t, .. } if t.id == task.id)
                     })
             }),
             "round {round}: drain_revive.json missing TaskCompleted for {}: {:?}",
@@ -1416,7 +1420,7 @@ async fn daemon_drain_and_shutdown_never_drop_fast_background_task_exits() {
                 && e.pending_work.iter().any(|w| {
                     matches!(
                         w,
-                        DrainReviveWork::TaskCompleted { task: t } if t.id == final_task.id
+                        DrainReviveWork::TaskCompleted { task: t, .. } if t.id == final_task.id
                     )
                 })
         }),
@@ -2107,7 +2111,7 @@ async fn transient_retry_interrupted_by_drain_persists_run_existing_head_and_res
             e.session_id.as_str() == sid
                 && e.pending_work
                     .iter()
-                    .any(|w| matches!(w, DrainReviveWork::RunExistingHead))
+                    .any(|w| matches!(w, DrainReviveWork::RunExistingHead { .. }))
         }),
         "F2-C7: interrupted retry must be persisted as RunExistingHead: {:?}",
         manifest.entries
@@ -2156,30 +2160,40 @@ async fn cancel_drain_is_idempotent_and_revive_skips_stopped_members() {
         .await
         .expect("connect daemon #1");
 
-    // 1. cancel_drain when NOT draining is an idempotent no-op (`cancelled == false`).
-    let noop_cancel = client1
+    // 1. cancel_drain without drain_id fails closed (`INVALID_DRAIN_ID`, F2-C7).
+    let missing_id_err = client1
         .call("daemon.drain", json!({ "cancel_drain": true }))
         .await
-        .expect("noop cancel_drain");
-    assert_eq!(noop_cancel["draining"], json!(false));
-    assert_eq!(noop_cancel["cancelled"], json!(false));
+        .expect_err("cancel_drain without drain_id must fail closed");
+    assert!(
+        missing_id_err.to_string().contains("INVALID_DRAIN_ID"),
+        "expected INVALID_DRAIN_ID, got: {missing_id_err}"
+    );
 
-    // Enter drain, then call cancel_drain twice: first cancels (`true`), second is a no-op (`false`).
+    // Enter drain, then call cancel_drain twice with matching drain_id: first cancels (`true`),
+    // second is an idempotent no-op (`false`).
     let drained = client1
         .call("daemon.drain", json!({ "timeout_ms": 5_000 }))
         .await
         .expect("drain");
     assert_eq!(drained["drained"], json!(true));
+    let drain_id = drained["drain_id"].as_u64().expect("drain_id");
 
     let cancel1 = client1
-        .call("daemon.drain", json!({ "cancel_drain": true }))
+        .call(
+            "daemon.drain",
+            json!({ "cancel_drain": true, "drain_id": drain_id }),
+        )
         .await
         .expect("first cancel_drain");
     assert_eq!(cancel1["cancelled"], json!(true));
     assert_eq!(cancel1["draining"], json!(false));
 
     let cancel2 = client1
-        .call("daemon.drain", json!({ "cancel_drain": true }))
+        .call(
+            "daemon.drain",
+            json!({ "cancel_drain": true, "drain_id": drain_id }),
+        )
         .await
         .expect("second cancel_drain");
     assert_eq!(cancel2["cancelled"], json!(false));
@@ -2226,12 +2240,28 @@ async fn cancel_drain_is_idempotent_and_revive_skips_stopped_members() {
     drop(client1);
     running1.shutdown().await.expect("shutdown daemon #1");
 
+    // Persist `worker-stopped-explicit` and `worker-stopped-legacy` as `Stopped` on disk so
+    // disposition-preserving reload recognizes them as genuinely terminal (`LB-5`, `INV-W2`).
+    let roster_path = home.path().join("swarms/sw-skip-stopped/roster.json");
+    let mut roster_json: Value =
+        serde_json::from_str(&std::fs::read_to_string(&roster_path).expect("read roster"))
+            .expect("parse roster");
+    roster_json["members"]["worker-stopped-explicit"]["state"] = json!("stopped");
+    roster_json["members"]["worker-stopped-explicit"]["disposition"] =
+        json!({ "disposition": "stopped", "reason": "explicitly stopped" });
+    roster_json["members"]["worker-stopped-legacy"]["state"] = json!("stopped");
+    std::fs::write(
+        &roster_path,
+        serde_json::to_vec_pretty(&roster_json).unwrap(),
+    )
+    .expect("write roster");
+
     // Write a drain_revive.json containing:
     // - `worker-stopped-explicit` with `member_state: Some(MemberState::Stopped)` -> MUST SKIP!
-    // - `worker-stopped-legacy` with `member_state: None` (roster is Stopped on boot) -> MUST SKIP!
+    // - `worker-stopped-legacy` with `member_state: None` (persisted Stopped on disk) -> MUST SKIP!
     // - `worker-live` with `member_state: Some(MemberState::Working)` -> MUST REVIVE!
     let manifest = DrainReviveManifest {
-        version: 1,
+        version: 2,
         created_at_ms: 1,
         entries: vec![
             DrainReviveEntry {
@@ -2239,8 +2269,11 @@ async fn cancel_drain_is_idempotent_and_revive_skips_stopped_members() {
                 swarm_id: Some(SwarmId::from("sw-skip-stopped")),
                 member: Some("worker-stopped-explicit".to_owned()),
                 member_state: Some(MemberState::Stopped),
+                scope_id: None,
+                mesh_replicated: false,
                 queued_prompts: vec![],
                 pending_work: vec![DrainReviveWork::Prompt {
+                    revive_op_id: "revive:1:explicit:0".to_owned(),
                     text: "must-not-run-explicit-stopped".to_owned(),
                     mode: epsilon_proto::PromptMode::FollowUp,
                     expected_epoch: None,
@@ -2251,8 +2284,11 @@ async fn cancel_drain_is_idempotent_and_revive_skips_stopped_members() {
                 swarm_id: Some(SwarmId::from("sw-skip-stopped")),
                 member: Some("worker-stopped-legacy".to_owned()),
                 member_state: None,
+                scope_id: None,
+                mesh_replicated: false,
                 queued_prompts: vec![],
                 pending_work: vec![DrainReviveWork::Prompt {
+                    revive_op_id: "revive:1:legacy:0".to_owned(),
                     text: "must-not-run-legacy-stopped".to_owned(),
                     mode: epsilon_proto::PromptMode::FollowUp,
                     expected_epoch: None,
@@ -2263,8 +2299,11 @@ async fn cancel_drain_is_idempotent_and_revive_skips_stopped_members() {
                 swarm_id: Some(SwarmId::from("sw-skip-stopped")),
                 member: Some("worker-live".to_owned()),
                 member_state: Some(MemberState::Working),
+                scope_id: None,
+                mesh_replicated: false,
                 queued_prompts: vec![],
                 pending_work: vec![DrainReviveWork::Prompt {
+                    revive_op_id: "revive:1:live:0".to_owned(),
                     text: "must-run-live-worker".to_owned(),
                     mode: epsilon_proto::PromptMode::FollowUp,
                     expected_epoch: None,

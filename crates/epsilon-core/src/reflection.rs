@@ -6,18 +6,20 @@
 //! Zero OS I/O, zero network, zero LLM tokens, and `BTreeMap`/`BTreeSet` only (`PR-01`).
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use epsilon_proto::reflection::{
     DefectOutcomeSummary, MAX_DEFECT_KEY_LEN, OutcomeVerificationReport, OutcomeVerificationStatus,
 };
 use epsilon_proto::{
-    AssistantPart, BoardEventKind, CausalProvenance, CoreTool, EntryKind, ProjectSlug,
-    ReflectionFinding, ReflectionPolicy, ReflectionRecord, ReflectionStatus, SessionEntry,
-    SessionId, SessionMeta, SessionMetrics, SessionOutcome, SkillNamespace, SkillRef, SwarmId,
-    SynthesisDigest, ToolCall,
+    AssistantPart, BoardEventKind, CausalClock, CausalProvenance, CoreTool, EntryKind, PeerId,
+    ProjectSlug, ReflectionFinding, ReflectionPolicy, ReflectionRecord, ReflectionStatus,
+    SessionEntry, SessionId, SessionMeta, SessionMetrics, SessionOutcome, SkillNamespace, SkillRef,
+    SwarmId, SynthesisDigest, ToolCall,
 };
 use serde::{Deserialize, Serialize};
+
+use crate::error::{CoreError, CoreResult};
 
 /// Proposed initial anomaly threshold for tool errors (`[D79]`, TBD, measure first).
 pub const DEFAULT_ANOMALY_TOOL_ERROR_THRESHOLD: u32 = 3;
@@ -64,12 +66,17 @@ pub const DEFAULT_SYNTHESIS_RECURRING_THRESHOLD: u32 = 2;
 /// (`OPP-09`, `PR-08`, ADR 0021, TBD, measure first).
 pub const DEFAULT_MAX_CAUSAL_WAKE_DEPTH: u32 = 4;
 
-/// Proposed bounded retention cap for durable `delivered_op_ids` subscription cursors
+/// Proposed bounded retention cap for legacy `delivered_op_ids` subscription cursor fallback
 /// (`OPP-09`, `PR-08`, ADR 0021, TBD, measure first).
 pub const MAX_DELIVERED_EVENT_CURSORS: usize = 4096;
 
-/// Proposed bounded retention cap for daemon-tracked session `CausalProvenance` entries
-/// (`OPP-09`, `PR-08`, ADR 0021, TBD, measure first).
+/// Maximum per-peer out-of-order delivered sequence gap strictly above `delivered_clock[peer]`
+/// before failing closed (`#7 §1.2C`, LB-6, `F2-H2`, TBD, measure first).
+pub const MAX_OUT_OF_ORDER_GAP_PER_PEER: usize = 256;
+
+/// Proposed bounded retention cap for archived terminal session `CausalProvenance` entries
+/// (`OPP-09`, `PR-08`, ADR 0021, `#7 §3.2`, TBD, measure first). Active non-terminal sessions
+/// are NEVER FIFO-evicted (`F2-C4`).
 pub const MAX_TRACKED_PROVENANCE_SESSIONS: usize = 2048;
 
 /// Proposed minimum unique session sample count before `calibrate_telemetry` emits empirical
@@ -1417,6 +1424,8 @@ pub fn legacy_no_recurse_provenance(session_id: &SessionId) -> CausalProvenance 
         causation_chain: vec![root, BUILTIN_SELF_REFLECT_SUBSCRIPTION_ID.to_owned()],
         wake_depth: 1,
         no_recurse_inherited: true,
+        structural_chain: Vec::new(),
+        bubble_hops: 0,
     }
 }
 
@@ -1445,6 +1454,8 @@ pub fn evaluate_causal_wake(
             causation_chain: vec![trimmed.to_owned()],
             wake_depth: 0,
             no_recurse_inherited: set_no_recurse,
+            structural_chain: Vec::new(),
+            bubble_hops: 0,
         }),
         Some(p) => {
             if p.no_recurse_inherited {
@@ -1492,54 +1503,118 @@ pub fn inherit_child_session_provenance(
             causation_chain: vec![trigger.to_owned()],
             wake_depth: 0,
             no_recurse_inherited: client_requested_no_recurse,
+            structural_chain: Vec::new(),
+            bubble_hops: 0,
         },
         Some(p) => p.child(trigger, client_requested_no_recurse),
     }
 }
 
-/// Bounded deterministic daemon-side registry mapping `SessionId -> CausalProvenance`
-/// (`OPP-09`, `PR-01`, `PR-02`, `PR-08`).
+/// Split deterministic daemon-side registry mapping `SessionId -> CausalProvenance`
+/// (`OPP-09`, `PR-01`, `PR-02`, `PR-08`, `#7 §3.2`, `F2-C4`).
 ///
-/// Persisted across daemon restarts so server-side provenance never relies on CLI flags or
-/// environment variables that a child `bash` process could strip.
+/// - `active_sessions`: NEVER FIFO-evicted while a session's disposition is non-terminal
+///   (`!is_terminal()`), closing the 2048-eviction provenance bypass on long-lived coordinators.
+/// - `archived_terminal_sessions` + `archived_order`: bounded at
+///   `MAX_TRACKED_PROVENANCE_SESSIONS` (only terminal sessions move here via
+///   [`Self::mark_session_terminal`]).
+/// - Legacy PR-02 `entries`/`insertion_order` fields are migrated into `active_sessions` on
+///   [`Self::normalize`].
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct CausalProvenanceRegistry {
+    /// Non-evicting map of currently live (non-terminal) sessions (`F2-C4`).
     #[serde(default)]
+    pub active_sessions: BTreeMap<SessionId, CausalProvenance>,
+    /// Bounded archive of terminal (`Stopped`/`Killed`) sessions (`F2-C4`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub archived_terminal_sessions: BTreeMap<SessionId, CausalProvenance>,
+    /// FIFO eviction queue strictly for `archived_terminal_sessions`.
+    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
+    pub archived_order: VecDeque<SessionId>,
+    /// Legacy PR-02 persisted field migrated into `active_sessions` by `normalize()`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub entries: BTreeMap<SessionId, CausalProvenance>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub insertion_order: Vec<SessionId>,
 }
 
 impl CausalProvenanceRegistry {
-    /// Normalize `insertion_order` against `entries` after deserialization (`PR-02`).
+    /// Normalize and migrate legacy PR-02 `entries` into `active_sessions` after deserialization.
     pub fn normalize(&mut self) {
-        self.insertion_order
-            .retain(|sid| self.entries.contains_key(sid));
-        let seen: BTreeSet<SessionId> = self.insertion_order.iter().cloned().collect();
-        for sid in self.entries.keys() {
-            if !seen.contains(sid) {
-                self.insertion_order.push(sid.clone());
+        if !self.entries.is_empty() {
+            let legacy = std::mem::take(&mut self.entries);
+            for (sid, prov) in legacy {
+                self.merge_into_active(sid, prov);
             }
         }
-        self.enforce_cap();
+        self.insertion_order.clear();
+
+        // Ensure no session exists in both active and archived simultaneously (active wins).
+        for sid in self.active_sessions.keys() {
+            self.archived_terminal_sessions.remove(sid);
+        }
+        self.archived_order
+            .retain(|sid| self.archived_terminal_sessions.contains_key(sid));
+        let seen: BTreeSet<SessionId> = self.archived_order.iter().cloned().collect();
+        for sid in self.archived_terminal_sessions.keys() {
+            if !seen.contains(sid) {
+                self.archived_order.push_back(sid.clone());
+            }
+        }
+        self.enforce_archive_cap();
     }
 
     pub fn get(&self, session_id: &SessionId) -> Option<&CausalProvenance> {
-        self.entries.get(session_id)
+        self.active_sessions
+            .get(session_id)
+            .or_else(|| self.archived_terminal_sessions.get(session_id))
+            .or_else(|| self.entries.get(session_id))
     }
 
-    /// Record or update server-side provenance for `session_id`, never weakening an existing
-    /// `no_recurse_inherited == true` bit (`PR-08`).
-    pub fn register(&mut self, session_id: SessionId, mut provenance: CausalProvenance) {
-        if let Some(existing) = self.entries.get(&session_id) {
+    /// Iterate all tracked `(SessionId, CausalProvenance)` pairs across active and archived maps.
+    pub fn all_entries(&self) -> impl Iterator<Item = (&SessionId, &CausalProvenance)> {
+        self.active_sessions
+            .iter()
+            .chain(self.archived_terminal_sessions.iter())
+            .chain(self.entries.iter())
+    }
+
+    fn merge_into_active(&mut self, session_id: SessionId, mut provenance: CausalProvenance) {
+        if let Some(existing) = self
+            .active_sessions
+            .get(&session_id)
+            .or_else(|| self.archived_terminal_sessions.get(&session_id))
+        {
             provenance.no_recurse_inherited =
                 existing.no_recurse_inherited || provenance.no_recurse_inherited;
             provenance.wake_depth = existing.wake_depth.max(provenance.wake_depth);
-        } else {
-            self.insertion_order.push(session_id.clone());
+            provenance.bubble_hops = existing.bubble_hops.max(provenance.bubble_hops);
+            if provenance.structural_chain.len() < existing.structural_chain.len() {
+                provenance.structural_chain = existing.structural_chain.clone();
+            }
         }
-        self.entries.insert(session_id, provenance);
-        self.enforce_cap();
+        self.archived_terminal_sessions.remove(&session_id);
+        self.active_sessions.insert(session_id, provenance);
+    }
+
+    /// Record or update server-side provenance for a live session in `active_sessions`, NEVER
+    /// FIFO-evicting active sessions and never weakening an existing `no_recurse_inherited` bit
+    /// (`PR-08`, `F2-C4`).
+    pub fn register(&mut self, session_id: SessionId, provenance: CausalProvenance) {
+        self.merge_into_active(session_id, provenance);
+    }
+
+    /// Move a terminal (`Stopped` / `Killed`) session from `active_sessions` into the bounded
+    /// `archived_terminal_sessions` archive (`#7 §3.2`, `F2-C4`).
+    pub fn mark_session_terminal(&mut self, session_id: &SessionId) {
+        if let Some(prov) = self.active_sessions.remove(session_id) {
+            if !self.archived_terminal_sessions.contains_key(session_id) {
+                self.archived_order.push_back(session_id.clone());
+            }
+            self.archived_terminal_sessions
+                .insert(session_id.clone(), prov);
+            self.enforce_archive_cap();
+        }
     }
 
     /// Derive and register server-side provenance for a child session spawned by `parent_session_id`,
@@ -1551,7 +1626,7 @@ impl CausalProvenanceRegistry {
         child_trigger_id: &str,
         client_requested_no_recurse: bool,
     ) -> CausalProvenance {
-        let parent_prov = self.entries.get(parent_session_id).cloned();
+        let parent_prov = self.get(parent_session_id).cloned();
         let child_prov = inherit_child_session_provenance(
             parent_prov.as_ref(),
             child_trigger_id,
@@ -1564,7 +1639,7 @@ impl CausalProvenanceRegistry {
     /// Resolve provenance for `meta`, falling back cleanly to PR-02 `legacy_no_recurse_provenance`
     /// for pre-ADR-0021 sessions persisted with `SessionMeta.is_reflector == true`.
     pub fn resolve_for_session_meta(&self, meta: &SessionMeta) -> Option<CausalProvenance> {
-        if let Some(prov) = self.entries.get(&meta.session_id) {
+        if let Some(prov) = self.get(&meta.session_id) {
             return Some(prov.clone());
         }
         if meta.is_reflector {
@@ -1573,11 +1648,10 @@ impl CausalProvenanceRegistry {
         None
     }
 
-    fn enforce_cap(&mut self) {
-        while self.entries.len() > MAX_TRACKED_PROVENANCE_SESSIONS {
-            if let Some(oldest) = self.insertion_order.first().cloned() {
-                self.insertion_order.remove(0);
-                self.entries.remove(&oldest);
+    fn enforce_archive_cap(&mut self) {
+        while self.archived_terminal_sessions.len() > MAX_TRACKED_PROVENANCE_SESSIONS {
+            if let Some(oldest) = self.archived_order.pop_front() {
+                self.archived_terminal_sessions.remove(&oldest);
             } else {
                 break;
             }
@@ -1772,18 +1846,35 @@ pub struct DeliveredOpMeta {
     pub lamport_ts: u64,
 }
 
-/// Durable per-subscription delivery cursor tracking `delivered_op_ids` and per-origin monotonic
-/// watermarks across offline sync merges and daemon restarts (`OPP-09`, `PR-01`, `PR-02`, `PR-08`).
+/// Monotone watermark cursor replacing 4096-FIFO eviction (`#7 §1.2C`, LB-6, `F2-H2`, `PR-01`,
+/// `PR-02`, `PR-08`).
+///
+/// Tracks contiguous per-peer `author_seq` progress in `delivered_clock` (`O(|peers|)` storage,
+/// zero historical replay storms) plus bounded out-of-order `above_watermark_seqs` with a
+/// fail-closed gap guard (`MAX_OUT_OF_ORDER_GAP_PER_PEER`). Retains read/write compatibility with
+/// pre-Rev-2 `legacy_delivered_op_ids` / `delivered_op_ids` / `origin_watermarks`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct SubscriptionDeliveryCursor {
+    #[serde(default)]
     pub subscription_id: String,
+    /// Contiguous per-peer `author_seq` watermark: ALL ops with `seq <= delivered_clock[peer]`
+    /// are permanently marked delivered with `O(|peers|)` storage (zero FIFO eviction!).
+    #[serde(default)]
+    pub delivered_clock: CausalClock,
+    /// Out-of-order delivered `author_seq`s strictly above `delivered_clock[peer]`.
+    /// Automatically folded into `delivered_clock` whenever the contiguous prefix advances.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub above_watermark_seqs: BTreeMap<PeerId, BTreeSet<u64>>,
+    /// Legacy PR-02 read-only fallback for pre-Rev-2 persisted cursors without `author_seq`.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub legacy_delivered_op_ids: BTreeSet<String>,
     #[serde(default)]
     pub delivered_op_ids: BTreeSet<String>,
     #[serde(default)]
     pub delivered_order: Vec<String>,
     #[serde(default)]
     pub max_lamport_ts: u64,
-    /// Per-`origin_peer` compacted watermarks `(lamport_ts, op_id)`.
+    /// Per-`origin_peer` compacted watermarks `(lamport_ts, op_id)` (PR-02 compatibility).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub origin_watermarks: BTreeMap<String, OriginWatermark>,
     /// Per-op `(origin_peer, lamport_ts)` metadata for entries currently in `delivered_op_ids`.
@@ -1791,10 +1882,23 @@ pub struct SubscriptionDeliveryCursor {
     pub delivered_op_meta: BTreeMap<String, DeliveredOpMeta>,
 }
 
+fn parse_author_seq_op_id(origin_peer: &str, op_id: &str) -> Option<(PeerId, u64)> {
+    let rest = op_id.strip_prefix(origin_peer)?.strip_prefix(':')?;
+    let seq: u64 = rest.parse().ok()?;
+    if seq == 0 {
+        return None;
+    }
+    let peer = PeerId::parse(origin_peer).ok()?;
+    Some((peer, seq))
+}
+
 impl SubscriptionDeliveryCursor {
     pub fn new(subscription_id: impl Into<String>) -> Self {
         Self {
             subscription_id: subscription_id.into(),
+            delivered_clock: CausalClock::new(),
+            above_watermark_seqs: BTreeMap::new(),
+            legacy_delivered_op_ids: BTreeSet::new(),
             delivered_op_ids: BTreeSet::new(),
             delivered_order: Vec::new(),
             max_lamport_ts: 0,
@@ -1803,9 +1907,34 @@ impl SubscriptionDeliveryCursor {
         }
     }
 
-    /// Normalize `delivered_order`, `delivered_op_ids`, `delivered_op_meta`, and
-    /// `origin_watermarks` after deserialization (`PR-02`).
+    /// Fold contiguous `above_watermark_seqs` entries into `delivered_clock` for every peer.
+    fn compact_all_seq_watermarks(&mut self) {
+        let peers: Vec<PeerId> = self.above_watermark_seqs.keys().cloned().collect();
+        for peer in peers {
+            self.compact_peer_seq_watermark(&peer);
+        }
+    }
+
+    fn compact_peer_seq_watermark(&mut self, peer: &PeerId) {
+        let mut wm = self.delivered_clock.get(peer);
+        if let Some(seqs) = self.above_watermark_seqs.get_mut(peer) {
+            seqs.retain(|&s| s > wm);
+            while seqs.remove(&(wm.saturating_add(1))) {
+                wm = wm.saturating_add(1);
+            }
+            if wm > 0 {
+                self.delivered_clock.entries.insert(peer.clone(), wm);
+            }
+            if seqs.is_empty() {
+                self.above_watermark_seqs.remove(peer);
+            }
+        }
+    }
+
+    /// Normalize cursor state after deserialization (`PR-02`, LB-6).
     pub fn normalize(&mut self) {
+        self.compact_all_seq_watermarks();
+
         let mut seen = BTreeSet::new();
         self.delivered_order
             .retain(|op| self.delivered_op_ids.contains(op) && seen.insert(op.clone()));
@@ -1842,36 +1971,115 @@ impl SubscriptionDeliveryCursor {
         self.enforce_cap();
     }
 
-    /// Returns `true` iff `op_id` is present in the active exact `delivered_op_ids` window.
-    /// Prefer [`Self::contains_event`] or [`Self::is_delivered`] when checking full watermark
-    /// coverage across compacted history.
+    /// Returns `true` iff `(peer, seq)` or `op_id` has already been delivered (`#7 §1.2C`, LB-6).
+    pub fn is_delivered_seq(&self, peer: &PeerId, seq: u64, op_id: &str) -> bool {
+        (seq > 0 && seq <= self.delivered_clock.get(peer))
+            || self
+                .above_watermark_seqs
+                .get(peer)
+                .is_some_and(|s| s.contains(&seq))
+            || self.legacy_delivered_op_ids.contains(op_id)
+            || self.delivered_op_ids.contains(op_id)
+    }
+
+    /// Record `(peer, seq)` as delivered using contiguous `CausalClock` watermark folding with a
+    /// fail-closed gap guard (`#7 §1.2C`, LB-6, `F2-H2`, `PROP-F2-04`).
+    ///
+    /// - Returns `Ok(false)` if `seq` was already delivered (`seq <= delivered_clock[peer]` or in
+    ///   `above_watermark_seqs[peer]`).
+    /// - Inserts `seq` into `above_watermark_seqs[peer]` and folds contiguous `wm + 1` entries
+    ///   into `delivered_clock[peer]`, removing empty peer map entries.
+    /// - **Fail-Closed Gap Guard**: NEVER evicts old entries! If `above_watermark_seqs[peer].len()
+    ///   > MAX_OUT_OF_ORDER_GAP_PER_PEER`, rolls back the insert and returns
+    ///   `Err(CoreError::InvalidState("subscription cursor out-of-order gap exceeded; sync incomplete"))`.
+    pub fn mark_delivered_seq(
+        &mut self,
+        peer: &PeerId,
+        seq: u64,
+        lamport_ts: u64,
+    ) -> CoreResult<bool> {
+        if seq == 0 {
+            return Err(CoreError::InvalidEntry(
+                "subscription cursor author_seq must be >= 1".to_owned(),
+            ));
+        }
+        self.max_lamport_ts = self.max_lamport_ts.max(lamport_ts);
+        let wm = self.delivered_clock.get(peer);
+        if seq <= wm {
+            return Ok(false);
+        }
+        if self
+            .above_watermark_seqs
+            .get(peer)
+            .is_some_and(|s| s.contains(&seq))
+        {
+            return Ok(false);
+        }
+
+        // Fast path: directly advances contiguous watermark without growing out-of-order set.
+        if seq == wm.saturating_add(1) {
+            self.delivered_clock.entries.insert(peer.clone(), seq);
+            self.compact_peer_seq_watermark(peer);
+            return Ok(true);
+        }
+
+        // Out-of-order path: enforce fail-closed gap guard BEFORE retaining.
+        let current_gap = self.above_watermark_seqs.get(peer).map_or(0, BTreeSet::len);
+        if current_gap >= MAX_OUT_OF_ORDER_GAP_PER_PEER {
+            return Err(CoreError::InvalidState(
+                "subscription cursor out-of-order gap exceeded; sync incomplete".to_owned(),
+            ));
+        }
+        self.above_watermark_seqs
+            .entry(peer.clone())
+            .or_default()
+            .insert(seq);
+        self.compact_peer_seq_watermark(peer);
+        Ok(true)
+    }
+
+    /// Returns `true` iff `op_id` is present in the active exact `delivered_op_ids` window or
+    /// `legacy_delivered_op_ids`. Prefer [`Self::is_delivered_seq`], [`Self::contains_event`], or
+    /// [`Self::is_delivered`] for full watermark coverage across compacted history.
     pub fn contains(&self, op_id: &str) -> bool {
-        self.delivered_op_ids.contains(op_id)
+        self.delivered_op_ids.contains(op_id) || self.legacy_delivered_op_ids.contains(op_id)
     }
 
     /// Returns `true` iff `(origin_peer, lamport_ts, op_id)` is covered by the compacted
-    /// per-origin watermark.
+    /// per-origin watermark or contiguous `delivered_clock`.
     pub fn is_covered_by_watermark(&self, origin_peer: &str, lamport_ts: u64, op_id: &str) -> bool {
+        if let Some((peer, seq)) = parse_author_seq_op_id(origin_peer, op_id)
+            && seq <= self.delivered_clock.get(&peer)
+        {
+            return true;
+        }
         self.origin_watermarks
             .get(origin_peer)
             .is_some_and(|wm| wm.covers(lamport_ts, op_id))
     }
 
-    /// Returns `true` iff `(origin_peer, lamport_ts, op_id)` was already delivered, either in
-    /// the exact recent `delivered_op_ids` window or covered by `origin_watermarks[origin_peer]`.
+    /// Returns `true` iff `(origin_peer, lamport_ts, op_id)` was already delivered, via contiguous
+    /// `delivered_clock`, `above_watermark_seqs`, `legacy_delivered_op_ids`, exact recent
+    /// `delivered_op_ids`, or `origin_watermarks`.
     pub fn is_delivered(&self, origin_peer: &str, lamport_ts: u64, op_id: &str) -> bool {
+        if let Some((peer, seq)) = parse_author_seq_op_id(origin_peer, op_id)
+            && self.is_delivered_seq(&peer, seq, op_id)
+        {
+            return true;
+        }
         self.delivered_op_ids.contains(op_id)
+            || self.legacy_delivered_op_ids.contains(op_id)
             || self.is_covered_by_watermark(origin_peer, lamport_ts, op_id)
     }
 
-    /// Returns `true` iff `event` was already delivered (exact window or per-origin watermark).
+    /// Returns `true` iff `event` was already delivered (watermark or exact window).
     pub fn contains_event(&self, event: &ReflectionBoardEvent) -> bool {
         self.is_delivered(&event.origin_peer, event.lamport_ts, &event.op_id)
     }
 
     /// Legacy API: record `op_id` without `origin_peer` metadata. Prefer
-    /// [`Self::mark_delivered_event`] or [`Self::mark_delivered_with_origin`] so compaction
-    /// advances per-origin watermarks deterministically without ever losing replay protection.
+    /// [`Self::mark_delivered_seq`], [`Self::mark_delivered_event`], or
+    /// [`Self::mark_delivered_with_origin`].
     pub fn mark_delivered(&mut self, op_id: impl Into<String>, lamport_ts: u64) -> bool {
         let op_id = op_id.into();
         self.max_lamport_ts = self.max_lamport_ts.max(lamport_ts);
@@ -1883,20 +2091,24 @@ impl SubscriptionDeliveryCursor {
         true
     }
 
-    /// Record `(op_id, origin_peer, lamport_ts)` as delivered idempotently. Returns `true` iff
-    /// the event was newly recorded (neither in `delivered_op_ids` nor covered by
-    /// `origin_watermarks[origin_peer]`).
-    pub fn mark_delivered_with_origin(
+    /// Record `(op_id, origin_peer, lamport_ts)` as delivered idempotently.
+    ///
+    /// Fallible variant of [`Self::mark_delivered_with_origin`] that propagates fail-closed
+    /// `delivered_above_watermark` gap-guard errors (`LB-6`, MF-6) instead of swallowing them.
+    pub fn try_mark_delivered_with_origin(
         &mut self,
         op_id: impl Into<String>,
         origin_peer: impl Into<String>,
         lamport_ts: u64,
-    ) -> bool {
+    ) -> CoreResult<bool> {
         let op_id = op_id.into();
         let origin_peer = origin_peer.into();
+        if let Some((peer, seq)) = parse_author_seq_op_id(&origin_peer, &op_id) {
+            return self.mark_delivered_seq(&peer, seq, lamport_ts);
+        }
         self.max_lamport_ts = self.max_lamport_ts.max(lamport_ts);
         if self.is_delivered(&origin_peer, lamport_ts, &op_id) {
-            return false;
+            return Ok(false);
         }
         self.delivered_op_ids.insert(op_id.clone());
         self.delivered_order.push(op_id.clone());
@@ -1908,16 +2120,34 @@ impl SubscriptionDeliveryCursor {
             },
         );
         self.enforce_cap();
-        true
+        Ok(true)
     }
 
-    /// Record `event` as delivered idempotently using its `(origin_peer, lamport_ts, op_id)`.
-    pub fn mark_delivered_event(&mut self, event: &ReflectionBoardEvent) -> bool {
-        self.mark_delivered_with_origin(
+    /// Fallible variant of [`Self::mark_delivered_event`] propagating gap-guard errors (`LB-6`,
+    /// MF-6).
+    pub fn try_mark_delivered_event(&mut self, event: &ReflectionBoardEvent) -> CoreResult<bool> {
+        self.try_mark_delivered_with_origin(
             event.op_id.clone(),
             event.origin_peer.clone(),
             event.lamport_ts,
         )
+    }
+
+    /// When `op_id` uses the canonical Rev-2 author-unique format `"{origin_peer}:{seq}"`,
+    /// routes directly into the `O(|peers|)` contiguous `delivered_clock` watermark (`LB-6`)!
+    pub fn mark_delivered_with_origin(
+        &mut self,
+        op_id: impl Into<String>,
+        origin_peer: impl Into<String>,
+        lamport_ts: u64,
+    ) -> bool {
+        self.try_mark_delivered_with_origin(op_id, origin_peer, lamport_ts)
+            .unwrap_or(false)
+    }
+
+    /// Record `event` as delivered idempotently using its `(origin_peer, lamport_ts, op_id)`.
+    pub fn mark_delivered_event(&mut self, event: &ReflectionBoardEvent) -> bool {
+        self.try_mark_delivered_event(event).unwrap_or(false)
     }
 
     fn advance_origin_watermark(&mut self, origin_peer: &str, lamport_ts: u64, op_id: &str) {
@@ -2046,6 +2276,12 @@ pub enum SubscriptionMatchOutcome {
         op_id: String,
         rejection: CausalWakeRejection,
     },
+    /// Out-of-order delivery gap exceeded `MAX_ABOVE_WATERMARK_OPS`; failed closed without
+    /// delivering (`LB-6`, MF-6).
+    GapGuardExceeded {
+        op_id: String,
+        reason: String,
+    },
 }
 
 /// Match `event` against `subscription`, enforce `delivered_op_ids` idempotency and
@@ -2072,6 +2308,8 @@ pub fn match_and_advance_subscription(
             causation_chain: vec![event.op_id.clone()],
             wake_depth: 0,
             no_recurse_inherited: false,
+            structural_chain: Vec::new(),
+            bubble_hops: 0,
         }
     };
 
@@ -2081,22 +2319,28 @@ pub fn match_and_advance_subscription(
         subscription.no_recurse,
         subscription.max_wake_depth,
     ) {
-        Ok(child_provenance) => {
-            cursor.mark_delivered_event(event);
-            SubscriptionMatchOutcome::Deliver {
+        Ok(child_provenance) => match cursor.try_mark_delivered_event(event) {
+            Ok(_) => SubscriptionMatchOutcome::Deliver {
                 subscription_id: subscription.subscription_id.clone(),
                 op_id: event.op_id.clone(),
                 event_kind: event.kind,
                 child_provenance,
-            }
-        }
-        Err(rejection) => {
-            cursor.mark_delivered_event(event);
-            SubscriptionMatchOutcome::CausalBlocked {
+            },
+            Err(err) => SubscriptionMatchOutcome::GapGuardExceeded {
+                op_id: event.op_id.clone(),
+                reason: err.to_string(),
+            },
+        },
+        Err(rejection) => match cursor.try_mark_delivered_event(event) {
+            Ok(_) => SubscriptionMatchOutcome::CausalBlocked {
                 op_id: event.op_id.clone(),
                 rejection,
-            }
-        }
+            },
+            Err(err) => SubscriptionMatchOutcome::GapGuardExceeded {
+                op_id: event.op_id.clone(),
+                reason: err.to_string(),
+            },
+        },
     }
 }
 
@@ -2466,6 +2710,7 @@ mod tests {
             parent_id: None,
             ts_ms,
             kind,
+            idempotency_key: None,
         }
     }
 
@@ -2500,6 +2745,8 @@ mod tests {
             ],
             wake_depth: 1,
             no_recurse_inherited: true,
+            structural_chain: Vec::new(),
+            bubble_hops: 0,
         };
         let cycle_prov = CausalProvenance {
             root_trigger_id: "ev-root".to_owned(),
@@ -2509,6 +2756,8 @@ mod tests {
             ],
             wake_depth: 1,
             no_recurse_inherited: false,
+            structural_chain: Vec::new(),
+            bubble_hops: 0,
         };
         let deep_prov = CausalProvenance {
             root_trigger_id: "ev-root".to_owned(),
@@ -2521,6 +2770,8 @@ mod tests {
             ],
             wake_depth: DEFAULT_MAX_CAUSAL_WAKE_DEPTH,
             no_recurse_inherited: false,
+            structural_chain: Vec::new(),
+            bubble_hops: 0,
         };
 
         for policy in [
@@ -4064,5 +4315,164 @@ mod tests {
         assert_eq!(new_only.digest.total_sessions, 1);
         assert_eq!(new_only.digest.anomalous_sessions, 1);
         assert_eq!(new_only.digest.total_tool_errors, 3);
+    }
+
+    /// `PROP-F2-04` (`SubscriptionDeliveryCursor` Out-of-Order Watermark Invariant, LB-6):
+    /// Feed 10,000 per-peer sequence numbers in arbitrary bounded shuffles -> assert
+    /// `delivered_clock` advances to the exact contiguous prefix, `is_delivered_seq` never
+    /// returns false negatives, and exceeding `MAX_OUT_OF_ORDER_GAP_PER_PEER` fails closed.
+    #[test]
+    fn prop_f2_04_subscription_delivery_cursor_watermark_and_gap_guard() {
+        let mut seed: u64 = 0xF204_CAFE_1234_ABCD;
+        let mut next_u64 = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            seed
+        };
+
+        let mut cursor = SubscriptionDeliveryCursor::new("builtin:supervisor");
+        let peers = [
+            PeerId::from("peer-alpha"),
+            PeerId::from("peer-beta"),
+            PeerId::from("peer-gamma"),
+        ];
+
+        // Feed 10,000 seqs per peer in bounded out-of-order windows (window <= 64 < MAX_OUT_OF_ORDER_GAP_PER_PEER).
+        for peer in &peers {
+            let mut delivered_oracle: BTreeSet<u64> = BTreeSet::new();
+            let mut base = 1u64;
+            while base <= 10_000 {
+                let end = (base + 63).min(10_000);
+                let mut batch: Vec<u64> = (base..=end).collect();
+                for i in (1..batch.len()).rev() {
+                    let j = (next_u64() as usize) % (i + 1);
+                    batch.swap(i, j);
+                }
+                for seq in batch {
+                    let op_id = format!("{}:{seq}", peer.as_str());
+                    assert!(
+                        !cursor.is_delivered_seq(peer, seq, &op_id),
+                        "unseen seq {seq} must not be marked delivered"
+                    );
+                    let newly = cursor
+                        .mark_delivered_seq(peer, seq, seq)
+                        .expect("bounded shuffle within gap limit must succeed");
+                    assert!(newly);
+                    delivered_oracle.insert(seq);
+                    // Duplicate delivery returns Ok(false).
+                    assert!(!cursor.mark_delivered_seq(peer, seq, seq).unwrap());
+                    assert!(cursor.is_delivered_seq(peer, seq, &op_id));
+                }
+                // After completing window `1..=end`, contiguous watermark MUST equal `end` and
+                // `above_watermark_seqs` MUST be empty (O(|peers|) storage!).
+                assert_eq!(cursor.delivered_clock.get(peer), end);
+                assert!(!cursor.above_watermark_seqs.contains_key(peer));
+                base = end + 1;
+            }
+            // Every historical seq 1..=10_000 remains permanently marked delivered!
+            for sample in [1u64, 42, 4096, 4097, 5000, 9999, 10_000] {
+                let op_id = format!("{}:{sample}", peer.as_str());
+                assert!(cursor.is_delivered_seq(peer, sample, &op_id));
+            }
+            assert_eq!(delivered_oracle.len(), 10_000);
+        }
+
+        // Fail-closed gap guard: skip seq 10_001 and insert MAX_OUT_OF_ORDER_GAP_PER_PEER entries
+        // above watermark -> succeeds; next out-of-order entry MUST fail closed without evicting!
+        let peer = &peers[0];
+        for offset in 2..=(MAX_OUT_OF_ORDER_GAP_PER_PEER as u64 + 1) {
+            assert!(
+                cursor
+                    .mark_delivered_seq(peer, 10_000 + offset, 20_000 + offset)
+                    .expect("gap up to cap allowed")
+            );
+        }
+        let overflow_seq = 10_000 + MAX_OUT_OF_ORDER_GAP_PER_PEER as u64 + 2;
+        let err = cursor
+            .mark_delivered_seq(peer, overflow_seq, 30_000)
+            .expect_err("exceeding MAX_OUT_OF_ORDER_GAP_PER_PEER must fail closed");
+        assert!(err.to_string().contains("out-of-order gap exceeded"));
+        // Verify ZERO eviction of existing watermark or above-watermark entries!
+        assert_eq!(cursor.delivered_clock.get(peer), 10_000);
+        assert_eq!(
+            cursor.above_watermark_seqs[peer].len(),
+            MAX_OUT_OF_ORDER_GAP_PER_PEER
+        );
+        assert!(cursor.is_delivered_seq(peer, 1, "peer-alpha:1"));
+    }
+
+    #[test]
+    fn causal_provenance_registry_never_evicts_active_sessions() {
+        let mut reg = CausalProvenanceRegistry::default();
+        let coord = SessionId::from("sess-coord");
+        reg.register(
+            coord.clone(),
+            CausalProvenance {
+                root_trigger_id: "root-coord".to_owned(),
+                causation_chain: vec!["root-coord".to_owned()],
+                wake_depth: 1,
+                no_recurse_inherited: true,
+                structural_chain: Vec::new(),
+                bubble_hops: 0,
+            },
+        );
+        for i in 0..(MAX_TRACKED_PROVENANCE_SESSIONS + 500) {
+            let sid = SessionId::from(format!("sess-worker-{i:04}"));
+            reg.register_child_from_parent(&coord, sid.clone(), &format!("spawn-{i}"), false);
+            reg.mark_session_terminal(&sid);
+        }
+        assert!(
+            reg.active_sessions.contains_key(&coord),
+            "long-lived active coordinator must NEVER be FIFO-evicted"
+        );
+        assert_eq!(reg.active_sessions.len(), 1);
+        assert_eq!(
+            reg.archived_terminal_sessions.len(),
+            MAX_TRACKED_PROVENANCE_SESSIONS
+        );
+    }
+
+    #[test]
+    fn mf6_subscription_delivery_cursor_gap_guard_fails_closed_without_delivering() {
+        let mut cursor = SubscriptionDeliveryCursor::default();
+        // Saturate the out-of-order gap window (skipping seq 1 so watermark stays at 0).
+        for i in 0..MAX_OUT_OF_ORDER_GAP_PER_PEER {
+            let seq = (i as u64) + 2;
+            cursor
+                .try_mark_delivered_with_origin(format!("peer-gap:{seq}"), "peer-gap", seq)
+                .expect("within gap budget");
+        }
+        let overflow_seq = (MAX_OUT_OF_ORDER_GAP_PER_PEER as u64) + 10;
+        let overflow_event = ReflectionBoardEvent {
+            op_id: format!("peer-gap:{overflow_seq}"),
+            origin_peer: "peer-gap".to_owned(),
+            lamport_ts: overflow_seq,
+            emitted_at_ms: overflow_seq,
+            kind: BoardEventKind::SessionCompleted,
+            project: None,
+            swarm_id: None,
+            source_session_id: Some(SessionId::from("sess-gap")),
+            schedule_id: None,
+            reasons: Vec::new(),
+            metrics: None,
+            provenance: CausalProvenance::default(),
+        };
+
+        let err = cursor
+            .try_mark_delivered_event(&overflow_event)
+            .expect_err("MF-6: gap guard MUST propagate Err");
+        assert!(err.to_string().contains("gap"));
+
+        let sub = BoardEventSubscription::builtin_self_reflect();
+        match match_and_advance_subscription(&sub, &mut cursor, &overflow_event) {
+            SubscriptionMatchOutcome::GapGuardExceeded { op_id, reason } => {
+                assert_eq!(op_id, overflow_event.op_id);
+                assert!(reason.contains("gap"));
+            }
+            other => panic!(
+                "MF-6: match_and_advance_subscription MUST fail closed with GapGuardExceeded, got {other:?}"
+            ),
+        }
     }
 }

@@ -78,6 +78,7 @@ fn node(
         external_unix_ipc: Sampled::Available(Vec::new()),
         file_locks: Sampled::Available(Vec::new()),
         holds_stdio_pipe: true,
+        has_dead_pipe_read: false,
     }
 }
 
@@ -93,6 +94,7 @@ fn sample(ts: u64, root: ProcessIdentity, nodes_vec: Vec<ProcessNodeSample>) -> 
         completeness: SignalCompleteness::Full,
         tree_truncated: false,
         foreground_non_interactive: false,
+        foreground_wait_ms: None,
         daemon_stdin_pipe: None,
         raw_output_bytes: 0,
         meaningful_output_bytes: 0,
@@ -106,25 +108,9 @@ fn sample(ts: u64, root: ProcessIdentity, nodes_vec: Vec<ProcessNodeSample>) -> 
 fn fast_liveness_config() -> LivenessConfig {
     LivenessConfig {
         watchdog_mode: WatchdogMode::Enforce,
-        min_cpu_us_delta: 2_000,
-        min_disk_io_bytes_delta: 4_096,
-        min_syscall_io_bytes_delta: None,
-        min_syscall_io_ops_delta: None,
-        stdin_confirm_windows: 2,
-        suspect_windows: 2,
-        suspect_duration_ms: 10_000,
-        confirm_windows: 4,
-        confirm_duration_ms: 20_000,
-        partial_completeness_multiplier: 3,
-        allow_partial_auto_confirm: false,
-        slow_active_promote_ms: 15_000,
+        enforcement_mode: epsilon_proto::EnforcementMode::Enforce,
         external_wait_warn_ms: 60_000,
-        psi_mem_threshold_x100: 2_500,
-        psi_io_threshold_x100: 2_500,
-        psi_cpu_threshold_x100: 5_000,
-        majflt_threshold: 8,
-        cfs_throttle_threshold_usec: 250_000,
-        max_wall_ms: None,
+        ..LivenessConfig::default()
     }
 }
 
@@ -935,9 +921,13 @@ fn fp_row11_attached_debugger_vs_orphaned_sigstop_and_f1_h6_sigcont() {
                     fsm.on_forensics_captured(ForensicBundle {
                         bundle_id: "for-stop".to_owned(),
                         session_id: sid.clone(),
+                        target_peer_id: None,
+                        project_slug: None,
+                        incident_epoch: 0,
                         captured_at_ms: ts,
                         status: ForensicCaptureStatus::Committed,
                         fault_class,
+                        enforcement_track: None,
                         bundle_path: Some("/sim/for-stop.json".to_owned()),
                         bundle_sha256: Some("abc".to_owned()),
                         summary: "stopped".to_owned(),
@@ -1411,6 +1401,10 @@ fn base_health(tier: LivenessTier, fault: Option<FaultClass>) -> AgentHealthSnap
         is_faulted: false,
         salvaged: false,
         tool_or_phase: Some("bash".to_owned()),
+        task_id: None,
+        containment: None,
+        max_wall_ms: None,
+        enforcement_track: None,
     }
 }
 
@@ -1496,11 +1490,15 @@ fn playbook_inv_s1_to_s6_including_f1_c5_enospc_f1_h6_unkillable_d_state_and_f2_
     let degraded_bundle = ForensicBundle {
         bundle_id: "for-enospc".to_owned(),
         session_id: sid.clone(),
+        target_peer_id: None,
+        project_slug: None,
+        incident_epoch: 0,
         captured_at_ms: 10_000,
         status: ForensicCaptureStatus::Degraded {
             reason: "ENOSPC: disk full".to_owned(),
         },
         fault_class: FaultClass::ToolSubprocessWedged,
+        enforcement_track: None,
         bundle_path: None,
         bundle_sha256: None,
         summary: "in-memory summary: PID 786906 filling disk".to_owned(),
@@ -1736,6 +1734,8 @@ fn proto_pr02_additive_daemon_events_roundtrip_cleanly() {
                 deduplicated_tail: "[folded 610 identical nextest SLOW warnings]".to_owned(),
                 suggested_next_step: "inspect deadlock".to_owned(),
                 worktree_preserved: true,
+                enforcement_track: None,
+                retryable: true,
             },
         },
         DaemonEvent::TurnRetryScheduled {
@@ -2124,9 +2124,13 @@ fn must_fix_3_unconfirmed_stdin_has_no_fault_class_and_stage5_enforces_inv_s3_wi
     let _ = eng.record_forensic_capture(ForensicBundle {
         bundle_id: "for-mf3".to_owned(),
         session_id: sid,
+        target_peer_id: None,
+        project_slug: None,
+        incident_epoch: 0,
         captured_at_ms: 1_000,
         status: ForensicCaptureStatus::Committed,
         fault_class: FaultClass::ProviderStreamStalled,
+        enforcement_track: None,
         bundle_path: Some("/sim/for-mf3.json".to_owned()),
         bundle_sha256: Some("abc".to_owned()),
         summary: "prior stream stall".to_owned(),
@@ -2242,4 +2246,1148 @@ fn must_fix_4_split_pipe_slow_ansi_heartbeat_and_non_vacuous_timer_sleep() {
         Some(SubprocessStuckCause::TimerSleep),
         "zombie/idle-only leaf must NOT vacuously match TimerSleep!"
     );
+}
+
+// ============================================================================
+// Rev-2 Hardened Spec (#6 §8.1): SIM-01..SIM-18 Deterministic Matrix
+// ============================================================================
+
+#[test]
+fn sim_01_nextest_slow_parent_wchar_does_not_bypass_deadlocked_leaf() {
+    let mut clf = LivenessClassifier::new(fast_liveness_config());
+    let parent_id = id(786900, 100);
+    let leaf_id = id(786906, 200);
+    let mut tracker = epsilon_core::OutputActivityTracker::new(0, 128);
+
+    let mut last = None;
+    for tick in 0..6u64 {
+        let ts = tick * 5_000;
+        if tick >= 1 {
+            tracker.ingest_chunk("        SLOW [> 60.000s] epsilon-daemon::swarm_wait\n", ts);
+        }
+        let mut parent = node(
+            parent_id,
+            1,
+            786900,
+            "cargo-nextest",
+            "cargo nextest run",
+            false,
+            1_000, // below min_parent_cpu_us_delta
+            0,
+            vec![thread(786900, ThreadRunState::Sleeping, "ep_poll")],
+        );
+        // Parent emits raw wchar/syscw every tick — MUST NOT bypass leaf deadlock!
+        parent.syscall_wchar = Sampled::Available(tick * 90);
+        parent.syscall_write_ops = Sampled::Available(tick);
+
+        let leaf = node(
+            leaf_id,
+            786900,
+            786906,
+            "swarm_wait_test",
+            "swarm_wait_ephemeral_integration",
+            true,
+            500,
+            0,
+            vec![thread(786906, ThreadRunState::Sleeping, "futex_do_wait")],
+        );
+        let mut s = sample(ts, parent_id, vec![parent, leaf]);
+        s.raw_output_bytes = tracker.raw_bytes_total;
+        s.meaningful_output_bytes = tracker.meaningful_bytes_total;
+        last = Some(expect_classified(clf.classify(&s)));
+    }
+    let final_cls = last.expect("classified");
+    assert_eq!(tracker.meaningful_bytes_total, 0);
+    assert_eq!(final_cls.tier, LivenessTier::ConfirmedWedged);
+    assert_eq!(final_cls.primary_leaf, Some(leaf_id));
+    assert_eq!(
+        final_cls.enforcement_track,
+        Some(epsilon_proto::FaultEnforcementTrack::StatisticalHeuristic)
+    );
+}
+
+#[test]
+fn sim_02_eventfd_10hz_does_not_bypass_while_calibrated_tar_zstd_stays_active() {
+    let mut cfg = fast_liveness_config();
+    cfg.min_syscall_io_bytes_delta = Some(64 * 1024);
+    cfg.min_syscall_io_ops_delta = Some(32);
+
+    // (a) Deadlocked Tokio runtime emitting 10Hz 8-byte eventfd wakeups -> ConfirmedWedged!
+    let mut clf_dead = LivenessClassifier::new(cfg.clone());
+    let root = id(4001, 1);
+    let mut last_dead = None;
+    for tick in 0..6u64 {
+        let mut leaf = node(
+            root,
+            1,
+            4001,
+            "tokio-bin",
+            "tokio-bin",
+            true,
+            100,
+            0,
+            vec![thread(4001, ThreadRunState::Sleeping, "futex_do_wait")],
+        );
+        leaf.syscall_rchar = Sampled::Available(tick * 80);
+        leaf.syscall_wchar = Sampled::Available(tick * 80);
+        leaf.syscall_read_ops = Sampled::Available(tick * 10);
+        leaf.syscall_write_ops = Sampled::Available(tick * 10);
+        last_dead = Some(expect_classified(clf_dead.classify(&sample(
+            tick * 5_000,
+            root,
+            vec![leaf],
+        ))));
+    }
+    assert_eq!(
+        last_dead.unwrap().tier,
+        LivenessTier::ConfirmedWedged,
+        "10Hz eventfd noise must NOT bypass deadlock confirmation"
+    );
+
+    // (b) Counter-case: `tar | zstd` above calibrated char IO + ops floors -> Active/SlowActive!
+    let mut clf_tar = LivenessClassifier::new(cfg);
+    for tick in 0..6u64 {
+        let mut leaf = node(
+            root,
+            1,
+            4001,
+            "zstd",
+            "zstd -T0",
+            true,
+            100,
+            0,
+            vec![thread(4001, ThreadRunState::Sleeping, "pipe_read")],
+        );
+        leaf.syscall_rchar = Sampled::Available(tick * 256 * 1024);
+        leaf.syscall_wchar = Sampled::Available(tick * 128 * 1024);
+        leaf.syscall_read_ops = Sampled::Available(tick * 64);
+        leaf.syscall_write_ops = Sampled::Available(tick * 64);
+        let c = expect_classified(clf_tar.classify(&sample(tick * 5_000, root, vec![leaf])));
+        assert!(matches!(
+            c.tier,
+            LivenessTier::Active | LivenessTier::SlowActive
+        ));
+    }
+}
+
+#[test]
+fn sim_03_external_unix_daemon_vs_in_tree_socketpair() {
+    let root = id(4003, 1);
+
+    // (a) External nix-daemon Unix socket -> WaitingExternal forever (0 kills).
+    let mut clf_ext = LivenessClassifier::new(fast_liveness_config());
+    for tick in 0..8u64 {
+        let mut leaf = node(
+            root,
+            1,
+            4003,
+            "nix",
+            "nix build",
+            true,
+            100,
+            0,
+            vec![ThreadSample {
+                tid: 4003,
+                state: ThreadRunState::Sleeping,
+                wchan: Sampled::Available("unix_stream_read_generic".to_owned()),
+                blocked_on_stdin_pipe: None,
+                blocked_on_socket_wait: true,
+            }],
+        );
+        leaf.external_unix_ipc = Sampled::Available(vec![ExternalUnixIpc {
+            socket_path: "/nix/var/nix/daemon-socket/socket".to_owned(),
+            peer_pid: None,
+            peer_outside_tree: true,
+        }]);
+        let c = expect_classified(clf_ext.classify(&sample(tick * 5_000, root, vec![leaf])));
+        assert_eq!(c.tier, LivenessTier::WaitingExternal);
+    }
+
+    // (b) In-tree socketpair (`peer_outside_tree: false`) -> ConfirmedWedged!
+    let mut clf_int = LivenessClassifier::new(fast_liveness_config());
+    let mut last = None;
+    for tick in 0..6u64 {
+        let mut leaf = node(
+            root,
+            1,
+            4003,
+            "pair_test",
+            "pair_test",
+            true,
+            100,
+            0,
+            vec![ThreadSample {
+                tid: 4003,
+                state: ThreadRunState::Sleeping,
+                wchan: Sampled::Available("ep_poll".to_owned()),
+                blocked_on_stdin_pipe: None,
+                blocked_on_socket_wait: true,
+            }],
+        );
+        leaf.external_unix_ipc = Sampled::Available(vec![ExternalUnixIpc {
+            socket_path: "unix:[999]".to_owned(),
+            peer_pid: Some(4004),
+            peer_outside_tree: false,
+        }]);
+        last = Some(expect_classified(clf_int.classify(&sample(
+            tick * 5_000,
+            root,
+            vec![leaf],
+        ))));
+    }
+    assert_eq!(last.unwrap().tier, LivenessTier::ConfirmedWedged);
+}
+
+#[test]
+fn sim_04_canonical_forensic_json_bytes_deterministic_identity_binding() {
+    let b1 = ForensicBundle {
+        bundle_id: "for-det-1".to_owned(),
+        session_id: SessionId::from("sess-sim04"),
+        target_peer_id: Some(epsilon_proto::PeerId::from("peer-alpha")),
+        project_slug: Some(epsilon_proto::ProjectSlug::from("epsilon")),
+        incident_epoch: 42,
+        captured_at_ms: 123_456,
+        status: ForensicCaptureStatus::Committed,
+        fault_class: FaultClass::ToolWallCeilingExceeded,
+        enforcement_track: Some(epsilon_proto::FaultEnforcementTrack::DeterministicPhysical),
+        bundle_path: None,
+        bundle_sha256: None,
+        summary: "ceiling exceeded".to_owned(),
+        process_tree: Vec::new(),
+        deduplicated_tail: "spin".to_owned(),
+        lock_holder_summary: None,
+        pressure_summary: None,
+        platform_tracking_mode: Some("cgroup_v2".to_owned()),
+        extra_notes: BTreeMap::new(),
+    };
+    let mut b2 = b1.clone();
+    b2.incident_epoch = 43;
+
+    let h1 = epsilon_core::forensic_bundle_sha256_hex(&b1);
+    let h1_again = epsilon_core::forensic_bundle_sha256_hex(&b1);
+    let h2 = epsilon_core::forensic_bundle_sha256_hex(&b2);
+    assert_eq!(h1, h1_again);
+    assert_eq!(h1.len(), 64);
+    assert_ne!(
+        h1, h2,
+        "incident_epoch must be cryptographically bound into forensics_sha256"
+    );
+}
+
+#[tokio::test]
+async fn sim_05_enospc_degraded_forensics_still_executes_stage5_kill() {
+    let clock = Arc::new(VirtualClock::new(1_000));
+    let rng = Arc::new(SeededRng::new(505));
+    let inspector = FakeProcessInspector::new(Arc::clone(&clock), Arc::clone(&rng));
+    inspector.inject_forensic_degraded(Some("ENOSPC: disk full".to_owned()));
+
+    let sid = SessionId::from("sess-sim05");
+    let root = id(4005, 1);
+    let mut cfg = SubprocessWatchdogConfig {
+        watchdog_mode: WatchdogMode::Enforce,
+        enforcement_mode: epsilon_proto::EnforcementMode::Enforce,
+        soft_warn_to_sigterm_ms: 5_000,
+        liveness: fast_liveness_config(),
+        ..SubprocessWatchdogConfig::default()
+    };
+    cfg.liveness.confirm_windows = 2;
+    cfg.liveness.confirm_duration_ms = 5_000;
+    let mut fsm = SubprocessWatchdogFsm::new(sid.clone(), 1_000, cfg);
+
+    let mut saw_sigterm = false;
+    let mut saw_degraded_sha = false;
+    for tick in 0..8u64 {
+        let ts = 1_000 + tick * 5_000;
+        let leaf = node(
+            root,
+            1,
+            4005,
+            "disk_filler",
+            "disk_filler",
+            true,
+            100,
+            0,
+            vec![thread(4005, ThreadRunState::Sleeping, "futex_do_wait")],
+        );
+        for action in fsm.on_sample(&sample(ts, root, vec![leaf])) {
+            match action {
+                WatchdogAction::CaptureForensics {
+                    fault_class,
+                    deduplicated_tail,
+                    ..
+                } => {
+                    let bundle = inspector
+                        .capture_forensics(&sid, root, fault_class, &deduplicated_tail)
+                        .await
+                        .expect("degraded capture");
+                    assert!(matches!(
+                        bundle.status,
+                        ForensicCaptureStatus::Degraded { .. }
+                    ));
+                    saw_degraded_sha = bundle.bundle_sha256.as_ref().is_some_and(|s| s.len() == 64);
+                    fsm.on_forensics_captured(bundle);
+                }
+                WatchdogAction::SendSigTerm { .. } => {
+                    saw_sigterm = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(saw_degraded_sha);
+    assert!(
+        saw_sigterm,
+        "SIM-05: ENOSPC degraded forensics MUST still allow Stage 5 kill"
+    );
+}
+
+#[test]
+fn sim_06_docker_run_i_multithreaded_rule3_before_rule4() {
+    let mut clf = LivenessClassifier::new(fast_liveness_config());
+    let root = id(4006, 1);
+    let daemon_stdin = PipeEndpoint::linux_inode(88_001);
+
+    for tick in 0..6u64 {
+        let mut docker = node(
+            root,
+            1,
+            4006,
+            "docker",
+            "docker run -i alpine sh",
+            true,
+            100,
+            0,
+            vec![
+                ThreadSample {
+                    tid: 4006,
+                    state: ThreadRunState::Sleeping,
+                    wchan: Sampled::Available("pipe_read".to_owned()),
+                    blocked_on_stdin_pipe: Some(daemon_stdin),
+                    blocked_on_socket_wait: false,
+                },
+                ThreadSample {
+                    tid: 4007,
+                    state: ThreadRunState::Sleeping,
+                    wchan: Sampled::Available("unix_stream_read_generic".to_owned()),
+                    blocked_on_stdin_pipe: None,
+                    blocked_on_socket_wait: true,
+                },
+            ],
+        );
+        docker.external_unix_ipc = Sampled::Available(vec![ExternalUnixIpc {
+            socket_path: "/var/run/docker.sock".to_owned(),
+            peer_pid: None,
+            peer_outside_tree: true,
+        }]);
+        let mut s = sample(tick * 2_000, root, vec![docker]);
+        s.foreground_non_interactive = true;
+        s.daemon_stdin_pipe = Some(daemon_stdin);
+        let c = expect_classified(clf.classify(&s));
+        assert_eq!(c.tier, LivenessTier::WaitingExternal);
+        assert_eq!(c.winning_rule, 3);
+    }
+}
+
+#[test]
+fn sim_07_foreground_stdin_probe_boundary_and_background_awaiting_input() {
+    let mut cfg = fast_liveness_config();
+    cfg.fg_stdin_probe_ms = 5_000;
+    let daemon_stdin = PipeEndpoint::linux_inode(88_002);
+    let root = id(4007, 1);
+
+    let make_stdin_sample = |ts: u64, fg: bool, wait_ms: Option<u64>| {
+        let reader = node(
+            root,
+            1,
+            4007,
+            "read_prompt",
+            "bash -c 'read -r x'",
+            true,
+            100,
+            0,
+            vec![ThreadSample {
+                tid: 4007,
+                state: ThreadRunState::Sleeping,
+                wchan: Sampled::Available("pipe_read".to_owned()),
+                blocked_on_stdin_pipe: Some(daemon_stdin),
+                blocked_on_socket_wait: false,
+            }],
+        );
+        let mut s = sample(ts, root, vec![reader]);
+        s.foreground_non_interactive = fg;
+        s.foreground_wait_ms = wait_ms;
+        s.daemon_stdin_pipe = Some(daemon_stdin);
+        s
+    };
+
+    // (a) Short foreground probe (`wait_ms <= fg_stdin_probe_ms`) -> WaitingExternal(AwaitingTaskInput)
+    let mut clf_short = LivenessClassifier::new(cfg.clone());
+    for tick in 0..5u64 {
+        let c = expect_classified(clf_short.classify(&make_stdin_sample(
+            tick * 2_000,
+            true,
+            Some(2_000),
+        )));
+        if tick >= 1 {
+            assert_eq!(c.tier, LivenessTier::WaitingExternal);
+            assert_eq!(c.wait_reason, Some(ExternalWaitReason::AwaitingTaskInput));
+        }
+    }
+
+    // (b) Background task (`foreground_non_interactive = false`) -> WaitingExternal(AwaitingTaskInput)
+    let mut clf_bg = LivenessClassifier::new(cfg.clone());
+    for tick in 0..5u64 {
+        let c = expect_classified(clf_bg.classify(&make_stdin_sample(tick * 2_000, false, None)));
+        if tick >= 1 {
+            assert_eq!(c.tier, LivenessTier::WaitingExternal);
+            assert_eq!(c.wait_reason, Some(ExternalWaitReason::AwaitingTaskInput));
+        }
+    }
+
+    // (c) Long foreground (`wait_ms > fg_stdin_probe_ms`) -> ConfirmedWedged(StdinBlocked, DeterministicPhysical)
+    let mut clf_long = LivenessClassifier::new(cfg);
+    let mut last = None;
+    for tick in 0..4u64 {
+        last = Some(expect_classified(clf_long.classify(&make_stdin_sample(
+            tick * 2_000,
+            true,
+            Some(30_000),
+        ))));
+    }
+    let final_cls = last.unwrap();
+    assert_eq!(final_cls.tier, LivenessTier::ConfirmedWedged);
+    assert_eq!(final_cls.fault_class, Some(FaultClass::ToolStdinBlocked));
+    assert_eq!(
+        final_cls.enforcement_track,
+        Some(epsilon_proto::FaultEnforcementTrack::DeterministicPhysical)
+    );
+}
+
+#[test]
+fn sim_08_pid_reuse_mid_confirmation_window_resets_and_aborts() {
+    let mut clf = LivenessClassifier::new(fast_liveness_config());
+    let orig = id(4008, 111);
+    let reused = id(4008, 999);
+    let n_orig = node(
+        orig,
+        1,
+        4008,
+        "hung",
+        "hung",
+        true,
+        100,
+        0,
+        vec![thread(4008, ThreadRunState::Sleeping, "futex_do_wait")],
+    );
+    // Ticks 0, 1, 2 (just below N_confirm = 4)
+    for tick in 0..3u64 {
+        let _ = clf.classify(&sample(tick * 5_000, orig, vec![n_orig.clone()]));
+    }
+    // Tick 3: PID recycled!
+    let n_reused = node(
+        reused,
+        1,
+        4008,
+        "new_proc",
+        "new_proc",
+        true,
+        100,
+        0,
+        vec![thread(4008, ThreadRunState::Sleeping, "futex_do_wait")],
+    );
+    assert_eq!(
+        clf.classify(&sample(15_000, reused, vec![n_reused])),
+        LivenessVerdict::PidReused {
+            expected: orig,
+            observed: reused,
+        }
+    );
+    assert_eq!(clf.quiescent_windows(), 0);
+}
+
+#[test]
+fn sim_09_opaque_sibling_does_not_blind_futex_leaf_but_downgrades_dead_pipe_read() {
+    let root = id(4009, 1);
+    let opaque_sib = id(4010, 2);
+    let dead_leaf = id(4011, 3);
+
+    // (a) Opaque sibling leaf (`PR_SET_DUMPABLE=0` -> EACCES on fd/io) alongside readable
+    // `futex_do_wait` leaf -> readable leaf STILL confirms `ConfirmedWedged` (per-leaf Rule 5)!
+    let mut clf_futex = LivenessClassifier::new(fast_liveness_config());
+    let mut last_futex = None;
+    for tick in 0..6u64 {
+        let p = node(
+            root,
+            1,
+            4009,
+            "bash",
+            "bash",
+            false,
+            100,
+            0,
+            vec![thread(4009, ThreadRunState::Sleeping, "do_wait")],
+        );
+        let mut ssh_agent = node(
+            opaque_sib,
+            4009,
+            4009,
+            "ssh-agent",
+            "ssh-agent",
+            true,
+            0,
+            0,
+            vec![thread(4010, ThreadRunState::Sleeping, "do_select")],
+        );
+        ssh_agent.disk_read_bytes = Sampled::Unavailable(UnavailableReason::Eacces);
+        ssh_agent.sockets = Sampled::Unavailable(UnavailableReason::Eacces);
+
+        let futex_leaf = node(
+            dead_leaf,
+            4009,
+            4009,
+            "deadlocked_test",
+            "deadlocked_test",
+            true,
+            100,
+            0,
+            vec![thread(4011, ThreadRunState::Sleeping, "futex_do_wait")],
+        );
+        last_futex = Some(expect_classified(clf_futex.classify(&sample(
+            tick * 5_000,
+            root,
+            vec![p, ssh_agent, futex_leaf],
+        ))));
+    }
+    assert_eq!(
+        last_futex.unwrap().tier,
+        LivenessTier::ConfirmedWedged,
+        "SIM-09(a): opaque sibling must NOT blind readable futex_do_wait leaf"
+    );
+
+    // (b) Same opaque sibling alongside `DeadPipeRead` leaf -> fail-closed downgrade to
+    // `SuspectedQuiescent(Low)` because opaque sibling could hold the pipe write-end!
+    let mut clf_pipe = LivenessClassifier::new(fast_liveness_config());
+    for tick in 0..8u64 {
+        let p = node(
+            root,
+            1,
+            4009,
+            "bash",
+            "bash",
+            false,
+            100,
+            0,
+            vec![thread(4009, ThreadRunState::Sleeping, "do_wait")],
+        );
+        let mut ssh_agent = node(
+            opaque_sib,
+            4009,
+            4009,
+            "ssh-agent",
+            "ssh-agent",
+            true,
+            0,
+            0,
+            vec![thread(4010, ThreadRunState::Sleeping, "do_select")],
+        );
+        ssh_agent.sockets = Sampled::Unavailable(UnavailableReason::Eacces);
+
+        let mut pipe_leaf = node(
+            dead_leaf,
+            4009,
+            4009,
+            "reader",
+            "reader",
+            true,
+            100,
+            0,
+            vec![thread(4011, ThreadRunState::Sleeping, "pipe_read")],
+        );
+        pipe_leaf.has_dead_pipe_read = true;
+
+        let c = expect_classified(clf_pipe.classify(&sample(
+            tick * 5_000,
+            root,
+            vec![p, ssh_agent, pipe_leaf],
+        )));
+        assert_ne!(
+            c.tier,
+            LivenessTier::ConfirmedWedged,
+            "SIM-09(b): DeadPipeRead with opaque sibling MUST downgrade fail-closed"
+        );
+    }
+}
+
+#[test]
+fn sim_10_cross_ns_pid_zero_lock_holder_is_waiting_external_opaque() {
+    let mut clf = LivenessClassifier::new(fast_liveness_config());
+    let root = id(4010, 1);
+    for tick in 0..8u64 {
+        let mut cargo = node(
+            root,
+            1,
+            4010,
+            "cargo",
+            "cargo build",
+            true,
+            100,
+            0,
+            vec![thread(
+                4010,
+                ThreadRunState::Sleeping,
+                "flock_lock_inode_wait",
+            )],
+        );
+        cargo.file_locks = Sampled::Available(vec![FileLockWait {
+            path: Some("fd:01:55555".to_owned()),
+            inode: 55555,
+            holder_pid: None,
+            holder_state: LockHolderState::ExternalOpaque,
+        }]);
+        let c = expect_classified(clf.classify(&sample(tick * 5_000, root, vec![cargo])));
+        assert_eq!(c.tier, LivenessTier::WaitingExternal);
+        assert!(matches!(
+            c.wait_reason,
+            Some(ExternalWaitReason::OpaqueExternalLock { .. })
+        ));
+    }
+}
+
+#[test]
+fn sim_11_macos_partial_caps_heuristics_but_enforces_wall_ceiling_and_stopped_process() {
+    let mut cfg = fast_liveness_config();
+    cfg.max_wall_ms = Some(100_000);
+    let mut clf = LivenessClassifier::new(cfg);
+    let root = id(4011, 1);
+
+    // Heuristic quiescence on Partial stays capped at SuspectedQuiescent(Low)
+    for tick in 0..8u64 {
+        let leaf = node(
+            root,
+            1,
+            4011,
+            "worker",
+            "worker",
+            true,
+            100,
+            0,
+            vec![ThreadSample {
+                tid: 4011,
+                state: ThreadRunState::Sleeping,
+                wchan: Sampled::Unavailable(UnavailableReason::UnsupportedOs),
+                blocked_on_stdin_pipe: None,
+                blocked_on_socket_wait: false,
+            }],
+        );
+        let mut s = sample(tick * 10_000, root, vec![leaf]);
+        s.completeness = SignalCompleteness::Partial;
+        let c = expect_classified(clf.classify(&s));
+        assert_ne!(c.tier, LivenessTier::ConfirmedWedged);
+    }
+
+    // At t = 100_000ms -> snoozeable max_wall_ms ceiling fires cleanly even on Partial!
+    let leaf = node(
+        root,
+        1,
+        4011,
+        "worker",
+        "worker",
+        true,
+        100,
+        0,
+        vec![ThreadSample {
+            tid: 4011,
+            state: ThreadRunState::Sleeping,
+            wchan: Sampled::Unavailable(UnavailableReason::UnsupportedOs),
+            blocked_on_stdin_pipe: None,
+            blocked_on_socket_wait: false,
+        }],
+    );
+    let mut s = sample(100_000, root, vec![leaf]);
+    s.completeness = SignalCompleteness::Partial;
+    let c = expect_classified(clf.classify(&s));
+    assert_eq!(c.tier, LivenessTier::ConfirmedWedged);
+    assert_eq!(c.fault_class, Some(FaultClass::ToolWallCeilingExceeded));
+    assert_eq!(
+        c.enforcement_track,
+        Some(epsilon_proto::FaultEnforcementTrack::DeterministicPhysical)
+    );
+}
+
+#[test]
+fn sim_12_spinlock_wall_ceiling_soft_warn_snooze_and_hard_kill() {
+    let mut cfg = SubprocessWatchdogConfig {
+        watchdog_mode: WatchdogMode::Enforce,
+        enforcement_mode: epsilon_proto::EnforcementMode::Enforce,
+        max_snooze_extensions: 2,
+        soft_warn_to_sigterm_ms: 1_000,
+        liveness: fast_liveness_config(),
+        ..SubprocessWatchdogConfig::default()
+    };
+    cfg.liveness.max_wall_ms = Some(10_000);
+    cfg.liveness.wall_soft_warn_ratio_milli = 800; // SoftWarn at 8_000ms
+
+    let sid = SessionId::from("sess-sim12");
+    let root = id(4012, 1);
+    let mut fsm = SubprocessWatchdogFsm::new(sid.clone(), 0, cfg);
+
+    let spin_node = |cpu: u64| {
+        node(
+            root,
+            1,
+            4012,
+            "spin",
+            "while :; do :; done",
+            true,
+            cpu,
+            0,
+            vec![thread(4012, ThreadRunState::Running, "0")],
+        )
+    };
+
+    let _ = fsm.on_sample(&sample(0, root, vec![spin_node(0)]));
+    // At 8_000ms (80%) -> SoftWarn emitted!
+    let warn_actions = fsm.on_sample(&sample(8_000, root, vec![spin_node(8_000_000)]));
+    assert!(
+        warn_actions.iter().any(|a| matches!(
+            a,
+            WatchdogAction::SoftWarn {
+                cause: SubprocessStuckCause::WallClockCeiling,
+                ..
+            }
+        )),
+        "SIM-12: SoftWarn must fire at wall_soft_warn_ratio_milli"
+    );
+
+    // Operator calls agent.snooze_grace (+10_000ms) -> defers ceiling!
+    let snooze = fsm
+        .apply_grace_snooze(Some(10_000), false, Some("legit build".to_owned()), 8_500)
+        .expect("first snooze allowed");
+    assert_eq!(snooze.snooze_until_ms, Some(18_500));
+
+    let under_snooze = fsm.on_sample(&sample(15_000, root, vec![spin_node(15_000_000)]));
+    assert!(
+        !under_snooze
+            .iter()
+            .any(|a| matches!(a, WatchdogAction::CaptureForensics { .. })),
+        "SIM-12: active GraceSnooze must suppress WallClockCeiling"
+    );
+
+    // After snooze expires at 19_000ms -> hard WallClockCeiling fires!
+    let expired = fsm.on_sample(&sample(19_000, root, vec![spin_node(19_000_000)]));
+    assert!(expired.iter().any(|a| matches!(
+        a,
+        WatchdogAction::CaptureForensics {
+            cause: SubprocessStuckCause::WallClockCeiling,
+            fault_class: FaultClass::ToolWallCeilingExceeded,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn sim_13_in_tree_loopback_deadlock_vs_external_proxy_and_idle_pool() {
+    let root = id(4013, 1);
+    let srv_id = id(4014, 2);
+
+    // (a) In-tree 127.0.0.1 client+server deadlock -> ConfirmedWedged (NOT WaitingExternal)
+    let mut clf_lo = LivenessClassifier::new(fast_liveness_config());
+    let mut last_lo = None;
+    for tick in 0..6u64 {
+        let mut client = node(
+            root,
+            1,
+            4013,
+            "client",
+            "client",
+            true,
+            100,
+            0,
+            vec![ThreadSample {
+                tid: 4013,
+                state: ThreadRunState::Sleeping,
+                wchan: Sampled::Available("tcp_recvmsg".to_owned()),
+                blocked_on_stdin_pipe: None,
+                blocked_on_socket_wait: true,
+            }],
+        );
+        client.sockets = Sampled::Available(vec![SocketEndpoint {
+            local_addr: "127.0.0.1".to_owned(),
+            local_port: 51000,
+            remote_addr: "127.0.0.1".to_owned(),
+            remote_port: 51001,
+            is_loopback: true,
+            is_established_or_syn: true,
+            tx_queue_bytes: 0,
+            rx_queue_bytes: 0,
+        }]);
+        let mut server = node(
+            srv_id,
+            4013,
+            4013,
+            "server",
+            "server",
+            true,
+            100,
+            0,
+            vec![ThreadSample {
+                tid: 4014,
+                state: ThreadRunState::Sleeping,
+                wchan: Sampled::Available("tcp_recvmsg".to_owned()),
+                blocked_on_stdin_pipe: None,
+                blocked_on_socket_wait: true,
+            }],
+        );
+        server.sockets = Sampled::Available(vec![SocketEndpoint {
+            local_addr: "127.0.0.1".to_owned(),
+            local_port: 51001,
+            remote_addr: "127.0.0.1".to_owned(),
+            remote_port: 51000,
+            is_loopback: true,
+            is_established_or_syn: true,
+            tx_queue_bytes: 0,
+            rx_queue_bytes: 0,
+        }]);
+        last_lo = Some(expect_classified(clf_lo.classify(&sample(
+            tick * 5_000,
+            root,
+            vec![client, server],
+        ))));
+    }
+    assert_eq!(last_lo.unwrap().tier, LivenessTier::ConfirmedWedged);
+
+    // (b) External 127.0.0.1:7890 proxy with tcp_recvmsg wchan -> WaitingExternal!
+    let mut clf_proxy = LivenessClassifier::new(fast_liveness_config());
+    for tick in 0..6u64 {
+        let mut curl = node(
+            root,
+            1,
+            4013,
+            "curl",
+            "curl",
+            true,
+            100,
+            0,
+            vec![ThreadSample {
+                tid: 4013,
+                state: ThreadRunState::Sleeping,
+                wchan: Sampled::Available("tcp_recvmsg".to_owned()),
+                blocked_on_stdin_pipe: None,
+                blocked_on_socket_wait: true,
+            }],
+        );
+        curl.sockets = Sampled::Available(vec![SocketEndpoint {
+            local_addr: "127.0.0.1".to_owned(),
+            local_port: 52000,
+            remote_addr: "127.0.0.1".to_owned(),
+            remote_port: 7890,
+            is_loopback: true,
+            is_established_or_syn: true,
+            tx_queue_bytes: 0,
+            rx_queue_bytes: 0,
+        }]);
+        let c = expect_classified(clf_proxy.classify(&sample(tick * 5_000, root, vec![curl])));
+        assert_eq!(c.tier, LivenessTier::WaitingExternal);
+    }
+}
+
+#[test]
+fn sim_14_unkillable_d_state_non_retryable_immediate_stage8() {
+    assert!(!FaultClass::ToolUnkillableDState.is_retryable());
+    assert!(
+        !SubprocessStuckCause::UnkillableDState
+            .to_fault_class()
+            .is_retryable()
+    );
+    let mut eng = StuckRecoveryEngine::new(
+        "peer-sim",
+        SessionId::from("sess-sim14"),
+        "rec-sim14",
+        StuckRecoveryConfig::default(),
+    );
+    assert!(matches!(
+        eng.plan_contextual_retry(FaultClass::ToolUnkillableDState),
+        epsilon_core::PlaybookRetryDecision::EscalateToStage8 { .. }
+    ));
+}
+
+#[test]
+fn sim_15_watchdog_strictly_observe_mode_by_default_zero_kills() {
+    let cfg = SubprocessWatchdogConfig::default();
+    assert_eq!(cfg.watchdog_mode, WatchdogMode::Observe);
+    assert_eq!(
+        cfg.enforcement_mode,
+        epsilon_proto::EnforcementMode::Observe
+    );
+
+    let sid = SessionId::from("sess-sim15");
+    let root = id(4015, 1);
+    let mut fsm = SubprocessWatchdogFsm::new(sid.clone(), 0, cfg);
+    for tick in 0..12u64 {
+        let leaf = node(
+            root,
+            1,
+            4015,
+            "hung",
+            "hung",
+            true,
+            100,
+            0,
+            vec![thread(4015, ThreadRunState::Sleeping, "futex_do_wait")],
+        );
+        let actions = fsm.on_sample(&sample(tick * 10_000, root, vec![leaf]));
+        assert!(
+            !actions.iter().any(|a| matches!(
+                a,
+                WatchdogAction::SendSigTerm { .. } | WatchdogAction::SendSigKill { .. }
+            )),
+            "SIM-15: default Observe mode MUST emit zero SIGTERM/SIGKILL actions"
+        );
+    }
+}
+
+#[test]
+fn sim_16_truncated_fds_caps_opaque_leaf_without_blinding_readable_sibling() {
+    let root = id(4016, 1);
+    let mut clf = LivenessClassifier::new(fast_liveness_config());
+    for tick in 0..6u64 {
+        let mut high_fd = node(
+            root,
+            1,
+            4016,
+            "high_fd",
+            "high_fd",
+            true,
+            100,
+            0,
+            vec![thread(4016, ThreadRunState::Sleeping, "futex_do_wait")],
+        );
+        high_fd.sockets = Sampled::Unavailable(UnavailableReason::Truncated);
+        let c = expect_classified(clf.classify(&sample(tick * 5_000, root, vec![high_fd])));
+        if tick >= 1 {
+            assert_eq!(c.winning_rule, 5);
+            assert_eq!(c.tier, LivenessTier::SuspectedQuiescent);
+            assert_eq!(c.confidence, LivenessConfidence::Low);
+        }
+    }
+}
+
+#[test]
+fn sim_17_host_wide_psi_requires_local_corroboration() {
+    let root = id(4017, 1);
+
+    // (a) Host-wide PSI spike WITHOUT leaf majflt/swap/STAT-D -> deadlocked leaf still escalates!
+    let mut clf_no_corr = LivenessClassifier::new(fast_liveness_config());
+    let mut last_no_corr = None;
+    for tick in 0..6u64 {
+        let leaf = node(
+            root,
+            1,
+            4017,
+            "hung",
+            "hung",
+            true,
+            100,
+            0,
+            vec![thread(4017, ThreadRunState::Sleeping, "futex_do_wait")],
+        );
+        let mut s = sample(tick * 5_000, root, vec![leaf]);
+        s.pressure = PressureSample {
+            scope: PressureScope::HostWide,
+            psi_mem_some_avg10_x100: Sampled::Available(8_000),
+            ..PressureSample::default()
+        };
+        last_no_corr = Some(expect_classified(clf_no_corr.classify(&s)));
+    }
+    assert_eq!(last_no_corr.unwrap().tier, LivenessTier::ConfirmedWedged);
+
+    // (b) Host-wide PSI spike WITH leaf Δmajflt > 0 -> ResourceStarved!
+    let mut clf_corr = LivenessClassifier::new(fast_liveness_config());
+    let mut last_corr = None;
+    for tick in 0..4u64 {
+        let mut leaf = node(
+            root,
+            1,
+            4017,
+            "thrashing",
+            "thrashing",
+            true,
+            100,
+            0,
+            vec![thread(4017, ThreadRunState::Sleeping, "futex_do_wait")],
+        );
+        leaf.majflt = Sampled::Available(tick * 25);
+        let mut s = sample(tick * 5_000, root, vec![leaf]);
+        s.pressure = PressureSample {
+            scope: PressureScope::HostWide,
+            psi_mem_some_avg10_x100: Sampled::Available(8_000),
+            ..PressureSample::default()
+        };
+        last_corr = Some(expect_classified(clf_corr.classify(&s)));
+    }
+    assert_eq!(last_corr.unwrap().tier, LivenessTier::ResourceStarved);
+}
+
+#[test]
+fn sim_18_worktree_liveness_inspector_seam_clear_in_use_indeterminate() {
+    use epsilon_core::WorktreeLivenessInspector;
+    use epsilon_proto::{ProcessWorktreeHold, WorktreeHoldKind, WorktreeLivenessCheck};
+    use epsilon_sim::FakeWorktreeLivenessInspector;
+
+    let inspector = FakeWorktreeLivenessInspector::new();
+    let sid = SessionId::from("sess-sim18");
+    let wt = "/tmp/wt-sim18";
+
+    inspector.push_response(wt, WorktreeLivenessCheck::Clear);
+    inspector.push_response(
+        wt,
+        WorktreeLivenessCheck::InUse {
+            holders: vec![ProcessWorktreeHold {
+                pid: 4242,
+                start_token: 99,
+                comm: "cargo".to_owned(),
+                hold_kind: WorktreeHoldKind::Cwd,
+                matched_path: wt.to_owned(),
+            }],
+        },
+    );
+    inspector.push_response(
+        wt,
+        WorktreeLivenessCheck::Indeterminate {
+            opaque_pids: vec![7777],
+            reason: "EACCES on /proc/7777/fd".to_owned(),
+        },
+    );
+
+    assert_eq!(
+        inspector.check_worktree_in_use(wt, &sid).unwrap(),
+        WorktreeLivenessCheck::Clear
+    );
+    assert!(matches!(
+        inspector.check_worktree_in_use(wt, &sid).unwrap(),
+        WorktreeLivenessCheck::InUse { holders } if holders.len() == 1
+    ));
+    assert!(matches!(
+        inspector.check_worktree_in_use(wt, &sid).unwrap(),
+        WorktreeLivenessCheck::Indeterminate { opaque_pids, .. } if opaque_pids == vec![7777]
+    ));
+    assert_eq!(inspector.recorded_calls().len(), 3);
+}
+
+#[test]
+fn mf6_macos_partial_sleeping_never_false_kills_and_allows_external_unix_ipc() {
+    let root = id(8100, 1);
+    let stdin_pipe = PipeEndpoint::macos_handles(0x1111, 0x2222);
+
+    // 1. Sleeping macOS process with `sockets: Unavailable(UnsupportedOs)` and `blocked_on_stdin_pipe: None`
+    //    must NEVER classify as `StdinBlocked` or auto-kill even under `Enforce` mode.
+    let cfg = SubprocessWatchdogConfig {
+        watchdog_mode: WatchdogMode::Enforce,
+        enforcement_mode: epsilon_proto::EnforcementMode::Enforce,
+        liveness: fast_liveness_config(),
+        ..SubprocessWatchdogConfig::default()
+    };
+    let mut fsm = SubprocessWatchdogFsm::new(SessionId::from("sess-mf6-sleep"), 0, cfg.clone());
+    for tick in 0..12u64 {
+        let mut leaf = node(
+            root,
+            1,
+            8100,
+            "sleep",
+            "sleep 30",
+            true,
+            100,
+            0,
+            vec![ThreadSample {
+                tid: 8100,
+                state: ThreadRunState::Sleeping,
+                wchan: Sampled::Unavailable(UnavailableReason::UnsupportedOs),
+                blocked_on_stdin_pipe: None,
+                blocked_on_socket_wait: false,
+            }],
+        );
+        leaf.sockets = Sampled::Unavailable(UnavailableReason::UnsupportedOs);
+        leaf.holds_stdio_pipe = true;
+        let mut s = sample(tick * 5_000, root, vec![leaf]);
+        s.completeness = SignalCompleteness::Partial;
+        s.foreground_non_interactive = true;
+        s.daemon_stdin_pipe = Some(stdin_pipe);
+        let actions = fsm.on_sample(&s);
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, WatchdogAction::SendSigTerm { .. })),
+            "MF-6: sleeping macOS command must NEVER trigger false SIGTERM!"
+        );
+    }
+
+    // 2. Even if `blocked_on_stdin_pipe` were set without `wchan` (`Unavailable`), `Partial`
+    //    completeness still caps `StdinBlocked` below auto-kill.
+    let mut fsm_unverified = SubprocessWatchdogFsm::new(SessionId::from("sess-mf6-stdin"), 0, cfg);
+    for tick in 0..12u64 {
+        let mut leaf = node(
+            root,
+            1,
+            8100,
+            "cat",
+            "cat",
+            true,
+            100,
+            0,
+            vec![ThreadSample {
+                tid: 8100,
+                state: ThreadRunState::Sleeping,
+                wchan: Sampled::Unavailable(UnavailableReason::UnsupportedOs),
+                blocked_on_stdin_pipe: Some(stdin_pipe),
+                blocked_on_socket_wait: false,
+            }],
+        );
+        leaf.holds_stdio_pipe = true;
+        let mut s = sample(tick * 5_000, root, vec![leaf]);
+        s.completeness = SignalCompleteness::Partial;
+        s.foreground_non_interactive = true;
+        s.daemon_stdin_pipe = Some(stdin_pipe);
+        let actions = fsm_unverified.on_sample(&s);
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, WatchdogAction::SendSigTerm { .. })),
+            "MF-6: Partial StdinBlocked without wchan must NOT auto-kill!"
+        );
+    }
+
+    // 3. macOS `Partial` + external `AF_UNIX` IPC (`peer_outside_tree == true`) + sleeping thread
+    //    classifies cleanly as Rule 3 `WaitingExternal(ExternalDaemonIpc)`!
+    let mut clf = LivenessClassifier::new(fast_liveness_config());
+    let mut leaf = node(
+        root,
+        1,
+        8100,
+        "nix",
+        "nix build",
+        true,
+        100,
+        0,
+        vec![ThreadSample {
+            tid: 8100,
+            state: ThreadRunState::Sleeping,
+            wchan: Sampled::Unavailable(UnavailableReason::UnsupportedOs),
+            blocked_on_stdin_pipe: None,
+            blocked_on_socket_wait: false,
+        }],
+    );
+    leaf.sockets = Sampled::Unavailable(UnavailableReason::UnsupportedOs);
+    leaf.external_unix_ipc = Sampled::Available(vec![ExternalUnixIpc {
+        socket_path: "/nix/var/nix/daemon-socket/socket".to_owned(),
+        peer_pid: Some(1),
+        peer_outside_tree: true,
+    }]);
+    let mut s = sample(5_000, root, vec![leaf]);
+    s.completeness = SignalCompleteness::Partial;
+    let c = expect_classified(clf.classify(&s));
+    assert_eq!(c.tier, LivenessTier::WaitingExternal);
+    assert!(matches!(
+        c.wait_reason,
+        Some(ExternalWaitReason::ExternalDaemonIpc { .. })
+    ));
 }

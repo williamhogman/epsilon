@@ -31,7 +31,7 @@ use crate::mesh_authz::{
     check_and_strip_must_understand,
 };
 use crate::mesh_gateway::TunnelTarget;
-use crate::state::{DaemonConfig, DaemonState, error_codes};
+use crate::state::{DEFAULT_SHUTDOWN_DRAIN_BUDGET_MS, DaemonConfig, DaemonState, error_codes};
 
 /// Proposed maximum single JSON-RPC frame size (16 MiB) to fail closed against unbounded lines.
 pub(crate) const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -308,10 +308,21 @@ impl DaemonServer {
             }
         }
 
-        // Strict clean shutdown ordering ([D63]):
+        // Strict clean shutdown ordering ([D63], `#7 §4.1 #3`, `F2-C7`, `INT-F2-06`):
         // 1. Close listener immediately so no new RPC connections are accepted.
         drop(listener);
-        // 2. Signal supervisors to exit cleanly (draining any already-buffered task exits)
+        // 2. Await any in-flight `DrainController` (or initiate bounded shutdown drain) through
+        //    Phase 3 (manifest fsync + process-group reap) BEFORE aborting `client_tasks` or
+        //    calling `state.shutdown()`!
+        let _ = state
+            .drain
+            .begin_or_await_for_shutdown(
+                Arc::clone(&state),
+                epsilon_proto::DrainPolicy::EvictStuckThenInterruptActive,
+                DEFAULT_SHUTDOWN_DRAIN_BUDGET_MS,
+            )
+            .await;
+        // 3. Signal supervisors to exit cleanly (draining any already-buffered task exits)
         //    within a bounded grace window before stopping active RPC client tasks and flushing.
         let _ = shutdown_tx.send(true);
         let supervisor_deadline = tokio::time::Instant::now() + SUPERVISOR_SHUTDOWN_GRACE;

@@ -673,6 +673,7 @@ impl<F: WorkspaceFs + ?Sized> UserAgentStore<F> {
                 is_reflector: false,
                 direnv_mode: None,
             }),
+            idempotency_key: None,
         })?;
 
         let session_path = self.session_path();
@@ -1370,6 +1371,7 @@ mod tests {
                         text: "promoted history".to_owned(),
                         mode: epsilon_proto::PromptMode::Normal,
                     },
+                    idempotency_key: None,
                 })
                 .expect("append backup entry");
             let backup_jsonl = backup_tree.to_jsonl().expect("serialize backup");
@@ -1455,6 +1457,7 @@ mod tests {
                     text: "brand new post-migration turn".to_owned(),
                     mode: epsilon_proto::PromptMode::Normal,
                 },
+                idempotency_key: None,
             };
             let post_line = serde_json::to_string(&post_migration_entry).unwrap();
             fs.append_line(&store.session_path(), &post_line)

@@ -160,6 +160,14 @@ pub struct ProviderErrorMeta {
     pub wire_bytes_received: u64,
     #[serde(default)]
     pub partial_output_emitted: bool,
+    /// Set when the error originates from a corrupted/expired `cached_content` handle (`F2-H4`).
+    /// Excluded from tripping shared provider circuit breakers.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_cached_content_error: bool,
+    /// Set when the error originates from a per-request oversized prompt / input-token limit
+    /// (400/413/429, `F2-H4`). Excluded from tripping shared provider circuit breakers.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_payload_size_limit: bool,
 }
 
 #[cfg(test)]
@@ -293,6 +301,8 @@ mod tests {
             stream_phase: Some(StreamWatchdogPhase::StreamingToolCallArgs),
             wire_bytes_received: 52_428,
             partial_output_emitted: true,
+            is_cached_content_error: false,
+            is_payload_size_limit: false,
         };
         let encoded = serde_json::to_string(&full).expect("serialize ProviderErrorMeta");
         let decoded: ProviderErrorMeta =

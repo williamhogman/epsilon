@@ -331,6 +331,8 @@ async fn offline_partition_sync_convergence_and_exact_once_delivery_across_resta
                 ],
                 wake_depth: 1,
                 no_recurse_inherited: true,
+                structural_chain: Vec::new(),
+                bubble_hops: 0,
             }
         } else {
             CausalProvenance::default()

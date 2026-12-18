@@ -1375,6 +1375,7 @@ fn write_persisted_session_jsonl(
             is_reflector,
             direnv_mode: None,
         }),
+        idempotency_key: None,
     })
     .expect("append meta");
     let path = proj_dir.join(format!("{session_id}.jsonl"));

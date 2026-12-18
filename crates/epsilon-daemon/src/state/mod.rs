@@ -21,22 +21,27 @@ use std::time::Duration;
 
 use epsilon_bus::IrohBusTransport;
 use epsilon_core::{
-    AgentControlHandle, AgentLoop, AgentRuntimeDeps, Clock, CoreError, CoreResult,
-    DEFAULT_MESH_SCOPE_ID, McpClient, ModelClient, ProcessRunner, ProjectStore, QueuedSystemNotice,
-    RngSource, RpcReplayCache, Scheduler, SchedulerTrigger, ScopeStore, SessionTree, SwarmManager,
-    TurnRunSummary, USER_AGENT_AGENT_ID, USER_AGENT_SCOPE_ID, UserAgentStore, WorkspaceBackend,
-    WorkspaceFs, chief_of_staff_boot_snapshot, join_posix_path, normalize_posix_path,
+    ActiveWriterLease, AgentControlHandle, AgentLoop, AgentRuntimeDeps, BarrierStatus, BranchKey,
+    BranchLatch, CausalSnapshot, Clock, CoreError, CoreResult, DEFAULT_MESH_SCOPE_ID,
+    JoinPredicate, McpClient, ModelClient, NonHumanWaitTimeoutPolicy, ProcessRunner, ProjectStore,
+    ProviderCircuitBreaker, QueuedSystemNotice, RngSource, RpcReplayCache, Scheduler,
+    SchedulerTrigger, ScopeRecoveryBudgetConfig, ScopeRecoveryBudgetState, ScopeStore,
+    ScopeSyncLog, SessionTree, SwarmManager, TurnRunSummary, USER_AGENT_AGENT_ID,
+    USER_AGENT_SCOPE_ID, UserAgentStore, VictimRank, WorkspaceBackend, WorkspaceFs,
+    chief_of_staff_boot_snapshot, join_posix_path, normalize_posix_path, sha256_hex,
     user_agent_to_agent_record, user_agent_to_scope_node,
 };
 use epsilon_gemini::GeminiClient;
 use epsilon_mcp::{McpConfig, McpPool};
 use epsilon_proto::{
-    BoardMessage, DaemonEvent, DaemonRpcMethod, DirenvMode, DispatchAck, EntryId, EventEnvelope,
-    EventScope, GatewayNodeSnapshot, MemberState, ModelConfig, PeerId, ProjectRecord, ProjectSlug,
-    ProjectSpendReport, PromptMode, RpcError, RpcProxyResponse, RpcRequest, RpcResponse,
-    ScheduleId, SessionId, SessionState, SwarmId, SwarmRoster, SystemNoticeKind, TaskId, TaskInfo,
+    AgentDisposition, BoardMessage, CausalProvenance, DaemonEvent, DaemonRpcMethod, DirenvMode,
+    DispatchAck, EntryId, EventEnvelope, EventScope, FaultClass, GatewayNodeSnapshot, MemberState,
+    ModelConfig, PeerId, ProjectRecord, ProjectSlug, ProjectSpendReport, PromptMode, RpcError,
+    RpcProxyResponse, RpcRequest, RpcResponse, ScheduleId, ScopeId, SessionId, SessionState,
+    SwarmId, SwarmRoster, SystemNoticeKind, TaskId, TaskInfo, WaitReason,
 };
 use epsilon_workspace::CompositeWorkspaceBackend;
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, mpsc, oneshot, watch};
@@ -53,10 +58,56 @@ use crate::provider::MultiProviderModelClient;
 use crate::transfer::ActiveTransfer;
 
 pub use config::DaemonConfig;
-pub use drain::{DrainReviveEntry, DrainReviveManifest, DrainReviveWork};
+pub use drain::{
+    DEFAULT_SHUTDOWN_DRAIN_BUDGET_MS, DrainController, DrainEvictionSummary, DrainReviveEntry,
+    DrainReviveManifest, DrainReviveWork, ScopeSyncReviveOutcome,
+};
 pub use params::{error_codes, map_core_err, mesh_rpc_error};
 pub(crate) use params::{map_serde_err, parse_optional_params, parse_params, validate_id_slug};
 pub(crate) use rpc_swarm::WakeupGuard;
+
+/// Environment variable name carrying a daemon-minted 32-byte CSPRNG hex caller token for
+/// server-side agent provenance authentication (`#7 §3.2`, `F2-C4`).
+pub const ENV_EPSILON_CALLER_TOKEN: &str = "EPSILON_CALLER_TOKEN";
+
+/// Server-side authenticated identity bound to a minted `EPSILON_CALLER_TOKEN` (`#7 §3.2`, `F2-C4`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallerIdentity {
+    pub session_id: SessionId,
+    pub scope_id: ScopeId,
+    pub swarm_id: Option<SwarmId>,
+    pub member_name: Option<String>,
+    pub role_or_skill: String,
+}
+
+/// Authenticated caller classification for mutating agent/swarm/wait RPCs (`#7 §3.2`, `F2-C4`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallerKind {
+    /// Authenticated local Unix socket UID or `[D70]` mTLS human operator.
+    HumanOperator,
+    /// Authenticated agent subprocess presenting a valid daemon-minted `EPSILON_CALLER_TOKEN`.
+    Agent(CallerIdentity),
+}
+
+/// Daemon-tracked armed barrier subscription record (`#7 §1.2–§1.4`, `§2.2`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArmedBarrierRecord {
+    pub subscription_id: String,
+    pub scope_id: ScopeId,
+    pub owner_session_id: SessionId,
+    pub owner_member: Option<String>,
+    pub wait_reason: WaitReason,
+    pub wait_rank: VictimRank,
+    pub predicate: JoinPredicate,
+    pub latches: BTreeMap<BranchKey, BranchLatch>,
+    pub human_card_ids: BTreeSet<String>,
+    pub armed_snapshot: CausalSnapshot,
+    pub armed_lamport_ts: u64,
+    pub armed_author_peer: PeerId,
+    pub expires_at_ms: Option<u64>,
+    pub once: bool,
+    pub status: BarrierStatus,
+}
 
 use rpc_session::{build_summary_from_agent, collect_tree_entries};
 
@@ -194,7 +245,10 @@ pub(crate) enum PendingSessionWork {
         keep_recent: usize,
         focus: Option<String>,
     },
-    RunExistingHead,
+    RunExistingHead {
+        /// Optional atomic CAS guard against `session.tree().head_id()` (`#7 §4.2`, `F2-C8`).
+        expected_head_id: Option<EntryId>,
+    },
     ConsumeCancel,
 }
 
@@ -256,6 +310,18 @@ impl SessionRecord {
             .summary
             .clone()
     }
+
+    pub(super) fn snapshot_head_id(&self) -> Option<EntryId> {
+        let guard = self
+            .snapshot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .tree
+            .as_ref()
+            .and_then(|t| t.head_id().cloned())
+            .or_else(|| guard.summary.head_id.clone())
+    }
 }
 
 /// Core multi-workspace daemon state shared across all RPC connections and supervisors.
@@ -293,6 +359,8 @@ pub struct DaemonState {
     tasks: StdMutex<BTreeMap<TaskId, TaskInfo>>,
     draining: AtomicBool,
     drain_notify: Arc<Notify>,
+    /// Single-flight graceful drain controller (`#7 §4.1`, `F2-C7`), awaited by `SIGTERM`.
+    pub(crate) drain: Arc<DrainController>,
     revive_temp_seq: AtomicU64,
     active_transfers: AsyncMutex<BTreeMap<String, ActiveTransfer>>,
     transfer_temp_seq: AtomicU64,
@@ -309,7 +377,18 @@ pub struct DaemonState {
     iroh_inbound_supervisor_next_gen: AtomicU64,
     iroh_rpc_stream_acceptor: StdMutex<Option<JoinHandle<()>>>,
     iroh_endpoint_tasks: StdMutex<Vec<JoinHandle<()>>>,
+    /// Idempotent guard ensuring `cancel_drain` / bind NEVER double-spawns iroh supervisors (`LB-5`).
+    iroh_supervisors_active: AtomicBool,
+    iroh_supervisors_lock: StdMutex<()>,
+    iroh_supervisor_spawn_count: AtomicU64,
     swarm_syncs: AsyncMutex<BTreeMap<SwarmId, SwarmSyncRuntime>>,
+    /// Mesh-replicated drain revive entries held behind `ActiveWriterLease::mark_sync_ready()`
+    /// (`AgentDisposition::Blocked(SyncPending)`, `#7 §4.2 #2`, `F2-C8`).
+    pending_sync_revives: AsyncMutex<BTreeMap<ScopeId, Vec<DrainReviveEntry>>>,
+    /// Per-scope monotonic active-writer leases (`#7 §4.2 #2`, `F2-C8`).
+    scope_leases: StdMutex<BTreeMap<ScopeId, ActiveWriterLease>>,
+    /// Per-scope causal sync logs for replicated `ScopeSyncOpKind::SessionAppend` commits.
+    scope_sync_logs: AsyncMutex<BTreeMap<ScopeId, ScopeSyncLog>>,
     inbound_bus_demux: AsyncMutex<InboundBusDemux>,
     received_dispatch_acks: AsyncMutex<BTreeMap<(PeerId, String), DispatchAck>>,
     dispatch_ack_notify: Arc<Notify>,
@@ -327,6 +406,19 @@ pub struct DaemonState {
     rendezvous_lock: AsyncMutex<()>,
     rendezvous_service: StdMutex<crate::rendezvous_service::RendezvousServiceController>,
     legacy_shim_counters: LegacyShimCounters,
+    /// Server-side `SHA-256(token) -> CallerIdentity` registry (`#7 §3.2`, `F2-C4`).
+    caller_tokens: StdMutex<BTreeMap<String, CallerIdentity>>,
+    /// Per-scope cumulative recovery & agent-spawn budget breakers (`#7 §3.2`, `F2-C4`).
+    scope_recovery_budgets: StdMutex<BTreeMap<ScopeId, ScopeRecoveryBudgetState>>,
+    recovery_budget_config: StdMutex<ScopeRecoveryBudgetConfig>,
+    /// Daemon-tracked armed/suspended one-shot barrier subscriptions (`#7 §1.2`, `§1.4`, `§2.2`).
+    active_barriers: StdMutex<BTreeMap<String, ArmedBarrierRecord>>,
+    /// Canonical Wait/Block/Yield FSM disposition cache per session (`#7 §1.4`, `F2-H2`).
+    session_dispositions: StdMutex<BTreeMap<SessionId, AgentDisposition>>,
+    /// Mandatory finite timeout policy for non-human waits (`#7 §2.2 #3`, `F2-C6`).
+    non_human_wait_timeout_policy: StdMutex<NonHumanWaitTimeoutPolicy>,
+    /// Scoped `(provider, credential_fingerprint, model_key)` circuit breaker (`#7 §3.3`, `F2-H4`).
+    provider_circuit_breaker: StdMutex<ProviderCircuitBreaker>,
 }
 
 impl DaemonState {
@@ -359,8 +451,10 @@ impl DaemonState {
             let runner = Arc::new(
                 OsProcessRunner::new(&config.logs_dir, Arc::clone(&clock), Arc::clone(&rng))
                     .with_direnv_mode(config.direnv_mode)
-                    .with_tmp_root(config.home_dir.join("tmp")),
+                    .with_tmp_root(config.home_dir.join("tmp"))
+                    .with_home_dir(config.home_dir.clone()),
             );
+            let _ = runner.reap_orphaned_tasks_on_boot().await;
             let rx = runner.on_task_exit();
             let dyn_runner: Arc<dyn ProcessRunner> = runner.clone();
             (dyn_runner, Some(runner), Some(rx))
@@ -463,6 +557,7 @@ impl DaemonState {
             tasks: StdMutex::new(BTreeMap::new()),
             draining: AtomicBool::new(false),
             drain_notify: Arc::new(Notify::new()),
+            drain: Arc::new(DrainController::new()),
             revive_temp_seq: AtomicU64::new(0),
             active_transfers: AsyncMutex::new(BTreeMap::new()),
             transfer_temp_seq: AtomicU64::new(0),
@@ -481,7 +576,13 @@ impl DaemonState {
             iroh_inbound_supervisor_next_gen: AtomicU64::new(1),
             iroh_rpc_stream_acceptor: StdMutex::new(None),
             iroh_endpoint_tasks: StdMutex::new(Vec::new()),
+            iroh_supervisors_active: AtomicBool::new(false),
+            iroh_supervisors_lock: StdMutex::new(()),
+            iroh_supervisor_spawn_count: AtomicU64::new(0),
             swarm_syncs: AsyncMutex::new(BTreeMap::new()),
+            pending_sync_revives: AsyncMutex::new(BTreeMap::new()),
+            scope_leases: StdMutex::new(BTreeMap::new()),
+            scope_sync_logs: AsyncMutex::new(BTreeMap::new()),
             inbound_bus_demux: AsyncMutex::new(InboundBusDemux::default()),
             received_dispatch_acks: AsyncMutex::new(BTreeMap::new()),
             dispatch_ack_notify: Arc::new(Notify::new()),
@@ -501,18 +602,29 @@ impl DaemonState {
                 crate::rendezvous_service::RendezvousServiceController::default(),
             ),
             legacy_shim_counters: LegacyShimCounters::new(),
+            caller_tokens: StdMutex::new(BTreeMap::new()),
+            scope_recovery_budgets: StdMutex::new(BTreeMap::new()),
+            recovery_budget_config: StdMutex::new(ScopeRecoveryBudgetConfig::default()),
+            active_barriers: StdMutex::new(BTreeMap::new()),
+            session_dispositions: StdMutex::new(BTreeMap::new()),
+            non_human_wait_timeout_policy: StdMutex::new(NonHumanWaitTimeoutPolicy::default()),
+            provider_circuit_breaker: StdMutex::new(ProviderCircuitBreaker::default()),
         });
 
         state.hydrate_reflection_tracker_from_telemetry();
         state.hydrate_scope_store().await?;
-        state.reload_persisted_swarms().await?;
+        let reviving_sessions = state.peek_reviving_session_ids().await;
+        state.reload_persisted_swarms(&reviving_sessions).await?;
         state.reload_persisted_mesh().await?;
         state.autostart_rendezvous_service_if_configured().await;
         state.revive_from_drain_manifest().await;
         Ok((state, task_exit_rx))
     }
 
-    async fn reload_persisted_swarms(self: &Arc<Self>) -> CoreResult<()> {
+    async fn reload_persisted_swarms(
+        self: &Arc<Self>,
+        reviving_sessions: &BTreeSet<SessionId>,
+    ) -> CoreResult<()> {
         let swarms_root = self.config.swarms_dir.to_string_lossy().into_owned();
         if !self.fs.exists(&swarms_root).await? {
             return Ok(());
@@ -534,10 +646,25 @@ impl DaemonState {
                 &swarm_dir,
             )
             .await?;
-            // Crash/restart recovery (ADR 0007): mark all previously-running non-killed members
-            // `Stopped` so dead workers never falsely report `MemberState::Working`.
-            manager.mark_all_stopped().await?;
+            // Disposition-preserving crash/restart recovery (`#7 §1.4` T14, `#7 §4.2 #1`):
+            // preserves persisted Waiting/Blocked/Idle/Faulted/Stopped/Killed dispositions while
+            // transitioning persisted Working members to Faulted(RuntimeDaemonCrash) and keeping
+            // legacy MemberState backwards-compatible.
+            manager
+                .reload_recover_dispositions_with_reviving(reviving_sessions)
+                .await?;
             for member in manager.roster().members.values() {
+                if let Some(ref disp) = member.disposition {
+                    self.set_session_disposition(&member.session_id, disp.clone());
+                }
+                if member.state == MemberState::Killed
+                    || member
+                        .disposition
+                        .as_ref()
+                        .is_some_and(AgentDisposition::is_terminal)
+                {
+                    self.mark_session_provenance_terminal(&member.session_id);
+                }
                 if member.state == MemberState::Killed {
                     self.mark_session_killed(&member.session_id);
                 }
@@ -657,6 +784,25 @@ impl DaemonState {
 
     pub(crate) fn clock(&self) -> &Arc<dyn Clock> {
         &self.clock
+    }
+
+    pub(crate) fn os_process(&self) -> Option<&Arc<OsProcessRunner>> {
+        self.os_process.as_ref()
+    }
+
+    pub(crate) fn workspace_backend(&self) -> &Arc<dyn WorkspaceBackend> {
+        &self.workspace
+    }
+
+    pub(crate) fn events_hub(&self) -> &Arc<EventHub> {
+        &self.events
+    }
+
+    pub(crate) async fn session_workspace_path(&self, session_id: &SessionId) -> Option<String> {
+        let guard = self.sessions.lock().await;
+        guard
+            .get(session_id)
+            .map(|rec| rec.summary().workspace_path)
     }
 
     pub(crate) fn bus_key_lock(&self) -> &AsyncMutex<()> {
@@ -876,6 +1022,7 @@ impl DaemonState {
     /// Abort and clear the background `iroh` inbound supervisor task (if running) and wake any
     /// pending response/ack waiters.
     pub fn stop_iroh_inbound_supervisor(&self) -> Option<JoinHandle<()>> {
+        self.iroh_supervisors_active.store(false, Ordering::SeqCst);
         let handle = {
             let mut slot = self
                 .iroh_inbound_supervisor
@@ -891,6 +1038,103 @@ impl DaemonState {
         self.proxy_response_notify.notify_waiters();
         self.dispatch_ack_notify.notify_waiters();
         handle
+    }
+
+    /// Idempotently ensure the `iroh` inbound dispatcher, `/epsilon/rpc/1` stream acceptor, and
+    /// endpoint refresh supervisors are running when an `iroh` transport is bound (`#7 §4.1 #2`,
+    /// Live Bug `LB-5`).
+    pub async fn ensure_iroh_supervisors_running(self: &Arc<Self>) {
+        if self.is_draining() {
+            return;
+        }
+        let Some(transport) = self.iroh_transport().await else {
+            return;
+        };
+        let _guard = self
+            .iroh_supervisors_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let inbound_running = !self.config.enable_iroh_inbound_supervisor
+            || self
+                .iroh_inbound_supervisor
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .as_ref()
+                .is_some_and(|h| !h.is_finished());
+        let acceptor_running = self
+            .iroh_rpc_stream_acceptor
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .is_some_and(|h| !h.is_finished());
+        let endpoints_running = {
+            let mut slot = self
+                .iroh_endpoint_tasks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            slot.retain(|h| !h.is_finished());
+            !slot.is_empty()
+        };
+        if self.iroh_supervisors_active.load(Ordering::SeqCst)
+            && inbound_running
+            && acceptor_running
+            && endpoints_running
+        {
+            return;
+        }
+        let mut spawned_any = false;
+        if !inbound_running {
+            self.spawn_iroh_inbound_supervisor(Arc::clone(&transport));
+            spawned_any = true;
+        }
+        if !acceptor_running {
+            self.spawn_iroh_rpc_stream_acceptor(Arc::clone(&transport));
+            spawned_any = true;
+        }
+        if !endpoints_running {
+            self.spawn_iroh_endpoint_refresh_tasks(transport);
+            spawned_any = true;
+        }
+        if spawned_any {
+            self.iroh_supervisor_spawn_count
+                .fetch_add(1, Ordering::SeqCst);
+        }
+        self.iroh_supervisors_active.store(true, Ordering::SeqCst);
+    }
+
+    /// Count of supervisor spawn passes executed by [`Self::ensure_iroh_supervisors_running`]
+    /// (diagnostic & `INT-F2-05` `LB-5` idempotency assertion).
+    pub fn iroh_supervisor_spawn_count(&self) -> u64 {
+        self.iroh_supervisor_spawn_count.load(Ordering::SeqCst)
+    }
+
+    /// Access the single-flight [`DrainController`] owned by this daemon (`#7 §4.1`, `F2-C7`).
+    pub fn drain_controller(&self) -> &Arc<DrainController> {
+        &self.drain
+    }
+
+    /// Register or update a monotonic [`ActiveWriterLease`] for `scope_id` (`#7 §4.2 #2`).
+    pub fn register_scope_lease(&self, scope_id: ScopeId, lease: ActiveWriterLease) {
+        self.scope_leases
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(scope_id, lease);
+    }
+
+    /// Register a [`ScopeSyncLog`] for `scope_id` so mesh boot revives commit
+    /// `ScopeSyncOpKind::SessionAppend` (`#7 §4.2 #4`).
+    pub async fn register_scope_sync_log(&self, scope_id: ScopeId, log: ScopeSyncLog) {
+        self.scope_sync_logs.lock().await.insert(scope_id, log);
+    }
+
+    /// Snapshot the registered [`ScopeSyncLog`] for `scope_id` (diagnostics & tests).
+    pub async fn scope_sync_log_snapshot(&self, scope_id: &ScopeId) -> Option<ScopeSyncLog> {
+        self.scope_sync_logs.lock().await.get(scope_id).cloned()
+    }
+
+    /// Snapshot all mesh drain revive entries currently held in `SyncPendingHold` (`#7 §4.2 #2`).
+    pub async fn pending_sync_revives_snapshot(&self) -> BTreeMap<ScopeId, Vec<DrainReviveEntry>> {
+        self.pending_sync_revives.lock().await.clone()
     }
 
     /// Abort the background `iroh` inbound supervisor task and await clean termination.
@@ -1708,8 +1952,36 @@ impl DaemonState {
     /// Dispatch one validated JSON-RPC request fail-closed across the 5 orthogonal layers
     /// (`[D74]`, ADR 0020, `PR-05`, `PR-08`) as a trusted local Unix socket caller.
     pub async fn handle_request(self: &Arc<Self>, req: RpcRequest) -> RpcResponse {
+        // Local Slice 2B RPCs (kept disjoint from mesh.rs/mesh_authz.rs during Slice 2A/2B
+        // parallel landing; MF-8).
+        if let Some(res) = self
+            .try_dispatch_local_s2b_rpc(&req.method, req.params.clone())
+            .await
+        {
+            return match res {
+                Ok(val) => RpcResponse::ok(req.id, val),
+                Err(err) => RpcResponse::err(req.id, err),
+            };
+        }
         self.handle_request_with_caller(&RpcCallerContext::LocalUnix, req)
             .await
+    }
+
+    pub(crate) async fn try_dispatch_local_s2b_rpc(
+        self: &Arc<Self>,
+        method: &str,
+        params: Value,
+    ) -> Option<Result<Value, RpcError>> {
+        match method {
+            "wait.arm" => Some(Box::pin(self.rpc_wait_arm(params)).await),
+            "wait.resume" => Some(Box::pin(self.rpc_wait_resume_rpc(params)).await),
+            "wait.cancel" => Some(Box::pin(self.rpc_wait_cancel_rpc(params)).await),
+            "agent.set_disposition" => {
+                Some(Box::pin(self.rpc_agent_set_disposition_rpc(params)).await)
+            }
+            "swarm.spawn" => Some(Box::pin(self.rpc_swarm_spawn(params)).await),
+            _ => None,
+        }
     }
 
     /// Exhaustive compile-time dispatcher for every [`DaemonRpcMethod`] variant (`SEC-01`,
@@ -1750,6 +2022,12 @@ impl DaemonState {
                 | DaemonRpcMethod::AgentList
                 | DaemonRpcMethod::AgentGet
                 | DaemonRpcMethod::AgentTree
+                | DaemonRpcMethod::AgentHealth
+                | DaemonRpcMethod::AgentForensics
+                | DaemonRpcMethod::AgentSnoozeGrace
+                | DaemonRpcMethod::AgentNudge
+                | DaemonRpcMethod::AgentUnstick
+                | DaemonRpcMethod::AgentSalvage
                 | DaemonRpcMethod::ProjectCreate
                 | DaemonRpcMethod::ProjectList
                 | DaemonRpcMethod::ProjectGet
@@ -1946,6 +2224,14 @@ impl DaemonState {
             "agent.get" => self.rpc_agent_get(params).await,
             "agent.tree" => self.rpc_agent_tree(params).await,
             "agent.spawn" => Box::pin(self.rpc_agent_spawn(params)).await,
+            "agent.health" | "agent.forensics" | "agent.snooze_grace" | "agent.nudge"
+            | "agent.unstick" | "agent.salvage" => {
+                crate::liveness::rpc::dispatch_liveness_rpc(self, method, params).await
+            }
+            "agent.set_disposition" => Box::pin(self.rpc_agent_set_disposition_rpc(params)).await,
+            "wait.arm" => Box::pin(self.rpc_wait_arm(params)).await,
+            "wait.resume" => Box::pin(self.rpc_wait_resume_rpc(params)).await,
+            "wait.cancel" => Box::pin(self.rpc_wait_cancel_rpc(params)).await,
             "models.list" => self.rpc_models_list(params).await,
             "models.cache.create" => self.rpc_models_cache_create(params).await,
             "models.cache.get" => self.rpc_models_cache_get(params).await,
@@ -2015,6 +2301,7 @@ impl DaemonState {
             "swarm.status" => self.rpc_swarm_status(params).await,
             "swarm.tree" => self.rpc_swarm_tree(params).await,
             "swarm.add" => Box::pin(self.rpc_swarm_add(params)).await,
+            "swarm.spawn" => Box::pin(self.rpc_swarm_spawn(params)).await,
             "swarm.model" | "swarm.set_model" => self.rpc_swarm_model(params).await,
             "swarm.kill" => Box::pin(self.rpc_swarm_kill(params)).await,
             "swarm.archive" => self.rpc_swarm_archive(params).await,
@@ -2134,15 +2421,29 @@ impl DaemonState {
     pub async fn shutdown(&self) {
         self.drain_notify.notify_waiters();
         if self.is_draining() {
-            let entries = self.collect_drain_revive_entries().await;
-            if let Err(err) = self.write_drain_revive_manifest(&entries) {
-                warn!("failed to flush final drain revive manifest during shutdown: {err}");
+            // F2-C7 (`#7 §4.1 #3`): NEVER overwrite a Phase-3-written `drain_revive.json` with a
+            // partial inbox-only manifest! Only merge/write if Phase 3 did not write yet OR if
+            // post-Phase-3 buffered task exits added new inbox items.
+            if self.drain.has_completed_phase3() {
+                let current = self.collect_drain_revive_entries().await;
+                let phase3_entries = self.drain.last_phase3_entries_snapshot();
+                let current_work_total: usize = current.iter().map(|e| e.pending_work.len()).sum();
+                let phase3_work_total: usize =
+                    phase3_entries.iter().map(|e| e.pending_work.len()).sum();
+                if current_work_total > phase3_work_total
+                    && let Err(err) = self.write_drain_revive_manifest(&current)
+                {
+                    warn!("failed to flush merged drain revive manifest during shutdown: {err}");
+                }
+            } else {
+                let entries = self.collect_drain_revive_entries().await;
+                if let Err(err) = self.write_drain_revive_manifest(&entries) {
+                    warn!("failed to flush final drain revive manifest during shutdown: {err}");
+                }
             }
         }
         if let Some(os_runner) = &self.os_process {
-            os_runner
-                .terminate_all_process_groups(os_runner.kill_grace_ms())
-                .await;
+            os_runner.terminate_all_active_tasks_on_shutdown().await;
         }
         if let Some(pool) = &self.global_mcp_pool {
             pool.shutdown().await;
@@ -2271,11 +2572,343 @@ impl DaemonState {
         }
     }
 
-    fn mark_session_killed(&self, session_id: &SessionId) {
+    pub(crate) fn mark_session_killed(&self, session_id: &SessionId) {
         self.killed_sessions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(session_id.clone());
+        self.mark_session_provenance_terminal(session_id);
+        self.revoke_caller_tokens_for_session(session_id);
+    }
+
+    /// Mint a 32-byte CSPRNG hex `EPSILON_CALLER_TOKEN` bound to `identity` (`#7 §3.2`, `F2-C4`).
+    /// Only the SHA-256 hex digest is stored in `caller_tokens`.
+    pub fn mint_caller_token(&self, identity: CallerIdentity) -> String {
+        let mut bytes = [0u8; 32];
+        rand::rng().fill_bytes(&mut bytes);
+        let mut raw_hex = String::with_capacity(64);
+        for b in bytes {
+            use std::fmt::Write;
+            let _ = write!(&mut raw_hex, "{b:02x}");
+        }
+        let hash = sha256_hex(raw_hex.as_bytes());
+        self.caller_tokens
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(hash, identity);
+        raw_hex
+    }
+
+    /// Verify a raw `EPSILON_CALLER_TOKEN` against the daemon-side token registry (`F2-C4`).
+    pub fn authenticate_caller_token(&self, raw_token: &str) -> Option<CallerIdentity> {
+        let trimmed = raw_token.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let hash = sha256_hex(trimmed.as_bytes());
+        self.caller_tokens
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&hash)
+            .cloned()
+    }
+
+    /// Revoke all caller tokens associated with `session_id` (on session kill/stop).
+    pub fn revoke_caller_tokens_for_session(&self, session_id: &SessionId) {
+        self.caller_tokens
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|_, id| &id.session_id != session_id);
+    }
+
+    /// Extract optional `"caller_token"` from an RPC param map and resolve [`CallerKind`]
+    /// fail-closed (`#7 §3.2`, `F2-C4`).
+    pub(crate) fn resolve_caller_kind(
+        &self,
+        map: &mut serde_json::Map<String, Value>,
+    ) -> Result<CallerKind, RpcError> {
+        let Some(val) = map.remove("caller_token") else {
+            return Ok(CallerKind::HumanOperator);
+        };
+        if val.is_null() {
+            return Ok(CallerKind::HumanOperator);
+        }
+        let Some(raw) = val.as_str() else {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                "invalid 'caller_token': expected string",
+            ));
+        };
+        match self.authenticate_caller_token(raw) {
+            Some(identity) => Ok(CallerKind::Agent(identity)),
+            None => Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                "invalid or expired 'caller_token' (F2-C4 fail-closed)",
+            )),
+        }
+    }
+
+    /// Resolve authoritative server-side [`CausalProvenance`] for `session_id` across
+    /// `reflection_tracker` and `scope_store` (`#7 §3.2`, `F2-C4`).
+    pub async fn resolve_authoritative_provenance(
+        &self,
+        session_id: &SessionId,
+    ) -> Option<CausalProvenance> {
+        if let Some(prov) = self
+            .reflection_tracker
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .provenance_registry()
+            .get(session_id)
+            .cloned()
+        {
+            return Some(prov);
+        }
+        let scopes = self.scope_store.lock().await;
+        if let Some(prov) = scopes.agent_provenance(session_id.as_str()) {
+            return Some(prov.clone());
+        }
+        if let Some(agent) = scopes.get_agent_by_session(session_id)
+            && let Some(prov) = scopes.agent_provenance(&agent.agent_id)
+        {
+            return Some(prov.clone());
+        }
+        None
+    }
+
+    /// Register child provenance in the daemon's in-memory registry (used for high-throughput
+    /// lifecycle tracking and tests; call `register_and_persist_session_provenance` to flush to disk).
+    pub fn register_child_provenance_in_memory(
+        &self,
+        parent_session_id: &SessionId,
+        child_session_id: SessionId,
+        child_trigger_id: &str,
+        client_requested_no_recurse: bool,
+    ) -> CausalProvenance {
+        self.reflection_tracker
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .provenance_registry_mut()
+            .register_child_from_parent(
+                parent_session_id,
+                child_session_id,
+                child_trigger_id,
+                client_requested_no_recurse,
+            )
+    }
+
+    /// Move a terminal (`Stopped` / `Killed`) session out of `active_sessions` into the bounded
+    /// `archived_terminal_sessions` provenance archive (`#7 §3.2`, `F2-C4`).
+    pub fn mark_session_provenance_terminal(&self, session_id: &SessionId) {
+        self.reflection_tracker
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .provenance_registry_mut()
+            .mark_session_terminal(session_id);
+    }
+
+    /// Read a snapshot of the daemon's server-side [`CausalProvenanceRegistry`] (for tests &
+    /// diagnostics).
+    pub fn provenance_registry_snapshot(&self) -> epsilon_core::CausalProvenanceRegistry {
+        self.reflection_tracker
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .provenance_registry()
+            .clone()
+    }
+
+    pub fn set_session_disposition(&self, session_id: &SessionId, disposition: AgentDisposition) {
+        if disposition.is_terminal() {
+            self.mark_session_provenance_terminal(session_id);
+        }
+        self.session_dispositions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(session_id.clone(), disposition);
+    }
+
+    pub fn session_disposition(&self, session_id: &SessionId) -> Option<AgentDisposition> {
+        self.session_dispositions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(session_id)
+            .cloned()
+    }
+
+    pub fn set_recovery_budget_config(&self, cfg: ScopeRecoveryBudgetConfig) {
+        *self
+            .recovery_budget_config
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = cfg;
+    }
+
+    pub fn set_non_human_wait_timeout_policy(&self, policy: NonHumanWaitTimeoutPolicy) {
+        *self
+            .non_human_wait_timeout_policy
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = policy;
+    }
+
+    pub fn non_human_wait_timeout_policy(&self) -> NonHumanWaitTimeoutPolicy {
+        *self
+            .non_human_wait_timeout_policy
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub fn check_and_record_scope_spawn_budget(
+        &self,
+        scope_id: &ScopeId,
+        root_trigger_id: &str,
+    ) -> CoreResult<()> {
+        self.check_and_record_scope_spawn_budget_n(scope_id, 1, root_trigger_id)
+    }
+
+    pub fn check_and_record_scope_spawn_budget_n(
+        &self,
+        scope_id: &ScopeId,
+        count: usize,
+        root_trigger_id: &str,
+    ) -> CoreResult<()> {
+        let cfg = *self
+            .recovery_budget_config
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let now_ms = self.clock.now_ms();
+        let mut budgets = self
+            .scope_recovery_budgets
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        budgets
+            .entry(scope_id.clone())
+            .or_default()
+            .check_and_record_spawns(count, now_ms, &cfg, root_trigger_id)
+    }
+
+    pub fn check_and_record_scope_recovery_budget(
+        &self,
+        scope_id: &ScopeId,
+        child_name: &str,
+        fault_class: FaultClass,
+        root_trigger_id: &str,
+    ) -> CoreResult<()> {
+        let cfg = *self
+            .recovery_budget_config
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let now_ms = self.clock.now_ms();
+        let mut budgets = self
+            .scope_recovery_budgets
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        budgets
+            .entry(scope_id.clone())
+            .or_default()
+            .check_and_record_recovery(child_name, fault_class, now_ms, &cfg, root_trigger_id)
+    }
+
+    pub fn active_barriers_snapshot(&self) -> BTreeMap<String, ArmedBarrierRecord> {
+        self.active_barriers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn active_barriers_mutex(&self) -> &StdMutex<BTreeMap<String, ArmedBarrierRecord>> {
+        &self.active_barriers
+    }
+
+    pub(crate) fn resume_suspended_barrier(&self, subscription_id: &str) -> bool {
+        let mut guard = self
+            .active_barriers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(record) = guard.get_mut(subscription_id)
+            && matches!(record.status, BarrierStatus::SuspendedBySteer { .. })
+        {
+            record.status = BarrierStatus::Armed;
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn disarm_barrier(
+        &self,
+        subscription_id: &str,
+        reason: epsilon_core::DisarmReason,
+    ) -> bool {
+        let mut guard = self
+            .active_barriers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(record) = guard.get_mut(subscription_id) {
+            record.status = BarrierStatus::Disarmed { reason };
+            return true;
+        }
+        false
+    }
+
+    /// Disarm every armed/suspended barrier subscription owned by `session_id` (`#7 §4.3 #4`,
+    /// `INV-W2`). Returns the number of subscriptions disarmed.
+    pub(crate) fn disarm_barriers_for_session(
+        &self,
+        session_id: &SessionId,
+        reason: epsilon_core::DisarmReason,
+    ) -> usize {
+        let mut guard = self
+            .active_barriers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut count = 0usize;
+        for record in guard.values_mut() {
+            if &record.owner_session_id == session_id
+                && !matches!(record.status, BarrierStatus::Disarmed { .. })
+            {
+                record.status = BarrierStatus::Disarmed { reason };
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Transition all armed one-shot barriers owned by `session_id` to
+    /// `BarrierStatus::SuspendedBySteer` (`#7 §1.4` T12, `F2-H2`), returning `(sub_id, remaining_branches)`.
+    pub(crate) fn suspend_barriers_for_steer(
+        &self,
+        session_id: &SessionId,
+        now_ms: u64,
+    ) -> Vec<(String, Vec<String>)> {
+        let mut guard = self
+            .active_barriers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut suspended = Vec::new();
+        for record in guard.values_mut() {
+            if &record.owner_session_id == session_id && record.once && record.status.is_armed() {
+                let latched_snapshot = record
+                    .latches
+                    .iter()
+                    .filter_map(|(k, v)| v.outcome().map(|o| (k.clone(), o.clone())))
+                    .collect();
+                let remaining: Vec<String> = record
+                    .predicate
+                    .branches()
+                    .iter()
+                    .filter(|b| !record.latches.get(*b).is_some_and(BranchLatch::is_settled))
+                    .map(BranchKey::canonical_label)
+                    .collect();
+                record.status = BarrierStatus::SuspendedBySteer {
+                    suspended_at_ms: now_ms,
+                    latched_snapshot,
+                };
+                suspended.push((record.subscription_id.clone(), remaining));
+            }
+        }
+        suspended
+    }
+
+    pub fn provider_circuit_breaker(&self) -> &StdMutex<ProviderCircuitBreaker> {
+        &self.provider_circuit_breaker
     }
 
     pub(crate) fn cleanup_session_tmp(&self, session_id: &SessionId) {

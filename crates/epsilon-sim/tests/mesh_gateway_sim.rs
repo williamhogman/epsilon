@@ -708,6 +708,7 @@ async fn promote_solo_session_preserves_multibranch_tree_verbatim_and_fails_clos
             is_reflector: false,
             direnv_mode: None,
         }),
+        idempotency_key: None,
     })
     .unwrap();
     tree.append(SessionEntry {
@@ -718,6 +719,7 @@ async fn promote_solo_session_preserves_multibranch_tree_verbatim_and_fails_clos
             text: "Investigate gateway".to_owned(),
             mode: PromptMode::Normal,
         },
+        idempotency_key: None,
     })
     .unwrap();
     tree.append(SessionEntry {
@@ -732,6 +734,7 @@ async fn promote_solo_session_preserves_multibranch_tree_verbatim_and_fails_clos
             usage: None,
             finish_reason: Some("STOP".to_owned()),
         },
+        idempotency_key: None,
     })
     .unwrap();
     tree.append(SessionEntry {
@@ -749,6 +752,7 @@ async fn promote_solo_session_preserves_multibranch_tree_verbatim_and_fails_clos
             task_id: None,
             image: None,
         }),
+        idempotency_key: None,
     })
     .unwrap();
     tree.append(SessionEntry {
@@ -759,6 +763,7 @@ async fn promote_solo_session_preserves_multibranch_tree_verbatim_and_fails_clos
             text: "Branch A idea".to_owned(),
             mode: PromptMode::Normal,
         },
+        idempotency_key: None,
     })
     .unwrap();
     tree.append(SessionEntry {
@@ -769,6 +774,7 @@ async fn promote_solo_session_preserves_multibranch_tree_verbatim_and_fails_clos
             summary: "Compacted earlier turns".to_owned(),
             replaces_through_id: e2.clone(),
         },
+        idempotency_key: None,
     })
     .unwrap();
     // Create second branch off `e3` with a `BranchSummary` referencing `e5_compact`!
@@ -781,6 +787,7 @@ async fn promote_solo_session_preserves_multibranch_tree_verbatim_and_fails_clos
             summary: "Pivoted to clean gateway design".to_owned(),
             abandoned_head_id: e5_compact.clone(),
         },
+        idempotency_key: None,
     })
     .unwrap();
 

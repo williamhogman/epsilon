@@ -19,7 +19,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
-use epsilon_proto::{ScopeId, TaskId};
+use epsilon_proto::{PeerId, ScopeId, SessionId, TaskId, WaitReason};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -164,6 +164,19 @@ impl JoinCondition {
     }
 }
 
+/// `[D35]`-safe victim selection rank (lowest broken first, `#7 §2.2 #2`, `F2-C6`).
+///
+/// Breaking a deadlock NEVER kills processes or touches worktrees; it ONLY disarms one waiting
+/// subscription and wakes the waiter + LCA parent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VictimRank {
+    SiblingHandoff = 0,
+    AgentTargetedCard = 1,
+    Compound = 2,
+    ExplicitChild = 3,
+}
+
 /// Semantic class of a wait edge (governs deterministic victim-selection preference).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -172,19 +185,336 @@ pub enum WaitEdgeKind {
     SiblingHandoff,
     AgentTargetedCard,
     ParentChild,
+    Compound,
 }
 
 impl WaitEdgeKind {
+    /// Canonical [`VictimRank`] (lowest value = broken first).
+    pub const fn victim_rank(self) -> VictimRank {
+        match self {
+            Self::SiblingHandoff => VictimRank::SiblingHandoff,
+            Self::AgentTargetedCard => VictimRank::AgentTargetedCard,
+            Self::Compound => VictimRank::Compound,
+            Self::ExplicitChild | Self::ParentChild => VictimRank::ExplicitChild,
+        }
+    }
+
     /// Victim-selection preference tier: higher value means MORE preferred to break.
     ///
-    /// Prefer breaking `SiblingHandoff` / `AgentTargetedCard` edges over structural
-    /// `ExplicitChild` / `ParentChild` edges to preserve the agent tree hierarchy.
+    /// Prefer breaking `SiblingHandoff` / `AgentTargetedCard` edges over `Compound` and
+    /// structural `ExplicitChild` / `ParentChild` edges to preserve the agent tree hierarchy.
     pub const fn victim_break_priority(self) -> u8 {
         match self {
-            Self::SiblingHandoff | Self::AgentTargetedCard => 2,
+            Self::SiblingHandoff | Self::AgentTargetedCard => 3,
+            Self::Compound => 2,
             Self::ExplicitChild | Self::ParentChild => 1,
         }
     }
+}
+
+/// Requirement record for one waiting node in the pure Bracha-Toueg P-out-of-Q fixpoint
+/// (`#7 §2.1`, `F2-C5`, `F2-C6`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitRequirement {
+    pub subscription_id: String,
+    pub wait_rank: VictimRank,
+    pub armed_lamport_ts: u64,
+    pub armed_author_peer: PeerId,
+    /// `targets.len()` for `AllOf`, `k` for `Quorum { min_succeeded: k }`, `1` for `AnyOf`,
+    /// pre-decremented by any branches already `Settled` in the subscription's monotone latches.
+    pub remaining_needed: u32,
+    /// Strictly the still-`Pending` dependency nodes.
+    pub pending_targets: BTreeSet<WfgNode>,
+}
+
+/// Advisory cross-layer diagnostic edge surfaced by `daemon doctor` and counted by
+/// `CoordinatorStallGuard` (`#7 §2.2 #3`, `F2-C6`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(tag = "diag_kind", rename_all = "snake_case")]
+pub enum DiagnosticEdge {
+    OsLockContention {
+        waiter_session: SessionId,
+        holder_session: SessionId,
+        lock_path: String,
+    },
+}
+
+/// Mandatory finite timeout policy for non-human waits (`SiblingHandoff`, `ExternalEvent`)
+/// (`#7 §2.2 #3`, `F2-C6` Trace C; all values TBD, measure first).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NonHumanWaitTimeoutPolicy {
+    /// Default finite timeout applied when caller omits `--timeout` (TBD, measure first).
+    pub default_non_human_wait_timeout_ms: u64,
+    /// Hard upper bound for non-human wait timeouts (TBD, measure first).
+    pub max_non_human_wait_timeout_ms: u64,
+}
+
+impl Default for NonHumanWaitTimeoutPolicy {
+    fn default() -> Self {
+        Self {
+            default_non_human_wait_timeout_ms: 15 * 60 * 1000,
+            max_non_human_wait_timeout_ms: 60 * 60 * 1000,
+        }
+    }
+}
+
+/// Validate or fill mandatory finite `expires_at_ms` for non-human waits (`SiblingHandoff` /
+/// `ExternalEvent`, `#7 §2.2 #3`, `F2-C6` Trace C).
+///
+/// - Rejects fail-closed (`CoreError::InvalidEntry`) if caller explicitly passes `no_timeout == true`
+///   for `SiblingHandoff` / `ExternalEvent`, OR if `expires_at_ms` is in the past (`<= now_ms`), OR
+///   if `expires_at_ms - now_ms > policy.max_non_human_wait_timeout_ms`.
+/// - When caller omits `expires_at_ms` (and `explicit_no_timeout == false`), fills
+///   `Some(now_ms + policy.default_non_human_wait_timeout_ms)` — NEVER unbounded!
+pub fn validate_non_human_wait_timeout(
+    reason: &WaitReason,
+    expires_at_ms: Option<u64>,
+    now_ms: u64,
+    explicit_no_timeout: bool,
+    policy: &NonHumanWaitTimeoutPolicy,
+) -> CoreResult<Option<u64>> {
+    let requires_finite = matches!(
+        reason,
+        WaitReason::SiblingHandoff | WaitReason::ExternalEvent
+    );
+    if !requires_finite {
+        return Ok(expires_at_ms);
+    }
+    if explicit_no_timeout {
+        return Err(CoreError::InvalidEntry(format!(
+            "non-human wait '{reason:?}' requires a finite expires_at_ms; --no-timeout is forbidden (F2-C6)"
+        )));
+    }
+    match expires_at_ms {
+        None => {
+            if policy.default_non_human_wait_timeout_ms == 0
+                || policy.default_non_human_wait_timeout_ms > policy.max_non_human_wait_timeout_ms
+            {
+                return Err(CoreError::InvalidEntry(
+                    "invalid NonHumanWaitTimeoutPolicy: default must be in 1..=max".to_owned(),
+                ));
+            }
+            Ok(Some(
+                now_ms.saturating_add(policy.default_non_human_wait_timeout_ms),
+            ))
+        }
+        Some(exp) => {
+            if exp <= now_ms {
+                return Err(CoreError::InvalidEntry(format!(
+                    "non-human wait expires_at_ms ({exp}) must be strictly greater than now_ms ({now_ms})"
+                )));
+            }
+            let delta = exp.saturating_sub(now_ms);
+            if delta > policy.max_non_human_wait_timeout_ms {
+                return Err(CoreError::InvalidEntry(format!(
+                    "non-human wait timeout ({delta}ms) exceeds max_non_human_wait_timeout_ms ({}ms) (F2-C6)",
+                    policy.max_non_human_wait_timeout_ms
+                )));
+            }
+            Ok(Some(exp))
+        }
+    }
+}
+
+/// Pure, deterministic, O(V + E) **Bracha-Toueg (1987) P-out-of-Q sink-elimination fixpoint**
+/// (`#7 §2.1`, `F2-C5`).
+///
+/// Necessary and sufficient for arbitrary mixed `AllOf` / `Quorum(k, n)` / `AnyOf` / `Sink` graphs:
+/// - `satisfiable` starts with every node that has NO unsatisfied `WaitRequirement`
+///   (all `Working` / `Idle` agents and all `WfgNode::Sink` nodes).
+/// - Each popped satisfiable node `v` decrements `remaining_needed[u]` for every waiter `u -> v`.
+/// - When `remaining_needed[u]` reaches `0`, `u` becomes satisfiable and enters the worklist.
+/// - At fixpoint, `deadlocked = waiting_nodes \ satisfiable`.
+pub fn detect_deadlocked_nodes(
+    all_nodes: &BTreeSet<WfgNode>,
+    wait_reqs: &BTreeMap<WfgNode, WaitRequirement>,
+) -> BTreeSet<WfgNode> {
+    let mut remaining: BTreeMap<WfgNode, u32> = BTreeMap::new();
+    let mut reverse_adj: BTreeMap<WfgNode, BTreeSet<WfgNode>> = BTreeMap::new();
+    let mut satisfiable: BTreeSet<WfgNode> = BTreeSet::new();
+    let mut worklist: VecDeque<WfgNode> = VecDeque::new();
+
+    for (waiter, req) in wait_reqs {
+        if waiter.is_sink() || req.remaining_needed == 0 {
+            if satisfiable.insert(waiter.clone()) {
+                worklist.push_back(waiter.clone());
+            }
+        } else {
+            remaining.insert(waiter.clone(), req.remaining_needed);
+            for target in &req.pending_targets {
+                reverse_adj
+                    .entry(target.clone())
+                    .or_default()
+                    .insert(waiter.clone());
+            }
+        }
+    }
+
+    for node in all_nodes {
+        if (node.is_sink() || !wait_reqs.contains_key(node)) && satisfiable.insert(node.clone()) {
+            worklist.push_back(node.clone());
+        }
+    }
+    for req in wait_reqs.values() {
+        for target in &req.pending_targets {
+            if (target.is_sink() || !wait_reqs.contains_key(target))
+                && satisfiable.insert(target.clone())
+            {
+                worklist.push_back(target.clone());
+            }
+        }
+    }
+
+    while let Some(v) = worklist.pop_front() {
+        if let Some(waiters) = reverse_adj.get(&v) {
+            for u in waiters {
+                if let Some(rem) = remaining.get_mut(u)
+                    && *rem > 0
+                {
+                    *rem -= 1;
+                    if *rem == 0 && satisfiable.insert(u.clone()) {
+                        worklist.push_back(u.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    wait_reqs
+        .keys()
+        .filter(|u| !satisfiable.contains(*u))
+        .cloned()
+        .collect()
+}
+
+/// Deterministic victim selected from [`WaitRequirement`]s by the single `ActiveWriterLease`
+/// holder after `SyncPendingHold` clears (`#7 §2.2`, `F2-C6`, `F2-C1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequirementVictimDecision {
+    /// Strictly unique author `op_id = "{author_peer}:{author_seq}"` (`F2-C1`).
+    pub op_id: String,
+    /// Projection-folded semantic `dedup_key` (`F2-C1`).
+    pub dedup_key: String,
+    pub victim_node: WfgNode,
+    pub subscription_id: String,
+    pub wait_rank: VictimRank,
+    pub deadlocked_nodes: BTreeSet<WfgNode>,
+}
+
+/// Select the deterministic `[D35]`-safe deadlock victim among `deadlocked` minimizing `wait_rank`,
+/// tie-breaking by maximum `(armed_lamport_ts, armed_author_peer, subscription_id)` (`#7 §2.2`).
+///
+/// Fails closed if caller is NOT the `ActiveWriterLease` holder OR if `SyncPendingHold` has not
+/// cleared (`F2-C6`).
+pub fn select_deadlock_victim_from_reqs(
+    deadlocked: &BTreeSet<WfgNode>,
+    wait_reqs: &BTreeMap<WfgNode, WaitRequirement>,
+    authority: &LeaseAuthority,
+    sync_pending_hold_cleared: bool,
+) -> Result<RequirementVictimDecision, VictimSelectionError> {
+    if !authority.is_active_writer_lease_holder {
+        return Err(VictimSelectionError::NotActiveWriterLeaseHolder);
+    }
+    if !sync_pending_hold_cleared {
+        return Err(VictimSelectionError::SyncPendingHoldActive);
+    }
+    if authority.author_peer.trim().is_empty() {
+        return Err(VictimSelectionError::InvalidAuthorPeer);
+    }
+    if deadlocked.is_empty() {
+        return Err(VictimSelectionError::NoDeadlock);
+    }
+
+    // Prefer Agent waiters over intermediary Card waiters, minimize `wait_rank` (lowest broken
+    // first), and tie-break by MAXIMUM `(armed_lamport_ts, armed_author_peer, subscription_id)`
+    // so the most recently armed edge yields first (`#7 §2.2 #2`).
+    let (victim_node, victim_req) = deadlocked
+        .iter()
+        .filter_map(|node| wait_reqs.get(node).map(|req| (node, req)))
+        .min_by(|(node_a, req_a), (node_b, req_b)| {
+            let rank_a = (
+                !node_a.is_agent(),
+                req_a.wait_rank,
+                std::cmp::Reverse(req_a.armed_lamport_ts),
+                std::cmp::Reverse(req_a.armed_author_peer.as_str()),
+                std::cmp::Reverse(req_a.subscription_id.as_str()),
+                node_a,
+            );
+            let rank_b = (
+                !node_b.is_agent(),
+                req_b.wait_rank,
+                std::cmp::Reverse(req_b.armed_lamport_ts),
+                std::cmp::Reverse(req_b.armed_author_peer.as_str()),
+                std::cmp::Reverse(req_b.subscription_id.as_str()),
+                node_b,
+            );
+            rank_a.cmp(&rank_b)
+        })
+        .ok_or(VictimSelectionError::NoBreakableEdge)?;
+
+    let mut digest_payload = String::new();
+    for node in deadlocked {
+        digest_payload.push_str(&node.canonical_key());
+        digest_payload.push('\n');
+    }
+    let digest = sha256_hex(digest_payload.as_bytes());
+    let op_id = format!("{}:{}", authority.author_peer, authority.author_seq);
+    let dedup_key = format!(
+        "deadlock_break:{}:{}",
+        &digest[..16],
+        victim_req.subscription_id
+    );
+
+    Ok(RequirementVictimDecision {
+        op_id,
+        dedup_key,
+        victim_node: victim_node.clone(),
+        subscription_id: victim_req.subscription_id.clone(),
+        wait_rank: victim_req.wait_rank,
+        deadlocked_nodes: deadlocked.clone(),
+    })
+}
+
+/// Iterative post-merge / post-failover deadlock sweep run strictly on the Scope's single
+/// `ActiveWriterLease` holder AFTER `SyncPendingHold` clears (`#7 §2.2 #1`, `F2-C6`).
+///
+/// Mutates `wait_reqs` by removing each disarmed victim until `detect_deadlocked_nodes` converges
+/// to `∅` (`INV-W4`), assigning monotonically increasing `author_seq` values so every emitted
+/// `op_id = "{author_peer}:{seq}"` is strictly author-unique (`F2-C1`).
+pub fn sweep_deadlocks_until_free(
+    all_nodes: &BTreeSet<WfgNode>,
+    wait_reqs: &mut BTreeMap<WfgNode, WaitRequirement>,
+    authority: &LeaseAuthority,
+    sync_pending_hold_cleared: bool,
+) -> Result<Vec<RequirementVictimDecision>, VictimSelectionError> {
+    if !authority.is_active_writer_lease_holder {
+        return Err(VictimSelectionError::NotActiveWriterLeaseHolder);
+    }
+    if !sync_pending_hold_cleared {
+        return Err(VictimSelectionError::SyncPendingHoldActive);
+    }
+    if authority.author_peer.trim().is_empty() {
+        return Err(VictimSelectionError::InvalidAuthorPeer);
+    }
+
+    let mut decisions = Vec::new();
+    let mut seq = authority.author_seq;
+    loop {
+        let deadlocked = detect_deadlocked_nodes(all_nodes, wait_reqs);
+        if deadlocked.is_empty() {
+            break;
+        }
+        let step_auth = LeaseAuthority {
+            is_active_writer_lease_holder: true,
+            author_peer: authority.author_peer.clone(),
+            author_seq: seq,
+        };
+        let decision = select_deadlock_victim_from_reqs(&deadlocked, wait_reqs, &step_auth, true)?;
+        wait_reqs.remove(&decision.victim_node);
+        decisions.push(decision);
+        seq = seq.saturating_add(1);
+    }
+    Ok(decisions)
 }
 
 /// Directed wait edge `waiter -> target` carrying causal ordering metadata for deterministic
@@ -261,6 +591,11 @@ pub struct LeaseAuthority {
 pub enum VictimSelectionError {
     #[error("refusing to break deadlock: caller does not hold ActiveWriterLease (F2-C6)")]
     NotActiveWriterLeaseHolder,
+
+    #[error(
+        "refusing to break deadlock: ActiveWriterLease SyncPendingHold has not cleared (F2-C6)"
+    )]
+    SyncPendingHoldActive,
 
     #[error("refusing to break deadlock: author_peer must not be empty (F2-C1)")]
     InvalidAuthorPeer,
@@ -774,5 +1109,108 @@ mod tests {
         assert_eq!(decision.op_id, "peer-a:42");
         assert!(!decision.op_id.starts_with("deadlock_break:"));
         assert!(decision.dedup_key.starts_with("deadlock_break:"));
+    }
+
+    /// `PROP-F2-03` (Bracha-Toueg Soundness & Completeness Oracle):
+    /// Generate 1,000 random mixed `AllOf`/`Quorum(k, n)`/`AnyOf`/`Sink` graphs (up to 16 nodes);
+    /// compare `detect_deadlocked_nodes` against a brute-force finite-progress reachability oracle
+    /// -> assert 100% exact set equality (`0` FP, `0` FN).
+    #[test]
+    fn prop_f2_03_bracha_toueg_soundness_and_completeness_oracle() {
+        let mut seed: u64 = 0xF203_9999_AAAA_5555;
+        let mut next_u64 = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            seed
+        };
+
+        for trial in 0..1_000u64 {
+            let n = 2 + ((next_u64() % 15) as usize); // 2..=16 nodes
+            let mut nodes_vec = Vec::with_capacity(n);
+            for i in 0..n {
+                if i == n - 1 && next_u64() % 2 == 0 {
+                    nodes_vec.push(WfgNode::Sink(SinkKind::ExternalEvent {
+                        source: "ci".to_owned(),
+                        topic: format!("t{i}"),
+                    }));
+                } else {
+                    nodes_vec.push(WfgNode::agent("scope-oracle", format!("n{i}")));
+                }
+            }
+            let all_nodes: BTreeSet<WfgNode> = nodes_vec.iter().cloned().collect();
+            let mut wait_reqs: BTreeMap<WfgNode, WaitRequirement> = BTreeMap::new();
+
+            for (i, node) in nodes_vec.iter().enumerate() {
+                if node.is_sink() || next_u64() % 4 == 0 {
+                    continue; // Active / Working / Sink
+                }
+                let mut targets = BTreeSet::new();
+                for (j, target) in nodes_vec.iter().enumerate() {
+                    if i != j && next_u64() % 3 == 0 {
+                        targets.insert(target.clone());
+                    }
+                }
+                if targets.is_empty() {
+                    continue;
+                }
+                let deg = targets.len() as u32;
+                let remaining_needed = match next_u64() % 4 {
+                    0 => deg,                           // AllOf
+                    1 => 1,                             // AnyOf
+                    2 => 1 + (next_u64() as u32 % deg), // Quorum(k, n)
+                    _ => deg + 1,                       // Impossible Quorum (k > n)
+                };
+                wait_reqs.insert(
+                    node.clone(),
+                    WaitRequirement {
+                        subscription_id: format!("sub-{trial}-{i}"),
+                        wait_rank: VictimRank::ExplicitChild,
+                        armed_lamport_ts: (i as u64) + 1,
+                        armed_author_peer: PeerId::from("peer-a"),
+                        remaining_needed,
+                        pending_targets: targets,
+                    },
+                );
+            }
+
+            // Brute-force finite-progress reachability oracle (fixed-point induction over steps).
+            let mut oracle_can_finish: BTreeSet<WfgNode> = all_nodes
+                .iter()
+                .filter(|u| u.is_sink() || !wait_reqs.contains_key(*u))
+                .cloned()
+                .collect();
+            loop {
+                let mut changed = false;
+                for (waiter, req) in &wait_reqs {
+                    if oracle_can_finish.contains(waiter) {
+                        continue;
+                    }
+                    let satisfied = req
+                        .pending_targets
+                        .iter()
+                        .filter(|t| oracle_can_finish.contains(*t))
+                        .count() as u32;
+                    if satisfied >= req.remaining_needed {
+                        oracle_can_finish.insert(waiter.clone());
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+            let oracle_deadlocked: BTreeSet<WfgNode> = wait_reqs
+                .keys()
+                .filter(|u| !oracle_can_finish.contains(*u))
+                .cloned()
+                .collect();
+
+            let actual = detect_deadlocked_nodes(&all_nodes, &wait_reqs);
+            assert_eq!(
+                actual, oracle_deadlocked,
+                "trial {trial}: Bracha-Toueg fixpoint diverged from brute-force reachability oracle"
+            );
+        }
     }
 }
