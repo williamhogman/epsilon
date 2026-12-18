@@ -22,10 +22,11 @@ use tokio::sync::{Mutex as AsyncMutex, oneshot};
 use tracing::warn;
 
 use super::params::{
-    EmptyParams, ModelInput, ProjectCreateParams, ProjectResolveSlugParams, ProjectSlugParams,
-    ProjectUpdateParams, UserAgentBackupApplyParams, UserAgentBackupExportParams,
-    UserAgentFenceParams, UserAgentInitParams, UserAgentMigrateParams, UserAgentPromptParams,
-    map_core_err, parse_optional_params, parse_params, validate_model_config_rpc,
+    EmptyParams, ModelInput, ProjectCreateParams, ProjectGetParams, ProjectResolveSlugParams,
+    ProjectSlugParams, ProjectUpdateParams, UserAgentBackupApplyParams,
+    UserAgentBackupExportParams, UserAgentFenceParams, UserAgentInitParams, UserAgentMigrateParams,
+    UserAgentPromptParams, map_core_err, parse_optional_params, parse_params,
+    validate_model_config_rpc,
 };
 use super::rpc_session::extract_last_assistant_text;
 use super::{DaemonState, PendingSessionWork, SessionRecord};
@@ -109,7 +110,7 @@ impl DaemonState {
     }
 
     pub(super) async fn rpc_project_get(&self, params: Value) -> Result<Value, RpcError> {
-        let params: ProjectSlugParams = parse_params(params)?;
+        let params: ProjectGetParams = parse_params(params)?;
         validate_project_slug(params.slug.as_str()).map_err(map_core_err)?;
         let project = self
             .project_store

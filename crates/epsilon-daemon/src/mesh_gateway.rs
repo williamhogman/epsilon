@@ -6,28 +6,60 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use epsilon_bus::{Ed25519KeyPair, Ed25519Verifier};
+use epsilon_bus::{
+    AuthenticatedRpcStream, Ed25519KeyPair, Ed25519Verifier, IrohBusTransport,
+    PeerTransportTelemetry,
+};
 use epsilon_core::{
     AuthorizedNode, BusTransport, CoreError, CoreResult, DEFAULT_MAX_RPC_PROXY_TTL_MS,
-    MeshNodeAuthorizer, aggregate_cross_node_budgets, sign_rpc_proxy_request,
+    MeshNodeAuthorizer, aggregate_cross_node_budgets, sign_rpc_proxy_request_v2,
     sign_rpc_proxy_response, validate_project_slug, verify_rpc_proxy_request_envelope,
     verify_rpc_proxy_response,
 };
 use epsilon_proto::{
-    ALPN_MESH_CTRL, ALPN_RPC_PROXY, GatewayNodeSnapshot, MeshGatewaySnapshot, NodeCapabilities,
-    NodeTrustTier, PeerId, PeerRecord, ProjectRecord, ProjectSlug, ProjectSpendReport,
-    ReadOnlyProxyMethod, RpcError, RpcProxyRequest, RpcProxyResponse, RpcProxyWireFrame, SessionId,
-    StreamScope, SwarmId, SwarmRoster, TaskId,
+    ALPN_MESH_CTRL, ALPN_RPC_PROXY, DaemonRpcMethod, GatewayNodeSnapshot, MeshErrorKind,
+    MeshGatewaySnapshot, NodeCapabilities, NodeHealthState, NodeTrustTier, PeerId, PeerRecord,
+    ProjectRecord, ProjectSlug, ProjectSpendReport, RPC_PROTOCOL_VERSION_CURRENT, RpcAccessClass,
+    RpcError, RpcProxyRequest, RpcProxyResponse, RpcProxyWireFrame, StreamScope, SwarmRoster,
+    TransportPath, TunnelOpenResponse,
 };
+use futures::stream::{self, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tracing::warn;
 
+use crate::mesh_authz::{RpcCallerContext, VerifiedMeshPeer, classify_bus_dial_error};
 use crate::mesh_sync::MeshControlFrame;
 use crate::state::{
-    DaemonState, error_codes, map_core_err, map_serde_err, parse_optional_params, parse_params,
-    validate_id_slug,
+    DaemonState, error_codes, map_core_err, map_serde_err, mesh_rpc_error, parse_optional_params,
+    parse_params,
 };
+
+/// Maximum concurrent remote peers refreshed during `mesh.gateway.snapshot` (ADR 0024).
+const GATEWAY_SNAPSHOT_MAX_CONCURRENCY: usize = 8;
+
+/// Resolved local or remote `/epsilon/rpc/1` tunnel target returned by
+/// [`DaemonState::open_mesh_tunnel_target`] for `mesh.tunnel.open` (ADR 0024).
+/// Default bounded timeout for a single one-shot native `/epsilon/rpc/1` mesh RPC call (ADR 0024).
+pub(crate) const REMOTE_MESH_RPC_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Returns `true` when `err` represents a transport/reachability failure where an explicit `[D43]`
+/// SSH fallback (if configured on the peer) is permissible; returns `false` for receiver-enforced
+/// authorization, policy, revocation, or application errors so SSH never bypasses zero-trust PEP.
+pub(crate) fn is_mesh_transport_fallback_error(err: &RpcError) -> bool {
+    err.code == MeshErrorKind::LocalMeshDisabled.rpc_error_code()
+        || err.code == MeshErrorKind::PeerOffline.rpc_error_code()
+}
+
+pub(crate) enum TunnelTarget {
+    Local(TunnelOpenResponse),
+    Remote {
+        response: TunnelOpenResponse,
+        rpc_stream: Box<AuthenticatedRpcStream>,
+        transport: Arc<IrohBusTransport>,
+        target_peer_id: PeerId,
+    },
+}
 
 /// Default timeout for a single outbound `mesh.gateway.proxy` call over `ALPN_RPC_PROXY` (ms).
 pub const DEFAULT_RPC_PROXY_TIMEOUT_MS: u64 = 5_000;
@@ -107,7 +139,6 @@ struct MeshGatewayProxyParams {
 }
 
 #[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct MeshGatewaySnapshotParams {
     #[serde(default)]
     refresh_remote: Option<bool>,
@@ -116,11 +147,13 @@ struct MeshGatewaySnapshotParams {
 }
 
 #[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct MeshBudgetSummaryParams {
     #[serde(default)]
     project: Option<ProjectSlug>,
 }
+
+#[derive(Debug, Default, Deserialize)]
+struct MeshNodeSummaryParams {}
 
 impl DaemonState {
     // -------------------------------------------------------------------------
@@ -128,6 +161,252 @@ impl DaemonState {
     // (Inbound `ALPN_RPC_PROXY` framing is served automatically by the background supervisor;
     // `mesh.gateway.poll` is retired per ADR 0021 OPP-08.)
     // -------------------------------------------------------------------------
+
+    /// Resolve a `node` selector (`local`, `self`, local label/PeerId, or paired peer label/PeerId)
+    /// and open a full-duplex `/epsilon/rpc/1` stream for local-only `mesh.tunnel.open` (ADR 0024).
+    pub(crate) async fn open_mesh_tunnel_target(
+        self: &Arc<Self>,
+        selector: &str,
+    ) -> Result<TunnelTarget, RpcError> {
+        let trimmed = selector.trim();
+        if trimmed.is_empty() || trimmed.chars().any(|c| c == '\0' || c.is_control()) {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                "mesh.tunnel.open 'node' selector must be non-empty without control characters",
+            ));
+        }
+
+        let local_key = self.load_or_generate_bus_identity_key().await?;
+        let local_peer_id = local_key.peer_id();
+        let local_cert = self.load_local_node_cert().await.map_err(map_core_err)?;
+        let local_label = local_cert
+            .as_ref()
+            .map(|c| c.claims.label.clone())
+            .unwrap_or_else(|| "local".to_owned());
+
+        let is_local = trimmed.eq_ignore_ascii_case("local")
+            || trimmed.eq_ignore_ascii_case("self")
+            || trimmed == local_peer_id.as_str()
+            || local_cert
+                .as_ref()
+                .is_some_and(|c| c.claims.label.eq_ignore_ascii_case(trimmed));
+        if is_local {
+            return Ok(TunnelTarget::Local(TunnelOpenResponse {
+                attached: true,
+                mode: "local".to_owned(),
+                peer_id: Some(local_peer_id),
+                label: Some(local_label),
+                transport_path: TransportPath::Local,
+                rtt_ms: Some(0),
+                active_addr: None,
+                daemon_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+                protocol_version: Some(RPC_PROTOCOL_VERSION_CURRENT),
+                writable: true,
+            }));
+        }
+
+        let Some(peer_store) = self
+            .load_persisted_peer_store()
+            .await
+            .map_err(map_core_err)?
+        else {
+            return Err(mesh_rpc_error(
+                MeshErrorKind::LocalMeshDisabled,
+                "personal mesh is not initialized on local daemon",
+            ));
+        };
+
+        // Check revoked peers FIRST (both by PeerId and by label) so operators never mistake a
+        // revoked peer for an unknown peer (ADR 0024).
+        if let Ok(parsed_pid) = PeerId::parse(trimmed)
+            && (peer_store.is_peer_revoked(&parsed_pid)
+                || peer_store
+                    .peers()
+                    .get(&parsed_pid)
+                    .is_some_and(|rec| rec.revoked))
+        {
+            return Err(mesh_rpc_error(
+                MeshErrorKind::PeerRevoked,
+                format!("peer '{trimmed}' has been revoked"),
+            ));
+        }
+
+        let mut active_matches: Vec<&PeerRecord> = Vec::new();
+        let mut revoked_label_matches: Vec<&PeerRecord> = Vec::new();
+        for rec in peer_store.peers().values() {
+            if rec.peer_id == local_peer_id {
+                continue;
+            }
+            let matched =
+                rec.peer_id.as_str() == trimmed || rec.label.eq_ignore_ascii_case(trimmed);
+            if !matched {
+                continue;
+            }
+            if rec.revoked || peer_store.is_peer_revoked(&rec.peer_id) {
+                revoked_label_matches.push(rec);
+            } else {
+                active_matches.push(rec);
+            }
+        }
+
+        if active_matches.is_empty() {
+            if let Some(rev) = revoked_label_matches.first() {
+                return Err(mesh_rpc_error(
+                    MeshErrorKind::PeerRevoked,
+                    format!("peer '{}' ({}) has been revoked", rev.label, rev.peer_id),
+                ));
+            }
+            return Err(mesh_rpc_error(
+                MeshErrorKind::PeerUnknown,
+                format!("unknown mesh node '{trimmed}'"),
+            ));
+        }
+        if active_matches.len() > 1 {
+            let ids: Vec<String> = active_matches
+                .iter()
+                .map(|r| format!("{} ({})", r.label, r.peer_id))
+                .collect();
+            return Err(mesh_rpc_error(
+                MeshErrorKind::PeerAmbiguous,
+                format!(
+                    "ambiguous mesh node selector '{trimmed}' matches multiple peers: {}",
+                    ids.join(", ")
+                ),
+            ));
+        }
+
+        let target = active_matches[0].clone();
+        let Some(transport) = self.iroh_transport().await else {
+            return Err(mesh_rpc_error(
+                MeshErrorKind::LocalMeshDisabled,
+                "live iroh mesh transport is not active on local daemon",
+            ));
+        };
+
+        let rpc_stream = transport
+            .open_rpc_stream(&target.peer_id)
+            .await
+            .map_err(|err| {
+                let core_err: CoreError = err.into();
+                let kind = classify_bus_dial_error(&core_err);
+                mesh_rpc_error(
+                    kind,
+                    format!(
+                        "failed to open /epsilon/rpc/1 stream to '{}' ({}): {core_err}",
+                        target.label, target.peer_id
+                    ),
+                )
+            })?;
+
+        let writable = !matches!(target.trust_tier, NodeTrustTier::EphemeralVm);
+        let response = TunnelOpenResponse {
+            attached: true,
+            mode: "iroh_quic".to_owned(),
+            peer_id: Some(rpc_stream.peer_id.clone()),
+            label: Some(target.label.clone()),
+            transport_path: rpc_stream.telemetry.transport_path,
+            rtt_ms: rpc_stream.telemetry.rtt_ms,
+            active_addr: rpc_stream.telemetry.active_addr.clone(),
+            daemon_version: rpc_stream.remote_daemon_version.clone(),
+            protocol_version: Some(rpc_stream.negotiated_protocol),
+            writable,
+        };
+
+        Ok(TunnelTarget::Remote {
+            response,
+            rpc_stream: Box::new(rpc_stream),
+            transport,
+            target_peer_id: target.peer_id,
+        })
+    }
+
+    /// Issue one bounded JSON-RPC 2.0 request directly to a paired peer over native iroh
+    /// `/epsilon/rpc/1` (`ALPN_RPC_STREAM`), preserving structured [`RpcError`] responses from
+    /// the remote receiver (ADR 0024).
+    pub(crate) async fn call_remote_mesh_rpc(
+        &self,
+        peer_id: &PeerId,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        let Some(transport) = self.iroh_transport().await else {
+            return Err(mesh_rpc_error(
+                MeshErrorKind::LocalMeshDisabled,
+                "live iroh mesh transport is not active on local daemon",
+            ));
+        };
+
+        let rpc_stream = tokio::time::timeout(
+            REMOTE_MESH_RPC_TIMEOUT,
+            transport.open_rpc_stream(peer_id),
+        )
+        .await
+        .map_err(|_| {
+            mesh_rpc_error(
+                MeshErrorKind::PeerOffline,
+                format!(
+                    "timed out opening /epsilon/rpc/1 stream to peer '{peer_id}' for '{method}'"
+                ),
+            )
+        })?
+        .map_err(|err| {
+            let core_err: CoreError = err.into();
+            let kind = classify_bus_dial_error(&core_err);
+            mesh_rpc_error(
+                kind,
+                format!(
+                    "failed to open /epsilon/rpc/1 stream to peer '{peer_id}' for '{method}': {core_err}"
+                ),
+            )
+        })?;
+
+        let client = crate::RpcClient::connect_io(rpc_stream.recv, rpc_stream.send);
+        let outcome = tokio::time::timeout(REMOTE_MESH_RPC_TIMEOUT, client.call(method, params))
+            .await
+            .map_err(|_| {
+                mesh_rpc_error(
+                    MeshErrorKind::PeerOffline,
+                    format!("remote '{method}' on peer '{peer_id}' timed out over /epsilon/rpc/1"),
+                )
+            })?;
+
+        match outcome {
+            Ok(val) => Ok(val),
+            Err(crate::RpcClientError::Rpc {
+                code,
+                message,
+                data,
+            }) => Err(RpcError {
+                code,
+                message,
+                data,
+            }),
+            Err(other) => Err(mesh_rpc_error(
+                MeshErrorKind::PeerOffline,
+                format!(
+                    "remote '{method}' on peer '{peer_id}' failed over /epsilon/rpc/1: {other}"
+                ),
+            )),
+        }
+    }
+
+    /// Single-RTT node summary RPC (`mesh.node.summary`) returning `daemon_info + projects +
+    /// swarms + sessions` for fast parallel `mesh.gateway.snapshot` refreshes (ADR 0024).
+    pub(crate) async fn rpc_mesh_node_summary(
+        self: &Arc<Self>,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        let _: MeshNodeSummaryParams = parse_optional_params(params)?;
+        let daemon_info = self.rpc_daemon_info_with_shims(json!({})).await?;
+        let (projects, swarms, sessions) =
+            self.local_gateway_node_data().await.map_err(map_core_err)?;
+        Ok(json!({
+            "daemon_info": daemon_info,
+            "projects": projects,
+            "swarms": swarms,
+            "sessions": sessions,
+        }))
+    }
 
     pub(crate) async fn rpc_mesh_gateway_proxy(
         self: &Arc<Self>,
@@ -137,16 +416,28 @@ impl DaemonState {
         PeerId::parse(params.peer_id.as_str())
             .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
 
-        let parsed_method =
-            ReadOnlyProxyMethod::from_method_name(&params.method).ok_or_else(|| {
-                RpcError::new(
-                    error_codes::INVALID_STATE,
-                    format!(
-                        "rpc proxy method '{}' is blocked (strict read-only allowlist)",
-                        params.method
-                    ),
-                )
-            })?;
+        let parsed_method = DaemonRpcMethod::from_method_name(&params.method).ok_or_else(|| {
+            mesh_rpc_error(
+                MeshErrorKind::AuthDenied,
+                format!(
+                    "rpc proxy method '{}' is unknown (fail closed)",
+                    params.method
+                ),
+            )
+        })?;
+        if matches!(
+            parsed_method.access_class(),
+            RpcAccessClass::LocalOnly | RpcAccessClass::EventStream
+        ) {
+            return Err(mesh_rpc_error(
+                MeshErrorKind::AuthDenied,
+                format!(
+                    "rpc proxy method '{}' ({}) cannot be invoked over unary ALPN_RPC_PROXY",
+                    parsed_method.as_method_name(),
+                    parsed_method.access_class()
+                ),
+            ));
+        }
 
         let timeout_ms = params.timeout_ms.unwrap_or(DEFAULT_RPC_PROXY_TIMEOUT_MS);
         if timeout_ms == 0 || timeout_ms > MAX_RPC_PROXY_TIMEOUT_MS {
@@ -235,6 +526,15 @@ impl DaemonState {
             swarms: local_swarms,
             sessions: local_sessions,
             last_refreshed_ms: Some(now_ms),
+            health_state: Some(NodeHealthState::Online),
+            transport_path: TransportPath::Local,
+            rtt_ms: Some(0),
+            active_addr: None,
+            daemon_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+            protocol_version: Some(RPC_PROTOCOL_VERSION_CURRENT),
+            cert_expires_at_ms: local_cert.as_ref().map(|c| c.claims.expires_at_ms),
+            last_error_code: None,
+            last_error: None,
         };
 
         let mut nodes = vec![local_snapshot];
@@ -245,36 +545,87 @@ impl DaemonState {
             .await
             .map_err(map_core_err)?
         {
-            let active_peers: Vec<PeerRecord> = peer_store
-                .peers()
-                .values()
-                .filter(|rec| {
-                    rec.peer_id != local_peer_id
-                        && !rec.revoked
-                        && !peer_store.is_peer_revoked(&rec.peer_id)
-                })
-                .cloned()
-                .collect();
-
-            for rec in &active_peers {
-                active_peer_ids.insert(rec.peer_id.clone());
+            let mut active_peers: Vec<PeerRecord> = Vec::new();
+            let mut revoked_peers: Vec<PeerRecord> = Vec::new();
+            for rec in peer_store.peers().values() {
+                if rec.peer_id == local_peer_id {
+                    continue;
+                }
+                if rec.revoked || peer_store.is_peer_revoked(&rec.peer_id) {
+                    revoked_peers.push(rec.clone());
+                } else {
+                    active_peer_ids.insert(rec.peer_id.clone());
+                    active_peers.push(rec.clone());
+                }
             }
 
-            let has_transport = self.iroh_transport().await.is_some();
-            // Fan out across all active remote peers concurrently instead of serially (`BE-6`/`NET-8`).
-            let peer_futs = active_peers.into_iter().map(|peer| {
+            let transport_opt = self.iroh_transport().await;
+            let telemetry_map: BTreeMap<PeerId, PeerTransportTelemetry> =
+                if let Some(ref transport) = transport_opt {
+                    transport.all_peer_telemetry().await
+                } else {
+                    BTreeMap::new()
+                };
+
+            let has_transport = transport_opt.is_some();
+            if refresh_remote && has_transport {
                 let state = Arc::clone(self);
-                async move {
-                    if refresh_remote && has_transport {
-                        state
-                            .refresh_remote_gateway_node(&peer, per_call_timeout_ms)
-                            .await
-                    } else {
-                        state.cached_or_offline_node_snapshot(&peer).await
+                let refreshed: Vec<GatewayNodeSnapshot> = stream::iter(active_peers)
+                    .map(|peer| {
+                        let st = Arc::clone(&state);
+                        let tel = telemetry_map.get(&peer.peer_id).cloned();
+                        async move {
+                            st.refresh_remote_gateway_node(&peer, per_call_timeout_ms, tel)
+                                .await
+                        }
+                    })
+                    .buffer_unordered(GATEWAY_SNAPSHOT_MAX_CONCURRENCY)
+                    .collect()
+                    .await;
+                let mut by_peer: BTreeMap<PeerId, GatewayNodeSnapshot> = refreshed
+                    .into_iter()
+                    .map(|snap| (snap.peer_id.clone(), snap))
+                    .collect();
+                for pid in &active_peer_ids {
+                    if let Some(snap) = by_peer.remove(pid) {
+                        nodes.push(snap);
                     }
                 }
-            });
-            nodes.extend(futures::future::join_all(peer_futs).await);
+            } else {
+                for peer in active_peers {
+                    let tel = telemetry_map.get(&peer.peer_id).cloned();
+                    nodes.push(
+                        self.cached_or_offline_node_snapshot(&peer, tel.as_ref())
+                            .await,
+                    );
+                }
+            }
+
+            // Include revoked peers explicitly so operators and `--node <revoked>` never mistake a
+            // revoked peer for an unknown node (ADR 0024).
+            for peer in revoked_peers {
+                nodes.push(GatewayNodeSnapshot {
+                    peer_id: peer.peer_id.clone(),
+                    label: peer.label.clone(),
+                    trust_tier: peer.trust_tier,
+                    is_local: false,
+                    online: false,
+                    capabilities: peer.capabilities.clone(),
+                    projects: Vec::new(),
+                    swarms: Vec::new(),
+                    sessions: Vec::new(),
+                    last_refreshed_ms: peer.last_seen_ms,
+                    health_state: Some(NodeHealthState::Revoked),
+                    transport_path: TransportPath::Unreachable,
+                    rtt_ms: None,
+                    active_addr: None,
+                    daemon_version: None,
+                    protocol_version: None,
+                    cert_expires_at_ms: Some(peer.cert.claims.expires_at_ms),
+                    last_error_code: Some(MeshErrorKind::PeerRevoked),
+                    last_error: Some(format!("peer '{}' is revoked", peer.label)),
+                });
+            }
         }
 
         let remote_reports = self.active_remote_budget_reports(&active_peer_ids).await;
@@ -342,15 +693,18 @@ impl DaemonState {
     // -------------------------------------------------------------------------
 
     /// Drain all currently buffered `ALPN_RPC_PROXY` frames from `IrohBusTransport` /
-    /// `InboundBusDemux` and process each through [`Self::handle_rpc_proxy_frame`].
+    /// `InboundBusDemux` and process each through [`Self::handle_rpc_proxy_frame_with_auth`].
     pub async fn poll_inbound_rpc_proxy_frames(
         self: &Arc<Self>,
     ) -> CoreResult<Vec<RpcProxyResponse>> {
         let _ = self.drain_iroh_inbox_into_demux().await?;
-        let frames = self.take_buffered_alpn_frames(ALPN_RPC_PROXY).await;
+        let frames = self.take_buffered_rpc_proxy_frames().await;
         let mut responses = Vec::with_capacity(frames.len());
-        for (from_peer, payload) in frames {
-            match self.handle_rpc_proxy_frame(&from_peer, &payload).await {
+        for (from_peer, payload, auth_node) in frames {
+            match self
+                .handle_rpc_proxy_frame_with_auth(&from_peer, auth_node, &payload)
+                .await
+            {
                 Ok(Some(resp)) => responses.push(resp),
                 Ok(None) => {}
                 Err(err) => {
@@ -361,11 +715,23 @@ impl DaemonState {
         Ok(responses)
     }
 
-    /// Process one authenticated `ALPN_RPC_PROXY` wire frame (`Request` or `Response`) fail-closed
-    /// (`[D68]`, `[D71]`, `PR-08`).
+    /// Process one `ALPN_RPC_PROXY` wire frame (`Request` or `Response`) fail-closed (`[D68]`,
+    /// `[D71]`, `PR-08`).
     pub async fn handle_rpc_proxy_frame(
         self: &Arc<Self>,
         from_peer: &PeerId,
+        payload: &[u8],
+    ) -> CoreResult<Option<RpcProxyResponse>> {
+        self.handle_rpc_proxy_frame_with_auth(from_peer, None, payload)
+            .await
+    }
+
+    /// Process one `ALPN_RPC_PROXY` wire frame using the live mTLS handshake-verified
+    /// [`AuthorizedNode`] whenever available (`SEC-02`, ADR 0024).
+    pub async fn handle_rpc_proxy_frame_with_auth(
+        self: &Arc<Self>,
+        from_peer: &PeerId,
+        auth_node: Option<AuthorizedNode>,
         payload: &[u8],
     ) -> CoreResult<Option<RpcProxyResponse>> {
         if payload.len() > MAX_RPC_PROXY_FRAME_BYTES {
@@ -379,9 +745,10 @@ impl DaemonState {
 
         match frame {
             RpcProxyWireFrame::Request(req) => {
-                let resp = self
-                    .handle_inbound_rpc_proxy_request(from_peer, req)
-                    .await?;
+                let resp = Box::pin(
+                    self.handle_inbound_rpc_proxy_request_with_auth(from_peer, auth_node, req),
+                )
+                .await?;
                 Ok(Some(resp))
             }
             RpcProxyWireFrame::Response(resp) => {
@@ -446,7 +813,7 @@ impl DaemonState {
             let event = tokio::time::timeout_at(deadline, async {
                 tokio::select! {
                     _ = notified.as_mut() => Ok(None),
-                    frame_res = transport.recv_frame() => frame_res.map(Some),
+                    frame_res = transport.recv_authenticated_frame() => frame_res.map(Some),
                 }
             })
             .await;
@@ -456,12 +823,23 @@ impl DaemonState {
                 Ok(Err(err)) => return Err(err.into()),
                 Ok(Ok(None)) => continue,
                 Ok(Ok(Some(None))) => return Ok(None),
-                Ok(Ok(Some(Some((from_peer, alpn, payload))))) => {
-                    if alpn == ALPN_RPC_PROXY {
-                        let _ = self.handle_rpc_proxy_frame(&from_peer, &payload).await;
+                Ok(Ok(Some(Some(auth_frame)))) => {
+                    if auth_frame.alpn == ALPN_RPC_PROXY {
+                        let _ = self
+                            .handle_rpc_proxy_frame_with_auth(
+                                &auth_frame.from,
+                                auth_frame.auth_node,
+                                &auth_frame.payload,
+                            )
+                            .await;
                     } else {
                         let mut demux = self.inbound_bus_demux().lock().await;
-                        demux.push_raw_frame(from_peer, alpn, payload);
+                        demux.push_authenticated_frame(
+                            auth_frame.from,
+                            auth_frame.alpn,
+                            auth_frame.payload,
+                            auth_frame.auth_node,
+                        );
                     }
                 }
             }
@@ -603,13 +981,42 @@ impl DaemonState {
         Ok(authz.authorize(&rec.cert, from_peer, now_ms, &Ed25519Verifier)?)
     }
 
-    pub(crate) async fn handle_inbound_rpc_proxy_request(
+    /// Authorize and dispatch one inbound `ALPN_RPC_PROXY` request using the live handshake
+    /// [`AuthorizedNode`] (never re-reading `peers.json` for claims when provided), enforcing
+    /// anti-hop/anti-loop envelope verification, bounded [`RpcReplayCache`] on mutating calls
+    /// (`SEC-09`), and the unified [`Self::authorize_and_dispatch_rpc`] PEP (`SEC-01..SEC-11`).
+    pub(crate) async fn handle_inbound_rpc_proxy_request_with_auth(
         self: &Arc<Self>,
         from_peer: &PeerId,
+        live_auth_node: Option<AuthorizedNode>,
         req: RpcProxyRequest,
     ) -> CoreResult<RpcProxyResponse> {
         let now_ms = self.clock().now_ms();
-        let auth_node = self.authorize_rpc_proxy_peer(from_peer, now_ms).await?;
+        let auth_node = match live_auth_node {
+            Some(node) => {
+                if node.peer_id != *from_peer {
+                    return Err(CoreError::InvalidState(format!(
+                        "mTLS AuthorizedNode peer '{}' does not match transport peer '{from_peer}'",
+                        node.peer_id
+                    )));
+                }
+                node
+            }
+            None => self.authorize_rpc_proxy_peer(from_peer, now_ms).await?,
+        };
+
+        let verified_peer = VerifiedMeshPeer {
+            auth_node,
+            hop_count: req.hop_count,
+            negotiated_protocol: RPC_PROTOCOL_VERSION_CURRENT,
+            remote_daemon_version: None,
+        };
+
+        // SEC-02 / SEC-04 / SEC-10: verify live revocations, expiry, hop count, and tier invariants
+        // BEFORE signing any response so revoked/expired/looping frames fail closed!
+        self.verify_mesh_peer_live(&verified_peer)
+            .await
+            .map_err(|err| CoreError::InvalidState(err.message))?;
 
         let local_key: Ed25519KeyPair = self
             .load_or_generate_bus_identity_key()
@@ -617,8 +1024,8 @@ impl DaemonState {
             .map_err(|err| CoreError::Io(err.message))?;
         let local_peer_id = local_key.peer_id();
 
-        // Verify peer binding, TTL window, and Ed25519 signature BEFORE checking allowlist
-        // so unauthenticated/expired/spoofed frames are dropped without signing any response.
+        // Verify peer binding, anti-hop/anti-loop, TTL window, and Ed25519 signature BEFORE
+        // method dispatch so unauthenticated/expired/spoofed frames are dropped silently.
         verify_rpc_proxy_request_envelope(
             &req,
             from_peer,
@@ -628,14 +1035,14 @@ impl DaemonState {
             &Ed25519Verifier,
         )?;
 
-        let Some(parsed_method) = ReadOnlyProxyMethod::from_method_name(&req.method) else {
+        let Some(parsed_method) = DaemonRpcMethod::from_method_name(&req.method) else {
             let resp = self.build_signed_rpc_proxy_response(
                 &local_key,
                 &req.request_id,
                 false,
                 None,
                 Some(format!(
-                    "rpc proxy method '{}' is blocked (strict read-only allowlist)",
+                    "unknown rpc proxy method '{}' (fail closed)",
                     req.method
                 )),
                 now_ms,
@@ -645,51 +1052,16 @@ impl DaemonState {
             return Ok(resp);
         };
 
-        // Enforce strict project scoping for `EphemeralVm` (and any cert carrying explicit
-        // `allowed_projects` constraints) so no remote worker can snoop unrelated projects.
-        let project_scope: Option<BTreeSet<ProjectSlug>> = if auth_node.trust_tier
-            == NodeTrustTier::EphemeralVm
-            || !auth_node.allowed_projects.is_empty()
-        {
-            let allowed: BTreeSet<ProjectSlug> =
-                auth_node.allowed_projects.iter().cloned().collect();
-            if allowed.is_empty() {
-                let resp = self.build_signed_rpc_proxy_response(
-                    &local_key,
-                    &req.request_id,
-                    false,
-                    None,
-                    Some(format!(
-                        "peer '{from_peer}' ({}) has no allowed_projects for '{}'",
-                        auth_node.trust_tier, parsed_method
-                    )),
-                    now_ms,
-                )?;
-                self.send_rpc_proxy_response_best_effort(from_peer, &resp)
-                    .await;
-                return Ok(resp);
-            }
-            Some(allowed)
-        } else {
-            None
-        };
-
-        if let Some(ref allowed) = project_scope
-            && let Err(reason) = self
-                .enforce_scoped_proxy_precheck(
-                    auth_node.trust_tier,
-                    parsed_method,
-                    &req.params,
-                    allowed,
-                )
-                .await
-        {
+        if parsed_method.access_class() == RpcAccessClass::LocalOnly {
             let resp = self.build_signed_rpc_proxy_response(
                 &local_key,
                 &req.request_id,
                 false,
                 None,
-                Some(reason),
+                Some(format!(
+                    "rpc proxy method '{}' is local_only and blocked over remote transport",
+                    req.method
+                )),
                 now_ms,
             )?;
             self.send_rpc_proxy_response_best_effort(from_peer, &resp)
@@ -697,25 +1069,44 @@ impl DaemonState {
             return Ok(resp);
         }
 
+        // SEC-09: bounded deterministic replay protection for ALL mutating unary proxy calls.
+        if parsed_method.is_mutating() {
+            let mut replay = self.rpc_replay_cache().lock().await;
+            if let Err(reason) = replay.check_and_record(
+                from_peer.clone(),
+                &req.request_id,
+                now_ms,
+                req.expires_at_ms,
+            ) {
+                drop(replay);
+                let resp = self.build_signed_rpc_proxy_response(
+                    &local_key,
+                    &req.request_id,
+                    false,
+                    None,
+                    Some(format!("replay rejected: {reason}")),
+                    now_ms,
+                )?;
+                self.send_rpc_proxy_response_best_effort(from_peer, &resp)
+                    .await;
+                return Ok(resp);
+            }
+        }
+
+        let caller = RpcCallerContext::MeshPeer(verified_peer);
         let rpc_outcome = self
-            .dispatch_read_only_rpc_proxy(parsed_method.as_method_name(), req.params)
+            .authorize_and_dispatch_rpc(&caller, &req.method, req.params)
             .await;
 
         let resp = match rpc_outcome {
-            Ok(mut value) => {
-                if let Some(ref allowed) = project_scope {
-                    self.filter_scoped_proxy_result(parsed_method, &mut value, allowed)
-                        .await;
-                }
-                self.build_signed_rpc_proxy_response(
-                    &local_key,
-                    &req.request_id,
-                    true,
-                    Some(value),
-                    None,
-                    now_ms,
-                )?
-            }
+            Ok(value) => self.build_signed_rpc_proxy_response(
+                &local_key,
+                &req.request_id,
+                true,
+                Some(value),
+                None,
+                now_ms,
+            )?,
             Err(rpc_err) => self.build_signed_rpc_proxy_response(
                 &local_key,
                 &req.request_id,
@@ -786,264 +1177,6 @@ impl DaemonState {
         Ok(())
     }
 
-    async fn enforce_scoped_proxy_precheck(
-        &self,
-        tier: NodeTrustTier,
-        method: ReadOnlyProxyMethod,
-        params: &Value,
-        allowed: &BTreeSet<ProjectSlug>,
-    ) -> Result<(), String> {
-        match method {
-            ReadOnlyProxyMethod::DaemonInfo => Err(format!(
-                "{tier} peer is not authorized to invoke unscoped 'daemon.info'"
-            )),
-            ReadOnlyProxyMethod::SessionList => Err(format!(
-                "{tier} peer is not authorized to invoke unscoped 'session.list'"
-            )),
-            ReadOnlyProxyMethod::TaskList => Err(format!(
-                "{tier} peer is not authorized to invoke unscoped 'task.list'"
-            )),
-            ReadOnlyProxyMethod::ProjectList => Ok(()),
-            ReadOnlyProxyMethod::ProjectGet => {
-                let slug_str = params
-                    .get("slug")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| "project.get requires string 'slug'".to_owned())?;
-                let slug = ProjectSlug::parse(slug_str)?;
-                if !allowed.contains(&slug) {
-                    return Err(format!(
-                        "{tier} peer is not authorized for project '{slug}'"
-                    ));
-                }
-                Ok(())
-            }
-            ReadOnlyProxyMethod::SwarmList => {
-                if let Some(slug_val) = params.get("project")
-                    && !slug_val.is_null()
-                {
-                    let slug_str = slug_val
-                        .as_str()
-                        .ok_or_else(|| "swarm.list 'project' must be a string".to_owned())?;
-                    let slug = ProjectSlug::parse(slug_str)?;
-                    if !allowed.contains(&slug) {
-                        return Err(format!(
-                            "{tier} peer is not authorized for project '{slug}'"
-                        ));
-                    }
-                }
-                Ok(())
-            }
-            ReadOnlyProxyMethod::SwarmStatus
-            | ReadOnlyProxyMethod::SwarmTree
-            | ReadOnlyProxyMethod::BoardTail
-            | ReadOnlyProxyMethod::BoardList
-            | ReadOnlyProxyMethod::BoardThreads
-            | ReadOnlyProxyMethod::CardShow => {
-                let swarm_id_str =
-                    params
-                        .get("swarm_id")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| {
-                            format!("{method} requires string 'swarm_id' for scoped {tier} peer")
-                        })?;
-                validate_id_slug("swarm_id", swarm_id_str).map_err(|e| e.message)?;
-                let swarm_id = SwarmId::from(swarm_id_str);
-                match self.swarm_project_for(&swarm_id).await {
-                    Some(slug) if allowed.contains(&slug) => Ok(()),
-                    _ => Err(format!(
-                        "{tier} peer is not authorized to read swarm '{swarm_id}'"
-                    )),
-                }
-            }
-            ReadOnlyProxyMethod::CardList => {
-                if let Some(swarm_val) = params.get("swarm_id")
-                    && !swarm_val.is_null()
-                {
-                    let swarm_id_str = swarm_val
-                        .as_str()
-                        .ok_or_else(|| "card.list 'swarm_id' must be a string".to_owned())?;
-                    validate_id_slug("swarm_id", swarm_id_str).map_err(|e| e.message)?;
-                    let swarm_id = SwarmId::from(swarm_id_str);
-                    match self.swarm_project_for(&swarm_id).await {
-                        Some(slug) if allowed.contains(&slug) => {}
-                        _ => {
-                            return Err(format!(
-                                "{tier} peer is not authorized to read swarm '{swarm_id}'"
-                            ));
-                        }
-                    }
-                }
-                Ok(())
-            }
-            ReadOnlyProxyMethod::AgentList => {
-                if let Some(slug_val) = params.get("project")
-                    && !slug_val.is_null()
-                {
-                    let slug_str = slug_val
-                        .as_str()
-                        .ok_or_else(|| "agent.list 'project' must be a string".to_owned())?;
-                    let slug = ProjectSlug::parse(slug_str)?;
-                    if !allowed.contains(&slug) {
-                        return Err(format!(
-                            "{tier} peer is not authorized for project '{slug}'"
-                        ));
-                    }
-                }
-                if let Some(swarm_val) = params.get("swarm_id")
-                    && !swarm_val.is_null()
-                {
-                    let swarm_id_str = swarm_val
-                        .as_str()
-                        .ok_or_else(|| "agent.list 'swarm_id' must be a string".to_owned())?;
-                    validate_id_slug("swarm_id", swarm_id_str).map_err(|e| e.message)?;
-                    let swarm_id = SwarmId::from(swarm_id_str);
-                    match self.swarm_project_for(&swarm_id).await {
-                        Some(slug) if allowed.contains(&slug) => {}
-                        _ => {
-                            return Err(format!(
-                                "{tier} peer is not authorized to read swarm '{swarm_id}'"
-                            ));
-                        }
-                    }
-                }
-                Ok(())
-            }
-            ReadOnlyProxyMethod::AgentTree => {
-                if let Some(swarm_val) = params.get("swarm_id")
-                    && !swarm_val.is_null()
-                {
-                    let swarm_id_str = swarm_val
-                        .as_str()
-                        .ok_or_else(|| "agent.tree 'swarm_id' must be a string".to_owned())?;
-                    validate_id_slug("swarm_id", swarm_id_str).map_err(|e| e.message)?;
-                    let swarm_id = SwarmId::from(swarm_id_str);
-                    match self.swarm_project_for(&swarm_id).await {
-                        Some(slug) if allowed.contains(&slug) => {}
-                        _ => {
-                            return Err(format!(
-                                "{tier} peer is not authorized to read swarm '{swarm_id}'"
-                            ));
-                        }
-                    }
-                }
-                Ok(())
-            }
-            ReadOnlyProxyMethod::AgentGet => {
-                let req_agent_id = params
-                    .get("agent_id")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty());
-                let req_session_id = params
-                    .get("session_id")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty());
-                if req_agent_id.is_none() && req_session_id.is_none() {
-                    return Err("agent.get requires string 'agent_id' or 'session_id'".to_owned());
-                }
-                let agents = self.collect_all_agents().await.map_err(|e| e.message)?;
-                let authorized = agents.into_iter().any(|agent| {
-                    req_agent_id.is_none_or(|id| agent.agent_id == id)
-                        && req_session_id.is_none_or(|sid| agent.session_id.as_str() == sid)
-                        && agent
-                            .project
-                            .as_ref()
-                            .is_some_and(|proj| allowed.contains(proj))
-                });
-                if !authorized {
-                    return Err(format!(
-                        "{tier} peer is not authorized to read requested agent"
-                    ));
-                }
-                Ok(())
-            }
-            ReadOnlyProxyMethod::SessionOpen | ReadOnlyProxyMethod::SessionTree => {
-                let session_id_str = params
-                    .get("session_id")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| format!("{method} requires string 'session_id'"))?;
-                validate_id_slug("session_id", session_id_str).map_err(|e| e.message)?;
-                let session_id = SessionId::from(session_id_str);
-                if !self
-                    .is_session_in_allowed_projects(&session_id, allowed)
-                    .await
-                {
-                    return Err(format!(
-                        "{tier} peer is not authorized to read session '{session_id}'"
-                    ));
-                }
-                Ok(())
-            }
-            ReadOnlyProxyMethod::TaskStatus => {
-                let task_id_str = params
-                    .get("task_id")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| "task.status requires string 'task_id'".to_owned())?;
-                let task_id = TaskId::from(task_id_str);
-                let session_id = self.task_session_id(&task_id).await.map_err(|_| {
-                    format!("{tier} peer is not authorized to read task '{task_id}'")
-                })?;
-                if !self
-                    .is_session_in_allowed_projects(&session_id, allowed)
-                    .await
-                {
-                    return Err(format!(
-                        "{tier} peer is not authorized to read task '{task_id}'"
-                    ));
-                }
-                Ok(())
-            }
-            ReadOnlyProxyMethod::InboxList => {
-                if let Some(slug_val) = params.get("project")
-                    && !slug_val.is_null()
-                {
-                    let slug_str = slug_val
-                        .as_str()
-                        .ok_or_else(|| "inbox.list 'project' must be a string".to_owned())?;
-                    let slug = ProjectSlug::parse(slug_str)?;
-                    if !allowed.contains(&slug) {
-                        return Err(format!(
-                            "{tier} peer is not authorized for project '{slug}'"
-                        ));
-                    }
-                }
-                if let Some(swarm_val) = params.get("swarm_id")
-                    && !swarm_val.is_null()
-                {
-                    let swarm_id_str = swarm_val
-                        .as_str()
-                        .ok_or_else(|| "inbox.list 'swarm_id' must be a string".to_owned())?;
-                    validate_id_slug("swarm_id", swarm_id_str).map_err(|e| e.message)?;
-                    let swarm_id = SwarmId::from(swarm_id_str);
-                    match self.swarm_project_for(&swarm_id).await {
-                        Some(slug) if allowed.contains(&slug) => {}
-                        _ => {
-                            return Err(format!(
-                                "{tier} peer is not authorized to read swarm '{swarm_id}'"
-                            ));
-                        }
-                    }
-                }
-                Ok(())
-            }
-            ReadOnlyProxyMethod::TelemetryStatus => {
-                if let Some(slug_val) = params.get("project")
-                    && !slug_val.is_null()
-                {
-                    let slug_str = slug_val
-                        .as_str()
-                        .ok_or_else(|| "telemetry.status 'project' must be a string".to_owned())?;
-                    let slug = ProjectSlug::parse(slug_str)?;
-                    if !allowed.contains(&slug) {
-                        return Err(format!(
-                            "{tier} peer is not authorized for project '{slug}'"
-                        ));
-                    }
-                }
-                Ok(())
-            }
-        }
-    }
-
     async fn send_rpc_proxy_call(
         self: &Arc<Self>,
         target_peer: &PeerId,
@@ -1051,17 +1184,30 @@ impl DaemonState {
         params: Value,
         timeout_ms: u64,
     ) -> Result<Value, RpcError> {
-        let parsed_method = ReadOnlyProxyMethod::from_method_name(method).ok_or_else(|| {
-            RpcError::new(
-                error_codes::INVALID_STATE,
-                format!("rpc proxy method '{method}' is blocked (strict read-only allowlist)"),
+        let parsed_method = DaemonRpcMethod::from_method_name(method).ok_or_else(|| {
+            mesh_rpc_error(
+                MeshErrorKind::AuthDenied,
+                format!("rpc proxy method '{method}' is unknown (fail closed)"),
             )
         })?;
+        if matches!(
+            parsed_method.access_class(),
+            RpcAccessClass::LocalOnly | RpcAccessClass::EventStream
+        ) {
+            return Err(mesh_rpc_error(
+                MeshErrorKind::AuthDenied,
+                format!(
+                    "rpc proxy method '{}' ({}) cannot be invoked over unary ALPN_RPC_PROXY",
+                    parsed_method.as_method_name(),
+                    parsed_method.access_class()
+                ),
+            ));
+        }
         let method = parsed_method.as_method_name();
 
         let transport = self.iroh_transport().await.ok_or_else(|| {
-            RpcError::new(
-                error_codes::INVALID_STATE,
+            mesh_rpc_error(
+                MeshErrorKind::LocalMeshDisabled,
                 "live iroh mesh transport is not active",
             )
         })?;
@@ -1075,7 +1221,7 @@ impl DaemonState {
         let local_peer_id = local_key.peer_id();
         let request_id = self.rng().next_id("rpcpx");
 
-        let req = sign_rpc_proxy_request(
+        let req = sign_rpc_proxy_request_v2(
             RpcProxyRequest {
                 request_id: request_id.clone(),
                 requester_peer: local_peer_id,
@@ -1084,6 +1230,7 @@ impl DaemonState {
                 params,
                 issued_at_ms: now_ms,
                 expires_at_ms: now_ms.saturating_add(DEFAULT_MAX_RPC_PROXY_TTL_MS),
+                hop_count: 0,
                 signature_hex: String::new(),
             },
             &local_key,
@@ -1120,8 +1267,8 @@ impl DaemonState {
             Ok(Ok(())) => {}
             Ok(Err(err)) => return Err(map_core_err(err)),
             Err(_) => {
-                return Err(RpcError::new(
-                    error_codes::INVALID_STATE,
+                return Err(mesh_rpc_error(
+                    MeshErrorKind::PeerOffline,
                     format!(
                         "rpc proxy request '{request_id}' ({method}) to peer '{target_peer}' timed out connecting after {timeout_ms}ms"
                     ),
@@ -1151,8 +1298,8 @@ impl DaemonState {
                     ))
                 }
             }
-            None => Err(RpcError::new(
-                error_codes::INVALID_STATE,
+            None => Err(mesh_rpc_error(
+                MeshErrorKind::PeerOffline,
                 format!(
                     "rpc proxy request '{request_id}' ({method}) to peer '{target_peer}' timed out after {timeout_ms}ms"
                 ),
@@ -1164,27 +1311,9 @@ impl DaemonState {
         self: &Arc<Self>,
         peer: &PeerRecord,
         timeout_ms: u64,
+        initial_telemetry: Option<PeerTransportTelemetry>,
     ) -> GatewayNodeSnapshot {
         let now_ms = self.clock().now_ms();
-        // Execute `project.list`, `swarm.list`, and `session.list` concurrently (`BE-6`/`NET-8`).
-        let (projects_res, swarms_res, sessions_res) = tokio::join!(
-            self.send_rpc_proxy_call(&peer.peer_id, "project.list", json!({}), timeout_ms),
-            self.send_rpc_proxy_call(&peer.peer_id, "swarm.list", json!({}), timeout_ms),
-            self.send_rpc_proxy_call(&peer.peer_id, "session.list", json!({}), timeout_ms),
-        );
-
-        let Ok(projects_val) = projects_res else {
-            return self.cached_or_offline_node_snapshot(peer).await;
-        };
-
-        let mut projects: Vec<ProjectRecord> = projects_val
-            .get("projects")
-            .cloned()
-            .and_then(|v| serde_json::from_value(v).ok())
-            .unwrap_or_default();
-
-        // Apply the same `allowed_projects` scoping when ingesting polled project records/spend
-        // reports from an `EphemeralVm` or project-restricted peer (`PR-08`).
         let peer_allowed_scope: Option<BTreeSet<ProjectSlug>> = if peer.trust_tier
             == NodeTrustTier::EphemeralVm
             || !peer.cert.claims.allowed_projects.is_empty()
@@ -1193,11 +1322,235 @@ impl DaemonState {
         } else {
             None
         };
-        if let Some(ref allowed) = peer_allowed_scope {
-            projects.retain(|p| allowed.contains(&p.slug));
+
+        // Fast 1-RTT path when the remote peer advertises `node_summary_v1` (or try it first and
+        // fall back cleanly to legacy multi-call if unsupported by an older v1 daemon).
+        let prefer_summary = initial_telemetry.as_ref().is_none_or(|t| {
+            t.remote_capabilities.is_empty()
+                || t.remote_capabilities.iter().any(|c| c == "node_summary_v1")
+        });
+
+        let mut remote_daemon_version: Option<String> = None;
+        let mut remote_protocol_version: Option<u32> = None;
+        let mut projects: Vec<ProjectRecord>;
+        let mut swarms: Vec<SwarmRoster>;
+        let sessions: Vec<Value>;
+
+        type SummaryPayload = (
+            Vec<ProjectRecord>,
+            Vec<SwarmRoster>,
+            Vec<Value>,
+            Option<String>,
+            Option<u32>,
+        );
+        let mut summary_fallback = !prefer_summary;
+        let mut summary_result: Option<SummaryPayload> = None;
+
+        if prefer_summary {
+            match self
+                .send_rpc_proxy_call(&peer.peer_id, "mesh.node.summary", json!({}), timeout_ms)
+                .await
+            {
+                Ok(val) => {
+                    let parsed_projects = parse_gateway_vec::<ProjectRecord>(&val, "projects");
+                    let parsed_swarms = parse_gateway_vec::<SwarmRoster>(&val, "swarms");
+                    match (parsed_projects, parsed_swarms) {
+                        (Ok(p), Ok(s)) => {
+                            let sess = val
+                                .get("sessions")
+                                .and_then(Value::as_array)
+                                .cloned()
+                                .unwrap_or_default();
+                            let ver = val
+                                .get("daemon_info")
+                                .and_then(|di| di.get("daemon_version"))
+                                .and_then(Value::as_str)
+                                .map(str::to_owned);
+                            let proto = val
+                                .get("daemon_info")
+                                .and_then(|di| di.get("rpc_protocol_version"))
+                                .and_then(Value::as_u64)
+                                .and_then(|v| u32::try_from(v).ok());
+                            summary_result = Some((p, s, sess, ver, proto));
+                        }
+                        (Err(decode_err), _) | (_, Err(decode_err)) => {
+                            let latest_tel = self.latest_peer_telemetry(&peer.peer_id).await;
+                            return self
+                                .degraded_node_snapshot(
+                                    peer,
+                                    latest_tel.as_ref().or(initial_telemetry.as_ref()),
+                                    NodeHealthState::VersionSkew,
+                                    MeshErrorKind::VersionSkew,
+                                    format!("failed to decode mesh.node.summary: {decode_err}"),
+                                )
+                                .await;
+                        }
+                    }
+                }
+                Err(err) => {
+                    let msg_lower = err.message.to_ascii_lowercase();
+                    if msg_lower.contains("unknown rpc")
+                        || msg_lower.contains("unknown method")
+                        || msg_lower.contains("method_not_found")
+                        || msg_lower.contains("not found")
+                    {
+                        summary_fallback = true;
+                    } else if msg_lower.contains("unknown field")
+                        || msg_lower.contains("_must_understand")
+                        || msg_lower.contains("version")
+                    {
+                        let latest_tel = self.latest_peer_telemetry(&peer.peer_id).await;
+                        return self
+                            .degraded_node_snapshot(
+                                peer,
+                                latest_tel.as_ref().or(initial_telemetry.as_ref()),
+                                NodeHealthState::VersionSkew,
+                                MeshErrorKind::VersionSkew,
+                                err.message,
+                            )
+                            .await;
+                    } else if msg_lower.contains("not authorized")
+                        || msg_lower.contains("denied")
+                        || msg_lower.contains("policy")
+                    {
+                        // Scoped peers may be denied NodeRead `mesh.node.summary`; fall back to
+                        // scoped `project.list` + `swarm.list` before reporting AuthDenied.
+                        summary_fallback = true;
+                    } else {
+                        let latest_tel = self.latest_peer_telemetry(&peer.peer_id).await;
+                        let (health, kind) = classify_gateway_rpc_error(&err);
+                        return self
+                            .degraded_node_snapshot(
+                                peer,
+                                latest_tel.as_ref().or(initial_telemetry.as_ref()),
+                                health,
+                                kind,
+                                err.message,
+                            )
+                            .await;
+                    }
+                }
+            }
         }
 
-        // Update best-effort remote spend reports from authenticated, scope-checked remote projects.
+        if let Some((p, s, sess, ver, proto)) = summary_result {
+            projects = p;
+            swarms = s;
+            sessions = sess;
+            remote_daemon_version = ver;
+            remote_protocol_version = proto;
+        } else if summary_fallback {
+            let projects_res = self
+                .send_rpc_proxy_call(&peer.peer_id, "project.list", json!({}), timeout_ms)
+                .await;
+
+            let projects_val = match projects_res {
+                Ok(v) => v,
+                Err(err) => {
+                    let latest_tel = self.latest_peer_telemetry(&peer.peer_id).await;
+                    let (health, kind) = classify_gateway_rpc_error(&err);
+                    return self
+                        .degraded_node_snapshot(
+                            peer,
+                            latest_tel.as_ref().or(initial_telemetry.as_ref()),
+                            health,
+                            kind,
+                            err.message,
+                        )
+                        .await;
+                }
+            };
+
+            projects = match parse_gateway_vec::<ProjectRecord>(&projects_val, "projects") {
+                Ok(list) => list,
+                Err(decode_err) => {
+                    let latest_tel = self.latest_peer_telemetry(&peer.peer_id).await;
+                    return self
+                        .degraded_node_snapshot(
+                            peer,
+                            latest_tel.as_ref().or(initial_telemetry.as_ref()),
+                            NodeHealthState::VersionSkew,
+                            MeshErrorKind::VersionSkew,
+                            format!("failed to decode project.list: {decode_err}"),
+                        )
+                        .await;
+                }
+            };
+
+            swarms = match self
+                .send_rpc_proxy_call(&peer.peer_id, "swarm.list", json!({}), timeout_ms)
+                .await
+            {
+                Ok(val) => match parse_gateway_vec::<SwarmRoster>(&val, "swarms") {
+                    Ok(list) => list,
+                    Err(decode_err) => {
+                        let latest_tel = self.latest_peer_telemetry(&peer.peer_id).await;
+                        return self
+                            .degraded_node_snapshot(
+                                peer,
+                                latest_tel.as_ref().or(initial_telemetry.as_ref()),
+                                NodeHealthState::VersionSkew,
+                                MeshErrorKind::VersionSkew,
+                                format!("failed to decode swarm.list: {decode_err}"),
+                            )
+                            .await;
+                    }
+                },
+                Err(_) => Vec::new(),
+            };
+
+            if let Some(ref allowed) = peer_allowed_scope {
+                swarms.retain(|r| {
+                    r.project
+                        .as_ref()
+                        .is_some_and(|slug| allowed.contains(slug))
+                });
+            }
+
+            for roster in &mut swarms {
+                if let Ok(status_val) = self
+                    .send_rpc_proxy_call(
+                        &peer.peer_id,
+                        "swarm.status",
+                        json!({ "swarm_id": roster.swarm_id }),
+                        timeout_ms,
+                    )
+                    .await
+                    && let Some(fresh_roster) = status_val
+                        .get("roster")
+                        .cloned()
+                        .and_then(|v| serde_json::from_value::<SwarmRoster>(v).ok())
+                {
+                    *roster = fresh_roster;
+                }
+            }
+
+            sessions = match self
+                .send_rpc_proxy_call(&peer.peer_id, "session.list", json!({}), timeout_ms)
+                .await
+            {
+                Ok(val) => val
+                    .get("sessions")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default(),
+                Err(_) => Vec::new(),
+            };
+        } else {
+            projects = Vec::new();
+            swarms = Vec::new();
+            sessions = Vec::new();
+        }
+
+        if let Some(ref allowed) = peer_allowed_scope {
+            projects.retain(|p| allowed.contains(&p.slug));
+            swarms.retain(|r| {
+                r.project
+                    .as_ref()
+                    .is_some_and(|slug| allowed.contains(slug))
+            });
+        }
+
         let reports: Vec<ProjectSpendReport> = projects
             .iter()
             .take(MAX_REMOTE_BUDGET_REPORTS_PER_PEER)
@@ -1206,59 +1559,17 @@ impl DaemonState {
         self.ingest_remote_budget_reports(&peer.peer_id, &reports)
             .await;
 
-        let mut swarms: Vec<SwarmRoster> = match swarms_res {
-            Ok(val) => val
-                .get("swarms")
-                .cloned()
-                .and_then(|v| serde_json::from_value(v).ok())
-                .unwrap_or_default(),
-            Err(_) => Vec::new(),
-        };
-
-        if let Some(ref allowed) = peer_allowed_scope {
-            swarms.retain(|r| {
-                r.project
-                    .as_ref()
-                    .is_some_and(|slug| allowed.contains(slug))
-            });
-        }
-
-        // Refresh swarm rosters concurrently rather than N+1 serially.
-        if !swarms.is_empty() {
-            let status_futs = swarms.iter().map(|roster| {
-                let state = Arc::clone(self);
-                let peer_id = peer.peer_id.clone();
-                let swarm_id = roster.swarm_id.clone();
-                async move {
-                    state
-                        .send_rpc_proxy_call(
-                            &peer_id,
-                            "swarm.status",
-                            json!({ "swarm_id": swarm_id }),
-                            timeout_ms,
-                        )
-                        .await
-                        .ok()
-                        .and_then(|v| v.get("roster").cloned())
-                        .and_then(|v| serde_json::from_value::<SwarmRoster>(v).ok())
-                }
-            });
-            let refreshed = futures::future::join_all(status_futs).await;
-            for (roster, maybe_fresh) in swarms.iter_mut().zip(refreshed) {
-                if let Some(fresh_roster) = maybe_fresh {
-                    *roster = fresh_roster;
-                }
-            }
-        }
-
-        let sessions: Vec<Value> = match sessions_res {
-            Ok(val) => val
-                .get("sessions")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default(),
-            Err(_) => Vec::new(),
-        };
+        let latest_tel = self.latest_peer_telemetry(&peer.peer_id).await;
+        let tel_ref = latest_tel.as_ref().or(initial_telemetry.as_ref());
+        let transport_path = tel_ref
+            .map(|t| t.transport_path)
+            .unwrap_or(TransportPath::Unknown);
+        let rtt_ms = tel_ref.and_then(|t| t.rtt_ms);
+        let active_addr = tel_ref.and_then(|t| t.active_addr.clone());
+        let daemon_version =
+            remote_daemon_version.or_else(|| tel_ref.and_then(|t| t.remote_daemon_version.clone()));
+        let protocol_version =
+            remote_protocol_version.or_else(|| tel_ref.and_then(|t| t.negotiated_protocol));
 
         let snap = GatewayNodeSnapshot {
             peer_id: peer.peer_id.clone(),
@@ -1271,6 +1582,15 @@ impl DaemonState {
             swarms,
             sessions,
             last_refreshed_ms: Some(now_ms),
+            health_state: Some(NodeHealthState::Online),
+            transport_path,
+            rtt_ms,
+            active_addr,
+            daemon_version,
+            protocol_version,
+            cert_expires_at_ms: Some(peer.cert.claims.expires_at_ms),
+            last_error_code: None,
+            last_error: None,
         };
 
         let mut cache = self.remote_gateway_snapshots().lock().await;
@@ -1284,7 +1604,50 @@ impl DaemonState {
         snap
     }
 
-    async fn cached_or_offline_node_snapshot(&self, peer: &PeerRecord) -> GatewayNodeSnapshot {
+    async fn latest_peer_telemetry(&self, peer_id: &PeerId) -> Option<PeerTransportTelemetry> {
+        let transport = self.iroh_transport().await?;
+        Some(transport.peer_telemetry(peer_id).await)
+    }
+
+    async fn degraded_node_snapshot(
+        &self,
+        peer: &PeerRecord,
+        tel: Option<&PeerTransportTelemetry>,
+        health_state: NodeHealthState,
+        error_kind: MeshErrorKind,
+        error_msg: String,
+    ) -> GatewayNodeSnapshot {
+        let mut snap = self.cached_or_offline_node_snapshot(peer, tel).await;
+        snap.online = false;
+        snap.health_state = Some(health_state);
+        snap.last_error_code = Some(error_kind);
+        snap.last_error = Some(error_msg);
+        if matches!(
+            health_state,
+            NodeHealthState::Offline | NodeHealthState::Revoked
+        ) && snap.transport_path == TransportPath::Unknown
+        {
+            snap.transport_path = TransportPath::Unreachable;
+        }
+        snap
+    }
+
+    async fn cached_or_offline_node_snapshot(
+        &self,
+        peer: &PeerRecord,
+        tel: Option<&PeerTransportTelemetry>,
+    ) -> GatewayNodeSnapshot {
+        let transport_path = tel
+            .filter(|t| t.connected)
+            .map(|t| t.transport_path)
+            .unwrap_or(TransportPath::Unreachable);
+        let rtt_ms = tel.filter(|t| t.connected).and_then(|t| t.rtt_ms);
+        let active_addr = tel
+            .filter(|t| t.connected)
+            .and_then(|t| t.active_addr.clone());
+        let daemon_version = tel.and_then(|t| t.remote_daemon_version.clone());
+        let protocol_version = tel.and_then(|t| t.negotiated_protocol);
+
         if let Some(mut cached) = self
             .remote_gateway_snapshots()
             .lock()
@@ -1296,6 +1659,17 @@ impl DaemonState {
             cached.trust_tier = peer.trust_tier;
             cached.capabilities = peer.capabilities.clone();
             cached.online = false;
+            cached.health_state = Some(NodeHealthState::Offline);
+            cached.transport_path = transport_path;
+            cached.rtt_ms = rtt_ms;
+            cached.active_addr = active_addr;
+            if daemon_version.is_some() {
+                cached.daemon_version = daemon_version;
+            }
+            if protocol_version.is_some() {
+                cached.protocol_version = protocol_version;
+            }
+            cached.cert_expires_at_ms = Some(peer.cert.claims.expires_at_ms);
             return cached;
         }
         GatewayNodeSnapshot {
@@ -1309,6 +1683,15 @@ impl DaemonState {
             swarms: Vec::new(),
             sessions: Vec::new(),
             last_refreshed_ms: peer.last_seen_ms,
+            health_state: Some(NodeHealthState::Offline),
+            transport_path,
+            rtt_ms,
+            active_addr,
+            daemon_version,
+            protocol_version,
+            cert_expires_at_ms: Some(peer.cert.claims.expires_at_ms),
+            last_error_code: None,
+            last_error: None,
         }
     }
 
@@ -1395,318 +1778,48 @@ impl DaemonState {
             .send_scoped_frame(to_peer, ALPN_RPC_PROXY, StreamScope::MeshControl, &wire)
             .await;
     }
-
-    async fn allowed_swarm_ids(&self, allowed: &BTreeSet<ProjectSlug>) -> BTreeSet<String> {
-        match self.local_gateway_node_data().await {
-            Ok((_projects, swarms, _sessions)) => swarms
-                .into_iter()
-                .filter(|sw| {
-                    sw.project
-                        .as_ref()
-                        .is_some_and(|proj| allowed.contains(proj))
-                })
-                .map(|sw| sw.swarm_id.0)
-                .collect(),
-            Err(_) => BTreeSet::new(),
-        }
-    }
-
-    async fn filter_scoped_proxy_result(
-        &self,
-        method: ReadOnlyProxyMethod,
-        value: &mut Value,
-        allowed: &BTreeSet<ProjectSlug>,
-    ) {
-        match method {
-            ReadOnlyProxyMethod::ProjectList => {
-                if let Some(arr) = value.get_mut("projects").and_then(Value::as_array_mut) {
-                    arr.retain(|item| {
-                        item.get("slug")
-                            .and_then(Value::as_str)
-                            .is_some_and(|s| allowed.contains(&ProjectSlug::from(s)))
-                    });
-                }
-            }
-            ReadOnlyProxyMethod::SwarmList => {
-                if let Some(arr) = value.get_mut("swarms").and_then(Value::as_array_mut) {
-                    arr.retain(|item| {
-                        item.get("project")
-                            .and_then(Value::as_str)
-                            .is_some_and(|s| allowed.contains(&ProjectSlug::from(s)))
-                    });
-                }
-            }
-            ReadOnlyProxyMethod::CardList => {
-                let allowed_swarms = self.allowed_swarm_ids(allowed).await;
-                if let Some(arr) = value.get_mut("cards").and_then(Value::as_array_mut) {
-                    arr.retain(|item| {
-                        item.get("swarm_id")
-                            .and_then(Value::as_str)
-                            .is_some_and(|sw| allowed_swarms.contains(sw))
-                    });
-                    let count = arr.len();
-                    let open_count = arr
-                        .iter()
-                        .filter(|item| item.get("state").and_then(Value::as_str) == Some("open"))
-                        .count();
-                    if let Some(obj) = value.as_object_mut() {
-                        obj.insert("count".to_owned(), json!(count));
-                        obj.insert("open_count".to_owned(), json!(open_count));
-                    }
-                }
-            }
-            ReadOnlyProxyMethod::AgentList => {
-                if let Some(arr) = value.get_mut("agents").and_then(Value::as_array_mut) {
-                    arr.retain(|item| {
-                        item.get("project")
-                            .and_then(Value::as_str)
-                            .is_some_and(|s| allowed.contains(&ProjectSlug::from(s)))
-                    });
-                    let count = arr.len();
-                    if let Some(obj) = value.as_object_mut() {
-                        obj.insert("count".to_owned(), json!(count));
-                    }
-                }
-            }
-            ReadOnlyProxyMethod::AgentTree => {
-                if let Some(roots) = value.get_mut("roots").and_then(Value::as_array_mut) {
-                    let total = filter_scoped_agent_tree_nodes(roots, allowed);
-                    if let Some(obj) = value.as_object_mut() {
-                        obj.insert("total".to_owned(), json!(total));
-                    }
-                }
-            }
-            ReadOnlyProxyMethod::InboxList => {
-                let allowed_swarms = self.allowed_swarm_ids(allowed).await;
-                let mut pending_count = 0usize;
-                if let Some(arr) = value.get_mut("approvals").and_then(Value::as_array_mut) {
-                    arr.retain(|item| {
-                        item.get("project")
-                            .and_then(Value::as_str)
-                            .is_some_and(|s| allowed.contains(&ProjectSlug::from(s)))
-                    });
-                    pending_count = arr
-                        .iter()
-                        .filter(|item| {
-                            item.get("status").and_then(Value::as_str) == Some("pending")
-                        })
-                        .count();
-                }
-                let mut open_cards_count = 0usize;
-                if let Some(arr) = value.get_mut("open_cards").and_then(Value::as_array_mut) {
-                    arr.retain(|item| {
-                        item.get("project")
-                            .and_then(Value::as_str)
-                            .is_some_and(|s| allowed.contains(&ProjectSlug::from(s)))
-                            || item
-                                .get("swarm_id")
-                                .and_then(Value::as_str)
-                                .is_some_and(|sw| allowed_swarms.contains(sw))
-                    });
-                    open_cards_count = arr.len();
-                }
-                let mut open_decisions_count = 0usize;
-                let mut open_alerts_count = 0usize;
-                let mut items_count = 0usize;
-                let mut recomputed_tiers: BTreeMap<String, usize> = BTreeMap::new();
-                if let Some(arr) = value.get_mut("items").and_then(Value::as_array_mut) {
-                    arr.retain(|item| match item.get("project").and_then(Value::as_str) {
-                        Some(proj) => allowed.contains(&ProjectSlug::from(proj)),
-                        None => item
-                            .get("swarm_id")
-                            .and_then(Value::as_str)
-                            .is_some_and(|sw| allowed_swarms.contains(sw)),
-                    });
-                    items_count = arr.len();
-                    for item in arr.iter() {
-                        match item.get("kind").and_then(Value::as_str) {
-                            Some("decision_request") => open_decisions_count += 1,
-                            Some("alert") => open_alerts_count += 1,
-                            _ => {}
-                        }
-                        if let Some(tier) = item.get("tier").and_then(Value::as_str) {
-                            *recomputed_tiers.entry(tier.to_owned()).or_insert(0) += 1;
-                        }
-                    }
-                }
-                if let Some(obj) = value.as_object_mut() {
-                    obj.insert("pending_count".to_owned(), json!(pending_count));
-                    obj.insert(
-                        "open_decisions_count".to_owned(),
-                        json!(open_decisions_count),
-                    );
-                    obj.insert("open_alerts_count".to_owned(), json!(open_alerts_count));
-                    obj.insert("open_cards_count".to_owned(), json!(open_cards_count));
-                    if obj.contains_key("count") {
-                        obj.insert("count".to_owned(), json!(items_count));
-                    }
-                    if obj.contains_key("total_count") {
-                        obj.insert("total_count".to_owned(), json!(items_count));
-                    }
-                    if let Some(tier_obj) =
-                        obj.get_mut("tier_counts").and_then(Value::as_object_mut)
-                    {
-                        for (tier_key, count_val) in tier_obj.iter_mut() {
-                            let updated = recomputed_tiers.get(tier_key).copied().unwrap_or(0);
-                            *count_val = json!(updated);
-                        }
-                        for (tier_key, count) in recomputed_tiers {
-                            tier_obj.entry(tier_key).or_insert_with(|| json!(count));
-                        }
-                    }
-                }
-            }
-            ReadOnlyProxyMethod::TelemetryStatus => {
-                if let Some(status_obj) = value.get_mut("status").and_then(Value::as_object_mut) {
-                    let mut scoped_projects: Vec<ProjectSlug> = Vec::new();
-                    if let Some(policies) = status_obj
-                        .get_mut("project_policies")
-                        .and_then(Value::as_object_mut)
-                    {
-                        policies
-                            .retain(|slug, _| allowed.contains(&ProjectSlug::from(slug.as_str())));
-                        scoped_projects = policies
-                            .keys()
-                            .map(|k| ProjectSlug::from(k.as_str()))
-                            .collect();
-                    }
-
-                    // Recompute aggregate counters strictly over the allowed projects in scope so
-                    // out-of-scope or unscoped project sessions/reflections never leak to an
-                    // `EphemeralVm` peer (`PR-08`).
-                    let mut total_unique_sessions_audited = 0u32;
-                    let mut anomalous_sessions = 0u32;
-                    let mut total_reflections = 0u32;
-                    let mut nothing_notable_count = 0u32;
-                    let mut defects_found_count = 0u32;
-                    let mut defects_emitted = 0u32;
-                    let mut defects_suppressed_dedup = 0u32;
-                    let mut defects_resolved = 0u32;
-                    let mut defects_verified_non_recurring = 0u32;
-                    let mut defects_recurred = 0u32;
-                    let mut defects_awaiting_verification = 0u32;
-
-                    for slug in &scoped_projects {
-                        if let Ok(proj_val) = self
-                            .rpc_telemetry_status(json!({ "project": slug.as_str() }))
-                            .await
-                            && let Some(ps) = proj_val.get("status").and_then(Value::as_object)
-                        {
-                            let add_u32 = |field: &str| -> u32 {
-                                ps.get(field)
-                                    .and_then(Value::as_u64)
-                                    .and_then(|n| u32::try_from(n).ok())
-                                    .unwrap_or(0)
-                            };
-                            total_unique_sessions_audited = total_unique_sessions_audited
-                                .saturating_add(add_u32("total_unique_sessions_audited"));
-                            anomalous_sessions =
-                                anomalous_sessions.saturating_add(add_u32("anomalous_sessions"));
-                            total_reflections =
-                                total_reflections.saturating_add(add_u32("total_reflections"));
-                            nothing_notable_count = nothing_notable_count
-                                .saturating_add(add_u32("nothing_notable_count"));
-                            defects_found_count =
-                                defects_found_count.saturating_add(add_u32("defects_found_count"));
-                            defects_emitted =
-                                defects_emitted.saturating_add(add_u32("defects_emitted"));
-                            defects_suppressed_dedup = defects_suppressed_dedup
-                                .saturating_add(add_u32("defects_suppressed_dedup"));
-                            defects_resolved =
-                                defects_resolved.saturating_add(add_u32("defects_resolved"));
-                            defects_verified_non_recurring = defects_verified_non_recurring
-                                .saturating_add(add_u32("defects_verified_non_recurring"));
-                            defects_recurred =
-                                defects_recurred.saturating_add(add_u32("defects_recurred"));
-                            defects_awaiting_verification = defects_awaiting_verification
-                                .saturating_add(add_u32("defects_awaiting_verification"));
-                        }
-                    }
-
-                    let nothing_notable_rate = if total_reflections > 0 {
-                        (f64::from(nothing_notable_count) / f64::from(total_reflections))
-                            .clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
-
-                    status_obj.insert(
-                        "total_unique_sessions_audited".to_owned(),
-                        json!(total_unique_sessions_audited),
-                    );
-                    status_obj.insert("anomalous_sessions".to_owned(), json!(anomalous_sessions));
-                    status_obj.insert("total_reflections".to_owned(), json!(total_reflections));
-                    status_obj.insert(
-                        "nothing_notable_count".to_owned(),
-                        json!(nothing_notable_count),
-                    );
-                    status_obj.insert(
-                        "nothing_notable_rate".to_owned(),
-                        json!(nothing_notable_rate),
-                    );
-                    status_obj.insert("defects_found_count".to_owned(), json!(defects_found_count));
-                    status_obj.insert("defects_emitted".to_owned(), json!(defects_emitted));
-                    status_obj.insert(
-                        "defects_suppressed_dedup".to_owned(),
-                        json!(defects_suppressed_dedup),
-                    );
-                    status_obj.insert("defects_resolved".to_owned(), json!(defects_resolved));
-                    status_obj.insert(
-                        "defects_verified_non_recurring".to_owned(),
-                        json!(defects_verified_non_recurring),
-                    );
-                    status_obj.insert("defects_recurred".to_owned(), json!(defects_recurred));
-                    status_obj.insert(
-                        "defects_awaiting_verification".to_owned(),
-                        json!(defects_awaiting_verification),
-                    );
-                    // Redact daemon-wide cross-project synthesis metadata for scoped peers.
-                    status_obj.insert("in_flight_reflectors".to_owned(), json!(0));
-                    status_obj.insert("last_synthesis_at_ms".to_owned(), Value::Null);
-                    status_obj.insert("last_synthesis_watermark_ms".to_owned(), Value::Null);
-                    status_obj.insert("last_synthesis_outcome".to_owned(), Value::Null);
-                    status_obj.insert("next_synthesis_at_ms".to_owned(), Value::Null);
-                    status_obj.insert("synthesis_cron_expression".to_owned(), Value::Null);
-                }
-            }
-            // Already strictly prechecked or hard-denied by `enforce_scoped_proxy_precheck`.
-            ReadOnlyProxyMethod::DaemonInfo
-            | ReadOnlyProxyMethod::ProjectGet
-            | ReadOnlyProxyMethod::SwarmStatus
-            | ReadOnlyProxyMethod::SwarmTree
-            | ReadOnlyProxyMethod::AgentGet
-            | ReadOnlyProxyMethod::BoardTail
-            | ReadOnlyProxyMethod::BoardList
-            | ReadOnlyProxyMethod::BoardThreads
-            | ReadOnlyProxyMethod::CardShow
-            | ReadOnlyProxyMethod::SessionList
-            | ReadOnlyProxyMethod::SessionOpen
-            | ReadOnlyProxyMethod::SessionTree
-            | ReadOnlyProxyMethod::TaskList
-            | ReadOnlyProxyMethod::TaskStatus => {}
-        }
-    }
 }
 
-fn filter_scoped_agent_tree_nodes(
-    nodes: &mut Vec<Value>,
-    allowed: &BTreeSet<ProjectSlug>,
-) -> usize {
-    nodes.retain(|node| {
-        node.get("agent")
-            .and_then(|a| a.get("project"))
-            .or_else(|| node.get("project"))
-            .and_then(Value::as_str)
-            .is_some_and(|s| allowed.contains(&ProjectSlug::from(s)))
-    });
-    let mut total = 0;
-    for node in nodes.iter_mut() {
-        total += 1;
-        if let Some(children) = node.get_mut("children").and_then(Value::as_array_mut) {
-            total += filter_scoped_agent_tree_nodes(children, allowed);
-        }
+fn parse_gateway_vec<T: serde::de::DeserializeOwned>(
+    val: &Value,
+    field: &str,
+) -> Result<Vec<T>, String> {
+    let raw = val
+        .get(field)
+        .cloned()
+        .ok_or_else(|| format!("missing required '{field}' array in remote response"))?;
+    serde_json::from_value(raw).map_err(|err| err.to_string())
+}
+
+fn classify_gateway_rpc_error(err: &RpcError) -> (NodeHealthState, MeshErrorKind) {
+    if err.code == RpcError::METHOD_NOT_FOUND
+        || err.code == MeshErrorKind::VersionSkew.rpc_error_code()
+    {
+        return (NodeHealthState::VersionSkew, MeshErrorKind::VersionSkew);
     }
-    total
+    let msg = err.message.to_ascii_lowercase();
+    if msg.contains("unknown field")
+        || msg.contains("unknown method")
+        || msg.contains("method_not_found")
+        || msg.contains("_must_understand")
+        || msg.contains("version skew")
+        || msg.contains("protocol version")
+    {
+        (NodeHealthState::VersionSkew, MeshErrorKind::VersionSkew)
+    } else if msg.contains("revoked") {
+        (NodeHealthState::Revoked, MeshErrorKind::PeerRevoked)
+    } else if msg.contains("expired") {
+        (NodeHealthState::AuthDenied, MeshErrorKind::CertExpired)
+    } else if msg.contains("policy") {
+        (NodeHealthState::AuthDenied, MeshErrorKind::PolicyDenied)
+    } else if msg.contains("not authorized")
+        || msg.contains("denied")
+        || msg.contains("unauthorized")
+    {
+        (NodeHealthState::AuthDenied, MeshErrorKind::AuthDenied)
+    } else {
+        (NodeHealthState::Offline, MeshErrorKind::PeerOffline)
+    }
 }
 
 fn project_record_to_spend_report(
@@ -1747,7 +1860,7 @@ mod tests {
     use std::fs;
     use std::process::Command;
 
-    use epsilon_proto::{NodeTrustTier, ProjectSlug, ReadOnlyProxyMethod, RpcId, RpcRequest};
+    use epsilon_proto::{DaemonRpcMethod, NodeTrustTier, ProjectSlug, RpcId, RpcRequest};
     use serde_json::{Value, json};
     use tempfile::TempDir;
 
@@ -1876,9 +1989,9 @@ mod tests {
         // Allowed prechecks on proj-a / sw-a.
         assert!(
             state
-                .enforce_scoped_proxy_precheck(
+                .enforce_scoped_read_precheck(
                     tier,
-                    ReadOnlyProxyMethod::BoardList,
+                    DaemonRpcMethod::BoardList,
                     &json!({ "swarm_id": "sw-a" }),
                     &allowed,
                 )
@@ -1887,9 +2000,9 @@ mod tests {
         );
         assert!(
             state
-                .enforce_scoped_proxy_precheck(
+                .enforce_scoped_read_precheck(
                     tier,
-                    ReadOnlyProxyMethod::BoardThreads,
+                    DaemonRpcMethod::BoardThreads,
                     &json!({ "swarm_id": "sw-a" }),
                     &allowed,
                 )
@@ -1898,9 +2011,9 @@ mod tests {
         );
         assert!(
             state
-                .enforce_scoped_proxy_precheck(
+                .enforce_scoped_read_precheck(
                     tier,
-                    ReadOnlyProxyMethod::CardShow,
+                    DaemonRpcMethod::CardShow,
                     &json!({ "swarm_id": "sw-a", "card_id": card_a_id }),
                     &allowed,
                 )
@@ -1909,9 +2022,9 @@ mod tests {
         );
         assert!(
             state
-                .enforce_scoped_proxy_precheck(
+                .enforce_scoped_read_precheck(
                     tier,
-                    ReadOnlyProxyMethod::AgentGet,
+                    DaemonRpcMethod::AgentGet,
                     &json!({ "agent_id": "sw-a/coordinator" }),
                     &allowed,
                 )
@@ -1920,9 +2033,9 @@ mod tests {
         );
         assert!(
             state
-                .enforce_scoped_proxy_precheck(
+                .enforce_scoped_read_precheck(
                     tier,
-                    ReadOnlyProxyMethod::InboxList,
+                    DaemonRpcMethod::InboxList,
                     &json!({}),
                     &allowed,
                 )
@@ -1931,9 +2044,9 @@ mod tests {
         );
         assert!(
             state
-                .enforce_scoped_proxy_precheck(
+                .enforce_scoped_read_precheck(
                     tier,
-                    ReadOnlyProxyMethod::TelemetryStatus,
+                    DaemonRpcMethod::TelemetryStatus,
                     &json!({ "project": "proj-a" }),
                     &allowed,
                 )
@@ -1942,9 +2055,9 @@ mod tests {
         );
         assert!(
             state
-                .enforce_scoped_proxy_precheck(
+                .enforce_scoped_read_precheck(
                     tier,
-                    ReadOnlyProxyMethod::TelemetryStatus,
+                    DaemonRpcMethod::TelemetryStatus,
                     &json!({}),
                     &allowed,
                 )
@@ -1954,55 +2067,31 @@ mod tests {
 
         // Fail-closed rejections on proj-b / sw-b or unscoped card.show.
         for (method, params) in [
+            (DaemonRpcMethod::BoardList, json!({ "swarm_id": "sw-b" })),
+            (DaemonRpcMethod::BoardThreads, json!({ "swarm_id": "sw-b" })),
+            (DaemonRpcMethod::CardShow, json!({ "card_id": card_a_id })),
             (
-                ReadOnlyProxyMethod::BoardList,
-                json!({ "swarm_id": "sw-b" }),
-            ),
-            (
-                ReadOnlyProxyMethod::BoardThreads,
-                json!({ "swarm_id": "sw-b" }),
-            ),
-            (
-                ReadOnlyProxyMethod::CardShow,
-                json!({ "card_id": card_a_id }),
-            ),
-            (
-                ReadOnlyProxyMethod::CardShow,
+                DaemonRpcMethod::CardShow,
                 json!({ "swarm_id": "sw-b", "card_id": card_b_id }),
             ),
-            (ReadOnlyProxyMethod::CardList, json!({ "swarm_id": "sw-b" })),
+            (DaemonRpcMethod::CardList, json!({ "swarm_id": "sw-b" })),
+            (DaemonRpcMethod::AgentList, json!({ "project": "proj-b" })),
+            (DaemonRpcMethod::AgentList, json!({ "swarm_id": "sw-b" })),
+            (DaemonRpcMethod::AgentTree, json!({ "swarm_id": "sw-b" })),
             (
-                ReadOnlyProxyMethod::AgentList,
-                json!({ "project": "proj-b" }),
-            ),
-            (
-                ReadOnlyProxyMethod::AgentList,
-                json!({ "swarm_id": "sw-b" }),
-            ),
-            (
-                ReadOnlyProxyMethod::AgentTree,
-                json!({ "swarm_id": "sw-b" }),
-            ),
-            (
-                ReadOnlyProxyMethod::AgentGet,
+                DaemonRpcMethod::AgentGet,
                 json!({ "agent_id": "sw-b/coordinator" }),
             ),
+            (DaemonRpcMethod::InboxList, json!({ "project": "proj-b" })),
+            (DaemonRpcMethod::InboxList, json!({ "swarm_id": "sw-b" })),
             (
-                ReadOnlyProxyMethod::InboxList,
-                json!({ "project": "proj-b" }),
-            ),
-            (
-                ReadOnlyProxyMethod::InboxList,
-                json!({ "swarm_id": "sw-b" }),
-            ),
-            (
-                ReadOnlyProxyMethod::TelemetryStatus,
+                DaemonRpcMethod::TelemetryStatus,
                 json!({ "project": "proj-b" }),
             ),
         ] {
             assert!(
                 state
-                    .enforce_scoped_proxy_precheck(tier, method, &params, &allowed)
+                    .enforce_scoped_read_precheck(tier, method, &params, &allowed)
                     .await
                     .is_err(),
                 "expected EphemeralVm precheck to reject {method} {params}"
@@ -2017,7 +2106,7 @@ mod tests {
             .expect("card.list");
         assert_eq!(cards_val["cards"].as_array().unwrap().len(), 2);
         state
-            .filter_scoped_proxy_result(ReadOnlyProxyMethod::CardList, &mut cards_val, &allowed)
+            .filter_scoped_read_result(DaemonRpcMethod::CardList, &mut cards_val, &allowed)
             .await;
         let filtered_cards = cards_val["cards"].as_array().unwrap();
         assert_eq!(filtered_cards.len(), 1);
@@ -2030,7 +2119,7 @@ mod tests {
             .await
             .expect("agent.list");
         state
-            .filter_scoped_proxy_result(ReadOnlyProxyMethod::AgentList, &mut agents_val, &allowed)
+            .filter_scoped_read_result(DaemonRpcMethod::AgentList, &mut agents_val, &allowed)
             .await;
         let filtered_agents = agents_val["agents"].as_array().unwrap();
         assert!(!filtered_agents.is_empty());
@@ -2049,7 +2138,7 @@ mod tests {
             .await
             .expect("agent.tree");
         state
-            .filter_scoped_proxy_result(ReadOnlyProxyMethod::AgentTree, &mut tree_val, &allowed)
+            .filter_scoped_read_result(DaemonRpcMethod::AgentTree, &mut tree_val, &allowed)
             .await;
         let filtered_roots = tree_val["roots"].as_array().unwrap();
         assert!(!filtered_roots.is_empty());
@@ -2083,7 +2172,7 @@ mod tests {
             json!({ "needs_answer": 2, "urgent": 1 }),
         );
         state
-            .filter_scoped_proxy_result(ReadOnlyProxyMethod::InboxList, &mut inbox_val, &allowed)
+            .filter_scoped_read_result(DaemonRpcMethod::InboxList, &mut inbox_val, &allowed)
             .await;
         let filtered_inbox_items = inbox_val["items"].as_array().unwrap();
         assert_eq!(filtered_inbox_items.len(), 1);
@@ -2104,8 +2193,8 @@ mod tests {
         assert!(raw_policies.contains_key("proj-a"));
         assert!(raw_policies.contains_key("proj-b"));
         state
-            .filter_scoped_proxy_result(
-                ReadOnlyProxyMethod::TelemetryStatus,
+            .filter_scoped_read_result(
+                DaemonRpcMethod::TelemetryStatus,
                 &mut telemetry_val,
                 &allowed,
             )

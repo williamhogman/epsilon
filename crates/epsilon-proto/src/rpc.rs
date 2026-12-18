@@ -35,9 +35,8 @@ impl From<&str> for RpcId {
     }
 }
 
-/// Newline-delimited JSON-RPC request frame (ADR 0005).
+/// Newline-delimited JSON-RPC request frame (ADR 0005, ADR 0024).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct RpcRequest {
     pub id: RpcId,
     pub method: String,
@@ -53,11 +52,38 @@ impl RpcRequest {
             params,
         }
     }
+
+    /// Extract any `_must_understand` modifier keys from `params` (`ADR 0024`).
+    ///
+    /// Returns an empty list when `_must_understand` is absent; fails closed if the field is
+    /// present with a non-array value or contains non-string/empty entries.
+    pub fn must_understand(&self) -> Result<Vec<String>, String> {
+        let Some(raw) = self
+            .params
+            .as_object()
+            .and_then(|m| m.get("_must_understand"))
+        else {
+            return Ok(Vec::new());
+        };
+        let Some(items) = raw.as_array() else {
+            return Err("'_must_understand' must be a JSON array of strings".to_owned());
+        };
+        let mut keys = Vec::with_capacity(items.len());
+        for item in items {
+            let Some(key) = item.as_str() else {
+                return Err("'_must_understand' entries must be strings".to_owned());
+            };
+            if key.trim().is_empty() {
+                return Err("'_must_understand' entries must be non-empty".to_owned());
+            }
+            keys.push(key.to_owned());
+        }
+        Ok(keys)
+    }
 }
 
-/// Structured JSON-RPC error payload.
+/// Structured JSON-RPC error payload (ADR 0005, ADR 0024).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct RpcError {
     pub code: i32,
     pub message: String,
@@ -159,6 +185,8 @@ impl<'de> Deserialize<'de> for RpcResponse {
             Id,
             Result,
             Error,
+            #[serde(other)]
+            Ignore,
         }
 
         struct RpcResponseVisitor;
@@ -200,6 +228,9 @@ impl<'de> Deserialize<'de> for RpcResponse {
                             }
                             error = Some(map.next_value::<RpcError>()?);
                         }
+                        Field::Ignore => {
+                            let _ = map.next_value::<de::IgnoredAny>()?;
+                        }
                     }
                 }
 
@@ -240,9 +271,8 @@ pub enum EventScope {
     Swarm(SwarmId),
 }
 
-/// Monotonically sequenced event envelope supporting reconnect replay (ADR 0005, PR-05).
+/// Monotonically sequenced event envelope supporting reconnect replay (ADR 0005, PR-05, ADR 0024).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct EventEnvelope {
     pub seq: u64,
     pub scope: EventScope,
@@ -323,11 +353,49 @@ mod tests {
     }
 
     #[test]
-    fn rpc_response_rejects_null_error_and_unknown_fields() {
+    fn rpc_response_rejects_null_error_and_ignores_unknown_fields_forward_compat() {
         assert!(serde_json::from_str::<RpcResponse>(r#"{"id":1,"error":null}"#).is_err());
-        assert!(
-            serde_json::from_str::<RpcResponse>(r#"{"id":1,"result":true,"extra":1}"#).is_err()
+
+        // Forward-compatible wire envelopes ignore unknown additive keys (ADR 0024).
+        let resp: RpcResponse =
+            serde_json::from_str(r#"{"id":1,"result":true,"extra":{"nested":2}}"#)
+                .expect("RpcResponse ignores unknown fields");
+        assert_eq!(resp, RpcResponse::ok(1u64, json!(true)));
+
+        let err_resp: RpcResponse = serde_json::from_str(
+            r#"{"id":"r2","error":{"code":-32044,"message":"skew","future_hint":"v3"},"meta":9}"#,
+        )
+        .expect("RpcError and RpcResponse ignore unknown fields");
+        assert_eq!(err_resp.error().unwrap().code, -32044);
+
+        let req: RpcRequest = serde_json::from_str(
+            r#"{"id":7,"method":"daemon.info","params":{"_must_understand":["strict_v3"]},"trace_id":"abc"}"#,
+        )
+        .expect("RpcRequest ignores unknown fields");
+        assert_eq!(req.must_understand().unwrap(), vec!["strict_v3".to_owned()]);
+
+        let bad_req = RpcRequest::new(
+            1u64,
+            "daemon.info",
+            json!({"_must_understand": "not-array"}),
         );
+        assert!(bad_req.must_understand().is_err());
+
+        let frame: ServerFrame = serde_json::from_str(
+            r#"{"frame":"event","seq":5,"scope":{"kind":"global"},"future_meta":true,"event":{"type":"future_event_v9","x":1}}"#,
+        )
+        .expect("EventEnvelope and DaemonEvent ignore unknown fields/variants");
+        match frame {
+            ServerFrame::Event(env) => {
+                assert_eq!(env.seq, 5);
+                assert_eq!(env.scope, EventScope::Global);
+                assert!(matches!(
+                    env.event,
+                    DaemonEvent::Unknown { ref event_type, .. } if event_type == "future_event_v9"
+                ));
+            }
+            other => panic!("expected event frame, got {other:?}"),
+        }
     }
 
     #[test]

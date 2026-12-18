@@ -8,12 +8,13 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use epsilon_proto::{
-    CrossNodeBudgetSummary, GatewayNodeSnapshot, InboundPolicyMode, NodeTrustTier, PeerId,
-    PeerRecord,
+    CrossNodeBudgetSummary, GatewayNodeSnapshot, InboundPolicyMode, MeshErrorKind, NodeHealthState,
+    NodeTrustTier, PeerId, PeerRecord, TransportPath,
 };
 
 use crate::html::{
-    connection_pill, format_compact_tokens, short_peer_id, trust_tier_class, trust_tier_label,
+    connection_pill, format_compact_tokens, format_transport_chip, node_health_badge,
+    short_peer_id, trust_tier_class, trust_tier_label,
 };
 use crate::icons;
 use crate::markdown::push_escaped;
@@ -27,6 +28,14 @@ struct JoinedPeer<'a> {
     trust_tier: NodeTrustTier,
     is_local: bool,
     online: Option<bool>,
+    health_state: Option<NodeHealthState>,
+    transport_path: TransportPath,
+    rtt_ms: Option<u32>,
+    active_addr: Option<&'a str>,
+    daemon_version: Option<&'a str>,
+    protocol_version: Option<u32>,
+    last_error_code: Option<MeshErrorKind>,
+    last_error: Option<&'a str>,
     can_enroll_ephemeral: bool,
     revoked: bool,
     direct_addrs: &'a [String],
@@ -247,17 +256,26 @@ fn render_mesh_card(state: &WebUiState, out: &mut String) {
 }
 
 fn render_peer_row(peer: &JoinedPeer<'_>, state: &WebUiState, out: &mut String) {
-    let dot_cls = if peer.revoked {
-        "is-revoked"
+    let effective_health = if peer.revoked || peer.health_state == Some(NodeHealthState::Revoked) {
+        NodeHealthState::Revoked
+    } else if let Some(hs) = peer.health_state {
+        hs
     } else if peer.online == Some(true) {
-        "is-online"
+        NodeHealthState::Online
     } else {
-        "is-offline"
+        NodeHealthState::Offline
     };
-    let row_cls = if peer.revoked {
-        "eps-diag-peer-item is-revoked"
-    } else {
-        "eps-diag-peer-item"
+
+    let dot_cls = match effective_health {
+        NodeHealthState::Revoked | NodeHealthState::AuthDenied => "is-revoked",
+        NodeHealthState::Online => "is-online",
+        NodeHealthState::Degraded | NodeHealthState::VersionSkew => "is-warn",
+        NodeHealthState::Offline => "is-offline",
+    };
+    let row_cls = match effective_health {
+        NodeHealthState::Revoked | NodeHealthState::AuthDenied => "eps-diag-peer-item is-revoked",
+        NodeHealthState::Degraded | NodeHealthState::VersionSkew => "eps-diag-peer-item is-warn",
+        NodeHealthState::Online | NodeHealthState::Offline => "eps-diag-peer-item",
     };
     let short_id = short_peer_id(peer.peer_id.as_str());
     let display_label = if peer.label.trim().is_empty() {
@@ -312,6 +330,34 @@ fn render_peer_row(peer: &JoinedPeer<'_>, state: &WebUiState, out: &mut String) 
     out.push_str("</code>");
 
     out.push_str(r#"<div class="eps-diag-badge-group">"#);
+    if let Some(transport_chip) = format_transport_chip(peer.transport_path, peer.rtt_ms, false) {
+        let _ = write!(
+            out,
+            r#"<span class="eps-diag-badge eps-diag-badge-accent eps-diag-mono" data-transport-path="{}">"#,
+            peer.transport_path.as_str()
+        );
+        push_escaped(out, &transport_chip);
+        out.push_str("</span>");
+    }
+    if let Some(ver) = peer.daemon_version.filter(|v| !v.trim().is_empty()) {
+        let proto_title = peer
+            .protocol_version
+            .map(|pv| format!("protocol v{pv}"))
+            .unwrap_or_else(|| "daemon version".to_owned());
+        out.push_str(r#"<span class="eps-diag-badge eps-diag-badge-local eps-diag-mono" title=""#);
+        push_escaped(out, &proto_title);
+        out.push_str(r#"">"#);
+        push_escaped(out, ver);
+        out.push_str("</span>");
+    }
+    let (health_cls, health_label) = node_health_badge(effective_health);
+    let _ = write!(
+        out,
+        r#"<span class="eps-diag-badge {health_cls}" data-health="{}">"#,
+        effective_health.as_str()
+    );
+    push_escaped(out, health_label);
+    out.push_str("</span>");
     let _ = write!(out, r#"<span class="eps-diag-badge {tier_cls}">"#);
     push_escaped(out, tier_label);
     out.push_str("</span>");
@@ -319,9 +365,6 @@ fn render_peer_row(peer: &JoinedPeer<'_>, state: &WebUiState, out: &mut String) 
         out.push_str(
             r#"<span class="eps-diag-badge eps-diag-badge-delegate" title="Delegated authority to enroll EphemeralVm peers">Can Enroll Ephemeral</span>"#,
         );
-    }
-    if peer.revoked {
-        out.push_str(r#"<span class="eps-diag-badge eps-diag-badge-revoked">Revoked</span>"#);
     }
     out.push_str("</div></div>");
 
@@ -336,6 +379,13 @@ fn render_peer_row(peer: &JoinedPeer<'_>, state: &WebUiState, out: &mut String) 
             push_escaped(out, addr);
             out.push_str("</code>");
         }
+    } else if let Some(active) = peer.active_addr.filter(|a| !a.trim().is_empty()) {
+        has_endpoint = true;
+        out.push_str(
+            r#"<span class="eps-diag-endpoint-tag">active</span><code class="eps-diag-code">"#,
+        );
+        push_escaped(out, active);
+        out.push_str("</code>");
     }
     if let Some(relay) = effective_relay {
         has_endpoint = true;
@@ -367,7 +417,25 @@ fn render_peer_row(peer: &JoinedPeer<'_>, state: &WebUiState, out: &mut String) 
     } else {
         out.push_str(r#"<span class="eps-diag-meta">not refreshed</span>"#);
     }
-    out.push_str("</div></li>");
+    out.push_str("</div>");
+
+    if effective_health != NodeHealthState::Online
+        && (peer.last_error.is_some_and(|e| !e.trim().is_empty()) || peer.last_error_code.is_some())
+    {
+        out.push_str(r#"<div class="eps-diag-peer-error" role="status">"#);
+        if let Some(code) = peer.last_error_code {
+            out.push_str(r#"<span class="eps-diag-code">"#);
+            push_escaped(out, code.as_str());
+            out.push_str("</span>");
+        }
+        if let Some(err) = peer.last_error.filter(|e| !e.trim().is_empty()) {
+            out.push_str(r#"<span class="eps-diag-peer-error-msg">"#);
+            push_escaped(out, err);
+            out.push_str("</span>");
+        }
+        out.push_str("</div>");
+    }
+    out.push_str("</li>");
 }
 
 fn render_daemon_card(state: &WebUiState, out: &mut String) {
@@ -753,6 +821,22 @@ fn collect_joined_peers<'a>(state: &'a WebUiState) -> Vec<JoinedPeer<'a>> {
                 trust_tier: peer.trust_tier,
                 is_local,
                 online: None,
+                health_state: if peer.revoked {
+                    Some(NodeHealthState::Revoked)
+                } else {
+                    None
+                },
+                transport_path: if is_local {
+                    TransportPath::Local
+                } else {
+                    TransportPath::Unknown
+                },
+                rtt_ms: None,
+                active_addr: None,
+                daemon_version: None,
+                protocol_version: None,
+                last_error_code: None,
+                last_error: None,
                 can_enroll_ephemeral: peer.can_enroll_ephemeral,
                 revoked: peer.revoked,
                 direct_addrs: peer.direct_addrs.as_slice(),
@@ -787,8 +871,17 @@ fn join_node_and_peer<'a>(
         trust_tier: node.trust_tier,
         is_local: node.is_local,
         online: Some(node.online),
+        health_state: node.health_state,
+        transport_path: node.transport_path,
+        rtt_ms: node.rtt_ms,
+        active_addr: node.active_addr.as_deref(),
+        daemon_version: node.daemon_version.as_deref(),
+        protocol_version: node.protocol_version,
+        last_error_code: node.last_error_code,
+        last_error: node.last_error.as_deref(),
         can_enroll_ephemeral: peer.is_some_and(|p| p.can_enroll_ephemeral),
-        revoked: peer.is_some_and(|p| p.revoked),
+        revoked: peer.is_some_and(|p| p.revoked)
+            || node.health_state == Some(NodeHealthState::Revoked),
         direct_addrs: peer.map(|p| p.direct_addrs.as_slice()).unwrap_or(&[]),
         relay_url: peer.and_then(|p| p.relay_url.as_deref()),
         last_refreshed_ms: node.last_refreshed_ms,
@@ -986,6 +1079,15 @@ mod tests {
                 swarms: Vec::new(),
                 sessions: Vec::new(),
                 last_refreshed_ms: Some(1_700_000_000_000),
+                health_state: None,
+                transport_path: Default::default(),
+                rtt_ms: None,
+                active_addr: None,
+                daemon_version: None,
+                protocol_version: None,
+                cert_expires_at_ms: None,
+                last_error_code: None,
+                last_error: None,
             },
             GatewayNodeSnapshot {
                 peer_id: dev_pid.clone(),
@@ -998,6 +1100,15 @@ mod tests {
                 swarms: Vec::new(),
                 sessions: Vec::new(),
                 last_refreshed_ms: Some(42_000),
+                health_state: None,
+                transport_path: Default::default(),
+                rtt_ms: None,
+                active_addr: None,
+                daemon_version: None,
+                protocol_version: None,
+                cert_expires_at_ms: None,
+                last_error_code: None,
+                last_error: None,
             },
         ];
 
@@ -1196,6 +1307,15 @@ mod tests {
             swarms: Vec::new(),
             sessions: Vec::new(),
             last_refreshed_ms: None,
+            health_state: Some(NodeHealthState::VersionSkew),
+            transport_path: TransportPath::Relay,
+            rtt_ms: Some(42),
+            active_addr: Some(xss.to_owned()),
+            daemon_version: Some(xss.to_owned()),
+            protocol_version: Some(1),
+            cert_expires_at_ms: None,
+            last_error_code: Some(MeshErrorKind::VersionSkew),
+            last_error: Some(xss.to_owned()),
         }];
         state.mesh_peers = vec![PeerRecord {
             peer_id: pid.clone(),
@@ -1273,5 +1393,189 @@ mod tests {
         assert_eq!(budget_bar_bucket(50, 100), 50);
         assert_eq!(budget_bar_bucket(83, 100), 85);
         assert_eq!(budget_bar_bucket(150, 100), 100);
+    }
+
+    #[test]
+    fn renders_transport_path_rtt_health_state_version_and_inline_errors() {
+        let mut state = WebUiState::new();
+        state.diagnostics_open = true;
+
+        let local_pid = PeerId::parse("peer-local-laptop-1111").expect("peer");
+        let direct_pid = PeerId::parse("peer-orcrist-direct-2222").expect("peer");
+        let relay_pid = PeerId::parse("peer-cloud-relay-3333").expect("peer");
+        let revoked_pid = PeerId::parse("peer-old-box-revoked-4444").expect("peer");
+        let skew_pid = PeerId::parse("peer-legacy-skew-5555").expect("peer");
+        let denied_pid = PeerId::parse("peer-auth-denied-6666").expect("peer");
+
+        state.local_peer_id = Some(local_pid.clone());
+        state.mesh_nodes = vec![
+            GatewayNodeSnapshot {
+                peer_id: local_pid.clone(),
+                label: "laptop".to_owned(),
+                trust_tier: NodeTrustTier::OwnerDevice,
+                is_local: true,
+                online: true,
+                capabilities: NodeCapabilities::default(),
+                projects: Vec::new(),
+                swarms: Vec::new(),
+                sessions: Vec::new(),
+                last_refreshed_ms: Some(1_000),
+                health_state: Some(NodeHealthState::Online),
+                transport_path: TransportPath::Local,
+                rtt_ms: None,
+                active_addr: None,
+                daemon_version: Some("0.5.0".to_owned()),
+                protocol_version: Some(2),
+                cert_expires_at_ms: None,
+                last_error_code: None,
+                last_error: None,
+            },
+            GatewayNodeSnapshot {
+                peer_id: direct_pid.clone(),
+                label: "orcrist".to_owned(),
+                trust_tier: NodeTrustTier::DevServer,
+                is_local: false,
+                online: true,
+                capabilities: NodeCapabilities::default(),
+                projects: Vec::new(),
+                swarms: Vec::new(),
+                sessions: Vec::new(),
+                last_refreshed_ms: Some(2_000),
+                health_state: Some(NodeHealthState::Online),
+                transport_path: TransportPath::DirectQuic,
+                rtt_ms: Some(3),
+                active_addr: Some("10.0.0.8:4433".to_owned()),
+                daemon_version: Some("0.5.0".to_owned()),
+                protocol_version: Some(2),
+                cert_expires_at_ms: None,
+                last_error_code: None,
+                last_error: None,
+            },
+            GatewayNodeSnapshot {
+                peer_id: relay_pid.clone(),
+                label: "cloud-runner".to_owned(),
+                trust_tier: NodeTrustTier::DevServer,
+                is_local: false,
+                online: true,
+                capabilities: NodeCapabilities::default(),
+                projects: Vec::new(),
+                swarms: Vec::new(),
+                sessions: Vec::new(),
+                last_refreshed_ms: Some(3_000),
+                health_state: Some(NodeHealthState::Online),
+                transport_path: TransportPath::Relay,
+                rtt_ms: Some(35),
+                active_addr: None,
+                daemon_version: Some("0.5.0".to_owned()),
+                protocol_version: Some(2),
+                cert_expires_at_ms: None,
+                last_error_code: None,
+                last_error: None,
+            },
+            GatewayNodeSnapshot {
+                peer_id: revoked_pid.clone(),
+                label: "retired-node".to_owned(),
+                trust_tier: NodeTrustTier::DevServer,
+                is_local: false,
+                online: false,
+                capabilities: NodeCapabilities::default(),
+                projects: Vec::new(),
+                swarms: Vec::new(),
+                sessions: Vec::new(),
+                last_refreshed_ms: Some(4_000),
+                health_state: Some(NodeHealthState::Revoked),
+                transport_path: TransportPath::Unreachable,
+                rtt_ms: None,
+                active_addr: None,
+                daemon_version: None,
+                protocol_version: None,
+                cert_expires_at_ms: None,
+                last_error_code: Some(MeshErrorKind::PeerRevoked),
+                last_error: Some("certificate revoked by owner".to_owned()),
+            },
+            GatewayNodeSnapshot {
+                peer_id: skew_pid.clone(),
+                label: "legacy-node".to_owned(),
+                trust_tier: NodeTrustTier::DevServer,
+                is_local: false,
+                online: false,
+                capabilities: NodeCapabilities::default(),
+                projects: Vec::new(),
+                swarms: Vec::new(),
+                sessions: Vec::new(),
+                last_refreshed_ms: Some(5_000),
+                health_state: Some(NodeHealthState::VersionSkew),
+                transport_path: TransportPath::Relay,
+                rtt_ms: Some(50),
+                active_addr: None,
+                daemon_version: Some("0.2.0".to_owned()),
+                protocol_version: Some(1),
+                cert_expires_at_ms: None,
+                last_error_code: Some(MeshErrorKind::VersionSkew),
+                last_error: Some("remote protocol v1 incompatible with min v2".to_owned()),
+            },
+            GatewayNodeSnapshot {
+                peer_id: denied_pid.clone(),
+                label: "locked-box".to_owned(),
+                trust_tier: NodeTrustTier::DevServer,
+                is_local: false,
+                online: false,
+                capabilities: NodeCapabilities::default(),
+                projects: Vec::new(),
+                swarms: Vec::new(),
+                sessions: Vec::new(),
+                last_refreshed_ms: Some(6_000),
+                health_state: Some(NodeHealthState::AuthDenied),
+                transport_path: TransportPath::DirectQuic,
+                rtt_ms: Some(5),
+                active_addr: None,
+                daemon_version: Some("0.5.0".to_owned()),
+                protocol_version: Some(2),
+                cert_expires_at_ms: None,
+                last_error_code: Some(MeshErrorKind::AuthDenied),
+                last_error: Some("inbound policy denied request".to_owned()),
+            },
+        ];
+
+        // Capability checks reflect live health and trust tier cleanly.
+        assert!(state.is_peer_writable(&local_pid));
+        assert!(state.is_peer_writable(&direct_pid));
+        assert!(state.is_peer_writable(&relay_pid));
+        assert!(!state.is_peer_writable(&revoked_pid));
+        assert!(!state.is_peer_writable(&skew_pid));
+        assert!(!state.is_peer_writable(&denied_pid));
+
+        let mut diag_html = String::new();
+        render_diagnostics_drawer(&state, &mut diag_html);
+
+        // Transport path + RTT chips
+        assert!(diag_html.contains("direct 3ms"));
+        assert!(diag_html.contains("relay 35ms"));
+        assert!(diag_html.contains(r#"data-transport-path="direct_quic""#));
+        assert!(diag_html.contains(r#"data-transport-path="relay""#));
+        assert!(diag_html.contains(r#"data-transport-path="local""#));
+
+        // Version chips
+        assert!(diag_html.contains("0.5.0"));
+        assert!(diag_html.contains("0.2.0"));
+
+        // Health chips + inline errors for degraded/revoked/version_skew/auth_denied peers
+        assert!(diag_html.contains(r#"data-health="online""#));
+        assert!(diag_html.contains(r#"data-health="revoked""#));
+        assert!(diag_html.contains(r#"data-health="version_skew""#));
+        assert!(diag_html.contains(r#"data-health="auth_denied""#));
+        assert!(diag_html.contains("peer_revoked"));
+        assert!(diag_html.contains("certificate revoked by owner"));
+        assert!(diag_html.contains("remote protocol v1 incompatible with min v2"));
+        assert!(diag_html.contains("inbound policy denied request"));
+        assert!(!diag_html.contains("style="));
+
+        // Sidebar devices strip also surfaces compact transport path + health chips.
+        let app_html = state.render_app_html();
+        assert!(app_html.contains("direct 3ms"));
+        assert!(app_html.contains("relay 35ms"));
+        assert!(app_html.contains("revoked"));
+        assert!(app_html.contains("version_skew"));
+        assert!(!app_html.contains("style="));
     }
 }

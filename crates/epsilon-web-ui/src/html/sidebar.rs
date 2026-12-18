@@ -5,11 +5,13 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-use epsilon_proto::{CrossNodeBudgetSummary, MemberState, ProjectRecord, UserAgentPlacement};
+use epsilon_proto::{
+    CrossNodeBudgetSummary, MemberState, NodeHealthState, ProjectRecord, UserAgentPlacement,
+};
 
 use crate::html::{
-    escape_html, format_compact_tokens, member_dot_class, member_state_label, session_dot_class,
-    short_path,
+    escape_html, format_compact_tokens, format_transport_chip, member_dot_class,
+    member_state_label, session_dot_class, short_path,
 };
 use crate::icons;
 use crate::state::{SwarmKey, WebSwarmSummary, WebUiState};
@@ -490,23 +492,57 @@ fn render_devices_strip(state: &WebUiState, out: &mut String) {
     );
     out.push_str(r#"<div class="eps-devices-strip">"#);
     for node in &state.mesh_nodes {
-        let dot_tone = if node.online {
-            "is-online"
-        } else {
-            "is-offline"
+        let health = state.effective_node_health(node);
+        let dot_tone = match health {
+            NodeHealthState::Online => "is-online",
+            NodeHealthState::Degraded | NodeHealthState::VersionSkew => "is-warn",
+            NodeHealthState::Revoked | NodeHealthState::AuthDenied => "is-revoked",
+            NodeHealthState::Offline => "is-offline",
         };
         let label = sanitize_human_label(&node.label, "device");
         let status_word = if node.is_local {
             "This device"
-        } else if node.online {
-            "Online"
         } else {
-            "Offline"
+            health.as_str()
         };
-        let title_attr = escape_html(&format!("{label} · {status_word}"));
+        let transport_chip = format_transport_chip(node.transport_path, node.rtt_ms, node.is_local);
+        let mut title_parts = vec![format!("{label} · {status_word}")];
+        if let Some(chip) = &transport_chip {
+            title_parts.push(chip.clone());
+        }
+        if let Some(ver) = node
+            .daemon_version
+            .as_deref()
+            .filter(|v| !v.trim().is_empty())
+        {
+            title_parts.push(format!("v{ver}"));
+        }
+        if let Some(err) = node.last_error.as_deref().filter(|e| !e.trim().is_empty()) {
+            title_parts.push(err.to_owned());
+        }
+        let title_attr = escape_html(&title_parts.join(" · "));
+        let badge_html = match health {
+            NodeHealthState::Revoked
+            | NodeHealthState::VersionSkew
+            | NodeHealthState::AuthDenied => {
+                format!(
+                    r#"<span class="eps-device-meta">{}</span>"#,
+                    escape_html(health.as_str())
+                )
+            }
+            _ => transport_chip
+                .as_deref()
+                .map(|c| {
+                    format!(
+                        r#"<span class="eps-device-meta eps-tabular">{}</span>"#,
+                        escape_html(c)
+                    )
+                })
+                .unwrap_or_default(),
+        };
         let _ = write!(
             out,
-            r#"<span class="eps-device-pill" title="{title_attr}"><span class="eps-presence-dot {dot_tone}" aria-hidden="true"></span><span class="eps-device-label">{}</span></span>"#,
+            r#"<span class="eps-device-pill" title="{title_attr}"><span class="eps-presence-dot {dot_tone}" aria-hidden="true"></span><span class="eps-device-label">{}</span>{badge_html}</span>"#,
             escape_html(&label)
         );
     }

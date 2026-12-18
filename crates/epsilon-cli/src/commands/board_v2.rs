@@ -15,11 +15,7 @@ use super::{
     print_json, read_optional_text_or_file, resolve_swarm_id,
 };
 
-pub(super) async fn run_board_v2_command(
-    client: &RpcClient,
-    node_target: Option<&str>,
-    args: BoardArgs,
-) -> CliResult<()> {
+pub(super) async fn run_board_v2_command(client: &RpcClient, args: BoardArgs) -> CliResult<()> {
     let json_out = args.json;
     match args.command {
         BoardCommands::Post {
@@ -43,7 +39,6 @@ pub(super) async fn run_board_v2_command(
             {
                 return run_board_command_legacy(
                     client,
-                    node_target,
                     BoardArgs {
                         json: json_out,
                         command: BoardCommands::Post {
@@ -166,7 +161,6 @@ pub(super) async fn run_board_v2_command(
             if kind.is_none() && thread.is_none() && !open_only {
                 return run_board_command_legacy(
                     client,
-                    node_target,
                     BoardArgs {
                         json: json_out,
                         command: BoardCommands::Tail {
@@ -205,14 +199,7 @@ pub(super) async fn run_board_v2_command(
                 }
             }
 
-            let mut val = crate::status::call_read_rpc_with_node(
-                client,
-                node_target,
-                Some(swarm_id.as_str()),
-                "board.list",
-                params,
-            )
-            .await?;
+            let mut val = client.call("board.list", params).await?;
             if let Some(n) = limit {
                 trim_json_array_tail(&mut val, "messages", n);
                 trim_json_array_tail(&mut val, "entries", n);
@@ -282,17 +269,15 @@ pub(super) async fn run_board_v2_command(
         }
         BoardCommands::Threads { swarm, open_only } => {
             let swarm_id = resolve_swarm_id(swarm)?;
-            let val = crate::status::call_read_rpc_with_node(
-                client,
-                node_target,
-                Some(swarm_id.as_str()),
-                "board.threads",
-                json!({
-                    "swarm_id": swarm_id,
-                    "open_only": open_only,
-                }),
-            )
-            .await?;
+            let val = client
+                .call(
+                    "board.threads",
+                    json!({
+                        "swarm_id": swarm_id,
+                        "open_only": open_only,
+                    }),
+                )
+                .await?;
             if json_out {
                 print_json(&val)?;
             } else {
@@ -312,19 +297,17 @@ pub(super) async fn run_board_v2_command(
         }
         BoardCommands::Open { swarm } => {
             let swarm_id = resolve_swarm_id(swarm)?;
-            let val = crate::status::call_read_rpc_with_node(
-                client,
-                node_target,
-                Some(swarm_id.as_str()),
-                "board.list",
-                json!({
-                    "swarm_id": swarm_id,
-                    "canonical": true,
-                    "kind": BoardEntryKind::DecisionRequest,
-                    "open_only": true,
-                }),
-            )
-            .await?;
+            let val = client
+                .call(
+                    "board.list",
+                    json!({
+                        "swarm_id": swarm_id,
+                        "canonical": true,
+                        "kind": BoardEntryKind::DecisionRequest,
+                        "open_only": true,
+                    }),
+                )
+                .await?;
             if json_out {
                 print_json(&val)?;
             } else {

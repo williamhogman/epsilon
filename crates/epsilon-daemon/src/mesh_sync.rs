@@ -9,16 +9,17 @@ use std::sync::atomic::{Ordering, compiler_fence};
 use std::time::Duration;
 
 use epsilon_bus::{
-    CHACHA20_POLY1305_KEY_LEN, ChaCha20Poly1305Cipher, Ed25519Verifier, RendezvousClient, SwarmKey,
+    AuthorizedNode, CHACHA20_POLY1305_KEY_LEN, ChaCha20Poly1305Cipher, Ed25519Verifier,
+    RendezvousClient, SwarmKey,
 };
 use epsilon_core::{
     AppliedSyncOutcome, BusTransport, CoreError, CoreResult, WakeUpDelivery, join_posix_path,
-    validate_project_slug,
+    validate_project_slug, verify_signed_peer_endpoint_record,
 };
 use epsilon_proto::{
     ALPN_MESH_CTRL, ALPN_RPC_PROXY, ALPN_SWARM_SYNC, BoardEntry, BoardMessage, EpochFenceNotice,
-    NodeTrustTier, PeerId, ProjectSpendReport, RemoteProjectSummary, RpcError, StreamScope,
-    SwarmId, SyncEnvelope,
+    NodeTrustTier, PeerId, ProjectSpendReport, RemoteProjectSummary, RpcError,
+    SignedPeerEndpointRecord, StreamScope, SwarmId, SyncEnvelope,
 };
 use futures::FutureExt;
 use serde::{Deserialize, Serialize};
@@ -59,7 +60,7 @@ const MAX_DEMUX_KEYS: usize = 256;
 pub(crate) struct InboundBusDemux {
     swarm_sync: BTreeMap<SwarmId, VecDeque<(PeerId, SyncEnvelope)>>,
     mesh_ctrl: VecDeque<(PeerId, Vec<u8>)>,
-    rpc_proxy: VecDeque<(PeerId, Vec<u8>)>,
+    rpc_proxy: VecDeque<(PeerId, Vec<u8>, Option<AuthorizedNode>)>,
     other_alpn: BTreeMap<String, VecDeque<(PeerId, Vec<u8>)>>,
 }
 
@@ -82,11 +83,16 @@ impl InboundBusDemux {
         self.mesh_ctrl.push_back((from, payload));
     }
 
-    fn push_rpc_proxy(&mut self, from: PeerId, payload: Vec<u8>) {
+    fn push_rpc_proxy(
+        &mut self,
+        from: PeerId,
+        payload: Vec<u8>,
+        auth_node: Option<AuthorizedNode>,
+    ) {
         if self.rpc_proxy.len() >= MAX_DEMUX_QUEUE_PER_KEY {
             self.rpc_proxy.pop_front();
         }
-        self.rpc_proxy.push_back((from, payload));
+        self.rpc_proxy.push_back((from, payload, auth_node));
     }
 
     fn push_other_alpn(&mut self, alpn: String, from: PeerId, payload: Vec<u8>) {
@@ -101,6 +107,16 @@ impl InboundBusDemux {
     }
 
     pub(crate) fn push_raw_frame(&mut self, from_peer: PeerId, alpn: String, payload: Vec<u8>) {
+        self.push_authenticated_frame(from_peer, alpn, payload, None);
+    }
+
+    pub(crate) fn push_authenticated_frame(
+        &mut self,
+        from_peer: PeerId,
+        alpn: String,
+        payload: Vec<u8>,
+        auth_node: Option<AuthorizedNode>,
+    ) {
         if alpn == ALPN_SWARM_SYNC {
             match serde_json::from_slice::<SyncEnvelope>(&payload) {
                 Ok(env) => self.push_swarm_sync(from_peer, env),
@@ -113,14 +129,15 @@ impl InboundBusDemux {
         } else if alpn == ALPN_MESH_CTRL {
             self.push_mesh_ctrl(from_peer, payload);
         } else if alpn == ALPN_RPC_PROXY {
-            self.push_rpc_proxy(from_peer, payload);
+            self.push_rpc_proxy(from_peer, payload, auth_node);
         } else {
             self.push_other_alpn(alpn, from_peer, payload);
         }
     }
 }
 
-/// Wire control-plane messages exchanged over `ALPN_MESH_CTRL` (`[D66]`, `[D69]`, `[D71]`, ADR 0019).
+/// Wire control-plane messages exchanged over `ALPN_MESH_CTRL` (`[D66]`, `[D69]`, `[D71]`, ADR 0019,
+/// ADR 0024).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MeshControlFrame {
@@ -135,6 +152,14 @@ pub enum MeshControlFrame {
     EpochFence { notice: EpochFenceNotice },
     /// Best-effort cross-node project token spend report (`[D71]`, ADR 0019).
     BudgetSpendReport { reports: Vec<ProjectSpendReport> },
+    /// Layer-C signed peer endpoint gossip announcing updated direct addresses / relay URL
+    /// across restarts and network changes (ADR 0024).
+    EndpointAnnounce {
+        endpoint_record: SignedPeerEndpointRecord,
+    },
+    /// Forward-compatible fallback for unrecognized future `ALPN_MESH_CTRL` frame kinds (ADR 0024).
+    #[serde(other)]
+    Unknown,
 }
 
 /// Durable non-secret per-swarm rendezvous cursor and push-deduplication state stored in
@@ -610,20 +635,26 @@ impl DaemonState {
         };
         let mut drained = 0usize;
         for _ in 0..MAX_DIRECT_DRAIN_FRAMES {
-            let maybe_ready = transport.recv_frame().now_or_never();
+            let maybe_ready = transport.recv_authenticated_frame().now_or_never();
             let Some(frame_res) = maybe_ready else {
                 break;
             };
-            let Some((from_peer, alpn, payload)) = frame_res? else {
+            let Some(auth_frame) = frame_res? else {
                 break;
             };
-            if payload.len() > MAX_SYNC_FRAME_BYTES {
+            if auth_frame.payload.len() > MAX_SYNC_FRAME_BYTES {
                 return Err(CoreError::InvalidState(format!(
-                    "inbound frame on '{alpn}' exceeded {MAX_SYNC_FRAME_BYTES} bytes"
+                    "inbound frame on '{}' exceeded {MAX_SYNC_FRAME_BYTES} bytes",
+                    auth_frame.alpn
                 )));
             }
             let mut demux = self.inbound_bus_demux().lock().await;
-            demux.push_raw_frame(from_peer, alpn, payload);
+            demux.push_authenticated_frame(
+                auth_frame.from,
+                auth_frame.alpn,
+                auth_frame.payload,
+                auth_frame.auth_node,
+            );
             drained += 1;
         }
         Ok(drained)
@@ -653,13 +684,25 @@ impl DaemonState {
     pub async fn take_buffered_alpn_frames(&self, alpn: &str) -> Vec<(PeerId, Vec<u8>)> {
         let mut demux = self.inbound_bus_demux().lock().await;
         if alpn == ALPN_RPC_PROXY {
-            return std::mem::take(&mut demux.rpc_proxy).into_iter().collect();
+            return std::mem::take(&mut demux.rpc_proxy)
+                .into_iter()
+                .map(|(from, payload, _)| (from, payload))
+                .collect();
         }
         demux
             .other_alpn
             .remove(alpn)
             .map(|q| q.into_iter().collect())
             .unwrap_or_default()
+    }
+
+    /// Take all demux-buffered `ALPN_RPC_PROXY` frames preserving their handshake-verified
+    /// [`AuthorizedNode`] claims (`SEC-02`, ADR 0024).
+    pub(crate) async fn take_buffered_rpc_proxy_frames(
+        &self,
+    ) -> Vec<(PeerId, Vec<u8>, Option<AuthorizedNode>)> {
+        let mut demux = self.inbound_bus_demux().lock().await;
+        std::mem::take(&mut demux.rpc_proxy).into_iter().collect()
     }
 
     /// Take ONLY demux-buffered `MeshControlFrame::BudgetSpendReport` frames from `ALPN_MESH_CTRL`,
@@ -1224,6 +1267,54 @@ impl DaemonState {
                 }
                 self.ingest_remote_budget_reports(from_peer, reports).await;
                 Ok(Some(frame))
+            }
+            MeshControlFrame::EndpointAnnounce {
+                ref endpoint_record,
+            } => {
+                if endpoint_record.peer_id != *from_peer {
+                    return Err(CoreError::InvalidState(format!(
+                        "EndpointAnnounce from '{from_peer}' contains mismatched peer_id '{}'",
+                        endpoint_record.peer_id
+                    )));
+                }
+                verify_signed_peer_endpoint_record(
+                    endpoint_record,
+                    Some(from_peer),
+                    &Ed25519Verifier,
+                )?;
+
+                // Enforce monotonic endpoint_epoch_ms per peer so replayed stale records are ignored.
+                {
+                    let mut epochs = self.peer_endpoint_epochs().lock().await;
+                    if let Some(&last_epoch) = epochs.get(from_peer)
+                        && endpoint_record.endpoint_epoch_ms <= last_epoch
+                    {
+                        return Ok(None);
+                    }
+                    epochs.insert(from_peer.clone(), endpoint_record.endpoint_epoch_ms);
+                }
+
+                if let Some(transport) = self.iroh_transport().await {
+                    transport
+                        .apply_observed_peer_endpoint(
+                            endpoint_record.peer_id.clone(),
+                            endpoint_record.direct_addrs.clone(),
+                            endpoint_record.relay_url.clone(),
+                        )
+                        .await?;
+                }
+                self.persist_observed_peer_endpoint(
+                    &endpoint_record.peer_id,
+                    &endpoint_record.direct_addrs,
+                    endpoint_record.relay_url.as_deref(),
+                    self.clock().now_ms(),
+                )
+                .await;
+                Ok(Some(frame))
+            }
+            MeshControlFrame::Unknown => {
+                warn!("ignoring unrecognized future ALPN_MESH_CTRL frame from '{from_peer}'");
+                Ok(None)
             }
         }
     }

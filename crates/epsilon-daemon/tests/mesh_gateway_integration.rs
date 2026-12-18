@@ -619,9 +619,10 @@ async fn live_rpc_proxy_allowlist_ephemeral_scoping_spoofing_snapshot_and_budget
     );
 
     // -------------------------------------------------------------------------
-    // Test 2: Mutating/sensitive methods HARD-REJECTED fail-closed (both local AND wire)!
+    // Test 2: LocalOnly methods HARD-REJECTED fail-closed (both local AND wire),
+    // and EphemeralVm hard-denied ProjectMutate on receiver (ADR 0024)!
     // -------------------------------------------------------------------------
-    for forbidden_method in ["session.prompt", "policy.set", "swarm.kill", "mesh.revoke"] {
+    for forbidden_method in ["policy.set", "mesh.revoke", "mesh.init", "mesh.tunnel.open"] {
         let err = rpc_laptop
             .call(
                 "mesh.gateway.proxy",
@@ -632,10 +633,14 @@ async fn live_rpc_proxy_allowlist_ephemeral_scoping_spoofing_snapshot_and_budget
                 }),
             )
             .await
-            .expect_err("forbidden method must be hard-rejected");
+            .expect_err("LocalOnly method must be hard-rejected");
         assert!(
-            matches!(err, RpcClientError::Rpc { code, .. } if code == error_codes::INVALID_STATE),
-            "expected INVALID_STATE for {forbidden_method}, got {err:?}"
+            matches!(
+                err,
+                RpcClientError::Rpc { code, .. }
+                    if code == epsilon_proto::MeshErrorKind::AuthDenied.rpc_error_code()
+            ),
+            "expected AuthDenied for {forbidden_method}, got {err:?}"
         );
     }
 
@@ -652,6 +657,7 @@ async fn live_rpc_proxy_allowlist_ephemeral_scoping_spoofing_snapshot_and_budget
         params: json!({ "default_dev_server": "auto" }),
         issued_at_ms: now_ms,
         expires_at_ms: now_ms + 10_000,
+        hop_count: 0,
         signature_hex: String::new(),
     };
     raw_forbidden.signature_hex = laptop_key.sign(&raw_forbidden.canonical_bytes());
@@ -668,11 +674,9 @@ async fn live_rpc_proxy_allowlist_ephemeral_scoping_spoofing_snapshot_and_budget
     let denial = handled[0].as_ref().expect("signed denial response");
     assert!(!denial.ok);
     assert!(
-        denial
-            .error
-            .as_deref()
-            .unwrap_or("")
-            .contains("strict read-only allowlist")
+        denial.error.as_deref().unwrap_or("").contains("local_only"),
+        "expected local-only denial, got {:?}",
+        denial.error
     );
     // Confirm `dev-server` policy was NOT mutated!
     let dev_policy = rpc_dev.call("policy.get", json!({})).await.unwrap();
@@ -1033,6 +1037,7 @@ async fn live_rpc_proxy_allowlist_ephemeral_scoping_spoofing_snapshot_and_budget
         params: json!({}),
         issued_at_ms: now_ms,
         expires_at_ms: now_ms + 10_000,
+        hop_count: 0,
         signature_hex: String::new(),
     };
     let vm_key =
@@ -1076,7 +1081,7 @@ async fn live_rpc_proxy_allowlist_ephemeral_scoping_spoofing_snapshot_and_budget
     assert!(disp_res.is_ok(), "pending approval dispatch succeeds");
 
     // `laptop` calls `mesh.gateway.snapshot { refresh_remote: true }` while `dev` serves the
-    // 4 read-only proxy calls (`project.list`, `swarm.list`, `swarm.status`, `session.list`).
+    // single consolidated `mesh.node.summary` proxy call (ADR 0024, replacing 4 legacy RTTs).
     let (snap_res, _) = tokio::join!(
         rpc_laptop.call(
             "mesh.gateway.snapshot",
@@ -1085,15 +1090,33 @@ async fn live_rpc_proxy_allowlist_ephemeral_scoping_spoofing_snapshot_and_budget
                 "timeout_ms": 30_000,
             }),
         ),
-        serve_rpc_proxy_frames(&dev, 4),
+        serve_rpc_proxy_frames(&dev, 1),
     );
     let snap: MeshGatewaySnapshot =
         serde_json::from_value(snap_res.expect("mesh.gateway.snapshot")).expect("parse snapshot");
 
     assert_eq!(snap.local_peer_id, peer_laptop);
     assert_eq!(snap.pending_approvals_count, 1);
-    // Active nodes: local `laptop` + active `dev-server` (revoked `ephemeral-vm` excluded!).
-    assert_eq!(snap.nodes.len(), 2);
+    // Nodes: local `laptop` + active `dev-server` + revoked `ephemeral-vm` surfaced explicitly
+    // with `NodeHealthState::Revoked` and `MeshErrorKind::PeerRevoked` (ADR 0024).
+    assert_eq!(snap.nodes.len(), 3);
+    let revoked_vm = snap
+        .nodes
+        .iter()
+        .find(|n| n.peer_id == peer_vm)
+        .expect("revoked vm node surfaced explicitly");
+    assert!(!revoked_vm.online);
+    assert_eq!(
+        revoked_vm.health_state,
+        Some(epsilon_proto::NodeHealthState::Revoked)
+    );
+    assert_eq!(
+        revoked_vm.last_error_code,
+        Some(epsilon_proto::MeshErrorKind::PeerRevoked)
+    );
+    assert!(revoked_vm.projects.is_empty());
+    assert!(revoked_vm.swarms.is_empty());
+    assert!(revoked_vm.sessions.is_empty());
 
     let local_node = snap.nodes.iter().find(|n| n.is_local).expect("local node");
     assert!(local_node.online);

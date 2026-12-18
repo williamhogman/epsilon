@@ -19,20 +19,22 @@ use std::sync::atomic::{AtomicU64, Ordering, compiler_fence};
 use std::time::Duration;
 
 use epsilon_bus::{
-    CHACHA20_POLY1305_KEY_LEN, ChaCha20Poly1305Cipher, Ed25519KeyPair, Ed25519KeyPairExt,
-    Ed25519Verifier, IrohBusConfig, IrohBusTransport, KeySource, RelayConfig, SwarmKey,
+    AuthorizedNode, CHACHA20_POLY1305_KEY_LEN, ChaCha20Poly1305Cipher, Ed25519KeyPair,
+    Ed25519KeyPairExt, Ed25519Verifier, IrohBusConfig, IrohBusTransport, KeySource,
+    PeerTransportTelemetry, RelayConfig, RendezvousClient, SwarmKey, sign_contact_card,
     validate_http_relay_url,
 };
 use epsilon_core::{
-    BusTransport, CoreError, CoreResult, EnvelopeCipher, MeshNodeAuthorizer, MultiScopeAuthorizer,
-    PeerStore, constant_time_eq, encode_base64, issue_delegated_ephemeral_cert,
-    issue_root_node_cert,
+    CoreError, CoreResult, EnvelopeCipher, MeshNodeAuthorizer, MultiScopeAuthorizer, PeerStore,
+    constant_time_eq, encode_base64, issue_delegated_ephemeral_cert, issue_root_node_cert,
+    sign_peer_endpoint_record,
 };
 use epsilon_proto::{
     ALPN_DISPATCH, ALPN_MESH_CTRL, ALPN_RPC_PROXY, ALPN_SWARM_SYNC, DispatchWireFrame,
     MAX_NODE_LABEL_LEN, MESH_INVITE_TOKEN_VERSION, MeshInviteToken, NodeCapabilities,
-    NodeCertClaims, NodeTrustTier, PeerId, PeerRecord, ProjectSlug, RemoteDispatchRequest,
-    RpcError, RpcProxyRequest, RpcProxyWireFrame, SignedNodeCert,
+    NodeCertClaims, NodeHealthState, NodeTrustTier, PeerId, PeerRecord, ProjectSlug,
+    RemoteDispatchRequest, RpcError, RpcProxyRequest, RpcProxyWireFrame, SignedNodeCert,
+    SignedPeerEndpointRecord, StreamScope, TransportPath,
 };
 use rand::TryRngCore;
 use rand::rngs::OsRng;
@@ -43,6 +45,9 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 use tracing::warn;
 
+use crate::mesh_authz::{RpcCallerContext, VerifiedMeshPeer};
+use crate::mesh_sync::MeshControlFrame;
+use crate::server::serve_stream_with_caller;
 use crate::state::{DaemonState, map_core_err, map_serde_err, parse_optional_params, parse_params};
 
 /// Default validity window for a root-issued node certificate when `ttl_ms` is omitted (365 days).
@@ -68,13 +73,23 @@ const IROH_ONLINE_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_INBOUND_IROH_CONCURRENCY: usize = 16;
 
 /// Bounded FIFO buffer for inbound `iroh` request frames awaiting a concurrency permit so
-/// `transport.recv_frame()` NEVER blocks on `Semaphore::acquire_owned()` and inline
+/// `transport.recv_authenticated_frame()` NEVER blocks on `Semaphore::acquire_owned()` and inline
 /// `RpcProxyResponse` / `DispatchAck` delivery can never be starved (`PR-08`).
 const MAX_INBOUND_IROH_QUEUE: usize = 128;
+
+/// Bounded maximum concurrent active `/epsilon/rpc/1` remote RPC streams per daemon (`SEC-12`).
+const MAX_CONCURRENT_REMOTE_RPC_STREAMS: usize = 64;
+
+/// Filename under `<home>/mesh/` storing the soft hint for the last bound UDP port (ADR 0024).
+const LAST_UDP_PORT_FILENAME: &str = "last_udp_port";
+
+/// Short coalescing window for Layer-A peer endpoint persistence to `<home>/mesh/peers.json`.
+const ENDPOINT_PERSIST_DEBOUNCE: Duration = Duration::from_millis(25);
 
 enum InboundRequestJob {
     RpcProxy {
         from_peer: PeerId,
+        auth_node: Option<AuthorizedNode>,
         req: Box<RpcProxyRequest>,
     },
     Dispatch {
@@ -120,9 +135,13 @@ fn spawn_inbound_request_job(
     in_flight.spawn(async move {
         let _permit = permit;
         match job {
-            InboundRequestJob::RpcProxy { from_peer, req } => {
+            InboundRequestJob::RpcProxy {
+                from_peer,
+                auth_node,
+                req,
+            } => {
                 if let Err(err) = state
-                    .handle_inbound_rpc_proxy_request(&from_peer, *req)
+                    .handle_inbound_rpc_proxy_request_with_auth(&from_peer, auth_node, *req)
                     .await
                 {
                     warn!("rejecting inbound ALPN_RPC_PROXY request from '{from_peer}': {err}");
@@ -230,7 +249,6 @@ struct MeshPairParams {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct MeshListParams {}
 
 #[derive(Debug, Deserialize)]
@@ -314,6 +332,17 @@ impl DaemonState {
                 .ensure_live_iroh_transport(Some(authz), Some(cert))
                 .await?;
             register_active_peers_on_transport(&transport, &peer_store);
+            if self.config().enable_iroh_inbound_supervisor && !peer_store.peers().is_empty() {
+                let weak_state = Arc::downgrade(self);
+                let transport_clone = Arc::clone(&transport);
+                tokio::spawn(async move {
+                    if let Some(state) = weak_state.upgrade() {
+                        let _ = state
+                            .broadcast_local_endpoint_announce(&transport_clone)
+                            .await;
+                    }
+                });
+            }
         } else if self.config().enable_iroh_listener
             && matches!(
                 self.config().iroh_relay_config,
@@ -507,14 +536,22 @@ impl DaemonState {
                 let _ = transport.wait_online(IROH_ONLINE_WAIT_TIMEOUT).await;
             }
         }
-        let (iroh_listening, bound_addrs, relay_url) = match transport_opt {
+        let (iroh_listening, bound_addrs, relay_url, telemetry_map) = match transport_opt {
             Some(ref transport) => (
                 true,
                 format_bound_addrs(transport),
                 transport.local_relay_url(),
+                transport.all_peer_telemetry().await,
             ),
-            None => (false, Vec::new(), None),
+            None => (false, Vec::new(), None, std::collections::BTreeMap::new()),
         };
+
+        let peer_telemetry: Vec<Value> = peer_store
+            .peers()
+            .values()
+            .filter(|rec| rec.peer_id != peer_id)
+            .map(|rec| build_peer_telemetry_json(rec, &peer_store, telemetry_map.get(&rec.peer_id)))
+            .collect();
 
         let initialized = node_cert.is_some();
         let mesh_ca_public_key_hex = node_cert
@@ -539,6 +576,7 @@ impl DaemonState {
             "bound_addrs": bound_addrs,
             "peer_count": peer_count,
             "revoked_count": revoked_count,
+            "peer_telemetry": peer_telemetry,
         }))
     }
 
@@ -1071,17 +1109,46 @@ impl DaemonState {
         })?
         .map_err(map_core_err)?;
 
-        let peers: Vec<&PeerRecord> = peer_store.peers().values().collect();
+        let telemetry_map = match self.iroh_transport_slot().lock().await.clone() {
+            Some(transport) => transport.all_peer_telemetry().await,
+            None => std::collections::BTreeMap::new(),
+        };
+
+        let mut enriched_peers: Vec<Value> = Vec::with_capacity(peer_store.peers().len());
+        for rec in peer_store.peers().values() {
+            let mut val = serde_json::to_value(rec).map_err(map_serde_err)?;
+            if let Some(obj) = val.as_object_mut() {
+                let tel =
+                    build_peer_telemetry_json(rec, &peer_store, telemetry_map.get(&rec.peer_id));
+                if let Some(tel_obj) = tel.as_object() {
+                    for key in [
+                        "transport_path",
+                        "rtt_ms",
+                        "active_addr",
+                        "health_state",
+                        "daemon_version",
+                        "protocol_version",
+                        "cert_expires_at_ms",
+                    ] {
+                        if let Some(v) = tel_obj.get(key) {
+                            obj.insert(key.to_owned(), v.clone());
+                        }
+                    }
+                }
+            }
+            enriched_peers.push(val);
+        }
+
         let revoked_count = peer_store
             .revoked_peers()
             .len()
             .max(peer_store.revoked_cert_ids().len());
 
         Ok(json!({
-            "peers": serde_json::to_value(&peers).map_err(map_serde_err)?,
+            "peers": Value::Array(enriched_peers),
             "revoked_peers": serde_json::to_value(peer_store.revoked_peers()).map_err(map_serde_err)?,
             "revoked_cert_ids": serde_json::to_value(peer_store.revoked_cert_ids()).map_err(map_serde_err)?,
-            "peer_count": peers.len(),
+            "peer_count": peer_store.peers().len(),
             "revoked_count": revoked_count,
         }))
     }
@@ -1357,7 +1424,25 @@ impl DaemonState {
                     KeySource::InMemory(keypair),
                     self.config().iroh_relay_config.clone(),
                 )
-                .with_clock(Arc::clone(self.clock()));
+                .with_clock(Arc::clone(self.clock()))
+                .with_daemon_version(env!("CARGO_PKG_VERSION"));
+
+                let is_local_only_relay = matches!(
+                    self.config().iroh_relay_config,
+                    RelayConfig::DisabledLocalOnly
+                );
+                if let Some(explicit_port) = self.config().iroh_bind_port {
+                    cfg = cfg
+                        .with_bind_port(Some(explicit_port), self.config().iroh_bind_port_strict);
+                } else if !is_local_only_relay {
+                    let hint_path = self.mesh_last_udp_port_path();
+                    if let Ok(Some(port_hint)) =
+                        tokio::task::spawn_blocking(move || read_last_udp_port_hint(&hint_path))
+                            .await
+                    {
+                        cfg = cfg.with_bind_port(Some(port_hint), false);
+                    }
+                }
 
                 if let Some(authz) = mesh_authz {
                     cfg = cfg.with_multi_scope_authorizer(
@@ -1369,13 +1454,407 @@ impl DaemonState {
                 }
 
                 let bound = Arc::new(IrohBusTransport::bind(cfg).await?);
+                if !is_local_only_relay
+                    && let Some(port) = bound
+                        .bound_sockets()
+                        .into_iter()
+                        .find(|sock| sock.port() > 0)
+                        .map(|sock| sock.port())
+                {
+                    let mesh_dir = self.mesh_dir();
+                    let hint_path = self.mesh_last_udp_port_path();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        write_last_udp_port_hint(&mesh_dir, &hint_path, port)
+                    })
+                    .await;
+                }
                 *slot = Some(Arc::clone(&bound));
                 bound
             }
         };
 
         self.spawn_iroh_inbound_supervisor(Arc::clone(&transport));
+        self.spawn_iroh_rpc_stream_acceptor(Arc::clone(&transport));
+        self.spawn_iroh_endpoint_refresh_tasks(Arc::clone(&transport));
         Ok(transport)
+    }
+
+    pub(crate) fn mesh_last_udp_port_path(&self) -> PathBuf {
+        self.mesh_dir().join(LAST_UDP_PORT_FILENAME)
+    }
+
+    /// Spawn the dedicated `/epsilon/rpc/1` full-duplex QUIC stream acceptor draining
+    /// [`IrohBusTransport::take_rpc_stream_rx`] and serving each authenticated stream through
+    /// [`serve_stream_with_caller`] (`SEC-01..SEC-12`, ADR 0024).
+    pub(crate) fn spawn_iroh_rpc_stream_acceptor(
+        self: &Arc<Self>,
+        transport: Arc<IrohBusTransport>,
+    ) {
+        if self.is_draining() {
+            return;
+        }
+        let mut slot = self
+            .iroh_rpc_stream_acceptor_slot()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if slot.as_ref().is_some_and(|h| !h.is_finished()) {
+            return;
+        }
+        *slot = None;
+
+        let weak_state = Arc::downgrade(self);
+        let handle = tokio::spawn(async move {
+            let Some(mut rx) = transport.take_rpc_stream_rx().await else {
+                return;
+            };
+            let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_REMOTE_RPC_STREAMS));
+            let mut active: JoinSet<()> = JoinSet::new();
+            loop {
+                tokio::select! {
+                    maybe_stream = rx.recv() => {
+                        let Some(stream) = maybe_stream else {
+                            break;
+                        };
+                        let Some(state) = weak_state.upgrade() else {
+                            break;
+                        };
+                        let Ok(permit) = permits.clone().try_acquire_owned() else {
+                            warn!(
+                                "dropping inbound /epsilon/rpc/1 stream from '{}': concurrency limit ({MAX_CONCURRENT_REMOTE_RPC_STREAMS}) reached",
+                                stream.peer_id
+                            );
+                            continue;
+                        };
+                        let rev_rx = transport.subscribe_revocations();
+                        let caller = RpcCallerContext::MeshPeer(VerifiedMeshPeer {
+                            auth_node: stream.auth_node,
+                            hop_count: 0,
+                            negotiated_protocol: stream.negotiated_protocol,
+                            remote_daemon_version: stream.remote_daemon_version,
+                        });
+                        active.spawn(async move {
+                            let _permit = permit;
+                            let _ = serve_stream_with_caller(
+                                state,
+                                caller,
+                                stream.recv,
+                                stream.send,
+                                Some(rev_rx),
+                            )
+                            .await;
+                        });
+                    }
+                    Some(_) = active.join_next(), if !active.is_empty() => {}
+                }
+            }
+        });
+        *slot = Some(handle);
+    }
+
+    /// Spawn Layer-A peer endpoint persistence (`take_endpoint_observed_rx`) and Layer-C local
+    /// address change watcher (`watch_local_addr` -> `EndpointAnnounce`) tasks (ADR 0024).
+    pub(crate) fn spawn_iroh_endpoint_refresh_tasks(
+        self: &Arc<Self>,
+        transport: Arc<IrohBusTransport>,
+    ) {
+        if self.is_draining() {
+            return;
+        }
+        let mut slot = self
+            .iroh_endpoint_tasks_slot()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        slot.retain(|h| !h.is_finished());
+        if !slot.is_empty() {
+            return;
+        }
+
+        // Layer A: persist post-auth peer endpoint observations to `<home>/mesh/peers.json`.
+        {
+            let weak_state = Arc::downgrade(self);
+            let t_obs = Arc::clone(&transport);
+            slot.push(tokio::spawn(async move {
+                let Some(mut obs_rx) = t_obs.take_endpoint_observed_rx().await else {
+                    return;
+                };
+                while let Some(first) = obs_rx.recv().await {
+                    let mut batch = std::collections::BTreeMap::new();
+                    batch.insert(first.peer_id.clone(), first);
+                    // Short coalescing window to debounce bursts without delaying single updates.
+                    let deadline = tokio::time::Instant::now() + ENDPOINT_PERSIST_DEBOUNCE;
+                    loop {
+                        match tokio::time::timeout_at(deadline, obs_rx.recv()).await {
+                            Ok(Some(obs)) => {
+                                batch.insert(obs.peer_id.clone(), obs);
+                            }
+                            Ok(None) => {
+                                if let Some(state) = weak_state.upgrade() {
+                                    for obs in batch.into_values() {
+                                        state
+                                            .persist_observed_peer_endpoint(
+                                                &obs.peer_id,
+                                                &obs.direct_addrs,
+                                                obs.relay_url.as_deref(),
+                                                obs.observed_at_ms,
+                                            )
+                                            .await;
+                                    }
+                                }
+                                return;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let Some(state) = weak_state.upgrade() else {
+                        return;
+                    };
+                    for obs in batch.into_values() {
+                        state
+                            .persist_observed_peer_endpoint(
+                                &obs.peer_id,
+                                &obs.direct_addrs,
+                                obs.relay_url.as_deref(),
+                                obs.observed_at_ms,
+                            )
+                            .await;
+                    }
+                }
+            }));
+        }
+
+        // Layer C: watch local endpoint address changes and broadcast signed `EndpointAnnounce`
+        // to active paired peers whenever background inbound supervision is enabled.
+        if self.config().enable_iroh_inbound_supervisor {
+            let weak_state = Arc::downgrade(self);
+            let t_watch = Arc::clone(&transport);
+            slot.push(tokio::spawn(async move {
+                let mut watch_rx = t_watch.watch_local_addr();
+                while watch_rx.changed().await.is_ok() {
+                    let Some(state) = weak_state.upgrade() else {
+                        return;
+                    };
+                    let _ = state.broadcast_local_endpoint_announce(&t_watch).await;
+                }
+            }));
+        }
+    }
+
+    /// Persist newly observed `direct_addrs`, `relay_url`, and `last_seen_ms` for an active
+    /// non-revoked peer in `<home>/mesh/peers.json` (Layer A / Layer C, ADR 0024).
+    pub(crate) async fn persist_observed_peer_endpoint(
+        &self,
+        peer_id: &PeerId,
+        direct_addrs: &[String],
+        relay_url: Option<&str>,
+        observed_at_ms: u64,
+    ) {
+        if direct_addrs.is_empty() && relay_url.is_none() {
+            return;
+        }
+        let _mesh_guard = self.mesh_lock().lock().await;
+        let mesh_dir = self.mesh_dir();
+        let peers_path = self.mesh_peers_path();
+        let peer_id_owned = peer_id.clone();
+        let addrs_owned: Vec<String> = direct_addrs
+            .iter()
+            .take(MAX_DIRECT_ADDRS)
+            .cloned()
+            .collect();
+        let relay_owned = relay_url.map(str::to_owned);
+
+        let _ = tokio::task::spawn_blocking(move || -> CoreResult<()> {
+            let Some(mut store) =
+                read_private_json::<PeerStore>(&mesh_dir, &peers_path, MAX_MESH_JSON_BYTES)?
+            else {
+                return Ok(());
+            };
+            if store.is_peer_revoked(&peer_id_owned) {
+                return Ok(());
+            }
+            let Some(existing) = store.peers().get(&peer_id_owned).cloned() else {
+                return Ok(());
+            };
+            if existing.revoked {
+                return Ok(());
+            }
+            let mut updated = existing.clone();
+            let mut changed = false;
+            if !addrs_owned.is_empty() && updated.direct_addrs != addrs_owned {
+                updated.direct_addrs = addrs_owned;
+                changed = true;
+            }
+            if relay_owned.is_some() && updated.relay_url != relay_owned {
+                updated.relay_url = relay_owned;
+                changed = true;
+            }
+            if updated
+                .last_seen_ms
+                .is_none_or(|prev| observed_at_ms > prev)
+            {
+                updated.last_seen_ms = Some(observed_at_ms);
+                changed = true;
+            }
+            if changed {
+                let _ = store.upsert_peer(updated);
+                write_private_json_atomic(&mesh_dir, &peers_path, &store)?;
+            }
+            Ok(())
+        })
+        .await;
+    }
+
+    /// Build a freshly signed [`SignedPeerEndpointRecord`] for this daemon's live endpoint and
+    /// broadcast `MeshControlFrame::EndpointAnnounce` to all active non-revoked paired peers
+    /// (Layer C, ADR 0024).
+    pub async fn broadcast_local_endpoint_announce(
+        &self,
+        transport: &Arc<IrohBusTransport>,
+    ) -> Vec<PeerId> {
+        let Ok(local_key) = self.load_or_generate_bus_identity_key().await else {
+            return Vec::new();
+        };
+        let local_peer = local_key.peer_id();
+        let snap = transport.local_endpoint_snapshot();
+        if snap.direct_addrs.is_empty() && snap.relay_url.is_none() {
+            return Vec::new();
+        }
+        let record = match sign_peer_endpoint_record(
+            SignedPeerEndpointRecord {
+                peer_id: local_peer.clone(),
+                endpoint_epoch_ms: self.next_local_endpoint_epoch(),
+                direct_addrs: snap.direct_addrs,
+                relay_url: snap.relay_url,
+                signature_hex: String::new(),
+            },
+            &local_key,
+        ) {
+            Ok(rec) => rec,
+            Err(_) => return Vec::new(),
+        };
+
+        let frame = MeshControlFrame::EndpointAnnounce {
+            endpoint_record: record,
+        };
+        let Ok(wire) = serde_json::to_vec(&frame) else {
+            return Vec::new();
+        };
+
+        let active_peers: Vec<PeerId> = match self.load_persisted_peer_store().await {
+            Ok(Some(store)) => store
+                .peers()
+                .values()
+                .filter(|r| {
+                    r.peer_id != local_peer && !r.revoked && !store.is_peer_revoked(&r.peer_id)
+                })
+                .map(|r| r.peer_id.clone())
+                .collect(),
+            _ => Vec::new(),
+        };
+
+        let mut delivered = Vec::new();
+        for peer_id in active_peers {
+            if transport
+                .send_scoped_frame(&peer_id, ALPN_MESH_CTRL, StreamScope::MeshControl, &wire)
+                .await
+                .is_ok()
+            {
+                delivered.push(peer_id);
+            }
+        }
+        delivered
+    }
+
+    /// Optional Layer-1 zero-knowledge Rendezvous `ContactCard` beacon publish helper (`[D52]`,
+    /// ADR 0024). Zero overhead unless explicitly invoked with a configured rendezvous URL.
+    pub async fn publish_local_contact_card_to_rendezvous(
+        &self,
+        rendezvous_url: &str,
+        contact_key: &SwarmKey,
+    ) -> CoreResult<()> {
+        let Some(transport) = self.iroh_transport().await else {
+            return Err(CoreError::InvalidState(
+                "live iroh transport is not active".to_owned(),
+            ));
+        };
+        let ca_hex = self
+            .load_mesh_ca_public_key_hex()
+            .await?
+            .ok_or_else(|| CoreError::InvalidState("mesh CA public key missing".to_owned()))?;
+        let local_key = self
+            .load_or_generate_bus_identity_key()
+            .await
+            .map_err(|e| CoreError::Io(e.message))?;
+        let snap = transport.local_endpoint_snapshot();
+        let card = sign_contact_card(
+            &local_key,
+            self.next_local_endpoint_epoch(),
+            snap.direct_addrs,
+            snap.relay_url,
+        )?;
+        let mut nonce = [0u8; 12];
+        OsRng
+            .try_fill_bytes(&mut nonce)
+            .map_err(|err| CoreError::Io(format!("OS CSPRNG failed: {err}")))?;
+        let client = RendezvousClient::new(rendezvous_url)?;
+        client
+            .publish_contact_card(&ca_hex, contact_key, &card, &nonce)
+            .await?;
+        Ok(())
+    }
+
+    /// Optional Layer-1 zero-knowledge Rendezvous `ContactCard` fallback fetch helper (`[D52]`,
+    /// ADR 0024), applying freshly verified peer endpoints directly to `IrohBusTransport` and
+    /// `<home>/mesh/peers.json`.
+    pub async fn fetch_peer_contact_cards_from_rendezvous(
+        &self,
+        rendezvous_url: &str,
+        contact_key: &SwarmKey,
+    ) -> CoreResult<Vec<SignedPeerEndpointRecord>> {
+        let ca_hex = self
+            .load_mesh_ca_public_key_hex()
+            .await?
+            .ok_or_else(|| CoreError::InvalidState("mesh CA public key missing".to_owned()))?;
+        let local_peer = self
+            .load_or_generate_bus_identity_key()
+            .await
+            .map_err(|e| CoreError::Io(e.message))?
+            .peer_id();
+        let client = RendezvousClient::new(rendezvous_url)?;
+        let cards = client.fetch_contact_cards(&ca_hex, contact_key, 0).await?;
+        let transport_opt = self.iroh_transport().await;
+        let peer_store_opt = self.load_persisted_peer_store().await?;
+        let mut applied = Vec::new();
+        for (_seq, card) in cards {
+            if card.peer_id == local_peer {
+                continue;
+            }
+            if let Some(ref store) = peer_store_opt {
+                let Some(rec) = store.peers().get(&card.peer_id) else {
+                    continue;
+                };
+                if rec.revoked || store.is_peer_revoked(&card.peer_id) {
+                    continue;
+                }
+            }
+            if let Some(ref transport) = transport_opt {
+                let _ = transport
+                    .apply_observed_peer_endpoint(
+                        card.peer_id.clone(),
+                        card.direct_addrs.clone(),
+                        card.relay_url.clone(),
+                    )
+                    .await;
+            }
+            self.persist_observed_peer_endpoint(
+                &card.peer_id,
+                &card.direct_addrs,
+                card.relay_url.as_deref(),
+                self.clock().now_ms(),
+            )
+            .await;
+            applied.push(card);
+        }
+        Ok(applied)
     }
 
     /// Spawn at most one cancellable background inbound `iroh` frame supervisor task for
@@ -1424,15 +1903,19 @@ impl DaemonState {
             // saturated inbound request permits (`PR-08`).
             loop {
                 tokio::select! {
-                    frame_res = transport.recv_frame() => {
-                        let (from_peer, alpn, payload) = match frame_res {
-                            Ok(Some(triple)) => triple,
+                    frame_res = transport.recv_authenticated_frame() => {
+                        let auth_frame = match frame_res {
+                            Ok(Some(frame)) => frame,
                             Ok(None) => break,
                             Err(err) => {
-                                warn!("iroh inbound supervisor recv_frame error; stopping: {err}");
+                                warn!("iroh inbound supervisor recv_authenticated_frame error; stopping: {err}");
                                 break;
                             }
                         };
+                        let from_peer = auth_frame.from;
+                        let alpn = auth_frame.alpn;
+                        let payload = auth_frame.payload;
+                        let auth_node = auth_frame.auth_node;
 
                         if weak_state.strong_count() == 0 {
                             break;
@@ -1465,6 +1948,7 @@ impl DaemonState {
                                         Ok(RpcProxyWireFrame::Request(req)) => {
                                             Some(InboundRequestJob::RpcProxy {
                                                 from_peer,
+                                                auth_node,
                                                 req: Box::new(req),
                                             })
                                         }
@@ -1592,6 +2076,101 @@ impl DaemonState {
 // -----------------------------------------------------------------------------
 // Private File I/O & Validation Helpers (`0600`, Symlink-Guarded, Bounded)
 // -----------------------------------------------------------------------------
+
+fn build_peer_telemetry_json(
+    rec: &PeerRecord,
+    store: &PeerStore,
+    tel: Option<&PeerTransportTelemetry>,
+) -> Value {
+    let is_revoked = rec.revoked || store.is_peer_revoked(&rec.peer_id);
+    let (health_state, transport_path, rtt_ms, active_addr, daemon_version, protocol_version) =
+        if is_revoked {
+            (
+                NodeHealthState::Revoked,
+                TransportPath::Unreachable,
+                None,
+                None,
+                None,
+                None,
+            )
+        } else if let Some(t) = tel {
+            let health = if t.connected {
+                NodeHealthState::Online
+            } else {
+                NodeHealthState::Offline
+            };
+            let path = if t.connected {
+                t.transport_path
+            } else {
+                TransportPath::Unreachable
+            };
+            (
+                health,
+                path,
+                t.rtt_ms,
+                t.active_addr.clone(),
+                t.remote_daemon_version.clone(),
+                t.negotiated_protocol,
+            )
+        } else {
+            (
+                NodeHealthState::Offline,
+                TransportPath::Unknown,
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+
+    json!({
+        "peer_id": rec.peer_id,
+        "label": rec.label,
+        "trust_tier": rec.trust_tier,
+        "transport_path": transport_path,
+        "rtt_ms": rtt_ms,
+        "active_addr": active_addr,
+        "health_state": health_state,
+        "daemon_version": daemon_version,
+        "protocol_version": protocol_version,
+        "cert_expires_at_ms": rec.cert.claims.expires_at_ms,
+    })
+}
+
+fn read_last_udp_port_hint(path: &Path) -> Option<u16> {
+    if path_exists_no_symlink(path).ok() != Some(true) {
+        return None;
+    }
+    let raw = fs::read_to_string(path).ok()?;
+    let port = raw.trim().parse::<u16>().ok()?;
+    (port > 0).then_some(port)
+}
+
+fn write_last_udp_port_hint(mesh_dir: &Path, path: &Path, port: u16) -> CoreResult<()> {
+    ensure_private_dir_created(mesh_dir)?;
+    let tmp = mesh_dir.join(format!(
+        ".{LAST_UDP_PORT_FILENAME}.tmp.{}",
+        std::process::id()
+    ));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(&tmp)
+        .map_err(|err| CoreError::Io(format!("failed to create '{}': {err}", tmp.display())))?;
+    file.write_all(format!("{port}\n").as_bytes())
+        .map_err(|err| CoreError::Io(format!("failed to write '{}': {err}", tmp.display())))?;
+    file.sync_all()
+        .map_err(|err| CoreError::Io(format!("failed to sync '{}': {err}", tmp.display())))?;
+    drop(file);
+    fs::rename(&tmp, path)
+        .map_err(|err| CoreError::Io(format!("failed to rename '{}': {err}", path.display())))?;
+    Ok(())
+}
 
 fn collect_concrete_direct_addrs(addrs: impl IntoIterator<Item = SocketAddr>) -> Vec<String> {
     let mut unique = std::collections::BTreeSet::new();

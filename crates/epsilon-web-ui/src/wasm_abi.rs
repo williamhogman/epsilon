@@ -165,13 +165,13 @@ impl WasmHostBridge {
         let trimmed = input.trim();
         let (bundle, sender_peer, now_ms) = if trimmed.starts_with("epsilon-pair://") {
             let bundle = MobilePairingBundle::from_pairing_uri(trimmed).map_err(|_| {
-                self.state.status_banner = Some(REJECTED_BANNER.to_owned());
+                self.state.set_error_banner(REJECTED_BANNER);
                 ABI_ERR_CRYPTO
             })?;
             (bundle, PeerId::from("mobile_owner_browser"), 0u64)
         } else {
             let parsed: ConfigureRendezvousInput = serde_json::from_str(trimmed).map_err(|_| {
-                self.state.status_banner = Some(REJECTED_BANNER.to_owned());
+                self.state.set_error_banner(REJECTED_BANNER);
                 ABI_ERR_JSON
             })?;
             let sender = parsed
@@ -181,7 +181,7 @@ impl WasmHostBridge {
                 .filter(|s| !s.is_empty())
                 .unwrap_or("mobile_owner_browser");
             let sender_peer = PeerId::parse(sender).map_err(|_| {
-                self.state.status_banner = Some(REJECTED_BANNER.to_owned());
+                self.state.set_error_banner(REJECTED_BANNER);
                 ABI_ERR_CRYPTO
             })?;
             let now_ms = parsed.now_ms.unwrap_or(0);
@@ -193,7 +193,7 @@ impl WasmHostBridge {
                 .filter(|s| !s.is_empty())
             {
                 MobilePairingBundle::from_pairing_uri(uri).map_err(|_| {
-                    self.state.status_banner = Some(REJECTED_BANNER.to_owned());
+                    self.state.set_error_banner(REJECTED_BANNER);
                     ABI_ERR_CRYPTO
                 })?
             } else {
@@ -217,7 +217,7 @@ impl WasmHostBridge {
                         .to_owned(),
                 };
                 b.validate().map_err(|_| {
-                    self.state.status_banner = Some(REJECTED_BANNER.to_owned());
+                    self.state.set_error_banner(REJECTED_BANNER);
                     ABI_ERR_CRYPTO
                 })?;
                 b
@@ -242,8 +242,8 @@ impl WasmHostBridge {
         self.rendezvous_codec = Some(codec);
         self.state.rendezvous_pairing = Some(view);
         self.state.active_modal = ActiveModal::None;
-        self.state.status_banner = Some(
-            "Zero-Knowledge Rendezvous paired (SwarmKey held strictly in WASM memory).".to_owned(),
+        self.state.set_info_banner(
+            "Zero-Knowledge Rendezvous paired (SwarmKey held strictly in WASM memory).",
         );
         Ok(())
     }

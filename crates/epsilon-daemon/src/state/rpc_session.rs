@@ -27,9 +27,9 @@ use super::params::{
     SessionCancelParams, SessionCompactParams, SessionCreateParams, SessionIdParams,
     SessionListParams, SessionOpenParams, SessionPromoteParams, SessionPromptParams,
     SessionSetModelParams, SessionSetToolsParams, SessionSwitchBranchParams, TaskIdParams,
-    TaskInputParams, apply_model_tool_overrides, error_codes, map_core_err, map_serde_err,
-    parse_optional_params, parse_params, resolve_updated_model_config, validate_id_slug,
-    validate_model_config_rpc,
+    TaskInputParams, TaskStatusParams, apply_model_tool_overrides, error_codes, map_core_err,
+    map_serde_err, parse_optional_params, parse_params, resolve_updated_model_config,
+    validate_id_slug, validate_model_config_rpc,
 };
 use super::{
     CachedDiskSessionSummary, DEFAULT_COMPACT_KEEP_RECENT, DaemonState, DispatchState,
@@ -1449,7 +1449,7 @@ impl DaemonState {
     }
 
     pub(super) async fn rpc_task_status(&self, params: Value) -> Result<Value, RpcError> {
-        let params: TaskIdParams = parse_params(params)?;
+        let params: TaskStatusParams = parse_params(params)?;
         let info = self
             .process
             .task_status(&params.task_id)

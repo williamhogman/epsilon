@@ -23,18 +23,18 @@ use epsilon_bus::IrohBusTransport;
 use epsilon_core::{
     AgentControlHandle, AgentLoop, AgentRuntimeDeps, Clock, CoreError, CoreResult,
     DEFAULT_MESH_SCOPE_ID, McpClient, ModelClient, ProcessRunner, ProjectStore, QueuedSystemNotice,
-    RngSource, Scheduler, SchedulerTrigger, ScopeStore, SessionTree, SwarmManager, TurnRunSummary,
-    USER_AGENT_AGENT_ID, USER_AGENT_SCOPE_ID, UserAgentStore, WorkspaceBackend, WorkspaceFs,
-    chief_of_staff_boot_snapshot, join_posix_path, normalize_posix_path,
+    RngSource, RpcReplayCache, Scheduler, SchedulerTrigger, ScopeStore, SessionTree, SwarmManager,
+    TurnRunSummary, USER_AGENT_AGENT_ID, USER_AGENT_SCOPE_ID, UserAgentStore, WorkspaceBackend,
+    WorkspaceFs, chief_of_staff_boot_snapshot, join_posix_path, normalize_posix_path,
     user_agent_to_agent_record, user_agent_to_scope_node,
 };
 use epsilon_gemini::GeminiClient;
 use epsilon_mcp::{McpConfig, McpPool};
 use epsilon_proto::{
-    BoardMessage, DaemonEvent, DispatchAck, EntryId, EventEnvelope, EventScope,
+    BoardMessage, DaemonEvent, DaemonRpcMethod, DispatchAck, EntryId, EventEnvelope, EventScope,
     GatewayNodeSnapshot, MemberState, ModelConfig, PeerId, ProjectRecord, ProjectSlug,
-    ProjectSpendReport, PromptMode, ReadOnlyProxyMethod, RpcError, RpcProxyResponse, RpcRequest,
-    RpcResponse, SessionId, SessionState, SwarmId, SwarmRoster, SystemNoticeKind, TaskId, TaskInfo,
+    ProjectSpendReport, PromptMode, RpcError, RpcProxyResponse, RpcRequest, RpcResponse,
+    ScheduleId, SessionId, SessionState, SwarmId, SwarmRoster, SystemNoticeKind, TaskId, TaskInfo,
 };
 use epsilon_workspace::CompositeWorkspaceBackend;
 use serde::{Deserialize, Serialize};
@@ -45,6 +45,7 @@ use tracing::warn;
 
 use crate::events::{EventHub, EventSubscription};
 use crate::layers_rpc::LegacyShimCounters;
+use crate::mesh_authz::{RemoteSubscriptionTracker, RpcCallerContext};
 use crate::mesh_dispatch::OutboundDispatchTarget;
 use crate::mesh_sync::{InboundBusDemux, SwarmSyncRuntime};
 use crate::os_seams::{OsProcessRunner, OsWorkspaceFs, SystemClock, SystemRng};
@@ -53,7 +54,7 @@ use crate::transfer::ActiveTransfer;
 
 pub use config::DaemonConfig;
 pub use drain::{DrainReviveEntry, DrainReviveManifest, DrainReviveWork};
-pub use params::{error_codes, map_core_err};
+pub use params::{error_codes, map_core_err, mesh_rpc_error};
 pub(crate) use params::{map_serde_err, parse_optional_params, parse_params, validate_id_slug};
 pub(crate) use rpc_swarm::WakeupGuard;
 
@@ -303,6 +304,8 @@ pub struct DaemonState {
     iroh_inbound_supervisor: StdMutex<Option<JoinHandle<()>>>,
     iroh_inbound_supervisor_active_gen: Arc<AtomicU64>,
     iroh_inbound_supervisor_next_gen: AtomicU64,
+    iroh_rpc_stream_acceptor: StdMutex<Option<JoinHandle<()>>>,
+    iroh_endpoint_tasks: StdMutex<Vec<JoinHandle<()>>>,
     swarm_syncs: AsyncMutex<BTreeMap<SwarmId, SwarmSyncRuntime>>,
     inbound_bus_demux: AsyncMutex<InboundBusDemux>,
     received_dispatch_acks: AsyncMutex<BTreeMap<(PeerId, String), DispatchAck>>,
@@ -312,6 +315,10 @@ pub struct DaemonState {
     outbound_proxy_requests: StdMutex<BTreeMap<String, PeerId>>,
     received_proxy_responses: AsyncMutex<BTreeMap<(PeerId, String), RpcProxyResponse>>,
     proxy_response_notify: Arc<Notify>,
+    rpc_replay_cache: AsyncMutex<RpcReplayCache>,
+    remote_sub_tracker: Arc<StdMutex<RemoteSubscriptionTracker>>,
+    peer_endpoint_epochs: AsyncMutex<BTreeMap<PeerId, u64>>,
+    local_endpoint_epoch: AtomicU64,
     remote_budget_reports: AsyncMutex<BTreeMap<(PeerId, ProjectSlug), ProjectSpendReport>>,
     remote_gateway_snapshots: AsyncMutex<BTreeMap<PeerId, GatewayNodeSnapshot>>,
     mobile_bridge_lock: AsyncMutex<()>,
@@ -468,6 +475,8 @@ impl DaemonState {
             iroh_inbound_supervisor: StdMutex::new(None),
             iroh_inbound_supervisor_active_gen: Arc::new(AtomicU64::new(0)),
             iroh_inbound_supervisor_next_gen: AtomicU64::new(1),
+            iroh_rpc_stream_acceptor: StdMutex::new(None),
+            iroh_endpoint_tasks: StdMutex::new(Vec::new()),
             swarm_syncs: AsyncMutex::new(BTreeMap::new()),
             inbound_bus_demux: AsyncMutex::new(InboundBusDemux::default()),
             received_dispatch_acks: AsyncMutex::new(BTreeMap::new()),
@@ -477,6 +486,10 @@ impl DaemonState {
             outbound_proxy_requests: StdMutex::new(BTreeMap::new()),
             received_proxy_responses: AsyncMutex::new(BTreeMap::new()),
             proxy_response_notify: Arc::new(Notify::new()),
+            rpc_replay_cache: AsyncMutex::new(RpcReplayCache::new()),
+            remote_sub_tracker: Arc::new(StdMutex::new(RemoteSubscriptionTracker::default())),
+            peer_endpoint_epochs: AsyncMutex::new(BTreeMap::new()),
+            local_endpoint_epoch: AtomicU64::new(0),
             remote_budget_reports: AsyncMutex::new(BTreeMap::new()),
             remote_gateway_snapshots: AsyncMutex::new(BTreeMap::new()),
             mobile_bridge_lock: AsyncMutex::new(()),
@@ -823,6 +836,97 @@ impl DaemonState {
         if let Some(handle) = self.stop_iroh_inbound_supervisor() {
             let _ = handle.await;
         }
+        self.shutdown_iroh_aux_tasks().await;
+    }
+
+    pub(crate) fn iroh_rpc_stream_acceptor_slot(&self) -> &StdMutex<Option<JoinHandle<()>>> {
+        &self.iroh_rpc_stream_acceptor
+    }
+
+    pub(crate) fn iroh_endpoint_tasks_slot(&self) -> &StdMutex<Vec<JoinHandle<()>>> {
+        &self.iroh_endpoint_tasks
+    }
+
+    /// Abort and await the `/epsilon/rpc/1` stream acceptor and Layer A/C endpoint refresh tasks.
+    pub(crate) async fn shutdown_iroh_aux_tasks(&self) {
+        let rpc_handle = self
+            .iroh_rpc_stream_acceptor
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(h) = rpc_handle {
+            h.abort();
+            let _ = h.await;
+        }
+        let endpoint_handles = {
+            let mut slot = self
+                .iroh_endpoint_tasks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::take(&mut *slot)
+        };
+        for h in endpoint_handles {
+            h.abort();
+            let _ = h.await;
+        }
+    }
+
+    pub(crate) fn rpc_replay_cache(&self) -> &AsyncMutex<RpcReplayCache> {
+        &self.rpc_replay_cache
+    }
+
+    pub(crate) fn remote_sub_tracker(&self) -> &Arc<StdMutex<RemoteSubscriptionTracker>> {
+        &self.remote_sub_tracker
+    }
+
+    pub(crate) fn active_transfers_map(&self) -> &AsyncMutex<BTreeMap<String, ActiveTransfer>> {
+        &self.active_transfers
+    }
+
+    pub(crate) fn peer_endpoint_epochs(&self) -> &AsyncMutex<BTreeMap<PeerId, u64>> {
+        &self.peer_endpoint_epochs
+    }
+
+    pub(crate) fn next_local_endpoint_epoch(&self) -> u64 {
+        let now_ms = self.clock.now_ms().max(1);
+        let mut prev = self.local_endpoint_epoch.load(Ordering::SeqCst);
+        loop {
+            let next = now_ms.max(prev.saturating_add(1));
+            match self.local_endpoint_epoch.compare_exchange(
+                prev,
+                next,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return next,
+                Err(actual) => prev = actual,
+            }
+        }
+    }
+
+    pub(crate) async fn schedule_session_id(&self, schedule_id: &ScheduleId) -> Option<SessionId> {
+        self.scheduler
+            .lock()
+            .await
+            .list(None)
+            .into_iter()
+            .find(|s| &s.id == schedule_id)
+            .map(|s| s.session_id)
+    }
+
+    pub(crate) async fn session_workspace_path_for(
+        &self,
+        session_id: &SessionId,
+    ) -> Option<String> {
+        if let Some(rec) = self.sessions.lock().await.get(session_id) {
+            return Some(rec.summary().workspace_path);
+        }
+        self.collect_session_summaries(None)
+            .await
+            .ok()?
+            .into_iter()
+            .find(|s| &s.session_id == session_id)
+            .map(|s| s.workspace_path)
     }
 
     pub(crate) fn remote_dispatched_workers(&self) -> &AsyncMutex<BTreeSet<(SwarmId, String)>> {
@@ -865,7 +969,10 @@ impl DaemonState {
         &self.legacy_shim_counters
     }
 
-    async fn rpc_daemon_info_with_shims(&self, params: Value) -> Result<Value, RpcError> {
+    pub(crate) async fn rpc_daemon_info_with_shims(
+        &self,
+        params: Value,
+    ) -> Result<Value, RpcError> {
         let mut info = self.rpc_daemon_info(params).await?;
         if let Some(obj) = info.as_object_mut() {
             obj.insert(
@@ -900,11 +1007,13 @@ impl DaemonState {
     ///
     /// Matches every [`ReadOnlyProxyMethod`] variant exhaustively at compile time with zero
     /// catch-all arms.
+    #[cfg(test)]
     pub(crate) async fn dispatch_read_only_rpc_proxy(
         self: &Arc<Self>,
         method: &str,
         params: Value,
     ) -> Result<Value, RpcError> {
+        use epsilon_proto::ReadOnlyProxyMethod;
         let parsed = ReadOnlyProxyMethod::from_method_name(method).ok_or_else(|| {
             RpcError::new(
                 error_codes::INVALID_STATE,
@@ -1048,12 +1157,18 @@ impl DaemonState {
         for swarm_arc in arcs {
             let swarm = swarm_arc.lock().await;
             let roster = swarm.roster();
-            if let Some(ref proj) = roster.project
-                && allowed.contains(proj)
-                && roster.members.values().any(|m| &m.session_id == session_id)
-            {
-                return true;
+            if roster.members.values().any(|m| &m.session_id == session_id) {
+                return roster
+                    .project
+                    .as_ref()
+                    .is_some_and(|proj| allowed.contains(proj));
             }
+        }
+        if let Some(ws) = self.session_workspace_path_for(session_id).await {
+            return self
+                .resolve_project_for_canonical_path(&ws, Some(allowed))
+                .await
+                .is_ok();
         }
         false
     }
@@ -1579,65 +1694,205 @@ impl DaemonState {
     }
 
     /// Dispatch one validated JSON-RPC request fail-closed across the 5 orthogonal layers
-    /// (`[D74]`, ADR 0020, `PR-05`, `PR-08`).
-    ///
-    /// Each sub-dispatcher is heap-pinned via `Box::pin` so `handle_request` maintains a small,
-    /// bounded stack frame even in unoptimized debug builds.
+    /// (`[D74]`, ADR 0020, `PR-05`, `PR-08`) as a trusted local Unix socket caller.
     pub async fn handle_request(self: &Arc<Self>, req: RpcRequest) -> RpcResponse {
-        let id = req.id;
-        let method = req.method;
-        let params = req.params;
-        self.legacy_shim_counters.record(&method);
-        let outcome = match method.as_str() {
-            "daemon.ping" | "daemon.info" | "daemon.drain" | "layers.info" => {
-                Box::pin(self.dispatch_daemon_rpc(&method, params)).await
-            }
-            m if m.starts_with("session.")
-                || m.starts_with("agent.")
-                || m.starts_with("project.")
-                || m.starts_with("user_agent.")
-                || m.starts_with("models.")
-                || m.starts_with("gemini.")
-                || m.starts_with("mcp.")
-                || m.starts_with("task.")
-                || m.starts_with("telemetry.") =>
-            {
-                Box::pin(self.dispatch_execution_rpc(&method, params)).await
-            }
-            m if m.starts_with("swarm.")
-                || m.starts_with("board.")
-                || m.starts_with("card.")
-                || m.starts_with("schedule.") =>
-            {
-                Box::pin(self.dispatch_coordination_rpc(&method, params)).await
-            }
-            m if m.starts_with("mesh.")
-                || m.starts_with("bus.")
-                || m.starts_with("transfer.")
-                || m.starts_with("git.") =>
-            {
-                Box::pin(self.dispatch_transport_rpc(&method, params)).await
-            }
-            m if m.starts_with("policy.")
-                || m.starts_with("inbox.")
-                || m.starts_with("dispatch.") =>
-            {
-                Box::pin(self.dispatch_governance_view_rpc(&method, params)).await
-            }
-            "events.subscribe" => Err(RpcError::new(
-                RpcError::INVALID_REQUEST,
-                "events.subscribe must be invoked over a streaming RPC connection",
-            )),
-            other => Err(RpcError::new(
-                RpcError::METHOD_NOT_FOUND,
-                format!("unknown RPC method '{other}'"),
-            )),
-        };
+        self.handle_request_with_caller(&RpcCallerContext::LocalUnix, req)
+            .await
+    }
 
-        match outcome {
-            Ok(val) => RpcResponse::ok(id, val),
-            Err(err) => RpcResponse::err(id, err),
-        }
+    /// Exhaustive compile-time dispatcher for every [`DaemonRpcMethod`] variant (`SEC-01`,
+    /// ADR 0024).
+    ///
+    /// Each sub-dispatcher is heap-pinned via `Box::pin` so the async frame stays bounded even in
+    /// unoptimized debug builds.
+    pub(crate) fn dispatch_parsed_rpc_method<'a>(
+        self: &'a Arc<Self>,
+        method: DaemonRpcMethod,
+        params: Value,
+        owner_peer: Option<PeerId>,
+        owner_project: Option<ProjectSlug>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, RpcError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let name = method.as_method_name();
+            match method {
+                DaemonRpcMethod::DaemonPing
+                | DaemonRpcMethod::DaemonInfo
+                | DaemonRpcMethod::DaemonDrain
+                | DaemonRpcMethod::LayersInfo => {
+                    Box::pin(self.dispatch_daemon_rpc(name, params)).await
+                }
+
+                DaemonRpcMethod::SessionCreate
+                | DaemonRpcMethod::SessionList
+                | DaemonRpcMethod::SessionOpen
+                | DaemonRpcMethod::SessionTree
+                | DaemonRpcMethod::SessionPrompt
+                | DaemonRpcMethod::SessionCancel
+                | DaemonRpcMethod::SessionSwitchBranch
+                | DaemonRpcMethod::SessionCompact
+                | DaemonRpcMethod::SessionPromote
+                | DaemonRpcMethod::SessionSetModel
+                | DaemonRpcMethod::SessionSetTools
+                | DaemonRpcMethod::AgentSpawn
+                | DaemonRpcMethod::AgentList
+                | DaemonRpcMethod::AgentGet
+                | DaemonRpcMethod::AgentTree
+                | DaemonRpcMethod::ProjectCreate
+                | DaemonRpcMethod::ProjectList
+                | DaemonRpcMethod::ProjectGet
+                | DaemonRpcMethod::ProjectUpdate
+                | DaemonRpcMethod::ProjectDelete
+                | DaemonRpcMethod::ProjectResolveSlug
+                | DaemonRpcMethod::UserAgentInit
+                | DaemonRpcMethod::UserAgentStatus
+                | DaemonRpcMethod::UserAgentMigrate
+                | DaemonRpcMethod::UserAgentPrompt
+                | DaemonRpcMethod::UserAgentFence
+                | DaemonRpcMethod::UserAgentBackupExport
+                | DaemonRpcMethod::UserAgentBackupApply
+                | DaemonRpcMethod::ModelsList
+                | DaemonRpcMethod::ModelsCacheCreate
+                | DaemonRpcMethod::ModelsCacheGet
+                | DaemonRpcMethod::ModelsCacheList
+                | DaemonRpcMethod::ModelsCacheUpdateTtl
+                | DaemonRpcMethod::ModelsCacheDelete
+                | DaemonRpcMethod::ModelsFilesUpload
+                | DaemonRpcMethod::ModelsFilesGet
+                | DaemonRpcMethod::ModelsFilesList
+                | DaemonRpcMethod::ModelsFilesDelete
+                | DaemonRpcMethod::GeminiCacheCreate
+                | DaemonRpcMethod::GeminiCacheGet
+                | DaemonRpcMethod::GeminiCacheList
+                | DaemonRpcMethod::GeminiCacheUpdateTtl
+                | DaemonRpcMethod::GeminiCacheDelete
+                | DaemonRpcMethod::GeminiFileUpload
+                | DaemonRpcMethod::GeminiFileGet
+                | DaemonRpcMethod::GeminiFileList
+                | DaemonRpcMethod::GeminiFileDelete
+                | DaemonRpcMethod::McpServers
+                | DaemonRpcMethod::McpTools
+                | DaemonRpcMethod::McpCall
+                | DaemonRpcMethod::McpRestart
+                | DaemonRpcMethod::TaskList
+                | DaemonRpcMethod::TaskStatus
+                | DaemonRpcMethod::TaskInput
+                | DaemonRpcMethod::TaskKill
+                | DaemonRpcMethod::TelemetrySessions
+                | DaemonRpcMethod::TelemetryReflections
+                | DaemonRpcMethod::TelemetryRecordReflection
+                | DaemonRpcMethod::TelemetrySynthesize
+                | DaemonRpcMethod::TelemetryMarkResolved
+                | DaemonRpcMethod::TelemetryVerifyOutcomes
+                | DaemonRpcMethod::TelemetryScheduleSynthesis
+                | DaemonRpcMethod::TelemetryStatus
+                | DaemonRpcMethod::TelemetryCalibrate => {
+                    Box::pin(self.dispatch_execution_rpc(name, params)).await
+                }
+
+                DaemonRpcMethod::SwarmCreate
+                | DaemonRpcMethod::SwarmList
+                | DaemonRpcMethod::SwarmStatus
+                | DaemonRpcMethod::SwarmTree
+                | DaemonRpcMethod::SwarmAdd
+                | DaemonRpcMethod::SwarmModel
+                | DaemonRpcMethod::SwarmSetModel
+                | DaemonRpcMethod::SwarmKill
+                | DaemonRpcMethod::SwarmArchive
+                | DaemonRpcMethod::SwarmSyncConfigure
+                | DaemonRpcMethod::SwarmSyncPush
+                | DaemonRpcMethod::SwarmSyncPull
+                | DaemonRpcMethod::SwarmSyncStatus
+                | DaemonRpcMethod::BoardPost
+                | DaemonRpcMethod::BoardTail
+                | DaemonRpcMethod::BoardList
+                | DaemonRpcMethod::BoardResolve
+                | DaemonRpcMethod::BoardThreads
+                | DaemonRpcMethod::CardAsk
+                | DaemonRpcMethod::CardPost
+                | DaemonRpcMethod::CardRespond
+                | DaemonRpcMethod::CardResolve
+                | DaemonRpcMethod::CardCancel
+                | DaemonRpcMethod::CardTriage
+                | DaemonRpcMethod::CardList
+                | DaemonRpcMethod::CardShow
+                | DaemonRpcMethod::CardGet
+                | DaemonRpcMethod::ScheduleCreate
+                | DaemonRpcMethod::ScheduleList
+                | DaemonRpcMethod::ScheduleCancel => {
+                    Box::pin(self.dispatch_coordination_rpc(name, params)).await
+                }
+
+                DaemonRpcMethod::TransferBegin => {
+                    self.rpc_transfer_begin_owned(params, owner_peer, owner_project)
+                        .await
+                }
+                DaemonRpcMethod::TransferChunk => {
+                    self.rpc_transfer_chunk_owned(params, owner_peer.as_ref())
+                        .await
+                }
+                DaemonRpcMethod::TransferAbort => {
+                    self.rpc_transfer_abort_owned(params, owner_peer.as_ref())
+                        .await
+                }
+
+                DaemonRpcMethod::TransferGet
+                | DaemonRpcMethod::GitBundleApply
+                | DaemonRpcMethod::GitBundleCreate
+                | DaemonRpcMethod::GitBundleCleanup
+                | DaemonRpcMethod::BusId
+                | DaemonRpcMethod::BusCertIssue
+                | DaemonRpcMethod::BusCertVerify
+                | DaemonRpcMethod::BusRendezvousAnnounce
+                | DaemonRpcMethod::BusRendezvousDiscover
+                | DaemonRpcMethod::BusRendezvousPost
+                | DaemonRpcMethod::MeshBusId
+                | DaemonRpcMethod::MeshCertIssue
+                | DaemonRpcMethod::MeshCertVerify
+                | DaemonRpcMethod::MeshRendezvousAnnounce
+                | DaemonRpcMethod::MeshRendezvousDiscover
+                | DaemonRpcMethod::MeshRendezvousPost
+                | DaemonRpcMethod::MeshRendezvousPoll
+                | DaemonRpcMethod::MeshInit
+                | DaemonRpcMethod::MeshStatus
+                | DaemonRpcMethod::MeshInvite
+                | DaemonRpcMethod::MeshJoin
+                | DaemonRpcMethod::MeshPair
+                | DaemonRpcMethod::MeshList
+                | DaemonRpcMethod::MeshRevoke
+                | DaemonRpcMethod::MeshCaExport
+                | DaemonRpcMethod::MeshGatewayProxy
+                | DaemonRpcMethod::MeshGatewaySnapshot
+                | DaemonRpcMethod::MeshBudgetSummary
+                | DaemonRpcMethod::MeshNodeSummary => {
+                    Box::pin(self.dispatch_transport_rpc(name, params)).await
+                }
+
+                DaemonRpcMethod::PolicyGet
+                | DaemonRpcMethod::PolicySet
+                | DaemonRpcMethod::InboxList
+                | DaemonRpcMethod::InboxTriage
+                | DaemonRpcMethod::InboxRespond
+                | DaemonRpcMethod::InboxApprove
+                | DaemonRpcMethod::InboxApproveSigned
+                | DaemonRpcMethod::InboxPairingUri
+                | DaemonRpcMethod::InboxDeny
+                | DaemonRpcMethod::InboxMobileBridgeStart
+                | DaemonRpcMethod::InboxMobileBridgeStatus
+                | DaemonRpcMethod::InboxMobileBridgeStop => {
+                    Box::pin(self.dispatch_governance_view_rpc(name, params)).await
+                }
+
+                DaemonRpcMethod::MeshTunnelOpen => Err(RpcError::new(
+                    RpcError::INVALID_REQUEST,
+                    "mesh.tunnel.open must be invoked directly on a local streaming daemon socket",
+                )),
+                DaemonRpcMethod::EventsSubscribe => Err(RpcError::new(
+                    RpcError::INVALID_REQUEST,
+                    "events.subscribe must be invoked over a streaming RPC connection",
+                )),
+            }
+        })
     }
 
     async fn dispatch_daemon_rpc(
@@ -1822,6 +2077,7 @@ impl DaemonState {
             "mesh.gateway.proxy" => Box::pin(self.rpc_mesh_gateway_proxy(params)).await,
             "mesh.gateway.snapshot" => Box::pin(self.rpc_mesh_gateway_snapshot(params)).await,
             "mesh.budget.summary" => self.rpc_mesh_budget_summary(params).await,
+            "mesh.node.summary" => Box::pin(self.rpc_mesh_node_summary(params)).await,
             other => Err(RpcError::new(
                 RpcError::METHOD_NOT_FOUND,
                 format!("unknown RPC method '{other}'"),

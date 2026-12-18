@@ -6,7 +6,7 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use epsilon_core::{FileTransferReceiver, validate_transfer_rel_path};
-use epsilon_proto::RpcError;
+use epsilon_proto::{PeerId, ProjectSlug, RpcError};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
@@ -34,11 +34,13 @@ pub const GIT_SYNC_STAGING_DIR: &str = ".epsilon-git-sync";
 const MAX_TRANSFER_ID_LEN: usize = 128;
 const MAX_GIT_REF_LEN: usize = 256;
 
-/// Active in-flight chunked file upload tracked in `DaemonState`.
+/// Active in-flight chunked file upload tracked in `DaemonState` (`SEC-11` peer/project bound).
 pub(crate) struct ActiveTransfer {
     pub(crate) canon_workspace: PathBuf,
     pub(crate) receiver: FileTransferReceiver,
     pub(crate) last_activity_ms: u64,
+    pub(crate) owner_peer: Option<PeerId>,
+    pub(crate) owner_project: Option<ProjectSlug>,
 }
 
 /// Validate an opaque transfer identifier fail-closed (`PR-08`).

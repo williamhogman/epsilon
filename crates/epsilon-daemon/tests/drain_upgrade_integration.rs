@@ -893,11 +893,19 @@ async fn p01_p13_coalesces_queued_task_completed_and_swarm_mentions() {
     })
     .await;
 
-    let reqs = model.requests();
+    let reqs: Vec<_> = model
+        .requests()
+        .into_iter()
+        .filter(|r| {
+            r.system_instruction
+                .as_deref()
+                .is_some_and(|s| s.contains("(agent: worker-c)"))
+        })
+        .collect();
     assert_eq!(
         reqs.len(),
         2,
-        "4 queued SwarmMention follow-ups must coalesce into 1 turn (total 2 requests), got {}",
+        "4 queued SwarmMention follow-ups must coalesce into 1 turn (total 2 worker-c requests), got {}",
         reqs.len()
     );
     let coalesced_text = GatedModelClient::request_text(&reqs[1]);

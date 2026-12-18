@@ -6,7 +6,7 @@ use std::future::Future;
 use std::pin::Pin;
 
 use epsilon_proto::{
-    EventEnvelope, PeerId, ProjectSlug, RpcError, ServerFrame, SessionId, SwarmId,
+    EventEnvelope, PeerId, ProjectSlug, RpcError, ServerFrame, SessionId, SwarmId, TransportPath,
 };
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -15,18 +15,67 @@ use tokio::sync::{mpsc, oneshot};
 /// Boxed `Send` future returned by [`TuiTransport`] methods.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// Connection target displayed in the TUI status bar (ADR 0005, ADR 0010).
+/// Connection target displayed in the TUI status bar (ADR 0005, ADR 0010, ADR 0024).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectionTarget {
     Local,
+    Mesh {
+        label: String,
+        peer_id: PeerId,
+        transport_path: TransportPath,
+        rtt_ms: Option<u32>,
+    },
     Ssh(String),
 }
 
 impl ConnectionTarget {
-    /// Compact label for the status bar (`local` or `ssh:<host>`).
+    /// Compact target identifier without live transport telemetry (`local`, `mesh:<label>`, `ssh:<host>`).
+    pub fn short_label(&self) -> String {
+        match self {
+            Self::Local => "local".to_owned(),
+            Self::Mesh { label, peer_id, .. } => {
+                let name = if label.trim().is_empty() {
+                    peer_id.as_str()
+                } else {
+                    label.trim()
+                };
+                format!("mesh:{name}")
+            }
+            Self::Ssh(host) => format!("ssh:{host}"),
+        }
+    }
+
+    /// Concise live path + RTT telemetry badge for mesh targets (e.g. `direct 3ms`, `relay 35ms`).
+    pub fn transport_badge(&self) -> Option<String> {
+        let Self::Mesh {
+            transport_path,
+            rtt_ms,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        match (transport_path, rtt_ms) {
+            (TransportPath::DirectQuic, Some(ms)) => Some(format!("direct {ms}ms")),
+            (TransportPath::DirectQuic, None) => Some("direct".to_owned()),
+            (TransportPath::Relay, Some(ms)) => Some(format!("relay {ms}ms")),
+            (TransportPath::Relay, None) => Some("relay".to_owned()),
+            (TransportPath::Local, Some(ms)) => Some(format!("local {ms}ms")),
+            (TransportPath::Local, None) => Some("local".to_owned()),
+            (TransportPath::Unreachable, _) => Some("unreachable".to_owned()),
+            (TransportPath::Unknown, Some(ms)) => Some(format!("{ms}ms")),
+            (TransportPath::Unknown, None) => None,
+        }
+    }
+
+    /// Compact label for the status bar (`local`, `mesh:<label> · direct 3ms`, or `ssh:<host>`).
     pub fn label(&self) -> String {
         match self {
             Self::Local => "local".to_owned(),
+            Self::Mesh { .. } => match self.transport_badge() {
+                Some(badge) => format!("{} · {badge}", self.short_label()),
+                None => self.short_label(),
+            },
             Self::Ssh(host) => format!("ssh:{host}"),
         }
     }
@@ -34,10 +83,7 @@ impl ConnectionTarget {
 
 impl fmt::Display for ConnectionTarget {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Local => f.write_str("local"),
-            Self::Ssh(host) => write!(f, "ssh:{host}"),
-        }
+        f.write_str(&self.label())
     }
 }
 

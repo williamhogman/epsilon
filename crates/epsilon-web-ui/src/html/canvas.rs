@@ -7,8 +7,8 @@ use epsilon_proto::{PromptMode, SessionState, TaskState};
 
 use crate::commands::filter_slash_commands;
 use crate::html::{
-    active_member_branch, connection_pill, escape_html, format_compact_tokens, format_usage,
-    short_path, swarm_inbox,
+    active_member_branch, connection_pill, escape_html, format_compact_tokens,
+    format_transport_chip, format_usage, short_path, swarm_inbox,
 };
 use crate::icons;
 use crate::markdown::render_markdown;
@@ -451,18 +451,37 @@ fn render_banners(state: &WebUiState, out: &mut String) {
     }
 
     if let Some(remote) = &state.remote_session_view {
-        let _ = write!(
-            out,
-            r#"<div class="eps-banner eps-banner-remote" role="status"><span class="eps-remote-banner-text">{} Viewing remote session on <strong>{}</strong></span><span class="eps-chip eps-chip-subtle">read-only</span></div>"#,
-            icons::NODE,
-            escape_html(&remote.node_label)
-        );
+        let read_only = !state.is_peer_writable(&remote.peer_id);
+        let (path, rtt_ms, is_local) = state.peer_transport_telemetry(&remote.peer_id);
+        let transport_chip = format_transport_chip(path, rtt_ms, is_local);
+        if read_only {
+            let _ = write!(
+                out,
+                r#"<div class="eps-banner eps-banner-remote" role="status"><span class="eps-remote-banner-text">{} Viewing remote session on <strong>{}</strong></span><span class="eps-chip eps-chip-subtle">read-only</span></div>"#,
+                icons::NODE,
+                escape_html(&remote.node_label)
+            );
+        } else {
+            let chip_label = transport_chip.as_deref().unwrap_or("mesh");
+            let _ = write!(
+                out,
+                r#"<div class="eps-banner eps-banner-remote" role="status"><span class="eps-remote-banner-text">{} Connected to remote session on <strong>{}</strong></span><span class="eps-chip eps-chip-accent">{}</span></div>"#,
+                icons::NODE,
+                escape_html(&remote.node_label),
+                escape_html(chip_label)
+            );
+        }
     }
 
     if let Some(msg) = &state.status_banner {
+        let (cls, role) = if state.status_banner_is_error {
+            ("eps-banner eps-banner-error", "alert")
+        } else {
+            ("eps-banner eps-banner-info", "status")
+        };
         let _ = write!(
             out,
-            r#"<div class="eps-banner eps-banner-info" role="status"><span>{}</span><button type="button" class="eps-icon-btn eps-icon-btn-xs" data-action="dismiss-banner" aria-label="Dismiss">{}</button></div>"#,
+            r#"<div class="{cls}" role="{role}"><span>{}</span><button type="button" class="eps-icon-btn eps-icon-btn-xs" data-action="dismiss-banner" aria-label="Dismiss">{}</button></div>"#,
             escape_html(msg),
             icons::CLOSE
         );
@@ -1186,12 +1205,19 @@ pub(crate) fn render_composer_dock(state: &WebUiState, out: &mut String) {
     out.push_str("</div>");
 
     let is_busy = state.is_session_busy();
-    let is_remote_readonly = state.remote_session_view.is_some();
+    let is_remote_readonly = state.is_remote_session_read_only();
     let placeholder = if let Some(remote) = &state.remote_session_view {
-        format!(
-            "Read-only remote transcript on {} — type / for commands",
-            remote.node_label
-        )
+        if is_remote_readonly {
+            format!(
+                "Read-only remote transcript on {} — type / for commands",
+                remote.node_label
+            )
+        } else {
+            format!(
+                "Send prompt to {}… (type / for commands)",
+                remote.node_label
+            )
+        }
     } else if is_busy {
         "Queue a follow-up, or press ⌘⏎ to steer mid-turn…".to_owned()
     } else {

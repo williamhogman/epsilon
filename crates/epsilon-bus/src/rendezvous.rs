@@ -23,11 +23,13 @@ use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::{
-    BusError, BusResult, Clock, SignatureSigner, SignatureVerifier, constant_time_eq,
-    decode_base64, hash_swarm_id, open_rendezvous_envelope, seal_rendezvous_envelope,
+    BusError, BusResult, Clock, EnvelopeCipher, MAX_DIRECT_ADDRS, SignatureSigner,
+    SignatureVerifier, constant_time_eq, decode_base64, encode_base64, hash_swarm_id,
+    open_rendezvous_envelope, rendezvous_aad, seal_rendezvous_envelope, sha256_hex,
+    validate_http_relay_url,
 };
 use bytes::Bytes;
-use epsilon_proto::{PeerId, RendezvousEnvelope, SwarmId};
+use epsilon_proto::{PeerId, RendezvousEnvelope, SignedPeerEndpointRecord, SwarmId};
 use http::header::{
     CACHE_CONTROL, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS,
 };
@@ -60,6 +62,481 @@ pub const MAX_PEER_DIRECT_ADDRS: usize = 16;
 
 /// Maximum string byte length for a `relay_url` or single direct address entry.
 pub const MAX_PEER_ADDR_LEN: usize = 256;
+
+/// Maximum byte length for `OfflineNote::PendingIntent::summary` (`PR-08`, ADR 0024).
+pub const MAX_OFFLINE_NOTE_SUMMARY_BYTES: usize = 4 * 1024;
+
+/// Maximum serialized JSON byte length for `OfflineNote::SignedApprovalDecision::approval_json`
+/// (`PR-08`, ADR 0024).
+pub const MAX_OFFLINE_NOTE_APPROVAL_JSON_BYTES: usize = 16 * 1024;
+
+/// Maximum byte length for `OfflineNote` identifier fields (`swarm_id`, `intent_id`,
+/// `target_project`, `PR-08`, ADR 0024).
+pub const MAX_OFFLINE_NOTE_ID_BYTES: usize = 128;
+
+/// Opaque zero-knowledge envelope sender tag used for `ContactCard` and `OfflineNote` envelopes
+/// so ZERO real peer IDs ever appear in plaintext inside [`RendezvousServer`] storage (`[D52]`).
+const ZK_ANON_SENDER_PEER: &str = "zk-anon";
+
+/// Compute the opaque 64-char SHA-256 mesh ContactCard bucket hash (`[D52]`, ADR 0024):
+/// `sha256("epsilon-mesh-contact-v1:" || ca_pubkey_hex)`.
+pub fn mesh_contact_bucket_hash(ca_pubkey_hex: &str) -> String {
+    let mut input = Vec::with_capacity(24 + ca_pubkey_hex.len());
+    input.extend_from_slice(b"epsilon-mesh-contact-v1:");
+    input.extend_from_slice(ca_pubkey_hex.as_bytes());
+    sha256_hex(&input)
+}
+
+/// Compute the opaque 64-char SHA-256 per-peer offline inbox bucket hash (`[D52]`, ADR 0024).
+pub fn mesh_offline_inbox_bucket_hash(ca_pubkey_hex: &str, target_peer: &PeerId) -> String {
+    let mut input = Vec::with_capacity(48 + ca_pubkey_hex.len() + target_peer.as_str().len());
+    input.extend_from_slice(b"epsilon-mesh-offline-inbox-v1:");
+    input.extend_from_slice(&(ca_pubkey_hex.len() as u64).to_be_bytes());
+    input.extend_from_slice(ca_pubkey_hex.as_bytes());
+    input.extend_from_slice(&(target_peer.as_str().len() as u64).to_be_bytes());
+    input.extend_from_slice(target_peer.as_str().as_bytes());
+    sha256_hex(&input)
+}
+
+/// Sign a [`SignedPeerEndpointRecord`] ContactCard with `signer` (`[D52]`, `PR-08`, ADR 0024).
+pub fn sign_contact_card(
+    signer: &Ed25519KeyPair,
+    endpoint_epoch_ms: u64,
+    direct_addrs: Vec<String>,
+    relay_url: Option<String>,
+) -> BusResult<SignedPeerEndpointRecord> {
+    let mut record = SignedPeerEndpointRecord {
+        peer_id: signer.peer_id(),
+        endpoint_epoch_ms,
+        direct_addrs,
+        relay_url,
+        signature_hex: String::new(),
+    };
+    validate_contact_card_fields(&record)?;
+    record.signature_hex = signer.sign(&record.canonical_bytes());
+    Ok(record)
+}
+
+fn validate_contact_card_fields(record: &SignedPeerEndpointRecord) -> BusResult<()> {
+    PeerId::parse(record.peer_id.as_str()).map_err(BusError::InvalidEntry)?;
+    if record.direct_addrs.len() > MAX_DIRECT_ADDRS {
+        return Err(BusError::InvalidEntry(format!(
+            "contact card direct_addrs count {} exceeds limit {MAX_DIRECT_ADDRS}",
+            record.direct_addrs.len()
+        )));
+    }
+    for raw in &record.direct_addrs {
+        let sock: SocketAddr = raw.parse().map_err(|err| {
+            BusError::InvalidEntry(format!("invalid contact card direct_addr '{raw}': {err}"))
+        })?;
+        if sock.ip().is_unspecified() || sock.port() == 0 {
+            return Err(BusError::InvalidEntry(format!(
+                "invalid contact card direct_addr '{raw}': must have non-unspecified IP and non-zero port"
+            )));
+        }
+    }
+    if let Some(ref relay) = record.relay_url {
+        validate_http_relay_url(relay)?;
+    }
+    Ok(())
+}
+
+fn verify_contact_card_signature(record: &SignedPeerEndpointRecord) -> BusResult<()> {
+    validate_contact_card_fields(record)?;
+    if !Ed25519Verifier.verify(
+        record.peer_id.as_str(),
+        &record.canonical_bytes(),
+        &record.signature_hex,
+    ) {
+        return Err(BusError::Unauthorized(format!(
+            "contact card signature verification failed for peer '{}'",
+            record.peer_id
+        )));
+    }
+    Ok(())
+}
+
+fn seal_opaque_bucket_envelope(
+    bucket_hash: &str,
+    created_at_ms: u64,
+    plaintext: &[u8],
+    key: &SwarmKey,
+    nonce: &[u8; CHACHA20_POLY1305_NONCE_LEN],
+) -> BusResult<RendezvousEnvelope> {
+    validate_swarm_id_hash(bucket_hash)?;
+    let sender_peer = PeerId::from(ZK_ANON_SENDER_PEER);
+    let aad = rendezvous_aad(bucket_hash, &sender_peer, created_at_ms);
+    let ciphertext = ChaCha20Poly1305Cipher.encrypt(key.as_bytes(), nonce, &aad, plaintext)?;
+    let env = RendezvousEnvelope {
+        swarm_id_hash: bucket_hash.to_owned(),
+        sender_peer,
+        nonce_b64: encode_base64(nonce),
+        ciphertext_b64: encode_base64(&ciphertext),
+        created_at_ms,
+    };
+    env.validate().map_err(BusError::InvalidEntry)?;
+    Ok(env)
+}
+
+fn open_opaque_bucket_envelope(
+    expected_bucket_hash: &str,
+    env: &RendezvousEnvelope,
+    key: &SwarmKey,
+) -> BusResult<Vec<u8>> {
+    validate_swarm_id_hash(expected_bucket_hash)?;
+    env.validate().map_err(BusError::InvalidEntry)?;
+    if !constant_time_eq(
+        env.swarm_id_hash.as_bytes(),
+        expected_bucket_hash.as_bytes(),
+    ) {
+        return Err(BusError::InvalidState(
+            "rendezvous envelope bucket hash does not match expected mesh bucket".to_owned(),
+        ));
+    }
+    let nonce = decode_base64(&env.nonce_b64)?;
+    let ciphertext = decode_base64(&env.ciphertext_b64)?;
+    let aad = rendezvous_aad(&env.swarm_id_hash, &env.sender_peer, env.created_at_ms);
+    ChaCha20Poly1305Cipher.decrypt(key.as_bytes(), &nonce, &aad, &ciphertext)
+}
+
+/// Seal a verified [`SignedPeerEndpointRecord`] ContactCard into a zero-knowledge AEAD-encrypted
+/// [`RendezvousEnvelope`] addressed to the opaque mesh contact bucket (`[D52]`, ADR 0024).
+///
+/// The rendezvous server sees ZERO plaintext peer IDs, IPs, relay URLs, or CA keys.
+pub fn seal_contact_card(
+    key: &SwarmKey,
+    ca_pubkey_hex: &str,
+    record: &SignedPeerEndpointRecord,
+    nonce: &[u8; CHACHA20_POLY1305_NONCE_LEN],
+) -> BusResult<RendezvousEnvelope> {
+    if ca_pubkey_hex.is_empty() {
+        return Err(BusError::InvalidEntry(
+            "ca_pubkey_hex must not be empty".to_owned(),
+        ));
+    }
+    verify_contact_card_signature(record)?;
+    let bucket_hash = mesh_contact_bucket_hash(ca_pubkey_hex);
+    let plaintext = serde_json::to_vec(record).map_err(|err| {
+        BusError::InvalidEntry(format!("failed to serialize contact card: {err}"))
+    })?;
+    seal_opaque_bucket_envelope(
+        &bucket_hash,
+        record.endpoint_epoch_ms,
+        &plaintext,
+        key,
+        nonce,
+    )
+}
+
+/// Decrypt a zero-knowledge ContactCard [`RendezvousEnvelope`] and strictly verify the inner
+/// [`SignedPeerEndpointRecord`] Ed25519 signature and address bounds fail-closed (`[D52]`, ADR 0024).
+pub fn open_contact_card(
+    key: &SwarmKey,
+    expected_ca_pubkey_hex: &str,
+    env: &RendezvousEnvelope,
+) -> BusResult<SignedPeerEndpointRecord> {
+    if expected_ca_pubkey_hex.is_empty() {
+        return Err(BusError::InvalidEntry(
+            "expected_ca_pubkey_hex must not be empty".to_owned(),
+        ));
+    }
+    let expected_bucket = mesh_contact_bucket_hash(expected_ca_pubkey_hex);
+    let plaintext = open_opaque_bucket_envelope(&expected_bucket, env, key)?;
+    let record: SignedPeerEndpointRecord = serde_json::from_slice(&plaintext).map_err(|err| {
+        BusError::InvalidEntry(format!("invalid decrypted contact card JSON: {err}"))
+    })?;
+    verify_contact_card_signature(&record)?;
+    Ok(record)
+}
+
+/// Small store-and-forward offline notes dropped in a sleeping peer's opaque zero-knowledge
+/// rendezvous inbox bucket and drained on wake before resuming direct iroh QUIC (`[D52]`, ADR 0024).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum OfflineNote {
+    SyncWakeup {
+        swarm_id: String,
+        from_peer: PeerId,
+        ts_ms: u64,
+    },
+    SignedApprovalDecision {
+        approval_json: serde_json::Value,
+        from_peer: PeerId,
+        ts_ms: u64,
+    },
+    PendingIntent {
+        intent_id: String,
+        summary: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_project: Option<String>,
+        from_peer: PeerId,
+        ts_ms: u64,
+    },
+}
+
+impl OfflineNote {
+    pub fn from_peer(&self) -> &PeerId {
+        match self {
+            Self::SyncWakeup { from_peer, .. }
+            | Self::SignedApprovalDecision { from_peer, .. }
+            | Self::PendingIntent { from_peer, .. } => from_peer,
+        }
+    }
+
+    pub fn ts_ms(&self) -> u64 {
+        match self {
+            Self::SyncWakeup { ts_ms, .. }
+            | Self::SignedApprovalDecision { ts_ms, .. }
+            | Self::PendingIntent { ts_ms, .. } => *ts_ms,
+        }
+    }
+
+    pub fn validate(&self) -> BusResult<()> {
+        PeerId::parse(self.from_peer().as_str()).map_err(BusError::InvalidEntry)?;
+        match self {
+            Self::SyncWakeup { swarm_id, .. } => {
+                validate_offline_note_id("swarm_id", swarm_id)?;
+            }
+            Self::SignedApprovalDecision { approval_json, .. } => {
+                let mut canonical = Vec::new();
+                write_canonical_json(&mut canonical, approval_json)?;
+                if canonical.len() > MAX_OFFLINE_NOTE_APPROVAL_JSON_BYTES {
+                    return Err(BusError::InvalidEntry(format!(
+                        "approval_json size {} exceeds limit {MAX_OFFLINE_NOTE_APPROVAL_JSON_BYTES}",
+                        canonical.len()
+                    )));
+                }
+            }
+            Self::PendingIntent {
+                intent_id,
+                summary,
+                target_project,
+                ..
+            } => {
+                validate_offline_note_id("intent_id", intent_id)?;
+                if summary.is_empty() || summary.len() > MAX_OFFLINE_NOTE_SUMMARY_BYTES {
+                    return Err(BusError::InvalidEntry(format!(
+                        "pending intent summary length {} out of bounds (1..={MAX_OFFLINE_NOTE_SUMMARY_BYTES})",
+                        summary.len()
+                    )));
+                }
+                if let Some(proj) = target_project {
+                    validate_offline_note_id("target_project", proj)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Deterministic, domain-separated, length-prefixed canonical signing payload (`PR-08`).
+    pub fn canonical_bytes(&self) -> BusResult<Vec<u8>> {
+        self.validate()?;
+        let mut buf = Vec::with_capacity(256);
+        buf.extend_from_slice(b"epsilon-offline-note-v1\0");
+        match self {
+            Self::SyncWakeup {
+                swarm_id,
+                from_peer,
+                ts_ms,
+            } => {
+                buf.push(1);
+                write_len_prefixed(&mut buf, swarm_id.as_bytes());
+                write_len_prefixed(&mut buf, from_peer.as_str().as_bytes());
+                buf.extend_from_slice(&ts_ms.to_be_bytes());
+            }
+            Self::SignedApprovalDecision {
+                approval_json,
+                from_peer,
+                ts_ms,
+            } => {
+                buf.push(2);
+                let mut json_bytes = Vec::new();
+                write_canonical_json(&mut json_bytes, approval_json)?;
+                write_len_prefixed(&mut buf, &json_bytes);
+                write_len_prefixed(&mut buf, from_peer.as_str().as_bytes());
+                buf.extend_from_slice(&ts_ms.to_be_bytes());
+            }
+            Self::PendingIntent {
+                intent_id,
+                summary,
+                target_project,
+                from_peer,
+                ts_ms,
+            } => {
+                buf.push(3);
+                write_len_prefixed(&mut buf, intent_id.as_bytes());
+                write_len_prefixed(&mut buf, summary.as_bytes());
+                match target_project {
+                    None => buf.push(0),
+                    Some(proj) => {
+                        buf.push(1);
+                        write_len_prefixed(&mut buf, proj.as_bytes());
+                    }
+                }
+                write_len_prefixed(&mut buf, from_peer.as_str().as_bytes());
+                buf.extend_from_slice(&ts_ms.to_be_bytes());
+            }
+        }
+        Ok(buf)
+    }
+}
+
+/// Ed25519-signed [`OfflineNote`] ready for AEAD sealing into a peer's offline inbox bucket
+/// (`[D52]`, `PR-08`, ADR 0024).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SignedOfflineNote {
+    pub note: OfflineNote,
+    pub signature_hex: String,
+}
+
+impl SignedOfflineNote {
+    /// Sign `note` with `signer`, enforcing `signer.peer_id() == *note.from_peer()`.
+    pub fn sign(note: OfflineNote, signer: &Ed25519KeyPair) -> BusResult<Self> {
+        if signer.peer_id() != *note.from_peer() {
+            return Err(BusError::Unauthorized(format!(
+                "offline note signer '{}' does not match note from_peer '{}'",
+                signer.peer_id(),
+                note.from_peer()
+            )));
+        }
+        let payload = note.canonical_bytes()?;
+        let signature_hex = signer.sign(&payload);
+        Ok(Self {
+            note,
+            signature_hex,
+        })
+    }
+
+    /// Strictly validate structure and verify the Ed25519 signature against `note.from_peer()`.
+    pub fn verify(&self) -> BusResult<()> {
+        let payload = self.note.canonical_bytes()?;
+        if !Ed25519Verifier.verify(
+            self.note.from_peer().as_str(),
+            &payload,
+            &self.signature_hex,
+        ) {
+            return Err(BusError::Unauthorized(format!(
+                "offline note signature verification failed for peer '{}'",
+                self.note.from_peer()
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Seal a verified [`SignedOfflineNote`] into a zero-knowledge AEAD-encrypted [`RendezvousEnvelope`]
+/// addressed to `target_peer`'s opaque offline inbox bucket (`[D52]`, ADR 0024).
+pub fn seal_offline_note(
+    key: &SwarmKey,
+    ca_pubkey_hex: &str,
+    target_peer: &PeerId,
+    signed_note: &SignedOfflineNote,
+    nonce: &[u8; CHACHA20_POLY1305_NONCE_LEN],
+) -> BusResult<RendezvousEnvelope> {
+    if ca_pubkey_hex.is_empty() {
+        return Err(BusError::InvalidEntry(
+            "ca_pubkey_hex must not be empty".to_owned(),
+        ));
+    }
+    PeerId::parse(target_peer.as_str()).map_err(BusError::InvalidEntry)?;
+    signed_note.verify()?;
+    let bucket_hash = mesh_offline_inbox_bucket_hash(ca_pubkey_hex, target_peer);
+    let plaintext = serde_json::to_vec(signed_note).map_err(|err| {
+        BusError::InvalidEntry(format!("failed to serialize signed offline note: {err}"))
+    })?;
+    seal_opaque_bucket_envelope(
+        &bucket_hash,
+        signed_note.note.ts_ms(),
+        &plaintext,
+        key,
+        nonce,
+    )
+}
+
+/// Decrypt a zero-knowledge [`SignedOfflineNote`] [`RendezvousEnvelope`] and strictly verify the
+/// inner Ed25519 signature fail-closed (`[D52]`, ADR 0024).
+pub fn open_offline_note(
+    key: &SwarmKey,
+    expected_ca_pubkey_hex: &str,
+    expected_target_peer: &PeerId,
+    env: &RendezvousEnvelope,
+) -> BusResult<SignedOfflineNote> {
+    if expected_ca_pubkey_hex.is_empty() {
+        return Err(BusError::InvalidEntry(
+            "expected_ca_pubkey_hex must not be empty".to_owned(),
+        ));
+    }
+    PeerId::parse(expected_target_peer.as_str()).map_err(BusError::InvalidEntry)?;
+    let expected_bucket =
+        mesh_offline_inbox_bucket_hash(expected_ca_pubkey_hex, expected_target_peer);
+    let plaintext = open_opaque_bucket_envelope(&expected_bucket, env, key)?;
+    let signed_note: SignedOfflineNote = serde_json::from_slice(&plaintext).map_err(|err| {
+        BusError::InvalidEntry(format!("invalid decrypted offline note JSON: {err}"))
+    })?;
+    signed_note.verify()?;
+    Ok(signed_note)
+}
+
+fn write_len_prefixed(buf: &mut Vec<u8>, bytes: &[u8]) {
+    buf.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+    buf.extend_from_slice(bytes);
+}
+
+fn validate_offline_note_id(label: &str, value: &str) -> BusResult<()> {
+    if value.is_empty() || value.len() > MAX_OFFLINE_NOTE_ID_BYTES {
+        return Err(BusError::InvalidEntry(format!(
+            "invalid offline note {label}: length {} out of bounds (1..={MAX_OFFLINE_NOTE_ID_BYTES})",
+            value.len()
+        )));
+    }
+    if value.chars().any(|c| c == '\0' || c.is_control()) {
+        return Err(BusError::InvalidEntry(format!(
+            "invalid offline note {label}: contains control characters"
+        )));
+    }
+    Ok(())
+}
+
+fn write_canonical_json(out: &mut Vec<u8>, value: &serde_json::Value) -> BusResult<()> {
+    match value {
+        serde_json::Value::Object(map) => {
+            let sorted: BTreeMap<&str, &serde_json::Value> =
+                map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            out.push(b'{');
+            for (idx, (k, v)) in sorted.into_iter().enumerate() {
+                if idx > 0 {
+                    out.push(b',');
+                }
+                let encoded_key = serde_json::to_vec(k).map_err(|err| {
+                    BusError::InvalidEntry(format!("canonical JSON key encode failed: {err}"))
+                })?;
+                out.extend_from_slice(&encoded_key);
+                out.push(b':');
+                write_canonical_json(out, v)?;
+            }
+            out.push(b'}');
+            Ok(())
+        }
+        serde_json::Value::Array(items) => {
+            out.push(b'[');
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push(b',');
+                }
+                write_canonical_json(out, item)?;
+            }
+            out.push(b']');
+            Ok(())
+        }
+        primitive => {
+            let encoded = serde_json::to_vec(primitive).map_err(|err| {
+                BusError::InvalidEntry(format!("canonical JSON value encode failed: {err}"))
+            })?;
+            out.extend_from_slice(&encoded);
+            Ok(())
+        }
+    }
+}
 
 /// Maximum decoded ciphertext byte length stored in a single [`RendezvousEnvelope`] (192 KiB).
 pub const MAX_ENVELOPE_CIPHERTEXT_BYTES: usize = 192 * 1024;
@@ -1621,6 +2098,151 @@ impl RendezvousClient {
                 &ChaCha20Poly1305Cipher,
             )?;
             out.push((item.seq, item.envelope.sender_peer, plaintext));
+        }
+        Ok(out)
+    }
+
+    async fn post_raw_envelope(&self, envelope: &RendezvousEnvelope) -> BusResult<u64> {
+        envelope.validate().map_err(BusError::InvalidEntry)?;
+        validate_swarm_id_hash(&envelope.swarm_id_hash)?;
+        let body = serde_json::to_vec(envelope).map_err(|err| {
+            BusError::InvalidEntry(format!("failed to serialize RendezvousEnvelope: {err}"))
+        })?;
+        if body.len() > MAX_RENDEZVOUS_BODY_BYTES {
+            return Err(BusError::InvalidEntry(format!(
+                "serialized RendezvousEnvelope ({} bytes) exceeds maximum {MAX_RENDEZVOUS_BODY_BYTES} bytes",
+                body.len()
+            )));
+        }
+        let url = format!("{}/v1/envelopes", self.base_url);
+        let resp = self
+            .http
+            .post(&url)
+            .header(CONTENT_TYPE, "application/json")
+            .body(body)
+            .send()
+            .await
+            .map_err(|err| {
+                BusError::Io(format!("rendezvous post envelope request failed: {err}"))
+            })?;
+        let status = resp.status();
+        let bytes = read_bounded_response(resp, self.max_response_bytes).await?;
+        ensure_success_status(status, &bytes, "post_envelope")?;
+        let parsed: PostEnvelopeResponse = serde_json::from_slice(&bytes).map_err(|err| {
+            BusError::InvalidState(format!("invalid post_envelope response JSON: {err}"))
+        })?;
+        if parsed.seq == 0 {
+            return Err(BusError::InvalidState(
+                "rendezvous server returned invalid sequence number 0".to_owned(),
+            ));
+        }
+        Ok(parsed.seq)
+    }
+
+    async fn poll_bucket_envelopes(
+        &self,
+        bucket_hash: &str,
+        after_seq: u64,
+    ) -> BusResult<Vec<SequencedRendezvousEnvelope>> {
+        validate_swarm_id_hash(bucket_hash)?;
+        let url = format!(
+            "{}/v1/envelopes/{bucket_hash}?after_seq={after_seq}",
+            self.base_url
+        );
+        let resp =
+            self.http.get(&url).send().await.map_err(|err| {
+                BusError::Io(format!("rendezvous poll_bucket request failed: {err}"))
+            })?;
+        let status = resp.status();
+        let bytes = read_bounded_response(resp, self.max_response_bytes).await?;
+        ensure_success_status(status, &bytes, "poll_bucket")?;
+        let parsed: EnvelopePollResponse = serde_json::from_slice(&bytes).map_err(|err| {
+            BusError::InvalidState(format!("invalid poll_bucket response JSON: {err}"))
+        })?;
+        let mut prev_seq = after_seq;
+        for item in &parsed.envelopes {
+            if item.seq <= prev_seq {
+                return Err(BusError::InvalidState(format!(
+                    "rendezvous server returned non-ascending envelope seq {} (previous={prev_seq})",
+                    item.seq
+                )));
+            }
+            prev_seq = item.seq;
+        }
+        Ok(parsed.envelopes)
+    }
+
+    /// Seal and publish a signed ContactCard beacon into the opaque mesh contact bucket
+    /// (`[D52]`, ADR 0024).
+    pub async fn publish_contact_card(
+        &self,
+        ca_pubkey_hex: &str,
+        key: &SwarmKey,
+        record: &SignedPeerEndpointRecord,
+        nonce: &[u8; CHACHA20_POLY1305_NONCE_LEN],
+    ) -> BusResult<u64> {
+        let env = seal_contact_card(key, ca_pubkey_hex, record, nonce)?;
+        self.post_raw_envelope(&env).await
+    }
+
+    /// Fetch, AEAD-open, and Ed25519-verify ContactCard beacons from the opaque mesh contact
+    /// bucket (`[D52]`, ADR 0024).
+    pub async fn fetch_contact_cards(
+        &self,
+        ca_pubkey_hex: &str,
+        key: &SwarmKey,
+        after_seq: u64,
+    ) -> BusResult<Vec<(u64, SignedPeerEndpointRecord)>> {
+        if ca_pubkey_hex.is_empty() {
+            return Err(BusError::InvalidEntry(
+                "ca_pubkey_hex must not be empty".to_owned(),
+            ));
+        }
+        let bucket_hash = mesh_contact_bucket_hash(ca_pubkey_hex);
+        let envelopes = self.poll_bucket_envelopes(&bucket_hash, after_seq).await?;
+        let mut out = Vec::with_capacity(envelopes.len());
+        for item in envelopes {
+            let record = open_contact_card(key, ca_pubkey_hex, &item.envelope)?;
+            out.push((item.seq, record));
+        }
+        Ok(out)
+    }
+
+    /// Seal and drop a signed [`SignedOfflineNote`] into `target_peer`'s opaque offline inbox
+    /// bucket (`[D52]`, ADR 0024).
+    pub async fn drop_offline_note(
+        &self,
+        ca_pubkey_hex: &str,
+        target_peer: &PeerId,
+        key: &SwarmKey,
+        signed_note: &SignedOfflineNote,
+        nonce: &[u8; CHACHA20_POLY1305_NONCE_LEN],
+    ) -> BusResult<u64> {
+        let env = seal_offline_note(key, ca_pubkey_hex, target_peer, signed_note, nonce)?;
+        self.post_raw_envelope(&env).await
+    }
+
+    /// Drain, AEAD-open, and Ed25519-verify [`SignedOfflineNote`]s from `target_peer`'s opaque
+    /// offline inbox bucket (`[D52]`, ADR 0024).
+    pub async fn drain_offline_notes(
+        &self,
+        ca_pubkey_hex: &str,
+        target_peer: &PeerId,
+        key: &SwarmKey,
+        after_seq: u64,
+    ) -> BusResult<Vec<(u64, SignedOfflineNote)>> {
+        if ca_pubkey_hex.is_empty() {
+            return Err(BusError::InvalidEntry(
+                "ca_pubkey_hex must not be empty".to_owned(),
+            ));
+        }
+        PeerId::parse(target_peer.as_str()).map_err(BusError::InvalidEntry)?;
+        let bucket_hash = mesh_offline_inbox_bucket_hash(ca_pubkey_hex, target_peer);
+        let envelopes = self.poll_bucket_envelopes(&bucket_hash, after_seq).await?;
+        let mut out = Vec::with_capacity(envelopes.len());
+        for item in envelopes {
+            let note = open_offline_note(key, ca_pubkey_hex, target_peer, &item.envelope)?;
+            out.push((item.seq, note));
         }
         Ok(out)
     }

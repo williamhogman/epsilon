@@ -18,11 +18,7 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::Path;
 
-use epsilon_proto::reflection::FlywheelHealthStatus;
-use epsilon_proto::{
-    ApprovalRecord, InboxProjectionSnapshot, ModelConfig, ReadOnlyProxyMethod, SessionId, SwarmId,
-    TaskInfo,
-};
+use epsilon_proto::{SessionId, SwarmId};
 use epsilon_web::WebServerError;
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -30,7 +26,8 @@ use thiserror::Error;
 pub use self::args::*;
 pub use self::swarm::format_swarm_tree;
 pub use crate::connect::{
-    ENV_EPSILON_AGENT, ENV_EPSILON_IROH_RELAY, ENV_EPSILON_SESSION, ENV_EPSILON_SWARM,
+    ENV_EPSILON_AGENT, ENV_EPSILON_IROH_PORT, ENV_EPSILON_IROH_RELAY, ENV_EPSILON_NODE,
+    ENV_EPSILON_SESSION, ENV_EPSILON_SWARM,
 };
 
 use self::board_v2::run_board_v2_command;
@@ -42,9 +39,10 @@ use self::transfer::{run_cp_command, run_git_sync_command};
 use self::tui_web::{
     run_attach_command, run_prompt_command, run_ssh_tui_command, run_tui_command, run_web_command,
 };
-use crate::connect::{ConnectError, DaemonEndpoints, connect_local_daemon};
+use crate::connect::{ConnectError, DaemonEndpoints};
 use crate::patch::PatchError;
-use crate::ssh::{ConnectedClient, SshError, connect_ssh_client_with_key};
+use crate::ssh::SshError;
+use crate::transport::{DaemonTransport, format_rpc_client_error};
 
 /// Environment variable overriding the default Gemini model for `epsilon daemon` (`[D37]`).
 pub const ENV_EPSILON_MODEL: &str = "EPSILON_MODEL";
@@ -54,6 +52,9 @@ pub const ENV_EPSILON_MODEL: &str = "EPSILON_MODEL";
 pub enum CliError {
     #[error("{0}")]
     Usage(String),
+
+    #[error("{0}")]
+    Mesh(String),
 
     #[error("I/O error: {0}")]
     Io(#[from] io::Error),
@@ -67,7 +68,7 @@ pub enum CliError {
     #[error("{0}")]
     Daemon(#[from] epsilon_daemon::DaemonError),
 
-    #[error("{0}")]
+    #[error("{}", format_rpc_client_error(.0))]
     Rpc(#[from] epsilon_daemon::RpcClientError),
 
     #[error("{0}")]
@@ -102,54 +103,52 @@ pub enum CliError {
 /// Convenience result alias for CLI execution.
 pub type CliResult<T> = Result<T, CliError>;
 
-/// Parse arguments and execute the requested `epsilon` command.
+/// Parse arguments and execute the requested `epsilon` command over the unified [`DaemonTransport`].
 pub async fn run_cli(cli: Cli) -> CliResult<()> {
     let endpoints = DaemonEndpoints::resolve(cli.home.as_deref(), cli.sock.as_deref());
     let autostart = !cli.no_autostart;
-    let ssh_host = cli.ssh.as_deref();
-    let ssh_key = cli.ssh_key.as_deref();
-    let is_remote = ssh_host.is_some();
-
-    if ssh_key.is_some() && ssh_host.is_none() && !matches!(cli.command, Some(Commands::Ssh(_))) {
-        return Err(CliError::Usage(
-            "`--ssh-key` requires `--ssh <host>` or `epsilon ssh <host>`".to_owned(),
-        ));
-    }
-    crate::status::validate_global_node_usage(&cli)?;
-    let node_target = cli.node.as_deref();
+    let ssh_key = cli.ssh_key.clone();
+    let transport = DaemonTransport::resolve(&cli, endpoints.clone(), autostart)?;
 
     match cli.command {
-        None => run_tui_command(ssh_host, ssh_key, &endpoints, autostart, TuiArgs::default()).await,
+        None => run_tui_command(transport, TuiArgs::default()).await,
         Some(Commands::Status(args)) => {
-            let conn = connect_rpc(ssh_host, ssh_key, &endpoints, autostart).await?;
-            crate::status::run_status_command(conn.client(), node_target, args).await
+            let conn = transport.connect().await?;
+            crate::status::run_status_command(&conn, args).await
         }
-        Some(Commands::Tui(args)) => {
-            run_tui_command(ssh_host, ssh_key, &endpoints, autostart, args).await
-        }
-        Some(Commands::Web(args)) => {
-            reject_ssh_for_local_command(ssh_host, "web")?;
-            run_web_command(&endpoints, autostart, args).await
-        }
+        Some(Commands::Tui(args)) => run_tui_command(transport, args).await,
+        Some(Commands::Web(args)) => run_web_command(&transport, args).await,
         Some(Commands::Daemon(args)) => {
-            if let Some(target) = node_target
-                && let Some(DaemonAction::Status(status_args)) = args.action
+            if let Some(DaemonAction::Status(status_args)) = &args.action
+                && transport.is_remote_target()
             {
-                let conn = connect_rpc(ssh_host, ssh_key, &endpoints, autostart).await?;
-                let info = crate::status::call_read_rpc_with_node(
-                    conn.client(),
-                    Some(target),
-                    None,
-                    ReadOnlyProxyMethod::DaemonInfo.as_method_name(),
-                    json!({}),
-                )
-                .await?;
+                if args.model.is_some() {
+                    return Err(CliError::Usage(
+                        "`--model` cannot be combined with `epsilon daemon status`".to_owned(),
+                    ));
+                }
+                if args.iroh_relay.is_some() {
+                    return Err(CliError::Usage(
+                        "`--iroh-relay` cannot be combined with `epsilon daemon status`".to_owned(),
+                    ));
+                }
+                if args.iroh_port.is_some() {
+                    return Err(CliError::Usage(
+                        "`--iroh-port` cannot be combined with `epsilon daemon status`".to_owned(),
+                    ));
+                }
+                let conn = transport.connect().await?;
+                let info = conn.client().call("daemon.info", json!({})).await?;
                 if status_args.json {
                     print_json(&info)?;
                 } else {
                     let summary = crate::status::DaemonInfoSummary::from_value(&info);
+                    let target_tag = conn
+                        .remote_label()
+                        .map(|l| format!(" [node={l}]"))
+                        .unwrap_or_default();
                     println!(
-                        "daemon [node={target}] pid={} model={} relay={} turns={} tasks={} sessions={} swarms={}",
+                        "daemon{target_tag} pid={} model={} relay={} turns={} tasks={} sessions={} swarms={}",
                         summary.pid,
                         summary.default_model,
                         summary.iroh_relay_mode,
@@ -161,143 +160,110 @@ pub async fn run_cli(cli: Cli) -> CliResult<()> {
                 }
                 return Ok(());
             }
-            reject_ssh_for_local_command(ssh_host, "daemon")?;
+            if !matches!(args.action, Some(DaemonAction::Status(_))) {
+                transport.require_local("daemon")?;
+            }
             run_daemon_command(&endpoints, args).await
         }
         Some(Commands::Attach(args)) => {
-            reject_ssh_for_local_command(ssh_host, "attach")?;
+            transport.require_local("attach")?;
             run_attach_command(&endpoints, args).await
         }
         Some(Commands::Ssh(args)) => {
-            reject_ssh_for_local_command(ssh_host, "ssh")?;
-            run_ssh_tui_command(args, ssh_key).await
+            transport.require_local("ssh")?;
+            run_ssh_tui_command(args, ssh_key.as_deref()).await
         }
         Some(Commands::Run(args)) => {
-            let conn = connect_rpc(ssh_host, ssh_key, &endpoints, autostart).await?;
-            run_prompt_command(conn.client(), is_remote, args).await
+            let conn = transport.connect().await?;
+            run_prompt_command(conn.client(), conn.is_remote(), args).await
         }
         Some(Commands::Agent(args)) => {
-            let conn = connect_rpc(ssh_host, ssh_key, &endpoints, autostart).await?;
-            crate::agent::run_agent_command(conn.client(), node_target, args).await
+            let conn = transport.connect().await?;
+            crate::agent::run_agent_command(conn.client(), conn.is_remote(), args).await
         }
         Some(Commands::Session(args)) => {
-            let conn = connect_rpc(ssh_host, ssh_key, &endpoints, autostart).await?;
-            run_session_cli_command(conn.client(), node_target, args).await
+            let conn = transport.connect().await?;
+            run_session_cli_command(conn.client(), args).await
         }
         Some(Commands::Project(args)) => {
-            let conn = connect_rpc(ssh_host, ssh_key, &endpoints, autostart).await?;
-            run_project_command(conn.client(), is_remote, node_target, args).await
+            let conn = transport.connect().await?;
+            run_project_command(conn.client(), conn.is_remote(), args).await
         }
         Some(Commands::Swarm(args)) => {
-            if is_remote && matches!(args.command, SwarmCommands::Create { repo: None, .. }) {
+            if transport.is_remote_target()
+                && matches!(
+                    args.command,
+                    SwarmCommands::Create {
+                        repo: None,
+                        project: None,
+                        ..
+                    }
+                )
+            {
                 return Err(CliError::Usage(
-                    "`epsilon --ssh <host> swarm create` requires an explicit remote `--repo <path>`"
+                    "remote `swarm create` requires an explicit remote `--repo <path>` (or `--project <slug>`)"
                         .to_owned(),
                 ));
             }
-            let conn = connect_rpc(ssh_host, ssh_key, &endpoints, autostart).await?;
-            run_swarm_command(conn.client(), is_remote, node_target, args).await
+            let conn = transport.connect().await?;
+            run_swarm_command(conn.client(), conn.is_remote(), args).await
         }
         Some(Commands::UserAgent(args)) => {
-            let conn = connect_rpc(ssh_host, ssh_key, &endpoints, autostart).await?;
+            let conn = transport.connect().await?;
             run_user_agent_command(conn.client(), args).await
         }
         Some(Commands::Board(args)) => {
-            let conn = connect_rpc(ssh_host, ssh_key, &endpoints, autostart).await?;
-            run_board_v2_command(conn.client(), node_target, args).await
+            let conn = transport.connect().await?;
+            run_board_v2_command(conn.client(), args).await
         }
         Some(Commands::Card(args)) => {
-            let conn = connect_rpc(ssh_host, ssh_key, &endpoints, autostart).await?;
-            crate::card::run_card_command(conn.client(), node_target, args).await
+            let conn = transport.connect().await?;
+            crate::card::run_card_command(conn.client(), conn.remote_label(), args).await
         }
         Some(Commands::Task(args)) => {
-            let conn = connect_rpc(ssh_host, ssh_key, &endpoints, autostart).await?;
-            if node_target.is_some() {
-                return run_task_read_with_node(conn.client(), node_target, args).await;
-            }
-            run_task_command(conn.client(), is_remote, args).await
+            let conn = transport.connect().await?;
+            run_task_command(conn.client(), conn.is_remote(), args).await
         }
         Some(Commands::Schedule(args)) => {
-            let conn = connect_rpc(ssh_host, ssh_key, &endpoints, autostart).await?;
+            let conn = transport.connect().await?;
             run_schedule_command(conn.client(), args).await
         }
         Some(Commands::Mcp(args)) => {
-            let conn = connect_rpc(ssh_host, ssh_key, &endpoints, autostart).await?;
-            run_mcp_command(conn.client(), is_remote, args).await
+            let conn = transport.connect().await?;
+            run_mcp_command(conn.client(), conn.is_remote(), args).await
         }
         Some(Commands::Cache(args)) => {
-            let conn = connect_rpc(ssh_host, ssh_key, &endpoints, autostart).await?;
+            let conn = transport.connect().await?;
             run_cache_command(conn.client(), args).await
         }
         Some(Commands::File(args)) => {
-            let conn = connect_rpc(ssh_host, ssh_key, &endpoints, autostart).await?;
-            run_file_command(conn.client(), is_remote, args).await
+            let conn = transport.connect().await?;
+            run_file_command(conn.client(), conn.is_remote(), args).await
         }
         Some(Commands::Models(args)) => {
-            let conn = connect_rpc(ssh_host, ssh_key, &endpoints, autostart).await?;
+            let conn = transport.connect().await?;
             run_models_command(conn.client(), args).await
         }
         Some(Commands::Patch(args)) => {
-            reject_ssh_for_local_command(ssh_host, "patch")?;
+            transport.require_local("patch")?;
             run_patch_command(args)
         }
-        Some(Commands::Cp(args)) => {
-            run_cp_command(ssh_host, ssh_key, &endpoints, autostart, args).await
-        }
-        Some(Commands::GitSync(args)) => {
-            run_git_sync_command(ssh_host, ssh_key, &endpoints, autostart, args).await
-        }
-        Some(Commands::Bus(args)) => {
-            crate::bus::run_bus(ssh_host, ssh_key, &endpoints, autostart, args).await
-        }
+        Some(Commands::Cp(args)) => run_cp_command(&transport, args).await,
+        Some(Commands::GitSync(args)) => run_git_sync_command(&transport, args).await,
+        Some(Commands::Bus(args)) => crate::bus::run_bus(&transport, args).await,
         Some(Commands::Mesh(args)) => {
-            crate::mesh::run_mesh(ssh_host, ssh_key, &endpoints, autostart, args).await
+            crate::mesh::run_mesh(&transport, &endpoints, autostart, args).await
         }
         Some(Commands::Policy(args)) => {
-            crate::policy_inbox::run_policy_command(ssh_host, ssh_key, &endpoints, autostart, args)
-                .await
+            crate::policy_inbox::run_policy_command(&transport, args).await
         }
         Some(Commands::Inbox(args)) => {
-            if node_target.is_some() {
-                let conn = connect_rpc(ssh_host, ssh_key, &endpoints, autostart).await?;
-                return run_inbox_list_with_node(conn.client(), node_target, args).await;
-            }
-            crate::policy_inbox::run_inbox_command(ssh_host, ssh_key, &endpoints, autostart, args)
-                .await
+            crate::policy_inbox::run_inbox_command(&transport, args).await
         }
         Some(Commands::Telemetry(args)) => {
-            let conn = connect_rpc(ssh_host, ssh_key, &endpoints, autostart).await?;
-            if node_target.is_some() {
-                return run_telemetry_status_with_node(conn.client(), node_target, args).await;
-            }
+            let conn = transport.connect().await?;
             crate::telemetry::run_telemetry_command(conn.client(), args).await
         }
-    }
-}
-
-pub(crate) fn reject_ssh_for_local_command(
-    ssh_host: Option<&str>,
-    subcommand: &str,
-) -> CliResult<()> {
-    if ssh_host.is_some() {
-        return Err(CliError::Usage(format!(
-            "`--ssh` cannot be combined with local-only subcommand `{subcommand}`"
-        )));
-    }
-    Ok(())
-}
-
-pub(crate) async fn connect_rpc(
-    ssh_host: Option<&str>,
-    ssh_key: Option<&Path>,
-    endpoints: &DaemonEndpoints,
-    autostart: bool,
-) -> CliResult<ConnectedClient> {
-    if let Some(host) = ssh_host {
-        Ok(connect_ssh_client_with_key(host, ssh_key).await?)
-    } else {
-        let client = connect_local_daemon(endpoints, autostart).await?;
-        Ok(ConnectedClient::new(client))
     }
 }
 
@@ -502,7 +468,6 @@ pub(crate) fn non_empty_env_string(var: &str) -> Option<String> {
 
 async fn run_session_cli_command(
     client: &epsilon_daemon::RpcClient,
-    node_target: Option<&str>,
     args: SessionCliArgs,
 ) -> CliResult<()> {
     let json_out = args.json;
@@ -512,14 +477,7 @@ async fn run_session_cli_command(
             if include_system {
                 params.insert("include_system".to_owned(), json!(true));
             }
-            let val = crate::status::call_read_rpc_with_node(
-                client,
-                node_target,
-                None,
-                ReadOnlyProxyMethod::SessionList.as_method_name(),
-                Value::Object(params),
-            )
-            .await?;
+            let val = client.call("session.list", Value::Object(params)).await?;
             if json_out {
                 print_json(&val)?;
             } else {
@@ -557,14 +515,9 @@ async fn run_session_cli_command(
         }
         SessionCliCommands::Open { session_id } => {
             let sid = resolve_session_id(session_id)?;
-            let val = crate::status::call_read_rpc_with_node(
-                client,
-                node_target,
-                None,
-                ReadOnlyProxyMethod::SessionOpen.as_method_name(),
-                json!({ "session_id": sid }),
-            )
-            .await?;
+            let val = client
+                .call("session.open", json!({ "session_id": sid }))
+                .await?;
             if json_out {
                 print_json(&val)?;
             } else {
@@ -588,14 +541,9 @@ async fn run_session_cli_command(
         }
         SessionCliCommands::Tree { session_id } => {
             let sid = resolve_session_id(session_id)?;
-            let val = crate::status::call_read_rpc_with_node(
-                client,
-                node_target,
-                None,
-                ReadOnlyProxyMethod::SessionTree.as_method_name(),
-                json!({ "session_id": sid }),
-            )
-            .await?;
+            let val = client
+                .call("session.tree", json!({ "session_id": sid }))
+                .await?;
             if json_out {
                 print_json(&val)?;
             } else {
@@ -633,42 +581,6 @@ async fn run_session_cli_command(
             persistent,
             no_persistent,
         } => {
-            if node_target.is_some() {
-                let sid = resolve_session_id(session)?;
-                let opened = crate::status::call_read_rpc_with_node(
-                    client,
-                    node_target,
-                    None,
-                    ReadOnlyProxyMethod::SessionOpen.as_method_name(),
-                    json!({ "session_id": sid }),
-                )
-                .await?;
-                if json_out {
-                    print_json(&json!({
-                        "session_id": sid,
-                        "model": opened.get("session").or_else(|| opened.get("meta")).and_then(|s| s.get("model")).cloned().unwrap_or(Value::Null),
-                    }))?;
-                } else if let Some(model) = opened
-                    .get("session")
-                    .or_else(|| opened.get("meta"))
-                    .and_then(|s| s.get("model"))
-                    .cloned()
-                    .and_then(|v| serde_json::from_value::<ModelConfig>(v).ok())
-                {
-                    println!(
-                        "session {} model={} search={} url_context={} code_exec={} cache={}",
-                        sid,
-                        model.model,
-                        model.google_search,
-                        model.url_context,
-                        model.code_execution,
-                        model.cached_content.as_deref().unwrap_or("-"),
-                    );
-                } else {
-                    print_json(&opened)?;
-                }
-                return Ok(());
-            }
             run_session_command(
                 client,
                 SessionArgs {
@@ -730,217 +642,6 @@ async fn run_session_cli_command(
             )
             .await
         }
-    }
-}
-
-async fn run_task_read_with_node(
-    client: &epsilon_daemon::RpcClient,
-    node_target: Option<&str>,
-    args: TaskArgs,
-) -> CliResult<()> {
-    let json_out = args.json;
-    match args.command {
-        TaskCommands::List { session, running } => {
-            let params = match session {
-                Some(sid) => json!({ "session_id": sid }),
-                None => json!({}),
-            };
-            let mut val = crate::status::call_read_rpc_with_node(
-                client,
-                node_target,
-                None,
-                ReadOnlyProxyMethod::TaskList.as_method_name(),
-                params,
-            )
-            .await?;
-            if running && let Some(arr) = val.get_mut("tasks").and_then(Value::as_array_mut) {
-                arr.retain(|item| {
-                    item.get("state")
-                        .and_then(|s| s.get("state"))
-                        .and_then(Value::as_str)
-                        == Some("running")
-                });
-            }
-            if json_out {
-                print_json(&val)?;
-            } else {
-                let tasks: Vec<TaskInfo> = val
-                    .get("tasks")
-                    .cloned()
-                    .and_then(|v| serde_json::from_value(v).ok())
-                    .unwrap_or_default();
-                if tasks.is_empty() {
-                    println!("no tasks");
-                } else {
-                    for task in tasks {
-                        println!(
-                            "{}\t{:?}\tsession={}\t{}",
-                            task.id, task.state, task.session_id, task.command
-                        );
-                    }
-                }
-            }
-            Ok(())
-        }
-        TaskCommands::Status { id, .. } => {
-            let val = crate::status::call_read_rpc_with_node(
-                client,
-                node_target,
-                None,
-                ReadOnlyProxyMethod::TaskStatus.as_method_name(),
-                json!({ "task_id": id }),
-            )
-            .await?;
-            if json_out {
-                print_json(&val)?;
-            } else if let Some(task) = val
-                .get("task")
-                .and_then(|v| serde_json::from_value::<TaskInfo>(v.clone()).ok())
-            {
-                println!(
-                    "task {} state={:?} session={} cmd={}",
-                    task.id, task.state, task.session_id, task.command
-                );
-            } else {
-                print_json(&val)?;
-            }
-            Ok(())
-        }
-        _ => Err(CliError::Usage(
-            "global `--node` is only allowed on read-only task commands (`list`, `status`)"
-                .to_owned(),
-        )),
-    }
-}
-
-async fn run_inbox_list_with_node(
-    client: &epsilon_daemon::RpcClient,
-    node_target: Option<&str>,
-    args: crate::policy_inbox::InboxArgs,
-) -> CliResult<()> {
-    let json_out = args.json;
-    match args.command {
-        crate::policy_inbox::InboxCommands::List { all } => {
-            let val = crate::status::call_read_rpc_with_node(
-                client,
-                node_target,
-                None,
-                ReadOnlyProxyMethod::InboxList.as_method_name(),
-                json!({
-                    "pending_only": !all,
-                    "include_snoozed": true,
-                    "include_resolved": all,
-                }),
-            )
-            .await?;
-            if json_out {
-                print_json(&val)?;
-            } else if let Some(proj) = val
-                .get("projection")
-                .cloned()
-                .and_then(|v| serde_json::from_value::<InboxProjectionSnapshot>(v).ok())
-            {
-                if proj.items.is_empty() {
-                    println!("no inbox items");
-                } else {
-                    for item in &proj.items {
-                        let node_tag = item
-                            .node_label
-                            .as_deref()
-                            .or(node_target)
-                            .map(|l| format!("[{l}] "))
-                            .unwrap_or_default();
-                        let delegated = item
-                            .delegated_by
-                            .as_deref()
-                            .map(|d| format!(" (delegated by {d})"))
-                            .unwrap_or_default();
-                        println!(
-                            "{node_tag}{}\t[{}]\t{}{delegated}\t{}",
-                            item.id,
-                            item.tier,
-                            item.from.as_deref().unwrap_or("-"),
-                            item.title,
-                        );
-                    }
-                }
-            } else {
-                let approvals: Vec<ApprovalRecord> = val
-                    .get("approvals")
-                    .cloned()
-                    .and_then(|v| serde_json::from_value(v).ok())
-                    .unwrap_or_default();
-                if approvals.is_empty() {
-                    println!("no approval requests");
-                } else {
-                    for rec in approvals {
-                        println!(
-                            "{}\t{}\t{}\t{}\t{}\t{}",
-                            rec.approval_id,
-                            rec.status,
-                            rec.requester_label,
-                            rec.project,
-                            rec.swarm_id,
-                            rec.op_summary
-                        );
-                    }
-                }
-            }
-            Ok(())
-        }
-        _ => Err(CliError::Usage(
-            "global `--node` is only allowed on read-only inbox command (`inbox list`)".to_owned(),
-        )),
-    }
-}
-
-async fn run_telemetry_status_with_node(
-    client: &epsilon_daemon::RpcClient,
-    node_target: Option<&str>,
-    args: crate::telemetry::TelemetryArgs,
-) -> CliResult<()> {
-    let json_out = args.json;
-    match args.command {
-        crate::telemetry::TelemetryCommands::Status { project } => {
-            let mut params = json!({});
-            if let Some(obj) = params.as_object_mut()
-                && let Some(p) = project
-            {
-                obj.insert("project".to_owned(), Value::String(p));
-            }
-            let val = crate::status::call_read_rpc_with_node(
-                client,
-                node_target,
-                None,
-                ReadOnlyProxyMethod::TelemetryStatus.as_method_name(),
-                params,
-            )
-            .await?;
-            if json_out {
-                print_json(&val)?;
-            } else if let Some(st) = val
-                .get("status")
-                .cloned()
-                .and_then(|v| serde_json::from_value::<FlywheelHealthStatus>(v).ok())
-            {
-                println!(
-                    "sessions={} anomalous={} reflections={} nothing_notable={} ({:.1}%) defects_found={}",
-                    st.total_unique_sessions_audited,
-                    st.anomalous_sessions,
-                    st.total_reflections,
-                    st.nothing_notable_count,
-                    st.nothing_notable_rate * 100.0,
-                    st.defects_found_count,
-                );
-            } else {
-                print_json(&val)?;
-            }
-            Ok(())
-        }
-        _ => Err(CliError::Usage(
-            "global `--node` is only allowed on read-only telemetry command (`telemetry status`)"
-                .to_owned(),
-        )),
     }
 }
 

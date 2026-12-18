@@ -255,6 +255,10 @@
   background: var(--status-warn);
 }
 
+.eps-presence-dot.is-revoked {
+  background: var(--status-error);
+}
+
 .eps-presence-dot.is-offline,
 .eps-sidebar .eps-dot.dot-muted {
   background: var(--status-offline);
@@ -676,6 +680,11 @@
   color: var(--text-secondary);
   font-size: 11.5px;
   max-width: 100%;
+}
+
+.eps-device-meta {
+  font-size: 10.5px;
+  color: var(--text-muted);
 }
 
 .eps-device-label {

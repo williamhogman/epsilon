@@ -9,6 +9,7 @@ use std::process::Stdio;
 use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 
+pub use epsilon_core::ENV_EPSILON_NODE;
 use epsilon_daemon::{DaemonConfig, RpcClient, RpcClientError};
 use serde_json::json;
 use thiserror::Error;
@@ -34,14 +35,19 @@ pub const ENV_EPSILON_SESSION: &str = "EPSILON_SESSION";
 /// for `epsilon daemon`, detached autostart, and `epsilon daemon upgrade` (`[D39]`, `[D8]`).
 pub const ENV_EPSILON_IROH_RELAY: &str = "EPSILON_IROH_RELAY";
 
+/// Environment variable configuring an explicit strict local UDP bind port for `epsilon daemon`
+/// (`--iroh-port`, ADR 0024).
+pub const ENV_EPSILON_IROH_PORT: &str = "EPSILON_IROH_PORT";
+
 /// Environment variables stripped from every detached child process (autostarted/upgraded daemon
-/// and detached upgrade worker) so stale caller session/swarm/socket/home bindings never leak.
+/// and detached upgrade worker) so stale caller session/swarm/socket/home/node bindings never leak.
 pub const DETACHED_CHILD_STRIP_ENV_VARS: &[&str] = &[
     ENV_EPSILON_SESSION,
     ENV_EPSILON_AGENT,
     ENV_EPSILON_SWARM,
     ENV_EPSILON_SOCK,
     ENV_EPSILON_HOME,
+    ENV_EPSILON_NODE,
 ];
 
 /// Proposed default initial readiness poll backoff after spawning a detached local daemon.
@@ -139,6 +145,37 @@ fn non_empty_env_str(var: &str) -> Option<String> {
         .ok()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
+}
+
+/// Open a raw local daemon [`UnixStream`], auto-starting a detached daemon process if the socket
+/// is absent or refused and `autostart` is enabled (ADR 0005, ADR 0024).
+pub async fn connect_local_unix_stream(
+    endpoints: &DaemonEndpoints,
+    autostart: bool,
+) -> ConnectResult<UnixStream> {
+    match UnixStream::connect(&endpoints.socket_path).await {
+        Ok(stream) => Ok(stream),
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound
+                    | io::ErrorKind::ConnectionRefused
+                    | io::ErrorKind::ConnectionReset
+            ) =>
+        {
+            if !autostart {
+                return Err(ConnectError::DaemonNotRunning {
+                    socket_path: endpoints.socket_path.clone(),
+                });
+            }
+            let probe = connect_local_daemon(endpoints, true).await?;
+            drop(probe);
+            UnixStream::connect(&endpoints.socket_path)
+                .await
+                .map_err(ConnectError::Io)
+        }
+        Err(err) => Err(ConnectError::Io(err)),
+    }
 }
 
 /// Connect to the local daemon over its Unix domain socket, auto-starting a detached daemon
@@ -982,6 +1019,7 @@ mod tests {
                     ENV_EPSILON_SWARM,
                     ENV_EPSILON_SOCK,
                     ENV_EPSILON_HOME,
+                    ENV_EPSILON_NODE,
                 ] {
                     assert!(
                         removed.contains(&std::ffi::OsStr::new(expected)),

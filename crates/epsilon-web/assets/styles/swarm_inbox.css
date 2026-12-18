@@ -1187,6 +1187,18 @@
   font-weight: 500;
 }
 
+.eps-card-error {
+  margin-top: 8px;
+  padding: 7px 10px;
+  border-radius: var(--radius-xs);
+  border: 1px solid color-mix(in srgb, var(--status-error) 35%, transparent);
+  background: var(--status-error-soft);
+  color: var(--status-error);
+  font-size: 12px;
+  line-height: 1.4;
+  word-break: break-word;
+}
+
 .eps-board-readonly-note {
   display: flex;
   align-items: center;

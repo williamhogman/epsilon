@@ -17,8 +17,8 @@ use epsilon_daemon::{
 use epsilon_proto::{FileTransferChunk, FileTransferHeader};
 use serde_json::{Value, json};
 
-use super::{CliError, CliResult, CpArgs, GitSyncArgs, GitSyncCommands, connect_rpc, print_json};
-use crate::connect::DaemonEndpoints;
+use super::{CliError, CliResult, CpArgs, GitSyncArgs, GitSyncCommands, print_json};
+use crate::transport::DaemonTransport;
 
 static CLI_TRANSFER_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -446,13 +446,7 @@ pub(super) fn parse_cp_endpoints<'a>(src: &'a str, dst: &'a str) -> CliResult<Cp
     }
 }
 
-pub(super) async fn run_cp_command(
-    ssh_host: Option<&str>,
-    ssh_key: Option<&Path>,
-    endpoints: &DaemonEndpoints,
-    autostart: bool,
-    args: CpArgs,
-) -> CliResult<()> {
+pub(super) async fn run_cp_command(transport: &DaemonTransport, args: CpArgs) -> CliResult<()> {
     let chunk_size = resolve_chunk_size(args.chunk_size)?;
     let direction = parse_cp_endpoints(&args.src, &args.dst)?;
 
@@ -486,10 +480,10 @@ pub(super) async fn run_cp_command(
         }
     };
 
-    let is_remote = ssh_host.is_some();
-    let conn = connect_rpc(ssh_host, ssh_key, endpoints, autostart).await?;
+    let conn = transport.connect().await?;
     let workspace =
-        resolve_transfer_workspace(conn.client(), is_remote, args.workspace.as_deref()).await?;
+        resolve_transfer_workspace(conn.client(), conn.is_remote(), args.workspace.as_deref())
+            .await?;
 
     match direction {
         CpDirection::Upload {
@@ -626,14 +620,9 @@ async fn ensure_local_git_repo(repo_dir: &Path) -> CliResult<()> {
 }
 
 pub(super) async fn run_git_sync_command(
-    ssh_host: Option<&str>,
-    ssh_key: Option<&Path>,
-    endpoints: &DaemonEndpoints,
-    autostart: bool,
+    transport: &DaemonTransport,
     args: GitSyncArgs,
 ) -> CliResult<()> {
-    let is_remote = ssh_host.is_some();
-
     match args.command {
         GitSyncCommands::Push {
             git_ref,
@@ -696,9 +685,10 @@ pub(super) async fn run_git_sync_command(
             )?;
 
             // 2. Connect & upload staging bundle via verified chunked transfer layer.
-            let conn = connect_rpc(ssh_host, ssh_key, endpoints, autostart).await?;
+            let conn = transport.connect().await?;
             let remote_ws =
-                resolve_transfer_workspace(conn.client(), is_remote, workspace.as_deref()).await?;
+                resolve_transfer_workspace(conn.client(), conn.is_remote(), workspace.as_deref())
+                    .await?;
             let staging_rel = format!(
                 "{GIT_SYNC_STAGING_DIR}/push-{}-{}.bundle",
                 std::process::id(),
@@ -772,9 +762,10 @@ pub(super) async fn run_git_sync_command(
             };
             ensure_local_git_repo(&local_repo).await?;
 
-            let conn = connect_rpc(ssh_host, ssh_key, endpoints, autostart).await?;
+            let conn = transport.connect().await?;
             let remote_ws =
-                resolve_transfer_workspace(conn.client(), is_remote, workspace.as_deref()).await?;
+                resolve_transfer_workspace(conn.client(), conn.is_remote(), workspace.as_deref())
+                    .await?;
 
             // 1. Create staging bundle on target daemon workspace.
             let created = conn

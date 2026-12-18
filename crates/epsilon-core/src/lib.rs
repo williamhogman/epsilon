@@ -25,8 +25,8 @@ pub mod user_agent;
 
 pub use agent_loop::{
     AgentControlHandle, AgentLoop, AgentLoopConfig, AgentRuntimeDeps, DEFAULT_BASH_TAIL_MAX_BYTES,
-    DEFAULT_MAX_TURN_ITERATIONS, DEFAULT_VIEW_IMAGE_MAX_BYTES, JsonlLoadReport, QueuedSystemNotice,
-    TurnRunSummary, detect_image_mime, enforce_active_writer_lease,
+    DEFAULT_MAX_TURN_ITERATIONS, DEFAULT_VIEW_IMAGE_MAX_BYTES, ENV_EPSILON_NODE, JsonlLoadReport,
+    QueuedSystemNotice, TurnRunSummary, detect_image_mime, enforce_active_writer_lease,
     parse_jsonl_bytes_with_tail_quarantine, parse_jsonl_with_tail_quarantine,
     repair_unmatched_tool_calls, truncate_tail_utf8,
 };
@@ -66,11 +66,16 @@ pub use inbox::{
     project_inbox,
 };
 pub use mesh::{
-    AuthorizedNode, DEFAULT_MAX_RPC_PROXY_TTL_MS, MAX_RPC_PROXY_REQUEST_ID_LEN, MeshNodeAuthorizer,
-    MultiScopeAuthorizer, PeerStore, RPC_PROXY_READ_ONLY_METHODS, ReadOnlyProxyMethod,
-    is_rpc_proxy_method_allowed, issue_delegated_ephemeral_cert, issue_root_node_cert,
-    sign_rpc_proxy_request, sign_rpc_proxy_response, verify_rpc_proxy_request,
-    verify_rpc_proxy_request_envelope, verify_rpc_proxy_response,
+    AuthorizedNode, DEFAULT_MAX_RPC_PROXY_TTL_MS, DaemonRpcMethod, MAX_ENDPOINT_ADDR_LEN,
+    MAX_ENDPOINT_DIRECT_ADDRS, MAX_REPLAY_ENTRIES_GLOBAL, MAX_REPLAY_ENTRIES_PER_PEER,
+    MAX_RPC_PROXY_REQUEST_ID_LEN, MeshErrorKind, MeshNodeAuthorizer, MultiScopeAuthorizer,
+    NodeHealthState, PeerStore, RPC_PROXY_READ_ONLY_METHODS, ReadOnlyProxyMethod, RpcAccessClass,
+    RpcReplayCache, SignedPeerEndpointRecord, TransportPath, TunnelOpenResponse,
+    is_read_only_rpc_proxy_method, is_rpc_proxy_method_allowed, issue_delegated_ephemeral_cert,
+    issue_root_node_cert, sign_peer_endpoint_record, sign_rpc_proxy_request,
+    sign_rpc_proxy_request_v2, sign_rpc_proxy_response, verify_rpc_proxy_request,
+    verify_rpc_proxy_request_envelope, verify_rpc_proxy_request_envelope_v2,
+    verify_rpc_proxy_response, verify_signed_peer_endpoint_record,
 };
 pub use project::{
     CreateProjectRequest, ProjectStore, UpdateProjectRequest, aggregate_cross_node_budgets,

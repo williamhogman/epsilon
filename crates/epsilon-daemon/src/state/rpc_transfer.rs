@@ -4,7 +4,9 @@
 use std::sync::atomic::Ordering;
 
 use epsilon_core::{FileTransferReceiver, encode_base64, sha256_hex, validate_transfer_rel_path};
-use epsilon_proto::{FileTransferChunk, FileTransferHeader, RpcError};
+use epsilon_proto::{
+    FileTransferChunk, FileTransferHeader, MeshErrorKind, PeerId, ProjectSlug, RpcError,
+};
 use serde_json::{Value, json};
 
 use crate::transfer::{
@@ -19,8 +21,8 @@ use super::DaemonState;
 use super::params::{
     GitBundleApplyParams, GitBundleCleanupParams, GitBundleCreateParams, McpCallParams,
     McpRestartParams, McpServersParams, McpToolsParams, TransferAbortParams, TransferBeginParams,
-    TransferChunkParams, TransferGetParams, error_codes, map_core_err, parse_optional_params,
-    parse_params,
+    TransferChunkParams, TransferGetParams, error_codes, map_core_err, mesh_rpc_error,
+    parse_optional_params, parse_params,
 };
 
 impl DaemonState {
@@ -79,6 +81,15 @@ impl DaemonState {
     // -------------------------------------------------------------------------
 
     pub(super) async fn rpc_transfer_begin(&self, params: Value) -> Result<Value, RpcError> {
+        self.rpc_transfer_begin_owned(params, None, None).await
+    }
+
+    pub(crate) async fn rpc_transfer_begin_owned(
+        &self,
+        params: Value,
+        owner_peer: Option<PeerId>,
+        owner_project: Option<ProjectSlug>,
+    ) -> Result<Value, RpcError> {
         let params: TransferBeginParams = parse_params(params)?;
         let canon_workspace = canonicalize_existing_workspace(&params.workspace).await?;
         let receiver = FileTransferReceiver::new(params.header, self.config.max_transfer_bytes)
@@ -115,6 +126,8 @@ impl DaemonState {
                 canon_workspace,
                 receiver,
                 last_activity_ms: now_ms,
+                owner_peer,
+                owner_project,
             },
         );
         drop(transfers);
@@ -128,6 +141,14 @@ impl DaemonState {
     }
 
     pub(super) async fn rpc_transfer_chunk(&self, params: Value) -> Result<Value, RpcError> {
+        self.rpc_transfer_chunk_owned(params, None).await
+    }
+
+    pub(crate) async fn rpc_transfer_chunk_owned(
+        &self,
+        params: Value,
+        caller_peer: Option<&PeerId>,
+    ) -> Result<Value, RpcError> {
         let params: TransferChunkParams = parse_params(params)?;
         validate_transfer_id(&params.transfer_id)?;
         if params.transfer_id != params.chunk.transfer_id {
@@ -149,6 +170,17 @@ impl DaemonState {
                     format!("file transfer '{}' not found", params.transfer_id),
                 ));
             };
+            if let Some(peer) = caller_peer
+                && active.owner_peer.as_ref() != Some(peer)
+            {
+                return Err(mesh_rpc_error(
+                    MeshErrorKind::AuthDenied,
+                    format!(
+                        "peer '{peer}' is not authorized to push chunks to transfer '{}'",
+                        params.transfer_id
+                    ),
+                ));
+            }
             match active.receiver.push_chunk(&params.chunk) {
                 Ok(false) => {
                     active.last_activity_ms = now_ms;
@@ -281,13 +313,38 @@ impl DaemonState {
     }
 
     pub(super) async fn rpc_transfer_abort(&self, params: Value) -> Result<Value, RpcError> {
+        self.rpc_transfer_abort_owned(params, None).await
+    }
+
+    pub(crate) async fn rpc_transfer_abort_owned(
+        &self,
+        params: Value,
+        caller_peer: Option<&PeerId>,
+    ) -> Result<Value, RpcError> {
         let params: TransferAbortParams = parse_params(params)?;
         validate_transfer_id(&params.transfer_id)?;
-        let removed = self
-            .active_transfers
-            .lock()
-            .await
-            .remove(&params.transfer_id);
+        let mut transfers = self.active_transfers.lock().await;
+        if let Some(peer) = caller_peer {
+            let Some(active) = transfers.get(&params.transfer_id) else {
+                return Err(mesh_rpc_error(
+                    MeshErrorKind::AuthDenied,
+                    format!(
+                        "peer '{peer}' is not authorized to abort transfer '{}'",
+                        params.transfer_id
+                    ),
+                ));
+            };
+            if active.owner_peer.as_ref() != Some(peer) {
+                return Err(mesh_rpc_error(
+                    MeshErrorKind::AuthDenied,
+                    format!(
+                        "peer '{peer}' is not authorized to abort transfer '{}'",
+                        params.transfer_id
+                    ),
+                ));
+            }
+        }
+        let removed = transfers.remove(&params.transfer_id);
         Ok(json!({
             "transfer_id": params.transfer_id,
             "aborted": removed.is_some(),

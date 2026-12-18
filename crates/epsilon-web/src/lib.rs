@@ -15,9 +15,9 @@ pub mod config;
 pub mod server;
 
 pub use auth::{AuthError, CapabilityToken, OriginError, validate_ws_origin, verify_request_token};
-pub use bridge::{BoundedLineReader, BridgeError, bridge_ws_to_daemon};
+pub use bridge::{BoundedLineReader, BridgeError, bridge_ws_to_daemon, bridge_ws_to_daemon_io};
 pub use config::{
-    MAX_FRAME_BYTES, WASM_MAGIC, WasmAssetSource, WebServerConfig, WebServerError,
-    resolve_default_wasm_source,
+    BoxedDaemonStream, DaemonStreamConnector, MAX_FRAME_BYTES, WASM_MAGIC, WasmAssetSource,
+    WebServerConfig, WebServerError, resolve_default_wasm_source,
 };
 pub use server::{WebServer, WebServerHandle};

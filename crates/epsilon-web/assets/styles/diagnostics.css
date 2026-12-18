@@ -327,6 +327,10 @@
   background: var(--status-offline);
 }
 
+.eps-diag-dot.is-warn {
+  background: var(--status-warn);
+}
+
 .eps-diag-dot.is-revoked {
   background: var(--status-error);
 }
@@ -442,8 +446,26 @@
   border: 1px solid var(--border-subtle);
 }
 
+.eps-diag-peer-item.is-warn {
+  border-color: color-mix(in srgb, var(--status-warn) 28%, var(--border-subtle));
+}
+
 .eps-diag-peer-item.is-revoked {
   border-color: color-mix(in srgb, var(--status-error) 28%, var(--border-subtle));
+}
+
+.eps-diag-peer-error {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-left: 15px;
+  font-size: 11.5px;
+  color: var(--status-error);
+}
+
+.eps-diag-peer-error-msg {
+  color: var(--text-secondary);
 }
 
 .eps-diag-peer-head {

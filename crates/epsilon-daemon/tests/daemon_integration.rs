@@ -1187,19 +1187,54 @@ async fn swarm_schedule_mcp_rpc_dirty_worktree_refusal_and_malformed_frames() {
     };
     assert_eq!(r1.error().unwrap().code, RpcError::PARSE_ERROR);
 
-    // 2. Unknown field on RpcRequest -> INVALID_REQUEST (-32600), preserving id=7
+    // 2a. Unknown top-level envelope field on RpcRequest is ignored for forward compatibility
+    // (ADR 0024), preserving id=7.
     w.write_all(b"{\"id\":7,\"method\":\"daemon.ping\",\"extra\":1}\n")
         .await
         .unwrap();
     w.flush().await.unwrap();
     line.clear();
     reader.read_line(&mut line).await.unwrap();
-    let f2: ServerFrame = serde_json::from_str(line.trim()).expect("invalid req frame");
-    let ServerFrame::Response(r2) = f2 else {
+    let f2a: ServerFrame = serde_json::from_str(line.trim()).expect("forward-compat req frame");
+    let ServerFrame::Response(r2a) = f2a else {
         panic!("expected response");
     };
-    assert_eq!(r2.id, 7u64.into());
-    assert_eq!(r2.error().unwrap().code, RpcError::INVALID_REQUEST);
+    assert_eq!(r2a.id, 7u64.into());
+    assert!(
+        r2a.result().is_some(),
+        "unknown top-level envelope field must be tolerated per ADR 0024"
+    );
+
+    // 2b. Missing required `method` field -> INVALID_REQUEST (-32600), preserving id=8.
+    w.write_all(b"{\"id\":8,\"extra\":1}\n").await.unwrap();
+    w.flush().await.unwrap();
+    line.clear();
+    reader.read_line(&mut line).await.unwrap();
+    let f2b: ServerFrame = serde_json::from_str(line.trim()).expect("invalid req frame");
+    let ServerFrame::Response(r2b) = f2b else {
+        panic!("expected response");
+    };
+    assert_eq!(r2b.id, 8u64.into());
+    assert_eq!(r2b.error().unwrap().code, RpcError::INVALID_REQUEST);
+
+    // 2c. Unsupported `_must_understand` modifier fails closed, preserving id=9 (ADR 0024).
+    w.write_all(
+        b"{\"id\":9,\"method\":\"daemon.ping\",\"params\":{\"_must_understand\":[\"future_cap\"]}}\n",
+    )
+    .await
+    .unwrap();
+    w.flush().await.unwrap();
+    line.clear();
+    reader.read_line(&mut line).await.unwrap();
+    let f2c: ServerFrame = serde_json::from_str(line.trim()).expect("must_understand err frame");
+    let ServerFrame::Response(r2c) = f2c else {
+        panic!("expected response");
+    };
+    assert_eq!(r2c.id, 9u64.into());
+    assert!(
+        r2c.error().is_some(),
+        "unsupported _must_understand modifier must fail closed"
+    );
 
     // 3. Unknown method -> METHOD_NOT_FOUND (-32601)
     let unknown_err = client

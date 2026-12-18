@@ -24,8 +24,10 @@ use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tracing::{debug, warn};
 
 use crate::auth::{CapabilityToken, validate_ws_origin, verify_request_token};
-use crate::bridge::bridge_ws_to_daemon;
-use crate::config::{WASM_MAGIC, WasmAssetSource, WebServerConfig, WebServerError};
+use crate::bridge::{bridge_ws_to_daemon, bridge_ws_to_daemon_io};
+use crate::config::{
+    BoxedDaemonStream, WASM_MAGIC, WasmAssetSource, WebServerConfig, WebServerError,
+};
 
 const INDEX_HTML: &str = include_str!("../assets/index.html");
 const APP_JS: &str = include_str!("../assets/app.js");
@@ -424,20 +426,43 @@ async fn handle_ws_upgrade(
         );
     }
 
-    // 4. Connect to daemon Unix socket BEFORE sending 101 Switching Protocols.
-    let daemon_stream = match UnixStream::connect(&state.config.daemon_socket_path).await {
-        Ok(stream) => stream,
-        Err(err) => {
-            warn!(
-                socket = %state.config.daemon_socket_path.display(),
-                error = %err,
-                "failed to connect to daemon socket for WebSocket bridge"
-            );
-            return text_response(
-                StatusCode::BAD_GATEWAY,
-                "epsilon daemon socket unavailable",
-                port,
-            );
+    // 4. Connect to daemon stream (via custom connector or local Unix socket) BEFORE 101 Switching Protocols.
+    enum ConnectedDaemonStream {
+        Unix(UnixStream),
+        Boxed(BoxedDaemonStream),
+    }
+
+    let daemon_stream = if let Some(connector) = &state.config.stream_connector {
+        match connector.open_stream().await {
+            Ok(stream) => ConnectedDaemonStream::Boxed(stream),
+            Err(err) => {
+                warn!(
+                    target_node = ?state.config.initial_target_node,
+                    error = %err,
+                    "failed to open daemon stream via custom connector for WebSocket bridge"
+                );
+                return text_response(
+                    StatusCode::BAD_GATEWAY,
+                    "epsilon daemon stream unavailable",
+                    port,
+                );
+            }
+        }
+    } else {
+        match UnixStream::connect(&state.config.daemon_socket_path).await {
+            Ok(stream) => ConnectedDaemonStream::Unix(stream),
+            Err(err) => {
+                warn!(
+                    socket = %state.config.daemon_socket_path.display(),
+                    error = %err,
+                    "failed to connect to daemon socket for WebSocket bridge"
+                );
+                return text_response(
+                    StatusCode::BAD_GATEWAY,
+                    "epsilon daemon socket unavailable",
+                    port,
+                );
+            }
         }
     };
 
@@ -452,17 +477,29 @@ async fn handle_ws_upgrade(
         bridge_state
             .active_connections
             .fetch_add(1, Ordering::SeqCst);
-        let _guard = ActiveConnGuard(Arc::clone(&bridge_state));
+        let _active_guard = ActiveConnGuard(Arc::clone(&bridge_state));
         match on_upgrade.await {
-            Ok(upgraded) => {
-                bridge_ws_to_daemon(
-                    TokioIo::new(upgraded),
-                    daemon_stream,
-                    max_frame_bytes,
-                    shutdown_rx,
-                )
-                .await;
-            }
+            Ok(upgraded) => match daemon_stream {
+                ConnectedDaemonStream::Unix(unix) => {
+                    bridge_ws_to_daemon(TokioIo::new(upgraded), unix, max_frame_bytes, shutdown_rx)
+                        .await;
+                }
+                ConnectedDaemonStream::Boxed(BoxedDaemonStream {
+                    reader,
+                    writer,
+                    _guard,
+                }) => {
+                    let _stream_guard = _guard;
+                    bridge_ws_to_daemon_io(
+                        TokioIo::new(upgraded),
+                        reader,
+                        writer,
+                        max_frame_bytes,
+                        shutdown_rx,
+                    )
+                    .await;
+                }
+            },
             Err(err) => {
                 debug!(error = %err, "HTTP upgrade failed before bridge started");
             }

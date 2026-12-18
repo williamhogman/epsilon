@@ -13,11 +13,14 @@ use serde_json::{Value, json};
 /// Native Rust coding-agent harness (`epsilon`).
 #[derive(Debug)]
 pub struct Cli {
-    /// Target a remote daemon over SSH (`epsilon --ssh <host> <subcommand>`).
-    pub ssh: Option<String>,
-
-    /// Route a read-only inspection command to a Personal Mesh node by label or `PeerId` (`[D83]`, `PR-08`).
+    /// Target a Personal Mesh node over iroh QUIC by label or `PeerId` (Primary Personal Mesh transport; also reads `[env: EPSILON_NODE]`, ADR 0024).
     pub node: Option<String>,
+
+    /// Force targeting the local daemon (escapes an active `$EPSILON_NODE`, ADR 0024).
+    pub local: bool,
+
+    /// SSH fallback transport for bootstrap pairing & emergency access (`epsilon --ssh <host> <subcommand>`; overrides `$EPSILON_NODE`, ADR 0024).
+    pub ssh: Option<String>,
 
     /// Explicit SSH private identity key path (mode `0600`/`0400`, overrides `$EPSILON_SSH_KEY`).
     pub ssh_key: Option<PathBuf>,
@@ -43,13 +46,17 @@ pub struct Cli {
     about = "epsilon: deterministic coding-agent harness"
 )]
 struct RawCli {
-    /// Target a remote daemon over SSH (`epsilon --ssh <host> <subcommand>`).
-    #[arg(long, global = true, allow_hyphen_values = true, value_name = "HOST")]
-    ssh: Option<String>,
-
-    /// Route a read-only inspection command to a Personal Mesh node by label or `PeerId` (`[D83]`, `PR-08`).
+    /// Target a Personal Mesh node over iroh QUIC by label or `PeerId` (Primary Personal Mesh transport; [env: EPSILON_NODE]).
     #[arg(long, global = true, value_name = "LABEL|PEER")]
     node: Option<String>,
+
+    /// Force targeting the local daemon (overrides `$EPSILON_NODE`).
+    #[arg(long, global = true)]
+    local: bool,
+
+    /// SSH fallback transport (bootstrap pairing & emergency access; overrides `$EPSILON_NODE`).
+    #[arg(long, global = true, allow_hyphen_values = true, value_name = "HOST")]
+    ssh: Option<String>,
 
     /// Explicit SSH private identity key path (mode `0600`/`0400`, overrides `$EPSILON_SSH_KEY`).
     #[arg(long, global = true, value_name = "PATH")]
@@ -74,8 +81,9 @@ struct RawCli {
 impl From<RawCli> for Cli {
     fn from(raw: RawCli) -> Self {
         Self {
-            ssh: raw.ssh,
             node: raw.node,
+            local: raw.local,
+            ssh: raw.ssh,
             ssh_key: raw.ssh_key,
             sock: raw.sock,
             home: raw.home,
@@ -88,8 +96,9 @@ impl From<RawCli> for Cli {
 impl Cli {
     fn take_into_raw(&mut self) -> RawCli {
         RawCli {
-            ssh: self.ssh.take(),
             node: self.node.take(),
+            local: self.local,
+            ssh: self.ssh.take(),
             ssh_key: self.ssh_key.take(),
             sock: self.sock.take(),
             home: self.home.take(),
@@ -99,8 +108,9 @@ impl Cli {
     }
 
     fn restore_from_raw(&mut self, raw: RawCli) {
-        self.ssh = raw.ssh;
         self.node = raw.node;
+        self.local = raw.local;
+        self.ssh = raw.ssh;
         self.ssh_key = raw.ssh_key;
         self.sock = raw.sock;
         self.home = raw.home;
@@ -110,20 +120,18 @@ impl Cli {
 }
 
 /// Parse CLI arguments with targeted normalization for `epsilon board post`
-/// Markdown/hyphen-prefixed message bodies while keeping unknown flags fail-closed (`PR-08`).
+/// Markdown/hyphen-prefixed message bodies and backwards-compatible `swarm add --node` worker
+/// placement while keeping unknown flags fail-closed (`PR-08`, ADR 0024).
 pub fn parse_cli_from<I, T>(args: I) -> Result<Cli, clap::Error>
 where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
 {
-    let normalized = normalize_board_post_args(args);
+    let mut normalized = normalize_board_post_args(args);
+    rewrite_swarm_add_subcommand_node_flag(&mut normalized);
     let (saw_global_node, saw_subcommand_node) = classify_subcommand_node_flags(&normalized);
     let mut cli = RawCli::try_parse_from(normalized).map(Cli::from)?;
     let subcommand_node = match cli.command {
-        Some(Commands::Swarm(SwarmArgs {
-            command: SwarmCommands::Add { ref mut node, .. },
-            ..
-        })) => Some(node),
         Some(Commands::Card(crate::card::CardArgs {
             command:
                 crate::card::CardCommands::Respond { ref mut node, .. }
@@ -142,9 +150,89 @@ where
     Ok(cli)
 }
 
-/// Distinguish global `--node` (before `swarm add|spawn` or `card respond|snooze`) from explicit
-/// subcommand `--node` (after the subcommand, `[D68]`, ADR 0021) when Clap propagates the shared
-/// `node` arg id.
+/// Rewrite legacy subcommand-position `--node` / `--node=<val>` after `swarm add|spawn` into
+/// `--on` / `--on=<val>` so `epsilon --node <daemon> swarm add <w> --node <worker-host>` and
+/// `epsilon --node <daemon> swarm add <w> --on <worker-host>` both parse cleanly without
+/// clobbering global `--node` (ADR 0024).
+fn rewrite_swarm_add_subcommand_node_flag(tokens: &mut [OsString]) {
+    let mut i = 1;
+    let swarm_idx = loop {
+        let Some(tok) = tokens.get(i) else {
+            return;
+        };
+        if os_str_eq_ascii(tok, "--") {
+            return;
+        }
+        if is_cli_global_value_flag(tok) {
+            i = i.saturating_add(2);
+            continue;
+        }
+        if is_cli_global_inline_flag(tok) {
+            i += 1;
+            continue;
+        }
+        if os_str_starts_with_ascii(tok, "-") {
+            return;
+        }
+        if os_str_eq_ascii(tok, "swarm") {
+            break i;
+        }
+        return;
+    };
+
+    i = swarm_idx + 1;
+    let add_idx = loop {
+        let Some(tok) = tokens.get(i) else {
+            return;
+        };
+        if os_str_eq_ascii(tok, "--") {
+            return;
+        }
+        if is_cli_global_value_flag(tok) {
+            i = i.saturating_add(2);
+            continue;
+        }
+        if is_cli_global_inline_flag(tok) || os_str_eq_ascii(tok, "--json") {
+            i += 1;
+            continue;
+        }
+        if os_str_starts_with_ascii(tok, "-") {
+            return;
+        }
+        if os_str_eq_ascii(tok, "add") || os_str_eq_ascii(tok, "spawn") {
+            break i;
+        }
+        return;
+    };
+
+    let mut j = add_idx + 1;
+    while j < tokens.len() {
+        let tok = &tokens[j];
+        if os_str_eq_ascii(tok, "--") {
+            break;
+        }
+        if os_str_eq_ascii(tok, "--node") {
+            tokens[j] = OsString::from("--on");
+            j = j.saturating_add(2);
+            continue;
+        }
+        if os_str_starts_with_ascii(tok, "--node=") {
+            let suffix = &tok.as_encoded_bytes()["--node=".len()..];
+            let mut rewritten = Vec::with_capacity("--on=".len() + suffix.len());
+            rewritten.extend_from_slice(b"--on=");
+            rewritten.extend_from_slice(suffix);
+            // SAFETY: `suffix` came from a valid `OsStr` slice immediately following ASCII `"--node="`,
+            // so prepending ASCII `"--on="` preserves the exact platform OsStr encoding invariant.
+            tokens[j] = unsafe { OsString::from_encoded_bytes_unchecked(rewritten) };
+            j += 1;
+            continue;
+        }
+        j += 1;
+    }
+}
+
+/// Distinguish global `--node` (before `card respond|snooze`) from explicit subcommand `--node`
+/// (after `card respond|snooze`, `[D68]`, ADR 0021) when Clap propagates the shared `node` arg id.
 fn classify_subcommand_node_flags(tokens: &[OsString]) -> (bool, bool) {
     let mut i = 1;
     let mut saw_global_node = false;
@@ -175,9 +263,6 @@ fn classify_subcommand_node_flags(tokens: &[OsString]) -> (bool, bool) {
         }
         if os_str_starts_with_ascii(tok, "-") {
             return (false, false);
-        }
-        if os_str_eq_ascii(tok, "swarm") {
-            break (i, &["add", "spawn"]);
         }
         if os_str_eq_ascii(tok, "card") {
             break (i, &["respond", "snooze"]);
@@ -346,6 +431,7 @@ fn is_cli_global_value_flag(tok: &OsStr) -> bool {
 
 fn is_cli_global_inline_flag(tok: &OsStr) -> bool {
     os_str_eq_ascii(tok, "--no-autostart")
+        || os_str_eq_ascii(tok, "--local")
         || os_str_starts_with_ascii(tok, "--ssh=")
         || os_str_starts_with_ascii(tok, "--node=")
         || os_str_starts_with_ascii(tok, "--ssh-key=")
@@ -662,6 +748,10 @@ pub struct DaemonArgs {
     /// `iroh` relay mode for the live peer bus (`public`, `local`, or `http(s)://...`; overrides `$EPSILON_IROH_RELAY`, default: `public`, `[D39]`).
     #[arg(long, value_name = "public|local|URL")]
     pub iroh_relay: Option<String>,
+
+    /// Explicit strict local UDP bind port for the `iroh` QUIC endpoint (overrides `$EPSILON_IROH_PORT`, ADR 0024).
+    #[arg(long, value_name = "PORT")]
+    pub iroh_port: Option<u16>,
 
     #[command(subcommand)]
     pub action: Option<DaemonAction>,
@@ -1137,11 +1227,17 @@ pub enum SwarmCommands {
         /// Requester agent name (defaults to `$EPSILON_AGENT`, else `coordinator`).
         #[arg(long, value_name = "NAME")]
         requester: Option<String>,
-        /// Dispatch worker to a remote Personal Mesh peer by `PeerId` or label (`[D68]`, ADR 0019).
-        #[arg(long, value_name = "PEER_ID|LABEL", conflicts_with = "node_selector")]
+        /// Dispatch worker to a remote Personal Mesh peer by label or `PeerId` (`[D68]`, ADR 0019, ADR 0024; legacy `--node` after `swarm add` also accepted).
+        #[arg(
+            id = "worker_node",
+            long = "on",
+            alias = "placement",
+            value_name = "LABEL|PEER",
+            conflicts_with = "node_selector"
+        )]
         node: Option<String>,
         /// Dispatch worker to a remote Personal Mesh peer matching a tag/capability/tier selector (`[D68]`, ADR 0019).
-        #[arg(long, value_name = "TAG", conflicts_with = "node")]
+        #[arg(long, value_name = "TAG", conflicts_with = "worker_node")]
         node_selector: Option<String>,
     },
     /// Switch the model, server-side tools, or `CachedContent` prefix for a swarm member.

@@ -20,7 +20,6 @@ use super::{
 pub(super) async fn run_swarm_command(
     client: &RpcClient,
     is_remote: bool,
-    node_target: Option<&str>,
     args: SwarmArgs,
 ) -> CliResult<()> {
     let json_out = args.json;
@@ -36,13 +35,27 @@ pub(super) async fn run_swarm_command(
             stall_timeout_ms,
         } => {
             let base_repo_path = if is_remote {
-                let remote_repo = repo.as_deref().ok_or_else(|| {
-                    CliError::Usage(
-                        "`epsilon --ssh <host> swarm create` requires an explicit remote `--repo <path>`"
+                if let Some(remote_repo) = repo.as_deref() {
+                    remote_repo.to_string_lossy().into_owned()
+                } else if let Some(ref slug) = project {
+                    let proj_val = client.call("project.get", json!({ "slug": slug })).await?;
+                    proj_val
+                        .get("project")
+                        .and_then(|p| p.get("repo_path"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .ok_or_else(|| {
+                            CliError::Usage(format!(
+                                "remote project '{slug}' did not report a repo_path; pass explicit `--repo <path>`"
+                            ))
+                        })?
+                        .to_owned()
+                } else {
+                    return Err(CliError::Usage(
+                        "remote `swarm create` requires an explicit remote `--repo <path>` (or `--project <slug>`)"
                             .to_owned(),
-                    )
-                })?;
-                remote_repo.to_string_lossy().into_owned()
+                    ));
+                }
             } else {
                 resolve_local_workspace(repo.as_deref())?
             };
@@ -100,14 +113,7 @@ pub(super) async fn run_swarm_command(
             if include_archived {
                 params.insert("include_archived".to_owned(), json!(true));
             }
-            let val = crate::status::call_read_rpc_with_node(
-                client,
-                node_target,
-                None,
-                "swarm.list",
-                Value::Object(params),
-            )
-            .await?;
+            let val = client.call("swarm.list", Value::Object(params)).await?;
             if json_out {
                 print_json(&val)?;
             } else {
@@ -139,14 +145,9 @@ pub(super) async fn run_swarm_command(
         }
         SwarmCommands::Tree { swarm } => {
             let swarm_id = resolve_swarm_id(swarm)?;
-            let val = crate::status::call_read_rpc_with_node(
-                client,
-                node_target,
-                Some(swarm_id.as_str()),
-                "swarm.tree",
-                json!({ "swarm_id": swarm_id }),
-            )
-            .await?;
+            let val = client
+                .call("swarm.tree", json!({ "swarm_id": swarm_id }))
+                .await?;
             if json_out {
                 print_json(&val)?;
             } else if let Some(tree) = val
@@ -160,14 +161,9 @@ pub(super) async fn run_swarm_command(
         }
         SwarmCommands::Status { swarm } => {
             let swarm_id = resolve_swarm_id(swarm)?;
-            let val = crate::status::call_read_rpc_with_node(
-                client,
-                node_target,
-                Some(swarm_id.as_str()),
-                "swarm.status",
-                json!({ "swarm_id": swarm_id }),
-            )
-            .await?;
+            let val = client
+                .call("swarm.status", json!({ "swarm_id": swarm_id }))
+                .await?;
             if json_out {
                 print_json(&val)?;
             } else if let Some(roster) = val
@@ -505,7 +501,6 @@ pub fn format_swarm_tree(root: &SwarmTreeNode) -> String {
 pub(super) async fn run_project_command(
     client: &RpcClient,
     is_remote: bool,
-    node_target: Option<&str>,
     args: ProjectArgs,
 ) -> CliResult<()> {
     let json_out = args.json;
@@ -631,14 +626,7 @@ pub(super) async fn run_project_command(
             }
         }
         ProjectCommands::List => {
-            let val = crate::status::call_read_rpc_with_node(
-                client,
-                node_target,
-                None,
-                "project.list",
-                json!({}),
-            )
-            .await?;
+            let val = client.call("project.list", json!({})).await?;
             if json_out {
                 print_json(&val)?;
             } else {
@@ -683,14 +671,7 @@ pub(super) async fn run_project_command(
             }
         }
         ProjectCommands::Show { slug } => {
-            let val = crate::status::call_read_rpc_with_node(
-                client,
-                node_target,
-                None,
-                "project.get",
-                json!({ "slug": slug }),
-            )
-            .await?;
+            let val = client.call("project.get", json!({ "slug": slug })).await?;
             if json_out {
                 print_json(&val)?;
             } else if let Some(proj) = val
@@ -918,11 +899,7 @@ pub(super) async fn run_user_agent_command(
 // Board commands
 // -----------------------------------------------------------------------------
 
-pub(super) async fn run_board_command_legacy(
-    client: &RpcClient,
-    node_target: Option<&str>,
-    args: BoardArgs,
-) -> CliResult<()> {
+pub(super) async fn run_board_command_legacy(client: &RpcClient, args: BoardArgs) -> CliResult<()> {
     let json_out = args.json;
     match args.command {
         BoardCommands::Post {
@@ -1005,14 +982,7 @@ pub(super) async fn run_board_command_legacy(
             {
                 obj.insert("since_seq".to_owned(), json!(seq));
             }
-            let mut val = crate::status::call_read_rpc_with_node(
-                client,
-                node_target,
-                Some(swarm_id.as_str()),
-                "board.tail",
-                params,
-            )
-            .await?;
+            let mut val = client.call("board.tail", params).await?;
             if let Some(n) = limit
                 && let Some(arr) = val.get_mut("messages").and_then(Value::as_array_mut)
                 && arr.len() > n
