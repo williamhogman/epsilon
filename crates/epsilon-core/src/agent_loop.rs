@@ -30,6 +30,10 @@ pub const DEFAULT_VIEW_IMAGE_MAX_BYTES: usize = 10 * 1024 * 1024;
 /// Proposed default upper bound on consecutive model+tool turn iterations per invocation.
 pub const DEFAULT_MAX_TURN_ITERATIONS: usize = 128;
 
+/// Default maximum character length of a single-line command preview in `TaskCompleted` notices
+/// and CLI task summaries before truncation.
+pub const DEFAULT_COMMAND_SUMMARY_MAX_CHARS: usize = 200;
+
 /// Compute the deterministic 80% soft budget warning iteration threshold for `max_turn_iterations`.
 ///
 /// Returns `None` when `max_turn_iterations < 5`.
@@ -567,16 +571,18 @@ impl AgentLoop {
     /// Append a structured `SystemNoticeKind::TaskCompleted` entry when a background `bash` task
     /// finishes so the agent wakes reactively without polling (`PR-03`, ADR 0003, ADR 0007).
     pub async fn deliver_task_completed(&mut self, task: &TaskInfo) -> CoreResult<SessionEntry> {
+        let command_summary =
+            truncate_command_summary(&task.command, DEFAULT_COMMAND_SUMMARY_MAX_CHARS);
         let mut metadata = BTreeMap::new();
         metadata.insert("task_id".to_owned(), task.id.as_str().to_owned());
-        metadata.insert("command".to_owned(), task.command.clone());
+        metadata.insert("command".to_owned(), command_summary.clone());
         if let Some(log_path) = &task.log_path {
             metadata.insert("log_path".to_owned(), log_path.clone());
         }
         let body = format!(
             "Background task {} (`{}`) finished with state {:?}. Log: {}",
             task.id,
-            task.command,
+            command_summary,
             task.state,
             task.log_path.as_deref().unwrap_or("none")
         );
@@ -1013,6 +1019,10 @@ impl AgentLoop {
             "EPSILON_SESSION".to_owned(),
             self.session_id.as_str().to_owned(),
         );
+        env.insert(
+            "EPSILON_WORKSPACE_PATH".to_owned(),
+            normalize_posix_path(&self.config.workspace_path),
+        );
         if let Some(swarm_id) = &self.config.swarm_id {
             env.insert("EPSILON_SWARM".to_owned(), swarm_id.as_str().to_owned());
         }
@@ -1074,9 +1084,7 @@ impl AgentLoop {
             self.deps.process.run_bash(req, Some(tx)).await
         };
         let drain_fut = async {
-            let mut streamed = String::new();
             while let Some(ev) = out_rx.next().await {
-                streamed.push_str(&ev.chunk);
                 self.emit(DaemonEvent::BashOutputChunk {
                     session_id: self.session_id.clone(),
                     call_id: call.id.clone(),
@@ -1085,9 +1093,8 @@ impl AgentLoop {
                     chunk: ev.chunk,
                 });
             }
-            streamed
         };
-        let (run_res, streamed_full) = futures::future::join(run_fut, drain_fut).await;
+        let (run_res, ()) = futures::future::join(run_fut, drain_fut).await;
 
         let res = match run_res {
             Ok(res) => res,
@@ -1138,11 +1145,7 @@ impl AgentLoop {
             ));
         }
 
-        let full_output = if streamed_full.len() > res.tail_output.len() {
-            streamed_full
-        } else {
-            res.tail_output.clone()
-        };
+        let full_output = res.tail_output;
 
         let exceeded_cap = full_output.len() > self.config.bash_tail_max_bytes;
         let was_truncated = res.truncated || exceeded_cap;
@@ -1174,7 +1177,10 @@ impl AgentLoop {
             spilled_log_path.as_deref(),
         );
 
-        let output = if used_head_tail {
+        let already_has_head_tail_marker =
+            bounded_output.contains("\n... [") && bounded_output.contains(" bytes omitted");
+
+        let output = if used_head_tail || already_has_head_tail_marker {
             bounded_output
         } else if let Some(ref spill) = spilled_log_path {
             format!(
@@ -1185,7 +1191,7 @@ impl AgentLoop {
             bounded_output
         };
 
-        let is_error = res.cancelled || res.exit_code.is_some_and(|code| code != 0);
+        let is_error = res.cancelled || res.exit_code != Some(0);
 
         Ok((
             ToolResult {
@@ -1552,10 +1558,33 @@ fn truncate_head_tail_utf8_inner(
     while head_end > 0 && !text.is_char_boundary(head_end) {
         head_end -= 1;
     }
+    let head_floor = head_end.saturating_sub(head_budget / 4);
+    if let Some(rel) = text.as_bytes()[head_floor..head_end]
+        .iter()
+        .rposition(|&b| b == b'\n')
+    {
+        let snapped = head_floor + rel;
+        if snapped > 0 {
+            head_end = snapped;
+        }
+    }
 
     let mut tail_start = text.len().saturating_sub(tail_budget).max(head_end);
     while tail_start < text.len() && !text.is_char_boundary(tail_start) {
         tail_start += 1;
+    }
+    let at_line_start = tail_start > 0 && text.as_bytes()[tail_start - 1] == b'\n';
+    if !at_line_start {
+        let tail_snap_limit = tail_start.saturating_add(tail_budget / 4).min(text.len());
+        if let Some(rel) = text.as_bytes()[tail_start..tail_snap_limit]
+            .iter()
+            .position(|&b| b == b'\n')
+        {
+            let snapped = tail_start + rel + 1;
+            if snapped < text.len() {
+                tail_start = snapped;
+            }
+        }
     }
 
     if head_end == 0 || tail_start >= text.len() || tail_start <= head_end {
@@ -1571,6 +1600,19 @@ fn truncate_head_tail_utf8_inner(
     out.push_str(&text[tail_start..]);
     debug_assert!(out.len() <= max_bytes);
     (out, true, true)
+}
+
+/// Produce a single-line bounded command summary for `TaskCompleted` notices and CLI status output.
+///
+/// Collapses `\r`, `\n`, `\t`, and runs of whitespace to single spaces, trims outer whitespace,
+/// and when over `max_chars` returns `<prefix>... (<total_bytes> bytes total)`.
+pub fn truncate_command_summary(cmd: &str, max_chars: usize) -> String {
+    let normalized = cmd.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.chars().count() <= max_chars {
+        return normalized;
+    }
+    let prefix: String = normalized.chars().take(max_chars).collect();
+    format!("{prefix}... ({} bytes total)", cmd.len())
 }
 
 /// Result of loading an append-only session JSONL log with trailing-line quarantine
@@ -2754,5 +2796,234 @@ mod tests {
         let reparsed = SessionTree::from_jsonl(&persisted)
             .expect("reloaded + repaired JSONL must parse cleanly");
         assert_eq!(reparsed.len(), 4);
+    }
+
+    #[test]
+    fn truncate_command_summary_collapses_whitespace_and_bounds_heredocs() {
+        assert_eq!(
+            truncate_command_summary("  echo\thello\r\n  world \n", 200),
+            "echo hello world"
+        );
+
+        let heredoc = format!(
+            "cat <<'EOF' > out.txt\n{}\nEOF\n",
+            "line_payload_0123456789\n".repeat(400)
+        );
+        let summary = truncate_command_summary(&heredoc, 200);
+        assert!(!summary.contains('\n'));
+        assert!(!summary.contains('\r'));
+        assert!(!summary.contains('\t'));
+        assert!(summary.starts_with("cat <<'EOF' > out.txt line_payload_"));
+        assert!(summary.ends_with(&format!("... ({} bytes total)", heredoc.len())));
+        assert!(summary.len() < 260, "summary too long: {}", summary.len());
+
+        // Multi-byte UTF-8 boundary safety.
+        let utf8_cmd = "🦀".repeat(300);
+        let utf8_summary = truncate_command_summary(&utf8_cmd, 50);
+        assert!(utf8_summary.starts_with(&"🦀".repeat(50)));
+        assert!(utf8_summary.ends_with(&format!("... ({} bytes total)", utf8_cmd.len())));
+    }
+
+    #[test]
+    fn deliver_task_completed_bounds_command_echo_in_body_and_metadata() {
+        let fs = Arc::new(StubFs::default());
+        let deps = AgentRuntimeDeps {
+            clock: Arc::new(StubClock),
+            rng: Arc::new(StubRng(std::sync::atomic::AtomicU64::new(1))),
+            fs,
+            process: Arc::new(StubProcess),
+            model: Arc::new(StubModel),
+        };
+        let cfg = AgentLoopConfig::new("/sess.jsonl", "/repo", "/state/logs", "/state/daemon.sock");
+        let mut agent = futures::executor::block_on(AgentLoop::create(
+            deps,
+            cfg,
+            Some(SessionId::from("sess-task-echo")),
+            "proj",
+            ModelConfig::new("gemini-4-neon"),
+            None,
+        ))
+        .unwrap();
+
+        let big_cmd = format!(
+            "python3 - <<'PY'\n{}\nPY",
+            "print('hello world from heredoc')\n".repeat(500)
+        );
+        assert!(big_cmd.len() > 10_000);
+
+        let task = TaskInfo {
+            id: epsilon_proto::TaskId::from("task-big"),
+            session_id: agent.session_id().clone(),
+            command: big_cmd.clone(),
+            cwd: "/repo".to_owned(),
+            state: epsilon_proto::TaskState::Exited { exit_code: 0 },
+            started_at_ms: 10,
+            finished_at_ms: Some(20),
+            log_path: Some("/state/logs/task-big.log".to_owned()),
+        };
+
+        let entry = futures::executor::block_on(agent.deliver_task_completed(&task)).unwrap();
+        match entry.kind {
+            EntryKind::SystemNotice {
+                kind,
+                body,
+                metadata,
+                ..
+            } => {
+                assert_eq!(kind, SystemNoticeKind::TaskCompleted);
+                assert!(
+                    body.len() < 450,
+                    "TaskCompleted body must be bounded, got {} bytes",
+                    body.len()
+                );
+                let meta_cmd = metadata.get("command").expect("command metadata");
+                assert!(
+                    meta_cmd.len() < 260,
+                    "TaskCompleted metadata[command] must be bounded, got {} bytes",
+                    meta_cmd.len()
+                );
+                assert!(meta_cmd.ends_with(&format!("... ({} bytes total)", big_cmd.len())));
+                assert!(!meta_cmd.contains('\n'));
+            }
+            other => panic!("expected SystemNotice, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn truncate_head_tail_utf8_snaps_to_newlines_and_falls_back_on_single_line() {
+        let mut lines = Vec::new();
+        for idx in 0..80usize {
+            lines.push(format!("line_{idx:03}_payload_abcdefghij"));
+        }
+        let multiline = lines.join("\n");
+        let max_bytes = 420;
+        let (out, truncated) =
+            truncate_head_tail_utf8(&multiline, max_bytes, Some("/tmp/build.log"));
+        assert!(truncated);
+        assert!(out.len() <= max_bytes);
+
+        let marker_start = out.find("\n... [").expect("marker start");
+        let marker_end = out.find("] ...\n").expect("marker end") + "] ...\n".len();
+        let head = &out[..marker_start];
+        let tail = &out[marker_end..];
+
+        // Head must end at a full line boundary (not chopped mid-line) and tail must start on a
+        // full line boundary (`line_XXX_...`).
+        let last_head_line = head.lines().last().expect("head line");
+        assert!(
+            last_head_line.ends_with("_payload_abcdefghij"),
+            "head was chopped mid-line: {last_head_line:?}"
+        );
+        let first_tail_line = tail.lines().next().expect("tail line");
+        assert!(
+            first_tail_line.starts_with("line_")
+                && first_tail_line.ends_with("_payload_abcdefghij"),
+            "tail did not snap to line start: {first_tail_line:?}"
+        );
+
+        // Minified single-line output has no newlines and falls back cleanly on UTF-8 boundaries.
+        let minified = format!("HEAD_{}_TAIL", "é".repeat(400));
+        let (out_min, truncated_min) = truncate_head_tail_utf8(&minified, 200, None);
+        assert!(truncated_min);
+        assert!(out_min.len() <= 200);
+        assert!(out_min.starts_with("HEAD_"));
+        assert!(out_min.ends_with("_TAIL"));
+    }
+
+    #[test]
+    fn execute_bash_fails_closed_on_missing_or_signal_exit_code_and_exports_workspace_path() {
+        struct FixedExitProcess {
+            exit_code: Option<i32>,
+            recorded_env: Arc<std::sync::Mutex<Option<BTreeMap<String, String>>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl ProcessRunner for FixedExitProcess {
+            async fn run_bash(
+                &self,
+                req: BashRunRequest,
+                _output_tx: Option<UnboundedSender<BashOutputEvent>>,
+            ) -> CoreResult<crate::seams::BashRunResult> {
+                *self.recorded_env.lock().unwrap() = Some(req.env);
+                Ok(crate::seams::BashRunResult {
+                    exit_code: self.exit_code,
+                    tail_output: "terminated\n".to_owned(),
+                    truncated: false,
+                    spilled_log_path: None,
+                    backgrounded_task: None,
+                    cancelled: false,
+                })
+            }
+
+            async fn spawn_background(&self, _req: BashRunRequest) -> CoreResult<TaskInfo> {
+                unreachable!()
+            }
+
+            async fn task_status(&self, _task_id: &epsilon_proto::TaskId) -> CoreResult<TaskInfo> {
+                unreachable!()
+            }
+
+            async fn send_input(
+                &self,
+                _task_id: &epsilon_proto::TaskId,
+                _input: &str,
+            ) -> CoreResult<()> {
+                unreachable!()
+            }
+
+            async fn kill_task(&self, _task_id: &epsilon_proto::TaskId) -> CoreResult<()> {
+                unreachable!()
+            }
+
+            async fn cancel_foreground(&self, _session_id: &SessionId) -> CoreResult<bool> {
+                Ok(false)
+            }
+        }
+
+        for (exit_code, expected_error) in [(Some(0), false), (Some(137), true), (None, true)] {
+            let recorded_env = Arc::new(std::sync::Mutex::new(None));
+            let deps = AgentRuntimeDeps {
+                clock: Arc::new(StubClock),
+                rng: Arc::new(StubRng(std::sync::atomic::AtomicU64::new(1))),
+                fs: Arc::new(StubFs::default()),
+                process: Arc::new(FixedExitProcess {
+                    exit_code,
+                    recorded_env: Arc::clone(&recorded_env),
+                }),
+                model: Arc::new(StubModel),
+            };
+            let cfg = AgentLoopConfig::new(
+                "/sess.jsonl",
+                "/repo/worktree-1",
+                "/state/logs",
+                "/state/daemon.sock",
+            );
+            let agent = futures::executor::block_on(AgentLoop::create(
+                deps,
+                cfg,
+                Some(SessionId::from("sess-exit-check")),
+                "proj",
+                ModelConfig::new("gemini-4-neon"),
+                None,
+            ))
+            .unwrap();
+            let call = make_bash_call("call-exit", "echo test");
+            let (res, cancelled) = futures::executor::block_on(agent.execute_bash(&call)).unwrap();
+            assert!(!cancelled);
+            assert_eq!(
+                res.is_error, expected_error,
+                "exit_code={exit_code:?} expected is_error={expected_error}"
+            );
+            assert_eq!(res.exit_code, exit_code);
+            let env = recorded_env
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("bash request env recorded");
+            assert_eq!(
+                env.get("EPSILON_WORKSPACE_PATH").map(String::as_str),
+                Some("/repo/worktree-1")
+            );
+        }
     }
 }

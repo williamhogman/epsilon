@@ -187,7 +187,22 @@ impl GitWorktreeBackend {
         )
         .await?;
 
-        if let Err(err) = record_base_ref(&self.git_bin, &target_path, &base_sha).await {
+        let main_repo_root = resolve_main_repo_root(&self.git_bin, &repo_root)
+            .await
+            .unwrap_or_else(|_| repo_root.clone());
+        let post_create_result: CoreResult<()> = async {
+            record_base_ref(&self.git_bin, &target_path, &base_sha).await?;
+            crate::hydrate::hydrate_worktree(
+                &self.git_bin,
+                &main_repo_root,
+                &target_path,
+                worker_name,
+            )
+            .await?;
+            Ok(())
+        }
+        .await;
+        if let Err(err) = post_create_result {
             let _ = cleanup_failed_worktree(&self.git_bin, &repo_root, &target_path, &branch).await;
             return Err(err);
         }
@@ -287,6 +302,13 @@ impl WorkspaceBackend for GitWorktreeBackend {
         let fork_result: CoreResult<()> = async {
             record_base_ref(&self.git_bin, &target_path, &inherited_base).await?;
             copy_uncommitted_state(&self.git_bin, &source_root, &target_path).await?;
+            crate::hydrate::hydrate_worktree(
+                &self.git_bin,
+                &main_repo_root,
+                &target_path,
+                new_name,
+            )
+            .await?;
             Ok(())
         }
         .await;

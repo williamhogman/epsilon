@@ -1170,6 +1170,8 @@ dependencies = [
  "epsilon-core",
  "epsilon-proto",
  "libc",
+ "serde",
+ "serde_json",
  "tokio",
  "tracing",
 ]

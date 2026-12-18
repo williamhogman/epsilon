@@ -454,6 +454,9 @@ impl HyperrepoBackend {
                     "failed to cache hyperrepo worktree id in linked gitdir"
                 );
             }
+            if is_inside_work_tree(&self.git_bin, root).await? {
+                crate::hydrate::hydrate_worktree(&self.git_bin, root, &wt_path, name).await?;
+            }
         }
 
         let detected_branch = detect_git_branch(&self.git_bin, &wt_path)
@@ -548,6 +551,10 @@ impl HyperrepoBackend {
                     error = %err,
                     "failed to cache hyperrepo worktree id in linked gitdir"
                 );
+            }
+            if is_inside_work_tree(&self.git_bin, &hr_cwd).await? {
+                crate::hydrate::hydrate_worktree(&self.git_bin, &hr_cwd, &wt_path, new_name)
+                    .await?;
             }
         }
 

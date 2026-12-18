@@ -873,6 +873,7 @@ impl DaemonState {
             }
         }
         drop(agent_guard);
+        self.cleanup_session_tmp(&killed.session_id);
 
         // Cancel any pre-existing active schedules owned by the killed member.
         {
@@ -1243,6 +1244,10 @@ impl DaemonState {
                 "recursive kill of '{root_member}' failed to converge after {MAX_CONVERGENCE_ITERS} iterations due to concurrent subtree changes"
             ))));
         };
+
+        for member in &killed_members {
+            self.cleanup_session_tmp(&member.session_id);
+        }
 
         // Cancel active schedules owned by any killed member.
         {

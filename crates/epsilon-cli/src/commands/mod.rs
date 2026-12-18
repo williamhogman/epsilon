@@ -771,7 +771,10 @@ async fn run_task_read_with_node(
                     for task in tasks {
                         println!(
                             "{}\t{:?}\tsession={}\t{}",
-                            task.id, task.state, task.session_id, task.command
+                            task.id,
+                            task.state,
+                            task.session_id,
+                            epsilon_core::truncate_command_summary(&task.command, 200)
                         );
                     }
                 }
@@ -795,7 +798,10 @@ async fn run_task_read_with_node(
             {
                 println!(
                     "task {} state={:?} session={} cmd={}",
-                    task.id, task.state, task.session_id, task.command
+                    task.id,
+                    task.state,
+                    task.session_id,
+                    epsilon_core::truncate_command_summary(&task.command, 200)
                 );
             } else {
                 print_json(&val)?;

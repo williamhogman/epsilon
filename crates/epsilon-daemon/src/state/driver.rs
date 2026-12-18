@@ -1097,10 +1097,11 @@ pub(super) fn build_task_completed_batch_notice(tasks: &[TaskInfo]) -> QueuedSys
     let mut ids = Vec::with_capacity(tasks.len());
     for task in tasks {
         ids.push(task.id.as_str().to_owned());
+        let command_summary = epsilon_core::truncate_command_summary(&task.command, 200);
         lines.push(format!(
             "- Background task {} (`{}`) finished with state {:?}. Log: {}",
             task.id,
-            task.command,
+            command_summary,
             task.state,
             task.log_path.as_deref().unwrap_or("none")
         ));
