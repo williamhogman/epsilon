@@ -1141,6 +1141,23 @@ impl OsProcessRunner {
         self
     }
 
+    /// Initialize real OS containment with an explicit [`epsilon_core::SubprocessWatchdogConfig`]
+    /// and sampler tick interval (ms).
+    pub fn with_watchdog_config(
+        mut self,
+        home_dir: impl Into<PathBuf>,
+        cfg: epsilon_core::SubprocessWatchdogConfig,
+        tick_ms: u64,
+    ) -> Self {
+        let dir = home_dir.into();
+        if !dir.as_os_str().is_empty() {
+            self.watchdog = Some(Arc::new(
+                crate::liveness::ProcessWatchdogRegistry::new_with_config(dir, cfg, tick_ms),
+            ));
+        }
+        self
+    }
+
     /// Access the live [`crate::liveness::ProcessWatchdogRegistry`] when enabled.
     pub fn watchdog_registry(&self) -> Option<Arc<crate::liveness::ProcessWatchdogRegistry>> {
         self.watchdog.as_ref().map(Arc::clone)

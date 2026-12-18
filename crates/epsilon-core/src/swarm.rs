@@ -2255,20 +2255,46 @@ impl SwarmManager {
     /// `fault_epoch += 1`. Legacy `MemberState` still transitions non-killed members to `Stopped`
     /// for PR-02 backwards compatibility with legacy callers.
     pub async fn reload_recover_dispositions(&mut self) -> CoreResult<()> {
+        let empty = BTreeSet::new();
+        self.reload_recover_dispositions_with_reviving(&empty).await
+    }
+
+    /// Disposition-preserving crash/restart recovery aware of `drain_revive.json` entries
+    /// (`#7 §4.2 #1`, `F2-C8`, `LB-5`):
+    ///
+    /// - Preserves persisted `Waiting`/`Blocked`/`Idle`/`Faulted`/`Stopped`/`Killed` dispositions.
+    /// - Only transitions persisted `Working` members with NO matching entry in `reviving_sessions`
+    ///   to `Faulted(RuntimeDaemonCrash)` (`fault_epoch += 1`).
+    /// - Never clobbers live `reviving_sessions` members' legacy `MemberState` to `Stopped` so
+    ///   Step-3 terminal-state skip (`disposition.is_terminal() || matches!(state, Stopped|Killed)`)
+    ///   strictly rejects genuinely `Stopped`/`Killed` members while reviving live drained ones.
+    pub async fn reload_recover_dispositions_with_reviving(
+        &mut self,
+        reviving_sessions: &BTreeSet<SessionId>,
+    ) -> CoreResult<()> {
         let names: Vec<String> = self.roster.members.keys().cloned().collect();
         for name in names {
             let mut emit_stopped = false;
             if let Some(member) = self.roster.members.get_mut(&name) {
+                let is_reviving = reviving_sessions.contains(&member.session_id);
+                let persisted_was_stopped = member.state == MemberState::Stopped;
                 let recovered_disposition = match member.disposition.take() {
                     Some(epsilon_proto::AgentDisposition::Working) => {
-                        let next_epoch = member.fault_counters.fault_epoch.saturating_add(1);
-                        member.fault_counters.fault_epoch = next_epoch;
-                        epsilon_proto::AgentDisposition::Faulted {
-                            class: epsilon_proto::FaultClass::RuntimeDaemonCrash,
-                            summary: "daemon restarted while turn was active".to_owned(),
-                            side_effect_safety: epsilon_proto::SideEffectSafety::Unknown,
-                            recoverable: true,
-                            fault_epoch: next_epoch,
+                        if is_reviving {
+                            epsilon_proto::AgentDisposition::Idle {
+                                implicit: true,
+                                summary: None,
+                            }
+                        } else {
+                            let next_epoch = member.fault_counters.fault_epoch.saturating_add(1);
+                            member.fault_counters.fault_epoch = next_epoch;
+                            epsilon_proto::AgentDisposition::Faulted {
+                                class: epsilon_proto::FaultClass::RuntimeDaemonCrash,
+                                summary: "daemon restarted while turn was active".to_owned(),
+                                side_effect_safety: epsilon_proto::SideEffectSafety::Unknown,
+                                recoverable: true,
+                                fault_epoch: next_epoch,
+                            }
                         }
                     }
                     Some(preserved) => preserved,
@@ -2284,22 +2310,35 @@ impl SwarmManager {
                             summary: None,
                         },
                         MemberState::Working => {
-                            let next_epoch = member.fault_counters.fault_epoch.saturating_add(1);
-                            member.fault_counters.fault_epoch = next_epoch;
-                            epsilon_proto::AgentDisposition::Faulted {
-                                class: epsilon_proto::FaultClass::RuntimeDaemonCrash,
-                                summary: "daemon restarted while turn was active".to_owned(),
-                                side_effect_safety: epsilon_proto::SideEffectSafety::Unknown,
-                                recoverable: true,
-                                fault_epoch: next_epoch,
+                            if is_reviving {
+                                epsilon_proto::AgentDisposition::Idle {
+                                    implicit: true,
+                                    summary: None,
+                                }
+                            } else {
+                                let next_epoch =
+                                    member.fault_counters.fault_epoch.saturating_add(1);
+                                member.fault_counters.fault_epoch = next_epoch;
+                                epsilon_proto::AgentDisposition::Faulted {
+                                    class: epsilon_proto::FaultClass::RuntimeDaemonCrash,
+                                    summary: "daemon restarted while turn was active".to_owned(),
+                                    side_effect_safety: epsilon_proto::SideEffectSafety::Unknown,
+                                    recoverable: true,
+                                    fault_epoch: next_epoch,
+                                }
                             }
                         }
                     },
                 };
+                let is_terminal = recovered_disposition.is_terminal();
                 member.disposition = Some(recovered_disposition);
                 if member.state != MemberState::Killed {
-                    member.state = MemberState::Stopped;
-                    emit_stopped = true;
+                    if is_reviving && !is_terminal && !persisted_was_stopped {
+                        member.state = MemberState::Waiting;
+                    } else {
+                        member.state = MemberState::Stopped;
+                        emit_stopped = true;
+                    }
                 }
             }
             if emit_stopped {

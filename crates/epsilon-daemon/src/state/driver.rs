@@ -231,7 +231,8 @@ impl DaemonState {
                             focus,
                         });
                     }
-                    PendingSessionWork::RunExistingHead | PendingSessionWork::ConsumeCancel => {}
+                    PendingSessionWork::RunExistingHead { .. }
+                    | PendingSessionWork::ConsumeCancel => {}
                 }
                 return true;
             } else if dispatch.terminating || draining {
@@ -305,7 +306,9 @@ impl DaemonState {
                     None => {
                         let ctrl = record.control();
                         if ctrl.has_pending_steer() || ctrl.has_pending_follow_up() {
-                            PendingSessionWork::RunExistingHead
+                            PendingSessionWork::RunExistingHead {
+                                expected_head_id: None,
+                            }
                         } else if ctrl.is_cancel_requested() {
                             PendingSessionWork::ConsumeCancel
                         } else {
@@ -406,7 +409,8 @@ impl DaemonState {
                     snap.tree = Some(agent.tree().clone());
                 }
             }
-            let was_run_existing_head = matches!(next_work, PendingSessionWork::RunExistingHead);
+            let was_run_existing_head =
+                matches!(next_work, PendingSessionWork::RunExistingHead { .. });
             let was_consume_cancel = matches!(next_work, PendingSessionWork::ConsumeCancel);
             // Lazily build workspace/MCP system prompt right before running a turn if deferred at cold open (`BE-4`).
             if !was_consume_cancel && !agent.has_system_instruction() {
@@ -613,23 +617,46 @@ impl DaemonState {
                     PendingSessionWork::Compact { .. } => {
                         unreachable!("PendingSessionWork::Compact handled before turn dispatch")
                     }
-                    PendingSessionWork::RunExistingHead => {
-                        let mut summary = TurnRunSummary::default();
-                        let initial = agent.run_pending_into(&mut summary).await;
-                        let (res, aborted_by_drain) = self
-                            .finish_or_retry_transient_turn(&record, &mut agent, summary, initial)
-                            .await;
-                        retry_aborted_by_drain |= aborted_by_drain;
-                        (res, None)
+                    PendingSessionWork::RunExistingHead { expected_head_id } => {
+                        // F2-C8 Trace A & D: Atomic CAS guard against `session.tree().head_id()`
+                        // prevents duplicate turns if `AssistantTurn` already committed.
+                        let cas_ok = match expected_head_id {
+                            Some(ref expected) => agent.tree().head_id() == Some(expected),
+                            None => true,
+                        };
+                        if !cas_ok {
+                            (
+                                Ok(TurnRunSummary {
+                                    final_state: agent.state(),
+                                    ..TurnRunSummary::default()
+                                }),
+                                None,
+                            )
+                        } else {
+                            let mut summary = TurnRunSummary::default();
+                            let initial = agent.run_pending_into(&mut summary).await;
+                            let (res, aborted_by_drain) = self
+                                .finish_or_retry_transient_turn(
+                                    &record, &mut agent, summary, initial,
+                                )
+                                .await;
+                            retry_aborted_by_drain |= aborted_by_drain;
+                            (res, None)
+                        }
                     }
                     PendingSessionWork::ConsumeCancel => {
+                        let is_drain_cancel = record.control().is_drain_interrupt_requested();
                         let reason = record
                             .dispatch
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner())
                             .pending_cancel_reason
                             .take();
-                        let _ = agent.cancel(reason).await;
+                        if is_drain_cancel {
+                            agent.cancel_for_drain_without_entry().await;
+                        } else {
+                            let _ = agent.cancel(reason).await;
+                        }
                         (
                             Ok(TurnRunSummary {
                                 cancelled: true,
@@ -885,6 +912,42 @@ impl DaemonState {
                 }
             };
 
+            // F2-C8 Trace D: Preserve exact drain interrupt classification BEFORE dropping `agent`
+            // so `PurePreTool`/`CommittedPrevToolOnly` push `RunExistingHead { expected_head_id }`
+            // (with ZERO `EntryKind::Cancelled` written) and `MidToolInterrupted` records a
+            // `DrainResumed` wake carrying the `[D35]` salvage ref.
+            if let Ok(ref summary) = result
+                && let Some(phase) = summary.drain_interrupt_phase
+            {
+                match phase {
+                    epsilon_proto::DrainInterruptPhase::PurePreTool
+                    | epsilon_proto::DrainInterruptPhase::CommittedPrevToolOnly => {
+                        let expected_head_id = agent.tree().head_id().cloned();
+                        let mut dispatch = record
+                            .dispatch
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if !dispatch.killed
+                            && !dispatch.terminating
+                            && !matches!(
+                                dispatch.inbox.front(),
+                                Some(PendingSessionWork::RunExistingHead { .. })
+                            )
+                        {
+                            dispatch
+                                .inbox
+                                .push_front(PendingSessionWork::RunExistingHead {
+                                    expected_head_id,
+                                });
+                        }
+                    }
+                    epsilon_proto::DrainInterruptPhase::MidToolInterrupted => {
+                        self.drain
+                            .record_mid_tool_interrupt(&record.session_id, phase);
+                    }
+                }
+            }
+
             drop(agent);
 
             // P0.4: Surface unrecoverable non-coordinator worker turn errors to `@coordinator`
@@ -1065,9 +1128,10 @@ impl DaemonState {
                     return (Ok(summary), false);
                 }
                 RetryWaitOutcome::Draining => {
-                    // F2-C7: Queue `RunExistingHead` onto `dispatch.inbox` so the interrupted
-                    // retry is captured in `drain_revive.json` (and resumed on restart or
-                    // `cancel_drain`) instead of silently dropping the turn.
+                    // F2-C7 / Live Bug LB-4: Queue `RunExistingHead { expected_head_id }` to the
+                    // FRONT of `dispatch.inbox` BEFORE driver exits so `collect_drain_revive_entries`
+                    // captures the exact CAS head in `drain_revive.json` instead of dropping the turn.
+                    let expected_head_id = agent.tree().head_id().cloned();
                     {
                         let mut dispatch = record
                             .dispatch
@@ -1077,12 +1141,14 @@ impl DaemonState {
                             && !dispatch.terminating
                             && !matches!(
                                 dispatch.inbox.front(),
-                                Some(PendingSessionWork::RunExistingHead)
+                                Some(PendingSessionWork::RunExistingHead { .. })
                             )
                         {
                             dispatch
                                 .inbox
-                                .push_front(PendingSessionWork::RunExistingHead);
+                                .push_front(PendingSessionWork::RunExistingHead {
+                                    expected_head_id,
+                                });
                         }
                     }
                     aborted_by_drain = true;
@@ -1120,6 +1186,9 @@ impl DaemonState {
         backoff_ms: u64,
     ) -> RetryWaitOutcome {
         let check_abort = || -> Option<RetryWaitOutcome> {
+            if record.control().is_drain_interrupt_requested() {
+                return Some(RetryWaitOutcome::Draining);
+            }
             if record.control().is_cancel_requested() {
                 return Some(RetryWaitOutcome::Cancelled);
             }
@@ -1653,15 +1722,23 @@ impl DaemonState {
         dispatch_turn: bool,
     ) -> CoreResult<bool> {
         let record = self.ensure_session_loaded(session_id).await?;
-        let newly_committed = {
+        let committed_entry = {
             let mut agent = record.agent.lock().await;
             agent
                 .append_idempotent_system_notice(notice_kind, source, body, metadata, wake_op_id)
                 .await?
-                .is_some()
         };
-        if newly_committed && dispatch_turn && !self.is_draining() {
-            self.enqueue_session_work(record, PendingSessionWork::RunExistingHead, false);
+        let newly_committed = committed_entry.is_some();
+        if let Some(entry) = committed_entry
+            && dispatch_turn
+        {
+            self.enqueue_session_work(
+                record,
+                PendingSessionWork::RunExistingHead {
+                    expected_head_id: Some(entry.id),
+                },
+                false,
+            );
         }
         Ok(newly_committed)
     }

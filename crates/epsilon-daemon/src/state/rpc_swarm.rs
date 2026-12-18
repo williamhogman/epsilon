@@ -14,8 +14,9 @@ use epsilon_core::{
     join_posix_path, normalize_posix_path, sweep_deadlocks_until_free, validate_project_slug,
 };
 use epsilon_proto::{
-    DaemonEvent, EventScope, MemberState, RpcError, ScheduleId, ScopeId, SessionId, SwarmId,
-    SystemNoticeKind, TaskState, WorkspaceMode,
+    AgentDisposition, ApprovalDecisionKind, ApprovalStatus, BoardResolution, BoardResolutionStatus,
+    CardKind, CardLifecycleState, DaemonEvent, EventScope, MemberState, RpcError, ScheduleId,
+    ScopeId, SessionId, SwarmId, SystemNoticeKind, TaskState, WorkspaceMode,
 };
 use futures::StreamExt;
 use serde_json::{Value, json};
@@ -620,7 +621,13 @@ impl DaemonState {
                 scopes.set_agent_provenance(format!("{}/{}", params.swarm_id, name), prov.clone());
             }
             if start && !brief.trim().is_empty() {
-                self.enqueue_session_work(record, PendingSessionWork::RunExistingHead, false);
+                self.enqueue_session_work(
+                    record,
+                    PendingSessionWork::RunExistingHead {
+                        expected_head_id: None,
+                    },
+                    false,
+                );
             }
         }
         drop(wakeup_guards);
@@ -1248,23 +1255,12 @@ impl DaemonState {
         drop(agent_guard);
         self.cleanup_session_tmp(&killed.session_id);
 
-        // Cancel any pre-existing active schedules owned by the killed member.
-        {
-            let mut sched = self.scheduler.lock().await;
-            let active_ids: Vec<ScheduleId> = sched
-                .list(Some(&killed.session_id))
-                .into_iter()
-                .filter(|s| s.active)
-                .map(|s| s.id)
-                .collect();
-            if !active_ids.is_empty() {
-                for id in active_ids {
-                    let _ = sched.cancel(&id);
-                }
-                let path = self.config.scheduler_path.to_string_lossy().into_owned();
-                let _ = sched.save(self.fs.as_ref(), &path).await;
-            }
-        }
+        self.finalize_killed_members_teardown(
+            &params.swarm_id,
+            &swarm_arc,
+            std::slice::from_ref(&killed),
+        )
+        .await;
 
         self.flush_swarm_events(&params.swarm_id).await;
         self.notify_swarm_activity(&params.swarm_id).await;
@@ -1353,6 +1349,138 @@ impl DaemonState {
         to_resume
     }
 
+    /// Step-4 irreversible post-kill teardown (`#7 §4.3 #4`, `INV-W2`, `INV-W5`):
+    ///
+    /// Runs ONLY AFTER all quiescence & dirty checks have succeeded (or `force == true`):
+    /// 1. Mark terminal `AgentDisposition::Killed` & clean per-session tmp dir.
+    /// 2. Disarm all barrier subscriptions owned by killed sessions (`DisarmReason::Teardown`).
+    /// 3. Cancel active scheduler triggers owned by killed sessions.
+    /// 4. Dismiss orphaned open `Question`/`Approval` Cards authored by killed members AND revoke
+    ///    their pending `ApprovalStore` records.
+    async fn finalize_killed_members_teardown(
+        self: &Arc<Self>,
+        swarm_id: &SwarmId,
+        swarm_arc: &Arc<AsyncMutex<SwarmManager>>,
+        killed_members: &[epsilon_proto::SwarmMember],
+    ) {
+        if killed_members.is_empty() {
+            return;
+        }
+        let killed_names: BTreeSet<&str> = killed_members.iter().map(|m| m.name.as_str()).collect();
+        for member in killed_members {
+            self.set_session_disposition(
+                &member.session_id,
+                AgentDisposition::Killed {
+                    reason: format!("member '{}' killed", member.name),
+                },
+            );
+            self.disarm_barriers_for_session(&member.session_id, DisarmReason::Teardown);
+            self.cleanup_session_tmp(&member.session_id);
+        }
+
+        // Cancel active schedules owned by any killed member.
+        {
+            let mut sched = self.scheduler.lock().await;
+            let mut changed = false;
+            for member in killed_members {
+                let active_ids: Vec<ScheduleId> = sched
+                    .list(Some(&member.session_id))
+                    .into_iter()
+                    .filter(|s| s.active)
+                    .map(|s| s.id)
+                    .collect();
+                for id in active_ids {
+                    let _ = sched.cancel(&id);
+                    changed = true;
+                }
+            }
+            if changed {
+                let path = self.config.scheduler_path.to_string_lossy().into_owned();
+                let _ = sched.save(self.fs.as_ref(), &path).await;
+            }
+        }
+
+        // Dismiss orphaned open Question/Approval Cards authored by killed members & revoke
+        // backing pending ApprovalStore records.
+        let now_ms = self.clock.now_ms();
+        let orphaned_cards: Vec<(String, String, Option<String>)> = {
+            let swarm = swarm_arc.lock().await;
+            swarm
+                .project_cards(now_ms)
+                .into_iter()
+                .filter(|c| {
+                    c.state == CardLifecycleState::Open && killed_names.contains(c.from.as_str())
+                })
+                .filter_map(|c| match c.kind {
+                    CardKind::Question { .. } => Some((c.card_id, c.from, None)),
+                    CardKind::Approval { approval_id, .. } => {
+                        Some((c.card_id, c.from, Some(approval_id)))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+
+        if !orphaned_cards.is_empty() {
+            // Revoke backing pending ApprovalStore records first.
+            let approval_ids: Vec<String> = orphaned_cards
+                .iter()
+                .filter_map(|(_, _, aid)| aid.clone())
+                .collect();
+            if !approval_ids.is_empty() {
+                let _guard = self.dispatch_lock().lock().await;
+                if let Ok(mut approvals) = self.load_approval_store().await {
+                    for aid in approval_ids {
+                        if approvals
+                            .get(&aid)
+                            .is_some_and(|rec| rec.status == ApprovalStatus::Pending)
+                        {
+                            let _ = approvals
+                                .decide(
+                                    self.fs().as_ref(),
+                                    &aid,
+                                    ApprovalDecisionKind::Deny,
+                                    "daemon:swarm_kill",
+                                    now_ms,
+                                )
+                                .await;
+                        }
+                    }
+                }
+            }
+
+            // Dismiss orphaned Cards on the swarm's durable causal board.
+            if let Ok(bus_kp) = self.load_or_generate_bus_identity_key().await {
+                let author_peer = bus_kp.peer_id();
+                let mut swarm = swarm_arc.lock().await;
+                for (card_id, author_member, _) in orphaned_cards {
+                    let resolution = BoardResolution {
+                        status: BoardResolutionStatus::Dismissed,
+                        chosen_option: None,
+                        rationale: Some(format!(
+                            "dismissed automatically: member '{author_member}' killed"
+                        )),
+                        resolved_by: Some("system".to_owned()),
+                        resolved_at_ms: Some(now_ms),
+                        resolver_op_id: None,
+                    };
+                    let _ = swarm
+                        .resolve_board_entry_signed(
+                            "system",
+                            &card_id,
+                            resolution,
+                            format!("dismissed orphaned card '{card_id}' (member '{author_member}' killed)"),
+                            author_peer.clone(),
+                            &bus_kp,
+                            &Ed25519Verifier,
+                        )
+                        .await;
+                }
+            }
+        }
+        let _ = swarm_id;
+    }
+
     pub(super) async fn rpc_swarm_kill_recursive(
         self: &Arc<Self>,
         swarm_id: &SwarmId,
@@ -1364,8 +1492,8 @@ impl DaemonState {
     ) -> Result<Value, RpcError> {
         const MAX_CONVERGENCE_ITERS: usize = 16;
 
-        // 1. Validate requester, root target, ownership, and resolve live post-order targets
-        //    BEFORE pausing or cancelling any running turns or touching any worktree.
+        // Step 1: Validate requester, root target, ownership, and snapshot live post-order
+        //         targets under `swarm_arc` lock BEFORE any mutation (`#7 §4.3 #1`).
         #[allow(clippy::type_complexity)]
         let mut targets: Vec<(String, SessionId, Option<(WorkspaceHandle, Vec<String>)>)> = {
             let swarm = swarm_arc.lock().await;
@@ -1400,80 +1528,16 @@ impl DaemonState {
             Self::collect_live_subtree_targets(&swarm, root_member, self.workspace.name())?
         };
 
-        // Track every loaded session paused (`dispatch.terminating = true`) across convergence
-        // iterations so any error exit cleanly restores dispatch state and resumes drivers.
-        let mut paused_records: BTreeMap<SessionId, (String, Arc<SessionRecord>)> = BTreeMap::new();
-
-        // Bounded convergence loop over Steps 2-4: if any live descendant is spawned or any
-        // target session is loaded between Step 1 and Step 4, drop locks, adopt the updated
-        // live subtree, and re-run dirty checks, cancellation, sorted `agent` locking, and
-        // background task teardown until the entire subtree is frozen and converged.
-        let mut converged: Option<Vec<epsilon_proto::SwarmMember>> = None;
         let mut salvage_reports: BTreeMap<String, SalvageReport> = BTreeMap::new();
 
-        for _iter in 0..MAX_CONVERGENCE_ITERS {
-            // 2. Fast-fail atomic PR-09 dirty check across EVERY target before cancelling new turns.
-            if !force {
-                for (name, _sid, handle_opt) in &targets {
-                    if let Some((handle, extra_refs)) = handle_opt {
-                        let dirty = match self
-                            .workspace
-                            .is_dirty_with_merged_refs(handle, extra_refs)
-                            .await
-                        {
-                            Ok(d) => d,
-                            Err(err) => {
-                                let to_resume = Self::prepare_rollback_paused_records(
-                                    &paused_records,
-                                    self.is_draining(),
-                                );
-                                for record in to_resume {
-                                    self.spawn_session_driver(record);
-                                }
-                                return Err(map_core_err(err));
-                            }
-                        };
-                        if !salvage && dirty.has_uncommitted_work() {
-                            let to_resume = Self::prepare_rollback_paused_records(
-                                &paused_records,
-                                self.is_draining(),
-                            );
-                            for record in to_resume {
-                                self.spawn_session_driver(record);
-                            }
-                            return Err(map_core_err(CoreError::DirtyWorkspace {
-                                path: handle.path.clone(),
-                                reason: format!(
-                                    "subtree member '{name}' has {} uncommitted file(s), {} unmerged commit(s)",
-                                    dirty.uncommitted_files.len(),
-                                    dirty.unmerged_commits
-                                ),
-                            }));
-                        }
-                        if salvage && dirty.unmerged_commits > 0 {
-                            let to_resume = Self::prepare_rollback_paused_records(
-                                &paused_records,
-                                self.is_draining(),
-                            );
-                            for record in to_resume {
-                                self.spawn_session_driver(record);
-                            }
-                            return Err(map_core_err(CoreError::DirtyWorkspace {
-                                path: handle.path.clone(),
-                                reason: format!(
-                                    "subtree member '{name}' has {} uncommitted file(s), {} unmerged commit(s); salvage preserves uncommitted files/patches only (merge commits first or pass force=true with salvage=true)",
-                                    dirty.uncommitted_files.len(),
-                                    dirty.unmerged_commits
-                                ),
-                            }));
-                        }
-                    }
-                }
-            }
-
-            // 3. Stop ALL target sessions cleanly and kill ALL their running background tasks BEFORE
-            //    removing ANY worktree. Acquire `record.agent` locks in sorted `SessionId` order to
-            //    prevent any lock-order inversion.
+        // ---------------------------------------------------------------------
+        // `force == false` (`#7 §4.3`, `F2-H3`, `INV-W5`, `INT-F2-11`):
+        // Strict fail-closed quiescence pre-gate + non-destructive freeze + read-only dirty check
+        // with ZERO cancellations, ZERO `Cancelled` JSONL entries, ZERO task kills, ZERO
+        // subscription disarms, and ZERO card dismissals on any error!
+        // ---------------------------------------------------------------------
+        let killed_members: Vec<epsilon_proto::SwarmMember> = if !force {
+            // Step 2: Fail-closed quiescence pre-gate BEFORE ANY mutation!
             let mut loaded_records: BTreeMap<SessionId, (String, Arc<SessionRecord>)> =
                 BTreeMap::new();
             {
@@ -1485,87 +1549,211 @@ impl DaemonState {
                 }
             }
 
+            for (name, sid, _) in &targets {
+                let running_tasks = self.has_running_tasks_for_session(sid);
+                let (running, in_turn, in_compact, active_drivers) = loaded_records
+                    .get(sid)
+                    .map(|(_, rec)| {
+                        let d = rec
+                            .dispatch
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        (d.running, d.in_turn, d.in_compact, d.active_drivers)
+                    })
+                    .unwrap_or((false, false, false, 0));
+                if running || in_turn || in_compact || active_drivers > 0 || running_tasks {
+                    return Err(map_core_err(CoreError::InvalidState(format!(
+                        "ERR_SUBTREE_ACTIVE: cannot non-force kill active subtree member '{name}' (running={running}, in_turn={in_turn}, active_drivers={active_drivers}, running_tasks={running_tasks}); stop or cancel first, or pass --force"
+                    ))));
+                }
+            }
+
+            // Step 3a: Non-destructive freeze (`dispatch.terminating = true` ONLY; zero cancel /
+            //          zero foreground kill / zero background task kill). Re-checks quiescence
+            //          atomically under each `dispatch` lock.
+            let mut frozen_records: BTreeMap<SessionId, (String, Arc<SessionRecord>)> =
+                BTreeMap::new();
             for (sid, (name, record)) in &loaded_records {
-                paused_records
-                    .entry(sid.clone())
-                    .or_insert_with(|| (name.clone(), Arc::clone(record)));
-                let cancel_reason =
-                    format!("worker '{name}' killed (recursive from '{root_member}')");
-                {
+                let became_active = {
                     let mut dispatch = record
                         .dispatch
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    dispatch.terminating = true;
-                    if dispatch.in_turn || dispatch.in_compact {
-                        record.control().request_cancel(Some(cancel_reason.clone()));
-                        dispatch.pending_cancel_reason = Some(cancel_reason);
+                    let running_tasks = self.has_running_tasks_for_session(sid);
+                    if dispatch.running
+                        || dispatch.in_turn
+                        || dispatch.in_compact
+                        || dispatch.active_drivers > 0
+                        || running_tasks
+                    {
+                        Some((
+                            dispatch.running,
+                            dispatch.in_turn,
+                            dispatch.active_drivers,
+                            running_tasks,
+                        ))
+                    } else {
+                        dispatch.terminating = true;
+                        None
                     }
+                };
+                if let Some((running, in_turn, active_drivers, running_tasks)) = became_active {
+                    let to_resume =
+                        Self::prepare_rollback_paused_records(&frozen_records, self.is_draining());
+                    for rec in to_resume {
+                        self.spawn_session_driver(rec);
+                    }
+                    return Err(map_core_err(CoreError::InvalidState(format!(
+                        "ERR_SUBTREE_ACTIVE: cannot non-force kill active subtree member '{name}' (running={running}, in_turn={in_turn}, active_drivers={active_drivers}, running_tasks={running_tasks}); stop or cancel first, or pass --force"
+                    ))));
                 }
-                record.cancel_notify.notify_waiters();
-                let _ = self.process.cancel_foreground(sid).await;
+                frozen_records.insert(sid.clone(), (name.clone(), Arc::clone(record)));
             }
-            // Cancel foreground on any target session not currently loaded in `self.sessions`.
-            for (_name, sid, _) in &targets {
-                if !loaded_records.contains_key(sid) {
-                    let _ = self.process.cancel_foreground(sid).await;
+
+            // Step 3b: Re-verify under `swarm_arc` that no descendant was spawned concurrently.
+            {
+                let swarm = swarm_arc.lock().await;
+                let fresh_targets = match Self::collect_live_subtree_targets(
+                    &swarm,
+                    root_member,
+                    self.workspace.name(),
+                ) {
+                    Ok(list) => list,
+                    Err(err) => {
+                        drop(swarm);
+                        let to_resume = Self::prepare_rollback_paused_records(
+                            &frozen_records,
+                            self.is_draining(),
+                        );
+                        for rec in to_resume {
+                            self.spawn_session_driver(rec);
+                        }
+                        return Err(err);
+                    }
+                };
+                let target_sids: BTreeSet<&SessionId> =
+                    targets.iter().map(|(_, sid, _)| sid).collect();
+                let changed = fresh_targets.len() != targets.len()
+                    || fresh_targets
+                        .iter()
+                        .any(|(_, sid, _)| !target_sids.contains(sid));
+                if changed {
+                    drop(swarm);
+                    let to_resume =
+                        Self::prepare_rollback_paused_records(&frozen_records, self.is_draining());
+                    for rec in to_resume {
+                        self.spawn_session_driver(rec);
+                    }
+                    return Err(map_core_err(CoreError::InvalidState(format!(
+                        "ERR_SUBTREE_CHANGED: subtree under '{root_member}' changed concurrently during non-force kill; retry once quiescent or pass --force"
+                    ))));
+                }
+                // `MF-4`: Detect any initially-unloaded target that got loaded or started a
+                // running task concurrently before dirty checks.
+                let newly_loaded = {
+                    let sessions = self.sessions.lock().await;
+                    fresh_targets.iter().any(|(_, sid, _)| {
+                        sessions.contains_key(sid) && !frozen_records.contains_key(sid)
+                    })
+                };
+                let newly_active_task = fresh_targets
+                    .iter()
+                    .any(|(_, sid, _)| self.has_running_tasks_for_session(sid));
+                if newly_loaded || newly_active_task {
+                    drop(swarm);
+                    let to_resume =
+                        Self::prepare_rollback_paused_records(&frozen_records, self.is_draining());
+                    for rec in to_resume {
+                        self.spawn_session_driver(rec);
+                    }
+                    return Err(map_core_err(CoreError::InvalidState(format!(
+                        "ERR_SUBTREE_ACTIVE: subtree under '{root_member}' became active concurrently during non-force kill (newly_loaded={newly_loaded}, newly_active_task={newly_active_task}); stop or cancel first, or pass --force"
+                    ))));
                 }
             }
 
-            // Acquire `agent` guards in deterministic sorted `SessionId` order (`BTreeMap` order)
-            // with a bounded timeout so a wedged worker can never hang recursive teardown forever.
-            let mut agent_guards = Vec::with_capacity(loaded_records.len());
-            for (sid, (name, record)) in &loaded_records {
+            // Step 3c: Read-only `is_dirty_with_merged_refs()` across ALL targets; if ANY is
+            //          dirty, restore `terminating = false` on ALL targets and fail closed with
+            //          100% byte-identical pre-call state (`INV-W5`).
+            for (name, _sid, handle_opt) in &targets {
+                if let Some((handle, extra_refs)) = handle_opt {
+                    let dirty = match self
+                        .workspace
+                        .is_dirty_with_merged_refs(handle, extra_refs)
+                        .await
+                    {
+                        Ok(d) => d,
+                        Err(err) => {
+                            let to_resume = Self::prepare_rollback_paused_records(
+                                &frozen_records,
+                                self.is_draining(),
+                            );
+                            for rec in to_resume {
+                                self.spawn_session_driver(rec);
+                            }
+                            return Err(map_core_err(err));
+                        }
+                    };
+                    if !salvage && dirty.has_uncommitted_work() {
+                        let to_resume = Self::prepare_rollback_paused_records(
+                            &frozen_records,
+                            self.is_draining(),
+                        );
+                        for rec in to_resume {
+                            self.spawn_session_driver(rec);
+                        }
+                        return Err(map_core_err(CoreError::DirtyWorkspace {
+                            path: handle.path.clone(),
+                            reason: format!(
+                                "subtree member '{name}' has {} uncommitted file(s), {} unmerged commit(s)",
+                                dirty.uncommitted_files.len(),
+                                dirty.unmerged_commits
+                            ),
+                        }));
+                    }
+                    if salvage && dirty.unmerged_commits > 0 {
+                        let to_resume = Self::prepare_rollback_paused_records(
+                            &frozen_records,
+                            self.is_draining(),
+                        );
+                        for rec in to_resume {
+                            self.spawn_session_driver(rec);
+                        }
+                        return Err(map_core_err(CoreError::DirtyWorkspace {
+                            path: handle.path.clone(),
+                            reason: format!(
+                                "subtree member '{name}' has {} uncommitted file(s), {} unmerged commit(s); salvage preserves uncommitted files/patches only (merge commits first or pass force=true with salvage=true)",
+                                dirty.uncommitted_files.len(),
+                                dirty.unmerged_commits
+                            ),
+                        }));
+                    }
+                }
+            }
+
+            // Step 3d: Acquire sorted `agent` locks on quiescent targets + re-verify under
+            //          `swarm_arc` immediately before irreversible Step 4.
+            let mut agent_guards = Vec::with_capacity(frozen_records.len());
+            for (sid, (name, record)) in &frozen_records {
                 match tokio::time::timeout(SWARM_KILL_AGENT_LOCK_TIMEOUT, record.agent.lock()).await
                 {
                     Ok(guard) => agent_guards.push(guard),
                     Err(_) => {
-                        for (_tname, tsid, _) in &targets {
-                            let member_tasks = self.list_all_tasks(Some(tsid)).await;
-                            for task in member_tasks {
-                                if task.state == TaskState::Running {
-                                    let _ = self.process.kill_task(&task.id).await;
-                                    if let Ok(updated) = self.process.task_status(&task.id).await {
-                                        self.record_task(updated);
-                                    }
-                                }
-                            }
-                        }
                         let to_resume = Self::prepare_rollback_paused_records(
-                            &paused_records,
+                            &frozen_records,
                             self.is_draining(),
                         );
                         drop(agent_guards);
                         for rec in to_resume {
                             self.spawn_session_driver(rec);
                         }
-                        self.drain_notify.notify_waiters();
-                        return Err(RpcError::new(
-                            error_codes::INVALID_STATE,
-                            format!(
-                                "timed out after {}ms waiting for subtree worker '{name}' (session '{sid}') to stop after cancellation; worktrees were preserved untouched",
-                                SWARM_KILL_AGENT_LOCK_TIMEOUT.as_millis()
-                            ),
-                        ));
+                        return Err(map_core_err(CoreError::InvalidState(format!(
+                            "ERR_SUBTREE_ACTIVE: subtree worker '{name}' (session '{sid}') held agent lock during non-force kill; worktrees preserved untouched"
+                        ))));
                     }
                 }
             }
 
-            for (_name, sid, _) in &targets {
-                let member_tasks = self.list_all_tasks(Some(sid)).await;
-                for task in member_tasks {
-                    if task.state == TaskState::Running {
-                        let _ = self.process.kill_task(&task.id).await;
-                        if let Ok(updated) = self.process.task_status(&task.id).await {
-                            self.record_task(updated);
-                        }
-                    }
-                }
-            }
-            self.drain_notify.notify_waiters();
-
-            // 4. Acquire `swarm_arc` and verify the live subtree is 100% frozen & converged before
-            //    executing atomic `SwarmManager::kill_worker_subtree`.
             let mut swarm = swarm_arc.lock().await;
             let fresh_targets = match Self::collect_live_subtree_targets(
                 &swarm,
@@ -1576,36 +1764,57 @@ impl DaemonState {
                 Err(err) => {
                     drop(swarm);
                     let to_resume =
-                        Self::prepare_rollback_paused_records(&paused_records, self.is_draining());
+                        Self::prepare_rollback_paused_records(&frozen_records, self.is_draining());
                     drop(agent_guards);
-                    for record in to_resume {
-                        self.spawn_session_driver(record);
+                    for rec in to_resume {
+                        self.spawn_session_driver(rec);
                     }
                     return Err(err);
                 }
             };
-
             let target_sids: BTreeSet<&SessionId> = targets.iter().map(|(_, sid, _)| sid).collect();
-            let missing_descendant = fresh_targets
-                .iter()
-                .any(|(_, sid, _)| !target_sids.contains(sid));
-            let newly_loaded_unlocked = {
+            let changed = fresh_targets.len() != targets.len()
+                || fresh_targets
+                    .iter()
+                    .any(|(_, sid, _)| !target_sids.contains(sid));
+            if changed {
+                drop(swarm);
+                let to_resume =
+                    Self::prepare_rollback_paused_records(&frozen_records, self.is_draining());
+                drop(agent_guards);
+                for rec in to_resume {
+                    self.spawn_session_driver(rec);
+                }
+                return Err(map_core_err(CoreError::InvalidState(format!(
+                    "ERR_SUBTREE_CHANGED: subtree under '{root_member}' changed concurrently during non-force kill; retry once quiescent or pass --force"
+                ))));
+            }
+            // `MF-4`: Re-verify under `swarm_arc` + `agent_guards` that no initially-unloaded
+            // target was concurrently loaded into `self.sessions` or started a running task!
+            let newly_loaded = {
                 let sessions = self.sessions.lock().await;
                 fresh_targets.iter().any(|(_, sid, _)| {
-                    sessions.contains_key(sid) && !loaded_records.contains_key(sid)
+                    sessions.contains_key(sid) && !frozen_records.contains_key(sid)
                 })
             };
-
-            if missing_descendant || newly_loaded_unlocked {
+            let newly_active_task = fresh_targets
+                .iter()
+                .any(|(_, sid, _)| self.has_running_tasks_for_session(sid));
+            if newly_loaded || newly_active_task {
                 drop(swarm);
+                let to_resume =
+                    Self::prepare_rollback_paused_records(&frozen_records, self.is_draining());
                 drop(agent_guards);
-                targets = fresh_targets;
-                continue;
+                for rec in to_resume {
+                    self.spawn_session_driver(rec);
+                }
+                return Err(map_core_err(CoreError::InvalidState(format!(
+                    "ERR_SUBTREE_ACTIVE: subtree under '{root_member}' became active concurrently during non-force kill (newly_loaded={newly_loaded}, newly_active_task={newly_active_task}); stop or cancel first, or pass --force"
+                ))));
             }
 
-            // Salvage all dirty isolated workspaces in the converged subtree BEFORE removing any
-            // worktree (`[D35]`/`PR-09`), failing closed on any salvage error.
-            let mut effective_force = force;
+            // Optional [D35] salvage before worktree removal when `salvage == true`.
+            let mut effective_force = false;
             if salvage {
                 for (name, _sid, handle_opt) in &targets {
                     if let Some((handle, extra_refs)) = handle_opt {
@@ -1618,7 +1827,7 @@ impl DaemonState {
                             Err(err) => {
                                 drop(swarm);
                                 let to_resume = Self::prepare_rollback_paused_records(
-                                    &paused_records,
+                                    &frozen_records,
                                     self.is_draining(),
                                 );
                                 drop(agent_guards);
@@ -1628,10 +1837,10 @@ impl DaemonState {
                                 return Err(map_core_err(err));
                             }
                         };
-                        if !force && dirty.unmerged_commits > 0 {
+                        if dirty.unmerged_commits > 0 {
                             drop(swarm);
                             let to_resume = Self::prepare_rollback_paused_records(
-                                &paused_records,
+                                &frozen_records,
                                 self.is_draining(),
                             );
                             drop(agent_guards);
@@ -1656,7 +1865,7 @@ impl DaemonState {
                                 Err(err) => {
                                     drop(swarm);
                                     let to_resume = Self::prepare_rollback_paused_records(
-                                        &paused_records,
+                                        &frozen_records,
                                         self.is_draining(),
                                     );
                                     drop(agent_guards);
@@ -1671,6 +1880,7 @@ impl DaemonState {
                 }
             }
 
+            // Step 4: Irreversible post-order teardown.
             let kill_result = swarm
                 .kill_worker_subtree(requester, root_member, effective_force)
                 .await;
@@ -1678,11 +1888,9 @@ impl DaemonState {
 
             match kill_result {
                 Ok(list) => {
-                    // 5. Permanently mark all killed sessions dead and drain their inboxes/waiters
-                    //    while still holding `agent_guards`.
                     for member in &list {
                         self.mark_session_killed(&member.session_id);
-                        let record_opt = loaded_records
+                        let record_opt = frozen_records
                             .get(&member.session_id)
                             .map(|(_, rec)| Arc::clone(rec));
                         let record_opt = match record_opt {
@@ -1690,8 +1898,7 @@ impl DaemonState {
                             None => self.sessions.lock().await.get(&member.session_id).cloned(),
                         };
                         if let Some(record) = record_opt {
-                            let name = &member.name;
-                            let cancel_reason = format!("worker '{name}' killed");
+                            let cancel_reason = format!("worker '{}' killed", member.name);
                             let (drained_inbox, drained_waiters) = {
                                 let mut dispatch = record
                                     .dispatch
@@ -1716,77 +1923,297 @@ impl DaemonState {
                             }
                         }
                     }
-
-                    // Safety net: ensure any record paused in an earlier iteration that was not
-                    // killed by `kill_worker_subtree` does not remain stuck in `terminating`.
-                    let killed_sids: BTreeSet<&SessionId> =
-                        list.iter().map(|m| &m.session_id).collect();
-                    let leftover: BTreeMap<SessionId, (String, Arc<SessionRecord>)> =
-                        paused_records
-                            .iter()
-                            .filter(|(sid, _)| !killed_sids.contains(sid))
-                            .map(|(sid, v)| (sid.clone(), v.clone()))
-                            .collect();
-                    let leftover_to_resume = if leftover.is_empty() {
-                        Vec::new()
-                    } else {
-                        Self::prepare_rollback_paused_records(&leftover, self.is_draining())
-                    };
                     drop(agent_guards);
-                    for record in leftover_to_resume {
-                        self.spawn_session_driver(record);
-                    }
-                    converged = Some(list);
-                    break;
+                    list
                 }
                 Err(err) => {
                     let to_resume =
-                        Self::prepare_rollback_paused_records(&paused_records, self.is_draining());
+                        Self::prepare_rollback_paused_records(&frozen_records, self.is_draining());
                     drop(agent_guards);
-                    for record in to_resume {
-                        self.spawn_session_driver(record);
+                    for rec in to_resume {
+                        self.spawn_session_driver(rec);
                     }
                     return Err(map_core_err(err));
                 }
             }
-        }
+        } else {
+            // -----------------------------------------------------------------
+            // `force == true`: bounded convergence loop cancelling active turns
+            // and background tasks, optional `[D35]` salvage, then Step 4.
+            // -----------------------------------------------------------------
+            let mut paused_records: BTreeMap<SessionId, (String, Arc<SessionRecord>)> =
+                BTreeMap::new();
+            let mut converged: Option<Vec<epsilon_proto::SwarmMember>> = None;
 
-        let Some(killed_members) = converged else {
-            let to_resume =
-                Self::prepare_rollback_paused_records(&paused_records, self.is_draining());
-            for record in to_resume {
-                self.spawn_session_driver(record);
-            }
-            return Err(map_core_err(CoreError::InvalidState(format!(
-                "recursive kill of '{root_member}' failed to converge after {MAX_CONVERGENCE_ITERS} iterations due to concurrent subtree changes"
-            ))));
-        };
+            for _iter in 0..MAX_CONVERGENCE_ITERS {
+                let mut loaded_records: BTreeMap<SessionId, (String, Arc<SessionRecord>)> =
+                    BTreeMap::new();
+                {
+                    let sessions = self.sessions.lock().await;
+                    for (name, sid, _) in &targets {
+                        if let Some(rec) = sessions.get(sid).cloned() {
+                            loaded_records.insert(sid.clone(), (name.clone(), rec));
+                        }
+                    }
+                }
 
-        for member in &killed_members {
-            self.cleanup_session_tmp(&member.session_id);
-        }
+                for (sid, (name, record)) in &loaded_records {
+                    paused_records
+                        .entry(sid.clone())
+                        .or_insert_with(|| (name.clone(), Arc::clone(record)));
+                    let cancel_reason =
+                        format!("worker '{name}' killed (recursive from '{root_member}')");
+                    {
+                        let mut dispatch = record
+                            .dispatch
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        dispatch.terminating = true;
+                        if dispatch.in_turn || dispatch.in_compact {
+                            record.control().request_cancel(Some(cancel_reason.clone()));
+                            dispatch.pending_cancel_reason = Some(cancel_reason);
+                        }
+                    }
+                    record.cancel_notify.notify_waiters();
+                    let _ = self.process.cancel_foreground(sid).await;
+                }
+                for (_name, sid, _) in &targets {
+                    if !loaded_records.contains_key(sid) {
+                        let _ = self.process.cancel_foreground(sid).await;
+                    }
+                }
 
-        // Cancel active schedules owned by any killed member.
-        {
-            let mut sched = self.scheduler.lock().await;
-            let mut changed = false;
-            for member in &killed_members {
-                let active_ids: Vec<ScheduleId> = sched
-                    .list(Some(&member.session_id))
-                    .into_iter()
-                    .filter(|s| s.active)
-                    .map(|s| s.id)
-                    .collect();
-                for id in active_ids {
-                    let _ = sched.cancel(&id);
-                    changed = true;
+                let mut agent_guards = Vec::with_capacity(loaded_records.len());
+                for (sid, (name, record)) in &loaded_records {
+                    match tokio::time::timeout(SWARM_KILL_AGENT_LOCK_TIMEOUT, record.agent.lock())
+                        .await
+                    {
+                        Ok(guard) => agent_guards.push(guard),
+                        Err(_) => {
+                            for (_tname, tsid, _) in &targets {
+                                let member_tasks = self.list_all_tasks(Some(tsid)).await;
+                                for task in member_tasks {
+                                    if task.state == TaskState::Running {
+                                        let _ = self.process.kill_task(&task.id).await;
+                                        if let Ok(updated) =
+                                            self.process.task_status(&task.id).await
+                                        {
+                                            self.record_task(updated);
+                                        }
+                                    }
+                                }
+                            }
+                            let to_resume = Self::prepare_rollback_paused_records(
+                                &paused_records,
+                                self.is_draining(),
+                            );
+                            drop(agent_guards);
+                            for rec in to_resume {
+                                self.spawn_session_driver(rec);
+                            }
+                            self.drain_notify.notify_waiters();
+                            return Err(RpcError::new(
+                                error_codes::INVALID_STATE,
+                                format!(
+                                    "timed out after {}ms waiting for subtree worker '{name}' (session '{sid}') to stop after cancellation; worktrees were preserved untouched",
+                                    SWARM_KILL_AGENT_LOCK_TIMEOUT.as_millis()
+                                ),
+                            ));
+                        }
+                    }
+                }
+
+                for (_name, sid, _) in &targets {
+                    let member_tasks = self.list_all_tasks(Some(sid)).await;
+                    for task in member_tasks {
+                        if task.state == TaskState::Running {
+                            let _ = self.process.kill_task(&task.id).await;
+                            if let Ok(updated) = self.process.task_status(&task.id).await {
+                                self.record_task(updated);
+                            }
+                        }
+                    }
+                }
+                self.drain_notify.notify_waiters();
+
+                let mut swarm = swarm_arc.lock().await;
+                let fresh_targets = match Self::collect_live_subtree_targets(
+                    &swarm,
+                    root_member,
+                    self.workspace.name(),
+                ) {
+                    Ok(list) => list,
+                    Err(err) => {
+                        drop(swarm);
+                        let to_resume = Self::prepare_rollback_paused_records(
+                            &paused_records,
+                            self.is_draining(),
+                        );
+                        drop(agent_guards);
+                        for record in to_resume {
+                            self.spawn_session_driver(record);
+                        }
+                        return Err(err);
+                    }
+                };
+
+                let target_sids: BTreeSet<&SessionId> =
+                    targets.iter().map(|(_, sid, _)| sid).collect();
+                let missing_descendant = fresh_targets
+                    .iter()
+                    .any(|(_, sid, _)| !target_sids.contains(sid));
+                let newly_loaded_unlocked = {
+                    let sessions = self.sessions.lock().await;
+                    fresh_targets.iter().any(|(_, sid, _)| {
+                        sessions.contains_key(sid) && !loaded_records.contains_key(sid)
+                    })
+                };
+
+                if missing_descendant || newly_loaded_unlocked {
+                    drop(swarm);
+                    drop(agent_guards);
+                    targets = fresh_targets;
+                    continue;
+                }
+
+                if salvage {
+                    for (name, _sid, handle_opt) in &targets {
+                        if let Some((handle, extra_refs)) = handle_opt {
+                            let dirty = match self
+                                .workspace
+                                .is_dirty_with_merged_refs(handle, extra_refs)
+                                .await
+                            {
+                                Ok(d) => d,
+                                Err(err) => {
+                                    drop(swarm);
+                                    let to_resume = Self::prepare_rollback_paused_records(
+                                        &paused_records,
+                                        self.is_draining(),
+                                    );
+                                    drop(agent_guards);
+                                    for rec in to_resume {
+                                        self.spawn_session_driver(rec);
+                                    }
+                                    return Err(map_core_err(err));
+                                }
+                            };
+                            if dirty.has_uncommitted_work() {
+                                match self.workspace.salvage(handle).await {
+                                    Ok(report) => {
+                                        salvage_reports.insert(name.clone(), report);
+                                    }
+                                    Err(err) => {
+                                        drop(swarm);
+                                        let to_resume = Self::prepare_rollback_paused_records(
+                                            &paused_records,
+                                            self.is_draining(),
+                                        );
+                                        drop(agent_guards);
+                                        for rec in to_resume {
+                                            self.spawn_session_driver(rec);
+                                        }
+                                        return Err(map_core_err(err));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let kill_result = swarm
+                    .kill_worker_subtree(requester, root_member, true)
+                    .await;
+                drop(swarm);
+
+                match kill_result {
+                    Ok(list) => {
+                        for member in &list {
+                            self.mark_session_killed(&member.session_id);
+                            let record_opt = loaded_records
+                                .get(&member.session_id)
+                                .map(|(_, rec)| Arc::clone(rec));
+                            let record_opt = match record_opt {
+                                Some(rec) => Some(rec),
+                                None => self.sessions.lock().await.get(&member.session_id).cloned(),
+                            };
+                            if let Some(record) = record_opt {
+                                let name = &member.name;
+                                let cancel_reason = format!("worker '{name}' killed");
+                                let (drained_inbox, drained_waiters) = {
+                                    let mut dispatch = record
+                                        .dispatch
+                                        .lock()
+                                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                    dispatch.killed = true;
+                                    dispatch.terminating = false;
+                                    (
+                                        std::mem::take(&mut dispatch.inbox),
+                                        std::mem::take(&mut dispatch.control_waiters),
+                                    )
+                                };
+                                for item in drained_inbox {
+                                    fail_pending_work(
+                                        item,
+                                        CoreError::InvalidState(cancel_reason.clone()),
+                                    );
+                                }
+                                for tx in drained_waiters {
+                                    let _ = tx
+                                        .send(Err(CoreError::InvalidState(cancel_reason.clone())));
+                                }
+                            }
+                        }
+
+                        let killed_sids: BTreeSet<&SessionId> =
+                            list.iter().map(|m| &m.session_id).collect();
+                        let leftover: BTreeMap<SessionId, (String, Arc<SessionRecord>)> =
+                            paused_records
+                                .iter()
+                                .filter(|(sid, _)| !killed_sids.contains(sid))
+                                .map(|(sid, v)| (sid.clone(), v.clone()))
+                                .collect();
+                        let leftover_to_resume = if leftover.is_empty() {
+                            Vec::new()
+                        } else {
+                            Self::prepare_rollback_paused_records(&leftover, self.is_draining())
+                        };
+                        drop(agent_guards);
+                        for record in leftover_to_resume {
+                            self.spawn_session_driver(record);
+                        }
+                        converged = Some(list);
+                        break;
+                    }
+                    Err(err) => {
+                        let to_resume = Self::prepare_rollback_paused_records(
+                            &paused_records,
+                            self.is_draining(),
+                        );
+                        drop(agent_guards);
+                        for record in to_resume {
+                            self.spawn_session_driver(record);
+                        }
+                        return Err(map_core_err(err));
+                    }
                 }
             }
-            if changed {
-                let path = self.config.scheduler_path.to_string_lossy().into_owned();
-                let _ = sched.save(self.fs.as_ref(), &path).await;
-            }
-        }
+
+            let Some(list) = converged else {
+                let to_resume =
+                    Self::prepare_rollback_paused_records(&paused_records, self.is_draining());
+                for record in to_resume {
+                    self.spawn_session_driver(record);
+                }
+                return Err(map_core_err(CoreError::InvalidState(format!(
+                    "recursive kill of '{root_member}' failed to converge after {MAX_CONVERGENCE_ITERS} iterations due to concurrent subtree changes"
+                ))));
+            };
+            list
+        };
+
+        self.finalize_killed_members_teardown(swarm_id, swarm_arc, &killed_members)
+            .await;
 
         self.flush_swarm_events(swarm_id).await;
         self.notify_swarm_activity(swarm_id).await;

@@ -21,14 +21,15 @@ use std::time::Duration;
 
 use epsilon_bus::IrohBusTransport;
 use epsilon_core::{
-    AgentControlHandle, AgentLoop, AgentRuntimeDeps, BarrierStatus, BranchKey, BranchLatch,
-    CausalSnapshot, Clock, CoreError, CoreResult, DEFAULT_MESH_SCOPE_ID, JoinPredicate, McpClient,
-    ModelClient, NonHumanWaitTimeoutPolicy, ProcessRunner, ProjectStore, ProviderCircuitBreaker,
-    QueuedSystemNotice, RngSource, RpcReplayCache, Scheduler, SchedulerTrigger,
-    ScopeRecoveryBudgetConfig, ScopeRecoveryBudgetState, ScopeStore, SessionTree, SwarmManager,
-    TurnRunSummary, USER_AGENT_AGENT_ID, USER_AGENT_SCOPE_ID, UserAgentStore, VictimRank,
-    WorkspaceBackend, WorkspaceFs, chief_of_staff_boot_snapshot, join_posix_path,
-    normalize_posix_path, sha256_hex, user_agent_to_agent_record, user_agent_to_scope_node,
+    ActiveWriterLease, AgentControlHandle, AgentLoop, AgentRuntimeDeps, BarrierStatus, BranchKey,
+    BranchLatch, CausalSnapshot, Clock, CoreError, CoreResult, DEFAULT_MESH_SCOPE_ID,
+    JoinPredicate, McpClient, ModelClient, NonHumanWaitTimeoutPolicy, ProcessRunner, ProjectStore,
+    ProviderCircuitBreaker, QueuedSystemNotice, RngSource, RpcReplayCache, Scheduler,
+    SchedulerTrigger, ScopeRecoveryBudgetConfig, ScopeRecoveryBudgetState, ScopeStore,
+    ScopeSyncLog, SessionTree, SwarmManager, TurnRunSummary, USER_AGENT_AGENT_ID,
+    USER_AGENT_SCOPE_ID, UserAgentStore, VictimRank, WorkspaceBackend, WorkspaceFs,
+    chief_of_staff_boot_snapshot, join_posix_path, normalize_posix_path, sha256_hex,
+    user_agent_to_agent_record, user_agent_to_scope_node,
 };
 use epsilon_gemini::GeminiClient;
 use epsilon_mcp::{McpConfig, McpPool};
@@ -57,7 +58,10 @@ use crate::provider::MultiProviderModelClient;
 use crate::transfer::ActiveTransfer;
 
 pub use config::DaemonConfig;
-pub use drain::{DrainReviveEntry, DrainReviveManifest, DrainReviveWork};
+pub use drain::{
+    DEFAULT_SHUTDOWN_DRAIN_BUDGET_MS, DrainController, DrainEvictionSummary, DrainReviveEntry,
+    DrainReviveManifest, DrainReviveWork, ScopeSyncReviveOutcome,
+};
 pub use params::{error_codes, map_core_err, mesh_rpc_error};
 pub(crate) use params::{map_serde_err, parse_optional_params, parse_params, validate_id_slug};
 pub(crate) use rpc_swarm::WakeupGuard;
@@ -241,7 +245,10 @@ pub(crate) enum PendingSessionWork {
         keep_recent: usize,
         focus: Option<String>,
     },
-    RunExistingHead,
+    RunExistingHead {
+        /// Optional atomic CAS guard against `session.tree().head_id()` (`#7 §4.2`, `F2-C8`).
+        expected_head_id: Option<EntryId>,
+    },
     ConsumeCancel,
 }
 
@@ -303,6 +310,18 @@ impl SessionRecord {
             .summary
             .clone()
     }
+
+    pub(super) fn snapshot_head_id(&self) -> Option<EntryId> {
+        let guard = self
+            .snapshot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .tree
+            .as_ref()
+            .and_then(|t| t.head_id().cloned())
+            .or_else(|| guard.summary.head_id.clone())
+    }
 }
 
 /// Core multi-workspace daemon state shared across all RPC connections and supervisors.
@@ -340,6 +359,8 @@ pub struct DaemonState {
     tasks: StdMutex<BTreeMap<TaskId, TaskInfo>>,
     draining: AtomicBool,
     drain_notify: Arc<Notify>,
+    /// Single-flight graceful drain controller (`#7 §4.1`, `F2-C7`), awaited by `SIGTERM`.
+    pub(crate) drain: Arc<DrainController>,
     revive_temp_seq: AtomicU64,
     active_transfers: AsyncMutex<BTreeMap<String, ActiveTransfer>>,
     transfer_temp_seq: AtomicU64,
@@ -356,7 +377,18 @@ pub struct DaemonState {
     iroh_inbound_supervisor_next_gen: AtomicU64,
     iroh_rpc_stream_acceptor: StdMutex<Option<JoinHandle<()>>>,
     iroh_endpoint_tasks: StdMutex<Vec<JoinHandle<()>>>,
+    /// Idempotent guard ensuring `cancel_drain` / bind NEVER double-spawns iroh supervisors (`LB-5`).
+    iroh_supervisors_active: AtomicBool,
+    iroh_supervisors_lock: StdMutex<()>,
+    iroh_supervisor_spawn_count: AtomicU64,
     swarm_syncs: AsyncMutex<BTreeMap<SwarmId, SwarmSyncRuntime>>,
+    /// Mesh-replicated drain revive entries held behind `ActiveWriterLease::mark_sync_ready()`
+    /// (`AgentDisposition::Blocked(SyncPending)`, `#7 §4.2 #2`, `F2-C8`).
+    pending_sync_revives: AsyncMutex<BTreeMap<ScopeId, Vec<DrainReviveEntry>>>,
+    /// Per-scope monotonic active-writer leases (`#7 §4.2 #2`, `F2-C8`).
+    scope_leases: StdMutex<BTreeMap<ScopeId, ActiveWriterLease>>,
+    /// Per-scope causal sync logs for replicated `ScopeSyncOpKind::SessionAppend` commits.
+    scope_sync_logs: AsyncMutex<BTreeMap<ScopeId, ScopeSyncLog>>,
     inbound_bus_demux: AsyncMutex<InboundBusDemux>,
     received_dispatch_acks: AsyncMutex<BTreeMap<(PeerId, String), DispatchAck>>,
     dispatch_ack_notify: Arc<Notify>,
@@ -525,6 +557,7 @@ impl DaemonState {
             tasks: StdMutex::new(BTreeMap::new()),
             draining: AtomicBool::new(false),
             drain_notify: Arc::new(Notify::new()),
+            drain: Arc::new(DrainController::new()),
             revive_temp_seq: AtomicU64::new(0),
             active_transfers: AsyncMutex::new(BTreeMap::new()),
             transfer_temp_seq: AtomicU64::new(0),
@@ -543,7 +576,13 @@ impl DaemonState {
             iroh_inbound_supervisor_next_gen: AtomicU64::new(1),
             iroh_rpc_stream_acceptor: StdMutex::new(None),
             iroh_endpoint_tasks: StdMutex::new(Vec::new()),
+            iroh_supervisors_active: AtomicBool::new(false),
+            iroh_supervisors_lock: StdMutex::new(()),
+            iroh_supervisor_spawn_count: AtomicU64::new(0),
             swarm_syncs: AsyncMutex::new(BTreeMap::new()),
+            pending_sync_revives: AsyncMutex::new(BTreeMap::new()),
+            scope_leases: StdMutex::new(BTreeMap::new()),
+            scope_sync_logs: AsyncMutex::new(BTreeMap::new()),
             inbound_bus_demux: AsyncMutex::new(InboundBusDemux::default()),
             received_dispatch_acks: AsyncMutex::new(BTreeMap::new()),
             dispatch_ack_notify: Arc::new(Notify::new()),
@@ -574,14 +613,18 @@ impl DaemonState {
 
         state.hydrate_reflection_tracker_from_telemetry();
         state.hydrate_scope_store().await?;
-        state.reload_persisted_swarms().await?;
+        let reviving_sessions = state.peek_reviving_session_ids().await;
+        state.reload_persisted_swarms(&reviving_sessions).await?;
         state.reload_persisted_mesh().await?;
         state.autostart_rendezvous_service_if_configured().await;
         state.revive_from_drain_manifest().await;
         Ok((state, task_exit_rx))
     }
 
-    async fn reload_persisted_swarms(self: &Arc<Self>) -> CoreResult<()> {
+    async fn reload_persisted_swarms(
+        self: &Arc<Self>,
+        reviving_sessions: &BTreeSet<SessionId>,
+    ) -> CoreResult<()> {
         let swarms_root = self.config.swarms_dir.to_string_lossy().into_owned();
         if !self.fs.exists(&swarms_root).await? {
             return Ok(());
@@ -607,7 +650,9 @@ impl DaemonState {
             // preserves persisted Waiting/Blocked/Idle/Faulted/Stopped/Killed dispositions while
             // transitioning persisted Working members to Faulted(RuntimeDaemonCrash) and keeping
             // legacy MemberState backwards-compatible.
-            manager.reload_recover_dispositions().await?;
+            manager
+                .reload_recover_dispositions_with_reviving(reviving_sessions)
+                .await?;
             for member in manager.roster().members.values() {
                 if let Some(ref disp) = member.disposition {
                     self.set_session_disposition(&member.session_id, disp.clone());
@@ -977,6 +1022,7 @@ impl DaemonState {
     /// Abort and clear the background `iroh` inbound supervisor task (if running) and wake any
     /// pending response/ack waiters.
     pub fn stop_iroh_inbound_supervisor(&self) -> Option<JoinHandle<()>> {
+        self.iroh_supervisors_active.store(false, Ordering::SeqCst);
         let handle = {
             let mut slot = self
                 .iroh_inbound_supervisor
@@ -992,6 +1038,103 @@ impl DaemonState {
         self.proxy_response_notify.notify_waiters();
         self.dispatch_ack_notify.notify_waiters();
         handle
+    }
+
+    /// Idempotently ensure the `iroh` inbound dispatcher, `/epsilon/rpc/1` stream acceptor, and
+    /// endpoint refresh supervisors are running when an `iroh` transport is bound (`#7 §4.1 #2`,
+    /// Live Bug `LB-5`).
+    pub async fn ensure_iroh_supervisors_running(self: &Arc<Self>) {
+        if self.is_draining() {
+            return;
+        }
+        let Some(transport) = self.iroh_transport().await else {
+            return;
+        };
+        let _guard = self
+            .iroh_supervisors_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let inbound_running = !self.config.enable_iroh_inbound_supervisor
+            || self
+                .iroh_inbound_supervisor
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .as_ref()
+                .is_some_and(|h| !h.is_finished());
+        let acceptor_running = self
+            .iroh_rpc_stream_acceptor
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .is_some_and(|h| !h.is_finished());
+        let endpoints_running = {
+            let mut slot = self
+                .iroh_endpoint_tasks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            slot.retain(|h| !h.is_finished());
+            !slot.is_empty()
+        };
+        if self.iroh_supervisors_active.load(Ordering::SeqCst)
+            && inbound_running
+            && acceptor_running
+            && endpoints_running
+        {
+            return;
+        }
+        let mut spawned_any = false;
+        if !inbound_running {
+            self.spawn_iroh_inbound_supervisor(Arc::clone(&transport));
+            spawned_any = true;
+        }
+        if !acceptor_running {
+            self.spawn_iroh_rpc_stream_acceptor(Arc::clone(&transport));
+            spawned_any = true;
+        }
+        if !endpoints_running {
+            self.spawn_iroh_endpoint_refresh_tasks(transport);
+            spawned_any = true;
+        }
+        if spawned_any {
+            self.iroh_supervisor_spawn_count
+                .fetch_add(1, Ordering::SeqCst);
+        }
+        self.iroh_supervisors_active.store(true, Ordering::SeqCst);
+    }
+
+    /// Count of supervisor spawn passes executed by [`Self::ensure_iroh_supervisors_running`]
+    /// (diagnostic & `INT-F2-05` `LB-5` idempotency assertion).
+    pub fn iroh_supervisor_spawn_count(&self) -> u64 {
+        self.iroh_supervisor_spawn_count.load(Ordering::SeqCst)
+    }
+
+    /// Access the single-flight [`DrainController`] owned by this daemon (`#7 §4.1`, `F2-C7`).
+    pub fn drain_controller(&self) -> &Arc<DrainController> {
+        &self.drain
+    }
+
+    /// Register or update a monotonic [`ActiveWriterLease`] for `scope_id` (`#7 §4.2 #2`).
+    pub fn register_scope_lease(&self, scope_id: ScopeId, lease: ActiveWriterLease) {
+        self.scope_leases
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(scope_id, lease);
+    }
+
+    /// Register a [`ScopeSyncLog`] for `scope_id` so mesh boot revives commit
+    /// `ScopeSyncOpKind::SessionAppend` (`#7 §4.2 #4`).
+    pub async fn register_scope_sync_log(&self, scope_id: ScopeId, log: ScopeSyncLog) {
+        self.scope_sync_logs.lock().await.insert(scope_id, log);
+    }
+
+    /// Snapshot the registered [`ScopeSyncLog`] for `scope_id` (diagnostics & tests).
+    pub async fn scope_sync_log_snapshot(&self, scope_id: &ScopeId) -> Option<ScopeSyncLog> {
+        self.scope_sync_logs.lock().await.get(scope_id).cloned()
+    }
+
+    /// Snapshot all mesh drain revive entries currently held in `SyncPendingHold` (`#7 §4.2 #2`).
+    pub async fn pending_sync_revives_snapshot(&self) -> BTreeMap<ScopeId, Vec<DrainReviveEntry>> {
+        self.pending_sync_revives.lock().await.clone()
     }
 
     /// Abort the background `iroh` inbound supervisor task and await clean termination.
@@ -1824,7 +1967,7 @@ impl DaemonState {
             .await
     }
 
-    async fn try_dispatch_local_s2b_rpc(
+    pub(crate) async fn try_dispatch_local_s2b_rpc(
         self: &Arc<Self>,
         method: &str,
         params: Value,
@@ -2278,9 +2421,25 @@ impl DaemonState {
     pub async fn shutdown(&self) {
         self.drain_notify.notify_waiters();
         if self.is_draining() {
-            let entries = self.collect_drain_revive_entries().await;
-            if let Err(err) = self.write_drain_revive_manifest(&entries) {
-                warn!("failed to flush final drain revive manifest during shutdown: {err}");
+            // F2-C7 (`#7 §4.1 #3`): NEVER overwrite a Phase-3-written `drain_revive.json` with a
+            // partial inbox-only manifest! Only merge/write if Phase 3 did not write yet OR if
+            // post-Phase-3 buffered task exits added new inbox items.
+            if self.drain.has_completed_phase3() {
+                let current = self.collect_drain_revive_entries().await;
+                let phase3_entries = self.drain.last_phase3_entries_snapshot();
+                let current_work_total: usize = current.iter().map(|e| e.pending_work.len()).sum();
+                let phase3_work_total: usize =
+                    phase3_entries.iter().map(|e| e.pending_work.len()).sum();
+                if current_work_total > phase3_work_total
+                    && let Err(err) = self.write_drain_revive_manifest(&current)
+                {
+                    warn!("failed to flush merged drain revive manifest during shutdown: {err}");
+                }
+            } else {
+                let entries = self.collect_drain_revive_entries().await;
+                if let Err(err) = self.write_drain_revive_manifest(&entries) {
+                    warn!("failed to flush final drain revive manifest during shutdown: {err}");
+                }
             }
         }
         if let Some(os_runner) = &self.os_process {
@@ -2687,6 +2846,29 @@ impl DaemonState {
             return true;
         }
         false
+    }
+
+    /// Disarm every armed/suspended barrier subscription owned by `session_id` (`#7 §4.3 #4`,
+    /// `INV-W2`). Returns the number of subscriptions disarmed.
+    pub(crate) fn disarm_barriers_for_session(
+        &self,
+        session_id: &SessionId,
+        reason: epsilon_core::DisarmReason,
+    ) -> usize {
+        let mut guard = self
+            .active_barriers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut count = 0usize;
+        for record in guard.values_mut() {
+            if &record.owner_session_id == session_id
+                && !matches!(record.status, BarrierStatus::Disarmed { .. })
+            {
+                record.status = BarrierStatus::Disarmed { reason };
+                count += 1;
+            }
+        }
+        count
     }
 
     /// Transition all armed one-shot barriers owned by `session_id` to

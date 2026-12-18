@@ -1233,8 +1233,12 @@ async fn daemon_drain_waits_for_idle_compact_and_persists_deferred_compact_reviv
         .state()
         .events()
         .subscribe(EventScope::Session(sid2.clone().into()), Some(0));
+    let drain_id = full_drain["drain_id"].as_u64().expect("drain_id");
     client
-        .call("daemon.drain", json!({ "cancel_drain": true }))
+        .call(
+            "daemon.drain",
+            json!({ "cancel_drain": true, "drain_id": drain_id }),
+        )
         .await
         .expect("cancel drain");
     let compact_ev = recv_until(&mut sub.rx, Duration::from_secs(5), |env| {

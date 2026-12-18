@@ -1777,10 +1777,11 @@ async fn background_iroh_supervisor_delivers_dispatch_and_wakes_ack_without_manu
 
     // 4. Verify `daemon.drain` fails closed on new inbound remote dispatches (and `cancel_drain`
     //    restores acceptance cleanly!).
-    rpc_laptop
+    let laptop_drain = rpc_laptop
         .call("daemon.drain", json!({ "timeout_ms": 1_000 }))
         .await
         .expect("daemon.drain laptop");
+    let laptop_drain_id = laptop_drain["drain_id"].as_u64().expect("drain_id");
     let drain_add = rpc_dev
         .call(
             "swarm.add",
@@ -1808,7 +1809,10 @@ async fn background_iroh_supervisor_delivers_dispatch_and_wakes_ack_without_manu
     }
 
     rpc_laptop
-        .call("daemon.drain", json!({ "cancel_drain": true }))
+        .call(
+            "daemon.drain",
+            json!({ "cancel_drain": true, "drain_id": laptop_drain_id }),
+        )
         .await
         .expect("cancel_drain laptop");
     assert!(laptop.state().is_iroh_inbound_supervisor_active());

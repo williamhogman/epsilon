@@ -646,9 +646,11 @@ pub(super) async fn drain_running_daemon(
     }
 
     if !drained && !force {
-        let _ = client
-            .call("daemon.drain", json!({ "cancel_drain": true }))
-            .await;
+        let cancel_params = match resp.get("drain_id").and_then(Value::as_u64) {
+            Some(drain_id) => json!({ "cancel_drain": true, "drain_id": drain_id }),
+            None => json!({ "cancel_drain": true }),
+        };
+        let _ = client.call("daemon.drain", cancel_params).await;
         drop(client);
         if timed_out {
             return Err(CliError::Io(io::Error::new(

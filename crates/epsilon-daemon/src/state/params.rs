@@ -3,10 +3,10 @@
 use epsilon_core::CoreError;
 use epsilon_gemini::{WireContent, WirePart, WireTool};
 use epsilon_proto::{
-    CausalProvenance, DirenvMode, EntryId, EpochFenceNotice, FileTransferChunk, FileTransferHeader,
-    MeshErrorKind, ModelConfig, PeerId, ProjectSlug, PromptMode, ReflectionPolicy,
-    RemoteProjectSummary, RpcError, ScheduleId, ScopeId, SessionId, SwarmId, TaskId, ThinkingLevel,
-    TokenBudget, UserAgentBackupSnapshot, WorkspaceMode,
+    CausalProvenance, DirenvMode, DrainPolicy, EntryId, EpochFenceNotice, FileTransferChunk,
+    FileTransferHeader, MeshErrorKind, ModelConfig, PeerId, ProjectSlug, PromptMode,
+    ReflectionPolicy, RemoteProjectSummary, RpcError, ScheduleId, ScopeId, SessionId, SwarmId,
+    TaskId, ThinkingLevel, TokenBudget, UserAgentBackupSnapshot, WorkspaceMode,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -23,6 +23,9 @@ pub mod error_codes {
     pub const MODEL_ERROR: i32 = -32015;
     pub const IO_ERROR: i32 = -32016;
     pub const CANCELLED: i32 = -32017;
+    pub const ALREADY_DRAINING: i32 = -32018;
+    pub const INVALID_DRAIN_ID: i32 = -32019;
+    pub const DRAIN_PAST_POINT_OF_NO_RETURN: i32 = -32020;
     pub const MESH_PEER_UNKNOWN: i32 = -32040;
     pub const MESH_PEER_AMBIGUOUS: i32 = -32041;
     pub const MESH_PEER_OFFLINE: i32 = -32042;
@@ -185,6 +188,12 @@ pub(super) struct DaemonDrainParams {
     pub(super) timeout_ms: Option<u64>,
     #[serde(default)]
     pub(super) cancel_drain: Option<bool>,
+    #[serde(default)]
+    pub(super) drain_id: Option<u64>,
+    #[serde(default)]
+    pub(super) policy: Option<DrainPolicy>,
+    #[serde(default)]
+    pub(super) attach_wait: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
