@@ -6,10 +6,10 @@ use std::sync::Arc;
 use epsilon_proto::{
     AlertSeverity, BoardEntry, BoardEntryKind, BoardEventKind, BoardMessage, BoardPayload,
     BoardResolution, BoardResolutionStatus, BoardThreadSummary, Card, CardChoice, CardKind,
-    CardLifecycleState, CardPayload, CardResponse, CardTriageOp, DaemonEvent, EntryId, EntryKind,
-    MemberState, ModelConfig, PeerId, ProjectSlug, PromptMode, ResolvedBoardEntry, ReviewOutcome,
-    SessionEntry, SessionId, SessionMeta, SignedJoinCert, SkillNamespace, SkillRef, SwarmId,
-    SwarmMember, SwarmRoster, SwarmTreeNode, SyncEnvelope, SyncOpKind, WorkspaceMode,
+    CardLifecycleState, CardPayload, CardResponse, CardTriageOp, DaemonEvent, DirenvMode, EntryId,
+    EntryKind, MemberState, ModelConfig, PeerId, ProjectSlug, PromptMode, ResolvedBoardEntry,
+    ReviewOutcome, SessionEntry, SessionId, SessionMeta, SignedJoinCert, SkillNamespace, SkillRef,
+    SwarmId, SwarmMember, SwarmRoster, SwarmTreeNode, SyncEnvelope, SyncOpKind, WorkspaceMode,
 };
 use futures::channel::mpsc::UnboundedSender;
 use serde::{Deserialize, Serialize};
@@ -707,6 +707,8 @@ struct PersistedSwarmRoster {
     workspace_backends: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     remote_dispatched_members: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    direnv_mode: Option<DirenvMode>,
 }
 
 pub struct SwarmManager {
@@ -714,6 +716,7 @@ pub struct SwarmManager {
     swarm_dir: String,
     roster: SwarmRoster,
     shared_cached_content: Option<String>,
+    direnv_mode: Option<DirenvMode>,
     board: Vec<BoardEntry>,
     last_seq: u64,
     sync: OfflineSwarmSync,
@@ -818,6 +821,7 @@ impl SwarmManager {
                 swarm_id: Some(swarm_id),
                 agent_name: Some(COORDINATOR_NAME.to_owned()),
                 is_reflector: false,
+                direnv_mode: None,
             }),
         })?;
         let coord_session_path = Self::session_path_for(&swarm_dir, COORDINATOR_NAME);
@@ -832,6 +836,7 @@ impl SwarmManager {
             swarm_dir,
             roster,
             shared_cached_content,
+            direnv_mode: None,
             board: Vec::new(),
             last_seq: 0,
             sync,
@@ -966,6 +971,7 @@ impl SwarmManager {
             swarm_dir,
             roster,
             shared_cached_content,
+            direnv_mode: None,
             board: Vec::new(),
             last_seq: 0,
             sync,
@@ -1126,6 +1132,7 @@ impl SwarmManager {
             swarm_dir,
             roster,
             shared_cached_content,
+            direnv_mode: persisted.direnv_mode,
             board,
             last_seq,
             sync,
@@ -1140,6 +1147,17 @@ impl SwarmManager {
         };
         manager.refresh_stall_timer();
         Ok(manager)
+    }
+
+    /// Optional swarm-level `direnv` mode override persisted in `roster.json`.
+    pub fn direnv_mode(&self) -> Option<DirenvMode> {
+        self.direnv_mode
+    }
+
+    /// Update and durably persist the swarm-level `direnv` mode override.
+    pub async fn set_direnv_mode(&mut self, mode: Option<DirenvMode>) -> CoreResult<()> {
+        self.direnv_mode = mode;
+        self.persist_roster().await
     }
 
     pub fn set_event_sink(&mut self, tx: Option<UnboundedSender<DaemonEvent>>) {
@@ -3969,6 +3987,7 @@ impl SwarmManager {
                 swarm_id: Some(self.roster.swarm_id.clone()),
                 agent_name: Some(worker_name.to_owned()),
                 is_reflector: false,
+                direnv_mode: self.direnv_mode,
             }),
         })?;
 
@@ -4074,6 +4093,7 @@ impl SwarmManager {
             shared_cached_content: self.shared_cached_content.clone(),
             workspace_backends,
             remote_dispatched_members: self.remote_dispatched_members.clone(),
+            direnv_mode: self.direnv_mode,
         };
         let json = serde_json::to_string_pretty(&persisted)
             .map_err(|err| CoreError::InvalidEntry(err.to_string()))?;

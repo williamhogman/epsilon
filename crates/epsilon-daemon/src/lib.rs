@@ -7,6 +7,7 @@ pub mod board_v2;
 pub mod bus_rpc;
 pub mod card_rpc;
 pub mod client;
+pub mod direnv;
 pub mod events;
 pub mod layers_rpc;
 pub mod mesh_authz;
@@ -24,6 +25,13 @@ pub mod transfer;
 
 pub use bus_rpc::{DEFAULT_RENDEZVOUS_ANNOUNCE_TTL_MS, MAX_JOIN_CERT_TTL_MS};
 pub use client::{RpcClient, RpcClientError, RpcClientResult};
+pub use direnv::{
+    DEFAULT_DIRENV_EXPORT_TIMEOUT, DEFAULT_DIRENV_MAX_ENTRIES,
+    DEFAULT_DIRENV_MISSING_BINARY_TTL_MS, DEFAULT_DIRENV_SOFT_TTL_MS,
+    DEFAULT_DIRENV_STATUS_TIMEOUT, DirenvConfig, DirenvDelta, DirenvResolution, OsDirenvResolver,
+    VerifiedWorktree, detect_verified_linked_worktree, find_direnv_in_path, is_direnv_on_path,
+    strip_ansi_escapes,
+};
 pub use events::{DEFAULT_EVENT_RING_CAPACITY, EventHub, EventSubscription, scope_matches};
 pub use mesh_authz::{
     EventFilterPolicy, MAX_REMOTE_SUBS_GLOBAL, MAX_REMOTE_SUBS_PER_PEER, RemoteSubscriptionGuard,

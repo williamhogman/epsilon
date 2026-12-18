@@ -353,6 +353,7 @@ async fn daemon_stop_drain_fails_closed_on_concurrent_cancel_and_timeout_without
             env: BTreeMap::new(),
             wait_ms: None,
             background: true,
+            direnv_mode: None,
         })
         .await
         .expect("spawn hold task");

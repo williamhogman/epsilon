@@ -1,10 +1,10 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use epsilon_proto::{
-    AssistantPart, BashArgs, CoreTool, DaemonEvent, EntryId, EntryKind, ImageAttachment,
-    ModelConfig, PromptMode, SessionEntry, SessionId, SessionMeta, SessionState, SwarmId,
-    SystemNoticeKind, TaskInfo, TokenUsage, ToolCall, ToolResult, ViewImageArgs,
+    AssistantPart, BashArgs, CoreTool, DaemonEvent, DirenvMode, EntryId, EntryKind,
+    ImageAttachment, ModelConfig, PromptMode, SessionEntry, SessionId, SessionMeta, SessionState,
+    SwarmId, SystemNoticeKind, TaskInfo, TokenUsage, ToolCall, ToolResult, ViewImageArgs,
 };
 use futures::StreamExt;
 use futures::channel::mpsc::UnboundedSender;
@@ -85,6 +85,9 @@ pub struct AgentLoopConfig {
     /// Hard zero-recursion marker persisted in `SessionMeta.is_reflector` (`[D79]`, `PR-08`).
     #[serde(default)]
     pub is_reflector: bool,
+    /// Optional `direnv` mode override forwarded into `BashRunRequest.direnv_mode`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direnv_mode: Option<DirenvMode>,
 }
 
 impl AgentLoopConfig {
@@ -106,6 +109,7 @@ impl AgentLoopConfig {
             view_image_max_bytes: DEFAULT_VIEW_IMAGE_MAX_BYTES,
             max_turn_iterations: DEFAULT_MAX_TURN_ITERATIONS,
             is_reflector: false,
+            direnv_mode: None,
         }
     }
 }
@@ -245,6 +249,7 @@ pub struct AgentLoop {
     needs_peer_resync: bool,
     quarantined_tail: Option<String>,
     active_writer_lease: Option<ActiveWriterLease>,
+    seen_direnv_notices: BTreeSet<String>,
 }
 
 impl AgentLoop {
@@ -272,6 +277,7 @@ impl AgentLoop {
             swarm_id: config.swarm_id.clone(),
             agent_name: Some(config.agent_name.clone()),
             is_reflector: config.is_reflector,
+            direnv_mode: config.direnv_mode,
         };
 
         let mut agent = Self {
@@ -286,6 +292,7 @@ impl AgentLoop {
             needs_peer_resync: false,
             quarantined_tail: None,
             active_writer_lease: None,
+            seen_direnv_notices: BTreeSet::new(),
         };
 
         agent
@@ -310,7 +317,7 @@ impl AgentLoop {
     /// redundant double disk reads + double JSONL parses on cold session open.
     pub async fn load_from_raw_bytes(
         deps: AgentRuntimeDeps,
-        config: AgentLoopConfig,
+        mut config: AgentLoopConfig,
         raw: &[u8],
     ) -> CoreResult<Self> {
         let report = parse_jsonl_bytes_with_tail_quarantine(raw)?;
@@ -338,6 +345,11 @@ impl AgentLoop {
 
         let active_entries: Vec<SessionEntry> = branch.iter().map(|e| (*e).clone()).collect();
         let session_id = meta.session_id.clone();
+        if meta.is_reflector || config.is_reflector {
+            config.direnv_mode = Some(DirenvMode::Off);
+        } else if let Some(session_mode) = meta.direnv_mode {
+            config.direnv_mode = Some(session_mode);
+        }
 
         // If a torn trailing partial line was quarantined OR a torn write dropped only the
         // trailing `\n`, atomically rewrite the clean newline-terminated prefix so future
@@ -361,6 +373,7 @@ impl AgentLoop {
             needs_peer_resync: report.needs_peer_resync,
             quarantined_tail: report.quarantined_tail,
             active_writer_lease: None,
+            seen_direnv_notices: BTreeSet::new(),
         };
 
         // Deterministic crash repair: close any trailing unmatched FunctionCall/ToolCall
@@ -973,7 +986,7 @@ impl AgentLoop {
         })
     }
 
-    async fn execute_tool_call(&self, call: &ToolCall) -> CoreResult<(ToolResult, bool)> {
+    async fn execute_tool_call(&mut self, call: &ToolCall) -> CoreResult<(ToolResult, bool)> {
         let validated = match ToolRegistry::validate_tool_call(call.tool.as_str(), &call.arguments)
         {
             Ok(tool) => tool,
@@ -1001,7 +1014,7 @@ impl AgentLoop {
         }
     }
 
-    async fn execute_bash(&self, call: &ToolCall) -> CoreResult<(ToolResult, bool)> {
+    async fn execute_bash(&mut self, call: &ToolCall) -> CoreResult<(ToolResult, bool)> {
         let args: BashArgs = match serde_json::from_value(call.arguments.clone()) {
             Ok(parsed) => parsed,
             Err(err) => {
@@ -1048,6 +1061,7 @@ impl AgentLoop {
             env,
             wait_ms: args.wait_ms,
             background: is_background,
+            direnv_mode: self.config.direnv_mode,
         };
 
         if is_background {
@@ -1131,6 +1145,20 @@ impl AgentLoop {
             }
         };
 
+        let fresh_direnv_notice = res
+            .direnv_notice
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|notice| {
+                let owned = notice.to_owned();
+                if self.seen_direnv_notices.insert(owned.clone()) {
+                    Some(owned)
+                } else {
+                    None
+                }
+            });
+
         if let Some(task) = res.backgrounded_task {
             let log_path = res.spilled_log_path.or(task.log_path.clone());
             let (bounded_tail, _) =
@@ -1144,6 +1172,10 @@ impl AgentLoop {
                 output.push_str("\n--- tail ---\n");
                 output.push_str(bounded_tail);
             }
+            let output = match fresh_direnv_notice {
+                Some(notice) => format!("{notice}\n{output}"),
+                None => output,
+            };
             return Ok((
                 ToolResult {
                     call_id: call.id.clone(),
@@ -1196,7 +1228,7 @@ impl AgentLoop {
             spilled_log_path.as_deref(),
         );
 
-        let output = if used_head_tail {
+        let base_output = if used_head_tail {
             bounded_output
         } else if let Some(ref spill) = spilled_log_path {
             format!(
@@ -1205,6 +1237,12 @@ impl AgentLoop {
             )
         } else {
             bounded_output
+        };
+
+        let output = match fresh_direnv_notice {
+            Some(notice) if base_output.is_empty() => notice,
+            Some(notice) => format!("{notice}\n{base_output}"),
+            None => base_output,
         };
 
         let is_error = res.cancelled || res.exit_code.is_some_and(|code| code != 0);
@@ -2195,6 +2233,7 @@ mod tests {
                 swarm_id: None,
                 agent_name: None,
                 is_reflector: false,
+                direnv_mode: None,
             }),
         }
     }

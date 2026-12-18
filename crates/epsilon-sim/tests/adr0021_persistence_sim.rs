@@ -1138,6 +1138,7 @@ async fn run_suite1_convergence_scenario(seed: u64) -> (String, Vec<String>, usi
             swarm_id: Some(swarm_id.clone()),
             agent_name: Some("chief-of-staff".to_owned()),
             is_reflector: false,
+            direnv_mode: None,
         }),
     };
     let root_env = rep_dev.create_signed_scope_op(
@@ -1809,6 +1810,7 @@ async fn suite3_mid_turn_crash_repair_torn_tail_and_interior_corruption() {
                 swarm_id: None,
                 agent_name: Some("worker-1".to_owned()),
                 is_reflector: false,
+                direnv_mode: None,
             }),
         })
         .expect("append root");
@@ -2149,6 +2151,7 @@ async fn suite4_vm_destruction_break_glass_takeover_and_tombstone_revocation() {
                         swarm_id: Some(swarm_id.clone()),
                         agent_name: Some("chief-of-staff".to_owned()),
                         is_reflector: false,
+                        direnv_mode: None,
                     })
                 } else {
                     EntryKind::UserMessage {

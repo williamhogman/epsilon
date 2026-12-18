@@ -113,6 +113,7 @@ async fn hydrate_tui_state_sets_warning_when_model_is_unconfigured() {
             None,
             &GeminiToolFlags::default(),
             false,
+            None,
         )
         .await
         .expect("hydrate_tui_state");
@@ -372,6 +373,7 @@ async fn hydrate_tui_state_forwards_persistent_mode_only_when_enabled() {
     async fn capture_calls(
         explicit_session: Option<&str>,
         persistent: bool,
+        direnv_mode: Option<epsilon_proto::DirenvMode>,
     ) -> Vec<(String, Value)> {
         let (transport, mut handle) =
             ChannelTransport::pair(ConnectionStatus::connected(ConnectionTarget::Local));
@@ -424,6 +426,7 @@ async fn hydrate_tui_state_forwards_persistent_mode_only_when_enabled() {
             None,
             &GeminiToolFlags::default(),
             persistent,
+            direnv_mode,
         )
         .await
         .expect("hydrate_tui_state");
@@ -431,26 +434,28 @@ async fn hydrate_tui_state_forwards_persistent_mode_only_when_enabled() {
         responder.await.expect("responder join")
     }
 
-    // Fresh session with persistent=true sends `"persistent_mode": true` on `session.create`.
-    let calls_create_on = capture_calls(None, true).await;
+    // Fresh session with persistent=true and direnv_mode=Some(On) sends both on `session.create`.
+    let calls_create_on = capture_calls(None, true, Some(epsilon_proto::DirenvMode::On)).await;
     let create_params = calls_create_on
         .iter()
         .find(|(m, _)| m == "session.create")
         .map(|(_, p)| p)
         .expect("session.create call");
     assert_eq!(create_params["persistent_mode"], json!(true));
+    assert_eq!(create_params["direnv_mode"], json!("on"));
 
-    // Fresh session with persistent=false omits `persistent_mode`.
-    let calls_create_off = capture_calls(None, false).await;
+    // Fresh session with persistent=false and direnv_mode=None omits both.
+    let calls_create_off = capture_calls(None, false, None).await;
     let create_params_off = calls_create_off
         .iter()
         .find(|(m, _)| m == "session.create")
         .map(|(_, p)| p)
         .expect("session.create call");
     assert!(create_params_off.get("persistent_mode").is_none());
+    assert!(create_params_off.get("direnv_mode").is_none());
 
     // Resumed session with persistent=true sends `"persistent_mode": true` on `session.set_tools`.
-    let calls_resume_on = capture_calls(Some("sess-existing"), true).await;
+    let calls_resume_on = capture_calls(Some("sess-existing"), true, None).await;
     let tools_params = calls_resume_on
         .iter()
         .find(|(m, _)| m == "session.set_tools")

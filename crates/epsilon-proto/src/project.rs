@@ -9,6 +9,46 @@ use crate::reflection::ReflectionPolicy;
 /// Maximum length in bytes for a validated [`ProjectSlug`].
 pub const MAX_PROJECT_SLUG_LEN: usize = 64;
 
+/// Fail-closed `direnv` integration mode for spawned `bash` tool invocations (`PR-08`).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum DirenvMode {
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
+impl DirenvMode {
+    /// Parse a `direnv` mode string fail-closed (`"auto"`, `"on"`, or `"off"`).
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "on" => Ok(Self::On),
+            "off" => Ok(Self::Off),
+            _ => Err(format!(
+                "invalid direnv mode '{raw}': expected one of 'auto', 'on', 'off'"
+            )),
+        }
+    }
+
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::On => "on",
+            Self::Off => "off",
+        }
+    }
+}
+
+impl fmt::Display for DirenvMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Validated lowercase ASCII slug identifying a first-class `Project` boundary (ADR 0014, `[D58]`).
 ///
 /// Must match `^[a-z0-9][a-z0-9_-]{0,63}$` so project directories under
@@ -152,6 +192,8 @@ pub struct ProjectRecord {
     pub skills_paths: Vec<String>,
     #[serde(default)]
     pub reflection_policy: ReflectionPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direnv_mode: Option<DirenvMode>,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
 }
@@ -274,5 +316,49 @@ mod tests {
         let parsed: ProjectRecord =
             serde_json::from_str(legacy).expect("deserialize legacy ProjectRecord");
         assert_eq!(parsed.reflection_policy, ReflectionPolicy::OnAnomaly);
+        assert_eq!(parsed.direnv_mode, None);
+    }
+
+    #[test]
+    fn direnv_mode_parses_formats_and_fails_closed_on_invalid_values() {
+        assert_eq!(DirenvMode::default(), DirenvMode::Auto);
+        assert_eq!(DirenvMode::parse("auto"), Ok(DirenvMode::Auto));
+        assert_eq!(DirenvMode::parse("ON"), Ok(DirenvMode::On));
+        assert_eq!(DirenvMode::parse("  off  "), Ok(DirenvMode::Off));
+        assert_eq!(DirenvMode::Auto.as_str(), "auto");
+        assert_eq!(DirenvMode::On.as_str(), "on");
+        assert_eq!(DirenvMode::Off.as_str(), "off");
+        assert_eq!(format!("{}", DirenvMode::On), "on");
+
+        for bad in ["", "true", "false", "strict", "always", "auto\0"] {
+            assert!(DirenvMode::parse(bad).is_err(), "expected '{bad}' to fail");
+        }
+
+        let invalid_json = r#"{
+            "slug": "epsilon",
+            "title": "Epsilon",
+            "repo_path": "/work/epsilon",
+            "direnv_mode": "strict",
+            "created_at_ms": 100,
+            "updated_at_ms": 200
+        }"#;
+        assert!(
+            serde_json::from_str::<ProjectRecord>(invalid_json).is_err(),
+            "invalid direnv_mode must fail closed on ProjectRecord deserialization"
+        );
+
+        let valid_json = r#"{
+            "slug": "epsilon",
+            "title": "Epsilon",
+            "repo_path": "/work/epsilon",
+            "direnv_mode": "on",
+            "created_at_ms": 100,
+            "updated_at_ms": 200
+        }"#;
+        let parsed: ProjectRecord =
+            serde_json::from_str(valid_json).expect("deserialize ProjectRecord with direnv_mode");
+        assert_eq!(parsed.direnv_mode, Some(DirenvMode::On));
+        let reencoded = serde_json::to_string(&parsed).expect("serialize ProjectRecord");
+        assert!(reencoded.contains("\"direnv_mode\":\"on\""));
     }
 }

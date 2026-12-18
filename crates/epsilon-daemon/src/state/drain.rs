@@ -129,6 +129,9 @@ impl DaemonState {
             "rpc_protocol_version": epsilon_proto::RPC_PROTOCOL_VERSION_CURRENT,
             "rpc_protocol_min": epsilon_proto::RPC_PROTOCOL_VERSION_MIN,
             "capabilities": epsilon_bus::DEFAULT_NODE_CAPABILITIES,
+            "iroh_bind_port": self.config.iroh_bind_port,
+            "direnv_mode": self.config.direnv_mode,
+            "direnv_available": self.direnv_available(),
         }))
     }
 

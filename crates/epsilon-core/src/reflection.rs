@@ -2236,6 +2236,7 @@ mod tests {
             swarm_id: None,
             agent_name: Some("worker-a".to_owned()),
             is_reflector,
+            direnv_mode: None,
         }
     }
 

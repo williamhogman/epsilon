@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -25,8 +25,9 @@ use epsilon_proto::{
     TransportPath,
 };
 use iroh::endpoint::{
-    ApplicationClose, BindError, Connection, ConnectionError, NetReportConfig, PortmapperConfig,
-    ReadError, ReadExactError, RecvStream, SendStream, VarInt, WriteError, presets,
+    ApplicationClose, BindError, BindOpts, Connection, ConnectionError, NetReportConfig,
+    PortmapperConfig, ReadError, ReadExactError, RecvStream, SendStream, VarInt, WriteError,
+    presets,
 };
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{
@@ -728,6 +729,7 @@ pub struct IrohBusConfig {
     pub max_rpc_streams: usize,
     pub max_endpoint_observations: usize,
     pub max_concurrent_streams: usize,
+    /// Optional fixed UDP bind port (`1..=65535`). `Some(0)` fails closed (`PR-08`, ADR 0024).
     pub bind_port: Option<u16>,
     pub bind_port_strict: bool,
     pub daemon_version: Option<String>,
@@ -2822,6 +2824,11 @@ impl IrohBusTransport {
             ));
         }
         validate_handshake_metadata(config.daemon_version.as_deref(), &config.capabilities)?;
+        if config.bind_port == Some(0) {
+            return Err(BusError::InvalidEntry(
+                "iroh bind_port must be in 1..=65535 (0 is not allowed)".to_owned(),
+            ));
+        }
 
         let mut effective_authorizer = config.multi_scope_authorizer.unwrap_or_default();
         if let Some(swarm_authz) = config.authorizer {
@@ -4684,7 +4691,12 @@ async fn bind_iroh_endpoint(
             if port != 0 {
                 builder = builder
                     .bind_addr((Ipv4Addr::UNSPECIFIED, port))
-                    .expect("valid unspecified IPv4 bind addr");
+                    .expect("valid unspecified IPv4 bind addr")
+                    .bind_addr_with_opts(
+                        (Ipv6Addr::UNSPECIFIED, port),
+                        BindOpts::default().set_is_required(false),
+                    )
+                    .expect("valid unspecified IPv6 bind addr");
             }
             builder.bind().await
         }
@@ -4696,7 +4708,12 @@ async fn bind_iroh_endpoint(
             if port != 0 {
                 builder = builder
                     .bind_addr((Ipv4Addr::UNSPECIFIED, port))
-                    .expect("valid unspecified IPv4 bind addr");
+                    .expect("valid unspecified IPv4 bind addr")
+                    .bind_addr_with_opts(
+                        (Ipv6Addr::UNSPECIFIED, port),
+                        BindOpts::default().set_is_required(false),
+                    )
+                    .expect("valid unspecified IPv6 bind addr");
             }
             builder.bind().await
         }
@@ -5309,5 +5326,61 @@ mod tests {
         raw_client.close().await;
         raw_srv.close().await;
         server.shutdown().await.expect("shutdown server");
+    }
+
+    #[tokio::test]
+    async fn iroh_bind_port_zero_fails_closed_and_valid_port_binds_cleanly() {
+        let zero_cfg =
+            IrohBusConfig::local_only(KeySource::Ephemeral).with_bind_port(Some(0), true);
+        let err = IrohBusTransport::bind(zero_cfg)
+            .await
+            .expect_err("bind_port Some(0) must fail closed");
+        assert!(
+            matches!(err, BusError::InvalidEntry(ref msg) if msg.contains("bind_port")),
+            "unexpected error for bind_port Some(0): {err}"
+        );
+
+        // Probe an unused local UDP port and verify explicit bind_port configures and binds cleanly.
+        let probe = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("probe free port");
+        let port = probe.local_addr().expect("probe local addr").port();
+        drop(probe);
+
+        let cfg = IrohBusConfig::local_only(KeySource::Ephemeral).with_bind_port(Some(port), true);
+        assert_eq!(cfg.bind_port, Some(port));
+        let transport = IrohBusTransport::bind(cfg)
+            .await
+            .expect("bind with explicit valid port");
+        let bound_addrs = transport.bound_sockets();
+        assert!(
+            !bound_addrs.is_empty() && bound_addrs.iter().all(|addr| addr.port() == port),
+            "expected EVERY bound socket on local_only to use requested port {port}, got {bound_addrs:?}"
+        );
+        let _ = transport.shutdown().await;
+
+        // Also verify `RelayConfig::Custom` binds BOTH IPv4 and optional IPv6 strictly on `port`
+        // (never leaving a stray ephemeral `[::]:<random>` socket on dual-stack hosts).
+        let probe_v4 =
+            std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).expect("probe free port");
+        let custom_port = probe_v4.local_addr().expect("probe v4 local addr").port();
+        drop(probe_v4);
+
+        let ca = Ed25519KeyPair::try_generate().expect("ca key");
+        let authz = MultiScopeAuthorizer::new()
+            .with_mesh_authorizer(MeshNodeAuthorizer::new(ca.peer_id().as_str()));
+        let custom_cfg = IrohBusConfig::new(
+            KeySource::Ephemeral,
+            RelayConfig::Custom(Url::parse("https://127.0.0.1:1/").expect("relay url")),
+        )
+        .with_multi_scope_authorizer(authz)
+        .with_bind_port(Some(custom_port), true);
+        let custom_transport = IrohBusTransport::bind(custom_cfg)
+            .await
+            .expect("bind custom relay endpoint with explicit valid port");
+        let custom_addrs = custom_transport.bound_sockets();
+        assert!(
+            !custom_addrs.is_empty() && custom_addrs.iter().all(|addr| addr.port() == custom_port),
+            "expected EVERY bound socket (IPv4 + IPv6) on Custom relay to use requested port {custom_port}, got {custom_addrs:?}"
+        );
+        let _ = custom_transport.shutdown().await;
     }
 }

@@ -481,6 +481,7 @@ fn aggregate_cross_node_budgets_across_three_nodes_saturating_and_anti_spoof() {
             mcp_config_path: None,
             skills_paths: Vec::new(),
             reflection_policy: epsilon_proto::ReflectionPolicy::default(),
+            direnv_mode: None,
             created_at_ms: 1_000,
             updated_at_ms: 2_000,
         },
@@ -501,6 +502,7 @@ fn aggregate_cross_node_budgets_across_three_nodes_saturating_and_anti_spoof() {
             mcp_config_path: None,
             skills_paths: Vec::new(),
             reflection_policy: epsilon_proto::ReflectionPolicy::default(),
+            direnv_mode: None,
             created_at_ms: 1_000,
             updated_at_ms: 2_000,
         },
@@ -704,6 +706,7 @@ async fn promote_solo_session_preserves_multibranch_tree_verbatim_and_fails_clos
             swarm_id: None,
             agent_name: Some("solo".to_owned()),
             is_reflector: false,
+            direnv_mode: None,
         }),
     })
     .unwrap();

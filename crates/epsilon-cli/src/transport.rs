@@ -135,16 +135,20 @@ pub fn is_strictly_local_command(command: Option<&Commands>) -> bool {
         Some(Commands::Patch(_)) | Some(Commands::Attach(_)) | Some(Commands::Ssh(_)) => true,
         Some(Commands::Daemon(args)) => matches!(
             args.action,
-            None | Some(DaemonAction::Upgrade(_)) | Some(DaemonAction::UpgradeWorker(_))
+            None | Some(DaemonAction::Upgrade(_))
+                | Some(DaemonAction::UpgradeWorker(_))
+                | Some(DaemonAction::Install(_))
+                | Some(DaemonAction::Uninstall(_))
         ),
         Some(Commands::Bus(args)) => matches!(
             args.command,
             BusCommands::Keygen(_) | BusCommands::ServeRendezvous(_)
         ),
-        Some(Commands::Mesh(args)) => matches!(
-            &args.command,
-            MeshCommands::Pair(pair) if pair.cert.is_none() && pair.cert_file.is_none()
-        ),
+        Some(Commands::Mesh(args)) => match &args.command {
+            MeshCommands::Bootstrap(_) => true,
+            MeshCommands::Pair(pair) => pair.cert.is_none() && pair.cert_file.is_none(),
+            _ => false,
+        },
         _ => false,
     }
 }

@@ -31,8 +31,8 @@ use epsilon_core::{
 use epsilon_gemini::GeminiClient;
 use epsilon_mcp::{McpConfig, McpPool};
 use epsilon_proto::{
-    BoardMessage, DaemonEvent, DaemonRpcMethod, DispatchAck, EntryId, EventEnvelope, EventScope,
-    GatewayNodeSnapshot, MemberState, ModelConfig, PeerId, ProjectRecord, ProjectSlug,
+    BoardMessage, DaemonEvent, DaemonRpcMethod, DirenvMode, DispatchAck, EntryId, EventEnvelope,
+    EventScope, GatewayNodeSnapshot, MemberState, ModelConfig, PeerId, ProjectRecord, ProjectSlug,
     ProjectSpendReport, PromptMode, RpcError, RpcProxyResponse, RpcRequest, RpcResponse,
     ScheduleId, SessionId, SessionState, SwarmId, SwarmRoster, SystemNoticeKind, TaskId, TaskInfo,
 };
@@ -110,6 +110,8 @@ pub struct SessionSummary {
     pub agent_name: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_reflector: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direnv_mode: Option<DirenvMode>,
     pub created_at_ms: u64,
     pub entries_count: usize,
 }
@@ -353,11 +355,10 @@ impl DaemonState {
         } else if let Some(proc_runner) = config.process.clone() {
             (proc_runner, None, None)
         } else {
-            let runner = Arc::new(OsProcessRunner::new(
-                &config.logs_dir,
-                Arc::clone(&clock),
-                Arc::clone(&rng),
-            ));
+            let runner = Arc::new(
+                OsProcessRunner::new(&config.logs_dir, Arc::clone(&clock), Arc::clone(&rng))
+                    .with_direnv_mode(config.direnv_mode),
+            );
             let rx = runner.on_task_exit();
             let dyn_runner: Arc<dyn ProcessRunner> = runner.clone();
             (dyn_runner, Some(runner), Some(rx))
@@ -759,6 +760,62 @@ impl DaemonState {
 
     pub(crate) fn is_session_killed_pub(&self, session_id: &SessionId) -> bool {
         self.is_session_killed(session_id)
+    }
+
+    /// Return `true` iff a usable `direnv` executable is currently available to the daemon.
+    pub(super) fn direnv_available(&self) -> bool {
+        self.os_process
+            .as_ref()
+            .map_or_else(crate::direnv::is_direnv_on_path, |p| p.direnv_available())
+    }
+
+    /// Resolve effective `direnv` mode following strict precedence:
+    /// `reflector (Off) > session > swarm > project > daemon`.
+    ///
+    /// Returns `None` when no override is set and the daemon default is `DirenvMode::Auto`,
+    /// preserving omission of `direnv_mode` in default `SessionMeta` JSON (`PR-01`/`PR-02`).
+    pub(super) async fn resolve_effective_direnv_mode(
+        &self,
+        session_override: Option<DirenvMode>,
+        swarm_override: Option<DirenvMode>,
+        project_slug: Option<&ProjectSlug>,
+        workspace_path: &str,
+        is_reflector: bool,
+    ) -> Option<DirenvMode> {
+        if is_reflector {
+            return Some(DirenvMode::Off);
+        }
+        if let Some(mode) = session_override {
+            return Some(mode);
+        }
+        if let Some(mode) = swarm_override {
+            return Some(mode);
+        }
+        let project_mode = {
+            let store = self.project_store.lock().await;
+            if let Some(slug) = project_slug {
+                store
+                    .get(slug.as_str())
+                    .await
+                    .ok()
+                    .and_then(|proj| proj.direnv_mode)
+            } else {
+                let norm_ws = normalize_posix_path(workspace_path);
+                store.list().await.ok().and_then(|projects| {
+                    projects
+                        .into_iter()
+                        .find(|p| normalize_posix_path(&p.repo_path) == norm_ws)
+                        .and_then(|p| p.direnv_mode)
+                })
+            }
+        };
+        if let Some(mode) = project_mode {
+            return Some(mode);
+        }
+        if self.config.direnv_mode != DirenvMode::Auto {
+            return Some(self.config.direnv_mode);
+        }
+        None
     }
 
     pub(crate) fn agent_deps_pub(&self) -> AgentRuntimeDeps {

@@ -132,6 +132,13 @@ impl DaemonState {
         .await
         .map_err(map_core_err)?;
 
+        if let Some(mode) = params.direnv_mode {
+            manager
+                .set_direnv_mode(Some(mode))
+                .await
+                .map_err(map_core_err)?;
+        }
+
         // A newly created swarm coordinator has no active turn yet; start truthfully in `Waiting`
         // until a turn actually begins (`run_session_driver` transitions it to `Working`).
         manager

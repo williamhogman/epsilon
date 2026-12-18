@@ -2,9 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use epsilon_proto::{
-    CrossNodeBudgetSummary, MAX_PROJECT_SLUG_LEN, ModelConfig, PeerId, ProjectRecord, ProjectSlug,
-    ProjectSlugResolution, ProjectSpendReport, ReflectionPolicy, RemoteProjectSummary, TokenBudget,
-    TokenUsage,
+    CrossNodeBudgetSummary, DirenvMode, MAX_PROJECT_SLUG_LEN, ModelConfig, PeerId, ProjectRecord,
+    ProjectSlug, ProjectSlugResolution, ProjectSpendReport, ReflectionPolicy, RemoteProjectSummary,
+    TokenBudget, TokenUsage,
 };
 use serde::{Deserialize, Serialize};
 
@@ -436,6 +436,8 @@ pub struct CreateProjectRequest {
     pub skills_paths: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reflection_policy: Option<ReflectionPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direnv_mode: Option<DirenvMode>,
 }
 
 /// Patch payload for updating an existing `ProjectRecord`.
@@ -454,6 +456,9 @@ pub struct UpdateProjectRequest {
     pub skills_paths: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reflection_policy: Option<ReflectionPolicy>,
+    /// `Some(Some(mode))` sets direnv_mode; `Some(None)` clears it; `None` keeps existing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direnv_mode: Option<Option<DirenvMode>>,
 }
 
 /// Pure deterministic persistence store for first-class `Project` records under
@@ -545,6 +550,7 @@ impl<F: WorkspaceFs + ?Sized> ProjectStore<F> {
                 .filter(|p| !p.is_empty())
                 .collect(),
             reflection_policy: req.reflection_policy.unwrap_or_default(),
+            direnv_mode: req.direnv_mode,
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
         };
@@ -652,6 +658,9 @@ impl<F: WorkspaceFs + ?Sized> ProjectStore<F> {
         }
         if let Some(policy) = req.reflection_policy {
             record.reflection_policy = policy;
+        }
+        if let Some(direnv_opt) = req.direnv_mode {
+            record.direnv_mode = direnv_opt;
         }
         record.updated_at_ms = self.clock.now_ms();
         let path = self.project_file(slug)?;

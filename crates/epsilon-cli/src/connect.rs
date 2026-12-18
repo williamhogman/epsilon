@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 pub use epsilon_core::ENV_EPSILON_NODE;
 use epsilon_daemon::{DaemonConfig, RpcClient, RpcClientError};
+use epsilon_proto::DirenvMode;
 use serde_json::json;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf};
@@ -35,9 +36,22 @@ pub const ENV_EPSILON_SESSION: &str = "EPSILON_SESSION";
 /// for `epsilon daemon`, detached autostart, and `epsilon daemon upgrade` (`[D39]`, `[D8]`).
 pub const ENV_EPSILON_IROH_RELAY: &str = "EPSILON_IROH_RELAY";
 
-/// Environment variable configuring an explicit strict local UDP bind port for `epsilon daemon`
-/// (`--iroh-port`, ADR 0024).
+/// Environment variable overriding the strict local `iroh` UDP bind port (`1..=65535`) for
+/// `epsilon daemon`, detached autostart, and `epsilon daemon upgrade` (`--iroh-port`, ADR 0024).
 pub const ENV_EPSILON_IROH_PORT: &str = "EPSILON_IROH_PORT";
+
+/// Environment variable overriding the daemon-wide `direnv` mode (`auto`, `on`, or `off`) for
+/// `epsilon daemon`, detached autostart, and `epsilon daemon upgrade`.
+pub const ENV_EPSILON_DIRENV: &str = "EPSILON_DIRENV";
+
+/// Optional launch overrides forwarded when spawning a detached local `epsilon daemon`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DaemonLaunchOptions<'a> {
+    pub model: Option<&'a str>,
+    pub iroh_relay: Option<&'a str>,
+    pub iroh_port: Option<u16>,
+    pub direnv_mode: Option<DirenvMode>,
+}
 
 /// Environment variables stripped from every detached child process (autostarted/upgraded daemon
 /// and detached upgrade worker) so stale caller session/swarm/socket/home/node bindings never leak.
@@ -216,6 +230,30 @@ pub async fn connect_local_daemon_with_options(
     iroh_relay_override: Option<&str>,
     readiness_timeout: Duration,
 ) -> ConnectResult<RpcClient> {
+    connect_local_daemon_with_launch_options(
+        endpoints,
+        autostart,
+        exe_override,
+        DaemonLaunchOptions {
+            model: model_override,
+            iroh_relay: iroh_relay_override,
+            iroh_port: None,
+            direnv_mode: None,
+        },
+        readiness_timeout,
+    )
+    .await
+}
+
+/// Connect to the local daemon (or spawn a detached daemon with optional executable path,
+/// [`DaemonLaunchOptions`], and custom readiness timeout; used by `epsilon daemon upgrade`).
+pub async fn connect_local_daemon_with_launch_options(
+    endpoints: &DaemonEndpoints,
+    autostart: bool,
+    exe_override: Option<&Path>,
+    launch_opts: DaemonLaunchOptions<'_>,
+    readiness_timeout: Duration,
+) -> ConnectResult<RpcClient> {
     match try_connect_and_ping(&endpoints.socket_path).await {
         Ok(client) => return Ok(client),
         Err(err) if is_not_running_error(&err) => {
@@ -234,8 +272,9 @@ pub async fn connect_local_daemon_with_options(
     };
 
     let spawn_endpoints = endpoints.clone();
-    let spawn_model = model_override.map(str::to_owned);
-    let spawn_iroh_relay = match iroh_relay_override
+    let spawn_model = launch_opts.model.map(str::to_owned);
+    let spawn_iroh_relay = match launch_opts
+        .iroh_relay
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
@@ -252,12 +291,59 @@ pub async fn connect_local_daemon_with_options(
         }
         None => None,
     };
+    let spawn_iroh_port = match launch_opts.iroh_port {
+        Some(0) => {
+            return Err(ConnectError::AutostartFailed {
+                socket_path: endpoints.socket_path.clone(),
+                reason: "iroh port must be in 1..=65535 (0 is not allowed)".to_owned(),
+            });
+        }
+        Some(port) => Some(port),
+        None => match non_empty_env_str(ENV_EPSILON_IROH_PORT) {
+            Some(raw) => {
+                let port: u16 = raw.parse().map_err(|_| ConnectError::AutostartFailed {
+                    socket_path: endpoints.socket_path.clone(),
+                    reason: format!(
+                        "invalid {ENV_EPSILON_IROH_PORT} value '{raw}': expected an integer in 1..=65535"
+                    ),
+                })?;
+                if port == 0 {
+                    return Err(ConnectError::AutostartFailed {
+                        socket_path: endpoints.socket_path.clone(),
+                        reason: format!(
+                            "invalid {ENV_EPSILON_IROH_PORT} value '{raw}': port must be in 1..=65535 (0 is not allowed)"
+                        ),
+                    });
+                }
+                Some(port)
+            }
+            None => None,
+        },
+    };
+    let spawn_direnv_mode = match launch_opts.direnv_mode {
+        Some(mode) => Some(mode),
+        None => match non_empty_env_str(ENV_EPSILON_DIRENV) {
+            Some(raw) => {
+                let mode =
+                    DirenvMode::parse(&raw).map_err(|reason| ConnectError::AutostartFailed {
+                        socket_path: endpoints.socket_path.clone(),
+                        reason: format!("invalid {ENV_EPSILON_DIRENV} value: {reason}"),
+                    })?;
+                Some(mode)
+            }
+            None => None,
+        },
+    };
     tokio::task::spawn_blocking(move || {
-        spawn_detached_daemon_with_options(
+        spawn_detached_daemon_with_launch_options(
             &exe,
             &spawn_endpoints,
-            spawn_model.as_deref(),
-            spawn_iroh_relay.as_deref(),
+            &DaemonLaunchOptions {
+                model: spawn_model.as_deref(),
+                iroh_relay: spawn_iroh_relay.as_deref(),
+                iroh_port: spawn_iroh_port,
+                direnv_mode: spawn_direnv_mode,
+            },
         )
     })
     .await
@@ -335,6 +421,23 @@ pub fn daemon_autostart_args_with_options(
     model: Option<&str>,
     iroh_relay: Option<&str>,
 ) -> Vec<OsString> {
+    daemon_autostart_args_with_launch_options(
+        endpoints,
+        &DaemonLaunchOptions {
+            model,
+            iroh_relay,
+            iroh_port: None,
+            direnv_mode: None,
+        },
+    )
+}
+
+/// Build the CLI arguments passed to `epsilon` when spawning a detached local daemon with full
+/// [`DaemonLaunchOptions`] (`--model`, `--iroh-relay`, `--iroh-port`, `--direnv`).
+pub fn daemon_autostart_args_with_launch_options(
+    endpoints: &DaemonEndpoints,
+    opts: &DaemonLaunchOptions<'_>,
+) -> Vec<OsString> {
     let mut args = vec![OsString::from("daemon")];
     if endpoints.explicit_home {
         args.push(OsString::from("--home"));
@@ -342,12 +445,18 @@ pub fn daemon_autostart_args_with_options(
     }
     args.push(OsString::from("--socket"));
     args.push(endpoints.socket_path.as_os_str().to_os_string());
-    if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(m) = opts.model.map(str::trim).filter(|s| !s.is_empty()) {
         args.push(OsString::from("--model"));
         args.push(OsString::from(m));
     }
-    if let Some(r) = iroh_relay.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(r) = opts.iroh_relay.map(str::trim).filter(|s| !s.is_empty()) {
         args.push(OsString::from(format!("--iroh-relay={r}")));
+    }
+    if let Some(port) = opts.iroh_port {
+        args.push(OsString::from(format!("--iroh-port={port}")));
+    }
+    if let Some(mode) = opts.direnv_mode {
+        args.push(OsString::from(format!("--direnv={}", mode.as_str())));
     }
     args
 }
@@ -535,8 +644,23 @@ fn detached_daemon_spawn_spec(
     model: Option<&str>,
     iroh_relay: Option<&str>,
 ) -> (Vec<OsString>, PathBuf, &'static [&'static str]) {
+    detached_daemon_spawn_spec_with_launch_options(
+        endpoints,
+        &DaemonLaunchOptions {
+            model,
+            iroh_relay,
+            iroh_port: None,
+            direnv_mode: None,
+        },
+    )
+}
+
+fn detached_daemon_spawn_spec_with_launch_options(
+    endpoints: &DaemonEndpoints,
+    opts: &DaemonLaunchOptions<'_>,
+) -> (Vec<OsString>, PathBuf, &'static [&'static str]) {
     let log_path = endpoints.home_dir.join("logs").join("daemon.log");
-    let daemon_args = daemon_autostart_args_with_options(endpoints, model, iroh_relay);
+    let daemon_args = daemon_autostart_args_with_launch_options(endpoints, opts);
     (daemon_args, log_path, DETACHED_CHILD_STRIP_ENV_VARS)
 }
 
@@ -560,6 +684,18 @@ pub fn spawn_detached_daemon_with_options(
 ) -> io::Result<()> {
     let (daemon_args, log_path, strip_env) =
         detached_daemon_spawn_spec(endpoints, model, iroh_relay);
+    spawn_detached_helper(exe, &daemon_args, &log_path, strip_env)
+}
+
+/// Same as [`spawn_detached_daemon`], forwarding full [`DaemonLaunchOptions`] to the spawned
+/// detached daemon.
+pub fn spawn_detached_daemon_with_launch_options(
+    exe: &Path,
+    endpoints: &DaemonEndpoints,
+    opts: &DaemonLaunchOptions<'_>,
+) -> io::Result<()> {
+    let (daemon_args, log_path, strip_env) =
+        detached_daemon_spawn_spec_with_launch_options(endpoints, opts);
     spawn_detached_helper(exe, &daemon_args, &log_path, strip_env)
 }
 

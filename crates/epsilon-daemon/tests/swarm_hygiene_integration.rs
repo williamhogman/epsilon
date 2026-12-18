@@ -1373,6 +1373,7 @@ fn write_persisted_session_jsonl(
             swarm_id: None,
             agent_name: None,
             is_reflector,
+            direnv_mode: None,
         }),
     })
     .expect("append meta");

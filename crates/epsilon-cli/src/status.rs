@@ -1019,6 +1019,7 @@ mod tests {
             mcp_config_path: None,
             skills_paths: vec![],
             reflection_policy: policy,
+            direnv_mode: None,
             created_at_ms: 100,
             updated_at_ms: 100,
         }

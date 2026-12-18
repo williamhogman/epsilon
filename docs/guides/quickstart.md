@@ -33,9 +33,20 @@ nix profile install .
 
 The Nix package compiles both `crates/epsilon-cli` (`bin/epsilon`) and `crates/epsilon-web-ui` (`$out/share/epsilon/epsilon_web_ui.wasm`), so `epsilon web` works out of the box with no extra build step.
 
-#### Running on NixOS with `services.epsilon`
+#### Overlay (`overlays.default`)
 
-The flake exports `nixosModules.default` (also aliased as `nixosModules.epsilon`) to run a hardened systemd daemon on a `dev-server` or `ephemeral-vm`. Secret files must live at canonical absolute runtime paths outside `/nix/store` so secrets never enter the Nix store:
+Apply `overlays.default` in your Nixpkgs configuration to expose `pkgs.epsilon`:
+
+```nix
+{
+  nixpkgs.overlays = [ inputs.epsilon.overlays.default ];
+  environment.systemPackages = [ pkgs.epsilon ];
+}
+```
+
+#### NixOS (`nixosModules.default`)
+
+Import `nixosModules.default` (alias `nixosModules.epsilon`) to run a hardened systemd daemon on a `dev-server` or `ephemeral-vm`. All runtime paths and secret files must live outside `/nix/store`:
 
 ```nix
 {
@@ -48,6 +59,52 @@ The flake exports `nixosModules.default` (also aliased as `nixosModules.epsilon`
     # Runtime-only paths outside /nix/store (mode 0600 recommended):
     environmentFile = "/run/secrets/epsilon.env";
     joinCertFile = "/run/secrets/epsilon-join.cert";
+    iroh = {
+      relayMode = "public";
+      port = 11204;
+      openFirewall = true;
+    };
+    web.enable = true;
+    hyperrepo.enable = true;
+    direnv.enable = true;
+    direnvMode = "auto";
+  };
+}
+```
+
+#### macOS `nix-darwin` (`darwinModules.default`)
+
+Import `darwinModules.default` on Apple Silicon macOS. Choose `launchdMode = "user-agent"` (recommended for interactive developer machines) or `"daemon"` (headless host), keeping `environmentFile` strictly outside `/nix/store`:
+
+```nix
+{
+  imports = [ inputs.epsilon.darwinModules.default ];
+
+  services.epsilon = {
+    enable = true;
+    launchdMode = "user-agent"; # or "daemon"
+    model = "gemini-2.5-pro";
+    # Mode 0600 runtime file outside /nix/store:
+    environmentFile = "/Users/ops/.config/epsilon/daemon.env";
+    direnvMode = "auto";
+  };
+}
+```
+
+#### Home Manager (`homeManagerModules.default`)
+
+For cross-platform per-user service management (systemd user service on Linux, launchd user agent on macOS), import `homeManagerModules.default`:
+
+```nix
+{
+  imports = [ inputs.epsilon.homeManagerModules.default ];
+
+  services.epsilon = {
+    enable = true;
+    model = "gemini-2.5-pro";
+    environmentFile = "${config.home.homeDirectory}/.epsilon/daemon.env";
+    iroh.relayMode = "public";
+    direnvMode = "auto";
   };
 }
 ```
@@ -225,6 +282,18 @@ epsilon session tools --session <session-id> --google-search --url-context
 epsilon session tools --session <session-id> --code-execution
 epsilon session tools --session <session-id> --cached-content cachedContents/abc123
 ```
+
+### Automatic `direnv` environment loading
+
+When a repository uses `direnv` (`.envrc` or `.env`), `epsilon` can automatically load its allowed environment into every `bash` tool invocation while remaining strictly fail-closed:
+
+- **Modes (`--direnv auto|on|off`)**: default is `auto` (use `direnv` when present on `PATH` and an `.envrc` is already allowed; skip silently when `direnv` is absent). Set `--direnv on` to require `direnv` and fail closed if it is missing or unallowed, or `--direnv off` to bypass `direnv` entirely.
+- **Precedence**: `session (--direnv on run|tui|ssh)` > `swarm (swarm create --direnv)` > `project (project create|update --direnv)` > `daemon (epsilon daemon --direnv / $EPSILON_DIRENV)`. Background reflection sessions always run with `direnv` disabled.
+- **Zero auto-allow**: `epsilon` never runs `direnv allow`. You must trust a repository's `.envrc` explicitly once with `direnv allow` in your shell; unallowed or modified `.envrc` files fail closed with a clear one-time notice.
+- **Linked worktree inheritance**: isolated swarm worktrees (`git worktree` and `hyperrepo`) automatically inherit an already-allowed main-repository `.envrc` after SHA-256 verification without needing a fresh `direnv allow` per worker (see [Swarms and worktrees](swarms-and-worktrees.md)).
+- **`epsilon` repository `.envrc`**: this repository ships a minimal `.envrc` (`use flake`) so running `direnv allow` once in your checkout gives both your shell and agent `bash` calls the pinned Nix devShell automatically.
+
+Inspect active `direnv` status on the running daemon with `epsilon daemon status` (prints `direnv_mode` and `direnv_available`).
 
 ### Supervising background bash tasks
 

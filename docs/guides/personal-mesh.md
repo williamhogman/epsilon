@@ -109,6 +109,39 @@ Under the hood, `epsilon --ssh <host> mesh pair` automates five steps:
 4. Registers both nodes' certificates and endpoint hints (`--direct-addr`, `--relay-url`) in each daemon's peer store.
 5. Runs a live mutual mTLS QUIC verification check (`daemon.info` over `mesh.gateway.proxy`, skippable with `--no-verify` if the peer is temporarily firewalled).
 
+### 2b. One-command Nix VM bootstrap
+
+For a brand-new Linux VM that has Nix installed (or only `curl`/SSH) and does not yet have `epsilon` or a systemd unit, use the built-in bootstrap flow.
+
+**Direct on-VM bootstrap** (run inside the fresh Linux VM with a pre-created mode-`0600` env file outside `/nix/store`):
+
+```bash
+nix --extra-experimental-features 'nix-command flakes' run <flake-ref>#bootstrap -- \
+  --model gemini-2.5-pro \
+  --env-file /path/to/0600.env
+```
+
+This installs `epsilon`, writes a hardened `epsilon.service` systemd user unit (with `loginctl enable-linger` and `0600` `daemon.env`), starts the daemon, and verifies its live `iroh` peer listener.
+
+**Push bootstrap and mesh enrollment from your primary workstation** (installs `epsilon` on the VM, streams your local mode-`0600` env file over SSH stdin without placing secrets in argv, installs the systemd service, and completes mutual Personal Mesh pairing in one command):
+
+```bash
+epsilon --ssh user@fresh-vm mesh bootstrap \
+  --flake <flake-ref> \
+  --label dev-vm \
+  --tier dev-server \
+  --env-file ~/.epsilon/vm.env
+```
+
+You can also pass `--iroh-port <PORT>` (`1..=65535`) and `--direnv auto|on|off` to bake those daemon flags into the installed unit, or pass `--dry-run` to preview planned paths before mutating the VM.
+
+Even after bootstrap and pairing succeed, `~/.epsilon/inbound-policy.json` on the VM remains **fail-closed** (`off`) by default so no remote peer can execute work until you opt in explicitly on the receiving host:
+
+```bash
+# On the receiving VM (or over SSH), explicitly allow inbound dispatch from your owner device:
+epsilon policy set --peer <laptop-peer-id> --mode ask
+```
+
 ### 3. Offline or air-gapped pairing fallback
 
 When SSH is unavailable (or when enrolling a device such as an air-gapped build box or iPhone), pair using explicit token and certificate files:
