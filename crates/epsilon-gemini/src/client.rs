@@ -661,7 +661,28 @@ struct SseStreamState {
     last_progress_was_comment: bool,
 }
 
+fn implied_event_phase(events: &[ModelStreamEvent]) -> Option<StreamWatchdogPhase> {
+    events.iter().rev().find_map(|ev| match ev {
+        ModelStreamEvent::ThoughtDelta { .. } => Some(StreamWatchdogPhase::StreamingThinking),
+        ModelStreamEvent::TextDelta { .. } => Some(StreamWatchdogPhase::StreamingContent),
+        ModelStreamEvent::ToolCall(_) => Some(StreamWatchdogPhase::StreamingToolCallArgs),
+        ModelStreamEvent::Done { .. } => Some(StreamWatchdogPhase::Idle),
+        ModelStreamEvent::Usage(_) | ModelStreamEvent::StreamProgress { .. } => None,
+    })
+}
+
 impl SseStreamState {
+    fn emit_progress_now(&mut self, phase: StreamWatchdogPhase, is_comment_only: bool) {
+        self.last_progress_emit = Some(Instant::now());
+        self.last_progress_phase = Some(phase);
+        self.last_progress_was_comment = is_comment_only;
+        self.pending.push_back(Ok(ModelStreamEvent::StreamProgress {
+            phase,
+            wire_bytes_received: self.wire_bytes_received,
+            is_comment_only,
+        }));
+    }
+
     fn maybe_emit_progress(&mut self, phase: StreamWatchdogPhase, is_comment_only: bool) {
         let now = Instant::now();
         let should_emit = match self.last_progress_emit {
@@ -673,14 +694,7 @@ impl SseStreamState {
             }
         };
         if should_emit {
-            self.last_progress_emit = Some(now);
-            self.last_progress_phase = Some(phase);
-            self.last_progress_was_comment = is_comment_only;
-            self.pending.push_back(Ok(ModelStreamEvent::StreamProgress {
-                phase,
-                wire_bytes_received: self.wire_bytes_received,
-                is_comment_only,
-            }));
+            self.emit_progress_now(phase, is_comment_only);
         }
     }
 
@@ -701,13 +715,22 @@ impl SseStreamState {
                         .and_then(|chunk| self.converter.push_chunk(chunk))
                     {
                         Ok(events) => {
+                            let converter_phase = self.converter.current_phase();
                             if events.is_empty() {
-                                let phase = self.converter.current_phase();
-                                self.maybe_emit_progress(phase, false);
+                                self.maybe_emit_progress(converter_phase, false);
                             } else {
-                                self.last_progress_was_comment = false;
-                                self.last_progress_phase = Some(self.converter.current_phase());
+                                let implied = implied_event_phase(&events);
                                 self.pending.extend(events.into_iter().map(Ok));
+                                let phase_diverged = match implied {
+                                    Some(implied_phase) => implied_phase != converter_phase,
+                                    None => self.last_progress_phase != Some(converter_phase),
+                                };
+                                if phase_diverged {
+                                    self.emit_progress_now(converter_phase, false);
+                                } else {
+                                    self.last_progress_was_comment = false;
+                                    self.last_progress_phase = Some(converter_phase);
+                                }
                             }
                         }
                         Err(err) => {

@@ -433,9 +433,10 @@ impl StreamWatchdog {
                 self.last_wire_activity_ms = now_ms;
                 self.last_semantic_progress_ms = now_ms;
                 self.saw_comment_since_semantic = false;
-                if self.phase != StreamWatchdogPhase::Idle {
-                    self.transition_phase(StreamWatchdogPhase::AwaitingDone, now_ms);
-                }
+                // Do NOT transition to AwaitingDone on Usage(_): Gemini attaches
+                // usageMetadata to non-terminal mid-thinking/mid-content/mid-server-tool
+                // chunks. Entering AwaitingDone happens strictly via explicit
+                // StreamProgress { phase: AwaitingDone, .. } or enter_phase(AwaitingDone, ..).
             }
             ModelStreamEvent::Done { .. } => {
                 self.record_gap(now_ms);

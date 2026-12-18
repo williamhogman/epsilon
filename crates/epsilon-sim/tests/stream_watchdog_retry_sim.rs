@@ -720,3 +720,144 @@ async fn dropped_stream_with_partial_tool_call_batch_executes_zero_tools_and_cle
         RetryDecision::NonRetryable { .. }
     ));
 }
+
+#[test]
+fn gemini_mid_thinking_usage_chunks_keep_streaming_thinking_and_fire_slow_active_warn() {
+    let clock = VirtualClock::new(10_000);
+    let cfg = enforce_watchdog_config();
+    let mut wd = StreamWatchdog::new(cfg.clone(), 50_000, ThinkingLevel::Max, clock.now_ms());
+
+    wd.begin_connecting(clock.now_ms());
+    clock.advance(100);
+    wd.on_connected(clock.now_ms());
+    clock.advance(1_000);
+
+    // Gemini attaches usageMetadata to non-terminal mid-thinking chunks.
+    // Feed [ThoughtDelta, Usage] separated by 60s (> 30s await_done_idle_ms, < 90s think_wire_idle_ms)
+    // across 10 minutes: watchdog MUST remain in StreamingThinking (never collapse to AwaitingDone!),
+    // MUST NOT false-abort, and MUST emit SlowActiveWarn once elapsed >= think_slow_active_warn_ms.
+    let mut slow_active_warns = 0u64;
+    for step in 0u64..10 {
+        wd.on_stream_event(
+            &ModelStreamEvent::ThoughtDelta {
+                text: format!("thinking step {step}"),
+                thought_signature: None,
+            },
+            clock.now_ms(),
+        );
+        wd.on_stream_event(
+            &ModelStreamEvent::Usage(TokenUsage {
+                prompt_tokens: 50_000,
+                cached_tokens: 0,
+                thought_tokens: (step + 1) * 500,
+                output_tokens: 0,
+                total_tokens: 50_000 + (step + 1) * 500,
+            }),
+            clock.now_ms(),
+        );
+        assert_eq!(
+            wd.phase(),
+            StreamWatchdogPhase::StreamingThinking,
+            "non-terminal Usage must NOT transition StreamingThinking to AwaitingDone"
+        );
+
+        // Wait 60s (double the 30s AwaitingDone budget, safely inside the 90s StreamingThinking budget).
+        clock.advance(60_000);
+        let decision = wd.evaluate(clock.now_ms());
+        assert!(
+            !decision.should_abort(),
+            "mid-thinking Usage must not collapse budget to 30s AwaitingDone at step {step}: {decision:?}"
+        );
+        assert!(
+            !matches!(decision, StreamWatchdogDecision::StallDetected { .. }),
+            "unexpected StallDetected during healthy Gemini thinking+usage stream: {decision:?}"
+        );
+        if matches!(
+            decision,
+            StreamWatchdogDecision::SlowActiveWarn {
+                phase: StreamWatchdogPhase::StreamingThinking,
+                ..
+            }
+        ) {
+            slow_active_warns += 1;
+        }
+    }
+
+    assert!(
+        slow_active_warns > 0,
+        "phase_entered_ms must not reset on mid-thinking Usage so SlowActiveWarn fires cleanly"
+    );
+}
+
+#[test]
+fn gemini_executable_code_and_finish_reason_progress_transitions_watchdog_phases() {
+    let clock = VirtualClock::new(1_000);
+    let cfg = enforce_watchdog_config();
+    let mut wd = StreamWatchdog::new(cfg.clone(), 20_000, ThinkingLevel::High, clock.now_ms());
+
+    wd.begin_connecting(clock.now_ms());
+    wd.on_connected(clock.now_ms());
+
+    // Simulate Gemini executable_code chunk: TextDelta followed by divergent ServerToolInProgress.
+    wd.on_stream_event(
+        &ModelStreamEvent::TextDelta {
+            text: "```python\nprint(6*7)\n```\n".to_owned(),
+            thought_signature: None,
+        },
+        clock.now_ms(),
+    );
+    wd.on_stream_event(
+        &ModelStreamEvent::StreamProgress {
+            phase: StreamWatchdogPhase::ServerToolInProgress,
+            wire_bytes_received: 512,
+            is_comment_only: false,
+        },
+        clock.now_ms(),
+    );
+    assert_eq!(wd.phase(), StreamWatchdogPhase::ServerToolInProgress);
+
+    // Server-side code execution runs for 90s (> 45s content_idle_ms, < 120s server_tool_idle_ms):
+    // MUST stay Healthy (0 false aborts!).
+    clock.advance(90_000);
+    assert_eq!(wd.evaluate(clock.now_ms()), StreamWatchdogDecision::Healthy);
+
+    // Final chunk with TextDelta + Usage + finishReason emits explicit AwaitingDone StreamProgress.
+    wd.on_stream_event(
+        &ModelStreamEvent::TextDelta {
+            text: "The answer is 42.".to_owned(),
+            thought_signature: None,
+        },
+        clock.now_ms(),
+    );
+    wd.on_stream_event(
+        &ModelStreamEvent::Usage(TokenUsage {
+            prompt_tokens: 20_000,
+            cached_tokens: 0,
+            thought_tokens: 0,
+            output_tokens: 10,
+            total_tokens: 20_010,
+        }),
+        clock.now_ms(),
+    );
+    wd.on_stream_event(
+        &ModelStreamEvent::StreamProgress {
+            phase: StreamWatchdogPhase::AwaitingDone,
+            wire_bytes_received: 1024,
+            is_comment_only: false,
+        },
+        clock.now_ms(),
+    );
+    assert_eq!(wd.phase(), StreamWatchdogPhase::AwaitingDone);
+
+    // If finalizer hangs for await_done_idle_ms (30s), watchdog detects AwaitingDone stall cleanly.
+    clock.advance(cfg.await_done_idle_ms);
+    assert_eq!(
+        wd.evaluate(clock.now_ms()),
+        StreamWatchdogDecision::StallDetected {
+            phase: StreamWatchdogPhase::AwaitingDone,
+            idle_ms: cfg.await_done_idle_ms,
+            comment_only_ms: 0,
+            would_abort: true,
+        }
+    );
+}
