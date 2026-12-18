@@ -832,7 +832,11 @@ final class CompanionStore {
         }
 
         let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
-        let expiresAtMs = item.expiresAtMs ?? (nowMs + RendezvousV2Defaults.signedApprovalTTLMs)
+        let candidateExpiresAtMs = item.expiresAtMs ?? (nowMs + RendezvousV2Defaults.signedApprovalTTLMs)
+        let clampedExpiresAtMs = min(
+            max(candidateExpiresAtMs, nowMs + 60_000),
+            nowMs + RendezvousV2Defaults.signedApprovalTTLMs
+        )
         let request = SignApprovalRequest(
             approvalId: approval.approvalId,
             dispatchId: approval.dispatchId,
@@ -841,7 +845,7 @@ final class CompanionStore {
             decision: decision,
             reason: reason,
             issuedAtMs: nowMs,
-            expiresAtMs: max(expiresAtMs, nowMs + 60_000)
+            expiresAtMs: clampedExpiresAtMs
         )
 
         do {
