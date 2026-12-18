@@ -4028,8 +4028,13 @@ impl WebUiState {
                     self.tasks.push(task);
                 }
             }
-            DaemonEvent::ScheduleFired { .. } => {}
-            DaemonEvent::Unknown { .. } => {}
+            DaemonEvent::ScheduleFired { .. }
+            | DaemonEvent::AgentHealthUpdated { .. }
+            | DaemonEvent::ForensicCaptured { .. }
+            | DaemonEvent::SubprocessStuckDetected { .. }
+            | DaemonEvent::StuckRecoveryStageChanged { .. }
+            | DaemonEvent::TurnRetryScheduled { .. }
+            | DaemonEvent::Unknown { .. } => {}
         }
         self.bump_transcript_version();
         self.dirty_mask |= DIRTY_ALL;

@@ -2,6 +2,10 @@ use serde::de;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 
+use crate::health::{
+    AgentHealthSnapshot, FaultClass, ForensicCaptureStatus, StuckRecoveryStage,
+    SubprocessStuckReport,
+};
 use crate::model::TokenUsage;
 use crate::rpc::EventScope;
 use crate::session::{EntryId, SessionEntry, SessionId, SessionState};
@@ -38,6 +42,11 @@ const KNOWN_DAEMON_EVENT_TYPES: &[&str] = &[
     "session_state_changed",
     "session_entry_appended",
     "snapshot_catch_up",
+    "agent_health_updated",
+    "forensic_captured",
+    "subprocess_stuck_detected",
+    "stuck_recovery_stage_changed",
+    "turn_retry_scheduled",
 ];
 
 /// Typed real-time events streamed by the daemon over RPC (ADR 0005, ADR 0010, ADR 0024).
@@ -112,6 +121,41 @@ pub enum DaemonEvent {
         scope: EventScope,
         latest_seq: u64,
         snapshot: Value,
+    },
+    AgentHealthUpdated {
+        session_id: SessionId,
+        swarm_id: Option<SwarmId>,
+        member: Option<String>,
+        health: AgentHealthSnapshot,
+    },
+    ForensicCaptured {
+        session_id: SessionId,
+        bundle_id: String,
+        status: ForensicCaptureStatus,
+        bundle_path: Option<String>,
+        bundle_sha256: Option<String>,
+        fault_class: FaultClass,
+        summary: String,
+    },
+    SubprocessStuckDetected {
+        session_id: SessionId,
+        task_id: Option<TaskId>,
+        report: SubprocessStuckReport,
+    },
+    StuckRecoveryStageChanged {
+        session_id: SessionId,
+        recovery_id: String,
+        op_id: String,
+        dedup_key: Option<String>,
+        stage: StuckRecoveryStage,
+        outcome: String,
+    },
+    TurnRetryScheduled {
+        session_id: SessionId,
+        fault_class: FaultClass,
+        attempt: u32,
+        backoff_ms: u64,
+        clear_partial_draft: bool,
     },
     /// Forward-compatible fallback for unrecognized future daemon event variants (ADR 0024).
     Unknown {
@@ -197,6 +241,47 @@ enum KnownDaemonEventRef<'a> {
         latest_seq: &'a u64,
         snapshot: &'a Value,
     },
+    AgentHealthUpdated {
+        session_id: &'a SessionId,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        swarm_id: &'a Option<SwarmId>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        member: &'a Option<String>,
+        health: &'a AgentHealthSnapshot,
+    },
+    ForensicCaptured {
+        session_id: &'a SessionId,
+        bundle_id: &'a String,
+        status: &'a ForensicCaptureStatus,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        bundle_path: &'a Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        bundle_sha256: &'a Option<String>,
+        fault_class: &'a FaultClass,
+        summary: &'a String,
+    },
+    SubprocessStuckDetected {
+        session_id: &'a SessionId,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        task_id: &'a Option<TaskId>,
+        report: &'a SubprocessStuckReport,
+    },
+    StuckRecoveryStageChanged {
+        session_id: &'a SessionId,
+        recovery_id: &'a String,
+        op_id: &'a String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        dedup_key: &'a Option<String>,
+        stage: &'a StuckRecoveryStage,
+        outcome: &'a String,
+    },
+    TurnRetryScheduled {
+        session_id: &'a SessionId,
+        fault_class: &'a FaultClass,
+        attempt: &'a u32,
+        backoff_ms: &'a u64,
+        clear_partial_draft: &'a bool,
+    },
 }
 
 #[derive(Deserialize)]
@@ -275,6 +360,48 @@ enum KnownDaemonEvent {
         scope: EventScope,
         latest_seq: u64,
         snapshot: Value,
+    },
+    AgentHealthUpdated {
+        session_id: SessionId,
+        #[serde(default)]
+        swarm_id: Option<SwarmId>,
+        #[serde(default)]
+        member: Option<String>,
+        health: AgentHealthSnapshot,
+    },
+    ForensicCaptured {
+        session_id: SessionId,
+        bundle_id: String,
+        status: ForensicCaptureStatus,
+        #[serde(default)]
+        bundle_path: Option<String>,
+        #[serde(default)]
+        bundle_sha256: Option<String>,
+        fault_class: FaultClass,
+        summary: String,
+    },
+    SubprocessStuckDetected {
+        session_id: SessionId,
+        #[serde(default)]
+        task_id: Option<TaskId>,
+        report: SubprocessStuckReport,
+    },
+    StuckRecoveryStageChanged {
+        session_id: SessionId,
+        recovery_id: String,
+        op_id: String,
+        #[serde(default)]
+        dedup_key: Option<String>,
+        stage: StuckRecoveryStage,
+        outcome: String,
+    },
+    TurnRetryScheduled {
+        session_id: SessionId,
+        fault_class: FaultClass,
+        attempt: u32,
+        backoff_ms: u64,
+        #[serde(default)]
+        clear_partial_draft: bool,
     },
 }
 
@@ -372,6 +499,71 @@ impl From<KnownDaemonEvent> for DaemonEvent {
                 scope,
                 latest_seq,
                 snapshot,
+            },
+            KnownDaemonEvent::AgentHealthUpdated {
+                session_id,
+                swarm_id,
+                member,
+                health,
+            } => Self::AgentHealthUpdated {
+                session_id,
+                swarm_id,
+                member,
+                health,
+            },
+            KnownDaemonEvent::ForensicCaptured {
+                session_id,
+                bundle_id,
+                status,
+                bundle_path,
+                bundle_sha256,
+                fault_class,
+                summary,
+            } => Self::ForensicCaptured {
+                session_id,
+                bundle_id,
+                status,
+                bundle_path,
+                bundle_sha256,
+                fault_class,
+                summary,
+            },
+            KnownDaemonEvent::SubprocessStuckDetected {
+                session_id,
+                task_id,
+                report,
+            } => Self::SubprocessStuckDetected {
+                session_id,
+                task_id,
+                report,
+            },
+            KnownDaemonEvent::StuckRecoveryStageChanged {
+                session_id,
+                recovery_id,
+                op_id,
+                dedup_key,
+                stage,
+                outcome,
+            } => Self::StuckRecoveryStageChanged {
+                session_id,
+                recovery_id,
+                op_id,
+                dedup_key,
+                stage,
+                outcome,
+            },
+            KnownDaemonEvent::TurnRetryScheduled {
+                session_id,
+                fault_class,
+                attempt,
+                backoff_ms,
+                clear_partial_draft,
+            } => Self::TurnRetryScheduled {
+                session_id,
+                fault_class,
+                attempt,
+                backoff_ms,
+                clear_partial_draft,
             },
         }
     }
@@ -486,6 +678,76 @@ impl Serialize for DaemonEvent {
                 scope,
                 latest_seq,
                 snapshot,
+            }
+            .serialize(serializer),
+            Self::AgentHealthUpdated {
+                session_id,
+                swarm_id,
+                member,
+                health,
+            } => KnownDaemonEventRef::AgentHealthUpdated {
+                session_id,
+                swarm_id,
+                member,
+                health,
+            }
+            .serialize(serializer),
+            Self::ForensicCaptured {
+                session_id,
+                bundle_id,
+                status,
+                bundle_path,
+                bundle_sha256,
+                fault_class,
+                summary,
+            } => KnownDaemonEventRef::ForensicCaptured {
+                session_id,
+                bundle_id,
+                status,
+                bundle_path,
+                bundle_sha256,
+                fault_class,
+                summary,
+            }
+            .serialize(serializer),
+            Self::SubprocessStuckDetected {
+                session_id,
+                task_id,
+                report,
+            } => KnownDaemonEventRef::SubprocessStuckDetected {
+                session_id,
+                task_id,
+                report,
+            }
+            .serialize(serializer),
+            Self::StuckRecoveryStageChanged {
+                session_id,
+                recovery_id,
+                op_id,
+                dedup_key,
+                stage,
+                outcome,
+            } => KnownDaemonEventRef::StuckRecoveryStageChanged {
+                session_id,
+                recovery_id,
+                op_id,
+                dedup_key,
+                stage,
+                outcome,
+            }
+            .serialize(serializer),
+            Self::TurnRetryScheduled {
+                session_id,
+                fault_class,
+                attempt,
+                backoff_ms,
+                clear_partial_draft,
+            } => KnownDaemonEventRef::TurnRetryScheduled {
+                session_id,
+                fault_class,
+                attempt,
+                backoff_ms,
+                clear_partial_draft,
             }
             .serialize(serializer),
             Self::Unknown {

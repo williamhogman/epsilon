@@ -11,6 +11,7 @@ pub mod discovery;
 pub mod dispatch;
 pub mod error;
 pub mod inbox;
+pub mod liveness;
 pub mod mesh;
 pub mod project;
 pub mod reflection;
@@ -19,6 +20,8 @@ pub mod scheduler;
 pub mod scope;
 pub mod seams;
 pub mod session_tree;
+pub mod stuck_recovery;
+pub mod subprocess_watchdog;
 pub mod swarm;
 pub mod tools;
 pub mod user_agent;
@@ -65,6 +68,12 @@ pub use inbox::{
     CardTriageStore, InboxProjectionInput, cmp_inbox_projection_items, merge_inbox_snapshots,
     project_inbox,
 };
+pub use liveness::{
+    ExplicitWaitHint, ExternalUnixIpc, ExternalWaitReason, FileLockWait, LivenessClassification,
+    LivenessClassifier, LivenessConfig, LivenessVerdict, LockHolderState, PipeEndpoint,
+    PressureSample, PressureScope, ProcessIdentity, ProcessNodeSample, ProcessTreeSample,
+    ResourceStarvationCause, SocketEndpoint, ThreadRunState, ThreadSample,
+};
 pub use mesh::{
     AuthorizedNode, DEFAULT_MAX_RPC_PROXY_TTL_MS, DaemonRpcMethod, MAX_ENDPOINT_ADDR_LEN,
     MAX_ENDPOINT_DIRECT_ADDRS, MAX_REPLAY_ENTRIES_GLOBAL, MAX_REPLAY_ENTRIES_PER_PEER,
@@ -107,9 +116,20 @@ pub use scope::{
 pub use seams::{
     BashOutputEvent, BashRunRequest, BashRunResult, Clock, DirtyStatus, McpClient, ModelClient,
     ModelEventStream, ModelMessage, ModelMessageRole, ModelPart, ModelRequest, ModelStreamEvent,
-    ProcessRunner, RngSource, SalvageReport, WorkspaceBackend, WorkspaceFs, WorkspaceHandle,
+    PipeLeakCheckOutcome, ProcessInspector, ProcessRunner, ProcessTelemetrySampler, RngSource,
+    SalvageReport, SignalDeliveryOutcome, SignalTarget, WorkspaceBackend, WorkspaceFs,
+    WorkspaceHandle,
 };
 pub use session_tree::{ActiveBranchTail, SessionTree};
+pub use stuck_recovery::{
+    MobileInterventionKind, PlaybookGuardViolation, PlaybookOpMeta, RetryDecision,
+    StuckRecoveryConfig, StuckRecoveryEngine, project_agent_status_badge,
+};
+pub use subprocess_watchdog::{
+    OutputActivityTracker, SubprocessWatchdogConfig, SubprocessWatchdogFsm, WatchdogAction,
+    WatchdogState, format_subprocess_stuck_report, is_pure_cr_spinner_line,
+    is_wrapper_heartbeat_line, parse_nextest_slow_heartbeat,
+};
 pub use swarm::{
     AddWorkerRequest, AppliedSyncOutcome, BOARD_EVENT_TYPE_TAG, BROADCAST_TARGET_NAME,
     BUILTIN_SCOPE_SKILL_ACTORS, BoardEventPayload, CARD_TRIAGE_TYPE_TAG, COORDINATOR_NAME,

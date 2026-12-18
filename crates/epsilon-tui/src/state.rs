@@ -1992,7 +1992,12 @@ impl AppState {
                 self.tree_overlay.rebuild(&self.tree_entries, head);
             }
             DaemonEvent::SnapshotCatchUp { .. } => unreachable!("handled above"),
-            DaemonEvent::Unknown { .. } => {}
+            DaemonEvent::AgentHealthUpdated { .. }
+            | DaemonEvent::ForensicCaptured { .. }
+            | DaemonEvent::SubprocessStuckDetected { .. }
+            | DaemonEvent::StuckRecoveryStageChanged { .. }
+            | DaemonEvent::TurnRetryScheduled { .. }
+            | DaemonEvent::Unknown { .. } => {}
         }
 
         true
@@ -3350,7 +3355,12 @@ impl AppState {
             | DaemonEvent::ToolCompleted { session_id, .. }
             | DaemonEvent::ScheduleFired { session_id, .. }
             | DaemonEvent::BranchSwitched { session_id, .. }
-            | DaemonEvent::SessionEntryAppended { session_id, .. } => {
+            | DaemonEvent::SessionEntryAppended { session_id, .. }
+            | DaemonEvent::AgentHealthUpdated { session_id, .. }
+            | DaemonEvent::ForensicCaptured { session_id, .. }
+            | DaemonEvent::SubprocessStuckDetected { session_id, .. }
+            | DaemonEvent::StuckRecoveryStageChanged { session_id, .. }
+            | DaemonEvent::TurnRetryScheduled { session_id, .. } => {
                 self.session_matches_or_unassigned(session_id)
             }
             DaemonEvent::TaskExited { task } => {

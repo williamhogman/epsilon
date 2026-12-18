@@ -9,6 +9,7 @@ pub mod card;
 pub mod compute;
 pub mod dispatch;
 pub mod event;
+pub mod health;
 pub mod inbox;
 pub mod mcp;
 pub mod mesh;
@@ -50,6 +51,12 @@ pub use dispatch::{
     SignedMobileApprovalDecision,
 };
 pub use event::{DaemonEvent, StreamChannel};
+pub use health::{
+    AgentHealthSnapshot, AgentStatusBadge, BadgeTone, DescendantForensicRow, EscalationLevel,
+    FaultClass, ForensicBundle, ForensicCaptureStatus, GraceSnooze, LivenessConfidence,
+    LivenessTier, Sampled, SignalCompleteness, StuckRecoveryStage, SubprocessStuckCause,
+    SubprocessStuckReport, UnavailableReason, WatchdogMode,
+};
 pub use inbox::{InboxProjectionItem, InboxProjectionSnapshot, InboxTier, InboxTierCounts};
 pub use mcp::{McpCallResult, McpServerHealth, McpServerInfo, McpToolInfo, McpTransportKind};
 pub use mesh::{
