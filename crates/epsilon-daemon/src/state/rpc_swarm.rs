@@ -237,8 +237,26 @@ impl DaemonState {
         let brief = params.brief.unwrap_or_default();
         let start = params.start.unwrap_or(true);
         let workspace_mode = params.workspace_mode.unwrap_or(WorkspaceMode::Inherit);
+        let ephemeral = params.ephemeral.unwrap_or(false);
+        let explicit_persistent = params.persistent_mode == Some(true)
+            || matches!(
+                &params.model,
+                Some(ModelInput::Config(cfg)) if cfg.persistent_mode == Some(true)
+            );
+        if ephemeral && explicit_persistent {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                "ephemeral and persistent_mode are mutually exclusive",
+            ));
+        }
 
         if params.node.is_some() || params.node_selector.is_some() {
+            if ephemeral {
+                return Err(RpcError::new(
+                    RpcError::INVALID_PARAMS,
+                    "ephemeral is not supported for remote swarm.add dispatch",
+                ));
+            }
             if params.workspace_dir.is_some() {
                 return Err(RpcError::new(
                     RpcError::INVALID_PARAMS,
@@ -410,6 +428,7 @@ impl DaemonState {
                         model: resolved_model,
                         shards: params.shards,
                         brief: brief.clone(),
+                        ephemeral,
                     },
                     cached_content_override,
                 )

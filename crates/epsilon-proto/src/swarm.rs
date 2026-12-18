@@ -133,6 +133,8 @@ pub struct SwarmMember {
     pub last_board_seq: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_peer: Option<PeerId>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ephemeral: bool,
 }
 
 /// Persistent swarm roster metadata (`roster.json`, ADR 0007, ADR 0014).
@@ -823,8 +825,35 @@ mod tests {
         assert!(coord.parent.is_none());
         assert_eq!(coord.depth, 0);
         assert!(coord.host_peer.is_none());
+        assert!(!coord.ephemeral);
         let wire = serde_json::to_string(coord).expect("serialize member");
         assert!(!wire.contains("host_peer"));
+        assert!(!wire.contains("ephemeral"));
+    }
+
+    #[test]
+    fn swarm_member_ephemeral_serde_roundtrip_and_legacy_compat() {
+        let legacy = r#"{
+            "name": "worker-1",
+            "session_id": "sess-1",
+            "state": "working",
+            "model": {"model": "gemini-4-neon"},
+            "workspace_mode": "inherit",
+            "workspace_path": "/repo"
+        }"#;
+        let parsed: SwarmMember = serde_json::from_str(legacy).expect("legacy member parses");
+        assert!(!parsed.ephemeral);
+        let wire_false = serde_json::to_string(&parsed).expect("serialize non-ephemeral");
+        assert!(!wire_false.contains("ephemeral"));
+
+        let mut eph = parsed;
+        eph.ephemeral = true;
+        let wire_true = serde_json::to_string(&eph).expect("serialize ephemeral");
+        assert!(wire_true.contains("\"ephemeral\":true"));
+        let roundtrip: SwarmMember =
+            serde_json::from_str(&wire_true).expect("deserialize ephemeral");
+        assert_eq!(roundtrip, eph);
+        assert!(roundtrip.ephemeral);
     }
 
     #[test]

@@ -1240,6 +1240,31 @@ impl DaemonState {
         }))
     }
 
+    async fn validate_ephemeral_persistent_exclusion(
+        &self,
+        record: &SessionRecord,
+        model: &epsilon_proto::ModelConfig,
+    ) -> Result<(), RpcError> {
+        if !model.persistent_mode {
+            return Ok(());
+        }
+        if let (Some(swarm_id), Some(member_name)) = (&record.swarm_id, &record.agent_name)
+            && let Some(swarm_arc) = self.swarms.lock().await.get(swarm_id).cloned()
+        {
+            let is_ephemeral = {
+                let swarm = swarm_arc.lock().await;
+                swarm.member(member_name).is_some_and(|m| m.ephemeral)
+            };
+            if is_ephemeral {
+                return Err(RpcError::new(
+                    RpcError::INVALID_PARAMS,
+                    format!("ephemeral swarm worker '{member_name}' cannot enable persistent_mode"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) async fn rpc_session_set_model(
         self: &Arc<Self>,
         params: Value,
@@ -1274,6 +1299,8 @@ impl DaemonState {
             params.cached_content,
             params.persistent_mode,
         )?;
+        self.validate_ephemeral_persistent_exclusion(&record, &model)
+            .await?;
         let entry = agent.set_model(model.clone()).await.map_err(map_core_err)?;
         self.flush_session_events(&record).await;
         drop(agent);
@@ -1326,6 +1353,8 @@ impl DaemonState {
             params.cached_content,
             params.persistent_mode,
         )?;
+        self.validate_ephemeral_persistent_exclusion(&record, &model)
+            .await?;
         let entry = agent.set_model(model.clone()).await.map_err(map_core_err)?;
         self.flush_session_events(&record).await;
         drop(agent);

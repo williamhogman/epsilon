@@ -1117,6 +1117,9 @@ pub enum SwarmCommands {
         /// Enable persistent mode on the spawned worker session(s).
         #[arg(long)]
         persistent: bool,
+        /// Auto-retire (`force = false`) after completing a clean turn (`PR-09` preserves dirty worktrees).
+        #[arg(long, conflicts_with = "persistent")]
+        ephemeral: bool,
         /// Spawn `<name>-1` .. `<name>-<n>` sharded workers.
         #[arg(long, value_name = "N")]
         shard: Option<u32>,
@@ -1199,6 +1202,21 @@ pub enum SwarmCommands {
         /// Requester agent name (defaults to `$EPSILON_AGENT`, else `coordinator`).
         #[arg(long, value_name = "NAME")]
         requester: Option<String>,
+    },
+    /// Wait reactively via `events.subscribe` (zero busy-polling) for swarm members to settle.
+    Wait {
+        /// Target swarm ID (defaults to `$EPSILON_SWARM`).
+        #[arg(long, value_name = "ID")]
+        swarm: Option<String>,
+        /// Member name(s) to watch (comma-separated or repeatable; defaults to all non-coordinator non-killed members).
+        #[arg(long, value_name = "NAMES", value_delimiter = ',')]
+        members: Vec<String>,
+        /// Bounded timeout in milliseconds (default: 300000; must be >= 1).
+        #[arg(long, value_name = "MS")]
+        timeout_ms: Option<u64>,
+        /// Return as soon as ANY watched member reaches a settled state (`waiting`, `stopped`, or `killed`).
+        #[arg(long)]
+        any: bool,
     },
 }
 

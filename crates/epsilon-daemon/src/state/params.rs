@@ -540,6 +540,8 @@ pub(super) struct SwarmAddParams {
     #[serde(default)]
     pub(super) persistent_mode: Option<bool>,
     #[serde(default)]
+    pub(super) ephemeral: Option<bool>,
+    #[serde(default)]
     pub(super) shards: Option<u32>,
     #[serde(default)]
     pub(super) brief: Option<String>,

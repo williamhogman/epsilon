@@ -1,14 +1,20 @@
 //! Swarm coordination, project registry, user-agent, and board CLI subcommands
 //! (ADRs 0007, 0010, 0014).
 
-use epsilon_daemon::RpcClient;
+use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
+use std::time::Duration;
 
+use epsilon_daemon::RpcClient;
 use epsilon_proto::{
-    BoardMessage, ProjectRecord, ProjectSlugResolution, ReflectionPolicy, SwarmMember, SwarmRoster,
+    BoardMessage, DaemonEvent, EventEnvelope, EventScope, MemberState, ProjectRecord,
+    ProjectSlugResolution, ReflectionPolicy, SessionId, SwarmId, SwarmMember, SwarmRoster,
     SwarmTreeNode, UserAgentPlacement, UserAgentRecord, WorkspaceMode,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::sync::mpsc;
+use tokio::time::Instant;
 
 use super::{
     BoardArgs, BoardCommands, CliError, CliResult, CliWorkspaceMode, ENV_EPSILON_AGENT,
@@ -182,8 +188,9 @@ pub(super) async fn run_swarm_command(
                 );
                 for member in roster.members.values() {
                     let branch = member.branch.as_deref().unwrap_or("-");
+                    let ephemeral_badge = if member.ephemeral { " [ephemeral]" } else { "" };
                     println!(
-                        "  {:<16} {:<8} model={} mode={:?} branch={} session={}",
+                        "  {:<16} {:<8} model={} mode={:?} branch={} session={}{ephemeral_badge}",
                         member.name,
                         member_state_str(member.state),
                         member.model.model,
@@ -206,6 +213,7 @@ pub(super) async fn run_swarm_command(
             gemini_tools,
             no_cached_content,
             persistent,
+            ephemeral,
             shard,
             brief,
             brief_file,
@@ -259,6 +267,9 @@ pub(super) async fn run_swarm_command(
                 if persistent {
                     obj.insert("persistent_mode".to_owned(), json!(true));
                 }
+                if ephemeral {
+                    obj.insert("ephemeral".to_owned(), json!(true));
+                }
                 if let Some(n) = shard {
                     obj.insert("shards".to_owned(), json!(n));
                 }
@@ -282,8 +293,9 @@ pub(super) async fn run_swarm_command(
                     .and_then(|v| serde_json::from_value(v).ok())
                     .unwrap_or_default();
                 for m in members {
+                    let ephemeral_badge = if m.ephemeral { " [ephemeral]" } else { "" };
                     println!(
-                        "added worker {} state={} session={} workspace={}",
+                        "added worker {} state={} session={} workspace={}{ephemeral_badge}",
                         m.name,
                         member_state_str(m.state),
                         m.session_id,
@@ -417,8 +429,501 @@ pub(super) async fn run_swarm_command(
                 print_json(&val)?;
             }
         }
+        SwarmCommands::Wait {
+            swarm,
+            members,
+            timeout_ms,
+            any,
+        } => {
+            let swarm_id = resolve_swarm_id(swarm)?;
+            let resolved_timeout_ms = timeout_ms.unwrap_or(DEFAULT_SWARM_WAIT_TIMEOUT_MS);
+            if resolved_timeout_ms == 0 {
+                return Err(CliError::Usage(
+                    "`--timeout-ms` must be at least 1".to_owned(),
+                ));
+            }
+            let timeout = Duration::from_millis(resolved_timeout_ms);
+            let result = await_swarm_members(client, &swarm_id, &members, timeout, any).await?;
+            if json_out {
+                print_json(&json!(result))?;
+            } else {
+                print!("{}", format_swarm_wait_result(&result));
+            }
+            if result.timed_out {
+                return Err(CliError::Usage(format!(
+                    "timed out waiting for swarm '{}' after {}ms",
+                    result.swarm_id, resolved_timeout_ms
+                )));
+            }
+        }
     }
     Ok(())
+}
+
+/// Default bounded timeout for `epsilon swarm wait` when `--timeout-ms` is omitted (5 minutes).
+pub const DEFAULT_SWARM_WAIT_TIMEOUT_MS: u64 = 300_000;
+
+/// Per-member status returned by `epsilon swarm wait`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwarmWaitMemberStatus {
+    pub name: String,
+    pub session_id: SessionId,
+    pub state: MemberState,
+    pub branch: Option<String>,
+    pub ephemeral: bool,
+    pub faulted: bool,
+    pub error: Option<String>,
+}
+
+/// Structured outcome of `epsilon swarm wait`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwarmWaitResult {
+    pub swarm_id: SwarmId,
+    pub settled: bool,
+    pub timed_out: bool,
+    pub any_faulted: bool,
+    pub members: Vec<SwarmWaitMemberStatus>,
+}
+
+fn is_settled_member_state(state: MemberState) -> bool {
+    matches!(
+        state,
+        MemberState::Waiting | MemberState::Stopped | MemberState::Killed
+    )
+}
+
+fn is_wait_settled(
+    watched_names: &[String],
+    states: &BTreeMap<String, MemberState>,
+    any: bool,
+) -> bool {
+    if watched_names.is_empty() {
+        return true;
+    }
+    if any {
+        watched_names.iter().any(|name| {
+            states
+                .get(name)
+                .copied()
+                .is_some_and(is_settled_member_state)
+        })
+    } else {
+        watched_names.iter().all(|name| {
+            states
+                .get(name)
+                .copied()
+                .is_some_and(is_settled_member_state)
+        })
+    }
+}
+
+async fn fetch_swarm_roster(client: &RpcClient, swarm_id: &SwarmId) -> CliResult<SwarmRoster> {
+    let val = client
+        .call("swarm.status", json!({ "swarm_id": swarm_id }))
+        .await?;
+    serde_json::from_value::<SwarmRoster>(val.get("roster").cloned().unwrap_or(Value::Null))
+        .map_err(|err| CliError::Usage(format!("invalid swarm.status response: {err}")))
+}
+
+fn sync_states_from_roster(
+    watched_names: &[String],
+    roster: &SwarmRoster,
+    states: &mut BTreeMap<String, MemberState>,
+) {
+    for name in watched_names {
+        if let Some(member) = roster.members.get(name) {
+            states.insert(name.clone(), member.state);
+        }
+    }
+}
+
+fn extract_fault_alert_message(body: &str) -> String {
+    const MARKER: &str = "hit an unrecoverable turn error: ";
+    if let Some(idx) = body.find(MARKER) {
+        body[idx + MARKER.len()..].trim().to_owned()
+    } else {
+        body.trim().to_owned()
+    }
+}
+
+fn apply_fault_event(
+    event: &DaemonEvent,
+    swarm_id: &SwarmId,
+    watched_states: &BTreeMap<String, MemberState>,
+    session_to_member: &BTreeMap<SessionId, String>,
+    faults: &mut BTreeMap<String, String>,
+) {
+    match event {
+        DaemonEvent::TurnError {
+            session_id,
+            message,
+        } => {
+            if let Some(member_name) = session_to_member.get(session_id) {
+                faults.insert(member_name.clone(), message.clone());
+            }
+        }
+        DaemonEvent::BoardPosted { message }
+            if &message.swarm_id == swarm_id
+                && watched_states.contains_key(&message.from)
+                && message.body.starts_with("[daemon fault alert]") =>
+        {
+            let parsed = extract_fault_alert_message(&message.body);
+            faults.entry(message.from.clone()).or_insert(parsed);
+        }
+        _ => {}
+    }
+}
+
+fn apply_wait_event(
+    event: &DaemonEvent,
+    swarm_id: &SwarmId,
+    session_to_member: &BTreeMap<SessionId, String>,
+    states: &mut BTreeMap<String, MemberState>,
+    faults: &mut BTreeMap<String, String>,
+) -> bool {
+    match event {
+        DaemonEvent::MemberStateChanged {
+            swarm_id: ev_swarm,
+            member,
+            state,
+        } if ev_swarm == swarm_id => {
+            if states.contains_key(member) {
+                states.insert(member.clone(), *state);
+                return true;
+            }
+            false
+        }
+        DaemonEvent::TurnError { .. } | DaemonEvent::BoardPosted { .. } => {
+            apply_fault_event(event, swarm_id, states, session_to_member, faults);
+            false
+        }
+        DaemonEvent::SnapshotCatchUp { .. } => true,
+        _ => false,
+    }
+}
+
+fn drain_buffered_events(
+    rx: &mut mpsc::UnboundedReceiver<EventEnvelope>,
+    swarm_id: &SwarmId,
+    session_to_member: &BTreeMap<SessionId, String>,
+    states: &mut BTreeMap<String, MemberState>,
+    faults: &mut BTreeMap<String, String>,
+) {
+    while let Ok(env) = rx.try_recv() {
+        let _ = apply_wait_event(&env.event, swarm_id, session_to_member, states, faults);
+    }
+}
+
+fn drain_buffered_faults(
+    rx: &mut mpsc::UnboundedReceiver<EventEnvelope>,
+    swarm_id: &SwarmId,
+    watched_states: &BTreeMap<String, MemberState>,
+    session_to_member: &BTreeMap<SessionId, String>,
+    faults: &mut BTreeMap<String, String>,
+) {
+    while let Ok(env) = rx.try_recv() {
+        apply_fault_event(
+            &env.event,
+            swarm_id,
+            watched_states,
+            session_to_member,
+            faults,
+        );
+    }
+}
+
+fn build_wait_result(
+    swarm_id: &SwarmId,
+    watched_names: &[String],
+    roster: &SwarmRoster,
+    states: &BTreeMap<String, MemberState>,
+    faults: &BTreeMap<String, String>,
+    settled: bool,
+    timed_out: bool,
+) -> SwarmWaitResult {
+    let mut members = Vec::with_capacity(watched_names.len());
+    let mut any_faulted = false;
+    for name in watched_names {
+        if let Some(member) = roster.members.get(name) {
+            let state = states.get(name).copied().unwrap_or(member.state);
+            let error = faults.get(name).cloned();
+            let faulted = error.is_some();
+            if faulted {
+                any_faulted = true;
+            }
+            members.push(SwarmWaitMemberStatus {
+                name: member.name.clone(),
+                session_id: member.session_id.clone(),
+                state,
+                branch: member.branch.clone(),
+                ephemeral: member.ephemeral,
+                faulted,
+                error,
+            });
+        }
+    }
+    SwarmWaitResult {
+        swarm_id: swarm_id.clone(),
+        settled,
+        timed_out,
+        any_faulted,
+        members,
+    }
+}
+
+/// Wait reactively via `events.subscribe` (zero busy-polling, zero sleep loops) until watched
+/// swarm members reach a settled state (`waiting`, `stopped`, or `killed`) or `timeout` expires.
+pub async fn await_swarm_members(
+    client: &RpcClient,
+    swarm_id: &SwarmId,
+    requested_members: &[String],
+    timeout: Duration,
+    any: bool,
+) -> CliResult<SwarmWaitResult> {
+    if timeout.is_zero() {
+        return Err(CliError::Usage(
+            "`--timeout-ms` must be at least 1".to_owned(),
+        ));
+    }
+
+    // 1. Register atomic swarm event subscription BEFORE initial `swarm.status` so zero
+    //    member transitions can race past (`PR-05`).
+    let (swarm_ack, mut rx) = client
+        .subscribe(EventScope::Swarm(swarm_id.clone()), None)
+        .await?;
+    let initial_seq = swarm_ack.get("latest_seq").and_then(Value::as_u64);
+
+    // 2. Fetch initial `swarm.status`, resolve target member list, and map `session_id -> member`.
+    let mut roster = fetch_swarm_roster(client, swarm_id).await?;
+    let watched_names: Vec<String> = if requested_members.is_empty() {
+        roster
+            .members
+            .values()
+            .filter(|m| m.name != epsilon_core::COORDINATOR_NAME && m.state != MemberState::Killed)
+            .map(|m| m.name.clone())
+            .collect()
+    } else {
+        let mut seen = BTreeSet::new();
+        let mut names = Vec::with_capacity(requested_members.len());
+        for raw in requested_members {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(CliError::Usage(
+                    "`--members` must not contain empty member names".to_owned(),
+                ));
+            }
+            if !roster.members.contains_key(trimmed) {
+                return Err(CliError::Usage(format!(
+                    "unknown swarm member '{trimmed}' in swarm '{swarm_id}'"
+                )));
+            }
+            if seen.insert(trimmed.to_owned()) {
+                names.push(trimmed.to_owned());
+            }
+        }
+        names
+    };
+
+    let mut states = BTreeMap::new();
+    let mut session_to_member = BTreeMap::new();
+    let mut faults = BTreeMap::new();
+    for name in &watched_names {
+        if let Some(member) = roster.members.get(name) {
+            states.insert(name.clone(), member.state);
+            session_to_member.insert(member.session_id.clone(), name.clone());
+        }
+    }
+
+    // 3. Empty live non-coordinator roster settles immediately with zero extra RPCs.
+    if watched_names.is_empty() {
+        return Ok(build_wait_result(
+            swarm_id,
+            &watched_names,
+            &roster,
+            &states,
+            &faults,
+            true,
+            false,
+        ));
+    }
+
+    // 4. Subscribe each watched member's session scope with `after_seq = initial_seq` on the
+    //    same multiplexed connection BEFORE checking the fast-path so any `TurnError` emitted
+    //    between Step 1 (`events.subscribe`) and Step 2 (`swarm.status`) is replayed into `rx`.
+    for sid in session_to_member.keys() {
+        let params = match initial_seq {
+            Some(seq) => json!({ "scope": EventScope::Session(sid.clone()), "after_seq": seq }),
+            None => json!({ "scope": EventScope::Session(sid.clone()) }),
+        };
+        client.call("events.subscribe", params).await?;
+    }
+
+    // 4b. Fast-path when initial `swarm.status` already showed settled members: issue a fresh
+    //     `swarm.status` round-trip on the same FIFO connection (which both acts as a strict FIFO
+    //     barrier guaranteeing all replayed `TurnError` / `BoardPosted` frames from Step 1->2
+    //     have arrived in `rx`, AND re-verifies no member was re-woken to `Working`).
+    if is_wait_settled(&watched_names, &states, any) {
+        roster = fetch_swarm_roster(client, swarm_id).await?;
+        sync_states_from_roster(&watched_names, &roster, &mut states);
+        if is_wait_settled(&watched_names, &states, any) {
+            drain_buffered_faults(&mut rx, swarm_id, &states, &session_to_member, &mut faults);
+            return Ok(build_wait_result(
+                swarm_id,
+                &watched_names,
+                &roster,
+                &states,
+                &faults,
+                true,
+                false,
+            ));
+        }
+    }
+
+    // 5. Reactively await events until settled or bounded timeout expires.
+    let deadline = Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            drain_buffered_events(
+                &mut rx,
+                swarm_id,
+                &session_to_member,
+                &mut states,
+                &mut faults,
+            );
+            roster = fetch_swarm_roster(client, swarm_id).await?;
+            sync_states_from_roster(&watched_names, &roster, &mut states);
+            let settled = is_wait_settled(&watched_names, &states, any);
+            return Ok(build_wait_result(
+                swarm_id,
+                &watched_names,
+                &roster,
+                &states,
+                &faults,
+                settled,
+                !settled,
+            ));
+        }
+
+        match tokio::time::timeout(remaining, rx.recv()).await {
+            Err(_) => {
+                // Final check on deadline boundary in case a transition landed concurrently.
+                drain_buffered_events(
+                    &mut rx,
+                    swarm_id,
+                    &session_to_member,
+                    &mut states,
+                    &mut faults,
+                );
+                roster = fetch_swarm_roster(client, swarm_id).await?;
+                sync_states_from_roster(&watched_names, &roster, &mut states);
+                let settled = is_wait_settled(&watched_names, &states, any);
+                return Ok(build_wait_result(
+                    swarm_id,
+                    &watched_names,
+                    &roster,
+                    &states,
+                    &faults,
+                    settled,
+                    !settled,
+                ));
+            }
+            Ok(None) => {
+                return Err(CliError::Usage(
+                    "daemon event stream closed while waiting for swarm members".to_owned(),
+                ));
+            }
+            Ok(Some(env)) => {
+                let mut check_settled = apply_wait_event(
+                    &env.event,
+                    swarm_id,
+                    &session_to_member,
+                    &mut states,
+                    &mut faults,
+                );
+                if matches!(env.event, DaemonEvent::SnapshotCatchUp { .. }) {
+                    roster = fetch_swarm_roster(client, swarm_id).await?;
+                    sync_states_from_roster(&watched_names, &roster, &mut states);
+                    check_settled = true;
+                }
+                if check_settled && is_wait_settled(&watched_names, &states, any) {
+                    // Drain any already-buffered events BEFORE fetching authoritative `swarm.status`,
+                    // then re-check `is_wait_settled` against the fresh roster so a stale `Waiting`
+                    // event followed by a re-wake (`Working`) never falsely reports `settled: true`.
+                    drain_buffered_events(
+                        &mut rx,
+                        swarm_id,
+                        &session_to_member,
+                        &mut states,
+                        &mut faults,
+                    );
+                    roster = fetch_swarm_roster(client, swarm_id).await?;
+                    sync_states_from_roster(&watched_names, &roster, &mut states);
+                    if is_wait_settled(&watched_names, &states, any) {
+                        drain_buffered_faults(
+                            &mut rx,
+                            swarm_id,
+                            &states,
+                            &session_to_member,
+                            &mut faults,
+                        );
+                        return Ok(build_wait_result(
+                            swarm_id,
+                            &watched_names,
+                            &roster,
+                            &states,
+                            &faults,
+                            true,
+                            false,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Format a crisp one-line header + per-member status lines for `epsilon swarm wait`.
+pub fn format_swarm_wait_result(result: &SwarmWaitResult) -> String {
+    let status_label = if result.timed_out {
+        "timed_out"
+    } else if result.settled {
+        "settled"
+    } else {
+        "pending"
+    };
+    let settled_count = result
+        .members
+        .iter()
+        .filter(|m| is_settled_member_state(m.state))
+        .count();
+    let faulted_count = result.members.iter().filter(|m| m.faulted).count();
+    let mut out = format!(
+        "swarm {} {} ({}/{} settled, faulted={})\n",
+        result.swarm_id,
+        status_label,
+        settled_count,
+        result.members.len(),
+        faulted_count
+    );
+    for m in &result.members {
+        let branch = m.branch.as_deref().unwrap_or("-");
+        let ephemeral_suffix = if m.ephemeral { "  [ephemeral]" } else { "" };
+        let fault_suffix = match m.error.as_deref() {
+            Some(err) => format!("  [fault: {err}]"),
+            None if m.faulted => "  [fault]".to_owned(),
+            None => String::new(),
+        };
+        out.push_str(&format!(
+            "  {}  {}  branch={}{}{}\n",
+            m.name,
+            member_state_str(m.state),
+            branch,
+            ephemeral_suffix,
+            fault_suffix
+        ));
+    }
+    out
 }
 
 /// Format a [`SwarmTreeNode`] hierarchy as a deterministic ASCII tree showing depth, state,

@@ -304,6 +304,7 @@ async fn swarm_tree_hierarchy_legacy_backfill_and_cycle_safety() {
             model: None,
             shards: None,
             brief: String::new(),
+            ephemeral: false,
         })
         .await
         .expect("add worker-b");
@@ -316,6 +317,7 @@ async fn swarm_tree_hierarchy_legacy_backfill_and_cycle_safety() {
             model: None,
             shards: None,
             brief: String::new(),
+            ephemeral: false,
         })
         .await
         .expect("add worker-a");
@@ -328,6 +330,7 @@ async fn swarm_tree_hierarchy_legacy_backfill_and_cycle_safety() {
             model: None,
             shards: None,
             brief: String::new(),
+            ephemeral: false,
         })
         .await
         .expect("add helper-1");
@@ -340,6 +343,7 @@ async fn swarm_tree_hierarchy_legacy_backfill_and_cycle_safety() {
             model: None,
             shards: None,
             brief: String::new(),
+            ephemeral: false,
         })
         .await
         .expect("add sub-1");
@@ -525,6 +529,7 @@ async fn swarm_kill_worker_subtree_atomic_pr09_dirty_child_refusal_and_postorder
                 model: None,
                 shards: None,
                 brief: String::new(),
+                ephemeral: false,
             })
             .await
             .expect("add worker");
