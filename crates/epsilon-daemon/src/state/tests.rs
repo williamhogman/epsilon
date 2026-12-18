@@ -1521,3 +1521,236 @@ async fn inbound_dispatch_ack_offloaded_does_not_block_iroh_supervisor() {
     state_a.shutdown().await;
     state_b.shutdown().await;
 }
+
+#[tokio::test]
+async fn late_spawn_dispatch_ack_never_resurrects_killed_proxy_or_overwrites_final_ack() {
+    use crate::mesh_dispatch::{OutboundDispatchKind, OutboundDispatchTarget};
+    use epsilon_core::sign_dispatch_ack;
+    use epsilon_proto::{
+        DispatchAck, DispatchAckStatus, MemberState, NodeCapabilities, PeerId, SignedNodeCert,
+        SwarmId, WorkspaceMode,
+    };
+
+    let tmp_a = tempfile::TempDir::new().unwrap();
+    let tmp_b = tempfile::TempDir::new().unwrap();
+    let ws_a = tmp_a.path().join("repo");
+    std::fs::create_dir_all(&ws_a).unwrap();
+
+    let cfg_a = DaemonConfig::for_home_dir(tmp_a.path())
+        .with_model(Arc::new(StubDoneModelClient))
+        .with_workspace(Arc::new(StubInheritWorkspace))
+        .with_enable_iroh_inbound_supervisor(false);
+    let cfg_b = DaemonConfig::for_home_dir(tmp_b.path())
+        .with_model(Arc::new(StubDoneModelClient))
+        .with_workspace(Arc::new(StubInheritWorkspace))
+        .with_enable_iroh_inbound_supervisor(false);
+    let (state_a, _) = DaemonState::initialize(cfg_a).await.unwrap();
+    let (state_b, _) = DaemonState::initialize(cfg_b).await.unwrap();
+
+    let init_a = test_rpc_ok(
+        &state_a,
+        "mesh.init",
+        json!({
+            "label": "node-a",
+            "capabilities": NodeCapabilities::default(),
+        }),
+    )
+    .await;
+    let peer_b = PeerId::from(
+        test_rpc_ok(&state_b, "bus.id", json!({})).await["peer_id"]
+            .as_str()
+            .expect("peer_b"),
+    );
+    let inv_b = test_rpc_ok(
+        &state_a,
+        "mesh.invite",
+        json!({
+            "peer_id": peer_b,
+            "label": "node-b",
+            "trust_tier": "dev_server",
+            "ttl_ms": 3_600_000,
+        }),
+    )
+    .await;
+    let cert_b: SignedNodeCert =
+        serde_json::from_value(inv_b["token"]["issued_cert"].clone()).unwrap();
+    test_rpc_ok(
+        &state_a,
+        "mesh.pair",
+        json!({
+            "cert": cert_b,
+            "direct_addrs": init_a["bound_addrs"],
+        }),
+    )
+    .await;
+
+    let swarm_val = test_rpc_ok(
+        &state_a,
+        "swarm.create",
+        json!({
+            "base_repo_path": ws_a.to_string_lossy(),
+            "title": "killed-proxy-ack-guard-test",
+        }),
+    )
+    .await;
+    let swarm_id = SwarmId::from(swarm_val["roster"]["swarm_id"].as_str().unwrap());
+    let swarm_arc = state_a.get_swarm(&swarm_id).await.expect("get_swarm");
+    {
+        let mut swarm = swarm_arc.lock().await;
+        swarm
+            .register_remote_proxy_member(
+                epsilon_core::COORDINATOR_NAME,
+                "worker-killed",
+                peer_b.clone(),
+                WorkspaceMode::Worktree,
+                None,
+                MemberState::Waiting,
+                None,
+            )
+            .await
+            .expect("register remote proxy");
+        swarm
+            .mark_remote_member_killed(epsilon_core::COORDINATOR_NAME, "worker-killed")
+            .await
+            .expect("mark remote proxy killed");
+    }
+
+    let kp_b = state_b
+        .load_or_generate_bus_identity_key()
+        .await
+        .expect("node B key");
+
+    // 1. Late `Spawn` ACKs (`Admitted`, `Denied`, `Expired`, `PendingApproval`) arriving AFTER
+    //    `worker-killed` reached `MemberState::Killed` MUST NOT resurrect the proxy member.
+    for (idx, status) in [
+        DispatchAckStatus::Admitted {
+            session_id: Some(SessionId::from("remote-sess-late-admit")),
+            member_name: "worker-killed".to_owned(),
+        },
+        DispatchAckStatus::Denied {
+            reason: "late deny".to_owned(),
+        },
+        DispatchAckStatus::Expired {
+            reason: "late expire".to_owned(),
+        },
+        DispatchAckStatus::PendingApproval {
+            approval_id: "appr-late".to_owned(),
+            expires_at_ms: state_b.clock.now_ms() + 60_000,
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let disp_id = format!("disp-late-spawn-{idx}");
+        state_a.outbound_dispatch_targets().lock().await.insert(
+            disp_id.clone(),
+            OutboundDispatchTarget {
+                target_peer: peer_b.clone(),
+                swarm_id: swarm_id.clone(),
+                member_name: "worker-killed".to_owned(),
+                kind: OutboundDispatchKind::Spawn,
+            },
+        );
+        let ack = sign_dispatch_ack(
+            DispatchAck {
+                dispatch_id: disp_id,
+                responder_peer: peer_b.clone(),
+                status,
+                handled_at_ms: state_b.clock.now_ms(),
+                signature_hex: String::new(),
+            },
+            &kp_b,
+        )
+        .expect("sign late spawn ack");
+        state_a
+            .handle_inbound_dispatch_ack(&peer_b, ack)
+            .await
+            .expect("handle late spawn ack");
+
+        let state_after = swarm_arc
+            .lock()
+            .await
+            .member("worker-killed")
+            .expect("member present")
+            .state;
+        assert_eq!(
+            state_after,
+            MemberState::Killed,
+            "late Spawn ACK #{idx} must never resurrect Killed remote proxy member"
+        );
+    }
+
+    // 2. Once a final ACK is cached for `(peer_b, dispatch_id)`, neither a late non-final ACK nor
+    //    a conflicting second final ACK may overwrite the finalized `received_dispatch_acks` entry.
+    let final_disp_id = "disp-final-immutable".to_owned();
+    let first_final = sign_dispatch_ack(
+        DispatchAck {
+            dispatch_id: final_disp_id.clone(),
+            responder_peer: peer_b.clone(),
+            status: DispatchAckStatus::Admitted {
+                session_id: Some(SessionId::from("remote-sess-first")),
+                member_name: "worker-killed".to_owned(),
+            },
+            handled_at_ms: state_b.clock.now_ms(),
+            signature_hex: String::new(),
+        },
+        &kp_b,
+    )
+    .expect("sign first final ack");
+    state_a
+        .handle_inbound_dispatch_ack(&peer_b, first_final.clone())
+        .await
+        .expect("cache first final ack");
+
+    let late_non_final = sign_dispatch_ack(
+        DispatchAck {
+            dispatch_id: final_disp_id.clone(),
+            responder_peer: peer_b.clone(),
+            status: DispatchAckStatus::PendingApproval {
+                approval_id: "appr-overwrite".to_owned(),
+                expires_at_ms: state_b.clock.now_ms() + 60_000,
+            },
+            handled_at_ms: state_b.clock.now_ms() + 1,
+            signature_hex: String::new(),
+        },
+        &kp_b,
+    )
+    .expect("sign late non-final ack");
+    state_a
+        .handle_inbound_dispatch_ack(&peer_b, late_non_final)
+        .await
+        .expect("ignore late non-final overwrite");
+
+    let second_final = sign_dispatch_ack(
+        DispatchAck {
+            dispatch_id: final_disp_id.clone(),
+            responder_peer: peer_b.clone(),
+            status: DispatchAckStatus::Denied {
+                reason: "conflicting late final ack".to_owned(),
+            },
+            handled_at_ms: state_b.clock.now_ms() + 2,
+            signature_hex: String::new(),
+        },
+        &kp_b,
+    )
+    .expect("sign second final ack");
+    state_a
+        .handle_inbound_dispatch_ack(&peer_b, second_final)
+        .await
+        .expect("ignore conflicting second final overwrite");
+
+    let cached = state_a
+        .received_dispatch_acks()
+        .lock()
+        .await
+        .get(&(peer_b.clone(), final_disp_id))
+        .cloned()
+        .expect("final ack cached");
+    assert_eq!(
+        cached.status, first_final.status,
+        "finalized cached DispatchAck must never be overwritten"
+    );
+
+    state_a.shutdown().await;
+    state_b.shutdown().await;
+}
