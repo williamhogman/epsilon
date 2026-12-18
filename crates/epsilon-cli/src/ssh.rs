@@ -46,7 +46,7 @@ const MAX_STDERR_CAPTURE_BYTES: usize = 4096;
 
 /// Fixed constant remote attach fallback command used strictly once when non-interactive SSH
 /// exits with status `127` (`epsilon` not on the minimal login `$PATH`, e.g. Nix profile installs).
-pub const SSH_ATTACH_NIX_PATH_FALLBACK_CMD: &str = r#"PATH="$HOME/.nix-profile/bin:/nix/var/nix/profiles/default/bin:$HOME/.local/bin:$PATH" exec epsilon attach --stdio --autostart"#;
+pub const SSH_ATTACH_NIX_PATH_FALLBACK_CMD: &str = r#"PATH="$HOME/.nix-profile/bin:/nix/var/nix/profiles/default/bin:/run/current-system/sw/bin:$HOME/.local/bin:$PATH" exec epsilon attach --stdio --autostart"#;
 
 /// Return `true` iff a failed initial `ssh ... epsilon attach --stdio --autostart` attempt exited
 /// with status `127` (`command not found`) and should retry once with
@@ -1637,6 +1637,7 @@ mod tests {
         assert!(!should_retry_ssh_attach_with_nix_path(None));
         assert!(SSH_ATTACH_NIX_PATH_FALLBACK_CMD.contains("$HOME/.nix-profile/bin"));
         assert!(SSH_ATTACH_NIX_PATH_FALLBACK_CMD.contains("/nix/var/nix/profiles/default/bin"));
+        assert!(SSH_ATTACH_NIX_PATH_FALLBACK_CMD.contains("/run/current-system/sw/bin"));
         assert!(
             SSH_ATTACH_NIX_PATH_FALLBACK_CMD.contains("exec epsilon attach --stdio --autostart")
         );

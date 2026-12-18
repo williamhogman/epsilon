@@ -25,6 +25,16 @@ use crate::connect::DaemonEndpoints;
 /// Systemd unit filename installed for the local daemon.
 pub const SYSTEMD_UNIT_NAME: &str = "epsilon.service";
 
+/// Ordered `systemctl` steps executed during `epsilon daemon install`.
+///
+/// Uses `enable` followed by `restart` (rather than `enable --now`) so re-installs, binary
+/// upgrades, flag changes, and `--force-env` secret rotations always reload the running daemon.
+pub const SYSTEMCTL_INSTALL_STEPS: &[&[&str]] = &[
+    &["daemon-reload"],
+    &["enable", SYSTEMD_UNIT_NAME],
+    &["restart", SYSTEMD_UNIT_NAME],
+];
+
 /// Default runtime state directory for `--service system`.
 pub const DEFAULT_SYSTEM_HOME_DIR: &str = "/var/lib/epsilon";
 
@@ -213,14 +223,22 @@ pub fn validate_posix_account_name(name: &str, flag: &str) -> CliResult<()> {
 
 /// Validate a model identifier for systemd unit rendering (`PR-08`).
 pub fn validate_unit_model(model: &str) -> CliResult<()> {
-    if model.trim().is_empty() || model.len() > 256 {
+    if model.is_empty() || model.trim().is_empty() || model.len() > 256 {
         return Err(CliError::Usage(
             "`--model` must be non-empty and at most 256 bytes".to_owned(),
         ));
     }
-    if model.chars().any(|c| c == '\0' || c.is_control()) {
+    if model.starts_with('-') {
         return Err(CliError::Usage(
-            "`--model` must not contain NUL or control characters".to_owned(),
+            "`--model` must not start with '-' (option injection rejected)".to_owned(),
+        ));
+    }
+    if model
+        .chars()
+        .any(|c| c == '\0' || c.is_control() || c.is_whitespace())
+    {
+        return Err(CliError::Usage(
+            "`--model` must not contain whitespace, NUL, or control characters".to_owned(),
         ));
     }
     Ok(())
@@ -296,9 +314,25 @@ fn escape_systemd_assignment_value(val: &str, label: &str) -> CliResult<String> 
     Ok(quoted)
 }
 
+fn format_systemd_env_file_path(path: &str) -> CliResult<String> {
+    if path
+        .chars()
+        .any(|c| c == '\0' || c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | '\\'))
+    {
+        return Err(CliError::Usage(format!(
+            "managed daemon environment file path '{path}' must not contain whitespace, quotes, backslashes, or control characters (unsupported by systemd EnvironmentFile=)"
+        )));
+    }
+    Ok(path.replace('%', "%%"))
+}
+
 fn state_directory_for_system_home(home_str: &str) -> Option<&str> {
     let rel = home_str.strip_prefix("/var/lib/")?;
-    if !rel.is_empty() && !rel.contains(' ') && !rel.contains('\t') && !rel.contains(':') {
+    if !rel.is_empty()
+        && rel
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '-'))
+    {
         Some(rel)
     } else {
         None
@@ -351,7 +385,7 @@ pub fn render_systemd_unit(spec: &SystemdUnitSpec) -> CliResult<String> {
     };
     let env_file_line = format!(
         "EnvironmentFile={}",
-        escape_systemd_assignment_value(&env_file, "EnvironmentFile")?
+        format_systemd_env_file_path(&env_file)?
     );
 
     let mut lines: Vec<String> = vec![
@@ -820,6 +854,133 @@ fn user_systemd_env_overrides() -> Vec<(String, String)> {
     }
 }
 
+/// Resolve a Unix user and group name to numeric `(uid, gid)` via reentrant `getpwnam_r` and
+/// `getgrnam_r`, failing closed if either account does not exist (`PR-08`).
+#[cfg(unix)]
+pub fn resolve_unix_user_group(user: &str, group: &str) -> CliResult<(libc::uid_t, libc::gid_t)> {
+    use std::ffi::CString;
+
+    validate_posix_account_name(user, "--user")?;
+    validate_posix_account_name(group, "--group")?;
+
+    let c_user = CString::new(user)
+        .map_err(|_| CliError::Usage("`--user` must not contain NUL bytes".to_owned()))?;
+    let c_group = CString::new(group)
+        .map_err(|_| CliError::Usage("`--group` must not contain NUL bytes".to_owned()))?;
+
+    let uid = {
+        let mut buf_len = 1024usize;
+        loop {
+            let mut pwd = std::mem::MaybeUninit::<libc::passwd>::zeroed();
+            let mut buf = vec![0u8; buf_len];
+            let mut result: *mut libc::passwd = std::ptr::null_mut();
+            // SAFETY: `c_user` is a valid NUL-terminated C string; `pwd`, `buf`, and `result` are
+            // valid pointers for the duration of `getpwnam_r`.
+            let rc = unsafe {
+                libc::getpwnam_r(
+                    c_user.as_ptr(),
+                    pwd.as_mut_ptr(),
+                    buf.as_mut_ptr().cast::<libc::c_char>(),
+                    buf.len(),
+                    &mut result,
+                )
+            };
+            if rc == libc::ERANGE && buf_len < 1024 * 1024 {
+                buf_len *= 2;
+                continue;
+            }
+            if rc != 0 {
+                return Err(CliError::Usage(format!(
+                    "failed to look up system user '{user}': {}",
+                    io::Error::from_raw_os_error(rc)
+                )));
+            }
+            if result.is_null() {
+                return Err(CliError::Usage(format!(
+                    "system user '{user}' does not exist; create it before running `epsilon daemon install --service system`"
+                )));
+            }
+            // SAFETY: `result` is non-null, so `getpwnam_r` initialized `pwd`.
+            break unsafe { pwd.assume_init().pw_uid };
+        }
+    };
+
+    let gid = {
+        let mut buf_len = 1024usize;
+        loop {
+            let mut grp = std::mem::MaybeUninit::<libc::group>::zeroed();
+            let mut buf = vec![0u8; buf_len];
+            let mut result: *mut libc::group = std::ptr::null_mut();
+            // SAFETY: `c_group` is a valid NUL-terminated C string; `grp`, `buf`, and `result` are
+            // valid pointers for the duration of `getgrnam_r`.
+            let rc = unsafe {
+                libc::getgrnam_r(
+                    c_group.as_ptr(),
+                    grp.as_mut_ptr(),
+                    buf.as_mut_ptr().cast::<libc::c_char>(),
+                    buf.len(),
+                    &mut result,
+                )
+            };
+            if rc == libc::ERANGE && buf_len < 1024 * 1024 {
+                buf_len *= 2;
+                continue;
+            }
+            if rc != 0 {
+                return Err(CliError::Usage(format!(
+                    "failed to look up system group '{group}': {}",
+                    io::Error::from_raw_os_error(rc)
+                )));
+            }
+            if result.is_null() {
+                return Err(CliError::Usage(format!(
+                    "system group '{group}' does not exist; create it before running `epsilon daemon install --service system`"
+                )));
+            }
+            // SAFETY: `result` is non-null, so `getgrnam_r` initialized `grp`.
+            break unsafe { grp.assume_init().gr_gid };
+        }
+    };
+
+    Ok((uid, gid))
+}
+
+/// Set ownership on `path` without following symlinks (`lchown`), failing closed on symlinks.
+#[cfg(unix)]
+pub fn chown_no_follow(
+    path: &Path,
+    uid: libc::uid_t,
+    gid: libc::gid_t,
+    label: &str,
+) -> CliResult<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Err(CliError::Usage(format!(
+            "refusing to chown symlink '{}' for {label}",
+            path.display()
+        )));
+    }
+    let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        CliError::Usage(format!(
+            "{label} path '{}' contains NUL byte",
+            path.display()
+        ))
+    })?;
+    // SAFETY: `c_path` is a valid NUL-terminated C string; `lchown` never follows symlinks.
+    let rc = unsafe { libc::lchown(c_path.as_ptr(), uid, gid) };
+    if rc != 0 {
+        return Err(CliError::Usage(format!(
+            "failed to set ownership ({uid}:{gid}) on {label} '{}': {}",
+            path.display(),
+            io::Error::last_os_error()
+        )));
+    }
+    Ok(())
+}
+
 fn current_username() -> Option<String> {
     #[cfg(unix)]
     {
@@ -1166,6 +1327,18 @@ pub async fn install_daemon_service(
         });
     }
 
+    // Resolve service user/group BEFORE mutating disk in `--service system` mode so missing
+    // accounts fail closed cleanly.
+    #[cfg(unix)]
+    let system_ids: Option<(libc::uid_t, libc::gid_t)> =
+        if args.service == DaemonServiceScope::System {
+            let user = args.user.as_deref().unwrap_or(DEFAULT_SYSTEM_USER);
+            let group = args.group.as_deref().unwrap_or(DEFAULT_SYSTEM_GROUP);
+            Some(resolve_unix_user_group(user, group)?)
+        } else {
+            None
+        };
+
     // Create private 0700 state directories (refusing symlinks and /nix/store).
     ensure_private_dir(&home_dir, "daemon home directory")?;
     ensure_private_dir(&home_dir.join("mesh"), "daemon mesh directory")?;
@@ -1177,6 +1350,17 @@ pub async fn install_daemon_service(
 
     // Install or preserve managed 0600 env file.
     let env_action = write_managed_env_file(&env_file, incoming_env.as_deref(), args.force_env)?;
+
+    // In `--service system` mode, chown runtime state directories to `User:Group` so the
+    // unprivileged service user can read/write `bus.key`, `daemon.sock`, and logs, while keeping
+    // `EnvironmentFile=` root-owned (`0:gid`, mode `0600`) for systemd to load before privilege drop.
+    #[cfg(unix)]
+    if let Some((uid, gid)) = system_ids {
+        chown_no_follow(&home_dir, uid, gid, "daemon home directory")?;
+        chown_no_follow(&home_dir.join("mesh"), uid, gid, "daemon mesh directory")?;
+        chown_no_follow(&home_dir.join("logs"), uid, gid, "daemon logs directory")?;
+        chown_no_follow(&env_file, 0, gid, "managed daemon environment file")?;
+    }
 
     // Atomically write the systemd unit file.
     write_file_atomic_mode(
@@ -1193,23 +1377,17 @@ pub async fn install_daemon_service(
         false
     };
 
-    // Reload systemd and enable + start the unit.
-    let (reload_ok, _, reload_err) = run_systemctl(args.service, &["daemon-reload"])?;
-    if !reload_ok {
-        return Err(CliError::Usage(format_systemctl_error(
-            args.service,
-            "daemon-reload",
-            &reload_err,
-        )));
-    }
-    let (enable_ok, _, enable_err) =
-        run_systemctl(args.service, &["enable", "--now", SYSTEMD_UNIT_NAME])?;
-    if !enable_ok {
-        return Err(CliError::Usage(format_systemctl_error(
-            args.service,
-            "enable --now epsilon.service",
-            &enable_err,
-        )));
+    // Reload systemd, enable unit at boot, and restart so upgrades / flag changes / `--force-env`
+    // rotations always reload any previously running daemon process.
+    for step in SYSTEMCTL_INSTALL_STEPS {
+        let (ok, _, stderr) = run_systemctl(args.service, step)?;
+        if !ok {
+            return Err(CliError::Usage(format_systemctl_error(
+                args.service,
+                &step.join(" "),
+                &stderr,
+            )));
+        }
     }
 
     // Probe daemon health + initialize iroh listener (`bus.key` 0600).
@@ -1220,7 +1398,7 @@ pub async fn install_daemon_service(
     let service_active = active_ok && active_out == "active";
     if !service_active {
         return Err(CliError::Usage(format!(
-            "systemd unit `{SYSTEMD_UNIT_NAME}` is not active after enable --now (status='{active_out}', stderr='{active_err}')"
+            "systemd unit `{SYSTEMD_UNIT_NAME}` is not active after restart (status='{active_out}', stderr='{active_err}')"
         )));
     }
 
@@ -1746,5 +1924,106 @@ mod tests {
         let unit = report.unit_content.expect("dry-run unit content");
         assert!(unit.contains("UMask=0077"));
         assert!(unit.contains("--iroh-relay local"));
+    }
+
+    #[test]
+    fn unit_model_rejects_leading_hyphen_and_whitespace() {
+        assert!(validate_unit_model("gemini-4-neon").is_ok());
+        assert!(validate_unit_model("gpt-5.2").is_ok());
+        for bad in [
+            "",
+            "   ",
+            "-flag",
+            "--iroh-relay=local",
+            "gemini 4",
+            "gemini\t4",
+            "gemini\n4",
+            "gemini\0",
+        ] {
+            assert!(
+                validate_unit_model(bad).is_err(),
+                "expected model '{bad}' to be rejected fail-closed"
+            );
+        }
+    }
+
+    #[test]
+    fn env_file_rejects_spaces_and_quotes_and_escapes_percent_without_outer_quotes() {
+        let mut spec = SystemdUnitSpec {
+            scope: DaemonServiceScope::System,
+            binary: PathBuf::from("/usr/bin/epsilon"),
+            home_dir: PathBuf::from("/var/lib/epsilon%prod"),
+            socket_path: None,
+            model: None,
+            iroh_relay: None,
+            env_file: PathBuf::from("/etc/epsilon/100%safe.env"),
+            service_user: Some("epsilon".to_owned()),
+            service_group: Some("epsilon".to_owned()),
+            user_home_dir: None,
+        };
+        let unit = render_systemd_unit(&spec).expect("render with percent in env_file");
+        assert!(
+            unit.contains("EnvironmentFile=/etc/epsilon/100%%safe.env\n"),
+            "EnvironmentFile must be unquoted with %% escaped:\n{unit}"
+        );
+        assert!(
+            !unit.contains("EnvironmentFile=\""),
+            "EnvironmentFile must never emit outer double quotes:\n{unit}"
+        );
+        assert!(
+            !unit.contains("StateDirectory="),
+            "StateDirectory must not emit raw %% specifiers:\n{unit}"
+        );
+
+        for bad_env in [
+            "/etc/epsilon/my secrets.env",
+            "/etc/epsilon/bad\"quote.env",
+            "/etc/epsilon/bad'quote.env",
+            "/etc/epsilon/bad\\slash.env",
+        ] {
+            spec.env_file = PathBuf::from(bad_env);
+            assert!(
+                render_systemd_unit(&spec).is_err(),
+                "expected EnvironmentFile '{bad_env}' to fail closed"
+            );
+        }
+    }
+
+    #[test]
+    fn systemctl_install_steps_use_enable_then_restart_not_enable_now() {
+        assert_eq!(
+            SYSTEMCTL_INSTALL_STEPS,
+            &[
+                &["daemon-reload"][..],
+                &["enable", SYSTEMD_UNIT_NAME][..],
+                &["restart", SYSTEMD_UNIT_NAME][..],
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_unix_user_group_fails_closed_on_missing_accounts_and_chown_rejects_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let err = resolve_unix_user_group("nonexistent_epsilon_user_99999", "root")
+            .expect_err("missing user must fail closed");
+        assert!(err.to_string().contains("does not exist"));
+
+        let err = resolve_unix_user_group("root", "nonexistent_epsilon_group_99999")
+            .expect_err("missing group must fail closed");
+        assert!(err.to_string().contains("does not exist"));
+
+        let tmp = TempDir::new().expect("tempdir");
+        let real = tmp.path().join("real");
+        fs::create_dir(&real).expect("mkdir");
+        let link = tmp.path().join("link");
+        symlink(&real, &link).expect("symlink");
+        // SAFETY: `geteuid`/`getegid` are standard POSIX syscalls.
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        let err = chown_no_follow(&link, uid, gid, "test dir")
+            .expect_err("chown_no_follow must refuse symlinks");
+        assert!(err.to_string().contains("symlink"));
+        chown_no_follow(&real, uid, gid, "test dir").expect("chown own dir succeeds");
     }
 }

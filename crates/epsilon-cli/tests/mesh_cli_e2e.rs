@@ -687,13 +687,15 @@ async fn mesh_bootstrap_ssh_pipes_0600_env_on_stdin_and_pairs_with_live_mtls_e2e
     let laptop = IsolatedNode::spawn(tmp.path(), "laptop-bootstrap").await;
     let remote = IsolatedNode::spawn(tmp.path(), "remote-vm").await;
 
-    // 1. Initialize Root CA strictly on laptop.
+    // 1. Initialize Root CA strictly on laptop and query remote VM's real PeerId.
     let init = laptop
         .run_json(&[
             "mesh", "init", "--label", "laptop", "--ttl", "30d", "--json",
         ])
         .await;
     let laptop_peer = init["peer_id"].as_str().unwrap().to_owned();
+    let remote_status = remote.run_json(&["mesh", "status", "--json"]).await;
+    let remote_peer = remote_status["peer_id"].as_str().unwrap().to_owned();
 
     // 2. Prepare a local mode-0600 env file containing a unique test sentinel.
     let secret_sentinel = "TEST_SECRET_VALUE_NEVER_IN_ARGV_9f8e7d";
@@ -725,17 +727,16 @@ else
   exit 99
 fi
 
-if [ "$1" = "sh" ] && [ "${{2:-}}" = "-s" ] && [ "${{3:-}}" = "--" ]; then
-  printf '%s' "${{4:-}}" > "$LOG_DIR/step1_flake_arg.txt"
-  cat > "$LOG_DIR/step1_stdin.sh"
-  exit 0
-fi
-
 case "$1" in
+  "sh -s -- '"*"'")
+    printf '%s' "$1" > "$LOG_DIR/step1_cmd.txt"
+    cat > "$LOG_DIR/step1_stdin.sh"
+    exit 0
+    ;;
   *"exec epsilon daemon install"*)
     printf '%s' "$1" > "$LOG_DIR/step2_cmd.txt"
     cat > "$LOG_DIR/step2_stdin.env"
-    printf '{{"service_active":true,"iroh_listening":true,"service_scope":"user","linger_enabled":true}}\n'
+    printf '{{"service_active":true,"iroh_listening":true,"service_scope":"user","linger_enabled":true,"peer_id":"{remote_peer}"}}\n'
     exit 0
     ;;
 esac
@@ -751,11 +752,13 @@ exit 97
         epsilon_bin = epsilon_bin(),
         remote_home = remote.home.display(),
         remote_sock = remote.sock.display(),
+        remote_peer = remote_peer,
     );
     fs::write(&mock_ssh, script).expect("write mock ssh");
     fs::set_permissions(&mock_ssh, fs::Permissions::from_mode(0o755)).expect("chmod mock ssh");
 
-    // 4. Execute 1-command `epsilon --ssh fakehost mesh bootstrap ...`.
+    // 4. Execute 1-command `epsilon --ssh fakehost mesh bootstrap ...` with `?ref=main` to verify
+    //    POSIX single-quoting protects `?` from remote login shell globbing.
     let out = laptop
         .run_with_env(
             &[("EPSILON_SSH_BIN", mock_ssh.to_str().unwrap())],
@@ -765,7 +768,7 @@ exit 97
                 "mesh",
                 "bootstrap",
                 "--flake",
-                "github:example/epsilon",
+                "github:example/epsilon?ref=main",
                 "--label",
                 "vm-bootstrapped",
                 "--tier",
@@ -788,10 +791,11 @@ exit 97
 
     let summary: Value = serde_json::from_slice(&out.stdout).expect("parse bootstrap JSON");
     assert_eq!(summary["mode"], json!("remote"));
-    assert_eq!(summary["flake"], json!("github:example/epsilon"));
+    assert_eq!(summary["flake"], json!("github:example/epsilon?ref=main"));
     assert_eq!(summary["env_streamed"], json!(true));
     assert_eq!(summary["verified"], json!(true));
     assert_eq!(summary["pair"]["local_peer_id"], json!(laptop_peer));
+    assert_eq!(summary["pair"]["remote_peer_id"], json!(remote_peer));
     assert_eq!(summary["pair"]["remote_label"], json!("vm-bootstrapped"));
     assert_eq!(summary["pair"]["trust_tier"], json!("dev_server"));
     assert_eq!(summary["pair"]["can_enroll_ephemeral"], json!(true));
@@ -802,7 +806,7 @@ exit 97
             .contains("policy set")
     );
 
-    // 5. Verify Step 1 received flake ref strictly as positional `$1`, and Step 2 streamed secrets
+    // 5. Verify Step 1 single-quoted the flake ref cleanly, and Step 2 streamed secrets
     //    strictly on stdin with ZERO secret leakage into ANY argv!
     let all_argv = fs::read_to_string(log_dir.join("all_argv.log")).expect("read all_argv");
     assert!(
@@ -810,11 +814,12 @@ exit 97
         "secret must NEVER appear in SSH argv: {all_argv}"
     );
     assert_eq!(
-        fs::read_to_string(log_dir.join("step1_flake_arg.txt")).expect("step1 flake"),
-        "github:example/epsilon"
+        fs::read_to_string(log_dir.join("step1_cmd.txt")).expect("step1 cmd"),
+        "sh -s -- 'github:example/epsilon?ref=main'"
     );
     let step1_stdin = fs::read_to_string(log_dir.join("step1_stdin.sh")).expect("step1 stdin");
     assert!(step1_stdin.contains("FLAKE_REF=\"$1\""));
+    assert!(step1_stdin.contains("profile remove --regex"));
     assert!(step1_stdin.contains("profile add"));
 
     let step2_cmd = fs::read_to_string(log_dir.join("step2_cmd.txt")).expect("step2 cmd");
@@ -916,6 +921,141 @@ async fn mesh_bootstrap_ssh_rejects_0644_env_file_and_metachar_flake_before_spaw
         "SSH must NOT be spawned when --flake preflight fails"
     );
 
+    // 3. `--service system` over `--ssh` fails closed before SSH is spawned (prevents pairing wrong daemon).
+    let out_system = laptop
+        .run_with_env(
+            &[("EPSILON_SSH_BIN", sentinel_ssh.to_str().unwrap())],
+            &[
+                "--ssh",
+                "fakehost",
+                "mesh",
+                "bootstrap",
+                "--flake",
+                "github:example/epsilon",
+                "--service",
+                "system",
+            ],
+        )
+        .await;
+    assert!(
+        !out_system.status.success(),
+        "--ssh + --service system must fail closed"
+    );
+    assert!(
+        !marker.exists(),
+        "SSH must NOT be spawned when --service system over --ssh fails preflight"
+    );
+
+    // 4. Conflicting stdin consumers on `--local` fail closed immediately.
+    let out_stdin_conflict = laptop
+        .run(&[
+            "mesh",
+            "bootstrap",
+            "--local",
+            "--env-stdin",
+            "--token-file",
+            "-",
+            "--dry-run",
+        ])
+        .await;
+    assert!(
+        !out_stdin_conflict.status.success(),
+        "conflicting stdin consumers must fail closed"
+    );
+    assert!(
+        String::from_utf8_lossy(&out_stdin_conflict.stderr).contains("conflicting stdin inputs"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&out_stdin_conflict.stderr)
+    );
+
+    laptop.stop().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn mesh_bootstrap_ssh_rejects_mismatched_remote_peer_id_before_enrolling_e2e() {
+    use serde_json::json;
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let laptop = IsolatedNode::spawn(tmp.path(), "laptop-mismatch").await;
+    let remote = IsolatedNode::spawn(tmp.path(), "remote-actual").await;
+    let other = IsolatedNode::spawn(tmp.path(), "remote-other").await;
+
+    let _ = laptop
+        .run_json(&[
+            "mesh", "init", "--label", "laptop", "--ttl", "30d", "--json",
+        ])
+        .await;
+    let other_status = other.run_json(&["mesh", "status", "--json"]).await;
+    let wrong_peer_id = other_status["peer_id"].as_str().unwrap().to_owned();
+
+    // Fake SSH where Step 2 reports `other`'s peer_id, while Step 3 attaches to `remote`.
+    let mock_ssh = tmp.path().join("mock-ssh-mismatch.sh");
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+if [ "$1" = "-T" ] && [ "$2" = "-o" ] && [ "$3" = "BatchMode=yes" ] && [ "$4" = "--" ] && [ "$5" = "fakehost" ]; then
+  shift 5
+elif [ "$1" = "-T" ] && [ "$2" = "--" ] && [ "$3" = "fakehost" ]; then
+  shift 3
+else
+  exit 99
+fi
+case "$1" in
+  "sh -s -- '"*"'")
+    cat >/dev/null
+    exit 0
+    ;;
+  *"exec epsilon daemon install"*)
+    printf '{{"service_active":true,"iroh_listening":true,"service_scope":"user","linger_enabled":true,"peer_id":"{wrong_peer_id}"}}\n'
+    exit 0
+    ;;
+esac
+if [ "$1" = "epsilon" ] && [ "${{2:-}}" = "attach" ] && [ "${{3:-}}" = "--stdio" ]; then
+  exec '{epsilon_bin}' --home '{remote_home}' --sock '{remote_sock}' attach --stdio
+fi
+exit 97
+"#,
+        wrong_peer_id = wrong_peer_id,
+        epsilon_bin = epsilon_bin(),
+        remote_home = remote.home.display(),
+        remote_sock = remote.sock.display(),
+    );
+    fs::write(&mock_ssh, script).expect("write mock ssh mismatch");
+    fs::set_permissions(&mock_ssh, fs::Permissions::from_mode(0o755))
+        .expect("chmod mock ssh mismatch");
+
+    let out = laptop
+        .run_with_env(
+            &[("EPSILON_SSH_BIN", mock_ssh.to_str().unwrap())],
+            &[
+                "--ssh",
+                "fakehost",
+                "mesh",
+                "bootstrap",
+                "--flake",
+                "github:example/epsilon",
+                "--json",
+            ],
+        )
+        .await;
+    assert!(
+        !out.status.success(),
+        "mismatched remote peer_id must fail closed"
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("refusing to pair wrong daemon"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Must not have enrolled any peer on laptop.
+    let peers = laptop.run_json(&["mesh", "list", "--json"]).await;
+    assert_eq!(peers["peer_count"], json!(0));
+
+    other.stop().await;
+    remote.stop().await;
     laptop.stop().await;
 }
 
@@ -942,7 +1082,7 @@ if [ "$1" = "epsilon" ] && [ "${{2:-}}" = "attach" ]; then
   exit 127
 fi
 case "$1" in
-  'PATH="$HOME/.nix-profile/bin:/nix/var/nix/profiles/default/bin:$HOME/.local/bin:$PATH" exec epsilon attach --stdio --autostart')
+  'PATH="$HOME/.nix-profile/bin:/nix/var/nix/profiles/default/bin:/run/current-system/sw/bin:$HOME/.local/bin:$PATH" exec epsilon attach --stdio --autostart')
     exec '{epsilon_bin}' --home '{remote_home}' --sock '{remote_sock}' attach --stdio
     ;;
 esac

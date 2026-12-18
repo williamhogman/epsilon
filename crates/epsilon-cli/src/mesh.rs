@@ -73,6 +73,7 @@ if [ -z "$NIX_BIN" ]; then
   exit 127
 fi
 "$NIX_BIN" --extra-experimental-features 'nix-command flakes' profile remove epsilon >/dev/null 2>&1 \
+  || "$NIX_BIN" --extra-experimental-features 'nix-command flakes' profile remove --regex '.*epsilon.*' >/dev/null 2>&1 \
   || "$NIX_BIN" --extra-experimental-features 'nix-command flakes' profile remove '.*epsilon.*' >/dev/null 2>&1 \
   || true
 if "$NIX_BIN" --extra-experimental-features 'nix-command flakes' profile add --help >/dev/null 2>&1; then
@@ -772,6 +773,7 @@ struct MeshPairSshRequest<'a> {
     direct_addrs: Vec<String>,
     relay_url: Option<String>,
     no_verify: bool,
+    expected_remote_peer_id: Option<&'a str>,
 }
 
 /// Reusable audited mutual Personal Mesh pairing over SSH shared by `epsilon --ssh <host> mesh pair`
@@ -797,6 +799,13 @@ async fn perform_mesh_pair_ssh(
             CliError::Usage("remote mesh.status response missing valid 'peer_id'".to_owned())
         })?
         .to_owned();
+    if let Some(expected) = req.expected_remote_peer_id
+        && remote_peer_id != expected
+    {
+        return Err(CliError::Usage(format!(
+            "remote SSH attach connected to peer_id '{remote_peer_id}', which does not match the bootstrapped systemd daemon peer_id '{expected}' (refusing to pair wrong daemon)"
+        )));
+    }
     if remote_peer_id == local_auth.local_peer_id {
         return Err(CliError::Usage(format!(
             "refusing to pair node with itself (local and remote both reported peer_id '{}')",
@@ -1009,6 +1018,7 @@ async fn run_mesh_pair_ssh(
         direct_addrs: args.direct_addrs,
         relay_url: args.relay_url,
         no_verify: args.no_verify,
+        expected_remote_peer_id: None,
     };
     let summary_val = perform_mesh_pair_ssh(&local_client, local_auth, &req).await?;
 
@@ -1041,8 +1051,8 @@ async fn run_mesh_pair_ssh(
 
 /// Strictly validate a Nix flake reference fail-closed (`PR-08`).
 ///
-/// Rejects empty refs, leading `'-'` (option injection), excessive length, whitespace, NUL/control
-/// characters, and shell metacharacters (`;|&$`<>()'"\*!`).
+/// Rejects empty refs, leading `'-'`/`'#'`/`'~'`, excessive length, whitespace, NUL/control
+/// characters, shell metacharacters, and anything outside a strict flake-ref allowlist.
 pub fn validate_flake_ref(raw: &str) -> CliResult<()> {
     if raw.is_empty() || raw.trim().is_empty() {
         return Err(CliError::Usage("`--flake` must not be empty".to_owned()));
@@ -1052,9 +1062,9 @@ pub fn validate_flake_ref(raw: &str) -> CliResult<()> {
             "`--flake` exceeds maximum length of 512 bytes".to_owned(),
         ));
     }
-    if raw.starts_with('-') {
+    if raw.starts_with('-') || raw.starts_with('#') || raw.starts_with('~') {
         return Err(CliError::Usage(
-            "`--flake` must not start with '-' (option injection rejected)".to_owned(),
+            "`--flake` must not start with '-', '#', or '~'".to_owned(),
         ));
     }
     for ch in raw.chars() {
@@ -1063,14 +1073,48 @@ pub fn validate_flake_ref(raw: &str) -> CliResult<()> {
                 "`--flake` must not contain whitespace or control characters".to_owned(),
             ));
         }
-        if matches!(
-            ch,
-            ';' | '|' | '&' | '$' | '`' | '<' | '>' | '(' | ')' | '\'' | '"' | '\\' | '*' | '!'
-        ) {
+        let allowed = ch.is_ascii_alphanumeric()
+            || matches!(
+                ch,
+                '.' | '-' | '_' | '/' | ':' | '#' | '?' | '=' | '+' | '@'
+            );
+        if !allowed {
             return Err(CliError::Usage(format!(
-                "`--flake` contains disallowed shell metacharacter '{ch}'"
+                "`--flake` contains disallowed character '{ch}'"
             )));
         }
+    }
+    Ok(())
+}
+
+/// Build the single shell-quoted remote Step 1 command (`sh -s -- '<flake_ref>'`) so characters
+/// like `?` (in `?ref=main`) never trigger glob expansion in remote login shells (`sh`/`zsh`).
+pub fn build_remote_nix_install_command(flake_ref: &str) -> CliResult<String> {
+    validate_flake_ref(flake_ref)?;
+    Ok(format!("sh -s -- {}", posix_single_quote(flake_ref)))
+}
+
+/// Fail closed when more than one local bootstrap input would consume stdin (`PR-08`).
+pub fn validate_local_bootstrap_stdin_sources(
+    env_stdin: bool,
+    token_file: Option<&str>,
+    owner_cert_file: Option<&str>,
+) -> CliResult<()> {
+    let mut consumers = Vec::new();
+    if env_stdin {
+        consumers.push("--env-stdin");
+    }
+    if token_file == Some("-") {
+        consumers.push("--token-file -");
+    }
+    if owner_cert_file == Some("-") {
+        consumers.push("--owner-cert-file -");
+    }
+    if consumers.len() > 1 {
+        return Err(CliError::Usage(format!(
+            "conflicting stdin inputs ({}): at most one flag may read from stdin",
+            consumers.join(", ")
+        )));
     }
     Ok(())
 }
@@ -1252,6 +1296,11 @@ async fn run_mesh_bootstrap_local(
     cmd: MeshBootstrapArgs,
 ) -> CliResult<()> {
     reject_remote_only_bootstrap_flags(&cmd)?;
+    validate_local_bootstrap_stdin_sources(
+        cmd.env_stdin,
+        cmd.token_file.as_deref(),
+        cmd.owner_cert_file.as_deref(),
+    )?;
     if cmd.owner_cert_file.is_some() && cmd.token.is_none() && cmd.token_file.is_none() {
         return Err(CliError::Usage(
             "`--owner-cert-file` requires `--token` or `--token-file`".to_owned(),
@@ -1461,11 +1510,13 @@ async fn run_mesh_bootstrap_remote(
         None => None,
     };
 
-    if cmd.service == DaemonServiceScope::System && (cmd.linger || cmd.strict_linger) {
+    if cmd.service == DaemonServiceScope::System {
         return Err(CliError::Usage(
-            "`--linger` and `--strict-linger` are only valid with `--service user`".to_owned(),
+            "`epsilon --ssh <host> mesh bootstrap` supports `--service user` only (SSH attach targets the per-user daemon socket); for a system-wide service run `epsilon mesh bootstrap --local --service system` on the target host"
+                .to_owned(),
         ));
     }
+    let step1_cmd = build_remote_nix_install_command(&flake_ref)?;
     let remote_install_cmd = build_remote_daemon_install_command(
         cmd.service,
         cmd.no_linger,
@@ -1509,13 +1560,8 @@ async fn run_mesh_bootstrap_remote(
     let local_client = connect_local_daemon(endpoints, autostart).await?;
     let local_auth = verify_local_mesh_enrollment_authority(&local_client, tier).await?;
 
-    // Step 1: Remote Nix install (`sh -s -- <flake_ref>`, constant POSIX script over stdin).
-    let step1_args = vec![
-        OsString::from("sh"),
-        OsString::from("-s"),
-        OsString::from("--"),
-        OsString::from(&flake_ref),
-    ];
+    // Step 1: Remote Nix install (`sh -s -- '<flake_ref>'`, constant POSIX script over stdin).
+    let step1_args = vec![OsString::from(step1_cmd)];
     let step1_out = run_ssh_command_with_stdin(
         host,
         ssh_key,
@@ -1570,6 +1616,21 @@ async fn run_mesh_bootstrap_remote(
             "remote daemon iroh listener is not active on '{host}': {remote_install_json}"
         )));
     }
+    let expected_remote_peer_id = remote_install_json["peer_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            CliError::Usage(format!(
+                "remote `epsilon daemon install --json` on '{host}' missing non-empty 'peer_id': {remote_install_json}"
+            ))
+        })?
+        .to_owned();
+    PeerId::parse(&expected_remote_peer_id).map_err(|err| {
+        CliError::Usage(format!(
+            "remote `epsilon daemon install --json` returned invalid 'peer_id' '{expected_remote_peer_id}': {err}"
+        ))
+    })?;
 
     // Step 3: Mutual Personal Mesh enrollment + live mTLS verification (`ca.key` stays local!).
     let pair_req = MeshPairSshRequest {
@@ -1585,8 +1646,15 @@ async fn run_mesh_bootstrap_remote(
         direct_addrs: Vec::new(),
         relay_url: None,
         no_verify: cmd.no_verify,
+        expected_remote_peer_id: Some(expected_remote_peer_id.as_str()),
     };
     let pair_summary = perform_mesh_pair_ssh(&local_client, local_auth, &pair_req).await?;
+    if pair_summary["remote_peer_id"].as_str() != Some(expected_remote_peer_id.as_str()) {
+        return Err(CliError::Usage(format!(
+            "paired remote_peer_id '{}' did not match installed daemon peer_id '{expected_remote_peer_id}'",
+            pair_summary["remote_peer_id"].as_str().unwrap_or("")
+        )));
+    }
 
     let policy_hint = format!(
         "inbound-policy.json remains fail-closed by default; to allow inbound remote dispatch run: epsilon --ssh {host} policy set --default ask"
@@ -1966,6 +2034,10 @@ mod tests {
             "   ",
             "-oProxyCommand=id",
             "--help",
+            "#attr",
+            "~user/repo",
+            "github:example/{a,b}",
+            "github:example/[a-z]",
             "github:example/epsilon;id",
             "github:example/epsilon|cat",
             "github:example/epsilon&id",
@@ -2039,5 +2111,53 @@ mod tests {
             )
             .is_err()
         );
+
+        // Reject leading '-' and whitespace in `--model`.
+        assert!(
+            build_remote_daemon_install_command(
+                DaemonServiceScope::User,
+                false,
+                false,
+                Some("--force-env"),
+                None,
+                false,
+                false,
+            )
+            .is_err()
+        );
+        assert!(
+            build_remote_daemon_install_command(
+                DaemonServiceScope::User,
+                false,
+                false,
+                Some("gemini 4"),
+                None,
+                false,
+                false,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn build_remote_nix_install_command_single_quotes_flake_ref() {
+        let cmd = build_remote_nix_install_command("github:example/epsilon?ref=main#default")
+            .expect("quote valid flake ref");
+        assert_eq!(cmd, "sh -s -- 'github:example/epsilon?ref=main#default'");
+        assert!(build_remote_nix_install_command("#bad").is_err());
+        assert!(build_remote_nix_install_command("github:example/{a,b}").is_err());
+    }
+
+    #[test]
+    fn validate_local_bootstrap_stdin_sources_rejects_conflicts() {
+        assert!(validate_local_bootstrap_stdin_sources(false, None, None).is_ok());
+        assert!(validate_local_bootstrap_stdin_sources(true, Some("/tmp/t.json"), None).is_ok());
+        assert!(validate_local_bootstrap_stdin_sources(false, Some("-"), None).is_ok());
+        assert!(validate_local_bootstrap_stdin_sources(false, Some("/tmp/t"), Some("-")).is_ok());
+
+        assert!(validate_local_bootstrap_stdin_sources(true, Some("-"), None).is_err());
+        assert!(validate_local_bootstrap_stdin_sources(true, None, Some("-")).is_err());
+        assert!(validate_local_bootstrap_stdin_sources(false, Some("-"), Some("-")).is_err());
+        assert!(validate_local_bootstrap_stdin_sources(true, Some("-"), Some("-")).is_err());
     }
 }
