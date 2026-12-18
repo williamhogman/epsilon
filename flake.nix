@@ -89,6 +89,9 @@
         && s != ""
         && builtins.match ".*[[:space:][:cntrl:]\"'\\].*" s == null;
 
+      isSafeTmpfilesOwner = s:
+        isSafeTmpfilesToken s && s != "-";
+
       # Pure-lib systemd escaping helpers (no NixOS `utils` dependency so Home Manager can reuse them).
       escapeSystemdExecArg = arg:
         builtins.replaceStrings [ "%" "$" ] [ "%%" "$$" ] (builtins.toJSON (toString arg));
@@ -201,8 +204,8 @@
             fi
             mode="$(${pkgs.coreutils}/bin/stat -L -c '%a' "$env_file")"
             mode_oct=$(( 8#$mode ))
-            if (( (mode_oct & 8#0007) != 0 || (mode_oct & 8#0022) != 0 )); then
-              printf 'epsilon: environmentFile %s has unsafe permissions %s (world access and group/world write are forbidden)\n' "$env_file" "$mode" >&2
+            if (( (mode_oct & 8#7007) != 0 || (mode_oct & 8#0022) != 0 )); then
+              printf 'epsilon: environmentFile %s has unsafe permissions %s (special bits, world access, and group/world write are forbidden)\n' "$env_file" "$mode" >&2
               exit 1
             fi
             while IFS= read -r line || [ -n "$line" ]; do
@@ -266,6 +269,159 @@
           export EPSILON_HOME="$resolved_home"
           exec ${lib.escapeShellArg "${cfg.package}/bin/epsilon"} --no-autostart --home "$resolved_home" ${lib.escapeShellArgs webExecArgs}
         '';
+
+      # Thin ShellCheck-verified bootstrap wrapper shared by apps.<sys>.bootstrap and checks.
+      mkBootstrapApp = pkgs: epsilonPkg:
+        pkgs.writeShellApplication {
+          name = "epsilon-bootstrap";
+          runtimeInputs = [
+            pkgs.coreutils
+            pkgs.gnugrep
+          ];
+          text = ''
+            store_pkg=${lib.escapeShellArg "${epsilonPkg}"}
+            install_profile=1
+            skip_profile_mutation=0
+            service_scope="user"
+            has_binary=0
+            has_local=0
+            expect_service_val=0
+            expect_binary_val=0
+            end_of_opts=0
+            forward_args=()
+
+            for arg in "$@"; do
+              if [ "$end_of_opts" -eq 1 ]; then
+                forward_args+=("$arg")
+                continue
+              fi
+              if [ "$expect_service_val" -eq 1 ]; then
+                service_scope="$arg"
+                expect_service_val=0
+                forward_args+=("$arg")
+                continue
+              fi
+              if [ "$expect_binary_val" -eq 1 ]; then
+                expect_binary_val=0
+                forward_args+=("$arg")
+                continue
+              fi
+              case "$arg" in
+                --)
+                  end_of_opts=1
+                  forward_args+=("$arg")
+                  ;;
+                --no-profile)
+                  install_profile=0
+                  ;;
+                -h|--help|--dry-run)
+                  skip_profile_mutation=1
+                  forward_args+=("$arg")
+                  ;;
+                --local)
+                  has_local=1
+                  forward_args+=("$arg")
+                  ;;
+                --binary)
+                  has_binary=1
+                  expect_binary_val=1
+                  forward_args+=("$arg")
+                  ;;
+                --binary=*)
+                  has_binary=1
+                  forward_args+=("$arg")
+                  ;;
+                --service)
+                  expect_service_val=1
+                  forward_args+=("$arg")
+                  ;;
+                --service=*)
+                  service_scope="''${arg#--service=}"
+                  forward_args+=("$arg")
+                  ;;
+                *)
+                  forward_args+=("$arg")
+                  ;;
+              esac
+            done
+
+            install_to_profile() {
+              local nix_flags=(--extra-experimental-features "nix-command flakes")
+              local subcmd="install"
+              if nix "''${nix_flags[@]}" profile add --help >/dev/null 2>&1; then
+                subcmd="add"
+              fi
+
+              local err_file
+              err_file="$(mktemp)"
+              if nix "''${nix_flags[@]}" profile "$subcmd" "''${profile_args[@]}" "$store_pkg" 2>"$err_file"; then
+                rm -f "$err_file"
+                return 0
+              fi
+
+              # Only on a package/file conflict, replace exact `epsilon` entry and retry.
+              # Real non-conflict errors fail closed without touching an existing profile.
+              if grep -Eiq 'conflict|already|priority' "$err_file"; then
+                rm -f "$err_file"
+                nix "''${nix_flags[@]}" profile remove "''${profile_args[@]}" epsilon >/dev/null 2>&1 \
+                  || nix "''${nix_flags[@]}" profile remove "''${profile_args[@]}" --regex '^epsilon(-[0-9].*)?$' >/dev/null 2>&1 \
+                  || nix "''${nix_flags[@]}" profile remove "''${profile_args[@]}" '^epsilon(-[0-9].*)?$' >/dev/null 2>&1 \
+                  || true
+                nix "''${nix_flags[@]}" profile "$subcmd" "''${profile_args[@]}" "$store_pkg"
+                return $?
+              fi
+
+              cat "$err_file" >&2
+              rm -f "$err_file"
+              return 1
+            }
+
+            profile_installed=0
+            profile_args=()
+            if [ "$install_profile" -eq 1 ] && [ "$skip_profile_mutation" -eq 0 ]; then
+              if command -v nix >/dev/null 2>&1; then
+                if [ "$service_scope" = "system" ]; then
+                  if [ -w /nix/var/nix/profiles/default ] || [ -w /nix/var/nix/profiles ]; then
+                    profile_args=(--profile /nix/var/nix/profiles/default)
+                    install_to_profile
+                    profile_installed=1
+                  fi
+                else
+                  profile_args=()
+                  install_to_profile
+                  profile_installed=1
+                fi
+              else
+                printf 'epsilon-bootstrap: nix not found on PATH; skipping profile install\n' >&2
+              fi
+            fi
+
+            if [ "$service_scope" = "system" ]; then
+              # Never select $HOME/.nix-profile in system mode (often under 0700 /root or user $HOME).
+              if [ "$profile_installed" -eq 1 ] && [ -x "/nix/var/nix/profiles/default/bin/epsilon" ]; then
+                epsilon_bin="/nix/var/nix/profiles/default/bin/epsilon"
+              else
+                epsilon_bin="$store_pkg/bin/epsilon"
+              fi
+            elif [ "$profile_installed" -eq 1 ] && [ -n "''${HOME:-}" ] && [ -x "$HOME/.nix-profile/bin/epsilon" ]; then
+              epsilon_bin="$HOME/.nix-profile/bin/epsilon"
+            elif [ "$profile_installed" -eq 1 ] && [ -x "/nix/var/nix/profiles/default/bin/epsilon" ]; then
+              epsilon_bin="/nix/var/nix/profiles/default/bin/epsilon"
+            else
+              epsilon_bin="$store_pkg/bin/epsilon"
+            fi
+
+            cmd_args=(mesh bootstrap)
+            if [ "$has_local" -eq 0 ]; then
+              cmd_args+=(--local)
+            fi
+            if [ "$has_binary" -eq 0 ]; then
+              cmd_args+=(--binary "$epsilon_bin")
+            fi
+
+            exec "$epsilon_bin" "''${cmd_args[@]}" "''${forward_args[@]}"
+          '';
+        };
 
       # Shared services.epsilon options across NixOS, nix-darwin, and Home Manager.
       mkCommonOptions = { lib, pkgs, defaultHomeDir, homeDirType, extraIrohOptions ? { } }: {
@@ -521,54 +677,7 @@
       apps = forAll (pkgs:
         let
           epsilonPkg = self.packages.${pkgs.stdenv.hostPlatform.system}.epsilon;
-          bootstrapApp = pkgs.writeShellApplication {
-            name = "epsilon-bootstrap";
-            text = ''
-              store_pkg=${lib.escapeShellArg "${epsilonPkg}"}
-              install_profile=1
-              skip_profile_mutation=0
-              forward_args=()
-
-              for arg in "$@"; do
-                case "$arg" in
-                  --no-profile)
-                    install_profile=0
-                    ;;
-                  -h|--help|--dry-run)
-                    skip_profile_mutation=1
-                    forward_args+=("$arg")
-                    ;;
-                  *)
-                    forward_args+=("$arg")
-                    ;;
-                esac
-              done
-
-              if [ "$install_profile" -eq 1 ] && [ "$skip_profile_mutation" -eq 0 ]; then
-                if command -v nix >/dev/null 2>&1; then
-                  nix_flags=(--extra-experimental-features "nix-command flakes")
-                  nix "''${nix_flags[@]}" profile remove --regex '.*epsilon.*' >/dev/null 2>&1 \
-                    || nix "''${nix_flags[@]}" profile remove epsilon >/dev/null 2>&1 \
-                    || true
-                  if ! nix "''${nix_flags[@]}" profile add "$store_pkg"; then
-                    nix "''${nix_flags[@]}" profile install "$store_pkg"
-                  fi
-                else
-                  printf 'epsilon-bootstrap: nix not found on PATH; skipping profile install\n' >&2
-                fi
-              fi
-
-              if [ "$install_profile" -eq 1 ] && [ "$skip_profile_mutation" -eq 0 ] && [ -n "''${HOME:-}" ] && [ -x "$HOME/.nix-profile/bin/epsilon" ]; then
-                epsilon_bin="$HOME/.nix-profile/bin/epsilon"
-              elif [ "$install_profile" -eq 1 ] && [ "$skip_profile_mutation" -eq 0 ] && [ -x "/nix/var/nix/profiles/default/bin/epsilon" ]; then
-                epsilon_bin="/nix/var/nix/profiles/default/bin/epsilon"
-              else
-                epsilon_bin="$store_pkg/bin/epsilon"
-              fi
-
-              exec "$epsilon_bin" mesh bootstrap --local --binary "$epsilon_bin" "''${forward_args[@]}"
-            '';
-          };
+          bootstrapApp = mkBootstrapApp pkgs epsilonPkg;
         in {
           default = {
             type = "app";
@@ -643,8 +752,8 @@
                     message = "services.epsilon.homeDir must be a canonical single-line absolute runtime path outside ${builtins.storeDir} (got: ${cfg.homeDir}).";
                   }
                   {
-                    assertion = stateDirectory != null || (isSafeTmpfilesToken cfg.homeDir && isSafeTmpfilesToken cfg.user && isSafeTmpfilesToken cfg.group);
-                    message = "services.epsilon.homeDir, user, and group must not contain whitespace, quotes, backslashes, or control characters when managed via systemd.tmpfiles.rules.";
+                    assertion = stateDirectory != null || (isSafeTmpfilesToken cfg.homeDir && isSafeTmpfilesOwner cfg.user && isSafeTmpfilesOwner cfg.group);
+                    message = "services.epsilon.homeDir, user, and group must not contain whitespace, quotes, backslashes, or control characters (and user/group must not be \"-\") when managed via systemd.tmpfiles.rules.";
                   }
                   {
                     assertion = !cfg.iroh.openFirewall || (cfg.iroh.port != null && cfg.iroh.relayMode != "local");
@@ -678,7 +787,7 @@
                 ];
 
                 systemd.tmpfiles.rules = lib.mkIf (stateDirectory == null) [
-                  "d ${cfg.homeDir} 0700 ${cfg.user} ${cfg.group} -"
+                  "d ${escapeSystemdUnquotedPath cfg.homeDir} 0700 ${escapeSystemdUnquotedPath cfg.user} ${escapeSystemdUnquotedPath cfg.group} -"
                 ];
 
                 systemd.services.epsilon = {
@@ -1362,6 +1471,12 @@
               tmpfilesEval = evalNixos {
                 homeDir = "/srv/epsilon";
               };
+              pctTmpfilesEval = evalNixos {
+                homeDir = "/srv/epsilon%m";
+              };
+              varLibPctTmpfilesEval = evalNixos {
+                homeDir = "/var/lib/epsilon%m";
+              };
               negCases = [
                 (evalNixos { environmentFile = "/nix/store/fake-secret.env"; })
                 (evalNixos { environmentFile = contextSecret; })
@@ -1372,6 +1487,8 @@
                 (evalNixos { joinCertFile = "/nix/store/fake-join.cert"; })
                 (evalNixos { homeDir = "/nix/store/fake-home"; })
                 (evalNixos { homeDir = "/srv/bad home"; })
+                (evalNixos { homeDir = "/srv/epsilon"; createUser = false; user = "-"; })
+                (evalNixos { homeDir = "/srv/epsilon"; createUser = false; group = "-"; })
                 (evalNixos { iroh.relayMode = "ftp://relay.example.com"; })
                 (evalNixos { iroh.relayMode = "invalid-mode"; })
                 (evalNixos { iroh.port = 0; })
@@ -1419,6 +1536,12 @@
             && failedAssertions tmpfilesEval == [ ]
             && !(tmpfilesEval.config.systemd.services.epsilon.serviceConfig ? StateDirectory)
             && builtins.elem "d /srv/epsilon 0700 epsilon epsilon -" tmpfilesEval.config.systemd.tmpfiles.rules
+            && failedAssertions pctTmpfilesEval == [ ]
+            && !(pctTmpfilesEval.config.systemd.services.epsilon.serviceConfig ? StateDirectory)
+            && builtins.elem "d /srv/epsilon%%m 0700 epsilon epsilon -" pctTmpfilesEval.config.systemd.tmpfiles.rules
+            && failedAssertions varLibPctTmpfilesEval == [ ]
+            && !(varLibPctTmpfilesEval.config.systemd.services.epsilon.serviceConfig ? StateDirectory)
+            && builtins.elem "d /var/lib/epsilon%%m 0700 epsilon epsilon -" varLibPctTmpfilesEval.config.systemd.tmpfiles.rules
             && builtins.all (e: failedAssertions e != [ ]) negCases;
 
           # nix-darwin module evaluation check (all systems).
@@ -1702,7 +1825,7 @@
             fi
             rm -f "$root/daemon.env" "$root/real.env"
 
-            # 4. Mode 0644 and 0660 must fail closed.
+            # 4. Mode 0644, 0660, and special bits (1600) must fail closed.
             printf 'GEMINI_API_KEY=ok\n' > "$root/daemon.env"
             chmod 0644 "$root/daemon.env"
             if "${wrapperWithEnv}" >/dev/null 2>&1; then
@@ -1712,6 +1835,11 @@
             chmod 0660 "$root/daemon.env"
             if "${wrapperWithEnv}" >/dev/null 2>&1; then
               echo "FAIL: 0660 env file unexpectedly succeeded" >&2
+              exit 1
+            fi
+            chmod 1600 "$root/daemon.env"
+            if "${wrapperWithEnv}" >/dev/null 2>&1; then
+              echo "FAIL: 1600 (sticky bit) env file unexpectedly succeeded" >&2
               exit 1
             fi
 
@@ -1749,12 +1877,155 @@
 
             echo "PASS: launchd-env-wrapper-test" > "$out"
           '';
+
+          # Runtime bash test covering apps.<sys>.bootstrap argument parsing, --service system,
+          # duplicate --binary/--local suppression, -- terminator, and non-destructive profile add.
+          fakeBootstrapEpsilon = pkgs.writeShellScriptBin "epsilon" ''
+            printf 'BIN=%s\n' "$0"
+            printf 'ARGC=%s\n' "$#"
+            for a in "$@"; do
+              printf 'ARG=%s\n' "$a"
+            done
+          '';
+          testBootstrapApp = mkBootstrapApp pkgs fakeBootstrapEpsilon;
+          bootstrapWrapperTest = pkgs.runCommand "check-bootstrap-wrapper" { } ''
+            set -euo pipefail
+            workdir="$(mktemp -d)"
+            trap 'rm -rf "$workdir"' EXIT
+
+            bootstrap_bin="${testBootstrapApp}/bin/epsilon-bootstrap"
+            store_bin="${fakeBootstrapEpsilon}/bin/epsilon"
+
+            # Create a fake $HOME/.nix-profile/bin/epsilon to verify user vs system selection.
+            fake_home="$workdir/home"
+            mkdir -p "$fake_home/.nix-profile/bin" "$workdir/fakebin"
+            cat > "$fake_home/.nix-profile/bin/epsilon" <<'SH'
+#!/bin/sh
+printf 'BIN=%s\n' "$0"
+for a in "$@"; do
+  printf 'ARG=%s\n' "$a"
+done
+SH
+            chmod +x "$fake_home/.nix-profile/bin/epsilon"
+
+            # Helper to create a configurable fake `nix` binary logging all invocations.
+            make_fake_nix() {
+              local mode="$1"
+              cat > "$workdir/fakebin/nix" <<SH
+#!/bin/sh
+printf '%s\n' "\$*" >> "$workdir/nix.log"
+case "\$*" in
+  *"profile add --help"*)
+    if [ "$mode" = "old_nix" ]; then
+      exit 1
+    fi
+    exit 0
+    ;;
+  *"profile add"*)
+    if [ "$mode" = "conflict" ] && [ ! -f "$workdir/removed" ]; then
+      echo "error: An existing package already provides bin/epsilon" >&2
+      exit 1
+    fi
+    if [ "$mode" = "real_err" ]; then
+      echo "error: disk full" >&2
+      exit 1
+    fi
+    exit 0
+    ;;
+  *"profile remove"*)
+    touch "$workdir/removed"
+    exit 0
+    ;;
+  *"profile install"*)
+    exit 0
+    ;;
+esac
+exit 0
+SH
+              chmod +x "$workdir/fakebin/nix"
+            }
+
+            # 1. --service system and --service=system NEVER select $HOME/.nix-profile/bin/epsilon.
+            make_fake_nix "ok"
+            : > "$workdir/nix.log"
+            out_sys="$(HOME="$fake_home" PATH="$workdir/fakebin:$PATH" "$bootstrap_bin" --service system)"
+            printf '%s\n' "$out_sys" | ${pkgs.gnugrep}/bin/grep -Fq "BIN=$store_bin"
+            printf '%s\n' "$out_sys" | ${pkgs.gnugrep}/bin/grep -Fq "ARG=$store_bin"
+            if printf '%s\n' "$out_sys" | ${pkgs.gnugrep}/bin/grep -Fq ".nix-profile"; then
+              echo "FAIL: --service system leaked .nix-profile path" >&2
+              exit 1
+            fi
+
+            out_sys_eq="$(HOME="$fake_home" PATH="$workdir/fakebin:$PATH" "$bootstrap_bin" --service=system)"
+            printf '%s\n' "$out_sys_eq" | ${pkgs.gnugrep}/bin/grep -Fq "BIN=$store_bin"
+            if printf '%s\n' "$out_sys_eq" | ${pkgs.gnugrep}/bin/grep -Fq ".nix-profile"; then
+              echo "FAIL: --service=system leaked .nix-profile path" >&2
+              exit 1
+            fi
+
+            # 2. User mode: clean profile add succeeds without calling remove/install and selects ~/.nix-profile.
+            : > "$workdir/nix.log"
+            out_user="$(HOME="$fake_home" PATH="$workdir/fakebin:$PATH" "$bootstrap_bin")"
+            printf '%s\n' "$out_user" | ${pkgs.gnugrep}/bin/grep -Fq "BIN=$fake_home/.nix-profile/bin/epsilon"
+            if ${pkgs.gnugrep}/bin/grep -q "profile remove\|profile install" "$workdir/nix.log"; then
+              echo "FAIL: clean user add called remove or install" >&2
+              exit 1
+            fi
+
+            # 3. Conflict mode: tries add first, then removes exact `epsilon` (never .*epsilon.*), then retries add.
+            rm -f "$workdir/removed"
+            : > "$workdir/nix.log"
+            make_fake_nix "conflict"
+            HOME="$fake_home" PATH="$workdir/fakebin:$PATH" "$bootstrap_bin" >/dev/null
+            ${pkgs.gnugrep}/bin/grep -Fq "profile remove epsilon" "$workdir/nix.log"
+            if ${pkgs.gnugrep}/bin/grep -Fq ".*epsilon.*" "$workdir/nix.log"; then
+              echo "FAIL: over-broad .*epsilon.* regex used" >&2
+              exit 1
+            fi
+
+            # 4. Real non-conflict error fails closed without calling remove or profile install.
+            : > "$workdir/nix.log"
+            make_fake_nix "real_err"
+            if err_out="$(HOME="$fake_home" PATH="$workdir/fakebin:$PATH" "$bootstrap_bin" 2>&1)"; then
+              echo "FAIL: real profile add error unexpectedly succeeded" >&2
+              exit 1
+            fi
+            printf '%s\n' "$err_out" | ${pkgs.gnugrep}/bin/grep -Fq "disk full"
+            if ${pkgs.gnugrep}/bin/grep -q "profile remove\|profile install" "$workdir/nix.log"; then
+              echo "FAIL: real error triggered remove or install fallback" >&2
+              exit 1
+            fi
+
+            # 5. Older Nix (<2.20): profile add --help fails -> calls profile install directly.
+            : > "$workdir/nix.log"
+            make_fake_nix "old_nix"
+            HOME="$fake_home" PATH="$workdir/fakebin:$PATH" "$bootstrap_bin" >/dev/null
+            ${pkgs.gnugrep}/bin/grep -Fq "profile install ${fakeBootstrapEpsilon}" "$workdir/nix.log"
+
+            # 6. Deduplicate --binary, --binary=..., and --local, and stop wrapper parsing at --.
+            out_bin="$("$bootstrap_bin" --no-profile --dry-run --binary /usr/bin/true)"
+            [ "$(printf '%s\n' "$out_bin" | ${pkgs.gnugrep}/bin/grep -c '^ARG=--binary$')" -eq 1 ]
+            printf '%s\n' "$out_bin" | ${pkgs.gnugrep}/bin/grep -Fq "ARG=/usr/bin/true"
+
+            out_bin_eq="$("$bootstrap_bin" --no-profile --dry-run --binary=/usr/bin/true)"
+            [ "$(printf '%s\n' "$out_bin_eq" | ${pkgs.gnugrep}/bin/grep -c '^ARG=--binary')" -eq 1 ]
+
+            out_local="$("$bootstrap_bin" --no-profile --dry-run --local)"
+            [ "$(printf '%s\n' "$out_local" | ${pkgs.gnugrep}/bin/grep -c '^ARG=--local$')" -eq 1 ]
+
+            out_eoo="$("$bootstrap_bin" --no-profile -- --no-profile --local)"
+            printf '%s\n' "$out_eoo" | ${pkgs.gnugrep}/bin/grep -Fq "ARG=--"
+            printf '%s\n' "$out_eoo" | ${pkgs.gnugrep}/bin/grep -Fq "ARG=--no-profile"
+
+            echo "PASS: bootstrap-wrapper-test" > "$out"
+          '';
         in {
           overlay-eval = mkEvalCheck "overlay-eval" overlayOk;
           darwin-module-eval = mkEvalCheck "darwin-module-eval" darwinOk;
           home-manager-module-eval-linux = mkEvalCheck "home-manager-module-eval-linux" hmLinuxOk;
           home-manager-module-eval-darwin = mkEvalCheck "home-manager-module-eval-darwin" hmDarwinOk;
           launchd-env-wrapper-test = launchdEnvWrapperTest;
+          bootstrap-wrapper-test = bootstrapWrapperTest;
         } // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
           nixos-module-eval = mkEvalCheck "nixos-module-eval" nixosOk;
         });
