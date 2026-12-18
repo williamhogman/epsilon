@@ -60,6 +60,7 @@ impl Drop for SessionDriverGuard {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if !self.loop_exited {
                 dispatch.in_turn = false;
+                dispatch.in_compact = false;
                 dispatch.running = false;
                 dispatch.pending_cancel_reason = None;
             }

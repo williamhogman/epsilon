@@ -2429,3 +2429,189 @@ async fn session_cancel_on_hung_model_stream_returns_promptly_and_unblocks_swarm
     drop(client);
     running.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn session_cancel_and_swarm_kill_unblock_hung_session_compact() {
+    struct HungCompactModel {
+        compact_entered: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl ModelClient for HungCompactModel {
+        async fn stream_turn(&self, req: ModelRequest) -> CoreResult<ModelEventStream> {
+            let is_compact = req
+                .system_instruction
+                .as_deref()
+                .is_some_and(|s| s.contains("compaction summary"));
+            if is_compact {
+                self.compact_entered.notify_waiters();
+                return futures::future::pending::<CoreResult<ModelEventStream>>().await;
+            }
+            Ok(Box::pin(stream::iter(vec![
+                Ok(ModelStreamEvent::TextDelta {
+                    text: "ok".to_owned(),
+                    thought_signature: None,
+                }),
+                Ok(ModelStreamEvent::Done {
+                    usage: Some(TokenUsage::default()),
+                    finish_reason: Some("STOP".to_owned()),
+                }),
+            ])))
+        }
+    }
+
+    let home = TempDir::new().expect("home tempdir");
+    let repo = TempDir::new().expect("repo tempdir");
+    init_git_repo(repo.path());
+
+    let compact_entered = Arc::new(Notify::new());
+    let model = Arc::new(HungCompactModel {
+        compact_entered: Arc::clone(&compact_entered),
+    });
+    let cfg = DaemonConfig::for_home_dir(home.path()).with_model(model);
+    let running = DaemonServer::bind(cfg).await.expect("bind daemon").spawn();
+    let client = RpcClient::connect_unix(running.socket_path())
+        .await
+        .expect("connect");
+
+    // 1. Solo session: hung `session.compact` must be unblocked promptly by `session.cancel`.
+    let sid = client
+        .call(
+            "session.create",
+            json!({ "workspace_path": repo.path().to_string_lossy(), "title": "hung-compact-solo" }),
+        )
+        .await
+        .expect("session.create")["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    client
+        .call(
+            "session.prompt",
+            json!({ "session_id": sid, "text": "seed history", "wait": true }),
+        )
+        .await
+        .expect("seed prompt");
+
+    let entered1 = compact_entered.notified();
+    tokio::pin!(entered1);
+    entered1.as_mut().enable();
+
+    let sock1 = running.socket_path().to_path_buf();
+    let sid_clone = sid.clone();
+    let compact_task1 = tokio::spawn(async move {
+        let c = RpcClient::connect_unix(&sock1).await.expect("connect");
+        c.call("session.compact", json!({ "session_id": sid_clone }))
+            .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), entered1)
+        .await
+        .expect("solo session.compact entered hung model stream");
+
+    let cancel_started = tokio::time::Instant::now();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        client.call(
+            "session.cancel",
+            json!({ "session_id": sid, "reason": "abort hung compact" }),
+        ),
+    )
+    .await
+    .expect("session.cancel must not deadlock on hung session.compact")
+    .expect("session.cancel ok");
+
+    let compact_res1 = tokio::time::timeout(Duration::from_secs(2), compact_task1)
+        .await
+        .expect("hung session.compact must return promptly after session.cancel")
+        .expect("join compact task");
+    assert!(
+        compact_res1.is_err(),
+        "cancelled compaction must return error, got {compact_res1:?}"
+    );
+    assert!(
+        cancel_started.elapsed() < Duration::from_secs(1),
+        "session.cancel on hung compact took too long: {:?}",
+        cancel_started.elapsed()
+    );
+
+    // 2. Swarm worker: hung `session.compact` must be unblocked promptly by `swarm.kill`.
+    client
+        .call(
+            "swarm.create",
+            json!({
+                "title": "Hung Compact Swarm",
+                "swarm_id": "sw-hung-compact",
+                "base_repo_path": repo.path().to_string_lossy(),
+            }),
+        )
+        .await
+        .expect("swarm.create");
+    let worker_sid = client
+        .call(
+            "swarm.add",
+            json!({
+                "swarm_id": "sw-hung-compact",
+                "name": "worker-compact",
+                "workspace_mode": "inherit",
+                "start": false,
+            }),
+        )
+        .await
+        .expect("swarm.add")["members"][0]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    client
+        .call(
+            "session.prompt",
+            json!({ "session_id": worker_sid, "text": "seed worker history", "wait": true }),
+        )
+        .await
+        .expect("seed worker prompt");
+
+    let entered2 = compact_entered.notified();
+    tokio::pin!(entered2);
+    entered2.as_mut().enable();
+
+    let sock2 = running.socket_path().to_path_buf();
+    let wsid_clone = worker_sid.clone();
+    let compact_task2 = tokio::spawn(async move {
+        let c = RpcClient::connect_unix(&sock2).await.expect("connect");
+        c.call("session.compact", json!({ "session_id": wsid_clone }))
+            .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), entered2)
+        .await
+        .expect("worker session.compact entered hung model stream");
+
+    let kill_started = tokio::time::Instant::now();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        client.call(
+            "swarm.kill",
+            json!({ "swarm_id": "sw-hung-compact", "member": "worker-compact", "force": true }),
+        ),
+    )
+    .await
+    .expect("swarm.kill must not deadlock on hung session.compact")
+    .expect("swarm.kill ok");
+
+    let compact_res2 = tokio::time::timeout(Duration::from_secs(2), compact_task2)
+        .await
+        .expect("worker session.compact must return promptly after swarm.kill")
+        .expect("join worker compact task");
+    assert!(
+        compact_res2.is_err(),
+        "killed compaction must return error, got {compact_res2:?}"
+    );
+    assert!(
+        kill_started.elapsed() < Duration::from_secs(1),
+        "swarm.kill on hung compact took too long: {:?}",
+        kill_started.elapsed()
+    );
+
+    drop(client);
+    running.shutdown().await.expect("shutdown");
+}

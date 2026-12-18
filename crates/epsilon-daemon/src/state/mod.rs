@@ -202,6 +202,7 @@ pub(crate) enum PendingSessionWork {
 struct DispatchState {
     running: bool,
     in_turn: bool,
+    in_compact: bool,
     /// Count of live `run_session_driver` tasks for this session (including post-loop
     /// swarm state teardown). Incremented alongside `running = true` in `begin_driver`
     /// and decremented in `SessionDriverGuard::drop`.
@@ -371,7 +372,7 @@ impl DaemonState {
         ) {
             (Some(m), g, _o) => (m, g, None, None),
             (None, None, None) => {
-                let init = MultiProviderModelClient::from_env();
+                let init = MultiProviderModelClient::from_env_with_home_dir(&config.home_dir);
                 let combined_err = init.combined_auth_error();
                 if let Some(ref reason) = combined_err {
                     warn!("No model provider clients are configured: {reason}");

@@ -601,14 +601,15 @@ impl DaemonState {
             .await
             .map_err(map_core_err)?;
 
-        // Arm `control.request_cancel` ONLY while a turn is genuinely executing (`in_turn == true`)
-        // under the dispatch lock so an unconsumed cancel can never poison a future prompt.
+        // Arm `control.request_cancel` ONLY while a turn or model-backed compaction is genuinely
+        // executing (`in_turn || in_compact`) under the dispatch lock so an unconsumed cancel can
+        // never poison a future prompt while still waking hung `session.compact` streams.
         let armed_in_turn = {
             let mut dispatch = record
                 .dispatch
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if dispatch.in_turn {
+            if dispatch.in_turn || dispatch.in_compact {
                 record.control().request_cancel(params.reason.clone());
                 dispatch.pending_cancel_reason = params.reason.clone();
                 true
@@ -833,10 +834,22 @@ impl DaemonState {
             }));
         }
 
+        struct InCompactGuard<'a>(&'a SessionRecord);
+        impl Drop for InCompactGuard<'_> {
+            fn drop(&mut self) {
+                let mut dispatch = self
+                    .0
+                    .dispatch
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                dispatch.in_compact = false;
+            }
+        }
+
         let mut driver_guard = driver_guard.expect("idle compact acquired driver guard");
         let compact_result: Result<Option<SessionEntry>, RpcError> = async {
             let mut agent = record.agent.lock().await;
-            {
+            let _in_compact_guard = {
                 let mut dispatch = record
                     .dispatch
                     .lock()
@@ -860,7 +873,9 @@ impl DaemonState {
                         ),
                     ));
                 }
-            }
+                dispatch.in_compact = true;
+                InCompactGuard(&record)
+            };
 
             if explicit_summary.is_none() && keep_recent_opt.is_none() {
                 let entry = agent

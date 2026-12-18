@@ -1162,7 +1162,6 @@ impl OsProcessRunner {
         let subscribers = Arc::clone(&self.exit_subscribers);
         let pending_exit_deliveries = Arc::clone(&self.pending_exit_deliveries);
         let active_pgids = Arc::clone(&self.active_pgids);
-        let kill_grace_ms = self.kill_grace_ms;
 
         tokio::spawn(async move {
             let status = child.wait().await;
@@ -1179,11 +1178,6 @@ impl OsProcessRunner {
                 let _ = stderr_task.await;
             })
             .await;
-
-            // Mop up any lingering background grandchildren in this process group if killed.
-            if killed.load(Ordering::SeqCst) {
-                terminate_process_group(pgid, kill_grace_ms).await;
-            }
 
             let finished_at = clock.now_ms();
             if let Some(completed_info) = finalize_reaped_task_state(
