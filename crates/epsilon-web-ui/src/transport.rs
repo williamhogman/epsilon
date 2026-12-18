@@ -338,6 +338,11 @@ pub enum WebAction {
         #[serde(default)]
         since_seq: u64,
     },
+    TailBoard {
+        swarm_id: SwarmId,
+        #[serde(default)]
+        since_seq: u64,
+    },
     PostBoard {
         swarm_id: SwarmId,
         from: String,

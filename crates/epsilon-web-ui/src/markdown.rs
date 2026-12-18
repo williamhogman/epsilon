@@ -160,9 +160,13 @@ pub fn strip_ansi(input: &str) -> String {
                     i += 1;
                 }
             }
-            // Charset designation sequences like ESC '(' B, ESC ')' 0
+            // Charset designation sequences like ESC '(' B, ESC ')' 0 (only skip 3rd byte if printable ASCII)
             b'(' | b')' | b'*' | b'+' | b'-' | b'.' | b'/' => {
-                i = (i + 3).min(bytes.len());
+                if i + 2 < bytes.len() && (0x20..=0x7e).contains(&bytes[i + 2]) {
+                    i += 3;
+                } else {
+                    i += 2;
+                }
             }
             // 2-byte Fe / Fp / Fs ESC sequence (0x30..=0x7e)
             0x30..=0x7e => {
@@ -1331,8 +1335,9 @@ mod tests {
             ),
             "hello link"
         );
-        // Charset designation + lone trailing ESC + UTF-8 preserved
+        // Charset designation + lone trailing ESC + UTF-8 preserved (including non-ASCII after ESC '(')
         assert_eq!(strip_ansi("\x1b(B✓ café \x1b[2Kdone\x1b"), "✓ café done");
+        assert_eq!(strip_ansi("\x1b(é"), "é");
         assert!(!strip_ansi("\x1b[31merr\x1b[0m").contains('\x1b'));
     }
 

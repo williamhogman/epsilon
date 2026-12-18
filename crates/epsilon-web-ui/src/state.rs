@@ -817,7 +817,10 @@ enum PendingRequest {
     SwarmCreate,
     SwarmStatus(SwarmId),
     BoardTail(SwarmId),
-    BoardList(SwarmId),
+    BoardList {
+        swarm_id: SwarmId,
+        since_seq: u64,
+    },
     ProjectList,
     UserAgentStatus,
     UserAgentInit,
@@ -889,7 +892,7 @@ impl PendingRequest {
             Self::SwarmCreate => "swarm.create",
             Self::SwarmStatus(_) => "swarm.status",
             Self::BoardTail(_) => "board.tail",
-            Self::BoardList(_) => "board.list",
+            Self::BoardList { .. } => "board.list",
             Self::ProjectList => "project.list",
             Self::UserAgentStatus => "user_agent.status",
             Self::UserAgentInit => "user_agent.init",
@@ -973,7 +976,7 @@ impl PendingRequest {
             | Self::SwarmList
             | Self::SwarmStatus(_)
             | Self::BoardTail(_)
-            | Self::BoardList(_)
+            | Self::BoardList { .. }
             | Self::ProjectList
             | Self::UserAgentStatus
             | Self::ModelsList
@@ -1105,6 +1108,8 @@ pub struct WebUiState {
     pub last_swarm_session: BTreeMap<String, SessionId>,
     /// Whether `EventScope::Global` is already subscribed on the current WS connection (`WUI-P0-15`).
     global_subscribed: bool,
+    /// True after a disconnect/reconnect drop until `Connected` completes `resubscribe_after_reconnect`.
+    needs_resubscribe: bool,
     /// Active subscribed scopes on the current WS connection (`WUI-P0-15`).
     subscribed_scopes: BTreeSet<EventScope>,
     /// Sidebar toggle showing collapsed `self-reflect` background sessions (`WUI-P0-08`).
@@ -1245,6 +1250,7 @@ impl WebUiState {
             session_open_seq: 0,
             last_swarm_session: BTreeMap::new(),
             global_subscribed: false,
+            needs_resubscribe: false,
             subscribed_scopes: BTreeSet::new(),
             show_reflections: false,
             agents_show_retired: false,
@@ -1850,7 +1856,9 @@ impl WebUiState {
             UiEvent::SwitchView { view } => match view {
                 WebView::Tree => {
                     self.active_modal = ActiveModal::Branches;
-                    if let Some(session_id) = self.active_session_id.clone() {
+                    if !self.is_viewing_remote()
+                        && let Some(session_id) = self.active_session_id.clone()
+                    {
                         let _ = self.dispatch_action(WebAction::OpenTree { session_id }, transport);
                     }
                 }
@@ -1864,6 +1872,8 @@ impl WebUiState {
                 }
                 WebView::Inbox => {
                     self.active_view = WebView::Inbox;
+                    self.remote_session_view = None;
+                    self.active_swarm_host_peer = None;
                     if self.inbox_projection.items.is_empty()
                         && self.inbox_approvals.is_empty()
                         && self.inbox_cards.is_empty()
@@ -1901,8 +1911,7 @@ impl WebUiState {
                 // or between Attention Inbox and Transcript when no swarm is active.
                 self.inspector_open = false;
                 if self.active_view == WebView::Swarm && self.swarm_tab == SwarmTab::Board {
-                    self.active_view = WebView::Transcript;
-                    self.swarm_tab = SwarmTab::Chat;
+                    self.switch_active_swarm_to_chat(transport);
                 } else if self.active_swarm_key().is_some() {
                     self.active_view = WebView::Swarm;
                     self.swarm_tab = SwarmTab::Board;
@@ -1914,6 +1923,14 @@ impl WebUiState {
                     self.active_view = WebView::Transcript;
                 } else {
                     self.active_view = WebView::Inbox;
+                    self.remote_session_view = None;
+                    self.active_swarm_host_peer = None;
+                    if self.inbox_projection.items.is_empty()
+                        && self.inbox_approvals.is_empty()
+                        && self.inbox_cards.is_empty()
+                    {
+                        self.inbox_loading = true;
+                    }
                     let _ = self.dispatch_action(WebAction::RefreshInbox, transport);
                 }
             }
@@ -1935,7 +1952,9 @@ impl WebUiState {
                     }
                     InspectorTab::Tree => {
                         self.active_modal = ActiveModal::Branches;
-                        if let Some(session_id) = self.active_session_id.clone() {
+                        if !self.is_viewing_remote()
+                            && let Some(session_id) = self.active_session_id.clone()
+                        {
                             let _ =
                                 self.dispatch_action(WebAction::OpenTree { session_id }, transport);
                         }
@@ -1947,6 +1966,8 @@ impl WebUiState {
                     }
                     InspectorTab::Inbox => {
                         self.active_view = WebView::Inbox;
+                        self.remote_session_view = None;
+                        self.active_swarm_host_peer = None;
                         if self.inbox_projection.items.is_empty()
                             && self.inbox_approvals.is_empty()
                             && self.inbox_cards.is_empty()
@@ -1960,6 +1981,8 @@ impl WebUiState {
             UiEvent::OpenInbox => {
                 self.active_view = WebView::Inbox;
                 self.active_modal = ActiveModal::None;
+                self.remote_session_view = None;
+                self.active_swarm_host_peer = None;
                 if self.inbox_projection.items.is_empty()
                     && self.inbox_approvals.is_empty()
                     && self.inbox_cards.is_empty()
@@ -1972,37 +1995,7 @@ impl WebUiState {
                 self.swarm_tab = tab;
                 match tab {
                     SwarmTab::Chat => {
-                        self.active_view = WebView::Transcript;
-                        if let Some(key) = self.active_swarm_key() {
-                            let belongs = self
-                                .active_session_id
-                                .as_ref()
-                                .is_some_and(|sid| self.session_belongs_to_swarm(sid, &key));
-                            if !belongs {
-                                if let Some(member_name) = self.pick_default_swarm_member(&key) {
-                                    self.handle_ui_event_inner(
-                                        UiEvent::JumpToWorker {
-                                            name: member_name,
-                                            swarm_id: Some(key.swarm_id.as_str().to_owned()),
-                                            host_peer: key.host_peer,
-                                        },
-                                        transport,
-                                    );
-                                } else {
-                                    // Never show another swarm's transcript under this swarm's Chat tab (`WUI-P0-06`).
-                                    self.save_active_session_to_cache();
-                                    self.session_open_seq = self.session_open_seq.wrapping_add(1);
-                                    self.active_session_id = None;
-                                    self.session_meta = None;
-                                    self.transcript.clear();
-                                    self.tree_entries.clear();
-                                    self.rendered_entry_ids.clear();
-                                    self.pending_session_title = None;
-                                    self.session_loading = false;
-                                    self.bump_transcript_version();
-                                }
-                            }
-                        }
+                        self.switch_active_swarm_to_chat(transport);
                     }
                     SwarmTab::Board => {
                         self.active_view = WebView::Swarm;
@@ -2274,6 +2267,10 @@ impl WebUiState {
                 skills,
                 workspace_mode,
             } => {
+                if self.guard_remote_mutation() {
+                    self.active_modal = ActiveModal::None;
+                    return;
+                }
                 let ws = workspace_path.trim();
                 if ws.is_empty() {
                     self.set_info_banner("Workspace path is required.");
@@ -2505,8 +2502,12 @@ impl WebUiState {
                             },
                             transport,
                         );
+                    } else {
+                        self.set_info_banner("Read-only remote view — mutations are disabled");
                     }
-                } else if let Some(session_id) = self.active_session_id.clone() {
+                } else if !self.guard_remote_mutation()
+                    && let Some(session_id) = self.active_session_id.clone()
+                {
                     self.queued_prompts.clear();
                     let _ = self.dispatch_action(WebAction::CancelTurn { session_id }, transport);
                 }
@@ -2666,6 +2667,8 @@ impl WebUiState {
                 if let Some(remote_peer) = key.host_peer.clone()
                     && self.is_remote_peer(&remote_peer)
                 {
+                    // Clear any remote session banner from another peer when switching swarm boards (`WUI-P0-13`).
+                    self.remote_session_view = None;
                     self.switch_active_swarm_key(key.clone());
                     self.swarm_roster = self.swarm_rosters.get(&key).cloned();
                     self.swarm_loading = switching
@@ -3659,10 +3662,14 @@ impl WebUiState {
                 ) {
                     self.initial_remote_gateway_refreshed = false;
                     self.global_subscribed = false;
+                    self.needs_resubscribe = true;
                     self.subscribed_scopes.clear();
                 }
-                if matches!(status, ConnectionStatus::Connected) && was_reconnecting {
+                if matches!(status, ConnectionStatus::Connected)
+                    && (was_reconnecting || self.needs_resubscribe)
+                {
                     self.initial_remote_gateway_refreshed = false;
+                    self.needs_resubscribe = false;
                     self.resubscribe_after_reconnect(transport);
                 }
             }
@@ -3935,12 +3942,15 @@ impl WebUiState {
                 );
                 transport.enqueue_request(status_req)?;
                 let since_seq = self.board_messages.last().map(|m| m.seq).unwrap_or(0);
-                let tail_req = self.alloc_request(
-                    "board.tail",
+                let list_req = self.alloc_request(
+                    "board.list",
                     json!({ "swarm_id": swarm_id, "since_seq": since_seq }),
-                    PendingRequest::BoardTail(swarm_id.clone()),
+                    PendingRequest::BoardList {
+                        swarm_id: swarm_id.clone(),
+                        since_seq,
+                    },
                 );
-                transport.enqueue_request(tail_req)?;
+                transport.enqueue_request(list_req)?;
                 let scope = EventScope::Swarm(swarm_id);
                 if self.subscribed_scopes.insert(scope.clone()) {
                     let after_seq = self.after_seq(&scope);
@@ -3959,9 +3969,23 @@ impl WebUiState {
                 let list_req = self.alloc_request(
                     "board.list",
                     json!({ "swarm_id": swarm_id, "since_seq": since_seq }),
-                    PendingRequest::BoardList(swarm_id),
+                    PendingRequest::BoardList {
+                        swarm_id,
+                        since_seq,
+                    },
                 );
                 transport.enqueue_request(list_req)?;
+            }
+            WebAction::TailBoard {
+                swarm_id,
+                since_seq,
+            } => {
+                let tail_req = self.alloc_request(
+                    "board.tail",
+                    json!({ "swarm_id": swarm_id, "since_seq": since_seq }),
+                    PendingRequest::BoardTail(swarm_id),
+                );
+                transport.enqueue_request(tail_req)?;
             }
             WebAction::PostBoard {
                 swarm_id,
@@ -4336,30 +4360,32 @@ impl WebUiState {
     /// When reconnecting while a session was busy, also refresh `session.open` so a turn that
     /// completed during the disconnect never leaves a stuck spinner (#242).
     pub fn resubscribe_after_reconnect<T: WebTransport>(&mut self, transport: &mut T) {
-        if let Some(session_id) = self.active_session_id.clone() {
-            let scope = EventScope::Session(session_id.clone());
-            let after_seq = Some(self.after_seq(&scope));
-            let _ = self.dispatch_action(WebAction::Subscribe { scope, after_seq }, transport);
-            if self.is_session_busy() {
-                let req_seq = self.session_open_seq;
-                let open_req = self.alloc_request(
-                    "session.open",
-                    json!({
-                        "session_id": session_id,
-                        "tail_limit": SESSION_OPEN_TAIL_LIMIT,
-                        "include_active_branch": false,
-                    }),
-                    PendingRequest::SessionOpen {
-                        session_id,
-                        req_seq,
-                        is_prefetch: false,
-                        is_prepend: false,
-                    },
-                );
-                let _ = transport.enqueue_request(open_req);
+        if self.remote_session_view.is_none() {
+            if let Some(session_id) = self.active_session_id.clone() {
+                let scope = EventScope::Session(session_id.clone());
+                let after_seq = Some(self.after_seq(&scope));
+                let _ = self.dispatch_action(WebAction::Subscribe { scope, after_seq }, transport);
+                if self.is_session_busy() {
+                    let req_seq = self.session_open_seq;
+                    let open_req = self.alloc_request(
+                        "session.open",
+                        json!({
+                            "session_id": session_id,
+                            "tail_limit": SESSION_OPEN_TAIL_LIMIT,
+                            "include_active_branch": false,
+                        }),
+                        PendingRequest::SessionOpen {
+                            session_id,
+                            req_seq,
+                            is_prefetch: false,
+                            is_prepend: false,
+                        },
+                    );
+                    let _ = transport.enqueue_request(open_req);
+                }
+            } else {
+                let _ = self.dispatch_action(WebAction::ListSessions, transport);
             }
-        } else {
-            let _ = self.dispatch_action(WebAction::ListSessions, transport);
         }
         if let Some(key) = self.active_swarm_key().filter(|k| k.host_peer.is_none()) {
             let scope = EventScope::Swarm(key.swarm_id);
@@ -5244,6 +5270,41 @@ impl WebUiState {
 
     // ---- Internal helpers ----
 
+    fn switch_active_swarm_to_chat<T: WebTransport>(&mut self, transport: &mut T) {
+        self.swarm_tab = SwarmTab::Chat;
+        self.active_view = WebView::Transcript;
+        if let Some(key) = self.active_swarm_key() {
+            let belongs = self
+                .active_session_id
+                .as_ref()
+                .is_some_and(|sid| self.session_belongs_to_swarm(sid, &key));
+            if !belongs {
+                if let Some(member_name) = self.pick_default_swarm_member(&key) {
+                    self.handle_ui_event_inner(
+                        UiEvent::JumpToWorker {
+                            name: member_name,
+                            swarm_id: Some(key.swarm_id.as_str().to_owned()),
+                            host_peer: key.host_peer,
+                        },
+                        transport,
+                    );
+                } else {
+                    // Never show another swarm's transcript under this swarm's Chat tab (`WUI-P0-06`).
+                    self.save_active_session_to_cache();
+                    self.session_open_seq = self.session_open_seq.wrapping_add(1);
+                    self.active_session_id = None;
+                    self.session_meta = None;
+                    self.transcript.clear();
+                    self.tree_entries.clear();
+                    self.rendered_entry_ids.clear();
+                    self.pending_session_title = None;
+                    self.session_loading = false;
+                    self.bump_transcript_version();
+                }
+            }
+        }
+    }
+
     fn refresh_active_swarm_key<T: WebTransport>(&mut self, transport: &mut T) {
         if let Some(key) = self.active_swarm_key() {
             if let Some(remote_peer) = key.host_peer
@@ -5585,69 +5646,16 @@ impl WebUiState {
                 ) {
                     self.update_diagnostics_loading_flag();
                 }
-                match &pending {
-                    Some(PendingRequest::SessionOpen {
-                        session_id,
-                        is_prefetch,
-                        is_prepend,
-                        ..
-                    }) => {
-                        if *is_prefetch {
-                            self.in_flight_prefetches.remove(session_id);
-                            return;
-                        }
-                        if *is_prepend {
-                            self.loading_older_entries = false;
-                        } else if self.active_session_id.as_ref() == Some(session_id) {
-                            self.session_loading = false;
-                            self.pending_session_title = None;
-                        }
-                    }
-                    Some(PendingRequest::UserAgentInit) => {
-                        self.session_loading = false;
-                        self.pending_session_title = None;
-                    }
-                    Some(
-                        PendingRequest::SwarmStatus(_)
-                        | PendingRequest::BoardTail(_)
-                        | PendingRequest::BoardList(_),
-                    ) => {
-                        self.swarm_loading = false;
-                    }
-                    Some(PendingRequest::InboxList) => {
-                        self.inbox_loading = false;
-                    }
-                    Some(PendingRequest::ProxyRemoteRpc {
-                        method,
-                        target_session_id,
-                        ..
-                    }) => {
-                        if method == "session.open"
-                            && target_session_id.as_ref() == self.active_session_id.as_ref()
-                        {
-                            self.session_loading = false;
-                            self.pending_session_title = None;
-                        } else if matches!(
-                            method.as_str(),
-                            "swarm.status" | "board.list" | "board.tail"
-                        ) {
-                            self.swarm_loading = false;
-                        }
-                    }
-                    _ => {}
-                }
-                if matches!(pending, Some(PendingRequest::Prompt)) {
-                    self.queued_prompts.clear();
-                    if self.session_state == SessionState::Waiting {
-                        self.session_state = SessionState::Idle;
-                    }
-                }
-                // PR-02 graceful fallback: if an older daemon lacks `board.list`, fall back to `board.tail`.
+                // PR-02 graceful fallback: if an older daemon lacks `board.list`, fall back directly to `board.tail`.
                 if err.code == -32601 {
                     match &pending {
-                        Some(PendingRequest::BoardList(sw)) => {
-                            self.pending_followups.push(WebAction::OpenSwarm {
-                                swarm_id: sw.clone(),
+                        Some(PendingRequest::BoardList {
+                            swarm_id,
+                            since_seq,
+                        }) => {
+                            self.pending_followups.push(WebAction::TailBoard {
+                                swarm_id: swarm_id.clone(),
+                                since_seq: *since_seq,
                             });
                             return;
                         }
@@ -5681,6 +5689,76 @@ impl WebUiState {
                     });
                     return;
                 }
+                let mut err_dirty = DIRTY_NONE;
+                match &pending {
+                    Some(PendingRequest::SessionOpen {
+                        session_id,
+                        req_seq,
+                        is_prefetch,
+                        is_prepend,
+                    }) => {
+                        if *is_prefetch {
+                            self.in_flight_prefetches.remove(session_id);
+                            return;
+                        }
+                        if *is_prepend {
+                            self.loading_older_entries = false;
+                            err_dirty |= DIRTY_TRANSCRIPT | DIRTY_HEADER;
+                        } else if *req_seq == self.session_open_seq
+                            && self.active_session_id.as_ref() == Some(session_id)
+                        {
+                            self.session_loading = false;
+                            self.pending_session_title = None;
+                            err_dirty |= DIRTY_TRANSCRIPT | DIRTY_HEADER;
+                        }
+                    }
+                    Some(PendingRequest::UserAgentInit) => {
+                        self.session_loading = false;
+                        self.pending_session_title = None;
+                        err_dirty |= DIRTY_TRANSCRIPT | DIRTY_HEADER;
+                    }
+                    Some(
+                        PendingRequest::SwarmStatus(_)
+                        | PendingRequest::BoardTail(_)
+                        | PendingRequest::BoardList { .. },
+                    ) => {
+                        self.swarm_loading = false;
+                        err_dirty |= DIRTY_WORKSPACE | DIRTY_HEADER;
+                    }
+                    Some(PendingRequest::InboxList) => {
+                        self.inbox_loading = false;
+                        err_dirty |= DIRTY_WORKSPACE;
+                    }
+                    Some(PendingRequest::ProxyRemoteRpc {
+                        method,
+                        target_session_id,
+                        req_seq,
+                        ..
+                    }) => {
+                        if method == "session.open"
+                            && *req_seq == self.session_open_seq
+                            && target_session_id.as_ref() == self.active_session_id.as_ref()
+                        {
+                            self.session_loading = false;
+                            self.pending_session_title = None;
+                            err_dirty |= DIRTY_TRANSCRIPT | DIRTY_HEADER;
+                        } else if matches!(
+                            method.as_str(),
+                            "swarm.status" | "board.list" | "board.tail"
+                        ) {
+                            self.swarm_loading = false;
+                            err_dirty |= DIRTY_WORKSPACE | DIRTY_HEADER;
+                        }
+                    }
+                    _ => {}
+                }
+                if matches!(pending, Some(PendingRequest::Prompt)) {
+                    self.queued_prompts.clear();
+                    if self.session_state == SessionState::Waiting {
+                        self.session_state = SessionState::Idle;
+                    }
+                    err_dirty |= DIRTY_COMPOSER | DIRTY_HEADER;
+                }
                 // Surface failed inbox mutations inline on the affected card/approval so they
                 // can never fail silently.
                 let safe_err = sanitize_error_message(&err.message);
@@ -5693,6 +5771,7 @@ impl WebUiState {
                             card_id.clone(),
                             format!("Failed ({}): {safe_err}", err.code),
                         );
+                        err_dirty |= DIRTY_WORKSPACE;
                     }
                     Some(
                         PendingRequest::InboxApprove { approval_id }
@@ -5702,6 +5781,7 @@ impl WebUiState {
                             approval_id.clone(),
                             format!("Failed ({}): {safe_err}", err.code),
                         );
+                        err_dirty |= DIRTY_WORKSPACE;
                     }
                     _ => {}
                 }
@@ -5727,15 +5807,11 @@ impl WebUiState {
                     )
                 ) {
                     self.set_error_banner(format!("RPC error ({}): {}", err.code, err.message));
-                    self.dirty_mask |= DIRTY_HEADER | DIRTY_SHELL;
+                    err_dirty |= DIRTY_HEADER | DIRTY_SHELL;
                 } else if self.diagnostics_open {
-                    self.dirty_mask |= DIRTY_DIAGNOSTICS;
+                    err_dirty |= DIRTY_DIAGNOSTICS;
                 }
-                if matches!(pending, Some(PendingRequest::InboxList))
-                    && self.active_view == WebView::Inbox
-                {
-                    self.dirty_mask |= DIRTY_WORKSPACE;
-                }
+                self.dirty_mask |= err_dirty;
             }
             RpcOutcome::Ok(val) => {
                 // Only user-initiated mutating RPCs clear the status banner; background refreshes
@@ -5837,7 +5913,10 @@ impl WebUiState {
                             self.dirty_mask |= DIRTY_WORKSPACE | DIRTY_HEADER;
                         }
                     }
-                    Some(PendingRequest::BoardTail(sw) | PendingRequest::BoardList(sw)) => {
+                    Some(
+                        PendingRequest::BoardTail(sw)
+                        | PendingRequest::BoardList { swarm_id: sw, .. },
+                    ) => {
                         self.apply_board_tail_payload(sw, &val);
                         if self.active_view == WebView::Swarm {
                             self.dirty_mask |= DIRTY_WORKSPACE | DIRTY_HEADER;
@@ -7323,7 +7402,10 @@ impl WebUiState {
         let mut batch: Vec<BoardMessage> = Vec::new();
         let mut parsed_entries = false;
 
+        let mut seen_in_batch: BTreeSet<u64> = BTreeSet::new();
+
         // Parse Board v2 `entries` (`Vec<ResolvedBoardEntry>` or `Vec<BoardEntry>`) when present (`WUI-P0-15`).
+        // Always overwrite (`insert`) so enriched v2 metadata supersedes legacy `BoardPosted` stubs and updates `is_resolved`.
         if let Some(entries_arr) = val.get("entries").and_then(Value::as_array) {
             for item in entries_arr {
                 let is_resolved = item
@@ -7332,9 +7414,11 @@ impl WebUiState {
                     .unwrap_or(false);
                 let entry_val = item.get("entry").unwrap_or(item);
                 if let Ok(entry) = serde_json::from_value::<BoardEntry>(entry_val.clone()) {
-                    let view = BoardMessageView::from_entry(&entry, is_resolved);
-                    self.board_message_views.entry(entry.seq).or_insert(view);
-                    batch.push(entry.to_board_message());
+                    if seen_in_batch.insert(entry.seq) {
+                        let view = BoardMessageView::from_entry(&entry, is_resolved);
+                        self.board_message_views.insert(entry.seq, view);
+                        batch.push(entry.to_board_message());
+                    }
                     parsed_entries = true;
                 }
             }
@@ -7349,10 +7433,14 @@ impl WebUiState {
         {
             for item in msgs_arr {
                 if let Ok(entry) = serde_json::from_value::<BoardEntry>(item.clone()) {
-                    let view = BoardMessageView::from_entry(&entry, false);
-                    self.board_message_views.entry(entry.seq).or_insert(view);
-                    batch.push(entry.to_board_message());
-                } else if let Ok(msg) = serde_json::from_value::<BoardMessage>(item.clone()) {
+                    if seen_in_batch.insert(entry.seq) {
+                        let view = BoardMessageView::from_entry(&entry, false);
+                        self.board_message_views.insert(entry.seq, view);
+                        batch.push(entry.to_board_message());
+                    }
+                } else if let Ok(msg) = serde_json::from_value::<BoardMessage>(item.clone())
+                    && seen_in_batch.insert(msg.seq)
+                {
                     self.board_message_views
                         .entry(msg.seq)
                         .or_insert_with(|| BoardMessageView::from(&msg));
@@ -9416,5 +9504,386 @@ mod state_engine_tests {
             &mut transport,
         );
         assert!(state.expanded_task_log_ids.contains("task-done-1"));
+    }
+
+    #[test]
+    fn fix_round_1_inbox_clears_remote_view_and_tree_cancel_create_session_guarded() {
+        let mut state = WebUiState::new();
+        let mut transport = QueueTransport::default();
+        let peer_a = PeerId::from("peer-a");
+        let peer_b = PeerId::from("peer-b");
+
+        // Enter remote swarm view with active_session_id set (simulating stale local session)
+        state.active_swarm_id = Some(SwarmId::from("sw-remote-a"));
+        state.active_swarm_host_peer = Some(peer_a.clone());
+        state.active_session_id = Some(SessionId::from("sess-stale-local"));
+
+        // SwitchView(Tree), SwitchInspectorTab(Tree), CancelTurn, and CreateSession MUST emit ZERO local RPCs!
+        state.handle_ui_event(
+            UiEvent::SwitchView {
+                view: WebView::Tree,
+            },
+            &mut transport,
+        );
+        state.handle_ui_event(
+            UiEvent::SwitchInspectorTab {
+                tab: InspectorTab::Tree,
+            },
+            &mut transport,
+        );
+        state.handle_ui_event(UiEvent::CancelTurn, &mut transport);
+        state.handle_ui_event(
+            UiEvent::CreateSession {
+                workspace_path: "/tmp".to_owned(),
+                title: Some("blocked".to_owned()),
+                skills: Vec::new(),
+                workspace_mode: None,
+            },
+            &mut transport,
+        );
+        assert!(
+            transport.drain_outgoing_requests().is_empty(),
+            "remote view must block Tree, CancelTurn, and CreateSession local RPCs"
+        );
+
+        // Switching to another remote swarm board clears Peer A's remote_session_view banner
+        state.remote_session_view = Some(RemoteSessionContext {
+            peer_id: peer_a.clone(),
+            node_label: "mac-a".to_owned(),
+            session_id: SessionId::from("sess-peer-a"),
+        });
+        state.handle_ui_event(
+            UiEvent::OpenSwarm {
+                swarm_id: "sw-remote-b".to_owned(),
+                host_peer: Some(peer_b),
+            },
+            &mut transport,
+        );
+        assert!(
+            state.remote_session_view.is_none(),
+            "opening remote swarm B must clear Peer A remote_session_view banner"
+        );
+        let _ = transport.drain_outgoing_requests();
+
+        // Navigating to Inbox via OpenInbox, SwitchView(Inbox), or SwitchInspectorTab(Inbox)
+        // clears both remote_session_view and active_swarm_host_peer so global actions work.
+        state.remote_session_view = Some(RemoteSessionContext {
+            peer_id: peer_a.clone(),
+            node_label: "mac-a".to_owned(),
+            session_id: SessionId::from("sess-peer-a"),
+        });
+        state.active_swarm_host_peer = Some(peer_a.clone());
+        state.handle_ui_event(UiEvent::OpenInbox, &mut transport);
+        assert!(state.remote_session_view.is_none());
+        assert!(state.active_swarm_host_peer.is_none());
+        assert!(!state.is_viewing_remote());
+        let _ = transport.drain_outgoing_requests();
+
+        state.remote_session_view = Some(RemoteSessionContext {
+            peer_id: peer_a.clone(),
+            node_label: "mac-a".to_owned(),
+            session_id: SessionId::from("sess-peer-a"),
+        });
+        state.active_swarm_host_peer = Some(peer_a.clone());
+        state.handle_ui_event(
+            UiEvent::SwitchView {
+                view: WebView::Inbox,
+            },
+            &mut transport,
+        );
+        assert!(state.remote_session_view.is_none());
+        assert!(state.active_swarm_host_peer.is_none());
+        let _ = transport.drain_outgoing_requests();
+
+        state.remote_session_view = Some(RemoteSessionContext {
+            peer_id: peer_a.clone(),
+            node_label: "mac-a".to_owned(),
+            session_id: SessionId::from("sess-peer-a"),
+        });
+        state.active_swarm_host_peer = Some(peer_a);
+        state.handle_ui_event(
+            UiEvent::SwitchInspectorTab {
+                tab: InspectorTab::Inbox,
+            },
+            &mut transport,
+        );
+        assert!(state.remote_session_view.is_none());
+        assert!(state.active_swarm_host_peer.is_none());
+    }
+
+    #[test]
+    fn fix_round_1_board_entry_overwrites_legacy_stub_and_32601_falls_back_to_board_tail() {
+        let mut state = WebUiState::new();
+        let mut transport = QueueTransport::default();
+
+        // Open local swarm -> emits board.list
+        state.handle_ui_event(
+            UiEvent::OpenSwarm {
+                swarm_id: "sw-meta".to_owned(),
+                host_peer: None,
+            },
+            &mut transport,
+        );
+        let reqs = transport.drain_outgoing_requests();
+        let list_req = reqs
+            .iter()
+            .find(|r| r.method == "board.list")
+            .expect("local OpenSwarm emits board.list");
+
+        // Legacy live BoardPosted arrives first with seq 7 -> inserts default stub (Message, thread_id: None, is_resolved: false)
+        state.apply_server_frame(ServerFrame::Event(Box::new(EventEnvelope {
+            seq: 1,
+            scope: EventScope::Swarm(SwarmId::from("sw-meta")),
+            event: DaemonEvent::BoardPosted {
+                message: BoardMessage {
+                    seq: 7,
+                    swarm_id: SwarmId::from("sw-meta"),
+                    from: "coord".to_owned(),
+                    delegated_by: None,
+                    mentions: Vec::new(),
+                    body: "Approve rollout?".to_owned(),
+                    ts_ms: 500,
+                    op_id: None,
+                    origin_peer: None,
+                    lamport_ts: None,
+                },
+            },
+        })));
+        let stub = state.board_message_view(7).expect("stub created");
+        assert_eq!(stub.kind, BoardEntryKind::Message);
+        assert_eq!(stub.thread_id, None);
+        assert!(!stub.is_resolved);
+
+        // Enriched board.list response arrives -> MUST overwrite legacy stub with kind/thread_id/is_resolved!
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
+            list_req.id.clone(),
+            json!({
+                "swarm_id": "sw-meta",
+                "last_seq": 7,
+                "entries": [{
+                    "entry": {
+                        "seq": 7,
+                        "swarm_id": "sw-meta",
+                        "from": "coord",
+                        "body": "Approve rollout?",
+                        "ts_ms": 500,
+                        "kind": "decision_request",
+                        "thread_id": "th-rollout"
+                    },
+                    "is_resolved": false
+                }]
+            }),
+        )));
+        let enriched = state.board_message_view(7).expect("enriched view");
+        assert_eq!(enriched.kind, BoardEntryKind::DecisionRequest);
+        assert_eq!(enriched.thread_id.as_deref(), Some("th-rollout"));
+        assert!(!enriched.is_resolved);
+
+        // Subsequent board.list refresh transitions is_resolved -> true
+        let _ = state.dispatch_action(
+            WebAction::ListBoard {
+                swarm_id: SwarmId::from("sw-meta"),
+                since_seq: 0,
+            },
+            &mut transport,
+        );
+        let list_req2 = transport.drain_outgoing_requests().pop().unwrap();
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
+            list_req2.id,
+            json!({
+                "swarm_id": "sw-meta",
+                "last_seq": 7,
+                "entries": [{
+                    "entry": {
+                        "seq": 7,
+                        "swarm_id": "sw-meta",
+                        "from": "coord",
+                        "body": "Approve rollout?",
+                        "ts_ms": 500,
+                        "kind": "decision_request",
+                        "thread_id": "th-rollout"
+                    },
+                    "is_resolved": true
+                }]
+            }),
+        )));
+        assert!(state.board_message_view(7).unwrap().is_resolved);
+
+        // Drain any earlier background followups (e.g., ListSwarms from BoardPosted) before testing -32601 fallback.
+        state.flush_followups(&mut transport);
+        let _ = transport.drain_outgoing_requests();
+
+        // PR-02 fallback: -32601 on board.list MUST enqueue direct `board.tail` (NOT OpenSwarm loop!)
+        let _ = state.dispatch_action(
+            WebAction::ListBoard {
+                swarm_id: SwarmId::from("sw-meta"),
+                since_seq: 7,
+            },
+            &mut transport,
+        );
+        let list_req3 = transport.drain_outgoing_requests().pop().unwrap();
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::err(
+            list_req3.id,
+            RpcError::new(-32601, "method not found"),
+        )));
+        state.flush_followups(&mut transport);
+        let fallback_reqs = transport.drain_outgoing_requests();
+        assert_eq!(fallback_reqs.len(), 1);
+        assert_eq!(fallback_reqs[0].method, "board.tail");
+        assert_eq!(fallback_reqs[0].params["since_seq"], json!(7));
+    }
+
+    #[test]
+    fn fix_round_1_rpc_errors_set_dirty_masks_and_guard_stale_loading_and_reconnect_via_connecting()
+    {
+        let mut state = WebUiState::new();
+        let mut transport = QueueTransport::default();
+
+        // 1. RespondCard error marks DIRTY_WORKSPACE so inline card error renders immediately
+        let _ = state.dispatch_action(
+            WebAction::RespondCard {
+                card_id: "card-err-1".to_owned(),
+                swarm_id: None,
+                peer_id: None,
+                choice: Some("yes".to_owned()),
+                card_action: None,
+                text: None,
+                delegated_by: None,
+            },
+            &mut transport,
+        );
+        let card_req = transport.drain_outgoing_requests().pop().unwrap();
+        let _ = state.take_dirty_mask();
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::err(
+            card_req.id,
+            RpcError::new(-32000, "card expired"),
+        )));
+        assert!(state.inbox_card_errors.contains_key("card-err-1"));
+        assert_ne!(
+            state.take_dirty_mask() & DIRTY_WORKSPACE,
+            0,
+            "RespondCard error must dirty DIRTY_WORKSPACE"
+        );
+
+        // 2. SessionOpen error clears session_loading and marks DIRTY_TRANSCRIPT | DIRTY_HEADER,
+        //    while a stale req_seq error does NOT clear a newer session's loading indicator!
+        state.handle_ui_event(
+            UiEvent::OpenSession {
+                session_id: "sess-retry".to_owned(),
+            },
+            &mut transport,
+        );
+        let stale_open_id = transport
+            .drain_outgoing_requests()
+            .into_iter()
+            .find(|r| r.method == "session.open")
+            .unwrap()
+            .id;
+        // User clicks again (bumps session_open_seq)
+        state.handle_ui_event(
+            UiEvent::OpenSession {
+                session_id: "sess-retry".to_owned(),
+            },
+            &mut transport,
+        );
+        let fresh_open_id = transport
+            .drain_outgoing_requests()
+            .into_iter()
+            .find(|r| r.method == "session.open")
+            .unwrap()
+            .id;
+        assert!(state.session_loading);
+        // Stale error arrives -> MUST NOT clear session_loading
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::err(
+            stale_open_id,
+            RpcError::new(-32000, "stale timeout"),
+        )));
+        assert!(
+            state.session_loading,
+            "stale req_seq error must not clear newer session_loading"
+        );
+        // Current error arrives -> clears session_loading and dirties DIRTY_TRANSCRIPT | DIRTY_HEADER
+        let _ = state.take_dirty_mask();
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::err(
+            fresh_open_id,
+            RpcError::new(-32000, "session error"),
+        )));
+        assert!(!state.session_loading);
+        let sess_err_mask = state.take_dirty_mask();
+        assert_ne!(sess_err_mask & DIRTY_TRANSCRIPT, 0);
+        assert_ne!(sess_err_mask & DIRTY_HEADER, 0);
+
+        // 3. SwarmStatus error clears swarm_loading and marks DIRTY_WORKSPACE
+        state.handle_ui_event(
+            UiEvent::OpenSwarm {
+                swarm_id: "sw-err".to_owned(),
+                host_peer: None,
+            },
+            &mut transport,
+        );
+        assert!(state.swarm_loading);
+        let sw_status_id = transport
+            .drain_outgoing_requests()
+            .into_iter()
+            .find(|r| r.method == "swarm.status")
+            .unwrap()
+            .id;
+        let _ = state.take_dirty_mask();
+        state.apply_server_frame(ServerFrame::Response(RpcResponse::err(
+            sw_status_id,
+            RpcError::new(-32000, "swarm gone"),
+        )));
+        assert!(!state.swarm_loading);
+        assert_ne!(
+            state.take_dirty_mask() & DIRTY_WORKSPACE,
+            0,
+            "SwarmStatus error must dirty DIRTY_WORKSPACE"
+        );
+
+        // 4. Disconnected -> Connecting -> Connected MUST still trigger resubscribe (needs_resubscribe),
+        //    and when viewing a remote session it must NOT subscribe locally to that remote session_id!
+        state.remote_session_view = Some(RemoteSessionContext {
+            peer_id: PeerId::from("peer-r"),
+            node_label: "remote".to_owned(),
+            session_id: SessionId::from("sess-remote-only"),
+        });
+        state.active_session_id = Some(SessionId::from("sess-remote-only"));
+        state.handle_ui_event(
+            UiEvent::ConnectionChanged {
+                status: ConnectionStatus::Disconnected {
+                    reason: "drop".to_owned(),
+                },
+            },
+            &mut transport,
+        );
+        state.handle_ui_event(
+            UiEvent::ConnectionChanged {
+                status: ConnectionStatus::Connecting,
+            },
+            &mut transport,
+        );
+        state.handle_ui_event(
+            UiEvent::ConnectionChanged {
+                status: ConnectionStatus::Connected,
+            },
+            &mut transport,
+        );
+        let reconn_reqs = transport.drain_outgoing_requests();
+        assert!(
+            reconn_reqs.iter().any(|r| {
+                r.method == "events.subscribe"
+                    && r.params.get("scope").and_then(|s| s.get("kind"))
+                        == Some(&Value::String("global".to_owned()))
+            }),
+            "Disconnected -> Connecting -> Connected must still resubscribe Global"
+        );
+        assert!(
+            !reconn_reqs.iter().any(|r| {
+                r.method == "events.subscribe"
+                    && r.params.get("scope").and_then(|s| s.get("kind"))
+                        == Some(&Value::String("session".to_owned()))
+            }),
+            "resubscribe_after_reconnect must not locally subscribe a remote session_id"
+        );
     }
 }
